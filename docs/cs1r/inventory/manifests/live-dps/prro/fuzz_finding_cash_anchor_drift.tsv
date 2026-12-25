@@ -1,4 +1,6 @@
 live-dps	prro	prro::fuzz_finding_cash_anchor_drift	a_close_with_no_cash_movement_hands_on_its_opening	false
+live-dps	prro	prro::fuzz_finding_cash_anchor_drift	cash_line::tests::a_cash_line_is_read_and_its_faults_are_seen	false
+live-dps	prro	prro::fuzz_finding_cash_anchor_drift	cash_line::tests::a_z_row_is_the_sum_of_its_receipts	false
 live-dps	prro	prro::fuzz_finding_cash_anchor_drift	interp::cash_differential_sell_and_return	false
 live-dps	prro	prro::fuzz_finding_cash_anchor_drift	interp::cash_oracle_detects_divergence_and_matches_on_valid_path	false
 live-dps	prro	prro::fuzz_finding_cash_anchor_drift	interp::crash_kvt1_leaves_sent_committed	false

@@ -2,6 +2,8 @@ live-dps	prro	prro::cash_carry_setting	carry_an_offline_shift_open_opens_with_th
 live-dps	prro	prro::cash_carry_setting	carry_offline_z_drain_the_next_shift_opens_with_the_closing_drawer	false
 live-dps	prro	prro::cash_carry_setting	carry_pinned_the_next_shift_opens_with_the_previous_closing_drawer	false
 live-dps	prro	prro::cash_carry_setting	carry_the_scan_reports_a_carry_shift_opened_with_zero	false
+live-dps	prro	prro::cash_carry_setting	cash_line::tests::a_cash_line_is_read_and_its_faults_are_seen	false
+live-dps	prro	prro::cash_carry_setting	cash_line::tests::a_z_row_is_the_sum_of_its_receipts	false
 live-dps	prro	prro::cash_carry_setting	interp::cash_differential_sell_and_return	false
 live-dps	prro	prro::cash_carry_setting	interp::cash_oracle_detects_divergence_and_matches_on_valid_path	false
 live-dps	prro	prro::cash_carry_setting	interp::crash_kvt1_leaves_sent_committed	false

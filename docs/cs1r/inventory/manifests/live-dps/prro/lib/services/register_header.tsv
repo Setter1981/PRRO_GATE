@@ -1,0 +1,4 @@
+live-dps	prro	prro	services::register_header::tests::a_character_outside_windows_1251_is_refused_with_its_field	false
+live-dps	prro	prro	services::register_header::tests::a_refusal_names_itself_and_the_field	false
+live-dps	prro	prro	services::register_header::tests::an_empty_field_is_named_and_refused	false
+live-dps	prro	prro	services::register_header::tests::the_vat_number_alone_is_a_number	false

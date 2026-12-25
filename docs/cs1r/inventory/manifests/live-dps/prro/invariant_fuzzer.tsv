@@ -4,9 +4,14 @@ live-dps	prro	prro::invariant_fuzzer	a3_assert_no_resend_catches_a_resend	false
 live-dps	prro	prro::invariant_fuzzer	a4_terminal_no_session_going_online_artifact_does_not_liveness_panic	false
 live-dps	prro	prro::invariant_fuzzer	a4_terminal_settle_drains_legit_going_online_to_online	false
 live-dps	prro	prro::invariant_fuzzer	a4_terminal_verdict_decision_table	false
+live-dps	prro	prro::invariant_fuzzer	a_rounded_offline_shift_keeps_its_cash_rows_through_the_drain	false
+live-dps	prro	prro::invariant_fuzzer	a_rounded_shift_signs_its_cash_rows	false
 live-dps	prro	prro::invariant_fuzzer	a_sent_sale_followed_by_an_ambiguous_code_request_completes_at_the_start_and_the_z_closes	false
 live-dps	prro	prro::invariant_fuzzer	a_sent_sale_superseded_by_a_granted_code_request_completes_at_the_start_and_the_z_closes	false
 live-dps	prro	prro::invariant_fuzzer	carry_a_z_settled_by_the_held_resolver_hands_its_drawer_on	false
+live-dps	prro	prro::invariant_fuzzer	cash_line::tests::a_cash_line_is_read_and_its_faults_are_seen	false
+live-dps	prro	prro::invariant_fuzzer	cash_line::tests::a_z_row_is_the_sum_of_its_receipts	false
+live-dps	prro	prro::invariant_fuzzer	cash_rounding_meets_its_paths	false
 live-dps	prro	prro::invariant_fuzzer	chain_continuity_previous_hash_equals_prior_tip	false
 live-dps	prro	prro::invariant_fuzzer	crash_after_offline_ack_reboot_converges_single_issue	false
 live-dps	prro	prro::invariant_fuzzer	crash_and_reboot_are_fault_without_mutation	false
@@ -54,6 +59,7 @@ live-dps	prro	prro::invariant_fuzzer	generator_emits_both_peer_truths_on_leaf_an
 live-dps	prro	prro::invariant_fuzzer	generator_emits_both_replenish_leaves	false
 live-dps	prro	prro::invariant_fuzzer	generator_emits_every_basket_and_taxed_receipts_after_one	false
 live-dps	prro	prro::invariant_fuzzer	generator_emits_every_paid_shape	false
+live-dps	prro	prro::invariant_fuzzer	generator_emits_every_rounding_step	false
 live-dps	prro	prro::invariant_fuzzer	generator_emits_every_time_step_and_regime	false
 live-dps	prro	prro::invariant_fuzzer	generator_emits_online_and_offline_returns	false
 live-dps	prro	prro::invariant_fuzzer	generator_emits_unknown_status_on_sell_and_shift_lanes	false
@@ -191,6 +197,7 @@ live-dps	prro	prro::invariant_fuzzer	print_oracle::tests::print_oracle_accepts_a
 live-dps	prro	prro::invariant_fuzzer	print_oracle::tests::print_oracle_reads_both_quote_styles_and_text	false
 live-dps	prro	prro::invariant_fuzzer	print_oracle::tests::print_oracle_refuses_each_wrong_number	false
 live-dps	prro	prro::invariant_fuzzer	print_oracle::tests::print_oracle_refuses_the_rehearsal_defect	false
+live-dps	prro	prro::invariant_fuzzer	print_oracle::tests::print_oracle_takes_the_vat_groups_and_the_rounding_out_of_the_untaxed_turnover	false
 live-dps	prro	prro::invariant_fuzzer	print_oracle_holds_an_offline_excise_shift_through_its_drain	false
 live-dps	prro	prro::invariant_fuzzer	print_oracle_holds_an_online_excise_shift	false
 live-dps	prro	prro::invariant_fuzzer	print_oracle_holds_paid_receipts_with_change_and_mixed_legs	false

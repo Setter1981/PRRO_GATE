@@ -1,0 +1,6 @@
+test-support	prro	prro::register_header_admin	add_fn_demands_the_header_and_set_header_changes_it_through_the_config_file	false
+test-support	prro	prro::register_header_admin	the_new_register_form_demands_the_header	false
+test-support	prro	prro::register_header_admin	the_set_header_command_passes_each_flag	false
+test-support	prro	prro::register_header_admin	the_settings_page_names_what_is_missing_and_changes_the_header	false
+test-support	prro	prro::register_header_admin	the_writer_refuses_an_unknown_register	false
+test-support	prro	prro::register_header_admin	the_writer_refuses_by_field_and_writes_once	false
