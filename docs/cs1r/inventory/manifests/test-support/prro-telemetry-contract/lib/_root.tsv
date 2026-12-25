@@ -1,5 +1,7 @@
+test-support	prro-telemetry-contract	prro-telemetry-contract	tests::a_card_is_the_golden_one_and_takes_no_other_field	false
 test-support	prro-telemetry-contract	prro-telemetry-contract	tests::a_heartbeat_reads_with_unknown_fields_and_defaults	false
 test-support	prro-telemetry-contract	prro-telemetry-contract	tests::a_registers_settings_and_cashiers_are_additive_both_ways	false
+test-support	prro-telemetry-contract	prro-telemetry-contract	tests::admission_answers_carry_the_admission_alone_and_ordinary_answers_none	false
 test-support	prro-telemetry-contract	prro-telemetry-contract	tests::an_envelope_with_an_extra_field_and_no_optional_sections_reads	false
 test-support	prro-telemetry-contract	prro-telemetry-contract	tests::build_and_target_are_optional_and_travel_as_sent	false
 test-support	prro-telemetry-contract	prro-telemetry-contract	tests::cases_are_absent_unless_present	false

@@ -18,8 +18,14 @@ pub struct Config {
     /// Take the client address from `X-Real-IP` / `X-Forwarded-For` — only when the direct peer
     /// is a loopback address (the local web server).
     pub trust_proxy_headers: bool,
+    /// The ONE header that carries the client's address behind the proxy (Cloudflare's tunnel:
+    /// `CF-Connecting-IP`). Set: only it is read, and a request without it has no known address
+    /// (never a fall-back to a header the caller may choose). Not set: `X-Real-IP`, then the
+    /// last `X-Forwarded-For`.
+    pub client_ip_header: Option<String>,
     pub advice: AdviceCfg,
     pub limits: Limits,
+    pub admission: AdmissionCfg,
     pub retention: Retention,
     pub silence: SilenceCfg,
     pub alerts: AlertsCfg,
@@ -35,8 +41,10 @@ impl Default for Config {
             base_path: String::new(),
             database: PathBuf::from("collector.sqlite"),
             trust_proxy_headers: true,
+            client_ip_header: None,
             advice: AdviceCfg::default(),
             limits: Limits::default(),
+            admission: AdmissionCfg::default(),
             retention: Retention::default(),
             silence: SilenceCfg::default(),
             alerts: AlertsCfg::default(),
@@ -96,6 +104,33 @@ impl Default for Limits {
     }
 }
 
+/// New installations without an enrollment key ([`crate::admission`]). An installation that the
+/// list of clients admits is held back by none of these.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AdmissionCfg {
+    /// Cards waiting at once (the refused ones are not counted); above it a new one gets 429.
+    pub max_waiting: u32,
+    /// New cards per hour from all addresses together — the real protection.
+    pub new_per_hour: u32,
+    /// New cards per hour from one known address — the weaker limit: addresses are cheap, and
+    /// behind a wrongly named proxy header the caller chooses his.
+    pub new_per_address_per_hour: u32,
+    /// A card with more registers than this is refused.
+    pub max_registers: u32,
+}
+
+impl Default for AdmissionCfg {
+    fn default() -> Self {
+        Self {
+            max_waiting: 500,
+            new_per_hour: 60,
+            new_per_address_per_hour: 10,
+            max_registers: 32,
+        }
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Retention {
@@ -106,6 +141,8 @@ pub struct Retention {
     /// Pulse events, crash events, user reports, the hourly bitmap, the alerts log, the
     /// companions' daily counters, the midnight open-shift snapshots.
     pub events_days: i64,
+    /// A waiting installation's card not seen for this long (a refused one stays).
+    pub waiting_days: i64,
 }
 
 impl Default for Retention {
@@ -115,6 +152,7 @@ impl Default for Retention {
             cases_days: 90,
             receipts_days: 120,
             events_days: 180,
+            waiting_days: 30,
         }
     }
 }
@@ -314,6 +352,12 @@ impl Config {
             crate::silence::parse_hm(hm)
                 .ok_or_else(|| anyhow::anyhow!("config: {hm:?} is not HH:MM"))?;
         }
+        if let Some(h) = &self.client_ip_header {
+            anyhow::ensure!(
+                axum::http::HeaderName::from_bytes(h.as_bytes()).is_ok(),
+                "config: client_ip_header {h:?} is not a header name"
+            );
+        }
         anyhow::ensure!(self.alerts.digest_hour < 24, "config: digest_hour 0..23");
         anyhow::ensure!(
             self.alerts.evening_report_hour < 24,
@@ -353,6 +397,30 @@ mod tests {
         assert_eq!(c.limits.db_max_bytes, d.limits.db_max_bytes);
         assert_eq!(c.limits.min_free_disk_bytes, d.limits.min_free_disk_bytes);
         assert_eq!(c.retention.cases_days, d.retention.cases_days);
+        assert_eq!(c.retention.waiting_days, d.retention.waiting_days);
+        assert_eq!(c.client_ip_header, d.client_ip_header);
+        let admission = |a: &AdmissionCfg| {
+            (
+                a.max_waiting,
+                a.new_per_hour,
+                a.new_per_address_per_hour,
+                a.max_registers,
+            )
+        };
+        assert_eq!(admission(&c.admission), admission(&d.admission));
+        assert_eq!(admission(&d.admission), (500, 60, 10, 32));
+    }
+
+    #[test]
+    fn the_client_address_header_is_a_header_name_or_the_config_is_refused() {
+        let c = Config::parse("client_ip_header = \"CF-Connecting-IP\"").unwrap();
+        assert_eq!(c.client_ip_header.as_deref(), Some("CF-Connecting-IP"));
+        for bad in ["", "CF Connecting IP", "X-Real-IP:"] {
+            assert!(
+                Config::parse(&format!("client_ip_header = \"{bad}\"")).is_err(),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

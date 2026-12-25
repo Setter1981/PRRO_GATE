@@ -42,6 +42,10 @@ pub async fn run(st: &AppState) -> anyhow::Result<u64> {
             "DELETE FROM alerts_log WHERE created_at < ?",
             before(r.events_days),
         ),
+        (
+            "DELETE FROM admission_cards WHERE state = 'waiting' AND last_seen_at < ?",
+            before(r.waiting_days),
+        ),
         ("DELETE FROM telegram_sends WHERE sent_at < ?", before(2)),
         (
             "DELETE FROM pulse_hours WHERE day < ?",

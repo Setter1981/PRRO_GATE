@@ -662,8 +662,9 @@ async fn stub() -> Stub {
     }
 }
 
+/// With an enrollment key: such a gateway sends its queue without a first answer.
 async fn looped(s: &Stub, level: u8) -> (Gw, Runner) {
-    let g = gateway(Some(&s.url), "", at(0, 0, 0)).await;
+    let g = gateway(Some(&s.url), "enrollment_key = \"KEY-1\"", at(0, 0, 0)).await;
     consent::set_level(&g.main, level, true, &g.handle.queue_dir, "t")
         .await
         .unwrap();

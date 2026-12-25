@@ -917,6 +917,34 @@ times.
 - The address answers only on this computer and has no password (decision D2): a local program that
   knows a key can read that request's answer — the same program could repeat the `POST`.
 
+### 6d.9 Reports to the developer: «Очікує підтвердження службою підтримки»
+
+An installation with sending switched on («Надсилання розробнику» on the page «Шлюз», or `prro
+admin telemetry --level 1|2`) and no `[telemetry] enrollment_key` is admitted by the support
+service: at once when the business is on its list of clients, otherwise by a person. Until then
+the page «Шлюз» and `prro admin telemetry` say «Очікує підтвердження службою підтримки» with the
+installation's id — name that id to the support service. This concerns the reports only; selling,
+fiscal documents and updates do not depend on it.
+
+- **Waiting.** Reports are made as usual, kept on this PC under the usual limits of the queue (the
+  oldest fall off), and not sent. Two things go out: the pulse every 5 minutes and, once per report
+  interval, a small card, so that the support service sees which registers these are — the
+  installation's id, the gateway's version, build and platform, and per register its fiscal
+  number and the business's tax number and name; nothing of problems, documents or cashiers. The
+  page «Що надсилається» shows the card exactly as sent. The same holds, also across restarts,
+  before the support service has answered this installation for the first time. Once admitted,
+  the queue goes out by itself within 5 minutes, oldest first; nothing is to be done here.
+- **Refused** («Служба підтримки відмовила цьому встановленню…»). The queue is emptied and
+  nothing more is sent, a restart included. To try again: a key from the support service in
+  `[telemetry] enrollment_key`, then a restart of the service. The same key as before the refusal
+  changes nothing.
+- **A key** in `[telemetry] enrollment_key` works as before, without waiting. A wrong key gets 401,
+  as before.
+- Waiting or refused, the gateway takes nothing the collector wishes for: no more frequent
+  reports, no other update channel, no register sent offline. A term of forced offline that was
+  taken before stands until it ends.
+- A collector older than this change does not know waiting: without a key it refuses.
+
 ### 6e. Offline time limits and the emergency regime (`[offline]`)
 
 The law limits offline work to 36 hours in a row and 168 hours a calendar month (Law 265/95-ВР,

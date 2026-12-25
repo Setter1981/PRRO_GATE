@@ -4,11 +4,16 @@
 //! per-address rate (429) → free-disk guard (503) → declared size (413) → body read with a cap
 //! and a timeout (413 / 408) → gunzip with a cap (413 / 415 / 400) → JSON + schema (400) →
 //! under the write lock: database cap (evict raw / cases, else 503) → key + secret (401) →
-//! a repeat (200, nothing written — a report numbered not above the last accepted one whose
-//! period ends later is no repeat: the gateway's database was restored, [`store::arrival`]) →
-//! the installation's daily quota (429) → one transaction. The answer to a gateway is only
-//! ever an [`Advice`] ([`answer`]). A refused report is logged with its reason, its number and
-//! the install id's first 8 characters.
+//! a new installation without a key: its card or the list, and an answer about admission alone
+//! ([`crate::admission`]: 202 waiting, 200 admitted, 403 refused, 429) — the request ends here,
+//! nothing of its body is stored → the card of an admitted one: 200 admitted → a repeat (200,
+//! nothing written — a report numbered not above the last accepted one whose period ends later
+//! is no repeat: the gateway's database was restored, [`store::arrival`]) →
+//! the installation's daily quota (429) → one transaction. The answer to an admitted gateway is
+//! only ever an [`Advice`] ([`advice`]). The header [`crate::admission::Understands::Card`] on
+//! the reports' path says that the body is an [`AdmissionCard`]: read as nothing else, and a
+//! field it does not know (all of a report's own) is 400. A refused report is logged with its
+//! reason, its number and the install id's first 8 characters.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -18,10 +23,14 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use prro_telemetry_contract::{Advice, Pulse, Report, ENROLLMENT_HEADER, SCHEMA_VERSION};
+use prro_telemetry_contract::{
+    Admission, AdmissionAnswer, AdmissionCard, AdmissionCardRegister, Advice, Pulse, Report,
+    ENROLLMENT_HEADER, SCHEMA_VERSION,
+};
 use serde::de::DeserializeOwned;
 
-use crate::auth::{authenticate, bearer, valid_install_id};
+use crate::admission::{self, Seen, Understands, Verdict};
+use crate::auth::{authenticate, bearer, valid_install_id, Identity};
 use crate::gzip::{gunzip_stored, GzError};
 use crate::limits::{client_ip, disk_ok, ip_allowed, make_room, take_daily_quota};
 use crate::state::{AppState, Shared};
@@ -115,12 +124,39 @@ fn internal(e: impl std::fmt::Display) -> Refuse {
     Refuse::Internal
 }
 
-/// The only body a gateway ever gets from us — to a report, a repeated one included, and to a
-/// pulse: the configured advice, the more frequent reports asked of this installation while they
-/// last, the update channel wished for it until a report shows it, and its registers to send
-/// offline or to end that for, until a report says it is done. A wish that cannot be read is left
-/// out: what arrived is stored, and the next answer carries it again.
-async fn answer(st: &AppState, install_id: &str) -> Advice {
+/// How an accepted request is answered.
+enum Taken {
+    /// Delivered by this admitted, authenticated installation: the [`advice`] for it.
+    Ordinary(String),
+    /// NOT a delivery: nothing of the request was stored but, at most, the card.
+    Admission(Admission),
+}
+
+async fn answer(st: &AppState, taken: Taken) -> Response {
+    match taken {
+        Taken::Ordinary(install_id) => Json(advice(st, &install_id).await).into_response(),
+        Taken::Admission(admission) => admission_answer(admission),
+    }
+}
+
+/// The answer about admission: `admission` alone, by its own type — whatever the advice
+/// carries, an installation that is not admitted gets none of it.
+fn admission_answer(admission: Admission) -> Response {
+    let status = match admission {
+        Admission::Waiting => StatusCode::ACCEPTED,
+        Admission::Refused => StatusCode::FORBIDDEN,
+        Admission::Admitted | Admission::Unknown => StatusCode::OK,
+    };
+    (status, Json(AdmissionAnswer { admission })).into_response()
+}
+
+/// The only body an admitted gateway ever gets from us — to a report, a repeated one included, and
+/// to a pulse (to a card: [`admission_answer`]): the configured advice, the more frequent reports
+/// asked of this installation while they last, the update channel wished for it until a report
+/// shows it, and its registers to send offline or to end that for, until a report says it is
+/// done. A wish that cannot be read is left out: what arrived is stored, and the next answer
+/// carries it again.
+async fn advice(st: &AppState, install_id: &str) -> Advice {
     let report_faster = crate::pace::wish(&st.pool, install_id, st.now())
         .await
         .unwrap_or_else(|e| {
@@ -154,6 +190,8 @@ async fn answer(st: &AppState, install_id: &str) -> Advice {
 enum Kind {
     Pulse,
     Report,
+    /// On the reports' path, by its header.
+    Card,
 }
 
 pub async fn pulse(
@@ -164,7 +202,7 @@ pub async fn pulse(
 ) -> Response {
     let mut known = Known::default();
     match handle(&st, peer, &headers, body, Kind::Pulse, &mut known).await {
-        Ok(id) => Json(answer(&st, &id).await).into_response(),
+        Ok(taken) => answer(&st, taken).await,
         Err(r) => r.into_response(),
     }
 }
@@ -176,8 +214,12 @@ pub async fn report(
     body: Body,
 ) -> Response {
     let mut known = Known::default();
-    match handle(&st, peer, &headers, body, Kind::Report, &mut known).await {
-        Ok(id) => Json(answer(&st, &id).await).into_response(),
+    let kind = match Understands::of(&headers) {
+        Understands::Card => Kind::Card,
+        Understands::No | Understands::Yes => Kind::Report,
+    };
+    match handle(&st, peer, &headers, body, kind, &mut known).await {
+        Ok(taken) => answer(&st, taken).await,
         Err(r) => {
             log_refused_report(&r, &known);
             r.into_response()
@@ -193,15 +235,15 @@ async fn read_capped(body: Body, cap: usize, timeout: Duration) -> Result<Vec<u8
     }
 }
 
-fn parse<T: DeserializeOwned>(json: &[u8]) -> Result<T, Refuse> {
-    serde_json::from_slice(json).map_err(|_| Refuse::BadRequest("bad json"))
+fn parse<T: DeserializeOwned>(json: &[u8]) -> serde_json::Result<T> {
+    serde_json::from_slice(json)
 }
 
 fn schema_ok(v: u32) -> bool {
     v == SCHEMA_VERSION || (SCHEMA_VERSION > 1 && v == SCHEMA_VERSION - 1)
 }
 
-/// Take a pulse or a report in; the (authenticated) installation it came from.
+/// Take a pulse, a report or a card in; how it is to be answered.
 async fn handle(
     st: &AppState,
     peer: Option<ConnectInfo<SocketAddr>>,
@@ -209,9 +251,10 @@ async fn handle(
     body: Body,
     kind: Kind,
     known: &mut Known,
-) -> Result<String, Refuse> {
+) -> Result<Taken, Refuse> {
     let l = &st.cfg.limits;
-    if !ip_allowed(st, client_ip(st, peer.map(|c| c.0), headers)) {
+    let address = client_ip(st, peer.map(|c| c.0), headers);
+    if !ip_allowed(st, address) {
         return Err(Refuse::TooMany);
     }
     if !disk_ok(st) {
@@ -219,7 +262,7 @@ async fn handle(
     }
     let (wire_cap, inflated_cap) = match kind {
         Kind::Pulse => (l.max_pulse_bytes, l.max_pulse_bytes),
-        Kind::Report => (l.max_report_wire_bytes, l.max_report_inflated_bytes),
+        Kind::Report | Kind::Card => (l.max_report_wire_bytes, l.max_report_inflated_bytes),
     };
     let declared = headers
         .get(header::CONTENT_LENGTH)
@@ -243,23 +286,26 @@ async fn handle(
     } else {
         wire.clone()
     };
-    let parsed = match kind {
-        Kind::Pulse => Parsed::Pulse(parse(&json)?),
-        Kind::Report => match serde_json::from_slice::<Report>(&json) {
-            Ok(r) => Parsed::Report(Box::new(r)),
-            Err(e) => {
-                envelope_of(&json, known);
-                known.detail = Some(e.to_string().chars().take(300).collect());
-                return Err(Refuse::BadRequest("bad json"));
-            }
-        },
+    let (read, why) = match kind {
+        Kind::Pulse => (parse(&json).map(Parsed::Pulse), "bad json"),
+        Kind::Report => (
+            parse(&json).map(|r| Parsed::Report(Box::new(r))),
+            "bad json",
+        ),
+        Kind::Card => (parse(&json).map(Parsed::Card), "not an admission card"),
     };
+    let parsed = read.map_err(|e| {
+        envelope_of(&json, known);
+        known.detail = Some(e.to_string().chars().take(300).collect());
+        Refuse::BadRequest(why)
+    })?;
     let (install_id, schema) = match &parsed {
         Parsed::Pulse(p) => (p.install_id.clone(), p.schema_version),
         Parsed::Report(r) => (r.install_id.clone(), r.schema_version),
+        Parsed::Card(c) => (c.install_id.clone(), c.schema_version),
     };
+    known.install = Some(crate::names::short_id(&install_id));
     if let Parsed::Report(r) = &parsed {
-        known.install = Some(crate::names::short_id(&r.install_id));
         known.seq = Some(r.seq);
     }
     if !schema_ok(schema) {
@@ -285,9 +331,43 @@ async fn handle(
         .await
         .map_err(internal)?
         .ok_or(Refuse::Unauthorized)?;
+    if let Identity::Stranger { secret_sha256 } = &identity {
+        if Understands::of(headers) == Understands::No {
+            // An older gateway would take a 202 for a delivery.
+            return Err(Refuse::Unauthorized);
+        }
+        let verdict = admission::stranger(
+            &mut tx,
+            st,
+            &install_id,
+            secret_sha256,
+            parsed.seen(),
+            address,
+            now,
+        )
+        .await
+        .map_err(internal)?;
+        let admission = match verdict {
+            Verdict::Waiting => Admission::Waiting,
+            Verdict::Admitted => Admission::Admitted,
+            Verdict::Refused => Admission::Refused,
+            Verdict::Later => return Err(Refuse::TooMany),
+            Verdict::TooManyRegisters => return Err(Refuse::BadRequest("too many registers")),
+        };
+        tx.commit().await.map_err(internal)?;
+        return Ok(Taken::Admission(admission));
+    }
+    if kind == Kind::Card {
+        // Sent to learn whether it is admitted: it is.
+        store::ensure_installation(&mut tx, st, &install_id, &identity, now)
+            .await
+            .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        return Ok(Taken::Admission(Admission::Admitted));
+    }
     let mut arrival = store::Arrival::New;
     if let Parsed::Report(r) = &parsed {
-        if identity == crate::auth::Identity::Known {
+        if identity == Identity::Known {
             let (last_seq, last_period_to) = store::last_report(&mut tx, &install_id)
                 .await
                 .map_err(internal)?;
@@ -302,7 +382,7 @@ async fn handle(
                 seen,
             );
             if arrival == store::Arrival::Repeat {
-                return Ok(install_id); // a repeat: delivered before, nothing to write
+                return Ok(Taken::Ordinary(install_id)); // a repeat: delivered before, nothing to write
             }
         }
     }
@@ -330,12 +410,42 @@ async fn handle(
                 .await
                 .map_err(internal)?
         }
+        Parsed::Card(_) => {} // answered above
     }
     tx.commit().await.map_err(internal)?;
-    Ok(install_id)
+    Ok(Taken::Ordinary(install_id))
 }
 
 enum Parsed {
     Pulse(Pulse),
     Report(Box<Report>),
+    Card(AdmissionCard),
+}
+
+impl Parsed {
+    /// All that admission looks at.
+    fn seen(&self) -> Seen<'_> {
+        match self {
+            Parsed::Pulse(p) => Seen {
+                version: &p.version,
+                platform: p.target.as_deref(),
+                registers: None,
+            },
+            Parsed::Report(r) => Seen {
+                version: &r.gateway.version,
+                platform: r.gateway.target.as_deref(),
+                registers: Some(
+                    r.registers
+                        .iter()
+                        .map(AdmissionCardRegister::from)
+                        .collect(),
+                ),
+            },
+            Parsed::Card(c) => Seen {
+                version: &c.version,
+                platform: c.target.as_deref(),
+                registers: Some(c.registers.clone()),
+            },
+        }
+    }
 }
