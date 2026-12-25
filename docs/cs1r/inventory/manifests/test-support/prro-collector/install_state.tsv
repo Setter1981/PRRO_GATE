@@ -1,0 +1,4 @@
+test-support	prro-collector	prro-collector::install_state	an_old_gateways_page_says_nothing_rather_than_off	false
+test-support	prro-collector	prro-collector::install_state	of_two_reports_in_one_moment_the_later_number_says_what_there_is	false
+test-support	prro-collector	prro-collector::install_state	the_installations_page_says_the_same_in_full_and_of_each_register	false
+test-support	prro-collector	prro-collector::install_state	the_overviews_row_says_what_the_installation_is_like	false
