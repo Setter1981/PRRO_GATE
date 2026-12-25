@@ -390,6 +390,37 @@ fn a_command_still_in_progress_is_asked_again_with_the_same_key_until_it_finishe
     );
 }
 
+/// A document waiting for a person's ruling is an answer: asked once, journalled with its code, and
+/// the run goes on.
+#[test]
+fn a_document_waiting_for_a_ruling_is_an_answer_and_the_run_goes_on() {
+    let rig = Rig::new();
+    rig.write(&[open_shift(1), sale(2), sale(3)]);
+    let mut sales = 0;
+    let mut gateway = Fake::new(|command: &Value| {
+        if command["command_type"] == "SELL" {
+            sales += 1;
+            if sales == 1 {
+                return Ok(Reply {
+                    status: 202,
+                    body: json!({"ok": false, "error_code": "AWAITS_OPERATOR_RULING"}),
+                    retry_after: None,
+                });
+            }
+        }
+        accepts_everything(command)
+    });
+
+    rig.pass(&mut gateway).expect("pass");
+
+    assert_eq!(gateway.kinds(), ["SHIFT_OPEN", "SELL", "SELL"]);
+    let step = &rig.journal_lines()[1]["steps"][0];
+    assert_eq!(
+        (&step["http"], &step["error_code"]),
+        (&json!(202), &json!("AWAITS_OPERATOR_RULING"))
+    );
+}
+
 #[test]
 fn a_line_the_tee_has_not_finished_writing_is_left_for_the_next_pass() {
     let rig = Rig::new();

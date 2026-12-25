@@ -441,8 +441,12 @@ for its latest document, it did not show this one: it named no document at all (
 документів каси немає»), named one that is not ours («ДПС назвала останнім інший документ (№ …)»), or
 did not find any («ДПС не знайшла документ» — the register is stopped as well). The document is in
 manual reconciliation, and the gateway does not ask about it again by itself. For a sale, a return,
-service cash or a cash advance issued online the shift's Z report is refused until the document is
-confirmed; the page says so for such a document only.
+service cash or a cash advance, issued online or offline, the shift's Z report is refused
+(`Z_QUIESCENCE_PENDING`) until the document is confirmed or ruled "not accepted"; the page says so for
+such a document only, and the refusal itself names the document and what to do. Another receipt with a
+tax-service number waiting in manual reconciliation (an offline one whose delivery was refused) holds
+the Z report the same way: the page then says «Документ № … (…) очікує рішення … Зверніться до
+адміністратора.»
 
 **What to do**: «Перевірити в ДПС ще раз» on the maintenance page, or
 
@@ -460,16 +464,22 @@ question again. Nothing is sent, the document is not re-signed or renumbered. Th
 | «ДПС ще не підтвердила документ. Шлюз питатиме сам.» | `NOT_YET`, exit 0; `reason`: `ANSWER_BEHIND` (it names an older document of ours), `SUPERSEDED` (a newer one that proves nothing about this one), `NO_ANSWER`, `LEFT_TO_OFFLINE_DELIVERY` (a document of an offline session: asked about when the session is delivered) | nothing: the document rests `SENT`, the service asks again by itself |
 | «ДПС не підтверджує документ. Зверніться до підтримки.» | `NOT_CONFIRMED`, exit 65, with the number the tax service named | support |
 
-**The request behind the document.** A document waits in manual reconciliation while its request is
-closed "rejected" — at every start of the service, or once the request is fifteen minutes old — so
-the client (1C, the till) had been answered "rejected" for that request. The recheck reopens it: once
-the document is confirmed, the same request answers "accepted" with the receipt, and the receipt is in
-the shift's totals. **A sale rung again in the meantime is a second real receipt**: the tax service
-holds both. For a receipt (a sale, a return, service cash, a cash advance) the page then adds to «ДПС
+**The request behind the document.** While nobody has ruled on a document in manual reconciliation its
+request stays open, and the client (1C, the till) asking for it is answered HTTP 202 with the code
+`AWAITS_OPERATOR_RULING`, the document's id, its tax-service number and the text «Документ очікує
+рішення адміністратора. Повторно не пробивайте.» — never "rejected". For a receipt issued OFFLINE the
+client gets the accepted answer it got when the receipt was issued: the customer holds it. Once the
+document is confirmed, the same request answers "accepted" with the receipt, and the receipt is in the
+shift's totals; once it is ruled "not accepted", the request answers 422 and is closed. Nothing has to
+be done to the request itself.
+
+*A document escalated by an earlier version*: that version closed the request "rejected" while the
+document waited, so the client had been told so. The recheck reopens such a request. **A sale rung
+again in the meantime is a second real receipt**: the tax service holds both. For a receipt (a sale, a return, service cash, a cash advance) the page then adds to «ДПС
 підтвердила документ.», and the command prints on a second line: «Якщо цей чек після відмови пробивали
 повторно, у ДПС два чеки: за потреби оформіть повернення.» A Z report, a shift opening or an offline
 session's start / end gets the first sentence only. Not
-confirmed again, the request is closed "rejected" as before. The sentence comes with "confirmed" only:
+confirmed again, the request stays open and waits with the document. The sentence comes with "confirmed" only:
 after `NOT_YET` look yourself whether the sale was rung again (`request_reopened` in the audit row
 below).
 
@@ -937,6 +947,83 @@ says now.
 | `ADMIN_FN_EXCISE_SALE_SET` | Info | The settings changed (`allowed`, `whole_units_only`, `previous` — both as they were, `previous_set` — `false` when they were the defaults); actor `admin_ui` from the page. |
 | `INGRESS_EXCISE_REFUSED` | Warning | A sale / return was refused for an excise line (`code`, `command_type`, `idempotency_key`, `item_name`, `tax_group`, `letter`); nothing was minted. |
 | `INGRESS_EXCISE_STAMP_REFUSED` | Warning | A sale / return was refused for its excise stamps (`code`, `command_type`, `idempotency_key`, `item_name`, and `stamp` or `quantity_milli` + `stamps`); nothing was minted. |
+
+### 6d.5 A register's listener: the address for the cash-register program
+
+One port serves one register. A register added on «Нова каса» or with `prro admin add-fn` gets its
+listener by itself: the port after the highest one in use (18080 on a gateway that has none), tried
+by binding it on 127.0.0.1; a busy one is passed over, up to 20 tries. Nobody is asked: the result
+shows the address to write into the cash-register program (`http://127.0.0.1:<port>`), and so does
+the register's «Налаштування» page, section «Слухач», where the port can be changed. The running
+service serves it at once, without a restart, and it comes back at every start.
+
+```bash
+prro admin add-fn --config <cfg> --fn <FN> … [--port 18085]    # without --port: the next free one
+prro admin set-listener --config <cfg> --fn <FN> [--port 18086]   # make one, or move it
+```
+
+- **A `[[listeners]]` entry of `prro.toml` wins.** A register it serves gets no other listener;
+  the page shows that one and says it is changed in the file (with a restart).
+- **A port you name is refused, and nothing is saved**, when it is outside 1024–65535, another
+  register's, the gateway's own, or cannot be bound (the system's own words are shown). When no
+  free port is found for you, the register is added all the same, without a listener.
+- **Changing the port** works with an open shift. The new port answers first; then the old one
+  takes no new connections and closes once the request it is answering is done. Write the new
+  address into the cash-register program.
+- **A saved port taken by another program** while the gateway was away: the register works, its
+  listener does not. The register's page says so, the audit log has one
+  `PAGE_LISTENER_NOT_SERVING`. The gateway never moves to another port by itself (the cash-register
+  program was given this one); it tries the same port every few seconds. Free the port, or choose
+  another on the page.
+- Always 127.0.0.1: the page and the commands offer no other address, and a stored one that is not
+  a loopback address is not bound.
+
+Stored in the main DB (`register_listeners`, migration 058; no row = none made here). Going back to
+a program without 058 drops the table: such a register then needs a `[[listeners]]` entry.
+
+| Event | Severity | Meaning |
+|-------|----------|---------|
+| `ADMIN_FN_LISTENER_SET` | Info | A listener was made or moved (`address`, `previous`); actor `admin_ui` from the page. |
+| `PAGE_LISTENER_NOT_SERVING` | Error | The register's listener is not served (`detail` — why: a busy port, a clash with `prro.toml`, an address that is not loopback). Once per reason. |
+| `PAGE_LISTENER_RECOVERED` | Info | What the previous row said is gone. |
+
+### 6d.6 What happened to a request: `GET /v1/request/<FN>?key=<idempotency_key>`
+
+A cash-register program that lost the answer to its `POST` asks here instead of repeating the
+`POST`: a repeat whose first copy never arrived ISSUES a receipt, this question never does. It
+reads only — no document, no row, nothing sent to the tax service — and may be asked any number of
+times.
+
+| Answer | Meaning |
+|---|---|
+| what a repeat of the request would be answered now, byte for byte (`print=1` works the same) | The gateway holds the request; the rows below say what the answer means. |
+| … `200` | Issued, online or offline. A receipt issued offline is answered so also while a person has yet to rule on its delivery: the customer holds it. |
+| … `202 IN_PROGRESS` | Still being processed: ask again. |
+| … `202 AWAITS_OPERATOR_RULING` | Not an outcome: the document (`document_id`, and `server_fiscal_no` when the tax service gave it a number) waits for a person (section 3.7, "The request behind the document"). Show `error_message` to the cashier and do NOT issue the sale again, under this key or a new one. Asking often does not help; once the person has decided, the same question is answered `200` or `422`. |
+| … `422 FISCAL_REJECTED` | Refused by the tax service, or ruled "not accepted" by a person (`error_message` ends `ruled not accepted`). No receipt stands under the key; the sale, if still wanted, goes under a new key. |
+| … `422 INBOX_REJECTED` | The request is closed and no receipt stands under it: a new key is right. As a rule nothing was ever issued; the one exception is an offline receipt cancelled together with an earlier one ruled "not accepted" — the customer has the paper, and the sale is to be issued again. |
+| … `500 INBOX_LEDGER_DRIFT` | For support. |
+| `404 REQUEST_NOT_FOUND` | The gateway holds no request under this key at this moment: it never arrived, or it was refused before it was accepted (such a refusal records nothing, or frees the key). No receipt was issued under it. `key` in the answer is the key as the gateway read it. |
+| `400 BAD_REQUEST_KEY` | `key` is missing, empty, given twice, or not percent-encoded UTF-8. |
+| `422 IDEMPOTENCY_KEY_RESERVED` | The key starts with `offline-reissue-` (the gateway's own), as on the `POST`. |
+| `403 FN_FORBIDDEN` | Another register's number: each address answers for its own register. |
+| any `500`, any `503`, no answer | Unknown. NOT "no receipt": ask again (`500 INBOX_LEDGER_DRIFT` — support). |
+| `404` without the code `REQUEST_NOT_FOUND` | Unknown: this gateway does not have the route (below). |
+
+- **"Not found" is the CODE `REQUEST_NOT_FOUND`, never the status `404` alone.** A gateway older
+  than this route answers the unknown path with `404 Not Found`, `Content-Length: 0`, an empty body
+  and no `Content-Type`. Read that as "unknown", never as "no request".
+- **`202` is not an outcome.** Read its `error_code`: `IN_PROGRESS` — ask again until another answer;
+  `AWAITS_OPERATOR_RULING` — a person must rule first, so tell the cashier instead of waiting.
+- **Percent-encode the key.** A space is `%20`; a plus may be sent as it is or as `%2B`. After a
+  `404 REQUEST_NOT_FOUND` compare `key` in the answer with the key you sent: if they differ, the
+  answer is about another key.
+- **A request still on its way can arrive after a `404`.** Ask once the program's own connection
+  of the lost `POST` is closed, and once more a few seconds later before the sale is given up.
+- An X report (`X_REPORT`) issues nothing and is not recorded: its key is always a `404`.
+- The key belongs to the register, whatever the source in the `POST`'s address.
+- The address answers only on this computer and has no password (decision D2): a local program that
+  knows a key can read that request's answer — the same program could repeat the `POST`.
 
 ### 6e. Offline time limits and the emergency regime (`[offline]`)
 

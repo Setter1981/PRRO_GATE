@@ -176,12 +176,33 @@ async fn request_status(pool: &SqlitePool) -> String {
     request_row(pool, "probed").await.0
 }
 
-/// The inbox reaper's sweep, as every start runs it: `probed`'s request is closed.
-async fn reap(pool: &SqlitePool) {
-    assert_eq!(request_status(pool).await, "PROCESSING", "fixture");
+/// The inbox reaper's sweep, as every start runs it: `probed`'s request, whose document nobody ruled
+/// on, is left open and nothing is written.
+async fn left_open_by_the_reaper(pool: &SqlitePool) {
+    let was = request_row(pool, "probed").await;
+    assert_eq!(was.0, "PROCESSING", "fixture");
+    let mark = audit_mark(pool).await;
     let swept = inbox_reaper::sweep(pool, None).await.expect("a sweep");
-    assert_eq!(swept.failed_terminalised, 1, "{swept:?}");
-    assert_eq!(request_status(pool).await, "REJECTED");
+    assert_eq!(swept.in_flight_skipped, 1, "{swept:?}");
+    assert_eq!(request_row(pool, "probed").await, was);
+    assert_eq!(audit_since(pool, mark).await, vec![], "no reaper row");
+}
+
+/// `probed`'s request as the reaper of an EARLIER version left it: closed for its document in manual
+/// reconciliation, with the reaper's own audit row. This version's reaper leaves it open first.
+async fn reap(pool: &SqlitePool) {
+    left_open_by_the_reaper(pool).await;
+    for sql in [
+        "INSERT INTO audit_log (entity_type, entity_id, event_type, severity, event_payload_json) \
+         SELECT 'ingress_inbox', lower(hex(request_id)), 'INBOX_REAPER_FAILED_DOC_TERMINALISED', \
+                'WARNING', json_object('request_id', lower(hex(request_id)), \
+                  'prior_status', status, 'doc_state', 'REQUIRES_MANUAL_RECONCILIATION') \
+         FROM ingress_inbox WHERE idempotency_key = 'probed'",
+        "UPDATE ingress_inbox SET status = 'REJECTED' WHERE idempotency_key = 'probed'",
+    ] {
+        let changed = sqlx::query(sql).execute(pool).await.unwrap();
+        assert_eq!(changed.rows_affected(), 1, "fixture: {sql}");
+    }
 }
 
 /// What the client gets, sending the request of the sale `probed` again: the HTTP status, the code
@@ -433,15 +454,17 @@ async fn a_newer_document_of_ours_confirms_it() {
 /// The sale `probed`, its request closed by the inbox reaper before the press, or not yet: confirmed
 /// all the same — the document `ACK`, its request `DONE`, a replay of its key answers this very
 /// receipt, the shift's Z goes through. Only what was closed is reopened, recorded and warned about.
+/// Closed — by the reaper of an earlier version: this one's leaves such a request open.
 async fn confirmed_with_its_request(reaped: bool) {
     let g = an_unconfirmed("SELL", Says::Empty).await;
     let pool = g.app.db();
     let own = server_number(pool, "probed").await.expect("its number");
     if reaped {
         reap(pool).await;
-        let (status, code, _) = replay(&g).await;
-        assert_eq!((status, code.as_str()), (422, "INBOX_REJECTED"));
     }
+    // Nobody ruled on the document: not "rejected", whatever became of its request.
+    let (status, code, _) = replay(&g).await;
+    assert_eq!((status, code.as_str()), (202, "AWAITS_OPERATOR_RULING"));
     assert_eq!(
         request_status(pool).await,
         if reaped { "REJECTED" } else { "PROCESSING" }
@@ -473,8 +496,8 @@ async fn confirmed_with_its_request(reaped: bool) {
     prro::db::invariant_scan::assert_clean(pool).await;
 }
 
-/// The document waited for a person past a start, or past the reaper's fifteen minutes: its client
-/// has been told "rejected" by then.
+/// The document waited for a person past a start, or past the reaper's fifteen minutes, under a
+/// version whose reaper closed its request: its client has been told "rejected" by then.
 #[tokio::test]
 async fn a_document_whose_request_the_reaper_has_closed_is_confirmed_with_it() {
     confirmed_with_its_request(true).await;
@@ -487,9 +510,9 @@ async fn a_document_whose_request_is_still_open_is_confirmed_with_it() {
 
 // ─── 3. not confirmed ───────────────────────────────────────────────────────────
 
-/// "No" again, its request reopened: the reaper's next pass closes the request as it closed it
-/// before, and its client is answered what it was answered before the press. It may be asked again,
-/// and the tax service's "yes" is still taken.
+/// "No" again, its request reopened: the request is NOT closed again (the name is of the time when
+/// the reaper closed it) — it waits with its document, and its client is answered what it was
+/// answered before the press. It may be asked again, and the tax service's "yes" is still taken.
 #[tokio::test]
 async fn not_confirmed_again_the_request_is_closed_again() {
     let g = an_unconfirmed("SELL", Says::SomebodyElse).await;
@@ -497,10 +520,10 @@ async fn not_confirmed_again_the_request_is_closed_again() {
     let own = server_number(pool, "probed").await.expect("its number");
     reap(pool).await;
     let told = replay(&g).await;
+    assert_eq!((told.0, told.1.as_str()), (202, "AWAITS_OPERATOR_RULING"));
     assert_said(&recheck(&g).await, 65, "NOT_CONFIRMED", SOMEBODY_ELSE);
     assert_eq!(doc_state(pool, "probed").await, RMR);
-    assert_eq!(request_status(pool).await, "PROCESSING", "the reaper's");
-    reap(pool).await;
+    left_open_by_the_reaper(pool).await;
     assert_eq!(replay(&g).await, told);
     prro::db::invariant_scan::assert_clean(pool).await;
 
@@ -1146,9 +1169,10 @@ async fn a_z_confirmed_with_its_request_reopened_warns_of_no_second_receipt() {
 /// reconciliation, its request open) and its write: the reaper leaves the request alone and writes
 /// nothing, and the document is confirmed with it.
 ///
-/// No hook: the move's transaction holds the write lock while the reaper reads what is committed;
-/// the reaper's own transaction waits for the lock. `raced == 1` is the proof that it had read
-/// before the move was committed.
+/// No hook: the move's transaction holds the write lock while the reaper reads what is committed —
+/// the document still in manual reconciliation, nobody having ruled on it: skipped, with no
+/// transaction of its own to race the move (before, it read "failed" there, and only its second
+/// read under the lock saved the request).
 #[tokio::test]
 async fn the_reaper_leaves_the_request_of_a_document_put_back_under_it() {
     let g = an_unconfirmed("SELL", Says::Empty).await;
@@ -1174,7 +1198,7 @@ async fn the_reaper_leaves_the_request_of_a_document_put_back_under_it() {
     assert!(moved.expect("the move"));
     let swept = swept.expect("a sweep");
     assert_eq!(
-        (swept.raced, swept.failed_terminalised),
+        (swept.in_flight_skipped, swept.failed_terminalised),
         (1, 0),
         "{swept:?}"
     );

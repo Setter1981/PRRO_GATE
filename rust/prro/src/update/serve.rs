@@ -313,6 +313,9 @@ where
         app.attach_updates(controller.clone());
         if let Some(fronts) = &fronts {
             app.attach_listener_fronts(Arc::clone(fronts));
+            // The listeners made on the settings page are in the database, so they join the
+            // others only now — before the core's own start, which may wait for the tax service.
+            crate::runtime::page_listeners::bind_before_the_core(&app, fronts).await;
         }
         let result = if app.config().supervisor.enabled {
             // RS-1 M3 — runtime supervisor (composition root + boot

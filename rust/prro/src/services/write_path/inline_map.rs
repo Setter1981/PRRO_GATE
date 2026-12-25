@@ -224,6 +224,11 @@ pub(crate) mod codes {
     // STOP-O3-1 fix (a) — pre-mint offline shift-lifecycle refusals (503).
     pub const OFFLINE_LIFECYCLE_NO_SESSION: &str = "OFFLINE_LIFECYCLE_NO_SESSION";
     pub const OFFLINE_LIFECYCLE_POOL_EMPTY: &str = "OFFLINE_LIFECYCLE_POOL_EMPTY";
+    /// Not carried by a `FiscalError`: the ingress's own 202 answer for a request whose document
+    /// rests in manual reconciliation with nobody having ruled on it
+    /// (`fiscal_documents::is_undecided`) — the first answer and every replay
+    /// (`replay::awaits_ruling`). The request is not closed: a person decides.
+    pub const AWAITS_OPERATOR_RULING: &str = "AWAITS_OPERATOR_RULING";
     /// Replay-resolve of a doc in the non-issued terminal `Aborted` (a refusal
     /// landed there).  The original refusal reason is not stored on the row, so
     /// the replay surfaces a generic refusal (`OfflineRefused`/503).
@@ -447,7 +452,7 @@ pub(crate) enum SendDisposition {
     /// `Sent` — proceed to KVT2-confirm (A2.1a) then finalize.
     Proceed { server_fiscal_no: String },
     /// A terminal failure (`Err(FiscalError)`): a terminal DPS reject
-    /// (`DpsRejected`/422) or a structural send breach (`Internal`/500).
+    /// (`DpsRejected`/422) or a signer-guard refusal (before the wire).
     Reject(FiscalError),
     /// A transient send (`target_state: ErrorRetryable`): NOT terminal — the
     /// receipt is persisted and the ledger retries via drain/B1.  The
@@ -472,7 +477,7 @@ pub(crate) enum SendDisposition {
 /// transient (`ErrorRetryable`) → `InProgress` (202, NOT a terminal Err);
 /// idempotent/race no-wire outcomes (`StateConflict`/`DocumentMissing`) →
 /// `ResolveReplay` (resolve from the ledger, NOT a phantom 500); a signer-guard
-/// refusal → the Q-A split; an (unreachable) other target → structural breach.
+/// refusal → the Q-A split; an (unreachable) other target → `ResolveReplay` too.
 pub(crate) fn classify_send_outcome(
     outcome: StageSendOutcome,
     request_id: [u8; 16],
@@ -491,8 +496,11 @@ pub(crate) fn classify_send_outcome(
             // the orchestrator serves the same request again offline.
             DocState::Aborted => SendDisposition::NeverLeft,
             // stage_send only ever routes to Rejected | ErrorRetryable | Aborted (never left)
-            // (error_routing.rs); any other target is a structural breach.
-            _ => SendDisposition::Reject(internal(request_id, codes::SEND_INTERNAL)),
+            // (error_routing.rs); any other target is our own fault after the send, not a verdict
+            // on the document: the ledger answers.
+            other => SendDisposition::ResolveReplay {
+                observed: Some(other),
+            },
         },
         // No-wire idempotent re-entry / race — NOT a failure (review HIGH).
         StageSendOutcome::StateConflict { observed } => SendDisposition::ResolveReplay {
@@ -541,6 +549,7 @@ mod tests {
         ] {
             assert_eq!(http(c), 503, "{c} must route to 503 (OfflineRefused)");
         }
+        assert_eq!(http(codes::AWAITS_OPERATOR_RULING), 202);
         for c in [
             codes::SHIFT_MANUAL_RECON,
             codes::SHIFT_IN_ERROR,
@@ -765,6 +774,13 @@ mod tests {
         assert!(matches!(
             classify_send_outcome(StageSendOutcome::DocumentMissing, RID),
             SendDisposition::ResolveReplay { observed: None }
+        ));
+        // A target the send never routes to is no verdict → the ledger answers.
+        assert!(matches!(
+            classify_send_outcome(routed(DocState::Sending), RID),
+            SendDisposition::ResolveReplay {
+                observed: Some(DocState::Sending)
+            }
         ));
     }
 

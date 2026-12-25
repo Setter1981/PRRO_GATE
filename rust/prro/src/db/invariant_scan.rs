@@ -101,11 +101,10 @@ pub enum Violation {
     },
     /// Terminally-failed inbox row (`REJECTED` or `ERROR`) + ACCEPTED
     /// (`ACK`/`OFFLINE_LOCAL_ACK`) ledger doc for the same `request_id` —
-    /// replay would lie `Failed` about a fiscalized receipt.  The status
-    /// set mirrors `runtime/ingress/replay.rs:153`'s short-circuit set
-    /// (`"REJECTED" | "ERROR"`) — AUD-L8-2 widened this check from
-    /// `REJECTED`-only so the scan is not blind to the `ERROR` half of the
-    /// replay-lie hazard.
+    /// a fiscalized receipt whose request was closed as refused.  Replay
+    /// answers it by the document (`runtime/ingress/replay.rs`); nothing may
+    /// write such a row.  The status set is the terminally-failed one replay
+    /// knows (`"REJECTED" | "ERROR"`, AUD-L8-2).
     RejectedInboxWithAcceptedDoc {
         request_id_hex: String,
         doc_state: String,
@@ -779,11 +778,13 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
     }
 
     // 5. A terminally-failed inbox row (REJECTED or ERROR) must not coexist
-    //    with an accepted ledger doc — replay would short-circuit `Failed`
-    //    for a fiscalized receipt (the AUD-1 hazard).  The inbox-status set
-    //    mirrors `runtime/ingress/replay.rs:153`'s short-circuit set
-    //    (`"REJECTED" | "ERROR"`); keep the two in lockstep (AUD-L8-2 —
-    //    same single-source discipline as OFFLINE_ISSUED_STATES / M2-N2b).
+    //    with an accepted ledger doc — a request closed as refused over a
+    //    fiscalized receipt (the AUD-1 hazard).  Replay no longer repeats the
+    //    lie (`runtime/ingress/replay.rs`: the document answers), but nothing
+    //    may write such a row.  The inbox-status set is replay's
+    //    terminally-failed one (`"REJECTED" | "ERROR"`); keep the two in
+    //    lockstep (AUD-L8-2 — same single-source discipline as
+    //    OFFLINE_ISSUED_STATES / M2-N2b).
     let lie: Vec<(String, String)> = sqlx::query_as(
         "SELECT lower(hex(i.request_id)), fd.state \
          FROM ingress_inbox i \

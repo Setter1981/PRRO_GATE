@@ -23,17 +23,19 @@
 //!
 //! **D-R3 — SSOT classification.** Each row's doc is classified with the SAME
 //! [`is_accepted`] / [`is_terminally_failed`] fns `resolve_replay` uses — the
-//! reaper and replay cannot diverge by construction.
+//! reaper and replay cannot diverge by construction. A document in manual
+//! reconciliation failed only once a person ruled it out; until then its request
+//! stays open (`summary.in_flight_skipped`), as an in-flight document's does.
 //!
-//! **Age-gate.** The boot sweep passes `min_age = None` — it runs AFTER boot
+//! **Age-gate.** The boot sweep ([`sweep_at_start`]) has none — it runs AFTER boot
 //! reconciliation and BEFORE `bind_rest_ingress`/`serve`, so no live fiscalize
 //! can race it. The runtime tick passes `min_age = Some(REAPER_STALE_THRESHOLD)`
 //! — only rows whose lease/arrival is older than the threshold are touched, so a
 //! live in-flight fiscalize (leased seconds ago, doc not yet minted) is never
 //! reaped mid-flight. The per-row CAS guard (`WHERE status = <prior>`) makes a
 //! lost race a clean no-op, and so does the document's state read again in the
-//! same transaction: a document the operator's recheck has just put back to
-//! `SENT` (`document_recheck`) keeps its request open.
+//! same transaction: a document no longer in the state it was judged by is left
+//! to the next pass.
 
 use std::fmt::Write as _;
 use std::time::Duration;
@@ -60,15 +62,17 @@ pub const REAPER_TICK_INTERVAL: Duration = Duration::from_secs(5 * 60);
 pub struct ReaperSummary {
     /// Candidate rows the age-gated SELECT returned this sweep.
     pub scanned: usize,
-    /// `NEW`/`PROCESSING` + NO doc → `REJECTED` (Critical audit) — the
-    /// ruling-2 / finding-1 core (a structural breach or pre-lease failure).
+    /// `NEW`/`PROCESSING` + NO doc → `REJECTED` (Critical audit; at the start a
+    /// Warning, [`sweep_at_start`]) — the ruling-2 / finding-1 core (a structural breach or
+    /// pre-lease failure).
     pub no_doc_terminalised: usize,
     /// `PROCESSING` + accepted doc (ACK / OFFLINE_LOCAL_ACK) → `DONE` (Warning)
     /// — accounting convergence for a finalize that crashed pre inbox-DONE.
     pub accepted_converged_done: usize,
     /// row + terminally-failed doc → `REJECTED` (Warning).
     pub failed_terminalised: usize,
-    /// row + IN-FLIGHT doc → UNTOUCHED (recon owns the doc; zero writes).
+    /// row + IN-FLIGHT doc, or one waiting for a person's ruling → UNTOUCHED
+    /// (recon / the person owns the doc; zero writes).
     pub in_flight_skipped: usize,
     /// Nothing was written — the row's status, or its document's state, changed
     /// under us (a live worker won the race).  No-op, not an error.
@@ -87,7 +91,34 @@ struct ReapAction {
     doc_state: Option<DocState>,
 }
 
+/// Which pass met the row: it decides only how a request WITHOUT a document is recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// Before the service serves anybody: see [`sweep_at_start`].
+    Start,
+    /// The live process: nobody finished the request and nobody died — our fault, Critical
+    /// `INBOX_REAPER_NO_DOC_TERMINALISED`.
+    Live,
+}
+
+/// The start's pass, before the service serves anybody: closes the rows [`sweep`] with no age gate
+/// closes, but a request without a document is no fault here — the process that took it stopped
+/// before anything fiscal existed (killed while it asked the tax service a question ahead of the
+/// sale, say): Warning `INBOX_REAPER_STOPPED_BEFORE_DOCUMENT` (bd `PRRO_GATE-dc34`).
+pub async fn sweep_at_start(pool: &SqlitePool) -> anyhow::Result<ReaperSummary> {
+    sweep_pass(pool, None, Pass::Start).await
+}
+
+/// The live process's pass.
 pub async fn sweep(pool: &SqlitePool, min_age: Option<Duration>) -> anyhow::Result<ReaperSummary> {
+    sweep_pass(pool, min_age, Pass::Live).await
+}
+
+async fn sweep_pass(
+    pool: &SqlitePool,
+    min_age: Option<Duration>,
+    pass: Pass,
+) -> anyhow::Result<ReaperSummary> {
     // The age modifier: `None` (boot) → `+0 seconds` (all NEW/PROCESSING rows,
     // safe because boot runs before `serve` — no live fiscalize); `Some(d)`
     // (runtime tick) → only rows whose lease/arrival is older than `d`.
@@ -129,7 +160,9 @@ pub async fn sweep(pool: &SqlitePool, min_age: Option<Duration>) -> anyhow::Resu
             // IN-FLIGHT (neither accepted nor terminally-failed) → UNTOUCHED.
             // Recon owns the doc; a terminalise here would lie (a durably-`Sent`
             // doc must NOT replay as failed).  ZERO writes — load-bearing.
-            Some(o) if !is_accepted(o.state) && !is_terminally_failed(o.state) => {
+            // So is an UNDECIDED document (manual reconciliation nobody ruled on):
+            // its request waits for the person's ruling, however old it is.
+            Some(o) if !is_accepted(o.state) && !is_terminally_failed(o) => {
                 summary.in_flight_skipped += 1;
                 continue;
             }
@@ -141,21 +174,28 @@ pub async fn sweep(pool: &SqlitePool, min_age: Option<Duration>) -> anyhow::Resu
                 severity: Severity::Warning,
                 doc_state: Some(o.state),
             },
-            // Terminally-failed doc → REJECTED.
+            // Terminally-failed doc (a ruled-out one included) → REJECTED.
             Some(o) => ReapAction {
                 to_done: false,
                 event: "INBOX_REAPER_FAILED_DOC_TERMINALISED",
                 severity: Severity::Warning,
                 doc_state: Some(o.state),
             },
-            // No doc at all → REJECTED (Critical) — the ruling-2 / finding-1
-            // core: a structural-breach `PROCESSING` or a pre-lease-failed `NEW`.
-            None => ReapAction {
-                to_done: false,
-                event: "INBOX_REAPER_NO_DOC_TERMINALISED",
-                severity: Severity::Critical,
-                doc_state: None,
-            },
+            // No doc at all → REJECTED — the ruling-2 / finding-1 core: a
+            // structural-breach `PROCESSING` or a pre-lease-failed `NEW`; at the
+            // start, a request the stop cut short ([`Pass`]).
+            None => {
+                let (event, severity) = match pass {
+                    Pass::Start => ("INBOX_REAPER_STOPPED_BEFORE_DOCUMENT", Severity::Warning),
+                    Pass::Live => ("INBOX_REAPER_NO_DOC_TERMINALISED", Severity::Critical),
+                };
+                ReapAction {
+                    to_done: false,
+                    event,
+                    severity,
+                    doc_state: None,
+                }
+            }
         };
 
         let marked = apply_reap(pool, request_id, &prior_status, action).await?;

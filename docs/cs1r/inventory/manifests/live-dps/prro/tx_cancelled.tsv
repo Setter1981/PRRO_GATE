@@ -1,0 +1,8 @@
+live-dps	prro	prro::tx_cancelled	a_cancelled_close_pulses_nothing	false
+live-dps	prro	prro::tx_cancelled	an_ended_transaction_keeps_its_connection_and_a_dropped_one_closes_it	false
+live-dps	prro	prro::tx_cancelled	dropped_at_every_await_in_turn	false
+live-dps	prro	prro::tx_cancelled	dropped_inside_the_body	false
+live-dps	prro	prro::tx_cancelled	dropped_while_the_begin_waits_for_the_write_lock	false
+live-dps	prro	prro::tx_cancelled	dropped_while_waiting_for_a_connection_of_the_pool	false
+live-dps	prro	prro::tx_cancelled	dropped_with_the_commit_in_flight	false
+live-dps	prro	prro::tx_cancelled	dropped_with_the_rollback_in_flight	false

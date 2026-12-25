@@ -752,6 +752,30 @@ fn in_progress_is_asked_again_under_the_same_key() {
     assert_eq!(counts.matched, 1);
 }
 
+/// A document waiting for a person's ruling is an answer: asked once, the run does not stop.
+#[test]
+fn a_document_waiting_for_a_ruling_is_an_answer() {
+    let stand = Stand::new();
+    let mut tap = Tap::new();
+    tap.connect(1);
+    tap.sale(17, 2500, 1, 2500);
+    tap.close();
+    let files = stand.spool(&tap);
+    let mut gateway = Fake::new();
+    gateway
+        .queued
+        .push((key(1, 4), refusal(202, "AWAITS_OPERATOR_RULING")));
+    let counts = stand.pass(&mut gateway, &files).expect("a pass");
+    assert_eq!(gateway.keys(), vec![key(1, 4)]);
+    assert_eq!(counts.matched, 0);
+    let journal = stand.journal();
+    assert!(
+        journal[0].to_string().contains("AWAITS_OPERATOR_RULING"),
+        "{}",
+        journal[0]
+    );
+}
+
 #[test]
 fn a_return_names_the_gateways_own_receipt_even_after_a_restart() {
     let stand = Stand::new();

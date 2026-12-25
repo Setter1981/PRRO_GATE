@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 977c5575e165f756b30b0c1f8f16e6d728e9d90f1d962c51210771fa8a972036 # 1024 cases on 3ca3b3e7: P12 over READ-5, a printed offline sale refused on its replay
+cc ada04ba711abd2b72f83750e9bb823efb3430111b164e7290600d86a35e0f2ce # 1024 cases on b88ef7dc: P12 over READ-3, a shift open whose process died

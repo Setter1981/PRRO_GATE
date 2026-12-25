@@ -71,12 +71,15 @@ use super::dto::{
     XReportPayload, SCHEMA_VERSION,
 };
 use super::policy::{classify_command, CommandClass};
-use super::replay::{conflict_response, resolve_replay, ReplayResolution};
+use super::replay::{awaits_ruling, conflict_response, resolve_replay, ReplayResolution};
 use super::seam::{FiscalError, FiscalOutcome, WritePathEntry};
+use crate::admin_ui::glossary;
 use crate::db::models::enums::{DocState, Protocol, Severity};
 use crate::db::models::ids::{DriverId, RequestId};
 use crate::db::repositories::audit_log;
-use crate::db::repositories::ingress_inbox::{self, InboxInsertOutcome, NewInboxEntry};
+use crate::db::repositories::fiscal_documents::{self, UndecidedDocument};
+use crate::db::repositories::ingress_inbox::{self, InboxInsertOutcome, InboxRow, NewInboxEntry};
+use crate::db::repositories::node_state;
 use crate::services::write_path::inline_map::codes;
 use sqlx::SqlitePool;
 
@@ -110,6 +113,9 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         "IDEMPOTENCY_CONFLICT" => 409,
         // still-processing replay — a "retry", not a terminal failure.
         "IN_PROGRESS" => 202,
+        // The document rests in manual reconciliation and nobody ruled on it: not refused, not
+        // settled either; a person decides (`replay::awaits_ruling`).
+        "AWAITS_OPERATOR_RULING" => 202,
         // RS-3 unwired — distinct, retriable, NOT a 2xx phantom success.
         "NOT_IMPLEMENTED" => 501,
         // client/control errors → 422 (unprocessable) / 400 (malformed).
@@ -218,12 +224,12 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         | "DECLARED_TOTAL_MISMATCH"
         | "RECEIPT_DISCOUNT_REFUSED"
         | "RECEIPT_DISCOUNT_NOT_SUPPORTED" => 422,
-        "INVALID_CASHIER_ID" | "MALFORMED_JSON" => 400,
+        "INVALID_CASHIER_ID" | "MALFORMED_JSON" | "BAD_REQUEST_KEY" => 400,
         // Adapter-shell codes (server.rs `adapter_error`) carry their own
         // hard-coded status; listed here so the map stays TOTAL over the
         // taxonomy — a future path that ever routes them through `err()`
         // gets the right status instead of the `_ => 500` fall-through.
-        "UNKNOWN_SOURCE" | "NO_NODE_STATE" => 404,
+        "UNKNOWN_SOURCE" | "NO_NODE_STATE" | "REQUEST_NOT_FOUND" => 404,
         "FN_FORBIDDEN" => 403,
         // RS-3 A2 — a live Z was submitted while the full Z surface is not yet
         // implemented (z_builder::FULL_Z_SURFACE_READY == false, until W4-Z2):
@@ -329,8 +335,63 @@ fn err(request_id_hex: &str, error_code: &str, message: String) -> IngressRespon
             error_message: message,
             config_drift: false,
             other_fiscal_number: None,
+            document_id: None,
+            server_fiscal_no: None,
         }),
     }
+}
+
+/// The refusal of a Z report whose shift still has unsettled receipts (`Z_QUIESCENCE_PENDING`). When
+/// one of them waits for a PERSON (`fiscal_documents::undecided_documents`), the text names every such
+/// document and what to do, and the first is carried in its own fields; else — the receipts settle by
+/// themselves — the plain text. Read-only, after the refusal: a failed read leaves the plain text.
+async fn z_quiescence_pending(
+    request_id_hex: &str,
+    main_pool: &SqlitePool,
+    fiscal_number: &str,
+) -> IngressResponse {
+    let code = codes::Z_QUIESCENCE_PENDING;
+    let mut resp = err(
+        request_id_hex,
+        code,
+        format!("node refused fiscalization ({code})"),
+    );
+    let shift = match node_state::get(main_pool, fiscal_number).await {
+        Ok(ns) => ns.and_then(|ns| ns.current_shift_id),
+        Err(_) => None,
+    };
+    let waiting: Vec<UndecidedDocument> =
+        fiscal_documents::undecided_documents(main_pool, fiscal_number)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| d.blocks_z_report() && shift.is_some() && d.shift_id == shift)
+            .collect();
+    if let (Some(first), IngressBody::Error(e)) = (waiting.first(), &mut resp.body) {
+        e.error_message = waiting
+            .iter()
+            .map(z_waits_for)
+            .collect::<Vec<_>>()
+            .join(" ");
+        e.document_id = Some(request_id_to_string(first.document_id.as_bytes()));
+        e.server_fiscal_no = first.server_fiscal_no.clone();
+    }
+    resp
+}
+
+/// One document the Z report waits for: which, and what settles it.
+fn z_waits_for(d: &UndecidedDocument) -> String {
+    let number = d
+        .server_fiscal_no
+        .clone()
+        .unwrap_or_else(|| d.lnd.to_string());
+    let kind = glossary::doc_type(d.doc_type.as_str()).unwrap_or(d.doc_type.as_str());
+    let action = if d.probe_escalated {
+        "Натисніть «Перевірити в ДПС ще раз» на сторінці «Обслуговування»."
+    } else {
+        "Зверніться до адміністратора."
+    };
+    format!("Z-звіт не прийнято: документ № {number} ({kind}) очікує рішення. {action}")
 }
 
 /// Wrap a pre-built error envelope (from the replay resolver / conflict),
@@ -339,6 +400,47 @@ fn wrap_error(e: CanonicalErrorResponse) -> IngressResponse {
     IngressResponse {
         http_status: http_status_for_error_code(&e.error_code),
         body: IngressBody::Error(e),
+    }
+}
+
+/// The refusal of an idempotency key in the gateway's own re-issue namespace, or `None` — one
+/// check for the POST and for `GET /v1/request/:fn`.
+pub(super) fn reserved_key_refusal(
+    idempotency_key: &str,
+    request_id_hex: &str,
+) -> Option<IngressResponse> {
+    idempotency_key
+        .starts_with(crate::db::repositories::fiscal_documents::REISSUE_IDEMPOTENCY_KEY_PREFIX)
+        .then(|| {
+            err(
+                request_id_hex,
+                codes::IDEMPOTENCY_KEY_RESERVED,
+                "idempotency keys starting with \"offline-reissue-\" are reserved for the gateway"
+                    .to_string(),
+            )
+        })
+}
+
+/// What a request already recorded (`row`) is answered now — the ONE answer of a repeated POST
+/// and of `GET /v1/request/:fn`. Reads only. `request_id_hex` is the asking request's own id,
+/// used only when the ledger cannot be read.
+pub(super) async fn replay_answer(
+    row: &InboxRow,
+    main_pool: &SqlitePool,
+    request_id_hex: &str,
+) -> IngressResponse {
+    match resolve_replay(row, main_pool).await {
+        Ok(ReplayResolution::Completed(r)) => IngressResponse {
+            http_status: 200,
+            body: IngressBody::Success(r),
+        },
+        Ok(ReplayResolution::InProgress(e)) => wrap_error(e),
+        Ok(ReplayResolution::Failed(e)) => wrap_error(e),
+        Err(_) => err(
+            request_id_hex,
+            "INTERNAL",
+            "replay resolution failed".to_string(),
+        ),
     }
 }
 
@@ -439,6 +541,11 @@ enum OutcomeDisposition {
     /// re-polls).  Keeping first-pass and replay on ONE 202 shape is the
     /// parity the DTO promises.
     InProgress,
+    /// `RequiresManualReconciliation`: nobody ruled on the document yet (the
+    /// seam's contract — a ruled-out one is `Err`).  → `202
+    /// AWAITS_OPERATOR_RULING`, or the accepted answer for a receipt issued
+    /// offline, as the replay path answers both.
+    AwaitsRuling,
     /// A terminal FAILURE state via `Ok` — a seam contract breach (failures
     /// must be `Err(FiscalError)`) → the caller audits + 500s it.
     Breach,
@@ -457,9 +564,9 @@ fn classify_outcome(state: DocState) -> OutcomeDisposition {
         | DocState::Kvt1
         | DocState::Kvt2
         | DocState::ErrorRetryable => OutcomeDisposition::InProgress,
+        DocState::RequiresManualReconciliation => OutcomeDisposition::AwaitsRuling,
         DocState::Rejected
         | DocState::Cancelled
-        | DocState::RequiresManualReconciliation
         // Aborted is a non-issued terminal FAILURE — a refusal always returns
         // Err(FiscalError), so an Aborted document_state on an Ok outcome is a
         // seam-contract breach (same class as Rejected/Cancelled).
@@ -850,16 +957,8 @@ async fn handle_command_unobserved(
     // The idempotency keys the gateway gives its own re-issues (a send that never left,
     // `fiscal_documents::REISSUE_IDEMPOTENCY_KEY_PREFIX`) are not a client's to use: refused
     // before anything is read or written.
-    if cmd
-        .idempotency_key
-        .starts_with(crate::db::repositories::fiscal_documents::REISSUE_IDEMPOTENCY_KEY_PREFIX)
-    {
-        return err(
-            &rid_hex,
-            codes::IDEMPOTENCY_KEY_RESERVED,
-            "idempotency keys starting with \"offline-reissue-\" are reserved for the gateway"
-                .to_string(),
-        );
+    if let Some(refusal) = reserved_key_refusal(&cmd.idempotency_key, &rid_hex) {
+        return refusal;
     }
 
     // Step 0 — command-class policy (piece-1b), BEFORE any inbox write.
@@ -982,6 +1081,23 @@ async fn handle_command_unobserved(
                     "IN_PROGRESS",
                     "the submission is still being processed; retry".to_string(),
                 ),
+                // A receipt issued offline is issued whatever is decided about its delivery: the
+                // same accepted answer as the replay's.
+                OutcomeDisposition::AwaitsRuling if fo.offline.is_some() => build_success(
+                    &rid_hex,
+                    cmd.command_type,
+                    &cmd.payload.totals,
+                    change_kopecks,
+                    &FiscalOutcome {
+                        document_state: DocState::OfflineLocalAck,
+                        ..fo
+                    },
+                ),
+                OutcomeDisposition::AwaitsRuling => wrap_error(awaits_ruling(
+                    &rid_hex,
+                    &request_id_to_string(fo.document_id.as_bytes()),
+                    fo.fiscal_id.as_deref(),
+                )),
                 // A terminal FAILURE state via `Ok` is a seam contract breach
                 // (failures must be `Err(FiscalError)`).  Audit + 500 rather
                 // than mint a phantom 200/202 success.
@@ -1185,6 +1301,9 @@ async fn handle_command_unobserved(
                         "DPS rejected the receipt".to_string(),
                     ),
                 },
+                FiscalError::OfflineRefused { code, .. } if code == codes::Z_QUIESCENCE_PENDING => {
+                    z_quiescence_pending(&rid_hex, main_pool, listener_fn).await
+                }
                 // M1 — the precise node-mode `code` IS the error_code (all → 503).
                 FiscalError::OfflineRefused { code, .. } => err(
                     &rid_hex,
@@ -1230,15 +1349,7 @@ async fn handle_command_unobserved(
 
         // Same (fn, idem_key, payload) already seen — resolve truthfully
         // against the ledger (piece-4b), NEVER re-fiscalize.
-        InboxInsertOutcome::Replay(row) => match resolve_replay(&row, main_pool).await {
-            Ok(ReplayResolution::Completed(r)) => IngressResponse {
-                http_status: 200,
-                body: IngressBody::Success(r),
-            },
-            Ok(ReplayResolution::InProgress(e)) => wrap_error(e),
-            Ok(ReplayResolution::Failed(e)) => wrap_error(e),
-            Err(_) => err(&rid_hex, "INTERNAL", "replay resolution failed".to_string()),
-        },
+        InboxInsertOutcome::Replay(row) => replay_answer(&row, main_pool, &rid_hex).await,
 
         // Same idem_key, DIFFERENT payload — MED-2 config-drift conflict.
         // Response references the PERSISTED id; audit records both ids +
@@ -2380,6 +2491,8 @@ mod tests {
         assert_eq!(http_status_for_error_code("NO_NODE_STATE"), 404);
         assert_eq!(http_status_for_error_code("FN_FORBIDDEN"), 403);
         assert_eq!(http_status_for_error_code("MALFORMED_JSON"), 400);
+        assert_eq!(http_status_for_error_code("BAD_REQUEST_KEY"), 400);
+        assert_eq!(http_status_for_error_code("REQUEST_NOT_FOUND"), 404);
         assert_eq!(http_status_for_error_code("IN_PROGRESS"), 202);
         assert_eq!(http_status_for_error_code("IDEMPOTENCY_CONFLICT"), 409);
         assert_eq!(http_status_for_error_code("IDEMPOTENCY_KEY_RESERVED"), 422);
@@ -2445,7 +2558,12 @@ mod tests {
                 "{s:?} is in-flight → 202 IN_PROGRESS"
             );
         }
-        for s in [Rejected, Cancelled, RequiresManualReconciliation] {
+        // Nobody ruled on it yet (a ruled-out document is `Err`): neither done nor failed.
+        assert_eq!(
+            classify_outcome(RequiresManualReconciliation),
+            OutcomeDisposition::AwaitsRuling
+        );
+        for s in [Rejected, Cancelled] {
             assert_eq!(
                 classify_outcome(s),
                 OutcomeDisposition::Breach,

@@ -375,7 +375,9 @@ touches an in-flight/`Sent` doc (recon owns it). It writes ONLY
 
 **Operator surface — reaper audits (each names a converged row):**
 - `INBOX_REAPER_NO_DOC_TERMINALISED` (Critical) — a stuck row with no ledger doc,
-  terminalised `REJECTED` (the ruling-2 / finding-1 core);
+  terminalised `REJECTED` by the RUNNING service (the ruling-2 / finding-1 core);
+- `INBOX_REAPER_STOPPED_BEFORE_DOCUMENT` (Warning) — the same row met at the START: the
+  service stopped before anything fiscal existed; the sale is rung again with a new key;
 - `INBOX_REAPER_FAILED_DOC_TERMINALISED` / `INBOX_REAPER_ACCEPTED_CONVERGED_DONE`
   (Warning) — accounting convergence;
 - `INLINE_NOOP_UNEXPECTED` (Critical) still fires at the moment of the anomaly.

@@ -155,6 +155,12 @@ pub fn is_gateway_busy(reply: &Reply) -> bool {
             .is_some_and(|code| GATEWAY_BUSY_CODES.contains(&code))
 }
 
+/// Whether `reply` says the request's document waits for a person's ruling (HTTP `202`
+/// `AWAITS_OPERATOR_RULING`): an answer. Unlike `IN_PROGRESS`, asking again does not settle it.
+pub fn awaits_a_person(reply: &Reply) -> bool {
+    reply.status == 202 && reply.body["error_code"] == json!("AWAITS_OPERATOR_RULING")
+}
+
 /// The wait the gateway asked for: its `Retry-After` in whole seconds, within
 /// [`BUSY_WAIT_MIN_SECS`]..=[`BUSY_WAIT_MAX_SECS`]; [`BUSY_WAIT_DEFAULT`] without one, or with
 /// one that is not a number of seconds.
@@ -1509,8 +1515,11 @@ impl<G: Gateway> Runner<'_, G> {
                 }
             });
             match self.gateway.post(register, command) {
-                // 202 = accepted, not finished: the same request again returns the outcome.
-                Ok(reply) if reply.status == 202 => "still in progress (202)".clone_into(&mut last),
+                // 202 = accepted, not finished: the same request again returns the outcome —
+                // unless the document waits for a person ([`awaits_a_person`]).
+                Ok(reply) if reply.status == 202 && !awaits_a_person(&reply) => {
+                    "still in progress (202)".clone_into(&mut last);
+                }
                 // "Come back": nothing was recorded — not an answer, not a retry; the same
                 // request again once the gateway's wait is over.
                 Ok(reply) if is_gateway_busy(&reply) => {

@@ -26,7 +26,7 @@ use crate::db::models::enums::Protocol;
 use crate::db::models::ids::DocumentId;
 use crate::db::tx::{with_immediate, WriteTxConn};
 use crate::db::types::{DbDocumentId, DbProtocol};
-use sqlx::{SqliteConnection, SqlitePool};
+use sqlx::{Row, SqliteConnection, SqlitePool};
 
 #[derive(Debug, Clone)]
 pub struct InboxRow {
@@ -313,6 +313,53 @@ pub async fn is_recorded(
     Ok(n > 0)
 }
 
+/// The row recorded under `(fiscal_number, idempotency_key)`, in any state; `None` — the
+/// register holds no request under this key. The key is scoped by the register, not by the
+/// source (`ux_inbox_fn_idem`). Read-only, on the pool: no transaction, no lease — the lookup of
+/// `GET /v1/request/:fn` (`runtime::ingress::server`), which hands the row to the same resolver a
+/// repeat found by [`insert`] goes to. A row that cannot be read is an error, never `None`.
+pub async fn find_by_key(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    idempotency_key: &str,
+) -> sqlx::Result<Option<InboxRow>> {
+    let Some(r) = sqlx::query(
+        "SELECT request_id, fiscal_number, protocol, operation_type, idempotency_key, status, \
+                payload_json, payload_sha256_canonical, correlation_id, received_at, \
+                signed_by_cashier_id, driver_id, business_ts, total_sum_kop \
+         FROM ingress_inbox WHERE fiscal_number = ? AND idempotency_key = ?",
+    )
+    .bind(fiscal_number)
+    .bind(idempotency_key)
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let request_id: Vec<u8> = r.try_get("request_id")?;
+    let payload_sha256: Vec<u8> = r.try_get("payload_sha256_canonical")?;
+    Ok(Some(InboxRow {
+        request_id: request_id
+            .try_into()
+            .map_err(|_| sqlx::Error::Decode("inbox.request_id length != 16".into()))?,
+        fiscal_number: r.try_get("fiscal_number")?,
+        protocol: r.try_get::<DbProtocol, _>("protocol")?.0,
+        operation_type: r.try_get("operation_type")?,
+        idempotency_key: r.try_get("idempotency_key")?,
+        status: r.try_get("status")?,
+        payload_json: r.try_get("payload_json")?,
+        payload_sha256_canonical: payload_sha256.try_into().map_err(|_| {
+            sqlx::Error::Decode("inbox.payload_sha256_canonical length != 32".into())
+        })?,
+        correlation_id: r.try_get("correlation_id")?,
+        received_at: r.try_get("received_at")?,
+        signed_by_cashier_id: r.try_get("signed_by_cashier_id")?,
+        driver_id: r.try_get("driver_id")?,
+        business_ts: r.try_get("business_ts")?,
+        total_sum_kop: r.try_get("total_sum_kop")?,
+    }))
+}
+
 /// W5 / W0-1 §3.1 stage 1 — atomically claim an inbox row for
 /// processing.  CAS `status = 'NEW' → 'PROCESSING'` keyed on
 /// `request_id`.  Returns:
@@ -526,11 +573,12 @@ pub enum RecheckRequest {
 
 /// What the recheck of `document_id` must do with its request row. Reads only.
 ///
-/// - `PROCESSING` (the reaper has not come yet) — nothing;
+/// - `PROCESSING` — nothing: the reaper leaves the request of a document nobody ruled on open;
 /// - `REJECTED` — to be reopened, only when the REAPER closed it for a document in manual
-///   reconciliation. The row itself holds no reason (`error_text` is written by nobody); the
-///   reaper's audit row, written in the transaction that closes it
-///   (`INBOX_REAPER_FAILED_DOC_TERMINALISED` with the document's state), is what is asked;
+///   reconciliation, as it did before it knew an undecided document from a failed one. The row
+///   itself holds no reason (`error_text` is written by nobody); the reaper's audit row, written in
+///   the transaction that closes it (`INBOX_REAPER_FAILED_DOC_TERMINALISED` with the document's
+///   state), is what is asked;
 /// - `DONE` of a document issued OFFLINE — nothing: the reaper closed it when the receipt was issued
 ///   (`OFFLINE_LOCAL_ACK`), and `stage_finalize` accepts exactly that row; of any other document —
 ///   refused;
@@ -578,7 +626,7 @@ pub async fn recheck_request(
 ///
 /// Guarded on the state and the document's id; WHO closed the row is the caller's check
 /// ([`recheck_request`]). `processed_at` is now: the reaper's age gate starts again. Should the
-/// document return to manual reconciliation, the reaper closes the row as it closed it before.
+/// document return to manual reconciliation, the row stays open until a person rules on it.
 /// Returns `true` — exactly this row was reopened; `false` — nothing was written.
 pub async fn reopen_reaped_request_tx(
     tx: &mut WriteTxConn<'_>,

@@ -17,7 +17,8 @@
 //! offline).
 //!
 //! **The properties** — the link lane's P1, P2, P3, P6 after every step (P4 in `reads_and_link`),
-//! and:
+//! its P12 at the end ([`super::lane::terminal`]: no finding of this lane excuses it, its own masks
+//! alone do), and:
 //! - R1 [`Case::reads_judge`] (every distorted question: what its caller did with the answer, up to
 //!   the gateway's next wire call) and [`Case::reads_state`] (the ledger after every step);
 //! - R2 [`Case::reads_after_fresh_answer`] and [`Case::reads_admits_replay`];
@@ -29,9 +30,10 @@
 //!
 //! **The findings** ([`KNOWN_READ_FINDINGS`]) — each under the narrowest condition that holds where
 //! it was seen; whatever follows from one is admitted by a [`Taint`] naming the register's mode,
-//! the document, the shift or the request it left behind, and by nothing else. An entry marked
-//! `ordinary` is a RED: it is counted instead of ending the run at its first case, and the run
-//! fails at its end if one was seen (there is none now: READ-8 and READ-9 are fixed).
+//! the document or the shift it left behind, and by nothing else. An entry marked `ordinary` is a
+//! RED: it is counted instead of ending the run at its first case, and the run fails at its end if
+//! one was seen (there is none now: READ-8 and READ-9 are fixed). READ-1 and READ-11 (the request
+//! refused over its own confirmation, its document at `KVT2` for good) are fixed: PRRO_GATE-dhll.
 //!
 //! **A Z refused over a waiting document** — a rule, not a finding ([`Case::reads_refused_z`]): a Z
 //! refused `Z_QUIESCENCE_PENDING` while an earlier document of the same register waits for its
@@ -343,6 +345,16 @@ pub fn reads_and_link() -> impl Strategy<Value = ReadsCase> {
 
 /// Run one case on a fresh gateway.
 pub fn run_case(case: &ReadsCase, link_too: bool) {
+    run_case_masked(case, link_too, true);
+}
+
+/// `p12_masked`: false — P12 is judged without its masks (the directed tests'). Gives P12's
+/// violations, the masked ones too.
+pub fn run_case_masked(
+    case: &ReadsCase,
+    link_too: bool,
+    p12_masked: bool,
+) -> Vec<lane::terminal::Hit> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -350,20 +362,13 @@ pub fn run_case(case: &ReadsCase, link_too: bool) {
     rt.block_on(async {
         let reads = Reads::new(case.bare, link_too);
         let mut run = Case::new(case.regs, &case.ops, Some(reads)).await;
+        run.unmasked = !p12_masked;
         run.run().await;
-    });
+        run.p12_seen
+    })
 }
 
 // ─── the findings ─────────────────────────────────────────────────────────────────
-
-/// What a finding is about.
-#[derive(Debug, Clone, Copy)]
-pub enum What<'a> {
-    /// A decision of the asker's window (R1).
-    Decided(&'a Decision),
-    /// The request that asked was refused though the tax service had taken its document (R2).
-    RefusedThoughTaken,
-}
 
 /// One entry: a known shape production does not (yet) meet.
 pub struct ReadFinding {
@@ -373,14 +378,12 @@ pub struct ReadFinding {
     pub what: &'static str,
     /// The deciding caller.
     pub place: &'static str,
-    pub condition: fn(&ReadEvent, What) -> bool,
+    /// Over a distorted question and one decision of the asker's window (R1).
+    pub condition: fn(&ReadEvent, &Decision) -> bool,
 }
 
-fn to_manual(what: What) -> bool {
-    matches!(
-        what,
-        What::Decided(Decision::DocumentManual(_) | Decision::ShiftManual)
-    )
+fn to_manual(d: &Decision) -> bool {
+    matches!(d, Decision::DocumentManual(_) | Decision::ShiftManual)
 }
 
 fn is_held_probe(e: &ReadEvent) -> bool {
@@ -391,22 +394,13 @@ fn is_held_probe(e: &ReadEvent) -> bool {
 /// by `ordinary` against the fault's own class ([`known`]) — the kind of the broken answer.
 pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
     ReadFinding {
-        id: "READ-1",
-        ordinary: false,
-        what: "Lag / EmptyAnswer at the inline confirm: HTTP 500 REPLAY_LEDGER_DRIFT to the \
-               program and the request REJECTED (INLINE_CONFIRM_DRIFT), its document taken and \
-               resting SENT",
-        place: "services/write_path/inline.rs, the arm InlineConfirmOutcome::Drift",
-        condition: |e, what| is_inline_confirm(e) && matches!(what, What::RefusedThoughTaken),
-    },
-    ReadFinding {
         id: "READ-2",
         ordinary: false,
         what: "Lag / EmptyAnswer at the convergence tick's SENT probe: the document to manual \
                reconciliation (BOOT_SENT_LAST_CHK_MISMATCH_RM)",
         place: "services/reconciliation/boot_phase.rs, dispatch_sent_via_probe, the arm Mismatch \
                 (not one of our newer documents)",
-        condition: |e, what| e.caller.starts_with("tick: SENT probe") && to_manual(what),
+        condition: |e, d| e.caller.starts_with("tick: SENT probe") && to_manual(d),
     },
     ReadFinding {
         id: START_SENT_PROBE,
@@ -415,7 +409,7 @@ pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
                (BOOT_SENT_LAST_CHK_MISMATCH_RM)",
         place: "services/reconciliation/boot_phase.rs, dispatch_sent_via_probe, the arm Mismatch \
                 (not one of our newer documents)",
-        condition: |e, what| e.caller.starts_with("start: SENT probe") && to_manual(what),
+        condition: |e, d| e.caller.starts_with("start: SENT probe") && to_manual(d),
     },
     ReadFinding {
         id: "READ-4",
@@ -423,9 +417,8 @@ pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
         what: "Lag / EmptyAnswer at the start's tip guard: the register BLOCKED \
                (TIP_GUARD_STALE_LEDGER), lifted by the next start or a person only",
         place: "services/reconciliation/boot_phase.rs, run_boot_tip_guard, the arm Diverged",
-        condition: |e, what| {
-            e.caller.starts_with("start: tip guard")
-                && matches!(what, What::Decided(Decision::Blocked))
+        condition: |e, d| {
+            e.caller.starts_with("start: tip guard") && matches!(d, Decision::Blocked)
         },
     },
     ReadFinding {
@@ -436,10 +429,10 @@ pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
                STOP_MODE (SENT_NOT_FOUND_ESCALATED_MANUAL)",
         place: "services/offline_sync/kvt2_confirm.rs, classify_check_result, SentReplay + \
                 NotFound -> SentNotFoundDowngrade",
-        condition: |e, what| {
+        condition: |e, d| {
             e.caller.starts_with("drain: confirm replay")
                 && e.said_nothing
-                && (to_manual(what) || matches!(what, What::Decided(Decision::Stopped)))
+                && (to_manual(d) || matches!(d, Decision::Stopped))
         },
     },
     ReadFinding {
@@ -448,10 +441,7 @@ pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
         what: "Lag / EmptyAnswer at the held resolver over a drain hold: the hold marked for a \
                person (HELD_NEEDS_A_PERSON; monotone: its drain is never interrupted again)",
         place: "services/reconciliation/held_resolution.rs, needs_a_person / kept",
-        condition: |e, what| {
-            e.caller.starts_with("held ")
-                && matches!(what, What::Decided(Decision::MarkedForAPerson))
-        },
+        condition: |e, d| e.caller.starts_with("held ") && matches!(d, Decision::MarkedForAPerson),
     },
     ReadFinding {
         id: "READ-7",
@@ -460,23 +450,11 @@ pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
                interrupted drain's hold: OFFLINE -> STOP_MODE (OFFLINE_DRAIN_INTERRUPT_ENDED), \
                and the pass ends without resolving the hold",
         place: "services/reconciliation/held_resolution.rs, resolve_held_for_fn -> restore_stop",
-        condition: |e, what| {
-            is_held_probe(e) && matches!(what, What::Decided(Decision::StopRestored))
-        },
+        condition: |e, d| is_held_probe(e) && matches!(d, Decision::StopRestored),
     },
-    // The four below follow from a finding above without a further broken answer: their conditions
+    // The three below follow from a finding above without a further broken answer: their conditions
     // are over the ledger ([`Case::reads_explains_rest`], [`Case::manual_tip`],
     // [`Case::dead_session`]), not over an event.
-    ReadFinding {
-        id: RESTS_AT_KVT2,
-        ordinary: false,
-        what: "after READ-1: the taken document is confirmed to KVT2 and rests there (the \
-               finalize finds its request REJECTED, not in progress); no loop looks at a KVT2 \
-               document",
-        place: "services/reconciliation/online_convergence.rs, run_tick_for_fn (SENT / KVT1 / \
-                ERROR_RETRYABLE only); services/write_path/stage_finalize.rs, InboxDoneMissing",
-        condition: |_, _| false,
-    },
     ReadFinding {
         id: MANUAL_TIP,
         ordinary: false,
@@ -518,17 +496,16 @@ pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
 
 const Z_PENDING: &str = "Z_QUIESCENCE_PENDING";
 
-const RESTS_AT_KVT2: &str = "READ-11";
 const MANUAL_TIP: &str = "READ-12";
 const DEAD_SESSION: &str = "READ-13";
 const LOST_BEGIN: &str = "READ-14";
 /// The one finding READ-14 follows from.
 const START_SENT_PROBE: &str = "READ-3";
 
-fn known(e: &ReadEvent, what: What) -> Option<&'static ReadFinding> {
+fn known(e: &ReadEvent, d: &Decision) -> Option<&'static ReadFinding> {
     KNOWN_READ_FINDINGS
         .iter()
-        .find(|f| f.ordinary == e.kind.ordinary() && (f.condition)(e, what))
+        .find(|f| f.ordinary == e.kind.ordinary() && (f.condition)(e, d))
 }
 
 /// What a finding left behind: the only things admitted after it.
@@ -540,8 +517,6 @@ enum Mark {
     Document(String),
     /// The register's shift in manual reconciliation / `ERROR`.
     Shift,
-    /// A request refused though its document is taken (its key).
-    Request(String),
 }
 
 #[derive(Debug, Clone)]
@@ -602,6 +577,11 @@ impl Reads {
         }
     }
 
+    /// The distorted questions of the last request (P12's record).
+    pub fn last_events(&self) -> &[ReadEvent] {
+        &self.last
+    }
+
     fn mode_taint(&self, reg: usize) -> Option<&Taint> {
         self.taints
             .iter()
@@ -614,16 +594,18 @@ impl Reads {
             .find(|t| t.reg == reg && t.mark == Mark::Shift)
     }
 
+    /// The finding that left document `id` where it is (P12's record).
+    pub fn finding_over(&self, id: &str) -> Option<&'static str> {
+        self.taints
+            .iter()
+            .find(|t| matches!(&t.mark, Mark::Document(d) if d == id))
+            .map(|t| t.finding)
+    }
+
     fn document_taint(&self, id: &str) -> bool {
         self.taints
             .iter()
             .any(|t| matches!(&t.mark, Mark::Document(d) if d == id))
-    }
-
-    fn request_taint(&self, idem: &str) -> bool {
-        self.taints
-            .iter()
-            .any(|t| matches!(&t.mark, Mark::Request(r) if r == idem))
     }
 }
 
@@ -710,7 +692,7 @@ impl Case {
                 let followed = matches!(d, Decision::Blocked | Decision::DocumentManual(_))
                     && (e.caller.contains("tip guard") || e.caller.contains("SENT probe"))
                     && self.manual_tip(reg);
-                let finding = known(e, What::Decided(&d))
+                let finding = known(e, &d)
                     .map(|f| f.id)
                     .or(followed.then_some(MANUAL_TIP));
                 let Some(id) = finding else {
@@ -963,13 +945,12 @@ impl Case {
         admitted
     }
 
-    /// READ-11 / READ-12 / READ-13 at the settle: the register works and every document of it still
-    /// resting is one READ-1 refused to the program, in `KVT2` — or one in `KVT1` under a
-    /// [`Case::manual_tip`] (every tick's confirm of it is a structural drift); or it is
-    /// `GOING_ONLINE` over a [`Case::dead_session`]; or READ-14
+    /// READ-12 / READ-13 at the settle: the register works and every document of it still resting is
+    /// in `KVT1` under a [`Case::manual_tip`] (every tick's confirm of it is a structural drift); or
+    /// it is `GOING_ONLINE` over a [`Case::dead_session`]; or READ-14
     /// ([`Case::offline_over_a_lost_begin`]).
     pub async fn reads_explains_rest(&self, reg: usize) -> Option<&'static str> {
-        let reads = self.reads.as_ref()?;
+        self.reads.as_ref()?;
         let fn_id = self.lane.registers[reg].fn_id.clone();
         if gateway::node_mode(self.lane.db(), &fn_id).await != "ONLINE" {
             let dead = self.dead_session(reg).await == Some("NODE_GOING_ONLINE");
@@ -978,36 +959,19 @@ impl Case {
             }
             return dead.then_some(DEAD_SESSION);
         }
-        let mut refused: HashSet<String> = HashSet::new();
-        for q in self.w.reqs.iter().filter(|q| q.reg == reg) {
-            if reads.request_taint(&q.idem) {
-                let docs = lane::documents_of(self.lane.db(), &fn_id, &q.idem).await;
-                refused.extend(docs.into_iter().map(|(id, _, _)| id));
-            }
-        }
-        let resting: Vec<gateway::LedgerDoc> = gateway::ledger(self.lane.db(), &fn_id)
+        let resting: Vec<String> = gateway::ledger(self.lane.db(), &fn_id)
             .await
             .into_iter()
-            .filter(|d| lane::RESTING.contains(&d.state.as_str()))
+            .map(|d| d.state)
+            .filter(|state| lane::RESTING.contains(&state.as_str()))
             .collect();
-        let at_kvt2 =
-            |d: &gateway::LedgerDoc| d.state == "KVT2" && refused.contains(&d.document_id);
-        let under_the_tip = self.manual_tip(reg);
-        if resting.is_empty()
-            || !(resting.iter()).all(|d| at_kvt2(d) || (under_the_tip && d.state == "KVT1"))
-        {
-            return None;
-        }
-        Some(if resting.iter().all(at_kvt2) {
-            RESTS_AT_KVT2
-        } else {
-            MANUAL_TIP
-        })
+        (!resting.is_empty() && self.manual_tip(reg) && resting.iter().all(|state| state == "KVT1"))
+            .then_some(MANUAL_TIP)
     }
 
     /// The settle stopped for `finding`: the ones that rest until then are counted here.
     pub fn reads_settled_over(&mut self, finding: &'static str) {
-        if [RESTS_AT_KVT2, MANUAL_TIP, DEAD_SESSION, LOST_BEGIN].contains(&finding) {
+        if [MANUAL_TIP, DEAD_SESSION, LOST_BEGIN].contains(&finding) {
             self.r().stats.finding(finding);
         }
     }
@@ -1025,12 +989,12 @@ impl Case {
             .find(|id| held.contains(id))
     }
 
-    /// R2 on the answer of the request just asked; and in `reads_only` no request is refused
-    /// unless the program itself asked out of turn. Gives the answer as the witness keeps it: a
-    /// taken document's request that a finding refused has no true answer yet (`NoAnswer`).
-    pub async fn reads_after_fresh_answer(&mut self, ans: Ans) -> Ans {
+    /// R2 on the answer of the request just asked: it is not refused if the tax service took its
+    /// document (no finding admits that); and in `reads_only` no request is refused unless the
+    /// program itself asked out of turn.
+    pub async fn reads_after_fresh_answer(&mut self, ans: &Ans) {
         let Some(reads) = &self.reads else {
-            return ans;
+            return;
         };
         let idx = self.w.reqs.len() - 1;
         let (reg, command, idem) = {
@@ -1040,33 +1004,17 @@ impl Case {
         let asked = reads.last.iter().find(|e| is_inline_confirm(e)).cloned();
         let link_too = reads.link_too;
         let is_shift = matches!(command, "SHIFT_OPEN" | "Z_REPORT");
-        match &ans {
+        match ans {
             Ans::Refused(code) => {
                 if let Some(doc) = self.taken(reg, &idem).await {
-                    let finding = asked
-                        .as_ref()
-                        .and_then(|e| known(e, What::RefusedThoughTaken).map(|f| (e, f)));
-                    let Some((e, f)) = finding else {
-                        self.fail(
-                            R2,
-                            format!(
-                                "{idem} {command} answered refused ({code}); the tax service took \
-                                 its document {doc}; the broken answer: {:?}",
-                                asked.as_ref().map(|e| (e.caller, e.kind.label()))
-                            ),
-                        );
-                    };
-                    let e = e.clone();
-                    let reads = self.r();
-                    reads.taint(reg, f.id, Mark::Request(idem));
-                    reads.rows.extend(e.rows.iter().map(|(id, _, _)| *id));
-                    reads.stats.finding(f.id);
-                    if is_shift {
-                        reads.pending_shift.insert(reg, command);
-                    }
-                    reads.unconfirmed.insert(doc, e);
-                    self.w.reqs[idx].ans = Ans::NoAnswer;
-                    return Ans::NoAnswer;
+                    self.fail(
+                        R2,
+                        format!(
+                            "{idem} {command} answered refused ({code}); the tax service took its \
+                             document {doc}; the broken answer: {:?}",
+                            asked.as_ref().map(|e| (e.caller, e.kind.label()))
+                        ),
+                    );
                 }
                 if !link_too && self.reads_explains(reg).is_none() {
                     self.refused_in_its_turn(reg, &idem, command, code).await;
@@ -1099,7 +1047,6 @@ impl Case {
             }
             Ans::Done { .. } => {}
         }
-        ans
     }
 
     /// `reads_only`: a request the tax service was not even sent was refused. Out of turn (the
@@ -1116,8 +1063,7 @@ impl Case {
         if open == (command == "SHIFT_OPEN") {
             return;
         }
-        let internal = code == "Z_DISPATCH_INTERNAL";
-        if command != "Z_REPORT" || !(internal || code == Z_PENDING) {
+        if command != "Z_REPORT" || code != Z_PENDING {
             self.fail(
                 R1,
                 format!("under read faults alone {idem} {command} is refused: {code}"),
@@ -1140,11 +1086,7 @@ impl Case {
                 }
             }
         }
-        // An ordinary fault's document is named first. (The internal refusal is READ-11's
-        // document's only: it cannot be finalized.)
-        if internal {
-            waiting.retain(|(_, state, e)| state == "KVT2" && !e.kind.ordinary());
-        }
+        // An ordinary fault's document is named first.
         waiting.sort_by_key(|(_, _, e)| !e.kind.ordinary());
         let Some((doc_type, state, e)) = waiting.first() else {
             self.fail(
@@ -1265,10 +1207,7 @@ impl Case {
         let Some(doc) = self.taken(q.reg, &q.idem).await else {
             return false;
         };
-        if reads.request_taint(&q.idem)
-            || reads.document_taint(&doc)
-            || reads.mode_taint(q.reg).is_some()
-        {
+        if reads.document_taint(&doc) || reads.mode_taint(q.reg).is_some() {
             self.note(format!(
                 "the replay of {} refused ({code}): admitted",
                 q.idem
@@ -1294,26 +1233,8 @@ impl Case {
 
     /// Is a document the tax service holds, and no request was answered done with, one a finding
     /// left so?
-    pub async fn reads_admits_at_server(&self, reg: usize, id: &str) -> bool {
-        let Some(reads) = &self.reads else {
-            return false;
-        };
-        if reads.document_taint(id) {
-            return true;
-        }
-        let fn_id = self.lane.registers[reg].fn_id.as_str();
-        for q in self.w.reqs.iter().filter(|q| q.reg == reg) {
-            if q.ans == Ans::NoAnswer
-                && reads.request_taint(&q.idem)
-                && lane::documents_of(self.lane.db(), fn_id, &q.idem)
-                    .await
-                    .iter()
-                    .any(|(d, _, _)| d == id)
-            {
-                return true;
-            }
-        }
-        false
+    pub fn reads_admits_at_server(&self, id: &str) -> bool {
+        (self.reads.as_ref()).is_some_and(|r| r.document_taint(id))
     }
 
     /// Was the row written inside a finding's window (P6)?
@@ -1435,6 +1356,7 @@ static RUN: Mutex<Option<Stats>> = Mutex::new(None);
 /// Print the run's numbers and R4's table; give what makes the run red at its end: a fault that
 /// was used and changed nothing (the lane's own defect), a finding under an ordinary fault.
 pub fn print_stats(title: &str, asked: u32, fuzz_cases: u32) -> Vec<String> {
+    lane::terminal::print_p12();
     let guard = RUN.lock().unwrap();
     let empty = Stats::default();
     let s = guard.as_ref().unwrap_or(&empty);

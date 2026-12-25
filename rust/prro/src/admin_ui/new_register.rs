@@ -71,7 +71,8 @@ use super::pages::{
 use super::pin::constant_time_eq;
 use super::security::{random_token, Session};
 use super::settings::{
-    begin_change, cfg_error_text, listener_note, notice, post_guard, register_form, Prefill,
+    begin_change, cfg_error_text, listener_not_made, listener_note, listener_port, notice,
+    post_guard, register_form, Prefill, LISTENER_PORT_LABEL,
 };
 use super::{AdminSettings, AdminUiState, AUDIT_ACTOR, MAX_KEY_BYTES};
 use crate::admin::{
@@ -2196,6 +2197,7 @@ struct ReviewForm {
     offline: bool,
     min: String,
     max: String,
+    port: String,
 }
 
 impl ReviewForm {
@@ -2214,6 +2216,7 @@ impl ReviewForm {
             offline: form.contains_key("offline_enabled"),
             min: field("min_offline_codes"),
             max: field("max_offline_codes"),
+            port: field("listener_port"),
         }
     }
 }
@@ -2398,6 +2401,9 @@ fn review_screen(
          value=\"{min}\"></div>\
          <div class=\"field\"><label for=\"nk-max\">Скільки кодів просити (0 — як у шлюзі)</label>\
          <input id=\"nk-max\" name=\"max_offline_codes\" inputmode=\"numeric\" value=\"{max}\">\
+         </div>\
+         <div class=\"field\"><label for=\"nk-port\">{LISTENER_PORT_LABEL}</label>\
+         <input id=\"nk-port\" name=\"listener_port\" inputmode=\"numeric\" value=\"{port}\">\
          </div></div></details>\
          <div class=\"flow-actions\"><button type=\"submit\">Додати касу</button></div></form>",
         hidden = hidden_fields(sess, id),
@@ -2405,6 +2411,7 @@ fn review_screen(
         off = checked(offline),
         min = esc(&min),
         max = esc(&max),
+        port = esc(typed.map_or("", |t| t.port.as_str())),
     ));
     out
 }
@@ -2532,6 +2539,10 @@ pub(super) async fn add_post(
         Ok(v) => v.unwrap_or(0),
         Err(m) => refuse!(&m, &[]),
     };
+    let port = match listener_port(&form) {
+        Ok(v) => v,
+        Err(m) => refuse!(&m, &[]),
+    };
     let text = |v: &str| Some(v.trim().to_string()).filter(|v| !v.is_empty());
     let args = AddFnArgs {
         fiscal_number: reg.fiscal_number.clone(),
@@ -2584,6 +2595,7 @@ pub(super) async fn add_post(
         st.clone(),
         taken,
         new,
+        port,
         known,
         (cashier_inn.clone(), typed.cashier_name.clone()),
         now,
@@ -2605,13 +2617,18 @@ pub(super) async fn add_post(
             );
             flow_page(&st, &sess, TITLE_REVIEW, &body, StatusCode::BAD_REQUEST).await
         }
-        Ok(Finished::Added { stored, result }) => {
+        Ok(Finished::Added {
+            listener,
+            stored,
+            result,
+        }) => {
             let added = Added {
                 register: &reg,
                 mode,
                 cashier_name: &typed.cashier_name,
                 cashier_inn: &cashier_inn,
                 stored,
+                listener: &listener,
             };
             added_page(&st, &sess, s, &added, &result, now).await
         }
@@ -2623,8 +2640,9 @@ pub(super) async fn add_post(
 enum Finished {
     /// Nothing added — the draft is back in the store; why, in words.
     Refused(String),
-    /// The register is added; what became of its cashier.
+    /// The register is added; what became of its listener and its cashier.
     Added {
+        listener: cfg::AddedListener,
         stored: bool,
         result: Result<RegisteredKey, RegisterOperatorError>,
     },
@@ -2639,6 +2657,7 @@ async fn add_register_and_cashier(
     st: AdminUiState,
     mut taken: Taken,
     new: fiscal_number_config::NewFnConfig,
+    port: Option<u16>,
     known: Option<(String, Zeroizing<Vec<u8>>)>,
     (cashier_inn, cashier_name): (String, String),
     now: DateTime<Utc>,
@@ -2683,19 +2702,24 @@ async fn add_register_and_cashier(
     // The shared function refuses a register whose mode does not match the kind of the
     // configured tax service address (the service would not start with it); the first screen
     // already refuses that mode, this is the same rule at the point of writing.
-    if let Err(e) = cfg::add_fn_by(
+    let added = cfg::add_fn_with_listener_by(
+        &s.config,
         &st.inner.main,
         &st.inner.secure,
         &new,
+        port,
         Some(AUDIT_ACTOR),
-        &s.config.supervisor,
+        st.inner.page_listeners.as_ref(),
     )
-    .await
-    {
-        drop(saved);
-        drop(changing);
-        refused!(cfg_error_text(&e));
-    }
+    .await;
+    let listener = match added {
+        Ok(listener) => listener,
+        Err(e) => {
+            drop(saved);
+            drop(changing);
+            refused!(cfg_error_text(&e));
+        }
+    };
 
     // The register is in the gateway: the draft is done with (wiped when dropped).
     let password = match (known, taken.chosen.take_password()) {
@@ -2725,7 +2749,11 @@ async fn add_register_and_cashier(
         upload.keep();
     }
     drop(changing);
-    Finished::Added { stored, result }
+    Finished::Added {
+        listener,
+        stored,
+        result,
+    }
 }
 
 /// A key file «Додати касу» has just written into the keys folder. Until [`Self::keep`] it is
@@ -2771,6 +2799,7 @@ struct Added<'a> {
     cashier_name: &'a str,
     cashier_inn: &'a str,
     stored: bool,
+    listener: &'a cfg::AddedListener,
 }
 
 /// What «Додати касу» did: the register added — with its cashier, or with the cashier refused
@@ -2786,6 +2815,7 @@ async fn added_page(
     let fiscal_number = a.register.fiscal_number.as_str();
     let f = esc(fiscal_number);
     let mut top = notice(&format!("Касу {fiscal_number} додано."), Tone::Ok);
+    top.push_str(&listener_not_made(a.listener));
     for warning in dps_fill::add_warnings(&a.register.warning_fields(), fiscal_number, a.mode) {
         top.push_str(&notice(&warning, Tone::Warn));
     }
@@ -2851,7 +2881,7 @@ async fn added_page(
     };
     let body = format!(
         "<h1>{title}</h1>{top}<div class=\"card\">{card}{}</div><h2>Що далі</h2>{next}",
-        listener_note(s, fiscal_number)
+        listener_note(st, s, fiscal_number).await
     );
     flow_page(st, sess, title, &body, StatusCode::OK).await
 }

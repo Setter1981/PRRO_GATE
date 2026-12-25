@@ -371,8 +371,8 @@ impl S3Model {
     ///   document of the alphabet that is neither a shift-lifecycle document nor a session
     ///   boundary;
     /// - the state: PREPARED / SIGNED / ENCRYPTED / SENDING / SENT / KVT1 / KVT2 /
-    ///   ERROR_RETRYABLE, OR manual reconciliation of an ONLINE document that got a server number
-    ///   (issued-but-unconfirmed, A.3 / C10).
+    ///   ERROR_RETRYABLE, OR manual reconciliation of a document that got a server number, online or
+    ///   offline, and that nobody ruled out (`UNDECIDED_WITH_NUMBER_SQL`).
     ///
     /// No production constant carries the set (it is a SQL literal); this is the model's own fork
     /// of it, like `MODEL_OFFLINE_ISSUED_STATES`.
@@ -395,7 +395,7 @@ impl S3Model {
                         | DocState::Kvt2
                         | DocState::ErrorRetryable
                 ) || (**st == DocState::RequiresManualReconciliation
-                    && !model.offline_origin_lnds.contains(lnd)
+                    && !model.ruled_out_lnds.contains(lnd)
                     && self.sfn_lnds.contains(lnd))
             })
             .map(|(lnd, st)| (*lnd, *st))
