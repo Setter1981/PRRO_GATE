@@ -1708,6 +1708,25 @@ async fn the_rounding_beside_a_card_is_judged_by_the_cash() {
     assert!(text.contains("10040"), "what is owed: {text}");
 }
 
+/// More by card than a rounded sale comes to: the refusal states the change as what was paid less
+/// the ROUNDED total, and the cash it cannot come out of.
+#[tokio::test]
+async fn change_that_cannot_come_out_of_cash_is_counted_from_the_rounded_total() {
+    let (s, r) = opened().await;
+    let text = refused(
+        &s,
+        &r,
+        &split("SELL", "excess", 10003, -3, 15000, 2000),
+        "CHANGE_EXCEEDS_CASH",
+    )
+    .await;
+    assert_eq!(
+        text,
+        "SELL paid 17000 kop, owed 10000 kop (goods 10003 kop): change 7000 kop exceeds the cash \
+         leg it would be given from (2000 kop) — fail-closed"
+    );
+}
+
 /// The limit on a cash settlement counts the cash owed after rounding, not the card beside it
 /// and not the banknotes.
 #[tokio::test]
