@@ -9,6 +9,8 @@
 //! - `<!-- request: NAME -->` before a ```json block — that block is `NAME.request.json`;
 //! - `<!-- answer: WHAT STATUS -->` before a ```json block — the answer to `WHAT`;
 //! - the rows of section 7 whose first cell holds codes in backticks and the second a status;
+//! - the rows of section 8's table: the first cell holds an answer (a status, and a code where the
+//!   row is one code's), the last one the rule in bold — nothing, the same key, a new key, a person;
 //! - `refusal-some-code.request.json` is answered with the code `SOME_CODE`.
 
 mod admin_ui_common;
@@ -60,8 +62,8 @@ const REFUSED_WITHOUT_SHIFT: [&str; 2] = [
 ];
 
 /// Codes the page states whose status does not come from `http_status_for_error_code`: the
-/// server's own answers (`server.rs`, `fronts.rs`) and the request-status route's.
-const OUTSIDE_THE_MAP: [(&str, u16); 9] = [
+/// server's own answers (`server.rs`, `fronts.rs`).
+const OUTSIDE_THE_MAP: [(&str, u16); 7] = [
     ("FN_NOT_PROVISIONED", 503),
     ("GATEWAY_STARTING", 503),
     ("GATEWAY_UPDATING", 503),
@@ -69,8 +71,6 @@ const OUTSIDE_THE_MAP: [(&str, u16); 9] = [
     ("BAD_WIDTH", 400),
     ("DOCUMENT_NOT_FOUND", 404),
     ("DOCUMENT_NOT_ISSUED", 409),
-    ("REQUEST_NOT_FOUND", 404),
-    ("BAD_REQUEST_KEY", 400),
 ];
 
 /// Codes the gateway's source names and the page leaves out, with the reason.
@@ -238,6 +238,63 @@ fn code_table(page: &str) -> BTreeMap<String, u16> {
         }
     }
     out
+}
+
+/// What section 8 tells the cash-register program to do after an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rule {
+    Nothing,
+    SameKey,
+    NewKey,
+    Person,
+}
+
+/// Section 8's table: an answer — its status, and its code where the row is one code's — → the rule.
+struct Rules(BTreeMap<(u16, Option<String>), Rule>);
+
+impl Rules {
+    fn of(page: &str) -> Self {
+        let table = page
+            .split("\n### Что делать после каждого ответа\n")
+            .nth(1)
+            .and_then(|s| s.split("\n### ").next())
+            .expect("section 8's table");
+        let mut out = BTreeMap::new();
+        for row in table.lines().filter(|l| l.starts_with("| `")) {
+            let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+            let words: Vec<&str> = cells[1].split('`').skip(1).step_by(2).collect();
+            let status = words[0]
+                .parse()
+                .unwrap_or_else(|_| panic!("no status in the row {row}"));
+            let code = words[1..].iter().find(|w| w.contains('_'));
+            let bold: Vec<&str> = cells[3].split("**").skip(1).step_by(2).collect();
+            let rule = match bold[..] {
+                ["ничего"] => Rule::Nothing,
+                ["тот же ключ"] => Rule::SameKey,
+                ["новый ключ"] => Rule::NewKey,
+                ["человек"] => Rule::Person,
+                _ => panic!("no one rule in the row {row}"),
+            };
+            let answer = (status, code.map(|c| c.to_string()));
+            assert!(
+                out.insert(answer, rule).is_none(),
+                "an answer stands in section 8 twice: {row}"
+            );
+        }
+        Self(out)
+    }
+
+    /// The rule for `status` with `code`: the code's own row, else the status's.
+    fn find(&self, status: u16, code: Option<&str>) -> Option<Rule> {
+        let own = code.and_then(|c| self.0.get(&(status, Some(c.to_string()))));
+        own.or_else(|| self.0.get(&(status, None))).copied()
+    }
+
+    /// The rule for a real answer.
+    fn after(&self, (status, body): &(u16, Value)) -> Rule {
+        self.find(*status, body["error_code"].as_str())
+            .unwrap_or_else(|| panic!("section 8 has no rule for {status} {body}"))
+    }
 }
 
 // ── the gateway ─────────────────────────────────────────────────────────────
@@ -427,6 +484,7 @@ fn every_answer_of_the_page_is_compared() {
             "refusal-empty-goods",
             "GET /v1/status",
             "GET /v1/request",
+            "a sale that waits for a person",
         ]
         .map(str::to_string),
     );
@@ -452,6 +510,33 @@ fn the_statuses_of_section_7_are_the_gateways() {
             problems.push(format!(
                 "{code}: the page says {stated}, the gateway {real}"
             ));
+        }
+    }
+    none(problems);
+}
+
+/// Section 8 has a rule for every answer section 7 lists but the refusals of a wrong request or
+/// address (named under its table), and states no code's status otherwise than section 7 does.
+#[test]
+fn section_8_has_a_rule_for_every_answer() {
+    let page = page();
+    let codes = code_table(&page);
+    let rules = Rules::of(&page);
+    let mut problems = Vec::new();
+    for (code, status) in &codes {
+        let wrong_request = [400, 403, 404, 409].contains(status) && code != "REQUEST_NOT_FOUND";
+        if !wrong_request && rules.find(*status, Some(code)).is_none() {
+            problems.push(format!("no rule for {status} {code}"));
+        }
+    }
+    for (status, code) in rules.0.keys() {
+        if let Some(code) = code {
+            if codes.get(code) != Some(status) {
+                problems.push(format!(
+                    "{code}: section 8 says {status}, section 7 {:?}",
+                    codes.get(code)
+                ));
+            }
         }
     }
     none(problems);
@@ -757,36 +842,40 @@ async fn a_repeat_is_the_same_receipt() {
     assert_eq!((status, &v["document_id"]), (200, id));
 }
 
+/// An answer's status and code (`null` for a success).
+fn told((status, body): &(u16, Value)) -> (u16, Value) {
+    (*status, body["error_code"].clone())
+}
+
 /// Which key goes on after a refusal: free after a refusal at the entrance, spent after one that
 /// was recorded.
 #[tokio::test]
 async fn a_key_after_a_refusal() {
+    let rules = Rules::of(&page());
     let s = stand_with(false).await;
     let r = listener(&s, FN);
     let refused = fixture("refusal-no-open-shift");
-    let (_, v) = post(&r, &refused).await;
-    assert_eq!(v["error_code"], json!("NO_OPEN_SHIFT"));
+    let first = post(&r, &refused).await;
+    assert_eq!(told(&first), (422, json!("NO_OPEN_SHIFT")));
+    assert_eq!(rules.after(&first), Rule::NewKey);
     day_until(&r, "sale-cash").await;
-    let (status, v) = post(&r, &refused).await;
-    assert_eq!(
-        (status, &v["error_code"]),
-        (422, &json!("INBOX_REJECTED")),
-        "{v}"
-    );
-    let mut v: Value = serde_json::from_str(&refused).unwrap();
-    v["idempotency_key"] = json!("r-48-again");
-    let (status, v) = post(&r, &v.to_string()).await;
-    assert_eq!(status, 200, "a new key: {v}");
+    let again = post(&r, &refused).await;
+    assert_eq!(told(&again), (422, json!("INBOX_REJECTED")), "{again:?}");
+    assert_eq!(rules.after(&again), Rule::NewKey);
+    let sold = post(
+        &r,
+        &with_key("refusal-no-open-shift", "r-48-again").to_string(),
+    )
+    .await;
+    assert_eq!(rules.after(&sold), Rule::Nothing, "a new key: {sold:?}");
 
+    // A 500 is not known; its repeat tells.
     let bad_text = fixture("refusal-sign-internal");
-    let (_, v) = post(&r, &bad_text).await;
-    assert_eq!(v["error_code"], json!("SIGN_INTERNAL"), "{v}");
-    let (status, v) = post(&r, &bad_text).await;
-    assert_eq!(
-        (status, &v["error_code"]),
-        (422, &json!("INBOX_REJECTED")),
-        "{v}"
-    );
+    let first = post(&r, &bad_text).await;
+    assert_eq!(told(&first), (500, json!("SIGN_INTERNAL")), "{first:?}");
+    assert_eq!(rules.after(&first), Rule::SameKey);
+    let again = post(&r, &bad_text).await;
+    assert_eq!(told(&again), (422, json!("INBOX_REJECTED")), "{again:?}");
 
     let (_, v) = post(&r, &fixture("refusal-empty-goods")).await;
     assert_eq!(v["error_code"], json!("EMPTY_GOODS"));
@@ -797,55 +886,200 @@ async fn a_key_after_a_refusal() {
     );
 }
 
+/// Section 8: a `503` — the same key. Nothing was recorded, and once the register sells again the
+/// same request is the receipt.
+#[tokio::test]
+async fn after_a_503_the_same_key_is_the_receipt() {
+    let rules = Rules::of(&page());
+    let s = stand_with(false).await;
+    let r = listener(&s, FN);
+    day_until(&r, "service-in").await;
+    let sale = fixture("sale-cash");
+    let ask = format!("/v1/request/{FN}?key=till1-000003");
+
+    exec(s.db(), "UPDATE node_state SET mode = 'STOP_MODE'").await;
+    let refused = post(&r, &sale).await;
+    assert_eq!(told(&refused), (503, json!("NODE_STOP_MODE")));
+    assert_eq!(rules.after(&refused), Rule::SameKey);
+    let asked = get(&r, &ask).await;
+    assert_eq!(told(&asked), (404, json!("REQUEST_NOT_FOUND")));
+    assert_eq!(rules.after(&asked), Rule::SameKey);
+
+    exec(s.db(), "UPDATE node_state SET mode = 'ONLINE'").await;
+    let sold = post(&r, &sale).await;
+    assert_eq!(rules.after(&sold), Rule::Nothing, "{sold:?}");
+    assert_eq!(docs_of(s.db(), "SELL").await, 1);
+}
+
+/// Section 8, "when a `503` turns into a refusal": the register stops between the signature and the
+/// send — the document was made and is over. The repeat with the same key says `422`, and only then
+/// a new key is the receipt.
+#[tokio::test]
+async fn a_503_after_the_document_was_made_turns_into_a_refusal() {
+    let rules = Rules::of(&page());
+    let s = stand_with(false).await;
+    let r = listener(&s, FN);
+    day_until(&r, "service-in").await;
+    let sale = fixture("sale-cash");
+
+    exec(
+        s.db(),
+        "CREATE TRIGGER stop_after_the_signature AFTER UPDATE OF state ON fiscal_documents \
+         WHEN NEW.doc_type = 'SELL' AND NEW.state = 'SIGNED' \
+         BEGIN UPDATE node_state SET mode = 'STOP_MODE'; END",
+    )
+    .await;
+    let refused = post(&r, &sale).await;
+    assert_eq!(told(&refused), (503, json!("NODE_STOP_MODE")));
+    assert_eq!(rules.after(&refused), Rule::SameKey);
+    exec(s.db(), "DROP TRIGGER stop_after_the_signature").await;
+    exec(s.db(), "UPDATE node_state SET mode = 'ONLINE'").await;
+
+    let again = post(&r, &sale).await;
+    assert_eq!(told(&again), (422, json!("INBOX_REJECTED")), "{again:?}");
+    assert_eq!(rules.after(&again), Rule::NewKey);
+    let sold = post(&r, &with_key("sale-cash", "till1-000003-new").to_string()).await;
+    assert_eq!(rules.after(&sold), Rule::Nothing, "{sold:?}");
+}
+
+/// Undecided: a document in manual reconciliation nobody ruled on.
+const RMR: &str = "REQUIRES_MANUAL_RECONCILIATION";
+
+/// Section 8's answer over a document that waits for a person, as the page shows it — the repeat's
+/// and the question's alike; then what the person decided.
+#[tokio::test]
+async fn a_sale_that_waits_for_a_person_is_answered_as_documented() {
+    let page = page();
+    let rules = Rules::of(&page);
+    let s = stand_with(false).await;
+    let r = listener(&s, FN);
+    day_until(&r, "sale-cash").await;
+    let sale = fixture("sale-cash");
+    let ask = format!("/v1/request/{FN}?key=till1-000003");
+
+    put(s.db(), "till1-000003", "PROCESSING", RMR).await;
+    let waits = post(&r, &sale).await;
+    let mut problems = Vec::new();
+    check(
+        &page,
+        "a sale that waits for a person",
+        &waits,
+        &mut problems,
+    );
+    none(problems);
+    assert_eq!(rules.after(&waits), Rule::Person);
+    assert_eq!(get(&r, &ask).await, waits);
+
+    put(s.db(), "till1-000003", "PROCESSING", "ACK").await;
+    let accepted = post(&r, &sale).await;
+    assert_eq!(rules.after(&accepted), Rule::Nothing, "{accepted:?}");
+
+    put(s.db(), "till1-000003", "PROCESSING", RMR).await;
+    rule_out(s.db(), "till1-000003").await;
+    let refused = post(&r, &sale).await;
+    assert_eq!(
+        told(&refused),
+        (422, json!("FISCAL_REJECTED")),
+        "{refused:?}"
+    );
+    assert_eq!(rules.after(&refused), Rule::NewKey);
+    assert_eq!(get(&r, &ask).await, refused);
+}
+
 /// The table of section 8 "same key, new key or a person": what a repeat answers once the request
-/// did not simply end in an issued receipt, and where it names the document's state. The request
-/// and its document are put by hand into the states a lost connection, a person's ruling and the
-/// recovery leave them in.
+/// did not simply end in an issued receipt, and the rule the page gives for it. The request and its
+/// document are put by hand into the states a lost connection, a person's ruling and the recovery
+/// leave them in.
 #[tokio::test]
 async fn a_repeat_tells_what_became_of_the_receipt() {
-    const RMR: &str = "REQUIRES_MANUAL_RECONCILIATION";
+    let rules = Rules::of(&page());
     let s = stand_with(false).await;
     let r = listener(&s, FN);
     day_until(&r, "sale-cash").await;
     let sale = fixture("sale-cash");
     let mut problems = Vec::new();
-    for (request, document, status, code, named) in [
-        ("PROCESSING", "SENDING", 202, "IN_PROGRESS", false),
-        ("PROCESSING", "SENT", 202, "IN_PROGRESS", false),
-        ("PROCESSING", "ERROR_RETRYABLE", 202, "IN_PROGRESS", false),
-        ("PROCESSING", "REJECTED", 422, "FISCAL_REJECTED", true),
-        ("PROCESSING", "ABORTED", 422, "FISCAL_REJECTED", true),
-        ("PROCESSING", "CANCELLED", 422, "FISCAL_REJECTED", true),
-        ("PROCESSING", RMR, 422, "FISCAL_REJECTED", true),
-        ("DONE", "CANCELLED", 500, "INBOX_LEDGER_DRIFT", false),
-        ("DONE", RMR, 500, "INBOX_LEDGER_DRIFT", false),
-        // A closed request says nothing of its document: not that it may be issued either.
-        ("REJECTED", "ABORTED", 422, "INBOX_REJECTED", false),
-        ("REJECTED", "SENT", 422, "INBOX_REJECTED", false),
-        ("REJECTED", RMR, 422, "INBOX_REJECTED", false),
+    for (request, document, status, code, rule) in [
+        ("PROCESSING", "SENDING", 202, "IN_PROGRESS", Rule::SameKey),
+        ("PROCESSING", "SENT", 202, "IN_PROGRESS", Rule::SameKey),
+        (
+            "PROCESSING",
+            "ERROR_RETRYABLE",
+            202,
+            "IN_PROGRESS",
+            Rule::SameKey,
+        ),
+        (
+            "PROCESSING",
+            "REJECTED",
+            422,
+            "FISCAL_REJECTED",
+            Rule::NewKey,
+        ),
+        (
+            "PROCESSING",
+            "ABORTED",
+            422,
+            "FISCAL_REJECTED",
+            Rule::NewKey,
+        ),
+        (
+            "PROCESSING",
+            "CANCELLED",
+            422,
+            "FISCAL_REJECTED",
+            Rule::NewKey,
+        ),
+        (
+            "PROCESSING",
+            RMR,
+            202,
+            "AWAITS_OPERATOR_RULING",
+            Rule::Person,
+        ),
+        ("DONE", "CANCELLED", 500, "INBOX_LEDGER_DRIFT", Rule::Person),
+        ("DONE", RMR, 202, "AWAITS_OPERATOR_RULING", Rule::Person),
+        // A closed request over a document that was not issued is refused; over one that may be,
+        // the document answers.
+        ("REJECTED", "ABORTED", 422, "INBOX_REJECTED", Rule::NewKey),
+        ("REJECTED", "SENT", 202, "IN_PROGRESS", Rule::SameKey),
+        ("REJECTED", RMR, 202, "AWAITS_OPERATOR_RULING", Rule::Person),
     ] {
         put(s.db(), "till1-000003", request, document).await;
-        let (real, v) = post(&r, &sale).await;
-        let ends = v["error_message"]
-            .as_str()
-            .is_some_and(|m| m.ends_with(document));
-        if real != status || v["error_code"] != json!(code) || ends != named {
-            problems.push(format!("{request} over {document}: {real} {v}"));
+        let real = post(&r, &sale).await;
+        if told(&real) != (status, json!(code)) || rules.after(&real) != rule {
+            problems.push(format!("{request} over {document}: {real:?}"));
         }
     }
 
-    // The word "manual reconciliation" does not last: the gateway closes such a request itself.
+    // It waits for the person as long as it takes: the gateway does not close such a request.
     put(s.db(), "till1-000003", "PROCESSING", RMR).await;
     prro::services::reconciliation::inbox_reaper::sweep(s.db(), None)
         .await
         .expect("a sweep");
-    let (status, v) = post(&r, &sale).await;
+    let real = post(&r, &sale).await;
     assert_eq!(
-        (status, &v["error_code"]),
-        (422, &json!("INBOX_REJECTED")),
-        "{v}"
+        told(&real),
+        (202, json!("AWAITS_OPERATOR_RULING")),
+        "{real:?}"
     );
     none(problems);
+}
+
+async fn exec(db: &sqlx::SqlitePool, sql: &str) {
+    sqlx::query(sql).execute(db).await.expect(sql);
+}
+
+/// Constructed: the mark a person's "not accepted" leaves on the document of the request `key`.
+async fn rule_out(db: &sqlx::SqlitePool, key: &str) {
+    let marked = sqlx::query(
+        "UPDATE fiscal_documents SET chain_superseded_at = CURRENT_TIMESTAMP WHERE request_id = \
+         (SELECT request_id FROM ingress_inbox WHERE idempotency_key = ?)",
+    )
+    .bind(key)
+    .execute(db)
+    .await
+    .expect("the ruling's mark");
+    assert_eq!(marked.rows_affected(), 1);
 }
 
 /// Constructed: the states of the request under `key` and of its document.
@@ -889,7 +1123,6 @@ async fn an_x_report_keeps_no_key() {
 
 /// An unknown key: the documented 404, with the key as it was asked.
 #[tokio::test]
-#[ignore = "needs GET /v1/request (PR #654)"]
 async fn an_unknown_key_is_request_not_found() {
     let page = page();
     let s = stand_with(false).await;
@@ -907,7 +1140,6 @@ async fn an_unknown_key_is_request_not_found() {
 
 /// A known key is answered what its repeat is answered; an X report's key never is.
 #[tokio::test]
-#[ignore = "needs GET /v1/request (PR #654)"]
 async fn a_known_key_is_answered_and_an_x_reports_is_not() {
     let s = stand_with(false).await;
     let r = listener(&s, FN);
@@ -924,13 +1156,19 @@ async fn a_known_key_is_answered_and_an_x_reports_is_not() {
 
 /// The refusals of the request-status route.
 #[tokio::test]
-#[ignore = "needs GET /v1/request (PR #654)"]
 async fn the_refusals_of_the_request_route() {
     let table = code_table(&page());
     let s = stand_with(false).await;
     let r = listener(&s, FN);
     for (uri, code) in [
         (format!("/v1/request/{FN}"), "BAD_REQUEST_KEY"),
+        (format!("/v1/request/{FN}?key="), "BAD_REQUEST_KEY"),
+        (format!("/v1/request/{FN}?key=%20%20%20"), "BAD_REQUEST_KEY"),
+        (
+            format!("/v1/request/{FN}?key=a&key=b"),
+            "BAD_REQUEST_KEY",
+        ),
+        (format!("/v1/request/{FN}?key=%zz"), "BAD_REQUEST_KEY"),
         (
             format!("/v1/request/{FN}?key=offline-reissue-1"),
             "IDEMPOTENCY_KEY_RESERVED",
