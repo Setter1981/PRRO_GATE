@@ -6607,7 +6607,9 @@ async fn s3_step_inner(
         Op::AutoZTick => model.auto_z_equivalent().flatten(),
         other => Some(other.clone()),
     };
+    let mut goes_over = Vec::new();
     if matches!(z_equivalent, Some(Op::OfflineZReport)) && !st.dead_until_reboot {
+        goes_over = s3.offline_z_goes_over(model);
         if let Some((finalized, blocked)) = s3.offline_z_quiescence(model) {
             for lnd in finalized {
                 model.docs.insert(lnd, DocState::Ack);
@@ -6632,7 +6634,9 @@ async fn s3_step_inner(
     let held_drawer = slice3::HeldShiftDrawer::before(ctx, model).await;
     // The online Z's quiescence is the current shift's (`slice3::lend_earlier_shift_receipts`).
     let lent = slice3::lend_earlier_shift_receipts(model, z_equivalent.as_ref().unwrap_or(op));
+    let over_before = slice3::z_over_rows(ctx).await;
     let class = harness_step(ctx, model, op, st).await;
+    slice3::check_z_over_rows(ctx, &goes_over, &over_before, &format!("{op:?}")).await;
     slice3::give_back_earlier_shift_receipts(model, &lent);
     if class.is_some() {
         let boundaries_after = slice3::boundary_rows(ctx).await;
@@ -9613,6 +9617,45 @@ fn slice3_offline_z_waits_for_an_unconfirmed_online_receipt() {
         );
         assert_eq!(ctx.read_shift_state().await, ShiftState::Opened);
     });
+}
+
+/// The same over 24 h (bd `PRRO_GATE-tqmr`): the offline Z does not wait — asked for and automatic
+/// —, its row names the sale (`slice3::check_z_over_rows`), and the drain then closes the shift, the
+/// next one opens and sells. Under 24 h it waits.
+#[test]
+fn slice3_offline_z_over_24h_goes_over_an_unconfirmed_online_receipt() {
+    let lane = |hours: i64, z: Op| {
+        let mut steps: Vec<S3Op> = [
+            Op::OnlineZReport(DpsScript::ack_path()),
+            Op::OnlineShiftOpen(DpsScript::ack_path()),
+            Op::OnlineSell(DpsScript::send_ack_then_last_not_found()),
+        ]
+        .into_iter()
+        .map(S3Op::Core)
+        .collect();
+        steps.push(S3Op::GoOffline);
+        steps.extend(
+            [
+                Op::OfflineSell,
+                Op::AdvanceClock(hours * HOUR),
+                z,
+                Op::GoOnline(DpsScript::ack_path()),
+                Op::OnlineShiftOpen(DpsScript::ack_path()),
+                Op::OnlineSell(DpsScript::ack_path()),
+            ]
+            .into_iter()
+            .map(S3Op::Core),
+        );
+        drive_s3(slice3::Scenario::OnlinePlain, &steps);
+        interp::coverage()
+            .get(slice3::Z_OVER_UNCONFIRMED)
+            .copied()
+            .unwrap_or(0)
+    };
+    assert_eq!(lane(23, Op::OfflineZReport), 0);
+    assert_eq!(lane(23, Op::AutoZTick), 0);
+    assert_eq!(lane(25, Op::OfflineZReport), 1);
+    assert_eq!(lane(25, Op::AutoZTick), 2);
 }
 
 /// Post-sign refusal MIRROR (deterministic pin for the seed-rare divergence the

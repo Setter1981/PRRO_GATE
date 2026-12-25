@@ -357,6 +357,20 @@ header, the point's name included, is the status's `HEADER_INCOMPLETE`). The tax
 changed only with the shift closed and no document `PREPARED` / `SIGNED` / `ENCRYPTED` /
 `SENDING` / `OFFLINE_LOCAL_ACK` (`HEADER_CHANGE_NEEDS_CLOSED_SHIFT`).
 
+**The Z gate** (`z_builder::z_gate`, bd `PRRO_GATE-tqmr`, operator's decision 2026-12-25) is one
+function for the requested Z, `SHIFT_CLOSE` and the automatic Z. A Z waits for every receipt of
+its shift whose outcome is not known, with one exemption: the shift is over 24 h
+(`Budgets::shift_over_24h`), the node is `OFFLINE`, and EVERY blocker was issued online, carries a
+`server_fiscal_no` and is `SENT` / `KVT1` / `KVT2` (`fiscal_documents::awaits_only_confirmation`).
+Such a Z counts those receipts and writes one Warning `Z_OVER_UNCONFIRMED_DOCUMENT` naming them,
+in the transaction that mints it; they are settled afterwards like any `SENT` document.
+`invariant_scan` check 16 accepts, in `carry` mode, exactly the cash of a receipt named there that
+was counted the other way when the drawer was stored; the stored drawer is never rewritten (a
+receipt escalated before the drawer was stored and confirmed later is not in the next shift's
+opening cash — the runbook's remedy is a service deposit). Not covered: a register still `ONLINE`
+whose link is down is refused at 25 h as before, and whether a numbered document that ends in
+manual reconciliation stays in the shift's totals is the operator's open question.
+
 **Health endpoints:** the gateway's ingress router serves exactly four routes —
 `POST /v1/ingress/:source`, `GET /v1/status/:fn`, the read-only reprint route `GET /v1/print/:fn`
 and the read-only `GET /v1/request/:fn?key=…` (what a repeat of the request with that idempotency

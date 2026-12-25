@@ -44,7 +44,7 @@ use crate::db::repositories::ingress_inbox::NewInboxEntry;
 use crate::db::repositories::node_state;
 use crate::db::types::DbShiftId;
 use crate::runtime::ingress::seam::FiscalError;
-use crate::runtime::ingress::z_builder::{quiesce_shift_before_z, QuiescenceOutcome};
+use crate::runtime::ingress::z_builder::{z_gate, ZGate};
 use crate::services::time_budget::{self, Clock, EnforcementToggles, TimeBudgetGate};
 use crate::services::write_path::inline;
 use crate::services::write_path::inline_map::codes;
@@ -184,12 +184,15 @@ pub async fn run_auto_z_if_over_limit(
     // stays open FOREVER even after the operator clears the blocker (stuck-shift).
     // So we run the SAME quiescence pass FIRST (short DB txs, no IO/crypto — it
     // inline-finalizes the leading contiguous KVT2 run then reports): only mint
-    // when the shift is `Clear`.  On `Pending`, mint NOTHING (no inbox row → no
+    // when the gate passes.  On `Pending`, mint NOTHING (no inbox row → no
     // poison), emit a best-effort forensic audit, and report NotDue so the NEXT
-    // tick retries cleanly once the blocker is resolved.
-    match quiesce_shift_before_z(pool, fiscal_number, shift_id).await {
-        Ok(QuiescenceOutcome::Clear) => {}
-        Ok(QuiescenceOutcome::Pending { blocking }) => {
+    // tick retries cleanly once the blocker is resolved.  The gate's exemption (an
+    // offline register's shift over 24 h) holds here as there: the same function, the
+    // same clock, the same lease — `inline::run` asks it again and records what the Z
+    // was let through over.
+    match z_gate(pool, clock, fiscal_number, shift_id).await {
+        Ok(ZGate::Passed { .. }) => {}
+        Ok(ZGate::Pending { blocking }) => {
             let blockers: Vec<serde_json::Value> = blocking
                 .iter()
                 .map(|(id, st)| {

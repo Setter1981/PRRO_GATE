@@ -455,7 +455,7 @@ pub async fn check_latest_z_aggregation(
          JOIN latest_z z ON d.shift_id = z.shift_id \
          LEFT JOIN signing_config_snapshots s ON s.id = d.signing_config_snapshot_id \
          WHERE d.doc_type IN ('SELL','RETURN') \
-           AND d.state IN ('ACK','OFFLINE_LOCAL_ACK') \
+           AND d.state IN ('SENT','KVT1','KVT2','ACK','OFFLINE_LOCAL_ACK') \
          ORDER BY d.lnd",
     )
     .bind(fiscal_number)
@@ -1481,6 +1481,10 @@ pub fn check_z_turnover(
 /// receipts as that op left them — the moment the Z was built from them.  (The latest-Z check
 /// after a Z op, `check_latest_z_aggregation`, covered only the core Z ops; this covers a Z minted
 /// by ANY op, e.g. the slice-3 `ZBy`.)
+///
+/// Issued is [`ISSUED_STATES`]: a Z over 24 h on an offline register goes over sales still `SENT` …
+/// `KVT2` and must count them (bd `PRRO_GATE-tqmr`); any other Z waits for them, so for it the set
+/// adds nothing. WHETHER the Z may go over them is the model's to say, not this identity's.
 pub async fn check_new_z_identities(
     pool: &SqlitePool,
     fiscal_number: &str,
@@ -1506,7 +1510,7 @@ pub async fn check_new_z_identities(
              WHERE d.shift_id = (SELECT z.shift_id FROM fiscal_documents z \
                                  WHERE z.fiscal_number = ? AND z.lnd = ?) \
                AND d.doc_type IN ('SELL','RETURN') \
-               AND d.state IN ('ACK','OFFLINE_LOCAL_ACK') \
+               AND d.state IN ('SENT','KVT1','KVT2','ACK','OFFLINE_LOCAL_ACK') \
              ORDER BY d.lnd",
         )
         .bind(fiscal_number)

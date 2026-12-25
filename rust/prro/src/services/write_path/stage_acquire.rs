@@ -28,7 +28,8 @@ use super::inline_map::{code_of, map_rejection};
 use super::refused_key::{self, TryAgainKey};
 use super::tax_summary::TaxResolutionSnapshot;
 use super::types::{
-    CanonicalFiscalCommand, Channel, RejectionReason, WorkerContext, WorkerProcessResult,
+    hex_encode_lower, CanonicalFiscalCommand, Channel, RejectionReason, UnconfirmedReceipt,
+    WorkerContext, WorkerProcessResult,
 };
 
 /// Public stage-1 entry.  Opens one `with_immediate` envelope and
@@ -70,6 +71,7 @@ pub async fn run(
         command,
         false,
         TryAgainKey::Recorded,
+        Vec::new(),
     )
     .await
 }
@@ -83,6 +85,11 @@ pub async fn run(
 ///
 /// `try_again_key`: what a refusal "try again later" does with the request's row
 /// ([`refused_key`]); with `Freed` such a `Rejected` leaves NO inbox row, only audit rows.
+///
+/// `over_unconfirmed`: the receipts the Z gate let this Z through over (`z_builder::z_gate`;
+/// empty for anything else). Written as ONE Warning row [`Z_OVER_UNCONFIRMED_DOCUMENT_EVENT`] in
+/// the transaction that mints the Z: no Z of that kind without the row, no row without the Z.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_with(
     pool: &SqlitePool,
     pool_secure: &SqlitePool,
@@ -91,6 +98,7 @@ pub async fn run_with(
     command: CanonicalFiscalCommand,
     shift_open_beside_closing: bool,
     try_again_key: TryAgainKey,
+    over_unconfirmed: Vec<UnconfirmedReceipt>,
 ) -> anyhow::Result<WorkerProcessResult> {
     // W4-Z2a piece 6b.3 — secure-pool hoist.  Load tax_snapshot
     // BEFORE opening the main with_immediate envelope to avoid
@@ -286,6 +294,7 @@ pub async fn run_with(
         let tax_snapshot = tax_snapshot_for_tx.clone();
         let preloaded_resume = preloaded_resume_for_tx.clone();
         let excise_stamps = excise_stamps.clone();
+        let over_unconfirmed = over_unconfirmed.clone();
         Box::pin(async move {
             // [Step 1] Acquire lease — CAS NEW → PROCESSING.
             let inbox = match ingress_inbox::acquire_lease(tx, &request_id).await? {
@@ -1430,6 +1439,18 @@ pub async fn run_with(
             )
             .await?;
 
+            // [Step 9′] A Z the gate let through over unconfirmed receipts names them, once, in
+            //           the transaction that mints it (operator's decision 2026-12-25).
+            if !over_unconfirmed.is_empty() {
+                record_z_over_unconfirmed(
+                    tx,
+                    active_shift.as_ref().map(|s| s.shift_id),
+                    document_id,
+                    &over_unconfirmed,
+                )
+                .await?;
+            }
+
             // [Step 10] Build the freshly-inserted DocumentRow snapshot
             //          to hand to the next stage.  We could re-SELECT,
             //          but the values we just INSERTed are deterministic.
@@ -1472,6 +1493,52 @@ pub async fn run_with(
         })
     })
     .await
+}
+
+/// The audit `event_type` of a Z issued over receipts the tax service has not confirmed yet
+/// ([`record_z_over_unconfirmed`]).
+pub const Z_OVER_UNCONFIRMED_DOCUMENT_EVENT: &str = "Z_OVER_UNCONFIRMED_DOCUMENT";
+
+/// The one Warning row of a Z let through over unconfirmed receipts, on the shift it closes: the Z
+/// and, per receipt, its id, state, local number and the tax service's number — the shift and its
+/// documents, no money and no cashier.
+async fn record_z_over_unconfirmed(
+    tx: &mut crate::db::tx::WriteTxConn<'_>,
+    shift_id: Option<ShiftId>,
+    z_document_id: DocumentId,
+    over_unconfirmed: &[UnconfirmedReceipt],
+) -> anyhow::Result<()> {
+    let shift_id_hex = shift_id
+        .map(|s| hex_encode_lower(s.as_bytes()))
+        .context("a Z over unconfirmed receipts closes a shift")?;
+    let documents: Vec<Value> = over_unconfirmed
+        .iter()
+        .map(|d| {
+            json!({
+                "document_id": hex_encode_lower(d.document_id.as_bytes()),
+                "state": d.state.as_str(),
+                "lnd": d.lnd,
+                "server_fiscal_no": d.server_fiscal_no,
+            })
+        })
+        .collect();
+    let payload = json!({
+        "shift_id": shift_id_hex,
+        "z_document_id": hex_encode_lower(z_document_id.as_bytes()),
+        "documents": documents,
+    })
+    .to_string();
+    audit_log::append_tx(
+        tx,
+        "shift",
+        &shift_id_hex,
+        Z_OVER_UNCONFIRMED_DOCUMENT_EVENT,
+        Severity::Warning,
+        None,
+        Some(&payload),
+    )
+    .await?;
+    Ok(())
 }
 
 /// MED-C4-2: build per-spec §3.6 audit payload for mode-guard refusals.

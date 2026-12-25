@@ -832,7 +832,9 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for ShiftReceiptRow {
 /// `ACK`, with no fiscal event in between.  The predicate now derives from the
 /// [`is_issued`] SSOT; `REJECTED` stays excluded (it is subtracted inside
 /// [`counted_in_turnover`], preserving the W4-Z1 `<NC>` intent), and the set is
-/// unchanged at any Z boundary because Z-quiescence blocks on every added state.
+/// unchanged at a Z boundary because Z-quiescence blocks on every added state — but for the one
+/// exemption of the gate ([`awaits_only_confirmation`]): a Z let through over such documents counts
+/// them, as the drawer does.
 /// `payload_json`
 /// is the **converted** signer-ready `CheckJson` (RS-2 §0.4 H5), so callers
 /// aggregate its `payments[]` + `items[]` directly; the nullable snapshot FK
@@ -884,18 +886,19 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for ShiftPendingRow {
     }
 }
 
-/// RS-3 A1Z quiescence — the IN-FLIGHT (non-issued, non-terminal) SELL /
-/// RETURN receipts of a shift, in MAC-chain order (`ORDER BY lnd`), so the
-/// Z-report quiescence pass can decide whether the shift's ledger is
-/// complete before aggregating.
+/// RS-3 A1Z quiescence — the receipts of a shift ([`is_z_quiescence_receipt`]: sales, returns,
+/// service cash, cash advances) whose outcome is not known yet, in MAC-chain order (`ORDER BY
+/// lnd`), so the Z-report quiescence pass can decide whether the shift's ledger is complete before
+/// aggregating.
 ///
-/// The "blocking pending" state set mirrors the runtime in-flight set
-/// (everything between `PREPARED` and `Ack`, plus `ErrorRetryable`), and is
-/// scoped to the current shift + SELL/RETURN only:
+/// They BLOCK the Z in every state between `PREPARED` and `ACK`, plus `ERROR_RETRYABLE`:
 ///   PREPARED, SIGNED, ENCRYPTED, SENDING, SENT, KVT1, KVT2, ERROR_RETRYABLE.
-/// Issued (`ACK` / `OFFLINE_LOCAL_ACK`) are NOT pending — they are what the
-/// aggregate counts. Terminal non-issued (`REJECTED` / `CANCELLED`) are NOT
-/// pending — they neither block nor count.
+/// Blocking says nothing of counting: an issued one of them (`SENT` … `KVT2`, and any offline-born
+/// one) IS in the turnover ([`counted_in_turnover`]), so a Z that passes over it sums it in — the
+/// one case is a shift over 24 h on a register that is offline (`z_builder::z_gate`,
+/// [`awaits_only_confirmation`]).
+/// Settled ones do not block: `ACK` / `OFFLINE_LOCAL_ACK` are counted, `REJECTED` / `CANCELLED` /
+/// `ABORTED` are not.
 ///
 /// **In manual reconciliation** the document's standing decides ([`is_ruled_out`]'s table):
 /// - UNDECIDED with a tax-service number — BLOCKS, whatever its origin
@@ -937,6 +940,40 @@ pub async fn list_shift_pending_receipts_for_z_quiescence(
             (DocumentId::from_bytes(bytes), r.state)
         })
         .collect())
+}
+
+/// Does a document of the Z-quiescence set wait for nothing but the tax service's CONFIRMATION: it
+/// was issued ONLINE, its send was answered with a number, and it rests between that answer and
+/// `ACK`? It is in the turnover ([`counted_in_turnover`]), so a Z over it sums it in.
+///
+/// The document's part of the gate's one exemption (operator's decision 2026-12-25: closing the
+/// shift in time matters more than waiting for the confirmation); the shift's and the register's
+/// part, and the only caller, are `z_builder::z_gate`. Not here, so it blocks as ever: a document
+/// before its answer (`PREPARED` … `SENDING`, `ERROR_RETRYABLE`), one issued offline, one in manual
+/// reconciliation, one without a number.
+pub fn awaits_only_confirmation(
+    state: DocState,
+    offline_fiscal_no: Option<i64>,
+    server_fiscal_no: Option<&str>,
+) -> bool {
+    matches!(state, DocState::Sent | DocState::Kvt1 | DocState::Kvt2)
+        && offline_fiscal_no.is_none()
+        && server_fiscal_no.is_some_and(|n| !n.is_empty())
+}
+
+/// What the Z gate needs to know of one blocking document besides its state: `(lnd,
+/// offline_fiscal_no, server_fiscal_no)`. `None` — no such row. A pool read.
+pub async fn local_number_and_fiscal_numbers(
+    pool: &SqlitePool,
+    document_id: DocumentId,
+) -> sqlx::Result<Option<(i64, Option<i64>, Option<String>)>> {
+    sqlx::query_as(
+        "SELECT lnd, offline_fiscal_no, server_fiscal_no FROM fiscal_documents \
+         WHERE document_id = ?",
+    )
+    .bind(DbDocumentId(document_id))
+    .fetch_optional(pool)
+    .await
 }
 
 /// RS-2 piece-4b — the current outcome of the receipt for a `request_id`,
@@ -2005,11 +2042,12 @@ pub fn holds(state: DocState, offline_origin: bool, ruled_not_accepted: bool) ->
 /// counting moment is `SENT`, not `ACK`; our `KVT1 → KVT2 → ACK` ladder is a confirmation refinement
 /// the reference does not have, and it must not gate turnover.
 ///
-/// **Behaviour-neutral for Z by construction** (spec §5): every state this admits beyond the old
-/// literal is a member of the Z-quiescence blocking set
-/// ([`list_shift_pending_receipts_for_z_quiescence`]), so at the instant Z aggregation runs they are
-/// provably empty and this selects exactly the rows the literal did. The change lands on the two
-/// UNGATED consumers only — the X-report and the INV-21 guards.
+/// **At a Z** (spec §5): every state this admits beyond the old literal is a member of the
+/// Z-quiescence blocking set ([`list_shift_pending_receipts_for_z_quiescence`]), so an ordinary Z
+/// aggregates exactly the rows the literal did, and the change lands on the X-report and the INV-21
+/// guards. The one exception is wanted: a Z the gate lets through over documents that wait only for
+/// a confirmation ([`awaits_only_confirmation`]: the register offline, the shift over 24 h) finds
+/// them `SENT` … `KVT2` and must sum them in — the old literal would have left them out.
 pub fn counted_in_turnover(
     state: &str,
     offline_fiscal_no: Option<i64>,
