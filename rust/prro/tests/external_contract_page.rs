@@ -668,9 +668,42 @@ async fn the_print_block_and_the_status_are_as_documented() {
         &mut problems,
     );
 
+    // The stand's header is not whole; the page shows a register that needs nobody.
+    prro::db::repositories::fiscal_number_config::update_org_metadata(
+        s.db(),
+        FN,
+        Some("ТОВ «Вигадана»"),
+        Some("Кіоск"),
+        Some("м. Умовне, вул. Вигадана, 1"),
+    )
+    .await
+    .expect("the header");
     let real = get(&r, &format!("/v1/status/{FN}")).await;
     check(&page, "GET /v1/status", &real, &mut problems);
     none(problems);
+}
+
+/// Section 9 names every reason the status may give in `attention`, and no other.
+#[test]
+fn section_9_names_every_reason_for_attention() {
+    let source = std::fs::read_to_string(root().join("src/services/register_health.rs"))
+        .expect("register_health.rs");
+    let real = codes_in(source.split("\nmod tests {").next().unwrap(), |l| {
+        l.contains("reasons.push(") || l.contains("pub const HEADER_INCOMPLETE")
+    });
+    assert!(real.len() > 10, "the reasons were not found: {real:?}");
+    let page = page();
+    let table = between(&page, "| Код в `attention` |", "\n\n");
+    let named: BTreeSet<String> = table
+        .lines()
+        .filter(|l| l.starts_with("| `"))
+        .flat_map(|l| {
+            let codes = l.split('|').nth(1).unwrap_or_default();
+            codes.split('`').skip(1).step_by(2)
+        })
+        .map(str::to_string)
+        .collect();
+    assert_eq!(named, real);
 }
 
 // ── refusals ────────────────────────────────────────────────────────────────
@@ -1164,10 +1197,7 @@ async fn the_refusals_of_the_request_route() {
         (format!("/v1/request/{FN}"), "BAD_REQUEST_KEY"),
         (format!("/v1/request/{FN}?key="), "BAD_REQUEST_KEY"),
         (format!("/v1/request/{FN}?key=%20%20%20"), "BAD_REQUEST_KEY"),
-        (
-            format!("/v1/request/{FN}?key=a&key=b"),
-            "BAD_REQUEST_KEY",
-        ),
+        (format!("/v1/request/{FN}?key=a&key=b"), "BAD_REQUEST_KEY"),
         (format!("/v1/request/{FN}?key=%zz"), "BAD_REQUEST_KEY"),
         (
             format!("/v1/request/{FN}?key=offline-reissue-1"),
