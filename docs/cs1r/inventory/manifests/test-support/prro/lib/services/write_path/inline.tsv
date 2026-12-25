@@ -1,4 +1,5 @@
 test-support	prro	prro	services::write_path::inline::tests::acked_returns_data_sign_evidence	false
+test-support	prro	prro	services::write_path::inline::tests::an_internal_error_closes_the_request_only_on_a_verdict_of_the_ledger	false
 test-support	prro	prro	services::write_path::inline::tests::chain_seed_mismatch_escalates_fn_to_manual	false
 test-support	prro	prro	services::write_path::inline::tests::chain_seed_mismatch_escalation_is_idempotent	false
 test-support	prro	prro	services::write_path::inline::tests::empty_data_sign_returns_hold	false
