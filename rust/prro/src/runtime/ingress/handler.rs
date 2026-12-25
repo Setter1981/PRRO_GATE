@@ -1221,6 +1221,7 @@ async fn handle_command_unobserved(
                     cmd.command_type,
                     &cmd.payload.totals,
                     change_kopecks,
+                    rounding,
                     &FiscalOutcome {
                         document_state: DocState::OfflineLocalAck,
                         ..fo
