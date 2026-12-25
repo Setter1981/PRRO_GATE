@@ -106,6 +106,7 @@ pub fn attention(code: &str) -> Option<&'static str> {
             "Відповідь ДПС на запит офлайн-кодів не надійшла — запит очікує перевірки: перед \
              наступним запитом кодів служба запитає в ДПС її останній чек."
         }
+        "TAX_ANSWER_BEHIND" => "ДПС відповідає із запізненням: документ чекає підтвердження.",
         _ => return None,
     })
 }
@@ -265,6 +266,15 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "AUTO_Z_SCHEDULED_DUE" => "настав час Z-звіту за розкладом",
         "AUTO_Z_SCHEDULED_CLOSED" => "зміну закрито Z-звітом за розкладом",
         "AUTO_Z_SCHEDULED_ESCALATED" => "Z-звіт за розкладом не пройшов",
+        "AUTO_Z_ATTEMPTS_EXHAUSTED" => {
+            "автоматичний Z-звіт не вдався після кількох спроб — закрийте зміну вручну"
+        }
+        "OFFLINE_BEGIN_ATTEMPTS_EXHAUSTED" => {
+            "офлайн-сесію не вдалося почати після кількох спроб — офлайн-продажі неможливі"
+        }
+        "INTERNAL_REQUEST_LEFT_OPEN_CLOSED" => {
+            "закрито незавершений запит самого шлюзу (службу було перервано)"
+        }
         // Node / offline.
         "NODE_GOING_ONLINE" => "каса повертається онлайн",
         "NODE_STOP_MODE" => "касу зупинено (стоп)",
@@ -316,6 +326,9 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         }
         "TIP_GUARD_DEFERRED_ANSWER_BEHIND" => {
             "під час запуску ДПС назвала старіший документ цієї каси: її відповідь запізнюється, касу не заблоковано"
+        }
+        "SENT_DOCUMENT_WAITS_ANSWER_BEHIND" => {
+            "ДПС відповідає із запізненням: документ уже 15 хвилин чекає підтвердження"
         }
         "TIP_GUARD_STALE_LEDGER" => {
             "касу заблоковано під час запуску: документи в ДПС не збігаються з документами шлюза"
@@ -514,6 +527,7 @@ mod tests {
             "OFFLINE_MONTH_LIMIT_REACHED",
             "AUTO_REPLENISH_STOPPED",
             "CODES_REQUEST_PENDING_CHECK",
+            "TAX_ANSWER_BEHIND",
         ] {
             assert!(attention(a).is_some(), "{a}");
         }

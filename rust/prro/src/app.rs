@@ -1365,7 +1365,7 @@ impl App {
     > {
         use crate::services::offline_sync::drain_interrupt::{self, Cause};
         let _recon = match cause {
-            Cause::LastChkUnreachable | Cause::NothingMayBeSent => {
+            Cause::LastChkUnreachable | Cause::AnswerBehind | Cause::NothingMayBeSent => {
                 Some(self.inner.reconcile_mutex.lock().await)
             }
             Cause::HeldLastChkUnreachable => None,

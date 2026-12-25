@@ -229,3 +229,10 @@ maria304_driver	session::dispatcher::tests::error_dispatch_never_ends_with_ready
 # READ-14 reproduction was red until the SENT probe's "the answer is behind" rule (bd
 # `PRRO_GATE-l78f`): the test is unchanged and now runs.
 prro::invariant_fuzzer_reads	a_session_whose_begin_went_to_manual_reconciliation_comes_back_online	prro::invariant_fuzzer_reads	a_session_whose_begin_went_to_manual_reconciliation_comes_back_online	un-ignored: READ-14 is fixed (the SENT probe takes an answer naming our own older document for one that is behind), the test runs as written
+# 2026-12-24 — bd `PRRO_GATE-dhll` is fixed (a sale the tax service took is answered "in progress",
+# not refused, when its own confirmation is behind or names no document). Two reproductions of the
+# read lane lose their `#[ignore]` (each replaces itself); the test that asserted P12 sees the
+# defect goes, replaced by the reproduction of the same case, which asserts the opposite.
+prro::invariant_fuzzer_reads	dhll_a_sale_the_tax_service_took_is_not_refused_when_its_confirmation_is_behind	prro::invariant_fuzzer_reads	dhll_a_sale_the_tax_service_took_is_not_refused_when_its_confirmation_is_behind	un-ignored: PRRO_GATE-dhll is fixed (the inline confirm told an older document leaves the request open), the test runs as written
+prro::invariant_fuzzer_reads	p12_a_sale_the_tax_service_took_is_not_refused_when_its_confirmation_names_no_document	prro::invariant_fuzzer_reads	p12_a_sale_the_tax_service_took_is_not_refused_when_its_confirmation_names_no_document	un-ignored: PRRO_GATE-dhll is fixed (the inline confirm told "no document" leaves the request open), the test runs as written
+prro::invariant_fuzzer_reads	p12_sees_the_sale_refused_over_a_confirmation_that_is_behind	prro::invariant_fuzzer_reads	dhll_a_sale_the_tax_service_took_is_not_refused_when_its_confirmation_is_behind	it asserted the defect (500, then INBOX_REJECTED, under P12's mask PRRO_GATE-dhll); the mask is gone, and the replacement runs the same case with P12 unmasked and must find nothing

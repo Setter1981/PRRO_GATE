@@ -136,10 +136,21 @@ pub async fn delete_new_tx(tx: &mut WriteTxConn<'_>, request_id: &[u8; 16]) -> s
 pub async fn insert(pool: &SqlitePool, n: &NewInboxEntry) -> anyhow::Result<InboxInsertOutcome> {
     let n = n.clone();
     with_immediate(pool, move |conn| {
-        Box::pin(async move {
-            // Step 1: probe by (fn, idem_key) inside the RESERVED-locked tx.
-            let existing = sqlx::query!(
-                r#"SELECT request_id      as "request_id: Vec<u8>",
+        Box::pin(async move { insert_tx(conn, &n).await })
+    })
+    .await
+}
+
+/// [`insert`] inside the caller's transaction (the gateway's own requests:
+/// `services::write_path::internal_attempts`, which decides on the attempt it inserts in the
+/// same transaction).
+pub async fn insert_tx(
+    conn: &mut WriteTxConn<'_>,
+    n: &NewInboxEntry,
+) -> anyhow::Result<InboxInsertOutcome> {
+    // Step 1: probe by (fn, idem_key) inside the RESERVED-locked tx.
+    let existing = sqlx::query!(
+        r#"SELECT request_id      as "request_id: Vec<u8>",
                           fiscal_number,
                           protocol         as "protocol: DbProtocol",
                           operation_type,
@@ -155,101 +166,98 @@ pub async fn insert(pool: &SqlitePool, n: &NewInboxEntry) -> anyhow::Result<Inbo
                           total_sum_kop
                    FROM ingress_inbox
                    WHERE fiscal_number = ? AND idempotency_key = ?"#,
-                n.fiscal_number,
-                n.idempotency_key
-            )
-            .fetch_optional(&mut **conn)
-            .await?;
+        n.fiscal_number,
+        n.idempotency_key
+    )
+    .fetch_optional(&mut **conn)
+    .await?;
 
-            if let Some(r) = existing {
-                let existing_hash: [u8; 32] = r
-                    .payload_sha256_canonical
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("bad sha256 length in inbox row"))?;
-                let request_id: [u8; 16] = r
-                    .request_id
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("bad request_id length in inbox row"))?;
-                if existing_hash == n.payload_sha256_canonical {
-                    return Ok(InboxInsertOutcome::Replay(InboxRow {
-                        request_id,
-                        fiscal_number: r.fiscal_number,
-                        protocol: r.protocol.0,
-                        operation_type: r.operation_type,
-                        idempotency_key: r.idempotency_key,
-                        status: r.status,
-                        payload_json: r.payload_json,
-                        payload_sha256_canonical: existing_hash,
-                        correlation_id: r.correlation_id,
-                        received_at: r.received_at,
-                        signed_by_cashier_id: r.signed_by_cashier_id,
-                        driver_id: r.driver_id,
-                        business_ts: r.business_ts,
-                        total_sum_kop: r.total_sum_kop,
-                    }));
-                } else {
-                    return Ok(InboxInsertOutcome::Conflict {
-                        existing_request_id: request_id,
-                        existing_payload_hash: existing_hash,
-                        submitted_payload_hash: n.payload_sha256_canonical,
-                    });
-                }
-            }
+    if let Some(r) = existing {
+        let existing_hash: [u8; 32] = r
+            .payload_sha256_canonical
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("bad sha256 length in inbox row"))?;
+        let request_id: [u8; 16] = r
+            .request_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("bad request_id length in inbox row"))?;
+        if existing_hash == n.payload_sha256_canonical {
+            return Ok(InboxInsertOutcome::Replay(InboxRow {
+                request_id,
+                fiscal_number: r.fiscal_number,
+                protocol: r.protocol.0,
+                operation_type: r.operation_type,
+                idempotency_key: r.idempotency_key,
+                status: r.status,
+                payload_json: r.payload_json,
+                payload_sha256_canonical: existing_hash,
+                correlation_id: r.correlation_id,
+                received_at: r.received_at,
+                signed_by_cashier_id: r.signed_by_cashier_id,
+                driver_id: r.driver_id,
+                business_ts: r.business_ts,
+                total_sum_kop: r.total_sum_kop,
+            }));
+        } else {
+            return Ok(InboxInsertOutcome::Conflict {
+                existing_request_id: request_id,
+                existing_payload_hash: existing_hash,
+                submitted_payload_hash: n.payload_sha256_canonical,
+            });
+        }
+    }
 
-            // Step 2: no existing row — insert.
-            sqlx::query(
-                "INSERT INTO ingress_inbox (
+    // Step 2: no existing row — insert.
+    sqlx::query(
+        "INSERT INTO ingress_inbox (
                      request_id, fiscal_number, protocol, operation_type,
                      idempotency_key, payload_json, payload_sha256_canonical, correlation_id,
                      signed_by_cashier_id, driver_id, business_ts, total_sum_kop
                  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&n.request_id[..])
-            .bind(&n.fiscal_number)
-            .bind(n.protocol.as_str())
-            .bind(&n.operation_type)
-            .bind(&n.idempotency_key)
-            .bind(&n.payload_json)
-            .bind(&n.payload_sha256_canonical[..])
-            .bind(n.correlation_id.as_deref())
-            .bind(n.signed_by_cashier_id.as_deref())
-            .bind(n.driver_id.as_deref())
-            .bind(n.business_ts.as_deref())
-            .bind(n.total_sum_kop)
-            .execute(&mut **conn)
-            .await?;
+    )
+    .bind(&n.request_id[..])
+    .bind(&n.fiscal_number)
+    .bind(n.protocol.as_str())
+    .bind(&n.operation_type)
+    .bind(&n.idempotency_key)
+    .bind(&n.payload_json)
+    .bind(&n.payload_sha256_canonical[..])
+    .bind(n.correlation_id.as_deref())
+    .bind(n.signed_by_cashier_id.as_deref())
+    .bind(n.driver_id.as_deref())
+    .bind(n.business_ts.as_deref())
+    .bind(n.total_sum_kop)
+    .execute(&mut **conn)
+    .await?;
 
-            // Read back received_at (server-side default) so the caller sees
-            // the canonical row as persisted.
-            let received_at: String = sqlx::query_scalar(
-                "SELECT received_at FROM ingress_inbox WHERE fiscal_number = ? AND idempotency_key = ?",
-            )
-            .bind(&n.fiscal_number)
-            .bind(&n.idempotency_key)
-            .fetch_one(&mut **conn)
-            .await?;
+    // Read back received_at (server-side default) so the caller sees
+    // the canonical row as persisted.
+    let received_at: String = sqlx::query_scalar(
+        "SELECT received_at FROM ingress_inbox WHERE fiscal_number = ? AND idempotency_key = ?",
+    )
+    .bind(&n.fiscal_number)
+    .bind(&n.idempotency_key)
+    .fetch_one(&mut **conn)
+    .await?;
 
-            Ok(InboxInsertOutcome::Created(InboxRow {
-                request_id: n.request_id,
-                fiscal_number: n.fiscal_number.clone(),
-                protocol: n.protocol,
-                operation_type: n.operation_type.clone(),
-                idempotency_key: n.idempotency_key.clone(),
-                status: "NEW".to_string(),
-                payload_json: n.payload_json.clone(),
-                payload_sha256_canonical: n.payload_sha256_canonical,
-                correlation_id: n.correlation_id.clone(),
-                received_at,
-                signed_by_cashier_id: n.signed_by_cashier_id.clone(),
-                driver_id: n.driver_id.clone(),
-                business_ts: n.business_ts.clone(),
-                total_sum_kop: n.total_sum_kop,
-            }))
-        })
-    })
-    .await
+    Ok(InboxInsertOutcome::Created(InboxRow {
+        request_id: n.request_id,
+        fiscal_number: n.fiscal_number.clone(),
+        protocol: n.protocol,
+        operation_type: n.operation_type.clone(),
+        idempotency_key: n.idempotency_key.clone(),
+        status: "NEW".to_string(),
+        payload_json: n.payload_json.clone(),
+        payload_sha256_canonical: n.payload_sha256_canonical,
+        correlation_id: n.correlation_id.clone(),
+        received_at,
+        signed_by_cashier_id: n.signed_by_cashier_id.clone(),
+        driver_id: n.driver_id.clone(),
+        business_ts: n.business_ts.clone(),
+        total_sum_kop: n.total_sum_kop,
+    }))
 }
 
 /// W4-Z2a piece 6b.3 — pre-tx fiscal_number lookup.  Read-only;

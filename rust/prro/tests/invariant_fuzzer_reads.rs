@@ -138,11 +138,10 @@ fn a_sale_confirmed_with_the_document_before_it() -> ReadsCase {
     a_sale_between((FaultKind::Lag(1), 1), Vec::new())
 }
 
-/// Red until PRRO_GATE-dhll is fixed: the tax service took the sale, the cashier is refused (500
-/// `REPLAY_LEDGER_DRIFT`, the key closed) and rings it again. P12 without its masks.
+/// Green since PRRO_GATE-dhll: the tax service took the sale; the cashier was refused (500
+/// `REPLAY_LEDGER_DRIFT`, the key closed) and rang it again. P12 without its masks. (What the cashier
+/// is answered now: [`how_long_a_finding_lasts`].)
 #[test]
-#[ignore = "PRRO_GATE-dhll: a finding, not fixed: the inline confirm told an older document of the \
-            register refuses a sale the tax service took"]
 fn dhll_a_sale_the_tax_service_took_is_not_refused_when_its_confirmation_is_behind() {
     reads::run_case_masked(
         &a_sale_confirmed_with_the_document_before_it(),
@@ -172,11 +171,9 @@ fn a_sale_between(before: (FaultKind, usize), after: Vec<Op>) -> ReadsCase {
     }
 }
 
-/// P12, READ-1's other half: the inline confirm is told "no document of this register" (OK, an
-/// empty id) about the sale it has just sent. The same answer as dhll's.
+/// The same (green since PRRO_GATE-dhll): the inline confirm is told "no document of this register"
+/// (OK, an empty id) about the sale it has just sent.
 #[test]
-#[ignore = "PRRO_GATE-dhll: a finding, not fixed: the inline confirm told \"no document\" refuses a \
-            sale the tax service took"]
 fn p12_a_sale_the_tax_service_took_is_not_refused_when_its_confirmation_names_no_document() {
     reads::run_case_masked(&a_sale_confirmed_with_no_document(), false, false);
 }
@@ -299,8 +296,8 @@ fn p12_a_printed_offline_sale_is_not_refused_after_no_document_was_told_to_the_d
     reads::run_case_masked(&a_printed_offline_sale(None, None), true, false);
 }
 
-/// The other known cases of P12, as the lanes judge them: each is seen, once, under its own name and
-/// with its own code — a start's reaper closes the row of a failed document (`INBOX_REJECTED`), and
+/// The known cases of P12, as the lanes judge them: each is seen, once, under its own name and with
+/// its own code — a start's reaper closes the row of a failed document (`INBOX_REJECTED`), and
 /// makes that of a resting offline receipt `DONE` (`INBOX_LEDGER_DRIFT` later).
 #[test]
 fn p12_knows_each_of_its_cases_by_name() {
@@ -308,11 +305,6 @@ fn p12_knows_each_of_its_cases_by_name() {
     let printed = "READ-5 / PRRO_GATE-3sjt item 5";
     let died = "READ-3 / PRRO_GATE-3sjt (the process died, no answer)";
     let cases = [
-        (
-            a_sale_confirmed_with_no_document(),
-            "PRRO_GATE-dhll (no document)",
-            "REPLAY_LEDGER_DRIFT",
-        ),
         (
             a_sale_in_progress_then(empty, Op::Ticks(1)),
             "READ-2 / PRRO_GATE-3sjt",
@@ -353,25 +345,6 @@ fn p12_knows_each_of_its_cases_by_name() {
         assert_eq!(hit.given[hit.at].code, code, "{}", hit.text());
         assert_eq!(hit.reaped, code == "INBOX_REJECTED", "{}", hit.text());
     }
-}
-
-/// The same case as the lanes judge it: P12 sees it, and it is that known case and no other. (It
-/// keeps P12 honest while the test above is ignored; it goes with the fix.)
-#[test]
-fn p12_sees_the_sale_refused_over_a_confirmation_that_is_behind() {
-    let case = a_sale_confirmed_with_the_document_before_it();
-    let hits = reads::run_case_masked(&case, false, true);
-    let [hit] = hits.as_slice() else {
-        panic!("one request is refused though its document is taken: {hits:#?}");
-    };
-    let known: Vec<&str> = (lane::terminal::P12_KNOWN.iter())
-        .filter(|k| (k.condition)(hit))
-        .map(|k| k.id)
-        .collect();
-    assert_eq!(known, ["PRRO_GATE-dhll"], "{}", hit.text());
-    assert_eq!(hit.given.len(), 2, "the answer and the final replay");
-    assert_eq!(hit.given[1].status, Some(422), "{}", hit.text());
-    assert_eq!(hit.given[1].code, "INBOX_REJECTED");
 }
 
 /// READ-14 (found by `harness_reads_and_link`; made smaller by hand). An offline session's BEGIN was
@@ -511,8 +484,9 @@ async fn say(lane: &Lane, when: &str, answer: Option<&gateway::Answer>) {
 }
 
 /// How long each finding lasts, on true answers from then on (printed: `TRACE LASTS`). Asserted is
-/// only what must stay true: the next start lifts READ-4's block, and a late answer at the drain's
-/// confirm heals by itself. What a finding does wrong is not pinned here.
+/// only what must stay true: the next start lifts READ-4's block, a sale whose own confirmation was
+/// broken is "in progress" and is done by the loops, and a late answer at the drain's confirm heals
+/// by itself. What a finding does wrong is not pinned here.
 #[tokio::test]
 async fn how_long_a_finding_lasts() {
     let fn_id = gateway::FNS[0];
@@ -529,24 +503,25 @@ async fn how_long_a_finding_lasts() {
     say(&lane, "READ-4 after the next start", None).await;
     assert_eq!(mode(&lane).await, "ONLINE");
 
-    // READ-1 / READ-11: the refused request's document; the shift's Z; a start; the Z again.
-    let mut lane = a_register_that_sells().await;
-    lane.link.set_read_fault(fn_id, FaultKind::Lag(1), 1);
-    let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
-    say(&lane, "READ-1 the sale", Some(&a)).await;
-    let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
-    say(&lane, "READ-1 its replay at once", Some(&a)).await;
-    lane.ticks(1).await;
-    say(&lane, "READ-11 one round later", None).await;
-    lane.ticks(89).await;
-    let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
-    say(&lane, "READ-11 its replay ninety rounds later", Some(&a)).await;
-    let a = ask(&mut lane, "Z_REPORT", "z-1", gateway::NO_GOODS).await;
-    say(&lane, "READ-11 the shift's Z", Some(&a)).await;
-    lane.reboot().await;
-    say(&lane, "READ-11 after a start", None).await;
-    let a = ask(&mut lane, "Z_REPORT", "z-2", gateway::NO_GOODS).await;
-    say(&lane, "READ-11 the Z after the start", Some(&a)).await;
+    // The sale's own confirmation (it was READ-1 / READ-11, PRRO_GATE-dhll: refused for good, its
+    // document at KVT2 for good, the shift's Z refused): in progress, done by the loops, and the Z.
+    for kind in [FaultKind::Lag(1), FaultKind::EmptyAnswer] {
+        let told = kind.label();
+        let mut lane = a_register_that_sells().await;
+        lane.link.set_read_fault(fn_id, kind, 1);
+        for when in ["the sale", "its replay at once"] {
+            let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+            say(&lane, &format!("{told}, {when}"), Some(&a)).await;
+            assert_eq!((a.status, a.code.as_str()), (202, "IN_PROGRESS"), "{told}");
+        }
+        lane.ticks(3).await;
+        let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+        say(&lane, &format!("{told}, three rounds later"), Some(&a)).await;
+        assert!(a.done(), "{told}: {a:?}");
+        let a = ask(&mut lane, "Z_REPORT", "z-1", gateway::NO_GOODS).await;
+        say(&lane, &format!("{told}, the shift's Z"), Some(&a)).await;
+        assert!(a.done(), "{told}: {a:?}");
+    }
 
     // READ-2 / READ-12: the document in manual reconciliation; the Z; a start; one more.
     for sale_after in [false, true] {
