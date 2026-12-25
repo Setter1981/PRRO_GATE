@@ -478,6 +478,15 @@ silently erode, and survivors do not accumulate.
    whether the feature adds a surface the diff-gate reaches (`--in-diff` sees
    changed lines; an integration-only path may also need a scenario/fuzzer test).
 
+5. **A repeat round is short when nothing could have got weaker.** A repeat round of a pull
+   request carries over the legs that passed in its previous round when the round's key is the
+   same (the mutants, the gate's own files, the commit of `main` it is merged into) and only docs,
+   accepted survivors added, or lines added under `rust/<crate>/tests/` changed since
+   (`scripts/mutation/carry_over.py`; any doubt is a full round, and the `mutation plan` summary
+   names the reason). So fix a survivor with an added test in an existing file under `tests/`, not
+   in `src`, and do not merge other pull requests between the rounds. The label `mutation-full`
+   (set before the push) or `[mutation-full]` in the head commit's message forces a full round.
+
 The full whole-workspace baseline is refreshed rarely, on a rented box
 (`scripts/mutation/bootstrap-vm.sh` → `run.sh full`); the per-PR gate is the
 cheap incremental `run.sh diff`.
