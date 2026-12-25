@@ -622,12 +622,13 @@ async fn the_hold_ends_where_the_month_limit_stops_the_sales() {
     rig.ledger_is_clean().await;
 }
 
-/// The codes: six, one for the session's BEGIN, one kept for the shift's Z.
+/// The codes: six, one for the session's BEGIN, one kept for the shift's Z and one for the BEGIN
+/// of a next session (bd `PRRO_GATE-03el`) — three sales.
 #[tokio::test]
 async fn the_hold_ends_when_the_codes_run_out() {
     let rig = rig().await;
     rig.go_offline(Entry::AdminPage, 100 * H).await.unwrap();
-    for _ in 0..3 {
+    for _ in 0..2 {
         rig.sell_offline().await;
     }
     assert!(!rig.asks().await, "one more sale can be issued");
@@ -636,7 +637,7 @@ async fn the_hold_ends_when_the_codes_run_out() {
     assert_eq!(code, "OFFLINE_CODE_RESERVE_HELD");
     assert!(rig.asks().await);
     assert_eq!(rig.removed().await, because(code));
-    rig.deliver(4).await;
+    rig.deliver(3).await;
     rig.ledger_is_clean().await;
 }
 
