@@ -1317,9 +1317,7 @@ fn signed_cash_kop(doc_type: crate::db::models::enums::DocType, payload_json: &s
                 .into_iter()
                 .flatten()
                 .filter(|leg| leg["type_code"] == "0")
-                .map(|leg| {
-                    leg["sum_kop"].as_i64().unwrap_or(0) - leg["rm"].as_i64().unwrap_or(0)
-                })
+                .map(|leg| leg["sum_kop"].as_i64().unwrap_or(0) - leg["rm"].as_i64().unwrap_or(0))
                 .sum()
         }
         _ => crate::services::cash_ledger::z_contribution_kop(doc_type, payload_json).unwrap_or(0),

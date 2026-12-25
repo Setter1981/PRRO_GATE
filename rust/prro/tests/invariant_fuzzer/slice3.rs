@@ -1015,12 +1015,7 @@ pub async fn z_over_rows(ctx: &FuzzCtx) -> ZOverRows {
 /// A step that minted an offline Z the gate let through over `goes_over`
 /// ([`S3Model::offline_z_goes_over`]) wrote exactly one row, naming that Z and those documents;
 /// any other step — a later guard may still refuse such a Z — wrote none.
-pub async fn check_z_over_rows(
-    ctx: &FuzzCtx,
-    goes_over: &[i64],
-    before: &ZOverRows,
-    label: &str,
-) {
+pub async fn check_z_over_rows(ctx: &FuzzCtx, goes_over: &[i64], before: &ZOverRows, label: &str) {
     let (latest_z, rows) = z_over_rows(ctx).await;
     let mut expected = before.1.clone();
     if let Some(z) = latest_z.filter(|z| !goes_over.is_empty() && Some(z) != before.0.as_ref()) {

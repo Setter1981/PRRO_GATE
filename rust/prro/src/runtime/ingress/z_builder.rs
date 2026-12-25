@@ -211,8 +211,7 @@ pub async fn z_gate(
     }
     let mut over_unconfirmed = Vec::with_capacity(blocking.len());
     for (document_id, state) in &blocking {
-        let facts =
-            fiscal_documents::local_number_and_fiscal_numbers(pool, *document_id).await?;
+        let facts = fiscal_documents::local_number_and_fiscal_numbers(pool, *document_id).await?;
         let Some((lnd, offline_fiscal_no, server_fiscal_no)) = facts else {
             return Ok(ZGate::Pending { blocking });
         };
