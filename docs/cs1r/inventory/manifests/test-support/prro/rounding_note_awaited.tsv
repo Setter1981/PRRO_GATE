@@ -1,0 +1,4 @@
+test-support	prro	prro::rounding_note_awaited	a_client_that_hung_up_leaves_the_receipt_and_the_note	false
+test-support	prro	prro::rounding_note_awaited	a_held_receipt_is_noted_when_it_is_answered	false
+test-support	prro	prro::rounding_note_awaited	a_repeat_writes_no_second_note	false
+test-support	prro	prro::rounding_note_awaited	the_note_is_on_record_when_the_answer_is_returned	false
