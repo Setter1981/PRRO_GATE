@@ -23,6 +23,8 @@
 #                   cost is (mutants x whole suite); one job cannot fit it in a CI time
 #                   budget, n parallel legs can. Every leg applies the same baseline ratchet,
 #                   and the CI check that is REQUIRED passes only if ALL legs passed.
+#   MUTATION_PLAN_DIR  (mode `plan`) an absolute folder to leave the diff, the mutant list and
+#                   the tool's version in — what the CI round's key is made of (carry_over.py).
 #
 # Exit non-zero if there are NEW survivors vs the baseline (usable as a gate).
 # cargo-mutants inherits rust/.cargo/mutants.toml (--features test-support + nextest).
@@ -201,8 +203,23 @@ case "$MODE" in
     # larger legs — every leg still partitions whatever it enumerates itself by k/n, so no
     # mutant can fall between legs because this number was wrong.
     if [ "$MODE" = plan ]; then
-      PLAN_N="$(cargo mutants --list --in-diff /tmp/mutation.diff 2>/dev/null | grep -c . || true)"
+      PLAN_LIST="$(mktemp)"
+      PLAN_LISTED=1
+      cargo mutants --list --in-diff /tmp/mutation.diff > "$PLAN_LIST" 2>/dev/null || PLAN_LISTED=0
+      PLAN_N="$(grep -c . "$PLAN_LIST" || true)"
       echo "mutants=${PLAN_N:-0}"
+      # What a round's KEY is made of (scripts/mutation/carry_over.py: may a repeat round carry
+      # over the legs that passed?): the diff, the mutants in order, the tool's version. A list
+      # the tool FAILED to give is not left behind, nor half of the three — no key then, so a
+      # full round, and never a failed plan.
+      if [ -n "${MUTATION_PLAN_DIR:-}" ] && [ "$PLAN_LISTED" = 1 ]; then
+        { mkdir -p "$MUTATION_PLAN_DIR" \
+            && cp /tmp/mutation.diff "$MUTATION_PLAN_DIR/diff" \
+            && cp "$PLAN_LIST" "$MUTATION_PLAN_DIR/mutants" \
+            && cargo mutants --version > "$MUTATION_PLAN_DIR/version" 2>/dev/null; } \
+          || rm -rf "$MUTATION_PLAN_DIR/diff" "$MUTATION_PLAN_DIR/mutants" "$MUTATION_PLAN_DIR/version"
+      fi
+      rm -f "$PLAN_LIST"
       exit 0
     fi
 
