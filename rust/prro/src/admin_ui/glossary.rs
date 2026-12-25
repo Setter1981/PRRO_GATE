@@ -40,6 +40,17 @@ pub fn node_mode(mode: &str) -> Option<(&'static str, Tone)> {
     })
 }
 
+/// A requisite of the header, by the name its field has on the pages.
+pub fn header_field(field: crate::services::register_header::HeaderField) -> &'static str {
+    use crate::services::register_header::HeaderField as F;
+    match field {
+        F::OrgName => "Назва підприємства",
+        F::PointName => "Назва точки",
+        F::Address => "Адреса",
+        F::TaxNumber => "Податковий номер",
+    }
+}
+
 /// `node_state.shift_state` (wire string of `ShiftState`) — shown after the label "Зміна".
 pub fn shift_state(state: &str) -> Option<(&'static str, Tone)> {
     Some(match state {
@@ -108,6 +119,11 @@ pub fn attention(code: &str) -> Option<&'static str> {
         }
         "TAX_ANSWER_BEHIND" => "ДПС відповідає із запізненням: документ чекає підтвердження.",
         "DOCUMENT_NOT_CONFIRMED" => "ДПС не підтвердила документ: потрібна перевірка.",
+        "HEADER_INCOMPLETE" => {
+            "У шапці чеків і звітів каси бракує обов'язкового реквізиту: назви підприємства, \
+             назви точки, адреси або податкового номера. Каса працює, але документи друкуються \
+             без нього — заповніть його в налаштуваннях каси, розділ «Шапка чека»."
+        }
         _ => return None,
     })
 }
@@ -193,6 +209,8 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "ADMIN_UI_CONSOLE_COMMAND" => "команда з каси-консолі",
         "ADMIN_FN_SCHEDULED_Z_SET" => "змінено Z-звіт за розкладом",
         "ADMIN_FN_CASH_CARRY_SET" => "змінено залишок готівки між змінами",
+        "ADMIN_FN_CASH_ROUNDING_SET" => "змінено заокруглення готівки в касі-консолі",
+        "ADMIN_FN_HEADER_SET" => "змінено шапку чеків і звітів каси",
         // The register's permission to sell excisable goods (operator decision 2026-12-16; Law
         // № 3817-IX art. 34 — the licensees' register lists the registers' fiscal numbers,
         // art. 73 part 2 point 23 — the fine for a sale through a register not in it).
@@ -541,6 +559,7 @@ mod tests {
             "CODES_REQUEST_PENDING_CHECK",
             "TAX_ANSWER_BEHIND",
             "DOCUMENT_NOT_CONFIRMED",
+            "HEADER_INCOMPLETE",
         ] {
             assert!(attention(a).is_some(), "{a}");
         }

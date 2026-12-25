@@ -57,8 +57,8 @@ by the next start. Adding an FN to a running service is not implemented.
 
 prro admin add-fn --config prro.toml \
     --fn 4000000001 --tax-number 12345678 --fiscal-mode test \
-    [--vat-payer-inn 123456789012] [--org-name ...] [--point-name ...] [--org-address ...] \
-    [--no-offline] [--national-check] [--tsp] \
+    --org-name "..." --point-name "..." --org-address "..." \
+    [--vat-payer-inn 123456789012] [--no-offline] [--national-check] [--tsp] \
     [--min-offline-codes N] [--max-offline-codes N]
 
 prro admin add-operator --config prro.toml \
@@ -72,6 +72,9 @@ prro serve --config prro.toml
 
 - `--fn` is exactly 10 digits, `--tax-number` 8–12 digits, `--vat-payer-inn` 12 digits,
   `0 <= min-offline-codes <= max-offline-codes`. A violation is exit 64 with nothing written.
+- the business's name, the point's name and the address are printed on every receipt: an empty one
+  is refused `HEADER_FIELD_EMPTY`. `prro admin set-header` changes them later
+  (`admin-runbook.md` §6d.8).
 - `--fiscal-mode` is required and has no default: `test` and `prod` are different registers
   and must live in different databases.
 - registering the same FN twice is refused (exit 64); the first row is left as it was.

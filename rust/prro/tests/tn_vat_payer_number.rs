@@ -310,6 +310,7 @@ async fn with_a_vat_number_every_document_kind_carries_it_and_the_print_shows_it
     assert_eq!(rp.profile.vat_number.as_deref(), Some(VAT));
     let lines = printed_sale(&s).await;
     assert!(lines.contains(&format!("ПН {VAT}")), "{lines:#?}");
+    assert!(!lines.iter().any(|l| l.starts_with("ІД ")), "{lines:#?}");
 }
 
 // ── the offline-code request (T=112) ────────────────────────────────────────

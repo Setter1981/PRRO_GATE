@@ -3,12 +3,15 @@
 //! console stand: the one production write path, real migrated databases, a stub tax service
 //! that accepts everything (nothing contacts a real server). All values are synthetic.
 //!
-//! (A) Cash rounding. The tax service's format has `SMB` (total before rounding) and `SMP` /
-//! `SMM` (rounded up / down, kopecks) on the cash `<M>`, and `SMIP/SMIM/SMOP/SMOM` on the Z's cash
-//! `<M>`. Today the gateway has no rounding at all: no ingress field, no setting, the converter
-//! never fills the builder's `smp`, nothing emits `SMB` / `SMM`. A cash sale is signed at the
-//! kopeck (paid above it: the excess is change, `RM`), and one paid less than its kopeck total is
-//! refused `UNDERPAYMENT_REFUSED` even when that is the total rounded to 10 kopecks.
+//! (A) Cash rounding, for a caller that says nothing about it. The tax service's format has `SMB`
+//! (total before rounding) and `SMP` / `SMM` (rounded up / down, kopecks) on the cash `<M>`, and
+//! `SMIP/SMIM/SMOP/SMOM` on the Z's cash `<M>`. A receipt is rounded only by the caller's own
+//! `cash_rounding_kopecks` (`tests/cash_rounding.rs`); every receipt of this file leaves it out,
+//! and the gateway never rounds by itself: a cash sale is signed at the kopeck (paid above it:
+//! the excess is change, `RM`), and one paid less than its kopeck total is refused
+//! `UNDERPAYMENT_REFUSED` even when that is the total rounded to 10 kopecks. A register setting
+//! under which the gateway would fill the field when the caller sends none is NOT built; it stays
+//! a possible later addition.
 //!
 //! (B) Declared total. `<E SM>` (the receipt's total as signed), the answer's
 //! `sale_total_kopecks` / `return_total_kopecks` and the printed `СУМА` are the caller's
@@ -16,9 +19,9 @@
 //! declaration must EQUAL the goods charged after their discounts (`DECLARED_TOTAL_MISMATCH`
 //! otherwise, before the inbox) — the four pins of "signed as declared" are flipped to that.
 //!
-//! Tests named `today_…` pin a behaviour the rounding slice (`fix/cash-rounding-and-total-check`)
-//! is to change. The tests without the prefix pin behaviour believed right and must stay as they
-//! are (the rounding ones: as long as the register's rounding setting is off, its default).
+//! Tests named `today_…` were written before `cash_rounding_kopecks` existed; what they pin still
+//! holds for a caller that does not send it, and is what a register setting (see (A)) would
+//! change. The tests without the prefix pin behaviour believed right and must stay as they are.
 
 mod admin_ui_common;
 mod common;
@@ -395,9 +398,9 @@ fn p_row(sm: &str, q: &str, prc: &str) -> (String, String, String) {
 
 // ═══ (A) cash rounding — goods of 99.97 ════════════════════════════════════
 
-/// To be changed by the rounding slice. A cash sale of 99.97 paid with 100.00: with the
-/// register's rounding on, the total rounds to 100.00 (`SMB=9997 SMP=3` on the cash `<M>`, nothing
-/// back). Today (no rounding, the change rule of `fix/overpayment-and-change`): 0.03 is change —
+/// A cash sale of 99.97 paid with 100.00: with `cash_rounding_kopecks: 3` the total is rounded to
+/// 100.00 (`SMB=9997 SMP=3` on the cash `<M>`, nothing back — `tests/cash_rounding.rs`). Without
+/// the field (no rounding, the change rule of `fix/overpayment-and-change`): 0.03 is change —
 /// the cash row is signed as `SM=10000 RM=3` with no `SMB` / `SMP` / `SMM`, the drawer gains
 /// 99.97, the paper shows «РЕШТА 0.03», the Z reports «Готівка» 99.97 = its turnover and carries
 /// no rounding totals.
@@ -440,9 +443,10 @@ async fn cash_99_95_for_goods_99_97_is_refused_as_an_underpayment() {
     assert_eq!(code, "UNDERPAYMENT_REFUSED");
 }
 
-/// Believed WRONG once the register rounds to 0.10, to be flipped by the fix: 99.93 rounds DOWN to
-/// 99.90, so 99.90 in cash is the full price (`SMB=9993 SMM=3`). Today it is refused before the
-/// inbox as an underpayment. (At the 0.50 step 99.93 rounds UP to 100.00 and the refusal stays.)
+/// 99.90 in cash for 99.93 is the full price only when the caller says the total was rounded
+/// (`cash_rounding_kopecks: -3` → `SMB=9993 SMM=3`, `tests/cash_rounding.rs`). Without the field
+/// it is refused before the inbox as an underpayment: the gateway does not guess a rounding. (At
+/// the 0.50 step 99.93 rounds UP to 100.00 and the refusal stays.)
 #[tokio::test]
 async fn today_cash_99_90_for_goods_99_93_is_refused_as_an_underpayment() {
     let (s, r) = opened().await;
@@ -450,8 +454,8 @@ async fn today_cash_99_90_for_goods_99_93_is_refused_as_an_underpayment() {
     assert_eq!(code, "UNDERPAYMENT_REFUSED");
 }
 
-/// Believed RIGHT while the register's rounding is off (the default) — must survive the fix: an
-/// exact cash payment of 99.97 is signed at the kopeck, nothing rounded, nothing back.
+/// Believed RIGHT without a rounding from the caller: an exact cash payment of 99.97 is signed at
+/// the kopeck, nothing rounded, nothing back.
 #[tokio::test]
 async fn rounding_off_exact_cash_99_97_is_signed_as_is() {
     let (s, r) = opened().await;

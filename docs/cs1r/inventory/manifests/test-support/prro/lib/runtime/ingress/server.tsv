@@ -10,4 +10,5 @@ test-support	prro	prro	runtime::ingress::server::tests::status_no_node_state_is_
 test-support	prro	prro	runtime::ingress::server::tests::status_reflects_node_state	false
 test-support	prro	prro	runtime::ingress::server::tests::status_surfaces_active_offline_session	false
 test-support	prro	prro	runtime::ingress::server::tests::status_surfaces_last_server_fiscal_no	false
+test-support	prro	prro	runtime::ingress::server::tests::the_accepted_sources_are_the_configured_list	false
 test-support	prro	prro	runtime::ingress::server::tests::unknown_source_is_404	false

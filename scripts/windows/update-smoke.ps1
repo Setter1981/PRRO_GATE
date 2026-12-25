@@ -325,7 +325,7 @@ try {
 
     $r = Invoke-Prro @('migrate', '--config', 'prro.toml')
     Check 'migrate exits 0' ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
-    $r = Invoke-Prro @('admin', 'add-fn', '--config', 'prro.toml', '--fn', $FiscalNumber, '--tax-number', '12345678', '--fiscal-mode', 'test')
+    $r = Invoke-Prro @('admin', 'add-fn', '--config', 'prro.toml', '--fn', $FiscalNumber, '--tax-number', '12345678', '--fiscal-mode', 'test', '--org-name', 'Smoke', '--point-name', 'Till-1', '--org-address', 'Nowhere')
     Check 'admin add-fn exits 0' ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
 
     # --- start the old version --------------------------------------------------------------

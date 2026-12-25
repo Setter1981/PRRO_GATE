@@ -159,6 +159,12 @@ async fn migrate_then_add_fn_registers_the_register_as_typed() {
         "12345678",
         "--fiscal-mode",
         "test",
+        "--org-name",
+        "ТОВ Тест",
+        "--point-name",
+        "Магазин 1",
+        "--org-address",
+        "м. Київ",
         "--no-offline",
         "--national-check",
     ]);
@@ -181,6 +187,12 @@ async fn migrate_then_add_fn_registers_the_register_as_typed() {
         "87654321",
         "--fiscal-mode",
         "prod",
+        "--org-name",
+        "ТОВ Тест",
+        "--point-name",
+        "Магазин 1",
+        "--org-address",
+        "м. Київ",
     ]);
     assert_eq!(again.status.code(), Some(64), "stderr: {}", stderr(&again));
     assert!(
@@ -253,6 +265,12 @@ async fn add_fn_refusals_carry_their_exit_codes_and_write_nothing() {
         "12345678",
         "--fiscal-mode",
         "test",
+        "--org-name",
+        "ТОВ Тест",
+        "--point-name",
+        "Магазин 1",
+        "--org-address",
+        "м. Київ",
     ]);
     assert_eq!(
         bad_fn.status.code(),
@@ -321,6 +339,12 @@ async fn add_operator_refuses_a_key_it_cannot_open_and_registers_nothing() {
         "12345678",
         "--fiscal-mode",
         "test",
+        "--org-name",
+        "ТОВ Тест",
+        "--point-name",
+        "Магазин 1",
+        "--org-address",
+        "м. Київ",
     ])
     .status
     .success());

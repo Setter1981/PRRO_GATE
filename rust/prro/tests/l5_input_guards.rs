@@ -294,7 +294,8 @@ async fn g4_underpayment_refused_pre_inbox() {
             err,
             ConvertError::UnderpaymentRefused {
                 goods_kop: 1000,
-                paid_kop: 900
+                paid_kop: 900,
+                ..
             }
         ),
         "expected UnderpaymentRefused(1000, 900), got: {err:?}"

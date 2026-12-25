@@ -4151,6 +4151,7 @@ async fn live_recover_close_open_shift() {
             sum_in: z_sum_kop,
             sum_out: 0,
             type_code: "0".into(), // "0" = cash
+            ..Default::default()
         }],
         service_sums: Vec::new(),
         // run-3 minted exactly one SELL and zero returns in this shift.

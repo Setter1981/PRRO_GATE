@@ -524,8 +524,9 @@ try {
     }
     $addFn = @(Get-Calls $run '\badd-fn\b')
     Check 'add-fn: test mode, tax number from WebCheck, offline codes from WebCheck' ($addFn.Count -ge 1 -and $addFn[-1] -match '--fn 4000000101 --tax-number 1234567890 --fiscal-mode test --min-offline-codes 50 --max-offline-codes 500')
+    Check 'add-fn: every call names the header (the gateway adds no register without one)' (@($addFn | Where-Object { $_ -match '--org-name "[^"]+" --point-name \S+ --org-address "[^"]+"' }).Count -eq $addFn.Count) ($addFn -join ' | ')
     $imports = @(Get-ImportCalls $run)
-    $real = @($imports | Where-Object { $_ -notmatch '--dry-run' })
+    $real =@($imports | Where-Object { $_ -notmatch '--dry-run' })
     Check 'the real import: exactly once, the chosen register only' ($real.Count -eq 1 -and $real[0] -match '--config prro.toml --fn 4000000101 ' -and $real[0] -match '--webcheck-fn 4000000001\b') ($imports -join ' | ')
     Check 'the dry run before it: exactly once' (@($imports | Where-Object { $_ -match '--dry-run' }).Count -eq 1)
     Check 'no call names a register that was not chosen' (@($run.calls | Where-Object { $_ -match '4000000002|4000000003' }).Count -eq 0)

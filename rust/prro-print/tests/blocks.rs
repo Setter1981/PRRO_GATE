@@ -198,6 +198,42 @@ fn rounding_to_pay_and_change() {
     assert!(has(&items(&up, &profile()), "ДО СПЛАТИ … 114.32 грн"));
 }
 
+/// ФКЧ-2 row 19: «СУМА» of a rounded return is what was handed out; the goods' total and the
+/// rounding stand above it. Rounded up or down; without a rounding there is only the total.
+#[test]
+fn a_rounded_return_totals_what_was_handed_out() {
+    let totals = |doc: &Document| -> Vec<String> {
+        let all = texts(&items(doc, &profile()));
+        let from = all.iter().position(|t| t.starts_with("ГОТІВКА")).unwrap();
+        let to = all.iter().position(|t| t.starts_with("ПДВ")).unwrap();
+        all[from..to].to_vec()
+    };
+    let mut doc = return_rounded();
+    assert_eq!(
+        totals(&doc),
+        [
+            "ГОТІВКА … 50.50 грн",
+            "ПРОМІЖНА СУМА … 50.51 грн",
+            "ЗАОКРУГЛЕННЯ … -0.01",
+            "СУМА … 50.50 грн",
+        ]
+    );
+    receipt_mut(&mut doc).rounding_kop = Some(4);
+    receipt_mut(&mut doc).payments = vec![cash(5055)];
+    assert_eq!(
+        totals(&doc),
+        [
+            "ГОТІВКА … 50.55 грн",
+            "ПРОМІЖНА СУМА … 50.51 грн",
+            "ЗАОКРУГЛЕННЯ … 0.04",
+            "СУМА … 50.55 грн",
+        ]
+    );
+    receipt_mut(&mut doc).rounding_kop = None;
+    receipt_mut(&mut doc).payments = vec![cash(5051)];
+    assert_eq!(totals(&doc), ["ГОТІВКА … 50.51 грн", "СУМА … 50.51 грн"]);
+}
+
 #[test]
 fn sale_lists_each_cashless_payment_with_its_form_and_a_return_only_the_class_total() {
     let mut doc = sale();
@@ -389,15 +425,44 @@ fn header_prints_what_exists() {
     assert!(!texts(&it).iter().any(|t| t.starts_with("ПН")));
     let full = items(&sale(), &profile());
     assert_eq!(
-        texts(&full)[..5],
+        texts(&full)[..4],
         [
             "ТОВ «ВИГАДАНА КРАМНИЦЯ»",
             "Магазин «Приклад»",
             "м. Умовне, вул. Вигадана, буд. 1",
             "ПН 123456789012",
-            "ІД 12345678",
         ]
     );
+}
+
+/// The header carries one tax number: the VAT number after `ПН` when there is one, otherwise the
+/// tax number after `ІД`; with neither, no line. On every document kind.
+#[test]
+fn the_header_carries_the_vat_number_or_the_tax_number_never_both() {
+    for (vat, tax, want) in [
+        (Some("123456789012"), "12345678", Some("ПН 123456789012")),
+        (Some("123456789012"), "  ", Some("ПН 123456789012")),
+        (None, "12345678", Some("ІД 12345678")),
+        (Some("  "), "12345678", Some("ІД 12345678")),
+        (None, "", None),
+    ] {
+        let mut p = profile();
+        p.vat_number = vat.map(Into::into);
+        p.tax_number = tax.into();
+        for (name, _, doc) in cases() {
+            let printed = texts(&items(&doc, &p));
+            let numbers: Vec<&str> = printed
+                .iter()
+                .map(String::as_str)
+                .filter(|t| t.starts_with("ПН ") || t.starts_with("ІД "))
+                .collect();
+            assert_eq!(
+                numbers,
+                want.into_iter().collect::<Vec<_>>(),
+                "{name}: ПН {vat:?}, ІД {tax:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -414,14 +479,14 @@ fn copy_mark_and_cashier_line_are_switches() {
             ..LayoutOptions::default()
         },
     );
-    assert_eq!(pos(&copy, "КОПІЯ"), pos(&copy, "ІД 12345678") + 1);
+    assert_eq!(pos(&copy, "КОПІЯ"), pos(&copy, "ПН 123456789012") + 1);
 
     let mut with_cashier = profile();
     with_cashier.show_cashier = true;
     let it = items(&sale(), &with_cashier);
     assert_eq!(
         pos(&it, "КАСИР … Тестовий Касир"),
-        pos(&it, "ІД 12345678") + 1
+        pos(&it, "ПН 123456789012") + 1
     );
     assert!(has(
         &items(&cash_advance(), &with_cashier),
@@ -474,18 +539,19 @@ fn report_blocks_follow_the_data() {
     let p = profile();
     let z = items(&z_report(), &p);
     for line in [
-        "ЧЕКІВ … 42",
+        "ЧЕКІВ ПРОДАЖУ … 42",
         "ГОТІВКА … 12345.67",
         " ГОТІВКА … 12345.67",
         "БЕЗГОТІВКОВА … 23456.78",
         " КАРТКА … 23456.78",
         "ОБІГ … 35802.45",
+        "НЕ ОБКЛАДАЄТЬСЯ ПДВ … 2100.09",
         "ПОДАТОК … 5635.83",
         "ЗАГ. СУМА … 35802.45",
         "ЗАОК. В МЕНШИЙ БІК … 0.12",
         "ЗАОК. В БІЛЬШИЙ БІК … 0.03",
         "ПОВЕРНЕНІ",
-        "ЧЕКІВ … 2",
+        "ЧЕКІВ ПОВЕРНЕННЯ … 2",
         "СЛУЖБОВЕ ВНЕСЕННЯ … 1000.00",
         "СЛУЖБОВА ВИДАЧА … 250.50",
         "ГОТІВКА У СЕЙФІ … 13095.17",
@@ -506,8 +572,11 @@ fn report_blocks_follow_the_data() {
         report.sales.rounding_up_kop = None;
     }
     let it = items(&lean, &p);
-    for absent in ["ПОВЕРНЕНІ", "ЧЕКІВ … 2", "ГОТІВКА У СЕЙФІ … 13095.17"]
-    {
+    for absent in [
+        "ПОВЕРНЕНІ",
+        "ЧЕКІВ ПОВЕРНЕННЯ … 2",
+        "ГОТІВКА У СЕЙФІ … 13095.17",
+    ] {
         assert!(!has(&it, absent), "{absent}");
     }
     assert!(!texts(&it)
@@ -532,6 +601,117 @@ fn report_blocks_follow_the_data() {
     assert!(!texts(&period).iter().any(|t| t.starts_with("СЛУЖБОВЕ")));
     assert!(has(&period, "01.12.2026 - 11.12.2026"));
     assert!(has(&period, "КІЛЬКІСТЬ ОПЕРАЦІЙ З ВИДАЧІ КОШТІВ ЕПЗ … 3"));
+}
+
+/// The printed lines of a report, spaces collapsed.
+fn printed(doc: &Document, w: Width) -> Vec<String> {
+    render_text(&items(doc, &profile()), w)
+        .iter()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// The turnover not subject to VAT stands between the last tax row and `ПОДАТОК`, in the sales
+/// and in the returns, on Z, X and the period report, on both papers — 0.00 too.
+#[test]
+fn the_turnover_not_subject_to_vat_prints_before_the_tax_total_also_when_zero() {
+    let with = |mut doc: Document, sales: i64, returns: i64| {
+        let (s, r) = match &mut doc {
+            Document::ZReport { report, .. } | Document::XReport { report, .. } => {
+                (&mut report.sales, &mut report.returns)
+            }
+            Document::PeriodReport { report, .. } => (&mut report.sales, &mut report.returns),
+            _ => panic!("not a report"),
+        };
+        s.not_subject_to_vat_kop = sales;
+        r.as_mut().expect("returns").not_subject_to_vat_kop = returns;
+        doc
+    };
+    for doc in [z_report(), x_report(), period_report()] {
+        for w in [Width::PAPER_58, Width::PAPER_80] {
+            for (sales, returns, said) in [(0, 0, ["0.00", "0.00"]), (4210, 55, ["42.10", "0.55"])]
+            {
+                let lines = printed(&with(doc.clone(), sales, returns), w);
+                let at: Vec<usize> = (0..lines.len())
+                    .filter(|&i| lines[i].starts_with("НЕ ОБКЛАДАЄТЬСЯ ПДВ"))
+                    .collect();
+                assert_eq!(at.len(), 2, "sales and returns: {lines:#?}");
+                let block = |i: usize| (&lines[i - 1][..], &lines[i][..], &lines[i + 1][..]);
+                assert_eq!(
+                    block(at[0]),
+                    (
+                        "АКЦ.ПОД. Г=5.00% 100.00",
+                        &format!("НЕ ОБКЛАДАЄТЬСЯ ПДВ {}", said[0])[..],
+                        "ПОДАТОК 5635.83"
+                    )
+                );
+                assert_eq!(
+                    block(at[1]),
+                    (
+                        "ПДВ А=20.00% 14.30",
+                        &format!("НЕ ОБКЛАДАЄТЬСЯ ПДВ {}", said[1])[..],
+                        "ПОДАТОК 14.30"
+                    )
+                );
+            }
+        }
+    }
+}
+
+/// The two counts carry their own words, each in its own section, on both papers.
+#[test]
+fn the_sale_and_the_return_counts_are_named_apart() {
+    for doc in [z_report(), x_report()] {
+        for w in [Width::PAPER_58, Width::PAPER_80] {
+            let lines = printed(&doc, w);
+            let at = |text: &str| {
+                let found: Vec<usize> = (0..lines.len()).filter(|&i| lines[i] == text).collect();
+                assert_eq!(found.len(), 1, "`{text}`: {lines:#?}");
+                found[0]
+            };
+            let returns = at("ПОВЕРНЕНІ");
+            assert!(at("ЧЕКІВ ПРОДАЖУ 42") < returns);
+            assert_eq!(at("ЧЕКІВ ПОВЕРНЕННЯ 2"), returns + 1);
+        }
+    }
+}
+
+/// The period report says the total of the returns whatever it is: with none, the heading and
+/// 0.00, nothing else of the block. A Z and an X of a shift without returns have no block.
+#[test]
+fn a_period_report_without_returns_prints_their_zero_total_a_z_and_an_x_do_not() {
+    let mut period = period_report();
+    if let Document::PeriodReport { report, .. } = &mut period {
+        report.returns = None;
+    }
+    for w in [Width::PAPER_58, Width::PAPER_80] {
+        let lines = printed(&period, w);
+        let at = lines
+            .iter()
+            .position(|l| l == "ПОВЕРНЕНІ")
+            .unwrap_or_else(|| panic!("the heading: {lines:#?}"));
+        let rule = "-".repeat(usize::from(w.chars()));
+        assert_eq!(
+            lines[at - 1..at + 3],
+            [rule.as_str(), "ПОВЕРНЕНІ", "ЗАГ. СУМА 0.00", rule.as_str()],
+            "{lines:#?}"
+        );
+        assert!(
+            lines[at + 3].starts_with("СУМА ПО ВИДАЧІ"),
+            "what follows the block: {lines:#?}"
+        );
+        // With returns there is the block once, not the zero total beside it.
+        let full = printed(&period_report(), w);
+        assert_eq!(full.iter().filter(|l| *l == "ПОВЕРНЕНІ").count(), 1);
+        assert!(full.contains(&"ЗАГ. СУМА 85.80".to_string()));
+        assert!(!full.contains(&"ЗАГ. СУМА 0.00".to_string()));
+    }
+    for mut doc in [z_report(), x_report()] {
+        if let Document::ZReport { report, .. } | Document::XReport { report, .. } = &mut doc {
+            report.returns = None;
+        }
+        assert!(!has(&items(&doc, &profile()), "ПОВЕРНЕНІ"));
+    }
 }
 
 #[test]

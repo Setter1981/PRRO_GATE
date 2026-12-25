@@ -927,6 +927,7 @@ async fn a_report_prints_a_section_and_a_tax_row_only_where_there_was_turnover()
     };
     assert_eq!(tax_rows(&x.sales), vec![("А", 6500, 1083), ("Б", 5000, 0)]);
     assert_eq!((x.sales.receipt_count, x.sales.total_kop), (Some(1), 11500));
+    assert_eq!(x.sales.not_subject_to_vat_kop, 5000, "no VAT on «Б»");
     assert_eq!(x.returns, None, "no return yet: no returns section");
     assert_eq!(x.advances, None, "no cash advance yet");
 

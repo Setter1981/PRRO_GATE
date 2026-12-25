@@ -533,7 +533,8 @@ async fn the_header_of_a_reprint_is_todays_by_the_list_and_the_document_part_doe
     .await
     .expect("shop data");
     assert_eq!(changed, 1);
-    // No path of the product changes the tax numbers or the mode after registration: by hand.
+    // By hand: no path of the product changes the mode after registration (the tax numbers —
+    // `admin_w4_z0::set_register_header_by`, `register_header_edit.rs`).
     sqlx::query(
         "UPDATE fiscal_number_config SET tax_number = '87654321', \
          vat_payer_inn = '210987654321', fiscal_mode = 'prod' WHERE fiscal_number = ?",
@@ -593,12 +594,10 @@ async fn the_header_of_a_reprint_is_todays_by_the_list_and_the_document_part_doe
         "the shop's data and two letters changed",
     );
     let sale_after = form_of(&after_forms, "SALE", false);
-    let new_lines = [
-        "ТОВ «НОВА ВИГАДАНА НАЗВА»",
-        "ПН 210987654321",
-        "ІД 87654321",
-    ];
-    for line in new_lines {
+    // The register is a VAT payer now: its header carries `ПН`, and the (also changed) tax
+    // number is on no form.
+    let new_lines = ["ТОВ «НОВА ВИГАДАНА НАЗВА»", "ПН 210987654321"];
+    for line in new_lines.into_iter().chain(["ІД 87654321"]) {
         assert!(!has(sale_after, line), "{line}: {:#?}", sale_after.lines);
     }
     for line in ["ІД 12345678", "ПДВ А=20.00%", "АКЦ.ПОД. ГА=5.00%"] {
@@ -657,6 +656,7 @@ async fn the_header_of_a_reprint_is_todays_by_the_list_and_the_document_part_doe
         for line in new_lines {
             assert!(has(form, line), "{what}: {line}: {:#?}", form.lines);
         }
+        assert!(!has(form, "ІД 87654321"), "{what}: {:#?}", form.lines);
     }
     // The period report reads today's letters (the Z's own rows under today's table).
     assert!(

@@ -11,8 +11,9 @@
 //!
 //! Field mapping is operator-locked (2026-06-05, see plan §0.4 / the
 //! `project-rs2-convert-mapping` note):
-//!   - `code` ← `article_code.to_string()`; `None` → typed error (no
-//!     line-index fallback — that substitutes the product code).
+//!   - `code` ← `article_code`: a number's decimal text, a text as it is
+//!     ([`article_code_text`]); `None` → typed error (no line-index
+//!     fallback — that substitutes the product code).
 //!   - `sum_kop` = `price_kopecks * quantity_milli / 1000` via **checked**
 //!     arithmetic; a non-/1000-divisible product is a typed error (NO
 //!     silent floor — rounding policy is deferred).
@@ -40,7 +41,7 @@
 //! [`to_canonical_fiscal_command`]: super::dto::to_canonical_fiscal_command
 
 use super::dto::{
-    canonical_json_bytes, CanonicalCommand, CanonicalPayment, CommandType, Discount,
+    canonical_json_bytes, ArticleCode, CanonicalCommand, CanonicalPayment, CommandType, Discount,
     DiscountDirection, FiscalLine, PaymentKind,
 };
 use crate::db::models::enums::DocType;
@@ -81,12 +82,30 @@ pub struct ConvertedPayload {
     pub payload_sha256_canonical: [u8; 32],
 }
 
+/// The sum a rounding refusal is about: the goods, what the receipt's other payments take of
+/// them (named only when there are any), the rounding, and what that leaves to pay in cash.
+fn rounded_cash_text(goods: &i64, other: &i64, rounding: &i64, cash: &i64) -> String {
+    if *other == 0 {
+        format!("товари {goods} коп., заокруглення {rounding} коп.: до сплати {cash} коп.")
+    } else {
+        format!(
+            "товари {goods} коп., інші оплати {other} коп., заокруглення {rounding} коп.: \
+             до сплати готівкою {cash} коп."
+        )
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ConvertError {
     /// `article_code` absent — the signer's `code` is required and we do
     /// NOT fabricate one (operator decision: no line-index fallback).
     #[error("item {item_name:?}: missing article_code (signer 'code' is required; no fallback)")]
     MissingItemCode { item_name: String },
+
+    /// A text `article_code` that cannot stand in `<P C="…">` ([`article_code_text`]).
+    /// Fail-closed pre-inbox (row-less, HTTP 422).
+    #[error("товар {item_name:?}: код товару — {reason}")]
+    ArticleCodeInvalid { item_name: String, reason: String },
 
     /// A SELL/RETURN with no goods — a fiscal receipt must have ≥1 item.
     #[error("SELL/RETURN with empty goods — a fiscal receipt must carry at least one item")]
@@ -362,16 +381,62 @@ pub enum ConvertError {
     #[error("L5 G3: payment leg #{pay_index} has a zero sum (zero-value payment is not valid)")]
     ZeroPaymentAmount { pay_index: usize },
 
-    /// **L5 G4** — a SELL whose declared payments (when present) sum to LESS than
-    /// its goods total AFTER line discounts / surcharges (an underpaid receipt).  SELL-only (a RETURN is a refund;
+    /// `cash_rounding_kopecks` beyond ±[`MAX_CASH_ROUNDING_KOP`].  Fail-closed pre-inbox
+    /// (row-less, HTTP 422), as are the other `CashRounding…` refusals.
+    #[error("заокруглення {rounding_kop} коп.: найбільше — 50 коп.")]
+    CashRoundingTooLarge { rounding_kop: i64 },
+
+    /// A rounded receipt with no cash payment: only cash is rounded.
+    #[error("заокруглення {rounding_kop} коп. без готівкової оплати")]
+    CashRoundingWithoutCash { rounding_kop: i64 },
+
+    /// Nothing is left to pay in cash, before the rounding or after it: `cash_kop` — the goods
+    /// less the receipt's other payments (`other_kop`) plus the rounding.
+    #[error(
+        "{} — має бути більше нуля",
+        rounded_cash_text(.goods_kop, .other_kop, .rounding_kop, .cash_kop)
+    )]
+    CashRoundingTotalNotPositive {
+        goods_kop: i64,
+        other_kop: i64,
+        rounding_kop: i64,
+        cash_kop: i64,
+    },
+
+    /// The rounded cash (`cash_kop`, as above) is no multiple of 10 kopecks — there is no coin
+    /// to pay it with.
+    #[error(
+        "{} — не кратно 10 коп.",
+        rounded_cash_text(.goods_kop, .other_kop, .rounding_kop, .cash_kop)
+    )]
+    CashRoundingNotTenKopecks {
+        goods_kop: i64,
+        other_kop: i64,
+        rounding_kop: i64,
+        cash_kop: i64,
+    },
+
+    /// A cash rounding on a document that is not a receipt — refused rather than dropped, like
+    /// [`Self::ReceiptAdjustmentNotSupported`].
+    #[error("заокруглення {rounding_kop} коп. — лише в чеку продажу чи повернення")]
+    CashRoundingNotSupported { rounding_kop: i64 },
+
+    /// **L5 G4** — a SELL whose declared payments (when present) sum to LESS than what is
+    /// owed: its goods total AFTER line discounts / surcharges (`goods_kop`) plus its cash
+    /// rounding (`owed_kop`) — an underpaid receipt.  SELL-only (a RETURN is a refund;
     /// underpayment semantics do not apply).  Fires only when ≥1 payment leg is
     /// present — a SELL with NO payment legs is the pre-existing "cash implied"
     /// shape convert already tolerates.  Fail-closed pre-inbox (row-less,
     /// HTTP 422); `stage_sign`'s later total cross-check is defense-in-depth.
     #[error(
-        "L5 G4: SELL paid {paid_kop} kop < goods {goods_kop} kop (underpayment) — fail-closed"
+        "L5 G4: SELL paid {paid_kop} kop < owed {owed_kop} kop (goods {goods_kop} kop) \
+         (underpayment) — fail-closed"
     )]
-    UnderpaymentRefused { goods_kop: i64, paid_kop: i64 },
+    UnderpaymentRefused {
+        goods_kop: i64,
+        owed_kop: i64,
+        paid_kop: i64,
+    },
 
     /// A SELL whose declared payments exceed what is owed by more than the change can come
     /// out of: change is given in cash only, from ONE cash-class leg (the largest). No cash
@@ -379,23 +444,30 @@ pub enum ConvertError {
     /// здачі більша, ніж сума готівкової оплати в чеку»). Fail-closed pre-inbox (row-less,
     /// HTTP 422).
     #[error(
-        "SELL paid {paid_kop} kop for goods {goods_kop} kop: change {excess_kop} kop exceeds \
-         the cash leg it would be given from ({cash_kop} kop) — fail-closed"
+        "SELL paid {paid_kop} kop, owed {owed_kop} kop (goods {goods_kop} kop): change \
+         {excess_kop} kop exceeds the cash leg it would be given from ({cash_kop} kop) — \
+         fail-closed"
     )]
     ChangeExceedsCash {
         goods_kop: i64,
+        owed_kop: i64,
         paid_kop: i64,
         excess_kop: i64,
         cash_kop: i64,
     },
 
     /// A RETURN whose declared payments (when present) differ from its goods after line
-    /// discounts / surcharges: a refund gives no change and pays back exactly what is
-    /// returned. Fail-closed pre-inbox (row-less, HTTP 422).
+    /// discounts / surcharges (`goods_kop`) plus its cash rounding (`owed_kop`): a refund gives
+    /// no change and pays back exactly what is owed. Fail-closed pre-inbox (row-less, HTTP 422).
     #[error(
-        "RETURN pays back {paid_kop} kop for goods {goods_kop} kop — must be equal, fail-closed"
+        "RETURN pays back {paid_kop} kop, owed {owed_kop} kop (goods {goods_kop} kop) — must be \
+         equal, fail-closed"
     )]
-    ReturnPaymentsMismatch { goods_kop: i64, paid_kop: i64 },
+    ReturnPaymentsMismatch {
+        goods_kop: i64,
+        owed_kop: i64,
+        paid_kop: i64,
+    },
 
     /// The receipt total the caller declares (`totals.sale_kopecks` on a SELL,
     /// `totals.return_kopecks` on a RETURN) is not exactly what its goods are charged after
@@ -440,6 +512,20 @@ pub enum ConvertError {
         name: String,
         sum_kop: i64,
         rm: i64,
+    },
+
+    /// A stored issued-receipt payment carries a rounding (`smp` / `smm`) below zero, or both.
+    /// The converter stores one of the two, positive — anything else is ledger corruption: halt
+    /// the Z like [`Self::NegativeStoredPaymentSum`].
+    #[error(
+        "stored cash rounding up {smp}, down {smm} (type_code {type_code}, name {name:?}) \
+         — ledger corruption"
+    )]
+    CorruptStoredRounding {
+        type_code: String,
+        name: String,
+        smp: i64,
+        smm: i64,
     },
 
     /// A Z-report per-payment-form turnover sum overflows i64.
@@ -596,6 +682,17 @@ struct CheckPaymentOut {
     // and the same payload hash — as before this existed.
     #[serde(skip_serializing_if = "Option::is_none")]
     rm: Option<i64>,
+    // The receipt's cash rounding, on the cash leg the change comes from: what that leg pays
+    // of the goods' total before rounding (`<M SMB>` — all of it when it is the only payment,
+    // else the total less the other payments) and what it was rounded by — down (`<M SMM>`) or up
+    // (`<M SMP>`), both unsigned.  Absent on a receipt that is not rounded: same bytes, same
+    // hash as before these existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    smb: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    smm: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    smp: Option<i64>,
 }
 
 // ─── ZReport (piece-2b) — ledger-derived shift summary ───────────────
@@ -649,6 +746,22 @@ struct ZReportPaymentOut {
     sum_in_kop: i64,
     sum_out_kop: i64,
     type_code: String,
+    /// The form's cash rounding (`<M SMIM SMIP SMOM SMOP>`): sales rounded down / up, returns
+    /// rounded down / up.  Each is OMITTED when zero, so a shift without rounding gives the same
+    /// bytes as before these existed.
+    #[serde(skip_serializing_if = "is_zero")]
+    smim: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    smip: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    smom: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    smop: i64,
+}
+
+/// `skip_serializing_if` of the rounding totals.
+fn is_zero(n: &i64) -> bool {
+    *n == 0
 }
 
 /// W4-Z2 (PR-Z1) — one aggregated `<TXS>` tax-group row in the signer JSON.
@@ -742,6 +855,11 @@ struct StoredPayment {
     /// `sum_kop − rm` — what was handed over less the change.
     #[serde(default)]
     rm: Option<i64>,
+    /// The receipt's cash rounding carried by this leg — up / down (absent when none).
+    #[serde(default)]
+    smp: Option<i64>,
+    #[serde(default)]
+    smm: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -770,16 +888,86 @@ pub fn change_kopecks_of(payload_json: &str) -> Option<u64> {
     u64::try_from(change).ok().filter(|c| *c > 0)
 }
 
+/// The cash rounding a stored receipt carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CashRounding {
+    /// Plus — up, minus — down; never 0.
+    pub rounding_kop: i64,
+    /// What was rounded: the part of the receipt the rounded cash payment pays, before rounding
+    /// (`<M SMB>`) — the goods' total when it is the only payment.
+    pub before_kop: i64,
+    /// What the whole receipt is settled for: the goods' total plus the rounding, non-cash
+    /// payments included.
+    pub to_pay_kop: i64,
+}
+
+#[derive(Deserialize)]
+struct StoredRounding {
+    #[serde(default)]
+    payments: Vec<StoredRoundingLeg>,
+}
+
+#[derive(Deserialize)]
+struct StoredRoundingLeg {
+    #[serde(default)]
+    sum_kop: i64,
+    #[serde(default)]
+    rm: Option<i64>,
+    #[serde(default)]
+    smb: Option<i64>,
+    #[serde(default)]
+    smm: Option<i64>,
+    #[serde(default)]
+    smp: Option<i64>,
+}
+
+/// The cash rounding of a converted receipt payload — what the answer to the caller and the
+/// printed receipt state.  `None` when there is none (every receipt that is not rounded, every
+/// other document, an unreadable payload), so such an answer is byte-identical to what it was
+/// before rounding existed.  Pure: it reads the stored payload only.  What the receipt is
+/// settled for is what its payments come to less the change: an accepted receipt's payments
+/// always settle exactly what is owed.
+pub fn cash_rounding_of(payload_json: &str) -> Option<CashRounding> {
+    let stored: StoredRounding = serde_json::from_str(payload_json).ok()?;
+    let (rounding_kop, before_kop) = stored.payments.iter().find_map(|leg| {
+        let rounding_kop = leg.smp.unwrap_or(0).checked_sub(leg.smm.unwrap_or(0))?;
+        (rounding_kop != 0).then_some((rounding_kop, leg.smb?))
+    })?;
+    let mut to_pay_kop = 0i64;
+    for leg in &stored.payments {
+        let settled = leg.sum_kop.checked_sub(leg.rm.unwrap_or(0))?;
+        to_pay_kop = to_pay_kop.checked_add(settled)?;
+    }
+    Some(CashRounding {
+        rounding_kop,
+        before_kop,
+        to_pay_kop,
+    })
+}
+
 /// Aggregate a shift's issued `SELL`/`RETURN` receipts into the signer's
 /// ZReport shape.  Parses each stored converted `CheckJson`'s payments,
 /// groups by `(type_code, name)` (operator decision; `BTreeMap` →
 /// deterministic payment-array order), routes a `SELL` payment's `sum_kop`
 /// to `sum_in_kop` and a `RETURN`'s to `sum_out_kop` (both positive — the
 /// DPS `<M SMI/SMO>` contract), counts the docs, and does NOT synthesize
-/// zero-valued rows.  Pure (no I/O) — unit-testable without a DB.
+/// zero-valued rows.  A receipt's cash rounding goes to the four totals of the
+/// form that carries it: a SELL's down / up to `smim` / `smip`, a RETURN's to
+/// `smom` / `smop` — the same receipts, by the same rule.
+/// Pure (no I/O) — unit-testable without a DB.
 fn aggregate_zreport(receipts: &[(DocType, String)]) -> Result<ZReportOut, ConvertError> {
-    // (type_code, name) → (sum_in_kop, sum_out_kop)
-    let mut groups: BTreeMap<(String, String), (i64, i64)> = BTreeMap::new();
+    /// What one payment form turned over in the shift.
+    #[derive(Default)]
+    struct Form {
+        sum_in_kop: i64,
+        sum_out_kop: i64,
+        smim: i64,
+        smip: i64,
+        smom: i64,
+        smop: i64,
+    }
+    // (type_code, name) → its turnover
+    let mut groups: BTreeMap<(String, String), Form> = BTreeMap::new();
     let mut sell_count: u32 = 0;
     let mut return_count: u32 = 0;
 
@@ -816,33 +1004,52 @@ fn aggregate_zreport(receipts: &[(DocType, String)]) -> Result<ZReportOut, Conve
                     rm,
                 });
             }
-            // A cash leg whose whole sum was change settles nothing — no row for it.
+            let (smp, smm) = (p.smp.unwrap_or(0), p.smm.unwrap_or(0));
+            if smp < 0 || smm < 0 || (smp > 0 && smm > 0) {
+                return Err(ConvertError::CorruptStoredRounding {
+                    type_code: p.type_code,
+                    name: p.name,
+                    smp,
+                    smm,
+                });
+            }
+            // A cash leg whose whole sum was change settles nothing — no row for it (unless it
+            // carries the receipt's rounding).
             let settled_kop = p.sum_kop - rm;
-            if settled_kop == 0 {
+            if settled_kop == 0 && smp == 0 && smm == 0 {
                 continue;
             }
             let key = (p.type_code, p.name);
-            let entry = groups.entry(key.clone()).or_insert((0, 0));
-            let target = if is_sell { &mut entry.0 } else { &mut entry.1 };
-            *target = target.checked_add(settled_kop).ok_or_else(|| {
-                ConvertError::ZReportSumOverflow {
-                    type_code: key.0.clone(),
-                    name: key.1.clone(),
-                }
-            })?;
+            let form = groups.entry(key.clone()).or_default();
+            let (sum, down, up) = if is_sell {
+                (&mut form.sum_in_kop, &mut form.smim, &mut form.smip)
+            } else {
+                (&mut form.sum_out_kop, &mut form.smom, &mut form.smop)
+            };
+            for (total, amount) in [(sum, settled_kop), (down, smm), (up, smp)] {
+                *total =
+                    total
+                        .checked_add(amount)
+                        .ok_or_else(|| ConvertError::ZReportSumOverflow {
+                            type_code: key.0.clone(),
+                            name: key.1.clone(),
+                        })?;
+            }
         }
     }
 
     let payments = groups
         .into_iter()
-        .map(
-            |((type_code, name), (sum_in_kop, sum_out_kop))| ZReportPaymentOut {
-                name,
-                sum_in_kop,
-                sum_out_kop,
-                type_code,
-            },
-        )
+        .map(|((type_code, name), form)| ZReportPaymentOut {
+            name,
+            sum_in_kop: form.sum_in_kop,
+            sum_out_kop: form.sum_out_kop,
+            type_code,
+            smim: form.smim,
+            smip: form.smip,
+            smom: form.smom,
+            smop: form.smop,
+        })
         .collect();
 
     Ok(ZReportOut {
@@ -1029,9 +1236,43 @@ fn item_sum_kop(line: &FiscalLine) -> Result<i64, ConvertError> {
     to_i64(rounded / 1000, "sum_kop")
 }
 
+/// The longest text product code accepted, characters.  The tax service's description of
+/// `<P C="…">` (`docs/dps_protocol/530962.md`) says only "String": the limit is the gateway's.
+pub const MAX_ARTICLE_CODE_CHARS: usize = 64;
+
+/// A text product code as it goes into `<P C="…">`: exactly as given — not blank, at most
+/// [`MAX_ARTICLE_CODE_CHARS`] characters, every one of them in windows-1251 (the receipt's
+/// encoding) and none a control character (it would break the document's XML).
+fn article_code_text(item_name: &str, code: &str) -> Result<String, ConvertError> {
+    let invalid = |reason: String| ConvertError::ArticleCodeInvalid {
+        item_name: item_name.to_string(),
+        reason,
+    };
+    if code.trim().is_empty() {
+        return Err(invalid("порожній".to_string()));
+    }
+    let chars = code.chars().count();
+    if chars > MAX_ARTICLE_CODE_CHARS {
+        return Err(invalid(format!(
+            "{chars} знаків, найбільше — {MAX_ARTICLE_CODE_CHARS}"
+        )));
+    }
+    if let Some(c) = code.chars().find(|c| c.is_control()) {
+        return Err(invalid(format!("керівний символ U+{:04X}", u32::from(c))));
+    }
+    if let Some(c) = crate::xml::cp1251::first_unmappable(code) {
+        return Err(invalid(format!(
+            "символу {c:?} (U+{:04X}) немає в windows-1251",
+            u32::from(c)
+        )));
+    }
+    Ok(code.to_string())
+}
+
 fn convert_item(line: &FiscalLine, dual_tax_active: bool) -> Result<CheckItemOut, ConvertError> {
-    let code = match line.article_code {
-        Some(x) => x.to_string(),
+    let code = match &line.article_code {
+        Some(ArticleCode::Number(n)) => n.to_string(),
+        Some(ArticleCode::Text(text)) => article_code_text(&line.name, text)?,
         None => {
             return Err(ConvertError::MissingItemCode {
                 item_name: line.name.clone(),
@@ -1223,6 +1464,182 @@ async fn refuse_unless_recorded(
         return Ok(());
     }
     Err(refusal)
+}
+
+/// The largest cash rounding a receipt may carry, either way, kopecks.
+pub const MAX_CASH_ROUNDING_KOP: u64 = 50;
+
+/// The cash-class leg (`type_code` "0") the change is given from — and the one that carries the
+/// receipt's rounding: the largest, the earliest on a tie.  `None`: no cash leg.
+fn largest_cash_leg(payments: &[CheckPaymentOut]) -> Option<usize> {
+    let mut largest: Option<usize> = None;
+    for (i, p) in payments.iter().enumerate() {
+        if p.type_code == "0" && largest.is_none_or(|j| p.sum_kop > payments[j].sum_kop) {
+            largest = Some(i);
+        }
+    }
+    largest
+}
+
+/// An accepted cash rounding.
+struct JudgedRounding {
+    /// What the whole receipt is settled for: the goods' total plus the rounding.
+    owed_kop: i64,
+    /// The leg that carries the rounding ([`largest_cash_leg`]).
+    carrier: usize,
+    /// The part of the receipt that leg pays, before rounding: the goods' total less every
+    /// other payment.
+    base_kop: i64,
+}
+
+/// Judge a cash rounding (`rounding_kop` ≠ 0) of a receipt whose goods are charged `goods_kop`.
+/// What is rounded is the cash the receipt is settled with, never a non-cash payment: the goods
+/// less every payment but the one that carries the rounding.  The refusals, in this order,
+/// `CASH_ROUNDING_…`: `TOO_LARGE`, `WITHOUT_CASH`, (a sale's non-cash payments above its goods:
+/// `CHANGE_EXCEEDS_CASH`), `TOTAL_NOT_POSITIVE`, `NOT_TEN_KOPECKS`.  Neither of the National
+/// Bank's two rules is enforced: a rounding by neither is issued and noted
+/// ([`cash_rounding_off_table`]).  Which legs
+/// are cash is a setting (the forms' class), so a refusal that depends on it judges a new request
+/// only ([`refuse_unless_recorded`]); a receipt with no payment at all, or with one, is refused
+/// by its own content.
+async fn refuse_cash_rounding(
+    cmd: &CanonicalCommand,
+    fiscal_number: &str,
+    main_pool: &SqlitePool,
+    payments: &[CheckPaymentOut],
+    goods_kop: i64,
+    rounding_kop: i64,
+) -> Result<JudgedRounding, ConvertError> {
+    if rounding_kop.unsigned_abs() > MAX_CASH_ROUNDING_KOP {
+        return Err(ConvertError::CashRoundingTooLarge { rounding_kop });
+    }
+    if largest_cash_leg(payments).is_none() {
+        let refusal = ConvertError::CashRoundingWithoutCash { rounding_kop };
+        if payments.is_empty() {
+            return Err(refusal);
+        }
+        refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
+    }
+    // Without a cash leg only a request already recorded comes this far (the form's class was
+    // changed since): its first leg carries the rounding, so the inbox compares it.
+    let carrier = largest_cash_leg(payments).unwrap_or(0);
+    let total_overflow = |value: i64| ConvertError::ValueOverflow {
+        value: value.unsigned_abs(),
+        context: "the rounded total",
+    };
+    let owed_kop = goods_kop
+        .checked_add(rounding_kop)
+        .ok_or_else(|| total_overflow(goods_kop))?;
+    let mut other_kop = 0i64;
+    let mut non_cash_kop = 0i64;
+    for (_, p) in payments.iter().enumerate().filter(|(i, _)| *i != carrier) {
+        other_kop = other_kop
+            .checked_add(p.sum_kop)
+            .ok_or_else(|| total_overflow(p.sum_kop))?;
+        if p.type_code != "0" {
+            non_cash_kop += p.sum_kop; // within `other_kop`
+        }
+    }
+    let base_kop = goods_kop
+        .checked_sub(other_kop)
+        .ok_or_else(|| total_overflow(other_kop))?;
+    let cash_kop = base_kop
+        .checked_add(rounding_kop)
+        .ok_or_else(|| total_overflow(base_kop))?;
+
+    // A sale's non-cash payments above the goods are refused as without a rounding: change
+    // that cannot come out of cash.
+    if cmd.command_type == CommandType::Sell && non_cash_kop > goods_kop.max(owed_kop) {
+        let carrier_kop = payments[carrier].sum_kop;
+        let paid_kop = other_kop
+            .checked_add(carrier_kop)
+            .ok_or_else(|| total_overflow(carrier_kop))?;
+        let refusal = ConvertError::ChangeExceedsCash {
+            goods_kop,
+            owed_kop,
+            paid_kop,
+            excess_kop: paid_kop - owed_kop,
+            cash_kop: carrier_kop,
+        };
+        refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
+    }
+    let refusal = if base_kop <= 0 || cash_kop <= 0 {
+        Some(ConvertError::CashRoundingTotalNotPositive {
+            goods_kop,
+            other_kop,
+            rounding_kop,
+            cash_kop,
+        })
+    } else if cash_kop % 10 != 0 {
+        Some(ConvertError::CashRoundingNotTenKopecks {
+            goods_kop,
+            other_kop,
+            rounding_kop,
+            cash_kop,
+        })
+    } else {
+        None
+    };
+    if let Some(refusal) = refusal {
+        // With several payments the sum rounded depends on which of them is cash.
+        if payments.len() == 1 {
+            return Err(refusal);
+        }
+        refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
+    }
+    Ok(JudgedRounding {
+        owed_kop,
+        carrier,
+        base_kop,
+    })
+}
+
+/// What a cash total is rounded by where there are no coins under 10 kopecks (the National Bank's
+/// resolution № 25 of 2018-03-15, point 4), by its last digit: 1-4 down, 5-9 up.
+///
+/// Both of the National Bank's rules stand here once: the note on a rounding by neither
+/// ([`cash_rounding_off_table`]) reads them, and so does the cash console, which as the caller
+/// computes the rounding of its own receipts.
+pub(crate) fn ten_rounding_kop(goods_kop: i64) -> i64 {
+    match goods_kop.rem_euclid(10) {
+        d @ 0..=4 => -d,
+        d => 10 - d,
+    }
+}
+
+/// What a cash total is rounded by where there are no 10-kopeck coins either (the same
+/// resolution, point 4-1, added by № 115, since 2025-10-01), by its last two digits: 1-24 down to
+/// 00, 25-49 up to 50, 51-74 down to 50, 75-99 up to 100.
+pub(crate) fn table_rounding_kop(goods_kop: i64) -> i64 {
+    match goods_kop.rem_euclid(100) {
+        d @ 1..=24 => -d,
+        d @ 25..=74 => 50 - d,
+        d @ 75..=99 => 100 - d,
+        _ => 0,
+    }
+}
+
+/// The note on a receipt whose stated rounding is neither rule's: the row's payload (`goods_kop`,
+/// `rounding`, `table_rounding` and `ten_rounding` — what the two would give) of
+/// `CASH_ROUNDING_OFF_TABLE`.  `None`: not rounded, rounded to 10 kopecks
+/// ([`ten_rounding_kop`]) or by the table ([`table_rounding_kop`]), or a total the table takes to
+/// zero (1-24 kopecks — a point of sale without 10-kopeck coins has to raise it to be paid at
+/// all).  `goods_kop` is what was rounded: on a receipt with other payments, the goods' total
+/// less them.  Pure; the payload is the converted one.
+pub fn cash_rounding_off_table(payload_json: &str) -> Option<serde_json::Value> {
+    let rounding = cash_rounding_of(payload_json)?;
+    let goods_kop = rounding.before_kop;
+    let table = table_rounding_kop(goods_kop);
+    let ten = ten_rounding_kop(goods_kop);
+    if [table, ten].contains(&rounding.rounding_kop) || goods_kop.checked_add(table)? == 0 {
+        return None;
+    }
+    Some(serde_json::json!({
+        "goods_kop": goods_kop,
+        "rounding": rounding.rounding_kop,
+        "table_rounding": table,
+        "ten_rounding": ten,
+    }))
 }
 
 /// The letters of the tax groups no receipt may use.  `ДБ` — excise 7.5% with no VAT —
@@ -1780,6 +2197,9 @@ async fn convert_payment(
         psnm: None,
         rrn: None,
         rm: None,
+        smb: None,
+        smm: None,
+        smp: None,
     };
     // What the bank terminal answered for this payment rides on its row to
     // DPS (`<M PA PB PC PD PE PF PSNM RRN>`).  The field correspondence is
@@ -1860,6 +2280,11 @@ pub async fn convert_to_signer_payload(
         && !matches!(cmd.command_type, CommandType::Sell | CommandType::Return)
     {
         return Err(ConvertError::ReceiptAdjustmentNotSupported);
+    }
+    // A cash rounding likewise (0 is no rounding).
+    let rounding_kop = cmd.payload.cash_rounding_kopecks.unwrap_or(0);
+    if rounding_kop != 0 && !matches!(cmd.command_type, CommandType::Sell | CommandType::Return) {
+        return Err(ConvertError::CashRoundingNotSupported { rounding_kop });
     }
     // `return_check_number` (the original-receipt link a RETURN references)
     // has no slot in the compact `<C T=>` wire dialect we ship (ORDERRETNUM is
@@ -1960,6 +2385,33 @@ pub async fn convert_to_signer_payload(
                 });
             }
 
+            // ── Cash rounding — what is owed is the goods' total plus it ──────
+            // Carried by the leg the change comes from, change or not: the part of the goods'
+            // total that leg pays, before rounding, and the kopecks it went down or up by,
+            // unsigned — so its `sum_kop − rm = smb + smp − smm`, other payments or not.
+            // Everything below compares the payments with `owed_kop`; a receipt without
+            // rounding owes its goods' total and stores none of the three.
+            let mut owed_kop = goods_kop;
+            if rounding_kop != 0 {
+                let judged = refuse_cash_rounding(
+                    cmd,
+                    fiscal_number,
+                    main_pool,
+                    &payments,
+                    goods_kop,
+                    rounding_kop,
+                )
+                .await?;
+                owed_kop = judged.owed_kop;
+                let leg = &mut payments[judged.carrier];
+                leg.smb = Some(judged.base_kop);
+                if rounding_kop > 0 {
+                    leg.smp = Some(rounding_kop);
+                } else {
+                    leg.smm = Some(-rounding_kop);
+                }
+            }
+
             // What is paid — only when ≥1 payment leg is declared: a receipt with NO
             // payment legs is the pre-existing "cash implied" shape convert tolerates.
             // Checked, like what is owed.
@@ -1975,7 +2427,7 @@ pub async fn convert_to_signer_payload(
                         }
                     })?;
                 }
-                Some((goods_kop, paid_kop))
+                Some((owed_kop, paid_kop))
             };
 
             // ── Change — a SELL paid above what is owed ────────────────────────
@@ -1987,29 +2439,17 @@ pub async fn convert_to_signer_payload(
             // as `ChangeExceedsCash` — AFTER G1 / G4 below, so their precedence is as before.
             // An exact receipt gets no `rm`: its payload bytes and hash are unchanged.
             let mut change_refusal: Option<ConvertError> = None;
-            if let (CommandType::Sell, Some((goods_kop, paid_kop))) =
+            if let (CommandType::Sell, Some((owed_kop, paid_kop))) =
                 (cmd.command_type, owed_and_paid)
             {
-                if paid_kop > goods_kop {
-                    let excess_kop = paid_kop.checked_sub(goods_kop).ok_or_else(|| {
+                if paid_kop > owed_kop {
+                    let excess_kop = paid_kop.checked_sub(owed_kop).ok_or_else(|| {
                         ConvertError::ValueOverflow {
                             value: paid_kop.unsigned_abs(),
                             context: "the change",
                         }
                     })?;
-                    let mut from: Option<usize> = None;
-                    for (i, p) in payments.iter().enumerate() {
-                        if p.type_code != "0" {
-                            continue;
-                        }
-                        let larger = match from {
-                            None => true,
-                            Some(j) => p.sum_kop > payments[j].sum_kop,
-                        };
-                        if larger {
-                            from = Some(i);
-                        }
-                    }
+                    let from = largest_cash_leg(&payments);
                     match from {
                         Some(i) if excess_kop <= payments[i].sum_kop => {
                             payments[i].rm = Some(excess_kop);
@@ -2017,6 +2457,7 @@ pub async fn convert_to_signer_payload(
                         _ => {
                             change_refusal = Some(ConvertError::ChangeExceedsCash {
                                 goods_kop,
+                                owed_kop,
                                 paid_kop,
                                 excess_kop,
                                 cash_kop: from.map_or(0, |i| payments[i].sum_kop),
@@ -2055,15 +2496,16 @@ pub async fn convert_to_signer_payload(
                 }
             }
 
-            // ── L5 G4 — UnderpaymentRefused (SELL Σpayments < Σgoods) ──────────
+            // ── L5 G4 — UnderpaymentRefused (SELL Σpayments < what is owed) ────
             // SELL-only.  `stage_sign`'s later total cross-check stays as
             // defense-in-depth (L5 adds the earlier fail-closed gate).
-            if let (CommandType::Sell, Some((goods_kop, paid_kop))) =
+            if let (CommandType::Sell, Some((owed_kop, paid_kop))) =
                 (cmd.command_type, owed_and_paid)
             {
-                if paid_kop < goods_kop {
+                if paid_kop < owed_kop {
                     return Err(ConvertError::UnderpaymentRefused {
                         goods_kop,
+                        owed_kop,
                         paid_kop,
                     });
                 }
@@ -2077,12 +2519,13 @@ pub async fn convert_to_signer_payload(
             // A refund gives no change: Σpayments ≠ owed is refused either way (below:
             // the reference program's err 13; above: it would sign Σ SM above the total
             // with no `RM`).  Only when ≥1 payment leg is declared, like G4.
-            if let (CommandType::Return, Some((goods_kop, paid_kop))) =
+            if let (CommandType::Return, Some((owed_kop, paid_kop))) =
                 (cmd.command_type, owed_and_paid)
             {
-                if paid_kop != goods_kop {
+                if paid_kop != owed_kop {
                     return Err(ConvertError::ReturnPaymentsMismatch {
                         goods_kop,
+                        owed_kop,
                         paid_kop,
                     });
                 }
@@ -2461,10 +2904,57 @@ mod tests {
             price_kopecks,
             tax_group_1: 1,
             tax_group_2: 0,
-            article_code,
+            article_code: article_code.map(ArticleCode::from),
             discount: None,
             excise_stamps: Vec::new(),
             barcode: None,
+        }
+    }
+
+    /// The National Bank's table by the last two digits of the total, at every edge of its rows
+    /// (resolution № 115): the rounded total is a whole or a half hryvnia, the nearest by it.
+    #[test]
+    fn the_table_rounds_by_the_last_two_digits() {
+        for (goods_kop, rounded_kop) in [
+            (100, 100),
+            (101, 100),
+            (124, 100),
+            (125, 150),
+            (149, 150),
+            (150, 150),
+            (151, 150),
+            (174, 150),
+            (175, 200),
+            (199, 200),
+            (24, 0),
+            (25, 50),
+        ] {
+            assert_eq!(
+                goods_kop + table_rounding_kop(goods_kop),
+                rounded_kop,
+                "{goods_kop}"
+            );
+        }
+    }
+
+    /// To 10 kopecks by the last digit of the total (resolution № 25, point 4): 1-4 down, 5-9 up.
+    #[test]
+    fn to_ten_kopecks_rounds_by_the_last_digit() {
+        for (goods_kop, rounded_kop) in [
+            (100, 100),
+            (101, 100),
+            (104, 100),
+            (105, 110),
+            (109, 110),
+            (195, 200),
+            (4, 0),
+            (5, 10),
+        ] {
+            assert_eq!(
+                goods_kop + ten_rounding_kop(goods_kop),
+                rounded_kop,
+                "{goods_kop}"
+            );
         }
     }
 

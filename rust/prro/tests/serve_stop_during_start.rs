@@ -81,6 +81,12 @@ fn stand(control: bool) -> (tempfile::TempDir, u16) {
             "12345678",
             "--fiscal-mode",
             "test",
+            "--org-name",
+            "ТОВ Тест",
+            "--point-name",
+            "Магазин 1",
+            "--org-address",
+            "м. Київ",
         ],
     );
     assert!(added.status.success(), "{added:?}");

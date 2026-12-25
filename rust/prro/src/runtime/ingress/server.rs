@@ -20,9 +20,10 @@
 //! is answered by exactly the code path it always was.
 //!
 //! **Router A** (`/v1/ingress/:source`): the front-end POSTs the
-//! [`CanonicalCommand`] JSON; `:source` (`webcheck`; `maria304` gated off until
-//! its consumer mirror is `Option<fiscal_id>` — see [`source_allowed`]) is an
-//! audit/protocol LABEL only — it does NOT participate in routing or identity.
+//! [`CanonicalCommand`] JSON; `:source` (one of the configured names, by default
+//! `webcheck`; `maria304` not listed until its consumer mirror is
+//! `Option<fiscal_id>` — see [`router_accepting`]) is a LABEL only, stored nowhere
+//! — it does NOT participate in routing or identity.
 //! The `(driver_id, fiscal_number)` are stamped EXCLUSIVELY from the listener's
 //! [`IngressState`] (via `handle_command`), never the wire — so a `:source`
 //! value cannot override which FN a receipt fiscalizes.  An unknown `:source`
@@ -61,6 +62,7 @@ use sqlx::SqlitePool;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+use crate::config::IngressCfg;
 use crate::db::models::enums::Protocol;
 use crate::db::models::ids::{DriverId, RequestId};
 use crate::db::repositories::{
@@ -114,31 +116,35 @@ pub struct IngressState {
     pub registry: Option<RegistryHandle>,
 }
 
-/// Allowed `:source` path segments (router A).  NOT identity/routing — purely
-/// an audit/protocol label; the FN + driver_id come ONLY from [`IngressState`].
-///
-/// GATED to `webcheck` only (the pilot front-end).  `maria304` is deliberately
-/// NOT accepted yet: its `maria304_driver` response mirror declares
-/// `fiscal_id: String` (required), so a (post-RS-3) `OFFLINE_LOCAL_ACK` success
-/// with `fiscal_id: null` would FAIL-decode on that consumer.  Rejecting the
-/// source now (→ 404 `UNKNOWN_SOURCE`) turns a latent post-RS-3 decode break on
-/// the critical path into an explicit boundary error.  RE-ADD `"maria304"` here
-/// once the `maria304_driver` mirror is made `Option<fiscal_id>` (RS-3
-/// obligation; see the `dto.rs` maria304-parity note).
-fn source_allowed(source: &str) -> bool {
-    matches!(source, "webcheck")
+/// Build the per-listener router: `POST /v1/ingress/:source` + body limit +
+/// state, accepting the default sources.  Exposed (not just `serve`) so it can
+/// be unit-tested via `tower::ServiceExt::oneshot` without a real socket.
+pub fn router(state: IngressState) -> Router {
+    router_accepting(state, Arc::new(IngressCfg::default()))
 }
 
-/// Build the per-listener router: `POST /v1/ingress/:source` + body limit +
-/// state.  Exposed (not just `serve`) so it can be unit-tested via
-/// `tower::ServiceExt::oneshot` without a real socket.
-pub fn router(state: IngressState) -> Router {
+/// [`router`] with the configured `:source` names (`[ingress] sources`).
+///
+/// A source is NOT identity/routing — purely a label; the FN + driver_id come
+/// ONLY from [`IngressState`], and every listed source speaks the same canonical
+/// payload.  The names are data: the core knows none but the default.
+///
+/// By default `webcheck` only (the pilot front-end).  `maria304` is deliberately
+/// not in the default list: its `maria304_driver` response mirror declares
+/// `fiscal_id: String` (required), so an `OFFLINE_LOCAL_ACK` success with
+/// `fiscal_id: null` would FAIL-decode on that consumer.  Rejecting the source
+/// (→ 404 `UNKNOWN_SOURCE`) turns that latent decode break on the critical path
+/// into an explicit boundary error.  List it only once the `maria304_driver`
+/// mirror is made `Option<fiscal_id>` (see the `dto.rs` maria304-parity note) —
+/// the same holds for any other consumer ([`IngressCfg::sources`]).
+pub fn router_accepting(state: IngressState, accepted: Arc<IngressCfg>) -> Router {
     Router::new()
         .route("/v1/ingress/:source", post(ingress_post))
         .route("/v1/status/:fn", get(status_get))
         .route("/v1/print/:fn", get(print_get))
         .route("/v1/request/:fn", get(request_get))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(Extension(accepted))
         .with_state(state)
 }
 
@@ -201,18 +207,32 @@ pub(super) fn not_provisioned(fiscal_number: &str) -> Response {
 /// router in the front's slot.
 pub struct FrontActivator {
     slot: Arc<watch::Sender<Option<Router>>>,
+    /// The `:source` names the activated router accepts; the default until [`Self::accepting`].
+    accepted: Arc<IngressCfg>,
 }
 
 impl FrontActivator {
     /// The activator of the front whose slot is `slot` (`fronts::FrontPort::activator`).
     pub(super) fn of(slot: Arc<watch::Sender<Option<Router>>>) -> Self {
-        Self { slot }
+        Self {
+            slot,
+            accepted: Arc::new(IngressCfg::default()),
+        }
     }
 
-    /// From the next request on, the front serves [`router`]`(state)`. A request already
-    /// being answered finishes with what it started with.
+    /// The router it activates accepts the sources of `cfg` (`[ingress] sources`).
+    pub fn accepting(self, cfg: &IngressCfg) -> Self {
+        Self {
+            accepted: Arc::new(cfg.clone()),
+            ..self
+        }
+    }
+
+    /// From the next request on, the front serves [`router_accepting`]`(state, …)`. A request
+    /// already being answered finishes with what it started with.
     pub fn activate(&self, state: IngressState) {
-        self.slot.send_replace(Some(router(state)));
+        self.slot
+            .send_replace(Some(router_accepting(state, Arc::clone(&self.accepted))));
     }
 
     /// Whether the front serves the real ingress router.
@@ -308,11 +328,12 @@ pub async fn serve_unprovisioned(
 /// error.
 async fn ingress_post(
     State(state): State<IngressState>,
+    Extension(accepted): Extension<Arc<IngressCfg>>,
     Path(source): Path<String>,
     uri: Uri,
     body: Bytes,
 ) -> Response {
-    if !source_allowed(&source) {
+    if !accepted.accepts(&source) {
         // review L-2: shell-level rejections are pre-fiscal (no ledger
         // effect) so they are NOT audited, but a burst (a misconfigured
         // front-end / a probe) must be operator-visible — trace it.
@@ -325,7 +346,10 @@ async fn ingress_post(
         return adapter_error(
             StatusCode::NOT_FOUND,
             "UNKNOWN_SOURCE",
-            format!("unknown ingress source {source:?} (expected webcheck)"),
+            format!(
+                "unknown ingress source {source:?} (expected {})",
+                accepted.sources.join(", ")
+            ),
         );
     }
 
@@ -1003,9 +1027,11 @@ pub async fn build_status_at(
 
     // The register's configured fiscal mode (test / prod) — read-only, so a client that must
     // never touch a production register can refuse one before its first command.
-    let fiscal_mode = fiscal_number_config::get(main_pool, fiscal_number)
+    let config = fiscal_number_config::get(main_pool, fiscal_number)
         .await
-        .map_err(read("fiscal_number_config"))?
+        .map_err(read("fiscal_number_config"))?;
+    let fiscal_mode = config
+        .as_ref()
         .map(|config| config.fiscal_mode.as_str().to_string());
 
     let last_server_fiscal_no = fiscal_documents::last_server_fiscal_no(main_pool, fiscal_number)
@@ -1047,7 +1073,7 @@ pub async fn build_status_at(
         crate::services::register_health::document_not_confirmed(main_pool, fiscal_number)
             .await
             .map_err(read("document_not_confirmed"))?;
-    let attention = crate::services::register_health::attention_with_document_not_confirmed(
+    let mut attention = crate::services::register_health::attention_with_document_not_confirmed(
         ns.mode,
         ns.shift_state,
         key_valid_to.is_some(),
@@ -1059,6 +1085,12 @@ pub async fn build_status_at(
         tax_answer_behind,
         document_not_confirmed,
     );
+    if config
+        .as_ref()
+        .is_some_and(crate::services::register_health::header_incomplete)
+    {
+        attention.push(crate::services::register_health::HEADER_INCOMPLETE);
+    }
 
     Ok(StatusResponse {
         schema_version: SCHEMA_VERSION.to_string(),
@@ -1262,6 +1294,42 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let body = body_json(resp).await;
         assert_eq!(body["error_code"], "UNKNOWN_SOURCE");
+    }
+
+    /// The accepted names are the configured list (`[ingress] sources`): a listed one reaches the
+    /// handler with the same payload, one the list leaves out — the default's included — does not.
+    #[tokio::test]
+    async fn the_accepted_sources_are_the_configured_list() {
+        let (_d, state) = fresh_state().await;
+        let app = router_accepting(
+            state,
+            Arc::new(IngressCfg {
+                sources: vec!["pos-a".to_string(), "pos_b".to_string()],
+            }),
+        );
+        for source in ["pos-a", "pos_b"] {
+            let resp = app
+                .clone()
+                .oneshot(post(
+                    &format!("/v1/ingress/{source}"),
+                    "{not json".to_string(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{source}");
+            assert_eq!(body_json(resp).await["error_code"], "MALFORMED_JSON");
+        }
+        let resp = app
+            .oneshot(post("/v1/ingress/webcheck", shift_open_json()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let body = body_json(resp).await;
+        assert_eq!(body["error_code"], "UNKNOWN_SOURCE");
+        assert_eq!(
+            body["error_message"],
+            "unknown ingress source \"webcheck\" (expected pos-a, pos_b)"
+        );
     }
 
     /// Malformed JSON is 400 with the typed envelope (no bare axum error).

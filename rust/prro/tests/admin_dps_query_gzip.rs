@@ -93,6 +93,12 @@ fn stand(dir: &Path) -> PathBuf {
             "12345678",
             "--fiscal-mode",
             "prod",
+            "--org-name",
+            "ТОВ Тест",
+            "--point-name",
+            "Магазин 1",
+            "--org-address",
+            "м. Київ",
         ],
         "",
     );

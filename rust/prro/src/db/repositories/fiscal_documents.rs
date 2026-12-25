@@ -1744,6 +1744,43 @@ pub async fn last_ack_unsigned_xml_sha256(
     Ok(row.flatten())
 }
 
+/// The states of a document whose XML may still be built with the register's CURRENT tax number
+/// (`fiscal_number_config::header_tn`, the header's `TN`), or is on its way: signed next
+/// (`PREPARED` — `stage_sign` signs nothing else), being sent, or waiting for its delivery
+/// (`OFFLINE_LOCAL_ACK` — `offline_sync::rechain` rebuilds it with the current number and must get
+/// the stored bytes). `ERROR_RETRYABLE` is NOT one of them: no path of the product signs such a
+/// document again (`mac_recovery::run_mac_recovery` would, and nothing but tests calls it).
+pub const TAX_NUMBER_IN_USE_STATES: [DocState; 5] = [
+    DocState::Prepared,
+    DocState::Signed,
+    DocState::Encrypted,
+    DocState::Sending,
+    DocState::OfflineLocalAck,
+];
+
+/// The register's first document in one of [`TAX_NUMBER_IN_USE_STATES`], if any: its id (lower
+/// hex), its local number and its state. Read inside the caller's write transaction.
+pub async fn first_using_tax_number_tx(
+    tx: &mut WriteTxConn<'_>,
+    fiscal_number: &str,
+) -> sqlx::Result<Option<(String, i64, String)>> {
+    let [a, b, c, d, e] = TAX_NUMBER_IN_USE_STATES.map(|s| s.as_str());
+    // ordering-justified: `lnd` first, then `document_id`, which is unique.
+    sqlx::query_as(
+        "SELECT lower(hex(document_id)), lnd, state FROM fiscal_documents \
+         WHERE fiscal_number = ? AND state IN (?, ?, ?, ?, ?) \
+         ORDER BY lnd ASC, document_id ASC LIMIT 1",
+    )
+    .bind(fiscal_number)
+    .bind(a)
+    .bind(b)
+    .bind(c)
+    .bind(d)
+    .bind(e)
+    .fetch_optional(&mut **tx)
+    .await
+}
+
 /// **M2-N2b / AUD-L6-1 (architect-locked) — SINGLE SOURCE OF TRUTH** for the
 /// offline-origin states that count as "issued": an offline-origin doc
 /// (`offline_fiscal_no IS NOT NULL`) that EVER reached `OFFLINE_LOCAL_ACK`

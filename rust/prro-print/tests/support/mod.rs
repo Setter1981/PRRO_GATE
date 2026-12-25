@@ -259,6 +259,23 @@ pub fn return_doc() -> Document {
     }
 }
 
+/// 50.51 of goods given back in cash: 50.50 handed out.
+pub fn return_rounded() -> Document {
+    Document::Return {
+        stamp: online("987654331"),
+        receipt: Receipt {
+            comments_above: Vec::new(),
+            lines: vec![line("Цукерки", 1000, 5051, 5051, "А")],
+            comments_below: Vec::new(),
+            payments: vec![cash(5050)],
+            total_kop: 5051,
+            taxes: vec![vat("А", "20.00", 5051, 842)],
+            rounding_kop: Some(-1),
+            change_kop: None,
+        },
+    }
+}
+
 pub fn service_in() -> Document {
     Document::ServiceIn {
         stamp: online("987654301"),
@@ -308,6 +325,7 @@ fn sales_section(count: Option<u64>) -> ReportSection {
             excise(210000, 10000),
         ],
         total_kop: 3580245,
+        not_subject_to_vat_kop: 210009,
         tax_total_kop: 563583,
         rounding_down_kop: Some(12),
         rounding_up_kop: Some(3),
@@ -324,6 +342,7 @@ fn returns_section(count: Option<u64>) -> ReportSection {
         }],
         taxes: vec![vat("А", "20.00", 8580, 1430)],
         total_kop: 8580,
+        not_subject_to_vat_kop: 0,
         tax_total_kop: 1430,
         rounding_down_kop: None,
         rounding_up_kop: None,
@@ -417,6 +436,7 @@ pub fn cases() -> Vec<(&'static str, RegisterProfile, Document)> {
         ("sale_offline", profile(), sale_offline()),
         ("sale_test", test_profile(), sale()),
         ("return", profile(), return_doc()),
+        ("return_rounded", profile(), return_rounded()),
         ("service_in", profile(), service_in()),
         ("service_out", profile(), service_out()),
         ("cash_advance", profile(), cash_advance()),

@@ -53,8 +53,16 @@
 //! build time (`xml::z_excise`); [`PeriodTax::dti`] is that same derivation (on the period
 //! report, each Z's summed).
 //!
-//! **Not stored, therefore not printed** (`None` / empty, never invented): cash rounding (the
-//! signer knows `SMP`, the converter never fills it); comments
+//! **Cash rounding** (`ЗАОКРУГЛЕННЯ`, and `ДО СПЛАТИ` on a sale) is the stored `smp` / `smm` of
+//! that same cash leg (the signed `<M SMP>` / `<M SMM>`); a sale's `СУМА` stays the total before
+//! it, a rounded return's is the sum handed out (the total before it prints as `ПРОМІЖНА СУМА`). A
+//! report prints the rounding totals of its stored payment rows (the signed Z's `SMIM` / `SMIP` /
+//! `SMOM` / `SMOP`), its sums being after rounding. No rows without rounding.
+//!
+//! **Turnover not subject to VAT** (`НЕ ОБКЛАДАЄТЬСЯ ПДВ`): derived here, for every report and
+//! from the stored rows alone, the same for a Z issued before the line existed ([`section`]).
+//!
+//! **Not stored, therefore not printed** (`None` / empty, never invented): comments
 //! above / below (the converter writes no `header_lines` / `footer_lines`); the unit of
 //! measure; the X report's number and the shift's number (the gateway numbers neither); the
 //! closing cash of a Z whose shift is not `CLOSED` yet (written at the `Closing → Closed` edge
@@ -809,8 +817,9 @@ async fn receipt_of(
         payments: check.payments.iter().map(payment_of).collect(),
         total_kop: check.total_sum,
         taxes,
-        // Not stored (module doc): the converter never fills `SMP`.
-        rounding_kop: None,
+        // The rounding the receipt was signed with (`<M SMP>` / `<M SMM>`); `total_kop` above is
+        // the total before it (`<E SM>`).
+        rounding_kop: rounding_of(&check.payments),
         // The change the converter derived for a sale paid above its total — the signed
         // `<M RM>` of its cash leg; that leg's line shows what was handed over (`<M SM>`).
         change_kop: change_of(&check.payments),
@@ -852,6 +861,16 @@ async fn line_of(item: &CheckItem, letters: &mut Letters<'_>) -> Result<Line, Pr
 fn change_of(payments: &[CheckPayment]) -> Option<i64> {
     let change: i64 = payments.iter().filter_map(|p| p.rm).sum();
     (change > 0).then_some(change)
+}
+
+/// «ЗАОКРУГЛЕННЯ»: what the receipt was rounded by — `SMP` up (plus), `SMM` down (minus);
+/// `None` when it was not.
+fn rounding_of(payments: &[CheckPayment]) -> Option<i64> {
+    let rounding: i64 = payments
+        .iter()
+        .map(|p| p.smp.unwrap_or(0) - p.smm.unwrap_or(0))
+        .sum();
+    (rounding != 0).then_some(rounding)
 }
 
 fn payment_of(p: &CheckPayment) -> Payment {
@@ -939,6 +958,14 @@ fn vat_rate(tx: i64, txpr: &str) -> TaxRate {
         10 => TaxRate::NotTaxable,
         _ => TaxRate::Percent(txpr.to_string()),
     }
+}
+
+/// Whether a report's tax row is a turnover subject to VAT: its VAT rate (`TXPR`) is not zero.
+/// Decided by the stored rate alone, never by the group's number or letter, and an excise beside
+/// it changes nothing: a rate of zero means "exempt" in the default table (`Б`, `ГБ`, `ДБ`, `Е`,
+/// `Ж`, `З`), and a business that is not a VAT payer sells in such a group.
+fn is_subject_to_vat(t: &PeriodTax) -> bool {
+    is_nonzero_rate(&t.txpr)
 }
 
 /// A rate string (`"5.00"`) that is not zero — one that is a levy ([`Levy::of_rate`]).
@@ -1115,6 +1142,13 @@ async fn sections(
 /// / `dto` — the signed Z's `DTI` / `DTO`) is not zero, under the receipt's levy name.
 /// `ПОДАТОК` = the sum of all the tax rows printed, the excise included (the layout crate's
 /// "total of the taxes").
+///
+/// `НЕ ОБКЛАДАЄТЬСЯ ПДВ` = the whole turnover less the turnover of the rows subject to VAT
+/// ([`is_subject_to_vat`]), never below zero — so a line with no tax row at all is in it. The
+/// whole turnover here is the goods' total BEFORE the cash rounding: the payments' total is
+/// after it, a tax row's turnover before it, and a shift rounded up would otherwise show the
+/// rounding as a turnover without VAT. Every value it needs is in a stored Z's own body, however
+/// old.
 async fn section(
     payments: &[PeriodPayment],
     taxes: &[PeriodTax],
@@ -1143,6 +1177,7 @@ async fn section(
     let mut lines = Vec::new();
     let mut levies = Vec::new();
     let mut tax_total_kop = 0i64;
+    let mut subject_to_vat_kop = 0i64;
     for t in taxes {
         let (turnover_kop, tax_kop, excise_kop) = match dir {
             Direction::Sales => (t.smi, t.txi, t.dti),
@@ -1150,6 +1185,11 @@ async fn section(
         };
         if turnover_kop == 0 && tax_kop == 0 {
             continue;
+        }
+        if is_subject_to_vat(t) {
+            subject_to_vat_kop = subject_to_vat_kop
+                .checked_add(turnover_kop)
+                .ok_or_else(overflow)?;
         }
         if t.tx_short_form && !matches!(t.tx, 8..=10) {
             return Err(PrintViewError::NotPrintable(
@@ -1185,14 +1225,31 @@ async fn section(
         tax_total_kop = tax_total_kop.checked_add(tax_kop).ok_or_else(overflow)?;
     }
     lines.extend(levies);
+    // The cash rounding of the direction's receipts, over the forms; no row when zero.
+    let (mut down_kop, mut up_kop) = (0i64, 0i64);
+    for p in payments {
+        let (down, up) = match dir {
+            Direction::Sales => (p.smim, p.smip),
+            Direction::Returns => (p.smom, p.smop),
+        };
+        down_kop = down_kop.checked_add(down).ok_or_else(overflow)?;
+        up_kop = up_kop.checked_add(up).ok_or_else(overflow)?;
+    }
+    let not_subject_to_vat_kop = total_kop
+        .checked_add(down_kop)
+        .and_then(|v| v.checked_sub(up_kop))
+        .and_then(|v| v.checked_sub(subject_to_vat_kop))
+        .ok_or_else(overflow)?
+        .max(0);
     Ok(ReportSection {
         receipt_count,
         payments: report_payments,
         taxes: lines,
         total_kop,
+        not_subject_to_vat_kop,
         tax_total_kop,
-        rounding_down_kop: None,
-        rounding_up_kop: None,
+        rounding_down_kop: (down_kop != 0).then_some(down_kop),
+        rounding_up_kop: (up_kop != 0).then_some(up_kop),
     })
 }
 
@@ -1584,6 +1641,7 @@ mod tests {
         sqlx::query(
             "INSERT INTO tax_groups VALUES \
              ('4000000055', 1, 'А', 0.0, 20.0, 0, 0, 1, '2026-12-01'), \
+             ('4000000055', 2, 'Б', 0.0, 0.0, 0, 0, 1, '2026-12-01'), \
              ('4000000055', 5, 'ГБ', 5.0, 0.0, 2, 0, 1, '2026-12-01'), \
              ('4000000055', 7, 'ДБ', 7.5, 0.0, 2, 0, 1, '2026-12-01'), \
              ('4000000055', 9, 'Ж', 0.0, 0.0, 0, 0, 1, '2026-12-01')",
@@ -1648,6 +1706,7 @@ mod tests {
             name: "Готівка".into(),
             sum_in_kop: sum_in,
             sum_out_kop: sum_out,
+            ..Default::default()
         }
     }
 
@@ -1931,6 +1990,7 @@ mod tests {
                 split("ПДВ ГБ=0.00%", "0.00"),
                 split("ПДВ Ж=БЕЗ ПДВ", "0.00"),
                 split("АКЦ.ПОД. ГБ=5.00%", "0.10"),
+                split("НЕ ОБКЛАДАЄТЬСЯ ПДВ", "5.00"),
                 split("ПОДАТОК", "0.10"),
             ]
         );
@@ -1943,8 +2003,131 @@ mod tests {
                 split("ОБІГ", "1.00"),
                 split("ПДВ ГБ=0.00%", "0.00"),
                 split("АКЦ.ПОД. ГБ=5.00%", "0.05"),
+                split("НЕ ОБКЛАДАЄТЬСЯ ПДВ", "1.00"),
                 split("ПОДАТОК", "0.05"),
             ]
+        );
+    }
+
+    // ── turnover not subject to VAT ─────────────────────────────────────────
+
+    /// The turnover not subject to VAT of the sales and the returns of a stored Z body.
+    async fn not_subject_to_vat(body: &str) -> (i64, Option<i64>) {
+        let pool = tax_table().await;
+        let mut letters = Letters::new(&pool, "4000000055");
+        let totals = period_report::z_totals(body).expect("the body reads");
+        let report = shift_report(&totals, None, &mut letters)
+            .await
+            .expect("the report");
+        (
+            report.sales.not_subject_to_vat_kop,
+            report.returns.map(|r| r.not_subject_to_vat_kop),
+        )
+    }
+
+    /// What is in the line and what is not, by the stored VAT rate alone: goods with a rate are
+    /// not (an excise beside it or not), goods of a zero rate are — «Б», an excise only, a
+    /// "without VAT" code, a register's own group — whatever the group's number; sales and
+    /// returns each on their own turnover. The bodies are what any stored Z holds: one issued
+    /// before the line existed gives the same figure.
+    #[tokio::test]
+    async fn the_turnover_not_subject_to_vat_leaves_out_every_group_with_a_vat_rate() {
+        for (rows, want, what) in [
+            (
+                vec![(1, "20.00", "0.00", 0, 500, 100)],
+                (0, Some(0)),
+                "VAT goods only",
+            ),
+            (
+                vec![(2, "0.00", "0.00", 0, 500, 100)],
+                (500, Some(100)),
+                "«Б» only: the whole turnover",
+            ),
+            (
+                vec![
+                    (1, "20.00", "0.00", 0, 500, 100),
+                    (2, "0.00", "0.00", 0, 70, 30),
+                ],
+                (70, Some(30)),
+                "«А» and «Б»: the part of «Б»",
+            ),
+            (
+                vec![(1, "0.00", "0.00", 0, 500, 100)],
+                (500, Some(100)),
+                "a register's own zero rate, under any number",
+            ),
+            (
+                vec![(9, "20.00", "0.00", 0, 500, 100)],
+                (0, Some(0)),
+                "a register's own rate, under any number",
+            ),
+            (
+                vec![(1, "20.00", "5.00", 2, 500, 100)],
+                (0, Some(0)),
+                "VAT and an excise on one line",
+            ),
+            (
+                vec![(5, "0.00", "5.00", 2, 500, 100)],
+                (500, Some(100)),
+                "an excise only",
+            ),
+            (
+                vec![(9, "0.00", "0.00", 0, 500, 100)],
+                (500, Some(100)),
+                "a group without VAT",
+            ),
+            (
+                vec![
+                    (1, "20.00", "5.00", 2, 1000, 40),
+                    (5, "0.00", "5.00", 2, 200, 7),
+                    (9, "0.00", "0.00", 0, 30, 0),
+                ],
+                (230, Some(7)),
+                "all of them in one shift",
+            ),
+        ] {
+            assert_eq!(not_subject_to_vat(&z_body(&rows)).await, want, "{what}");
+        }
+    }
+
+    /// A line with no tax group has no tax row in a Z: its turnover is in the payments only, and
+    /// is not subject to VAT. (The ingress demands a group and the signer refuses one the
+    /// register's table does not hold: such a body does not come from the gateway's own sales.)
+    #[tokio::test]
+    async fn a_turnover_with_no_tax_row_is_not_subject_to_vat() {
+        let mut body: serde_json::Value =
+            serde_json::from_str(&z_body(&[(1, "20.00", "0.00", 0, 500, 0)])).expect("json");
+        body["payments"][0]["sum_in_kop"] = 750.into();
+        assert_eq!(not_subject_to_vat(&body.to_string()).await, (250, None));
+        body["tax_summaries"] = serde_json::json!([]);
+        assert_eq!(not_subject_to_vat(&body.to_string()).await, (750, None));
+        // Never below zero, whatever a body says.
+        let mut less: serde_json::Value =
+            serde_json::from_str(&z_body(&[(1, "20.00", "0.00", 0, 500, 0)])).expect("json");
+        less["payments"][0]["sum_in_kop"] = 499.into();
+        assert_eq!(not_subject_to_vat(&less.to_string()).await, (0, None));
+    }
+
+    /// The cash rounding is no turnover: a shift of VAT goods rounded up (or down) shows 0.00,
+    /// and the goods without VAT their own total — on sales and on returns.
+    #[tokio::test]
+    async fn the_cash_rounding_is_not_a_turnover_without_vat() {
+        let mut body: serde_json::Value = serde_json::from_str(&z_body(&[
+            (1, "20.00", "0.00", 0, 5058, 2054),
+            (9, "0.00", "0.00", 0, 300, 103),
+        ]))
+        .expect("json");
+        let p = &mut body["payments"][0];
+        // Sales: goods 53.58, up 0.05, down 0.03. Returns: goods 21.57, up 0.01, down 0.08.
+        p["sum_in_kop"] = 5360.into();
+        p["smip"] = 5.into();
+        p["smim"] = 3.into();
+        p["sum_out_kop"] = 2150.into();
+        p["smop"] = 1.into();
+        p["smom"] = 8.into();
+        assert_eq!(
+            not_subject_to_vat(&body.to_string()).await,
+            (300, Some(103))
         );
     }
 

@@ -5,6 +5,7 @@ live-dps	prro-print	prro-print::golden	golden_offline_begin	false
 live-dps	prro-print	prro-print::golden	golden_offline_end	false
 live-dps	prro-print	prro-print::golden	golden_period_report	false
 live-dps	prro-print	prro-print::golden	golden_return	false
+live-dps	prro-print	prro-print::golden	golden_return_rounded	false
 live-dps	prro-print	prro-print::golden	golden_sale	false
 live-dps	prro-print	prro-print::golden	golden_sale_barcode	false
 live-dps	prro-print	prro-print::golden	golden_sale_full	false

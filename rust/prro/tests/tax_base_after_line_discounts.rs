@@ -510,7 +510,8 @@ async fn a_sale_is_underpaid_only_against_what_is_owed_after_the_discount() {
             err,
             ConvertError::UnderpaymentRefused {
                 goods_kop: 10_000,
-                paid_kop: 9_999
+                paid_kop: 9_999,
+                ..
             }
         ),
         "got {err:?}"
@@ -527,7 +528,8 @@ async fn a_sale_is_underpaid_only_against_what_is_owed_after_the_discount() {
             err,
             ConvertError::UnderpaymentRefused {
                 goods_kop: 14_400,
-                paid_kop: 12_000
+                paid_kop: 12_000,
+                ..
             }
         ),
         "got {err:?}"
