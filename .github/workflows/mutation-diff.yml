@@ -293,6 +293,18 @@ jobs:
     # mutants are ~190 min: two legs of #605 were cancelled at 150 with no verdict, twice. The
     # work is the same; the limit only stops cutting it off (GitHub's own limit is 360).
     timeout-minutes: 330
+    # Disk, again (2026-12-25, #659): three legs ended "cargo test failed in an unmutated tree"
+    # with "Free space left: 6 MB" — after 109 GB had been freed. A leg whose mutant the selected
+    # tests miss builds the WHOLE suite for the re-run: some 200 test binaries, each linking the
+    # crate with full debug info. `line-tables-only` is what the linux build / tests job
+    # (rust-prro.yml) has built with since bd PRRO_GATE-hpc: file:line stays in panics and
+    # backtraces — the only debug info CI reads — and the type / variable DWARF, which is most of
+    # a test binary, is not written. Both profiles: a test target links its dependencies' `dev`
+    # debug info too. At the JOB level so that it is part of the dependency cache's key (the
+    # first legs after this lands rebuild the dependencies once).
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
     strategy:
       # One leg's survivor must not hide another's: let every leg reach its verdict.
       fail-fast: false
@@ -343,6 +355,13 @@ jobs:
         # (measured on a 48-core box in bd PRRO_GATE-a0d: a third of the machine went to
         # the scheduler), and each extra worker starts from a COLD copy of the tree.
         run: scripts/mutation/run.sh diff 1
+      # What the leg left on the disk, also when it failed: the next shortage is then read off
+      # the log instead of guessed.
+      - name: Disk after the leg
+        if: always()
+        run: |
+          df -h / | tail -1
+          du -sh rust/target-mutants 2>/dev/null || true
 
   # The REQUIRED context. Always reports — out-of-scope PRs get an explicit pass here
   # instead of a skipped job — and is fail-closed about everything else.
