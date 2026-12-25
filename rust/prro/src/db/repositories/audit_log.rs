@@ -89,6 +89,25 @@ pub async fn append_tx(
     Ok(res.last_insert_rowid())
 }
 
+/// Whether the entity has a row of `event_type` — asked inside the transaction that would write the
+/// one row it may ever have.
+pub async fn exists_tx(
+    tx: &mut WriteTxConn<'_>,
+    entity_type: &str,
+    entity_id: &str,
+    event_type: &str,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM audit_log \
+         WHERE entity_type = ? AND entity_id = ? AND event_type = ?)",
+    )
+    .bind(entity_type)
+    .bind(entity_id)
+    .bind(event_type)
+    .fetch_one(&mut **tx)
+    .await
+}
+
 pub async fn list_for_entity(
     pool: &SqlitePool,
     entity_type: &str,

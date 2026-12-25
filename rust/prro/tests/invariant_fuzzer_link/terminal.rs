@@ -23,7 +23,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use super::super::read_fault::{FaultKind, ReadEvent};
+use super::super::read_fault::ReadEvent;
 use super::{documents_of, Case};
 
 pub const P12: &str = "P12 (no terminal refusal for a document the tax service took)";
@@ -123,22 +123,6 @@ pub struct Known {
 /// The known cases (see the module docs).
 pub const P12_KNOWN: &[Known] = &[
     Known {
-        id: "PRRO_GATE-dhll",
-        what: "the inline confirm of the document just sent is told an OLDER document of the \
-               register (Lag): 500 REPLAY_LEDGER_DRIFT, INLINE_CONFIRM_DRIFT, the key closed; the \
-               reads lanes' READ-1 is the same arm",
-        condition: |hit| {
-            refused_by_the_inline_confirm(hit, |e| {
-                matches!(e.kind, FaultKind::Lag(_)) && !e.said_nothing
-            })
-        },
-    },
-    Known {
-        id: "PRRO_GATE-dhll (no document)",
-        what: "the same arm, the inline confirm told \"no document of this register\"",
-        condition: |hit| refused_by_the_inline_confirm(hit, |e| e.said_nothing),
-    },
-    Known {
         id: "READ-2 / PRRO_GATE-3sjt",
         what: "answered 202 (or done), then one empty answer to the convergence's tick sent the \
                document to manual reconciliation (READ-2), and the replay answers \"terminally \
@@ -227,16 +211,6 @@ const DRIFT_500: (u16, &str) = (500, "INBOX_LEDGER_DRIFT");
 
 /// The replay's refusals of a request whose document has failed.
 const REPLAY_422: [(u16, &str); 2] = [(422, "FISCAL_REJECTED"), (422, "INBOX_REJECTED")];
-
-/// PRRO_GATE-dhll: the first answer is the refusal, and in that request the inline confirm was
-/// given a broken answer that is `told`.
-fn refused_by_the_inline_confirm(hit: &Hit, told: fn(&ReadEvent) -> bool) -> bool {
-    let first = &hit.given[0];
-    hit.at == 0
-        && first.status == Some(500)
-        && first.code == "REPLAY_LEDGER_DRIFT"
-        && (first.reads.iter()).any(|e| e.caller.starts_with("inline confirm") && told(e))
-}
 
 /// PRRO_GATE-3sjt over `finding`: the lane recorded that the finding sent THIS document to manual
 /// reconciliation, and the first answer was 202 or done.

@@ -1025,7 +1025,7 @@ impl Case {
             reissued: false,
             taken: self.w.takes,
         });
-        let ans = self.reads_after_fresh_answer(ans).await;
+        self.reads_after_fresh_answer(&ans).await;
         self.witness_after_answer(reg, command, &ans, true);
         ans
     }
@@ -2156,7 +2156,7 @@ impl Case {
                         continue;
                     }
                 }
-                if self.reads_admits_at_server(reg, &id).await {
+                if self.reads_admits_at_server(&id) {
                     continue;
                 }
                 {

@@ -475,9 +475,10 @@ async fn r8_an_aborted_sale_of_the_session_does_not_hold_the_register() {
     }
 }
 
-/// R9. The key failed at the first offline sale: the session's BEGIN is `ABORTED` (bound to the
-/// session), the sale refused — and every later one, a session's BEGIN has one identity. Nothing
-/// was issued; the link back, the session is closed here as one without documents is, no END.
+/// R9. The key fails at every offline sale: both attempts at the session's BEGIN are `ABORTED`
+/// (bound to the session), the sales refused. Nothing was issued; the link back, the session is
+/// closed here as one without documents is, no END. (With a working key the second attempt is
+/// issued: `internal_request_keys.rs`.)
 #[tokio::test]
 async fn r9_a_session_whose_begin_was_aborted_closes_without_an_end() {
     for probe_first in [false, true] {
@@ -489,9 +490,9 @@ async fn r9_a_session_whose_begin_was_aborted_closes_without_an_end() {
         g.wp = broken_key::write_path(&g).await;
         let refused = drive(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
         assert_eq!(refused.code, "OFFLINE_SESSION_BEGIN_PENDING", "{refused:?}");
-        g.wp = working;
         let refused = drive(&g, CASHIER_A, "SELL", "offline-sell-2", CASH_SALE).await;
         assert_eq!(refused.code, "OFFLINE_SESSION_BEGIN_PENDING", "{refused:?}");
+        g.wp = working;
         let pool = g.app.db();
         let of_the_session: Vec<(String, String)> = sqlx::query_as(
             "SELECT doc_type, state FROM fiscal_documents WHERE offline_session_id IS NOT NULL",
@@ -501,7 +502,7 @@ async fn r9_a_session_whose_begin_was_aborted_closes_without_an_end() {
         .unwrap();
         assert_eq!(
             of_the_session,
-            vec![("OFFLINE_SESSION_BEGIN".into(), "ABORTED".into())],
+            vec![("OFFLINE_SESSION_BEGIN".into(), "ABORTED".into()); 2],
             "fixture"
         );
         clean(pool).await;
