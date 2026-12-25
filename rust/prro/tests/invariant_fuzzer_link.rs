@@ -1495,8 +1495,9 @@ async fn codes_2_a_kill_at_a_taken_codes_request_blocks_the_register() {
         "adopt-register",
         "check-held",
         "mac-reseed",
-        "z",
+        // The sale before the Z: the register sells now, so the Z closes the shift.
         "sale",
+        "z",
     ];
     let (sale, mode, story) =
         after_a_kill_at_a_taken_codes_request(AfterTheKill::LinkUp, &acts).await;
@@ -1529,24 +1530,10 @@ async fn codes_2_a_kill_at_a_taken_codes_request_holds_the_offline_tail() {
     );
 }
 
-/// The same register's only way out, and its price: "not accepted (offline)" cancels the receipt
-/// the customer holds, the next sale is stopped for the chain, and `mac-reseed` over THAT one — an
-/// online document — gives the seed right.
-#[tokio::test]
-async fn a_kill_at_a_taken_codes_request_offline_costs_two_receipts() {
-    let acts = ["not-accepted", "sale", "mac-reseed", "sale", "sale"];
-    let (sale, mode, story) =
-        after_a_kill_at_a_taken_codes_request(AfterTheKill::OfflineSale, &acts).await;
-    assert_eq!(
-        (sale.as_str(), mode.as_str()),
-        ("ACK", "ONLINE"),
-        "\nTRACE   {story}"
-    );
-    assert!(story.contains("SELL:CANCELLED"), "\nTRACE   {story}");
-}
-
-/// CODES-2 with an online sale after it: held for the chain, and `mac-reseed` with the seed the tax
-/// service's latest check gives brings the register back (the sale itself is not registered).
+/// CODES-2 with an online sale after it, the link down at the start and back before the sale. The
+/// sale used to be held for the chain until a `mac-reseed` (and was not registered itself). Now the
+/// start marked the register, the sale's own step settles the request first, and nothing is left for
+/// the person's two buttons.
 #[tokio::test]
 async fn a_kill_at_a_taken_codes_request_then_an_online_sale_is_freed_by_mac_reseed() {
     let acts = ["retry-delivery", "mac-reseed", "sale", "sale"];
@@ -1556,6 +1543,11 @@ async fn a_kill_at_a_taken_codes_request_then_an_online_sale_is_freed_by_mac_res
         (sale.as_str(), mode.as_str()),
         ("ACK", "ONLINE"),
         "\nTRACE   {story}"
+    );
+    assert!(
+        story.contains("the lost answer settled: [\"processed by before_document\"]")
+            && story.matches("Some(Answer { status: 200, code: \"ACK\"").count() == 3,
+        "the sale after the death, and the two more\nTRACE   {story}"
     );
 }
 
@@ -1717,23 +1709,27 @@ fn codes_5_after_a_death_at_the_request_is_admitted_once_and_its_replay_is_refus
 fn codes_5_through_the_lane(fault: link::CodesFault) {
     use lane::Op;
     let down = matches!(fault, link::CodesFault::Kill { .. });
-    lane::run_case(
-        1,
-        &[
-            Op::Codes(gateway::Pool::Few),
-            Op::LinkDown(lane::Down::Refused),
-            A_SALE,
-            Op::LinkUp,
-            Op::OnCodes { fault, down },
-            Op::Ticks(6),
-            Op::LinkDown(lane::Down::HalfOpen),
-            Op::Kill { n: 1, took: false },
-            A_SALE,
-            Op::ReplayLast { reg: 0 },
-            Op::LinkUp,
-            A_SALE,
-        ],
-    );
+    let mut ops = vec![
+        Op::Codes(gateway::Pool::Few),
+        Op::LinkDown(lane::Down::Refused),
+        A_SALE,
+        Op::LinkUp,
+        Op::OnCodes { fault, down },
+        Op::Ticks(6),
+        Op::LinkDown(lane::Down::HalfOpen),
+    ];
+    if down {
+        // P4 demands a sale by then, so the lane's own kill has to be excused.
+        ops.push(Op::Ticks(10));
+    }
+    ops.extend([
+        Op::Kill { n: 1, took: false },
+        A_SALE,
+        Op::ReplayLast { reg: 0 },
+        Op::LinkUp,
+        A_SALE,
+    ]);
+    lane::run_case(1, &ops);
 }
 
 /// CODES-1. The link drops the answer of the automatic request for offline codes, and the journal
@@ -1779,7 +1775,10 @@ async fn a_codes_request_over_a_kvt1_document(doc: &str) -> (Lane, Vec<String>) 
         let z = lane.pos(0, "Z_REPORT", "z-0", NO_GOODS).await;
         said.push(format!("the Z of the shift before: {z:?}"));
     }
-    lane.link.kill_at(2, true);
+    // At the question about the document, right after its send. A sale has one call more in front:
+    // the death at the codes request is a lost answer, and the register's next document asks about
+    // it first. (The `SHIFT_OPEN` comes after a Z, whose acceptance settled it.)
+    lane.link.kill_at(if doc == "SELL" { 3 } else { 2 }, true);
     let a = lane.pos(0, doc, "killed", payload).await;
     said.push(format!("the {doc}: {a:?}"));
     said.push(describe(&lane, &fn_id).await);
@@ -1870,12 +1869,12 @@ async fn codes_3_a_codes_request_shuts_the_confirmation_of_a_kvt1_receipt() {
 }
 
 /// CODES-3 twice over (2400 cases on 52300e6a, seed 6acda9cf): the receipt resting in `KVT1` is shut
-/// behind a codes request the PC died at; the person puts the chain right (`mac-reseed`), and the one
-/// sale that would confirm the receipt also lifts the stop of the automatic request — the pool is
-/// still short, the next request is the tax service's latest check before the pass that confirms.
+/// behind a codes request the PC died at; the next sale settles that request first and is accepted
+/// (until bd `PRRO_GATE-ch3j` it was held, and a person put the chain right). It would confirm the
+/// receipt, but it also lifts the stop of the automatic request — the pool is still short, the next
+/// request is the tax service's latest check before the pass that confirms.
 /// Gives how the receipt stands after the first sale and after the second, and the story.
 async fn a_cure_sale_and_the_next_codes_request() -> (bool, bool, String) {
-    use prro::operator_actions::ActionRequest;
     let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
     let fn_id = lane.fns()[0].clone();
     open_online(&mut lane).await;
@@ -1890,7 +1889,8 @@ async fn a_cure_sale_and_the_next_codes_request() -> (bool, bool, String) {
         lane.ticks(1).await;
     }
     let mut said = vec![describe(&lane, &fn_id).await];
-    lane.link.kill_at(2, true);
+    // The question about the dead codes request, the send, the question about the sale.
+    lane.link.kill_at(3, true);
     let a = lane.pos(0, "SELL", "rests", CASH_SALE).await;
     said.push(format!(
         "a sale: {a:?} -> {}",
@@ -1907,32 +1907,6 @@ async fn a_cure_sale_and_the_next_codes_request() -> (bool, bool, String) {
         describe(&lane, &fn_id).await
     ));
     lane.link.set(LinkState::Up);
-    let a = lane.pos(0, "SELL", "held", CASH_SALE).await;
-    said.push(format!(
-        "a sale: {a:?} -> {}",
-        describe(&lane, &fn_id).await
-    ));
-    let held: Option<String> = sqlx::query_scalar(
-        "SELECT lower(hex(active_delivery_reservation_id)) FROM node_state \
-         WHERE fiscal_number = ? AND active_delivery_reservation_id IS NOT NULL",
-    )
-    .bind(&fn_id)
-    .fetch_optional(lane.db())
-    .await
-    .unwrap();
-    let seed = (lane.link.peer(&fn_id).tip())
-        .map(|t| t.iter().map(|b| format!("{b:02x}")).collect::<String>());
-    let report = lane
-        .press(ActionRequest::ResolveOperatorPending {
-            fiscal_number: fn_id.clone(),
-            reservation_id: held.unwrap_or_default(),
-            resolution: "mac-reseed".into(),
-            accepted_fiscal_number: None,
-            mac_seed: seed,
-        })
-        .await
-        .map(|p| p.report);
-    said.push(format!("mac-reseed: {report:?}"));
     let mut rests = Vec::new();
     for idem in ["first", "second"] {
         let a = lane.pos(0, "SELL", idem, CASH_SALE).await;

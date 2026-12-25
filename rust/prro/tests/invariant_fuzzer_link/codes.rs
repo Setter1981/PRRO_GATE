@@ -290,7 +290,8 @@ pub const CODES_FINDINGS: &[CodesFinding] = &[
         id: "CODES-4",
         condition: "the register's held document is online, not a shift document, and not at the \
                     server; the server's latest check is a codes request of that register whose \
-                    answer the link dropped; no resend of the document is inside its window",
+                    answer the link dropped, or at which the process died; no resend of the \
+                    document is inside its window",
         admitted: "P5 in the settle, for that register: after G4_WAIT rounds the person gives ONE \
                    truthful `not accepted` over that hold (person::REMEDIES; the receipt given up is \
                    counted). A ruling refused is red, not tried again",
@@ -319,7 +320,7 @@ pub const CODES_FINDINGS: &[CodesFinding] = &[
                        codes_5_a_kill_at_the_question_after_a_request_that_never_left_is_a_critical_row",
         note: "THE MASK GOES, both roads of it, when bd PRRO_GATE-dc34 merges. Road (2) differs only \
                in the way to the question: the gateway records a request that never left as a lost \
-               answer (offline_code_replenish.rs:1320-1360, tracked apart). What the row starts: \
+               answer (offline_code_replenish::replenish_signed_by, tracked apart). What the row starts: \
                the problem journal records its event type as OUR defect (problems::classify, the \
                default arm) with no register named (the payload carries none), and a new such \
                problem wakes the telemetry report (problems/journal.rs, tick); the maintenance \
@@ -402,7 +403,8 @@ pub struct Codes {
     rechained: BTreeMap<String, String>,
     /// CODES-3: the sales the settle made, by register.
     cure_sales: HashMap<usize, Vec<CureSale>>,
-    /// CODES-4: the hashes of the requests the server took whose answer the link dropped.
+    /// CODES-4: the hashes of the requests the server took whose answer never came back (dropped by
+    /// the link, or the process died at the request).
     answer_lost: HashSet<[u8; 32]>,
     /// CODES-5: the registers whose codes request, taken or perhaps taken, lost its answer.
     maybe_taken: HashSet<usize>,
@@ -462,9 +464,7 @@ impl Case {
             self.person.count(format!("codes request: {fate}"));
             if c.taken_unanswered() {
                 self.reach.insert(ANSWER_LOST);
-                if c.fate == Fate::Unanswered {
-                    self.codes.answer_lost.extend(c.hash);
-                }
+                self.codes.answer_lost.extend(c.hash);
             }
             if c.refused.is_none() && matches!(c.fate, Fate::Unanswered | Fate::Dropped) {
                 self.codes.maybe_taken.extend(self.reg_of(&c.fn_id));
