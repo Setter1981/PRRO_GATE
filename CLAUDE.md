@@ -271,6 +271,24 @@ or closing document as dead, an undecided one as live: a shift whose closing doc
 goes to manual reconciliation, never `CLOSED`. Online rulings made before this version carry no mark
 and stay undecided (no backfill — operator's decision 2026-12-24).
 
+**A repeat of a request over an undecided document** (bd `PRRO_GATE-3sjt` items 1–2,
+`runtime/ingress/replay.rs`): while the request's document is undecided the repeat is answered
+`202 AWAITS_OPERATOR_RULING` with the document's id — whatever the inbox row says — or, for a
+document issued offline, the answer given at `OFFLINE_LOCAL_ACK`; a ruled-out document answers
+`Failed`. The cash-register program must not ring the receipt again under a new key on that `202`.
+
+**The offline code reserve and the code request** (bd `PRRO_GATE-03el`, `ch3j`, `3ckw`). The
+close reserve of a shift that owes an offline Z is one code larger: the BEGIN of a next session
+(the link may return without a Z and drop again) — `inline::CloseReserve::need`, the ONE number
+the write path and the hold of an ordered offline are judged by. A code request commits an
+`OFFLINE_CODES_REQUEST_INTENT` row (the request's hash, the seed it was built on) BEFORE the wire;
+an intent with no outcome row is a request whose process died, and is made a lost answer
+(`OFFLINE_CODES_REQUEST_AMBIGUOUS`, `cause: process_died`,
+`offline_code_replenish::a_dead_request_is_a_lost_answer`) — from there mover 4 settles it as any
+lost answer. The automatic request asks for the codes wanted plus the codes spent on documents
+that were never delivered (`offline_sessions::codes_spent_never_delivered`), at most 2000 per
+request; a pool that cannot be filled is one Warning `OFFLINE_CODES_POOL_CANNOT_BE_FILLED`.
+
 **The gateway's own requests** — the automatic Z of a shift (`auto_z`) and the BEGIN of an offline
 session (`inline`) — have no cash program to send them again under a new key, so each is made in
 attempts (`services/write_path/internal_attempts.rs`, bd `PRRO_GATE-3sjt` items 3–4): the purpose's
