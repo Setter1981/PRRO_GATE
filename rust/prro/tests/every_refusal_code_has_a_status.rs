@@ -100,7 +100,8 @@ fn named() -> Vec<(&'static str, BTreeSet<String>)> {
 }
 
 /// Words of those lines that are no answer's code: the event names of audit rows.
-const NOT_AN_ANSWER: [&str; 4] = [
+const NOT_AN_ANSWER: [&str; 5] = [
+    "CASH_ROUNDING_OFF_TABLE",
     "SEAM_OK_WITH_FAILURE_STATE",
     "SEAM_REQUEST_ID_MISMATCH",
     "INGRESS_NEW_ROW_RELEASE_UNEXPECTED",
