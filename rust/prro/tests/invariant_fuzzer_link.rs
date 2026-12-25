@@ -749,6 +749,35 @@ fn person_5_the_next_shifts_lost_opening_stops_the_register_for_good() {
     lane::run_case(1, &after_a_shift_closed_with_no_z(&opening));
 }
 
+/// PERSON-8 (bd `PRRO_GATE-azii`), fixed with the one definition of "ruled out". It was PERSON-5 and
+/// the next morning: an online Z ruled "not accepted" was still counted as a live closing document,
+/// so after the second, offline Z was ruled out too the drain closed the shift `CLOSED` with no Z
+/// at the tax service, which held it open; a new opening lost on its way was then held for good —
+/// every resend refused `-2` "shift is already open" (`harness_link` at a random seed, 2026-12-25,
+/// cc 763d46fd3dc723df6af66d5e396f608e00981b1972c55854369ab9a2b45fd536, in the corpus). Now the
+/// shift whose closing documents are all dead goes to manual reconciliation, the opening is
+/// refused before anything is sent, and the senior cashier's Z closes the shift here and there.
+/// The name is the finding's and is kept.
+#[test]
+fn person_8_a_shift_open_over_a_shift_closed_with_no_z_is_held_for_good() {
+    use lane::Op;
+    lane::run_case(
+        1,
+        &[
+            Op::DropAt { n: 1, took: false },
+            Op::ZReport { reg: 0 },
+            TRUTHFUL_RULING,
+            Op::ZReport { reg: 0 },
+            Op::DropAt { n: 2, took: false },
+            Op::Ticks(1),
+            TRUTHFUL_RULING,
+            Op::Ticks(1),
+            Op::DropAt { n: 1, took: false },
+            Op::ShiftOpen { reg: 0 },
+        ],
+    );
+}
+
 /// A sale issued offline and printed; the drain sends it, the tax service takes it, the answer is
 /// lost and the link with it. Support rules it "not accepted", which is not true.
 fn a_printed_sale_wrongly_ruled_out(press: lane::person::Press) -> [lane::Op; 5] {
