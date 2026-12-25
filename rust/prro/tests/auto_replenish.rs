@@ -65,6 +65,7 @@ fn low() -> Facts {
         undrained: 0,
         fence_active: false,
         free_codes: 10,
+        dead_codes: 0,
         register_min: 0,
         register_max: 0,
         stopped: false,
@@ -280,6 +281,41 @@ fn a_batch_is_never_above_the_cap_and_never_at_or_below_the_minimum() {
             }
         ),
         Decision::Request { size: 51 }
+    );
+}
+
+/// The largest request brings `BATCH_CAP` less the dead codes: at the threshold or below it would
+/// be made again on every pass; one above, it is made — for the batch, the service adds the rest.
+#[test]
+fn no_request_when_the_dead_codes_leave_even_the_largest_one_at_the_minimum() {
+    let dead = |dead_codes, register_min| Facts {
+        dead_codes,
+        register_min,
+        ..low()
+    };
+    let filled = Decision::No(Why::DeadCodesFillTheRequest);
+    assert_eq!(
+        decide(&settings(), &dead(BATCH_CAP - 51, 0)),
+        Decision::Request { size: 500 }
+    );
+    assert_eq!(decide(&settings(), &dead(BATCH_CAP - 50, 0)), filled);
+    assert_eq!(decide(&settings(), &dead(BATCH_CAP + 7, 0)), filled);
+    // The register's own minimum is the threshold when it has one.
+    assert_eq!(
+        decide(&settings(), &dead(BATCH_CAP - 101, 100)),
+        Decision::Request { size: 500 }
+    );
+    assert_eq!(decide(&settings(), &dead(BATCH_CAP - 100, 100)), filled);
+    // Enough free codes: nothing is wanted, so nothing is wrong.
+    assert_eq!(
+        decide(
+            &settings(),
+            &Facts {
+                free_codes: 51,
+                ..dead(BATCH_CAP, 0)
+            }
+        ),
+        Decision::No(Why::EnoughCodes)
     );
 }
 

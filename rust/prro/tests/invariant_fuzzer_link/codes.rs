@@ -146,7 +146,7 @@ pub fn codes_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
             ops.push(Op::Ticks(2));
             ops
         }),
-        // The process dies at the request (CODES-2 when it was taken).
+        // The process dies at the request, taken or not: the start makes its intent a lost answer.
         1 => (0..regs, any::<bool>(), any::<bool>()).prop_map(|(reg, took, down)| {
             let mut ops = ask(reg, 1, CodesFault::Kill { took }, down);
             ops.extend(sell(reg, 1));
@@ -200,6 +200,7 @@ const KEPT_Z: &str = "re-chain: a kept Z delivered";
 const HELD_AGAIN: &str = "codes: a request returned codes the register already held";
 const SPENT_AGAIN: &str =
     "codes: a request returned a code the register had spent locally and not delivered";
+const DIED_AT_A_TAKEN_REQUEST: &str = "codes: the process died at a request the server took";
 
 /// Demanded as the lane's [`super::REACH`].
 pub const CODES_REACH: &[&str] = &[
@@ -220,6 +221,7 @@ pub const CODES_REACH: &[&str] = &[
     "deliver the rest refused: DELIVER_REST_NOT_AN_OFFLINE_DOCUMENT",
     HELD_AGAIN,
     SPENT_AGAIN,
+    DIED_AT_A_TAKEN_REQUEST,
 ];
 
 /// The counters of one cause: `(any, three or more, the tail accepted)`.
@@ -257,27 +259,6 @@ pub const CODES_FINDINGS: &[CodesFinding] = &[
                (admin_ui/maintenance.rs, last_critical). Nothing found that stops or blocks on it.",
     },
     CodesFinding {
-        id: "CODES-2",
-        condition: "the process died at a codes request of the register that the server took, and \
-                    the server has accepted no document of the register since",
-        admitted: "P4, P5, P6, P9 and P2's end for that register",
-        still_demanded: "P1, P2 after every step, P3, P7, P8, P10, P11; everything for the other \
-                         registers; WORKING after the remedy where there is one: an online receipt \
-                         held for the chain is ruled mac-reseed (person::REMEDIES), and from the \
-                         ruling on everything is asked of the register again",
-        reproduction: "codes_2_a_kill_at_a_taken_codes_request_blocks_the_register, \
-                       codes_2_a_kill_at_a_taken_codes_request_holds_the_offline_tail",
-        note: "The ledger holds only AUTO_REPLENISH_ATTEMPT: nothing explains the server's tip. The \
-               link up at the start: BLOCKED (TIP_GUARD_STALE_LEDGER) — no document, no ruling, no \
-               adoption, and nothing the product offers brings it back. The link down, then an \
-               offline receipt: the session's BEGIN is held for the chain and mac-reseed is not \
-               defined for an offline document; the only way out cancels the customer's receipt \
-               and gives up the next sale too. The request's hash is known before the call \
-               (offline_code_replenish::replenish_signed_by builds the XML, then sends), so a row \
-               written before the send could carry it. `prro admin request-offline-codes` calls the \
-               same function and has the same hole, without even the AUTO_REPLENISH_ATTEMPT row.",
-    },
-    CodesFinding {
         id: "CODES-3",
         condition: "the register has online documents in KVT1 that the server holds, the server's \
                     latest check is a codes request (so it took no document since), and nothing else \
@@ -309,7 +290,8 @@ pub const CODES_FINDINGS: &[CodesFinding] = &[
         id: "CODES-4",
         condition: "the register's held document is online, not a shift document, and not at the \
                     server; the server's latest check is a codes request of that register whose \
-                    answer the link dropped; no resend of the document is inside its window",
+                    answer the link dropped, or at which the process died; no resend of the \
+                    document is inside its window",
         admitted: "P5 in the settle, for that register: after G4_WAIT rounds the person gives ONE \
                    truthful `not accepted` over that hold (person::REMEDIES; the receipt given up is \
                    counted). A ruling refused is red, not tried again",
@@ -329,8 +311,9 @@ pub const CODES_FINDINGS: &[CodesFinding] = &[
         condition: "the lane's own kill fired while the POS request ran; the link's log shows that \
                     the killed call was that register's latest-check question and that the request \
                     made no send; the register had earlier made a codes request that got no answer, \
-                    by either road: (1) the link lost the answer, the server took the request or may \
-                    have taken it; (2) the request never left, its connection could not be opened",
+                    by either road: (1) the link lost the answer, or the process died at the \
+                    request, the server took it or may have taken it; (2) the request never left, \
+                    its connection could not be opened",
         admitted: "P6: ONE INBOX_REAPER_NO_DOC_TERMINALISED row, of that request, doc_state null",
         still_demanded: "P6 for a second such row and for any other request's; every replay of the \
                          key answers 422 INBOX_REJECTED; the next request is judged as any",
@@ -338,7 +321,7 @@ pub const CODES_FINDINGS: &[CodesFinding] = &[
                        codes_5_a_kill_at_the_question_after_a_request_that_never_left_is_a_critical_row",
         note: "THE MASK GOES, both roads of it, when bd PRRO_GATE-dc34 merges. Road (2) differs only \
                in the way to the question: the gateway records a request that never left as a lost \
-               answer (offline_code_replenish.rs:1320-1360, tracked apart). What the row starts: \
+               answer (offline_code_replenish::replenish_signed_by, tracked apart). What the row starts: \
                the problem journal records its event type as OUR defect (problems::classify, the \
                default arm) with no register named (the payload carries none), and a new such \
                problem wakes the telemetry report (problems/journal.rs, tick); the maintenance \
@@ -419,13 +402,13 @@ pub struct Codes {
     mark: i64,
     /// The re-chained documents not yet seen accepted, and the cause.
     rechained: BTreeMap<String, String>,
-    /// CODES-2: the register, and how many documents the server had of it.
-    unexplained: HashMap<usize, usize>,
     /// CODES-3: the sales the settle made, by register.
     cure_sales: HashMap<usize, Vec<CureSale>>,
-    /// CODES-4: the hashes of the requests the server took whose answer the link dropped.
+    /// CODES-4: the hashes of the requests the server took whose answer never came back (dropped by
+    /// the link, or the process died at the request).
     answer_lost: HashSet<[u8; 32]>,
-    /// CODES-5: the registers whose codes request, taken or perhaps taken, lost its answer.
+    /// CODES-5: the registers whose codes request, taken or perhaps taken, lost its answer (the
+    /// same two ways).
     maybe_taken: HashSet<usize>,
     /// CODES-5, the second road: the registers whose codes request never left.
     never_left: HashSet<usize>,
@@ -470,30 +453,7 @@ impl Case {
         self.lane.registers.iter().position(|r| r.fn_id == fn_id)
     }
 
-    /// CODES-2 on register `reg` (see [`CODES_FINDINGS`]).
-    pub(super) fn tip_unexplained(&self, reg: usize) -> bool {
-        self.codes.unexplained.get(&reg).is_some_and(|had| {
-            let peer = self.lane.link.peer(&self.lane.registers[reg].fn_id);
-            peer.wire_issues().len() == *had
-        })
-    }
-
-    /// CODES-2 with a way out: an online receipt is held for the chain, and the `mac-reseed`
-    /// ruling is defined for it. (A shift document has none, an offline document has none.)
-    pub(super) async fn freed_by_a_reseed(&self, reg: usize) -> bool {
-        let hold = active_hold(self.lane.db(), &self.lane.registers[reg].fn_id).await;
-        self.tip_unexplained(reg)
-            && hold.is_some_and(|h| {
-                h.online && !is_shift_doc(&h.doc_type) && h.doc_type != "OFFLINE_SESSION_END"
-            })
-    }
-
-    /// The reseed was done: CODES-2 is over, every property is asked of the register again.
-    pub(super) fn the_tip_is_explained(&mut self, reg: usize) {
-        self.codes.unexplained.remove(&reg);
-    }
-
-    /// The step's requests for codes: the reach counters, CODES-2's registers.
+    /// The step's requests for codes: the reach counters, what CODES-4 and CODES-5 go by.
     pub(super) fn look_at_codes_calls(&mut self, calls: &[CodesCall]) {
         for c in calls {
             self.reach.insert(REQUEST_MADE);
@@ -506,11 +466,11 @@ impl Case {
             self.person.count(format!("codes request: {fate}"));
             if c.taken_unanswered() {
                 self.reach.insert(ANSWER_LOST);
-                if c.fate == Fate::Unanswered {
-                    self.codes.answer_lost.extend(c.hash);
-                }
+                self.codes.answer_lost.extend(c.hash);
             }
-            if c.refused.is_none() && matches!(c.fate, Fate::Unanswered | Fate::Dropped) {
+            if c.refused.is_none()
+                && matches!(c.fate, Fate::Unanswered | Fate::Dropped | Fate::Killed)
+            {
                 self.codes.maybe_taken.extend(self.reg_of(&c.fn_id));
             }
             if c.fate == Fate::NeverLeft {
@@ -520,11 +480,7 @@ impl Case {
                 self.reach.insert(SESSION_OPEN_REFUSAL);
             }
             if c.fate == Fate::Killed && c.taken_unanswered() {
-                let had = self.lane.link.peer(&c.fn_id).wire_issues().len();
-                if let Some(reg) = self.reg_of(&c.fn_id) {
-                    self.codes.unexplained.insert(reg, had);
-                    self.findings.insert("CODES-2");
-                }
+                self.reach.insert(DIED_AT_A_TAKEN_REQUEST);
             }
         }
     }
@@ -872,34 +828,6 @@ impl Case {
             }
         }
         left
-    }
-
-    /// The register a Critical row is about, when it is one under CODES-2.
-    pub(super) async fn rows_of_unexplained_tips(&self, rows: &[AuditRow]) -> HashSet<i64> {
-        let mut admitted = HashSet::new();
-        if self.codes.unexplained.is_empty() {
-            return admitted;
-        }
-        for (id, _, severity, payload, _) in rows {
-            if severity != "CRITICAL" {
-                continue;
-            }
-            let entity: String =
-                sqlx::query_scalar("SELECT entity_id FROM audit_log WHERE audit_id = ?")
-                    .bind(id)
-                    .fetch_one(self.lane.db())
-                    .await
-                    .unwrap();
-            let about = self
-                .lane
-                .registers
-                .iter()
-                .position(|r| r.fn_id == entity || payload.contains(&r.fn_id));
-            if about.is_some_and(|reg| self.tip_unexplained(reg)) {
-                admitted.insert(*id);
-            }
-        }
-        admitted
     }
 
     /// P4's documented refusals of a pool too short for the receipt: the three codes, each only

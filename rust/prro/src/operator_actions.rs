@@ -1158,6 +1158,16 @@ impl ActionRunner {
                     .get(fiscal_number)
                     .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
                 let _lease = self.lease(fiscal_number).await?;
+                // A code request that left without an outcome on record becomes a lost answer first
+                // (bd PRRO_GATE-ch3j): the recheck's answer may settle it, and the mark below follows
+                // the ledger, where the intent alone is not an ambiguity. Not written → refused here,
+                // nothing asked, the mark as it was.
+                crate::services::offline_sync::offline_code_replenish::a_dead_request_is_a_lost_answer(
+                    pool,
+                    fiscal_number,
+                )
+                .await
+                .map_err(|e| AdminError::Infrastructure(format!("recheck-tip: {e}")))?;
                 let rechecked = admin::recheck_tip_by(
                     pool,
                     fiscal_number,

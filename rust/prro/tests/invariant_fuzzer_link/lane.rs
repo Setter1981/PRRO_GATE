@@ -44,8 +44,9 @@
 //! - P7, P8 (a refused and a read-only action change nothing) and P9 (every stop that needs a
 //!   person has a remedy that works; the table [`person::REMEDIES`], G3 and G4 its first rows):
 //!   [`person`];
-//! - P10 (offline codes) and P11 (printed hashes), and the findings CODES-1 … -5 and REST-1, each
-//!   under its exact condition ([`codes::CODES_FINDINGS`]): [`codes`];
+//! - P10 (offline codes) and P11 (printed hashes), and the findings CODES-1, -3, -4, -5 and REST-1,
+//!   each under its exact condition ([`codes::CODES_FINDINGS`]): [`codes`] (CODES-2, a death at a
+//!   taken codes request, is fixed: bd `PRRO_GATE-ch3j`);
 //! - P12 (no terminal refusal for a document the tax service took), at the end of every case, the
 //!   "read answers" lanes' too: [`terminal`];
 //! - P13 [`Case::p13_ask`] before every request sent: `GET /v1/request/:fn` about its key writes
@@ -1572,8 +1573,7 @@ impl Case {
         self.p2_server_holds_what_was_issued().await;
         self.reads_state().await;
         self.p10_codes(&rows, &calls).await;
-        let mut admitted = self.codes_rows_admitted(&rows, &calls).await;
-        admitted.extend(self.rows_of_unexplained_tips(&rows).await);
+        let admitted = self.codes_rows_admitted(&rows, &calls).await;
         self.p6_no_critical_row(&rows, gaps_before, &gaps_after, &admitted);
         if let Some((last, ..)) = rows.last() {
             self.audit_mark = *last;
@@ -1830,10 +1830,7 @@ impl Case {
         before: &Gaps,
         asked_with: LinkState,
     ) {
-        if matches!(ans, Ans::Done { .. })
-            || self.person.misled.contains(&reg)
-            || self.tip_unexplained(reg)
-        {
+        if matches!(ans, Ans::Done { .. }) || self.person.misled.contains(&reg) {
             return;
         }
         let now = self.gaps(reg).await;
@@ -1940,9 +1937,7 @@ impl Case {
             self.one_sale_behind_a_codes_request(rounds).await;
             let mut not_working = self.ask_refused_z_again().await;
             for reg in 0..self.lane.registers.len() {
-                if self.person.misled.contains(&reg)
-                    || (self.tip_unexplained(reg) && !self.freed_by_a_reseed(reg).await)
-                {
+                if self.person.misled.contains(&reg) {
                     continue;
                 }
                 if let Err(why) = self.working(reg).await {
@@ -2131,10 +2126,7 @@ impl Case {
     async fn p2_final(&mut self) {
         let mut unconfirmed: Vec<String> = Vec::new();
         for (reg, r) in self.lane.registers.iter().enumerate() {
-            if self.masked_regs.contains(&reg)
-                || self.person.misled.contains(&reg)
-                || self.tip_unexplained(reg)
-            {
+            if self.masked_regs.contains(&reg) || self.person.misled.contains(&reg) {
                 continue;
             }
             let issues = self.lane.link.peer(&r.fn_id).wire_issues();
