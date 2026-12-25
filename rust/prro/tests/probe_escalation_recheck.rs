@@ -1315,3 +1315,64 @@ fn the_whitelist_still_has_no_edge_out_of_manual_reconciliation() {
         );
     }
 }
+
+// ─── what a person is shown where nothing can be asked ──────────────────────────
+
+/// The admin UI without the service (no action runner): the page still names the document and what the
+/// tax service answered, and offers no button nobody would serve.
+#[tokio::test]
+async fn without_the_service_the_page_names_the_document_and_offers_no_recheck() {
+    let g = an_unconfirmed("SELL", Says::Empty).await;
+    let own = server_number(g.app.db(), "probed").await.expect("its number");
+    assert!(page(&g).await.offers_the_recheck(), "fixture");
+    let state = prro::admin_ui::AdminUiState::with_clock(
+        g.app.db().clone(),
+        g.app.db_secure().clone(),
+        None,
+        admin_ui_common::BOUND.parse().unwrap(),
+        Arc::new(prro::services::time_budget::SystemClock),
+        10,
+    );
+    let router = prro::admin_ui::router(state);
+    let (cookie, csrf) = operator_actions_common::sign_in(&router).await;
+    let r = send(&router, get(&page_path(), Some(&cookie))).await;
+    assert_eq!(r.status.as_u16(), 200);
+    let now = Page {
+        router,
+        cookie,
+        csrf,
+        body: r.body,
+    };
+    let said = now.says();
+    assert!(said.contains("Дії недоступні"), "fixture: {said}");
+    let line = format!("Документ № {own} (продаж) шлюз не зміг підтвердити в ДПС (");
+    assert!(said.contains(&line), "{said}");
+    assert!(
+        !now.offers_the_recheck(),
+        "a page without the service offers the recheck: {said}"
+    );
+}
+
+/// The command line's refusal says in words why the document cannot be rechecked now, and names the
+/// register's mode.
+#[tokio::test]
+async fn the_command_lines_refusal_says_why_in_words() {
+    let g = an_unconfirmed("SELL", Says::Empty).await;
+    let pool = g.app.db();
+    for (mode, why) in [
+        ("BLOCKED", "the register is BLOCKED"),
+        (
+            "GOING_ONLINE",
+            "the register is GOING_ONLINE, not ONLINE — the gateway cannot ask the tax service \
+             about this document now",
+        ),
+    ] {
+        set_mode(pool, mode).await;
+        let said = recheck(&g).await;
+        assert_eq!(said.exit_code, 64, "{said:?}");
+        assert!(
+            said.stderr.iter().any(|l| l.contains(why)),
+            "{mode}: the refusal does not say why: {said:?}"
+        );
+    }
+}
