@@ -968,11 +968,40 @@ request came through, and a register's idempotency keys are shared by all of the
 then ONE tax number — «ПН» and the VAT number when the register has one, otherwise «ІД» and the tax
 number. An empty line is left out, and printing is never refused for it: the register's status says
 `HEADER_INCOMPLETE` instead (`attention` of `GET /v1/status/:fn`, the same sentence on the admin
-pages and in the diagnostics report) while the business's name, the address or both tax numbers are
-missing. The header is given when the register is added (`prro admin add-fn`, «Нова каса» — filled
-from the tax service's directory or by hand; the name and the address are not demanded there), and
-**no command or page changes it afterwards**: check it before adding the register. A document
-already issued prints under the header it was issued under.
+pages and in the diagnostics report) while the business's name, the point's name, the address or
+both tax numbers are missing. The header is given when the register is added (`prro admin add-fn`,
+«Нова каса» — filled from the tax service's directory or by hand). A register is not added without
+the business's name, the point's name and the address.
+
+**Changing the header.** On the register's «Налаштування» page («Шапка чека») or:
+
+```bash
+prro admin set-header --config <cfg> --fn <FN> [--name "…"] [--point-name "…"] [--address "…"] \
+    [--tax-number <8-12 digits>] [--vat-number <12 digits>]   # --vat-number "" clears it
+```
+
+A value not given keeps the stored one; the header that results must be whole, so a register added
+long ago without a name and an address gets all the missing ones in one command. Runs beside a
+serving gateway, in any node mode, and applies from the **next document**: a document already issued
+keeps the header it was issued under, also in a reprint, so one shift may have receipts under two
+headers. The X report and the period report print today's header — the period report over old Z
+reports too.
+
+The business's name, the point's name and the address change at any time, with a shift open too. The
+**tax number and the VAT number** are in the signed document, so they change only when the
+register's shift is closed (one that waits for its delivery or for a person counts as not closed)
+and no document is being signed, sent or waiting for its delivery. The refusal names the shift's
+state or the document; nothing of the request is written, the names included.
+
+| Refusal (exit 64) | Meaning |
+|-------------------|---------|
+| `HEADER_FIELD_EMPTY` | the named requisite would be empty (`add-fn` too) |
+| `HEADER_FIELD_NOT_CP1251` | the named text has a character windows-1251 does not have (`add-fn` too) |
+| `HEADER_CHANGE_NEEDS_CLOSED_SHIFT` | the tax number or the VAT number cannot change now, and why |
+
+| Event | Severity | Meaning |
+|-------|----------|---------|
+| `ADMIN_FN_HEADER_SET` | Info | The header changed (`name`, `point_name`, `address`, `tax_number`, `vat_number` and the `previous` ones); actor `admin_ui` from the page. The same values again write nothing. |
 
 **Z, X and the period report:**
 

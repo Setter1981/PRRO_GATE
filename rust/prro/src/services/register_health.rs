@@ -193,15 +193,14 @@ pub async fn codes_request_pending_check(
 /// documents print, without the line that is empty.
 pub const HEADER_INCOMPLETE: &str = "HEADER_INCOMPLETE";
 
-/// Whether the register's CURRENT header lacks the business's name, the point's address or both
-/// tax numbers (blank counts as absent, as the print counts it). The point's own name is not
-/// asked for. Documents already issued print under the header they were issued under, whatever
-/// this says. Never a refusal.
+/// Whether the register's CURRENT header lacks a requisite — the same predicate that refuses such
+/// a header when a register is added or its header is changed
+/// ([`super::register_header::HeaderValues::empty_fields`]). Documents already issued print under
+/// the header they were issued under, whatever this says. Never a refusal here.
 pub fn header_incomplete(register: &fiscal_number_config::FnConfig) -> bool {
-    let blank = |v: Option<&str>| v.is_none_or(|v| v.trim().is_empty());
-    blank(register.org_name.as_deref())
-        || blank(register.org_address.as_deref())
-        || register.header_tn().trim().is_empty()
+    !super::register_header::HeaderValues::from(register)
+        .empty_fields()
+        .is_empty()
 }
 
 /// [`attention_with_held`] for a register that may have a request for offline codes waiting

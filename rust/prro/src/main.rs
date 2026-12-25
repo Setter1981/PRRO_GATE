@@ -798,10 +798,15 @@ enum AdminCmd {
         /// VAT payer INN — exactly 12 digits; omit for a non-VAT payer.
         #[arg(long)]
         vat_payer_inn: Option<String>,
+        /// The business's name, printed on every receipt. Required, like the point's name and
+        /// the address: without one of them the register is refused (HEADER_FIELD_EMPTY).
+        /// `set-header` changes them later.
         #[arg(long)]
         org_name: Option<String>,
+        /// The point's name. Required.
         #[arg(long)]
         point_name: Option<String>,
+        /// The point's address. Required.
         #[arg(long)]
         org_address: Option<String>,
         /// Forbid offline mode for this register (offline is allowed by default).
@@ -915,6 +920,34 @@ enum AdminCmd {
         /// `ten`, `fifty` or `none`.
         #[arg(long)]
         mode: String,
+    },
+    /// Change a register's header — what its receipts and reports print on top: the business's
+    /// name, the point's name and address, the tax number, the VAT number. A value not given
+    /// keeps the stored one; none of the three texts may end up empty. In force from the next
+    /// document; stored documents keep their header. The tax number and the VAT number change
+    /// only with the shift closed and every document delivered
+    /// (HEADER_CHANGE_NEEDS_CLOSED_SHIFT). Runs beside a serving gateway (also on the
+    /// register's settings page of the admin UI).
+    SetHeader {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long = "fn")]
+        fiscal_number: String,
+        /// The business's name.
+        #[arg(long)]
+        name: Option<String>,
+        /// The point's name.
+        #[arg(long)]
+        point_name: Option<String>,
+        /// The point's address.
+        #[arg(long)]
+        address: Option<String>,
+        /// 8 to 12 digits.
+        #[arg(long)]
+        tax_number: Option<String>,
+        /// Exactly 12 digits; `""` clears it (not a VAT payer).
+        #[arg(long)]
+        vat_number: Option<String>,
     },
     /// A register's "sale of excisable goods is allowed" setting: `yes` when the register's
     /// fiscal number is entered in a licence to sell excisable goods, or when the shop sells only
@@ -2164,6 +2197,34 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             } => w4z0_dispatch(
                 prro::admin_w4_z0::run_set_cash_rounding(&config, fiscal_number, &mode).await,
                 "set-cash-rounding",
+            ),
+            AdminCmd::SetHeader {
+                config,
+                fiscal_number,
+                name,
+                point_name,
+                address,
+                tax_number,
+                vat_number,
+            } => w4z0_dispatch(
+                prro::admin_w4_z0::run_set_header(
+                    &config,
+                    fiscal_number,
+                    prro::admin_w4_z0::HeaderChange {
+                        org_name: name,
+                        point_name,
+                        address,
+                        tax_number,
+                        vat_number,
+                    },
+                )
+                .await
+                .map(|changed| {
+                    if !changed {
+                        eprintln!("the header is already so: nothing was changed");
+                    }
+                }),
+                "set-header",
             ),
             AdminCmd::SetExciseSale {
                 config,

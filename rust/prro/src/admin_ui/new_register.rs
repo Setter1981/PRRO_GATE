@@ -87,6 +87,7 @@ use crate::db::repositories::fiscal_number_config;
 use crate::runtime::bindings::KeyLoadFailure;
 use crate::runtime::clock_check::Verdict;
 use crate::runtime::coding::Coding;
+use crate::services::register_header::HeaderValues;
 use crate::services::time_budget::Clock;
 use crate::transports::dps_cmd::{
     CmdOutcome, CommandApiAccess, CommandClientSettings, DpsCommandClient, HttpDpsCommandClient,
@@ -2146,7 +2147,16 @@ pub(super) async fn manual_post(
                 format!("Каса {} уже є в шлюзі.", typed.fiscal_number),
                 vec![F_FN],
             )),
-            Ok(false) => None,
+            // The rule `add_fn_by` refuses by at the last step, said where the fields are.
+            Ok(false) => cfg::check_register_header(&HeaderValues {
+                org_name: Some(&typed.org_name),
+                point_name: Some(&typed.point_name),
+                address: Some(&typed.org_address),
+                tax_number: &typed.tax_number,
+                vat_number: Some(typed.vat_payer_inn.as_str()).filter(|v| !v.is_empty()),
+            })
+            .err()
+            .map(|e| (cfg_error_text(&e), Vec::new())),
             Err(m) => Some((m, Vec::new())),
         }
     };
@@ -2562,6 +2572,11 @@ pub(super) async fn add_post(
         Ok(n) => n,
         Err(e) => refuse!(&cfg_error_text(&e), &[]),
     };
+    // A register picked from the tax service's list may have no name or address there.
+    if let Err(e) = cfg::check_register_header(&HeaderValues::from(&new)) {
+        let how = " Поверніться до кроку «Каса» і введіть дані каси вручну.";
+        refuse!(&format!("{}{how}", cfg_error_text(&e)), &[]);
+    }
 
     // A known key's file and stored password, looked up again — before anything is added.
     let known: Option<(String, Zeroizing<Vec<u8>>)> = match &key.known {

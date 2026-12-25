@@ -313,10 +313,16 @@ function Read-EmergencyRegime {
     return ($raw.Trim() -match '^[YyДд]$')
 }
 
+# Шапка ТЕСТОВОЙ кассы: без названия, точки и адреса шлюз кассу не заводит. Значения условные —
+# чеки репетиции не покупательские; сменить: страница «Налаштування» кассы или prro.exe admin set-header.
+function Get-TestHeaderArguments {
+    return @('--org-name', 'Тестове підприємство', '--point-name', 'Репетиція', '--org-address', 'Тестова адреса')
+}
+
 function Get-AddFnArguments($r) {
     $arguments = @('admin', 'add-fn', '--config', 'prro.toml', '--fn', $r.gateway_fn, '--tax-number', $r.tax_number, '--fiscal-mode', 'test')
     if ($r.offline) { $arguments += @('--min-offline-codes', [string]$r.offline.min, '--max-offline-codes', [string]$r.offline.max) }
-    return $arguments
+    return ($arguments + @(Get-TestHeaderArguments))
 }
 
 # Можно ли взять кассиров из WebCheck: есть ли в комплекте prro-webcheck-import.exe и знает ли
@@ -553,6 +559,7 @@ function Get-AttentionText([string]$code) {
         'NO_OFFLINE_CODES' { return 'не осталось офлайн-кодов: в офлайне касса работать не сможет' }
         'OFFLINE_MONTH_LIMIT_REACHED' { return 'исчерпан месячный лимит работы офлайн (168 часов)' }
         'AUTO_REPLENISH_STOPPED' { return 'автозапрос офлайн-кодов приостановлен: на последний запрос не пришёл ответ; возобновится сам после следующего принятого ДПС документа' }
+        'HEADER_INCOMPLETE' { return 'в шапке чека не хватает названия предприятия, названия точки, адреса или налогового номера: заполните их на странице «Налаштування» кассы, раздел «Шапка чека»' }
         default { return $code }
     }
 }
@@ -1037,7 +1044,7 @@ switch ($Action) {
         Write-Host "  $ConfigFile (прежний: $backup)"
 
         Step 'Касса (тестовая)'
-        $code = Invoke-Gateway @('admin', 'add-fn', '--config', 'prro.toml', '--fn', $GatewayFn, '--tax-number', $TaxNumber, '--fiscal-mode', 'test')
+        $code = Invoke-Gateway (@('admin', 'add-fn', '--config', 'prro.toml', '--fn', $GatewayFn, '--tax-number', $TaxNumber, '--fiscal-mode', 'test') + @(Get-TestHeaderArguments))
         if ($code -ne 0) {
             # Касса не заведена: настройки возвращаются, чтобы шлюз не ждал её на порту.
             [System.IO.File]::WriteAllText($ConfigFile, $toml, $Utf8)

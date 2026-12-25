@@ -1459,7 +1459,13 @@ async fn the_register_added_but_the_cashier_refused_is_said_plainly() {
         .form(
             "/nova-kasa/kasa",
             &d,
-            &[("fn", "4000000031"), ("tax_number", "12345678")],
+            &[
+                ("fn", "4000000031"),
+                ("tax_number", "12345678"),
+                ("org_name", "ТОВ Тест"),
+                ("point_name", "Магазин 1"),
+                ("org_address", "м. Київ"),
+            ],
         )
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
@@ -1514,7 +1520,13 @@ async fn a_key_without_a_certificate_and_no_ca_adds_the_register_and_says_the_ca
         .form(
             "/nova-kasa/kasa",
             &d,
-            &[("fn", "4000000032"), ("tax_number", "12345678")],
+            &[
+                ("fn", "4000000032"),
+                ("tax_number", "12345678"),
+                ("org_name", "ТОВ Тест"),
+                ("point_name", "Магазин 1"),
+                ("org_address", "м. Київ"),
+            ],
         )
         .await;
     let review = s.follow(&r).await;
@@ -1572,7 +1584,13 @@ async fn the_review_marks_what_is_missing_and_keeps_the_draft() {
         .form(
             "/nova-kasa/kasa",
             &d,
-            &[("fn", "4000000041"), ("tax_number", "12345678")],
+            &[
+                ("fn", "4000000041"),
+                ("tax_number", "12345678"),
+                ("org_name", "ТОВ Тест"),
+                ("point_name", "Магазин 1"),
+                ("org_address", "м. Київ"),
+            ],
         )
         .await;
     let review = s.follow(&r).await;
@@ -1746,6 +1764,9 @@ async fn the_old_flat_form_is_folded_on_the_entry_page_and_still_adds() {
                 ("csrf", &s.csrf),
                 ("fn", "4000000051"),
                 ("tax_number", "12345678"),
+                ("org_name", "ТОВ Тест"),
+                ("point_name", "Магазин 1"),
+                ("org_address", "м. Київ"),
                 ("fiscal_mode", "test"),
                 ("offline_enabled", "1"),
                 ("min_offline_codes", "0"),
@@ -2519,7 +2540,13 @@ async fn a_register_typed_in_after_the_review_replaces_the_picked_one() {
         .form(
             "/nova-kasa/kasa",
             &d,
-            &[("fn", "4000000031"), ("tax_number", "12345678")],
+            &[
+                ("fn", "4000000031"),
+                ("tax_number", "12345678"),
+                ("org_name", "ТОВ Тест"),
+                ("point_name", "Магазин 1"),
+                ("org_address", "м. Київ"),
+            ],
         )
         .await;
     assert!(

@@ -489,6 +489,10 @@ pub fn router(state: AdminUiState) -> Router {
             post(settings::cash_rounding_post),
         )
         .route(
+            "/kasa/:fn/nalashtuvannia/shapka",
+            post(settings::header_post),
+        )
+        .route(
             "/kasa/:fn/nalashtuvannia/aktsyz",
             post(settings::excise_sale_post),
         )

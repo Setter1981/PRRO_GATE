@@ -550,8 +550,8 @@ async fn a_healthy_register_reports_its_counters_and_an_empty_attention_list() {
 }
 
 /// `HEADER_INCOMPLETE` stands in the status while the register's current header lacks the
-/// business's name, the address or both tax numbers — absent and blank alike — and is gone as
-/// soon as the header has them; the point's own name is not asked for. Last in the list.
+/// business's name, the point's name, the address or both tax numbers — absent and blank alike —
+/// and is gone as soon as the header has them. Last in the list.
 #[tokio::test]
 async fn an_incomplete_header_is_said_and_goes_with_the_header() {
     let (_dir, pool, _shift) = pool().await;
@@ -577,7 +577,7 @@ async fn an_incomplete_header_is_said_and_goes_with_the_header() {
         ((name, address, tax, None), false, "complete again"),
     ];
     for ((name, address, tax, vat), incomplete, what) in cases {
-        fn_repo::update_org_metadata(&pool, FN, name, None, address)
+        fn_repo::update_org_metadata(&pool, FN, name, Some("Кіоск"), address)
             .await
             .unwrap();
         sqlx::query(
@@ -596,6 +596,18 @@ async fn an_incomplete_header_is_said_and_goes_with_the_header() {
             json!([])
         };
         assert_eq!(status(&pool, key).await["attention"], want, "{what}");
+    }
+
+    // The point's name: the header is whole again only with it.
+    for (point, want) in [
+        (None, json!(["HEADER_INCOMPLETE"])),
+        (Some(" "), json!(["HEADER_INCOMPLETE"])),
+        (Some("Кіоск"), json!([])),
+    ] {
+        fn_repo::update_org_metadata(&pool, FN, name, point, address)
+            .await
+            .unwrap();
+        assert_eq!(status(&pool, key).await["attention"], want, "{point:?}");
     }
 
     // Beside other reasons it is the last one.

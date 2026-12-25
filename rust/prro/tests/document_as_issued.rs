@@ -533,7 +533,8 @@ async fn the_header_of_a_reprint_is_todays_by_the_list_and_the_document_part_doe
     .await
     .expect("shop data");
     assert_eq!(changed, 1);
-    // No path of the product changes the tax numbers or the mode after registration: by hand.
+    // By hand: no path of the product changes the mode after registration (the tax numbers —
+    // `admin_w4_z0::set_register_header_by`, `register_header_edit.rs`).
     sqlx::query(
         "UPDATE fiscal_number_config SET tax_number = '87654321', \
          vat_payer_inn = '210987654321', fiscal_mode = 'prod' WHERE fiscal_number = ?",

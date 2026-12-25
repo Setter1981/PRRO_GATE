@@ -10,6 +10,7 @@
 //!   and runtime SQL keeps multi-line statements ergonomic.
 
 use crate::db::models::enums::FiscalMode;
+use crate::db::tx::WriteTxConn;
 use crate::db::types::DbFiscalMode;
 use sqlx::SqlitePool;
 
@@ -178,6 +179,34 @@ pub async fn update_offline_settings(
     .bind(max_offline_codes)
     .bind(fn_id)
     .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+/// Write a register's whole header — the five values the printed header and the documents' `TN`
+/// come from — inside the caller's transaction; returns the number of rows changed (0 — no such
+/// register). The checks are the caller's (`admin_w4_z0::set_register_header_by`).
+pub async fn update_header_tx(
+    tx: &mut WriteTxConn<'_>,
+    fn_id: &str,
+    org_name: Option<&str>,
+    point_name: Option<&str>,
+    org_address: Option<&str>,
+    tax_number: &str,
+    vat_payer_inn: Option<&str>,
+) -> sqlx::Result<u64> {
+    let res = sqlx::query(
+        "UPDATE fiscal_number_config
+         SET org_name = ?, point_name = ?, org_address = ?, tax_number = ?, vat_payer_inn = ?
+         WHERE fiscal_number = ?",
+    )
+    .bind(org_name)
+    .bind(point_name)
+    .bind(org_address)
+    .bind(tax_number)
+    .bind(vat_payer_inn)
+    .bind(fn_id)
+    .execute(&mut **tx)
     .await?;
     Ok(res.rows_affected())
 }

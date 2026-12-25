@@ -11,12 +11,15 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 
 use super::forms;
-use super::glossary::Tone;
+use super::glossary::{self, Tone};
 use super::html::{self, esc, RegisterTab, Section};
 use super::pages::{badge, internal_error, session, signed_in_page, signed_in_page_in, to_login};
 use super::security::Session;
 use super::{AdminSettings, AdminUiState, AUDIT_ACTOR};
-use crate::admin_w4_z0::{self as cfg, AddFnArgs, AddTaxGroupArgs, CfgAdminError, OfflineSettings};
+use crate::admin_w4_z0::{
+    self as cfg, AddFnArgs, AddTaxGroupArgs, CfgAdminError, HeaderChange, HeaderChangeObstacle,
+    OfflineSettings,
+};
 use crate::db::models::enums::{FiscalMode, Severity};
 use crate::db::repositories::cash_carry_settings::{self, CashCarryMode};
 use crate::db::repositories::cash_rounding_settings::{self, CashRoundingMode};
@@ -25,6 +28,7 @@ use crate::db::repositories::{
 };
 use crate::runtime::page_listeners::{self, Clash, Effective, NoPort};
 use crate::runtime::singleton::{self, PidLock, SettingsRefused};
+use crate::services::register_header::{HeaderRefusal, HeaderValues};
 
 type FormMap = Form<HashMap<String, String>>;
 
@@ -101,6 +105,34 @@ pub(super) fn cfg_error_text(e: &CfgAdminError) -> String {
         E::InvalidFiscalNumber(_) => "Фіскальний номер — рівно 10 цифр.".to_string(),
         E::InvalidTaxNumber(_) => "Податковий номер — від 8 до 12 цифр.".to_string(),
         E::InvalidVatPayerInn(_) => "ІПН платника ПДВ — рівно 12 цифр.".to_string(),
+        E::Header(HeaderRefusal::Empty(field)) => format!(
+            "Поле «{}» порожнє: цей реквізит обов'язковий на чеках і звітах.",
+            glossary::header_field(*field)
+        ),
+        E::Header(HeaderRefusal::Character { field, character }) => format!(
+            "У полі «{}» є символ «{character}» (U+{:04X}), якого немає в windows-1251. Замініть \
+             його.",
+            glossary::header_field(*field),
+            u32::from(*character)
+        ),
+        E::HeaderNothingToChange => "Немає чого змінювати в шапці.".to_string(),
+        E::HeaderChangeNeedsClosedShift(_, HeaderChangeObstacle::Shift { state }) => format!(
+            "Податковий номер та ІПН зараз змінити не можна: зміну каси не закрито (стан: {}). \
+             Спершу закрийте її Z-звітом. Нічого не змінено.",
+            glossary::shift_state(state).map_or(state.as_str(), |(words, _)| words)
+        ),
+        E::HeaderChangeNeedsClosedShift(
+            _,
+            HeaderChangeObstacle::Document {
+                document_id,
+                lnd,
+                state,
+            },
+        ) => format!(
+            "Податковий номер та ІПН зараз змінити не можна: документ № {lnd} (стан {state}, id \
+             {document_id}) ще не завершено. Дочекайтеся, поки його буде передано в ДПС. Нічого \
+             не змінено."
+        ),
         E::InvalidOfflineCodeRange(min, max) => {
             format!("Офлайн-коди: потрібно 0 ≤ мінімум ≤ максимум (зараз {min} і {max}).")
         }
@@ -224,6 +256,7 @@ fn not_found_page(sess: &Session, fiscal_number: &str) -> Response {
 
 /// The list of a register's settings groups, each a link to its card on the page.
 const SETTINGS_SECTIONS: &str = "<nav class=\"toc\" aria-label=\"Розділи налаштувань\">\
+     <a href=\"#shapka\">Шапка чека</a>\
      <a href=\"#slukhach\">Слухач</a><a href=\"#oflain\">Офлайн</a><a href=\"#z-rozklad\">Z-звіт за розкладом</a>\
      <a href=\"#zalyshok\">Залишок готівки</a><a href=\"#zaokruhlennia\">Заокруглення готівки</a>\
      <a href=\"#druk\">Друк</a>\
@@ -303,6 +336,7 @@ async fn render(
     };
     body.push_str(&listener_trouble(st, fiscal_number));
     body.push_str(SETTINGS_SECTIONS);
+    body.push_str(&header_section(&base, &csrf, &register));
     body.push_str(&listener_section(&base, &csrf, listener));
     // Offline.
     body.push_str(&format!(
@@ -833,6 +867,100 @@ pub(super) async fn cash_carry_post(
                 .await
                 .map_err(|e| cfg_error_text(&e))?;
             Ok(cash_carry_saved(mode))
+        },
+    )
+    .await
+}
+
+/// The section «Шапка чека» of the register's settings page: the five values of the header. While
+/// a requisite is empty — what the status calls `HEADER_INCOMPLETE`, by the same predicate — the
+/// card is unfolded and names it.
+fn header_section(
+    base: &str,
+    csrf: &str,
+    register: &fiscal_number_config::FnConfig,
+) -> String {
+    let empty: Vec<&str> = HeaderValues::from(register)
+        .empty_fields()
+        .into_iter()
+        .map(glossary::header_field)
+        .collect();
+    let (open, now, missing) = if empty.is_empty() {
+        let name = esc(register.org_name.as_deref().unwrap_or_default());
+        ("", name, String::new())
+    } else {
+        let names = empty.join(", ");
+        (
+            " open",
+            format!("не заповнено: {names}"),
+            notice(
+                &format!("Не заповнено: {names}. Чеки і звіти друкуються без цього реквізиту."),
+                Tone::Warn,
+            ),
+        )
+    };
+    let value = |v: &Option<String>| esc(v.as_deref().unwrap_or_default());
+    format!(
+        "<section class=\"card\" id=\"shapka\"><details{open}><summary><h2>Шапка чека</h2>\
+         <span class=\"now\">{now}</span></summary>{missing}\
+         <form method=\"post\" action=\"{base}/shapka\" class=\"stack\">{csrf}\
+         <div><label for=\"horg\">Назва підприємства</label>\
+         <input id=\"horg\" name=\"org_name\" required value=\"{org}\"></div>\
+         <div><label for=\"hpt\">Назва точки</label>\
+         <input id=\"hpt\" name=\"point_name\" required value=\"{point}\"></div>\
+         <div><label for=\"hadr\">Адреса</label>\
+         <input id=\"hadr\" name=\"org_address\" required value=\"{address}\"></div>\
+         <div><label for=\"htn\">Податковий номер (ЄДРПОУ / РНОКПП, 8–12 цифр)</label>\
+         <input id=\"htn\" name=\"tax_number\" inputmode=\"numeric\" required value=\"{tax}\"></div>\
+         <div><label for=\"hvat\">ІПН платника ПДВ (12 цифр; порожньо — не платник ПДВ)</label>\
+         <input id=\"hvat\" name=\"vat_payer_inn\" inputmode=\"numeric\" value=\"{vat}\"></div>\
+         <div><button type=\"submit\">Зберегти</button></div></form>\
+         <p class=\"small\">Діє з наступного документа; видані документи друкуються зі своєю \
+         шапкою. Податковий номер та ІПН змінюються лише тоді, коли зміну закрито і всі документи \
+         передано в ДПС. Те саме — команда <span class=\"mono\">prro admin set-header</span>.</p>\
+         </details></section>",
+        org = value(&register.org_name),
+        point = value(&register.point_name),
+        address = value(&register.org_address),
+        tax = esc(&register.tax_number),
+        vat = value(&register.vat_payer_inn),
+    )
+}
+
+/// `POST /kasa/:fn/nalashtuvannia/shapka` — `prro admin set-header`.
+pub(super) async fn header_post(
+    State(st): State<AdminUiState>,
+    Path(fiscal_number): Path<String>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    change(
+        st,
+        fiscal_number,
+        headers,
+        form,
+        |st, _s, f, form| async move {
+            let given = |name: &str| form.get(name).cloned();
+            let changed = cfg::set_register_header_by(
+                &st.inner.main,
+                &f,
+                HeaderChange {
+                    org_name: given("org_name"),
+                    point_name: given("point_name"),
+                    address: given("org_address"),
+                    tax_number: given("tax_number"),
+                    vat_number: given("vat_payer_inn"),
+                },
+                actor(),
+            )
+            .await
+            .map_err(|e| cfg_error_text(&e))?;
+            Ok(if changed {
+                "Шапку чека збережено. Діє з наступного документа."
+            } else {
+                "Шапка чека вже така — нічого не змінено."
+            }
+            .to_string())
         },
     )
     .await
@@ -1450,11 +1578,11 @@ pub(super) fn register_form(sess: &Session, p: &Prefill) -> String {
          <div><label for=\"vat\">ІПН платника ПДВ (12 цифр; порожньо — не платник ПДВ)</label>\
          <input id=\"vat\" name=\"vat_payer_inn\" inputmode=\"numeric\" value=\"{}\"></div>\
          <div><label for=\"org\">Назва платника</label>\
-         <input id=\"org\" name=\"org_name\" value=\"{}\"></div>\
+         <input id=\"org\" name=\"org_name\" required value=\"{}\"></div>\
          <div><label for=\"pt\">Назва точки</label>\
-         <input id=\"pt\" name=\"point_name\" value=\"{}\"></div>\
+         <input id=\"pt\" name=\"point_name\" required value=\"{}\"></div>\
          <div><label for=\"adr\">Адреса</label>\
-         <input id=\"adr\" name=\"org_address\" value=\"{}\"></div>\
+         <input id=\"adr\" name=\"org_address\" required value=\"{}\"></div>\
          <div><label><input type=\"checkbox\" name=\"offline_enabled\" value=\"1\" checked> \
          Каса може працювати офлайн</label></div>\
          <div><label for=\"omin\">Мінімум вільних офлайн-кодів (0 — як у шлюзі)</label>\

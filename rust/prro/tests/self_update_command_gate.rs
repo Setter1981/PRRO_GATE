@@ -90,6 +90,12 @@ fn kit(extra_config: &str, register: bool) -> Kit {
             "12345678",
             "--fiscal-mode",
             "test",
+            "--org-name",
+            "ТОВ Тест",
+            "--point-name",
+            "Магазин 1",
+            "--org-address",
+            "м. Київ",
             "--no-offline",
         ],
     );

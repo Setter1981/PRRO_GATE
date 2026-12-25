@@ -16,6 +16,7 @@ pub mod period_report;
 pub mod print_view;
 pub mod printable;
 pub mod reconciliation;
+pub mod register_header;
 pub mod register_health;
 pub mod shift;
 pub mod time_budget;

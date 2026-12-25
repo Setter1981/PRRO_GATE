@@ -85,10 +85,10 @@ try {
     $r = Invoke-Prro @('doctor', '--config', 'prro.toml')
     Check 'doctor: all local checks passed' (($r.Code -eq 0) -and ($r.Text -match 'ALL LOCAL CHECKS PASSED')) "exit=$($r.Code) $($r.Text)"
 
-    $r = Invoke-Prro @('admin', 'add-fn', '--config', 'prro.toml', '--fn', $FiscalNumber, '--tax-number', '12345678', '--fiscal-mode', 'test')
+    $r = Invoke-Prro @('admin', 'add-fn', '--config', 'prro.toml', '--fn', $FiscalNumber, '--tax-number', '12345678', '--fiscal-mode', 'test', '--org-name', 'Smoke', '--point-name', 'Till-1', '--org-address', 'Nowhere')
     Check 'admin add-fn exits 0' (($r.Code -eq 0) -and ($r.Text -match 'add-fn: OK')) "exit=$($r.Code) $($r.Text)"
 
-    $r = Invoke-Prro @('admin', 'add-fn', '--config', 'prro.toml', '--fn', $FiscalNumber, '--tax-number', '12345678', '--fiscal-mode', 'test')
+    $r = Invoke-Prro @('admin', 'add-fn', '--config', 'prro.toml', '--fn', $FiscalNumber, '--tax-number', '12345678', '--fiscal-mode', 'test', '--org-name', 'Smoke', '--point-name', 'Till-1', '--org-address', 'Nowhere')
     Check 'adding the same fiscal number twice is refused' ($r.Code -ne 0) "exit=$($r.Code)"
 
     # serve: start, wait for the listener, ask for the status, stop.
