@@ -721,12 +721,12 @@ fn after_a_shift_closed_with_no_z(more: &[lane::Op]) -> Vec<lane::Op> {
     ops
 }
 
-/// PERSON-5, the next morning: the tax service still holds the shift the gateway calls `CLOSED`, so
-/// the next shift's opening is refused `-2 shift is already open`. The lane admits PERSON-5 only
-/// while that shift is the current one; from the opening on the case is red (P6: the refusal's
-/// Critical row).
+/// PERSON-5, the next morning — fixed with the one definition of "ruled out" (see PERSON-8 below;
+/// the names are the findings' and are kept). It was: the tax service still held the shift the
+/// gateway called `CLOSED`, so the next shift's opening was refused `-2 shift is already open` (P6:
+/// the refusal's Critical row). Now the shift is in manual reconciliation, not `CLOSED`, and the
+/// opening is refused here before anything is sent.
 #[test]
-#[ignore = "PERSON-5, the next shift: a finding, not fixed"]
 fn person_5_the_next_shift_is_refused_by_the_tax_service() {
     lane::run_case(
         1,
@@ -734,13 +734,12 @@ fn person_5_the_next_shift_is_refused_by_the_tax_service() {
     );
 }
 
-/// The same, the opening's first send lost: it is held, every resend is refused `-2`, and the
-/// register stays in `STOP_MODE` for good (P5). `harness_link` found it at 1024 cases without a seed
-/// (2026-12-24, on 2acb8263, cc 7394c5dfc8ac7a3720352ad0092ff14ee8ba2c6d5c1313120fe51c9e08940afd,
-/// shrunk to a long case with rounded receipts among its steps; it needs none, as here). The line
-/// is not in the corpus: it would keep `harness_link` red until the finding is fixed.
+/// The same, the opening's first send lost — fixed likewise. It was: the opening held, every resend
+/// refused `-2`, the register in `STOP_MODE` for good (P5). `harness_link` found it at 1024 cases
+/// without a seed (2026-12-24, on 2acb8263, cc
+/// 7394c5dfc8ac7a3720352ad0092ff14ee8ba2c6d5c1313120fe51c9e08940afd, shrunk to a long case with
+/// rounded receipts among its steps; it needs none, as here), and again on 2026-12-25 (PERSON-8).
 #[test]
-#[ignore = "PERSON-5, the next shift: a finding, not fixed"]
 fn person_5_the_next_shifts_lost_opening_stops_the_register_for_good() {
     let opening = [
         lane::Op::DropAt { n: 1, took: false },
