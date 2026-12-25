@@ -6,8 +6,14 @@
 //!
 //! **P14 — the cash line** (`cash_line`, shared with the main fuzzer): after every answer
 //! ([`Case::p14_answer`]) and after every step ([`Case::p14_cash_lines`]).
+//!
+//! **The off-table note**: the gateway's row `CASH_ROUNDING_OFF_TABLE` for a rounding by neither
+//! lawful rule is written, once, and no other is. It is written DETACHED from the answer, so the
+//! lane settles it before it goes on ([`Case::the_off_table_note`]): what the lane does next is
+//! judged over a journal nobody is still writing to.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use super::{Ans, Case, Kind, Op};
 use crate::cash_line::{Asked, Memory};
@@ -79,6 +85,7 @@ const AGAIN: &str = "rounding: a rounded request again, the same money answered"
 const CONFLICT: &str = "rounding: another rounding under the key, a conflict";
 const FREED: &str = "rounding: a refused request's key taken by the right one";
 const CARD_BESIDE: &str = "rounding: a receipt rounded in cash beside a card";
+const NOTED: &str = "rounding: by neither rule, the note written";
 
 /// Demanded as the lane's [`super::REACH`].
 pub const ROUNDING_REACH: &[&str] = &[
@@ -97,6 +104,7 @@ pub const ROUNDING_REACH: &[&str] = &[
     "rounding: refused CASH_ROUNDING_TOO_LARGE",
     "rounding: refused CASH_ROUNDING_WITHOUT_CASH",
     CARD_BESIDE,
+    NOTED,
     "rounding: refused CHANGE_EXCEEDS_CASH",
     "rounding: refused CASH_ROUNDING_TOTAL_NOT_POSITIVE",
     "rounding: refused CASH_ROUNDING_NOT_TEN_KOPECKS",
@@ -121,6 +129,16 @@ pub struct Desk {
     free_key: BTreeMap<usize, String>,
     /// The last rounded request: its key and what it asked.
     last: BTreeMap<usize, (String, RoundedReceipt)>,
+    /// The off-table notes the register must have by now.
+    notes: BTreeMap<usize, i64>,
+}
+
+/// What a request finds, as far as its off-table note depends on it.
+pub struct BeforeNote {
+    /// Its key is on no record: the gateway takes the request for the first time.
+    first_time: bool,
+    /// The sales and returns of the register with a document.
+    receipts: i64,
 }
 
 /// What a receipt's wire body asks (`None`: not a sale or a return with payment legs).
@@ -150,6 +168,29 @@ fn asked_in(body: &str) -> Option<Asked> {
 }
 
 const P14: &str = "P14 (the cash line)";
+
+/// Whether what a receipt's wire body asks is a rounding by neither lawful rule — of what the
+/// rounding is of, the goods less every payment but the largest cash leg. Not one: a base of less
+/// than 25 kopecks, which the table takes to nothing.
+fn is_off_table(body: &str) -> bool {
+    let Some(asked) = asked_in(body).filter(|a| a.rounding != 0) else {
+        return false;
+    };
+    let cmd: serde_json::Value = serde_json::from_str(body).expect("a wire command");
+    let largest_cash = cmd["payload"]["payments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| l["type"] == "CASH")
+        .filter_map(|l| l["amount_kopecks"].as_i64())
+        .max()
+        .unwrap_or(0);
+    let base = asked.goods - (asked.paid - largest_cash);
+    request::rounding_rule(base, asked.rounding) == "neither" && !(1..=24).contains(&base)
+}
+
+/// How long the lane waits for a note: it is one row, written right after the answer.
+const NOTE_WAIT: Duration = Duration::from_secs(10);
 
 impl Case {
     /// The key for the register's next rounded request (a wrong one's, if one is free) — and the
@@ -304,9 +345,81 @@ impl Case {
         }
     }
 
-    /// P14 — after a step: every signed receipt and Z of every register.
+    /// Before a request is sent: what its note depends on (reads of the pool alone).
+    pub(super) async fn before_the_note(&self, reg: usize, idem: &str) -> BeforeNote {
+        BeforeNote {
+            first_time: self.inbox_rows(reg, idem).await == 0,
+            receipts: self.receipts(reg).await,
+        }
+    }
+
+    /// The off-table note of a request just answered, waited for. Due as the gateway decides it
+    /// (`handler::note_rounding_off_table`): a request taken for the first time, whose rounding is
+    /// by neither rule and which left a document, whatever the document's state; a process that
+    /// died before it answered writes none.
+    pub(super) async fn the_off_table_note(
+        &mut self,
+        reg: usize,
+        body: &str,
+        before: BeforeNote,
+        answered: bool,
+    ) {
+        if !answered || !before.first_time || !is_off_table(body) {
+            return;
+        }
+        if self.receipts(reg).await == before.receipts {
+            return;
+        }
+        let due = self.rounding.notes.entry(reg).or_default();
+        *due += 1;
+        let due = *due;
+        let until = Instant::now() + NOTE_WAIT;
+        while self.off_table_notes(reg).await < due {
+            if Instant::now() >= until {
+                self.fail(P14, format!("the off-table note was not written: {body}"));
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        self.reach.insert(NOTED);
+    }
+
+    /// The register's sales and returns with a document.
+    async fn receipts(&self, reg: usize) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM fiscal_documents \
+             WHERE fiscal_number = ? AND doc_type IN ('SELL', 'RETURN')",
+        )
+        .bind(&self.lane.registers[reg].fn_id)
+        .fetch_one(self.lane.db())
+        .await
+        .unwrap()
+    }
+
+    /// The register's off-table notes.
+    async fn off_table_notes(&self, reg: usize) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log a JOIN fiscal_documents d \
+               ON lower(hex(d.document_id)) = a.entity_id \
+             WHERE a.event_type = 'CASH_ROUNDING_OFF_TABLE' AND d.fiscal_number = ?",
+        )
+        .bind(&self.lane.registers[reg].fn_id)
+        .fetch_one(self.lane.db())
+        .await
+        .unwrap()
+    }
+
+    /// P14 — after a step: every signed receipt and Z of every register, and its off-table notes:
+    /// those that were due and no other.
     pub(super) async fn p14_cash_lines(&mut self) {
         for reg in 0..self.lane.registers.len() {
+            let due = self.rounding.notes.get(&reg).copied().unwrap_or(0);
+            let notes = self.off_table_notes(reg).await;
+            if notes != due {
+                self.fail(
+                    P14,
+                    format!("register {reg} has {notes} off-table notes, {due} were due"),
+                );
+            }
             let fn_id = self.lane.registers[reg].fn_id.clone();
             let pool = self.lane.db().clone();
             let lines = self.rounding.lines.entry(reg).or_default();

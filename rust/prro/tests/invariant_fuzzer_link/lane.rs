@@ -1088,7 +1088,10 @@ impl Case {
         let taken_before = self.taken_by_the_server(reg).len();
         let asked_with = format!("{:?}", self.lane.link.state());
         let told = self.p13_ask(reg, idem).await;
+        let before_the_note = self.before_the_note(reg, idem).await;
         let answer = self.lane.submit(reg, body).await;
+        self.the_off_table_note(reg, body, before_the_note, answer.is_some())
+            .await;
         self.p13_the_repeat_answers_what_was_told(idem, &told, answer.as_ref());
         self.lane.link.set_phase("idle");
         self.look_at_the_death(reg, answer.as_ref(), before);
