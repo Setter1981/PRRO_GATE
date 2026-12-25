@@ -1854,6 +1854,115 @@ async fn a_normal_return_delivers_the_backlog_in_the_probes_own_pass() {
     }
 }
 
+/// A register sent offline by a command for a term, taken out of `OFFLINE` past that term (the
+/// fixture's bare probe; a lifted block does the same) and its drain interrupted: `OFFLINE` again in
+/// the SAME session, the term still running. The drain is due and the tax service answers — the
+/// supervisor's probe pass asks nothing and writes nothing, the register sells offline. The term
+/// over, the same pass asks, moves the register and drains it: `ONLINE`.
+#[tokio::test]
+async fn an_interrupted_drain_does_not_shorten_the_term_of_an_ordered_offline() {
+    use prro::services::offline_sync::offline_hold;
+    use prro::services::offline_sync::return_online_probe::{SkipReason, TickOutcome};
+    use prro::services::time_budget::SystemClock;
+    const ASKED: &str = "RETURN_ONLINE_PROBE_ATTEMPT"; // written before every question
+
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+    prro::admin::go_offline_by(
+        pool,
+        FN,
+        "the tax service answers wrongly",
+        Some(offline_hold::BY_CLI),
+        &SystemClock,
+        3600,
+    )
+    .await
+    .expect("GO_OFFLINE for an hour");
+    let codes: Vec<String> = (0..10).map(|i| format!("STOP-{i}")).collect();
+    prro::admin::seed_dps_offline_codes(pool, FN, &codes)
+        .await
+        .expect("seed codes");
+    issue(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
+    link_back(&g).await;
+    g.tax.last_chk_down(true);
+    supervisor_drain(&g).await;
+    assert_eq!(node_mode(pool).await, "OFFLINE", "fixture: interrupted");
+    assert_eq!(session_states(pool).await, vec!["OPEN"], "fixture");
+    assert_eq!(audit_rows(pool, INTERRUPTED).await.len(), 1, "fixture");
+    assert!(
+        offline_hold::shown(pool, FN, chrono::Utc::now())
+            .await
+            .unwrap()
+            .is_some(),
+        "fixture: the term still runs"
+    );
+    clean(pool).await;
+
+    // The tax service answers again and the drain is due: only the term keeps the register.
+    g.tax.last_chk_down(false);
+    g.app.advance_drain_backoff_for_testing(FN, MINUTE).await;
+    assert!(g.app.drain_due(FN).await, "fixture: the drain is due");
+    let mark = audit_mark(pool).await;
+    let (asked, wire) = (
+        audit_rows(pool, ASKED).await.len(),
+        (g.tax.sends(), g.tax.last_chks()),
+    );
+    supervisor_probe(&g).await;
+    assert_eq!(audit_rows(pool, ASKED).await.len(), asked, "nothing asked");
+    assert_eq!((g.tax.sends(), g.tax.last_chks()), wire, "nothing asked");
+    assert_eq!(audit_since(pool, mark).await, vec![], "nothing written");
+    assert_eq!(node_mode(pool).await, "OFFLINE");
+    let outcome = offline_hold::probe_unless_held(
+        pool,
+        &offline_hold::Deadlines::default(),
+        &SystemClock,
+        std::time::Instant::now(),
+        g.app.config().offline.enforcement_toggles(),
+        &*g.tax,
+        FN,
+        &fn_sign(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        TickOutcome::Skipped {
+            fiscal_number: FN.to_string(),
+            reason: SkipReason::HeldOffline,
+        }
+    );
+    issue(&g, CASHIER_A, "SELL", "offline-sell-2", CASH_SALE).await;
+    clean(pool).await;
+
+    // The term is over: its stored end is a second ago.
+    let moved = sqlx::query(
+        "UPDATE gateway_meta SET value = json_set(value, '$.until', \
+           strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 seconds')) WHERE key = ?",
+    )
+    .bind(offline_hold::key(FN))
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(moved.rows_affected(), 1, "fixture");
+    supervisor_probe(&g).await;
+    assert_eq!(audit_rows(pool, ASKED).await.len(), asked + 1, "asked once");
+    assert_eq!(
+        node_mode(pool).await,
+        "ONLINE",
+        "moved and drained in one pass"
+    );
+    assert_eq!(session_states(pool).await, vec!["CLOSED"]);
+    let removed = audit_rows(pool, offline_hold::REMOVED).await;
+    assert_eq!(removed.len(), 1, "{removed:?}");
+    assert_eq!(removed[0].1["why"], offline_hold::why::TERM_ENDED);
+    for idem in ["offline-sell-1", "offline-sell-2"] {
+        assert_eq!(doc_state(pool, idem).await, "ACK", "{idem}");
+    }
+    g.tax.assert_nothing_registered_twice();
+    clean(pool).await;
+}
+
 /// The service told to stop while the probe is asking: the register is moved, but no drain is begun
 /// — nothing is sent; the next pass of the drain loop (the next start's) delivers.
 #[tokio::test]

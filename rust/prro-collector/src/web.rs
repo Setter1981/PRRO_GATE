@@ -32,6 +32,9 @@ pub fn routes(base: &str) -> Router<Shared> {
             &p("/install/:id"),
             get(installation).post(installation_save),
         )
+        .route(&p("/install/:id/pace"), post(pace_save))
+        .route(&p("/install/:id/channel"), post(channel_save))
+        .route(&p("/install/:id/offline"), post(offline_save))
         .route(&p("/problems"), get(problems))
         .route(&p("/problem/:fp"), get(problem).post(problem_save))
         .route(&p("/crashes"), get(crashes))
@@ -584,6 +587,9 @@ async fn installation_body(
         opt(&s(&i, 10)),
         opt(&s(&i, 11)),
     ));
+    b.push_str(&crate::pace::block(st, id, csrf).await?);
+    b.push_str(&crate::channel::block(st, id, csrf).await?);
+    b.push_str(&crate::forced_offline::block(st, id, csrf).await?);
 
     let regs = sqlx::query(
         "SELECT r.ordinal, r.fiscal_number, r.mode, r.node_mode, r.shift_state, \
@@ -591,7 +597,7 @@ async fn installation_body(
          r.oldest_non_terminal_age_s, r.key_expires_in_days, r.health, r.health_reasons, \
          r.stopped_since, r.updated_at, r.shift_ever_opened, r.tax_number, r.org_name, \
          r.point_name, r.address, c.name, r.shift_opened_at, r.shift_open_s, \
-         r.not_final_documents, r.register_key \
+         r.not_final_documents, r.register_key, r.settings_json, r.cashiers \
          FROM registers r LEFT JOIN chains c ON c.tax_number = r.tax_number \
          WHERE r.install_id = ? \
          ORDER BY c.name IS NULL, c.name, r.org_name, r.tax_number, r.point_name, r.address, \
@@ -705,6 +711,62 @@ async fn installation_body(
         &rows,
     ));
 
+    // How each register is set up, as the newest report says: `—` — not said (an older gateway,
+    // or a register no longer in the report), which is not "off".
+    let rows: Vec<Vec<String>> = regs
+        .iter()
+        .map(|r| {
+            let current = latest
+                .as_deref()
+                .is_none_or(|l| s(r, 13).unwrap_or_default().as_str() >= l);
+            let set: prro_telemetry_contract::RegisterSettings = s(r, 24)
+                .filter(|_| current)
+                .and_then(|j| serde_json::from_str(&j).ok())
+                .unwrap_or_default();
+            let cashiers = r.try_get::<Option<i64>, _>(25).ok().flatten();
+            let either = |on: Option<bool>, yes: &str, no: &str| match on {
+                Some(true) => yes.to_string(),
+                Some(false) => no.to_string(),
+                None => "—".to_string(),
+            };
+            vec![
+                esc(&crate::names::register_title(
+                    s(r, 17).as_deref(),
+                    s(r, 18).as_deref(),
+                    s(r, 1).as_deref(),
+                    n(r, 0),
+                )),
+                match cashiers.filter(|_| current) {
+                    Some(0) => "<span class=\"b y\">немає касира</span>".into(),
+                    Some(many) => many.to_string(),
+                    None => "—".into(),
+                },
+                either(set.excise_allowed, "дозволено", "не дозволено"),
+                either(set.excise_whole_units_only, "так", "ні"),
+                match set.cash_between_shifts.as_deref() {
+                    Some("CARRY") => "переходить до наступної".into(),
+                    Some("RESET") => "обнуляється".into(),
+                    other => opt(&other.map(str::to_string)),
+                },
+                either(set.offline_limits_lifted, "знято", "діє"),
+                either(set.auto_code_request, "так", "ні"),
+            ]
+        })
+        .collect();
+    b.push_str("<h2>Налаштування кас</h2>");
+    b.push_str(&table(
+        &[
+            "Каса",
+            "Касирів із ключем",
+            "Продаж підакцизних товарів",
+            "Лише цілими пляшками",
+            "Готівка після закриття зміни",
+            "Обмеження часу офлайн",
+            "Сам запитує офлайн-коди",
+        ],
+        &rows,
+    ));
+
     // Each register's day (the shops' day): the documents it ended, from a gateway that
     // names the register (an older one counts for the whole PC only — the overview's figure).
     let today = st.local_day(st.now());
@@ -744,6 +806,96 @@ async fn installation_body(
             "Офлайн-коди",
         ],
         &reg_day_rows,
+    ));
+
+    // Each register's offline sessions, newest first: how long each stage of the outage took.
+    let mut offline_rows = Vec::new();
+    for r in &regs {
+        let title = esc(&crate::names::register_title(
+            s(r, 17).as_deref(),
+            s(r, 18).as_deref(),
+            s(r, 1).as_deref(),
+            n(r, 0),
+        ));
+        let sessions = sqlx::query(
+            "SELECT state, opened_at, ended_at, ended_as, link_lost_at, link_detected_at, \
+             drain_finished_at, documents_json, drain_interrupts, drain_passes_partial, held, \
+             returned_by, operator_go_online_at FROM offline_sessions \
+             WHERE install_id = ? AND register_key = ? \
+             ORDER BY opened_at IS NULL, opened_at DESC, session DESC LIMIT 20",
+        )
+        .bind(id)
+        .bind(s(r, 23))
+        .fetch_all(&st.pool)
+        .await?;
+        for o in &sessions {
+            // From one moment to another; either not known — not known.
+            let took = |from: usize, to: usize| -> String {
+                match (
+                    s(o, from).as_deref().and_then(parse_ts),
+                    s(o, to).as_deref().and_then(parse_ts),
+                ) {
+                    (Some(a), Some(b)) if b >= a => {
+                        esc(&crate::reports::stage_words((b - a).num_seconds()))
+                    }
+                    _ => "—".into(),
+                }
+            };
+            let detected = match s(o, 11).as_deref() {
+                Some("operator") => format!("повернув оператор {}", when(st, &s(o, 12))),
+                _ => when(st, &s(o, 5)),
+            };
+            let docs: Vec<(String, String, i64)> = s(o, 7)
+                .and_then(|j| {
+                    serde_json::from_str::<Vec<prro_telemetry_contract::SessionDocCount>>(&j).ok()
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .map(|d| {
+                    (
+                        d.doc_type,
+                        d.state,
+                        i64::try_from(d.count).unwrap_or(i64::MAX),
+                    )
+                })
+                .collect();
+            offline_rows.push(vec![
+                title.clone(),
+                when(st, &s(o, 1)),
+                if s(o, 3).is_some() {
+                    took(1, 2)
+                } else {
+                    "триває".into()
+                },
+                when(st, &s(o, 4)),
+                detected,
+                took(4, 5),
+                took(5, 6),
+                esc(&crate::reports::docs_words(&docs)),
+                format!("{} / {}", n(o, 8), n(o, 9)),
+                String::from(if n(o, 10) != 0 { "так" } else { "ні" }),
+                esc(crate::reports::offline_session_words(
+                    &s(o, 3).or_else(|| s(o, 0)).unwrap_or_default(),
+                )),
+            ]);
+        }
+    }
+    b.push_str("<h2>Офлайн-сесії</h2>");
+    b.push_str(&table(
+        &[
+            "Каса",
+            "Почалась",
+            "Тривала",
+            "Зв'язок втрачено",
+            "Зв'язок знайдено",
+            "Без зв'язку",
+            "Від знайденого зв'язку до передачі всіх документів",
+            "Документи",
+            "Передачу перервано / неповних проходів",
+            "Утримано документ",
+            "Чим закінчилась",
+        ],
+        &offline_rows,
     ));
 
     let probs = sqlx::query(
@@ -1062,6 +1214,159 @@ async fn installation_save(
     .execute(&st.pool)
     .await;
     match r {
+        Ok(_) => {
+            Redirect::to(&format!("{}/install/{}", st.cfg.base_path, seg(&id))).into_response()
+        }
+        Err(e) => server_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct PaceForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    every: String,
+    #[serde(default, rename = "for")]
+    lasts: String,
+    #[serde(default)]
+    act: String,
+}
+
+/// Ask the installation for more frequent reports for a while, or take that back (as
+/// `prro-collector set-pace` / `clear-pace`).
+async fn pace_save(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(f): Form<PaceForm>,
+) -> Response {
+    let csrf = match session(&st, &headers) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    if !csrf_ok(&csrf, &f.csrf) {
+        return forbidden();
+    }
+    let _w = st.write_lock.lock().await;
+    let done = match f.act.as_str() {
+        "clear" => crate::pace::clear(&st.pool, Some(&id)).await,
+        "set" => {
+            let (Ok(every_s), Ok(for_s)) = (
+                crate::pace::parse_every(&f.every),
+                crate::pace::parse_for(&f.lasts),
+            ) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "секунди (від 30) і час: 30m, 2h, до 24h",
+                )
+                    .into_response();
+            };
+            crate::pace::set(&st.pool, Some(&id), every_s, for_s, st.now()).await
+        }
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    match done {
+        Ok(_) => {
+            Redirect::to(&format!("{}/install/{}", st.cfg.base_path, seg(&id))).into_response()
+        }
+        Err(e) => server_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ChannelForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    channel: String,
+    #[serde(default)]
+    act: String,
+}
+
+/// Wish another update channel for the installation, or take that back (as `prro-collector
+/// set-channel` / `clear-channel`).
+async fn channel_save(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(f): Form<ChannelForm>,
+) -> Response {
+    let csrf = match session(&st, &headers) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    if !csrf_ok(&csrf, &f.csrf) {
+        return forbidden();
+    }
+    let _w = st.write_lock.lock().await;
+    let done = match f.act.as_str() {
+        "clear" => crate::channel::clear(&st.pool, Some(&id)).await,
+        "set" => {
+            let Ok(channel) = crate::channel::parse(&f.channel) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "назва каналу: від 1 до 32 символів a-z, 0-9 і «-», не з «-» на початку",
+                )
+                    .into_response();
+            };
+            crate::channel::set(&st.pool, Some(&id), &channel, st.now()).await
+        }
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    match done {
+        Ok(_) => {
+            Redirect::to(&format!("{}/install/{}", st.cfg.base_path, seg(&id))).into_response()
+        }
+        Err(e) => server_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct OfflineForm {
+    #[serde(default)]
+    csrf: String,
+    /// Empty — every register of the installation.
+    #[serde(default)]
+    register: String,
+    #[serde(default, rename = "for")]
+    lasts: String,
+    #[serde(default)]
+    act: String,
+}
+
+/// Wish the installation's register (or all of them) offline for a term, or that ended (as
+/// `prro-collector force-offline` / `return-online`).
+async fn offline_save(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(f): Form<OfflineForm>,
+) -> Response {
+    let csrf = match session(&st, &headers) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    if !csrf_ok(&csrf, &f.csrf) {
+        return forbidden();
+    }
+    let which = crate::forced_offline::Which {
+        install_id: Some(&id),
+        fiscal_number: (!f.register.is_empty()).then_some(f.register.as_str()),
+    };
+    let _w = st.write_lock.lock().await;
+    let done = match f.act.as_str() {
+        "return" => crate::forced_offline::end(&st.pool, which, st.now()).await,
+        "force" => {
+            let Ok(for_s) = crate::forced_offline::parse_term(&f.lasts) else {
+                return (StatusCode::BAD_REQUEST, "строк: 30m, 2h; від 1m").into_response();
+            };
+            crate::forced_offline::force(&st.pool, which, for_s, st.now()).await
+        }
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    match done {
+        Ok(0) => (StatusCode::NOT_FOUND, "такої каси на цьому ПК немає").into_response(),
         Ok(_) => {
             Redirect::to(&format!("{}/install/{}", st.cfg.base_path, seg(&id))).into_response()
         }

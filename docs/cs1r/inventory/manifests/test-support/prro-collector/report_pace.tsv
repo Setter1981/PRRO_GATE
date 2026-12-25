@@ -1,0 +1,5 @@
+test-support	prro-collector	prro-collector::report_pace	a_deleted_installation_leaves_no_wish	false
+test-support	prro-collector	prro-collector::report_pace	asked_of_all_replaced_and_taken_back	false
+test-support	prro-collector	prro-collector::report_pace	the_commands_ask_one_or_all_and_take_it_back	false
+test-support	prro-collector	prro-collector::report_pace	the_page_says_what_was_asked_until_when_and_what_the_pc_does	false
+test-support	prro-collector	prro-collector::report_pace	the_wish_goes_with_every_answer_the_seconds_running_down_until_it_ends	false

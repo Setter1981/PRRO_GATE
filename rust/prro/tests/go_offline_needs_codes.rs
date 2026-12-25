@@ -22,6 +22,7 @@ fn go_offline() -> ActionRequest {
     ActionRequest::GoOffline {
         fiscal_number: FN.into(),
         reason: "drill".into(),
+        for_s: 7_200,
     }
 }
 
@@ -169,6 +170,7 @@ async fn command_line(stand: &Stand, reason: &str) -> prro::operator_actions::Ac
         ActionRequest::GoOffline {
             fiscal_number: FN.into(),
             reason: reason.into(),
+            for_s: 7_200,
         },
         None,
     )
