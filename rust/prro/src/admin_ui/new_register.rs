@@ -2920,6 +2920,16 @@ mod tests {
         store_at(t0()).0
     }
 
+    /// Waits until the timer has wiped every draft: as long as it takes on a busy machine, ten
+    /// seconds at most. A fixed sleep of 400 ms was too short there: it reddened an unmutated
+    /// baseline of the mutation gate (2026-12-25).
+    async fn the_timer_has_wiped(s: &Drafts) {
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while s.count() != 0 && tokio::time::Instant::now() < until {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
     const A: Owner = Owner([1; 32]);
     const B: Owner = Owner([2; 32]);
 
@@ -3033,7 +3043,7 @@ mod tests {
         ));
         s.create(A, t0(), Chosen::default());
         assert_eq!(s.count(), 1);
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        the_timer_has_wiped(&s).await;
         assert_eq!(s.count(), 0);
     }
 
@@ -3048,7 +3058,7 @@ mod tests {
         let taken = s.take(&id, A, t0()).unwrap();
         s.put_back(taken);
         assert_eq!(s.ids(), vec![id], "still alive: put back");
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        the_timer_has_wiped(&s).await;
         assert_eq!(s.count(), 0, "wiped at its deadline");
     }
 
