@@ -657,6 +657,40 @@ async fn an_undecided_sale_without_a_number_waits_but_holds_neither_the_z_nor_an
     assert_eq!(Snapshot::of(0, 0, ledger).busy(), vec![]);
 }
 
+/// Two undecided sales of one shift, one with a number and one without: the refusal of the Z names
+/// the one it waits for, and says nothing of the other.
+#[tokio::test]
+async fn the_z_refusal_names_only_the_documents_that_hold_it() {
+    let (g, _) = an_undecided_sale().await;
+    let pool = g.app.db();
+    let (status, alone) = ask(&g, Z, "z-1").await;
+    assert_eq!(
+        (status, alone["error_code"].as_str()),
+        (503, Some(Z_REFUSED)),
+        "{alone}"
+    );
+
+    // The second one, made as the fixture makes the first; its number is then taken away.
+    g.tax.last_chk_down(true);
+    ask(&g, SELL, "second").await;
+    g.tax.last_chk_down(false);
+    g.tax
+        .show_content_as_latest("DPS-SOMEBODY-ELSE", &[0x5A; 96]);
+    tick_online(&g).await;
+    assert_eq!(doc_state(pool, "second").await, RMR, "fixture");
+    set_document(pool, "second", "server_fiscal_no", "NULL").await;
+
+    let (status, beside) = ask(&g, Z, "z-2").await;
+    assert_eq!(
+        (status, beside["error_code"].as_str()),
+        (503, Some(Z_REFUSED)),
+        "{beside}"
+    );
+    assert_eq!(beside["error_message"], alone["error_message"]);
+    let number = server_number(pool, "waits").await.expect("its number");
+    assert_eq!(beside["server_fiscal_no"], number.as_str(), "{beside}");
+}
+
 /// A document the recheck cannot settle (not the probe's: a re-drive that was not allowed): the Z's
 /// refusal and the maintenance page name it and send the person to the administrator.
 #[tokio::test]
