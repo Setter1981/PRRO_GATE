@@ -4,19 +4,22 @@
 //!
 //! **The presses** ([`Press`]) — `reset-stop-mode`, `recheck-tip`, `check-held`,
 //! `retry-delivery`, `resume-delivery`, `go-offline`, `go-online`, `adopt-register`,
-//! `check-before-deregistration` and the three rulings of `resolve-operator-pending`, at any point
-//! of a case, always through the service's ONE action runner ([`gateway::Lane::press`]). Not here:
-//! `request-offline-codes` and the `mac-reseed` ruling. Most presses are "sensible"
+//! `check-before-deregistration` and four rulings of `resolve-operator-pending` (the fourth, "not
+//! accepted — deliver the rest", in blocks of its own: [`rest_block`]), at any point of a case,
+//! always through the service's ONE action runner ([`gateway::Lane::press`]). Not generated:
+//! `request-offline-codes`, and the `mac-reseed` ruling — pressed only as the remedy of
+//! [`Cause::ChainRefused`]. Most presses are "sensible"
 //! ([`Case::sensible`]: the buttons whose precondition the lane sees met), a smaller share out of
 //! place, a small share ([`UNTRUTHFUL_WEIGHT`]) rulings that say the opposite of the truth. A
 //! ruling is truthful when it says what the simulated server holds: `accepted` with the server's
 //! own id when it holds the document, else `not-accepted` (an online document) /
-//! `not-accepted-offline` (an offline one).
+//! `not-accepted-offline` or `not-accepted-offline-deliver-rest` (an offline one).
 //!
 //! **Untruthful rulings** (`PRRO_GATE-tidi`: decided, not built) fail nothing by themselves: a
 //! register whose untruthful ruling the gateway STORED leaves P2–P6 and P9 from that step on (P3,
 //! P4 and P6 too: an answer, a refusal or a Critical row over a ledger a person bent to a lie is
-//! no statement about the gateway); P1, P7 and P8 go on. A refused one leaves nothing
+//! no statement about the gateway); P1, P7, P8 and P12 go on (P12 has a mask of its own for the
+//! document so ruled: [`super::terminal`]). A refused one leaves nothing
 //! behind — P7 proves it — so its register stays. What the gateway did with each is counted.
 //!
 //! **P7** — an action that answers a refusal changes nothing: the register's [`fingerprint`] is
@@ -70,11 +73,19 @@ pub enum Ruling {
     Accepted,
     NotAccepted,
     NotAcceptedOffline,
+    /// "Not accepted — deliver the rest": the documents behind the held one are kept, re-chained
+    /// at the next drain and delivered.
+    DeliverRest,
+    /// The new chain seed, over an online document refused for the chain: only as a remedy
+    /// ([`Cause::ChainRefused`]), never drawn.
+    MacReseed,
 }
 
 impl Ruling {
     fn resolution(self) -> &'static str {
         match self {
+            Ruling::MacReseed => "mac-reseed",
+            Ruling::DeliverRest => "not-accepted-offline-deliver-rest",
             Ruling::Accepted => "accepted",
             Ruling::NotAccepted => "not-accepted",
             Ruling::NotAcceptedOffline => "not-accepted-offline",
@@ -86,6 +97,8 @@ impl Ruling {
             Ruling::Accepted => "ruling accepted",
             Ruling::NotAccepted => "ruling not-accepted",
             Ruling::NotAcceptedOffline => "ruling not-accepted-offline",
+            Ruling::DeliverRest => "ruling deliver-the-rest",
+            Ruling::MacReseed => "ruling mac-reseed",
         }
     }
 }
@@ -110,9 +123,19 @@ pub enum Press {
     Rule {
         truthful: bool,
     },
+    /// As [`Press::Rule`], but where that one says "not accepted (offline)" this one says "not
+    /// accepted — deliver the rest"; over an online hold too, out of place (the product refuses it
+    /// by name). Drawn only by [`rest_block`], after every other draw: a committed seed keeps its
+    /// presses.
+    DeliverRest {
+        truthful: bool,
+    },
     /// A ruling out of place: over a hold the server does not have, the button of the OTHER
     /// origin; else the ruling on a reservation already resolved (or none).
     RuleOutOfPlace(Ruling),
+    /// The `mac-reseed` ruling over the document held now, with the seed the tax service's latest
+    /// check gives (never drawn: a remedy only).
+    MacReseed,
     /// Not a button and never generated: the Z a SENIOR cashier sends from the POS, the way out
     /// the product names for a shift whose own Z a ruling cancelled (admin-runbook §3.3).
     SeniorCashiersZ,
@@ -266,6 +289,123 @@ pub fn person_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
     .boxed()
 }
 
+/// A backlog of a session — `before` receipts delivered, one held, `behind` more, the shift's Z
+/// after them if `z` — its delivery dropped at the held one, the drain interrupted.
+fn held_with_a_tail(reg: usize, before: usize, behind: usize, z: bool, took: bool) -> Vec<Op> {
+    let mut ops = vec![Op::LinkUp, Op::Ticks(3), Op::LinkDown(Down::Refused)];
+    ops.extend((0..before + 1 + behind).map(|_| Op::Doc {
+        reg,
+        kind: Kind::Sale,
+    }));
+    if z {
+        ops.push(Op::ZReport { reg });
+    }
+    // The drain's round: the probe's question, then each document's send and its `lastChk` — the
+    // session's BEGIN the 2nd call, the first receipt's send the 4th.
+    ops.extend([
+        Op::DropAt {
+            n: 4 + 2 * before,
+            took,
+        },
+        Op::Ticks(2),
+    ]);
+    ops
+}
+
+/// The fourth ruling's block ([`Press::DeliverRest`]): sensible (truthful, over a receipt of the
+/// drain's), out of place (over the session's BEGIN, an offline shift open, an online document,
+/// nothing at all) and untruthful, in the shares of [`press`].
+pub fn rest_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
+    let rest = |reg: usize, truthful: bool| Op::Person {
+        reg,
+        press: Press::DeliverRest { truthful },
+    };
+    let sensible = prop_oneof![
+        // One behind, or three and more; the shift's own Z among them; the link up before the
+        // ruling or after it; now and then a kill inside the tick that re-chains.
+        5 => (0..regs, 0..=1usize, prop_oneof![1 => Just(1usize), 2 => 3..=5usize],
+              any::<bool>(), any::<bool>(), prop_oneof![3 => Just(None), 2 => (2..=6usize).prop_map(Some)],
+              any::<bool>())
+            .prop_map(move |(reg, before, behind, z, up, kill, took)| {
+                let mut ops = held_with_a_tail(reg, before, behind, z, false);
+                if up {
+                    ops.push(Op::LinkUp);
+                }
+                ops.extend([rest(reg, true), Op::LinkUp]);
+                if let Some(n) = kill {
+                    ops.extend([Op::Kill { n, took }, Op::Ticks(1)]);
+                }
+                ops.push(Op::Ticks(3));
+                ops
+            }),
+        // ... then the OTHER "not accepted" on a later hold of the same session.
+        2 => (0..regs, 2..=4usize, any::<bool>(), 3..=7usize).prop_map(
+            move |(reg, behind, z, n)| {
+                let mut ops = held_with_a_tail(reg, 0, behind, z, false);
+                ops.extend([
+                    rest(reg, true),
+                    Op::DropAt { n, took: false },
+                    Op::Ticks(4),
+                    Op::Person {
+                        reg,
+                        press: Press::Rule { truthful: true },
+                    },
+                    Op::LinkUp,
+                    Op::Ticks(3),
+                ]);
+                ops
+            }
+        ),
+    ];
+    let out_of_place = prop_oneof![
+        // The session's BEGIN is held.
+        2 => (0..regs, 1..=2usize).prop_map(move |(reg, sales)| {
+            let mut ops = vec![Op::LinkUp, Op::Ticks(3), Op::LinkDown(Down::Refused)];
+            ops.extend((0..sales).map(|_| Op::Doc { reg, kind: Kind::Sale }));
+            ops.extend([Op::DropAt { n: 2, took: false }, Op::Ticks(2), rest(reg, true)]);
+            ops
+        }),
+        // The offline shift open is.
+        3 => (0..regs).prop_map(move |reg| vec![
+            Op::LinkUp,
+            Op::Ticks(3),
+            Op::ZReport { reg },
+            Op::Person { reg, press: Press::GoOffline },
+            Op::ShiftOpen { reg },
+            Op::Doc { reg, kind: Kind::Sale },
+            Op::DropAt { n: 4, took: false },
+            Op::Ticks(2),
+            rest(reg, true),
+        ]),
+        // An online document is.
+        2 => (0..regs).prop_map(move |reg| vec![
+            Op::LinkUp,
+            Op::Ticks(3),
+            Op::DropAt { n: 1, took: false },
+            Op::Doc { reg, kind: Kind::Sale },
+            rest(reg, true),
+        ]),
+        // Whatever is, or nothing.
+        1 => (0..regs).prop_map(move |reg| vec![rest(reg, true)]),
+    ];
+    let untruthful = (0..regs, 1..=3usize, any::<bool>()).prop_map(move |(reg, behind, z)| {
+        let mut ops = held_with_a_tail(reg, 0, behind, z, true);
+        ops.extend([rest(reg, false), Op::LinkUp, Op::Ticks(3)]);
+        ops
+    });
+    proptest::strategy::Union::new_weighted(
+        [
+            (SENSIBLE_WEIGHT, sensible.boxed()),
+            (OUT_OF_PLACE_WEIGHT, out_of_place.boxed()),
+            (UNTRUTHFUL_WEIGHT, untruthful.boxed()),
+        ]
+        .into_iter()
+        .filter(|(w, _)| *w > 0)
+        .collect(),
+    )
+    .boxed()
+}
+
 /// What the person adds to a case: maybe a register that worked under another program before, and
 /// up to four blocks, each with its place among the case's steps.
 pub type Additions = (Option<usize>, Vec<(prop::sample::Index, Vec<Op>)>);
@@ -412,6 +552,11 @@ pub enum Cause {
     ShiftDocumentHeld,
     /// The person sent the register offline and nobody has brought it back.
     SentOffline,
+    /// An online receipt refused for the chain after a kill at a taken codes request (CODES-2).
+    ChainRefused,
+    /// An online receipt that never arrived, held behind our own codes request whose answer was
+    /// lost (CODES-4).
+    HeldBehindOurRequest,
     /// Any other document held for a ruling.
     DocumentHeld,
     /// `STOP_MODE` with nothing held.
@@ -464,6 +609,21 @@ pub const REMEDIES: &[Remedy] = &[
                admin-runbook §3.4 (\"accepted\" with the number in the cabinet)",
     },
     Remedy {
+        cause: Cause::ChainRefused,
+        name: "remedy: an online receipt refused for the chain (CODES-2)",
+        when: When::Once(G4_WAIT),
+        press: &[Press::MacReseed],
+        told: "admin-runbook §3.5 (\"The refusal is the chain mismatch (`-12`): `mac-reseed`\"); \
+               the maintenance page: \"mac-reseed — only by prro admin resolve-operator-pending\"",
+    },
+    Remedy {
+        cause: Cause::HeldBehindOurRequest,
+        name: "remedy: a receipt held behind our own codes request (CODES-4)",
+        when: When::Once(G4_WAIT),
+        press: &[Press::Rule { truthful: true }],
+        told: "the maintenance page over a held document: «Не прийнято ДПС…»",
+    },
+    Remedy {
         cause: Cause::SentOffline,
         name: "remedy: sent offline by the person",
         when: When::AtTheStart,
@@ -477,11 +637,15 @@ pub const REMEDIES: &[Remedy] = &[
         press: &[
             Press::CheckHeld,
             Press::RetryDelivery,
+            // First the ruling that keeps the receipts behind; refused by name where it cannot be
+            // given (the session's BEGIN, an offline shift open, an online document).
+            Press::DeliverRest { truthful: true },
             Press::Rule { truthful: true },
         ],
-        told: "admin-runbook §3.5, \"What you see / what to press\"; the maintenance page over a \
-               held document: «Перевірити в ДПС», «Передати ще раз», «Прийнято ДПС…», «Не \
-               прийнято ДПС…»",
+        told: "admin-runbook §3.5, \"What you see / what to press\" (`not-accepted-offline` and \
+               `not-accepted-offline-deliver-rest`); the maintenance page over a held document: \
+               «Перевірити в ДПС», «Передати ще раз», «Прийнято ДПС…», and its two \"not \
+               accepted\" buttons (deliver the rest / cancel it)",
     },
     Remedy {
         cause: Cause::StoppedNothingHeld,
@@ -564,6 +728,52 @@ pub const PERSON_FINDINGS: &[PersonFinding] = &[
         admitted: "as PERSON-1",
         reproduction: "person_5_a_shift_is_closed_with_no_z_at_the_tax_service",
     },
+    PersonFinding {
+        id: "PERSON-6",
+        condition: "the current shift is in manual reconciliation, its own Z was CANCELLED by a \
+                    truthful not-accepted-offline, the server holds nothing of that session, and an \
+                    online document of the shift that the person truthfully ruled not-accepted, and \
+                    the server does not hold, rests in manual reconciliation (the ruling writes \
+                    nothing but the state: no chain_superseded_at, no other mark, and \
+                    shift_release::RULED_OUT_SQL asks for an offline number); and every button of \
+                    the table, pressed once, answered the refusal named in REFUSED_IN_PERSON_6. (An \
+                    ordinary Z would not be refused for that receipt: the quiescence check wants a \
+                    server number on it.)",
+        admitted: "as PERSON-1",
+        reproduction: "person_6_an_online_receipt_ruled_out_shuts_the_senior_cashiers_way_out",
+    },
+];
+
+/// What each button of the table answers in PERSON-6 (one of the names); another answer is red.
+const REFUSED_IN_PERSON_6: &[(Press, &[&str])] = &[
+    (Press::RetryDelivery, &["DELIVERY_RETRY_NOT_A_DRAIN_HOLD"]),
+    // Nothing is held: over the last reservation, resolved long ago.
+    (Press::Rule { truthful: true }, &["ACCEPTED_NOT_CONFIRMED"]),
+    (
+        Press::MacReseed,
+        &["reservation is not OUTCOME_OBSERVED / PENDING_APPLY"],
+    ),
+    (
+        Press::DeliverRest { truthful: true },
+        &["DELIVER_REST_OVER_SESSION_BEGIN"],
+    ),
+    (Press::GoOnline, &["expected OFFLINE or GOING_OFFLINE"]),
+    (Press::CheckHeld, &["NOTHING_HELD"]),
+    (Press::ResetStopMode, &["expected STOP_MODE"]),
+    (Press::RecheckTip, &["expected BLOCKED"]),
+    (Press::AdoptRegister, &["ADOPT_NODE_MODE"]),
+    (
+        Press::ResumeDelivery,
+        &[
+            "DELIVERY_RESUME_SHIFTS_DOCUMENT_CANCELLED",
+            // PERSON-3: the ruling was given while the drain was interrupted.
+            "DELIVERY_RESUME_NOT_A_DRAIN_STOP",
+        ],
+    ),
+    (
+        Press::SeniorCashiersZ,
+        &["SHIFT_RELEASE_DOCUMENT_NOT_RULED_OUT"],
+    ),
 ];
 
 fn remedy(cause: Cause) -> Option<&'static Remedy> {
@@ -597,6 +807,8 @@ pub const PERSON_REACH: &[&str] = &[
     "ruling not-accepted: refused",
     "ruling not-accepted-offline: done",
     "ruling not-accepted-offline: refused",
+    "ruling deliver-the-rest: done",
+    "ruling deliver-the-rest: refused",
     "reset-stop-mode: refused",
     "recheck-tip: refused",
     "resume-delivery: refused",
@@ -659,6 +871,9 @@ pub const FAULT_COUNTERS: &[&str] = &[
 pub struct Person {
     /// Registers whose untruthful ruling the gateway stored.
     pub misled: HashSet<usize>,
+    /// Documents the server holds that a STORED untruthful ruling says it does not: the ruling
+    /// (P12's record).
+    pub wrongly_ruled_out: HashMap<String, &'static str>,
     /// Registers a person pressed anything on.
     pressed: HashSet<usize>,
     /// Registers a person sent offline, not seen `ONLINE` since.
@@ -666,6 +881,10 @@ pub struct Person {
     /// Documents a truthful `not-accepted-offline` gave up: never at the server, never a receipt
     /// again.
     pub given_up: HashSet<String>,
+    /// Online documents a truthful `not-accepted` gave up.
+    ruled_out_online: HashSet<String>,
+    /// PERSON-6: the registers every button of the table was pressed on, each refused by its name.
+    no_way_out: HashSet<usize>,
     /// The `audit_id`s written during the presses: `(after, up to)`.
     windows: Vec<(i64, i64)>,
     /// Presses and faults, by name (see [`PERSON_REACH`] and the module docs).
@@ -915,12 +1134,20 @@ impl Case {
                 "check-before-deregistration",
                 ActionRequest::CheckBeforeDeregistration { fiscal_number },
             ),
-            Press::Rule { truthful } => {
+            Press::Rule { truthful } | Press::DeliverRest { truthful } => {
+                let rest = matches!(press, Press::DeliverRest { .. });
                 let Some(hold) = active_hold(self.lane.db(), &fiscal_number).await else {
-                    return self.ruling_on_nothing(reg, Ruling::Accepted).await;
+                    let ruling = if rest {
+                        Ruling::DeliverRest
+                    } else {
+                        Ruling::Accepted
+                    };
+                    return self.ruling_on_nothing(reg, ruling).await;
                 };
                 let number = self.number_at_the_server(reg, &hold.document_id);
-                let refuse = if hold.online {
+                let refuse = if rest {
+                    Ruling::DeliverRest
+                } else if hold.online {
                     Ruling::NotAccepted
                 } else {
                     Ruling::NotAcceptedOffline
@@ -939,6 +1166,24 @@ impl Case {
                         false,
                     ),
                 }
+            }
+            Press::MacReseed => {
+                let Some(hold) = active_hold(self.lane.db(), &fiscal_number).await else {
+                    return self.ruling_on_nothing(reg, Ruling::MacReseed).await;
+                };
+                let tip = self
+                    .lane
+                    .link
+                    .peer(&fiscal_number)
+                    .tip()
+                    .unwrap_or_default();
+                let mut action =
+                    ruling_of(fiscal_number, &hold, Ruling::MacReseed, String::new(), true);
+                if let ActionRequest::ResolveOperatorPending { mac_seed, .. } = &mut action.request
+                {
+                    *mac_seed = Some(tip.iter().map(|b| format!("{b:02x}")).collect());
+                }
+                action
             }
             Press::RuleOutOfPlace(ruling) => {
                 let hold = active_hold(self.lane.db(), &fiscal_number).await;
@@ -983,7 +1228,7 @@ impl Case {
                 resolution: ruling.resolution().into(),
                 accepted_fiscal_number: (ruling == Ruling::Accepted)
                     .then(|| MADE_UP_NUMBER.to_string()),
-                mac_seed: None,
+                mac_seed: (ruling == Ruling::MacReseed).then(|| "00".repeat(32)),
             },
             ruled: None,
         }
@@ -1007,6 +1252,10 @@ impl Case {
         let cohort = match (&action.ruled, &hold) {
             (Some((Ruling::NotAcceptedOffline, _)), Some(h)) => {
                 later_in_the_session(self.lane.db(), &h.document_id).await
+            }
+            // "Deliver the rest" gives up the held document alone.
+            (Some((Ruling::DeliverRest, _)), Some(h)) if !h.online => {
+                vec![(h.document_id.clone(), h.doc_type.clone())]
             }
             _ => Vec::new(),
         };
@@ -1032,6 +1281,15 @@ impl Case {
                 .as_ref()
                 .map_or("the process died".to_string(), |p| p.report.clone())
         ));
+        for name in super::codes::CODES_REACH {
+            let refusal = name.strip_prefix("deliver the rest refused: ");
+            // Over the document held now, not over a reservation resolved long ago.
+            if action.ruled.is_some()
+                && refusal.is_some_and(|code| self.person.last_report.contains(code))
+            {
+                self.reach.insert(name);
+            }
+        }
         match said {
             None => self.person.count("kill inside a press"),
             Some(said) => {
@@ -1065,6 +1323,9 @@ impl Case {
             }
             (h, _) => h.cloned(),
         };
+        if let (Some((Ruling::NotAccepted, true)), Some(h)) = (&action.ruled, &resolved) {
+            self.person.ruled_out_online.insert(h.document_id.clone());
+        }
         if let (Some((ruling, false)), Some(h)) = (&action.ruled, &hold) {
             let stored = resolved.is_some();
             self.person.count(format!(
@@ -1079,6 +1340,18 @@ impl Case {
                 }
             ));
             if stored {
+                if *ruling == Ruling::DeliverRest {
+                    let window = (mark, self.audit_max().await);
+                    self.overruled(reg, &h.document_id, window).await;
+                }
+                if matches!(
+                    ruling,
+                    Ruling::NotAccepted | Ruling::NotAcceptedOffline | Ruling::DeliverRest
+                ) {
+                    self.person
+                        .wrongly_ruled_out
+                        .insert(h.document_id.clone(), ruling.name());
+                }
                 self.person.misled.insert(reg);
                 return said;
             }
@@ -1176,7 +1449,102 @@ impl Case {
             .map(|(_, state)| state)
     }
 
-    /// Does the register stand in PERSON-1, -2, -4 or -5 (see [`PERSON_FINDINGS`])?
+    /// PERSON-6's condition on register `reg`, but for the buttons (see [`PERSON_FINDINGS`]). What
+    /// the server holds is the server's word; what was ruled, the lane's own record of the presses.
+    async fn shut_by_a_receipt_ruled_out(&self, reg: usize) -> bool {
+        let Some((doc_type, _)) = self.shift_cancelled_by_a_ruling(reg).await else {
+            return false;
+        };
+        if doc_type != "Z_REPORT" || self.unconfirmed_document(reg).await {
+            return false;
+        }
+        let fn_id = &self.lane.registers[reg].fn_id;
+        let held: HashSet<String> = (self.lane.link.peer(fn_id).wire_issues().into_iter())
+            .filter_map(|w| w.document_id)
+            .collect();
+        let of_the_sessions: Vec<(String, String)> = sqlx::query_as(
+            "SELECT lower(hex(z.document_id)), lower(hex(fd.document_id)) FROM node_state ns \
+             JOIN fiscal_documents z ON z.shift_id = ns.current_shift_id \
+              AND z.doc_type = 'Z_REPORT' AND z.state = 'CANCELLED' \
+             JOIN fiscal_documents fd ON fd.offline_session_id = z.offline_session_id \
+             WHERE ns.fiscal_number = ?",
+        )
+        .bind(fn_id)
+        .fetch_all(self.lane.db())
+        .await
+        .unwrap();
+        let nothing_taken = (of_the_sessions.iter())
+            .filter(|(z, _)| self.person.given_up.contains(z))
+            .all(|(_, d)| !held.contains(d));
+        let resting: Vec<String> = sqlx::query_scalar(
+            "SELECT lower(hex(fd.document_id)) FROM node_state ns \
+             JOIN fiscal_documents fd ON fd.shift_id = ns.current_shift_id \
+             WHERE ns.fiscal_number = ? AND fd.offline_fiscal_no IS NULL \
+               AND fd.state = 'REQUIRES_MANUAL_RECONCILIATION'",
+        )
+        .bind(fn_id)
+        .fetch_all(self.lane.db())
+        .await
+        .unwrap();
+        nothing_taken
+            && (resting.iter())
+                .any(|d| self.person.ruled_out_online.contains(d) && !held.contains(d))
+    }
+
+    /// PERSON-6's proof, once per register, in a settle that has had [`G4_WAIT`] rounds: every
+    /// button of the table pressed once, each answering the refusal named for it.
+    pub(super) async fn every_button_refused(&mut self, rounds: usize) {
+        if self.reads.is_some() || rounds < G4_WAIT {
+            return;
+        }
+        for reg in 0..self.lane.registers.len() {
+            if self.person.misled.contains(&reg)
+                || self.person.no_way_out.contains(&reg)
+                || !self.shut_by_a_receipt_ruled_out(reg).await
+            {
+                continue;
+            }
+            self.note(format!("PERSON-6 on r{reg}: every button once"));
+            let gaps_before = self.all_gaps().await;
+            let mut pressed: Vec<Press> = Vec::new();
+            for press in REMEDIES.iter().flat_map(|row| row.press) {
+                if pressed.contains(press) {
+                    continue;
+                }
+                pressed.push(*press);
+                let Some(said) = self.person_presses(reg, *press).await else {
+                    // The process died inside the press: from the start next round.
+                    self.after_step(&gaps_before).await;
+                    return;
+                };
+                let answer = match (press, self.w.reqs.last().map(|r| &r.ans)) {
+                    (Press::SeniorCashiersZ, Some(Ans::Refused(code))) => code.clone(),
+                    (Press::SeniorCashiersZ, other) => format!("{other:?}"),
+                    _ => self.person.last_report.clone(),
+                };
+                let names = REFUSED_IN_PERSON_6
+                    .iter()
+                    .find(|(p, _)| p == press)
+                    .map_or(&[][..], |(_, names)| *names);
+                if said == Said::Done || !names.iter().any(|n| answer.contains(n)) {
+                    self.note_the_last_rows().await;
+                    self.fail(
+                        P9,
+                        format!(
+                            "register {reg}: PERSON-6 is not what it was: {press:?} answered \
+                             {said:?} {answer}, not one of {names:?}"
+                        ),
+                    );
+                }
+            }
+            self.person.no_way_out.insert(reg);
+            self.person
+                .count("PERSON-6: a register left with no way out");
+            self.after_step(&gaps_before).await;
+        }
+    }
+
+    /// Does the register stand in PERSON-1, -2, -4, -5 or -6 (see [`PERSON_FINDINGS`])?
     pub(super) async fn dead_end(&self, reg: usize) -> Option<&'static str> {
         if self.closed_without_a_z(reg).await.as_deref() == Some("CLOSED") {
             return Some("PERSON-5");
@@ -1184,8 +1552,25 @@ impl Case {
         match self.shift_cancelled_by_a_ruling(reg).await? {
             (doc_type, _) if doc_type == "SHIFT_OPEN" => Some("PERSON-2"),
             (_, true) => Some("PERSON-1"),
-            (_, false) => self.unconfirmed_document(reg).await.then_some("PERSON-4"),
+            (_, false) if self.unconfirmed_document(reg).await => Some("PERSON-4"),
+            (_, false) => (self.person.no_way_out.contains(&reg)
+                && self.shut_by_a_receipt_ruled_out(reg).await)
+                .then_some("PERSON-6"),
         }
+    }
+
+    /// Is the document the current shift's?
+    pub(super) async fn of_the_current_shift(&self, reg: usize, document_id: &str) -> bool {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM node_state ns \
+                            JOIN fiscal_documents fd ON fd.shift_id = ns.current_shift_id \
+                            WHERE ns.fiscal_number = ? AND lower(hex(fd.document_id)) = ?)",
+        )
+        .bind(&self.lane.registers[reg].fn_id)
+        .bind(document_id)
+        .fetch_one(self.lane.db())
+        .await
+        .unwrap()
     }
 
     /// A document of the current shift with the tax service's number, not confirmed.
@@ -1262,9 +1647,18 @@ impl Case {
             self.person.sent_offline.remove(&reg);
         }
         let Some(h) = resolved else { return };
+        if matches!(action.ruled, Some((Ruling::MacReseed, _))) {
+            self.the_tip_is_explained(reg);
+        }
         let given_up = matches!(
             action.ruled,
-            Some((Ruling::NotAccepted | Ruling::NotAcceptedOffline, _))
+            Some((
+                Ruling::NotAccepted
+                    | Ruling::NotAcceptedOffline
+                    | Ruling::DeliverRest
+                    | Ruling::MacReseed,
+                _
+            ))
         );
         if !given_up {
             // Accepted (a ruling, a retry, the resolver's pass): an online shift document moves
@@ -1319,6 +1713,13 @@ impl Case {
             return;
         }
         let gaps = self.gaps(reg).await;
+        if self.tip_unexplained(reg) {
+            if self.freed_by_a_reseed(reg).await {
+                self.early_remedy(reg, Cause::ChainRefused, rounds, &gaps, ruled)
+                    .await;
+            }
+            return;
+        }
         if gaps.g3 {
             self.early_remedy(reg, Cause::AttemptsSpent, rounds, &gaps, ruled)
                 .await;
@@ -1328,6 +1729,9 @@ impl Case {
             self.early_remedy(reg, Cause::ShiftDocumentHeld, rounds, &gaps, ruled)
                 .await;
         }
+        if rounds >= G4_WAIT && self.held_behind_our_request(reg).await {
+            self.one_ruling_behind_our_request(reg, rounds, ruled).await;
+        }
         let fn_id = self.lane.registers[reg].fn_id.clone();
         if gaps.hold.is_none()
             && self.person.sent_offline.contains(&reg)
@@ -1336,6 +1740,43 @@ impl Case {
             self.early_remedy(reg, Cause::SentOffline, rounds, &gaps, ruled)
                 .await;
         }
+    }
+
+    /// CODES-4's one truthful "not accepted" (its condition holds: the caller asked). Refused — red.
+    async fn one_ruling_behind_our_request(
+        &mut self,
+        reg: usize,
+        rounds: usize,
+        ruled: &mut HashSet<String>,
+    ) {
+        let gaps = self.gaps(reg).await;
+        let before = gaps.hold.as_ref().map(|h| h.reservation_hex.clone());
+        if before.as_ref().is_none_or(|h| ruled.contains(h)) {
+            return;
+        }
+        self.findings.insert("CODES-4");
+        self.early_remedy(reg, Cause::HeldBehindOurRequest, rounds, &gaps, ruled)
+            .await;
+        let now = self.gaps(reg).await.hold.map(|h| h.reservation_hex);
+        if now == before {
+            // The process died inside the press (no answer at all): it was not refused, the person
+            // presses again.
+            if self.person.last_report.is_empty() {
+                if let Some(h) = before {
+                    ruled.remove(&h);
+                }
+                return;
+            }
+            self.note_the_last_rows().await;
+            self.fail(
+                P9,
+                format!(
+                    "register {reg}: the truthful \"not accepted\" of CODES-4 left the hold: {}",
+                    self.person.last_report
+                ),
+            );
+        }
+        self.person.count("CODES-4: one receipt given up");
     }
 
     async fn early_remedy(
@@ -1417,6 +1858,8 @@ impl Case {
         }
         if let Some((row, at)) = self.person.remedied.get(&reg) {
             if rounds >= at + B {
+                let row = *row;
+                self.note_the_last_rows().await;
                 self.fail(
                     P9,
                     format!(
@@ -1440,13 +1883,16 @@ impl Case {
             "BLOCKED" => Cause::Blocked,
             "OFFLINE" | "GOING_OFFLINE" => Cause::SentOffline,
             _ if self.manual_reconciliation(reg).await => Cause::ShiftInManualReconciliation,
-            _ => self.fail(
-                P9,
-                format!(
-                    "register {reg} is not WORKING {rounds} rounds after the link came back and \
-                     no cause for a person is named: {why}; the node {mode}"
-                ),
-            ),
+            _ => {
+                self.note_the_last_rows().await;
+                self.fail(
+                    P9,
+                    format!(
+                        "register {reg} is not WORKING {rounds} rounds after the link came back \
+                         and no cause for a person is named: {why}; the node {mode}"
+                    ),
+                )
+            }
         };
         let Some(row) = remedy(cause) else {
             self.no_remedy(reg, cause);
