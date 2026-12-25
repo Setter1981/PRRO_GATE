@@ -198,4 +198,4 @@ Two corrections to what this section used to claim, both measured 2026-08-02:
   4 unviable, **0 survived** (100 % kill-rate — the S3 reject corpus + byzantine +
   routing tests catch every viable mutation). First clean baseline entry.
 
-The full-crate baseline is seeded by the first server run.
+The full-crate baseline was seeded by the first server run.
