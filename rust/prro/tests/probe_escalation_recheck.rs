@@ -1323,7 +1323,9 @@ fn the_whitelist_still_has_no_edge_out_of_manual_reconciliation() {
 #[tokio::test]
 async fn without_the_service_the_page_names_the_document_and_offers_no_recheck() {
     let g = an_unconfirmed("SELL", Says::Empty).await;
-    let own = server_number(g.app.db(), "probed").await.expect("its number");
+    let own = server_number(g.app.db(), "probed")
+        .await
+        .expect("its number");
     assert!(page(&g).await.offers_the_recheck(), "fixture");
     let state = prro::admin_ui::AdminUiState::with_clock(
         g.app.db().clone(),
