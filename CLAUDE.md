@@ -329,7 +329,33 @@ money handed out (the return form of order No. 13); the QR's `sm` is the goods' 
 `article_code` is a number or text (a number keeps its bytes). `[ingress] sources` (default
 `["webcheck"]`) lists the accepted `:source` names — a label, stored nowhere. Verified against the
 tax service's TEST server (E31–E38, E57–E60; it checks no rounding arithmetic, so the checks are
-ours alone).
+ours alone). The note is written by the request's own tracked task
+(`inline_binding::note_rounding_off_table`) and awaited before the answer (bd `PRRO_GATE-xdux`).
+
+**The same key, a new key, or a person** (what a cash-register program does after an answer;
+`docs/integration/external-register-contract.md` §8 is the contract, and
+`tests/external_contract_page.rs` compares the page's requests, answers, refusal codes, key rules
+and attention reasons with the gateway — a new refusal code or attention reason goes onto the page
+in the same change). `200` issued; `202 IN_PROGRESS` ask later with the same key; `202
+AWAITS_OPERATOR_RULING` a person, a new key is forbidden; any `422` not issued, a new key (the
+refusal stays with the key for good); `503` repeat with the same key; `500` or no answer: ask
+(`GET /v1/request`) or repeat with the same key; `500 INBOX_LEDGER_DRIFT` a person. A key that
+once answered `200` (a receipt issued offline) and later answers `422` / `500` after a person's
+ruling is a person's too. A `503` given before any document was made frees the key
+(`services/write_path/refused_key.rs`: the inbox row is deleted only while `PROCESSING` with no
+document, in the transaction of its Info row `INGRESS_NEW_ROW_RELEASED`; the gateway's own
+requests keep their rows); a `503` decided after the document was made and `ABORTED` leaves the
+key refused, and the repeat answers `422 INBOX_REJECTED`. A blank key is `400 BAD_REQUEST_KEY` on
+the POST and the GET. Every refusal code has a status of its own
+(`tests/every_refusal_code_has_a_status.rs`).
+
+**The register's header** (what the signed bytes do not carry; migration `056`'s snapshot is cut
+from it): ONE action, `admin_w4_z0::set_register_header_by` — `prro admin set-header` and the
+settings card «Шапка чека» — audited `ADMIN_FN_HEADER_SET`, judged by one predicate
+(`services/register_header.rs`: `HEADER_FIELD_EMPTY`, `HEADER_FIELD_NOT_CP1251`; an incomplete
+header, the point's name included, is the status's `HEADER_INCOMPLETE`). The tax numbers are
+changed only with the shift closed and no document `PREPARED` / `SIGNED` / `ENCRYPTED` /
+`SENDING` / `OFFLINE_LOCAL_ACK` (`HEADER_CHANGE_NEEDS_CLOSED_SHIFT`).
 
 **Health endpoints:** the gateway's ingress router serves exactly four routes —
 `POST /v1/ingress/:source`, `GET /v1/status/:fn`, the read-only reprint route `GET /v1/print/:fn`
