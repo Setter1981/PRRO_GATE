@@ -10,6 +10,7 @@
 //! * [`since`] — the gateway's own clock: a "first seen" in the FUTURE means the clock was set
 //!   back; it is replaced by now — the count starts again, it neither waits forever nor
 //!   installs at once;
+//! * [`recorded_since`] — the same, for a report: it reads and changes nothing;
 //! * [`report_waited`] — once per release: a WARNING audit row
 //!   [`crate::problems::KIND_RELEASE_WAITED_FOR_CLOSED_SHIFT`], which the problem journal (and
 //!   with it the telemetry) takes like any problem — `code` = the version as `V0_2_5`.
@@ -74,6 +75,16 @@ pub async fn since(pool: &SqlitePool, now: DateTime<Utc>) -> Option<DateTime<Utc
             Some(now)
         }
     }
+}
+
+/// [`since`] for a reader that changes nothing (a report): what is recorded, or `None` — none is,
+/// it cannot be read, or it is after `now` (left as it is for [`since`] to replace).
+pub async fn recorded_since(pool: &SqlitePool, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let stored = store::meta_get(pool, SINCE_KEY).await.ok()??;
+    let at = DateTime::parse_from_rfc3339(&stored)
+        .ok()?
+        .with_timezone(&Utc);
+    (at <= now).then_some(at)
 }
 
 /// The version as a journal code: `0.2.5` → `V0_2_5` (a code token, `problems::safe_code`).

@@ -1,1 +1,2 @@
+live-dps	prro	prro	update::staged_release::tests::a_file_that_cannot_be_deleted_is_an_error_and_one_not_there_is_none	false
 live-dps	prro	prro	update::staged_release::tests::what_is_stored_is_loaded_and_anything_missing_is_nothing	false

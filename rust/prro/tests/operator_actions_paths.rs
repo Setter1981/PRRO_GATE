@@ -233,6 +233,7 @@ async fn go_offline_three_ways() {
         ActionRequest::GoOffline {
             fiscal_number: FN.into(),
             reason: "provider outage".into(),
+            for_s: 7_200,
         },
         &[("reason", "provider outage")],
         "ADMIN_GO_OFFLINE",
@@ -325,6 +326,7 @@ async fn go_offline_without_a_code_is_refused_alike_on_every_path() {
     let request = ActionRequest::GoOffline {
         fiscal_number: FN.into(),
         reason: "provider outage".into(),
+        for_s: 7_200,
     };
     let mut reports = Vec::new();
     for path in PATHS {

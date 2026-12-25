@@ -1,4 +1,4 @@
-//! Operator actions that change the LEDGER — one implementation, three entries.
+//! Operator actions that change the LEDGER — one implementation, every entry.
 //!
 //! The actions: `reset-stop-mode`, `recheck-tip`, `check-held`, `resolve-operator-pending`,
 //! `resume-delivery`, `retry-delivery`, `go-offline`, `go-online`, `request-offline-codes`, `adopt-register`, and the READ-ONLY
@@ -12,9 +12,12 @@
 //!   way, actor `None` (the command line's, as it always was);
 //! - **the command line while the service is stopped** — [`run_command`] boots the app
 //!   itself (the singleton lock: nobody else is on the database) and calls the same
-//!   [`ActionRunner::execute`].
+//!   [`ActionRunner::execute`];
+//! - **the developer's collector** — `go-offline` only, by its answer to a report
+//!   (`offline_sync::collector_wish`): inside the running service, actor `collector`, with two
+//!   checks of its own before the action's.
 //!
-//! Same checks, same refusals, same audit rows in all three; the outcome is printed by ONE
+//! Same checks, same refusals, same audit rows in all of them; the outcome is printed by ONE
 //! function ([`report`]) — what the command line prints is what the channel answers.
 //!
 //! **One writer per register (invariant #2).** Inside the service every action runs under the
@@ -99,6 +102,10 @@ pub enum ActionRequest {
     GoOffline {
         fiscal_number: String,
         reason: String,
+        /// `--for`, seconds: the register is held offline for so long, whatever the tax service
+        /// answers (`offline_sync::offline_hold`); `0` — not held.
+        #[serde(default = "default_hold_s")]
+        for_s: u32,
     },
     GoOnline {
         fiscal_number: String,
@@ -128,6 +135,11 @@ pub enum ActionRequest {
     CheckBeforeDeregistration {
         fiscal_number: String,
     },
+}
+
+/// A go-offline that names no term (a command line older than the term).
+fn default_hold_s() -> u32 {
+    crate::services::offline_sync::offline_hold::DEFAULT_S
 }
 
 impl ActionRequest {
@@ -201,9 +213,11 @@ impl ActionRequest {
             Self::GoOffline {
                 fiscal_number,
                 reason,
+                for_s,
             } => OperatorAction::GoOffline {
                 fiscal_number,
                 reason,
+                for_s,
             },
             Self::GoOnline {
                 fiscal_number,
@@ -334,6 +348,8 @@ pub enum OperatorAction {
     GoOffline {
         fiscal_number: String,
         reason: String,
+        /// How long the register is held offline, seconds; `0` — not held.
+        for_s: u32,
     },
     GoOnline {
         fiscal_number: String,
@@ -591,10 +607,26 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
             resume_lines(&mut r, "retry-delivery", retried.delivery_resume.as_ref());
             r
         }
-        ActionOutcome::WentOffline(o) => ok(vec![format!(
-            "ADMIN_GO_OFFLINE OK fiscal_number={} offline_session_id={}",
-            o.fiscal_number, o.offline_session_id
-        )]),
+        ActionOutcome::WentOffline(o) => {
+            let mut lines = vec![format!(
+                "ADMIN_GO_OFFLINE OK fiscal_number={} offline_session_id={}",
+                o.fiscal_number, o.offline_session_id
+            )];
+            if o.hold_for_s > 0 {
+                lines.push(format!(
+                    "ADMIN_GO_OFFLINE HELD for_s={}{} — then the service asks the tax service \
+                     again and goes online by itself; earlier: prro admin go-online, or when an \
+                     offline limit or the codes run out",
+                    o.hold_for_s,
+                    if o.hold_replaced {
+                        " (the register was offline and held already: the term is replaced)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            ok(lines)
+        }
         ActionOutcome::WentOnline(o) => ok(vec![format!(
             "ADMIN_GO_ONLINE OK fiscal_number={}",
             o.fiscal_number
@@ -894,6 +926,9 @@ pub enum Entry {
     AdminPage,
     /// `prro admin <command>` through the control channel.
     ControlChannel,
+    /// The developer's collector, by its answer to a report
+    /// (`offline_sync::collector_wish`): go-offline only.
+    Collector,
 }
 
 impl Entry {
@@ -902,6 +937,7 @@ impl Entry {
         match self {
             Entry::AdminPage => Some(crate::admin_ui::AUDIT_ACTOR),
             Entry::ControlChannel => None,
+            Entry::Collector => Some(crate::services::offline_sync::offline_hold::BY_COLLECTOR),
         }
     }
 
@@ -909,6 +945,7 @@ impl Entry {
         match self {
             Entry::AdminPage => "admin_ui",
             Entry::ControlChannel => "control_channel",
+            Entry::Collector => "collector",
         }
     }
 }
@@ -943,6 +980,11 @@ impl ActionRunner {
 
     pub fn app(&self) -> &App {
         &self.app
+    }
+
+    /// Now by the clock the offline limits are judged by.
+    pub(crate) fn now_utc(&self) -> chrono::DateTime<chrono::Utc> {
+        self.clock.now_utc()
     }
 
     /// The count of actions running inside the service right now (through
@@ -1019,6 +1061,7 @@ impl ActionRunner {
             OperatorAction::GoOffline {
                 fiscal_number,
                 reason,
+                for_s,
             } => {
                 let _lease = self.lease(fiscal_number).await?;
                 // No offline entry the register could issue nothing in: an empty pool is refused
@@ -1036,9 +1079,16 @@ impl ActionRunner {
                     reason,
                 )
                 .await?;
-                admin::go_offline_by(pool, fiscal_number, reason, actor, self.clock.as_ref())
-                    .await
-                    .map(ActionOutcome::WentOffline)
+                admin::go_offline_by(
+                    pool,
+                    fiscal_number,
+                    reason,
+                    actor,
+                    self.clock.as_ref(),
+                    *for_s,
+                )
+                .await
+                .map(ActionOutcome::WentOffline)
             }
             OperatorAction::GoOnline {
                 fiscal_number,
@@ -1396,26 +1446,35 @@ impl ActionRunner {
         let command = action.command();
         let fiscal_number = action.fiscal_number().to_string();
         let writes_nothing = action.writes_nothing();
-        let me = Arc::clone(self);
-        // Counted from before the task starts until it ends — also when its caller has gone.
-        let running = RunningAction::start(&self.running);
-        let result = match tokio::spawn(async move {
-            let _running = running;
-            me.execute(&action, entry.actor()).await
-        })
-        .await
-        {
-            Ok(result) => result,
-            Err(e) => Err(AdminError::Infrastructure(format!(
-                "the action stopped unexpectedly: {e}"
-            ))),
-        };
+        let result = self.run_unrecorded(action, entry).await;
         // An action that writes nothing (a dry run) leaves no row either.
         if !writes_nothing {
             let exit_code = report(command, &result).exit_code;
             record_call(self.app.db(), entry, command, &fiscal_number, exit_code).await;
         }
         result
+    }
+
+    /// [`Self::run_in_service`] without the record of the call — the collector's repeated wish is
+    /// recorded only when the answer to it changes (`offline_sync::collector_wish`).
+    pub(crate) async fn run_unrecorded(
+        self: &Arc<Self>,
+        action: OperatorAction,
+        entry: Entry,
+    ) -> Result<ActionOutcome, AdminError> {
+        let me = Arc::clone(self);
+        // Counted from before the task starts until it ends — also when its caller has gone.
+        let running = RunningAction::start(&self.running);
+        tokio::spawn(async move {
+            let _running = running;
+            me.execute(&action, entry.actor()).await
+        })
+        .await
+        .unwrap_or_else(|e| {
+            Err(AdminError::Infrastructure(format!(
+                "the action stopped unexpectedly: {e}"
+            )))
+        })
     }
 
     /// "Перевірити зв'язок з ДПС" ([`crate::services::dps_probe`]) — READ-ONLY, under the
