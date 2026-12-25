@@ -4,8 +4,8 @@
 //! offline, re-chained; now and then a wrong request, whose key the next right one takes, and a
 //! request sent again with another rounding ([`super::Op::OtherRounding`]).
 //!
-//! **P13 — the cash line** (`cash_line`, shared with the main fuzzer): after every answer
-//! ([`Case::p13_answer`]) and after every step ([`Case::p13_cash_lines`]).
+//! **P14 — the cash line** (`cash_line`, shared with the main fuzzer): after every answer
+//! ([`Case::p14_answer`]) and after every step ([`Case::p14_cash_lines`]).
 
 use std::collections::BTreeMap;
 
@@ -149,7 +149,7 @@ fn asked_in(body: &str) -> Option<Asked> {
     })
 }
 
-const P13: &str = "P13 (the cash line)";
+const P14: &str = "P14 (the cash line)";
 
 impl Case {
     /// The key for the register's next rounded request (a wrong one's, if one is free) — and the
@@ -173,7 +173,7 @@ impl Case {
     pub(super) fn rounded_answered(&mut self, receipt: &RoundedReceipt, ans: &Ans, reissued: bool) {
         if let Ans::Refused(code) = ans {
             if code.starts_with("CASH_ROUNDING") || code == "IDEMPOTENCY_CONFLICT" {
-                self.fail(P13, format!("{receipt:?} was refused {code}"));
+                self.fail(P14, format!("{receipt:?} was refused {code}"));
             }
         }
         if receipt.rounding_kop == 0 {
@@ -208,7 +208,7 @@ impl Case {
         let said = answer.as_ref().map(|a| (a.status, a.code.as_str()));
         if said != Some((422, want)) {
             self.fail(
-                P13,
+                P14,
                 format!("{receipt:?} must be refused {want}: {answer:?}"),
             );
         }
@@ -216,7 +216,7 @@ impl Case {
         let called = self.lane.link.calls() - calls;
         if rows != 0 || called != 0 {
             self.fail(
-                P13,
+                P14,
                 format!("{receipt:?} refused {want}, but {rows} inbox rows and {called} calls"),
             );
         }
@@ -240,7 +240,7 @@ impl Case {
         let called = self.lane.link.calls() - calls;
         if said != Some((409, "IDEMPOTENCY_CONFLICT")) || called != 0 {
             self.fail(
-                P13,
+                P14,
                 format!(
                     "{receipt:?} sent again as {other:?} must be a conflict: {answer:?}, {called} \
                      calls"
@@ -276,8 +276,8 @@ impl Case {
         .unwrap()
     }
 
-    /// P13 — the money of an answer done is the request's, and so is the document's.
-    pub(super) async fn p13_answer(&mut self, body: &str, answer: Option<&Answer>) {
+    /// P14 — the money of an answer done is the request's, and so is the document's.
+    pub(super) async fn p14_answer(&mut self, body: &str, answer: Option<&Answer>) {
         let Some(money) = answer.and_then(|a| a.money.as_ref()) else {
             return;
         };
@@ -285,18 +285,18 @@ impl Case {
             return;
         };
         if *money != asked.answer() {
-            self.fail(P13, format!("{asked:?} was answered {money:?}"));
+            self.fail(P14, format!("{asked:?} was answered {money:?}"));
         }
         let doc = answer.and_then(|a| a.document_id.clone());
         let doc = doc.unwrap_or_default();
         if let Some(xml) = crate::cash_line::signed_xml(self.lane.db(), &doc).await {
             if let Err(e) = crate::cash_line::as_asked(&xml, &asked) {
-                self.fail(P13, format!("the document of {body}: {e}"));
+                self.fail(P14, format!("the document of {body}: {e}"));
             }
         }
     }
 
-    /// The same request sent again and answered done, its money held by [`Case::p13_answer`].
+    /// The same request sent again and answered done, its money held by [`Case::p14_answer`].
     pub(super) fn rounded_again(&mut self, idem: &str, ans: &Ans) {
         let rounded = |(key, r): &(String, RoundedReceipt)| key == idem && r.rounding_kop != 0;
         if matches!(ans, Ans::Done { .. }) && self.rounding.last.values().any(rounded) {
@@ -304,15 +304,15 @@ impl Case {
         }
     }
 
-    /// P13 — after a step: every signed receipt and Z of every register.
-    pub(super) async fn p13_cash_lines(&mut self) {
+    /// P14 — after a step: every signed receipt and Z of every register.
+    pub(super) async fn p14_cash_lines(&mut self) {
         for reg in 0..self.lane.registers.len() {
             let fn_id = self.lane.registers[reg].fn_id.clone();
             let pool = self.lane.db().clone();
             let lines = self.rounding.lines.entry(reg).or_default();
             let seen = match lines.check(&pool, &fn_id).await {
                 Ok(seen) => seen,
-                Err(e) => self.fail(P13, e),
+                Err(e) => self.fail(P14, e),
             };
             let held = super::active_hold(&pool, &fn_id).await;
             if held.is_some_and(|h| lines.is_rounded(&h.document_id)) {

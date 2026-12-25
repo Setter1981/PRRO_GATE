@@ -61,7 +61,7 @@ mod time_model;
 // twice or missing at the tax service (S2), the all-clear settle over the supervisor's real loops.
 #[path = "invariant_fuzzer/stop_oracle.rs"]
 mod stop_oracle;
-// P13 — the cash line (cash rounding): the signed XML of receipts and of the Z, the answers and the
+// P14 — the cash line (cash rounding): the signed XML of receipts and of the Z, the answers and the
 // X against sums of the oracle's own. Shared with the link lanes.
 #[path = "invariant_fuzzer/cash_line.rs"]
 mod cash_line;
@@ -7014,7 +7014,7 @@ async fn check_z_forms(ctx: &interp::FuzzCtx, model: &RefModel, what: &str, lnd_
     }
 }
 
-/// P13 ([`cash_line`]) over every signed receipt and Z of the register, after a step.
+/// P14 ([`cash_line`]) over every signed receipt and Z of the register, after a step.
 async fn cash_line_check(ctx: &mut interp::FuzzCtx, after: &str) {
     let (pool, fiscal_number) = (ctx.pool.clone(), ctx.fn_id().to_string());
     let lines = &mut ctx.rounding.cash_lines;
@@ -7920,7 +7920,7 @@ async fn harness_step(
                 turnover_json,
             } = &real
             {
-                // P13 — the X's cash rows against the sums over the signed receipts.
+                // P14 — the X's cash rows against the sums over the signed receipts.
                 match cash_line::check_x(&ctx.pool, ctx.fn_id(), turnover_json).await {
                     Ok(sums) if sums[2..] != [0; 4] => {
                         interp::cover("rounding: an X over rounded receipts".into());
@@ -13497,7 +13497,7 @@ fn lost_answer_and_paid_receipts_meet_their_paths() {
     );
 }
 
-// ── Cash rounding — P13, the cash line ──────────────────────────────────────────────────────────
+// ── Cash rounding — P14, the cash line ──────────────────────────────────────────────────────────
 
 /// A sale / return of `goods` kopecks, rounded by `rounding`, `over` kopecks above the sum to pay.
 fn rounded_op(is_return: bool, goods: i64, rounding: i64, over: i64) -> Op {
@@ -13643,7 +13643,7 @@ fn a_rounded_shift_signs_its_cash_rows() {
     });
 }
 
-/// The same offline, then delivered: the drain's documents keep their cash rows (P13 holds them
+/// The same offline, then delivered: the drain's documents keep their cash rows (P14 holds them
 /// after every step), and the shift's Z carries them.
 #[test]
 fn a_rounded_offline_shift_keeps_its_cash_rows_through_the_drain() {

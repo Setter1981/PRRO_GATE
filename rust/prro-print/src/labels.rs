@@ -54,8 +54,12 @@ pub const CURRENCY: &str = "грн";
 pub const CURRENCY_UPPER: &str = "ГРН";
 
 // ── totals (ФКЧ-1 rows 20–25) ───────────────────────────────────────────────
-/// Row 20 (ФКЧ-2 row 19).
+/// Row 20: before the sale's total (before rounding). ФКЧ-2 row 19: before the sum handed out
+/// (after rounding).
 pub const TOTAL: &str = "СУМА";
+/// A rounded return: its goods' total before rounding, above row 19 — not a requisite of the
+/// form, an interim calculation of the total (section I point 5).
+pub const INTERIM_TOTAL: &str = "ПРОМІЖНА СУМА";
 /// Row 21: before a VAT row.
 pub const VAT: &str = "ПДВ";
 /// Rows 21–22: tax code 8.
@@ -64,7 +68,7 @@ pub const RATE_NOT_SUBJECT: &str = "НЕОПОД.";
 pub const RATE_WITHOUT_VAT: &str = "БЕЗ ПДВ";
 /// Rows 21–22: tax code 10.
 pub const RATE_NOT_TAXABLE: &str = "НЕ ОПОДАТКОВУЄТЬСЯ";
-/// Row 23.
+/// Row 23; on a return above its row 19.
 pub const ROUNDING: &str = "ЗАОКРУГЛЕННЯ";
 /// Row 24 (row 23 when rounded).
 pub const TO_PAY: &str = "ДО СПЛАТИ";

@@ -268,7 +268,7 @@ made on the settings page (`admin-runbook.md` §6d.5) is in the database, so it 
 the core has opened it: at a start its port refuses connections until then, and from there on it
 answers like the others:
 
-| when | every route (`POST /v1/ingress/:source`, `GET /v1/status/:fn`, `GET /v1/print/:fn`, any other) |
+| when | every route (`POST /v1/ingress/:source`, `GET /v1/status/:fn`, `GET /v1/print/:fn`, `GET /v1/request/:fn`, any other) |
 |---|---|
 | from the bind until the core serves (migrations, boot reconciliation, the registers' fronts filled) | `503`, `error_code = GATEWAY_STARTING`, `Retry-After: 5`, «Програма запускається. Повторіть операцію за кілька секунд.» |
 | the core serves | the real answers; a register that is not provisioned: `503 FN_NOT_PROVISIONED`, as before |

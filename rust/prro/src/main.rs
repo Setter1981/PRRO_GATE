@@ -902,6 +902,20 @@ enum AdminCmd {
         #[arg(long)]
         mode: String,
     },
+    /// How a register's cash console rounds a cash receipt, by the coins its till has: `ten` — to
+    /// 10 kopecks (the default; no coins under 10 kopecks); `fifty` — to 50 kopecks (no 10-kopeck
+    /// coins either); `none` — not rounded. Only the console's receipts: a cash-register program
+    /// states its own rounding. Applies from the next receipt. Runs beside a serving gateway (also
+    /// on the register's settings page of the admin UI).
+    SetCashRounding {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long = "fn")]
+        fiscal_number: String,
+        /// `ten`, `fifty` or `none`.
+        #[arg(long)]
+        mode: String,
+    },
     /// A register's "sale of excisable goods is allowed" setting: `yes` when the register's
     /// fiscal number is entered in a licence to sell excisable goods, or when the shop sells only
     /// excisable goods that need no licence (wine without added spirit). Without it (the default)
@@ -2142,6 +2156,14 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             } => w4z0_dispatch(
                 prro::admin_w4_z0::run_set_cash_carry(&config, fiscal_number, &mode).await,
                 "set-cash-carry",
+            ),
+            AdminCmd::SetCashRounding {
+                config,
+                fiscal_number,
+                mode,
+            } => w4z0_dispatch(
+                prro::admin_w4_z0::run_set_cash_rounding(&config, fiscal_number, &mode).await,
+                "set-cash-rounding",
             ),
             AdminCmd::SetExciseSale {
                 config,

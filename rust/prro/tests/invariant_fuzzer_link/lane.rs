@@ -48,7 +48,9 @@
 //!   under its exact condition ([`codes::CODES_FINDINGS`]): [`codes`];
 //! - P12 (no terminal refusal for a document the tax service took), at the end of every case, the
 //!   "read answers" lanes' too: [`terminal`];
-//! - P13 (the cash line), after every answer and every step, the "read answers" lanes' too: what a
+//! - P13 [`Case::p13_ask`] before every request sent: `GET /v1/request/:fn` about its key writes
+//!   nothing and, for a request on record, answers what the repeat is then answered.
+//! - P14 (the cash line), after every answer and every step, the "read answers" lanes' too: what a
 //!   receipt settled in cash states in its signed XML — the goods, the rounding and the money — is
 //!   one arithmetic with what was asked, answered, and counted in the shift's Z, and no later
 //!   signature changes it: [`rounding`], `cash_line`.
@@ -1085,11 +1087,13 @@ impl Case {
         let before = self.lane.link.events_so_far();
         let taken_before = self.taken_by_the_server(reg).len();
         let asked_with = format!("{:?}", self.lane.link.state());
+        let told = self.p13_ask(reg, idem).await;
         let answer = self.lane.submit(reg, body).await;
+        self.p13_the_repeat_answers_what_was_told(idem, &told, answer.as_ref());
         self.lane.link.set_phase("idle");
         self.look_at_the_death(reg, answer.as_ref(), before);
         let ans = classify(answer.as_ref());
-        self.p13_answer(body, answer.as_ref()).await;
+        self.p14_answer(body, answer.as_ref()).await;
         self.reads_judge(Some((reg, answer.as_ref()))).await;
         self.p12_write_down(reg, idem, answer.as_ref(), taken_before, asked_with)
             .await;
@@ -1180,7 +1184,7 @@ impl Case {
         self.steps().await;
         self.p5_comes_back().await;
         self.final_replays().await;
-        self.p13_cash_lines().await;
+        self.p14_cash_lines().await;
         self.p12_no_terminal_refusal_for_a_taken_document().await;
         self.p2_final().await;
         self.record_stats();
@@ -1614,7 +1618,7 @@ impl Case {
         }
         self.p1_ledger("after the step").await;
         self.p2_server_holds_what_was_issued().await;
-        self.p13_cash_lines().await;
+        self.p14_cash_lines().await;
         self.reads_state().await;
         self.p10_codes(&rows, &calls).await;
         let mut admitted = self.codes_rows_admitted(&rows, &calls).await;
@@ -1784,6 +1788,53 @@ impl Case {
                 );
             }
         }
+    }
+
+    /// P13, before a request is sent (a fresh one, or a repeat): what the read-only question about
+    /// its key is answered. Asking leaves the inbox, the documents and the audit log as they are,
+    /// and a request once answered done is never "not found".
+    async fn p13_ask(&self, reg: usize, idem: &str) -> Answer {
+        const P13: &str = "P13 (asking about a key issues nothing and tells the truth)";
+        let before = self.rows_of_the_ledger().await;
+        let told = gateway::ask_about(self.lane.gw(), &self.lane.registers[reg].fn_id, idem).await;
+        let after = self.rows_of_the_ledger().await;
+        if before != after {
+            self.fail(
+                P13,
+                format!("asking about {idem} wrote: {before:?} -> {after:?}"),
+            );
+        }
+        let done = |q: &Req| q.idem == idem && matches!(q.ans, Ans::Done { .. });
+        if told.status == 404 && self.w.reqs.iter().any(done) {
+            self.fail(P13, format!("{idem} was done and is now not found"));
+        }
+        told
+    }
+
+    /// P13 — what was told about a request on record is what its repeat is answered.
+    fn p13_the_repeat_answers_what_was_told(
+        &self,
+        idem: &str,
+        told: &Answer,
+        answer: Option<&Answer>,
+    ) {
+        if let Some(answer) = answer.filter(|a| told.status != 404 && *a != told) {
+            self.fail(
+                "P13 (asking about a key issues nothing and tells the truth)",
+                format!("told about {idem}: {told:?}; its repeat was answered {answer:?}"),
+            );
+        }
+    }
+
+    /// The rows of the inbox, the documents and the audit log.
+    async fn rows_of_the_ledger(&self) -> (i64, i64, i64) {
+        sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM ingress_inbox), \
+                    (SELECT COUNT(*) FROM fiscal_documents), (SELECT COUNT(*) FROM audit_log)",
+        )
+        .fetch_one(self.lane.db())
+        .await
+        .unwrap()
     }
 
     /// P4 — with the link down the register sells (see the design's §4 and [`KNOWN_GAPS`]).

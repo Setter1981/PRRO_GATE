@@ -310,7 +310,13 @@ fn printed(answer: &Value, labels: &[&str]) -> Vec<String> {
 }
 
 /// A receipt's money lines.
-const RECEIPT_TOTALS: &[&str] = &["СУМА ", "ЗАОКРУГЛЕННЯ", "ДО СПЛАТИ", "РЕШТА"];
+const RECEIPT_TOTALS: &[&str] = &[
+    "ПРОМІЖНА СУМА",
+    "СУМА ",
+    "ЗАОКРУГЛЕННЯ",
+    "ДО СПЛАТИ",
+    "РЕШТА",
+];
 /// A report's rounding lines: the sales' (down, up), then the returns'.
 const REPORT_ROUNDING: &[&str] = &["ЗАОК."];
 
@@ -576,9 +582,19 @@ async fn a_rounded_return_pays_back_the_rounded_sum() {
     assert_eq!(down.answer["cash_rounding_kopecks"], -13);
     assert_eq!(down.answer["to_pay_kopecks"], 1000);
     assert_eq!(down.drawer_delta, -1000);
-    // The return's print has no «ДО СПЛАТИ»: what was given back is its payment line.
-    assert_eq!(down.printed, ["СУМА 10.13 грн", "ЗАОКРУГЛЕННЯ -0.13"]);
+    // A return's «СУМА» is what was handed out (ФКЧ-2 row 19); no «ДО СПЛАТИ».
+    assert_eq!(
+        down.printed,
+        [
+            "ПРОМІЖНА СУМА 10.13 грн",
+            "ЗАОКРУГЛЕННЯ -0.13",
+            "СУМА 10.00 грн"
+        ]
+    );
     assert_eq!(printed(&down.answer, &["ГОТІВКА"]), ["ГОТІВКА 10.00 грн"]);
+    // The reprint route prints the same.
+    let uri = format!("/v1/print/{FN}?doc={}&width=40", down.document_id());
+    assert_eq!(get_ok(&r, &uri).await["print"], down.answer["print"]);
 
     let up = issue(&s, &r, &cash_return("up", 2046, 4, 2050)).await;
     assert!(
@@ -1390,38 +1406,43 @@ async fn off_table_notes(s: &Stand) -> Vec<(String, String, String, Value)> {
         .collect()
 }
 
-/// A rounding the table does not give is issued as asked and noted once, on the document; one
-/// the table gives, one of a total the table takes to nothing, and an unrounded total that is no
-/// multiple of 10 kopecks, are not noted.
+/// A rounding neither rule gives is issued as asked and noted once, on the document; one by the
+/// table, one to 10 kopecks (1-4 down, 5-9 up), one of a total the table takes to nothing, and an
+/// unrounded total that is no multiple of 10 kopecks, are not noted.
 #[tokio::test]
 async fn a_rounding_off_the_table_is_issued_and_noted_once() {
     let (s, r) = opened().await;
     post_ok(&r, "", &service_in(10000)).await;
-    // Not noted: by the table (up, down, to the half), 0.20 (the table gives 0.00), unrounded.
+    // Not noted: by the table (up, down, to the half), to 10 kopecks (up, down), 0.20 (the table
+    // gives 0.00), unrounded.
     for (idem, price, rounding, paid) in [
         ("table-up", 9975, 25, 10000),
         ("table-down", 10024, -24, 10000),
         ("table-half-up", 23837, 13, 24000),
         ("table-half-down", 5074, -24, 5050),
+        ("ten-up", 5057, 3, 5060),
+        ("ten-up-from-5", 5035, 5, 5040),
+        ("ten-down", 5033, -3, 5030),
         ("to-nothing", 20, 30, 50),
         ("unrounded", 9997, 0, 9997),
     ] {
         issue(&s, &r, &cash_sale(idem, price, rounding, paid)).await;
     }
-    // Noted, one at a time: down to the half by the table, up here; nothing by the table,
-    // up here; a return.
+    // Noted, one at a time: to 10 kopecks the wrong way; nothing by either rule, up here; a
+    // return.
     let mut expected = Vec::new();
-    for (cmd, goods, rounding, table) in [
-        (cash_sale("off-1", 5057, 3, 5060), 5057, 3, -7),
-        (cash_sale("off-2", 5000, 10, 5010), 5000, 10, 0),
-        (cash_return("off-3", 1013, -3, 1010), 1013, -3, -13),
+    for (cmd, goods, rounding, table, ten) in [
+        (cash_sale("off-1", 5035, -5, 5030), 5035, -5, 15, 5),
+        (cash_sale("off-2", 5000, 10, 5010), 5000, 10, 0, 0),
+        (cash_return("off-3", 1013, 7, 1020), 1013, 7, -13, -3),
     ] {
         let got = issue(&s, &r, &cmd).await;
         expected.push((
             "fiscal_document".to_string(),
             got.document_id().to_string(),
             "INFO".to_string(),
-            json!({"goods_kop": goods, "rounding": rounding, "table_rounding": table}),
+            json!({"goods_kop": goods, "rounding": rounding, "table_rounding": table,
+                   "ten_rounding": ten}),
         ));
         // The note is written after the answer, detached from it.
         for _ in 0..200 {
@@ -1433,7 +1454,7 @@ async fn a_rounding_off_the_table_is_issued_and_noted_once() {
         assert_eq!(off_table_notes(&s).await, expected);
     }
     // A replay notes nothing more.
-    post_ok(&r, "", &cash_sale("off-1", 5057, 3, 5060)).await;
+    post_ok(&r, "", &cash_sale("off-1", 5035, -5, 5030)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(off_table_notes(&s).await, expected);
 }
@@ -1839,7 +1860,7 @@ async fn the_off_table_note_is_about_the_cash_beside_a_card() {
             "fiscal_document".to_string(),
             got.document_id().to_string(),
             "INFO".to_string(),
-            json!({"goods_kop": 5037, "rounding": -7, "table_rounding": 13}),
+            json!({"goods_kop": 5037, "rounding": -7, "table_rounding": 13, "ten_rounding": 3}),
         )]
     );
 }

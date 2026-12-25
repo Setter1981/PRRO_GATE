@@ -198,6 +198,42 @@ fn rounding_to_pay_and_change() {
     assert!(has(&items(&up, &profile()), "ДО СПЛАТИ … 114.32 грн"));
 }
 
+/// ФКЧ-2 row 19: «СУМА» of a rounded return is what was handed out; the goods' total and the
+/// rounding stand above it. Rounded up or down; without a rounding there is only the total.
+#[test]
+fn a_rounded_return_totals_what_was_handed_out() {
+    let totals = |doc: &Document| -> Vec<String> {
+        let all = texts(&items(doc, &profile()));
+        let from = all.iter().position(|t| t.starts_with("ГОТІВКА")).unwrap();
+        let to = all.iter().position(|t| t.starts_with("ПДВ")).unwrap();
+        all[from..to].to_vec()
+    };
+    let mut doc = return_rounded();
+    assert_eq!(
+        totals(&doc),
+        [
+            "ГОТІВКА … 50.50 грн",
+            "ПРОМІЖНА СУМА … 50.51 грн",
+            "ЗАОКРУГЛЕННЯ … -0.01",
+            "СУМА … 50.50 грн",
+        ]
+    );
+    receipt_mut(&mut doc).rounding_kop = Some(4);
+    receipt_mut(&mut doc).payments = vec![cash(5055)];
+    assert_eq!(
+        totals(&doc),
+        [
+            "ГОТІВКА … 50.55 грн",
+            "ПРОМІЖНА СУМА … 50.51 грн",
+            "ЗАОКРУГЛЕННЯ … 0.04",
+            "СУМА … 50.55 грн",
+        ]
+    );
+    receipt_mut(&mut doc).rounding_kop = None;
+    receipt_mut(&mut doc).payments = vec![cash(5051)];
+    assert_eq!(totals(&doc), ["ГОТІВКА … 50.51 грн", "СУМА … 50.51 грн"]);
+}
+
 #[test]
 fn sale_lists_each_cashless_payment_with_its_form_and_a_return_only_the_class_total() {
     let mut doc = sale();

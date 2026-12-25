@@ -1194,7 +1194,7 @@ struct StoredReceiptPayments {
 ///      `0 ≤ RM ≤ SM` (change only when that leg covers it);
 ///   2. payments = total — when the receipt declares payment legs, `Σ(SM − RM) = <E SM>`, plus the
 ///      cash rounding of its legs, `Σ(SMP − SMM)` (a receipt with no legs, "cash implied", is
-///      exempt; what a rounding may be is P13's, `cash_line`);
+///      exempt; what a rounding may be is P14's, `cash_line`);
 ///   3. signed = stored — `<E SM>` is the stored declared total (`total_sum_kop`) and the signed
 ///      legs are the stored legs (`T`, `SM`, `RM`, in order): the Z and the drawer read the
 ///      stored ones;

@@ -681,9 +681,10 @@ shows the issued document's own numbers (local number, fiscal number or offline 
 - **One document per form.** A form carries its own key; sending it twice (double click, browser
   resubmit) shows the document already issued and issues nothing.
 - **Cash received.** «Отримано готівкою» on the sale form: what the customer handed over when
-  paying in cash. Empty — the cash leg is the total, no change; filled — the leg is that amount
-  and the write path gives the change, shown as «Решта» on the result (and on the document page
-  beside the cash leg). Less than the total is refused by the page. Ignored for a non-cash form.
+  paying in cash. Empty — the cash leg is the sum to pay (the total, rounded as §6d.7 says), no
+  change; filled — the leg is that amount and the write path gives the change, shown as «Решта» on
+  the result (and on the document page beside the cash leg). Less than the sum to pay is refused by
+  the page. Ignored for a non-cash form.
 - **Barcode.** «Штрихкод» on each sale line (optional): sent as typed (trimmed) as the item's
   barcode — the receipt prints it as «ШК …», the document page shows it beside the UKTZED code,
   «Нещодавні товари» lists it. The page checks nothing in it (the write path has no rule for it
@@ -844,7 +845,38 @@ a program without 058 drops the table: such a register then needs a `[[listeners
 | `PAGE_LISTENER_NOT_SERVING` | Error | The register's listener is not served (`detail` — why: a busy port, a clash with `prro.toml`, an address that is not loopback). Once per reason. |
 | `PAGE_LISTENER_RECOVERED` | Info | What the previous row said is gone. |
 
-### 6d.6 Cash rounding, a text article code and the accepted sources (the ingress contract)
+### 6d.6 What happened to a request: `GET /v1/request/<FN>?key=<idempotency_key>`
+
+A cash-register program that lost the answer to its `POST` asks here instead of repeating the
+`POST`: a repeat whose first copy never arrived ISSUES a receipt, this question never does. It
+reads only — no document, no row, nothing sent to the tax service — and may be asked any number of
+times.
+
+| Answer | Meaning |
+|---|---|
+| what a repeat of the request would be answered now, byte for byte (`print=1` works the same) | The gateway holds the request: `200` — issued (online or offline); `202 IN_PROGRESS` — still being processed, ask again; `422 INBOX_REJECTED` / `FISCAL_REJECTED` — refused; `500 INBOX_LEDGER_DRIFT` — for support. |
+| `404 REQUEST_NOT_FOUND` | The gateway holds no request under this key at this moment: it never arrived, or it was refused before it was accepted (such a refusal records nothing, or frees the key). No receipt was issued under it. `key` in the answer is the key as the gateway read it. |
+| `400 BAD_REQUEST_KEY` | `key` is missing, empty, given twice, or not percent-encoded UTF-8. |
+| `422 IDEMPOTENCY_KEY_RESERVED` | The key starts with `offline-reissue-` (the gateway's own), as on the `POST`. |
+| `403 FN_FORBIDDEN` | Another register's number: each address answers for its own register. |
+| any `500`, any `503`, no answer | Unknown. NOT "no receipt": ask again (`500 INBOX_LEDGER_DRIFT` — support). |
+| `404` without the code `REQUEST_NOT_FOUND` | Unknown: this gateway does not have the route (below). |
+
+- **"Not found" is the CODE `REQUEST_NOT_FOUND`, never the status `404` alone.** A gateway older
+  than this route answers the unknown path with `404 Not Found`, `Content-Length: 0`, an empty body
+  and no `Content-Type`. Read that as "unknown", never as "no request".
+- **`202` is not an outcome:** the request is still being processed; ask again until another answer.
+- **Percent-encode the key.** A space is `%20`; a plus may be sent as it is or as `%2B`. After a
+  `404 REQUEST_NOT_FOUND` compare `key` in the answer with the key you sent: if they differ, the
+  answer is about another key.
+- **A request still on its way can arrive after a `404`.** Ask once the program's own connection
+  of the lost `POST` is closed, and once more a few seconds later before the sale is given up.
+- An X report (`X_REPORT`) issues nothing and is not recorded: its key is always a `404`.
+- The key belongs to the register, whatever the source in the `POST`'s address.
+- The address answers only on this computer and has no password (decision D2): a local program that
+  knows a key can read that request's answer — the same program could repeat the `POST`.
+
+### 6d.7 Cash rounding, a text article code and the accepted sources (the ingress contract)
 
 **Cash rounding.** A sale or a return may state `cash_rounding_kopecks` in its payload: signed
 kopecks, above zero — the customer pays more than the goods come to, below — less. The calling
@@ -854,16 +886,46 @@ or with 0, a receipt is what it always was, a cash total that is no multiple of 
 - What is owed is the goods' total plus the rounding: the change, the underpayment, the exact sum of
   a return, the limit on a cash settlement and the drawer all count it. The goods' total, the
   declared total, the taxes and the turnover in the Z stay without it.
-- The answer carries `cash_rounding_kopecks` and `to_pay_kopecks`; the receipt prints «СУМА» (before
-  rounding), «ЗАОКРУГЛЕННЯ» and «ДО СПЛАТИ» — a return prints no «ДО СПЛАТИ», the sum given back is
-  its payment line («ГОТІВКА»); X, Z and the period report show the totals rounded down and up, of
-  sales and of returns, when they are not zero.
 - On a receipt paid partly in cash only the cash is rounded: the goods' total less the other
   payments (100.37 with 50.00 by card — 50.37 rounded to 50.40, 100.40 to pay in all); that part is
   what the checks below, the signed `SMB` and the note's `goods_kop` are about. A receipt paid by two
   cash forms is treated likewise: the larger one carries the rounding, the other counts as given.
-- The cash console never rounds. A return issued there for a rounded sale gives back the goods'
-  total, not what was paid.
+- The answer carries `cash_rounding_kopecks` and `to_pay_kopecks`; a sale prints «СУМА» (before
+  rounding), «ЗАОКРУГЛЕННЯ» and «ДО СПЛАТИ»; a rounded return prints «ПРОМІЖНА СУМА» (before
+  rounding), «ЗАОКРУГЛЕННЯ» and «СУМА» — the money handed out, as the return form asks (order No. 13,
+  form ФКЧ-2, row 19); X, Z and the period report show the totals rounded down and up, of sales and
+  of returns, when they are not zero.
+- The cash console is such a calling program; the register's setting below says how it rounds. A
+  non-cash receipt is never rounded, a total the rule would take to zero is left as it is. A cash
+  return of a WHOLE rounded sale is rounded as that sale was, whatever the setting — the customer
+  gets back what was paid; a return of a part, or of a sale that was not rounded, goes by the
+  setting. The result shows «Заокруглення» and «До сплати» (on a return — «Повернуто покупцю»).
+
+**How the cash console rounds, per register.** The National Bank's resolution No. 25 of 15.03.2018
+(as amended by No. 115 of 08.09.2025) has two rules, by the coins the till has:
+
+| `--mode` | When | Rule |
+|----------|------|------|
+| `ten` (the default, also for every existing register) | no coins under 10 kopecks (point 4) | to 10 kopecks: an ending of 1–4 down, 5–9 up |
+| `fifty` | no 10-kopeck coins either (point 4-1, since 01.10.2025) | to 50 kopecks: 1–24 down to 00, 25–49 up to 50, 51–74 down to 50, 75–99 up to 00 |
+| `none` | the till has small coins | the console sends no rounding |
+
+Set it on the register's «Налаштування» page («Заокруглення готівки в касі-консолі») or:
+
+```bash
+prro admin set-cash-rounding --config <cfg> --fn <FN> --mode ten|fifty|none
+```
+
+Stored in the main DB (`cash_rounding_settings`, migration 059; no row = `ten`); runs beside a
+serving gateway and applies from the console's **next receipt**, an open shift or not. It governs
+the console **only**: a cash-register program states the rounding of its own receipts. Going back to
+a program without 059 drops the table — such a program's console does not round.
+
+| Event | Severity | Meaning |
+|-------|----------|---------|
+| `ADMIN_FN_CASH_ROUNDING_SET` | Info | The mode changed (`mode`, `previous`, `previous_set` — `false` when the previous mode was the default); actor `admin_ui` from the page. |
+
+**What the gateway refuses and notes**, whoever computed the rounding.
 
 Refused before anything is minted (422), in this order, after the declared total's check:
 
@@ -875,12 +937,12 @@ Refused before anything is minted (422), in this order, after the declared total
 | `CASH_ROUNDING_NOT_TEN_KOPECKS` | the rounded cash is no multiple of 10 kopecks |
 | `CASH_ROUNDING_NOT_SUPPORTED` | a rounding on a command that is neither a sale nor a return |
 
-The National Bank's table (to a whole or a half hryvnia) is not enforced. A receipt rounded otherwise
-is issued and noted once, on its document:
+Neither of the National Bank's two rules is enforced. A receipt rounded by neither is issued and noted
+once, on its document:
 
 | Event | Severity | Meaning |
 |-------|----------|---------|
-| `CASH_ROUNDING_OFF_TABLE` | Info | The rounding is not the table's (`goods_kop`, `rounding`, `table_rounding`). Not written when the table would take the total to zero. |
+| `CASH_ROUNDING_OFF_TABLE` | Info | The rounding is neither to 10 kopecks nor by the table (`goods_kop`, `rounding`; what the two rules give — `ten_rounding`, `table_rounding`). Not written when the table would take the total to zero. |
 
 **Article code.** `article_code` of a line is a number or text (`"А-12"`, `"007"`), signed and
 printed exactly as given; `101` and `"101"` are the same code. Blank text, more than 64 characters,

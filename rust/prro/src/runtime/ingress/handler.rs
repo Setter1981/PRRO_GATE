@@ -77,7 +77,7 @@ use crate::db::models::enums::{DocState, Protocol, Severity};
 use crate::db::models::ids::{DriverId, RequestId};
 use crate::db::repositories::audit_log;
 use crate::db::repositories::fiscal_documents::terminal_outcome_by_request_id;
-use crate::db::repositories::ingress_inbox::{self, InboxInsertOutcome, NewInboxEntry};
+use crate::db::repositories::ingress_inbox::{self, InboxInsertOutcome, InboxRow, NewInboxEntry};
 use crate::services::write_path::inline_map::codes;
 use sqlx::SqlitePool;
 
@@ -226,12 +226,12 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         | "CASH_ROUNDING_NOT_SUPPORTED"
         | "RECEIPT_DISCOUNT_REFUSED"
         | "RECEIPT_DISCOUNT_NOT_SUPPORTED" => 422,
-        "INVALID_CASHIER_ID" | "MALFORMED_JSON" => 400,
+        "INVALID_CASHIER_ID" | "MALFORMED_JSON" | "BAD_REQUEST_KEY" => 400,
         // Adapter-shell codes (server.rs `adapter_error`) carry their own
         // hard-coded status; listed here so the map stays TOTAL over the
         // taxonomy — a future path that ever routes them through `err()`
         // gets the right status instead of the `_ => 500` fall-through.
-        "UNKNOWN_SOURCE" | "NO_NODE_STATE" => 404,
+        "UNKNOWN_SOURCE" | "NO_NODE_STATE" | "REQUEST_NOT_FOUND" => 404,
         "FN_FORBIDDEN" => 403,
         // RS-3 A2 — a live Z was submitted while the full Z surface is not yet
         // implemented (z_builder::FULL_Z_SURFACE_READY == false, until W4-Z2):
@@ -347,6 +347,47 @@ fn wrap_error(e: CanonicalErrorResponse) -> IngressResponse {
     IngressResponse {
         http_status: http_status_for_error_code(&e.error_code),
         body: IngressBody::Error(e),
+    }
+}
+
+/// The refusal of an idempotency key in the gateway's own re-issue namespace, or `None` — one
+/// check for the POST and for `GET /v1/request/:fn`.
+pub(super) fn reserved_key_refusal(
+    idempotency_key: &str,
+    request_id_hex: &str,
+) -> Option<IngressResponse> {
+    idempotency_key
+        .starts_with(crate::db::repositories::fiscal_documents::REISSUE_IDEMPOTENCY_KEY_PREFIX)
+        .then(|| {
+            err(
+                request_id_hex,
+                codes::IDEMPOTENCY_KEY_RESERVED,
+                "idempotency keys starting with \"offline-reissue-\" are reserved for the gateway"
+                    .to_string(),
+            )
+        })
+}
+
+/// What a request already recorded (`row`) is answered now — the ONE answer of a repeated POST
+/// and of `GET /v1/request/:fn`. Reads only. `request_id_hex` is the asking request's own id,
+/// used only when the ledger cannot be read.
+pub(super) async fn replay_answer(
+    row: &InboxRow,
+    main_pool: &SqlitePool,
+    request_id_hex: &str,
+) -> IngressResponse {
+    match resolve_replay(row, main_pool).await {
+        Ok(ReplayResolution::Completed(r)) => IngressResponse {
+            http_status: 200,
+            body: IngressBody::Success(r),
+        },
+        Ok(ReplayResolution::InProgress(e)) => wrap_error(e),
+        Ok(ReplayResolution::Failed(e)) => wrap_error(e),
+        Err(_) => err(
+            request_id_hex,
+            "INTERNAL",
+            "replay resolution failed".to_string(),
+        ),
     }
 }
 
@@ -812,7 +853,7 @@ async fn audit_excise_warnings(
 }
 
 /// One INFO audit row `CASH_ROUNDING_OFF_TABLE` beside the document of a receipt whose stated
-/// cash rounding is not the one the National Bank's table gives (`note` —
+/// cash rounding is the one of neither of the National Bank's two rules (`note` —
 /// [`super::convert::cash_rounding_off_table`]): the receipt is issued as asked, the difference is
 /// kept for whoever asks later. Like the excise warnings: for a request recorded for the first
 /// time, after its outcome, DETACHED from the answer — a failed read or write is logged and the
@@ -905,16 +946,8 @@ async fn handle_command_unobserved(
     // The idempotency keys the gateway gives its own re-issues (a send that never left,
     // `fiscal_documents::REISSUE_IDEMPOTENCY_KEY_PREFIX`) are not a client's to use: refused
     // before anything is read or written.
-    if cmd
-        .idempotency_key
-        .starts_with(crate::db::repositories::fiscal_documents::REISSUE_IDEMPOTENCY_KEY_PREFIX)
-    {
-        return err(
-            &rid_hex,
-            codes::IDEMPOTENCY_KEY_RESERVED,
-            "idempotency keys starting with \"offline-reissue-\" are reserved for the gateway"
-                .to_string(),
-        );
+    if let Some(refusal) = reserved_key_refusal(&cmd.idempotency_key, &rid_hex) {
+        return refusal;
     }
 
     // Step 0 — command-class policy (piece-1b), BEFORE any inbox write.
@@ -1289,15 +1322,7 @@ async fn handle_command_unobserved(
 
         // Same (fn, idem_key, payload) already seen — resolve truthfully
         // against the ledger (piece-4b), NEVER re-fiscalize.
-        InboxInsertOutcome::Replay(row) => match resolve_replay(&row, main_pool).await {
-            Ok(ReplayResolution::Completed(r)) => IngressResponse {
-                http_status: 200,
-                body: IngressBody::Success(r),
-            },
-            Ok(ReplayResolution::InProgress(e)) => wrap_error(e),
-            Ok(ReplayResolution::Failed(e)) => wrap_error(e),
-            Err(_) => err(&rid_hex, "INTERNAL", "replay resolution failed".to_string()),
-        },
+        InboxInsertOutcome::Replay(row) => replay_answer(&row, main_pool, &rid_hex).await,
 
         // Same idem_key, DIFFERENT payload — MED-2 config-drift conflict.
         // Response references the PERSISTED id; audit records both ids +
@@ -2442,6 +2467,8 @@ mod tests {
         assert_eq!(http_status_for_error_code("NO_NODE_STATE"), 404);
         assert_eq!(http_status_for_error_code("FN_FORBIDDEN"), 403);
         assert_eq!(http_status_for_error_code("MALFORMED_JSON"), 400);
+        assert_eq!(http_status_for_error_code("BAD_REQUEST_KEY"), 400);
+        assert_eq!(http_status_for_error_code("REQUEST_NOT_FOUND"), 404);
         assert_eq!(http_status_for_error_code("IN_PROGRESS"), 202);
         assert_eq!(http_status_for_error_code("IDEMPOTENCY_CONFLICT"), 409);
         assert_eq!(http_status_for_error_code("IDEMPOTENCY_KEY_RESERVED"), 422);

@@ -1496,8 +1496,9 @@ struct JudgedRounding {
 /// What is rounded is the cash the receipt is settled with, never a non-cash payment: the goods
 /// less every payment but the one that carries the rounding.  The refusals, in this order,
 /// `CASH_ROUNDING_…`: `TOO_LARGE`, `WITHOUT_CASH`, (a sale's non-cash payments above its goods:
-/// `CHANGE_EXCEEDS_CASH`), `TOTAL_NOT_POSITIVE`, `NOT_TEN_KOPECKS`.  The National Bank's table is
-/// NOT enforced: a rounding off it is issued and noted ([`cash_rounding_off_table`]).  Which legs
+/// `CHANGE_EXCEEDS_CASH`), `TOTAL_NOT_POSITIVE`, `NOT_TEN_KOPECKS`.  Neither of the National
+/// Bank's two rules is enforced: a rounding by neither is issued and noted
+/// ([`cash_rounding_off_table`]).  Which legs
 /// are cash is a setting (the forms' class), so a refusal that depends on it judges a new request
 /// only ([`refuse_unless_recorded`]); a receipt with no payment at all, or with one, is refused
 /// by its own content.
@@ -1593,9 +1594,23 @@ async fn refuse_cash_rounding(
     })
 }
 
-/// What the National Bank's table (resolution № 115, since 2025-10-01) rounds a cash total by,
-/// by its last two digits: 1-24 down to 00, 25-49 up to 50, 51-74 down to 50, 75-99 up to 100.
-fn table_rounding_kop(goods_kop: i64) -> i64 {
+/// What a cash total is rounded by where there are no coins under 10 kopecks (the National Bank's
+/// resolution № 25 of 2018-03-15, point 4), by its last digit: 1-4 down, 5-9 up.
+///
+/// Both of the National Bank's rules stand here once: the note on a rounding by neither
+/// ([`cash_rounding_off_table`]) reads them, and so does the cash console, which as the caller
+/// computes the rounding of its own receipts.
+pub(crate) fn ten_rounding_kop(goods_kop: i64) -> i64 {
+    match goods_kop.rem_euclid(10) {
+        d @ 0..=4 => -d,
+        d => 10 - d,
+    }
+}
+
+/// What a cash total is rounded by where there are no 10-kopeck coins either (the same
+/// resolution, point 4-1, added by № 115, since 2025-10-01), by its last two digits: 1-24 down to
+/// 00, 25-49 up to 50, 51-74 down to 50, 75-99 up to 100.
+pub(crate) fn table_rounding_kop(goods_kop: i64) -> i64 {
     match goods_kop.rem_euclid(100) {
         d @ 1..=24 => -d,
         d @ 25..=74 => 50 - d,
@@ -1604,22 +1619,26 @@ fn table_rounding_kop(goods_kop: i64) -> i64 {
     }
 }
 
-/// The note on a receipt whose stated rounding is not the one the table gives: the row's payload
-/// (`goods_kop`, `rounding`, `table_rounding`) of `CASH_ROUNDING_OFF_TABLE`.  `None`: not rounded,
-/// rounded by the table, or a total the table takes to zero (1-24 kopecks — a point of sale has
-/// to raise it to be paid at all).  `goods_kop` is what was rounded: on a receipt with other
-/// payments, the goods' total less them.  Pure; the payload is the converted one.
+/// The note on a receipt whose stated rounding is neither rule's: the row's payload (`goods_kop`,
+/// `rounding`, `table_rounding` and `ten_rounding` — what the two would give) of
+/// `CASH_ROUNDING_OFF_TABLE`.  `None`: not rounded, rounded to 10 kopecks
+/// ([`ten_rounding_kop`]) or by the table ([`table_rounding_kop`]), or a total the table takes to
+/// zero (1-24 kopecks — a point of sale without 10-kopeck coins has to raise it to be paid at
+/// all).  `goods_kop` is what was rounded: on a receipt with other payments, the goods' total
+/// less them.  Pure; the payload is the converted one.
 pub fn cash_rounding_off_table(payload_json: &str) -> Option<serde_json::Value> {
     let rounding = cash_rounding_of(payload_json)?;
     let goods_kop = rounding.before_kop;
     let table = table_rounding_kop(goods_kop);
-    if rounding.rounding_kop == table || goods_kop.checked_add(table)? == 0 {
+    let ten = ten_rounding_kop(goods_kop);
+    if [table, ten].contains(&rounding.rounding_kop) || goods_kop.checked_add(table)? == 0 {
         return None;
     }
     Some(serde_json::json!({
         "goods_kop": goods_kop,
         "rounding": rounding.rounding_kop,
         "table_rounding": table,
+        "ten_rounding": ten,
     }))
 }
 
@@ -2912,6 +2931,27 @@ mod tests {
         ] {
             assert_eq!(
                 goods_kop + table_rounding_kop(goods_kop),
+                rounded_kop,
+                "{goods_kop}"
+            );
+        }
+    }
+
+    /// To 10 kopecks by the last digit of the total (resolution № 25, point 4): 1-4 down, 5-9 up.
+    #[test]
+    fn to_ten_kopecks_rounds_by_the_last_digit() {
+        for (goods_kop, rounded_kop) in [
+            (100, 100),
+            (101, 100),
+            (104, 100),
+            (105, 110),
+            (109, 110),
+            (195, 200),
+            (4, 0),
+            (5, 10),
+        ] {
+            assert_eq!(
+                goods_kop + ten_rounding_kop(goods_kop),
                 rounded_kop,
                 "{goods_kop}"
             );

@@ -1,5 +1,6 @@
 test-support	prro-print	prro-print::blocks	a_long_barcode_wraps_label_first_on_both_papers_and_a_short_one_fits	false
 test-support	prro-print	prro-print::blocks	a_return_and_an_offline_receipt_print_the_barcode_too	false
+test-support	prro-print	prro-print::blocks	a_rounded_return_totals_what_was_handed_out	false
 test-support	prro-print	prro-print::blocks	barcode_line_is_labelled_shk_after_the_article_code_and_before_the_excise_stamp	false
 test-support	prro-print	prro-print::blocks	card_slip_block_follows_the_profile_switch_and_the_data	false
 test-support	prro-print	prro-print::blocks	comment_blocks_only_when_present	false
