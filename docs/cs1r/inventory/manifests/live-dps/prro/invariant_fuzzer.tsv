@@ -242,6 +242,7 @@ live-dps	prro	prro::invariant_fuzzer	slice3_a_refused_z_gives_its_number_back_to
 live-dps	prro	prro::invariant_fuzzer	slice3_f2_going_offline_waits_for_the_delivery_in_flight	false
 live-dps	prro	prro::invariant_fuzzer	slice3_f2_no_begin_is_minted_under_the_fence	false
 live-dps	prro	prro::invariant_fuzzer	slice3_generator_emits_every_new_intent_and_scenario	false
+live-dps	prro	prro::invariant_fuzzer	slice3_offline_z_over_24h_goes_over_an_unconfirmed_online_receipt	false
 live-dps	prro	prro::invariant_fuzzer	slice3_offline_z_waits_for_an_unconfirmed_online_receipt	false
 live-dps	prro	prro::invariant_fuzzer	slice3_p9_after_a_restart_the_code_request_is_still_our_tip	false
 live-dps	prro	prro::invariant_fuzzer	slice3_plain_cashiers_z_after_the_ruling_is_refused	false
