@@ -413,7 +413,7 @@ time it shows is that moment, NOT the time the document was sent.
 
 **What goes on meanwhile**: the register sells. The Z report is refused until the document is
 confirmed when the document is a receipt (a sale, a return, service cash, a cash advance); the page
-says so for such a document only.
+says so for such a document only. (One exception: an `OFFLINE` register's shift over 24 h, §6d.2.)
 
 **On the return from offline** the same happens to a document the register is delivering: it stays
 where it is, no error is written, and the register goes back to selling offline in the same session (a
@@ -863,6 +863,39 @@ While the register is not serving (`GOING_ONLINE`, `STOP_MODE`, `BLOCKED`, `CRYP
 automatic Z waits and spends no attempt: the first tick after the register is back issues it. A new
 attempt is made only when the last one can no longer produce a Z (no document, or one refused,
 aborted, cancelled or ruled out); a Z that is held or waits for a person's ruling gets none.
+
+**A shift over 24 h in an outage, with a sale not confirmed yet** (operator decision 2026-12-25). As a
+rule the Z waits for every receipt of its shift (`Z_QUIESCENCE_PENDING`). One case does not wait: the
+register is `OFFLINE`, the shift is over 24 h (whatever `enforce_shift_24h` says), and all it waits
+for are receipts issued ONLINE which the tax service answered with a number and has not confirmed.
+They cannot be confirmed until the link is back, and closing the shift in time matters more. The Z —
+automatic, or asked for by the till, the console or 1C — is issued offline, its totals include those
+receipts, the caller gets the ordinary answer, and the journal gets one row:
+
+| Event | Severity | Meaning |
+|-------|----------|---------|
+| `Z_OVER_UNCONFIRMED_DOCUMENT` | Warning | The Z was issued over receipts not confirmed yet: `z_document_id` and per receipt `document_id`, `state`, `lnd`, `server_fiscal_no`. |
+
+Nothing to do: once the link is back the service confirms the receipts by itself. Anything else the
+shift waits for holds the Z as always — a receipt with no answer, one issued offline that is on its
+way, one in manual reconciliation (§3.7) — and so does a shift under 24 h or a register that is not
+`OFFLINE`.
+
+*If the tax service then does not confirm such a receipt* (it goes to manual reconciliation, §3.7), the
+Z stays as it was signed and delivered, with the receipt in it. What a person sees until it is settled:
+the admin page's ledger works the shift's turnover out from the documents, without that receipt, so it
+is lower than the signed Z by its sum. «Перевірити в ДПС ще раз» (§3.7) puts it right: once the
+receipt is confirmed the two agree again.
+
+*The drawer* matters only on a register whose cash is carried between shifts (`carry`, §6d.3). The
+closing drawer is worked out once, when the offline Z has been delivered:
+
+- the receipt was still in the totals then (the usual order): the next shift opens with its cash,
+  whatever becomes of the receipt later;
+- the receipt had already gone to manual reconciliation (a service start during the outage asked about
+  it): the next shift opens WITHOUT its cash, although the money is in the drawer, and the later
+  confirmation does not change an opening already taken. Bring the register's figure to the money by a
+  service deposit of that cash in the new shift.
 
 ### 6d.3 Cash in the drawer across shifts per register
 

@@ -980,7 +980,13 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
         if let Some((re_derived, stored)) =
             crate::services::cash_ledger::reconcile_opening_anchor(pool, &fiscal_number).await?
         {
-            if re_derived != stored {
+            // The one difference that is not drift: receipts a Z was let through over
+            // (`Z_OVER_UNCONFIRMED_DOCUMENT`) that the stored drawer counted the other way than
+            // the journal counts them today — exactly their cash, with its sign.
+            if re_derived != stored
+                && stored - re_derived
+                    != recounted_receipts_under_a_z_kop(pool, &fiscal_number).await?
+            {
                 out.push(Violation::CashAnchorDrift {
                     fiscal_number,
                     stored,
@@ -1164,6 +1170,164 @@ async fn closed_by_seam_with_cash(pool: &SqlitePool, fiscal_number: &str) -> sql
         }
     }
     Ok(false)
+}
+
+/// Check 16's one tolerance: by how much (`stored − re-derived`, kopecks) the checked shift's
+/// stored opening MUST differ from the re-derived one because of receipts an earlier shift's Z was
+/// let through over (`z_builder::z_gate`, operator's decision 2026-12-25). `0` — by nothing.
+///
+/// Such a receipt may be settled after the Z, and a shift's drawer is stored once, when the offline
+/// drain closes it (edge 13) — so the drawer may have counted it the other way than the journal
+/// does now (`counted_in_turnover`): counted, then escalated to manual reconciliation; or escalated
+/// first, then confirmed. The walk is `cash_ledger::reconcile_opening_anchor`'s, carrying
+/// differences instead of drawers: a CLOSED shift adds its own ([`recounted_in_shift_kop`]) to what
+/// it carried in, a RESET shift carries nothing in, a detached one hands on its stored opening.
+async fn recounted_receipts_under_a_z_kop(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<i64> {
+    let checked: Option<(i64, String)> = sqlx::query_as(
+        // ordering-justified: `rowid` is unique; the same shift `reconcile_opening_anchor` checks.
+        "SELECT s.rowid, s.opening_cash_mode FROM shifts s \
+         WHERE s.fiscal_number = ?1 \
+           AND s.state NOT IN ('CLOSED','REQUIRES_MANUAL_RECONCILIATION','ERROR','CREATED') \
+           AND (s.shift_id = (SELECT current_shift_id FROM node_state WHERE fiscal_number = ?1) \
+                OR (SELECT current_shift_id FROM node_state WHERE fiscal_number = ?1) IS NULL) \
+         ORDER BY s.rowid DESC LIMIT 1",
+    )
+    .bind(fiscal_number)
+    .fetch_optional(pool)
+    .await?;
+    let Some((checked_rowid, checked_mode)) = checked else {
+        return Ok(0);
+    };
+    let older: Vec<(Vec<u8>, String, String)> = sqlx::query_as(
+        "SELECT shift_id, state, opening_cash_mode FROM shifts \
+         WHERE fiscal_number = ? AND rowid < ? \
+           AND state IN ('CLOSED', 'CLOSING_LOCAL_PENDING_DRAIN', \
+                         'REQUIRES_MANUAL_RECONCILIATION') \
+         ORDER BY closed_at ASC, rowid ASC",
+    )
+    .bind(fiscal_number)
+    .bind(checked_rowid)
+    .fetch_all(pool)
+    .await?;
+    let carried = |mode: &str, kop: i64| if mode == "CARRY" { kop } else { 0 };
+    let mut difference = 0;
+    for (shift_id, state, mode) in older {
+        difference = if state == "CLOSED" {
+            carried(&mode, difference)
+                + recounted_in_shift_kop(pool, &hex_encode_lower(&shift_id)).await?
+        } else {
+            0
+        };
+    }
+    Ok(carried(&checked_mode, difference))
+}
+
+/// One CLOSED shift's part of [`recounted_receipts_under_a_z_kop`]: the signed cash of the receipts
+/// its `Z_OVER_UNCONFIRMED_DOCUMENT` row names, each times (counted when the drawer was stored −
+/// counted now). Only of the Z that closed the shift (delivered, `ACK`).
+///
+/// Everything it asks is on record already. WHEN the drawer was stored: the `OFFLINE_SESSION_CLOSED`
+/// row of the Z's offline session, written in the transaction that stores it (without the row there
+/// is no tolerance). How a receipt stood THEN: it was issued when the Z was minted, and leaves the
+/// turnover only by a move to manual reconciliation and comes back only by the recheck, each with an
+/// audit row in its own transaction (the events of `fiscal_documents::probe_escalated_documents`) —
+/// the last of them before the drawer decides.
+async fn recounted_in_shift_kop(pool: &SqlitePool, shift_id_hex: &str) -> sqlx::Result<i64> {
+    type Named = (
+        String,
+        crate::db::types::DbDocType,
+        String,
+        String,
+        Option<i64>,
+        Option<String>,
+        i64,
+    );
+    let named: Vec<Named> = sqlx::query_as(
+        "SELECT lower(hex(d.document_id)), d.doc_type, d.payload_json, d.state, \
+                d.offline_fiscal_no, d.server_fiscal_no, c.audit_id \
+         FROM audit_log a \
+         JOIN fiscal_documents z \
+           ON lower(hex(z.document_id)) = json_extract(a.event_payload_json, '$.z_document_id') \
+         JOIN audit_log c ON c.entity_type = 'offline_session' \
+                         AND c.entity_id = lower(hex(z.offline_session_id)) \
+                         AND c.event_type = 'OFFLINE_SESSION_CLOSED' \
+         JOIN json_each(a.event_payload_json, '$.documents') n \
+         JOIN fiscal_documents d \
+           ON lower(hex(d.document_id)) = json_extract(n.value, '$.document_id') \
+         WHERE a.entity_type = 'shift' AND a.entity_id = ?1 \
+           AND a.event_type = 'Z_OVER_UNCONFIRMED_DOCUMENT' AND z.state = 'ACK' \
+         ORDER BY d.lnd",
+    )
+    .bind(shift_id_hex)
+    .fetch_all(pool)
+    .await?;
+    let mut difference = 0;
+    for (document_id_hex, doc_type, payload, state, ofn, sfn, drawer_stored_at) in named {
+        let last_move: Option<String> = sqlx::query_scalar(
+            // ordering-justified: `audit_id` is the primary key.
+            "SELECT event_type FROM audit_log \
+             WHERE audit_id < ?1 \
+               AND ((entity_type = 'fiscal_document' AND entity_id = ?2 \
+                     AND event_type IN ('BOOT_SENT_LAST_CHK_MISMATCH_RM', \
+                                        'SENT_NOT_FOUND_ESCALATED_MANUAL', \
+                                        'BOOT_ER_ESCALATED_TO_MANUAL', \
+                                        'BOOT_ER_BUDGET_EXHAUSTED', \
+                                        'OFFLINE_DRAIN_ER_ESCALATED_TO_MANUAL', \
+                                        'OPERATOR_DOCUMENT_RECHECK_REQUESTED')) \
+                    OR (entity_type = 'delivery_reservation' \
+                        AND entity_id IN (SELECT lower(hex(reservation_id)) \
+                                          FROM delivery_reservation \
+                                          WHERE lower(hex(document_id)) = ?2) \
+                        AND event_type = 'OPERATOR_COMPLETION' \
+                        AND json_extract(event_payload_json, '$.resolution') IS NOT 'Accepted')) \
+             ORDER BY audit_id DESC LIMIT 1",
+        )
+        .bind(drawer_stored_at)
+        .bind(&document_id_hex)
+        .fetch_optional(pool)
+        .await?;
+        let counted_then = last_move
+            .as_deref()
+            .is_none_or(|e| e == "OPERATOR_DOCUMENT_RECHECK_REQUESTED");
+        let counted_now = crate::db::repositories::fiscal_documents::counted_in_turnover(
+            &state,
+            ofn,
+            sfn.as_deref(),
+        );
+        difference += signed_cash_kop(doc_type.0, &payload)
+            * (i64::from(counted_then) - i64::from(counted_now));
+    }
+    Ok(difference)
+}
+
+/// What one counted receipt does to the drawer, read as `cash_ledger::aggregate_shift_cash` reads
+/// it: a sale / return — its cash legs (`type_code` "0") net of the change given; service cash and a
+/// cash advance — the amount.
+fn signed_cash_kop(doc_type: crate::db::models::enums::DocType, payload_json: &str) -> i64 {
+    use crate::db::models::enums::DocType;
+    let amount = match doc_type {
+        DocType::Sell | DocType::Return => {
+            let payload: serde_json::Value =
+                serde_json::from_str(payload_json).unwrap_or(serde_json::Value::Null);
+            payload["payments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|leg| leg["type_code"] == "0")
+                .map(|leg| {
+                    leg["sum_kop"].as_i64().unwrap_or(0) - leg["rm"].as_i64().unwrap_or(0)
+                })
+                .sum()
+        }
+        _ => crate::services::cash_ledger::z_contribution_kop(doc_type, payload_json).unwrap_or(0),
+    };
+    match doc_type {
+        DocType::Return | DocType::ServiceOut | DocType::CashAdvanceEpz => -amount,
+        _ => amount,
+    }
 }
 
 /// Did the tax service accept this closing document — the only kind that closes a shift in

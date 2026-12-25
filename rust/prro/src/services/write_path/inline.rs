@@ -41,7 +41,7 @@ use crate::runtime::ingress::convert::aggregate_z_payload_for_shift;
 use crate::runtime::ingress::replay::is_terminally_failed;
 use crate::runtime::ingress::seam::{FiscalError, FiscalOutcome, OfflineIssue, ServerRefusal};
 use crate::runtime::ingress::z_builder::{
-    build_z_canonical, ensure_full_z_surface_ready, quiesce_shift_before_z, QuiescenceOutcome,
+    build_z_canonical, ensure_full_z_surface_ready, z_gate, ZGate,
 };
 use crate::services::offline_sync::kvt2_confirm::{
     classify_check_result, commit_answer_behind_envelope, Kvt2ConfirmOutcome, Kvt2ConfirmSource,
@@ -64,7 +64,7 @@ use crate::services::write_path::stage_offline_ack::OfflineAckOutcome;
 use crate::services::write_path::stage_send::{self, StageSendOutcome};
 use crate::services::write_path::stage_sign::{self, SigningContext};
 use crate::services::write_path::types::{
-    hex_encode_lower, CanonicalFiscalCommand, WorkerProcessResult,
+    hex_encode_lower, CanonicalFiscalCommand, UnconfirmedReceipt, WorkerProcessResult,
 };
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::CheckSignBlob;
@@ -1600,6 +1600,7 @@ pub async fn run(
         row,
         command,
         budget_gate,
+        Vec::new(),
     ))
     .await
 }
@@ -1610,6 +1611,8 @@ pub async fn run(
 /// (`run_z_dispatch` → `build_z_canonical`) feed it verbatim — the stages are
 /// doc-type-aware (acquire fires the shift edge, sign allocates the Z number,
 /// send confirms the SENT edge), so the tail is shared, not duplicated.
+/// `over_unconfirmed`: the receipts the Z gate let this Z through over, recorded where
+/// the Z is minted; empty for every other document.
 #[allow(clippy::too_many_arguments)]
 async fn run_staged(
     pool: &SqlitePool,
@@ -1620,6 +1623,7 @@ async fn run_staged(
     row: &InboxRow,
     command: CanonicalFiscalCommand,
     budget_gate: TimeBudgetGate<'_>,
+    over_unconfirmed: Vec<UnconfirmedReceipt>,
 ) -> Result<FiscalOutcome, FiscalError> {
     let request_id = row.request_id;
     // Captured BEFORE `command` is moved into stage_acquire — the reject arm
@@ -1781,6 +1785,7 @@ async fn run_staged(
         command,
         beside_closing,
         budget_gate.try_again_key,
+        over_unconfirmed,
     )
     .await
     {
@@ -2410,6 +2415,7 @@ async fn reissue_never_left(
         &derived,
         command,
         budget_gate.for_the_gateways_own_request(),
+        Vec::new(),
     ))
     .await;
 
@@ -3528,6 +3534,7 @@ async fn mint_offline_session_begin(
         &synth_row,
         command,
         budget_gate.for_the_gateways_own_request(),
+        Vec::new(),
     ));
     match begin_run.await {
         Ok(outcome) if outcome.document_state == DocState::OfflineLocalAck => Ok(()),
@@ -3601,10 +3608,13 @@ async fn run_z_dispatch(
     // C10 quiescence gate (INV #8 — Z closes only via the C10 gate).  quiesce +
     // aggregate are benign PRE-guard: quiesce only inline-finalizes the leading
     // contiguous KVT2 run (short tx, no IO/crypto), aggregate is read-only — the
-    // shift-state guard (Z@Opened) runs at stage_acquire below.
-    match quiesce_shift_before_z(pool, &fiscal_number, shift_id).await {
-        Ok(QuiescenceOutcome::Clear) => {}
-        Ok(QuiescenceOutcome::Pending { blocking }) => {
+    // shift-state guard (Z@Opened) runs at stage_acquire below.  The gate's one
+    // exemption (an offline register's shift over 24 h, over receipts that wait
+    // only for a confirmation) is `z_gate`'s; what it lets the Z through over is
+    // recorded where the Z is minted.
+    let over_unconfirmed = match z_gate(pool, budget_gate.clock, &fiscal_number, shift_id).await {
+        Ok(ZGate::Passed { over_unconfirmed }) => over_unconfirmed,
+        Ok(ZGate::Pending { blocking }) => {
             // The retryable Z-quiescence-pending is CARRIED on
             // `OfflineRefused{Z_QUIESCENCE_PENDING}` (503).  Nothing of this Z
             // exists yet, so a client's request leaves no row (`refused_key`):
@@ -3671,7 +3681,7 @@ async fn run_z_dispatch(
                 PreAcquireTerminalise::NotNew => resolve_against_ledger(pool, request_id).await,
             };
         }
-    }
+    };
 
     // Aggregate the quiesced shift's receipts into the signer-ready Z body.
     let aggregated = match aggregate_z_payload_for_shift(pool, &fiscal_number, shift_id).await {
@@ -3724,6 +3734,7 @@ async fn run_z_dispatch(
         row,
         command,
         budget_gate,
+        over_unconfirmed,
     )
     .await
 }
