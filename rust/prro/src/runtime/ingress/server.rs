@@ -1318,9 +1318,8 @@ mod tests {
         let (_d, state) = fresh_state().await;
         let pool = state.main_pool.clone();
         let app = router(state);
-        let sent_with = |key: &str| {
-            shift_open_json().replace("\"k-1\"", &serde_json::to_string(key).unwrap())
-        };
+        let sent_with =
+            |key: &str| shift_open_json().replace("\"k-1\"", &serde_json::to_string(key).unwrap());
         let recorded = || async {
             let of = |table: &'static str| {
                 let pool = pool.clone();
@@ -1360,7 +1359,10 @@ mod tests {
                 answers.push(body);
             }
             assert_eq!(answers[0], answers[1], "{key:?}");
-            assert_eq!(answers[0], answers[2], "{key:?}: the POST and the GET agree");
+            assert_eq!(
+                answers[0], answers[2],
+                "{key:?}: the POST and the GET agree"
+            );
             assert_eq!(recorded().await, (0, audits), "{key:?}: nothing recorded");
         }
         // A key beside them works, and is not trimmed: `GET` finds it only as it was sent.

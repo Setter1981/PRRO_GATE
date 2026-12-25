@@ -988,8 +988,10 @@ async fn a_refusal_that_terminalised_its_row_keeps_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refusal_over_the_cashier_is_a_422_and_keeps_its_row() {
     let reg = Register::start(Arc::new(SystemClock), Keys::Loaded, false).await;
-    let nobody = command_body("SHIFT_OPEN", "idem-nobody")
-        .replace(&format!("\"cashier_id\":\"{CASHIER}\""), "\"cashier_id\":null");
+    let nobody = command_body("SHIFT_OPEN", "idem-nobody").replace(
+        &format!("\"cashier_id\":\"{CASHIER}\""),
+        "\"cashier_id\":null",
+    );
     let first = reg.post(&nobody).await;
     assert_eq!(
         first.status_and_code(),
@@ -998,7 +1000,9 @@ async fn a_refusal_over_the_cashier_is_a_422_and_keeps_its_row() {
     );
     assert_eq!(reg.docs("SHIFT_OPEN").await, 0);
 
-    let open = reg.post(&command_body("SHIFT_OPEN", "idem-by-cashier")).await;
+    let open = reg
+        .post(&command_body("SHIFT_OPEN", "idem-by-cashier"))
+        .await;
     assert_eq!(open.status_and_code(), (200, "OK"), "{open:?}");
     reg.exec("UPDATE shifts SET opened_by_cashier_id = 'somebody-else'")
         .await;
@@ -1086,12 +1090,11 @@ async fn a_node_mode_refusal_frees_the_key_and_the_sale_goes_once_the_register_s
 async fn a_pending_sibling_refusal_frees_the_key_and_the_sale_goes_once_the_sibling_is_settled() {
     let reg = Register::start(Arc::new(SystemClock), Keys::Loaded, true).await;
     served_once_then_replayed(&reg, &sale_body("idem-older"), "SELL").await;
-    let number: String = sqlx::query_scalar(
-        "SELECT server_fiscal_no FROM fiscal_documents WHERE doc_type = 'SELL'",
-    )
-    .fetch_one(reg.pool())
-    .await
-    .unwrap();
+    let number: String =
+        sqlx::query_scalar("SELECT server_fiscal_no FROM fiscal_documents WHERE doc_type = 'SELL'")
+            .fetch_one(reg.pool())
+            .await
+            .unwrap();
     reg.exec(
         "UPDATE fiscal_documents SET state = 'ERROR_RETRYABLE', server_fiscal_no = NULL \
          WHERE doc_type = 'SELL'",

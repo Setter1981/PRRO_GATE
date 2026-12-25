@@ -1032,7 +1032,17 @@ async fn p9_an_unreachable_tax_service_frees_a_clients_key_and_the_same_key_is_t
     let z = |stub: TaxServiceStub| {
         let app = &app;
         async move {
-            submit_gated(app, CASHIER, "Z_REPORT", "{}", None, "idem-z-later", &stub, freed).await
+            submit_gated(
+                app,
+                CASHIER,
+                "Z_REPORT",
+                "{}",
+                None,
+                "idem-z-later",
+                &stub,
+                freed,
+            )
+            .await
         }
     };
     let rows = || async {
