@@ -1892,6 +1892,9 @@ fn refusal_text(op: ConsoleOp, code: &str) -> String {
         "OFFLINE_CODES_TOO_FEW_FOR_SHIFT" => {
             "замало офлайн-кодів, щоб відкрити зміну і потім закрити її Z-звітом"
         }
+        "OFFLINE_CODES_TOO_FEW_TO_CLOSE" => {
+            "замало офлайн-кодів, щоб закрити зміну без зв'язку — повторіть, коли зв'язок повернеться"
+        }
         "NODE_STOP_MODE" => "касу зупинено — див. сторінку «Обслуговування»",
         "NODE_BLOCKED" => "касу заблоковано",
         "NODE_GOING_ONLINE" => "каса повертається онлайн — повторіть за хвилину",
@@ -2413,6 +2416,7 @@ mod tests {
             "DPS_UNREACHABLE",
             "OFFLINE_CODE_RESERVE_HELD",
             "OFFLINE_CODES_TOO_FEW_FOR_SHIFT",
+            "OFFLINE_CODES_TOO_FEW_TO_CLOSE",
             "NODE_STOP_MODE",
             "NODE_BLOCKED",
             "NODE_GOING_ONLINE",

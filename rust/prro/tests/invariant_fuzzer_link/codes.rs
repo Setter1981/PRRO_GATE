@@ -923,7 +923,9 @@ impl Case {
         .await
         .unwrap();
         let short = match code {
-            "OFFLINE_CODE_RESERVE_HELD" => free < 2 + i64::from(!begin),
+            // The receipt's own code, the BEGIN's if this session has none, the Z's, and the BEGIN's
+            // of a next session.
+            "OFFLINE_CODE_RESERVE_HELD" => free < 1 + i64::from(!begin) + 1 + 1,
             "OFFLINE_SESSION_BEGIN_PENDING" => free == 0 && !begin,
             "DPS_UNREACHABLE" => free == 0,
             _ => false,

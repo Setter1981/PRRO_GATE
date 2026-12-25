@@ -263,9 +263,12 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         // reachable so the shift is never wedged un-closable for lack of a code).
         // RETRYABLE 503: the operator seeds codes and the SAME op retries.
         | "OFFLINE_CODE_RESERVE_HELD"
-        // The same reserve for an offline SHIFT_OPEN: it would leave the shift's Z no code
-        // (operator's decision 2 of 2026-12-20).  Nothing minted.  RETRYABLE 503.
+        // The same reserve for an offline SHIFT_OPEN: it would leave the shift too few codes to
+        // close (operator's decision 2 of 2026-12-20).  Nothing minted.  RETRYABLE 503.
         | "OFFLINE_CODES_TOO_FEW_FOR_SHIFT"
+        // An offline Z / shift close that would open its session without the code for itself
+        // (bd PRRO_GATE-03el).  Nothing minted.  RETRYABLE 503.
+        | "OFFLINE_CODES_TOO_FEW_TO_CLOSE"
         // The tax service cannot be reached and the register may not work offline now
         // (automatic offline entry not possible).  Nothing minted.  RETRYABLE 503.
         | "DPS_UNREACHABLE"
@@ -1310,7 +1313,7 @@ async fn handle_command_unobserved(
                     code,
                     format!("node refused fiscalization ({code})"),
                 ),
-                // Operator's decision 2 of 2026-12-20 — the offline open would leave its Z no code.
+                // Operator's decision 2 of 2026-12-20 — too few codes to open the shift and close it.
                 FiscalError::OfflineCodesTooFewForShift {
                     free_codes,
                     codes_needed,
@@ -1321,8 +1324,21 @@ async fn handle_command_unobserved(
                     format!(
                         "offline shift open refused: the register holds {free_codes} offline \
                          code(s), opening the shift offline needs {codes_needed} (the open, its \
-                         Z, and the offline session BEGIN while it is not issued); the same \
-                         request is carried out once codes arrive"
+                         Z, the BEGIN of a next offline session, and this session's BEGIN while \
+                         it is not issued); the same request is carried out once codes arrive"
+                    ),
+                ),
+                // bd PRRO_GATE-03el — the close would open its session without a code of its own.
+                FiscalError::OfflineCodesTooFewToClose {
+                    free_codes,
+                    codes_needed,
+                    ..
+                } => err(
+                    &rid_hex,
+                    "OFFLINE_CODES_TOO_FEW_TO_CLOSE",
+                    format!(
+                        "Зміну не можна закрити без зв'язку: офлайн-кодів {free_codes}, потрібно \
+                         {codes_needed}. Повторіть закриття, коли зв'язок повернеться."
                     ),
                 ),
                 FiscalError::ZSurfaceNotReady { .. } => err(
@@ -1571,6 +1587,7 @@ mod tests {
         ZSurfaceNotReady,
         ShiftGuardRefused(&'static str),
         Internal(&'static str),
+        OfflineCodesTooFewToClose,
     }
 
     /// A seam that captures the inbox row and returns a chosen real fiscal
@@ -1600,6 +1617,11 @@ mod tests {
                     FiscalError::ShiftGuardRefused { request_id, code }
                 }
                 ErrKind::Internal(code) => FiscalError::Internal { request_id, code },
+                ErrKind::OfflineCodesTooFewToClose => FiscalError::OfflineCodesTooFewToClose {
+                    request_id,
+                    free_codes: 1,
+                    codes_needed: 2,
+                },
             })
         }
     }
@@ -2685,6 +2707,12 @@ mod tests {
                 "idem-refused",
                 503,
                 "NODE_GOING_ONLINE",
+            ),
+            (
+                ErrKind::OfflineCodesTooFewToClose,
+                "idem-few-codes",
+                503,
+                "OFFLINE_CODES_TOO_FEW_TO_CLOSE",
             ),
         ] {
             let (_d, main, secure) = fresh_pools().await;

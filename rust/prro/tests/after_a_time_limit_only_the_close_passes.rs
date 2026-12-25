@@ -692,11 +692,12 @@ async fn after_24_hours_a_service_cash_in_sent_twice_is_answered_as_a_sale_is() 
 // ─── 36 h ─────────────────────────────────────────────────────────────────────
 
 /// The register offline in a session 36 h 01 s old; the shift 30 min old (so the 24 h limit is
-/// not what is judged); five offline codes.
+/// not what is judged); six offline codes — the BEGIN's, three service documents', and the two
+/// the close reserve keeps (PRRO_GATE-03el).
 async fn offline_past_36_hours(extra: &str) -> Rig {
     let rig = opened_shift(extra, CLOCK_FRESH, &["DPS-OPEN"]).await;
     go_offline(&rig.app).await;
-    seed_codes(rig.app.db(), 5).await;
+    seed_codes(rig.app.db(), 6).await;
     set_session_opened_at(rig.app.db(), "2026-07-06T00:29:59Z").await;
     rig
 }
@@ -705,21 +706,21 @@ async fn offline_past_36_hours(extra: &str) -> Rig {
 async fn past_36_hours_offline_every_document_but_the_close_is_refused_and_the_z_passes() {
     let rig = offline_past_36_hours("").await;
     every_document_but_the_close_is_refused(&rig, SESSION_36H, "36").await;
-    the_offline_z_is_accepted_with_its_begin(&rig, 5, "36").await;
+    the_offline_z_is_accepted_with_its_begin(&rig, 6, "36").await;
 }
 
 // ─── 168 h ────────────────────────────────────────────────────────────────────
 
 /// The register offline with the month past 168 h: a CLOSED session of exactly 168 h this month
 /// ending where the live session starts (no gap), the live session and the shift fresh (so
-/// neither 36 h nor 24 h is what is judged); five offline codes.
+/// neither 36 h nor 24 h is what is judged); six offline codes, as above.
 async fn offline_past_168_hours(extra: &str) -> Rig {
     let rig = opened_shift(extra, CLOCK_MONTH, &["DPS-OPEN"]).await;
     go_offline(&rig.app).await;
     seed_closed_session(rig.app.db(), "2026-07-13T12:00:00Z", "2026-07-20T12:00:00Z").await;
     set_session_opened_at(rig.app.db(), "2026-07-20T12:00:00Z").await;
     set_shift_open_business_ts(rig.app.db(), "2026-07-20T12:00:00Z").await;
-    seed_codes(rig.app.db(), 5).await;
+    seed_codes(rig.app.db(), 6).await;
     rig
 }
 
@@ -727,7 +728,7 @@ async fn offline_past_168_hours(extra: &str) -> Rig {
 async fn past_168_hours_offline_every_document_but_the_close_is_refused_and_the_z_passes() {
     let rig = offline_past_168_hours("").await;
     every_document_but_the_close_is_refused(&rig, MONTH_168H, "168").await;
-    the_offline_z_is_accepted_with_its_begin(&rig, 5, "168").await;
+    the_offline_z_is_accepted_with_its_begin(&rig, 6, "168").await;
 }
 
 // ─── lifted limits / online ──────────────────────────────────────────────────

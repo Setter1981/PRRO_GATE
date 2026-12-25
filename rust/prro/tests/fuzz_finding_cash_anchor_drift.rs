@@ -365,7 +365,7 @@ async fn operator_accepted_held_z_from_a_zero_opening_is_masked_by_the_scan_guar
 /// shift opens on 15 000. Same scan teeth as above on the pre-fix rows.
 #[tokio::test]
 async fn offline_z_drain_close_loses_the_shift_cash_from_the_next_opening() {
-    let mut ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
+    let mut ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
     let fn_id = ctx.fn_id().to_string();
     ctx.set_cash_carry().await;
     run(
@@ -409,7 +409,7 @@ async fn offline_z_drain_close_loses_the_shift_cash_from_the_next_opening() {
 /// the shift), a new shift with one more sale — the X report shows both sales.
 #[tokio::test]
 async fn offline_z_drain_next_shift_x_report_shows_the_carried_drawer() {
-    let mut ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
+    let mut ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
     let fn_id = ctx.fn_id().to_string();
     ctx.set_cash_carry().await;
     run(

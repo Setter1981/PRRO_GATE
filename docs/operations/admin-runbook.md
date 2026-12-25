@@ -1062,8 +1062,15 @@ emergency_regime = true      # default false: the 36 h and 168 h limits refuse n
   sessions in which no receipt was registered online (Order 317, section V, point 10): coming
   online without an online sale does not reset it.
 - What still refuses with the limits lifted — the codes:
-  - a receipt that would take the code the shift's offline Z needs: `OFFLINE_CODE_RESERVE_HELD`
-    (the Z itself always gets its code);
+  - a receipt that would take a code the shift's close needs: `OFFLINE_CODE_RESERVE_HELD`. Two
+    codes stay in reserve after every offline receipt (and after an offline shift open —
+    `OFFLINE_CODES_TOO_FEW_FOR_SHIFT`, with the numbers): one for the Z, one for the BEGIN of the
+    next offline session, should the link come back and drop again before the Z. So a receipt needs
+    3 free codes, the first document of an offline session 4 (its BEGIN takes one);
+  - the Z itself is not held to the reserve, but as the FIRST document of an offline session it
+    needs 2 free codes (the session's BEGIN and its own). With fewer it is refused
+    `OFFLINE_CODES_TOO_FEW_TO_CLOSE` (503, both numbers in the answer): nothing is issued and no
+    code is taken; the same request closes the shift once the link is back or codes arrive;
   - an empty pool before the session's first document: `OFFLINE_SESSION_BEGIN_PENDING` (the code's
     name does not say "no codes"; the admin page's console words it neither — known);
   - the session's BEGIN could not be issued (its signature failed, the service died over it): the

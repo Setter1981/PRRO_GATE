@@ -135,7 +135,7 @@ fn online_sell_ackpath_advances_lnd_and_seed() {
 /// Mutation (SELL@lnd2, code#2) and the model has consumed TWO codes.
 #[test]
 fn offline_sell_advances_seed_at_offline_local_ack_and_consumes_code() {
-    let mut m = RefModel::new_offline_open_shift(3);
+    let mut m = RefModel::new_offline_open_shift(4);
     let seed_before = m.seed;
 
     let out = m.apply(&Op::OfflineSell);
@@ -377,8 +377,8 @@ async fn teeth_d2_mid_transition_deferral_not_flagged() {
 /// was inaccurate for Superseded — the real terminal is ERROR_RETRYABLE + RMR.
 #[tokio::test]
 async fn teeth_d5_superseded_drain_predicts_error_retryable_rmr() {
-    let ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
-    let model = RefModel::new_offline_open_shift(3);
+    let ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
+    let model = RefModel::new_offline_open_shift(4);
     let _ = run_harness(
         &[
             Op::OfflineSell,
@@ -398,8 +398,8 @@ async fn teeth_d5_superseded_drain_predicts_error_retryable_rmr() {
 /// STOP (CS-3 S7-1 F2-kvt2); it is not driven by this single-tick script.
 #[tokio::test]
 async fn teeth_d5_send_ack_notfound_drain_predicts_sent_held() {
-    let ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
-    let model = RefModel::new_offline_open_shift(3);
+    let ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
+    let model = RefModel::new_offline_open_shift(4);
     let _ = run_harness(
         &[
             Op::OfflineSell,
@@ -475,8 +475,8 @@ async fn teeth_d5_shift_doc_superseded_resolved() {
 /// resync and completes without a false differential.
 #[tokio::test]
 async fn teeth_d5_mac_recovery_drain_still_deferred_not_flagged() {
-    let ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
-    let model = RefModel::new_offline_open_shift(3);
+    let ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
+    let model = RefModel::new_offline_open_shift(4);
     let _ = run_harness(
         &[
             Op::OfflineSell,
@@ -536,8 +536,8 @@ async fn online_return_ack_path_matches_model() {
 /// model arm; GREEN once `apply_return` delegates to `apply_sell`.
 #[tokio::test]
 async fn offline_return_consumes_code_matches_model() {
-    let ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
-    let model = RefModel::new_offline_open_shift(3);
+    let ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
+    let model = RefModel::new_offline_open_shift(4);
     let _ = run_harness(&[Op::OfflineReturn], ctx, model).await;
 }
 
@@ -619,7 +619,7 @@ async fn online_return_produces_a_genuine_return_doc() {
 /// operation_type→doc_type mode-independently).
 #[tokio::test]
 async fn offline_return_produces_a_genuine_return_doc() {
-    let mut ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
+    let mut ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
     let outcome = interp::run_op(&mut ctx, &Op::OfflineReturn).await;
     // B10: the first offline doc lazily interposes a DocType=9 BEGIN, so the op is
     // a two-doc ledger delta → the interp reports `Recovered` (routes to the
@@ -1273,9 +1273,9 @@ fn shrinking_reduces_a_forced_failure_to_minimal() {
 
 #[test]
 fn model_drain_ackpath_advances_backlog_to_ack() {
-    // B10: the first offline sell mints BEGIN(lnd1) + SELL(lnd2) → seed 3 codes so
-    // both issue AND the drain-time END(lnd3) can too.
-    let mut m = RefModel::new_offline_open_shift(3);
+    // B10: the first offline sell mints BEGIN(lnd1) + SELL(lnd2) → seed 4 codes so
+    // the close reserve (the Z + a next session's BEGIN) admits it.
+    let mut m = RefModel::new_offline_open_shift(4);
     let _ = m.apply(&Op::OfflineSell); // BEGIN@1 + SELL@2, both OFFLINE_LOCAL_ACK
     assert_eq!(
         m.docs.get(&1),
@@ -1320,12 +1320,12 @@ fn model_drain_ackpath_advances_backlog_to_ack() {
 
 #[test]
 fn model_drain_reject_halts_and_escalates_manual() {
-    // T2 close-reserve: two offline sells in one session need pool >= 4 (lazy
-    // BEGIN@1 + SELL@2 + SELL@3 + one Z-reserve code); a smaller pool would
+    // T2 close-reserve: two offline sells in one session need pool >= 5 (lazy
+    // BEGIN@1 + SELL@2 + SELL@3 + the two reserved for the close); a smaller pool would
     // reserve-refuse the sells, and this drain-reject/RMR scenario needs an
     // OFFLINE_LOCAL_ACK backlog to exist.  The reject halts on the head cohort
     // doc (the BEGIN@1), so the docs[1]/docs[2] assertions below are unchanged.
-    let mut m = RefModel::new_offline_open_shift(4);
+    let mut m = RefModel::new_offline_open_shift(5);
     let _ = m.apply(&Op::OfflineSell); // BEGIN@1 + SELL@2
     let _ = m.apply(&Op::OfflineSell); // SELL@3
     m.mode = NodeMode::GoingOnline;
@@ -1353,8 +1353,8 @@ fn model_drain_reject_halts_and_escalates_manual() {
 
 #[test]
 fn model_go_online_transitions_and_drains() {
-    // B10: BEGIN@1 + SELL@2 at issuance + END@3 at drain → seed 3 codes.
-    let mut m = RefModel::new_offline_open_shift(3);
+    // B10: BEGIN@1 + SELL@2 at issuance + END@3 at drain → seed 4 codes (two stay reserved).
+    let mut m = RefModel::new_offline_open_shift(4);
     let _ = m.apply(&Op::OfflineSell);
 
     let out = m.apply(&Op::GoOnline(DpsScript::ack_path()));
@@ -1744,8 +1744,8 @@ async fn operator_complete_releases_then_next_sell_issues() {
 /// canary run in both directions.
 #[tokio::test]
 async fn phase_c_not_accepted_offline_rewind_lands_the_model_on_the_real_tip() {
-    let ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
-    let model = RefModel::new_offline_open_shift(4);
+    let ctx = interp::FuzzCtx::new_offline_open_shift(5).await;
+    let model = RefModel::new_offline_open_shift(5);
     let _ = run_harness(
         &[
             // Tip → a NON-document value, with an empty backlog so the replenish is admitted.
@@ -2494,7 +2494,7 @@ async fn phase_c2_b_took_hold_diverges_and_a_correct_operator_claim_converges() 
 #[test]
 fn phase_c2_c_model_still_names_the_peer_after_a_held_drain() {
     for (truth, moves) in [(PeerTruth::Took, true), (PeerTruth::NotTook, false)] {
-        let mut model = RefModel::new_offline_open_shift(3);
+        let mut model = RefModel::new_offline_open_shift(4);
         let _ = model.apply(&Op::OfflineSell);
         let peer_before = model.peer_tip;
 
@@ -2547,8 +2547,8 @@ fn phase_c2_c_model_still_names_the_peer_after_a_held_drain() {
 #[tokio::test]
 async fn phase_c2_d_model_and_harness_peers_agree_across_a_held_drain() {
     for truth in [PeerTruth::Took, PeerTruth::NotTook] {
-        let ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
-        let model = RefModel::new_offline_open_shift(3);
+        let ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
+        let model = RefModel::new_offline_open_shift(4);
         let _ = run_harness(
             &[
                 Op::OfflineSell,
@@ -2709,7 +2709,7 @@ async fn phase_c2_e_crash_send_names_the_peer_instead_of_going_blind() {
 /// should RED first.
 #[tokio::test]
 async fn phase_c1_offline_hold_the_peer_took_is_a_fork_with_no_exit() {
-    let mut ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
+    let mut ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
     let _ = interp::run_op(&mut ctx, &Op::OfflineSell).await;
 
     // The drain meets a held reply; the peer took the document anyway.
@@ -2811,8 +2811,8 @@ async fn phase_c1_offline_hold_the_peer_took_is_a_fork_with_no_exit() {
 /// canary in the direction that matters now: the suppression, not the emission.
 #[tokio::test]
 async fn phase_c1_the_no_exit_completion_is_generated_and_the_oracles_hold() {
-    let ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
-    let model = RefModel::new_offline_open_shift(3);
+    let ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
+    let model = RefModel::new_offline_open_shift(4);
     let ctx = run_harness(
         &[
             Op::OfflineSell,
@@ -3646,13 +3646,13 @@ async fn w6_crash_on_fn_a_leaves_fn_b_progressing_and_recovery_scoped() {
 #[tokio::test]
 async fn w6_offline_a_and_online_b_share_no_codes_or_sessions() {
     // The offline fixture must be the PRIMARY (it owns the TempDir); B is its online sibling.
-    // 3 codes, not 2: the code-reserve floor holds codes back for the shift CLOSE, so a 2-code
+    // 4 codes, not 3: the code-reserve floor holds codes back for the shift CLOSE, so a 3-code
     // pool refuses a sell outright (`OFFLINE_CODE_RESERVE_HELD`) — the same sizing the single-FN
     // capstones use.
-    let mut a = interp::FuzzCtx::new_offline_open_shift(3).await;
+    let mut a = interp::FuzzCtx::new_offline_open_shift(4).await;
     let mut b = a.sibling_online_open_shift("4000000002").await;
 
-    assert_eq!(a.offline_codes_total().await, 3, "A's pool seeded");
+    assert_eq!(a.offline_codes_total().await, 4, "A's pool seeded");
     assert_eq!(
         b.offline_codes_total().await,
         0,
@@ -3749,7 +3749,7 @@ async fn w6_prod_fn_gate_serialises_same_fn_and_overlaps_different_fns() {
 /// adoption must treat it as clean, and each model must see only ITS OWN session and code pool.
 #[tokio::test]
 async fn w6_two_offline_sessions_one_per_fn_are_legal() {
-    let a = interp::FuzzCtx::new_offline_open_shift(3).await;
+    let a = interp::FuzzCtx::new_offline_open_shift(4).await;
     let b = a.sibling_offline_open_shift("4000000002", 2).await;
 
     // The oracle: two OPEN sessions, one per FN — NOT an X2 single-active-session breach.
@@ -3758,9 +3758,9 @@ async fn w6_two_offline_sessions_one_per_fn_are_legal() {
         .expect("one active session per FN is the fleet topology, not an X2 breach");
 
     // The model, FN-A: the precondition resync must neither panic on the second FN's session
-    // nor adopt it — and the fault adoption must count only A's code pool (A=3, B=2 — sized
-    // differently so an unscoped COUNT(*) of 5 shows up loudly).
-    let mut ma = RefModel::new_offline_open_shift(3);
+    // nor adopt it — and the fault adoption must count only A's code pool (A=4, B=2 — sized
+    // differently so an unscoped COUNT(*) of 6 shows up loudly).
+    let mut ma = RefModel::new_offline_open_shift(4);
     ma.adopt_precondition(&a.pool).await;
     assert_eq!(
         ma.session,
@@ -3769,7 +3769,7 @@ async fn w6_two_offline_sessions_one_per_fn_are_legal() {
     );
     ma.adopt_fault_deferred(&a.pool).await;
     assert_eq!(
-        ma.codes_issued, 3,
+        ma.codes_issued, 4,
         "A's fault adoption counts only A's codes — an unscoped COUNT would see both pools"
     );
 
@@ -4157,7 +4157,7 @@ async fn w6_fleet_soak_two_hundred_fns_on_one_database() {
     for i in 0..20u32 {
         offline.push(
             primary
-                .sibling_offline_open_shift(&format!("42{:08}", i), 3)
+                .sibling_offline_open_shift(&format!("42{:08}", i), 4)
                 .await,
         );
     }
@@ -4215,7 +4215,7 @@ async fn w6_fleet_soak_two_hundred_fns_on_one_database() {
         );
         assert_eq!(
             ctx.offline_codes_total().await,
-            3,
+            4,
             "offline tenant {}'s code pool is its own",
             ctx.fn_id()
         );
@@ -4466,7 +4466,7 @@ fn offline_reject_held_witness_reds_on_prod_apply_regression() {
 /// `..._reds_on_stale_generation` canaries below.
 #[tokio::test]
 async fn directed_offline_reject_held_witness_matches_real_reservation() {
-    let mut ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
+    let mut ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
     let _ = interp::run_op(&mut ctx, &Op::OfflineSell).await;
     let _ = interp::run_op(&mut ctx, &Op::GoOnline(DpsScript::send_then_reject())).await;
     let (_res_id, rid) = ctx
@@ -4491,7 +4491,7 @@ async fn directed_offline_reject_held_witness_matches_real_reservation() {
 /// returns a row; only the `fence_held` authority flips.
 #[tokio::test]
 async fn offline_reject_held_witness_reds_on_foreign_fence_pointer() {
-    let mut ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
+    let mut ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
     let _ = interp::run_op(&mut ctx, &Op::OfflineSell).await;
     let _ = interp::run_op(&mut ctx, &Op::GoOnline(DpsScript::send_then_reject())).await;
     let (_res_id, rid) = ctx
@@ -4520,7 +4520,7 @@ async fn offline_reject_held_witness_reds_on_foreign_fence_pointer() {
 /// reservation but at the WRONG generation → the oracle must RED.
 #[tokio::test]
 async fn offline_reject_held_witness_reds_on_stale_generation() {
-    let mut ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
+    let mut ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
     let _ = interp::run_op(&mut ctx, &Op::OfflineSell).await;
     let _ = interp::run_op(&mut ctx, &Op::GoOnline(DpsScript::send_then_reject())).await;
     let (_res_id, rid) = ctx
@@ -4582,7 +4582,7 @@ async fn directed_online_reject_releases_to_rejected_no_hold() {
 /// future editor inventing a false offline hold for `[Ack, NotFound]`.
 #[tokio::test]
 async fn directed_offline_ack_notfound_releases_at_send_not_held() {
-    let mut ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
+    let mut ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
     let _ = interp::run_op(&mut ctx, &Op::OfflineSell).await;
     let _ = interp::run_op(
         &mut ctx,
@@ -4659,7 +4659,7 @@ async fn directed_offline_drain_unknown_status_held_witness_matches_real_reserva
 /// (via `GoOnline`), probe the fence-authoritative held reservation, and assert it matches the model's
 /// INDEPENDENT `offline_held_witness` prediction.
 async fn assert_offline_drain_held_matches(script: DpsScript) {
-    let mut ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
+    let mut ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
     let _ = interp::run_op(&mut ctx, &Op::OfflineSell).await;
     let _ = interp::run_op(&mut ctx, &Op::GoOnline(script.clone())).await;
     let (_res_id, rid) = ctx
@@ -4682,8 +4682,8 @@ async fn assert_offline_drain_held_matches(script: DpsScript) {
 /// divergence on GoOnline(...)" — proving the GENERATIVE wiring bites, not merely the directed teeth.
 #[tokio::test]
 async fn harness_offline_drain_reject_fires_held_witness_check() {
-    let ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
-    let model = RefModel::new_offline_open_shift(3);
+    let ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
+    let model = RefModel::new_offline_open_shift(4);
     let _ = run_harness(
         &[Op::OfflineSell, Op::GoOnline(DpsScript::send_then_reject())],
         ctx,
@@ -4704,8 +4704,8 @@ async fn harness_offline_drain_reject_fires_held_witness_check() {
 /// A clean `run_harness` IS the pass.
 #[tokio::test]
 async fn harness_generative_not_accepted_offline_cohort_cancel_and_rewind() {
-    let ctx = interp::FuzzCtx::new_offline_open_shift(5).await;
-    let model = RefModel::new_offline_open_shift(5);
+    let ctx = interp::FuzzCtx::new_offline_open_shift(6).await;
+    let model = RefModel::new_offline_open_shift(6);
     let _ = run_harness(
         &[
             Op::OfflineSell,
@@ -4737,8 +4737,8 @@ async fn harness_generative_not_accepted_offline_cohort_cancel_and_rewind() {
 /// pins in `hpc_t112_nc03.rs`, whose predecessor document is DRAINED.
 #[tokio::test]
 async fn harness_replenish_then_offline_sell_chains_onto_the_non_doc_seed() {
-    let ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
-    let model = RefModel::new_offline_open_shift(4);
+    let ctx = interp::FuzzCtx::new_offline_open_shift(5).await;
+    let model = RefModel::new_offline_open_shift(5);
     let _ = run_harness(
         &[Op::Replenish(ReplenishLeaf::Granted), Op::OfflineSell],
         ctx,
@@ -4758,8 +4758,8 @@ async fn harness_replenish_then_offline_sell_chains_onto_the_non_doc_seed() {
 /// if the harness could not tell a granted replenish from a refused one, they could not both pass.
 #[tokio::test]
 async fn harness_replenish_refused_while_an_offline_backlog_rests() {
-    let ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
-    let model = RefModel::new_offline_open_shift(4);
+    let ctx = interp::FuzzCtx::new_offline_open_shift(5).await;
+    let model = RefModel::new_offline_open_shift(5);
     let _ = run_harness(
         &[Op::OfflineSell, Op::Replenish(ReplenishLeaf::Granted)],
         ctx,
@@ -4772,8 +4772,8 @@ async fn harness_replenish_refused_while_an_offline_backlog_rests() {
 /// harness's Replenish arm asserts both directions, so this pins the negative leaf.
 #[tokio::test]
 async fn harness_replenish_server_reject_persists_nothing() {
-    let ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
-    let model = RefModel::new_offline_open_shift(3);
+    let ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
+    let model = RefModel::new_offline_open_shift(4);
     let _ = run_harness(&[Op::Replenish(ReplenishLeaf::ServerReject)], ctx, model).await;
 }
 
@@ -4786,8 +4786,8 @@ async fn harness_replenish_server_reject_persists_nothing() {
 /// survives the reboot" would assert nothing.
 #[tokio::test]
 async fn harness_replenish_survives_crash_and_reboot() {
-    let ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
-    let model = RefModel::new_offline_open_shift(4);
+    let ctx = interp::FuzzCtx::new_offline_open_shift(5).await;
+    let model = RefModel::new_offline_open_shift(5);
     let _ = run_harness(
         &[
             Op::Replenish(ReplenishLeaf::Granted),
@@ -4805,8 +4805,8 @@ async fn harness_replenish_survives_crash_and_reboot() {
 /// one.  The generative form of the tie the hpc review found by hand.
 #[tokio::test]
 async fn harness_two_replenishes_in_a_row_resolve_to_the_latest() {
-    let ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
-    let model = RefModel::new_offline_open_shift(4);
+    let ctx = interp::FuzzCtx::new_offline_open_shift(5).await;
+    let model = RefModel::new_offline_open_shift(5);
     let _ = run_harness(
         &[
             Op::Replenish(ReplenishLeaf::Granted),
@@ -4852,7 +4852,7 @@ async fn replenish_refused_after_crash_at_send() {
 /// `OFFLINE_SESSION_BEGIN`, lnd 1) and two LATER `OFFLINE_LOCAL_ACK` SELL successors (lnd 2, 3) in the
 /// same session. Returns `(ctx, held_request_id)`.
 async fn build_offline_cohort_with_held_begin() -> (interp::FuzzCtx, [u8; 16]) {
-    let mut ctx = interp::FuzzCtx::new_offline_open_shift(5).await;
+    let mut ctx = interp::FuzzCtx::new_offline_open_shift(6).await;
     let _ = interp::run_op(&mut ctx, &Op::OfflineSell).await; // BEGIN lnd1 + SELL lnd2 (OLA)
     let _ = interp::run_op(&mut ctx, &Op::OfflineSell).await; // SELL lnd3 (OLA)
     let _ = interp::run_op(&mut ctx, &Op::GoOnline(DpsScript::send_then_reject())).await; // holds BEGIN lnd1
@@ -5150,9 +5150,9 @@ async fn differential_offline_z_report_enters_closing_pending_drain() {
 /// Z aggregation must still hold after return-online drains the whole cohort.
 #[tokio::test]
 async fn offline_full_day_z_aggregation_survives_return_online_drain() {
-    let mut ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
+    let mut ctx = interp::FuzzCtx::new_offline_open_shift(5).await;
     ctx.seed_tax_group_20_percent().await;
-    let mut model = RefModel::new_offline_open_shift(4);
+    let mut model = RefModel::new_offline_open_shift(5);
 
     // B10 — the FIRST offline doc is a TWO-doc event (lazy BEGIN@lnd1 + the
     // SELL@lnd2), so the per-doc chain-continuity check does not apply to this
@@ -5288,7 +5288,7 @@ async fn assert_rmr_tombstone_no_fiscal_mutation(ctx: &mut interp::FuzzCtx, op: 
 /// surface that should remain operator-owned once manual reconciliation is set.
 #[tokio::test]
 async fn rmr_tombstone_blocks_fiscal_shift_z_and_recovery_reentry() {
-    let mut ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
+    let mut ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
 
     let _ = interp::run_op(&mut ctx, &Op::OfflineZReport).await;
     let _ = interp::run_op(&mut ctx, &Op::GoOnline(DpsScript::send_then_reject())).await;
@@ -5371,12 +5371,12 @@ async fn differential_online_shift_open_ack_notfound_holds_sent_and_opens_shift(
 }
 
 /// Offline SHIFT_OPEN local-acks and leaves the shift in
-/// OpenedLocalPendingDrain until the backlog drains. Three codes: the BEGIN, the open and the
-/// Z it must leave (operator's decision 2 of 2026-12-20 — on two the open is refused).
+/// OpenedLocalPendingDrain until the backlog drains. Four codes: the BEGIN, the open, and the two
+/// it must leave for its close (operator's decision 2 of 2026-12-20 — on three the open is refused).
 #[tokio::test]
 async fn differential_offline_shift_open_enters_opened_pending_drain() {
-    let mut ctx = interp::FuzzCtx::new_offline_closed_shift(3).await;
-    let mut model = RefModel::new_offline_closed_shift(3);
+    let mut ctx = interp::FuzzCtx::new_offline_closed_shift(4).await;
+    let mut model = RefModel::new_offline_closed_shift(4);
 
     let _ = model.apply(&Op::OfflineShiftOpen);
     let _ = interp::run_op(&mut ctx, &Op::OfflineShiftOpen).await;
@@ -5440,11 +5440,11 @@ async fn offline_shift_open_refused_after_lazy_begin_mints_begin_row() {
 }
 
 /// Offline SHIFT_OPEN followed by GoOnline(AckPath) drains the open artifact and
-/// reaches Opened. Three codes (the open must leave its Z one).
+/// reaches Opened. Four codes (the open must leave its close two).
 #[tokio::test]
 async fn differential_offline_shift_open_go_online_ack_opens_shift() {
-    let mut ctx = interp::FuzzCtx::new_offline_closed_shift(3).await;
-    let mut model = RefModel::new_offline_closed_shift(3);
+    let mut ctx = interp::FuzzCtx::new_offline_closed_shift(4).await;
+    let mut model = RefModel::new_offline_closed_shift(4);
 
     let _ = model.apply(&Op::OfflineShiftOpen);
     let _ = interp::run_op(&mut ctx, &Op::OfflineShiftOpen).await;
@@ -5461,12 +5461,12 @@ async fn differential_offline_shift_open_go_online_ack_opens_shift() {
 }
 
 /// Edge 6 RMR pin: an offline SHIFT_OPEN has crossed the local-commit threshold
-/// (`OpenedLocalPendingDrain`).  A drain reject requires manual reconciliation. Three codes
-/// (the open must leave its Z one).
+/// (`OpenedLocalPendingDrain`).  A drain reject requires manual reconciliation. Four codes
+/// (the open must leave its close two).
 #[tokio::test]
 async fn differential_offline_shift_open_drain_reject_escalates_edge6_rmr() {
-    let mut ctx = interp::FuzzCtx::new_offline_closed_shift(3).await;
-    let mut model = RefModel::new_offline_closed_shift(3);
+    let mut ctx = interp::FuzzCtx::new_offline_closed_shift(4).await;
+    let mut model = RefModel::new_offline_closed_shift(4);
 
     let _ = model.apply(&Op::OfflineShiftOpen);
     let _ = interp::run_op(&mut ctx, &Op::OfflineShiftOpen).await;
@@ -5483,12 +5483,12 @@ async fn differential_offline_shift_open_drain_reject_escalates_edge6_rmr() {
 }
 
 /// Operator's decision 2 of 2026-12-20 (PRRO_GATE-eww) — the model's prediction of an offline
-/// open of a CLOSED shift on too few codes: two codes, no BEGIN yet — the open must leave its Z
-/// one (BEGIN + open + Z = 3), so it is refused row-less BEFORE the lazy BEGIN. Both sides: no
-/// row, no code drawn, the shift CLOSED. One code: the same.
+/// open of a CLOSED shift on too few codes: three codes, no BEGIN yet — the open must leave its
+/// close two (BEGIN + open + Z + the BEGIN of a next session = 4), so it is refused row-less
+/// BEFORE the lazy BEGIN. Both sides: no row, no code drawn, the shift CLOSED. Two, one: the same.
 #[tokio::test]
 async fn differential_offline_shift_open_on_too_few_codes_is_refused_before_its_begin() {
-    for codes in [1, 2] {
+    for codes in [1, 2, 3] {
         let mut ctx = interp::FuzzCtx::new_offline_closed_shift(codes).await;
         let mut model = RefModel::new_offline_closed_shift(codes);
 
@@ -5547,16 +5547,16 @@ async fn differential_invalid_sell_with_closed_shift_is_no_mutation() {
 /// Drain / GoOnline differential: after `GoOnline` (probe + drain) the real
 /// ledger matches the model's predicted ledger (the Recovered ledger-delta).
 ///
-/// Pool = 3 (T2 close-reserve): the lazy BEGIN@1 + SELL@2 both need admitting,
+/// Pool = 4 (T2 close-reserve): the lazy BEGIN@1 + SELL@2 both need admitting,
 /// and the ordinary SELL is only admitted while `free >= 1 + reserve` (reserve =
-/// BEGIN(1)+Z(1) on the FIRST offline doc) — i.e. `free >= 3`.  A smaller pool
+/// BEGIN(1)+Z(1)+next BEGIN(1) on the FIRST offline doc) — i.e. `free >= 4`.  A smaller pool
 /// would trip the T2 reserve gate and the SELL would be row-less refused (that
 /// gate is pinned in `tests/t2_offline_close_reserve.rs`); here we want the sell
 /// to actually issue offline so the drain path is what's differentiated.
 #[tokio::test]
 async fn differential_go_online_ledger_matches_model() {
-    let mut ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
-    let mut model = RefModel::new_offline_open_shift(3);
+    let mut ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
+    let mut model = RefModel::new_offline_open_shift(4);
 
     let _ = model.apply(&Op::OfflineSell);
     let _ = interp::run_op(&mut ctx, &Op::OfflineSell).await;
@@ -5793,9 +5793,9 @@ async fn mirrors_legal_empty_active_session_passes() {
 /// that catches the mismatch.
 #[tokio::test]
 async fn mirrors_catch_seeded_mirror2_desync() {
-    // T2 close-reserve: the first offline sell needs pool >= 3 to be admitted so a
+    // T2 close-reserve: the first offline sell needs pool >= 4 to be admitted so a
     // cohort doc exists to corrupt (a smaller pool would reserve-refuse the sell).
-    let mut ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
+    let mut ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
 
     // A real offline sell stamps the cohort doc with the ACTIVE session.
     let _ = interp::run_op(&mut ctx, &Op::OfflineSell).await;
@@ -8449,8 +8449,8 @@ fn drive_in_regime(ops: &[Op], offline: bool, carry: bool, lifted: time_model::L
     rt.block_on(async {
         let (mut ctx, mut model) = if offline {
             (
-                interp::FuzzCtx::new_offline_open_shift(3).await,
-                RefModel::new_offline_open_shift(3),
+                interp::FuzzCtx::new_offline_open_shift(4).await,
+                RefModel::new_offline_open_shift(4),
             )
         } else {
             (
@@ -8469,7 +8469,7 @@ fn drive_in_regime(ops: &[Op], offline: bool, carry: bool, lifted: time_model::L
 
 /// W6 slice 2b — the multi-FN capstone glue: TWO tenants on ONE App/database, each op routed
 /// by its index.  `mixed=false` seeds both tenants online-open; `mixed=true` seeds tenant 0
-/// OFFLINE-open (3 codes, the capstone sizing) and tenant 1 online-open, so the interleave
+/// OFFLINE-open (4 codes, the capstone sizing) and tenant 1 online-open, so the interleave
 /// crosses the offline lane (sessions, codes, drains) against online traffic.
 fn drive_multi(ops: &[(usize, Op)], mixed: bool) {
     drive_multi_in_regime(ops, mixed, time_model::Lifted::default());
@@ -8485,8 +8485,8 @@ fn drive_multi_in_regime(ops: &[(usize, Op)], mixed: bool, lifted: time_model::L
     rt.block_on(async {
         let (mut a, ma) = if mixed {
             (
-                interp::FuzzCtx::new_offline_open_shift(3).await,
-                RefModel::new_offline_open_shift(3),
+                interp::FuzzCtx::new_offline_open_shift(4).await,
+                RefModel::new_offline_open_shift(4),
             )
         } else {
             (
@@ -8517,8 +8517,8 @@ fn drive_counting(ops: &[Op], offline: bool) -> i64 {
         let ctx = if offline {
             run_harness(
                 ops,
-                interp::FuzzCtx::new_offline_open_shift(3).await,
-                RefModel::new_offline_open_shift(3),
+                interp::FuzzCtx::new_offline_open_shift(4).await,
+                RefModel::new_offline_open_shift(4),
             )
             .await
         } else {
@@ -9703,8 +9703,8 @@ fn harness_recovered_go_online_full_snapshot_verified() {
 /// uses; it MUST be GREEN once `apply_offline_shift_open` hard-zeroes the
 /// accumulator at its successful-mint tail.
 ///
-/// Four codes, not the offline lane's three (operator's decision 2 of 2026-12-20): the sale and
-/// its BEGIN take two, and the open of shift B must leave its Z one — on the lane's three it is
+/// Five codes, not the offline lane's four (operator's decision 2 of 2026-12-20): the sale and
+/// its BEGIN take two, and the open of shift B must leave its close two — on the lane's four it is
 /// refused (`OFFLINE_CODES_TOO_FEW_FOR_SHIFT`) and shift B, the point of this pin, never opens.
 #[test]
 fn regression_offline_shiftopen_resets_cash_on_hand() {
@@ -9719,8 +9719,8 @@ fn regression_offline_shiftopen_resets_cash_on_hand() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
-        let model = RefModel::new_offline_open_shift(4);
+        let ctx = interp::FuzzCtx::new_offline_open_shift(5).await;
+        let model = RefModel::new_offline_open_shift(5);
         let opened = {
             let mut probe = model.clone();
             for op in &ops[..3] {
@@ -10449,11 +10449,11 @@ fn regression_crash_held_send_accepted_cash_carries_through_z() {
 /// deterministic rather than probabilistic.)
 #[tokio::test]
 async fn teeth_aud_k8_1_rmr_redrive_makes_no_new_wire_call() {
-    // T2 close-reserve: two offline sells in one session need pool >= 4 (lazy
-    // BEGIN + sell1 + sell2 + one Z-reserve code).  The AUD-K8-1 no-rewire canary
+    // T2 close-reserve: two offline sells in one session need pool >= 5 (lazy
+    // BEGIN + sell1 + sell2 + the two reserved for the close).  The AUD-K8-1 no-rewire canary
     // is independent of the pool size — it needs the OFFLINE_LOCAL_ACK backlog to
-    // exist, which pool=4 provides; the teeth still bite on the reverted guard.
-    let mut ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
+    // exist, which pool=5 provides; the teeth still bite on the reverted guard.
+    let mut ctx = interp::FuzzCtx::new_offline_open_shift(5).await;
 
     // Backlog: BEGIN + two OFFLINE_LOCAL_ACK business docs.
     let _ = interp::run_op(&mut ctx, &Op::OfflineSell).await;
@@ -10917,8 +10917,8 @@ async fn teeth_o1_online_convergence_drives_sent_to_ack() {
 async fn teeth_b10_reverted_begin_chain_reddens_ledger_delta() {
     // Drive the exact regression prefix on a REAL offline ctx: a crashed offline
     // SELL (no BEGIN — direct-stage bypass), then reboot recovers it to OLA.
-    let mut ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
-    let mut model = RefModel::new_offline_open_shift(3);
+    let mut ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
+    let mut model = RefModel::new_offline_open_shift(4);
 
     let _ = interp::run_op(&mut ctx, &Op::Crash(Stage::Sign)).await;
     let _ = model.apply(&Op::Crash(Stage::Sign)); // Fault
@@ -10982,11 +10982,11 @@ async fn teeth_o2_crash_completed_sell_matches_prediction() {
     // new BEGIN interposed) → it completes as a single `Doc`, the clean O2 slice.
     // (A first-offline crash-completed sell would interpose a BEGIN → a two-doc
     // `Recovered`, covered by the harness ledger-delta branch.)
-    // T2 close-reserve: pool must be 4 — the FIRST sell (BEGIN@1 + SELL@2) needs
-    // free >= 3, then the SUBSEQUENT crash-sell (BEGIN present) needs free >= 2;
-    // 4 total leaves exactly enough for both admissions plus the Z-reserve.
-    let mut ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
-    let mut model = RefModel::new_offline_open_shift(4);
+    // T2 close-reserve: pool must be 5 — the FIRST sell (BEGIN@1 + SELL@2) needs
+    // free >= 4, then the SUBSEQUENT crash-sell (BEGIN present) needs free >= 3;
+    // 5 total leaves exactly enough for both admissions plus the close reserve.
+    let mut ctx = interp::FuzzCtx::new_offline_open_shift(5).await;
+    let mut model = RefModel::new_offline_open_shift(5);
     let _ = interp::run_op(&mut ctx, &Op::OfflineSell).await; // BEGIN + sell#1
     let _ = model.apply(&Op::OfflineSell);
     let prior = ctx.read_seed().await;
@@ -11026,8 +11026,8 @@ fn teeth_o2_run_harness_catches_crash_completed_sell_divergence() {
             .build()
             .unwrap();
         rt.block_on(async {
-            let ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
-            let mut model = RefModel::new_offline_open_shift(3);
+            let ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
+            let mut model = RefModel::new_offline_open_shift(4);
             // Desync the prediction: the crash-completed FIRST offline sell mints
             // BEGIN@lnd1 + SELL@lnd2 (real), but the model now predicts lnd 99/100
             // → the differential (ledger-delta / next_lnd) must catch the divergence.
@@ -11074,7 +11074,7 @@ fn a1_offline_crash_send_completes_as_doc_so_settled_scan_runs() {
             .build()
             .unwrap();
         rt.block_on(async {
-            let mut ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
+            let mut ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
             // Plant a cohort doc, then repoint it at a FOREIGN session → Mirror-2 desync.
             let _ = interp::run_op(&mut ctx, &Op::OfflineSell).await;
             ctx.corrupt_cohort_session_to_foreign().await;
@@ -11088,7 +11088,7 @@ fn a1_offline_crash_send_completes_as_doc_so_settled_scan_runs() {
             run_harness(
                 &[Op::Crash(Stage::Send)],
                 ctx,
-                RefModel::new_offline_open_shift(3),
+                RefModel::new_offline_open_shift(4),
             )
             .await;
         });
@@ -11157,12 +11157,13 @@ async fn a2_terminal_settle_resolves_unpaired_crash_and_scans() {
 /// finalize CAS's `GoingOnline → Online` → the settled boundary scans clean.
 #[tokio::test]
 async fn a4_terminal_settle_drains_legit_going_online_to_online() {
-    // B10: seed 3 codes — the offline sell mints the lazy BEGIN (code#1) + the
-    // SELL (code#2), and the terminal settle-drain mints the DocType=10 END
-    // (code#3) so the drain can FINALIZE (GoingOnline → Online).  With too few
+    // B10: seed 4 codes (the close reserve admits the sell on no fewer) — the
+    // offline sell mints the lazy BEGIN (code#1) + the SELL (code#2), and the
+    // terminal settle-drain mints the DocType=10 END (code#3) so the drain can
+    // FINALIZE (GoingOnline → Online).  With too few
     // codes the END would abort and the drain would not finalize (the legit-settle
     // intent of this test would be lost).
-    let mut ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
+    let mut ctx = interp::FuzzCtx::new_offline_open_shift(4).await;
     let _ = interp::run_op(&mut ctx, &Op::OfflineSell).await; // BEGIN + SELL → OFFLINE_LOCAL_ACK
     ctx.force_node_mode(NodeMode::GoingOnline).await; // legit GoingOnline (active session + cohort)
     assert!(
@@ -11968,8 +11969,8 @@ async fn knk_t112_during_backlog_must_not_strand_the_drain() {
             Op::Replenish(ReplenishLeaf::Granted),
             Op::GoOnline(DpsScript::ack_path()),
         ],
-        interp::FuzzCtx::new_offline_open_shift(3).await,
-        RefModel::new_offline_open_shift(3),
+        interp::FuzzCtx::new_offline_open_shift(4).await,
+        RefModel::new_offline_open_shift(4),
     )
     .await;
 
@@ -13399,8 +13400,8 @@ fn lost_answer_of_the_session_end_is_settled_and_the_session_closes() {
                     settled(),
                     Op::GoOnline(DpsScript::ack_path()),
                 ],
-                interp::FuzzCtx::new_offline_open_shift(3).await,
-                RefModel::new_offline_open_shift(3),
+                interp::FuzzCtx::new_offline_open_shift(4).await,
+                RefModel::new_offline_open_shift(4),
             )
             .await;
             let end: (i64, String) = sqlx::query_as(
@@ -13462,8 +13463,8 @@ fn lost_answer_and_paid_receipts_meet_their_paths() {
             let ops = strat.new_tree(&mut runner).unwrap().current();
             let _ = run_harness(
                 &ops,
-                interp::FuzzCtx::new_offline_open_shift(3).await,
-                RefModel::new_offline_open_shift(3),
+                interp::FuzzCtx::new_offline_open_shift(4).await,
+                RefModel::new_offline_open_shift(4),
             )
             .await;
         }

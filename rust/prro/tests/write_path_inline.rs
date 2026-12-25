@@ -720,11 +720,13 @@ async fn offline_sell_is_offline_local_ack_success() {
     // B10: the FIRST offline SELL lazily mints a DocType=9 BEGIN that consumes
     // one code BEFORE the SELL — so two codes are needed (BEGIN + SELL).
     // T2 close-reserve: the first offline sell is only admitted while
-    // `free >= 1 + reserve(BEGIN+Z=2)` = 3, so seed a 3rd code reserved for the
-    // eventual offline Z (BEGIN + SELL still consume just 2, one stays free).
+    // `free >= 1 + reserve(BEGIN+Z+next session's BEGIN=3)` = 4, so seed a 3rd and
+    // a 4th code reserved for the close (BEGIN + SELL still consume just 2, two
+    // stay free).
     seed_offline_code(&pool, 1).await;
     seed_offline_code(&pool, 2).await;
     seed_offline_code(&pool, 3).await;
+    seed_offline_code(&pool, 4).await;
     let row = seed_inbox_sell(&pool).await;
 
     // DPS is never called on the offline path (dispatch terminates at offline-ack).

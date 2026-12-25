@@ -754,9 +754,9 @@ async fn with_the_seam_open_a_busy_cashier_hears_shift_already_open_beside_an_op
 }
 
 /// The code rule holds for the detaching open: after the closing shift's BEGIN, open and Z one
-/// code is left; the open needs two (itself and its Z — the BEGIN is issued) — refused
-/// `OFFLINE_CODES_TOO_FEW_FOR_SHIFT` naming 1 and 2, nothing minted, no code drawn. A code more
-/// arrives: the same request (its key freed) opens the shift.
+/// code is left; the open needs three (itself, its Z and a next session's BEGIN — this one's is
+/// issued) — refused `OFFLINE_CODES_TOO_FEW_FOR_SHIFT` naming 1 and 3, nothing minted, no code
+/// drawn. Two codes more arrive: the same request (its key freed) opens the shift.
 #[tokio::test]
 async fn with_the_seam_open_too_few_codes_refuse_the_detaching_open_until_codes_arrive() {
     let g = gateway(Seam::Open, false).await;
@@ -771,7 +771,7 @@ async fn with_the_seam_open_too_few_codes_refuse_the_detaching_open_until_codes_
         "{refused:?}"
     );
     assert!(
-        refused.message.contains("holds 1 offline code") && refused.message.contains("needs 2"),
+        refused.message.contains("holds 1 offline code") && refused.message.contains("needs 3"),
         "{refused:?}"
     );
     assert_eq!(
@@ -780,7 +780,7 @@ async fn with_the_seam_open_too_few_codes_refuse_the_detaching_open_until_codes_
         "nothing minted, no code drawn"
     );
 
-    seed_codes(&g, "MORE", 1).await;
+    seed_codes(&g, "MORE", 2).await;
     let opened = drive(&g, CASHIER_B, "SHIFT_OPEN", "b-open", NO_GOODS).await;
     assert!(
         issued_offline(&opened),
