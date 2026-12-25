@@ -7,8 +7,8 @@
 //! `check-before-deregistration` and four rulings of `resolve-operator-pending` (the fourth, "not
 //! accepted — deliver the rest", in blocks of its own: [`rest_block`]), at any point of a case,
 //! always through the service's ONE action runner ([`gateway::Lane::press`]). Not generated:
-//! `request-offline-codes`, and the `mac-reseed` ruling — pressed only as the remedy of
-//! [`Cause::ChainRefused`]. Most presses are "sensible"
+//! `request-offline-codes`, and the `mac-reseed` ruling (it was CODES-2's remedy; that one is
+//! fixed, and no other cause of this lane needs it). Most presses are "sensible"
 //! ([`Case::sensible`]: the buttons whose precondition the lane sees met), a smaller share out of
 //! place, a small share ([`UNTRUTHFUL_WEIGHT`]) rulings that say the opposite of the truth. A
 //! ruling is truthful when it says what the simulated server holds: `accepted` with the server's
@@ -76,15 +76,11 @@ pub enum Ruling {
     /// "Not accepted — deliver the rest": the documents behind the held one are kept, re-chained
     /// at the next drain and delivered.
     DeliverRest,
-    /// The new chain seed, over an online document refused for the chain: only as a remedy
-    /// ([`Cause::ChainRefused`]), never drawn.
-    MacReseed,
 }
 
 impl Ruling {
     fn resolution(self) -> &'static str {
         match self {
-            Ruling::MacReseed => "mac-reseed",
             Ruling::DeliverRest => "not-accepted-offline-deliver-rest",
             Ruling::Accepted => "accepted",
             Ruling::NotAccepted => "not-accepted",
@@ -98,7 +94,6 @@ impl Ruling {
             Ruling::NotAccepted => "ruling not-accepted",
             Ruling::NotAcceptedOffline => "ruling not-accepted-offline",
             Ruling::DeliverRest => "ruling deliver-the-rest",
-            Ruling::MacReseed => "ruling mac-reseed",
         }
     }
 }
@@ -133,9 +128,6 @@ pub enum Press {
     /// A ruling out of place: over a hold the server does not have, the button of the OTHER
     /// origin; else the ruling on a reservation already resolved (or none).
     RuleOutOfPlace(Ruling),
-    /// The `mac-reseed` ruling over the document held now, with the seed the tax service's latest
-    /// check gives (never drawn: a remedy only).
-    MacReseed,
     /// Not a button and never generated: the Z a SENIOR cashier sends from the POS, the way out
     /// the product names for a shift whose own Z a ruling cancelled (admin-runbook §3.3).
     SeniorCashiersZ,
@@ -552,8 +544,6 @@ pub enum Cause {
     ShiftDocumentHeld,
     /// The person sent the register offline and nobody has brought it back.
     SentOffline,
-    /// An online receipt refused for the chain after a kill at a taken codes request (CODES-2).
-    ChainRefused,
     /// An online receipt that never arrived, held behind our own codes request whose answer was
     /// lost (CODES-4).
     HeldBehindOurRequest,
@@ -607,14 +597,6 @@ pub const REMEDIES: &[Remedy] = &[
         press: &[Press::Rule { truthful: true }],
         told: "the maintenance page over a held document: «Прийнято ДПС…» / «Не прийнято ДПС…»; \
                admin-runbook §3.4 (\"accepted\" with the number in the cabinet)",
-    },
-    Remedy {
-        cause: Cause::ChainRefused,
-        name: "remedy: an online receipt refused for the chain (CODES-2)",
-        when: When::Once(G4_WAIT),
-        press: &[Press::MacReseed],
-        told: "admin-runbook §3.5 (\"The refusal is the chain mismatch (`-12`): `mac-reseed`\"); \
-               the maintenance page: \"mac-reseed — only by prro admin resolve-operator-pending\"",
     },
     Remedy {
         cause: Cause::HeldBehindOurRequest,
@@ -1115,24 +1097,6 @@ impl Case {
                     ),
                 }
             }
-            Press::MacReseed => {
-                let Some(hold) = active_hold(self.lane.db(), &fiscal_number).await else {
-                    return self.ruling_on_nothing(reg, Ruling::MacReseed).await;
-                };
-                let tip = self
-                    .lane
-                    .link
-                    .peer(&fiscal_number)
-                    .tip()
-                    .unwrap_or_default();
-                let mut action =
-                    ruling_of(fiscal_number, &hold, Ruling::MacReseed, String::new(), true);
-                if let ActionRequest::ResolveOperatorPending { mac_seed, .. } = &mut action.request
-                {
-                    *mac_seed = Some(tip.iter().map(|b| format!("{b:02x}")).collect());
-                }
-                action
-            }
             Press::RuleOutOfPlace(ruling) => {
                 let hold = active_hold(self.lane.db(), &fiscal_number).await;
                 match hold {
@@ -1176,7 +1140,7 @@ impl Case {
                 resolution: ruling.resolution().into(),
                 accepted_fiscal_number: (ruling == Ruling::Accepted)
                     .then(|| MADE_UP_NUMBER.to_string()),
-                mac_seed: (ruling == Ruling::MacReseed).then(|| "00".repeat(32)),
+                mac_seed: None,
             },
             ruled: None,
         }
@@ -1465,16 +1429,10 @@ impl Case {
             self.person.sent_offline.remove(&reg);
         }
         let Some(h) = resolved else { return };
-        if matches!(action.ruled, Some((Ruling::MacReseed, _))) {
-            self.the_tip_is_explained(reg);
-        }
         let given_up = matches!(
             action.ruled,
             Some((
-                Ruling::NotAccepted
-                    | Ruling::NotAcceptedOffline
-                    | Ruling::DeliverRest
-                    | Ruling::MacReseed,
+                Ruling::NotAccepted | Ruling::NotAcceptedOffline | Ruling::DeliverRest,
                 _
             ))
         );
@@ -1531,13 +1489,6 @@ impl Case {
             return;
         }
         let gaps = self.gaps(reg).await;
-        if self.tip_unexplained(reg) {
-            if self.freed_by_a_reseed(reg).await {
-                self.early_remedy(reg, Cause::ChainRefused, rounds, &gaps, ruled)
-                    .await;
-            }
-            return;
-        }
         if gaps.g3 {
             self.early_remedy(reg, Cause::AttemptsSpent, rounds, &gaps, ruled)
                 .await;

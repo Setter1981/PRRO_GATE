@@ -1484,13 +1484,11 @@ async fn after_a_kill_at_a_taken_codes_request(
 }
 
 /// CODES-2, the link up at the start. The PC dies at the automatic request for offline codes, after
-/// the tax service took it; nothing in the ledger explains the tax service's tip (only
-/// `AUTO_REPLENISH_ATTEMPT` is written before the call), and the start's tip guard blocks the
-/// register. No document (a sale and a senior cashier's Z: `NODE_BLOCKED`), no ruling (nothing is
-/// held), no adoption (`ADOPT_SHIFT_OPEN`: a request is made only with the shift open), and
-/// `recheck-tip` keeps the block: the shop stands, and nothing the product offers brings it back.
+/// the tax service took it. Before bd `PRRO_GATE-ch3j` nothing in the ledger explained the tax
+/// service's tip, the start's tip guard blocked the register, and nothing the product offers brought
+/// it back. Now the request's intent is on record before the call: the start makes it a lost answer,
+/// finds the tax service's latest check to be it, and the register sells.
 #[tokio::test]
-#[ignore = "CODES-2: a known finding, not fixed"]
 async fn codes_2_a_kill_at_a_taken_codes_request_blocks_the_register() {
     let acts = [
         "recheck-tip",
@@ -1509,12 +1507,11 @@ async fn codes_2_a_kill_at_a_taken_codes_request_blocks_the_register() {
     );
 }
 
-/// CODES-2, the link down at the start and a sale made offline: the drain does not explain the tax
-/// service's tip, the session's BEGIN is refused for the chain and held. `mac-reseed`, which the
-/// refusal of `retry-delivery` names, is "not defined for an offline-origin document"; "deliver the
-/// rest" is refused over a BEGIN.
+/// CODES-2, the link down at the start and a sale made offline. Before bd `PRRO_GATE-ch3j` the drain
+/// could not explain the tax service's tip and the session's BEGIN was refused for the chain and
+/// held, with no way out but the customer's receipt cancelled. Now the start's lost answer explains
+/// it: the drain re-chains the tail onto the request and delivers it.
 #[tokio::test]
-#[ignore = "CODES-2: a known finding, not fixed"]
 async fn codes_2_a_kill_at_a_taken_codes_request_holds_the_offline_tail() {
     let acts = [
         "retry-delivery",
@@ -1602,6 +1599,30 @@ async fn a_receipt_held_behind_our_own_lost_codes_request_is_ruled_not_accepted(
     );
 }
 
+/// CODES-4 through the lane by a second road: the request's answer is lost because the process died
+/// at it (the link gone with it; the start made it a lost answer), the receipt is sold over a
+/// half-open link. The settle's one truthful ruling brings the register back.
+#[test]
+fn codes_4_after_a_death_at_the_request_is_ruled_once_in_the_settle() {
+    use lane::Op;
+    lane::run_case(
+        1,
+        &[
+            Op::Codes(gateway::Pool::Few),
+            Op::LinkDown(lane::Down::Refused),
+            A_SALE,
+            Op::LinkUp,
+            Op::OnCodes {
+                fault: link::CodesFault::Kill { took: true },
+                down: true,
+            },
+            Op::Ticks(6),
+            Op::LinkDown(lane::Down::HalfOpen),
+            A_SALE,
+        ],
+    );
+}
+
 /// The PC dies at the question a sale asks first while a lost codes answer is outstanding
 /// (`settle_before_document`): the request is in the inbox, no document of it exists. Then the start,
 /// the same request asked again, and a sale with a new key. `fault`: how the codes request was
@@ -1686,8 +1707,16 @@ fn codes_5_after_a_request_that_never_left_is_admitted_once_and_its_replay_is_re
     codes_5_through_the_lane(link::CodesFault::Refuse);
 }
 
+/// The same by a third road: the process died at the codes request, the link gone with it, and the
+/// start made the request a lost answer.
+#[test]
+fn codes_5_after_a_death_at_the_request_is_admitted_once_and_its_replay_is_refused_by_name() {
+    codes_5_through_the_lane(link::CodesFault::Kill { took: true });
+}
+
 fn codes_5_through_the_lane(fault: link::CodesFault) {
     use lane::Op;
+    let down = matches!(fault, link::CodesFault::Kill { .. });
     lane::run_case(
         1,
         &[
@@ -1695,7 +1724,7 @@ fn codes_5_through_the_lane(fault: link::CodesFault) {
             Op::LinkDown(lane::Down::Refused),
             A_SALE,
             Op::LinkUp,
-            Op::OnCodes { fault, down: false },
+            Op::OnCodes { fault, down },
             Op::Ticks(6),
             Op::LinkDown(lane::Down::HalfOpen),
             Op::Kill { n: 1, took: false },
@@ -2087,16 +2116,15 @@ async fn the_codes_of_delivered_receipts_are_made_up_for() {
 }
 
 /// CODES-6. The codes of receipts given up by a ruling "not accepted" are spent in the gateway for
-/// good (`offline_codes.consumed_at` never goes back) and unused at the tax service. Every request
-/// returns them, they count towards the size asked for, and the gateway skips them as codes it has
-/// a row of: a request brings as many usable codes FEWER as there are such codes. The register's
-/// pool shrinks with every ruling, and nothing makes up for it: here the three outages sell 3, 1
-/// and 0 receipts (`OFFLINE_CODE_RESERVE_HELD`), with four such codes and six asked for.
+/// good (`offline_codes.consumed_at` never goes back) and unused at the tax service: every request
+/// returns them, inside the size asked for, and the gateway skips them as codes it has a row of.
+/// Before bd `PRRO_GATE-3ckw` the pool shrank with every ruling (the three outages sold 3, 1 and 0
+/// receipts, `OFFLINE_CODE_RESERVE_HELD`); now a request asks for such codes on top of the usable
+/// ones wanted, and every outage sells as the first did.
 ///
-/// The lane does not go red on it: P4 excuses a refusal of a pool too short for the receipt
+/// The lane itself never went red on it: P4 excuses a refusal of a pool too short for the receipt
 /// (`Case::the_pool_is_short`), whatever made it short.
 #[tokio::test]
-#[ignore = "CODES-6: a finding, not fixed"]
 async fn codes_6_the_codes_of_receipts_ruled_out_shrink_the_pool_for_good() {
     let (sold, free, story) = three_outages_of_a_small_pool(true).await;
     assert_eq!(sold, [3, 3, 3], "free: {free:?}\nTRACE   {story}");
