@@ -308,7 +308,14 @@ async fn the_settings_page_names_what_is_missing_and_changes_the_header() {
             form(NAME, POINT, "Київ → Львів", "12345678", ""),
             "У полі «Адреса» є символ «→» (U+2192), якого немає в windows-1251",
         ),
-        (form(NAME, POINT, ADDRESS, "123", ""), "123"),
+        (
+            form(NAME, POINT, ADDRESS, "123", ""),
+            "Податковий номер — від 8 до 12 цифр",
+        ),
+        (
+            form(NAME, POINT, ADDRESS, "12345678", "123"),
+            "ІПН платника ПДВ — рівно 12 цифр",
+        ),
     ] {
         let r = send_form(fields).await;
         assert_eq!(r.status.as_u16(), 400, "{says}: {}", r.body);
