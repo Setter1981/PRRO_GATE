@@ -673,6 +673,35 @@ fn person_5_a_shift_is_closed_with_no_z_at_the_tax_service() {
     lane::run_case(1, &ops);
 }
 
+/// PERSON-8. PERSON-5 and the next morning: the shift is `CLOSED` here with no Z at the tax
+/// service, which holds it open, and the new shift's opening is lost on its way. The document is
+/// held, the register in `STOP_MODE`. The link is back: every resend of the opening, the
+/// resolver's and the person's, is refused `-2` "shift is already open", `lastChk` goes on showing
+/// the document before it, and nothing settles the hold. The person's truthful "not accepted" is
+/// refused for 180 seconds after each resend; given later it lifts the stop, and the next opening
+/// is refused `-2` again, for the tax service still waits for the Z that nobody can issue
+/// (`NO_OPEN_SHIFT`). The lane sees P5: it gives that ruling once, inside those 180 seconds.
+#[test]
+#[ignore = "PERSON-8 (bd PRRO_GATE-azii): a finding, not fixed"]
+fn person_8_a_shift_open_over_a_shift_closed_with_no_z_is_held_for_good() {
+    use lane::Op;
+    lane::run_case(
+        1,
+        &[
+            Op::DropAt { n: 1, took: false },
+            Op::ZReport { reg: 0 },
+            TRUTHFUL_RULING,
+            Op::ZReport { reg: 0 },
+            Op::DropAt { n: 2, took: false },
+            Op::Ticks(1),
+            TRUTHFUL_RULING,
+            Op::Ticks(1),
+            Op::DropAt { n: 1, took: false },
+            Op::ShiftOpen { reg: 0 },
+        ],
+    );
+}
+
 /// A sale issued offline and printed; the drain sends it, the tax service takes it, the answer is
 /// lost and the link with it. Support rules it "not accepted", which is not true.
 fn a_printed_sale_wrongly_ruled_out(press: lane::person::Press) -> [lane::Op; 5] {
