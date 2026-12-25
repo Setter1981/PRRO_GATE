@@ -164,7 +164,10 @@ async fn post(r: &Router, cmd: &Value) -> (StatusCode, Value) {
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .expect("body");
-    (status, serde_json::from_slice(&bytes).expect("a JSON answer"))
+    (
+        status,
+        serde_json::from_slice(&bytes).expect("a JSON answer"),
+    )
 }
 
 /// The register's sales, `(document id, state)`, in order.
