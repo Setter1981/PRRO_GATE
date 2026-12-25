@@ -34,6 +34,8 @@
 #        gate fits its time budget. Every way a shard could silently test NOTHING —
 #        a malformed spec, a base ref that does not resolve, a `--list --shard` that
 #        errors — must refuse, and a genuinely empty shard must say so and pass.
+#   carry_over_teeth.py  A REPEAT ROUND: a leg carried over from the previous round does not
+#        run, so every way to carry one over wrongly must end in a full round.
 #
 # T6 and T7 are the negative teeth and they matter as much as the rest: a guard
 # that fails closed on everything would pass T3-T5 while making the gate useless.
@@ -57,6 +59,7 @@ write_stub_cargo() {
 #!/usr/bin/env bash
 # Only `cargo mutants ...` is emulated; anything else is a no-op success.
 [ "${1:-}" = "mutants" ] || exit 0
+[ "${2:-}" = "--version" ] && { echo "cargo-mutants 27.1.0"; exit 0; }
 # `--list` is the LIVENESS PROBE's channel (bd PRRO_GATE-1rw): it enumerates without
 # testing, so it writes no mutants.out and just prints. Two knobs, because the probe
 # asks two different questions and they fail independently: can the tool enumerate
@@ -107,6 +110,8 @@ for a in "$@"; do
 done
 if [ "${LISTING:-0}" = 1 ]; then
   printf '%s\n' "$*" >> "${TEETH_LIST_WITNESS:-/dev/null}"
+  # The tool lists something and then fails.
+  [ -n "${TEETH_LIST_FAILS:-}" ] && { names; exit 1; }
   # A zero-mutant diff lists nothing for the REAL diff; the liveness probe's synthesised diff
   # (a temp file) still matches in `live` mode.
   if [ "${TEETH_SCENARIO:-clean}" = zero_mutants ] && [ "$DIFF" = /tmp/mutation.diff ]; then
@@ -450,6 +455,18 @@ check    "T16 ...and nothing was run" never_ran
 run_case "T17 plan -> exits 0" 0 clean "" "" live "" plan
 check    "T17 ...prints 'mutants=1'" out_has "mutants=1"
 check    "T17 ...and runs no mutant" never_ran
+# T17b/c — what the CI round's key is made of (carry_over.py): left behind when asked for, and
+# not when the tool failed to list the mutants (no key then = a full round).
+PLAN_DIR="$(mktemp -d)"
+run_case "T17b plan with MUTATION_PLAN_DIR -> exits 0" 0 clean "" "" live "MUTATION_PLAN_DIR=$PLAN_DIR/b" plan
+check    "T17b ...prints 'mutants=1' as before" out_has "mutants=1"
+check    "T17b ...left the diff --in-diff was given" grep -q '^+++ b/prro/src/a.rs' "$PLAN_DIR/b/diff"
+check    "T17b ...and the mutant list" grep -qx 'prro/src/a.rs:1:1: replace x with y' "$PLAN_DIR/b/mutants"
+check    "T17b ...and the tool's version" grep -qx 'cargo-mutants 27.1.0' "$PLAN_DIR/b/version"
+run_case "T17c plan, the tool fails to list -> still sizes the matrix" 0 clean "" "" live \
+  "MUTATION_PLAN_DIR=$PLAN_DIR/c TEETH_LIST_FAILS=1" plan
+check    "T17c ...and leaves nothing to make a key from" test ! -e "$PLAN_DIR/c"
+rm -rf "$PLAN_DIR"
 
 # T18 — sharding a `full` baseline refresh would write a PARTIAL committed baseline.
 run_case "T18 MUTATION_SHARD with mode=full -> refuses (usage)" 2 clean "" "" live "MUTATION_SHARD=0/2" full
@@ -554,6 +571,21 @@ TEETH_UPDATER_DIFF=1 run_case "K2e prro + updater mutants in one group, selected
 check    "K2e ...the group named prro's tests and the updater's" argv_has "--test-package=prro --test-package=prro-updater"
 TEETH_UPDATER_DIFF=1 TEETH_TRUST_DIFF=1 run_case "K2f prro + shared-crate + updater mutants in one group, selected -> gate PASSES" 0 updater_mix3 ""
 check    "K2f ...prro's tests named once" argv_has "--test-package=prro --test-package=prro-release-trust --test-package=prro-updater "
+
+# ── A REPEAT ROUND: may the legs that passed be carried over? ───────────────────────
+# The rules, the scripts around them and the workflow's verdict have their own teeth; their
+# counts are added here. No tally, or a tally of nothing, is a failure.
+CO_RC=0
+CO_OUT="$(python3 "$REAL_DIR/carry_over_teeth.py" 2>&1)" || CO_RC=$?
+printf '%s\n' "$CO_OUT"
+if [[ "$CO_OUT" =~ carry-over\ teeth:\ ([1-9][0-9]*)\ passed,\ ([0-9]+)\ failed ]]; then
+  PASS=$((PASS + BASH_REMATCH[1]))
+  FAILED=$((FAILED + BASH_REMATCH[2]))
+  if [ "$CO_RC" -ne 0 ] && [ "${BASH_REMATCH[2]}" -eq 0 ]; then FAILED=$((FAILED + 1)); fi
+else
+  echo "❌ the carry-over teeth (carry_over_teeth.py) gave no result (exit $CO_RC)"
+  FAILED=$((FAILED + 1))
+fi
 
 echo "── mutation-gate teeth: $PASS passed, $FAILED failed ──"
 [ "$FAILED" -eq 0 ]

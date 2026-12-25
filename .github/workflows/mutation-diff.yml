@@ -149,20 +149,40 @@ jobs:
   #                   re-run on the full suite — with the same baseline ratchet as before;
   #   mutation-diff   the REQUIRED context (`mutation diff-gate`): passes only if every
   #                   leg passed. A leg that timed out, was cancelled or was skipped
-  #                   fails it — nothing here reads "did not run" as "passed".
+  #                   fails it — nothing here reads "did not run" as "passed" (a leg carried
+  #                   over from an earlier round RAN and passed there, see below).
   #
   # cargo-mutants' shards are a partition of the mutant list (verified: the union of the
   # legs' `--list --shard k/n` equals the unsharded list), and every leg diffs against
   # the SAME base sha, so no mutant can fall between legs.
+  #
+  # ── A REPEAT ROUND carries over the legs that passed ──────────────────────────────
+  #
+  # The verdict job leaves a small record of every round (artifact `mutation-round`: the round's
+  # key, the head, the legs that passed). The next round of the same pull request takes over the
+  # legs that passed when its key is the same and the branch has changed nothing since that could
+  # weaken a test; only the other legs are in the matrix. Any doubt = a full round. The rules are
+  # in scripts/mutation/carry_over.py, their teeth in carry_over_teeth.py; what the summary shows
+  # and how to force a full round: docs/mutation/README.md, "A repeat round".
   plan:
     needs: changes
     if: needs.changes.outputs.inpath == 'true'
     name: mutation plan
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read # the previous round's run and its record
     outputs:
+      # The number of legs of the round, carried over or not: a leg is `<leg>/<shards>`.
       shards: ${{ steps.plan.outputs.shards }}
-      matrix: ${{ steps.plan.outputs.matrix }}
+      # Empty when the round has none; then it leaves no record.
+      key: ${{ steps.carry.outputs.key }}
+      # The legs to run, whether there is one, whether EVERY leg was carried over, and which.
+      matrix: ${{ steps.round.outputs.matrix }}
+      run_any: ${{ steps.round.outputs.run_any }}
+      carried_all: ${{ steps.round.outputs.carried_all }}
+      carry: ${{ steps.round.outputs.carry }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -178,6 +198,7 @@ jobs:
         env:
           # Empty on `push` events -> run.sh falls back to origin/main.
           MUTATION_BASE: ${{ github.event.pull_request.base.sha }}
+          MUTATION_PLAN_DIR: ${{ runner.temp }}/mutation-plan
           # Mutants per leg. The unmutated baseline every leg runs first was ~75% of a
           # leg's time at two mutants per leg (2026-12-10: 297 s build + 255 s tests, then
           # ~1-3 min per mutant), so legs are fewer and fuller now: per-mutant test
@@ -213,16 +234,53 @@ jobs:
           matrix="$(python3 -c 'import json,sys; print(json.dumps(list(range(int(sys.argv[1])))))' "$shards")"
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "per_shard=$PER_SHARD" >> "$GITHUB_OUTPUT"
           {
             echo "### Mutation plan"
             echo ""
             echo "- mutants in the diff: **$n**"
             echo "- legs: **$shards** (up to $PER_SHARD mutants each, cap $MAX_SHARDS)"
           } >> "$GITHUB_STEP_SUMMARY"
+      # Fetches the previous round's record and decides. It may fail or hang without failing the
+      # plan: then it leaves no decision, and the next step makes the round full.
+      - name: may legs of the previous round be carried over? (scripts/mutation/carry_over_ci.sh)
+        id: carry
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ROUND_DIR: ${{ runner.temp }}/mutation-round
+          MUTATION_PLAN_DIR: ${{ runner.temp }}/mutation-plan
+          LEGS: ${{ steps.plan.outputs.shards }}
+          PER_SHARD: ${{ steps.plan.outputs.per_shard }}
+          HEAD_REF: ${{ github.head_ref }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          FULL_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'mutation-full') }}
+        run: bash scripts/mutation/carry_over_ci.sh plan
+      # The job's outputs, all of them from here: the decision when it is exactly a partition of
+      # this round's legs, a full round otherwise.
+      - name: round
+        id: round
+        env:
+          LEGS: ${{ steps.plan.outputs.shards }}
+          ALL_LEGS: ${{ steps.plan.outputs.matrix }}
+          KEY: ${{ steps.carry.outputs.key }}
+          DECISION: ${{ runner.temp }}/mutation-round/decision.json
+        run: |
+          set -euo pipefail
+          if ! out="$(python3 scripts/mutation/carry_over.py publish --legs "$LEGS" --key "$KEY" \
+                --decision "$DECISION" --summary "$GITHUB_STEP_SUMMARY")"; then
+            out="$(printf 'matrix=%s\nrun_any=true\ncarried_all=false\ncarry=[]' "$ALL_LEGS")"
+            echo "### Mutation round: full (carry_over.py publish failed)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          printf '%s\n' "$out" | tee -a "$GITHUB_OUTPUT"
 
   mutation-shard:
     needs: [changes, plan]
-    if: needs.changes.outputs.inpath == 'true'
+    # `run_any` is false only when every leg was carried over: GitHub takes no empty matrix. The
+    # verdict job accepts this job as skipped in that one case only.
+    if: needs.changes.outputs.inpath == 'true' && needs.plan.outputs.run_any == 'true'
     name: mutation shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
     # 150, not 90 (2026-12-12): a leg is the unmutated baseline (~10 min) plus PER_SHARD
@@ -296,16 +354,22 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # this run's jobs: which legs passed
     steps:
+      # First, and with no checkout: nothing the record below needs can change the verdict. Its
+      # text is run as it stands here by scripts/mutation/carry_over_teeth.py.
       - name: verdict
         env:
           CHANGES: ${{ needs.changes.result }}
           INPATH: ${{ needs.changes.outputs.inpath }}
           PLAN: ${{ needs.plan.result }}
           SHARDS: ${{ needs.mutation-shard.result }}
+          CARRIED_ALL: ${{ needs.plan.outputs.carried_all }}
         run: |
           set -euo pipefail
-          echo "scope detection: $CHANGES (in-path: ${INPATH:-<unset>}) · plan: $PLAN · shards: $SHARDS"
+          echo "scope detection: $CHANGES (in-path: ${INPATH:-<unset>}) · plan: $PLAN · shards: $SHARDS · all carried over: ${CARRIED_ALL:-<unset>}"
           if [ "$CHANGES" != "success" ]; then
             echo "::error::scope detection did not succeed — the gate cannot tell what to test"
             exit 1
@@ -318,8 +382,45 @@ jobs:
             echo "::error::the mutation plan did not succeed ($PLAN)"
             exit 1
           fi
+          # The ONE case where no leg ran and the gate passes: the plan says in so many words that
+          # every leg was carried over. Skipped for any other reason stays a failure below.
+          if [ "$SHARDS" = "skipped" ] && [ "${CARRIED_ALL:-}" = "true" ]; then
+            echo "OK: every mutation shard passed in an earlier round and was carried over (see the plan job's summary)."
+            exit 0
+          fi
           if [ "$SHARDS" != "success" ]; then
             echo "::error::not every mutation shard passed ($SHARDS) — a new survivor, a timeout or a cancelled leg"
             exit 1
           fi
-          echo "OK: every mutation shard passed."
+          echo "OK: every mutation shard of this round passed (legs carried over, if any: see the plan job's summary)."
+      # The round's record, for the next round — after a failed or cancelled one too, that is what
+      # it is for. No step below can change the verdict (`continue-on-error`); without a record
+      # the next round falls back on an earlier one, or is full.
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        if: always() && needs.plan.outputs.key != ''
+        continue-on-error: true
+        timeout-minutes: 2
+      - name: the round's record (scripts/mutation/carry_over_ci.sh)
+        id: record
+        if: always() && needs.plan.outputs.key != ''
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ROUND_DIR: ${{ runner.temp }}/mutation-round
+          KEY: ${{ needs.plan.outputs.key }}
+          LEGS: ${{ needs.plan.outputs.shards }}
+          CARRY: ${{ needs.plan.outputs.carry }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash scripts/mutation/carry_over_ci.sh record
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always() && steps.record.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 1
+        with:
+          name: mutation-round
+          path: ${{ runner.temp }}/mutation-round/mutation-round.json
+          if-no-files-found: error
+          # "Re-run failed jobs" writes the same run's record again.
+          overwrite: true
+          retention-days: 30

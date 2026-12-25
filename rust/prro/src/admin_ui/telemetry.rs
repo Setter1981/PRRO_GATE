@@ -40,12 +40,12 @@ pub const LEVEL1_SENDS: &str = "Статистика та помилки: те, 
 pub const LEVEL1_NEVER: &str = "На рівні 1 НЕ надсилається: вміст чеків (товари, ціни, суми, \
      оплати), XML документів, ім'я та податковий номер касира, ім'я комп'ютера, тексти з журналів \
      шлюзу.";
-pub const LEVEL2_SENDS: &str = "Розширена діагностика (лише разом зі статистикою): для \
-     ДОКУМЕНТІВ З ПРОБЛЕМОЮ (не для кожного чека) — команда каси повністю (товари, ціни, суми, \
-     оплати, ім'я та податковий номер касира — як у документі), XML документа без підпису, історія \
-     станів, відповіді податкової, сусідній документ ланцюжка; тексти аварій і помилок журналу \
-     роботи; тексти помилок пов'язаних служб; ім'я комп'ютера; текст вашого «Повідомити про \
-     проблему». Звичайні чеки без проблем не надсилаються ніколи.";
+pub const LEVEL2_SENDS: &str = "Розширена діагностика (лише разом зі статистикою): чеки та інші \
+     документи з проблемою — повністю: товари, ціни, суми, оплати, ім'я та податковий номер \
+     касира, XML без підпису, історія станів, відповіді податкової; разом із ними — попередній \
+     документ каси, теж повністю, навіть якщо він без проблем. Також тексти аварій і помилок \
+     журналу роботи, тексти помилок пов'язаних служб, ім'я комп'ютера, текст вашого «Повідомити \
+     про проблему». Решта чеків не надсилається.";
 pub const NEVER_SENT: &str = "НІКОЛИ, на жодному рівні: особисті ключі, паролі ключів, файли \
      ключів, PIN адмінки (і його хеш), ключ каналу керування, секрет встановлення (він лише \
      підписує запит), облікові дані з налаштувань.";
@@ -78,13 +78,44 @@ pub(super) async fn section(st: &AdminUiState, csrf: &str) -> String {
          Розширена діагностика: документи з проблемою повністю (лише разом із першим)</label></p>\
          <p><button type=\"submit\"{disabled}>Зберегти</button> \
          <a href=\"/shliuz/shcho-nadsylaietsia\">Що надсилається</a></p></form>\
-         <p class=\"small\">Зараз: {now}.</p></div>",
+         <p class=\"small\">Зараз: {now}.</p>{standing}</div>",
         csrf = esc(csrf),
         c1 = checked(level >= 1),
         c2 = checked(level >= 2),
         now = esc(consent::level_words(level)),
+        standing = standing_html(st, t, level).await,
     ));
     body
+}
+
+/// Waiting for the collector's admission, or refused by it — with the id to name to the
+/// support service. Nothing when admitted or when sending is off.
+async fn standing_html(
+    st: &AdminUiState,
+    t: &crate::telemetry::TelemetryHandle,
+    level: u8,
+) -> String {
+    use crate::telemetry::admission;
+    if level == 0 {
+        return String::new();
+    }
+    let key = t.cfg.enrollment_key.as_deref();
+    let words = admission::standing(&st.inner.main, key)
+        .await
+        .ok()
+        .and_then(admission::words);
+    let (Some(words), Ok((id, _))) = (
+        words,
+        crate::telemetry::install_identity(&st.inner.main).await,
+    ) else {
+        return String::new();
+    };
+    format!(
+        "<p id=\"telemetry-standing\"><b>{}</b></p><p>Ідентифікатор встановлення: \
+         <span class=\"mono\">{}</span></p>",
+        esc(words),
+        esc(&id)
+    )
 }
 
 /// `POST /shliuz/telemetriia`.
@@ -176,7 +207,9 @@ pub(super) async fn what_is_sent(State(st): State<AdminUiState>, headers: Header
          Розробник може на час попросити надсилати звіти частіше — не частіше ніж раз на 30 секунд \
          і щонайбільше на 24 години за один запит (запит можна повторити). Склад звіту від цього не \
          змінюється. Якщо надсилання вимкнено, звіти не надсилаються.</p>\
-         <h2>Останній надісланий звіт — точно як надіслано</h2>{last_html}",
+         <h2>Останній надісланий звіт — точно як надіслано</h2>\
+         <p class=\"small\">Доки встановлення чекає підтвердження, замість звітів надсилається \
+         його картка — тоді тут вона.</p>{last_html}",
         now = esc(consent::level_words(level)),
         id = esc(&id),
         url = esc(&t

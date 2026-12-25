@@ -1,3 +1,4 @@
 test-support	prro-collector	prro-collector	config::tests::defaults_and_typos	false
 test-support	prro-collector	prro-collector	config::tests::digest_hour_alone_still_sets_the_morning_report_and_the_evening_one_has_its_own	false
+test-support	prro-collector	prro-collector	config::tests::the_client_address_header_is_a_header_name_or_the_config_is_refused	false
 test-support	prro-collector	prro-collector	config::tests::the_example_config_parses_with_the_defaults	false

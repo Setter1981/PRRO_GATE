@@ -16,6 +16,13 @@
 //!   answered with a 4xx other than 408 / 429 three times is set aside on the PC (never sent
 //!   again; counted in [`Process::telemetry_set_aside`]) and the next one goes on — the
 //!   collector refused THAT report; a 5xx, 408, 429 or no answer keeps it waiting.
+//! * The exception: an answer whose body is an [`AdmissionAnswer`] — a new installation without
+//!   an enrollment key. Whatever its status, it is NOT a delivery and nothing of the request was
+//!   stored: 202 `waiting` — the gateway goes on making reports into its bounded queue, sends
+//!   none of them and, once per report interval, posts its [`AdmissionCard`] to the same address
+//!   ([`ADMISSION_CARD`]); 200 `admitted` — it sends
+//!   its queue; 403 `refused` — it stops and empties the queue. Only a gateway that sends
+//!   [`ADMISSION_HEADER`] gets such an answer.
 //!
 //! # Consent levels ([`Report::consent_level`])
 //! Nothing is sent at level 0 (the default). Level 1 — "Статистика та помилки": per register
@@ -386,8 +393,103 @@ pub fn channel_name_ok(name: &str) -> bool {
 }
 
 /// The request header carrying `[telemetry] enrollment_key` (a key the collector issued; it
-/// accepts a NEW installation only with one). Never in a body.
+/// accepts a NEW installation at once with one; without one a new installation waits for
+/// admission, see [`ADMISSION_HEADER`]). Never in a body.
 pub const ENROLLMENT_HEADER: &str = "X-Prro-Enrollment";
+
+/// The request header by which a gateway says it understands an [`AdmissionAnswer`]: on every
+/// pulse and report. Without it a new installation without a key is answered 401, as before
+/// admission existed (an older gateway would take a 202 for a delivery).
+pub const ADMISSION_HEADER: &str = "X-Prro-Admission";
+/// [`ADMISSION_HEADER`] on a pulse and on a report sent from the queue.
+pub const ADMISSION_ORDINARY: &str = "1";
+/// [`ADMISSION_HEADER`] on a CARD send: the body is an [`AdmissionCard`], never a report. The
+/// answer is always an [`AdmissionAnswer`] — so a lost `admitted` is asked for again.
+pub const ADMISSION_CARD: &str = "card";
+
+/// What a gateway that waits for admission sends instead of its reports: who it is and whose
+/// registers it has. Nothing of problems, documents, cashiers. A field that is not here is an
+/// error: the collector refuses (400) a card that carries anything else, so a field added here
+/// reaches it only after the collector knows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionCard {
+    pub schema_version: u32,
+    /// [`Report::install_id`].
+    pub install_id: String,
+    /// [`Gateway::version`].
+    pub version: String,
+    /// [`Pulse::build`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    /// [`Pulse::target`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub registers: Vec<AdmissionCardRegister>,
+}
+
+/// A register on an [`AdmissionCard`]: the same values as the [`Register`] fields of these names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionCardRegister {
+    pub fiscal_number: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tax_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_name: Option<String>,
+}
+
+/// What a report shows of a register that a card would show.
+impl From<&Register> for AdmissionCardRegister {
+    fn from(r: &Register) -> Self {
+        Self {
+            fiscal_number: r.fiscal_number.clone(),
+            tax_number: r.tax_number.clone(),
+            org_name: r.org_name.clone(),
+        }
+    }
+}
+
+/// Where a new installation stands with the collector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Admission {
+    /// Known to the collector as a card only (status 202): nothing was stored, keep the queue.
+    Waiting,
+    /// Admitted (status 200): nothing of THIS request was stored — send the queue now, oldest
+    /// first, this report included. Only ever the answer to a request that asked for it.
+    Admitted,
+    /// Refused by a person (status 403): stop sending. Only an enrollment key changes it.
+    Refused,
+    /// A value a newer collector may send.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The collector's answer that is about admission: `admission` and NOTHING else. A type of its
+/// own, so that nothing added to [`Advice`] can reach an installation that is not admitted. An
+/// ordinary answer ([`Advice`]) has no `admission`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmissionAnswer {
+    pub admission: Admission,
+}
+
+/// The bodies both sides must agree on. The answers: the collector's tests assert that it
+/// PRODUCES them, the gateway's that it UNDERSTANDS them; the card — the other way round.
+pub mod golden {
+    /// An [`super::AdmissionCard`]: two registers, the second with a fiscal number only.
+    pub const CARD: &str = r#"{"schema_version":1,"install_id":"c4d00000c4d00000c4d00000c4d00000","version":"0.3.0","build":"0.3.0+0123abcd","target":"x86_64-pc-windows-msvc","registers":[{"fiscal_number":"4000000001","tax_number":"12345678","org_name":"ТОВ «Кава»"},{"fiscal_number":"4000000002"}]}"#;
+    /// Status 202.
+    pub const WAITING: &str = r#"{"admission":"waiting"}"#;
+    /// Status 200.
+    pub const ADMITTED: &str = r#"{"admission":"admitted"}"#;
+    /// Status 403.
+    pub const REFUSED: &str = r#"{"admission":"refused"}"#;
+    /// Status 200: an admitted installation's ordinary answer, `[advice]` configured.
+    pub const ORDINARY: &str = r#"{"latest_version":"9.9.9","notice":"Оновіть шлюз"}"#;
+    /// Status 200: a collector from before admission, `[advice]` empty.
+    pub const OLD_COLLECTOR: &str = r#"{"latest_version":null,"notice":null}"#;
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Period {
@@ -884,6 +986,59 @@ pub struct HeartbeatError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_card_is_the_golden_one_and_takes_no_other_field() {
+        let card: AdmissionCard = serde_json::from_str(golden::CARD).unwrap();
+        assert_eq!(card.registers.len(), 2);
+        assert_eq!(serde_json::to_string(&card).unwrap(), golden::CARD);
+        for (at, more) in [
+            ("{\"schema_version\"", "{\"problems\":[],\"schema_version\""),
+            ("{\"fiscal_number\"", "{\"address\":\"x\",\"fiscal_number\""),
+        ] {
+            let body = golden::CARD.replacen(at, more, 1);
+            assert_ne!(body, golden::CARD);
+            assert!(
+                serde_json::from_str::<AdmissionCard>(&body).is_err(),
+                "{body}"
+            );
+        }
+    }
+
+    /// The three admission answers are exactly the golden bodies, both ways; an ordinary answer
+    /// (an old collector's included) carries no admission; a value of a newer collector reads.
+    #[test]
+    fn admission_answers_carry_the_admission_alone_and_ordinary_answers_none() {
+        let read = |body: &str| {
+            serde_json::from_str::<AdmissionAnswer>(body)
+                .ok()
+                .map(|a| a.admission)
+        };
+        for (admission, body) in [
+            (Admission::Waiting, golden::WAITING),
+            (Admission::Admitted, golden::ADMITTED),
+            (Admission::Refused, golden::REFUSED),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&AdmissionAnswer { admission }).unwrap(),
+                body
+            );
+            assert_eq!(read(body), Some(admission));
+        }
+        for body in [golden::ORDINARY, golden::OLD_COLLECTOR, "{}", "ok", ""] {
+            assert_eq!(read(body), None, "{body}");
+        }
+        assert_eq!(
+            read(r#"{"admission":"on_holiday","x":1}"#),
+            Some(Admission::Unknown)
+        );
+        let a: Advice = serde_json::from_str(golden::ORDINARY).unwrap();
+        assert_eq!(serde_json::to_string(&a).unwrap(), golden::ORDINARY);
+        assert_eq!(
+            serde_json::to_string(&Advice::default()).unwrap(),
+            golden::OLD_COLLECTOR
+        );
+    }
 
     /// `shift_ever_opened` is additive: an older sender's register line reads without it, and
     /// a line that has none sends no key.

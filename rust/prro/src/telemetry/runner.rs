@@ -18,6 +18,18 @@
 //! ([`queue::set_aside`]) and the next one goes on at once; 5xx, no answer, 408 and 429 mean
 //! the collector is unwell or busy, and the report waits as before. A pulse is due every
 //! `pulse_seconds`, sent once, never queued, never retried before the next one.
+//!
+//! An installation the collector has not admitted yet ([`admission`]) is told so: WAITING, it
+//! goes on making reports into the bounded queue and sends NONE of them — once per report
+//! interval it sends its card ([`build::card`]: who it is and whose registers it has), so that
+//! the collector learns its registers. The answer `admitted` to the card, or an ordinary answer
+//! to a pulse, starts the queue at once, oldest first. REFUSED, it empties the queue
+//! and makes and sends nothing more until a different enrollment key is configured. An
+//! installation without an enrollment key that the collector has not answered yet
+//! ([`Standing::Unanswered`], kept across restarts) does as a waiting one: no report leaves
+//! before the first answer. The collector's wishes above are taken from an ordinary answer only
+//! — never from one about admission, nor from any answer to a card; told to wait, the
+//! installation is back at its own report interval.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -29,6 +41,7 @@ use sqlx::SqlitePool;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use super::admission::{self, Standing};
 use super::send::{self, Sent, Target};
 use super::{build, consent, logs, queue, rfc3339, TelemetryHandle};
 use crate::problems::store;
@@ -116,6 +129,9 @@ pub struct Runner {
     /// The report at the head of the queue (its seq) and how many times the collector has
     /// refused it (see [`refuses_the_report`]).
     head_refused: Option<(u64, u32)>,
+    /// When the collector last saw our registers (our card, or a report) and answered `waiting`.
+    last_card: Option<DateTime<Utc>>,
+    /// Only ever from an ordinary answer; told to wait, we have none ([`Self::wait`]).
     faster: Option<Faster>,
     monotonic: Arc<dyn Fn() -> Instant + Send + Sync>,
     /// The gateway's own updates: a report says their channel, an answer may name another.
@@ -140,6 +156,7 @@ impl Runner {
             backoff: BACKOFF_START,
             ticked: false,
             head_refused: None,
+            last_card: None,
             faster: None,
             monotonic: Arc::new(Instant::now),
             updates: None,
@@ -200,6 +217,13 @@ impl Runner {
             self.faster = None;
             return Ok(did);
         }
+        let mut standing =
+            admission::settle(&self.pool, self.handle.cfg.enrollment_key.as_deref()).await?;
+        if standing == Standing::Refused {
+            queue::purge(&self.handle.queue_dir, None);
+            self.soon_from = None;
+            return Ok(did);
+        }
         // When consent was switched on, as this loop sees it: already on at this process's
         // first tick — its start; else now (the tick before saw it off: a tick is 5 s). Kept
         // until consent is switched again; the first report's period starts there.
@@ -245,10 +269,30 @@ impl Runner {
             };
             if let Some(t) = self.target(c::PULSE_PATH, &secret, PULSE_TIMEOUT) {
                 let sent = send::post(&t, serde_json::to_vec(&pulse)?, false).await;
-                if let Sent::Delivered(advice) = &sent {
-                    self.answered(advice.as_ref(), now).await;
+                match &sent {
+                    Sent::Delivered(advice) => self.answered(advice.as_ref(), now).await,
+                    // Taken, and nothing in the answer: what was wished before is over.
+                    Sent::Unread => self.answered(None, now).await,
+                    Sent::Admission(_) | Sent::Refused(_) | Sent::Failed(_) => {}
                 }
+                if standing != Standing::Admitted
+                    && matches!(
+                        sent,
+                        // Only an installation the collector knows gets an ordinary answer.
+                        Sent::Delivered(_) | Sent::Admission(c::Admission::Admitted)
+                    )
+                {
+                    self.admitted(&mut standing).await?;
+                }
+                if sent == Sent::Admission(c::Admission::Waiting) {
+                    self.wait(&mut standing).await?;
+                }
+                let refused = sent == Sent::Admission(c::Admission::Refused);
                 did.pulse = Some(sent);
+                if refused {
+                    self.refused().await?;
+                    return Ok(did);
+                }
             }
         }
 
@@ -343,12 +387,19 @@ impl Runner {
             did.queued = true;
         }
 
-        // Deliver the queue.
+        // Deliver the queue — only when admitted; else first ask whether we are.
         if self.next_send.is_none_or(|t| now >= t) {
             let timeout = Duration::from_secs(cfg.clamped_timeout_seconds());
             let Some(target) = self.target(c::REPORTS_PATH, &secret, timeout) else {
                 return Ok(did);
             };
+            if standing != Standing::Admitted {
+                self.send_card(&target, &install_id, every, now, &mut standing, &mut did)
+                    .await?;
+                if standing != Standing::Admitted {
+                    return Ok(did);
+                }
+            }
             for item in queue::list(&self.handle.queue_dir) {
                 // A level-2 report never leaves once consent is below 2.
                 if item.level > level {
@@ -358,7 +409,31 @@ impl Runner {
                 let Ok(body) = std::fs::read(&item.path) else {
                     continue;
                 };
-                match send::post(&target, body, true).await {
+                let mut sent = send::post(&target, body.clone(), true).await;
+                if sent == Sent::Admission(c::Admission::Admitted) {
+                    // The collector let us in on seeing this very report, and did not store it.
+                    sent = send::post(&target, body.clone(), true).await;
+                }
+                if sent == Sent::Unread {
+                    sent = Sent::Delivered(None); // for a report the status decides
+                }
+                match sent {
+                    Sent::Admission(c::Admission::Waiting) => {
+                        // Not a delivery: the report stays. It has shown our registers.
+                        let _ = queue::sent_unqueued(&self.handle.queue_dir, &body);
+                        self.last_card = Some(now);
+                        self.wait(&mut standing).await?;
+                        break;
+                    }
+                    Sent::Admission(c::Admission::Refused) => {
+                        self.refused().await?;
+                        break;
+                    }
+                    Sent::Admission(c::Admission::Admitted | c::Admission::Unknown) => {
+                        did.send_failed = true;
+                        self.back_off(now);
+                        break;
+                    }
                     Sent::Delivered(advice) => {
                         queue::delivered(&self.handle.queue_dir, &item)?;
                         self.answered(advice.as_ref(), now).await;
@@ -402,7 +477,7 @@ impl Runner {
                         self.backoff = BACKOFF_START;
                         self.next_send = None;
                     }
-                    Sent::Refused(_) | Sent::Failed(_) => {
+                    Sent::Unread | Sent::Refused(_) | Sent::Failed(_) => {
                         did.send_failed = true;
                         self.next_send = Some(
                             now + chrono::Duration::from_std(self.backoff).unwrap_or_default(),
@@ -416,6 +491,106 @@ impl Runner {
         Ok(did)
     }
 
+    /// The next delivery waits for the backoff, which doubles.
+    fn back_off(&mut self, now: DateTime<Utc>) {
+        self.next_send = Some(now + chrono::Duration::from_std(self.backoff).unwrap_or_default());
+        self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
+    }
+
+    /// The collector said `waiting`.
+    async fn wait(&mut self, standing: &mut Standing) -> sqlx::Result<()> {
+        if *standing != Standing::Waiting {
+            admission::keep(&self.pool, Standing::Waiting, None).await?;
+            *standing = Standing::Waiting;
+            tracing::info!(
+                target: "prro::telemetry",
+                "the collector does not know this installation yet: it waits for admission"
+            );
+            self.head_refused = None;
+            self.faster = None;
+            self.backoff = BACKOFF_START;
+            self.next_send = None;
+        }
+        Ok(())
+    }
+
+    /// The collector said `refused`: empty the queue, and remember with which key.
+    async fn refused(&mut self) -> sqlx::Result<()> {
+        let key = self.handle.cfg.enrollment_key.as_deref();
+        admission::keep(&self.pool, Standing::Refused, key).await?;
+        queue::purge(&self.handle.queue_dir, None);
+        self.head_refused = None;
+        self.soon_from = None;
+        tracing::warn!(
+            target: "prro::telemetry",
+            "the collector refused this installation: nothing more is sent"
+        );
+        Ok(())
+    }
+
+    /// The collector knows us now: the queue may go.
+    async fn admitted(&mut self, standing: &mut Standing) -> sqlx::Result<()> {
+        admission::keep(&self.pool, Standing::Admitted, None).await?;
+        *standing = Standing::Admitted;
+        self.last_card = None;
+        self.backoff = BACKOFF_START;
+        self.next_send = None;
+        tracing::info!(target: "prro::telemetry", "the collector admitted this installation");
+        Ok(())
+    }
+
+    /// While not admitted: send our card, once per report interval (`every`). No report is read
+    /// here: the queue stays as it is, whatever the answer (a refusal empties it).
+    async fn send_card(
+        &mut self,
+        target: &Target,
+        install_id: &str,
+        every: chrono::Duration,
+        now: DateTime<Utc>,
+        standing: &mut Standing,
+        did: &mut Did,
+    ) -> anyhow::Result<()> {
+        if self.last_card.is_some_and(|t| now - t < every) {
+            return Ok(());
+        }
+        let body = serde_json::to_vec(&build::card(&self.pool, install_id).await?)?;
+        let sent = send::post_card(target, body.clone()).await;
+        if matches!(
+            sent,
+            Sent::Admission(c::Admission::Waiting | c::Admission::Admitted)
+        ) {
+            let _ = queue::sent_unqueued(&self.handle.queue_dir, &body);
+        }
+        match sent {
+            Sent::Admission(c::Admission::Admitted) => self.admitted(standing).await?,
+            // An ordinary answer, and the first of all: the collector has answered.
+            Sent::Delivered(_) if *standing == Standing::Unanswered => {
+                self.admitted(standing).await?;
+            }
+            Sent::Admission(c::Admission::Waiting) => {
+                self.wait(standing).await?;
+                self.last_card = Some(now);
+                self.backoff = BACKOFF_START;
+                self.next_send = None;
+            }
+            Sent::Admission(c::Admission::Refused) => {
+                *standing = Standing::Refused;
+                self.refused().await?;
+            }
+            // `Delivered` while waiting — an answer that is not about admission is no answer to
+            // a card (an older collector gives 400): the pulse says whether it knows us.
+            Sent::Admission(c::Admission::Unknown)
+            | Sent::Delivered(_)
+            | Sent::Unread
+            | Sent::Refused(_)
+            | Sent::Failed(_) => {
+                did.send_failed = true;
+                self.back_off(now);
+            }
+        }
+        Ok(())
+    }
+
     /// The best-effort last pulse of a graceful stop (`event: "stopping"`): one try, at most
     /// [`STOPPING_TIMEOUT`] in all, only with consent and an address; never retried, never
     /// queued. Whatever happens, the stop goes on.
@@ -423,6 +598,10 @@ impl Runner {
         let attempt = async {
             let level = consent::level(&self.pool).await.ok()?;
             if level == 0 {
+                return None;
+            }
+            let key = self.handle.cfg.enrollment_key.as_deref();
+            if admission::standing(&self.pool, key).await.ok()? == Standing::Refused {
                 return None;
             }
             let (install_id, secret) = super::install_identity(&self.pool).await.ok()?;

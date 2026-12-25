@@ -403,6 +403,30 @@ async fn a_wish_in_a_pulses_answer_is_taken_up_as_well() {
     assert_eq!(r.switches().await.len(), 1);
 }
 
+/// A wish beside an answer about admission — to a pulse, to a card, to a queued report — is not
+/// looked at, not even to be refused; the same wish in an ordinary answer is taken up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wish_beside_an_answer_about_admission_is_not_taken_up() {
+    let beside =
+        |admission: &str| format!(r#"{{"admission":"{admission}","update_channel":"pilot"}}"#);
+    let mut r = Rig::new(|_| {}).await;
+    r.publish("pilot", "0.3.0").await;
+    *r.says_to_pulses.lock().unwrap() = beside("waiting");
+    // At 900 s the card is answered `admitted`, and so is the report sent after it.
+    for (s, admission) in [(0, "waiting"), (900, "admitted")] {
+        r.collector_answers(&beside(admission));
+        let did = r.at(s).await;
+        assert!(did.queued && did.delivered == 0, "{admission}: {did:?}");
+    }
+    assert_eq!(r.channel().await, ("demo".into(), None));
+    assert_eq!((r.switches().await, r.refusals().await), (vec![], vec![]));
+    assert_eq!(r.asked_of("pilot").await, [""; 0]);
+
+    r.collector_answers(&wishes("pilot"));
+    assert_eq!(r.at(960).await.delivered, 2);
+    assert_eq!(r.channel().await, ("pilot".into(), by("collector")));
+}
+
 /// What the collector may not or cannot do changes nothing, is recorded ONCE however often the
 /// wish is repeated, and goes with the next report; the list binds the collector, not a person.
 #[tokio::test(flavor = "multi_thread")]
