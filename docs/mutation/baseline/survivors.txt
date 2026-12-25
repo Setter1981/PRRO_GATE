@@ -220,3 +220,4 @@ prro/src/admin.rs:1742:9: replace <impl std::fmt::Display for DeliveryHeldRefusa
 prro/src/services/reconciliation/held_resolution.rs:919:5: replace resume_after_drain_hold with ()
 prro/src/services/offline_sync/offline_code_replenish.rs:751:31: replace < with <= in clear_locked
 prro/src/services/offline_sync/offline_code_replenish.rs:392:9: replace ClearOutcome::is_settled -> bool with false
+prro/src/db/repositories/fiscal_documents.rs:1031:20: replace match guard o.state == DocState::Aborted with true in terminal_outcome_by_request_id_on
