@@ -623,11 +623,11 @@ fn person_a_truthful_accepted_carries_the_servers_number() {
 
 /// PERSON-3. The case of the senior cashier's Z above — the way out exists and works — but the
 /// ruling is given while the drain is interrupted (the offline session back in `OPEN`, the register
-/// selling): the link is back, the drain's next look has not come. What the person is told then, by the ruling and by
-/// `resume-delivery` after it, is `DELIVERY_RESUME_NOT_A_DRAIN_STOP`: "this stop was not made by
-/// the offline drain … contact support" — wrong on both counts, where the runbook (§3.5) promises
-/// `DELIVERY_RESUME_SHIFTS_DOCUMENT_CANCELLED` and "a Z-report by a senior cashier releases the
-/// shift". The shop stands waiting for support over a thing its own senior cashier could do.
+/// selling): the link is back, the drain's next look has not come. What the person is told then, by
+/// the ruling and by `resume-delivery` after it, is `DELIVERY_RESUME_NOT_A_DRAIN_STOP`: "this stop
+/// was not made by the offline drain … contact support" — wrong on both counts, where the runbook
+/// (§3.5) promises `DELIVERY_RESUME_SHIFTS_DOCUMENT_CANCELLED` and "a Z-report by a senior cashier
+/// releases the shift". The shop stands waiting for support over a thing its own senior cashier could do.
 #[test]
 #[ignore = "PERSON-3: a known finding, not fixed"]
 fn person_3_after_an_interrupted_drain_the_way_out_is_not_named() {

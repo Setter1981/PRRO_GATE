@@ -1,5 +1,5 @@
 //! The support person in the link lane (bd `PRRO_GATE-1v1`, step 4): the buttons as generated
-//! steps ([`Op::Person`]), the properties P7, P8 and P9, the ONE table of remedies
+//! steps ([`Op::Person`]), the properties P7, P8, P9 and P16, the ONE table of remedies
 //! ([`REMEDIES`]) and the counters of what was pressed.
 //!
 //! **The presses** ([`Press`]) — `reset-stop-mode`, `recheck-tip`, `check-held`,
