@@ -851,11 +851,11 @@ fn after_a_restart(press: lane::person::Press) -> Vec<lane::Op> {
 
 /// The lie reaches the document BEFORE it (1024 cases, two registers, seed 4d4290ac). An online sale is
 /// taken, its confirmation lost (202, `SENT`); the drain sends the next document, the tax service
-/// takes it, the answer is lost; support rules that one "not accepted". Its number is in no submitted
-/// row of ours, so the sale's own question (`boot_phase::dispatch_sent_via_probe`) reads the tax
-/// service's latest check as a foreign one (`BOOT_SENT_LAST_CHK_MISMATCH_RM`) and sends the sale —
-/// nobody ruled on it — to manual reconciliation. The replay of its key was refused; since
-/// PRRO_GATE-3sjt it is told that a person must decide.
+/// takes it, the answer is lost; support rules that one "not accepted". The sale's own question
+/// (`boot_phase::dispatch_sent_via_probe`) is answered with that document: its number is in no
+/// submitted row of ours, so it was read as a foreign check, and the sale — nobody ruled on it — went
+/// to manual reconciliation, the replay of its key refused. Now the ruled-out document is known by
+/// its content: the sale waits, and a row names the document for the person who ruled.
 #[test]
 fn p12_a_sale_before_a_document_wrongly_ruled_out_is_not_refused() {
     lane::run_case_masked(1, &a_sale_before_a_document_wrongly_ruled_out(), false);
@@ -1013,31 +1013,30 @@ fn p12_knows_a_document_wrongly_ruled_out_by_each_ruling() {
 }
 
 /// The sale before it was a known case of P12, by a name of its own; since PRRO_GATE-3sjt it is none.
-/// The sale does stand in manual reconciliation, nobody having ruled on it; its key is answered that
-/// a person must decide, and P12 finds nothing.
+/// The sale rests `SENT` (rule G10 of the one reading of the tax service's answer; it went to manual
+/// reconciliation before), its key answered "in progress", and P12 finds nothing.
 #[tokio::test]
 async fn p12_knows_the_sale_before_a_document_wrongly_ruled_out() {
     let ops = a_sale_before_a_document_wrongly_ruled_out();
     let mut case = lane::Case::new(1, &ops, None).await;
     case.run().await;
-    let undecided: Vec<String> = sqlx::query_scalar(
+    let waiting: Vec<String> = sqlx::query_scalar(
         "SELECT i.idempotency_key FROM fiscal_documents fd \
          JOIN ingress_inbox i ON i.request_id = fd.request_id \
          JOIN audit_log a ON a.entity_id = lower(hex(fd.document_id)) \
-         WHERE fd.state = 'REQUIRES_MANUAL_RECONCILIATION' AND fd.chain_superseded_at IS NULL \
-           AND a.event_type = 'BOOT_SENT_LAST_CHK_MISMATCH_RM'",
+         WHERE fd.state = 'SENT' AND a.event_type = 'TAX_SERVICE_NAMES_RULED_OUT_DOCUMENT'",
     )
     .fetch_all(case.lane.db())
     .await
     .unwrap();
-    let [sale] = undecided.as_slice() else {
-        panic!("fixture: one sale nobody ruled on: {undecided:?}");
+    let [sale] = waiting.as_slice() else {
+        panic!("fixture: one sale waits behind the ruled-out document: {waiting:?}");
     };
     let given = case.answers_given(sale);
     assert_eq!(given.first(), Some(&(Some(202), "IN_PROGRESS")));
     assert_eq!(
         given.last(),
-        Some(&(Some(202), "AWAITS_OPERATOR_RULING")),
+        Some(&(Some(202), "IN_PROGRESS")),
         "{given:?}"
     );
     assert!(case.p12_seen.is_empty(), "{:#?}", case.p12_seen);
