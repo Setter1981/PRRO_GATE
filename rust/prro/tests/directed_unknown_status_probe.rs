@@ -354,7 +354,8 @@ fn both_tables_give_a_tax_service_answer_the_same_class() {
     for doc_type in [DocType::Sell, DocType::ZReport] {
         // Every status but an acceptance (1): 0, the named ones, those past either end.
         for status in (-20..=0).chain([2, 7, -99]) {
-            let (legacy, observed) = dto::scripted_raw_observation(RawStatusDps::new(status).resp());
+            let (legacy, observed) =
+                dto::scripted_raw_observation(RawStatusDps::new(status).resp());
             let outcome = match observed.evidence().kind() {
                 RawSendReplyKind::ServerCode { code, digest } => {
                     SendOutcome::from_server_code(code, doc_type, *digest)

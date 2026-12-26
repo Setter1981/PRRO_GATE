@@ -866,9 +866,8 @@ async fn probed_while_signed(op: &str, payload: &str) -> (Rig, String) {
     )
     .await
     .unwrap();
-    rig.wp =
-        InlineWritePath::new_with_clock(rig.app.clone(), Arc::new(registry), rig.wall.clone())
-            .with_reachability(rig.link.clone());
+    rig.wp = InlineWritePath::new_with_clock(rig.app.clone(), Arc::new(registry), rig.wall.clone())
+        .with_reachability(rig.link.clone());
 
     gate.armed.store(true, Ordering::SeqCst);
     let (request, looked) = tokio::join!(rig.request(op, payload), async {
