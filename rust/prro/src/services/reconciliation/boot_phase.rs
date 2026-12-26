@@ -1426,7 +1426,8 @@ pub async fn held_by_newer_chain_check(
     };
     // Our tip, or a code request chained FROM our delivered tip.
     Ok(tip.as_slice() == theirs.as_slice()
-        || code_request_chained_from(&content).is_some_and(|from| tip.as_slice() == from.as_slice()))
+        || code_request_chained_from(&content)
+            .is_some_and(|from| tip.as_slice() == from.as_slice()))
 }
 
 /// The chain link a T=112 code request names: `Some(h)` when `content` is a code request

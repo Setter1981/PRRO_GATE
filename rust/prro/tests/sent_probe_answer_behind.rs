@@ -492,7 +492,12 @@ async fn an_unopenable_check_and_a_refused_question_settle_nothing() {
             "WARNING",
             "DPS-SOMEBODY-ELSE",
         ),
-        (LastChkReply::Coded(-2), "LAST_CHK_UNEXPECTED", "ERROR", "-2"),
+        (
+            LastChkReply::Coded(-2),
+            "LAST_CHK_UNEXPECTED",
+            "ERROR",
+            "-2",
+        ),
     ] {
         let g = a_sent_document("SELL").await;
         let pool = g.app.db();

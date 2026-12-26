@@ -1034,11 +1034,7 @@ async fn p12_knows_the_sale_before_a_document_wrongly_ruled_out() {
     };
     let given = case.answers_given(sale);
     assert_eq!(given.first(), Some(&(Some(202), "IN_PROGRESS")));
-    assert_eq!(
-        given.last(),
-        Some(&(Some(202), "IN_PROGRESS")),
-        "{given:?}"
-    );
+    assert_eq!(given.last(), Some(&(Some(202), "IN_PROGRESS")), "{given:?}");
     assert!(case.p12_seen.is_empty(), "{:#?}", case.p12_seen);
 }
 

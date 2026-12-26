@@ -13,3 +13,4 @@ cc 2f4a28dabd127196db9d6dca5b911f65355f01595511486a6c35b401f9be0566 # shrinks to
 cc f8ae47d03e0bd816f9781916e1967cacbfeed5baedf0f01bdb91bf61f6dfa26c # shrinks to case = (Ruled, [ZBy { senior: true, script: DpsScript([Reject]) }, ZBy { senior: true, script: DpsScript([Ack, Ack]) }])
 cc 00f44a40167ea7e902790069e71ce441c629eccbb9ebdcb2a018095c046ba216 # shrinks to case = (Ruled, [Core(Reboot), ZBy { senior: true, script: DpsScript([Reject]) }, Core(OnlineZReport(DpsScript([Ack, Ack])))])
 cc e7b1fc3a9915eee14a55a25012ff67cd63156efc039209f240efcd815b5ca66a # shrinks to case = (SecondSession, [Core(OfflineServiceIn), Core(GoOnline(DpsScript([HeldWithPeer(NotTook)]))), Core(HeldResolve(DpsScript([Ack])))]), lifted = Lifted { session_36h: false, month_168h: false }
+cc d067f2aa5ad44e6d6c08b35f48aa5f1565c06c0b89fa099c9bca63a45615b670 # shrinks to case = (Ruled, [Core(Replenish(AmbiguousUnasked)), ZBy { senior: true, script: DpsScript([Ack, Ack]) }])

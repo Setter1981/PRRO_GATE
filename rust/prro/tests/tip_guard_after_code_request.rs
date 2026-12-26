@@ -608,12 +608,7 @@ async fn an_undecided_document_of_ours_as_the_latest_check_is_deferred() {
     seed_online_register(app.db()).await;
     issue_receipt(&app, 1, "SFN-1").await;
     issue_receipt(&app, 2, "SFN-2").await;
-    let shown = check_of_and_put(
-        &app,
-        "SFN-2",
-        "state = 'REQUIRES_MANUAL_RECONCILIATION'",
-    )
-    .await;
+    let shown = check_of_and_put(&app, "SFN-2", "state = 'REQUIRES_MANUAL_RECONCILIATION'").await;
 
     let stub = TaxServiceStub::new();
     stub.push_last(shown);
