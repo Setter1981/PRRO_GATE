@@ -722,11 +722,7 @@ async fn empty_against_what_the_ledger_holds_before_the_subject() {
     // A register that issued nothing: whatever is asked about is its first.
     let l = Ledger::empty().await;
     for subject in [Subject::Tip, request("Q", None)] {
-        assert_eq!(
-            l.read(&subject, &nothing).await,
-            empty(true),
-            "{subject:?}"
-        );
+        assert_eq!(l.read(&subject, &nothing).await, empty(true), "{subject:?}");
     }
 
     // An earlier document that was never issued stands before nobody.
@@ -1240,10 +1236,7 @@ async fn ask_keeps_the_code_and_the_content() {
         // "No document of this register", in both shapes.
         (Ok(ack("", vec![])), Raw::Empty),
         (Err(DpsError::NotFound), Raw::Empty),
-        (
-            Ok(ack("N1", attached(b"d1"))),
-            shown("N1", opened("d1")),
-        ),
+        (Ok(ack("N1", attached(b"d1"))), shown("N1", opened("d1"))),
         // The tax service holds SOMETHING: not empty.
         (Ok(ack("", attached(b"d1"))), shown("", opened("d1"))),
         (Ok(ack("", vec![0xFF; 80])), shown("", Content::Unopenable)),

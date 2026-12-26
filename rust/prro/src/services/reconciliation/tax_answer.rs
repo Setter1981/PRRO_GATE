@@ -459,7 +459,11 @@ pub fn read(raw: &Raw, subject: &Subject, ours: &Ours) -> Reading {
         Raw::Check { id, content } => Shown::new(id, content),
     };
     let by_content = check.hash.and_then(|hash| by_content(hash, subject, ours));
-    let by_number = || check.number.and_then(|number| by_number(number, subject, ours));
+    let by_number = || {
+        check
+            .number
+            .and_then(|number| by_number(number, subject, ours))
+    };
     match by_content.or_else(by_number) {
         Some(reading) => reading,
         None if check.hash.is_some() => Reading::Foreign,
