@@ -16,8 +16,9 @@
 //! Matrix (operator-locked acceptance): the document answers, by the ONE table [`told`], for ANY
 //! inbox status —
 //!   - accepted (`ACK`/`OFFLINE_LOCAL_ACK`, a client-terminal ACCEPTED state) → `Completed`;
-//!   - in manual reconciliation, UNDECIDED → `202 AWAITS_OPERATOR_RULING`, or, issued offline,
+//!   - issued offline and on its way through the drain, or in manual reconciliation and UNDECIDED →
 //!     `Completed` with the answer given at `OFFLINE_LOCAL_ACK`;
+//!   - in manual reconciliation, UNDECIDED, not issued offline → `202 AWAITS_OPERATOR_RULING`;
 //!   - ruled out, cancelled, refused, aborted → `Failed`;
 //!   - in flight → `InProgress` (deterministic retry; NEVER a fake success).
 //!
@@ -25,9 +26,7 @@
 //!   - no fd: `REJECTED`/`ERROR` → `Failed`; `DONE` → `Failed` (drift: do NOT trust the inbox
 //!     alone); `NEW`/`PROCESSING` → `InProgress`;
 //!   - `REJECTED`/`ERROR` + fd refused or aborted → the row's refusal, as with no fd;
-//!   - `DONE` + fd in flight → `Failed` (drift). Exception: an OFFLINE-origin doc in a drain state
-//!     (SENDING/SENT/KVT1/KVT2/ERROR_RETRYABLE) — its row was reaped to DONE at
-//!     `OFFLINE_LOCAL_ACK` — answers that `OFFLINE_LOCAL_ACK` completion.
+//!   - `DONE` + fd in flight → `Failed` (drift).
 
 use super::dto::{
     receipt_identity, request_id_to_string, CanonicalErrorResponse, CanonicalResponse,
@@ -61,8 +60,8 @@ pub enum ReplayResolution {
 pub(crate) enum Told {
     /// Issued: `200` with its receipt.
     Issued,
-    /// Issued offline, and its delivery waits for a person: `200`, the answer it got at
-    /// `OFFLINE_LOCAL_ACK` — the customer holds the receipt.
+    /// Issued offline, and on its way to the tax service or waiting for a person there: `200`, the
+    /// answer it got at `OFFLINE_LOCAL_ACK` — the customer holds the receipt.
     IssuedOffline,
     /// On its way: `202 IN_PROGRESS`.
     InProgress,
@@ -116,14 +115,21 @@ impl Failure {
 pub(crate) fn told(state: DocState, superseded: bool, issued_offline: bool) -> Told {
     match state {
         DocState::Ack | DocState::OfflineLocalAck => Told::Issued,
-        DocState::Prepared
-        | DocState::Signed
-        | DocState::Encrypted
-        | DocState::Sending
+        // Not issued yet, offline either: the offline number is stamped at the signature, the
+        // receipt is issued at `OFFLINE_LOCAL_ACK`.
+        DocState::Prepared | DocState::Signed | DocState::Encrypted => Told::InProgress,
+        // A document issued offline passes these after `OFFLINE_LOCAL_ACK`, in the drain.
+        DocState::Sending
         | DocState::Sent
         | DocState::Kvt1
         | DocState::Kvt2
-        | DocState::ErrorRetryable => Told::InProgress,
+        | DocState::ErrorRetryable => {
+            if issued_offline {
+                Told::IssuedOffline
+            } else {
+                Told::InProgress
+            }
+        }
         DocState::RequiresManualReconciliation => {
             if fiscal_documents::is_ruled_out(state.as_str(), superseded) {
                 Told::Failed(Failure::RuledOut)
@@ -147,33 +153,6 @@ pub(crate) fn told_of(o: &TerminalOutcome) -> Told {
 /// The document is issued and answered as such ([`told`]).
 pub(crate) fn is_accepted(state: DocState) -> bool {
     told(state, false, false) == Told::Issued
-}
-
-/// The states an offline-issued doc passes through in the drain AFTER
-/// `OFFLINE_LOCAL_ACK` (ACK excluded — accepted): the send intent, the wire
-/// reply, the two confirmations, and a transient hold for retry.
-pub(crate) fn is_offline_drain_state(state: DocState) -> bool {
-    matches!(
-        state,
-        DocState::Sending
-            | DocState::Sent
-            | DocState::Kvt1
-            | DocState::Kvt2
-            | DocState::ErrorRetryable
-    )
-}
-
-/// Whether the doc of `request_id` is offline-origin (`offline_fiscal_no` set —
-/// the durable discriminator the drain and finalize use too).
-async fn is_offline_origin(pool: &SqlitePool, request_id: &[u8; 16]) -> sqlx::Result<bool> {
-    let hit: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 FROM fiscal_documents \
-         WHERE request_id = ? AND offline_fiscal_no IS NOT NULL LIMIT 1",
-    )
-    .bind(&request_id[..])
-    .fetch_optional(pool)
-    .await?;
-    Ok(hit.is_some())
 }
 
 /// The document failed ([`told`]).  In manual reconciliation it did only once a person ruled it "not
@@ -330,20 +309,6 @@ pub async fn resolve_replay(
     let fd =
         fiscal_documents::terminal_outcome_by_request_id(main_pool, &replayed.request_id).await?;
 
-    // An OFFLINE-origin doc whose row the inbox reaper converged to DONE while
-    // it rested `OFFLINE_LOCAL_ACK` (the receipt was issued, and answered
-    // completed, there) and that the drain is now sending / confirming / holding
-    // for retry.  Read only for that shape (one extra `fiscal_documents` read).
-    let issued_offline_in_drain = match &fd {
-        // `o` is the request's answer — for a request whose send never left, its offline
-        // re-issue (the redirect in `terminal_outcome_by_request_id`), whose own row says how
-        // it was issued.
-        Some(o) if replayed.status == "DONE" && is_offline_drain_state(o.state) => {
-            o.issued_offline || is_offline_origin(main_pool, &replayed.request_id).await?
-        }
-        _ => false,
-    };
-
     let in_progress = || {
         ReplayResolution::InProgress(error(
             &rid,
@@ -371,6 +336,8 @@ pub async fn resolve_replay(
         // `OFFLINE_LOCAL_ACK`; REJECTED wrongly over a live document.
         Some(o) => match told_of(&o) {
             Told::Issued => build_accepted(&rid, &o),
+            // The SAME completed answer it got at `OFFLINE_LOCAL_ACK`: its offline number and
+            // business time, not the DPS id / KVT1 time the drain may have stamped by now.
             Told::IssuedOffline => build_accepted(&rid, &as_issued_offline(o)),
             Told::AwaitsRuling => ReplayResolution::InProgress(awaits_ruling(
                 &rid,
@@ -382,13 +349,6 @@ pub async fn resolve_replay(
             // person's decision — not by the refusal the row records.)
             Told::Failed(Failure::Rejected | Failure::Aborted) if refused => refused_by_the_row(),
             Told::Failed(how) => ReplayResolution::Failed(error(&rid, how.code(), how.text())),
-            // DONE over an offline-issued doc on its way through the drain: the client gets the
-            // SAME completed answer it got at `OFFLINE_LOCAL_ACK` (its offline number and business
-            // time; not the DPS id / KVT1 time the drain may have stamped by now), never a failure
-            // — the receipt WAS issued.
-            Told::InProgress if issued_offline_in_drain => {
-                build_accepted(&rid, &as_issued_offline(o))
-            }
             Told::InProgress if done => drift(format!(
                 "inbox DONE but fiscal document is {} (not terminal-accepted)",
                 o.state.as_str()

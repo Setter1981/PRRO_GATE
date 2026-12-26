@@ -2648,6 +2648,13 @@ mod tests {
                 "{s:?} is in-flight → 202 IN_PROGRESS"
             );
         }
+        // Signed offline, not issued yet; issued offline and in the drain — the receipt.
+        for s in [Prepared, Signed, Encrypted] {
+            assert_eq!(told(s, false, true), Told::InProgress, "{s:?}");
+        }
+        for s in [Sending, Sent, Kvt1, Kvt2, ErrorRetryable] {
+            assert_eq!(told(s, false, true), Told::IssuedOffline, "{s:?}");
+        }
         // Nobody ruled on it yet: neither done nor failed; issued offline — the receipt.
         assert_eq!(
             classify_outcome(RequiresManualReconciliation),

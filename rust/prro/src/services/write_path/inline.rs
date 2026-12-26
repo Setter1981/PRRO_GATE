@@ -2236,13 +2236,11 @@ async fn reissue_never_left(
     }
 }
 
-/// Is the re-issue's document ISSUED: accepted (`OFFLINE_LOCAL_ACK` / `ACK`), on its way through the
-/// drain, or waiting for a person's ruling about its delivery — the same documents the replay
-/// answers as completed.
+/// Is the re-issue's document ISSUED: the documents the ONE table ([`told_of`]) answers as completed
+/// — accepted, and, a re-issue being an offline document, on its way through the drain or waiting
+/// for a person's ruling about its delivery.
 fn is_issued_reissue(o: &TerminalOutcome) -> bool {
-    crate::runtime::ingress::replay::is_accepted(o.state)
-        || crate::runtime::ingress::replay::is_offline_drain_state(o.state)
-        || o.is_undecided()
+    matches!(told_of(o), Told::Issued | Told::IssuedOffline)
 }
 
 /// Close the original request of a send that never left: its inbox row `DONE`, audited

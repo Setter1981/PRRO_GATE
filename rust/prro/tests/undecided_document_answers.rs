@@ -511,9 +511,8 @@ async fn the_first_answer_over_an_undecided_offline_receipt_is_accepted() {
 
 /// An online sale, the link lost, the sale `waits` issued offline; the link back, the drain sends it
 /// and cannot ask for its confirmation: the drain is interrupted, the register sells offline again.
-/// Then — CONSTRUCTED, by the probe's own edge and audit row — a start's `SENT` probe is told of a
-/// check that is not ours. Returns the first answer.
-async fn an_undecided_offline_sale() -> (Gateway, (u16, Value)) {
+/// Returns the first answer.
+async fn an_offline_sale_sent_by_the_drain() -> (Gateway, (u16, Value)) {
     let g = gateway(Seam::Closed).await;
     let pool = g.app.db();
     issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
@@ -532,6 +531,24 @@ async fn an_undecided_offline_sale() -> (Gateway, (u16, Value)) {
     drain_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
     assert_eq!(doc_state(pool, "waits").await, "SENT", "fixture");
     assert_eq!(node_mode(pool).await, "OFFLINE", "fixture: interrupted");
+    (g, first)
+}
+
+/// The drain sends a receipt whose request is still open — nothing closes it when the receipt is
+/// issued offline, only its confirmation or the reaper — and the repeat is the first answer: the
+/// customer holds the receipt.
+#[tokio::test]
+async fn an_offline_receipt_the_drain_is_sending_is_answered_as_issued() {
+    let (g, first) = an_offline_sale_sent_by_the_drain().await;
+    assert_eq!(request_row(g.app.db(), "waits").await.0, "PROCESSING");
+    assert_eq!(ask(&g, SELL, "waits").await, first);
+}
+
+/// [`an_offline_sale_sent_by_the_drain`], and then — CONSTRUCTED, by the probe's own edge and audit
+/// row — a start's `SENT` probe is told of a check that is not ours. Returns the first answer.
+async fn an_undecided_offline_sale() -> (Gateway, (u16, Value)) {
+    let (g, first) = an_offline_sale_sent_by_the_drain().await;
+    let pool = g.app.db();
     // (The request of the BEGIN, confirmed by now, is closed with it.)
     sweep(pool).await;
     let id = id_of(pool, "waits").await;
@@ -957,7 +974,7 @@ async fn every_state_of_a_document_is_told_alike_by_every_answer() {
     let drained = [Sending, Sent, Kvt1, Kvt2, ErrorRetryable];
     let undecided = RequiresManualReconciliation;
     // (states, issued offline, ruled out) — told over an open request, a DONE one, a refused one.
-    let table: [(&[DocState], bool, bool, [Told; 3]); 12] = [
+    let table: [(&[DocState], bool, bool, [Told; 3]); 13] = [
         (&in_flight, !OFFLINE, false, [ON_ITS_WAY, DRIFT, ON_ITS_WAY]),
         (
             &[ErrorRetryable],
@@ -965,8 +982,15 @@ async fn every_state_of_a_document_is_told_alike_by_every_answer() {
             false,
             [ON_ITS_WAY, DRIFT, ON_ITS_WAY],
         ),
-        // On its way through the drain: its request was closed when it was issued.
-        (&drained, OFFLINE, false, [ON_ITS_WAY, ISSUED, ON_ITS_WAY]),
+        // Signed offline, not issued yet.
+        (
+            &[Prepared, Signed, Encrypted],
+            OFFLINE,
+            false,
+            [ON_ITS_WAY, DRIFT, ON_ITS_WAY],
+        ),
+        // Issued offline, on its way through the drain: the customer holds the receipt.
+        (&drained, OFFLINE, false, [ISSUED; 3]),
         (&[Ack], !OFFLINE, false, [ISSUED; 3]),
         (&[OfflineLocalAck, Ack], OFFLINE, false, [ISSUED; 3]),
         (&[undecided], !OFFLINE, false, [PERSON; 3]),

@@ -1007,16 +1007,11 @@ pub struct TerminalOutcome {
     /// consumed code, a number nobody outside the gateway knows.  `None` for an online receipt.
     pub offline_code: Option<String>,
     /// `chain_superseded_at IS NOT NULL` — the mark of a person's "not accepted" ruling. Read
-    /// through [`TerminalOutcome::is_undecided`] / [`TerminalOutcome::is_ruled_out`].
+    /// through `runtime::ingress::replay::told_of` / [`TerminalOutcome::is_ruled_out`].
     pub chain_superseded: bool,
 }
 
 impl TerminalOutcome {
-    /// The document waits for a person's ruling ([`is_undecided`]): nobody is told it failed.
-    pub fn is_undecided(&self) -> bool {
-        is_undecided(self.state.as_str(), self.chain_superseded)
-    }
-
     /// A person ruled the document "not accepted" ([`is_ruled_out`]): it failed.
     pub fn is_ruled_out(&self) -> bool {
         is_ruled_out(self.state.as_str(), self.chain_superseded)
