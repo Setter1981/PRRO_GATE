@@ -892,12 +892,14 @@ async fn the_command_line_with_the_service_stopped_adopts_a_fresh_database() {
     );
     assert_eq!(node_state_rows(&stand).await, 0);
 
-    // A tax service that answers.
+    // A tax service that answers. The automatic request for offline codes is on, but only the
+    // running service makes it.
     let (tax, endpoint, server) = local_tax().await;
     let config = std::fs::read_to_string(&stand.config_path).unwrap();
     std::fs::write(
         &stand.config_path,
-        config.replace("http://127.0.0.1:9", &endpoint),
+        config.replace("http://127.0.0.1:9", &endpoint)
+            + "\n[offline]\nauto_replenish_codes = true\n",
     )
     .unwrap();
     let latest_z = || CheckResponse {
@@ -976,5 +978,11 @@ async fn the_command_line_with_the_service_stopped_adopts_a_fresh_database() {
     let payload: Value = serde_json::from_str(&adopted[0].2).unwrap();
     assert_eq!(payload["endpoint"], endpoint.as_str());
     assert!(seed(&stand).await.is_some());
+    use prro::services::offline_sync::auto_replenish::{
+        EVENT_AFTER_TAKEN_NOT_ASKED, EVENT_ATTEMPT,
+    };
+    for event in [EVENT_ATTEMPT, EVENT_AFTER_TAKEN_NOT_ASKED] {
+        assert!(rows(&stand.pool, event).await.is_empty(), "{event}");
+    }
     server.abort();
 }
