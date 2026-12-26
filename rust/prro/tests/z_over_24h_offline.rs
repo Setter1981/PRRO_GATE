@@ -567,6 +567,45 @@ async fn the_drawer_and_the_journal_agree_again_once_the_sale_is_confirmed() {
     assert_eq!(drawer(pool).await, ((3 * KOP, 3 * KOP), vec![]));
 }
 
+/// A Z over TWO unconfirmed sales; after the drawer was stored one is escalated and the other is
+/// confirmed. The other was counted then and is counted now: it adds nothing to the difference, and
+/// the scan accepts exactly the escalated one's cash. (A receipt that adds nothing is weighed only
+/// beside one that does: with no difference the scan has nothing to ask.)
+#[tokio::test]
+async fn of_two_sales_passed_over_only_the_escalated_one_makes_the_difference() {
+    let g = a_shift_with_an_unconfirmed_sale(CashCarryMode::Carry).await;
+    let pool = g.app.db();
+    let answer = drive(&g, CASHIER_A, SELL, "waits-2", CASH_SALE).await;
+    assert_eq!(answer.status, 202, "fixture: {answer:?}");
+    go_offline(&g, 10).await;
+    shift_is_open_for(pool, 25).await;
+    issue(&g, CASHIER_A, Z, "z", NO_GOODS).await;
+    let over = vec![
+        named(pool, "waits", "SENT").await,
+        named(pool, "waits-2", "SENT").await,
+    ];
+    assert_the_z_went_over(pool, over, 3 * KOP).await;
+    deliver(&g).await;
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "next-open", NO_GOODS).await;
+    assert_eq!(previous_shift(pool).await, ("CLOSED".into(), 3 * KOP));
+
+    // One pass asks about both, the older first: that answer names a check that is not ours, the
+    // next one is the register's own latest check.
+    g.tax
+        .answer_last_chk_in(0, LastChkReply::Named("DPS-SOMEBODY-ELSE"));
+    tick_online(&g).await;
+    assert_eq!(doc_state(pool, "waits").await, RMR);
+    assert_eq!(doc_state(pool, "waits-2").await, "ACK");
+    assert_eq!(drawer(pool).await, ((2 * KOP, 3 * KOP), vec![]));
+
+    // The escalated one confirmed too: the drawer and the journal agree.
+    let own = document(pool, "waits").await.2.unwrap();
+    g.tax.show_as_latest(&own);
+    recheck(&g, "waits").await;
+    assert_eq!(doc_state(pool, "waits").await, "ACK");
+    assert_eq!(drawer(pool).await, ((3 * KOP, 3 * KOP), vec![]));
+}
+
 /// Escalated BEFORE the drawer was stored (the service started during the outage and asked), then
 /// confirmed: the next shift opened without the sale's cash and stays so, the journal gives it with
 /// it, the scan accepts exactly that — the other sign.
