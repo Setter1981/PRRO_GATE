@@ -337,7 +337,11 @@ async fn a_numbered_document_against_every_check() {
                 Reading::OwnRuledOut { lnd: 4 },
             ),
             ("the newer one, our tip", check("N7", "d7"), later(7, true)),
-            ("the newer one, unopenable", unopenable("N7"), later(7, false)),
+            (
+                "the newer one, unopenable",
+                unopenable("N7"),
+                later(7, false),
+            ),
             (
                 "an older code request",
                 check("X9", "R"),
@@ -402,7 +406,7 @@ async fn an_unnumbered_document_is_recognised_by_content() {
         ],
     )
     .await;
-    // Seen from the document before it: ours, above, and not counted as delivered... until it is.
+    // Seen from the document before it: ours, above, and not where delivery stands.
     assert_eq!(
         l.read(
             &document(7, Some("N7"), "d7", Some("d6")),
@@ -508,7 +512,11 @@ async fn a_lost_code_request() {
         &request("Q", Some("d7")),
         &[
             ("itself", check("X9", "Q"), Reading::This),
-            ("what it was built on", check("N7", "d7"), Reading::Predecessor),
+            (
+                "what it was built on",
+                check("N7", "d7"),
+                Reading::Predecessor,
+            ),
             ("an older document", check("N6", "d6"), behind(6)),
             (
                 "an older request",
@@ -565,7 +573,11 @@ async fn documents_above_and_below_a_code_request() {
     l.table(
         &request("Q", Some("R")),
         &[
-            ("what it was built on", check("X9", "R"), Reading::Predecessor),
+            (
+                "what it was built on",
+                check("X9", "R"),
+                Reading::Predecessor,
+            ),
             ("the document below", check("N3", "d3"), behind(3)),
             ("the document above", check("N5", "d5"), later(5, false)),
             ("our tip", check("N7", "d7"), later(7, true)),
@@ -674,14 +686,8 @@ async fn an_answer_without_a_check() {
 async fn tie_the_subject_itself_ruled_out_or_undecided_is_the_subject() {
     let l = Ledger::with_history().await;
     for (subject, shown) in [
-        (
-            document(4, Some("N4"), "d4", Some("d3")),
-            check("N4", "d4"),
-        ),
-        (
-            document(2, Some("N2"), "d2", Some("d1")),
-            check("N2", "d2"),
-        ),
+        (document(4, Some("N4"), "d4", Some("d3")), check("N4", "d4")),
+        (document(2, Some("N2"), "d2", Some("d1")), check("N2", "d2")),
     ] {
         assert_eq!(l.read(&subject, &shown).await, Reading::This);
     }
@@ -733,19 +739,19 @@ async fn tie_a_ruled_out_predecessor_and_the_tax_services_word_against_the_rulin
     for source in [SOURCE_MAC_RESEED, SOURCE_ADOPTED] {
         let l = Ledger::empty().await;
         l.doc(Doc::new(1, "ACK", "d1", None).number("N1")).await;
-        l.doc(
-            Doc::new(2, MANUAL, "o2", Some("d1"))
-                .offline()
-                .ruled_out(),
-        )
-        .await;
+        l.doc(Doc::new(2, MANUAL, "o2", Some("d1")).offline().ruled_out())
+            .await;
         l.doc(Doc::new(3, "OFFLINE_LOCAL_ACK", "o3", Some("o2")).offline())
             .await;
         let tail = document(3, None, "o3", Some("o2"));
         l.table(
             &tail,
             &[
-                ("before the ruled-out", check("N1", "d1"), Reading::Predecessor),
+                (
+                    "before the ruled-out",
+                    check("N1", "d1"),
+                    Reading::Predecessor,
+                ),
                 (
                     "the ruled-out",
                     check("X9", "o2"),
@@ -817,7 +823,11 @@ async fn tie_the_id_of_one_and_the_content_of_another() {
     l.table(
         &document(6, Some("N6"), "d6", Some("d5")),
         &[
-            ("own id, the predecessor's", check("N6", "d5"), Reading::This),
+            (
+                "own id, the predecessor's",
+                check("N6", "d5"),
+                Reading::This,
+            ),
             (
                 "the predecessor's id, own",
                 check("N5", "d6"),

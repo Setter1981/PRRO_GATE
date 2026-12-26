@@ -27,7 +27,9 @@
 //!
 //! 1. No check came back: [`Reading::NoAnswer`], [`Reading::SaysNothing`], [`Reading::Refused`],
 //!    [`Reading::Empty`] — the ledger is not read.
-//! 2. [`Reading::This`].
+//! 2. [`Reading::This`]. For a document also: the ledger has the check's number on the subject's
+//!    own row. For the tip: the newest submitted document, or the content of the delivered tip
+//!    under any id.
 //! 3. [`Reading::Predecessor`] (never for [`Subject::Tip`]).
 //! 4. A document of ours — found by the check's number first, by its content second:
 //!    [`Reading::OwnRuledOut`], else [`Reading::OwnUndecided`], else by its place against the
@@ -501,13 +503,11 @@ pub async fn gather(
     if let Some(hash) = check.hash {
         ours.same_content = document_with_content(conn, fiscal_number, &hash).await?;
         ours.request = request_state(conn, fiscal_number, &hash).await?;
-        ours.delivered_tip = fiscal_documents::delivered_chain_tip_unsigned_xml_sha256_on(
-            &mut *conn,
-            fiscal_number,
-        )
-        .await?
-        .map(hash32)
-        .transpose()?;
+        ours.delivered_tip =
+            fiscal_documents::delivered_chain_tip_unsigned_xml_sha256_on(&mut *conn, fiscal_number)
+                .await?
+                .map(hash32)
+                .transpose()?;
     }
     match subject {
         Subject::Document { previous_hash, .. } => {
@@ -713,10 +713,7 @@ mod tests {
             0x30,
             &[oid.clone(), tlv(0xA0, &tlv(0x04, content))].concat(),
         );
-        let signed = tlv(
-            0x30,
-            &[tlv(0x02, &[1]), tlv(0x31, &[]), encap].concat(),
-        );
+        let signed = tlv(0x30, &[tlv(0x02, &[1]), tlv(0x31, &[]), encap].concat());
         tlv(0x30, &[oid, tlv(0xA0, &signed)].concat())
     }
 
@@ -837,17 +834,17 @@ mod tests {
                 Err(DpsError::Internal("bug".into())),
                 same(Raw::Refused { code: None }),
             ),
-            ("empty, not found", Err(DpsError::NotFound), same(Raw::Empty)),
+            (
+                "empty, not found",
+                Err(DpsError::NotFound),
+                same(Raw::Empty),
+            ),
             (
                 "empty, an OK of nothing",
                 Ok(ack("", vec![])),
                 same(Raw::Empty),
             ),
-            (
-                "empty, a blank id",
-                Ok(ack("  ", vec![])),
-                same(Raw::Empty),
-            ),
+            ("empty, a blank id", Ok(ack("  ", vec![])), same(Raw::Empty)),
             (
                 "a check",
                 Ok(ack("A1", attached(b"<X/>"))),
@@ -981,7 +978,12 @@ mod tests {
             ),
             (Raw::Empty, Reading::Empty),
         ];
-        for subject in [document(Some("N5")), document(None), request(), Subject::Tip] {
+        for subject in [
+            document(Some("N5")),
+            document(None),
+            request(),
+            Subject::Tip,
+        ] {
             for (raw, expected) in &rows {
                 for ours in [Ours::default(), everything_matches()] {
                     assert_eq!(read(raw, &subject, &ours), *expected, "{raw:?} {subject:?}");
@@ -1006,19 +1008,20 @@ mod tests {
             (check("X9", Content::Unopenable), false, false),
         ];
         for (raw, numbered, is_subject) in rows {
-            let got = read(
-                &raw,
-                &document(numbered.then_some("N5")),
-                &Ours::default(),
+            let got = read(&raw, &document(numbered.then_some("N5")), &Ours::default());
+            assert_eq!(
+                got == Reading::This,
+                is_subject,
+                "{raw:?} {numbered} {got:?}"
             );
-            assert_eq!(got == Reading::This, is_subject, "{raw:?} {numbered} {got:?}");
         }
     }
 
     /// Two contents that cannot be told are not "the same content".
     #[test]
     fn an_unopened_check_never_matches_by_content() {
-        let mut ours = Ours {
+        // No delivered tip either: `None` on both sides is no match.
+        let ours = Ours {
             same_content: Some(OwnDocument {
                 unsigned_xml_sha256: None,
                 ..own(4, None, OTHER, Standing::Alive)
@@ -1026,7 +1029,6 @@ mod tests {
             ..Ours::default()
         };
         for subject in [document(None), request(), Subject::Tip] {
-            ours.delivered_tip = None;
             assert_eq!(
                 read(&check("X9", Content::Unopenable), &subject, &ours),
                 Reading::SaysNothing(Why::Unopenable),

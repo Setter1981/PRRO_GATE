@@ -467,10 +467,7 @@ fn ambiguity_of(payload: &str, age_secs: i64) -> Option<Ambiguity> {
 
 /// The newest document of the register the tax service has accepted (`SENT` … `ACK`): its `lnd`.
 /// The automatic request's stop witness reads the same (`auto_replenish`).
-pub async fn newest_accepted_lnd<'e, E>(
-    pool: E,
-    fiscal_number: &str,
-) -> sqlx::Result<Option<i64>>
+pub async fn newest_accepted_lnd<'e, E>(pool: E, fiscal_number: &str) -> sqlx::Result<Option<i64>>
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
