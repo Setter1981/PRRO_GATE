@@ -151,7 +151,8 @@ fn the_held_resolver_never_accepts_on_an_answer_it_cannot_open() {
 
 /// READ-6 and READ-7, fixed: the held resolver over a drained document whose answer was lost, the
 /// register selling offline over it, is told of an older document of ours or of none at all. Nobody
-/// is called over the hold and the register is not stopped (R1).
+/// is called over the hold and the register is not stopped (R1) — but for the one answer nobody can
+/// tell from the true "it was never taken": the check the held document stands on (`Lag(1)`, `took`).
 #[test]
 fn an_answer_that_is_behind_calls_nobody_and_stops_nothing_at_the_held_resolver() {
     for kind in [FaultKind::Lag(1), FaultKind::EmptyAnswer] {

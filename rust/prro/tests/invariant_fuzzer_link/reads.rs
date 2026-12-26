@@ -37,6 +37,12 @@
 //! READ-6 and READ-7 (a late or an empty answer to the held resolver marked the hold for a person
 //! and stopped a register selling offline) are fixed: such an answer says nothing of the hold.
 //!
+//! **A stop restored over the held document's predecessor** — a rule, not a finding: an answer late
+//! by exactly the held document is, word for word, the true answer about one that was never taken
+//! ([`ReadEvent::names_the_predecessor`]). The resolver takes it as such: the interrupted drain's
+//! stop comes back and the same bytes are sent again (the tax service refuses a copy of what it
+//! holds). Anything else an answer to the resolver does to the register is judged as before.
+//!
 //! **A Z refused over a waiting document** — a rule, not a finding ([`Case::reads_refused_z`]): a Z
 //! refused `Z_QUIESCENCE_PENDING` while an earlier document of the same register waits for its
 //! confirmation is right. After the faults end and within the settle's bound a Z sent again with a
@@ -671,6 +677,16 @@ impl Case {
             ));
             self.r().stats.event(e);
             for d in e.decisions() {
+                // A rule, not a finding (the module docs): the stop comes back over an answer that
+                // reads "the held document was never taken".
+                if d == Decision::StopRestored
+                    && e.caller.starts_with("held probe")
+                    && e.names_the_predecessor
+                {
+                    let line = "the drain's stop restored: told the check the held document stands on";
+                    *(self.r().stats.follow_ups.entry(line.into())).or_insert(0) += 1;
+                    continue;
+                }
                 // Told the truth it would have done the same (`Unopenable` keeps the true id).
                 let followed = matches!(d, Decision::Blocked | Decision::DocumentManual(_))
                     && (e.caller.contains("tip guard") || e.caller.contains("SENT probe"))
