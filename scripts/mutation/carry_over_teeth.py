@@ -116,6 +116,12 @@ def decide_teeth():
                        ("/*", "/*"), ("#![", "#![allow(unused)]")):
         full(f"C8 an added {line.strip()} in a test", f"contains '{word}'",
              diff=added(TEST, "fn x() {", line))
+    # `return` as the keyword, wherever it stands in the line.
+    for line in ("    return Ok(());", "    if done { return }", "    return", "{return;}",
+                 '    let url = "http://x"; return;', "    x(); // then\treturn; here",
+                 "    return 1 // a note", "    (return);"):
+        full(f"C8r an added {line.strip()!r} in a test", "contains 'return'",
+             diff=added(TEST, "fn x() {", line))
     full("C8b ...also in an added line that looks like a diff header", "contains 'ignore'",
          diff=added(TEST, "++ b/x", "#[ignore]"))
     full("C8c ...also in the second changed test", "contains 'ignore'",
@@ -157,6 +163,17 @@ def decide_teeth():
     carried("C23 a test FILE with `return` in its name (its header is not an added line)", [0, 1, 3],
             numstat="1\t0\trust/prro/tests/return_online.rs\n",
             diff=added("rust/prro/tests/return_online.rs", "fn x() {}"))
+    # A RETURN is a kind of receipt: the word as a part of a name, as a quoted word, or in a line
+    # that is a comment from its first character on, is not the keyword.
+    for n, line in enumerate((
+            "async fn the_drawer_stays_without_the_cash_of_a_return_escalated_after_it_was_stored() {",
+            "    let doc = ring_return(&app, 5000).await;",
+            '    assert_eq!(kind, "return");',
+            "    // a return escalated after the drawer was stored",
+            "/// The cash of a return the Z passed over.",
+            "    let returned = cash_of(DocType::Return);")):
+        carried(f"C24.{n} a test of a return: {line.strip()!r}", [0, 1, 3],
+                diff=added(TEST, "#[test]", line))
 
 
 # ── publish: the plan job's outputs ──────────────────────────────────────────────
