@@ -570,6 +570,105 @@ async fn an_offline_register_issues_from_the_console_with_its_offline_code() {
     prro::db::invariant_scan::assert_clean(s.db()).await;
 }
 
+/// A stand with a shift opened from the console, and the page's session: `(stand, cookie, csrf)`.
+async fn with_an_open_shift() -> (Stand, String, String) {
+    let s = stand().await;
+    let (cookie, csrf) = sign_in(&s.router).await;
+    let page = console_page(&s, &cookie, "").await;
+    let key = form_field(&page.body, &konsol("vidkryty-zminu"), "idem");
+    let op = "vidkryty-zminu";
+    let r = submit(&s, &cookie, &csrf, op, &key, OPENER, "2101", &[]).await;
+    assert_eq!(r.status.as_u16(), 200, "{}", visible_text(&r.body));
+    (s, cookie, csrf)
+}
+
+/// The register's one sale: `(state, the number printed on it)`; it is an issued document.
+async fn the_issued_sale(s: &Stand) -> (String, String) {
+    let (state, offline_no, server_no, code): (
+        String,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT state, offline_fiscal_no, server_fiscal_no, offline_dps_code \
+         FROM fiscal_documents WHERE fiscal_number = ? AND doc_type = 'SELL'",
+    )
+    .bind(FN)
+    .fetch_one(s.db())
+    .await
+    .unwrap();
+    assert!(
+        prro::db::repositories::fiscal_documents::is_issued(
+            &state,
+            offline_no,
+            server_no.as_deref()
+        ),
+        "fixture: {state}"
+    );
+    let printed = code.or(server_no).expect("the number on the paper");
+    (state, printed)
+}
+
+/// Is the sale `number` found by the console's "return by receipt number": its first line offered?
+async fn found_for_a_return(s: &Stand, cookie: &str, number: &str) -> bool {
+    let page = console_page(s, cookie, &format!("?chek={number}")).await;
+    let offered = page.body.contains("name=\"rqty_0\"");
+    let refused = visible_text(&page.body).contains("у цій касі не знайдено");
+    assert_ne!(offered, refused, "{}", visible_text(&page.body));
+    offered
+}
+
+/// A receipt the customer holds is returned by its number whatever its delivery is doing: a sale
+/// issued online that waits for its confirmation, and one issued offline that the drain sent before
+/// the link was lost again (the register sells offline meanwhile).
+#[tokio::test]
+#[ignore = "dupmap B1: the console finds only sales in ACK / OFFLINE_LOCAL_ACK, not one awaiting its confirmation or being delivered"]
+async fn an_issued_sale_not_confirmed_yet_is_found_for_a_return_by_its_number() {
+    // Online: the send answered with a number, the confirmation not reached.
+    let (s, cookie, csrf) = with_an_open_shift().await;
+    s.dps.last_chk_down_after(Some(0));
+    let page = console_page(&s, &cookie, "").await;
+    let key = form_field(&page.body, &konsol("prodazh"), "idem");
+    submit(&s, &cookie, &csrf, "prodazh", &key, OPENER, "2101", SALE).await;
+    let (state, number) = the_issued_sale(&s).await;
+    assert_eq!(state, "SENT", "fixture");
+    let online = found_for_a_return(&s, &cookie, &number).await;
+
+    // Offline: the drain's confirmation of the session's BEGIN answered, of the sale not.
+    let (s, cookie, csrf) = with_an_open_shift().await;
+    prro::admin::go_offline(s.db(), FN, "console test: network down")
+        .await
+        .expect("GO_OFFLINE");
+    let codes: Vec<String> = (0..10).map(|j| format!("OFFCODE{j:03}")).collect();
+    prro::admin::seed_dps_offline_codes(s.db(), FN, &codes)
+        .await
+        .expect("codes");
+    let page = console_page(&s, &cookie, "").await;
+    let key = form_field(&page.body, &konsol("prodazh"), "idem");
+    submit(&s, &cookie, &csrf, "prodazh", &key, OPENER, "2101", SALE).await;
+    prro::admin::go_online(s.db(), FN, "console test: network back")
+        .await
+        .expect("GO_ONLINE");
+    s.dps.last_chk_down_after(Some(1));
+    prro::runtime::supervisor::drain_tick_for_testing(&s.app, &s.registry, &[FN.to_string()]).await;
+    let (state, number) = the_issued_sale(&s).await;
+    assert_eq!(state, "SENT", "fixture");
+    assert!(number.starts_with("OFFCODE"), "fixture: {number}");
+    let mode: String = sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")
+        .bind(FN)
+        .fetch_one(s.db())
+        .await
+        .unwrap();
+    assert_eq!(mode, "OFFLINE", "fixture: the drain interrupted");
+    let offline = found_for_a_return(&s, &cookie, &number).await;
+
+    assert_eq!(
+        (online, offline),
+        (true, true),
+        "(online awaiting confirmation, offline in the drain) found by number"
+    );
+}
+
 /// An admin page without the service's write path (not run by the service) says so.
 #[tokio::test]
 async fn without_the_service_write_path_the_console_is_unavailable() {

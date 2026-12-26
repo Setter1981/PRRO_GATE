@@ -553,6 +553,25 @@ async fn a_healthy_register_reports_its_counters_and_an_empty_attention_list() {
     assert_eq!(body["shift_state"], "OPENED");
 }
 
+/// The code rows `prro admin seed-codes` writes have no tax-service code, no document can take one:
+/// a register with only such rows has no free code, and the status says so.
+#[tokio::test]
+#[ignore = "dupmap B3: the status counts code rows without a dps_code as free, and NO_OFFLINE_CODES is not raised"]
+async fn codes_no_document_can_take_are_not_shown_as_free() {
+    let (_dir, pool, _shift) = pool().await;
+    prro::admin::seed_offline_codes(&pool, FN, 1, 5, "drill")
+        .await
+        .expect("seed-codes");
+    let key = chrono::Utc::now() + chrono::Duration::days(400);
+
+    let body = status(&pool, Some(key)).await;
+
+    assert_eq!(
+        (&body["offline_codes_free"], &body["attention"]),
+        (&json!(0), &json!(["NO_OFFLINE_CODES"]))
+    );
+}
+
 /// `HEADER_INCOMPLETE` stands in the status while the register's current header lacks the
 /// business's name, the point's name, the address or both tax numbers — absent and blank alike —
 /// and is gone as soon as the header has them. Last in the list.
