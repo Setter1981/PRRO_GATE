@@ -240,7 +240,7 @@ enum By {
 
 /// A held document for `ruling` — `taken` by the tax service or not — its send's window passed:
 /// an online sale (after a shift open and another sale), or the second sale of an offline backlog
-/// of three. Returns the held document's request.
+/// of four. Returns the held document's request.
 async fn held_for(ruling: &str, taken: bool) -> (Gateway, &'static str) {
     let g = gateway(Seam::Closed).await;
     let lose = |ahead| match taken {
@@ -250,8 +250,9 @@ async fn held_for(ruling: &str, taken: bool) -> (Gateway, &'static str) {
     issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
     let held = if OFFLINE.contains(&ruling) {
         go_offline(&g, 10).await;
-        for idem in ["offline-sell-1", "offline-sell-2", "offline-sell-3"] {
-            issue(&g, CASHIER_A, "SELL", idem, CASH_SALE).await;
+        for n in 1..=4 {
+            let idem = format!("offline-sell-{n}");
+            issue(&g, CASHIER_A, "SELL", &idem, CASH_SALE).await;
         }
         link_back(&g).await;
         lose(2); // the BEGIN, the first sale, the second ← lost
@@ -495,18 +496,21 @@ async fn an_untrue_not_accepted_ruling_is_refused() {
     }
 }
 
-/// The tax service's latest check is a LATER document of ours (`offline-sell-3`), not the held one
-/// (`offline-sell-2`). Signed on top of the held one, it proves the tax service holds that too: "not
+/// The tax service's latest check is a LATER document of ours — the next one, or the one after it —
+/// not the held one (`offline-sell-2`). Signed on top of it, it proves the tax service holds it: "not
 /// accepted" is refused and the ledger stays. Its number is the later document's — not told as the
 /// held one's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_not_accepted_ruling_under_a_later_document_on_top_of_it_is_refused() {
     let refusal = (65, HELD_THERE, "пізніший документ каси");
     for ruling in OFFLINE {
-        for by in [By::CommandLine, By::Page] {
+        for (by, later) in [
+            (By::CommandLine, "offline-sell-3"),
+            (By::Page, "offline-sell-4"),
+        ] {
             let (g, held) = held_for(ruling, false).await;
             let pool = g.app.db();
-            let later = stored_signed(pool, "offline-sell-3").await;
+            let later = stored_signed(pool, later).await;
             g.tax.show_content_as_latest("DPS-LATER", &later);
             assert_ruling_refused(&g, (by, ruling, ""), refusal, Some(HELD_THERE)).await;
             assert_eq!(doc_state(pool, held).await, "SENDING");
@@ -612,6 +616,11 @@ async fn an_accepted_ruling_is_confirmed_by_the_number_the_tax_service_shows() {
         let call = (by, ACCEPTED, number.as_str());
         g.tax.answer_last_chk_in(0, LastChkReply::Unopenable);
         assert_ruling_refused(&g, call, unavailable(ACCEPTED), None).await;
+        // Nor does the number of another document of ours say anything without the content.
+        let unopenable = LastChkReply::Named("DPS-SFN-0");
+        g.tax.answer_last_chk_in(0, unopenable);
+        let older = (by, ACCEPTED, "DPS-SFN-0");
+        assert_ruling_refused(&g, older, unavailable(ACCEPTED), None).await;
 
         let signed = stored_signed(g.app.db(), held).await;
         g.tax.show_content_as_latest("DPS-OTHER-NUMBER", &signed);

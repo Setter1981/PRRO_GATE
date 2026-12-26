@@ -318,3 +318,26 @@ fn judge_not_accepted(reading: Reading, asked: &Asked) -> (Verdict, Option<&'sta
         _ => (Verdict::MayRule, Some(UNPROVEN_EVENT)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A held document that has a number of its own in the ledger: the number alone is not the
+    /// document, for an "accepted" ruling.
+    #[test]
+    fn a_number_alone_is_no_reading_of_an_accepted_ruling() {
+        let unopenable = Reading::SaysNothing(Why::Unopenable);
+        let older = Reading::OwnBehind { lnd: 3 };
+        for (shows, reading, read_as) in [
+            (Shows::ItsContent, Reading::This, Reading::This),
+            (Shows::AnotherContent, Reading::This, Reading::Foreign),
+            (Shows::AnotherContent, older, older),
+            (Shows::Unopenable, Reading::This, unopenable),
+            (Shows::Unopenable, older, unopenable),
+            (Shows::NoCheck, Reading::NoAnswer, Reading::NoAnswer),
+        ] {
+            assert_eq!(by_the_content(shows, reading), read_as, "{shows:?}");
+        }
+    }
+}
