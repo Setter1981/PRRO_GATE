@@ -44,9 +44,9 @@
 //! - P7, P8 (a refused and a read-only action change nothing) and P9 (every stop that needs a
 //!   person has a remedy that works; the table [`person::REMEDIES`], G3 and G4 its first rows):
 //!   [`person`];
-//! - P10 (offline codes) and P11 (printed hashes), and the findings CODES-1, -3, -4, -5 and REST-1,
-//!   each under its exact condition ([`codes::CODES_FINDINGS`]): [`codes`] (CODES-2, a death at a
-//!   taken codes request, is fixed: bd `PRRO_GATE-ch3j`);
+//! - P10 (offline codes) and P11 (printed hashes), and the findings CODES-1, -3, -4 and -5, each
+//!   under its exact condition ([`codes::CODES_FINDINGS`]): [`codes`] (CODES-2, a death at a taken
+//!   codes request, is fixed: bd `PRRO_GATE-ch3j`; so is REST-1: bd `PRRO_GATE-dv7n`);
 //! - P12 (no terminal refusal for a document the tax service took), at the end of every case, the
 //!   "read answers" lanes' too: [`terminal`];
 //! - P13 [`Case::p13_ask`] before every request sent: `GET /v1/request/:fn` about its key writes
@@ -57,7 +57,9 @@
 //! - P15 (the cash line), after every answer and every step, the "read answers" lanes' too: what a
 //!   receipt settled in cash states in its signed XML — the goods, the rounding and the money — is
 //!   one arithmetic with what was asked, answered, and counted in the shift's Z, and no later
-//!   signature changes it: [`rounding`], `cash_line`.
+//!   signature changes it: [`rounding`], `cash_line`;
+//! - P16 (a ruling is stored only when the tax service was asked and did not disprove it), after
+//!   every ruling pressed: [`person`].
 //!
 //! The numbers are the planner's: [`K`] = 8 rounds, [`B`] = 90 rounds, G4's wait 8 rounds, G3's
 //! count 3. P3's "issued" is production's one definition (`fiscal_documents::is_issued`); P2's is
@@ -865,7 +867,7 @@ pub struct Case {
     /// The "read answers" lane's part of the case (`None`: this lane's own case).
     pub reads: Option<Reads>,
     /// The support person's part.
-    person: Person,
+    pub person: Person,
     /// The offline codes' part.
     codes: Codes,
     /// The rounded receipts' part.
@@ -1664,7 +1666,6 @@ impl Case {
     /// P1 — the ledger oracle is clean.
     async fn p1_ledger(&mut self, at: &str) {
         let violations = gateway::scan(self.lane.db()).await;
-        let violations = self.less_the_overruled(violations).await;
         if !violations.is_empty() {
             self.fail(
                 "P1 (the ledger)",
@@ -1682,10 +1683,7 @@ impl Case {
     /// P2 (every step) — every document the server accepted is a row of the ledger in an issued
     /// state, once, in the ledger's `lnd` order per register.
     async fn p2_server_holds_what_was_issued(&self) {
-        for (reg, r) in self.lane.registers.iter().enumerate() {
-            if self.person.misled.contains(&reg) {
-                continue;
-            }
+        for r in &self.lane.registers {
             let docs = gateway::ledger(self.lane.db(), &r.fn_id).await;
             let mut seen = HashSet::new();
             let mut last = 0;
@@ -1785,9 +1783,6 @@ impl Case {
     /// its first answer, already recorded).
     async fn p3_answer_is_the_truth(&self, idx: usize, replayed: Option<&Ans>) {
         let req = &self.w.reqs[idx];
-        if self.person.misled.contains(&req.reg) {
-            return;
-        }
         let fn_id = self.lane.registers[req.reg].fn_id.as_str();
         let docs = documents_of(self.lane.db(), fn_id, &req.idem).await;
         let issued: Vec<&(String, String, bool)> = docs.iter().filter(|d| d.2).collect();
@@ -1933,7 +1928,7 @@ impl Case {
         before: &Gaps,
         asked_with: LinkState,
     ) {
-        if matches!(ans, Ans::Done { .. }) || self.person.misled.contains(&reg) {
+        if matches!(ans, Ans::Done { .. }) {
             return;
         }
         let now = self.gaps(reg).await;
@@ -2040,9 +2035,6 @@ impl Case {
             self.one_sale_behind_a_codes_request(rounds).await;
             let mut not_working = self.ask_refused_z_again().await;
             for reg in 0..self.lane.registers.len() {
-                if self.person.misled.contains(&reg) {
-                    continue;
-                }
                 if let Err(why) = self.working(reg).await {
                     if let Some(finding) = self.dead_end(reg).await {
                         self.findings.insert(finding);
@@ -2214,11 +2206,6 @@ impl Case {
     /// The final replay of every request (P3), resolving the unanswered ones.
     async fn final_replays(&mut self) {
         for idx in 0..self.w.reqs.len() {
-            if self.person.misled.contains(&self.w.reqs[idx].reg) {
-                // For P12 alone: P3 has left the register.
-                self.p12_ask_again(idx).await;
-                continue;
-            }
             self.replay(idx).await;
         }
         self.p1_ledger("after the final replays").await;
@@ -2229,7 +2216,7 @@ impl Case {
     async fn p2_final(&mut self) {
         let mut unconfirmed: Vec<String> = Vec::new();
         for (reg, r) in self.lane.registers.iter().enumerate() {
-            if self.masked_regs.contains(&reg) || self.person.misled.contains(&reg) {
+            if self.masked_regs.contains(&reg) {
                 continue;
             }
             let issues = self.lane.link.peer(&r.fn_id).wire_issues();
@@ -2329,17 +2316,6 @@ impl Case {
         after: &[Gaps],
         of_codes: &HashSet<i64>,
     ) {
-        let fns: Vec<&str> = (self.lane.registers.iter())
-            .map(|r| r.fn_id.as_str())
-            .collect();
-        // A misled register's own rows (a row that names no other register, while one is misled).
-        let misled = |row: &AuditRow| {
-            !self.person.misled.is_empty()
-                && !fns
-                    .iter()
-                    .enumerate()
-                    .any(|(reg, f)| row.3.contains(f) && !self.person.misled.contains(&reg))
-        };
         let critical: Vec<&AuditRow> = rows
             .iter()
             .filter(|r| {
@@ -2347,7 +2323,6 @@ impl Case {
                     && !self.reads_admits_row(r.0)
                     && !self.person.wrote(r.0, &r.1)
                     && !of_codes.contains(&r.0)
-                    && !misled(r)
             })
             .collect();
         if critical.is_empty() {

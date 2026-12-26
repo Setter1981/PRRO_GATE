@@ -15,18 +15,18 @@
 //! own id when it holds the document, else `not-accepted` (an online document) /
 //! `not-accepted-offline` or `not-accepted-offline-deliver-rest` (an offline one).
 //!
-//! **Untruthful rulings** (`PRRO_GATE-tidi`: decided, not built) fail nothing by themselves: a
-//! register whose untruthful ruling the gateway STORED leaves P2–P6 and P9 from that step on (P3,
-//! P4 and P6 too: an answer, a refusal or a Critical row over a ledger a person bent to a lie is
-//! no statement about the gateway); P1, P7, P8 and P12 go on (P12 has a mask of its own for the
-//! document so ruled: [`super::terminal`]). A refused one leaves nothing
-//! behind — P7 proves it — so its register stays. What the gateway did with each is counted.
+//! **P16** — [`Case::p16_a_ruling_is_checked`]: every ruling asks the tax service first (bd
+//! `PRRO_GATE-dv7n`), so no ruling is stored that was pressed with the link not up, and none that
+//! the server disproves; the other way round, a truthful one pressed with the link up, and up after
+//! it, is stored — but the product's own refusals of a true "not accepted": the session's END, and a
+//! document a resend of which may be on its way. What the gateway did with each untruthful one is
+//! counted.
 //!
 //! **P7** — an action that answers a refusal changes nothing: the register's [`fingerprint`] is
-//! the same before and after. One exception, the product's own text (admin-runbook §3.5: "every
-//! ruling first put the classic stop back … an action that is refused or gets no answer leaves the
-//! register stopped"): a refused ruling or `retry-delivery` over a hold moves the mode `OFFLINE` →
-//! `STOP_MODE`, and only that.
+//! the same before and after. One exception, the product's own text (admin-runbook §3.5: an action
+//! that is refused or gets no answer leaves the register stopped): a refused `retry-delivery` or
+//! ruling over a hold moves the mode `OFFLINE` → `STOP_MODE`, and only that — not a ruling refused
+//! by its question ([`REFUSED_BY_THE_QUESTION`]), which is asked before the stop is put back.
 //!
 //! **P8** — `check-before-deregistration` always, `check-held` with nothing held: the same
 //! fingerprint whatever the answer. `check-held` over a hold is NOT read-only: it runs the held
@@ -65,6 +65,15 @@ pub const OUT_OF_PLACE_WEIGHT: u32 = 28;
 
 /// The id of an untruthful `accepted`: a number the server never gave.
 const MADE_UP_NUMBER: &str = "9990000001";
+
+/// The refusals of a ruling by the tax service's answer, or by none.
+const REFUSED_BY_THE_QUESTION: &[&str] = &[
+    "ACCEPTED_NOT_CONFIRMED",
+    "ACCEPTED_CHECK_UNAVAILABLE",
+    "RULING_CHECK_UNAVAILABLE",
+    "RULING_ANSWER_BEHIND",
+    "NOT_ACCEPTED_BUT_TAX_SERVICE_HOLDS_IT",
+];
 
 // ─── the presses ──────────────────────────────────────────────────────────────────
 
@@ -204,7 +213,8 @@ pub fn person_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
                     ops.push(Op::ZReport { reg });
                 }
                 ops.extend([Op::DropAt { n, took }, Op::Ticks(1 + rounds)]);
-                if up {
+                // (A ruling needs the tax service's answer.)
+                if up || matches!(press, Press::Rule { .. }) {
                     ops.push(Op::LinkUp);
                 }
                 ops.push(on(reg, press));
@@ -261,6 +271,7 @@ pub fn person_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
                 Op::ShiftOpen { reg },
                 Op::DropAt { n, took },
                 Op::Ticks(4),
+                Op::LinkUp,
                 on(reg, press),
             ]),
         3 => (0..regs, any::<bool>(), any::<bool>(), any::<bool>())
@@ -335,14 +346,15 @@ pub fn rest_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
             move |(reg, behind, z, n)| {
                 let mut ops = held_with_a_tail(reg, 0, behind, z, false);
                 ops.extend([
+                    Op::LinkUp,
                     rest(reg, true),
                     Op::DropAt { n, took: false },
                     Op::Ticks(4),
+                    Op::LinkUp,
                     Op::Person {
                         reg,
                         press: Press::Rule { truthful: true },
                     },
-                    Op::LinkUp,
                     Op::Ticks(3),
                 ]);
                 ops
@@ -382,7 +394,7 @@ pub fn rest_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
     ];
     let untruthful = (0..regs, 1..=3usize, any::<bool>()).prop_map(move |(reg, behind, z)| {
         let mut ops = held_with_a_tail(reg, 0, behind, z, true);
-        ops.extend([rest(reg, false), Op::LinkUp, Op::Ticks(3)]);
+        ops.extend([Op::LinkUp, rest(reg, false), Op::Ticks(3)]);
         ops
     });
     proptest::strategy::Union::new_weighted(
@@ -798,11 +810,6 @@ pub const FAULT_COUNTERS: &[&str] = &[
 /// The person's part of a case's state.
 #[derive(Default)]
 pub struct Person {
-    /// Registers whose untruthful ruling the gateway stored.
-    pub misled: HashSet<usize>,
-    /// Documents the server holds that a STORED untruthful ruling says it does not: the ruling
-    /// (P12's record).
-    pub wrongly_ruled_out: HashMap<String, &'static str>,
     /// Registers a person pressed anything on.
     pressed: HashSet<usize>,
     /// Registers a person sent offline, not seen `ONLINE` since.
@@ -1175,6 +1182,14 @@ impl Case {
             }
             _ => Vec::new(),
         };
+        let must_go_through = match (&action.ruled, &hold) {
+            (Some((ruling, true)), Some(h)) => {
+                up && self.reads.is_none()
+                    && matches!(press, Press::Rule { .. })
+                    && self.nothing_stands_against(reg, *ruling, h).await
+            }
+            _ => false,
+        };
         let mode_before = gateway::node_mode(self.lane.db(), &fn_id).await;
         let before = fingerprint(self.lane.db(), &fn_id).await;
         let mark = self.audit_max().await;
@@ -1252,25 +1267,9 @@ impl Case {
                     None => "the process died, not stored".into(),
                 }
             ));
-            if stored {
-                if *ruling == Ruling::DeliverRest {
-                    let window = (mark, self.audit_max().await);
-                    self.overruled(reg, &h.document_id, window).await;
-                }
-                if matches!(
-                    ruling,
-                    Ruling::NotAccepted | Ruling::NotAcceptedOffline | Ruling::DeliverRest
-                ) {
-                    self.person
-                        .wrongly_ruled_out
-                        .insert(h.document_id.clone(), ruling.name());
-                }
-                self.person.misled.insert(reg);
-                return said;
-            }
         }
-        if self.person.misled.contains(&reg) {
-            return said;
+        if let (Some(ruled), Some(h)) = (&action.ruled, &hold) {
+            self.p16_a_ruling_is_checked(reg, press, *ruled, h, up, must_go_through, said);
         }
         self.witness_after_a_press(reg, &action, said, resolved.as_ref(), &cohort)
             .await;
@@ -1279,6 +1278,49 @@ impl Case {
             self.w.regs[reg].rounds_since_press = Some(0);
         }
         said
+    }
+
+    /// Is there nothing the product refuses the truthful `ruling` over `hold` for, the link up?
+    /// "Accepted": the server's latest check is the document. "Not accepted": not the session's END,
+    /// and no resend that may be on its way.
+    async fn nothing_stands_against(&self, reg: usize, ruling: Ruling, hold: &Hold) -> bool {
+        if ruling == Ruling::Accepted {
+            let peer = self.lane.link.peer(&self.lane.registers[reg].fn_id);
+            let latest = peer.latest_check().map(|c| c.id);
+            return latest.is_some()
+                && latest == self.number_at_the_server(reg, &hold.document_id);
+        }
+        hold.doc_type != "OFFLINE_SESSION_END"
+            && !self.a_resend_may_be_on_its_way(&hold.document_id).await
+    }
+
+    /// P16 (see the module docs) on a ruling over the document held. `up`: the link at the press;
+    /// `must_go_through`: truthful, and nothing stands against it.
+    #[allow(clippy::too_many_arguments)]
+    fn p16_a_ruling_is_checked(
+        &self,
+        reg: usize,
+        press: Press,
+        (ruling, truthful): (Ruling, bool),
+        hold: &Hold,
+        up: bool,
+        must_go_through: bool,
+        said: Option<Said>,
+    ) {
+        let what = |why: &str| {
+            format!(
+                "{} ({press:?}) on r{reg} over {hold:?}, the link up at the press: {up}: {why}: {}",
+                ruling.name(),
+                self.person.last_report
+            )
+        };
+        if said == Some(Said::Done) && !(up && truthful) {
+            self.fail(P16, what("stored"));
+        }
+        let up_after = self.lane.link.state() == LinkState::Up;
+        if must_go_through && up_after && !matches!(said, None | Some(Said::Done)) {
+            self.fail(P16, what("a truthful ruling refused"));
+        }
     }
 
     /// [`Press::SeniorCashiersZ`]: the register's cashier is a senior one at the tax service (the
@@ -1373,6 +1415,14 @@ impl Case {
         .unwrap()
     }
 
+    /// Was the last press a ruling refused by its question?
+    fn refused_by_the_question(&self) -> bool {
+        let report = &self.person.last_report;
+        REFUSED_BY_THE_QUESTION
+            .iter()
+            .any(|code| report.contains(code))
+    }
+
     /// P7 and P8 (see the module docs).
     fn p7_p8(
         &self,
@@ -1393,6 +1443,7 @@ impl Case {
             return;
         }
         let stop_first = held
+            && !self.refused_by_the_question()
             && (action.name.starts_with("ruling ")
                 || matches!(action.name, "retry-delivery" | "check-held"));
         let mut changes = differences(before, after);
@@ -1489,9 +1540,6 @@ impl Case {
         rounds: usize,
         ruled: &mut HashSet<String>,
     ) {
-        if self.person.misled.contains(&reg) {
-            return;
-        }
         let gaps = self.gaps(reg).await;
         if gaps.g3 {
             self.early_remedy(reg, Cause::AttemptsSpent, rounds, &gaps, ruled)
@@ -1532,12 +1580,15 @@ impl Case {
             .await;
         let now = self.gaps(reg).await.hold.map(|h| h.reservation_hex);
         if now == before {
-            // The process died inside the press (no answer at all): it was not refused, the person
-            // presses again.
+            // The process died inside the press (no answer at all), or a link fault met its question
+            // (the reservation is out of `ruled` again): the person presses again.
             if self.person.last_report.is_empty() {
                 if let Some(h) = before {
                     ruled.remove(&h);
                 }
+                return;
+            }
+            if before.as_ref().is_some_and(|h| !ruled.contains(h)) {
                 return;
             }
             self.note_the_last_rows().await;
@@ -1577,6 +1628,12 @@ impl Case {
         };
         if now {
             self.apply(reg, row).await;
+            // "Try again later": the ruling's question met a link fault.
+            if self.person.last_report.contains("_CHECK_UNAVAILABLE)") {
+                if let Some(h) = &gaps.hold {
+                    ruled.remove(&h.reservation_hex);
+                }
+            }
         }
     }
 
@@ -1677,6 +1734,8 @@ impl Case {
 }
 
 const P9: &str = "P9 (every stop that needs a person has a remedy that works)";
+const P16: &str = "P16 (a ruling is stored only when the tax service was asked and did not \
+                   disprove it)";
 
 fn ruling_of(
     fiscal_number: String,

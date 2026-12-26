@@ -34,6 +34,8 @@
 //! RED: it is counted instead of ending the run at its first case, and the run fails at its end if
 //! one was seen (there is none now: READ-8 and READ-9 are fixed). READ-1 and READ-11 (the request
 //! refused over its own confirmation, its document at `KVT2` for good) are fixed: PRRO_GATE-dhll.
+//! READ-6 and READ-7 (a late or an empty answer to the held resolver marked the hold for a person
+//! and stopped a register selling offline) are fixed: such an answer says nothing of the hold.
 //!
 //! **A Z refused over a waiting document** — a rule, not a finding ([`Case::reads_refused_z`]): a Z
 //! refused `Z_QUIESCENCE_PENDING` while an earlier document of the same register waits for its
@@ -388,10 +390,6 @@ fn to_manual(d: &Decision) -> bool {
     matches!(d, Decision::DocumentManual(_) | Decision::ShiftManual)
 }
 
-fn is_held_probe(e: &ReadEvent) -> bool {
-    e.caller.starts_with("held probe")
-}
-
 /// The lane's findings (see the module docs). The conditions name the caller, the decision and —
 /// by `ordinary` against the fault's own class ([`known`]) — the kind of the broken answer.
 pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
@@ -436,23 +434,6 @@ pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
                 && e.said_nothing
                 && (to_manual(d) || matches!(d, Decision::Stopped))
         },
-    },
-    ReadFinding {
-        id: "READ-6",
-        ordinary: false,
-        what: "Lag / EmptyAnswer at the held resolver over a drain hold: the hold marked for a \
-               person (HELD_NEEDS_A_PERSON; monotone: its drain is never interrupted again)",
-        place: "services/reconciliation/held_resolution.rs, needs_a_person / kept",
-        condition: |e, d| e.caller.starts_with("held ") && matches!(d, Decision::MarkedForAPerson),
-    },
-    ReadFinding {
-        id: "READ-7",
-        ordinary: false,
-        what: "Lag / EmptyAnswer at the held resolver while the register sells offline over an \
-               interrupted drain's hold: OFFLINE -> STOP_MODE (OFFLINE_DRAIN_INTERRUPT_ENDED), \
-               and the pass ends without resolving the hold",
-        place: "services/reconciliation/held_resolution.rs, resolve_held_for_fn -> restore_stop",
-        condition: |e, d| is_held_probe(e) && matches!(d, Decision::StopRestored),
     },
     // The three below follow from a finding above without a further broken answer: their conditions
     // are over the ledger ([`Case::reads_explains_rest`], [`Case::manual_tip`],

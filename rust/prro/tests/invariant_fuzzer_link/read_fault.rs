@@ -276,6 +276,12 @@ const CALLERS: &[(&[&str], &str)] = &[
         &["inline::online_confirm"],
         "inline confirm (write_path::inline::online_confirm)",
     ),
+    // Both of its questions: `lastChk` first, and after a refused copy (`resend_arm`, shared).
+    (
+        &["delivery_retry::"],
+        "operator: retry-delivery (delivery_retry)",
+    ),
+    (&["accepted_check::"], "operator: a ruling (accepted_check)"),
     (
         &["held_resolution::resend_arm"],
         "held resolver: asked again after a refused copy (resend_arm)",
@@ -287,10 +293,6 @@ const CALLERS: &[(&[&str], &str)] = &[
     (
         &["return_online_probe::"],
         "return-online probe (return_online_probe::run_tick_for_fn)",
-    ),
-    (
-        &["delivery_retry::"],
-        "operator: retry-delivery (delivery_retry)",
     ),
 ];
 
