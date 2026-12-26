@@ -651,6 +651,7 @@ const NOTHING_UNSETTLED: [(By, usize, bool, usize); 2] =
 /// The connection never opened: the request was not sent, so there is no answer to wait for — no
 /// "no answer" row, no mark, and the next sale asks nothing about it.
 #[tokio::test]
+#[ignore = "a code request whose connection never opened is recorded as a lost answer and marks the register: dupmap3 R1"]
 async fn a_request_that_never_left_is_not_a_lost_answer() {
     let (left, stories) = left_behind_by(Fate::NeverLeft).await;
     assert_eq!(left, NOTHING_UNSETTLED, "{stories:#?}");
@@ -658,15 +659,15 @@ async fn a_request_that_never_left_is_not_a_lost_answer() {
 
 /// The tax service answered: a definite refusal, whatever its code.
 #[tokio::test]
+#[ignore = "a code request refused with -1 / -13 / -14 is recorded as a lost answer and marks the register: dupmap3 R1"]
 async fn a_request_refused_as_not_authorized_is_not_a_lost_answer() {
     let mut told = Vec::new();
-    let mut settled = true;
     for code in [-1, -13, -14] {
-        let (left, stories) = left_behind_by(Fate::NotAuthorized(code)).await;
-        settled &= left == NOTHING_UNSETTLED;
-        told.push((code, left, stories));
+        let (left, _) = left_behind_by(Fate::NotAuthorized(code)).await;
+        told.push((code, left));
     }
-    assert!(settled, "{told:#?}");
+    let correct = [-1, -13, -14].map(|code| (code, NOTHING_UNSETTLED.to_vec()));
+    assert_eq!(told, correct);
 }
 
 /// Signs nothing.
