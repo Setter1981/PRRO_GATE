@@ -4,56 +4,73 @@
 //! places, and each turned the answer into its own type by its own rules. This module says once what
 //! an answer means:
 //!
-//! 1. [`Raw`] — what came over the wire, its shape normalised;
+//! 1. [`Raw`] — what came over the wire, its shape normalised ([`ask`] asks and loses nothing);
 //! 2. [`Subject`] — what the asker asks about: a document of ours, a code request of ours, the
 //!    register's tip;
 //! 3. [`Ours`] — what the ledger knows about the check that came back ([`gather`]);
 //! 4. [`Reading`] — what the answer says about the subject ([`read`], pure; [`read_for`] gathers
-//!    and reads).
+//!    and reads). [`disagreement`] — whether the check's id and its content name different things.
 //!
-//! It reads: no transaction of its own, no network, nothing written. The caller holds the register's
-//! write lease when its decision needs the ledger not to move in between. What a place DOES with a
-//! reading is the place's own; no place is moved onto this module yet.
+//! It reads: no transaction of its own, nothing written; only [`ask`] goes to the network. The
+//! caller holds the register's write lease when its decision needs the ledger not to move in
+//! between. What a place DOES with a reading is the place's own; no place is moved onto this module
+//! yet.
 //!
-//! # Matching
+//! # Matching: content first, number second
 //!
-//! A check is a candidate (the subject, its predecessor, a document of ours) by the tax service's
-//! NUMBER when both the check and the candidate have one, and by CONTENT HASH when either has none.
-//! So a check whose id names one of ours is that document, whatever its content: today's rule of the
-//! places that compare numbers. A code request, and a seed taken over from the tax service, have no
-//! number known to us: content alone.
+//! The signed content is the identity, the id is a label. A check that OPENS is the document, the
+//! code request or the seed of ours whose CONTENT HASH it carries, whatever its id. Only when its
+//! content is nothing of ours, or it does not open, is the candidate looked up by the tax service's
+//! NUMBER. So:
+//!
+//! - an unknown id over the content of a document of ours, numbered or not → that document;
+//! - an id of ours over the content of another of ours (a document, a request) → the content's;
+//! - an id of ours over a content that is nothing of ours → the id's: a hash we computed differently
+//!   from the tax service never sends a document to a person;
+//! - a check that does not open → the id's; under an id that names nothing of ours it says nothing.
+//!
+//! A code request, and a seed taken over from the tax service, have no number known to us: content
+//! alone. A seed taken over (`ADOPTED`, `MAC_RESEED`) has a reading only where the chain stands on
+//! it — as the predecessor, or as the tip's own content. Anywhere else it "is nothing of ours" in
+//! the rules above: the id decides, and under an unknown id it is `Foreign`.
 //!
 //! # The order of the rules (total: the first one that holds)
 //!
-//! 1. No check came back: [`Reading::NoAnswer`], [`Reading::SaysNothing`], [`Reading::Refused`],
-//!    [`Reading::Empty`] — the ledger is not read.
-//! 2. [`Reading::This`]. For a document also: the ledger has the check's number on the subject's
-//!    own row. For the tip: the newest submitted document, or the content of the delivered tip
-//!    under any id.
-//! 3. [`Reading::Predecessor`] (never for [`Subject::Tip`]).
-//! 4. A document of ours — found by the check's number first, by its content second:
-//!    [`Reading::OwnRuledOut`], else [`Reading::OwnUndecided`], else by its place against the
-//!    subject [`Reading::OwnBehind`] / [`Reading::OwnLater`]. A document never owed to the tax
-//!    service (`fiscal_documents::is_ruled_out`'s table) is passed over: no variant names it.
-//! 5. [`Reading::OwnRequest`].
-//! 6. [`Reading::Foreign`] when the check opened, [`Reading::SaysNothing`]`(`[`Why::Unopenable`]`)`
+//! 1. No check came back: [`Reading::NoAnswer`], [`Reading::SaysNothing`], [`Reading::Refused`] —
+//!    the ledger is not read; [`Reading::Empty`], with whether anything stands before the subject.
+//! 2. By the content, when the check opened:
+//!    1. [`Reading::This`]: the subject's own; for the tip, the delivered tip's;
+//!    2. [`Reading::Predecessor`] (never for [`Subject::Tip`]);
+//!    3. a document of ours: the subject's own row → `This` (for the tip: the newest submitted
+//!       document), else [`Reading::OwnRuledOut`], [`Reading::OwnUndecided`],
+//!       [`Reading::OwnNeverOwed`] by how it stands, else by its place against the subject
+//!       [`Reading::OwnBehind`] / [`Reading::OwnLater`];
+//!    4. [`Reading::OwnRequest`].
+//! 3. By the number, when the content gave nothing: 1–3 of the same list.
+//! 4. [`Reading::Foreign`] when the check opened, [`Reading::SaysNothing`]`(`[`Why::Unopenable`]`)`
 //!    when it did not: with neither its number nor its content known, ours cannot be told from
 //!    foreign.
 //!
 //! Where two rules hold at once (each tie has its test in `tests/tax_answer_reading.rs` or below):
 //!
-//! - the subject is itself ruled out or undecided → `This`;
-//! - the subject request is itself outstanding or granted → `This`;
+//! - the subject is itself ruled out, undecided or never owed → `This`;
+//! - the subject request is itself outstanding, granted or superseded → `This`;
 //! - the predecessor is also a taken document below the subject → `Predecessor`;
 //! - the predecessor is itself undecided, or was ruled out and the tax service has since named it as
 //!   its tip (`fiscal_documents::last_taken_before` stops at it) → `Predecessor`;
-//! - a code request is both the predecessor and granted / outstanding → `Predecessor`;
-//! - a ruled-out or undecided document is also below / above the subject → `OwnRuledOut` /
-//!   `OwnUndecided`;
-//! - the id names one document of ours and the content is another's, or a request's → the id's;
-//! - for the tip: the newest submitted number while a granted code request already stands above it →
-//!   `This` (today's `tip_consistency` on `Match`); the content of the delivered tip under the
-//!   number of an older document, or an unknown one → `This` (its `Mismatch` arm).
+//! - a code request is both the predecessor and granted / outstanding / superseded → `Predecessor`;
+//! - a ruled-out, undecided or never owed document is also below / above the subject →
+//!   `OwnRuledOut` / `OwnUndecided` / `OwnNeverOwed`;
+//! - the id is the subject's and the content the predecessor's → `Predecessor`; the other way round
+//!   → `This`;
+//! - a code request is granted or confirmed late, and a later document of ours is taken →
+//!   `Superseded`;
+//! - for the tip: the newest submitted document while a granted code request already stands above it
+//!   → `This`, as `tip_consistency` says today.
+//!
+//! Two things of ours stay `Foreign` under an unknown id: a seed taken over (above), and a code
+//! request whose answer was lost, which was settled as "not processed" and has no later taken
+//! document above it — the tax service showing it contradicts what settled it.
 //!
 //! # What each place does with a reading TODAY (short; "=F" — the same as for a foreign check)
 //!
@@ -78,11 +95,14 @@
 //! drain's look                   | not sent / as is | as is       | as is              | as is            | as is                | outstanding: re-chain  | as is
 //! ```
 //!
-//! `OwnRuledOut` and `OwnUndecided` are read as foreign by every place that compares numbers (the
-//! "submitted" cohort leaves manual reconciliation out). The places that compare content alone (held
-//! resolver, delivery retry, lost code request, drain's look) also see the content of a NUMBERED
-//! document of ours under an id we do not know as that document; here it is foreign, as it is to the
-//! places that compare numbers.
+//! `OwnRuledOut`, `OwnUndecided`, `OwnNeverOwed` and a superseded request are read as foreign by
+//! every place today. No place reads both the content and the number by the rule above:
+//!
+//! - held resolver, delivery retry, lost code request, drain's look compare content alone: an id of
+//!   ours over a content that is nothing of ours is foreign to them;
+//! - the others compare numbers, some of them also the content of our own tip: an unknown id over
+//!   another content of ours is foreign to them, and an id of ours over the content of another of
+//!   ours is the id's.
 
 use sqlx::SqliteConnection;
 
@@ -93,9 +113,12 @@ use crate::db::repositories::chain_seed_transitions::{
     latest_seed_transition, SOURCE_T112, SOURCE_T112_CONFIRMED_LATE,
 };
 use crate::db::repositories::fiscal_documents::{self, NEVER_OWED_SQL};
-use crate::services::offline_sync::offline_code_replenish::outstanding_ambiguity_on;
+use crate::services::offline_sync::offline_code_replenish::{
+    lost_request_on, newest_accepted_lnd, outstanding_ambiguity_on,
+};
 use crate::services::write_path::error_routing::{route_dps_error, RetryClass};
-use crate::transports::dps::dto::CheckAck;
+use crate::transports::dps::channel::DpsChannel;
+use crate::transports::dps::dto::{CheckAck, CheckSignBlob};
 use crate::transports::dps::error::DpsError;
 
 type Hash = [u8; 32];
@@ -133,9 +156,9 @@ pub enum Raw {
     /// An answer that says nothing — the set of `held_resolution::says_nothing`, but for a check
     /// that cannot be opened: that one is a [`Raw::Check`], its id may still name one of ours.
     SaysNothing(Why),
-    /// Any other definite code of the tax service. `None`: the wrapper kept no code
-    /// ([`ProbeOutcome::Unexpected`]), or the error is our own (`Internal`, `QueryNotSupported`),
-    /// which today is no "says nothing" either.
+    /// Any other definite code of the tax service. [`ask`] always has the code. `None` comes from
+    /// the older constructors only: the wrapper kept no code ([`ProbeOutcome::Unexpected`]), or the
+    /// error is our own (`Internal`, `QueryNotSupported`), which today is no "says nothing" either.
     Refused { code: Option<i32> },
     /// "No document of this register", in both its shapes: an OK answer with an empty id and an
     /// empty content (the real service), and `NotFound`.
@@ -151,7 +174,53 @@ pub struct ContentNotKept {
     pub actual_id: String,
 }
 
+/// **The one question**: "what is the latest check of this register?" (`lastChk`), and its answer
+/// with nothing lost — the code of a refusal and the content of every check are kept. The request is
+/// the one [`super::last_chk_probe::probe`] and `DpsChannel::by_server_fiscal_no` send. One call, no
+/// retry; never inside a write transaction.
+///
+/// It lives here and not beside those two: they return types of their own, which lose what [`Raw`]
+/// keeps.
+pub async fn ask(channel: &dyn DpsChannel, fn_sign: &CheckSignBlob) -> Raw {
+    match channel.last_chk(fn_sign).await {
+        Ok(ack) => Raw::check(&ack.id, &ack.data_sign),
+        Err(err) => Raw::of_error(&err),
+    }
+}
+
 impl Raw {
+    /// An error of the `lastChk` call itself.
+    fn of_error(err: &DpsError) -> Self {
+        match err {
+            DpsError::NotFound => Self::Empty,
+            DpsError::Transport(_) => Self::NoAnswer,
+            // Our own side, nothing was asked. The gRPC channel's `lastChk` answers neither:
+            // `QueryNotSupported` is `query_by_local_identity`'s alone, `Internal` a test double's
+            // with nothing scripted.
+            DpsError::Internal(_) | DpsError::QueryNotSupported(_) => Self::NoAnswer,
+            DpsError::Decode(_) => Self::SaysNothing(Why::Undecodable),
+            DpsError::RemoteStatus { .. } => Self::SaysNothing(Why::CallStatus),
+            // `by_server_fiscal_no`'s own, never `lastChk`'s: a check whose content is not here.
+            DpsError::ServerFiscalIdMismatch { actual_id, .. } => Self::Check {
+                id: actual_id.clone(),
+                content: Content::Unopenable,
+            },
+            // The tax service answered with a code. The class is the one the probe gives the same
+            // error (`last_chk_probe::unexpected`).
+            DpsError::Server { code, .. }
+            | DpsError::Indeterminate { code, .. }
+            | DpsError::Authorization { code, .. } => {
+                if route_dps_error(err, DocType::Sell, true).retry_class
+                    == RetryClass::TransientRetry
+                {
+                    Self::SaysNothing(Why::Code(*code))
+                } else {
+                    Self::Refused { code: Some(*code) }
+                }
+            }
+        }
+    }
+
     /// From [`super::last_chk_probe::probe`].
     pub fn from_probe(outcome: &ProbeOutcome) -> Self {
         match outcome {
@@ -172,36 +241,17 @@ impl Raw {
 
     /// From a direct `DpsChannel::last_chk`, or from `DpsChannel::by_server_fiscal_no`.
     pub fn from_check_result(result: &Result<CheckAck, DpsError>) -> Result<Self, ContentNotKept> {
-        let err = match result {
-            Ok(ack) => return Ok(Self::check(&ack.id, &ack.data_sign)),
-            Err(err) => err,
-        };
-        Ok(match err {
-            DpsError::NotFound => Self::Empty,
-            DpsError::Transport(_) => Self::NoAnswer,
-            DpsError::Decode(_) => Self::SaysNothing(Why::Undecodable),
-            DpsError::ServerFiscalIdMismatch { actual_id, .. } => {
-                return Err(ContentNotKept {
-                    actual_id: actual_id.clone(),
-                })
+        match result {
+            Ok(ack) => Ok(Self::check(&ack.id, &ack.data_sign)),
+            Err(DpsError::ServerFiscalIdMismatch { actual_id, .. }) => Err(ContentNotKept {
+                actual_id: actual_id.clone(),
+            }),
+            // As the places that hold such a result read it today; [`ask`] says `NoAnswer`.
+            Err(DpsError::Internal(_) | DpsError::QueryNotSupported(_)) => {
+                Ok(Self::Refused { code: None })
             }
-            other => {
-                let code = match other {
-                    DpsError::Server { code, .. }
-                    | DpsError::Indeterminate { code, .. }
-                    | DpsError::Authorization { code, .. } => Some(*code),
-                    _ => None,
-                };
-                // The class the probe gives the same error (`last_chk_probe::unexpected`).
-                if route_dps_error(other, DocType::Sell, true).retry_class
-                    == RetryClass::TransientRetry
-                {
-                    Self::SaysNothing(code.map_or(Why::CallStatus, Why::Code))
-                } else {
-                    Self::Refused { code }
-                }
-            }
-        })
+            Err(err) => Ok(Self::of_error(err)),
+        }
     }
 
     /// The one place that says what "empty" is ([`ProbeOutcome::holds_no_document`]'s rule).
@@ -283,6 +333,23 @@ pub enum RequestState {
     /// Its answer was lost, and the tax service was later seen to hold it
     /// (`SOURCE_T112_CONFIRMED_LATE`).
     ConfirmedLate,
+    /// One of the above, or a lost one, with a later document of ours the tax service has taken: an
+    /// answer that shows it is behind.
+    Superseded,
+}
+
+/// What the tax service last took before the subject.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Before {
+    /// Nothing: the subject is the register's first element. For the tip: the ledger holds no
+    /// submitted document and no seed witness.
+    Nothing,
+    Element(ChainElement),
+    /// Not known: the ledger records nothing before the subject and yet holds an earlier issued
+    /// document (`held_resolution::HeldPredecessor::Unknown`); or not looked up; or the subject is
+    /// the tip of a register with a history.
+    #[default]
+    Unknown,
 }
 
 /// Everything [`read`] needs from the ledger about one check and one subject.
@@ -294,9 +361,7 @@ pub struct Ours {
     pub same_content: Option<OwnDocument>,
     /// The code request of ours that has the check's content.
     pub request: Option<RequestState>,
-    /// What the tax service last took before the subject; `None` — nothing (genesis), or the
-    /// subject is the tip.
-    pub before: Option<ChainElement>,
+    pub before: Before,
     /// The first `lnd` above the subject when the subject has none itself (a request, the tip).
     pub above_from: i64,
     /// The register's newest submitted document. Read for the tip only.
@@ -315,9 +380,12 @@ pub enum Reading {
     Refused {
         code: Option<i32>,
     },
-    /// The tax service holds no document of this register. Whether that is right (the subject is the
-    /// register's first document) is the asker's to tell.
-    Empty,
+    /// The tax service holds no document of this register. `nothing_before`: and none is known to
+    /// have been taken before the subject ([`Before::Nothing`]) — it is what the tax service holds
+    /// before the register's first element. Otherwise the answer contradicts the ledger.
+    Empty {
+        nothing_before: bool,
+    },
     /// The latest check is the subject.
     This,
     /// It is what the tax service last took before the subject — a document, a code request, or a
@@ -345,6 +413,11 @@ pub enum Reading {
     OwnUndecided {
         lnd: i64,
     },
+    /// It is another document of ours that, by the ledger, was never owed to the tax service
+    /// (`NEVER_OWED_SQL`: `ABORTED`, `CANCELLED`, `REJECTED` without a number) — and it holds it.
+    OwnNeverOwed {
+        lnd: i64,
+    },
     /// None of the above.
     Foreign,
 }
@@ -369,22 +442,6 @@ impl<'a> Shown<'a> {
             },
         }
     }
-
-    /// The module's one matching rule: by number when both have one, else by content.
-    fn is(&self, number: Option<&str>, hash: Option<Hash>) -> bool {
-        match (self.number, number) {
-            (Some(shown), Some(number)) => shown == number,
-            _ => self.has_content(hash),
-        }
-    }
-
-    fn is_document(&self, doc: &OwnDocument) -> bool {
-        self.is(doc.server_fiscal_no.as_deref(), doc.unsigned_xml_sha256)
-    }
-
-    fn has_content(&self, hash: Option<Hash>) -> bool {
-        self.hash.is_some() && self.hash == hash
-    }
 }
 
 /// What `raw` says about `subject`, given what the ledger knows (`ours`). Pure; the order of the
@@ -394,74 +451,150 @@ pub fn read(raw: &Raw, subject: &Subject, ours: &Ours) -> Reading {
         Raw::NoAnswer => return Reading::NoAnswer,
         Raw::SaysNothing(why) => return Reading::SaysNothing(*why),
         Raw::Refused { code } => return Reading::Refused { code: *code },
-        Raw::Empty => return Reading::Empty,
+        Raw::Empty => {
+            return Reading::Empty {
+                nothing_before: ours.before == Before::Nothing,
+            }
+        }
         Raw::Check { id, content } => Shown::new(id, content),
     };
-    let named = ours.named.as_ref().filter(|d| check.is_document(d));
-
-    let is_subject = match subject {
-        Subject::Document {
-            lnd,
-            server_fiscal_no,
-            unsigned_xml_sha256,
-            ..
-        } => {
-            check.is(server_fiscal_no.as_deref(), Some(*unsigned_xml_sha256))
-                // The asker may not know the number the ledger has on the subject's own row.
-                || named.is_some_and(|d| d.lnd == *lnd)
-        }
-        Subject::Request { sha256, .. } => check.has_content(Some(*sha256)),
-        Subject::Tip => {
-            ours.newest_submitted
-                .as_ref()
-                .is_some_and(|d| check.is_document(d))
-                || check.has_content(ours.delivered_tip)
-        }
-    };
-    if is_subject {
-        return Reading::This;
-    }
-
-    if let Some(before) = ours.before.as_ref().filter(|_| *subject != Subject::Tip) {
-        if check.is(before.server_fiscal_no.as_deref(), Some(before.hash)) {
-            return Reading::Predecessor;
-        }
-    }
-
-    let same_content = || {
-        ours.same_content
-            .as_ref()
-            .filter(|d| check.is_document(d) && !is_the_subjects_row(subject, d))
-    };
-    if let Some(doc) = named.or_else(same_content) {
-        let lnd = doc.lnd;
-        match doc.standing {
-            Standing::RuledOut => return Reading::OwnRuledOut { lnd },
-            Standing::Undecided => return Reading::OwnUndecided { lnd },
-            Standing::NeverOwed => {}
-            Standing::Alive if lnd < above_from(subject, ours) => {
-                return Reading::OwnBehind { lnd }
-            }
-            Standing::Alive => {
-                return Reading::OwnLater {
-                    lnd,
-                    is_our_tip: check.has_content(ours.delivered_tip),
-                }
-            }
-        }
-    }
-
-    match ours.request {
-        Some(state) => Reading::OwnRequest { state },
+    let by_content = check.hash.and_then(|hash| by_content(hash, subject, ours));
+    let by_number = || check.number.and_then(|number| by_number(number, subject, ours));
+    match by_content.or_else(by_number) {
+        Some(reading) => reading,
         None if check.hash.is_some() => Reading::Foreign,
         None => Reading::SaysNothing(Why::Unopenable),
     }
 }
 
-/// The ledger's row of the subject itself, reached by its content under an id that is not its
-/// number (the asker knows a number the ledger does not have yet): not another document of ours.
-fn is_the_subjects_row(subject: &Subject, doc: &OwnDocument) -> bool {
-    matches!(subject, Subject::Document { lnd, .. } if *lnd == doc.lnd)
+/// The reading of a check with this content; `None` — it is nothing of ours.
+fn by_content(hash: Hash, subject: &Subject, ours: &Ours) -> Option<Reading> {
+    let is_our_tip = ours.delivered_tip == Some(hash);
+    let is_subject = match subject {
+        Subject::Document {
+            unsigned_xml_sha256: own,
+            ..
+        }
+        | Subject::Request { sha256: own, .. } => *own == hash,
+        Subject::Tip => is_our_tip,
+    };
+    if is_subject {
+        return Some(Reading::This);
+    }
+    if predecessor(subject, ours).is_some_and(|before| before.hash == hash) {
+        return Some(Reading::Predecessor);
+    }
+    match &ours.same_content {
+        Some(doc) => Some(of_document(doc, subject, ours, is_our_tip)),
+        None => ours.request.map(|state| Reading::OwnRequest { state }),
+    }
+}
+
+/// The reading of a check with this id and no content of ours; `None` — it names nothing of ours.
+fn by_number(number: &str, subject: &Subject, ours: &Ours) -> Option<Reading> {
+    let is_subject = matches!(subject, Subject::Document { server_fiscal_no: Some(own), .. }
+        if own == number);
+    if is_subject {
+        return Some(Reading::This);
+    }
+    if predecessor(subject, ours).is_some_and(|b| b.server_fiscal_no.as_deref() == Some(number)) {
+        return Some(Reading::Predecessor);
+    }
+    // Its content is not our tip's: nothing of ours has it.
+    ours.named
+        .as_ref()
+        .map(|doc| of_document(doc, subject, ours, false))
+}
+
+/// What stands before the subject, when it is known. The tip has no predecessor.
+fn predecessor<'a>(subject: &Subject, ours: &'a Ours) -> Option<&'a ChainElement> {
+    match &ours.before {
+        Before::Element(before) if *subject != Subject::Tip => Some(before),
+        _ => None,
+    }
+}
+
+/// The reading of a check that is the document `doc` of ours, not the subject's predecessor.
+fn of_document(doc: &OwnDocument, subject: &Subject, ours: &Ours, is_our_tip: bool) -> Reading {
+    let lnd = doc.lnd;
+    // The asker may not know the number the ledger has on the subject's own row.
+    let is_subject = match subject {
+        Subject::Document { lnd: own, .. } => *own == lnd,
+        Subject::Request { .. } => false,
+        Subject::Tip => ours.newest_submitted.as_ref().is_some_and(|d| d.lnd == lnd),
+    };
+    if is_subject {
+        return Reading::This;
+    }
+    match doc.standing {
+        Standing::RuledOut => Reading::OwnRuledOut { lnd },
+        Standing::Undecided => Reading::OwnUndecided { lnd },
+        Standing::NeverOwed => Reading::OwnNeverOwed { lnd },
+        Standing::Alive if lnd < above_from(subject, ours) => Reading::OwnBehind { lnd },
+        Standing::Alive => Reading::OwnLater { lnd, is_our_tip },
+    }
+}
+
+/// A check whose id and whose content name different things.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Disagreement {
+    /// The `lnd` of the document of ours the id names.
+    pub by_number: Option<i64>,
+    /// What of ours has the content.
+    pub by_content: Option<ByContent>,
+    pub kind: DisagreementKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByContent {
+    Document { lnd: i64 },
+    Request,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisagreementKind {
+    /// The id is one document's of ours, the content another's, or a code request's. Read by the
+    /// content.
+    IdOursContentOther,
+    /// The id names nothing of ours, the content is a document of ours that has ANOTHER number.
+    /// Read by the content.
+    IdUnknownContentOurs,
+    /// The id is a document's of ours, the content no document and no request of ours. Read by the
+    /// id.
+    IdOursContentUnknown,
+}
+
+/// Do the check's id and its content name different things? [`read`] answers by one of them; this
+/// says that there was another. `None` for a check without an id or that does not open, and where
+/// the id is simply new to us: a code request, and a document we have no number for, are always
+/// shown under an id we do not know. Pure.
+pub fn disagreement(raw: &Raw, ours: &Ours) -> Option<Disagreement> {
+    let Raw::Check { id, content } = raw else {
+        return None;
+    };
+    let check = Shown::new(id, content);
+    let (number, _) = (check.number?, check.hash?);
+    let by_number = ours.named.as_ref().map(|d| d.lnd);
+    let same_content = ours.same_content.as_ref();
+    let its_number = same_content.and_then(|d| d.server_fiscal_no.as_deref());
+    if its_number == Some(number) {
+        return None;
+    }
+    let by_content = match same_content {
+        Some(d) => Some(ByContent::Document { lnd: d.lnd }),
+        None => ours.request.map(|_| ByContent::Request),
+    };
+    let kind = match (by_number, by_content) {
+        (Some(_), Some(_)) => DisagreementKind::IdOursContentOther,
+        (Some(_), None) => DisagreementKind::IdOursContentUnknown,
+        (None, Some(_)) if its_number.is_some() => DisagreementKind::IdUnknownContentOurs,
+        (None, _) => return None,
+    };
+    Some(Disagreement {
+        by_number,
+        by_content,
+        kind,
+    })
 }
 
 /// The first `lnd` that stands above the subject.
@@ -483,71 +616,91 @@ pub async fn read_for(
     Ok(read(raw, subject, &ours))
 }
 
-/// What the ledger of `fiscal_number` knows about the check in `raw` and about `subject`. When no
-/// check came back there is nothing to look up: the default, without a read. Several short reads on
-/// the caller's connection, no transaction of its own.
+/// What the ledger of `fiscal_number` knows about the check in `raw` and about `subject`; about the
+/// subject alone when the answer is "no document of this register"; nothing, without a read, for
+/// any other answer without a check. Several short reads on the caller's connection, no transaction
+/// of its own.
 pub async fn gather(
     conn: &mut SqliteConnection,
     fiscal_number: &str,
     subject: &Subject,
     raw: &Raw,
 ) -> sqlx::Result<Ours> {
-    let Raw::Check { id, content } = raw else {
-        return Ok(Ours::default());
-    };
-    let check = Shown::new(id, content);
     let mut ours = Ours::default();
-    if let Some(number) = check.number {
-        ours.named = document_with_number(conn, fiscal_number, number).await?;
-    }
-    if let Some(hash) = check.hash {
-        ours.same_content = document_with_content(conn, fiscal_number, &hash).await?;
-        ours.request = request_state(conn, fiscal_number, &hash).await?;
-        ours.delivered_tip =
-            fiscal_documents::delivered_chain_tip_unsigned_xml_sha256_on(&mut *conn, fiscal_number)
+    match raw {
+        Raw::NoAnswer | Raw::SaysNothing(_) | Raw::Refused { .. } => return Ok(ours),
+        Raw::Empty => {}
+        Raw::Check { id, content } => {
+            let check = Shown::new(id, content);
+            if let Some(number) = check.number {
+                ours.named = document_with_number(conn, fiscal_number, number).await?;
+            }
+            if let Some(hash) = check.hash {
+                ours.same_content = document_with_content(conn, fiscal_number, &hash).await?;
+                ours.request = request_state(conn, fiscal_number, &hash).await?;
+                ours.delivered_tip = fiscal_documents::delivered_chain_tip_unsigned_xml_sha256_on(
+                    &mut *conn,
+                    fiscal_number,
+                )
                 .await?
                 .map(hash32)
                 .transpose()?;
+            }
+        }
     }
     match subject {
-        Subject::Document { previous_hash, .. } => {
-            ours.before = before(conn, fiscal_number, *previous_hash)
-                .await?
-                .map(|(element, _)| element);
+        Subject::Document {
+            lnd, previous_hash, ..
+        } => {
+            (ours.before, _) = before(conn, fiscal_number, *previous_hash, *lnd).await?;
         }
-        Subject::Request { built_on, .. } => match before(conn, fiscal_number, *built_on).await? {
-            // Built at genesis: every document of ours stands above it.
-            None => {}
-            Some((element, next_lnd)) => {
-                ours.before = Some(element);
+        Subject::Request { sha256, built_on } => {
+            // A request nobody recorded has no place: any issued document may stand before it.
+            let place = recorded_request(conn, fiscal_number, sha256)
+                .await?
+                .map_or(i64::MAX, |r| r.above_from);
+            let next_lnd;
+            (ours.before, next_lnd) = before(conn, fiscal_number, *built_on, place).await?;
+            ours.above_from = match ours.before {
                 // Where it was built is not recorded: nothing is claimed to stand above it.
-                ours.above_from = next_lnd.unwrap_or(i64::MAX);
-            }
-        },
+                Before::Element(_) => next_lnd.unwrap_or(i64::MAX),
+                // Built at genesis: every document of ours stands above it.
+                Before::Nothing | Before::Unknown => 0,
+            };
+        }
         Subject::Tip => {
             let newest =
                 fiscal_documents::last_submitted_server_fiscal_no(&mut *conn, fiscal_number)
                     .await?;
+            let witness = latest_seed_transition(&mut *conn, fiscal_number).await?;
+            if newest.is_none() && witness.is_none() {
+                ours.before = Before::Nothing;
+            }
             if let Some(number) = newest {
                 ours.newest_submitted = document_with_number(conn, fiscal_number, &number).await?;
             }
             let submitted = ours.newest_submitted.as_ref().map_or(0, |d| d.lnd + 1);
-            let witnessed = latest_seed_transition(&mut *conn, fiscal_number)
-                .await?
-                .map_or(0, |(_seed, lnd_at_write)| lnd_at_write);
+            let witnessed = witness.map_or(0, |(_seed, lnd_at_write)| lnd_at_write);
             ours.above_from = submitted.max(witnessed);
         }
     }
     Ok(ours)
 }
 
-/// What the tax service last took before something chained on `previous_hash`
-/// (`fiscal_documents::last_taken_before`), and the first `lnd` after it, when the ledger holds it.
+/// What the tax service last took before the element at `place` (its `lnd`, or the first `lnd` after
+/// a request) chained on `previous_hash` (`fiscal_documents::last_taken_before`), and the first
+/// `lnd` after it, when the ledger holds it.
+///
+/// `last_taken_before` answers "genesis" from the recorded hash alone. Whether that is "nothing" is
+/// asked as `held_resolution::held_predecessor` asks it: an issued document below the element that
+/// claims genesis contradicts it. That element is the last superseded document passed over on the
+/// way back, or the asked one when none was.
 async fn before(
     conn: &mut SqliteConnection,
     fiscal_number: &str,
     previous_hash: Option<Hash>,
-) -> sqlx::Result<Option<(ChainElement, Option<i64>)>> {
+    place: i64,
+) -> sqlx::Result<(Before, Option<i64>)> {
     let taken = fiscal_documents::last_taken_before(
         &mut *conn,
         fiscal_number,
@@ -555,14 +708,22 @@ async fn before(
     )
     .await?;
     let Some(hash) = taken.hash.map(hash32).transpose()? else {
-        return Ok(None);
+        let first = taken.passed.last().map_or(place, |(_, lnd)| *lnd);
+        let contradicted =
+            fiscal_documents::exists_issued_before(&mut *conn, fiscal_number, first).await?;
+        let before = if contradicted {
+            Before::Unknown
+        } else {
+            Before::Nothing
+        };
+        return Ok((before, None));
     };
     if let Some(doc) = document_with_content(conn, fiscal_number, &hash).await? {
         let element = ChainElement {
             hash,
             server_fiscal_no: doc.server_fiscal_no,
         };
-        return Ok(Some((element, Some(doc.lnd + 1))));
+        return Ok((Before::Element(element), Some(doc.lnd + 1)));
     }
     // A code request or a seed taken over from the tax service: whatever its source.
     let next_lnd: Option<i64> = sqlx::query_scalar(
@@ -577,18 +738,48 @@ async fn before(
         hash,
         server_fiscal_no: None,
     };
-    Ok(Some((element, next_lnd)))
+    Ok((Before::Element(element), next_lnd))
 }
 
-/// What became of the code request with this content; `None` — no request of ours. A witness (the
-/// seed moved to it) goes before the outstanding ambiguity: it is what settles one.
+/// A code request of ours as the ledger records it.
+struct RecordedRequest {
+    /// `None` — its answer was lost, and no witness says the tax service holds it.
+    witness: Option<RequestState>,
+    /// The first `lnd` above it: every document below it was issued before the request.
+    above_from: i64,
+}
+
+/// What became of the code request with this content; `None` — no request of ours, or a lost one
+/// that was settled as "not processed" with nothing taken above it.
 async fn request_state(
     conn: &mut SqliteConnection,
     fiscal_number: &str,
     hash: &Hash,
 ) -> sqlx::Result<Option<RequestState>> {
-    let source: Option<String> = sqlx::query_scalar(
-        "SELECT source FROM chain_seed_transitions \
+    let Some(request) = recorded_request(conn, fiscal_number, hash).await? else {
+        return Ok(None);
+    };
+    if newest_accepted_lnd(&mut *conn, fiscal_number).await? >= Some(request.above_from) {
+        return Ok(Some(RequestState::Superseded));
+    }
+    if request.witness.is_some() {
+        return Ok(request.witness);
+    }
+    Ok(outstanding_ambiguity_on(conn, fiscal_number)
+        .await?
+        .filter(|a| a.request_sha256 == *hash)
+        .map(|_| RequestState::Outstanding))
+}
+
+/// The code request with this content: its witness (the seed moved to it), else the record of its
+/// lost answer.
+async fn recorded_request(
+    conn: &mut SqliteConnection,
+    fiscal_number: &str,
+    hash: &Hash,
+) -> sqlx::Result<Option<RecordedRequest>> {
+    let witness: Option<(String, i64)> = sqlx::query_as(
+        "SELECT source, lnd_at_write FROM chain_seed_transitions \
          WHERE fiscal_number = ? AND new_seed = ? AND source IN (?, ?) \
          ORDER BY rowid DESC LIMIT 1",
     )
@@ -598,17 +789,22 @@ async fn request_state(
     .bind(SOURCE_T112_CONFIRMED_LATE)
     .fetch_optional(&mut *conn)
     .await?;
-    if let Some(source) = source {
-        return Ok(Some(if source == SOURCE_T112 {
-            RequestState::Granted
-        } else {
-            RequestState::ConfirmedLate
+    if let Some((source, lnd_at_write)) = witness {
+        return Ok(Some(RecordedRequest {
+            witness: Some(if source == SOURCE_T112 {
+                RequestState::Granted
+            } else {
+                RequestState::ConfirmedLate
+            }),
+            above_from: lnd_at_write,
         }));
     }
-    Ok(outstanding_ambiguity_on(conn, fiscal_number)
-        .await?
-        .filter(|a| a.request_sha256 == *hash)
-        .map(|_| RequestState::Outstanding))
+    let lost = lost_request_on(conn, fiscal_number, hash).await?;
+    Ok(lost.map(|lost| RecordedRequest {
+        witness: None,
+        // The rule `outstanding_ambiguity` lets go of a request by.
+        above_from: lost.accepted_lnd.map_or(0, |lnd| lnd + 1),
+    }))
 }
 
 /// The document of ours that carries `number`, in ANY state (`is_submitted_number` and
@@ -949,7 +1145,7 @@ mod tests {
             named: Some(own(4, Some("A1"), OTHER, Standing::Alive)),
             same_content: Some(own(4, Some("A1"), OTHER, Standing::Alive)),
             request: Some(RequestState::Granted),
-            before: Some(ChainElement {
+            before: Before::Element(ChainElement {
                 hash: OTHER,
                 server_fiscal_no: Some("A1".into()),
             }),
@@ -976,7 +1172,12 @@ mod tests {
                 Raw::Refused { code: Some(-2) },
                 Reading::Refused { code: Some(-2) },
             ),
-            (Raw::Empty, Reading::Empty),
+            (
+                Raw::Empty,
+                Reading::Empty {
+                    nothing_before: false,
+                },
+            ),
         ];
         for subject in [
             document(Some("N5")),
@@ -992,7 +1193,35 @@ mod tests {
         }
     }
 
-    /// The one matching rule: by number when both have one, else by content.
+    /// "No document of this register" is what is expected only where nothing is known to stand
+    /// before the subject; "not known" is not "nothing".
+    #[test]
+    fn empty_says_whether_anything_stands_before() {
+        let known = Before::Element(ChainElement {
+            hash: PREV,
+            server_fiscal_no: None,
+        });
+        for (before, nothing_before) in [
+            (Before::Nothing, true),
+            (Before::Unknown, false),
+            (known, false),
+        ] {
+            let ours = Ours {
+                before,
+                ..Ours::default()
+            };
+            for subject in [document(None), request(), Subject::Tip] {
+                assert_eq!(
+                    read(&Raw::Empty, &subject, &ours),
+                    Reading::Empty { nothing_before },
+                    "{subject:?} {ours:?}"
+                );
+            }
+        }
+    }
+
+    /// Both are looked at: the content first, the number when the content is nothing of ours. (The
+    /// test's name is older than the rule.)
     #[test]
     fn a_candidate_is_matched_by_number_first_and_by_content_without_one() {
         let rows = [
@@ -1000,15 +1229,26 @@ mod tests {
             (check("N5", opened(SUBJECT)), true, true),
             (check("N5", opened(OTHER)), true, true),
             (check("N5", Content::Unopenable), true, true),
-            (check("X9", opened(SUBJECT)), true, false),
+            (check("N5", opened(PREV)), true, false),
+            (check("X9", opened(SUBJECT)), true, true),
+            (check("X9", opened(OTHER)), true, false),
+            (check("A4", opened(SUBJECT)), true, true),
             (check("", opened(SUBJECT)), true, true),
             (check(" ", opened(SUBJECT)), true, true),
             (check("X9", opened(SUBJECT)), false, true),
             (check("X9", opened(OTHER)), false, false),
             (check("X9", Content::Unopenable), false, false),
         ];
+        // What stands before the subject has a number of its own, "A4".
+        let ours = Ours {
+            before: Before::Element(ChainElement {
+                hash: PREV,
+                server_fiscal_no: Some("A4".into()),
+            }),
+            ..Ours::default()
+        };
         for (raw, numbered, is_subject) in rows {
-            let got = read(&raw, &document(numbered.then_some("N5")), &Ours::default());
+            let got = read(&raw, &document(numbered.then_some("N5")), &ours);
             assert_eq!(
                 got == Reading::This,
                 is_subject,
@@ -1050,33 +1290,38 @@ mod tests {
         );
     }
 
-    /// The subject's content under a number that is not the subject's (the asker knows the number,
-    /// the row does not yet) is no other document of ours: foreign, as the SENT probe reads it.
+    /// The subject's content under a number that is not the subject's: the subject, whether or not
+    /// the ledger's row was looked up. (The test's name is older than the rule.)
     #[test]
     fn the_subjects_content_under_another_number_is_foreign() {
-        let ours = Ours {
+        let row = Ours {
             same_content: Some(own(5, None, SUBJECT, Standing::Alive)),
             ..Ours::default()
         };
-        assert_eq!(
-            read(&check("X9", opened(SUBJECT)), &document(Some("N5")), &ours),
-            Reading::Foreign
-        );
+        for ours in [row, Ours::default()] {
+            assert_eq!(
+                read(&check("X9", opened(SUBJECT)), &document(Some("N5")), &ours),
+                Reading::This
+            );
+        }
     }
 
     /// The tip has no predecessor, even if the facts carry one.
     #[test]
     fn the_tip_has_no_predecessor() {
         let ours = Ours {
-            before: Some(ChainElement {
+            before: Before::Element(ChainElement {
                 hash: OTHER,
-                server_fiscal_no: None,
+                server_fiscal_no: Some("A4".into()),
             }),
             ..Ours::default()
         };
-        let shown = check("X9", opened(OTHER));
-        assert_eq!(read(&shown, &Subject::Tip, &ours), Reading::Foreign);
-        assert_eq!(read(&shown, &request(), &ours), Reading::Predecessor);
+        for shown in [check("X9", opened(OTHER)), check("A4", opened(SUBJECT))] {
+            assert_eq!(read(&shown, &Subject::Tip, &ours), Reading::Foreign);
+        }
+        for shown in [check("X9", opened(OTHER)), check("A4", opened([0x11; 32]))] {
+            assert_eq!(read(&shown, &request(), &ours), Reading::Predecessor);
+        }
     }
 
     /// Below, at and above the subject's place, for each kind of subject.
@@ -1110,17 +1355,117 @@ mod tests {
         }
     }
 
-    /// A document never owed to the tax service is no variant of its own: passed over, to foreign.
+    /// A document never owed to the tax service, which the tax service nevertheless names, reads as
+    /// itself wherever it stands, never as foreign. (The test's name is older than the rule.)
     #[test]
     fn a_never_owed_document_is_foreign() {
-        let ours = Ours {
-            same_content: Some(own(4, None, OTHER, Standing::NeverOwed)),
-            ..Ours::default()
-        };
-        assert_eq!(
-            read(&check("X9", opened(OTHER)), &document(Some("N5")), &ours),
-            Reading::Foreign
-        );
+        for lnd in [4, 9] {
+            let ours = Ours {
+                same_content: Some(own(lnd, None, OTHER, Standing::NeverOwed)),
+                above_from: 8,
+                ..Ours::default()
+            };
+            for subject in [document(Some("N5")), request(), Subject::Tip] {
+                assert_eq!(
+                    read(&check("X9", opened(OTHER)), &subject, &ours),
+                    Reading::OwnNeverOwed { lnd },
+                    "{subject:?}"
+                );
+            }
+        }
+    }
+
+    /// Where the id and the content name different things, and where the id is only new to us.
+    #[test]
+    fn a_disagreement_is_said_and_a_new_id_is_none() {
+        use DisagreementKind::*;
+        let named = || Some(own(3, Some("N3"), PREV, Standing::Alive));
+        let numbered = |number| Some(own(4, number, OTHER, Standing::Alive));
+        let shown = |id| check(id, opened(OTHER));
+        let request = Some(RequestState::Granted);
+        let document = |lnd| Some(ByContent::Document { lnd });
+        for (what, raw, named, same_content, request, expected) in [
+            (
+                "two documents",
+                shown("N3"),
+                named(),
+                numbered(Some("N4")),
+                None,
+                Some((Some(3), document(4), IdOursContentOther)),
+            ),
+            (
+                "the content has no number yet",
+                shown("N3"),
+                named(),
+                numbered(None),
+                None,
+                Some((Some(3), document(4), IdOursContentOther)),
+            ),
+            (
+                "the content is a request",
+                shown("N3"),
+                named(),
+                None,
+                request,
+                Some((Some(3), Some(ByContent::Request), IdOursContentOther)),
+            ),
+            (
+                "the content is nothing of ours",
+                shown("N3"),
+                named(),
+                None,
+                None,
+                Some((Some(3), None, IdOursContentUnknown)),
+            ),
+            (
+                "the id is nothing of ours",
+                shown("X9"),
+                None,
+                numbered(Some("N4")),
+                None,
+                Some((None, document(4), IdUnknownContentOurs)),
+            ),
+            (
+                "they agree",
+                shown("N4"),
+                numbered(Some("N4")),
+                numbered(Some("N4")),
+                None,
+                None,
+            ),
+            (
+                "a number we do not have yet",
+                shown("X9"),
+                None,
+                numbered(None),
+                None,
+                None,
+            ),
+            ("a request", shown("X9"), None, None, request, None),
+            ("foreign", shown("X9"), None, None, None, None),
+            ("no id", shown(""), None, numbered(Some("N4")), None, None),
+            (
+                "unopenable",
+                check("N3", Content::Unopenable),
+                named(),
+                None,
+                None,
+                None,
+            ),
+            ("no check", Raw::Empty, None, None, None, None),
+        ] {
+            let ours = Ours {
+                named,
+                same_content,
+                request,
+                ..Ours::default()
+            };
+            assert_eq!(
+                disagreement(&raw, &ours).map(|d| (d.by_number, d.by_content, d.kind)),
+                expected,
+                "{what}"
+            );
+        }
     }
 
     /// A hash of another length is a damaged ledger, not "no hash".

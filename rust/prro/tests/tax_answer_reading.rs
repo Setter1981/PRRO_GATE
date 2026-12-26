@@ -16,27 +16,37 @@
 //! 7  N7  SENT                     chained on 6 — our tip
 //! ```
 
+mod common;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
+use common::scripted_dps::{DpsCall, ScriptedDps};
 use prro::db::models::enums::{DocType, FiscalMode, Severity};
 use prro::db::repositories::audit_log;
 use prro::db::repositories::chain_seed_transitions::{
     SOURCE_ADOPTED, SOURCE_MAC_RESEED, SOURCE_T112, SOURCE_T112_CONFIRMED_LATE,
 };
 use prro::db::repositories::fiscal_number_config::{self as fn_repo, NewFnConfig};
-use prro::services::offline_sync::offline_code_replenish::EVENT_CODES_REQUEST_AMBIGUOUS;
+use prro::services::offline_sync::offline_code_replenish::{
+    EVENT_CODES_REQUEST_AMBIGUOUS, EVENT_CODES_REQUEST_CLEARED,
+};
 use prro::services::reconciliation::boot_phase::{tip_consistency, TipConsistency};
 use prro::services::reconciliation::held_resolution::{
     decide, Decision, HeldPredecessor, KeepReason,
 };
 use prro::services::reconciliation::last_chk_probe::ProbeOutcome;
 use prro::services::reconciliation::tax_answer::{
-    read_for, Raw, Reading, RequestState, Subject, Why,
+    ask, disagreement, gather, read_for, ByContent, Content, DisagreementKind, Raw, Reading,
+    RequestState, Subject, Why,
 };
 use prro::services::write_path::error_routing::route_dps_error;
-use prro::transports::dps::dto::CheckAck;
-use prro::transports::dps::error::DpsError;
+use prro::transports::dps::dto::{CheckAck, CheckSignBlob};
+use prro::transports::dps::error::{AuthorizationKind, DpsError};
+use prro_domain::delivery::{DecodedResponseDigest, GrpcStatusDigest};
 
 const FN: &str = "4000000001";
 const OTHER_FN: &str = "4000000002";
@@ -63,6 +73,10 @@ fn attached(content: &[u8]) -> Vec<u8> {
 /// The content hash of what is called `name` here.
 fn h(name: &str) -> [u8; 32] {
     Sha256::digest(name.as_bytes()).into()
+}
+
+fn hex(name: &str) -> String {
+    h(name).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn ack(id: &str, data_sign: Vec<u8>) -> CheckAck {
@@ -235,17 +249,31 @@ impl Ledger {
 
     /// The code request called `name`, built on `built_on`, whose answer was lost.
     async fn lost_request(&self, name: &str, built_on: &str, accepted_lnd: i64) {
-        let hex = |hash: [u8; 32]| hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        self.lost_request_at(name, Some(built_on), Some(accepted_lnd))
+            .await;
+    }
+
+    async fn lost_request_at(&self, name: &str, built_on: Option<&str>, accepted_lnd: Option<i64>) {
         let payload = serde_json::json!({
-            "request_sha256": hex(h(name)),
-            "built_on_seed": hex(h(built_on)),
+            "request_sha256": hex(name),
+            "built_on_seed": built_on.map(hex),
             "accepted_lnd": accepted_lnd,
         });
+        self.row(EVENT_CODES_REQUEST_AMBIGUOUS, payload).await;
+    }
+
+    /// The lost request called `name` was settled as "not processed".
+    async fn not_processed(&self, name: &str) {
+        let payload = serde_json::json!({ "request_sha256": hex(name) });
+        self.row(EVENT_CODES_REQUEST_CLEARED, payload).await;
+    }
+
+    async fn row(&self, event: &str, payload: serde_json::Value) {
         audit_log::append(
             &self.pool,
             "node_state",
             FN,
-            EVENT_CODES_REQUEST_AMBIGUOUS,
+            event,
             Severity::Warning,
             None,
             Some(&payload.to_string()),
@@ -300,6 +328,13 @@ fn own_request(state: RequestState) -> Reading {
     Reading::OwnRequest { state }
 }
 
+fn empty(nothing_before: bool) -> Reading {
+    Reading::Empty { nothing_before }
+}
+
+const SUPERSEDED: Reading = Reading::OwnRequest {
+    state: RequestState::Superseded,
+};
 const CANNOT_TELL: Reading = Reading::SaysNothing(Why::Unopenable);
 
 // ─── The readings ───
@@ -342,11 +377,7 @@ async fn a_numbered_document_against_every_check() {
                 unopenable("N7"),
                 later(7, false),
             ),
-            (
-                "an older code request",
-                check("X9", "R"),
-                own_request(RequestState::Granted),
-            ),
+            ("an older code request", check("X9", "R"), SUPERSEDED),
             ("a foreign check", check("X9", "x"), Reading::Foreign),
             ("a foreign check, no id", check("", "x"), Reading::Foreign),
             ("an unknown id, unopenable", unopenable("X9"), CANNOT_TELL),
@@ -426,8 +457,8 @@ async fn the_first_document_has_no_predecessor() {
     l.table(
         &document(1, None, "d1", None),
         &[
-            ("nothing", raw(Err(DpsError::NotFound)), Reading::Empty),
-            ("nothing", raw(Ok(ack("", vec![]))), Reading::Empty),
+            ("nothing", raw(Err(DpsError::NotFound)), empty(true)),
+            ("nothing", raw(Ok(ack("", vec![]))), empty(true)),
             ("itself", check("N1", "d1"), Reading::This),
             ("a foreign check", check("X9", "x"), Reading::Foreign),
         ],
@@ -456,11 +487,7 @@ async fn the_tip_against_every_check() {
                 check("N4", "d4"),
                 Reading::OwnRuledOut { lnd: 4 },
             ),
-            (
-                "an older code request",
-                check("X9", "R"),
-                own_request(RequestState::Granted),
-            ),
+            ("an older code request", check("X9", "R"), SUPERSEDED),
             ("a foreign check", check("X9", "x"), Reading::Foreign),
             ("an unknown id, unopenable", unopenable("X9"), CANNOT_TELL),
         ],
@@ -495,7 +522,7 @@ async fn the_tip_of_an_empty_ledger() {
     l.table(
         &Subject::Tip,
         &[
-            ("nothing", raw(Ok(ack("", vec![]))), Reading::Empty),
+            ("nothing", raw(Ok(ack("", vec![]))), empty(true)),
             ("a foreign check", check("X9", "x"), Reading::Foreign),
             ("an unknown id, unopenable", unopenable("X9"), CANNOT_TELL),
         ],
@@ -518,11 +545,7 @@ async fn a_lost_code_request() {
                 Reading::Predecessor,
             ),
             ("an older document", check("N6", "d6"), behind(6)),
-            (
-                "an older request",
-                check("X9", "R"),
-                own_request(RequestState::Granted),
-            ),
+            ("an older request", check("X9", "R"), SUPERSEDED),
             (
                 "a ruled-out document",
                 check("N4", "d4"),
@@ -547,22 +570,66 @@ async fn a_lost_code_request() {
     }
 }
 
-/// The third state of a code request the ledger records.
+/// A request the seed moved to is what its witness says, until the tax service has taken a document
+/// of ours above it: then an answer that shows it is behind. A document above it that is not taken
+/// yet changes nothing.
 #[tokio::test]
 async fn a_code_request_confirmed_late() {
+    for (source, state) in [
+        (SOURCE_T112, RequestState::Granted),
+        (SOURCE_T112_CONFIRMED_LATE, RequestState::ConfirmedLate),
+    ] {
+        let l = Ledger::with_history().await;
+        let below = document(6, Some("N6"), "d6", Some("d5"));
+        let shown = check("X9", "Q");
+        l.witness(8, "Q", source).await;
+        assert_eq!(l.read(&below, &shown).await, own_request(state));
+        l.doc(Doc::new(8, "OFFLINE_LOCAL_ACK", "o8", Some("Q")).offline())
+            .await;
+        assert_eq!(l.read(&below, &shown).await, own_request(state));
+        l.doc(Doc::new(9, "SENT", "d9", Some("o8")).number("N9"))
+            .await;
+        for subject in [below, Subject::Tip, request("Q2", Some("d9"))] {
+            assert_eq!(l.read(&subject, &shown).await, SUPERSEDED, "{subject:?}");
+        }
+    }
+}
+
+/// A lost code request with a later taken document above it is no longer outstanding; it is still
+/// ours, and the answer that shows it is behind. So is one lost before the newest lost one.
+#[tokio::test]
+async fn a_lost_code_request_under_a_later_taken_document_is_superseded() {
     let l = Ledger::with_history().await;
-    l.witness(8, "Q", SOURCE_T112_CONFIRMED_LATE).await;
-    l.doc(Doc::new(8, "SENT", "d8", Some("Q")).number("N8"))
+    l.lost_request("Q", "d7", 7).await;
+    let below = document(6, Some("N6"), "d6", Some("d5"));
+    let shown = check("X9", "Q");
+    assert_eq!(
+        l.read(&below, &shown).await,
+        own_request(RequestState::Outstanding)
+    );
+    l.doc(Doc::new(8, "SENT", "d8", Some("d7")).number("N8"))
         .await;
-    l.table(
-        &document(6, Some("N6"), "d6", Some("d5")),
-        &[(
-            "the request",
-            check("X9", "Q"),
-            own_request(RequestState::ConfirmedLate),
-        )],
-    )
-    .await;
+    for subject in [&below, &Subject::Tip] {
+        assert_eq!(l.read(subject, &shown).await, SUPERSEDED, "{subject:?}");
+    }
+    l.lost_request("Q2", "d8", 8).await;
+    assert_eq!(l.read(&below, &shown).await, SUPERSEDED);
+    // Asked about itself, it is the subject.
+    assert_eq!(
+        l.read(&request("Q", Some("d7")), &shown).await,
+        Reading::This
+    );
+}
+
+/// A code request the ledger does not record is nothing of ours.
+#[tokio::test]
+async fn a_request_nobody_recorded_is_foreign() {
+    let l = Ledger::with_history().await;
+    l.lost_request("Q", "d7", 7).await;
+    assert_eq!(
+        l.read(&Subject::Tip, &check("X9", "Q2")).await,
+        Reading::Foreign
+    );
 }
 
 /// Where a request stands among the documents is what it was built on.
@@ -631,15 +698,104 @@ async fn both_shapes_of_empty_read_the_same() {
             ack: ack("", vec![]),
         }),
     ];
-    for subject in [
-        Subject::Tip,
-        document(1, Some("N1"), "d1", None),
-        document(6, Some("N6"), "d6", Some("d5")),
-        request("Q", Some("d7")),
+    for (subject, nothing_before) in [
+        (Subject::Tip, false),
+        (document(1, Some("N1"), "d1", None), true),
+        (document(6, Some("N6"), "d6", Some("d5")), false),
+        (request("Q", Some("d7")), false),
     ] {
         for shape in &shapes {
-            assert_eq!(l.read(&subject, shape).await, Reading::Empty, "{subject:?}");
+            assert_eq!(
+                l.read(&subject, shape).await,
+                empty(nothing_before),
+                "{subject:?}"
+            );
         }
+    }
+}
+
+/// "Nothing before" is what the ledger proves, and a contradiction in it is "not known".
+#[tokio::test]
+async fn empty_against_what_the_ledger_holds_before_the_subject() {
+    let nothing = raw(Ok(ack("", vec![])));
+
+    // A register that issued nothing: whatever is asked about is its first.
+    let l = Ledger::empty().await;
+    for subject in [Subject::Tip, request("Q", None)] {
+        assert_eq!(
+            l.read(&subject, &nothing).await,
+            empty(true),
+            "{subject:?}"
+        );
+    }
+
+    // An earlier document that was never issued stands before nobody.
+    let l = Ledger::empty().await;
+    l.doc(Doc::new(1, "REJECTED", "d1", None)).await;
+    l.doc(Doc::new(2, "SENDING", "d2", None)).await;
+    let second = document(2, None, "d2", None);
+    assert_eq!(l.read(&second, &nothing).await, empty(true));
+
+    // An earlier issued one contradicts "chained on nothing".
+    let l = Ledger::empty().await;
+    l.doc(Doc::new(1, "ACK", "d1", None).number("N1")).await;
+    l.doc(Doc::new(2, "SENDING", "d2", None)).await;
+    assert_eq!(l.read(&second, &nothing).await, empty(false));
+    assert_eq!(l.read(&request("Q", None), &nothing).await, empty(false));
+
+    // A tail kept behind the register's first document, ruled out: nothing was taken before it.
+    let l = Ledger::empty().await;
+    l.doc(Doc::new(1, MANUAL, "o1", None).offline().ruled_out())
+        .await;
+    l.doc(Doc::new(2, "OFFLINE_LOCAL_ACK", "o2", Some("o1")).offline())
+        .await;
+    let tail = document(2, None, "o2", Some("o1"));
+    assert_eq!(l.read(&tail, &nothing).await, empty(true));
+    // The same, but the ruled-out one is not the first.
+    let l = Ledger::empty().await;
+    l.doc(Doc::new(1, "ACK", "d1", None).number("N1")).await;
+    l.doc(Doc::new(2, MANUAL, "o2", None).offline().ruled_out())
+        .await;
+    l.doc(Doc::new(3, "OFFLINE_LOCAL_ACK", "o3", Some("o2")).offline())
+        .await;
+    let tail = document(3, None, "o3", Some("o2"));
+    assert_eq!(l.read(&tail, &nothing).await, empty(false));
+
+    // A request lost at genesis, and offline documents issued after it.
+    let l = Ledger::empty().await;
+    l.lost_request_at("Q", None, None).await;
+    l.doc(Doc::new(1, "OFFLINE_LOCAL_ACK", "o1", None).offline())
+        .await;
+    for (subject, expected) in [
+        (request("Q", None), true),
+        (Subject::Tip, true),
+        (document(1, None, "o1", None), true),
+        // Not on record, so it may have been built after `o1`.
+        (request("Q2", None), false),
+    ] {
+        assert_eq!(
+            l.read(&subject, &nothing).await,
+            empty(expected),
+            "{subject:?}"
+        );
+    }
+
+    // A request granted at genesis is the register's first element, and stands before the rest.
+    let l = Ledger::empty().await;
+    l.witness(1, "G", SOURCE_T112).await;
+    assert_eq!(l.read(&Subject::Tip, &nothing).await, empty(false));
+    l.doc(Doc::new(1, "ACK", "d1", Some("G")).number("N1"))
+        .await;
+    for (subject, expected) in [
+        (request("G", None), true),
+        (document(1, Some("N1"), "d1", Some("G")), false),
+        (Subject::Tip, false),
+    ] {
+        assert_eq!(
+            l.read(&subject, &nothing).await,
+            empty(expected),
+            "{subject:?}"
+        );
     }
 }
 
@@ -685,9 +841,12 @@ async fn an_answer_without_a_check() {
 #[tokio::test]
 async fn tie_the_subject_itself_ruled_out_or_undecided_is_the_subject() {
     let l = Ledger::with_history().await;
+    l.doc(Doc::new(8, "ABORTED", "d8", Some("d7"))).await;
     for (subject, shown) in [
         (document(4, Some("N4"), "d4", Some("d3")), check("N4", "d4")),
         (document(2, Some("N2"), "d2", Some("d1")), check("N2", "d2")),
+        // Never owed, and named by the tax service.
+        (document(8, None, "d8", Some("d7")), check("X9", "d8")),
     ] {
         assert_eq!(l.read(&subject, &shown).await, Reading::This);
     }
@@ -779,7 +938,8 @@ async fn tie_a_code_request_that_is_the_predecessor() {
     l.lost_request("Q", "d7", 7).await;
     for (state, subject, shown) in [
         (
-            "granted",
+            // Granted, and superseded: 5, 6 and 7 are taken.
+            "superseded",
             document(5, Some("N5"), "d5", Some("R")),
             check("X9", "R"),
         ),
@@ -815,40 +975,122 @@ async fn tie_ruled_out_and_undecided_before_the_place() {
     .await;
 }
 
-/// The id names one of ours and the content is another's: the id decides, as in every place that
-/// compares numbers today.
+/// The id names one of ours and the content is another's: the content decides. The id decides where
+/// the content is nothing of ours.
 #[tokio::test]
 async fn tie_the_id_of_one_and_the_content_of_another() {
     let l = Ledger::with_history().await;
+    let subject = document(6, Some("N6"), "d6", Some("d5"));
     l.table(
-        &document(6, Some("N6"), "d6", Some("d5")),
+        &subject,
         &[
             (
                 "own id, the predecessor's",
                 check("N6", "d5"),
-                Reading::This,
+                Reading::Predecessor,
             ),
             (
                 "the predecessor's id, own",
                 check("N5", "d6"),
+                Reading::This,
+            ),
+            ("own id, an older one's", check("N6", "d3"), behind(3)),
+            ("an older id, our tip's", check("N3", "d7"), later(7, true)),
+            ("an older id, a request's", check("N3", "R"), SUPERSEDED),
+        ],
+    )
+    .await;
+    l.table(
+        &subject,
+        &[
+            ("own id, unknown", check("N6", "x"), Reading::This),
+            (
+                "the predecessor's id, unknown",
+                check("N5", "x"),
                 Reading::Predecessor,
             ),
-            ("an older id, our tip's", check("N3", "d7"), behind(3)),
-            ("an older id, a request's", check("N3", "R"), behind(3)),
-            ("an older id, a foreign one", check("N3", "x"), behind(3)),
+            ("an older id, unknown", check("N3", "x"), behind(3)),
+            ("a later id, unknown", check("N7", "x"), later(7, false)),
+            (
+                "a ruled-out id, unknown",
+                check("N4", "x"),
+                Reading::OwnRuledOut { lnd: 4 },
+            ),
         ],
     )
     .await;
-    // An unknown id and the content of a NUMBERED document of ours: not that document.
+    // An unknown id and the content of a NUMBERED document of ours: that document.
     l.table(
-        &document(6, Some("N6"), "d6", Some("d5")),
+        &subject,
         &[
-            ("own content", check("X9", "d6"), Reading::Foreign),
-            ("the predecessor's", check("X9", "d5"), Reading::Foreign),
-            ("an older one's", check("X9", "d3"), Reading::Foreign),
+            ("own content", check("X9", "d6"), Reading::This),
+            ("the predecessor's", check("X9", "d5"), Reading::Predecessor),
+            ("an older one's", check("X9", "d3"), behind(3)),
+            (
+                "a ruled-out one's",
+                check("X9", "d4"),
+                Reading::OwnRuledOut { lnd: 4 },
+            ),
         ],
     )
     .await;
+}
+
+/// The seed taken over from the tax service has no reading where the chain does not stand on it, so
+/// it takes nothing from the id.
+#[tokio::test]
+async fn tie_the_id_of_one_and_the_content_of_a_seed_taken_over() {
+    let l = Ledger::with_history().await;
+    l.witness(8, "taken over", SOURCE_ADOPTED).await;
+    l.doc(Doc::new(8, "SENT", "d8", Some("taken over")).number("N8"))
+        .await;
+    let shown = check("N3", "taken over");
+    for (subject, expected) in [
+        (document(6, Some("N6"), "d6", Some("d5")), behind(3)),
+        (Subject::Tip, behind(3)),
+        (
+            document(8, Some("N8"), "d8", Some("taken over")),
+            Reading::Predecessor,
+        ),
+    ] {
+        assert_eq!(l.read(&subject, &shown).await, expected, "{subject:?}");
+    }
+}
+
+/// What the reading leaves out: the id and the content named different things.
+#[tokio::test]
+async fn a_disagreement_of_the_id_and_the_content() {
+    use DisagreementKind::*;
+    let l = Ledger::with_history().await;
+    l.doc(Doc::new(8, "SENDING", "d8", Some("d7"))).await;
+    let mut conn = l.pool.acquire().await.unwrap();
+    let of = |lnd| Some(ByContent::Document { lnd });
+    for (id, name, expected) in [
+        ("N3", "d7", Some((Some(3), of(7), IdOursContentOther))),
+        ("N3", "d8", Some((Some(3), of(8), IdOursContentOther))),
+        (
+            "N3",
+            "R",
+            Some((Some(3), Some(ByContent::Request), IdOursContentOther)),
+        ),
+        ("N3", "x", Some((Some(3), None, IdOursContentUnknown))),
+        ("X9", "d3", Some((None, of(3), IdUnknownContentOurs))),
+        ("N3", "d3", None),
+        ("X9", "d8", None),
+        ("X9", "R", None),
+        ("X9", "x", None),
+        ("", "d3", None),
+    ] {
+        let raw = check(id, name);
+        for subject in [Subject::Tip, document(6, Some("N6"), "d6", Some("d5"))] {
+            let ours = gather(&mut conn, FN, &subject, &raw).await.unwrap();
+            assert_eq!(
+                disagreement(&raw, &ours).map(|d| (d.by_number, d.by_content, d.kind)),
+                expected,
+                "{id} over {name}, {subject:?}"
+            );
+        }
+    }
 }
 
 /// The tip after a granted code request: both the request and the newest number are the tip, and the
@@ -868,6 +1110,17 @@ async fn tie_the_tip_under_a_granted_code_request() {
                 Reading::This,
             ),
             ("an older number", check("N6", "d6"), behind(6)),
+            ("the newest number, an older", check("N7", "d6"), behind(6)),
+            (
+                "an unknown id, the newest",
+                check("X9", "d7"),
+                Reading::This,
+            ),
+            (
+                "the newest number, unknown",
+                check("N7", "x"),
+                Reading::This,
+            ),
             // Unopenable, so not the request by content, and not a number of ours.
             ("an unknown id, unopenable", unopenable("X9"), CANNOT_TELL),
         ],
@@ -877,40 +1130,144 @@ async fn tie_the_tip_under_a_granted_code_request() {
 
 // ─── What no variant names (stated, not hidden) ───
 
-/// Three things of ours have no variant and are foreign, as today: a document never owed to the tax
-/// service, a seed taken over from it that is not the predecessor, and a lost code request that
-/// stopped being outstanding because a later document was accepted.
+/// Two things of ours have no variant and are foreign, as today: a seed taken over from the tax
+/// service that is not the predecessor, and a lost code request settled as "not processed" with
+/// nothing taken above it.
 #[tokio::test]
 async fn what_has_no_variant_is_foreign() {
+    let below = document(6, Some("N6"), "d6", Some("d5"));
+    for source in [SOURCE_ADOPTED, SOURCE_MAC_RESEED] {
+        let l = Ledger::with_history().await;
+        l.witness(9, "taken over", source).await;
+        l.doc(Doc::new(9, "SENT", "d9", Some("taken over")).number("N9"))
+            .await;
+        let shown = check("X9", "taken over");
+        assert_eq!(l.read(&below, &shown).await, Reading::Foreign);
+        // As the predecessor, the seed taken over is what it is.
+        let on_it = document(9, Some("N9"), "d9", Some("taken over"));
+        assert_eq!(l.read(&on_it, &shown).await, Reading::Predecessor);
+    }
+
     let l = Ledger::with_history().await;
-    l.doc(Doc::new(8, "CANCELLED", "o8", Some("d7")).offline())
-        .await;
-    l.witness(9, "taken over", SOURCE_ADOPTED).await;
-    l.doc(Doc::new(9, "SENT", "d9", Some("taken over")).number("N9"))
-        .await;
     l.lost_request("Q", "d7", 7).await;
-    l.table(
-        &document(6, Some("N6"), "d6", Some("d5")),
-        &[
-            ("never owed", check("X9", "o8"), Reading::Foreign),
-            (
-                "a seed taken over",
-                check("X9", "taken over"),
-                Reading::Foreign,
-            ),
-            ("no longer outstanding", check("X9", "Q"), Reading::Foreign),
-        ],
-    )
-    .await;
-    // As the predecessor, the seed taken over is what it is.
-    assert_eq!(
-        l.read(
-            &document(9, Some("N9"), "d9", Some("taken over")),
-            &check("X9", "taken over")
-        )
-        .await,
-        Reading::Predecessor
-    );
+    l.not_processed("Q").await;
+    assert_eq!(l.read(&below, &check("X9", "Q")).await, Reading::Foreign);
+}
+
+/// A document of ours the ledger says was never owed to the tax service, and the tax service shows
+/// it: said, under whatever id, below and above the subject. Never an ordinary foreign check.
+#[tokio::test]
+async fn a_never_owed_document_the_tax_service_shows() {
+    for state in ["ABORTED", "CANCELLED", "REJECTED"] {
+        let l = Ledger::with_history().await;
+        l.doc(Doc::new(8, state, "d8", Some("d7"))).await;
+        l.doc(Doc::new(9, "SENT", "d9", Some("d7")).number("N9"))
+            .await;
+        for subject in [
+            document(6, Some("N6"), "d6", Some("d5")),
+            document(9, Some("N9"), "d9", Some("d7")),
+            request("Q", Some("d7")),
+            Subject::Tip,
+        ] {
+            for id in ["X9", "", "N3"] {
+                assert_eq!(
+                    l.read(&subject, &check(id, "d8")).await,
+                    Reading::OwnNeverOwed { lnd: 8 },
+                    "{state}, id {id:?}, {subject:?}"
+                );
+            }
+        }
+    }
+}
+
+// ─── The question ───
+
+/// `ask` keeps what each shape of the answer has: the code of a refusal, the content of every check.
+#[tokio::test]
+async fn ask_keeps_the_code_and_the_content() {
+    let server = |code| DpsError::Server {
+        code,
+        message: "text".into(),
+    };
+    let shown = |id: &str, content| Raw::Check {
+        id: id.into(),
+        content,
+    };
+    let opened = |name| Content::Opened {
+        unsigned_xml_sha256: h(name),
+    };
+    let rows = [
+        (Err(DpsError::Transport("down".into())), Raw::NoAnswer),
+        // Our own side: nothing was asked.
+        (Err(DpsError::Internal("bug".into())), Raw::NoAnswer),
+        (Err(DpsError::QueryNotSupported("query")), Raw::NoAnswer),
+        (
+            Err(DpsError::RemoteStatus {
+                code: "PermissionDenied".into(),
+                message: "the server in front".into(),
+                digest: GrpcStatusDigest::from_transport_digest([0xAB; 32]),
+            }),
+            Raw::SaysNothing(Why::CallStatus),
+        ),
+        (Err(server(-3)), Raw::SaysNothing(Why::Code(-3))),
+        (
+            Err(DpsError::Indeterminate {
+                code: -4,
+                message: "unknown".into(),
+                digest: DecodedResponseDigest::from_transport_digest([0xAB; 32]),
+            }),
+            Raw::SaysNothing(Why::Code(-4)),
+        ),
+        (
+            Err(DpsError::Decode("garbage".into())),
+            Raw::SaysNothing(Why::Undecodable),
+        ),
+        (Err(server(-2)), Raw::Refused { code: Some(-2) }),
+        (
+            Err(DpsError::Authorization {
+                code: -13,
+                kind: AuthorizationKind::FiscalNumberNotRegistered,
+                message: "text".into(),
+            }),
+            Raw::Refused { code: Some(-13) },
+        ),
+        // "No document of this register", in both shapes.
+        (Ok(ack("", vec![])), Raw::Empty),
+        (Err(DpsError::NotFound), Raw::Empty),
+        (
+            Ok(ack("N1", attached(b"d1"))),
+            shown("N1", opened("d1")),
+        ),
+        // The tax service holds SOMETHING: not empty.
+        (Ok(ack("", attached(b"d1"))), shown("", opened("d1"))),
+        (Ok(ack("", vec![0xFF; 80])), shown("", Content::Unopenable)),
+        (Ok(ack("N1", vec![])), shown("N1", Content::Unopenable)),
+        (
+            Ok(ack("N1", vec![0xFF; 80])),
+            shown("N1", Content::Unopenable),
+        ),
+        // A check whose content was thrown away before it got here: still its id's.
+        (
+            Err(DpsError::ServerFiscalIdMismatch {
+                expected_id: "N1".into(),
+                actual_id: "N2".into(),
+            }),
+            shown("N2", Content::Unopenable),
+        ),
+    ];
+    let asked = Arc::new(AtomicUsize::new(0));
+    let tax = ScriptedDps::new(Arc::new(AtomicUsize::new(0)), asked.clone());
+    let fn_sign = CheckSignBlob(vec![0xAB, 0xCD]);
+    for (n, (answer, expected)) in rows.into_iter().enumerate() {
+        let what = format!("{answer:?}");
+        tax.push_last(answer);
+        assert_eq!(ask(&tax, &fn_sign).await, expected, "{what}");
+        assert_eq!(asked.load(Ordering::SeqCst), n + 1, "one call: {what}");
+    }
+    assert!(tax
+        .calls()
+        .iter()
+        .all(|c| matches!(c, DpsCall::LastChk(blob) if blob.0 == fn_sign.0)));
 }
 
 // ─── Agreement with today's shared verdicts ───
@@ -965,9 +1322,7 @@ async fn the_tip_reads_as_tip_consistency_does() {
                     Reading::Foreign
                         | Reading::OwnUndecided { .. }
                         | Reading::OwnRuledOut { .. }
-                        | Reading::OwnRequest {
-                            state: RequestState::Granted
-                        }
+                        | SUPERSEDED
                         | CANNOT_TELL
                 ),
             ),
@@ -992,7 +1347,7 @@ async fn a_held_document_reads_as_the_held_resolver_decides() {
         ("N4", bytes("d4"), Reading::OwnRuledOut { lnd: 4 }),
         ("X9", bytes("x"), Reading::Foreign),
         ("X9", vec![0xFF; 80], CANNOT_TELL),
-        ("", vec![], Reading::Empty),
+        ("", vec![], empty(false)),
     ] {
         let probe = probe_of("", id, data_sign);
         let reading = l.read(&subject, &Raw::from_probe(&probe)).await;
@@ -1006,7 +1361,7 @@ async fn a_held_document_reads_as_the_held_resolver_decides() {
                 Reading::Foreign | Reading::OwnBehind { .. } | Reading::OwnRuledOut { .. }
             ),
             Decision::Keep(KeepReason::Unreadable { .. }) => reading == CANNOT_TELL,
-            Decision::Keep(KeepReason::NoChecks) => reading == Reading::Empty,
+            Decision::Keep(KeepReason::NoChecks) => reading == empty(false),
             Decision::Keep(_) => false,
         };
         assert!(agree, "{probe:?}: today {today:?}, read {reading:?}");

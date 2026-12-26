@@ -551,6 +551,32 @@ pub async fn outstanding_ambiguity_on(
     Ok(Some(ambiguity))
 }
 
+/// The code request of the register with THIS content whose answer was lost, settled since or not:
+/// its newest `OFFLINE_CODES_REQUEST_AMBIGUOUS` row. Whether it still waits is
+/// [`outstanding_ambiguity`]'s to say. Read-only (`services::reconciliation::tax_answer`).
+pub async fn lost_request_on(
+    conn: &mut sqlx::SqliteConnection,
+    fiscal_number: &str,
+    request_sha256: &[u8; 32],
+) -> sqlx::Result<Option<Ambiguity>> {
+    // ordering-justified: `audit_id` is `audit_log`'s INTEGER PRIMARY KEY AUTOINCREMENT, as in
+    // [`outstanding_ambiguity_on`].
+    let newest: Option<(String, i64)> = sqlx::query_as(
+        "SELECT event_payload_json, \
+                CAST((julianday('now') - julianday(created_at)) * 86400 AS INTEGER) \
+         FROM audit_log \
+         WHERE entity_type = 'node_state' AND entity_id = ? AND event_type = ? \
+           AND json_extract(event_payload_json, '$.request_sha256') = ? \
+         ORDER BY audit_id DESC LIMIT 1",
+    )
+    .bind(fiscal_number)
+    .bind(EVENT_CODES_REQUEST_AMBIGUOUS)
+    .bind(hex_of(request_sha256))
+    .fetch_optional(conn)
+    .await?;
+    Ok(newest.and_then(|(payload, age_secs)| ambiguity_of(&payload, age_secs)))
+}
+
 /// A code request whose process died inside the call is the same thing as one whose answer was lost
 /// (bd `PRRO_GATE-ch3j`): every intent of the register with no later outcome row of the SAME request
 /// (`request_sha256`; another request's outcome says nothing about it) gets the
