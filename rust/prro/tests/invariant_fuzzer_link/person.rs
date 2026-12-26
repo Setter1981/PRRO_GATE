@@ -1282,6 +1282,7 @@ impl Case {
 
     /// Is there nothing the product refuses the truthful `ruling` over `hold` for, the link up?
     /// "Accepted": the server's latest check is the document. "Not accepted": not the session's END,
+    /// not the opening of a shift that was closed offline as well (`HeldShiftRefused::NotAtTheEdge`),
     /// and no resend that may be on its way.
     async fn nothing_stands_against(&self, reg: usize, ruling: Ruling, hold: &Hold) -> bool {
         if ruling == Ruling::Accepted {
@@ -1289,7 +1290,18 @@ impl Case {
             let latest = peer.latest_check().map(|c| c.id);
             return latest.is_some() && latest == self.number_at_the_server(reg, &hold.document_id);
         }
+        let closed_offline: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM fiscal_documents o \
+                            JOIN fiscal_documents z ON z.shift_id = o.shift_id \
+                            WHERE lower(hex(o.document_id)) = ? AND o.doc_type = 'SHIFT_OPEN' \
+                              AND z.doc_type = 'Z_REPORT' AND z.state = 'OFFLINE_LOCAL_ACK')",
+        )
+        .bind(&hold.document_id)
+        .fetch_one(self.lane.db())
+        .await
+        .unwrap();
         hold.doc_type != "OFFLINE_SESSION_END"
+            && !closed_offline
             && !self.a_resend_may_be_on_its_way(&hold.document_id).await
     }
 
@@ -1308,9 +1320,9 @@ impl Case {
     ) {
         let what = |why: &str| {
             format!(
-                "{} ({press:?}) on r{reg} over {hold:?}, the link up at the press: {up}: {why}: {}",
+                "{why}: {} — {} ({press:?}) on r{reg} over {hold:?}, the link up at the press: {up}",
+                self.person.last_report,
                 ruling.name(),
-                self.person.last_report
             )
         };
         if said == Some(Said::Done) && !(up && truthful) {

@@ -1330,9 +1330,17 @@ async fn ask_through(scene: Scene, caller: &'static str, fault: FaultKind) -> La
             let probe = read_fault::callers()
                 .find(|c| c.starts_with("held probe"))
                 .unwrap();
-            link.break_answer_to(probe, FaultKind::Lag(1));
+            // The answer to the probe is late round after round, until the resend's window has passed
+            // and the copy is refused.
             link.break_answer_to(caller, fault);
-            lane.ticks(8).await;
+            for _ in 0..8 {
+                match link.answers_kept() {
+                    0 => break,
+                    1 => link.break_answer_to(probe, FaultKind::Lag(1)),
+                    _ => {} // the probe was not asked in the last round
+                }
+                lane.ticks(1).await;
+            }
         }
         Scene::HeldByTheDrainRetried => {
             link.break_answer_to(caller, fault);

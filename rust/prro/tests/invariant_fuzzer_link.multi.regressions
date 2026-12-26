@@ -15,3 +15,4 @@ cc 77e11bb984ff9baab9f98a5971211f9e9c776372867fc62fc039c74b33eeb4d8 # 2400 cases
 cc 6acda9cfedeab399013fe64aae0a6dd80b847c19991dca238e99e70a2e72e404 # 2400 cases on 52300e6a
 cc 4d4290acf9eb3f06e554ec3eb89732543c09023d3ac72a07f4a2d23204567a3c # 1024 cases on b88ef7dc: P12, the sale before a document wrongly ruled out
 cc c84a0de8936d8be86e23752a8b681aa5276b577a10ae191c1661b62ff4c590b2 # 1024 cases on ffa36242: CODES-5 after a codes request that never left
+cc 003fc28ee9480951f3fab21fa9465fedcf99aef4ef8b26ae79bf60c0b62b59b7 # a run on 75452560: a truthful "not accepted" over an offline SHIFT_OPEN
