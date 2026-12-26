@@ -495,6 +495,60 @@ async fn an_untrue_not_accepted_ruling_is_refused() {
     }
 }
 
+/// The tax service's latest check is a LATER document of ours (`offline-sell-3`), not the held one
+/// (`offline-sell-2`). Signed on top of the held one, it proves the tax service holds that too: "not
+/// accepted" is refused and the ledger stays. Its number is the later document's — not told as the
+/// held one's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_not_accepted_ruling_under_a_later_document_on_top_of_it_is_refused() {
+    let refusal = (65, HELD_THERE, "пізніший документ каси");
+    for ruling in OFFLINE {
+        for by in [By::CommandLine, By::Page] {
+            let (g, held) = held_for(ruling, false).await;
+            let pool = g.app.db();
+            let later = stored_signed(pool, "offline-sell-3").await;
+            g.tax.show_content_as_latest("DPS-LATER", &later);
+            assert_ruling_refused(&g, (by, ruling, ""), refusal, Some(HELD_THERE)).await;
+            assert_eq!(doc_state(pool, held).await, "SENDING");
+            let (_, said) = rule_by(&g, by, ruling, "").await;
+            assert!(!said.contains("DPS-LATER"), "{said}");
+            assert!(audit_rows(pool, UNPROVEN).await.is_empty());
+        }
+    }
+}
+
+/// The same later document, chained past the held one (CRAFTED: its link moved to the document
+/// before the held one): it says nothing of the held one — the ruling goes through unproven, one
+/// Warning row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_not_accepted_ruling_under_a_later_document_chained_past_it_goes_through() {
+    for ruling in OFFLINE {
+        let (g, held) = held_for(ruling, false).await;
+        let pool = g.app.db();
+        let later = stored_signed(pool, "offline-sell-3").await;
+        sqlx::query(
+            "UPDATE fiscal_documents SET previous_hash = \
+                 (SELECT h.previous_hash FROM fiscal_documents h \
+                    JOIN ingress_inbox i ON i.request_id = h.request_id \
+                   WHERE i.idempotency_key = ? AND h.fiscal_number = ?) \
+              WHERE fiscal_number = ? AND request_id = \
+                 (SELECT request_id FROM ingress_inbox WHERE idempotency_key = 'offline-sell-3')",
+        )
+        .bind(held)
+        .bind(FN)
+        .bind(FN)
+        .execute(pool)
+        .await
+        .unwrap();
+        g.tax.show_content_as_latest("DPS-LATER", &later);
+        let (code, said) = rule_by(&g, By::CommandLine, ruling, "").await;
+        assert_eq!(code, 0, "{ruling}: {said}");
+        assert_ne!(doc_state(pool, held).await, "SENDING", "{ruling}");
+        assert_eq!(audit_rows(pool, UNPROVEN).await.len(), 1, "{ruling}");
+        assert!(audit_rows(pool, HELD_THERE).await.is_empty(), "{ruling}");
+    }
+}
+
 /// The tax service's answer is behind (an older document of ours; "no document" of a register with
 /// a history, in either shape): "not accepted" is refused "later"; "accepted" is not confirmed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

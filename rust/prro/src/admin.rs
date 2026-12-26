@@ -493,13 +493,24 @@ pub enum AdminError {
     /// one Warning `NOT_ACCEPTED_BUT_TAX_SERVICE_HOLDS_IT` row (exit 65, as `AcceptedNotConfirmed`).
     #[error(
         "admin: resolve-operator-pending for fiscal_number {fiscal_number:?} refused \
-         (NOT_ACCEPTED_BUT_TAX_SERVICE_HOLDS_IT): the tax service holds this document, its number \
-         is {} — rule it accepted with that number (nothing was mutated)",
-        .number.as_deref().unwrap_or("not named")
+         (NOT_ACCEPTED_BUT_TAX_SERVICE_HOLDS_IT): the tax service holds this document{} \
+         (nothing was mutated)",
+        match .later {
+            Some(later) => format!(
+                ": its latest check is the register's later document {later}, signed on top of this \
+                 one; the answer does not show this document's own number — call support"
+            ),
+            None => format!(
+                ", its number is {} — rule it accepted with that number",
+                .number.as_deref().unwrap_or("not named")
+            ),
+        }
     )]
     NotAcceptedButHeld {
         fiscal_number: String,
         number: Option<String>,
+        /// The `lnd` of the register's later document the tax service named instead of this one.
+        later: Option<i64>,
     },
 
     /// `resume-delivery`: a precondition failed

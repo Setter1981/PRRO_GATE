@@ -8,6 +8,7 @@
 //! |---|---|---|
 //! | our document's content under the typed number | [`Verdict::MayRule`] | — |
 //! | our document | [`Verdict::NotConfirmed`], its number shown | [`Verdict::TaxServiceHoldsIt`] |
+//! | our later document, signed on top of it ([`chains_through`]) | `NotConfirmed` | `TaxServiceHoldsIt` |
 //! | what stands before it | `NotConfirmed` | `MayRule`: the ruling is true |
 //! | behind | `NotConfirmed` | [`Verdict::AnswerBehind`] |
 //! | anything else it names | `NotConfirmed` | `MayRule`, one Warning [`UNPROVEN_EVENT`] row |
@@ -78,9 +79,12 @@ pub enum Verdict {
         shown: Option<String>,
         reading: Reading,
     },
-    /// `number` — the number it holds the document under, when it named one.
+    /// `number` — the number it holds the document under, when it named one. `later` — its latest
+    /// check is not the document but the register's later one with this `lnd`, chained through it:
+    /// then the number shown is the later one's, and `number` is `None`.
     TaxServiceHoldsIt {
         number: Option<String>,
+        later: Option<i64>,
     },
     AnswerBehind {
         shown: Option<String>,
@@ -148,7 +152,21 @@ pub async fn ask(
             let reading = by_the_content(shows, told.reading);
             (reading, judge_accepted(typed, shows, reading, &asked))
         }
-        None => (told.reading, judge_not_accepted(told.reading, &asked)),
+        None => {
+            let judged = match told.reading {
+                Reading::OwnLater { lnd, .. }
+                    if chains_through(pool, fiscal_number, lnd, held.lnd).await? =>
+                {
+                    let holds = Verdict::TaxServiceHoldsIt {
+                        number: None,
+                        later: Some(lnd),
+                    };
+                    (holds, Some(TAX_SERVICE_HOLDS_IT_EVENT))
+                }
+                reading => judge_not_accepted(reading, &asked),
+            };
+            (told.reading, judged)
+        }
     };
     if let Some(event) = event {
         let reservation_hex = hex_lower(&held.reservation_id);
@@ -179,6 +197,44 @@ pub async fn ask(
         .await?;
     }
     Ok(verdict)
+}
+
+/// Is the document `later` signed on top of the document `held` — does the ledger's `previous_hash`,
+/// followed from `later` back, reach it? The tax service checks the chain of what it takes, so when
+/// it holds the one it holds the other. One pass over the documents between them, newest first: a
+/// chain goes only back, so it is bounded by them. A chain that passes through something that is not a
+/// document (a code request) is not followed: the ledger does not record what that was built on.
+async fn chains_through(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    later: i64,
+    held: i64,
+) -> sqlx::Result<bool> {
+    // ordering-justified: `ux_fd_fn_lnd(fiscal_number, lnd)` is UNIQUE and this query is scoped to
+    // one fiscal number, so `lnd` alone is a total order.
+    let links: Vec<(i64, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT lnd, unsigned_xml_sha256, previous_hash FROM fiscal_documents \
+          WHERE fiscal_number = ? AND lnd BETWEEN ? AND ? AND unsigned_xml_sha256 IS NOT NULL \
+          ORDER BY lnd DESC",
+    )
+    .bind(fiscal_number)
+    .bind(held)
+    .bind(later)
+    .fetch_all(pool)
+    .await?;
+    let mut links = links.into_iter();
+    let Some((_, _, mut wanted)) = links.next().filter(|(lnd, _, _)| *lnd == later) else {
+        return Ok(false);
+    };
+    for (lnd, own, previous) in links {
+        if wanted.as_ref() == Some(&own) {
+            if lnd == held {
+                return Ok(true);
+            }
+            wanted = previous;
+        }
+    }
+    Ok(false)
 }
 
 /// What the check that came back carries, against the held document.
@@ -248,7 +304,10 @@ fn judge_not_accepted(reading: Reading, asked: &Asked) -> (Verdict, Option<&'sta
     }
     match reading {
         Reading::This => (
-            Verdict::TaxServiceHoldsIt { number: shown },
+            Verdict::TaxServiceHoldsIt {
+                number: shown,
+                later: None,
+            },
             Some(TAX_SERVICE_HOLDS_IT_EVENT),
         ),
         Reading::Predecessor

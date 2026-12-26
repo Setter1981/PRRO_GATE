@@ -185,7 +185,9 @@ the tax service's cabinet under a fiscal number).
    that cannot be opened confirms nothing, whatever its number: exit 75,
    `ACCEPTED_CHECK_UNAVAILABLE`. A "not accepted" of a
    document the tax service holds is refused — exit 65, `NOT_ACCEPTED_BUT_TAX_SERVICE_HOLDS_IT`, its
-   number named: rule `accepted` with it. If its answer is behind — exit 75, `RULING_ANSWER_BEHIND`;
+   number named: rule `accepted` with it. The same refusal when its latest document is a LATER one of
+   the register signed on top of the held one: it holds the held one too, but its number is not shown,
+   and `accepted` cannot be confirmed either — call support. If its answer is behind — exit 75, `RULING_ANSWER_BEHIND`;
    if it cannot be asked, or its answer says nothing — exit 75, `ACCEPTED_CHECK_UNAVAILABLE` /
    `RULING_CHECK_UNAVAILABLE`: nothing written, rule again later. Any other answer proves nothing:
    a "not accepted" is then stored, with one WARNING `NOT_ACCEPTED_RULING_UNPROVEN` row that says
