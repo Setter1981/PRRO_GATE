@@ -2140,13 +2140,21 @@ fn payment_form(p: &CanonicalPayment) -> Result<(i64, Option<bool>), ConvertErro
 /// the legs stays far inside `i64`.  Above it → `ValueOverflow` (`VALUE_OVERFLOW`, 422).
 const MAX_PAYMENT_LEG_KOP: u64 = 9_999_999_999;
 
-async fn convert_payment(
+/// May this payment be made with the register's payment form it names? THE answer for every command
+/// that takes a payment — a sale's and a return's legs ([`convert_payment`]) and the cash advance's
+/// card leg: the amount is within [`MAX_PAYMENT_LEG_KOP`], the register has the form and it is
+/// active, its class is the one the payment's type means, and a bank terminal's slip is only on a
+/// non-cash form and names that form.  `Ok` — the form's row; whether it is cash is `row.iscash`.
+///
+/// What depends on the register's settings (active, the class under a slip) judges a NEW request
+/// only ([`refuse_unless_recorded`]).
+async fn payment_form_for(
     p: &CanonicalPayment,
     cmd: &CanonicalCommand,
     fiscal_number: &str,
     main_pool: &SqlitePool,
     secure_pool: &SqlitePool,
-) -> Result<CheckPaymentOut, ConvertError> {
+) -> Result<payment_methods::PaymentMethod, ConvertError> {
     if p.amount_kopecks > MAX_PAYMENT_LEG_KOP {
         return Err(ConvertError::ValueOverflow {
             value: p.amount_kopecks,
@@ -2178,6 +2186,34 @@ async fn convert_payment(
         }
     }
     // From here on the FORM's own class decides — a payment named by number has no other.
+    if let Some(slip) = &p.acquirer_slip {
+        if row.iscash {
+            // The form's class is a setting (forms from 5 on can change theirs).
+            let refusal = ConvertError::AcquirerSlipOnCashPayment {
+                fiscal_number: fiscal_number.to_string(),
+                pay_index,
+            };
+            refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
+        }
+        if i64::from(slip.payment_form_index) != pay_index {
+            return Err(ConvertError::AcquirerSlipFormMismatch {
+                fiscal_number: fiscal_number.to_string(),
+                pay_index,
+                slip_payment_form_index: slip.payment_form_index,
+            });
+        }
+    }
+    Ok(row)
+}
+
+async fn convert_payment(
+    p: &CanonicalPayment,
+    cmd: &CanonicalCommand,
+    fiscal_number: &str,
+    main_pool: &SqlitePool,
+    secure_pool: &SqlitePool,
+) -> Result<CheckPaymentOut, ConvertError> {
+    let row = payment_form_for(p, cmd, fiscal_number, main_pool, secure_pool).await?;
     let kind_is_cash = row.iscash;
     let mut out = CheckPaymentOut {
         name: row.name,
@@ -2209,21 +2245,6 @@ async fn convert_payment(
     // The two `*_signature_placeholder` flags are print-slip layout hints
     // with no place in a fiscal document — not carried, as on the EPZ path.
     if let Some(slip) = &p.acquirer_slip {
-        if kind_is_cash {
-            // The form's class is a setting (forms from 5 on can change theirs).
-            let refusal = ConvertError::AcquirerSlipOnCashPayment {
-                fiscal_number: fiscal_number.to_string(),
-                pay_index,
-            };
-            refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
-        }
-        if i64::from(slip.payment_form_index) != pay_index {
-            return Err(ConvertError::AcquirerSlipFormMismatch {
-                fiscal_number: fiscal_number.to_string(),
-                pay_index,
-                slip_payment_form_index: slip.payment_form_index,
-            });
-        }
         let present = |value: &str| (!value.is_empty()).then(|| value.to_string());
         out.pa = present(&slip.merchant_id);
         out.pb = present(&slip.terminal_id);
@@ -2647,6 +2668,10 @@ pub async fn convert_to_signer_payload(
                     payment_form_index: slip.payment_form_index,
                 });
             }
+            // The register's form by which the card is charged: what a sale's payment by it is
+            // asked. Its name goes into the document (INV-6: the full card requisites, not a
+            // summary).
+            let pm = payment_form_for(leg, cmd, fiscal_number, main_pool, secure_pool).await?;
             let sum_kop = to_i64(leg.amount_kopecks, "epz.amount_kopecks")?;
 
             // ── INV-21 guard-3c — EPZ over cash-on-hand is refused ──
@@ -2666,16 +2691,6 @@ pub async fn convert_to_signer_payload(
                     refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
                 }
             }
-
-            // Resolve the card payment-form display name from `payment_methods`
-            // (INV-6: carry the full card requisites, not a summary).
-            let pay_index = slip.payment_form_index as i64;
-            let pm = payment_methods::find(secure_pool, fiscal_number, pay_index)
-                .await?
-                .ok_or_else(|| ConvertError::MissingPaymentMethod {
-                    fiscal_number: fiscal_number.to_string(),
-                    pay_index,
-                })?;
 
             #[derive(serde::Serialize)]
             struct EpzOut {
@@ -2705,7 +2720,7 @@ pub async fn convert_to_signer_payload(
                 name:
                     "ОПЕРАЦІЯ З ВИДАЧІ ГОТІВКОВИХ КОШТІВ ДЕРЖАТЕЛЮ ЕЛЕКТРОННОГО ПЛАТІЖНОГО ЗАСОБУ"
                         .to_string(),
-                paymentid: pay_index,
+                paymentid: pm.pay_index,
                 pay_name: pm.name,
                 // WebCheck EPZ `<L>`/`<M>` slip attrs (ClassFiscal.cs:1395-1396):
                 //   PA=acquirer, PB=terminal, PC=op-type, PD=masked PAN,

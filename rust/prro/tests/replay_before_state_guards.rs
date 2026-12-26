@@ -593,7 +593,6 @@ async fn answer(r: &Router, cmd: &Value) -> (u16, String) {
 
 /// A payment form that takes no sale by card takes no cash advance by card either: a removed form
 /// (5) and a cash one (6). The same leg — the form, the sum, the terminal's slip — in both.
-#[ignore = "a cash advance is issued on a removed payment form and on a cash one (dupmap2 F10)"]
 #[tokio::test]
 async fn a_cash_advance_is_refused_on_a_form_that_refuses_a_sale() {
     let s = stand_with(false).await;
@@ -631,6 +630,55 @@ async fn a_cash_advance_is_refused_on_a_form_that_refuses_a_sale() {
         docs_of(s.db(), "CASH_ADVANCE_EPZ").await
     );
     assert_clean(&s).await;
+}
+
+/// A cash advance on the register's own card form (5) is issued under that form's name; what
+/// contradicts itself or is above the largest single payment is refused as in a sale; and the
+/// retry of the issued one is answered with the document after the form was removed.
+#[tokio::test]
+async fn a_cash_advance_is_judged_by_its_payment_form_as_a_sale_is() {
+    let (s, r) = opened(50_000).await;
+    add_form(&s, 5, "Термінал 2", false).await;
+    let by = |idem: &str, leg: Value| {
+        let mut advance = cash_advance(idem, 10_000);
+        advance["payload"]["payments"] = json!([leg]);
+        advance
+    };
+    let leg = |index: u8, kop: u64, slip_of: u8| {
+        let mut leg = form(index, kop);
+        leg["acquirer_slip"] = slip(slip_of);
+        leg
+    };
+
+    let cmd = by("issued", leg(5, 10_000, 5));
+    let first = post_ok(&r, &cmd).await;
+    let payload: String = sqlx::query_scalar(
+        "SELECT payload_json FROM fiscal_documents WHERE doc_type = 'CASH_ADVANCE_EPZ'",
+    )
+    .fetch_one(s.db())
+    .await
+    .unwrap();
+    let payload: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(
+        (&payload["paymentid"], &payload["pay_name"]),
+        (&json!(5), &json!("Термінал 2")),
+        "{payload}"
+    );
+
+    for (idem, leg, code) in [
+        ("other-form", leg(5, 10_000, 2), "ACQUIRER_SLIP_FORM_MISMATCH"),
+        ("no-form", leg(9, 10_000, 9), "MISSING_PAYMENT_METHOD"),
+        ("too-much", leg(5, 10_000_000_000, 5), "VALUE_OVERFLOW"),
+    ] {
+        answered_with(&s, &r, &by(idem, leg.clone()), 422, code).await;
+        answered_with(&s, &r, &sale(idem, 10_000, 1, leg), 422, code).await;
+    }
+
+    close_shift(&r).await;
+    remove_payment_method(s.db(), s.app.db_secure(), &rest_registers(), FN, 5)
+        .await
+        .expect("the form is removed");
+    answered_as_before(&s, &r, &cmd, &first).await;
 }
 
 /// A shift is opened between the look of a tax rate's change ("is the shift closed?") and its
