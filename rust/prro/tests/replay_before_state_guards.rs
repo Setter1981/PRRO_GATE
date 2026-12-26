@@ -23,8 +23,9 @@ use axum::Router;
 use chrono::Utc;
 use console_stand::*;
 use prro::admin_w4_z0::{
-    add_driver_mapping, add_payment_method, add_tax_group, remove_payment_method, remove_tax_group,
-    update_payment_method, update_tax_rate, AddTaxGroupArgs,
+    add_driver_mapping, add_payment_method, add_tax_group, remove_driver_mapping,
+    remove_payment_method, remove_tax_group, update_payment_method, update_tax_rate,
+    AddTaxGroupArgs,
 };
 use prro::db::models::enums::Protocol;
 use prro::db::models::ids::DriverId;
@@ -469,8 +470,8 @@ async fn set_form_class(s: &Stand, index: i64, cash: bool) {
 }
 
 /// The register's settings gain a forbidden group (`ДБ`) under the number the point of sale sent
-/// for an issued sale (its own number, mapped to group 1 then): the retry is answered with the
-/// sale, a new sale is refused.
+/// for an issued sale (its own number, mapped to group 1 then, not mapped now): the retry is
+/// answered with the sale, a new sale is refused.
 #[tokio::test]
 async fn the_retry_of_a_sale_is_answered_after_its_group_number_became_forbidden() {
     let s = stand_with(false).await;
@@ -501,6 +502,10 @@ async fn the_retry_of_a_sale_is_answered_after_its_group_number_became_forbidden
     )
     .await
     .expect("ДБ under number 12");
+    // While the number is mapped to group 1 it is group 1, whatever the table has under it.
+    remove_driver_mapping(s.db(), s.app.db_secure(), DRIVER, 12)
+        .await
+        .expect("the point of sale's number 12 is group 12");
 
     answered_with(
         &s,
