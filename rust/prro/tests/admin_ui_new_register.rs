@@ -1907,6 +1907,44 @@ async fn review_for(s: &Stand, mode: &str, fiscal_number: &str) -> (String, Resp
     (d, review)
 }
 
+/// The review shows the gateway's own offline-code numbers (the stand's config: 77 free, 500 at
+/// a time), not zeros. Left as they are the register follows the gateway (`0`); another number is
+/// its own.
+#[tokio::test]
+async fn the_review_shows_the_gateways_code_numbers_and_stores_only_other_ones() {
+    let s = stand(CommandUrl::Stub).await;
+    for (fiscal_number, min, max, stored) in [
+        ("4000000011", "77", "500", (0, 0)),
+        ("4000000012", "20", "300", (20, 300)),
+    ] {
+        let (d, review) = review_for(&s, "prod", fiscal_number).await;
+        for shown in [
+            "name=\"min_offline_codes\" inputmode=\"numeric\" value=\"77\"",
+            "name=\"max_offline_codes\" inputmode=\"numeric\" value=\"500\"",
+            "Типово — як у налаштуваннях шлюзу: 77 і 500.",
+        ] {
+            assert!(review.body.contains(shown), "{shown}: {}", review.body);
+        }
+        let fields = [
+            ("cashier_name", "Олена Бойова"),
+            ("offline_enabled", "1"),
+            ("min_offline_codes", min),
+            ("max_offline_codes", max),
+        ];
+        let r = s.form("/nova-kasa/perevirka", &d, &fields).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let row: (i64, i64) = sqlx::query_as(
+            "SELECT min_offline_codes, max_offline_codes FROM fiscal_number_config \
+             WHERE fiscal_number = ?",
+        )
+        .bind(fiscal_number)
+        .fetch_one(&s.main)
+        .await
+        .unwrap();
+        assert_eq!(row, stored, "{fiscal_number}");
+    }
+}
+
 /// The mode is asked once. The review shows it as a line — unless the tax service marks the
 /// picked register otherwise (either way round): then it says so and asks again, pre-selected
 /// by the tax service's flag; a mode posted without being asked is not read.

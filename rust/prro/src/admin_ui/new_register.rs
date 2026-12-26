@@ -71,8 +71,8 @@ use super::pages::{
 use super::pin::constant_time_eq;
 use super::security::{random_token, Session};
 use super::settings::{
-    begin_change, cfg_error_text, listener_not_made, listener_note, listener_port, notice,
-    post_guard, register_form, Prefill, LISTENER_PORT_LABEL,
+    begin_change, cfg_error_text, codes_hint, listener_not_made, listener_note, listener_port,
+    notice, post_guard, register_form, shown_codes, stored_codes, Prefill, LISTENER_PORT_LABEL,
 };
 use super::{AdminSettings, AdminUiState, AUDIT_ACTOR, MAX_KEY_BYTES};
 use crate::admin::{
@@ -87,6 +87,7 @@ use crate::db::repositories::fiscal_number_config;
 use crate::runtime::bindings::KeyLoadFailure;
 use crate::runtime::clock_check::Verdict;
 use crate::runtime::coding::Coding;
+use crate::services::offline_sync::auto_replenish;
 use crate::services::register_header::HeaderValues;
 use crate::services::time_budget::Clock;
 use crate::transports::dps_cmd::{
@@ -1375,7 +1376,11 @@ async fn key_response(
     let old = draft.is_none().then(|| {
         format!(
             "{}{}",
-            register_form(sess, &Prefill::default()),
+            register_form(
+                sess,
+                &Prefill::default(),
+                &s.config.offline.auto_replenish()
+            ),
             dps_fill::card(sess, &keys)
         )
     });
@@ -2276,6 +2281,7 @@ fn review_screen(
     refusal: Option<&str>,
     missing: &[&str],
     servers: &Servers,
+    codes: &auto_replenish::Settings,
     now: DateTime<Utc>,
 ) -> String {
     let mut out = head(3, Some(id), reachable(view));
@@ -2395,7 +2401,10 @@ fn review_screen(
     let offline = typed.is_none_or(|t| t.offline);
     let (min, max) = typed
         .map(|t| (t.min.clone(), t.max.clone()))
-        .unwrap_or_else(|| ("0".to_string(), "0".to_string()));
+        .unwrap_or_else(|| {
+            let (min, max) = shown_codes(codes, 0, 0);
+            (min.to_string(), max.to_string())
+        });
     out.push_str(&format!(
         "<form method=\"post\" action=\"/nova-kasa/perevirka\" class=\"card flow-form\">{hidden}\
          {mode_block}\
@@ -2406,12 +2415,12 @@ fn review_screen(
          <details class=\"flow-more\"><summary>Додатково</summary><div class=\"flow-form\">\
          <label><input type=\"checkbox\" name=\"offline_enabled\" value=\"1\"{off}> Каса може \
          працювати офлайн</label>\
-         <div class=\"field\"><label for=\"nk-min\">Мінімум вільних офлайн-кодів (0 — як у \
-         шлюзі)</label><input id=\"nk-min\" name=\"min_offline_codes\" inputmode=\"numeric\" \
-         value=\"{min}\"></div>\
-         <div class=\"field\"><label for=\"nk-max\">Скільки кодів просити (0 — як у шлюзі)</label>\
-         <input id=\"nk-max\" name=\"max_offline_codes\" inputmode=\"numeric\" value=\"{max}\">\
+         <div class=\"field\"><label for=\"nk-min\">Мінімум вільних офлайн-кодів</label>\
+         <input id=\"nk-min\" name=\"min_offline_codes\" inputmode=\"numeric\" value=\"{min}\">\
          </div>\
+         <div class=\"field\"><label for=\"nk-max\">Скільки кодів просити</label>\
+         <input id=\"nk-max\" name=\"max_offline_codes\" inputmode=\"numeric\" value=\"{max}\">\
+         <div class=\"small\">{hint}</div></div>\
          <div class=\"field\"><label for=\"nk-port\">{LISTENER_PORT_LABEL}</label>\
          <input id=\"nk-port\" name=\"listener_port\" inputmode=\"numeric\" value=\"{port}\">\
          </div></div></details>\
@@ -2421,6 +2430,7 @@ fn review_screen(
         off = checked(offline),
         min = esc(&min),
         max = esc(&max),
+        hint = codes_hint(codes),
         port = esc(typed.map_or("", |t| t.port.as_str())),
     ));
     out
@@ -2461,6 +2471,7 @@ pub(super) async fn review_page(
         None,
         &[],
         &Servers::of(s),
+        &s.config.offline.auto_replenish(),
         now(&st),
     );
     flow_page(&st, &sess, TITLE_REVIEW, &body, StatusCode::OK).await
@@ -2496,6 +2507,7 @@ pub(super) async fn add_post(
     };
     let typed = ReviewForm::typed(&form);
     let servers = Servers::of(s);
+    let codes = s.config.offline.auto_replenish();
     macro_rules! refuse {
         ($m:expr, $missing:expr) => {{
             let m: &str = $m;
@@ -2510,6 +2522,7 @@ pub(super) async fn add_post(
                 Some(m),
                 $missing,
                 &servers,
+                &codes,
                 now,
             );
             return flow_page(&st, &sess, TITLE_REVIEW, &body, StatusCode::BAD_REQUEST).await;
@@ -2549,6 +2562,7 @@ pub(super) async fn add_post(
         Ok(v) => v.unwrap_or(0),
         Err(m) => refuse!(&m, &[]),
     };
+    let (min, max) = stored_codes(&codes, min, max);
     let port = match listener_port(&form) {
         Ok(v) => v,
         Err(m) => refuse!(&m, &[]),
@@ -2628,6 +2642,7 @@ pub(super) async fn add_post(
                 Some(&m),
                 &[],
                 &servers,
+                &codes,
                 now,
             );
             flow_page(&st, &sess, TITLE_REVIEW, &body, StatusCode::BAD_REQUEST).await
