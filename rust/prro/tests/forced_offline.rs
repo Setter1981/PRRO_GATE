@@ -109,8 +109,32 @@ impl DpsReachability for Link {
     }
 }
 
-/// A tax service that always says it is there; counts how often it was asked.
-struct Answers(AtomicUsize);
+/// A place where the first one to come after `armed` is waited for (`asked`) and waits (`release`).
+#[derive(Default)]
+struct Gate {
+    armed: AtomicBool,
+    asked: Notify,
+    release: Notify,
+}
+
+impl Gate {
+    async fn pass(&self) {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.asked.notify_one();
+            self.release.notified().await;
+        }
+    }
+
+    async fn reached(&self) {
+        tokio::time::timeout(Duration::from_secs(20), self.asked.notified())
+            .await
+            .expect("the gate is reached");
+    }
+}
+
+/// A tax service that always says it is there; counts how often it was asked. Its answer can be
+/// made to wait.
+struct Answers(AtomicUsize, Gate);
 #[async_trait]
 impl DpsChannel for Answers {
     async fn send_chk(&self, _: CheckEnvelope) -> Result<CheckAck, DpsError> {
@@ -130,6 +154,7 @@ impl DpsChannel for Answers {
     }
     async fn status_rro(&self, _: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
         self.0.fetch_add(1, Ordering::SeqCst);
+        self.1.pass().await;
         Ok(StatusSnapshot {
             open_shift: true,
             online: true,
@@ -247,7 +272,7 @@ async fn rig_with(url: &str, extra: &str) -> Rig {
         start: Instant::now(),
         actions,
         holds: Deadlines::default(),
-        tax: Answers(AtomicUsize::new(0)),
+        tax: Answers(AtomicUsize::new(0), Gate::default()),
         telemetry,
     };
     rig.codes(6).await;
@@ -390,12 +415,10 @@ impl Rig {
         assert_eq!(self.mode().await, "ONLINE");
     }
 
-    /// The supervisor's probe of the register: was the tax service asked?
-    async fn asks(&self) -> bool {
-        let before = self.tax.0.load(Ordering::SeqCst);
-        let mode = self.mode().await;
-        let outcome = offline_hold::probe_unless_held(
-            self.db(),
+    /// The supervisor's probe of the register.
+    async fn look(&self) -> TickOutcome {
+        offline_hold::probe_unless_held(
+            &self.app,
             &self.holds,
             self.wall.as_ref(),
             self.start + Duration::from_secs(self.mono.load(Ordering::SeqCst)),
@@ -405,7 +428,14 @@ impl Rig {
             &CheckSignBlob(vec![0xAB, 0xCD]),
         )
         .await
-        .unwrap();
+        .unwrap()
+    }
+
+    /// The supervisor's probe of the register: was the tax service asked?
+    async fn asks(&self) -> bool {
+        let before = self.tax.0.load(Ordering::SeqCst);
+        let mode = self.mode().await;
+        let outcome = self.look().await;
         let asked = self.tax.0.load(Ordering::SeqCst) > before;
         match outcome {
             TickOutcome::Success { .. } => {
@@ -757,14 +787,7 @@ async fn a_hold_is_of_its_own_session_only() {
 
 // ── the probe beside a sale in progress ──────────────────────────────────────────────────────
 
-/// Signs as the register does; the first signature after `armed` waits for `release`.
-#[derive(Default)]
-struct Gate {
-    armed: AtomicBool,
-    asked: Notify,
-    release: Notify,
-}
-
+/// Signs as the register does; the gate's one signature waits.
 struct Paused {
     inner: Arc<dyn CryptoProvider>,
     gate: Arc<Gate>,
@@ -776,10 +799,7 @@ impl CryptoProvider for Paused {
         &self,
         request: SignCmsRequest<'_>,
     ) -> Result<SignedCmsBytes, CryptoError> {
-        if self.gate.armed.swap(false, Ordering::SeqCst) {
-            self.gate.asked.notify_one();
-            self.gate.release.notified().await;
-        }
+        self.gate.pass().await;
         self.inner.sign_cms_detached(request).await
     }
     async fn verify_dstu(
@@ -828,7 +848,6 @@ impl OperatorKeyLoader for PausedLoader {
 
 /// The link is back while an offline sale is being signed: the sale is issued offline whatever the
 /// probe does — passes the register by, or waits for the sale and moves the register then.
-#[ignore = "the return probe moves OFFLINE to GOING_ONLINE under a sale in progress, which is then refused (dupmap2 M1)"]
 #[tokio::test]
 async fn the_return_probe_does_not_refuse_an_offline_sale_in_progress() {
     let (rig, seen) = probed_while_signed("SELL", SELL_PAYLOAD).await;
@@ -837,7 +856,6 @@ async fn the_return_probe_does_not_refuse_an_offline_sale_in_progress() {
 }
 
 /// The same with the shift's Z: it is issued offline, and the shift waits for its delivery.
-#[ignore = "the return probe moves OFFLINE to GOING_ONLINE under a Z in progress: the Z is refused, its shift goes to manual reconciliation (dupmap2 M1)"]
 #[tokio::test]
 async fn the_return_probe_does_not_refuse_an_offline_z_in_progress() {
     let (rig, seen) = probed_while_signed("Z_REPORT", "{}").await;
@@ -845,6 +863,47 @@ async fn the_return_probe_does_not_refuse_an_offline_z_in_progress() {
     rig.ledger_is_clean().await;
 }
 
+/// The probe has its answer and waits for the sale; the sale is issued offline, and the same look
+/// then moves the register, whose backlog — that sale too — is delivered.
+#[tokio::test]
+async fn the_return_probe_waits_for_the_sale_and_moves_the_register_then() {
+    let (rig, seen) = probed_while_signed("SELL", SELL_PAYLOAD).await;
+    assert_eq!(rig.newest_and_shift().await, OFFLINE_SALE, "{seen}");
+    assert_eq!(rig.mode().await, "GOING_ONLINE", "{seen}");
+    assert_eq!(rig.rows(PROBE_MOVED).await.len(), 1, "{seen}");
+    rig.deliver(2).await;
+    rig.ledger_is_clean().await;
+}
+
+/// While the tax service is asked, a person brings the register back online and sends it offline
+/// again, for an hour: the answer moves nothing, and the hour stands.
+#[tokio::test]
+async fn a_hold_written_while_the_tax_service_is_asked_stops_the_move() {
+    let rig = rig().await;
+    rig.link.0.store(false, Ordering::SeqCst);
+    rig.sell_offline().await; // offline by itself: no hold, so the tax service is asked
+    rig.tax.1.armed.store(true, Ordering::SeqCst);
+    let (looked, ()) = tokio::join!(rig.look(), async {
+        rig.tax.1.reached().await;
+        rig.go_online_and_deliver(1).await;
+        rig.go_offline(Entry::AdminPage, H).await.unwrap();
+        rig.tax.1.release.notify_one();
+    });
+    assert_eq!(
+        looked,
+        TickOutcome::Skipped {
+            fiscal_number: FN.into(),
+            reason: SkipReason::HeldOffline,
+        }
+    );
+    assert_eq!(rig.mode().await, "OFFLINE");
+    assert_eq!(rig.hold().await.map(|h| h.by), Some("admin_ui".into()));
+    assert_eq!(rig.rows(PROBE_MOVED).await, []);
+    assert_eq!(rig.rows("RETURN_ONLINE_PROBE_FAILED").await, []);
+    rig.ledger_is_clean().await;
+}
+
+const PROBE_MOVED: &str = "RETURN_ONLINE_PROBE_SUCCESS";
 const OFFLINE_SALE: &str = "SELL OFFLINE_LOCAL_ACK, shift OPENED";
 const OFFLINE_Z: &str = "Z_REPORT OFFLINE_LOCAL_ACK, shift CLOSING_LOCAL_PENDING_DRAIN";
 
@@ -871,28 +930,16 @@ async fn probed_while_signed(op: &str, payload: &str) -> (Rig, String) {
 
     gate.armed.store(true, Ordering::SeqCst);
     let (request, looked) = tokio::join!(rig.request(op, payload), async {
-        tokio::time::timeout(Duration::from_secs(20), gate.asked.notified())
-            .await
-            .expect("a signature is asked for");
+        gate.reached().await; // a signature is asked for
         let resting = rig.newest_and_shift().await;
         assert!(resting.starts_with(&format!("{op} PREPARED")), "{resting}");
-        let fn_sign = CheckSignBlob(vec![0xAB, 0xCD]);
-        let mut look = Box::pin(offline_hold::probe_unless_held(
-            rig.db(),
-            &rig.holds,
-            rig.wall.as_ref(),
-            rig.start,
-            rig.app.config().offline.enforcement_toggles(),
-            &rig.tax,
-            FN,
-            &fn_sign,
-        ));
+        let mut look = Box::pin(rig.look());
         // A probe that waits for the document is not waited for: the document goes on.
         let early = tokio::time::timeout(Duration::from_secs(3), &mut look).await;
         gate.release.notify_one();
         match early {
-            Ok(done) => done.unwrap(),
-            Err(_) => look.await.unwrap(),
+            Ok(done) => done,
+            Err(_) => look.await,
         }
     });
     let mode = rig.mode().await;

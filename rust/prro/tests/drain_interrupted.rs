@@ -1914,7 +1914,7 @@ async fn an_interrupted_drain_does_not_shorten_the_term_of_an_ordered_offline() 
     assert_eq!(audit_since(pool, mark).await, vec![], "nothing written");
     assert_eq!(node_mode(pool).await, "OFFLINE");
     let outcome = offline_hold::probe_unless_held(
-        pool,
+        &g.app,
         &offline_hold::Deadlines::default(),
         &SystemClock,
         std::time::Instant::now(),

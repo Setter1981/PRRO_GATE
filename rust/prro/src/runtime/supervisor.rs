@@ -2714,7 +2714,7 @@ async fn probe_tick(
             }
         };
         match offline_hold::probe_unless_held(
-            app.db(),
+            app,
             holds,
             &crate::services::time_budget::SystemClock,
             std::time::Instant::now(),
@@ -2725,7 +2725,9 @@ async fn probe_tick(
         )
         .await
         {
-            // The probe holds nothing here (its mode flip is one committed transaction, no lock).
+            // The probe moved the register under its write lease — it waited for a document in
+            // progress, as the other moves of these loops do — and has given the lease back: the
+            // drain takes the App reconcile mutex first, a lease only under it.
             // Not on a shutdown: the next start's drain takes a register left `GOING_ONLINE`.
             Ok(TickOutcome::Success { .. }) if !*shutdown.borrow() => {
                 drain_register(app, b, fn_id).await;

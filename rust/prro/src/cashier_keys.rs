@@ -306,7 +306,7 @@ async fn register_known(pool_main: &SqlitePool, fiscal_number: &str) -> Result<(
     }
 }
 
-/// The register's write lease around a switch or a removal.
+/// The register's write lease around a switch, a removal or the return-online probe's move.
 pub enum Lease<'a> {
     /// Inside the service: take the register's lease (`App::acquire_fn_gate`).
     Take(&'a App),
@@ -316,7 +316,10 @@ pub enum Lease<'a> {
 }
 
 impl Lease<'_> {
-    async fn hold(&self, fiscal_number: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    pub(crate) async fn hold(
+        &self,
+        fiscal_number: &str,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         match self {
             Lease::Take(app) => Some(app.acquire_fn_gate(fiscal_number).await),
             Lease::Held => None,

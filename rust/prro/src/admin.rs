@@ -1774,19 +1774,6 @@ impl std::fmt::Display for DeliveryInFlightRefusal {
 
 impl std::error::Error for DeliveryInFlightRefusal {}
 
-/// The in-envelope refusal of [`go_online_inner`] while a document is held for its delivery —
-/// mapped to [`AdminError::DeliveryHeld`].
-#[derive(Debug)]
-struct DeliveryHeldRefusal;
-
-impl std::fmt::Display for DeliveryHeldRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a document of the register is held for its delivery")
-    }
-}
-
-impl std::error::Error for DeliveryHeldRefusal {}
-
 /// The operator's go-offline (`operator_actions`, both entrances) past an ENFORCED monthly limit:
 /// refused with [`AdminError::MonthLimitReached`] by the automatic entry's own predicate
 /// ([`crate::services::time_budget::offline_month_used_up`]). Reads only, before anything is
@@ -2025,7 +2012,8 @@ pub async fn go_online_by(
     go_online_inner(pool, fiscal_number, reason, actor).await
 }
 
-/// The GO_ONLINE machinery, gate-free.  CAS `node_state.mode`
+/// The GO_ONLINE machinery, gate-free: `offline_sync::going_online::go_online_tx`, shared with the
+/// return-online probe.  CAS `node_state.mode`
 /// `OFFLINE | GOING_OFFLINE → GOING_ONLINE` (MODE-ONLY) + `ADMIN_GO_ONLINE`
 /// Critical audit.  The subsequent `GOING_ONLINE → ONLINE` convergence is
 /// driven by the drain path — NOT here (inert until O2).  A hold of the offline
@@ -2036,6 +2024,7 @@ async fn go_online_inner(
     reason: &str,
     actor: Option<&str>,
 ) -> Result<GoOnlineOutcome, AdminError> {
+    use crate::services::offline_sync::going_online::{go_online_tx, Entrance, GoingOnline};
     if reason.trim().is_empty() {
         return Err(AdminError::EmptyReason);
     }
@@ -2050,68 +2039,36 @@ async fn go_online_inner(
 
     let fn_owned = fiscal_number.to_string();
     let reason_owned = reason.to_string();
-    let mode_before = observed.clone();
     let actor_owned = actor.map(str::to_string);
 
-    with_immediate(pool, move |tx| {
+    let moved = with_immediate(pool, move |tx| {
         Box::pin(async move {
-            // bd `PRRO_GATE-e69` step 3 — while a document is held for its delivery (a drain
-            // hold under an interrupted drain), nothing but that hold's completion takes the
-            // register to GOING_ONLINE: the S7-2 fence predicate, refused before anything is
-            // written.
-            if crate::db::repositories::delivery_reservation::fn_fence_active_tx(tx, &fn_owned)
-                .await?
-            {
-                return Err(anyhow::Error::new(DeliveryHeldRefusal));
-            }
-            let flipped =
-                crate::db::repositories::node_state::set_mode_going_online_tx(tx, &fn_owned)
-                    .await?;
-            if !flipped {
-                return Err(anyhow::anyhow!(
-                    "admin: race detected during go_online for fn={fn_owned} — mode CAS \
-                     rows_affected=0 (concurrent state change; re-run command)"
-                ));
-            }
-            let payload = serde_json::json!({
-                "fiscal_number": fn_owned,
-                "reason": reason_owned,
-                "mode_before": mode_before,
-                "mode_after": "GOING_ONLINE",
-            });
-            crate::db::repositories::audit_log::append_tx(
-                tx,
-                "fn",
-                &fn_owned,
-                "ADMIN_GO_ONLINE",
-                crate::db::models::enums::Severity::Critical,
-                actor_owned.as_deref(),
-                Some(&payload.to_string()),
-            )
-            .await?;
-            {
-                use crate::services::offline_sync::offline_hold;
-                let by = actor_owned.as_deref().unwrap_or(offline_hold::BY_CLI);
-                offline_hold::remove_tx(tx, &fn_owned, offline_hold::why::GO_ONLINE, Some(by))
-                    .await?;
-            }
-            Ok::<(), anyhow::Error>(())
+            let entrance = Entrance::Person {
+                reason: &reason_owned,
+                actor: actor_owned.as_deref(),
+            };
+            go_online_tx(tx, &fn_owned, entrance).await
         })
     })
     .await
-    .map_err(|e| {
-        if e.downcast_ref::<DeliveryHeldRefusal>().is_some() {
-            AdminError::DeliveryHeld {
-                fiscal_number: fiscal_number.to_string(),
-            }
-        } else {
-            AdminError::Infrastructure(format!("go_online envelope: {e}"))
-        }
-    })?;
+    .map_err(|e| AdminError::Infrastructure(format!("go_online envelope: {e}")))?;
 
-    Ok(GoOnlineOutcome {
-        fiscal_number: fiscal_number.to_string(),
-    })
+    match moved {
+        GoingOnline::Moved => Ok(GoOnlineOutcome {
+            fiscal_number: fiscal_number.to_string(),
+        }),
+        GoingOnline::DeliveryHeld => Err(AdminError::DeliveryHeld {
+            fiscal_number: fiscal_number.to_string(),
+        }),
+        // `HeldOffline` is the probe's alone: a person's command removes the hold.
+        GoingOnline::NotOffline | GoingOnline::HeldOffline => {
+            Err(AdminError::Infrastructure(format!(
+                "go_online envelope: admin: race detected during go_online for \
+                 fn={fiscal_number} — mode CAS rows_affected=0 (concurrent state change; re-run \
+                 command)"
+            )))
+        }
+    }
 }
 
 /// A′.3 PR-O1 (STOP-O1 ruling (b)) — manual offline-code provisioning for the

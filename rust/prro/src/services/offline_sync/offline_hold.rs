@@ -2,7 +2,8 @@
 //! the admin page, the developer's collector) stays offline for the TERM the command gave, even
 //! though the tax service answers — a service that answers wrongly is why it was sent. While the
 //! hold stands, the return probe passes the register by BEFORE its question to the tax service
-//! ([`probe_unless_held`]). An automatic offline (`auto_entry`) has no hold.
+//! ([`probe_unless_held`]); one written while the question is asked stops the move that would
+//! follow the answer ([`written_tx`]). An automatic offline (`auto_entry`) has no hold.
 //!
 //! * One `gateway_meta` row per register ([`key`]), written in the go-offline's own transaction
 //!   and bound to THAT offline session: a row of a session that is over holds nothing and is
@@ -26,6 +27,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
+use crate::cashier_keys::Lease;
 use crate::db::models::enums::Severity;
 use crate::db::repositories::{audit_log, node_state};
 use crate::db::tx::{with_immediate, WriteTxConn};
@@ -33,8 +35,9 @@ use crate::problems::store as meta;
 use crate::services::time_budget::{self, Budgets, Clock, EnforcementToggles};
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::CheckSignBlob;
+use crate::App;
 
-use super::return_online_probe::{run_tick_for_fn, skip_unless_offline, SkipReason, TickOutcome};
+use super::return_online_probe::{look, skip_unless_offline, SkipReason, TickOutcome};
 
 /// The term every entrance offers: two hours, seconds. There is no upper bound: the offline limits
 /// end the hold in time.
@@ -129,14 +132,18 @@ async fn stored(
 }
 
 /// Is the hold's own session still the register's open offline session?
-async fn session_open(pool: &SqlitePool, fiscal_number: &str, hold: &Hold) -> sqlx::Result<bool> {
+async fn session_open(
+    db: impl sqlx::SqliteExecutor<'_>,
+    fiscal_number: &str,
+    hold: &Hold,
+) -> sqlx::Result<bool> {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM offline_sessions WHERE fiscal_number = ? \
            AND lower(hex(offline_session_id)) = ? AND state IN ('OPENING','OPEN'))",
     )
     .bind(fiscal_number)
     .bind(&hold.session)
-    .fetch_one(pool)
+    .fetch_one(db)
     .await
 }
 
@@ -389,11 +396,30 @@ pub async fn standing(
     Ok(false)
 }
 
-/// The return probe's look at one register ([`run_tick_for_fn`]), unless it is held offline: then
-/// nothing is asked and nothing written. What the supervisor's loop calls.
+/// Is a hold of the register's open session on record? Asked inside the transaction that would move
+/// the register (`going_online::go_online_tx`), after [`standing`] said no and removed what had
+/// ended: a row found here was written since, so it stands whatever its term is — its end is for
+/// the next look to judge.
+pub(crate) async fn written_tx(
+    tx: &mut WriteTxConn<'_>,
+    fiscal_number: &str,
+) -> sqlx::Result<bool> {
+    let text: Option<String> = sqlx::query_scalar("SELECT value FROM gateway_meta WHERE key = ?")
+        .bind(key(fiscal_number))
+        .fetch_optional(&mut **tx)
+        .await?;
+    match text.and_then(|t| serde_json::from_str::<Hold>(&t).ok()) {
+        Some(hold) => session_open(&mut **tx, fiscal_number, &hold).await,
+        None => Ok(false),
+    }
+}
+
+/// The return probe's look at one register ([`look`]), unless it is held offline: then nothing is
+/// asked and nothing written. What the supervisor's loop calls. A move it makes is made under the
+/// register's write lease, taken after the tax service's answer.
 #[allow(clippy::too_many_arguments)] // two clocks, explicit for the tests that move them
 pub async fn probe_unless_held(
-    pool: &SqlitePool,
+    app: &App,
     deadlines: &Deadlines,
     clock: &dyn Clock,
     mono: Instant,
@@ -402,8 +428,10 @@ pub async fn probe_unless_held(
     fiscal_number: &str,
     fn_sign: &CheckSignBlob,
 ) -> anyhow::Result<TickOutcome> {
+    let pool = app.db();
     // The mode FIRST, then the hold: a register sent offline between the two reads is left for the
-    // next look, never probed past a hold just written.
+    // next look, never probed past a hold just written. (One written later still is met by the
+    // move's own transaction, `written_tx`.)
     let not_offline = match node_state::get(pool, fiscal_number).await? {
         Some(ns) => skip_unless_offline(ns.mode),
         None => Some(SkipReason::NodeStateMissing),
@@ -420,7 +448,7 @@ pub async fn probe_unless_held(
             reason,
         });
     }
-    run_tick_for_fn(pool, dps, fiscal_number, fn_sign).await
+    look(pool, dps, fiscal_number, fn_sign, Lease::Take(app)).await
 }
 
 #[cfg(test)]

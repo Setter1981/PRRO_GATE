@@ -1627,8 +1627,9 @@ impl App {
         //     (SqlitePool by value instead of Arc<SqlitePool>) is out
         //     of W8b scope; tracked as future cleanup.
         let interval = std::time::Duration::from_secs(clamped_seconds);
-        let handle = return_online_probe::spawn_probe_loop(
+        let handle = return_online_probe::spawn_loop(
             std::sync::Arc::new(pool.clone()),
+            Some(self.clone()),
             deps.dps,
             specs,
             interval,

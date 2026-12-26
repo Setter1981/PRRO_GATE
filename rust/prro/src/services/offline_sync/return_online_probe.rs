@@ -27,8 +27,10 @@
 //!      held there is not ours and a drain would be refused.
 //!      (Until 2026-12-22 `online == true` was the only success.)
 //!   2. `open_shift` / `last_signer` are AUDIT FIELDS ONLY.
-//!   3. `Offline → GoingOnline` only inside `with_immediate` with
-//!      explicit CAS `WHERE mode = 'OFFLINE'`.
+//!   3. `Offline → GoingOnline` only inside `with_immediate`, from
+//!      `OFFLINE` alone ([`go_online_tx`], shared with a person's
+//!      "go online"), under the register's write lease taken AFTER
+//!      the wire call: a document in progress is never moved under.
 //!   4. `GoingOnline + success → no DB write, no audit row`.
 //!   5. `Online → skip BEFORE the DPS wire call`.
 //!   6. Single tokio task for all FNs, `MissedTickBehavior::Skip`,
@@ -67,7 +69,10 @@
 //!   spurious writes on concurrent mode changes.
 //! - **I9** (graceful shutdown): `tokio::select!` with `biased`
 //!   priority on the shutdown branch ensures shutdown wins cleanly
-//!   even if `interval.tick()` is ready at the same poll.
+//!   even if `interval.tick()` is ready at the same poll.  A look
+//!   waiting for a register's lease waits as long as its document
+//!   takes (the supervisor's grace is the bound at a stop), holding
+//!   nothing meanwhile.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -77,6 +82,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
+use crate::cashier_keys::Lease;
 use crate::db::models::enums::{DocState, NodeMode, Severity};
 use crate::db::models::ids::OfflineSessionId;
 use crate::db::repositories::{audit_log, node_state, offline_sessions};
@@ -86,6 +92,9 @@ use crate::services::write_path::types::hex_encode_lower as hex_lower;
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::CheckSignBlob;
 use crate::transports::dps::error::{AuthorizationKind, DpsError};
+use crate::App;
+
+use super::going_online::{go_online_tx, Entrance, GoingOnline};
 
 /// The tax service took the document: its send was answered (`Sending → Sent`) and nothing since
 /// said otherwise. The states of the "submitted" cohort of
@@ -298,21 +307,27 @@ pub enum FailureReason {
 ///      **Hard line 2**: `open_shift` and `last_signer` are
 ///      recorded in audit payload (success AND failure) but do
 ///      NOT participate in branching.
-///   5. Success path: flip `Offline → GoingOnline` via
-///      `with_immediate` with explicit `WHERE mode = 'OFFLINE'`
-///      CAS (**hard line 3**).  CAS miss → typed failure
-///      (concurrent mode change).
-///   6. Emit `RETURN_ONLINE_PROBE_SUCCESS` audit: `dps_online` as
+///   5. Success path: take the register's write lease (`lease`) and
+///      only then flip `Offline → GoingOnline` in one
+///      `with_immediate` ([`go_online_tx`], shared with a person's
+///      "go online"; **hard line 3**), which reads the conditions
+///      again — the lease waits for a document in progress as the
+///      supervisor's other moves do, and the lease is released
+///      before this returns.  In the same transaction the
+///      `RETURN_ONLINE_PROBE_SUCCESS` audit: `dps_online` as
 ///      answered, `own_session_held_by_tax_service` — the session's
 ///      id when that was the way (`null` when DPS answered online).
+///      Mode changed meanwhile → typed failure (`CasMiss`); a
+///      delivery held or a hold written meanwhile → skipped, no row.
 ///
-/// It asks whatever ordered the offline: the hold of a command's term is judged by its caller,
+/// The hold of a command's term is judged BEFORE the question by its caller,
 /// [`super::offline_hold::probe_unless_held`] — what the supervisor's loop runs.
-pub async fn run_tick_for_fn(
+pub(crate) async fn look(
     pool: &SqlitePool,
     dps: &dyn DpsChannel,
     fiscal_number: &str,
     fn_sign: &CheckSignBlob,
+    lease: Lease<'_>,
 ) -> anyhow::Result<TickOutcome> {
     // ─── Step 1: read mode (pool-bound, BEFORE wire call) ───────
     let ns_pre = match node_state::get(pool, fiscal_number).await? {
@@ -439,56 +454,8 @@ pub async fn run_tick_for_fn(
         });
     }
 
-    // ─── Step 5: mode flip via with_immediate CAS (hard line 3) ─
-    let fn_owned = fiscal_number.to_string();
-    let rows_affected: u64 = with_immediate(pool, move |tx| {
-        Box::pin(async move {
-            let res = sqlx::query(
-                "UPDATE node_state SET mode = 'GOING_ONLINE' \
-                 WHERE fiscal_number = ? AND mode = 'OFFLINE'",
-            )
-            .bind(&fn_owned)
-            .execute(&mut **tx)
-            .await?;
-            Ok::<u64, anyhow::Error>(res.rows_affected())
-        })
-    })
-    .await?;
-
-    if rows_affected == 0 {
-        // CAS miss — mode flipped under us between step-1 read
-        // and step-5 write.  Concurrent W4-W6 offline session
-        // machinery or W9 drain may have moved the node mode.
-        // Emit a FAILED audit with reason `cas_miss` so operator
-        // can correlate; mode is whatever the concurrent writer
-        // left it.
-        let payload_cas_miss = serde_json::json!({
-            "fiscal_number": fiscal_number,
-            "observed_mode_pre": ns_pre.mode.as_str(),
-            "dps_snapshot": {
-                "open_shift": snapshot.open_shift,
-                "online": snapshot.online,
-                "last_signer": snapshot.last_signer,
-            },
-            "reason": "cas_miss_concurrent_mode_change",
-        });
-        audit_log::append(
-            pool,
-            "node_state",
-            fiscal_number,
-            "RETURN_ONLINE_PROBE_FAILED",
-            Severity::Warning,
-            None,
-            Some(&payload_cas_miss.to_string()),
-        )
-        .await?;
-        return Ok(TickOutcome::Failed {
-            fiscal_number: fiscal_number.to_string(),
-            reason: FailureReason::CasMiss,
-        });
-    }
-
-    // ─── Step 6: SUCCESS audit ──────────────────────────────────
+    // ─── Step 5: the move and its SUCCESS row (hard line 3), under the
+    //     register's lease: a document in progress ends first ─────────
     let payload_success = serde_json::json!({
         "fiscal_number": fiscal_number,
         "observed_mode_pre": ns_pre.mode.as_str(),
@@ -499,19 +466,78 @@ pub async fn run_tick_for_fn(
         "own_session_held_by_tax_service":
             own_session.map(|id| hex_lower(id.as_bytes())),
     });
+    let fn_owned = fiscal_number.to_string();
+    let moved = {
+        let _lease = lease.hold(fiscal_number).await;
+        with_immediate(pool, move |tx| {
+            Box::pin(async move {
+                let entrance = Entrance::Probe {
+                    payload: &payload_success,
+                };
+                go_online_tx(tx, &fn_owned, entrance).await
+            })
+        })
+        .await?
+    };
+    let skipped = match moved {
+        GoingOnline::Moved => {
+            return Ok(TickOutcome::Success {
+                fiscal_number: fiscal_number.to_string(),
+            });
+        }
+        // What the look before the question passes by without a row, found only now.
+        GoingOnline::DeliveryHeld => Some(SkipReason::DeliveryHeld),
+        GoingOnline::HeldOffline => Some(SkipReason::HeldOffline),
+        GoingOnline::NotOffline => None,
+    };
+    if let Some(reason) = skipped {
+        return Ok(TickOutcome::Skipped {
+            fiscal_number: fiscal_number.to_string(),
+            reason,
+        });
+    }
+    // CAS miss — mode flipped under us between step-1 read
+    // and step-5 write.  Concurrent W4-W6 offline session
+    // machinery or W9 drain may have moved the node mode.
+    // Emit a FAILED audit with reason `cas_miss` so operator
+    // can correlate; mode is whatever the concurrent writer
+    // left it.
+    let payload_cas_miss = serde_json::json!({
+        "fiscal_number": fiscal_number,
+        "observed_mode_pre": ns_pre.mode.as_str(),
+        "dps_snapshot": {
+            "open_shift": snapshot.open_shift,
+            "online": snapshot.online,
+            "last_signer": snapshot.last_signer,
+        },
+        "reason": "cas_miss_concurrent_mode_change",
+    });
     audit_log::append(
         pool,
         "node_state",
         fiscal_number,
-        "RETURN_ONLINE_PROBE_SUCCESS",
-        Severity::Info,
+        "RETURN_ONLINE_PROBE_FAILED",
+        Severity::Warning,
         None,
-        Some(&payload_success.to_string()),
+        Some(&payload_cas_miss.to_string()),
     )
     .await?;
-    Ok(TickOutcome::Success {
+    Ok(TickOutcome::Failed {
         fiscal_number: fiscal_number.to_string(),
+        reason: FailureReason::CasMiss,
     })
+}
+
+/// [`look`] for integration tests that run nothing else on the register: no lease is taken, and
+/// no hold is judged before the question.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn run_tick_for_fn(
+    pool: &SqlitePool,
+    dps: &dyn DpsChannel,
+    fiscal_number: &str,
+    fn_sign: &CheckSignBlob,
+) -> anyhow::Result<TickOutcome> {
+    look(pool, dps, fiscal_number, fn_sign, Lease::Held).await
 }
 
 /// Spawn the single-task probe loop for a fixed set of FNs.
@@ -523,13 +549,29 @@ pub async fn run_tick_for_fn(
 /// shutdown branch — shutdown ALWAYS wins cleanly even if a tick
 /// is ready at the same poll moment.
 ///
-/// Per-FN tick failures are non-fatal — `run_tick_for_fn` returns
+/// Per-FN tick failures are non-fatal — [`look`] returns
 /// `Ok(TickOutcome::Failed)` for operational failures and `Err(_)`
 /// only for true infrastructure errors (DB unreachable etc.).  The
 /// outer loop ignores per-FN errors after logging — operator
 /// reviews via audit_log.
+///
+/// No register's lease is taken (tests over a bare pool); a service spawns
+/// it by `App::spawn_return_online_probe`.
+#[cfg(any(test, feature = "test-support"))]
 pub fn spawn_probe_loop(
     pool: Arc<SqlitePool>,
+    dps: Arc<dyn DpsChannel>,
+    fns: Vec<ProbeSpec>,
+    tick_interval: Duration,
+    shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    spawn_loop(pool, None, dps, fns, tick_interval, shutdown_rx)
+}
+
+/// [`spawn_probe_loop`]; with `app`, each move is made under the register's lease.
+pub(crate) fn spawn_loop(
+    pool: Arc<SqlitePool>,
+    app: Option<App>,
     dps: Arc<dyn DpsChannel>,
     fns: Vec<ProbeSpec>,
     tick_interval: Duration,
@@ -559,11 +601,12 @@ pub fn spawn_probe_loop(
                 }
                 _ = tick_iv.tick() => {
                     for spec in &fns {
-                        match run_tick_for_fn(
+                        match look(
                             &pool,
                             dps.as_ref(),
                             &spec.fiscal_number,
                             &spec.fn_sign,
+                            app.as_ref().map_or(Lease::Held, Lease::Take),
                         )
                         .await
                         {
@@ -572,7 +615,7 @@ pub fn spawn_probe_loop(
                                 // W8b: durable CRITICAL audit on tick
                                 // infrastructure error (DB unreachable
                                 // / audit insert failure inside
-                                // run_tick_for_fn).  Operator MUST see
+                                // `look`).  Operator MUST see
                                 // a persistent record; tracing alone
                                 // is not sufficient.  If the audit
                                 // append itself fails (e.g. same DB
