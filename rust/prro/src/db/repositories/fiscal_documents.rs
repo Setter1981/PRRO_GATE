@@ -1879,6 +1879,25 @@ pub fn is_issued(
     }
 }
 
+/// [`is_issued`] in SQL, over a `fiscal_documents` row named by the alias prefix given (`""` — the
+/// bare columns). The one text for every query; the test `issued_in_sql_is_is_issued` pins it to the
+/// predicate for every state.
+macro_rules! issued_sql {
+    ($alias:literal) => {
+        concat!(
+            "(CASE WHEN ",
+            $alias,
+            "offline_fiscal_no IS NOT NULL THEN ",
+            $alias,
+            "state IN ('ACK','OFFLINE_LOCAL_ACK','SENDING','SENT','KVT1','KVT2','ERROR_RETRYABLE',\
+             'REJECTED','REQUIRES_MANUAL_RECONCILIATION') ELSE COALESCE(",
+            $alias,
+            "server_fiscal_no, '') != '' END)"
+        )
+    };
+}
+pub(crate) use issued_sql;
+
 /// **Where a document in manual reconciliation stands** — the ONE definition, read by everything
 /// that asks "does a person still have to decide about this document?". Derived from the row,
 /// never stored:
@@ -1942,9 +1961,25 @@ pub(crate) const UNDECIDED_WITH_NUMBER_SQL: &str =
     "(state = 'REQUIRES_MANUAL_RECONCILIATION' AND chain_superseded_at IS NULL \
       AND COALESCE(server_fiscal_no, '') != '')";
 
+/// "Never owed" of the table at [`is_ruled_out`], over a `fiscal_documents` row named by the alias
+/// prefix given (`""` — the bare columns).
+macro_rules! never_owed_sql {
+    ($alias:literal) => {
+        concat!(
+            "(",
+            $alias,
+            "state IN ('CANCELLED','ABORTED') OR (",
+            $alias,
+            "state = 'REJECTED' AND COALESCE(",
+            $alias,
+            "server_fiscal_no, '') = ''))"
+        )
+    };
+}
+pub(crate) use never_owed_sql;
+
 /// "Never owed" of the table at [`is_ruled_out`], over the bare columns of `fiscal_documents`.
-pub(crate) const NEVER_OWED_SQL: &str = "(state IN ('CANCELLED','ABORTED') \
-     OR (state = 'REJECTED' AND COALESCE(server_fiscal_no, '') = ''))";
+pub(crate) const NEVER_OWED_SQL: &str = never_owed_sql!("");
 
 /// Operator decisions 2026-12-16 (the excise stamp ledger, migration 055) — does a SALE in this
 /// state still HOLD the excise stamps it carries (a later sale of one of them is a resale)? A
@@ -3682,6 +3717,44 @@ pub async fn reset_consecutive_holds_tx(
             .execute(&mut **tx)
             .await?;
     Ok(res.rows_affected() == 1)
+}
+
+#[cfg(test)]
+mod issued_sql_tests {
+    use super::{is_issued, DocState};
+
+    /// [`issued_sql!`] says of a row what [`is_issued`] says of it: every state, online and offline
+    /// origin, without a number, with a blank one and with one; by an alias and bare.
+    #[tokio::test]
+    async fn issued_in_sql_is_is_issued() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let sql = concat!(
+            "SELECT ",
+            issued_sql!("d."),
+            ", ",
+            issued_sql!(""),
+            " FROM (SELECT ? AS state, ? AS offline_fiscal_no, ? AS server_fiscal_no) d"
+        );
+        for state in DocState::ALL.iter().map(|s| s.as_str()) {
+            for offline_no in [None, Some(7_i64)] {
+                for number in [None, Some(""), Some("70000001")] {
+                    let said: (bool, bool) = sqlx::query_as(sql)
+                        .bind(state)
+                        .bind(offline_no)
+                        .bind(number)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                    let issued = is_issued(state, offline_no, number);
+                    assert_eq!(
+                        said,
+                        (issued, issued),
+                        "{state}, offline {offline_no:?}, number {number:?}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
