@@ -14,8 +14,9 @@ use console_stand::Stand;
 use prro::admin_w4_z0::{self as cli, CfgAdminError};
 use prro::db::models::enums::FiscalMode;
 use prro::db::models::ids::ShiftId;
-use prro::db::repositories::{fiscal_number_config as fn_cfg, shifts};
+use prro::db::repositories::{fiscal_number_config as fn_cfg, shifts, tax_groups};
 use prro::db::{open_pool, open_secure_pool};
+use prro::runtime::tax_snapshot::load_for_document;
 use sqlx::SqlitePool;
 
 const FN: &str = "4000000001";
@@ -181,7 +182,6 @@ const UNUSABLE: [(&str, f64, f64, i64); 3] = [
 /// Every entrance refuses each of them: `prro admin add-tax-group` / `update-tax-rate` (their
 /// `run_*` functions, over the config file) and the settings page's two forms.
 #[tokio::test]
-#[ignore = "the setters take a negative rate, a rate of three decimals and the algorithm 3: dupmap3 W1"]
 async fn a_rate_or_an_algorithm_no_document_can_carry_is_refused_by_every_setter() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("prro.toml");
@@ -315,7 +315,6 @@ async fn ask(s: &Stand, kind: &str, idem: &str, group: i64) -> (u16, String) {
 /// A tax group no receipt uses, added inside the open shift (allowed), never stops the register:
 /// whatever the setter said to it, the next sale in ANOTHER group and the shift's Z are issued.
 #[tokio::test]
-#[ignore = "one unusable rate in an unused group answers every sale and the Z 500 ACQUIRE_INTERNAL, and the open shift forbids correcting it: dupmap3 W1"]
 async fn a_group_no_receipt_uses_stops_neither_the_next_sale_nor_the_z() {
     let mut stopped = Vec::new();
     let mut told = Vec::new();
@@ -356,7 +355,6 @@ async fn a_group_no_receipt_uses_stops_neither_the_next_sale_nor_the_z() {
 /// The algorithm the table takes and the arithmetic does not, in the group a receipt DOES use:
 /// the setter refuses it, or the receipt is issued.
 #[tokio::test]
-#[ignore = "the setter takes the algorithm 3, a sale in that group is minted and aborted, 500 SIGN_INTERNAL: dupmap3 W1"]
 async fn an_algorithm_the_setter_takes_is_one_a_receipt_can_be_issued_with() {
     let s = console_stand::stand_with(false).await;
     let args = cli::AddTaxGroupArgs {
@@ -379,6 +377,127 @@ async fn an_algorithm_the_setter_takes_is_one_a_receipt_can_be_issued_with() {
         setter.is_err() || sale.0 == 200,
         "the setter {setter:?}, the sale {sale:?}, minted {minted:?}"
     );
+}
+
+/// The group 12 of the console stand's register, stored past the setters — as an older gateway,
+/// which refused nothing, may have stored it.
+async fn stored_before(s: &Stand, txpr: f64, dtpr: f64, txal: i64) {
+    tax_groups::insert(
+        s.app.db_secure(),
+        &tax_groups::NewTaxGroup {
+            fn_id: console_stand::FN.into(),
+            tx_num: 12,
+            letter: "Л".into(),
+            dtpr,
+            txpr,
+            txal,
+            txty: 0,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// A register that already holds such a row sells on in its other groups and closes the shift; a
+/// sale in THAT group is the one that fails, before anything is minted. Every letter of the table
+/// is recorded with the documents. The shift closed, the row can be corrected.
+#[tokio::test]
+async fn a_row_no_document_can_carry_stops_only_a_sale_in_it() {
+    for (what, txpr, dtpr, txal) in UNUSABLE {
+        let s = console_stand::stand_with(false).await;
+        stored_before(&s, txpr, dtpr, txal).await;
+        let fine = (200, "-".to_string());
+        assert_eq!(ask(&s, "SHIFT_OPEN", "open", 0).await, fine, "{what}");
+        assert_eq!(ask(&s, "SELL", "other", 1).await, fine, "{what}");
+        let in_it = ask(&s, "SELL", "in-it", 12).await;
+        assert_eq!(in_it, (500, "ACQUIRE_INTERNAL".into()), "{what}");
+        let sales: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM fiscal_documents WHERE doc_type = 'SELL'")
+                .fetch_one(s.db())
+                .await
+                .unwrap();
+        assert_eq!(sales, 1, "{what}: the refused sale minted nothing");
+        assert_eq!(ask(&s, "SELL", "again", 1).await, fine, "{what}");
+        assert_eq!(ask(&s, "Z_REPORT", "z", 0).await, fine, "{what}");
+
+        let without_the_letter: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM fiscal_documents d \
+             JOIN document_header_snapshots h ON h.id = d.header_snapshot_id \
+             WHERE COALESCE(json_extract(h.payload_json, '$.letters.\"12\"'), '') <> 'Л'",
+        )
+        .fetch_one(s.db())
+        .await
+        .unwrap();
+        assert_eq!(without_the_letter, 0, "{what}");
+
+        let (main, secure, register) = (s.db(), s.app.db_secure(), console_stand::FN);
+        cli::update_tax_rate(main, secure, register, 12, Some(5.0), Some(20.0), Some(2))
+            .await
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+    }
+}
+
+/// The setter and the snapshot of a document that uses the group agree on what a rate and an
+/// algorithm may be; the refusal writes nothing.
+#[tokio::test]
+async fn the_setter_and_a_documents_snapshot_agree_on_every_row() {
+    // `(VAT %, levy %, algorithm, usable)`
+    let table = [
+        (20.0, 0.0, 0, true),
+        (19.99, 7.5, 2, true),
+        (0.0, 5.0, 1, true),
+        (-0.01, 0.0, 0, false),
+        (20.0, -5.0, 2, false),
+        (20.001, 0.0, 0, false),
+        (20.0, 7.505, 2, false),
+        (f64::INFINITY, 0.0, 0, false),
+        (20.0, 5.0, 3, false),
+    ];
+    for (txpr, dtpr, txal, usable) in table {
+        let what = format!("{txpr} / {dtpr} / {txal}");
+        let pools = register_with_one_tax_group().await;
+        let new = cli::AddTaxGroupArgs {
+            dtpr,
+            txpr,
+            txal,
+            ..group(2, "Б")
+        };
+        let added = cli::add_tax_group(&pools.main, &pools.secure, new).await;
+        assert_eq!(added.is_ok(), usable, "{what}: {added:?}");
+        let changed = cli::update_tax_rate(
+            &pools.main,
+            &pools.secure,
+            FN,
+            1,
+            Some(dtpr),
+            Some(txpr),
+            Some(txal),
+        )
+        .await;
+        assert_eq!(changed.is_ok(), usable, "{what}: {changed:?}");
+        if !usable {
+            for refused in [added, changed] {
+                assert!(
+                    matches!(refused, Err(CfgAdminError::UnusableTaxGroup(_))),
+                    "{what}"
+                );
+            }
+            let row = tax_groups::find(&pools.secure, FN, 1).await.unwrap();
+            assert_eq!(row.map(|g| (g.txpr, g.txal)), Some((20.0, 0)), "{what}");
+        }
+
+        let used = register_with_one_tax_group().await;
+        sqlx::query("UPDATE tax_groups SET txpr = ?, dtpr = ?, txal = ?")
+            .bind(txpr)
+            .bind(dtpr)
+            .bind(txal)
+            .execute(&used.secure)
+            .await
+            .unwrap();
+        let line = r#"{"items":[{"tax_group_1":1}]}"#;
+        let snapshot = load_for_document(&used.secure, FN, "maria304", line).await;
+        assert_eq!(snapshot.is_ok(), usable, "{what}: {snapshot:?}");
+    }
 }
 
 #[test]

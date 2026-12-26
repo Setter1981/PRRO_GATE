@@ -8,7 +8,7 @@
 //!
 //! This module bridges secure → main: reads live `tax_groups` from
 //! secure pool, validates rate round-trip to bps via
-//! `TaxResolutionSnapshot::try_from_live`, returns ready snapshot
+//! `ResolvedTaxGroupBps::of_table`, returns ready snapshot
 //! that the caller then persists.
 //!
 //! **driver_id** is the forensic key disambiguator per locked
@@ -28,7 +28,8 @@ use thiserror::Error;
 use crate::db::repositories::driver_tax_mapping::{self, DriverTaxMappingRepoError};
 use crate::db::repositories::tax_groups::{self, TaxGroupsRepoError};
 use crate::services::write_path::tax_summary::{
-    DriverNumberMapping, SnapshotBuildError, TaxResolutionSnapshot,
+    register_tax_group, tax_numbers_of_payload, DriverNumberMapping, ResolvedTaxGroupBps,
+    SnapshotBuildError, TaxResolutionSnapshot,
 };
 
 #[derive(Debug, Error)]
@@ -65,7 +66,7 @@ pub enum LoadSnapshotError {
 }
 
 /// Load the active `tax_groups` for `fn_id` from `pool_secure` (the active rows of
-/// [`load_for_fn_driver_with_letters`]'s one read), run
+/// [`load_for_document`]'s one read, every one of them judged as if used), run
 /// W4-Z2a bps round-trip validation, return a snapshot keyed for
 /// `(fn_id, driver_id)`.
 ///
@@ -83,7 +84,7 @@ pub async fn load_for_fn_driver(
     fn_id: &str,
     driver_id: &str,
 ) -> Result<TaxResolutionSnapshot, LoadSnapshotError> {
-    load_for_fn_driver_with_letters(pool_secure, fn_id, driver_id)
+    load(pool_secure, fn_id, driver_id, None)
         .await
         .map(|(snapshot, _)| snapshot)
 }
@@ -108,14 +109,30 @@ pub async fn driver_mapping_of(
 /// ("removed") ones included: what a document records in its header snapshot (migration 056).
 pub type TaxLetters = BTreeMap<i64, String>;
 
-/// [`load_for_fn_driver`] and the register's [`TaxLetters`], from ONE read of the table
-/// (`tax_groups::list_for_fn`): the snapshot is built from its active rows exactly as before,
-/// the letters from all of them — so a document's rates and letters are of one moment.
-/// `stage_acquire` calls it once per document, before its write transaction.
-pub async fn load_for_fn_driver_with_letters(
+/// The tax snapshot of ONE document (`payload_json` — its converted payload) and the register's
+/// [`TaxLetters`], from ONE read of the table (`tax_groups::list_for_fn`): the snapshot is built
+/// from its active rows, the letters from all of them — so a document's rates and letters are of
+/// one moment. `stage_acquire` calls it once per document, before its write transaction.
+///
+/// An active group no document can carry ([`ResolvedTaxGroupBps::of_table`]; the setters refuse
+/// one, an older gateway stored it) fails the document only when a line of it is in that group;
+/// otherwise the snapshot goes without it, its letter stays.
+pub async fn load_for_document(
     pool_secure: &SqlitePool,
     fn_id: &str,
     driver_id: &str,
+    payload_json: &str,
+) -> Result<(TaxResolutionSnapshot, TaxLetters), LoadSnapshotError> {
+    let numbers = tax_numbers_of_payload(payload_json);
+    load(pool_secure, fn_id, driver_id, Some(&numbers)).await
+}
+
+/// `numbers` — the tax-group numbers the document's lines carry; `None` — every group is used.
+async fn load(
+    pool_secure: &SqlitePool,
+    fn_id: &str,
+    driver_id: &str,
+    numbers: Option<&[i64]>,
 ) -> Result<(TaxResolutionSnapshot, TaxLetters), LoadSnapshotError> {
     let every = tax_groups::list_for_fn(pool_secure, fn_id)
         .await
@@ -140,17 +157,30 @@ pub async fn load_for_fn_driver_with_letters(
             source,
         })?;
 
-    let rows: Vec<(String, i64, f64, f64, i64, i64)> = raw
-        .into_iter()
-        .map(|g| (g.fn_id, g.tx_num, g.txpr, g.dtpr, g.txal, g.txty))
-        .collect();
-
-    let snapshot =
-        TaxResolutionSnapshot::try_from_live(rows, driver_mappings).map_err(|source| {
-            LoadSnapshotError::SnapshotBuild {
-                fn_id: fn_id.to_string(),
-                source,
+    let is_used = |group: i64| match numbers {
+        Some(numbers) => numbers
+            .iter()
+            .any(|number| register_tax_group(&driver_mappings, *number) == Some(group)),
+        None => true,
+    };
+    let mut groups = Vec::with_capacity(raw.len());
+    for g in raw {
+        match ResolvedTaxGroupBps::of_table(g.tx_num, g.txpr, g.dtpr, g.txal, g.txty) {
+            Ok(group) => groups.push(group),
+            Err(source) if is_used(g.tx_num) => {
+                return Err(LoadSnapshotError::SnapshotBuild {
+                    fn_id: fn_id.to_string(),
+                    source,
+                })
             }
-        })?;
+            Err(unusable) => tracing::warn!(
+                target: "prro::tax_snapshot",
+                fiscal_number = %fn_id,
+                error = %unusable,
+                "a tax group no document can carry: left out of the document's snapshot"
+            ),
+        }
+    }
+    let snapshot = TaxResolutionSnapshot::with_driver_mapping(groups, driver_mappings);
     Ok((snapshot, letters))
 }

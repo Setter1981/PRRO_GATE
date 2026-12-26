@@ -49,6 +49,7 @@ use crate::db::repositories::tax_groups::{
     self as tg_repo, NewTaxGroup, TaxGroup, TaxGroupsRepoError,
 };
 use crate::runtime::page_listeners::{self, NoPort, PageListeners, Reserved};
+use crate::services::write_path::tax_summary::{ResolvedTaxGroupBps, SnapshotBuildError};
 
 /// Typed errors for the W4-Z0 admin command surface.  Distinct from
 /// `crate::admin::AdminError` (W2) so the CLI dispatch can map each
@@ -70,6 +71,11 @@ pub enum CfgAdminError {
 
     #[error("admin(w4-z0): tax_group not found: fn={0} tx_num={1}")]
     TaxGroupNotFound(String, i64),
+
+    /// The rates or the algorithm would make a tax group no document can carry
+    /// ([`ResolvedTaxGroupBps::of_table`]). Nothing written.
+    #[error("admin(w4-z0): no document can carry such a tax group: {0}. Nothing was changed")]
+    UnusableTaxGroup(#[from] SnapshotBuildError),
 
     #[error("admin(w4-z0): payment_method already exists: fn={0} pay_index={1}")]
     DuplicatePaymentMethod(String, i64),
@@ -466,6 +472,7 @@ pub async fn add_tax_group_by(
         return Err(CfgAdminError::EmptyArgument("letter"));
     }
     ensure_fn_in_config(pool_main, fn_id).await?;
+    ResolvedTaxGroupBps::of_table(tx_num, txpr, dtpr, txal, 0)?;
 
     match tg_repo::insert(
         pool_secure,
@@ -560,6 +567,7 @@ pub async fn update_tax_rate_by(
         let new_dtpr = dtpr.unwrap_or(current.dtpr);
         let new_txpr = txpr.unwrap_or(current.txpr);
         let new_txal = txal.unwrap_or(current.txal);
+        ResolvedTaxGroupBps::of_table(tx_num, new_txpr, new_dtpr, new_txal, current.txty)?;
 
         tg_repo::update_rates(
             &secure,

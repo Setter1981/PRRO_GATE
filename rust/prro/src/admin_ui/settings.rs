@@ -29,6 +29,7 @@ use crate::db::repositories::{
 use crate::runtime::page_listeners::{self, Clash, Effective, NoPort};
 use crate::runtime::singleton::{self, PidLock, SettingsRefused};
 use crate::services::register_header::{HeaderRefusal, HeaderValues};
+use crate::services::write_path::tax_summary::SnapshotBuildError;
 
 type FormMap = Form<HashMap<String, String>>;
 
@@ -74,6 +75,13 @@ pub(super) fn cfg_error_text(e: &CfgAdminError) -> String {
             format!("Літеру «{l}» уже має інша податкова група.")
         }
         E::TaxGroupNotFound(_, tx) => format!("Податкової групи № {tx} немає."),
+        E::UnusableTaxGroup(SnapshotBuildError::NotComputable { .. }) => {
+            "Алгоритм (TXAL) — 0, 1 або 2: за іншим податок у чеку не порахувати.".to_string()
+        }
+        E::UnusableTaxGroup(_) => {
+            "Ставка — від нуля, не більше двох знаків після коми: іншу в чек не записати."
+                .to_string()
+        }
         E::TaxChangeWithShiftNotClosed(..) => "Поки зміну каси не закрито, ставки податкових \
              груп не змінюються і групи не видаляються. Спершу закрийте зміну Z-звітом."
             .to_string(),

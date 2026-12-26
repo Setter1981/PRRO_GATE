@@ -133,6 +133,46 @@ pub struct ResolvedTaxGroupBps {
     pub txty: i64,
 }
 
+impl ResolvedTaxGroupBps {
+    /// THE question "can a document carry this tax group?": its rates are finite, not negative and
+    /// of two decimals at most ([`validate_rate_to_bps`]), and the tax arithmetic knows its
+    /// algorithm (asked of [`calc_tax`] itself). Asked by the setters before they write a group
+    /// (`admin_w4_z0`) and by the snapshot of a document that uses it.
+    pub fn of_table(
+        tx: i64,
+        txpr: f64,
+        dtpr: f64,
+        txal: i64,
+        txty: i64,
+    ) -> Result<Self, SnapshotBuildError> {
+        let txpr_bps = validate_rate_to_bps(txpr, "txpr", tx)?;
+        let dtpr_bps = validate_rate_to_bps(dtpr, "dtpr", tx)?;
+        calc_tax(1, txpr, dtpr, txal)
+            .map_err(|source| SnapshotBuildError::NotComputable { tx, source })?;
+        Ok(Self {
+            tx,
+            txpr_bps,
+            dtpr_bps,
+            txal,
+            txty,
+        })
+    }
+}
+
+/// The tax-group numbers the lines of a converted receipt carry, as its cash program sent them.
+/// Empty for a document without lines (a Z report: its totals are taken from the shift's receipts
+/// and their own snapshots) and for a payload that cannot be read — the signer refuses that one.
+pub fn tax_numbers_of_payload(payload_json: &str) -> Vec<i64> {
+    let payload: serde_json::Value = serde_json::from_str(payload_json).unwrap_or_default();
+    payload["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|item| [&item["tax_group_1"], &item["tax_group_2"]])
+        .filter_map(serde_json::Value::as_i64)
+        .collect()
+}
+
 impl TaxResolutionSnapshot {
     pub const KIND_V1: &'static str = "check_tax_mapping_v1";
 
@@ -208,15 +248,7 @@ impl TaxResolutionSnapshot {
     ) -> Result<Self, SnapshotBuildError> {
         let mut groups = Vec::with_capacity(rows.len());
         for (_fn_id, tx, txpr, dtpr, txal, txty) in rows {
-            let txpr_bps = validate_rate_to_bps(txpr, "txpr", tx)?;
-            let dtpr_bps = validate_rate_to_bps(dtpr, "dtpr", tx)?;
-            groups.push(ResolvedTaxGroupBps {
-                tx,
-                txpr_bps,
-                dtpr_bps,
-                txal,
-                txty,
-            });
+            groups.push(ResolvedTaxGroupBps::of_table(tx, txpr, dtpr, txal, txty)?);
         }
         Ok(Self {
             kind: Self::KIND_V1.to_string(),
@@ -354,7 +386,7 @@ fn validate_rate_to_bps(
     Ok(rounded)
 }
 
-/// Errors during [`TaxResolutionSnapshot::try_from_live`] validation.
+/// Why no document can carry a tax group ([`ResolvedTaxGroupBps::of_table`]).
 #[derive(Debug, Error, PartialEq)]
 pub enum SnapshotBuildError {
     #[error("snapshot build: {field} rate not finite (tx={tx}, rate={rate})")]
@@ -374,6 +406,12 @@ pub enum SnapshotBuildError {
         field: &'static str,
         tx: i64,
         rate: f64,
+    },
+    #[error("snapshot build: the tax of group tx={tx} cannot be computed: {source}")]
+    NotComputable {
+        tx: i64,
+        #[source]
+        source: CalcTaxError,
     },
 }
 

@@ -19,7 +19,7 @@
 //!   places that mint a document row: `stage_acquire` (every ingress document, the lazy
 //!   offline-session BEGIN and the never-left re-issue included), with the letters of its one
 //!   pre-transaction read of the tax table (`runtime::tax_snapshot::
-//!   load_for_fn_driver_with_letters` — the same read the tax snapshot is built from), and the
+//!   load_for_document` — the same read the tax snapshot is built from), and the
 //!   drain's offline-session END, which has neither the secure database nor tax rows and records
 //!   none. A minted document keeps its id for ever: nothing re-pins it.
 //! * [`get`] — the print's read of a document's header and letters.
