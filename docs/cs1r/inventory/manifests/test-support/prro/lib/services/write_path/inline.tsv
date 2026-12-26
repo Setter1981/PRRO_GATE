@@ -1,3 +1,4 @@
+test-support	prro	prro	services::write_path::inline::tests::a_begin_is_minted_only_for_a_document_its_own_shift_guard_admits	false
 test-support	prro	prro	services::write_path::inline::tests::acked_returns_data_sign_evidence	false
 test-support	prro	prro	services::write_path::inline::tests::an_internal_error_closes_the_request_only_on_a_verdict_of_the_ledger	false
 test-support	prro	prro	services::write_path::inline::tests::chain_seed_mismatch_escalates_fn_to_manual	false
