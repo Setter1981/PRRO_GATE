@@ -365,9 +365,7 @@ pub async fn resolve_replay(
     let resolution = match fd {
         // No document: the row is all there is.
         None if refused => refused_by_the_row(),
-        None if done => {
-            drift("inbox DONE but no fiscal document for this request_id".to_string())
-        }
+        None if done => drift("inbox DONE but no fiscal document for this request_id".to_string()),
         None => in_progress(),
         // The document answers ([`told`]), whatever became of the row — still open; DONE at
         // `OFFLINE_LOCAL_ACK`; REJECTED wrongly over a live document.
