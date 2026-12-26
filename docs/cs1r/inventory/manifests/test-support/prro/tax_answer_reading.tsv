@@ -9,6 +9,7 @@ test-support	prro	prro::tax_answer_reading	a_never_owed_document_the_tax_service
 test-support	prro	prro::tax_answer_reading	a_numbered_document_against_every_check	false
 test-support	prro	prro::tax_answer_reading	a_request_nobody_recorded_is_foreign	false
 test-support	prro	prro::tax_answer_reading	an_answer_without_a_check	false
+test-support	prro	prro::tax_answer_reading	an_undelivered_document_below_what_moved_the_chain_since	false
 test-support	prro	prro::tax_answer_reading	an_unexpected_error_is_classed_by_the_write_path	false
 test-support	prro	prro::tax_answer_reading	an_unnumbered_document_is_recognised_by_content	false
 test-support	prro	prro::tax_answer_reading	another_registers_document_is_foreign	false

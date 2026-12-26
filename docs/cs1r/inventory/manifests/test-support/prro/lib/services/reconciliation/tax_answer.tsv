@@ -4,6 +4,7 @@ test-support	prro	prro	services::reconciliation::tax_answer::tests::a_document_o
 test-support	prro	prro	services::reconciliation::tax_answer::tests::a_hash_of_another_length_is_an_error	false
 test-support	prro	prro	services::reconciliation::tax_answer::tests::a_never_owed_document_is_foreign	false
 test-support	prro	prro	services::reconciliation::tax_answer::tests::an_answer_without_a_check_is_its_own_reading	false
+test-support	prro	prro	services::reconciliation::tax_answer::tests::an_undelivered_document_is_behind_everything_but_the_tip	false
 test-support	prro	prro	services::reconciliation::tax_answer::tests::an_unopened_check_never_matches_by_content	false
 test-support	prro	prro	services::reconciliation::tax_answer::tests::each_shape_of_the_wire_has_one_raw_through_either_wrapper	false
 test-support	prro	prro	services::reconciliation::tax_answer::tests::empty_says_whether_anything_stands_before	false
