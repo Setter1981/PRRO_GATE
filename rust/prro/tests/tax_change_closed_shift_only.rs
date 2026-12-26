@@ -342,8 +342,7 @@ async fn a_group_no_receipt_uses_stops_neither_the_next_sale_nor_the_z() {
         // Can a person get out of it, the shift still open?
         let (main, secure, register) = (s.db(), s.app.db_secure(), console_stand::FN);
         let zero = Some(0.0);
-        let corrected =
-            cli::update_tax_rate(main, secure, register, 12, zero, zero, Some(0)).await;
+        let corrected = cli::update_tax_rate(main, secure, register, 12, zero, zero, Some(0)).await;
         let removed = cli::remove_tax_group(main, secure, register, 12).await;
         told.push(format!(
             "{what}: the setter {setter:?}; the next sale {sale:?}; the Z {z:?}; shift {}; then \

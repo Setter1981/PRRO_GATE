@@ -630,7 +630,11 @@ async fn left_behind_by(fate: Fate) -> (Vec<(By, usize, bool, usize)>, Vec<Strin
             }
         };
         g.tax.last_chk_down(false);
-        let events: Vec<String> = story(pool).await.into_iter().map(|(event, _)| event).collect();
+        let events: Vec<String> = story(pool)
+            .await
+            .into_iter()
+            .map(|(event, _)| event)
+            .collect();
         let lost = rows(pool, AMBIGUOUS).await;
         let marked = marked(&g);
 
@@ -649,7 +653,10 @@ const NOTHING_UNSETTLED: [(By, usize, bool, usize); 2] =
     [(By::Command, 0, false, 0), (By::Tick, 0, false, 0)];
 
 /// The connection never opened: the request was not sent, so there is no answer to wait for — no
-/// "no answer" row, no mark, and the next sale asks nothing about it.
+/// "no answer" row, no mark, and the next sale asks nothing about it. (The service's tick first
+/// tries to open the connection where it has an address to try, and asks nothing when it cannot;
+/// `service_tick` has none, so its half is a link that goes down between the two. The manual command
+/// tries nothing first.)
 #[tokio::test]
 #[ignore = "a code request whose connection never opened is recorded as a lost answer and marks the register: dupmap3 R1"]
 async fn a_request_that_never_left_is_not_a_lost_answer() {
