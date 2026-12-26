@@ -1287,8 +1287,7 @@ impl Case {
         if ruling == Ruling::Accepted {
             let peer = self.lane.link.peer(&self.lane.registers[reg].fn_id);
             let latest = peer.latest_check().map(|c| c.id);
-            return latest.is_some()
-                && latest == self.number_at_the_server(reg, &hold.document_id);
+            return latest.is_some() && latest == self.number_at_the_server(reg, &hold.document_id);
         }
         hold.doc_type != "OFFLINE_SESSION_END"
             && !self.a_resend_may_be_on_its_way(&hold.document_id).await

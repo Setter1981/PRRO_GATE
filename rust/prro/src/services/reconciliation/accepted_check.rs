@@ -170,11 +170,7 @@ pub async fn ask(
 
 /// The table of the module docs: the verdict and the row it leaves. `typed` — the number of an
 /// "accepted" ruling, `None` — "not accepted".
-fn judge(
-    typed: Option<&str>,
-    reading: Reading,
-    asked: &Asked,
-) -> (Verdict, Option<&'static str>) {
+fn judge(typed: Option<&str>, reading: Reading, asked: &Asked) -> (Verdict, Option<&'static str>) {
     let shown = asked.shown_id().map(str::to_string);
     if reading.is_no_answer() || matches!(reading, Reading::Refused { .. }) {
         let reason = asked.reason();

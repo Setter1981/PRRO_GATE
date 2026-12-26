@@ -747,7 +747,10 @@ async fn an_answer_behind_leaves_a_held_end_waiting_and_calls_nobody() {
             let report = press(&h.g).await;
             assert_eq!(report.exit_code, 75, "{behind}: {report:?}");
             assert!(
-                report.stderr.join("\n").contains("DELIVERY_RETRY_ANSWER_BEHIND"),
+                report
+                    .stderr
+                    .join("\n")
+                    .contains("DELIVERY_RETRY_ANSWER_BEHIND"),
                 "{behind}: {report:?}"
             );
             assert_eq!(h.g.tax.sends(), sends, "{behind}: nothing sent");

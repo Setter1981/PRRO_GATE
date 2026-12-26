@@ -360,7 +360,11 @@ fn unavailable(ruling: &str) -> (i32, &'static str, &'static str) {
         ACCEPTED => "ACCEPTED_CHECK_UNAVAILABLE",
         _ => "RULING_CHECK_UNAVAILABLE",
     };
-    (75, code, "Рішення щодо документа спершу перевіряється в податковій")
+    (
+        75,
+        code,
+        "Рішення щодо документа спершу перевіряється в податковій",
+    )
 }
 
 const BEHIND: (i32, &str, &str) = (75, "RULING_ANSWER_BEHIND", "її відповідь запізнюється");
@@ -531,7 +535,15 @@ async fn an_accepted_ruling_is_confirmed_by_the_number_the_tax_service_shows() {
 
     let (g, _) = held_for(ACCEPTED, true).await;
     let number = g.tax.last_id.lock().unwrap().clone().expect("taken");
-    let signed = g.tax.envelopes.lock().unwrap().last().unwrap().check_sign.clone();
+    let signed = g
+        .tax
+        .envelopes
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .check_sign
+        .clone();
     g.tax.show_content_as_latest("DPS-OTHER-NUMBER", &signed);
     let refusal = (65, "DPS-OTHER-NUMBER", "");
     let call = (By::CommandLine, ACCEPTED, number.as_str());

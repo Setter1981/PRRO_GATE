@@ -565,11 +565,18 @@ async fn an_answer_behind_leaves_the_hold_waiting_and_calls_nobody() {
             let report = press(&g).await;
             assert_eq!(report.exit_code, 75, "{command} {behind}: {report:?}");
             assert!(
-                report.stderr.join("\n").contains("DELIVERY_RETRY_ANSWER_BEHIND"),
+                report
+                    .stderr
+                    .join("\n")
+                    .contains("DELIVERY_RETRY_ANSWER_BEHIND"),
                 "{command} {behind}: {report:?}"
             );
             assert_eq!(g.tax.sends(), sends, "{command} {behind}: nothing sent");
-            assert_eq!(ledger(pool).await, before, "{command} {behind}: nothing changed");
+            assert_eq!(
+                ledger(pool).await,
+                before,
+                "{command} {behind}: nothing changed"
+            );
             assert_held(&g, command, "held").await;
         }
     }

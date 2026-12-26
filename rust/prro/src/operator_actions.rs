@@ -1484,8 +1484,7 @@ impl ActionRunner {
         else {
             return Ok(());
         };
-        admin::refuse_ruling_by_the_ledger(pool, fiscal_number, reservation_id, resolution)
-            .await?;
+        admin::refuse_ruling_by_the_ledger(pool, fiscal_number, reservation_id, resolution).await?;
         let (registry, fn_sign) = self.register(fiscal_number).await?;
         let binding = registry
             .get(fiscal_number)

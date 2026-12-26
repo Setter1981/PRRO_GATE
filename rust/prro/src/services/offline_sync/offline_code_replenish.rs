@@ -1101,7 +1101,10 @@ pub async fn settle_with_latest_answer(
     raw: &Raw,
     trigger: &'static str,
 ) {
-    if matches!(raw, Raw::NoAnswer | Raw::SaysNothing(_) | Raw::Refused { .. }) {
+    if matches!(
+        raw,
+        Raw::NoAnswer | Raw::SaysNothing(_) | Raw::Refused { .. }
+    ) {
         return;
     }
     let settled = async {

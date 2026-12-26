@@ -683,7 +683,8 @@ impl Case {
                     && e.caller.starts_with("held probe")
                     && e.names_the_predecessor
                 {
-                    let line = "the drain's stop restored: told the check the held document stands on";
+                    let line =
+                        "the drain's stop restored: told the check the held document stands on";
                     *(self.r().stats.follow_ups.entry(line.into())).or_insert(0) += 1;
                     continue;
                 }

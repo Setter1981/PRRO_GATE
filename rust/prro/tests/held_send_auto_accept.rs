@@ -4413,11 +4413,9 @@ async fn g13_a_refused_question_is_recorded_once_and_the_hold_stays() {
     let rows = audits(app.db(), "TAX_SERVICE_REFUSED_QUESTION").await;
     assert_eq!(rows.len(), 1);
     assert_eq!(payload(&rows[0])["code"], -5);
-    assert!(
-        audits(app.db(), held_resolution::HELD_NEEDS_A_PERSON_EVENT)
-            .await
-            .is_empty()
-    );
+    assert!(audits(app.db(), held_resolution::HELD_NEEDS_A_PERSON_EVENT)
+        .await
+        .is_empty());
 }
 
 /// G14 — the predecessor's id over a content nothing of ours has: read by the id (the predecessor),
