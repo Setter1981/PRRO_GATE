@@ -1117,7 +1117,10 @@ async fn p9_a_lost_code_request_the_tax_service_holds_is_settled_before_the_chec
     assert_eq!(z, Ok(DocState::Ack));
     assert_eq!(node_shift_state(pool).await, "CLOSED");
     let audit = release_audit(pool).await;
-    assert_eq!(audit["dps_last_chk_id"], "T112-ID", "{audit}");
+    assert_eq!(
+        audit["tax_service_tip"]["dps_last_chk_id"], "T112-ID",
+        "{audit}"
+    );
     let witness: Vec<String> = sqlx::query_scalar(
         "SELECT source FROM chain_seed_transitions WHERE fiscal_number = ? AND new_seed = ?",
     )

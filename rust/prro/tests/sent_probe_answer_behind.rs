@@ -538,10 +538,12 @@ async fn the_content_is_believed_over_the_id_and_the_disagreement_is_written_onc
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].1["kind"], "ID_OURS_CONTENT_OTHER");
 
-    // An unknown number over the document's own content: confirmed.
+    // An unknown number over the document's own content: the probe takes it for the document. (The
+    // step to `ACK` is the confirm's own question, `kvt2_confirm.rs`.)
     g.tax.show_content_as_latest("DPS-ANOTHER-LABEL", &probed);
     tick_online(&g).await;
-    assert_eq!(doc_state(pool, "probed").await, "ACK");
+    let state = doc_state(pool, "probed").await;
+    assert!(state == "KVT1" || state == "ACK", "{state}");
 }
 
 async fn went_to_manual(pool: &SqlitePool, returned: &str, row: &str) {
