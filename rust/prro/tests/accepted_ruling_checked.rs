@@ -240,7 +240,7 @@ enum By {
 
 /// A held document for `ruling` — `taken` by the tax service or not — its send's window passed:
 /// an online sale (after a shift open and another sale), or the second sale of an offline backlog
-/// of three. Returns the held document's request.
+/// of four. Returns the held document's request.
 async fn held_for(ruling: &str, taken: bool) -> (Gateway, &'static str) {
     let g = gateway(Seam::Closed).await;
     let lose = |ahead| match taken {
@@ -250,8 +250,9 @@ async fn held_for(ruling: &str, taken: bool) -> (Gateway, &'static str) {
     issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
     let held = if OFFLINE.contains(&ruling) {
         go_offline(&g, 10).await;
-        for idem in ["offline-sell-1", "offline-sell-2", "offline-sell-3"] {
-            issue(&g, CASHIER_A, "SELL", idem, CASH_SALE).await;
+        for n in 1..=4 {
+            let idem = format!("offline-sell-{n}");
+            issue(&g, CASHIER_A, "SELL", &idem, CASH_SALE).await;
         }
         link_back(&g).await;
         lose(2); // the BEGIN, the first sale, the second ← lost
@@ -495,6 +496,63 @@ async fn an_untrue_not_accepted_ruling_is_refused() {
     }
 }
 
+/// The tax service's latest check is a LATER document of ours — the next one, or the one after it —
+/// not the held one (`offline-sell-2`). Signed on top of it, it proves the tax service holds it: "not
+/// accepted" is refused and the ledger stays. Its number is the later document's — not told as the
+/// held one's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_not_accepted_ruling_under_a_later_document_on_top_of_it_is_refused() {
+    let refusal = (65, HELD_THERE, "пізніший документ каси");
+    for ruling in OFFLINE {
+        for (by, later) in [
+            (By::CommandLine, "offline-sell-3"),
+            (By::Page, "offline-sell-4"),
+        ] {
+            let (g, held) = held_for(ruling, false).await;
+            let pool = g.app.db();
+            let later = stored_signed(pool, later).await;
+            g.tax.show_content_as_latest("DPS-LATER", &later);
+            assert_ruling_refused(&g, (by, ruling, ""), refusal, Some(HELD_THERE)).await;
+            assert_eq!(doc_state(pool, held).await, "SENDING");
+            let (_, said) = rule_by(&g, by, ruling, "").await;
+            assert!(!said.contains("DPS-LATER"), "{said}");
+            assert!(audit_rows(pool, UNPROVEN).await.is_empty());
+        }
+    }
+}
+
+/// The same later document, chained past the held one (CRAFTED: its link moved to the document
+/// before the held one): it says nothing of the held one — the ruling goes through unproven, one
+/// Warning row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_not_accepted_ruling_under_a_later_document_chained_past_it_goes_through() {
+    for ruling in OFFLINE {
+        let (g, held) = held_for(ruling, false).await;
+        let pool = g.app.db();
+        let later = stored_signed(pool, "offline-sell-3").await;
+        sqlx::query(
+            "UPDATE fiscal_documents SET previous_hash = \
+                 (SELECT h.previous_hash FROM fiscal_documents h \
+                    JOIN ingress_inbox i ON i.request_id = h.request_id \
+                   WHERE i.idempotency_key = ? AND h.fiscal_number = ?) \
+              WHERE fiscal_number = ? AND request_id = \
+                 (SELECT request_id FROM ingress_inbox WHERE idempotency_key = 'offline-sell-3')",
+        )
+        .bind(held)
+        .bind(FN)
+        .bind(FN)
+        .execute(pool)
+        .await
+        .unwrap();
+        g.tax.show_content_as_latest("DPS-LATER", &later);
+        let (code, said) = rule_by(&g, By::CommandLine, ruling, "").await;
+        assert_eq!(code, 0, "{ruling}: {said}");
+        assert_ne!(doc_state(pool, held).await, "SENDING", "{ruling}");
+        assert_eq!(audit_rows(pool, UNPROVEN).await.len(), 1, "{ruling}");
+        assert!(audit_rows(pool, HELD_THERE).await.is_empty(), "{ruling}");
+    }
+}
+
 /// The tax service's answer is behind (an older document of ours; "no document" of a register with
 /// a history, in either shape): "not accepted" is refused "later"; "accepted" is not confirmed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -546,32 +604,86 @@ async fn a_not_accepted_ruling_over_a_foreign_check_goes_through_with_a_warning(
     }
 }
 
-/// "Accepted" is confirmed by the document's own number even when the check cannot be opened; our
-/// document shown under ANOTHER number does not confirm the typed one.
+/// "Accepted" is confirmed by the CONTENT of the check, under the number typed: a check that cannot
+/// be opened proves nothing even under that number — "later"; our document shown under ANOTHER
+/// number is not confirmed, both numbers named. Then the right content under the right number.
+/// (The name is from before the content decided; a test is not renamed.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_accepted_ruling_is_confirmed_by_the_number_the_tax_service_shows() {
-    let (g, held) = held_for(ACCEPTED, true).await;
-    let number = g.tax.last_id.lock().unwrap().clone().expect("taken");
-    g.tax.answer_last_chk_in(0, LastChkReply::Unopenable);
-    let (code, said) = rule_by(&g, By::CommandLine, ACCEPTED, &number).await;
-    assert_eq!(code, 0, "{said}");
-    assert_ne!(doc_state(g.app.db(), held).await, "SENDING");
+    for (fixture, by) in ACCEPTED_ON {
+        let (g, held) = held_for(fixture, true).await;
+        let number = g.tax.last_id.lock().unwrap().clone().expect("taken");
+        let call = (by, ACCEPTED, number.as_str());
+        g.tax.answer_last_chk_in(0, LastChkReply::Unopenable);
+        assert_ruling_refused(&g, call, unavailable(ACCEPTED), None).await;
+        // Nor does the number of another document of ours say anything without the content.
+        let unopenable = LastChkReply::Named("DPS-SFN-0");
+        g.tax.answer_last_chk_in(0, unopenable);
+        let older = (by, ACCEPTED, "DPS-SFN-0");
+        assert_ruling_refused(&g, older, unavailable(ACCEPTED), None).await;
 
-    let (g, _) = held_for(ACCEPTED, true).await;
-    let number = g.tax.last_id.lock().unwrap().clone().expect("taken");
-    let signed = g
-        .tax
-        .envelopes
-        .lock()
-        .unwrap()
-        .last()
-        .unwrap()
-        .check_sign
-        .clone();
-    g.tax.show_content_as_latest("DPS-OTHER-NUMBER", &signed);
-    let refusal = (65, "DPS-OTHER-NUMBER", "");
-    let call = (By::CommandLine, ACCEPTED, number.as_str());
-    assert_ruling_refused(&g, call, refusal, Some(NOT_CONFIRMED)).await;
+        let signed = stored_signed(g.app.db(), held).await;
+        g.tax.show_content_as_latest("DPS-OTHER-NUMBER", &signed);
+        let page = format!("під №DPS-OTHER-NUMBER, а не під №{number}");
+        for (by, named) in [(by, "DPS-OTHER-NUMBER"), (by, number.as_str())] {
+            let refusal = (65, named, page.as_str());
+            let call = (by, ACCEPTED, number.as_str());
+            assert_ruling_refused(&g, call, refusal, Some(NOT_CONFIRMED)).await;
+        }
+
+        g.tax.show_content_as_latest(&number, &signed);
+        let (code, said) = rule_by(&g, by, ACCEPTED, &number).await;
+        assert_eq!(code, 0, "{by:?}: {said}");
+        assert_ne!(doc_state(g.app.db(), held).await, "SENDING");
+    }
+}
+
+/// An "accepted" is ruled here on an online document (the fixture of [`ACCEPTED`]) and on one the
+/// drain holds, each through one entrance.
+const ACCEPTED_ON: [(&str, By); 2] = [(ACCEPTED, By::CommandLine), (OFFLINE[0], By::Page)];
+
+/// The tax service's latest check stands under the very number typed, opens, and is another
+/// program's: it does not confirm OUR document under that number — whether the tax service took ours
+/// or not. One Warning row beside the refusal's own says that the number and the content disagree,
+/// the typed number naming the held document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreign_check_under_the_typed_number_does_not_confirm_an_accepted_ruling() {
+    const TYPED: &str = "DPS-SOMEBODY-ELSES";
+    const DISAGREE: &str = "TAX_ANSWER_ID_CONTENT_DISAGREE";
+    for (fixture, by) in ACCEPTED_ON {
+        let (g, held) = held_for(fixture, false).await;
+        let pool = g.app.db();
+        assert_eq!(g.tax.show_a_foreign_check(), TYPED);
+        let (before, mark) = (ledger(pool).await, audit_mark(pool).await);
+        let (exit, said) = rule_by(&g, by, ACCEPTED, TYPED).await;
+        match by {
+            By::CommandLine => {
+                assert_eq!(exit, 65, "{said}");
+                assert!(said.contains("ACCEPTED_NOT_CONFIRMED"), "{said}");
+            }
+            By::Page => {
+                assert_eq!(exit, 409, "{said}");
+                assert!(said.contains("податкова має інший документ"), "{said}");
+            }
+        }
+        assert!(said.contains(TYPED), "{said}");
+        assert_eq!(ledger(pool).await, before, "{by:?}: nothing changed");
+        assert_eq!(doc_state(pool, held).await, "SENDING");
+        let warnings: Vec<String> = audit_since(pool, mark)
+            .await
+            .into_iter()
+            .filter(|(_, severity)| severity == "WARNING")
+            .map(|(event, _)| event)
+            .collect();
+        assert_eq!(warnings, [DISAGREE, NOT_CONFIRMED], "{by:?}");
+        let row = &audit_rows(pool, DISAGREE).await[0].1;
+        let refused = &audit_rows(pool, NOT_CONFIRMED).await[0].1;
+        assert_eq!(row["kind"], "ID_OURS_CONTENT_UNKNOWN", "{row}");
+        assert_eq!(row["id_names_document_lnd"], refused["lnd"], "{row}");
+        assert_eq!(row["expected_server_fiscal_no"], TYPED, "{row}");
+        assert_eq!(row["dps_last_chk_id"], TYPED, "{row}");
+        assert_eq!(row["reading"], "foreign", "{row}");
+    }
 }
 
 /// What the ledger refuses by itself is refused before the question: a "not accepted" ruling while

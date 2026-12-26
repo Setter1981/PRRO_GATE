@@ -43,6 +43,7 @@ use crate::services::reconciliation::document_recheck::{
     self, NotYet, RecheckRefused, RecheckVerdict,
 };
 use crate::services::reconciliation::operator_completion::DeliverRestRefused;
+use crate::services::reconciliation::tax_answer::Reading;
 
 /// The button «Перевірити в ДПС ще раз» and its confirmation's title (bd `PRRO_GATE-r2vs`).
 const RECHECK_ACTION: &str = "Перевірити в ДПС ще раз";
@@ -1886,6 +1887,25 @@ fn refusal_text(e: &AdminError) -> String {
         }
         AdminError::AcceptedNotConfirmed {
             tax_service_last: Some(last),
+            typed,
+            reading: Reading::This,
+            ..
+        } => format!(
+            "Податкова має цей документ під №{last}, а не під №{typed}. Перевірте номер у кабінеті \
+             платника. Нічого не змінено."
+        ),
+        AdminError::AcceptedNotConfirmed {
+            tax_service_last: Some(last),
+            typed,
+            reading,
+            ..
+        } if last == typed => format!(
+            "Під №{typed} податкова має інший документ, не цей. {} Перевірте номер у кабінеті \
+             платника. Нічого не змінено.",
+            glossary::tax_answer_said(*reading)
+        ),
+        AdminError::AcceptedNotConfirmed {
+            tax_service_last: Some(last),
             ..
         } => format!(
             "Податкова не підтверджує цей номер: останній документ каси в неї — №{last}. Перевірте \
@@ -1909,6 +1929,13 @@ fn refusal_text(e: &AdminError) -> String {
             "Податкова відповіла, але її відповідь запізнюється: вона ще не показує документів \
              цієї каси, які вже прийняла. {} Спробуйте пізніше. Нічого не змінено.",
             glossary::tax_answer_said(*reading)
+        ),
+        AdminError::NotAcceptedButHeld {
+            later: Some(later), ..
+        } => format!(
+            "Податкова має цей документ: останній у неї — пізніший документ каси, № {later}, \
+             підписаний поверх цього. Рішення «не прийнято» тут неправильне, а номера цього \
+             документа відповідь не показує. Зверніться до підтримки. Нічого не змінено."
         ),
         AdminError::NotAcceptedButHeld { number, .. } => format!(
             "Податкова має цей документ{} — рішення «не прийнято» тут неправильне. Виберіть \

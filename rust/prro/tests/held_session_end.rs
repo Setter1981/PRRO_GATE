@@ -862,12 +862,23 @@ async fn a_refused_end_still_escalates_every_shift() {
 // ─── 8–9. a person's ruling ───────────────────────────────────────────────────
 
 /// Case 8. A person rules a held END "accepted" with the tax service's number: the delivery
-/// finishes by itself, exactly as after the gateway's own acceptance.
+/// finishes by itself, exactly as after the gateway's own acceptance. The number alone confirms
+/// nothing: under it a check that cannot be opened is "later", another program's is refused.
 #[tokio::test]
 async fn an_accepted_ruling_on_a_held_end_finishes_the_delivery() {
     for shape in SHAPES {
         let h = lose_the_end(shape, Fate::Taken, Restart::Never).await;
         let id = h.first_id();
+        let before = ledger(h.g.app.db()).await;
+        h.g.tax.answer_last_chk_in(0, LastChkReply::Unopenable);
+        let report = rule(&h.g, "accepted", Some(id.clone())).await;
+        assert_eq!(report.exit_code, 75, "{report:?}");
+        let another = attached_cms(b"<CHECK>of another program</CHECK>");
+        h.g.tax.show_content_as_latest(&id, &another);
+        let report = rule(&h.g, "accepted", Some(id.clone())).await;
+        assert_eq!(report.exit_code, 65, "{report:?}");
+        assert_eq!(ledger(h.g.app.db()).await, before, "nothing changed");
+        h.g.tax.show_as_latest(&id);
         let report = rule(&h.g, "accepted", Some(id.clone())).await;
         assert_eq!(report.exit_code, 0, "{report:?}");
         assert_accepted(&h, &id).await;

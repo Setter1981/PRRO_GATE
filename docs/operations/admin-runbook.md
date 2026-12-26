@@ -175,13 +175,19 @@ the tax service's cabinet under a fiscal number).
    --config <path> --fn <FN>`, or «Продовжити передачу» on the maintenance page (shown exactly when
    the checks pass; otherwise the reason is shown in its place). Exit 0 — resumed; 64 — refused.
 4. EVERY ruling on a held document, online or offline, is checked before it is stored: the gateway
-   first asks the tax service for its latest document. `accepted` with a number it does not confirm
+   first asks the tax service for its latest document. `accepted` is stored only when the content of
+   that document is the held one's own and its number is the typed one. Otherwise it
    is refused — exit 65, `ACCEPTED_NOT_CONFIRMED`, the message (and the page) names the tax
    service's latest document for the register and the typed number, one WARNING
    `ACCEPTED_RULING_NOT_CONFIRMED` row, nothing else changes (the document stays held, the register
-   `STOP_MODE`): check the number in the taxpayer's cabinet and rule again. A "not accepted" of a
+   `STOP_MODE`): check the number in the taxpayer's cabinet and rule again. When ANOTHER document
+   stands under the typed number, a WARNING `TAX_ANSWER_ID_CONTENT_DISAGREE` row says so too. A check
+   that cannot be opened confirms nothing, whatever its number: exit 75,
+   `ACCEPTED_CHECK_UNAVAILABLE`. A "not accepted" of a
    document the tax service holds is refused — exit 65, `NOT_ACCEPTED_BUT_TAX_SERVICE_HOLDS_IT`, its
-   number named: rule `accepted` with it. If its answer is behind — exit 75, `RULING_ANSWER_BEHIND`;
+   number named: rule `accepted` with it. The same refusal when its latest document is a LATER one of
+   the register signed on top of the held one: it holds the held one too, but its number is not shown,
+   and `accepted` cannot be confirmed either — call support. If its answer is behind — exit 75, `RULING_ANSWER_BEHIND`;
    if it cannot be asked, or its answer says nothing — exit 75, `ACCEPTED_CHECK_UNAVAILABLE` /
    `RULING_CHECK_UNAVAILABLE`: nothing written, rule again later. Any other answer proves nothing:
    a "not accepted" is then stored, with one WARNING `NOT_ACCEPTED_RULING_UNPROVEN` row that says
