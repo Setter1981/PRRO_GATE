@@ -33,6 +33,25 @@ TESTS = re.compile(r"rust/[^/]+/tests/.+")
 # what stands below it, `#![` is an attribute of the whole file. Plain text on purpose — a word that
 # only looks like one of these costs a full round, nothing more.
 WEAKENING = ("ignore", "cfg(", "should_panic", "return", "/*", "#![")
+# `return` is the one word of the list that is also a word of the trade — a RETURN is a kind of
+# receipt, so the tests of a return carry it in their names and their helpers' names, and a rule
+# that knew no difference made every repeat round with such a test a full one. It weakens a test
+# only as the KEYWORD: not as a part of a name (`a_return_escalated`, `ring_return(`), not as a
+# quoted word (`"return"`), and not in a line that is a `//` comment from its first character on
+# (a whole-line comment holds no code). Anything else — a `return` after code in the same line, in
+# the middle of a string or behind a trailing comment — still costs a full round.
+RETURN_KEYWORD = re.compile(r'(?<![\w"])return(?![\w"])')
+
+
+def weakening_word(text):
+    """The word of WEAKENING an added line of a test contains, or None."""
+    for word in WEAKENING:
+        if word == "return":
+            if not text.lstrip().startswith("//") and RETURN_KEYWORD.search(text):
+                return word
+        elif word in text:
+            return word
+    return None
 FORCE_TEXT = "[mutation-full]"
 FORCE_LABEL = "mutation-full"
 KEY = re.compile(r"[0-9a-f]{64}")
@@ -172,9 +191,9 @@ def check_changes(numstat, added_diff):
                 if len(lines) != plus:
                     raise Full(f"the added lines of {path} were not handed over whole ({len(lines)} of {plus})")
                 for text in lines:
-                    for word in WEAKENING:
-                        if word in text:
-                            raise Full(f"an added line of a test contains '{word}': {path}")
+                    word = weakening_word(text)
+                    if word:
+                        raise Full(f"an added line of a test contains '{word}': {path}")
         else:
             raise Full(f"a file outside docs and tests changed: {path}")
 
