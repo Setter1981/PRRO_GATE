@@ -1972,17 +1972,36 @@ mod directed {
     /// ORACLE-1 (`harness_multi_fn_mixed_seeded`, 2026-12-22, seed `cc f3ca752b…e93f46c`; made
     /// smaller by hand), row 26. The register's first online sale is answered with an id that does
     /// not match, the tax service did NOT take it, and a person rules it `Accepted`. The document
-    /// rests `SENT`; the next start asks `lastChk`, the service holds nothing, and production
-    /// sends the document to manual reconciliation and the register to `STOP_MODE`
-    /// (`sent_not_found::sent_not_found_to_manual`). The stop is the person's, by its own name.
+    /// rests `SENT`; the next start asks `lastChk`, the service holds nothing. Until 2026-12-26 the
+    /// start sent the document to manual reconciliation and the register to `STOP_MODE`; now "no
+    /// document" settles nothing (rule G4 of the one reading), the document waits, and the start
+    /// stops nothing. (The test's name is from then; row 26 itself is held by the next one.)
     #[test]
     fn a_start_after_a_false_accepted_ruling_has_a_cause() {
         let _case = case("directed");
         drive_an_accepted_ruling_and_a_start(PeerTruth::NotTook);
-        assert_eq!(
-            record_of(DRIVEN).causes,
-            vec![Cause::UnusableReply, Cause::FalseAcceptedRuling]
-        );
+        assert_eq!(record_of(DRIVEN).causes, vec![Cause::UnusableReply]);
+    }
+
+    /// Row 26: the "not found" road (the drain's confirm still takes it) run over the document of a
+    /// FALSE ruling — the stop is the person's, by its own name.
+    #[test]
+    fn a_stop_over_a_falsely_accepted_document_has_a_cause() {
+        rt().block_on(async {
+            let _case = case("directed");
+            let mut ctx = FuzzCtx::new_online_open_shift().await;
+            for op in [
+                Op::OnlineSell(DpsScript::held_with_peer(PeerTruth::NotTook)),
+                Op::OperatorComplete(OperatorResolutionKind::Accepted),
+            ] {
+                watched(&mut ctx, op).await;
+            }
+            a_start_that_stops_over(&ctx, 1).await;
+            assert_eq!(
+                record_of(ctx.fn_id()).causes,
+                vec![Cause::UnusableReply, Cause::FalseAcceptedRuling]
+            );
+        });
     }
 
     /// The same three steps with a TRUE ruling: the start finds the document, nothing stops, and

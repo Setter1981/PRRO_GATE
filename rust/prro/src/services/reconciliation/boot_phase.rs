@@ -3094,8 +3094,8 @@ pub enum TipGuardOutcome {
     /// documents onto it before it sends the first of them (`offline_sync::rechain`).
     DeferredOwnRequest { expected: String, observed: String },
     /// `lastChk` is one of our own OLDER taken documents or code requests
-    /// ([`TipConsistency::AnswerBehind`]): the answer is behind and settles nothing.  No block, the node untouched, WARNING
-    /// `TIP_GUARD_DEFERRED_ANSWER_BEHIND`.
+    /// ([`TipConsistency::AnswerBehind`]): the answer is behind and settles nothing.  No block, the
+    /// node untouched, WARNING `TIP_GUARD_DEFERRED_ANSWER_BEHIND`.
     DeferredAnswerBehind { expected: String, observed: String },
 }
 
