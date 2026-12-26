@@ -682,13 +682,13 @@ async fn a_ruled_out_document_is_named_and_the_document_waits() {
     g.tax.answer_last_chk_in(0, LastChkReply::Held(OPENING));
     let row = waits_as_behind(&g, How::Sent, "ruled out").await;
     assert_eq!(row["answer"], "own_ruled_out", "{row}");
-    assert!(row["returned_lnd"].is_null(), "{row}");
+    assert_eq!(row["returned_lnd"], 1, "{row}");
     g.tax.answer_last_chk_in(0, LastChkReply::Held(OPENING));
     drain_tick(&g).await.expect("asked again");
     let rows = audit_rows(pool, RULED_OUT).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].0, begin(pool).await.id);
-    assert_eq!(rows[0].1["named_lnd"], 1);
+    assert_eq!(rows[0].1["named_document_lnd"], 1);
     assert_eq!(severity_of(pool, RULED_OUT).await, "ERROR");
 }
 
@@ -707,7 +707,7 @@ async fn an_undecided_document_is_named_and_the_document_waits() {
     assert_eq!(begin(pool).await.holds, 1, "no hold counted");
     let rows = audit_rows(pool, UNDECIDED).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].1["named_lnd"], 1);
+    assert_eq!(rows[0].1["named_document_lnd"], 1);
     assert_eq!(severity_of(pool, UNDECIDED).await, "INFO");
     assert!(audit_rows(pool, BEHIND).await.is_empty());
     let asked = questions(pool, &begin(pool).await.id).await;

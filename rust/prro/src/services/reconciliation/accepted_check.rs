@@ -26,15 +26,15 @@
 
 use sqlx::SqlitePool;
 
-use super::held_resolution::held_subject;
 use super::tax_answer::{self, Asked, Reading, Subject};
-use super::tax_answer_rows::read_and_record;
+use super::tax_answer_rows::{read_and_record, About};
 use crate::db::models::enums::Severity;
 use crate::db::models::ids::DocumentId;
 use crate::db::repositories::audit_log;
 use crate::db::repositories::delivery_reservation::{
     OperatorResolution, ReservationId, RESTING_HOLD_FROM_WHERE,
 };
+use crate::db::types::DbDocumentId;
 use crate::services::write_path::types::hex_encode_lower as hex_lower;
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::CheckSignBlob;
@@ -55,8 +55,6 @@ pub struct HeldDocument {
     document_id: DocumentId,
     lnd: i64,
     doc_type: String,
-    unsigned_xml_sha256: [u8; 32],
-    previous_hash: Option<Vec<u8>>,
 }
 
 /// What the tax service's answer means for the ruling (module docs).
@@ -86,31 +84,20 @@ pub async fn held_document(
     fiscal_number: &str,
     reservation_id: ReservationId,
 ) -> sqlx::Result<Option<HeldDocument>> {
-    #[allow(clippy::type_complexity)]
-    let row: Option<(Vec<u8>, i64, String, Option<Vec<u8>>, Option<Vec<u8>>)> =
-        sqlx::query_as(&format!(
-            "SELECT fd.document_id, fd.lnd, fd.doc_type, fd.unsigned_xml_sha256, fd.previous_hash \
-             {RESTING_HOLD_FROM_WHERE} AND dr.reservation_id = ? AND dr.fiscal_number = ?"
-        ))
-        .bind(&reservation_id[..])
-        .bind(fiscal_number)
-        .fetch_optional(pool)
-        .await?;
-    let Some((document_id, lnd, doc_type, Some(unsigned), previous_hash)) = row else {
-        return Ok(None);
-    };
-    let decode = |what: &str| sqlx::Error::Decode(what.to_string().into());
-    Ok(Some(HeldDocument {
+    let row: Option<(DbDocumentId, i64, String)> = sqlx::query_as(&format!(
+        "SELECT fd.document_id, fd.lnd, fd.doc_type \
+         {RESTING_HOLD_FROM_WHERE} AND dr.reservation_id = ? AND dr.fiscal_number = ? \
+           AND fd.unsigned_xml_sha256 IS NOT NULL"
+    ))
+    .bind(&reservation_id[..])
+    .bind(fiscal_number)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(document_id, lnd, doc_type)| HeldDocument {
         reservation_id,
-        document_id: DocumentId::from_bytes(
-            <[u8; 16]>::try_from(document_id.as_slice())
-                .map_err(|_| decode("document_id is not 16 bytes"))?,
-        ),
+        document_id: document_id.0,
         lnd,
         doc_type,
-        unsigned_xml_sha256: <[u8; 32]>::try_from(unsigned.as_slice())
-            .map_err(|_| decode("unsigned_xml_sha256 is not 32 bytes"))?,
-        previous_hash,
     }))
 }
 
@@ -131,14 +118,16 @@ pub async fn ask(
         } => Some(typed.as_str()),
         _ => None,
     };
-    let subject: Subject = held_subject(
-        held.lnd,
-        typed.map(str::to_string),
-        held.unsigned_xml_sha256,
-        held.previous_hash.clone(),
-    )?;
-    let asked = tax_answer::ask_in_words(dps, fn_sign).await;
-    let reading = read_and_record(pool, fiscal_number, "ruling", &subject, &asked).await?;
+    let subject = Subject::of_document(pool, held.document_id).await?;
+    let subject = match typed {
+        Some(typed) => subject.under_the_number(typed),
+        None => subject,
+    };
+    let asked = tax_answer::ask_whole(dps, fn_sign).await;
+    let about = About::nobody_waits(fiscal_number, "ruling");
+    let reading = read_and_record(pool, &about, &subject, &asked)
+        .await?
+        .reading;
     let (verdict, event) = judge(typed, reading, &asked);
     if let Some(event) = event {
         let reservation_hex = hex_lower(&held.reservation_id);

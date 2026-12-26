@@ -341,13 +341,6 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "NOT_ACCEPTED_RULING_UNPROVEN" => {
             "рішення «не прийнято» ухвалено, хоча відповідь податкової його не доводить"
         }
-        "TAX_SERVICE_NAMES_NEVER_OWED_DOCUMENT" => {
-            "податкова показує документ каси, який за обліком шлюзу не надсилався"
-        }
-        "TAX_ANSWER_ID_CONTENT_DISAGREE" => {
-            "у відповіді податкової номер і вміст документа не збігаються"
-        }
-        "TAX_SERVICE_REFUSED_QUESTION" => "податкова відмовила у відповіді про останній документ каси",
         "OPERATOR_DELIVERY_RETRY" => "документ передано ще раз (рішення оператора)",
         "DELIVERY_RETRY_ACCEPTED" => {
             "податкова прийняла документ, переданий ще раз (або вже мала його)"
@@ -375,6 +368,23 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "TIP_GUARD_DEFERRED_ANSWER_BEHIND" => {
             "під час запуску ДПС назвала старіший документ цієї каси: її відповідь запізнюється, касу не заблоковано"
         }
+        "TIP_GUARD_DEFERRED_EMPTY_ANSWER" => {
+            "під час запуску ДПС не назвала жодного документа цієї каси, хоча раніше їх приймала: касу не заблоковано"
+        }
+        "TIP_GUARD_DEFERRED_UNDECIDED_DOCUMENT" => {
+            "під час запуску ДПС назвала документ, що чекає рішення людини: касу не заблоковано"
+        }
+        "TAX_SERVICE_NAMES_RULED_OUT_DOCUMENT" => {
+            "ДПС має документ, щодо якого записано рішення «не прийнято»"
+        }
+        "TAX_SERVICE_NAMES_UNDECIDED_DOCUMENT" => "ДПС має документ, що чекає рішення людини",
+        "TAX_SERVICE_NAMES_NEVER_OWED_DOCUMENT" => {
+            "ДПС має документ, який шлюз вважав не переданим"
+        }
+        "TAX_ANSWER_ID_CONTENT_DISAGREE" => {
+            "відповідь ДПС суперечлива: номер одного документа, а вміст — іншого"
+        }
+        "TAX_SERVICE_REFUSED_QUESTION" => "ДПС відмовила у відповіді про останній документ каси",
         "SENT_DOCUMENT_WAITS_ANSWER_BEHIND" => {
             "ДПС відповідає із запізненням: документ уже 15 хвилин чекає підтвердження"
         }
@@ -438,6 +448,11 @@ pub fn event_details(event: &str, payload: Option<&str>) -> Option<String> {
     Some(match v["divergence"].as_str()? {
         "MISMATCH" => format!(
             "у ДПС останній документ — {}, у шлюзі — {}",
+            id("dps_last_chk_id"),
+            id("expected_server_fiscal_no")
+        ),
+        "RULED_OUT_DOCUMENT_TAKEN" => format!(
+            "у ДПС останній документ — {}: щодо нього записано рішення «не прийнято», а ДПС його має; у шлюзі останній — {}",
             id("dps_last_chk_id"),
             id("expected_server_fiscal_no")
         ),
@@ -640,6 +655,11 @@ mod tests {
         assert_eq!(
             event_details("TIP_GUARD_STALE_LEDGER", Some(not_found)).as_deref(),
             Some("у ДПС немає жодного документа каси, у шлюзі останній — OUR-7")
+        );
+        let ruled_out = r#"{"divergence":"RULED_OUT_DOCUMENT_TAKEN","expected_server_fiscal_no":"SFN-5","dps_last_chk_id":"SFN-4"}"#;
+        assert_eq!(
+            event_details("TIP_GUARD_STALE_LEDGER", Some(ruled_out)).as_deref(),
+            Some("у ДПС останній документ — SFN-4: щодо нього записано рішення «не прийнято», а ДПС його має; у шлюзі останній — SFN-5")
         );
         let malformed = r#"{"divergence":"MALFORMED_TAIL"}"#;
         assert_eq!(

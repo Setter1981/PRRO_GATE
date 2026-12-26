@@ -860,11 +860,12 @@ fn after_a_restart(press: lane::person::Press) -> Vec<lane::Op> {
 
 /// The lie reaches the document BEFORE it (1024 cases, two registers, seed 4d4290ac). An online sale is
 /// taken, its confirmation lost (202, `SENT`); the drain sends the next document, the tax service
-/// takes it, the answer is lost; support rules that one "not accepted". Its number was in no
-/// submitted row of ours, so the sale's own question (`boot_phase::dispatch_sent_via_probe`) read the
-/// tax service's latest check as a foreign one (`BOOT_SENT_LAST_CHK_MISMATCH_RM`) and sent the sale —
-/// nobody ruled on it — to manual reconciliation. The ruling is refused now, and the sale is
-/// confirmed.
+/// takes it, the answer is lost; support rules that one "not accepted". The sale's own question
+/// (`boot_phase::dispatch_sent_via_probe`) was answered with that document: its number was in no
+/// submitted row of ours, so it was read as a foreign check, and the sale — nobody ruled on it — went
+/// to manual reconciliation, the replay of its key refused. Now the ruling is refused, and the sale
+/// is confirmed (and a document ruled out all the same is known by its content: rule G10,
+/// `sent_probe_answer_behind.rs`).
 #[test]
 fn p12_a_sale_before_a_document_wrongly_ruled_out_is_not_refused() {
     lane::run_case_masked(1, &a_sale_before_a_document_wrongly_ruled_out(), false);

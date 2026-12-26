@@ -4443,7 +4443,7 @@ async fn g14_an_id_and_a_content_that_disagree_are_recorded_once() {
     assert_eq!(tax.sends(), sends_before, "nothing sent");
     let rows = audits(app.db(), "TAX_ANSWER_ID_CONTENT_DISAGREE").await;
     assert_eq!(rows.len(), 1);
-    assert_eq!(payload(&rows[0])["by_number"], 1);
+    assert_eq!(payload(&rows[0])["id_names_document_lnd"], 1);
 }
 
 /// G9 — the operator's «Передати ще раз» asks the same question with the same verdict: the
@@ -4556,7 +4556,11 @@ fn decide(h: &[u8; 32], before: Before, probe: &ProbeOutcome) -> Decision {
     };
     held_resolution::decide(
         tax_answer::read(&raw, &subject, &ours),
-        &Asked { raw, words },
+        &Asked {
+            raw,
+            words,
+            reply: None,
+        },
     )
 }
 

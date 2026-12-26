@@ -14,6 +14,7 @@ mod drain_stop_common;
 mod operator_actions_common;
 
 use admin_ui_common::{get, send, visible_text};
+use common::attached_check::attached_check;
 use drain_stop_common::*;
 use prro::db::models::enums::{DocState, Protocol, Severity};
 use prro::db::models::ids::{DocumentId, DriverId};
@@ -296,8 +297,10 @@ async fn an_undecided_sale() -> (Gateway, (u16, Value)) {
     let first = ask(&g, SELL, "waits").await;
     g.tax.last_chk_down(false);
     assert_eq!(doc_state(pool, "waits").await, "SENT", "fixture");
-    g.tax
-        .show_content_as_latest("DPS-SOMEBODY-ELSE", &[0x5A; 96]);
+    g.tax.show_content_as_latest(
+        "DPS-SOMEBODY-ELSE",
+        &attached_check(b"another program's check"),
+    );
     tick_online(&g).await;
     assert_eq!(doc_state(pool, "waits").await, RMR, "fixture");
     assert_eq!(audit_rows(pool, MISMATCH).await.len(), 1, "fixture");
@@ -674,8 +677,10 @@ async fn the_z_refusal_names_only_the_documents_that_hold_it() {
     g.tax.last_chk_down(true);
     ask(&g, SELL, "second").await;
     g.tax.last_chk_down(false);
-    g.tax
-        .show_content_as_latest("DPS-SOMEBODY-ELSE", &[0x5A; 96]);
+    g.tax.show_content_as_latest(
+        "DPS-SOMEBODY-ELSE",
+        &attached_check(b"another program's check"),
+    );
     tick_online(&g).await;
     assert_eq!(doc_state(pool, "second").await, RMR, "fixture");
     set_document(pool, "second", "server_fiscal_no", "NULL").await;

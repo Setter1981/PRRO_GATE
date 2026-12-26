@@ -1978,9 +1978,6 @@ impl Case {
                 return;
             }
         }
-        if self.reads_admits_refusal(reg, ans).await {
-            return;
-        }
         // A truthful ruling cancelled the shift's own Z or opening: the product stops the shift
         // for the person's next act (admin-runbook §3.5) — or for good (PERSON-1, -2, -4).
         if refused_code.is_some() && self.shift_cancelled_by_a_ruling(reg).await.is_some() {
@@ -2050,20 +2047,14 @@ impl Case {
             // A READ finding's state, which nothing in production leaves: the settle stops for it
             // (after G4_WAIT rounds of Up, so a register that heals by itself has).
             if rounds >= G4_WAIT {
-                let mut masked: Vec<(usize, &'static str)> = Vec::new();
-                for (reg, _) in &not_working {
-                    if let Some(finding) = self.reads_explains(*reg) {
-                        masked.push((*reg, finding));
-                    } else if let Some(finding) = self.reads_explains_rest(*reg).await {
-                        masked.push((*reg, finding));
-                    }
-                }
+                let masked: Vec<(usize, &'static str)> = (not_working.iter())
+                    .filter_map(|(reg, _)| Some((*reg, self.reads_explains(*reg)?)))
+                    .collect();
                 if masked.len() == not_working.len() {
                     for ((reg, finding), (_, why)) in masked.iter().zip(&not_working) {
                         // It admits P2's end for the register too.
                         self.masked_regs.insert(*reg);
                         self.findings.insert(finding);
-                        self.reads_settled_over(finding);
                         self.note(format!("{finding} on r{reg}: {why}"));
                     }
                     break;
@@ -2348,19 +2339,6 @@ impl Case {
         }
     }
 }
-
-/// The states a document still on its way rests in (as in [`Case::working`]).
-pub const RESTING: [&str; 9] = [
-    "PREPARED",
-    "SIGNED",
-    "ENCRYPTED",
-    "SENDING",
-    "SENT",
-    "KVT1",
-    "KVT2",
-    "ERROR_RETRYABLE",
-    "OFFLINE_LOCAL_ACK",
-];
 
 /// The document's type, origin and position in its offline session (1 = the first).
 async fn position_in_session(

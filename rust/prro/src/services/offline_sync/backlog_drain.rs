@@ -1083,7 +1083,7 @@ enum Look {
 ///   be. One Warning `OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ`; the next drain asks again;
 /// - "no document of the register" when nothing stands before the first one → as it is;
 /// - anything else — a tip we cannot explain → as it is, the kind of a check of ours in its own row
-///   (`tax_answer_document`, `tax_answer_rows`).
+///   (`tax_answer_rows`).
 async fn look_before_the_first_send(
     pool: &SqlitePool,
     deps: &RuntimeView<'_>,
@@ -1095,7 +1095,7 @@ async fn look_before_the_first_send(
     use crate::services::offline_sync::offline_code_replenish::outstanding_ambiguity;
     use crate::services::offline_sync::rechain::{rechain_tail, RechainCause, RechainError};
     use crate::services::reconciliation::tax_answer::{self, Content, Raw, Reading};
-    use crate::services::reconciliation::tax_answer_document::read_about_document;
+    use crate::services::reconciliation::tax_answer_rows::read_about_document;
 
     let Some(first) = backlog
         .first()
@@ -1135,7 +1135,7 @@ async fn look_before_the_first_send(
         .map_err(BootError::Database)?
         .reading;
     let last_chk_id = asked.check_id();
-    let read = match (&asked.asked.raw, &asked.answer, reading) {
+    let read = match (&asked.raw, &asked.reply, reading) {
         (
             _,
             _,
@@ -1157,7 +1157,7 @@ async fn look_before_the_first_send(
             },
             ..,
         ) => Ok(*unsigned_xml_sha256),
-        (_, Err(error), _) => Err(format!(
+        (_, Some(Err(error)), _) => Err(format!(
             "the tax service's latest check could not be read: {error}"
         )),
         // Under a number of ours too: what the tail must chain from is the check's content.
@@ -1222,7 +1222,7 @@ async fn look_before_the_first_send(
             tracing::warn!(
                 fiscal_number,
                 %last_chk_id,
-                kind = reading.label(),
+                kind = reading.name(),
                 "drain: the tax service's latest check is neither what the first undelivered \
                  document chains from, nor our lost code request, nor what stands before a \
                  ruled-out document; the drain goes on as it is"

@@ -388,6 +388,14 @@ async fn tip_guard_blocks(app: &App, answer: Result<CheckAck, DpsError>) {
     );
 }
 
+/// A check somebody else issued.
+fn foreign_check() -> Result<CheckAck, DpsError> {
+    Ok(ack(
+        "FOREIGN-ID",
+        attached_cms(b"<RQ V=\"1\">SOMEONE ELSE'S CHECK</RQ>"),
+    ))
+}
+
 /// A register with one ACK (`SFN-1`) that the tip guard blocked on a MISMATCH.
 async fn blocked_by_tip_mismatch(with_code_request: bool) -> (tempfile::TempDir, App) {
     let (dir, app) = boot_app().await;
@@ -396,8 +404,7 @@ async fn blocked_by_tip_mismatch(with_code_request: bool) -> (tempfile::TempDir,
     if with_code_request {
         seed_code_request_witness(app.db()).await;
     }
-    // An unreadable latest check: blocked on MISMATCH (as the binary before the fix did).
-    tip_guard_blocks(&app, Ok(ack(CODE_REQUEST_ID, b"not a CMS".to_vec()))).await;
+    tip_guard_blocks(&app, foreign_check()).await;
     assert_eq!(node_mode(app.db()).await, "BLOCKED");
     (dir, app)
 }
@@ -518,10 +525,7 @@ async fn lifted_to_going_online_when_an_offline_session_is_open() {
 async fn kept_when_the_latest_check_is_foreign() {
     let (_dir, app) = blocked_by_tip_mismatch(true).await;
     let stub = TaxServiceStub::new();
-    stub.push_last(Ok(ack(
-        "FOREIGN-ID",
-        attached_cms(b"<RQ V=\"1\">SOMEONE ELSE'S CHECK</RQ>"),
-    )));
+    stub.push_last(foreign_check());
 
     let outcome = recheck(&app, &stub).await.expect("recheck-tip runs");
 
@@ -596,12 +600,26 @@ async fn refused_without_a_wire_call_when_the_newest_block_is_another_cause() {
     assert_eq!(node_mode(app.db()).await, "BLOCKED");
 }
 
+/// The guard of an earlier version blocked on "no document of this register" (today it defers);
+/// that block's row is written by hand, as it wrote it.
 #[tokio::test]
 async fn refused_without_a_wire_call_when_the_tip_guard_blocked_on_not_found() {
     let (_dir, app) = boot_app().await;
     seed_online_register(app.db()).await;
     sell(&app, 1, Ok(ack("SFN-1", vec![]))).await;
-    tip_guard_blocks(&app, Err(DpsError::NotFound)).await;
+    sqlx::query("UPDATE node_state SET mode = 'BLOCKED' WHERE fiscal_number = ?")
+        .bind(FN)
+        .execute(app.db())
+        .await
+        .unwrap();
+    hand_audit(
+        app.db(),
+        "node_state",
+        FN,
+        "TIP_GUARD_STALE_LEDGER",
+        r#"{"divergence":"NOT_FOUND","expected_server_fiscal_no":"SFN-1"}"#,
+    )
+    .await;
 
     let stub = TaxServiceStub::new();
     let err = recheck(&app, &stub).await.unwrap_err();
@@ -708,7 +726,7 @@ async fn an_answer_that_is_behind_leaves_the_register_blocked_until_the_true_one
     seed_online_register(app.db()).await;
     sell(&app, 1, Ok(ack("SFN-1", vec![]))).await;
     sell(&app, 2, Ok(ack("SFN-2", vec![]))).await;
-    tip_guard_blocks(&app, Ok(ack(CODE_REQUEST_ID, b"not a CMS".to_vec()))).await;
+    tip_guard_blocks(&app, foreign_check()).await;
     let stub = TaxServiceStub::new();
     stub.push_last(Ok(ack("SFN-1", vec![])));
     stub.push_last(Ok(ack("SFN-2", vec![])));
@@ -732,6 +750,126 @@ async fn an_answer_that_is_behind_leaves_the_register_blocked_until_the_true_one
         matches!(outcome, RecheckTipOutcome::Lifted { .. }),
         "{outcome:?}"
     );
+    assert_eq!(node_mode(app.db()).await, "ONLINE");
+}
+
+/// Asserts that `answer` settled nothing: refused as "ask later" for `reason`, no row, still blocked.
+async fn assert_settles_nothing(app: &App, answer: Result<CheckAck, DpsError>, reason: &str) {
+    let what = format!("{answer:?}");
+    let stub = TaxServiceStub::new();
+    stub.push_last(answer);
+
+    let err = recheck(app, &stub).await.unwrap_err();
+
+    match &err {
+        AdminError::TipRecheckUnavailable { reason: said, .. } => {
+            assert!(said.contains(reason), "{what}: {said}")
+        }
+        other => panic!("{what}: expected TipRecheckUnavailable, got {other:?}"),
+    }
+    assert_eq!(err.exit_code(), 75, "{what}");
+    assert_eq!(node_mode(app.db()).await, "BLOCKED", "{what}");
+    for event in ["ADMIN_TIP_BLOCK_LIFTED", "ADMIN_TIP_BLOCK_KEPT"] {
+        assert!(audits(app.db(), event).await.is_empty(), "{what}: {event}");
+    }
+}
+
+/// "No document of this register", in either shape, contradicts a ledger the tax service numbered
+/// itself: it neither lifts the block nor confirms it.
+#[tokio::test]
+async fn an_empty_answer_neither_lifts_the_block_nor_confirms_it() {
+    use prro::services::reconciliation::tip_block::REASON_EMPTY_ANSWER;
+    for answer in [Ok(ack("", vec![])), Err(DpsError::NotFound)] {
+        let (_dir, app) = blocked_by_tip_mismatch(false).await;
+        assert_settles_nothing(&app, answer, REASON_EMPTY_ANSWER).await;
+    }
+}
+
+/// The tax service names a code request of ours it granted, and our chain has moved past it (here: a
+/// later seed witness): the answer is behind. Unlike an outstanding request, nothing is left for the
+/// drain to settle — the block is neither lifted nor confirmed.
+#[tokio::test]
+async fn a_granted_code_request_that_is_not_our_tip_neither_lifts_the_block_nor_confirms_it() {
+    use prro::services::reconciliation::tip_block::REASON_ANSWER_BEHIND;
+    let (_dir, app) = blocked_by_tip_mismatch(true).await;
+    sqlx::query(
+        "INSERT INTO chain_seed_transitions (fiscal_number, lnd_at_write, new_seed, source) \
+         SELECT fiscal_number, next_lnd, ?, 'MAC_RESEED' FROM node_state",
+    )
+    .bind(&[0x5Eu8; 32][..])
+    .execute(app.db())
+    .await
+    .unwrap();
+
+    let answer = Ok(ack(CODE_REQUEST_ID, attached_cms(REQUEST_XML.as_bytes())));
+    assert_settles_nothing(&app, answer, REASON_ANSWER_BEHIND).await;
+}
+
+/// A check that cannot be opened, under an id we do not know: the tax service was not understood.
+#[tokio::test]
+async fn an_unopenable_check_under_an_unknown_id_neither_lifts_the_block_nor_confirms_it() {
+    let (_dir, app) = blocked_by_tip_mismatch(true).await;
+    let answer = Ok(ack(CODE_REQUEST_ID, b"not a CMS".to_vec()));
+    assert_settles_nothing(&app, answer, "cannot be opened").await;
+}
+
+/// `SFN-1` accepted, then `SFN-2` accepted and put by hand into manual reconciliation; `ruled_out`:
+/// with a "not accepted" ruling.
+async fn put_the_second_document_aside(app: &App, ruled_out: bool) {
+    seed_online_register(app.db()).await;
+    sell(app, 1, Ok(ack("SFN-1", vec![]))).await;
+    sell(app, 2, Ok(ack("SFN-2", vec![]))).await;
+    sqlx::query(
+        "UPDATE fiscal_documents SET state = 'REQUIRES_MANUAL_RECONCILIATION', \
+            chain_superseded_at = ? WHERE server_fiscal_no = 'SFN-2'",
+    )
+    .bind(ruled_out.then_some("2026-12-08T13:00:00Z"))
+    .execute(app.db())
+    .await
+    .unwrap();
+}
+
+/// The tax service names a document of ours that waits for a person: that person's recheck of the
+/// document settles it, not this one.
+#[tokio::test]
+async fn an_answer_naming_an_undecided_document_neither_lifts_the_block_nor_confirms_it() {
+    use prro::services::reconciliation::tip_block::REASON_UNDECIDED_DOCUMENT;
+    let (_dir, app) = boot_app().await;
+    put_the_second_document_aside(&app, false).await;
+    tip_guard_blocks(&app, foreign_check()).await;
+
+    assert_settles_nothing(&app, Ok(ack("SFN-2", vec![])), REASON_UNDECIDED_DOCUMENT).await;
+}
+
+/// A register blocked because the tax service holds a document a person ruled "not accepted"
+/// (`RULED_OUT_DOCUMENT_TAKEN`): asked again it stays blocked while the answer names that document,
+/// and is lifted once the answer is our tip.
+#[tokio::test]
+async fn a_block_on_a_ruled_out_document_is_rechecked_like_a_mismatch() {
+    let (_dir, app) = boot_app().await;
+    put_the_second_document_aside(&app, true).await;
+    tip_guard_blocks(&app, Ok(ack("SFN-2", vec![]))).await;
+    let blocked = audits(app.db(), "TIP_GUARD_STALE_LEDGER").await;
+    assert_eq!(blocked[0].1["divergence"], "RULED_OUT_DOCUMENT_TAKEN");
+    let stub = TaxServiceStub::new();
+    stub.push_last(Ok(ack("SFN-2", vec![])));
+    stub.push_last(Ok(ack("SFN-1", vec![])));
+
+    let still = recheck(&app, &stub).await.expect("recheck-tip runs");
+    assert_eq!(
+        still,
+        RecheckTipOutcome::Kept {
+            fiscal_number: FN.into(),
+            expected_server_fiscal_no: "SFN-1".into(),
+            dps_last_chk_id: "SFN-2".into(),
+        }
+    );
+    assert_eq!(node_mode(app.db()).await, "BLOCKED");
+    let kept = audits(app.db(), "ADMIN_TIP_BLOCK_KEPT").await;
+    assert_eq!(kept[0].1["answer"], "own_ruled_out");
+
+    let outcome = recheck(&app, &stub).await.expect("recheck-tip runs");
+    assert_eq!(outcome, lifted("SERVER_FISCAL_NO", "ONLINE", "SFN-1"));
     assert_eq!(node_mode(app.db()).await, "ONLINE");
 }
 
@@ -856,8 +994,9 @@ fn every_writer_of_blocked_has_its_cause_listed() {
 
 const OTHER_FN: &str = "4000000002";
 
-/// An audit row written by hand — used ONLY for rows of ANOTHER register (and, in one test
-/// below, a row of a type no writer pairs with that payload).
+/// An audit row written by hand — used ONLY for rows of ANOTHER register, for the block an earlier
+/// version of the guard wrote, and, in one test below, for a row of a type no writer pairs with
+/// that payload.
 async fn hand_audit(
     pool: &SqlitePool,
     entity_type: &str,

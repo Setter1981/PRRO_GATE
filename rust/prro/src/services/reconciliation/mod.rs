@@ -63,10 +63,7 @@ pub mod shift_release;
 /// ONE reading of the tax service's answer: the wire answer, what is asked about, what the ledger
 /// knows of the check that came back → what the answer says.
 pub mod tax_answer;
-/// The answer read about one document that waits for it, and the rows naming a document of ours that
-/// a person ruled out or has yet to rule on.
-pub mod tax_answer_document;
-/// The journal rows every place writes about an answer, whatever it then does with the reading.
+/// The audit rows about an answer that every place writes the same way, one writer for each.
 pub mod tax_answer_rows;
 pub mod tip_block;
 

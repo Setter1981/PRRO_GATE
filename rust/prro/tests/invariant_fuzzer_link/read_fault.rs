@@ -35,6 +35,7 @@ use prro::transports::dps::error::DpsError;
 use prro::transports::dps::gen;
 
 use super::link::CallKind;
+use crate::common::attached_check::attached_check;
 use crate::common::scripted_dps::{LatestCheck, WireIssue};
 
 /// What is wrong with the answer (the design's §2).
@@ -61,6 +62,9 @@ pub enum FaultKind {
     /// give for "no document" and production's client never does. For the directed comparison of
     /// the two shapes only.
     NotFoundOfTheDoubles,
+    /// NOT a kind of the lane either: a check no program of this register made, under an id nobody
+    /// here knows. The one answer that still sends a `SENT` document to a person.
+    SomebodyElses,
 }
 
 /// Every kind, in the order of the tables.
@@ -86,7 +90,10 @@ impl FaultKind {
     pub fn ordinary(self) -> bool {
         !matches!(
             self,
-            FaultKind::Lag(_) | FaultKind::EmptyAnswer | FaultKind::NotFoundOfTheDoubles
+            FaultKind::Lag(_)
+                | FaultKind::EmptyAnswer
+                | FaultKind::NotFoundOfTheDoubles
+                | FaultKind::SomebodyElses
         )
     }
 
@@ -102,6 +109,7 @@ impl FaultKind {
             FaultKind::Lag(_) => "Lag(2)",
             FaultKind::EmptyAnswer => "EmptyAnswer",
             FaultKind::NotFoundOfTheDoubles => "Err(NotFound)",
+            FaultKind::SomebodyElses => "SomebodyElses",
         }
     }
 
@@ -121,7 +129,8 @@ impl FaultKind {
                 FaultKind::Unopenable
                 | FaultKind::Lag(_)
                 | FaultKind::EmptyAnswer
-                | FaultKind::NotFoundOfTheDoubles,
+                | FaultKind::NotFoundOfTheDoubles
+                | FaultKind::SomebodyElses,
                 CallKind::LastChk,
             ) => latest.is_some(),
             _ => false,
@@ -182,6 +191,11 @@ pub fn last_chk_under(
         FaultKind::Lag(k) => truthful(ago(k).as_ref()),
         FaultKind::EmptyAnswer => decoded(1, "", Vec::new()),
         FaultKind::NotFoundOfTheDoubles => Err(DpsError::NotFound),
+        FaultKind::SomebodyElses => decoded(
+            1,
+            "a-check-of-nobody-here",
+            attached_check(b"a check of another program"),
+        ),
         FaultKind::StatusSaysOffline => truthful(latest),
     }
 }
@@ -201,7 +215,8 @@ pub fn status_under(kind: FaultKind, truth: StatusSnapshot) -> Result<StatusSnap
         FaultKind::Unopenable
         | FaultKind::Lag(_)
         | FaultKind::EmptyAnswer
-        | FaultKind::NotFoundOfTheDoubles => Ok(truth),
+        | FaultKind::NotFoundOfTheDoubles
+        | FaultKind::SomebodyElses => Ok(truth),
     }
 }
 

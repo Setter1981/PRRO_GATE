@@ -37,6 +37,7 @@ pub mod tally;
 use sha2::{Digest, Sha256};
 
 use crate::services::reconciliation::boot_phase::SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT;
+use crate::services::reconciliation::tax_answer_rows;
 
 /// The gateway's version as the journal and the reports name it: the package version, plus
 /// the commit when the build was given one (`PRRO_GIT_SHA` at compile time).
@@ -310,15 +311,21 @@ pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
             | "OPERATOR_KEY_LOAD_FAILED"
             | "RETURN_ONLINE_PROBE_FN_SKIPPED_NO_SIGNER" => C::Environment,
             "KVT2_CONFIRM_HOLD" | "KVT2_CONFIRM_PROLONGED_HOLD" => C::TaxService,
-            // The tax service names an older document of ours as its latest: it answers late.
-            SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT | "TIP_GUARD_DEFERRED_ANSWER_BEHIND" => {
-                C::TaxService
-            }
+            // The tax service names an older document of ours as its latest, or none at all: it
+            // answers late.
+            SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT
+            | "TIP_GUARD_DEFERRED_ANSWER_BEHIND"
+            | "TIP_GUARD_DEFERRED_EMPTY_ANSWER"
+            // Its check has one document's id and another's content.
+            | tax_answer_rows::DISAGREEMENT_EVENT => C::TaxService,
+            // The tax service holds a document of ours that waits for a person's recheck, or that a
+            // person ruled "not accepted": a person goes on from here.
+            "TIP_GUARD_DEFERRED_UNDECIDED_DOCUMENT"
+            | tax_answer_rows::RULED_OUT_DOCUMENT_EVENT => C::OperatorAction,
             // Asked about a document it had just taken, the tax service held none.
             "INLINE_CONFIRM_EMPTY_ANSWER" => C::TaxService,
-            // It refused the question about its latest check, or named and signed two different
-            // documents in one answer.
-            "TAX_SERVICE_REFUSED_QUESTION" | "TAX_ANSWER_ID_CONTENT_DISAGREE" => C::TaxService,
+            // It refused the question about its latest check.
+            tax_answer_rows::QUESTION_REFUSED_EVENT => C::TaxService,
             "SUPERVISOR_ENVIRONMENT_MISMATCH"
             | "HOT_ADD_ENVIRONMENT_MISMATCH"
             | "REGISTRY_RELOAD_REGISTER_NEEDS_RESTART"

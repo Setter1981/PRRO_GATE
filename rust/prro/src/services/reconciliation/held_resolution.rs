@@ -235,7 +235,7 @@ use super::online_convergence;
 use super::operator_completion::{complete_operator_resolution_as, OperatorCompletionError};
 use super::runtime::RuntimeView;
 use super::tax_answer::{self, Asked, Content, Raw, Reading, RequestState, Subject, Why};
-use super::tax_answer_rows::read_and_record;
+use super::tax_answer_rows::{read_and_record, About};
 use crate::db::models::enums::Severity;
 use crate::db::models::ids::DocumentId;
 use crate::db::repositories::audit_log;
@@ -491,29 +491,6 @@ pub enum KeepReason {
     ResendTooSoon { wait_secs: i64 },
 }
 
-/// A held document as the subject of the question, from its row: a hold has no number yet, so it is
-/// matched by its content. One construction for the resolver, «Передати ще раз» and the check of a
-/// ruling.
-pub(crate) fn held_subject(
-    lnd: i64,
-    server_fiscal_no: Option<String>,
-    unsigned_xml_sha256: [u8; 32],
-    previous_hash: Option<Vec<u8>>,
-) -> sqlx::Result<Subject> {
-    let previous_hash = previous_hash
-        .map(|h| {
-            <[u8; 32]>::try_from(h.as_slice())
-                .map_err(|_| sqlx::Error::Decode("previous_hash != 32 bytes".into()))
-        })
-        .transpose()?;
-    Ok(Subject::Document {
-        lnd,
-        server_fiscal_no: server_fiscal_no.filter(|n| !n.is_empty()),
-        unsigned_xml_sha256,
-        previous_hash,
-    })
-}
-
 /// The XML inside a check's signed data, or `None` when it cannot be opened (not an attached CMS).
 fn content_of(data_sign: &[u8]) -> Option<Vec<u8>> {
     prro_crypto::cms::signed_data::extract_econtent(data_sign).ok()
@@ -557,7 +534,8 @@ pub(super) async fn read_about_the_held(
     subject: &Subject,
     asked: &Asked,
 ) -> sqlx::Result<Reading> {
-    let reading = read_and_record(pool, fiscal_number, asked_by, subject, asked).await?;
+    let about = About::nobody_waits(fiscal_number, asked_by);
+    let reading = read_and_record(pool, &about, subject, asked).await?.reading;
     Ok(match &asked.raw {
         Raw::Check {
             content: Content::Unopenable,
@@ -742,24 +720,16 @@ async fn read_hold(
     evidence: &HeldEvidence,
 ) -> anyhow::Result<Result<Hold, &'static str>> {
     #[allow(clippy::type_complexity)]
-    let row: Option<(
-        Vec<u8>,
-        Vec<u8>,
-        String,
-        bool,
-        Option<String>,
-        Option<Vec<u8>>,
-        Option<Vec<u8>>,
-    )> = sqlx::query_as(&format!(
-        "SELECT dr.reservation_id, fd.document_id, fd.doc_type, fd.offline_fiscal_no IS NULL, \
-                fd.server_fiscal_no, fd.unsigned_xml_sha256, fd.previous_hash \
+    let row: Option<(Vec<u8>, Vec<u8>, String, bool, Option<Vec<u8>>)> =
+        sqlx::query_as(&format!(
+            "SELECT dr.reservation_id, fd.document_id, fd.doc_type, \
+                fd.offline_fiscal_no IS NULL, fd.unsigned_xml_sha256 \
          {HELD_TRANSIENT_HOLD_FROM_WHERE} AND dr.fiscal_number = ? LIMIT 1"
-    ))
-    .bind(fiscal_number)
-    .fetch_optional(pool)
-    .await?;
-    let Some((reservation, document, doc_type, online, number, unsigned, previous_hash)) = row
-    else {
+        ))
+        .bind(fiscal_number)
+        .fetch_optional(pool)
+        .await?;
+    let Some((reservation, document, doc_type, online, unsigned)) = row else {
         return Ok(Err("the hold no longer rests"));
     };
     if hex_lower(&reservation) != evidence.reservation_id_hex {
@@ -769,12 +739,14 @@ async fn read_hold(
         <[u8; 16]>::try_from(bytes).map_err(|_| anyhow::anyhow!("{what} != 16 bytes"))
     };
     let unsigned_xml_sha256 = unsigned.and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok());
-    let subject = unsigned_xml_sha256
-        .map(|sha| held_subject(evidence.lnd, number, sha, previous_hash))
-        .transpose()?;
+    let document_id = DocumentId::from_bytes(to_arr("document_id", &document)?);
+    let subject = match unsigned_xml_sha256 {
+        Some(_) => Some(Subject::of_document(pool, document_id).await?),
+        None => None,
+    };
     Ok(Ok(Hold {
         reservation_id: to_arr("reservation_id", &reservation)?,
-        document_id: DocumentId::from_bytes(to_arr("document_id", &document)?),
+        document_id,
         doc_type,
         online,
         unsigned_xml_sha256,
@@ -1048,7 +1020,7 @@ pub(crate) async fn resend_arm(
     // The tax service may hold the document although it refused the resend: ask once more. Only
     // `lastChk` showing our document, with its id, resolves.
     let ask_again = || async {
-        let again = tax_answer::ask_in_words(dps, fn_sign).await;
+        let again = tax_answer::ask_whole(dps, fn_sign).await;
         read_about_the_held(pool, fiscal_number, "after_a_resend", subject, &again)
             .await
             .map(|reading| decide(reading, &again))

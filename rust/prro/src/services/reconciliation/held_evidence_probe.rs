@@ -162,7 +162,7 @@ pub async fn run_tick_for_fn_observed(
 
     // The wire call, OUTSIDE any transaction (invariant #1). There is no id to expect — see the
     // module docs; what the check IS, the resolver reads by its content.
-    let outcome = tax_answer::ask_in_words(view.dps, view.fn_sign).await;
+    let outcome = tax_answer::ask_whole(view.dps, view.fn_sign).await;
     let verdict = match &outcome.raw {
         Raw::Empty => HeldVerdict::PeerHasNoChecks,
         Raw::Check { id, .. } => HeldVerdict::PeerHoldsOther {

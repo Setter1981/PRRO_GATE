@@ -477,7 +477,7 @@ async fn complete_kvt1_held_by_newer_chain_check(
         return Ok(ChainProof::NotProven);
     }
     let asked = super::tax_answer::ask_whole(view.dps, view.fn_sign).await;
-    let about = super::tax_answer_document::read_about_document(
+    let about = super::tax_answer_rows::read_about_document(
         pool,
         &doc.fiscal_number,
         doc.document_id,
@@ -488,7 +488,7 @@ async fn complete_kvt1_held_by_newer_chain_check(
     // The proof is the check's content: one that does not open proves nothing either way, whatever
     // number it came under.
     if matches!(
-        asked.asked.raw,
+        asked.raw,
         Raw::Check {
             content: Content::Unopenable,
             ..
@@ -516,7 +516,7 @@ async fn complete_kvt1_held_by_newer_chain_check(
         | Reading::OwnNeverOwed { .. }
         | Reading::Foreign => {}
     }
-    let Some(check) = asked.as_mismatch() else {
+    let Some(check) = asked.as_probe() else {
         return Ok(ChainProof::NotProven);
     };
     if boot_phase::held_by_newer_chain_check(pool, doc, &check).await?

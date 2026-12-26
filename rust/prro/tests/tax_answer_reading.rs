@@ -34,7 +34,7 @@ use prro::db::repositories::fiscal_number_config::{self as fn_repo, NewFnConfig}
 use prro::services::offline_sync::offline_code_replenish::{
     EVENT_CODES_REQUEST_AMBIGUOUS, EVENT_CODES_REQUEST_CLEARED,
 };
-use prro::services::reconciliation::boot_phase::{tip_consistency, TipConsistency};
+use prro::services::reconciliation::boot_phase::{tip_consistency, TipConsistency, TipMatchedBy};
 use prro::services::reconciliation::held_resolution::{decide, Decision, KeepReason};
 use prro::services::reconciliation::last_chk_probe::ProbeOutcome;
 use prro::services::reconciliation::tax_answer::{
@@ -1282,52 +1282,87 @@ fn probe_of(expected: &str, id: &str, data_sign: Vec<u8>) -> ProbeOutcome {
     }
 }
 
-/// `Subject::Tip` says what `tip_consistency` says, and only splits its `Diverged`.
+/// `tip_consistency` is what the reading of `Subject::Tip` means for the boot tip guard, the recheck
+/// of its block and the release of a shift: every answer, and the decision made of it. (The name is
+/// from when `tip_consistency` read the ledger itself.)
 #[tokio::test]
 async fn the_tip_reads_as_tip_consistency_does() {
     let l = Ledger::with_history().await;
     l.lost_request("Q", "d7", 7).await;
     let bytes = |name: &str| attached(name.as_bytes());
+    let consistent = |id: &str, matched_by| TipConsistency::Consistent {
+        dps_last_chk_id: id.into(),
+        matched_by,
+    };
+    let behind_at = |id: &str| TipConsistency::AnswerBehind {
+        dps_last_chk_id: id.into(),
+    };
     let shown = [
-        ("N7", bytes("d7")),
-        ("N7", vec![0xFF; 80]),
-        ("X9", bytes("d7")),
-        ("X9", bytes("Q")),
-        ("N6", bytes("d6")),
-        ("N6", vec![0xFF; 80]),
-        ("N2", bytes("d2")),
-        ("N4", bytes("d4")),
-        ("X9", bytes("R")),
-        ("X9", bytes("x")),
-        ("X9", vec![0xFF; 80]),
+        (
+            ("N7", bytes("d7")),
+            consistent("N7", TipMatchedBy::ServerFiscalNo),
+        ),
+        (
+            ("N7", vec![0xFF; 80]),
+            consistent("N7", TipMatchedBy::ServerFiscalNo),
+        ),
+        (
+            ("X9", bytes("d7")),
+            consistent("X9", TipMatchedBy::ChainTipContent),
+        ),
+        (
+            ("X9", bytes("Q")),
+            TipConsistency::OwnOutstandingRequest {
+                dps_last_chk_id: "X9".into(),
+                request_sha256: h("Q"),
+                state: RequestState::Outstanding,
+            },
+        ),
+        (("N6", bytes("d6")), behind_at("N6")),
+        (("N6", vec![0xFF; 80]), behind_at("N6")),
+        // A code request of ours a taken document has since followed.
+        (("X9", bytes("R")), behind_at("X9")),
+        (
+            ("N2", bytes("d2")),
+            TipConsistency::UndecidedDocument {
+                dps_last_chk_id: "N2".into(),
+                lnd: 2,
+            },
+        ),
+        (
+            ("N4", bytes("d4")),
+            TipConsistency::RuledOutDocumentTaken {
+                dps_last_chk_id: "N4".into(),
+                lnd: 4,
+            },
+        ),
+        (
+            ("X9", bytes("x")),
+            TipConsistency::Diverged {
+                dps_last_chk_id: "X9".into(),
+            },
+        ),
+        // "No document of this register" (the live shape; the doubles' one is `Raw::Empty` too).
+        (("", vec![]), TipConsistency::EmptyAnswer),
     ];
-    let mut seen = [0; 4];
-    for (id, data_sign) in shown {
-        let probe = probe_of("N7", id, data_sign);
-        let today = tip_consistency(&l.pool, FN, &probe).await.unwrap();
-        let reading = l.read(&Subject::Tip, &Raw::from_probe(&probe)).await;
-        let (kind, agree) = match today {
-            TipConsistency::Consistent { .. } => (0, reading == Reading::This),
-            TipConsistency::OwnOutstandingRequest { .. } => {
-                (1, reading == own_request(RequestState::Outstanding))
-            }
-            TipConsistency::AnswerBehind { .. } => (2, reading == behind(6)),
-            TipConsistency::Diverged { .. } => (
-                3,
-                matches!(
-                    reading,
-                    Reading::Foreign
-                        | Reading::OwnUndecided { .. }
-                        | Reading::OwnRuledOut { .. }
-                        | SUPERSEDED
-                        | CANNOT_TELL
-                ),
-            ),
-        };
-        seen[kind] += 1;
-        assert!(agree, "{probe:?}: today {today:?}, read {reading:?}");
+    for ((id, data_sign), expected) in shown {
+        let raw = Raw::from_check_result(&Ok(ack(id, data_sign))).unwrap();
+        let reading = l.read(&Subject::Tip, &raw).await;
+        assert_eq!(
+            tip_consistency(reading, &raw, "N7"),
+            expected,
+            "{raw:?} read {reading:?}"
+        );
     }
-    assert_eq!(seen, [3, 1, 2, 5], "every verdict was compared");
+    // A check that cannot be opened under an unknown id is no answer: the callers ask about that
+    // first, and it never reads as our tip.
+    let raw = Raw::from_check_result(&Ok(ack("X9", vec![0xFF; 80]))).unwrap();
+    let reading = l.read(&Subject::Tip, &raw).await;
+    assert_eq!(reading, CANNOT_TELL);
+    assert!(matches!(
+        tip_consistency(reading, &raw, "N7"),
+        TipConsistency::Diverged { .. }
+    ));
 }
 
 /// The held resolver decides by the reading: what it does with each.

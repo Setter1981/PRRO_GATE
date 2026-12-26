@@ -95,7 +95,7 @@ use crate::db::tx::with_immediate;
 use crate::runtime::fn_gate::UnsettledCodesMarks;
 use crate::services::offline_sync::auto_replenish::BATCH_CAP;
 use crate::services::reconciliation::tax_answer::{self, Asked, Raw, Reading, Subject};
-use crate::services::reconciliation::tax_answer_rows::read_and_record;
+use crate::services::reconciliation::tax_answer_rows::{read_and_record, About};
 use crate::services::write_path::stage_sign::SigningContext;
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::{CheckEnvelope, CheckSignBlob, DpsCheckType};
@@ -822,7 +822,7 @@ async fn clear_locked(
         Question::Ask { dps, sign_ctx } => {
             // `rro_fn_sign` is time-stamped inside: built fresh for this one question.
             match crate::runtime::key_loader::build_fn_sign(&sign_ctx.session, fiscal_number) {
-                Ok(fn_sign) => tax_answer::ask_in_words(dps, &fn_sign).await,
+                Ok(fn_sign) => tax_answer::ask_whole(dps, &fn_sign).await,
                 Err(e) => {
                     return Ok(ClearOutcome::StillOutstanding(format!(
                         "the register's signature for the question could not be built: {e:?}"
@@ -830,15 +830,17 @@ async fn clear_locked(
                 }
             }
         }
-        Question::AskSigned { dps, fn_sign } => tax_answer::ask_in_words(dps, fn_sign).await,
+        Question::AskSigned { dps, fn_sign } => tax_answer::ask_whole(dps, fn_sign).await,
     };
     let subject = Subject::Request {
         sha256: ambiguity.request_sha256,
         built_on: ambiguity.built_on,
     };
-    let reading = read_and_record(pool, fiscal_number, "lost_code_request", &subject, &asked)
+    let about = About::nobody_waits(fiscal_number, "lost_code_request");
+    let reading = read_and_record(pool, &about, &subject, &asked)
         .await
-        .map_err(ReplenishError::Db)?;
+        .map_err(ReplenishError::Db)?
+        .reading;
     let last_chk_id = asked.shown_id();
     if reading == Reading::This {
         let new_seed = ambiguity.request_sha256;

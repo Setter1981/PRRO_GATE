@@ -88,7 +88,7 @@ use crate::services::reconciliation::boot_phase::{
 use crate::services::reconciliation::last_chk_probe::ProbeOutcome;
 use crate::services::reconciliation::online_convergence;
 use crate::services::reconciliation::tax_answer::{self, Reading, RequestState};
-use crate::services::reconciliation::tax_answer_document::read_about_document;
+use crate::services::reconciliation::tax_answer_rows::read_about_document;
 use crate::services::write_path::types::hex_encode_lower;
 use crate::services::write_path::{kvt2_advance, stage_finalize};
 use crate::transports::dps::channel::DpsChannel;
@@ -198,14 +198,15 @@ pub enum Kvt2ConfirmOutcome {
         sent_replay_trace_attempt_no: Option<i64>,
     },
     /// The answer is behind (bd `PRRO_GATE-acif`): `lastChk` named (`dps_tip_id`) one of this
-    /// register's own taken documents BELOW the asked one (`behind_lnd`), or — [`confirm_drain_doc`]
+    /// register's own taken documents BELOW the asked one, or — [`confirm_drain_doc`]
     /// only — nothing at all, a code request of ours that stood before it, a document of ours a
-    /// person ruled out or has yet to rule on.  The document was answered with its number, so this
+    /// person ruled out or has yet to rule on.  `returned_lnd` — the document's, when it named one.
+    /// The document asked about was answered with its number, so this
     /// says nothing against it — for all three sources.  Never yielded by
     /// [`classify_check_result`]: it is read from the ledger.  Document state UNCHANGED.
     AnswerBehind {
         dps_tip_id: String,
-        behind_lnd: Option<i64>,
+        returned_lnd: Option<i64>,
         sent_replay_trace_attempt_no: Option<i64>,
     },
 }
@@ -677,9 +678,9 @@ pub(crate) async fn ask_lastchk_about(
         .await
         .map_err(BootError::Database)?
         {
-            Some(behind_lnd) => Kvt2ConfirmOutcome::AnswerBehind {
+            Some(returned_lnd) => Kvt2ConfirmOutcome::AnswerBehind {
                 dps_tip_id: observed,
-                behind_lnd: Some(behind_lnd),
+                returned_lnd: Some(returned_lnd),
                 sent_replay_trace_attempt_no,
             },
             None => Kvt2ConfirmOutcome::StructuralDrift {
@@ -720,7 +721,7 @@ pub(crate) async fn ask_lastchk_about(
 ///
 /// 1. Ask once (`tax_answer::ask_whole`) — DPS call sits OUTSIDE
 ///    `with_immediate` per I1 — and read the answer against the ledger
-///    (`tax_answer_document::read_about_document`).
+///    (`tax_answer_rows::read_about_document`).
 /// 2. On `Kvt2ConfirmOutcome::Acked { kvt1_raw_bytes, .. }` commit
 ///    Envelope 1a atomically in ONE `with_immediate`: (a)
 ///    `document_files::replace_tx(Kvt1Raw)` persists `ack.data_sign`
@@ -811,7 +812,7 @@ pub(crate) async fn confirm_drain_doc(
     let trace_attempt_no = sent_replay_trace_attempt_no.map(i64::from);
     let behind = |dps_tip_id: String| Kvt2ConfirmOutcome::AnswerBehind {
         dps_tip_id,
-        behind_lnd: about.behind_lnd,
+        returned_lnd: about.returned_lnd,
         sent_replay_trace_attempt_no: trace_attempt_no,
     };
     // The newest submitted `lnd`, for the TIP_SUPERSEDED row.
@@ -820,24 +821,21 @@ pub(crate) async fn confirm_drain_doc(
     let mut unanswered = false;
     let check_id = asked.check_id().to_string();
     let outcome = match about.reading {
-        Reading::This => match asked.answer {
-            Ok(ack) => receipt_of(ack, trace_attempt_no),
-            // `last_chk` names a check by an error of this type nowhere; a hold all the same.
-            Err(err) => Kvt2ConfirmOutcome::Hold {
-                reason: hold_reason_of(err),
+        Reading::This => match asked.reply {
+            Some(Ok(ack)) => receipt_of(ack, trace_attempt_no),
+            // A check always comes as a reply; without one there is no receipt either.
+            _ => Kvt2ConfirmOutcome::Hold {
+                reason: Kvt2ConfirmHoldReason::LastChkDataSignEmpty,
                 sent_replay_trace_attempt_no: trace_attempt_no,
             },
         },
         Reading::NoAnswer | Reading::SaysNothing(_) | Reading::Refused { .. } => {
             unanswered = !matches!(about.reading, Reading::Refused { .. });
+            let words = asked.reason();
             Kvt2ConfirmOutcome::Hold {
-                reason: match asked.answer {
-                    Err(err) => hold_reason_of(err),
-                    Ok(ack) => Kvt2ConfirmHoldReason::DpsDecode(format!(
-                        "the latest check {:?} is no document of ours and its signed data cannot \
-                         be opened",
-                        ack.id
-                    )),
+                reason: match asked.reply {
+                    Some(Err(err)) => hold_reason_of(err),
+                    _ => Kvt2ConfirmHoldReason::DpsDecode(words),
                 },
                 sent_replay_trace_attempt_no: trace_attempt_no,
             }
@@ -1225,7 +1223,7 @@ pub(crate) async fn confirm_drain_doc(
         }
         Kvt2ConfirmOutcome::AnswerBehind {
             dps_tip_id,
-            behind_lnd,
+            returned_lnd,
             ..
         } => {
             let (projection, held_in) = match source {
@@ -1245,8 +1243,8 @@ pub(crate) async fn confirm_drain_doc(
                     attempt_no: sent_replay_trace_attempt_no,
                     actual_id: dps_tip_id,
                     doc_lnd: doc.lnd,
-                    returned_lnd: behind_lnd,
-                    answer: about.reading.label(),
+                    returned_lnd,
+                    answer: about.reading.name(),
                     asked_by: "drain",
                 },
                 sent_replay_wire_started.zip(sent_replay_wire_finished),
@@ -1784,10 +1782,10 @@ async fn complete_over_code_request(
     source: Kvt2ConfirmSource,
     state: RequestState,
     trace_attempt_no: Option<i32>,
-    asked: &tax_answer::Answered,
+    asked: &tax_answer::Asked,
     (asked_at, answered_at): (&str, &str),
 ) -> anyhow::Result<Option<ConfirmDrainOutcome>> {
-    let Some(check) = asked.as_mismatch() else {
+    let Some(check) = asked.as_probe() else {
         return Ok(None);
     };
     if !held_by_newer_chain_check(pool, doc, &check).await? {

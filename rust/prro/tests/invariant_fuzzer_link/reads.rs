@@ -34,11 +34,19 @@
 //! RED: it is counted instead of ending the run at its first case, and the run fails at its end if
 //! one was seen (there is none now: READ-8 and READ-9 are fixed). READ-1 and READ-11 (the request
 //! refused over its own confirmation, its document at `KVT2` for good) are fixed: PRRO_GATE-dhll.
+//! READ-2, READ-3 and READ-4 (an answer that is behind or empty: the SENT probe of a tick or of a
+//! start sent the document to manual reconciliation, the start's tip guard blocked the register) are
+//! fixed by the one reading of the tax service's answer (`reconciliation/tax_answer.rs`, rules G4
+//! and G6), and with them what only followed from them: READ-12 (the document in manual
+//! reconciliation as the tax service's latest check: the next start blocked, older documents went
+//! after it), READ-13 (its offline session never ended) and READ-14 (an offline session whose BEGIN
+//! was the document).
 //! READ-5 ("no document" at the drain's replay confirm: the document and the shift to manual
 //! reconciliation, the register stopped) is fixed: the drain reads the answer by the one reading, and
-//! the document waits (rule G4). It again is a red of R1.
+//! the document waits (rule G4).
 //! READ-6 and READ-7 (a late or an empty answer to the held resolver marked the hold for a person
 //! and stopped a register selling offline) are fixed: such an answer says nothing of the hold.
+//! The list is empty: any of them again is a red of R1, R3 or P4.
 //!
 //! **A stop restored over the held document's predecessor** — a rule, not a finding: an answer late
 //! by exactly the held document is, word for word, the true answer about one that was never taken
@@ -395,90 +403,11 @@ pub struct ReadFinding {
     pub condition: fn(&ReadEvent, &Decision) -> bool,
 }
 
-fn to_manual(d: &Decision) -> bool {
-    matches!(d, Decision::DocumentManual(_) | Decision::ShiftManual)
-}
-
-/// The lane's findings (see the module docs). The conditions name the caller, the decision and —
-/// by `ordinary` against the fault's own class ([`known`]) — the kind of the broken answer.
-pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
-    ReadFinding {
-        id: "READ-2",
-        ordinary: false,
-        what: "Lag / EmptyAnswer at the convergence tick's SENT probe: the document to manual \
-               reconciliation (BOOT_SENT_LAST_CHK_MISMATCH_RM)",
-        place: "services/reconciliation/boot_phase.rs, dispatch_sent_via_probe, the arm Mismatch \
-                (not one of our newer documents)",
-        condition: |e, d| e.caller.starts_with("tick: SENT probe") && to_manual(d),
-    },
-    ReadFinding {
-        id: START_SENT_PROBE,
-        ordinary: false,
-        what: "Lag / EmptyAnswer at the start's SENT probe: the document to manual reconciliation \
-               (BOOT_SENT_LAST_CHK_MISMATCH_RM)",
-        place: "services/reconciliation/boot_phase.rs, dispatch_sent_via_probe, the arm Mismatch \
-                (not one of our newer documents)",
-        condition: |e, d| e.caller.starts_with("start: SENT probe") && to_manual(d),
-    },
-    ReadFinding {
-        id: "READ-4",
-        ordinary: false,
-        what: "Lag / EmptyAnswer at the start's tip guard: the register BLOCKED \
-               (TIP_GUARD_STALE_LEDGER), lifted by the next start or a person only",
-        place: "services/reconciliation/boot_phase.rs, run_boot_tip_guard, the arm Diverged",
-        condition: |e, d| {
-            e.caller.starts_with("start: tip guard") && matches!(d, Decision::Blocked)
-        },
-    },
-    // The three below follow from a finding above without a further broken answer: their conditions
-    // are over the ledger ([`Case::reads_explains_rest`], [`Case::manual_tip`],
-    // [`Case::dead_session`]), not over an event.
-    ReadFinding {
-        id: MANUAL_TIP,
-        ordinary: false,
-        what: "after READ-2 / READ-3: the document in manual reconciliation is the tax \
-               service's latest check, and is not taken for ours any more: on TRUE answers the \
-               next start BLOCKS the register (TIP_GUARD_STALE_LEDGER), older SENT documents \
-               follow it to manual reconciliation, older KVT1 ones rest for good",
-        place: "services/reconciliation/boot_phase.rs, run_boot_tip_guard (the expected tip is \
-                the newest of SENT / KVT1 / KVT2 / ACK) and dispatch_sent_via_probe, the arm \
-                Mismatch",
-        condition: |_, _| false,
-    },
-    ReadFinding {
-        id: DEAD_SESSION,
-        ordinary: false,
-        what: "after READ-3 / READ-12 over a drained document of the live offline session: its \
-               BEGIN in manual reconciliation — every offline sale refused (503 \
-               OFFLINE_SESSION_BEGIN_PENDING); its last document so — the drain skips the empty \
-               backlog and never ends the session: GOING_ONLINE for good (503 NODE_GOING_ONLINE)",
-        place: "services/write_path/inline.rs, ensure_offline_session_begin; \
-                services/offline_sync/backlog_drain.rs, OFFLINE_DRAIN_SKIPPED_EMPTY_BACKLOG",
-        condition: |_, _| false,
-    },
-    // Its condition is over the ledger too ([`Case::offline_over_a_lost_begin`]), and only after
-    // an EMPTY answer: one that named an older document of ours leaves the BEGIN `SENT`
-    // (bd `PRRO_GATE-l78f`).
-    ReadFinding {
-        id: LOST_BEGIN,
-        ordinary: false,
-        what: "an empty answer (EmptyAnswer, or a Lag past the register's first document) at the \
-               start's SENT probe sent the session's BEGIN to manual reconciliation: OFFLINE for \
-               good; no ruling applies to such a document; open item",
-        place: "services/reconciliation/boot_phase.rs, dispatch_sent_via_probe, the arm Mismatch \
-                over an empty id; services/offline_sync/return_online_probe.rs, \
-                own_session_at_tax_service",
-        condition: |_, _| false,
-    },
-];
+/// The lane's findings (see the module docs): none now. A condition names the caller, the decision
+/// and — by `ordinary` against the fault's own class ([`known`]) — the kind of the broken answer.
+pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[];
 
 const Z_PENDING: &str = "Z_QUIESCENCE_PENDING";
-
-const MANUAL_TIP: &str = "READ-12";
-const DEAD_SESSION: &str = "READ-13";
-const LOST_BEGIN: &str = "READ-14";
-/// The one finding READ-14 follows from.
-const START_SENT_PROBE: &str = "READ-3";
 
 fn known(e: &ReadEvent, d: &Decision) -> Option<&'static ReadFinding> {
     KNOWN_READ_FINDINGS
@@ -511,8 +440,6 @@ pub struct Reads {
     pub bare: bool,
     pub link_too: bool,
     taints: Vec<Taint>,
-    /// Documents READ-3 sent to manual reconciliation on an EMPTY answer.
-    lost_to_nothing: HashSet<String>,
     /// The distorted questions of the last request.
     last: Vec<ReadEvent>,
     /// Critical rows written inside a finding's window.
@@ -522,8 +449,6 @@ pub struct Reads {
     pending_shift: HashMap<usize, &'static str>,
     /// Taken documents left unconfirmed by a broken answer to their inline confirm.
     unconfirmed: HashMap<String, ReadEvent>,
-    /// Registers a finding blocked (the row that lifts the block at a later start is theirs).
-    blocked: HashSet<usize>,
     /// Registers whose Z was refused over a waiting document, and the shift it was to close.
     refused_z: HashMap<usize, String>,
     stats: Stats,
@@ -535,21 +460,16 @@ impl Reads {
             bare,
             link_too,
             taints: Vec::new(),
-            lost_to_nothing: HashSet::new(),
             last: Vec::new(),
             rows: HashSet::new(),
             pending_shift: HashMap::new(),
             unconfirmed: HashMap::new(),
-            blocked: HashSet::new(),
             refused_z: HashMap::new(),
             stats: Stats::default(),
         }
     }
 
     fn taint(&mut self, reg: usize, finding: &'static str, mark: Mark) {
-        if mark == Mark::Mode("BLOCKED".into()) {
-            self.blocked.insert(reg);
-        }
         if !self.taints.iter().any(|t| t.reg == reg && t.mark == mark) {
             self.taints.push(Taint { reg, finding, mark });
         }
@@ -677,14 +597,7 @@ impl Case {
                     *(self.r().stats.follow_ups.entry(line.into())).or_insert(0) += 1;
                     continue;
                 }
-                // Told the truth it would have done the same (`Unopenable` keeps the true id).
-                let followed = matches!(d, Decision::Blocked | Decision::DocumentManual(_))
-                    && (e.caller.contains("tip guard") || e.caller.contains("SENT probe"))
-                    && self.manual_tip(reg);
-                let finding = known(e, &d)
-                    .map(|f| f.id)
-                    .or(followed.then_some(MANUAL_TIP));
-                let Some(id) = finding else {
+                let Some(id) = known(e, &d).map(|f| f.id) else {
                     self.fail(
                         R1,
                         format!(
@@ -709,11 +622,6 @@ impl Case {
                     Decision::MarkedForAPerson => None,
                 };
                 let reads = self.r();
-                if let (START_SENT_PROBE, true, Decision::DocumentManual(doc)) =
-                    (id, e.said_nothing, &d)
-                {
-                    reads.lost_to_nothing.insert(doc.clone());
-                }
                 if let Some(mark) = mark {
                     reads.taint(reg, id, mark);
                 }
@@ -742,7 +650,6 @@ impl Case {
         if self.reads.is_none() {
             return;
         }
-        self.reads_follow_a_manual_tip().await;
         let reads = self.reads.as_ref().expect("a read-answers case");
         for (reg, r) in self.lane.registers.iter().enumerate() {
             let held: HashSet<String> = (self.lane.link.peer(&r.fn_id).wire_issues().into_iter())
@@ -800,168 +707,6 @@ impl Case {
                     format!("register {reg}: under read faults alone, a shift is {shifts:?}"),
                 );
             }
-        }
-    }
-
-    /// Is the tax service's latest check of the register a document a finding sent to manual
-    /// reconciliation?
-    fn manual_tip(&self, reg: usize) -> bool {
-        let Some(reads) = &self.reads else {
-            return false;
-        };
-        let peer = self.lane.link.peer(&self.lane.registers[reg].fn_id);
-        (peer.wire_issues().last())
-            .and_then(|w| w.document_id.clone())
-            .is_some_and(|id| reads.document_taint(&id))
-    }
-
-    /// READ-12, on true answers: under a [`Case::manual_tip`] the register blocked by a start and
-    /// the documents that followed the tip to manual reconciliation. And the Critical row a later
-    /// start lifts a finding's block with.
-    async fn reads_follow_a_manual_tip(&mut self) {
-        for reg in 0..self.lane.registers.len() {
-            let fn_id = self.lane.registers[reg].fn_id.clone();
-            let mut admitted: Vec<&str> = Vec::new();
-            if self.manual_tip(reg) {
-                if gateway::node_mode(self.lane.db(), &fn_id).await == "BLOCKED" {
-                    // (A block lifted and set again within the step has its mark already.)
-                    admitted.push("TIP_GUARD_STALE_LEDGER");
-                    if self.r().mode_taint(reg).is_none() {
-                        let reads = self.r();
-                        reads.taint(reg, MANUAL_TIP, Mark::Mode("BLOCKED".into()));
-                        reads.stats.finding(MANUAL_TIP);
-                        self.note(format!(
-                            "   {MANUAL_TIP} on r{reg}: BLOCKED on a true answer"
-                        ));
-                    }
-                }
-                for d in gateway::ledger(self.lane.db(), &fn_id).await {
-                    if d.state == "REQUIRES_MANUAL_RECONCILIATION"
-                        && !self.r().document_taint(&d.document_id)
-                    {
-                        let reads = self.r();
-                        reads.taint(reg, MANUAL_TIP, Mark::Document(d.document_id.clone()));
-                        reads.stats.finding(MANUAL_TIP);
-                        self.note(format!(
-                            "   {MANUAL_TIP} on r{reg}: lnd {} to manual reconciliation on a true \
-                             answer",
-                            d.lnd
-                        ));
-                    }
-                }
-            }
-            if self.r().blocked.contains(&reg) {
-                admitted.push("TIP_GUARD_BLOCK_LIFTED_AT_BOOT");
-            }
-            for event in admitted {
-                let rows: Vec<i64> = sqlx::query_scalar(
-                    "SELECT audit_id FROM audit_log \
-                     WHERE audit_id > ? AND event_type = ? AND entity_id = ?",
-                )
-                .bind(self.audit_mark)
-                .bind(event)
-                .bind(&fn_id)
-                .fetch_all(self.lane.db())
-                .await
-                .unwrap();
-                self.r().rows.extend(rows);
-            }
-        }
-    }
-
-    /// READ-13: the live offline session of the register holds a document a finding sent to manual
-    /// reconciliation. Gives the refusal this explains: `OFFLINE` over its BEGIN, or
-    /// `GOING_ONLINE` with nothing of the session left to deliver.
-    async fn dead_session(&self, reg: usize) -> Option<&'static str> {
-        let reads = self.reads.as_ref()?;
-        let fn_id = self.lane.registers[reg].fn_id.as_str();
-        let docs: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT lower(hex(fd.document_id)), fd.doc_type, fd.state FROM fiscal_documents fd \
-               JOIN offline_sessions s ON s.offline_session_id = fd.offline_session_id \
-             WHERE s.fiscal_number = ? AND s.state IN ('OPENING', 'OPEN', 'DRAINING')",
-        )
-        .bind(fn_id)
-        .fetch_all(self.lane.db())
-        .await
-        .unwrap();
-        let manual: Vec<&str> = (docs.iter())
-            .filter(|(id, _, state)| {
-                state == "REQUIRES_MANUAL_RECONCILIATION" && reads.document_taint(id)
-            })
-            .map(|(_, doc_type, _)| doc_type.as_str())
-            .collect();
-        let delivered = (docs.iter()).all(|(_, _, s)| !lane::RESTING.contains(&s.as_str()));
-        match gateway::node_mode(self.lane.db(), fn_id).await.as_str() {
-            "OFFLINE" if manual.contains(&"OFFLINE_SESSION_BEGIN") => {
-                Some("OFFLINE_SESSION_BEGIN_PENDING")
-            }
-            "GOING_ONLINE" if !manual.is_empty() && delivered => Some("NODE_GOING_ONLINE"),
-            _ => None,
-        }
-    }
-
-    /// READ-14: the node is `OFFLINE` over a live offline session whose BEGIN is in manual
-    /// reconciliation because READ-3 sent it there on an empty answer.
-    async fn offline_over_a_lost_begin(&self, reg: usize) -> bool {
-        let Some(reads) = &self.reads else {
-            return false;
-        };
-        let begins: Vec<String> = sqlx::query_scalar(
-            "SELECT lower(hex(fd.document_id)) FROM fiscal_documents fd \
-               JOIN offline_sessions s ON s.offline_session_id = fd.offline_session_id \
-               JOIN node_state ns ON ns.fiscal_number = s.fiscal_number \
-             WHERE s.fiscal_number = ? AND ns.mode = 'OFFLINE' \
-               AND s.state IN ('OPENING', 'OPEN', 'DRAINING') \
-               AND fd.doc_type = 'OFFLINE_SESSION_BEGIN' \
-               AND fd.state = 'REQUIRES_MANUAL_RECONCILIATION'",
-        )
-        .bind(&self.lane.registers[reg].fn_id)
-        .fetch_all(self.lane.db())
-        .await
-        .unwrap();
-        begins.iter().any(|d| reads.lost_to_nothing.contains(d))
-    }
-
-    /// P4: is this refusal, with the link down, READ-13's?
-    pub async fn reads_admits_refusal(&mut self, reg: usize, ans: &Ans) -> bool {
-        let Ans::Refused(code) = ans else {
-            return false;
-        };
-        let admitted = self.dead_session(reg).await == Some(code.as_str());
-        if admitted {
-            self.r().stats.finding(DEAD_SESSION);
-        }
-        admitted
-    }
-
-    /// READ-12 / READ-13 at the settle: the register works and every document of it still resting is
-    /// in `KVT1` under a [`Case::manual_tip`] (every tick's confirm of it is a structural drift); or
-    /// it is `GOING_ONLINE` over a [`Case::dead_session`]; or READ-14
-    /// ([`Case::offline_over_a_lost_begin`]).
-    pub async fn reads_explains_rest(&self, reg: usize) -> Option<&'static str> {
-        self.reads.as_ref()?;
-        let fn_id = self.lane.registers[reg].fn_id.clone();
-        if gateway::node_mode(self.lane.db(), &fn_id).await != "ONLINE" {
-            let dead = self.dead_session(reg).await == Some("NODE_GOING_ONLINE");
-            if !dead && self.offline_over_a_lost_begin(reg).await {
-                return Some(LOST_BEGIN);
-            }
-            return dead.then_some(DEAD_SESSION);
-        }
-        let resting: Vec<String> = gateway::ledger(self.lane.db(), &fn_id)
-            .await
-            .into_iter()
-            .map(|d| d.state)
-            .filter(|state| lane::RESTING.contains(&state.as_str()))
-            .collect();
-        (!resting.is_empty() && self.manual_tip(reg) && resting.iter().all(|state| state == "KVT1"))
-            .then_some(MANUAL_TIP)
-    }
-
-    /// The settle stopped for `finding`: the ones that rest until then are counted here.
-    pub fn reads_settled_over(&mut self, finding: &'static str) {
-        if [MANUAL_TIP, DEAD_SESSION, LOST_BEGIN].contains(&finding) {
-            self.r().stats.finding(finding);
         }
     }
 

@@ -92,7 +92,7 @@ use super::held_resolution::{
     self, decide, read_about_the_held, Decision, KeepReason, AUTO_RESOLVABLE_DOC_TYPES,
     NC03_RESTORED_EVENT, PROOF_LAST_CHK,
 };
-use super::tax_answer::{self, Reading};
+use super::tax_answer::{self, Reading, Subject};
 use crate::db::models::enums::Severity;
 use crate::db::models::ids::DocumentId;
 use crate::db::repositories::audit_log;
@@ -168,7 +168,6 @@ pub struct Hold {
     /// Issued online (`false`: an offline document the drain holds).
     pub online: bool,
     unsigned_xml_sha256: [u8; 32],
-    previous_hash: Option<Vec<u8>>,
 }
 
 /// Why the action did not send or did not accept — each with a stable [`code`](Self::code), a
@@ -397,14 +396,13 @@ impl Retried {
 }
 
 /// A held document: reservation, document, lnd, type, routing class, content hash,
-/// previous hash, offline origin, its session, the node's mode, restored by NC-03.
+/// offline origin, its session, the node's mode, restored by NC-03.
 type HoldRow = (
     Vec<u8>,
     Vec<u8>,
     i64,
     String,
     Option<String>,
-    Option<Vec<u8>>,
     Option<Vec<u8>>,
     bool,
     Option<Vec<u8>>,
@@ -422,7 +420,7 @@ pub async fn check(
     // `SENDING`…
     let row: Option<HoldRow> = sqlx::query_as(&format!(
         "SELECT dr.reservation_id, fd.document_id, fd.lnd, fd.doc_type, dr.routing_class, \
-                fd.unsigned_xml_sha256, fd.previous_hash, fd.offline_fiscal_no IS NOT NULL, \
+                fd.unsigned_xml_sha256, fd.offline_fiscal_no IS NOT NULL, \
                 fd.offline_session_id, ns.mode, \
                 EXISTS(SELECT 1 FROM audit_log a WHERE a.event_type = ? \
                          AND a.entity_id = dr.fiscal_number \
@@ -441,7 +439,6 @@ pub async fn check(
         doc_type,
         routing_class,
         unsigned,
-        previous_hash,
         offline,
         document_session,
         mode,
@@ -530,7 +527,6 @@ pub async fn check(
         routing_class,
         online,
         unsigned_xml_sha256,
-        previous_hash,
     }))
 }
 
@@ -554,15 +550,10 @@ pub async fn retry_delivery(
         Err(refusal) => return Err(refuse(pool, fiscal_number, actor, refusal).await),
     };
     // A hold has no number: the tax service's id is what this action is to find.
-    let subject = held_resolution::held_subject(
-        hold.lnd,
-        None,
-        hold.unsigned_xml_sha256,
-        hold.previous_hash.clone(),
-    )?;
+    let subject = Subject::of_document(pool, hold.document_id).await?;
 
     // Step 2 — where the tax service's chain ends: the resolver's own question and verdict.
-    let asked = tax_answer::ask_in_words(dps, fn_sign).await;
+    let asked = tax_answer::ask_whole(dps, fn_sign).await;
     let reading =
         read_about_the_held(pool, fiscal_number, "retry_delivery", &subject, &asked).await?;
     match decide(reading, &asked) {

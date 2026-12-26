@@ -1206,30 +1206,6 @@ where
     .await
 }
 
-/// **AUD-L4-1 (2026-06-14)** — the `state` of the FN's newest SUBMITTED doc: the
-/// SAME max-`lnd` cohort (`{SENT,KVT1,KVT2,ACK}` + non-empty `server_fiscal_no`,
-/// `ORDER BY lnd DESC LIMIT 1`) as [`last_submitted_server_fiscal_no`], so the two
-/// return the (state, sfn) of the SAME tip doc.  The boot tip-guard uses it on a
-/// `lastChk` NotFound to distinguish a non-ACK in-flight `SENT` tip (the drain's
-/// HIGH-C5-3 safe re-send — Sent→ER→Pattern-B — must NOT BLOCK) from a genuine
-/// ACK/KVT-tail divergence (stale ledger — must BLOCK).  `None` ⟺ empty
-/// submitted tail.  Pool-bound read, no write-tx.
-pub async fn newest_submitted_state(
-    pool: &SqlitePool,
-    fiscal_number: &str,
-) -> sqlx::Result<Option<String>> {
-    sqlx::query_scalar::<_, String>(
-        "SELECT state FROM fiscal_documents \
-         WHERE fiscal_number = ? AND state IN ('SENT', 'KVT1', 'KVT2', 'ACK') \
-               AND server_fiscal_no IS NOT NULL AND length(server_fiscal_no) > 0 \
-         ORDER BY lnd DESC \
-         LIMIT 1",
-    )
-    .bind(fiscal_number)
-    .fetch_optional(pool)
-    .await
-}
-
 /// The register's newest SUBMITTED document as `(lnd, doc_type, server_fiscal_no)` — the SAME
 /// cohort and order as [`last_submitted_server_fiscal_no`] (so the same document): what the check
 /// before deregistration (`services::reconciliation::deregistration_check`) compares the tax
@@ -1307,7 +1283,7 @@ pub async fn max_submitted_lnd(
 /// "Submitted" is the same cohort as [`max_submitted_lnd`]
 /// (`state IN {SENT,KVT1,KVT2,ACK}` with a non-empty `server_fiscal_no`).
 ///
-/// Used by the superseded decision (boot M1-02 SENT-probe + drain SentReplay):
+/// Used by the superseded decision of the drain's SentReplay:
 /// a `last_chk` tip id is a LEGITIMATE supersession ONLY if it equals the
 /// `server_fiscal_no` of one of OUR newer submitted docs.  A foreign / garbage
 /// tip (someone else fiscalised on the FN, or DPS-state divergence) is NOT a
@@ -1333,7 +1309,7 @@ pub async fn submitted_above_lnd(
 /// `fiscal_number` (the same cohort) BELOW `max_lnd_exclusive` that carries `server_fiscal_no`;
 /// `None` — no such document of ours.
 ///
-/// Used by the SENT probe (`boot_phase::dispatch_sent_via_probe`), by the offline drain's question
+/// Used by the offline drain's question
 /// (`kvt2_confirm::ask_lastchk_about`) and by the online send's own confirmation
 /// (`inline::online_confirm_on_ledger`): a `lastChk` answer naming one of our OLDER taken documents
 /// is an answer that is behind, not a mismatch. The number is asked for here (its twin hands back
@@ -1352,27 +1328,6 @@ pub async fn submitted_below_lnd_with_number(
     )
     .bind(fiscal_number)
     .bind(max_lnd_exclusive)
-    .bind(server_fiscal_no)
-    .fetch_one(pool)
-    .await
-}
-
-/// [`submitted_below_lnd_with_number`] without the bound: is `server_fiscal_no` the number of ANY
-/// SUBMITTED document of `fiscal_number` (the same cohort)?
-///
-/// Used by `boot_phase::tip_consistency`, which has no `lnd` at hand: its callers compare with the
-/// register's NEWEST submitted document, so any other one is below it. Pool-bound read, no write-tx.
-pub async fn is_submitted_number(
-    pool: &SqlitePool,
-    fiscal_number: &str,
-    server_fiscal_no: &str,
-) -> sqlx::Result<bool> {
-    sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (SELECT 1 FROM fiscal_documents \
-         WHERE fiscal_number = ? AND state IN ('SENT', 'KVT1', 'KVT2', 'ACK') \
-               AND server_fiscal_no = ? AND length(server_fiscal_no) > 0)",
-    )
-    .bind(fiscal_number)
     .bind(server_fiscal_no)
     .fetch_one(pool)
     .await
@@ -1419,8 +1374,9 @@ pub(crate) fn is_z_quiescence_receipt(doc_type: DocType) -> bool {
     )
 }
 
-/// The documents of `fiscal_number` that rest `SENT` now and about which the tax service has named
-/// one of our OLDER documents at least once (an audit row `SENT_PROBE_LAST_CHK_BEHIND`), by `lnd`.
+/// The documents of `fiscal_number` that rest `SENT` now and about which the tax service's answer has
+/// been behind at least once — something older of ours, or no document at all (an audit row
+/// `SENT_PROBE_LAST_CHK_BEHIND`) —, by `lnd`.
 ///
 /// THE one read of "the tax service answers late": the SENT probe's Warning
 /// (`boot_phase::complete_probe_trace_last_chk_behind`), the status's `TAX_ANSWER_BEHIND` and the
@@ -1473,7 +1429,8 @@ where
 pub const PROBE_MISMATCH_ESCALATION_EVENT: &str = "BOOT_SENT_LAST_CHK_MISMATCH_RM";
 
 /// The audit `event_type` of the `SENT` probe's not-found escalation: `lastChk` found no document
-/// (`sent_not_found::sent_not_found_to_manual`, the start's, the tick's and the drain's).
+/// (`sent_not_found::sent_not_found_to_manual`: the drain's; the start and the tick wrote it too, up
+/// to the version that made them wait).
 pub const PROBE_NOT_FOUND_ESCALATION_EVENT: &str = "SENT_NOT_FOUND_ESCALATED_MANUAL";
 
 /// What the `SENT` probe was told when it sent a document to manual reconciliation.

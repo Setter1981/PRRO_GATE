@@ -44,7 +44,7 @@ use crate::services::offline_sync::kvt2_confirm::{
 };
 use crate::services::reconciliation::boot_phase::AnswerBehindRows;
 use crate::services::reconciliation::tax_answer::{self, Reading, RequestState};
-use crate::services::reconciliation::tax_answer_document::{read_about_document, AboutDocument};
+use crate::services::reconciliation::tax_answer_rows::{read_about_document, Told};
 use crate::services::shift::transition as shift_transition;
 use crate::services::time_budget::{self, TimeBudgetGate};
 use crate::services::write_path::dispatch::{dispatch_post_sign, PostSignRoute};
@@ -100,7 +100,7 @@ async fn online_confirm_on_ledger(
     };
     // Boxed: the write path's future is near the stack's limit.
     match Box::pin(read).await {
-        Ok(Reading::This) => (asked.answer.ok())
+        Ok(Reading::This) => (asked.reply.and_then(Result::ok))
             .map(|ack| ack.data_sign)
             .filter(|receipt| is_usable_receipt(receipt)),
         Ok(_) => None,
@@ -133,8 +133,10 @@ async fn online_confirm_record(
     doc_id: DocumentId,
     server_fiscal_no: &str,
     check_id: &str,
-    about: AboutDocument,
+    about: Told,
 ) -> anyhow::Result<()> {
+    // A document is always asked about here.
+    let doc_lnd = about.asked_lnd.unwrap_or_default();
     let (event, severity, payload) = match about.reading {
         Reading::This
         | Reading::NoAnswer
@@ -153,9 +155,9 @@ async fn online_confirm_record(
                 held_in: DocState::Sent,
                 attempt_no: None,
                 actual_id: check_id.to_string(),
-                doc_lnd: about.doc_lnd,
-                returned_lnd: about.behind_lnd,
-                answer: about.reading.label(),
+                doc_lnd,
+                returned_lnd: about.returned_lnd,
+                answer: about.reading.name(),
                 asked_by: "sale",
             };
             commit_answer_behind_envelope(pool, rows, None, true).await?;
@@ -164,7 +166,7 @@ async fn online_confirm_record(
         Reading::Empty { .. } => {
             let payload = serde_json::json!({
                 "fiscal_number": fiscal_number,
-                "doc_lnd": about.doc_lnd,
+                "doc_lnd": doc_lnd,
                 "server_fiscal_no": server_fiscal_no,
             });
             ("INLINE_CONFIRM_EMPTY_ANSWER", Severity::Warning, payload)
@@ -175,10 +177,10 @@ async fn online_confirm_record(
         | Reading::Foreign => {
             let payload = serde_json::json!({
                 "fiscal_number": fiscal_number,
-                "doc_lnd": about.doc_lnd,
+                "doc_lnd": doc_lnd,
                 "expected": server_fiscal_no,
                 "observed": check_id,
-                "kind": about.reading.label(),
+                "kind": about.reading.name(),
             });
             ("INLINE_CONFIRM_DRIFT", Severity::Error, payload)
         }
