@@ -216,6 +216,8 @@ async fn a_refused_shift_open_leaves_a_begin_to_deliver() {
         assert!(lane.ticks(4).await);
         seen.push(describe(&lane, &fn_id).await);
     }
+    // Nothing was delivered, so the last drop still waits for its call: not the sale's.
+    lane.link.set(LinkState::Up);
     let a = lane
         .pos(0, "SELL", "sale-0", CASH_SALE)
         .await
