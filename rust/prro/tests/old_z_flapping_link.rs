@@ -216,6 +216,49 @@ async fn t2_an_answer_that_says_nothing_is_not_a_tick() {
     prro::db::invariant_scan::assert_clean(g.app.db()).await;
 }
 
+/// Nothing constructed by hand. "No document of this register", in either shape, is an answer that
+/// is late (rule G4 of the one reading): however many ticks bring it, it never walks the shift to
+/// manual reconciliation.
+#[tokio::test]
+async fn t2b_an_empty_answer_is_not_a_tick() {
+    let g = own_document_held(OPEN).await;
+    for how in NO_DOCUMENT {
+        ticks_change_nothing(&g, &format!("{how:?}"), |tax| {
+            tax.answer_last_chk_in(1, how)
+        })
+        .await;
+    }
+    the_proof_completes_it(&g, "own").await;
+    prro::db::invariant_scan::assert_clean(g.app.db()).await;
+}
+
+/// Nothing constructed by hand. The proof's question answered with what stood before the document
+/// (rule G6) or with an older document of ours (rule G7): behind, not a tick.
+#[tokio::test]
+async fn t2c_an_older_document_in_the_answer_is_not_a_tick() {
+    let g = gateway(Seam::Closed).await;
+    issue_online(&g, CASHIER_A, OPEN, "day-open", NO_GOODS).await;
+    issue_online(&g, CASHIER_A, "SELL", "day-sell", CASH_SALE).await;
+    issue_online(&g, CASHIER_A, Z, "day-z", NO_GOODS).await;
+    let g = rests_at_kvt1(g, OPEN, "own").await;
+    issue_online(&g, CASHIER_A, "SELL", "sell-1", CASH_SALE).await;
+    let pool = g.app.db();
+    assert_eq!(shift_of(pool, "own").await, Some(current(pool).await));
+    for (idem, number) in [("day-z", "DPS-SFN-2"), ("day-sell", "DPS-SFN-1")] {
+        assert_eq!(
+            server_number(pool, idem).await.as_deref(),
+            Some(number),
+            "fixture"
+        );
+        ticks_change_nothing(&g, idem, |tax| {
+            tax.answer_last_chk_in(1, LastChkReply::Held(number))
+        })
+        .await;
+    }
+    the_proof_completes_it(&g, "own").await;
+    prro::db::invariant_scan::assert_clean(pool).await;
+}
+
 /// Constructed by hand: the `Z_REPORT` passes only — the driven shift open re-typed. Control: an
 /// answer that can be read and is not the proof (a `lastChk` lagging at an earlier newer sale; a
 /// refusal that speaks about the request) still counts — the fifth tick sends the current shift to

@@ -13,8 +13,7 @@
 //!
 //! It reads: no transaction of its own, nothing written; only [`ask`] goes to the network. The
 //! caller holds the register's write lease when its decision needs the ledger not to move in
-//! between. What a place DOES with a reading is the place's own; no place is moved onto this module
-//! yet.
+//! between. What a place DOES with a reading is the place's own.
 //!
 //! # Matching: content first, number second
 //!
@@ -182,10 +181,75 @@ pub struct ContentNotKept {
 /// It lives here and not beside those two: they return types of their own, which lose what [`Raw`]
 /// keeps.
 pub async fn ask(channel: &dyn DpsChannel, fn_sign: &CheckSignBlob) -> Raw {
-    match channel.last_chk(fn_sign).await {
-        Ok(ack) => Raw::check(&ack.id, &ack.data_sign),
-        Err(err) => Raw::of_error(&err),
+    ask_in_words(channel, fn_sign).await.raw
+}
+
+/// An answer with the words of the error it came as: [`Raw`] keeps what an answer MEANS, a person
+/// reads what was said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asked {
+    pub raw: Raw,
+    /// The error's text; `None` — a check, or "no document of this register", or an answer a caller
+    /// passed on without its words.
+    pub words: Option<String>,
+}
+
+impl Asked {
+    /// An answer whose words are not kept.
+    pub fn without_words(raw: Raw) -> Self {
+        Self { raw, words: None }
     }
+
+    /// The id of the check that came back.
+    pub fn shown_id(&self) -> Option<&str> {
+        match &self.raw {
+            Raw::Check { id, .. } if !id.trim().is_empty() => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Why nothing was learnt, for a person: the error's words, else what the answer was.
+    pub fn reason(&self) -> String {
+        self.words
+            .clone()
+            .unwrap_or_else(|| format!("{:?}", self.raw))
+    }
+}
+
+/// [`ask`], with the error's words.
+pub async fn ask_in_words(channel: &dyn DpsChannel, fn_sign: &CheckSignBlob) -> Asked {
+    match channel.last_chk(fn_sign).await {
+        Ok(ack) => Asked::without_words(Raw::check(&ack.id, &ack.data_sign)),
+        Err(err) => Asked {
+            raw: Raw::of_error(&err),
+            words: match &err {
+                DpsError::NotFound => None,
+                DpsError::Transport(text) | DpsError::Decode(text) => Some(text.clone()),
+                other => Some(other.to_string()),
+            },
+        },
+    }
+}
+
+/// An answer with the reply it was read from: for a place that keeps the check itself (its signed
+/// data is a document's receipt).
+#[derive(Debug)]
+pub struct Answered {
+    pub asked: Asked,
+    pub answer: Result<CheckAck, DpsError>,
+}
+
+/// [`ask`], with the reply kept.
+pub async fn ask_whole(channel: &dyn DpsChannel, fn_sign: &CheckSignBlob) -> Answered {
+    let answer = channel.last_chk(fn_sign).await;
+    let asked = match &answer {
+        Ok(ack) => Asked::without_words(Raw::check(&ack.id, &ack.data_sign)),
+        Err(err) => Asked {
+            raw: Raw::of_error(err),
+            words: Some(err.to_string()),
+        },
+    };
+    Answered { asked, answer }
 }
 
 impl Raw {
@@ -346,7 +410,7 @@ pub enum Before {
     Nothing,
     Element(ChainElement),
     /// Not known: the ledger records nothing before the subject and yet holds an earlier issued
-    /// document (`held_resolution::HeldPredecessor::Unknown`); or not looked up; or the subject is
+    /// document; or not looked up; or the subject is
     /// the tip of a register with a history.
     #[default]
     Unknown,
@@ -420,6 +484,29 @@ pub enum Reading {
     },
     /// None of the above.
     Foreign,
+}
+
+impl Reading {
+    /// The tax service could not be asked, or its answer says nothing: one case for every place.
+    pub fn is_no_answer(self) -> bool {
+        matches!(self, Self::NoAnswer | Self::SaysNothing(_))
+    }
+
+    /// The answer is older than what the ledger proves the tax service has taken: "no document"
+    /// although something stands before the subject, an older document of ours, a code request with
+    /// a later document of ours taken after it. To be asked again; it says nothing for or against
+    /// the subject.
+    pub fn is_behind(self) -> bool {
+        matches!(
+            self,
+            Self::Empty {
+                nothing_before: false
+            } | Self::OwnBehind { .. }
+                | Self::OwnRequest {
+                    state: RequestState::Superseded
+                }
+        )
+    }
 }
 
 /// A returned check, ready to be compared.
@@ -622,7 +709,8 @@ pub async fn read_for(
 
 /// What the ledger of `fiscal_number` knows about the check in `raw` and about `subject`; about the
 /// subject alone when the answer is "no document of this register"; nothing, without a read, for
-/// any other answer without a check. Several short reads on the caller's connection, no transaction
+/// any other answer without a check, and for a check that is the subject beyond doubt
+/// ([`is_plainly_the_subject`]). Several short reads on the caller's connection, no transaction
 /// of its own.
 pub async fn gather(
     conn: &mut SqliteConnection,
@@ -636,6 +724,9 @@ pub async fn gather(
         Raw::Empty => {}
         Raw::Check { id, content } => {
             let check = Shown::new(id, content);
+            if is_plainly_the_subject(&check, subject) {
+                return Ok(ours);
+            }
             if let Some(number) = check.number {
                 ours.named = document_with_number(conn, fiscal_number, number).await?;
             }
@@ -691,14 +782,32 @@ pub async fn gather(
     Ok(ours)
 }
 
+/// The check is the document asked about under its own number, its content the document's too or not
+/// to be opened: [`Reading::This`], and no [`disagreement`], whatever the ledger holds. The answer to
+/// nearly every online receipt — read without a statement, because the look-ups by number and by
+/// content go through every document of the register.
+fn is_plainly_the_subject(check: &Shown<'_>, subject: &Subject) -> bool {
+    match subject {
+        Subject::Document {
+            server_fiscal_no: Some(own),
+            unsigned_xml_sha256,
+            ..
+        } => {
+            check.number == Some(own.as_str())
+                && check.hash.is_none_or(|hash| hash == *unsigned_xml_sha256)
+        }
+        _ => false,
+    }
+}
+
 /// What the tax service last took before the element at `place` (its `lnd`, or the first `lnd` after
 /// a request) chained on `previous_hash` (`fiscal_documents::last_taken_before`), and the first
 /// `lnd` after it, when the ledger holds it.
 ///
 /// `last_taken_before` answers "genesis" from the recorded hash alone. Whether that is "nothing" is
-/// asked as `held_resolution::held_predecessor` asks it: an issued document below the element that
-/// claims genesis contradicts it. That element is the last superseded document passed over on the
-/// way back, or the asked one when none was.
+/// asked of the ledger (`fiscal_documents::exists_issued_before`): an issued document below the
+/// element that claims genesis contradicts it. That element is the last superseded document passed
+/// over on the way back, or the asked one when none was.
 async fn before(
     conn: &mut SqliteConnection,
     fiscal_number: &str,

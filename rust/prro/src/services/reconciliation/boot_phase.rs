@@ -1259,7 +1259,8 @@ pub async fn complete_probe_trace_last_chk_behind(
         attempt_no: Some(attempt_no),
         actual_id: actual_id.to_string(),
         doc_lnd,
-        returned_lnd,
+        returned_lnd: Some(returned_lnd),
+        answer: "own_behind",
         asked_by: "probe",
     };
     with_immediate(pool, move |tx| {
@@ -1295,16 +1296,24 @@ pub(crate) struct AnswerBehindRows {
     pub(crate) held_in: DocState,
     /// The question's own `transport_trace` row, where the asker keeps one.
     pub(crate) attempt_no: Option<i32>,
-    /// The number the tax service named: our own older document's.
+    /// The number the tax service named; empty — it named none ("no document of this register").
     pub(crate) actual_id: String,
     pub(crate) doc_lnd: i64,
-    pub(crate) returned_lnd: i64,
+    /// Our own older taken document it named; `None` — it named none (an empty answer, a code
+    /// request of ours, a document a person ruled out).
+    pub(crate) returned_lnd: Option<i64>,
+    /// What came back instead of the document (`tax_answer::Reading::label`).
+    pub(crate) answer: &'static str,
     /// `"probe"`, `"drain"`, or `"sale"` (the question right after an online send, whatever the
     /// document's type).
     pub(crate) asked_by: &'static str,
 }
 
 impl AnswerBehindRows {
+    fn named_id(&self) -> Option<&str> {
+        Some(self.actual_id.as_str()).filter(|id| !id.trim().is_empty())
+    }
+
     /// How the question's own `transport_trace` row ends.
     pub(crate) fn trace_completion(
         &self,
@@ -1315,18 +1324,27 @@ impl AnswerBehindRows {
             wire_call_started_at,
             wire_call_finished_at,
             outcome_kind: transport_trace::OutcomeKind::RetryableServer,
-            server_fiscal_no: Some(self.actual_id.clone()),
+            server_fiscal_no: self.named_id().map(str::to_string),
             server_status_code: None,
             error_kind: Some("LAST_CHK_BEHIND".to_string()),
-            error_message: Some(format!(
-                "last_chk returned id={}, our own older document \
-                 (lnd={} < this doc lnd={}): the answer is behind; \
-                 held in {}",
-                self.actual_id,
-                self.returned_lnd,
-                self.doc_lnd,
-                self.held_in.as_str(),
-            )),
+            error_message: Some(match self.returned_lnd {
+                Some(returned_lnd) => format!(
+                    "last_chk returned id={}, our own older document \
+                     (lnd={returned_lnd} < this doc lnd={}): the answer is behind; \
+                     held in {}",
+                    self.actual_id,
+                    self.doc_lnd,
+                    self.held_in.as_str(),
+                ),
+                None => format!(
+                    "last_chk returned id={:?} (answer: {}), not this taken document \
+                     (lnd={}): the answer is behind; held in {}",
+                    self.actual_id,
+                    self.answer,
+                    self.doc_lnd,
+                    self.held_in.as_str(),
+                ),
+            }),
             retry_class: None,
         }
     }
@@ -1353,12 +1371,17 @@ pub(crate) async fn append_answer_behind_rows_tx(
             "asked_by": rows.asked_by,
             "attempt_no": rows.attempt_no,
             "doc_lnd": rows.doc_lnd,
-            "actual_id_from_dps": rows.actual_id,
+            "actual_id_from_dps": rows.named_id(),
+            "answer": rows.answer,
             "returned_lnd": rows.returned_lnd,
             "rationale": format!(
-                "{held_in} doc was answered with its fiscal number; last_chk returned our own \
-                 OLDER taken document — the answer is behind, not a mismatch; held in {held_in}, \
-                 asked again on the next pass"
+                "{held_in} doc was answered with its fiscal number; last_chk returned {} — the \
+                 answer is behind, not a mismatch; held in {held_in}, asked again on the next pass",
+                if rows.returned_lnd.is_some() {
+                    "our own OLDER taken document"
+                } else {
+                    "what does not name it yet (see `answer`)"
+                },
             ),
         });
         audit_log::append_tx(
@@ -1394,7 +1417,8 @@ pub(crate) async fn append_answer_behind_rows_tx(
         "doc_lnd": waits.lnd,
         "doc_type": waits.doc_type.as_str(),
         "server_fiscal_no": waits.server_fiscal_no,
-        "actual_id_from_dps": rows.actual_id,
+        "actual_id_from_dps": rows.named_id(),
+        "answer": rows.answer,
         "asked_by": rows.asked_by,
         "first_behind_at": waits.first_behind_at,
         "age_secs": waits.age_secs,
