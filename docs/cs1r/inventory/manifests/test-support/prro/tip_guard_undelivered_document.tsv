@@ -1,0 +1,2 @@
+test-support	prro	prro::tip_guard_undelivered_document	tip_guard_blocks_a_restore_from_a_backup_made_before_the_delivery	false
+test-support	prro	prro::tip_guard_undelivered_document	tip_guard_tells_a_taken_document_of_ours_from_an_undelivered_one	false

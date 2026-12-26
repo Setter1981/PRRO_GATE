@@ -12,10 +12,14 @@
 mod admin_ui_common;
 mod common;
 mod drain_stop_common;
+#[path = "common/not_found_escalation.rs"]
+mod not_found_escalation;
 mod operator_actions_common;
 
 use admin_ui_common::{get, post, send, visible_text};
+use common::attached_check::attached_check;
 use drain_stop_common::*;
+use not_found_escalation::escalate_not_found;
 use prro::db::models::enums::{DocState, Protocol};
 use prro::db::models::ids::{DocumentId, DriverId};
 use prro::db::repositories::fiscal_documents::{
@@ -74,7 +78,8 @@ fn say(g: &Gateway, what: Says) {
             g.tax.say_no_document();
             *g.tax.last_id.lock().unwrap() = None;
         }
-        Says::SomebodyElse => g.tax.show_content_as_latest(SOMEBODY_ELSE, &[0x5A; 96]),
+        Says::SomebodyElse => (g.tax)
+            .show_content_as_latest(SOMEBODY_ELSE, &attached_check(b"another program's check")),
         Says::NotFound => g.tax.last_chk_holds_none(),
     }
 }
@@ -109,12 +114,32 @@ async fn a_sent_document(command: &str) -> Gateway {
     g
 }
 
-/// `probed`, sent to manual reconciliation by the tick's own probe, told `says`.
+/// `probed` in manual reconciliation because the tax service said `says` of it, and says so still.
+///
+/// This version's probe sends a document there for a check that is not ours only: told that there is
+/// no document, it waits. The other two are what an EARLIER version left in the ledger — the same
+/// row with an empty number; and the "not found" road (`common/not_found_escalation.rs`).
 async fn an_unconfirmed(command: &str, says: Says) -> Gateway {
     let g = a_sent_document(command).await;
-    say(&g, says);
-    tick_online(&g).await;
     let pool = g.app.db();
+    if says == Says::NotFound {
+        escalate_not_found(pool, id_of(pool, "probed").await, FN).await;
+    } else {
+        say(&g, Says::SomebodyElse);
+        tick_online(&g).await;
+    }
+    if says == Says::Empty {
+        let told = sqlx::query(
+            "UPDATE audit_log SET event_payload_json = \
+               json_set(event_payload_json, '$.actual_id_from_dps', '') WHERE event_type = ?",
+        )
+        .bind(MISMATCH)
+        .execute(pool)
+        .await
+        .unwrap();
+        assert_eq!(told.rows_affected(), 1, "fixture");
+    }
+    say(&g, says);
     assert_eq!(doc_state(pool, "probed").await, RMR, "fixture: {says:?}");
     let mode = match says {
         Says::NotFound => "STOP_MODE",
@@ -577,9 +602,11 @@ async fn a_foreign_check_again_leaves_everything_as_it_was() {
     assert!(page(&g).await.offers_the_recheck(), "it may be asked again");
 }
 
-/// "Not found" again. The register was stopped by the first one: the recheck waits for «Зняти
-/// стоп», which this document does not hold back; the second "not found" stops the register again —
-/// the document and the seed are as they were.
+/// "No document" again, in either shape. The register was stopped by the first one: the recheck waits
+/// for «Зняти стоп», which this document does not hold back. The second settles nothing (rule G4 of
+/// the one reading of the tax service's answer; until 2026-12-26 it stopped the register again, and
+/// the test's name is from then): the document rests `SENT`, the register works, the gateway asks
+/// again by itself.
 #[tokio::test]
 async fn not_found_again_stops_the_register_again() {
     let g = an_unconfirmed("SELL", Says::NotFound).await;
@@ -595,28 +622,23 @@ async fn not_found_again_stops_the_register_again() {
     .await;
     assert_eq!(lifted.exit_code, 0, "{lifted:?}");
     assert_eq!(node_mode(pool).await, "ONLINE");
-    let was = (
-        row_of(pool, "probed").await,
-        seed(pool).await,
-        projection(pool).await,
-        violations(pool).await,
-    );
+    let was = seed(pool).await;
 
-    let said = recheck(&g).await;
-    assert_said(&said, 65, "NOT_CONFIRMED", "the register is stopped");
-    let now = (
-        row_of(pool, "probed").await,
-        seed(pool).await,
-        projection(pool).await,
-        violations(pool).await,
-    );
-    assert_eq!(now, was);
-    assert_eq!(node_mode(pool).await, "STOP_MODE");
-    let events: Vec<String> = [NOT_FOUND, REQUESTED].map(str::to_string).to_vec();
-    assert_eq!(audit_rows(pool, &events[0]).await.len(), 2);
-    let requested = audit_rows(pool, &events[1]).await;
+    assert_said(&recheck(&g).await, 0, "NOT_YET", "reason=ANSWER_BEHIND ");
+    assert_eq!(doc_state(pool, "probed").await, "SENT");
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(seed(pool).await, was);
+    assert_eq!(audit_rows(pool, NOT_FOUND).await.len(), 1, "no new one");
+    let requested = audit_rows(pool, REQUESTED).await;
     assert_eq!(requested.len(), 1);
     assert_eq!(requested[0].1["escalated_by"], NOT_FOUND);
+    prro::db::invariant_scan::assert_clean(pool).await;
+
+    // The other shape, to the document an earlier version sent to a person for it.
+    let g = an_unconfirmed("SELL", Says::Empty).await;
+    assert_said(&recheck(&g).await, 0, "NOT_YET", "reason=ANSWER_BEHIND ");
+    assert_eq!(doc_state(g.app.db(), "probed").await, "SENT");
+    assert_eq!(node_mode(g.app.db()).await, "ONLINE");
 }
 
 // ─── 4, 5. not yet ──────────────────────────────────────────────────────────────
@@ -664,6 +686,38 @@ async fn no_answer_leaves_it_to_the_next_start() {
     assert_eq!(doc_state(pool, "probed").await, "ACK");
     assert_eq!(g.tax.sends(), sends, "nothing sent");
     prro::db::invariant_scan::assert_clean(pool).await;
+}
+
+/// The answer is told by its own kind, never as "no answer": the tax service names another document of
+/// ours that waits for a person's ruling; it refuses the question itself with a definite code. Either
+/// way the document rests `SENT` and the register works.
+#[tokio::test]
+async fn an_undecided_document_and_a_refused_question_are_told_as_what_they_are() {
+    let g = an_unconfirmed("SELL", Says::Empty).await;
+    let pool = g.app.db();
+    let open = server_number(pool, "open").await.expect("its number");
+    // Constructed by hand: nothing puts the opening of a working shift there.
+    sqlx::query(
+        "UPDATE fiscal_documents SET state = 'REQUIRES_MANUAL_RECONCILIATION' \
+         WHERE fiscal_number = ? AND server_fiscal_no = ?",
+    )
+    .bind(FN)
+    .bind(&open)
+    .execute(pool)
+    .await
+    .unwrap();
+    g.tax.show_as_latest(&open);
+    let told = "reason=UNDECIDED_DOCUMENT_NAMED ";
+    assert_said(&recheck(&g).await, 0, "NOT_YET", told);
+    assert_eq!(doc_state(pool, "probed").await, "SENT");
+    assert_eq!(node_mode(pool).await, "ONLINE");
+
+    let g = an_unconfirmed("SELL", Says::Empty).await;
+    let pool = g.app.db();
+    g.tax.answer_last_chk_in(0, LastChkReply::Coded(-5));
+    assert_said(&recheck(&g).await, 0, "NOT_YET", "reason=QUESTION_REFUSED ");
+    assert_eq!(doc_state(pool, "probed").await, "SENT");
+    assert_eq!(node_mode(pool).await, "ONLINE");
 }
 
 /// A document of an offline session is the delivery's in ANY mode: the action asks nothing about it,
@@ -1072,7 +1126,7 @@ async fn the_page_asks_first_and_then_says_the_answer() {
     assert_eq!(status, 409);
     assert!(text.contains("Нічого не змінено."), "{text}");
 
-    say(&g, Says::Empty);
+    say(&g, Says::SomebodyElse);
     tick_online(&g).await;
     assert_eq!(doc_state(pool, "probed").await, RMR, "fixture");
     g.tax.show_as_latest(&own);

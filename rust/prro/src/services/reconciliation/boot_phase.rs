@@ -31,12 +31,13 @@
 //! (simple sites) or to use `fiscal_documents::transition_state`
 //! directly (sites that need supplementary writes ordered between
 //! CAS and audit — see `advance_sent_to_kvt1_from_probe`,
-//! `cas_sent_to_manual_reconciliation_from_probe`,
-//! `cas_sent_not_found_to_manual_from_probe`).  Repository layer is
+//! `cas_sent_to_manual_reconciliation_from_probe`).  Repository layer is
 //! unchanged: no new pub fn on `fiscal_documents`.
 
 use sqlx::SqlitePool;
 
+use super::tax_answer::{self, Asked, Raw, Reading, RequestState, Subject, Why};
+use super::tax_answer_rows::{read_and_record, About};
 use crate::db::models::enums::{DocState, NodeMode, Severity, ShiftState};
 use crate::db::models::ids::{DocumentId, ShiftId};
 use crate::db::repositories::fiscal_documents::{self, TransitionOutcome};
@@ -161,8 +162,8 @@ async fn abort_signed_on_offline_code_exhaustion(
 /// The same abort for a dispatcher refusal `NodeStopMode` met INSIDE the per-document pass.
 ///
 /// The pass never starts on a STOP_MODE register (branch f short-circuits it), so this refusal
-/// means an EARLIER document of the same pass stopped the register — the `SENT` probe's
-/// `NotFound` (CS-3 S7-1 F2, `sent_not_found_to_manual`) or a held send.  The refused document
+/// means an EARLIER document of the same pass stopped the register — a held send or an
+/// `ERROR_RETRYABLE` one escalated (`stop_node_for_escalated_doc`).  The refused document
 /// was signed but never sent: an online document advances the chain seed only at SEND, so it is
 /// not issued.  Deferring it (resting `SIGNED`) is not a transient: once the operator lifts the
 /// stop and the register trades on, the seed moves past it and stage_send's pre-wire predecessor
@@ -254,12 +255,11 @@ pub struct DispatchHistogram {
     /// composed dispatcher drove forward through `stage_send::run`
     /// (which allows `ErrorRetryable → Sending` per ADR-M3-A9).
     pub error_retryable_dispatched: usize,
-    /// W11 PR-2b — SENT crash-recovery via `last_chk_probe::probe`,
-    /// `ProbeOutcome::Match` arm.  Doc transitioned Sent → Kvt1 via
+    /// W11 PR-2b — SENT crash-recovery: the latest check IS the document.  Doc transitioned Sent → Kvt1 via
     /// `advance_sent_to_kvt1_from_probe`.
     pub sent_match_to_kvt1: usize,
-    /// W11 PR-2b — SENT crash-recovery, `ProbeOutcome::Mismatch` arm.
-    /// Doc transitioned Sent → RequiresManualReconciliation via the
+    /// W11 PR-2b — SENT crash-recovery: the latest check is nothing of ours, or a
+    /// document of ours never sent.  Doc transitioned Sent → RequiresManualReconciliation via the
     /// W11 prep-PR whitelist edge (operator handoff per W0-3 §6.4-b).
     pub sent_mismatch_to_manual: usize,
     /// M1-02 fix (architect ruling item 2(b), 2026-06-11) — SENT crash-recovery
@@ -276,19 +276,18 @@ pub struct DispatchHistogram {
     /// holds the document, which completed `SENT → ACK`
     /// ([`complete_sent_held_by_newer_chain_check`]).  No send.
     pub sent_held_by_newer_chain_check: usize,
-    /// W11 PR-2b — SENT crash-recovery, `ProbeOutcome::NotFound` arm.
-    /// CS-3 S7-1 F2 (boot): a Sent doc DPS reports NotFound is issuance-
-    /// AMBIGUOUS → `cas_sent_not_found_to_manual_from_probe` escalates it
-    /// Sent → RequiresManualReconciliation + node STOP (NOT the retired
-    /// two-tick Sent → ErrorRetryable Pattern-B redrive — R6 killed the
-    /// blind re-drive of a `CALL_STARTED` doc).
+    /// Always 0: "no document of this register" about a Sent document no longer
+    /// escalates it — the answer is behind the document's own number and it waits
+    /// (`sent_probe_failure_deferred`).  Kept for the shape of the
+    /// `NODE_STATE_BOOT_RECONCILED` payload.
     pub sent_not_found_to_manual: usize,
-    /// W11 PR-2b — SENT crash-recovery probe failure (TransportRetry
-    /// / DecodeEscalate / Unexpected).  Doc state left at SENT; next
+    /// W11 PR-2b — SENT crash-recovery probe that settled nothing: no answer,
+    /// one that says nothing, or a refusal of the question.  Doc state left at SENT; next
     /// boot tick re-attempts the probe.  Forensic audit
     /// `BOOT_SENT_PROBE_DEFERRED` fires alongside.  Also an answer that is
-    /// behind (our own older document, [`complete_probe_trace_last_chk_behind`]):
-    /// it settled nothing, so the tip guard asks for itself.
+    /// behind (something older of ours, or no document at all,
+    /// [`complete_probe_trace_last_chk_behind`]) or that names a document of ours
+    /// waiting for a person: the tip guard then asks for itself.
     pub sent_probe_failure_deferred: usize,
     /// W11 PR-2b — counter for PREPARED docs that the runtime-composed
     /// dispatcher drove forward through `stage_sign::run` →
@@ -475,14 +474,14 @@ impl DispatchHistogram {
         self.signed_dispatched > 0
             || self.error_retryable_dispatched > 0
             || self.prepared_dispatched > 0
-            // Answered probes — Match / Mismatch / NotFound.
+            // Answered probes that settled something.
             || self.sent_match_to_kvt1 > 0
             || self.sent_mismatch_to_manual > 0
             || self.sent_mismatch_superseded > 0
             || self.sent_held_by_newer_chain_check > 0
             || self.sent_not_found_to_manual > 0
         // NOT counted (no answered DPS exchange):
-        //   - sent_probe_failure_deferred — TransportRetry/Decode probe (no answer).
+        //   - sent_probe_failure_deferred — no answer, or one that settled nothing.
         //   - sending_resumed / encrypted_rerouted — Sending/Encrypted→ER, no DPS.
         //   - kvt1_held / kvt2_finalized / kvt2_failed — passive hold / local
         //     finalize, no DPS query.
@@ -755,7 +754,7 @@ pub async fn resume_sending_to_error_retryable(
 }
 
 /// W9 freeze §4.5 (HIGH 1+5+8+9 fixes consolidated) — advance a
-/// `Sent` doc to `Kvt1` after the `last_chk_probe::probe` matched.
+/// `Sent` doc to `Kvt1` after `lastChk` named it (`tax_answer::Reading::This`).
 ///
 /// Single `with_immediate` envelope, four atomic writes:
 ///   1. CAS `Sent → Kvt1` on `fiscal_documents`.
@@ -993,79 +992,12 @@ pub async fn cas_sent_to_manual_reconciliation_from_probe(
     .await
 }
 
-/// W11 PR-2b + S7-1 F2 re-audit — SENT crash-recovery, `ProbeOutcome::NotFound` arm.
-///
-/// A `Sent` doc whose `last_chk` probe returns NotFound is issuance-AMBIGUOUS (DPS may have accepted
-/// it and lost the record, or never saw it), so it escalates ATOMICALLY to
-/// `RequiresManualReconciliation` + node `STOP_MODE` via `sent_not_found_to_manual` — NOT the old
-/// `Sent → ErrorRetryable` auto-redrive. The old path left a reachable window: between the
-/// `Sent → ErrorRetryable` CAS and R6's later escalation the node stayed `Online`, and an online ER
-/// doc with a stamped SFN counts as *issued*, so the sibling-gate let the NEXT document issue as a
-/// chain-fork head (re-audit external-F2 / internal-B4). R6 collapsed the redrive, so the old
-/// `retry_class = TransientRetry` two-tick contract is dead; the recovery trace is now completed with
-/// `retry_class = None`. All writes land in ONE `with_immediate` envelope.
-pub async fn cas_sent_not_found_to_manual_from_probe(
-    pool: &SqlitePool,
-    doc_id: DocumentId,
-    fiscal_number: &str,
-    attempt_no: i32,
-    wire_call_started_at: &str,
-    wire_call_finished_at: &str,
-) -> anyhow::Result<bool> {
-    let fscl = fiscal_number.to_string();
-    let wire_started = wire_call_started_at.to_string();
-    let wire_finished = wire_call_finished_at.to_string();
-    with_immediate(pool, move |tx| {
-        Box::pin(async move {
-            // (1) Sent → RequiresManualReconciliation + node STOP_MODE + Critical operator-handoff
-            // audit — the fiscal-critical writes, atomic with the trace completion below.
-            match super::sent_not_found::sent_not_found_to_manual(tx, doc_id, &fscl).await {
-                Ok(()) => {}
-                Err(super::sent_not_found::SentNotFoundError::DocNotSent(_)) => {
-                    // Someone else already moved the doc out of Sent — benign, no partial trail.
-                    return Ok::<bool, anyhow::Error>(false);
-                }
-                Err(e) => return Err(anyhow::Error::new(e)),
-            }
-
-            // (2) Complete the recovery trace — server-side condition (DPS has no record). NOT a
-            // retry: `retry_class = None` so no dispatcher re-drives it. R6 retired the two-tick
-            // ErrorRetryable redrive; the doc is now terminal-manual (RMR), not an ER cohort member,
-            // and `sent_not_found_to_manual` already wrote the Critical operator-handoff audit above.
-            let n = transport_trace::complete_tx(
-                tx,
-                doc_id,
-                attempt_no,
-                transport_trace::AttemptCompletion {
-                    wire_call_started_at: wire_started,
-                    wire_call_finished_at: wire_finished,
-                    outcome_kind: transport_trace::OutcomeKind::RetryableServer,
-                    server_fiscal_no: None,
-                    server_status_code: None,
-                    error_kind: Some("LAST_CHK_NOTFOUND".to_string()),
-                    error_message: Some(
-                        "DPS last_chk returned NotFound for a Sent doc; escalated to RequiresManualReconciliation + STOP (issuance-ambiguous, no blind re-drive)".to_string()
-                    ),
-                    retry_class: None,
-                },
-            )
-            .await?;
-            if n != 1 {
-                anyhow::bail!(
-                    "transport_trace notfound completion: rows_affected = {n} (expected 1; doc {doc_id:?}, attempt_no = {attempt_no})"
-                );
-            }
-            Ok::<bool, anyhow::Error>(true)
-        })
-    })
-    .await
-}
-
-/// W11 PR-2b — SENT crash-recovery probe failure (TransportRetry /
-/// DecodeEscalate / Unexpected ProbeOutcome variants).
+/// W11 PR-2b — a SENT crash-recovery probe that settles nothing: the tax service
+/// could not be asked, answered nothing that can be read, or refused the question.
 ///
 /// Complete the in-flight `transport_trace` row with the supplied
-/// outcome kind + emit `BOOT_SENT_PROBE_DEFERRED` audit.  **No state
+/// outcome kind + emit `BOOT_SENT_PROBE_DEFERRED` audit of `severity`; `None` — no
+/// audit row (the caller has its own, written once).  **No state
 /// transition** — doc stays in SENT; next boot tick re-attempts the
 /// probe.  Single `with_immediate` envelope.
 #[allow(clippy::too_many_arguments)]
@@ -1076,7 +1008,8 @@ pub async fn complete_probe_trace_no_state_change(
     wire_call_started_at: &str,
     wire_call_finished_at: &str,
     outcome_kind: transport_trace::OutcomeKind,
-    failure_label: &'static str,
+    severity: Option<Severity>,
+    failure_label: &str,
     failure_reason: &str,
 ) -> anyhow::Result<()> {
     let wire_started = wire_call_started_at.to_string();
@@ -1106,6 +1039,9 @@ pub async fn complete_probe_trace_no_state_change(
                     "transport_trace probe-failure completion: rows_affected = {n} (expected 1; doc {doc_id:?}, attempt_no = {attempt_no})"
                 );
             }
+            let Some(severity) = severity else {
+                return Ok(());
+            };
 
             let payload = serde_json::json!({
                 "document_id": hex_lower(doc_id.as_bytes()),
@@ -1121,7 +1057,7 @@ pub async fn complete_probe_trace_no_state_change(
                 "fiscal_document",
                 &hex_lower(doc_id.as_bytes()),
                 "BOOT_SENT_PROBE_DEFERRED",
-                crate::db::models::enums::Severity::Warning,
+                severity,
                 None,
                 Some(&payload.to_string()),
             )
@@ -1209,8 +1145,9 @@ pub async fn complete_probe_trace_tip_superseded(
     .await
 }
 
-/// The audit `event_type` of a question about a taken document answered with one of our own OLDER
-/// taken documents: the `SENT` probe's ([`complete_probe_trace_last_chk_behind`]), the offline
+/// The audit `event_type` of a question about a taken document answered with something older than
+/// it — one of our own OLDER taken documents or code requests, or no document at all: the `SENT`
+/// probe's ([`complete_probe_trace_last_chk_behind`]), the offline
 /// drain's and the online send's own, told apart by `asked_by` ([`append_answer_behind_rows_tx`]).
 pub const SENT_PROBE_LAST_CHK_BEHIND_EVENT: &str = "SENT_PROBE_LAST_CHK_BEHIND";
 
@@ -1229,39 +1166,25 @@ pub const ANSWER_BEHIND_SHOWN_AFTER_SECS: i64 = 900;
 static BEHIND_AUDITED: std::sync::Mutex<std::collections::BTreeSet<[u8; 16]>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
-/// SENT probe `Mismatch` whose returned check is a document of OURS the tax service took BEFORE this
-/// one (`fiscal_documents::submitted_below_lnd_with_number`): the answer is behind our own proof (a
-/// `SENT` document was answered with its number), it says nothing against the document. No
+/// A SENT probe whose answer is behind this document: a document or a code request of OURS the tax
+/// service took BEFORE it, or "no document of this register", though the tax service answered this
+/// document's send with its number. It says nothing against the document. No
 /// document-state change: the in-flight probe trace is completed (`RetryableServer`, carrying the
 /// returned id) and [`SENT_PROBE_LAST_CHK_BEHIND_EVENT`] (Info) is written, once per document per
 /// run; the document stays `SENT` and is asked about again on the next pass. Once the first of those
 /// rows is [`ANSWER_BEHIND_SHOWN_AFTER_SECS`] old, [`SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT`]
 /// (Warning) is written, once per document for good (asked of `audit_log` in the transaction that
 /// writes it, not remembered). One `with_immediate` envelope; the wire probe already ran outside it.
-#[allow(clippy::too_many_arguments)]
-pub async fn complete_probe_trace_last_chk_behind(
+async fn complete_probe_trace_last_chk_behind(
     pool: &SqlitePool,
-    fiscal_number: &str,
-    doc_id: DocumentId,
+    rows: AnswerBehindRows,
     attempt_no: i32,
     wire_call_started_at: &str,
     wire_call_finished_at: &str,
-    actual_id: &str,
-    doc_lnd: i64,
-    returned_lnd: i64,
 ) -> anyhow::Result<()> {
     let wire_started = wire_call_started_at.to_string();
     let wire_finished = wire_call_finished_at.to_string();
-    let rows = AnswerBehindRows {
-        fiscal_number: fiscal_number.to_string(),
-        document_id: doc_id,
-        held_in: DocState::Sent,
-        attempt_no: Some(attempt_no),
-        actual_id: actual_id.to_string(),
-        doc_lnd,
-        returned_lnd,
-        asked_by: "probe",
-    };
+    let doc_id = rows.document_id;
     with_immediate(pool, move |tx| {
         Box::pin(async move {
             let n = transport_trace::complete_tx(
@@ -1295,10 +1218,14 @@ pub(crate) struct AnswerBehindRows {
     pub(crate) held_in: DocState,
     /// The question's own `transport_trace` row, where the asker keeps one.
     pub(crate) attempt_no: Option<i32>,
-    /// The number the tax service named: our own older document's.
+    /// The id the tax service named; `""` — it named no document.
     pub(crate) actual_id: String,
     pub(crate) doc_lnd: i64,
-    pub(crate) returned_lnd: i64,
+    /// The document of ours it named; `None` — a code request of ours, or no document.
+    pub(crate) returned_lnd: Option<i64>,
+    /// What the answer was (`tax_answer::Reading::name`): `"own_behind"`, `"predecessor"`,
+    /// `"empty"`, …
+    pub(crate) answer: &'static str,
     /// `"probe"`, `"drain"`, or `"sale"` (the question right after an online send, whatever the
     /// document's type).
     pub(crate) asked_by: &'static str,
@@ -1315,19 +1242,29 @@ impl AnswerBehindRows {
             wire_call_started_at,
             wire_call_finished_at,
             outcome_kind: transport_trace::OutcomeKind::RetryableServer,
-            server_fiscal_no: Some(self.actual_id.clone()),
+            server_fiscal_no: self.named_id().map(str::to_string),
             server_status_code: None,
             error_kind: Some("LAST_CHK_BEHIND".to_string()),
             error_message: Some(format!(
-                "last_chk returned id={}, our own older document \
-                 (lnd={} < this doc lnd={}): the answer is behind; \
-                 held in {}",
-                self.actual_id,
-                self.returned_lnd,
+                "last_chk returned {} (this doc lnd={}): the answer is behind; held in {}",
+                self.returned(),
                 self.doc_lnd,
                 self.held_in.as_str(),
             )),
             retry_class: None,
+        }
+    }
+
+    fn named_id(&self) -> Option<&str> {
+        Some(self.actual_id.as_str()).filter(|id| !id.trim().is_empty())
+    }
+
+    /// What came back, in words for the forensic rows.
+    fn returned(&self) -> String {
+        match (self.named_id(), self.returned_lnd) {
+            (_, Some(lnd)) => format!("id={}, our own document (lnd={lnd})", self.actual_id),
+            (Some(id), None) => format!("id={id}, our own but no document of ours"),
+            (None, None) => "no document of this register".to_string(),
         }
     }
 }
@@ -1353,12 +1290,13 @@ pub(crate) async fn append_answer_behind_rows_tx(
             "asked_by": rows.asked_by,
             "attempt_no": rows.attempt_no,
             "doc_lnd": rows.doc_lnd,
-            "actual_id_from_dps": rows.actual_id,
+            "answer": rows.answer,
+            "actual_id_from_dps": rows.named_id(),
             "returned_lnd": rows.returned_lnd,
             "rationale": format!(
-                "{held_in} doc was answered with its fiscal number; last_chk returned our own \
-                 OLDER taken document — the answer is behind, not a mismatch; held in {held_in}, \
-                 asked again on the next pass"
+                "{held_in} doc was answered with its fiscal number; last_chk returned {} — the \
+                 answer is behind, not a mismatch; held in {held_in}, asked again on the next pass",
+                rows.returned()
             ),
         });
         audit_log::append_tx(
@@ -1394,7 +1332,8 @@ pub(crate) async fn append_answer_behind_rows_tx(
         "doc_lnd": waits.lnd,
         "doc_type": waits.doc_type.as_str(),
         "server_fiscal_no": waits.server_fiscal_no,
-        "actual_id_from_dps": rows.actual_id,
+        "answer": rows.answer,
+        "actual_id_from_dps": rows.named_id(),
         "asked_by": rows.asked_by,
         "first_behind_at": waits.first_behind_at,
         "age_secs": waits.age_secs,
@@ -1433,11 +1372,11 @@ pub const SENT_HELD_BY_NEWER_CHAIN_CHECK_EVENT: &str = "SENT_HELD_BY_NEWER_CHAIN
 /// document?  Used by the SENT probe ([`dispatch_sent_via_probe`]) and by the online-convergence
 /// KVT1 handler on a superseded hold.
 ///
-/// The decision is [`tip_consistency`] — the ONE shared "is the tax service's latest check our tip"
-/// verdict of the boot tip guard and `admin recheck-tip` — plus "and it is not this document":
+/// "Is the tax service's latest check our tip, by its content" — as `tax_answer` reads
+/// `Subject::Tip` — plus "and it is not this document":
 ///
-/// - `tip_consistency` is `Consistent` on a `Mismatch` only when `sha256(eContent(data_sign))`
-///   equals our DELIVERED chain tip (`fiscal_documents::delivered_chain_tip_unsigned_xml_sha256`).
+/// - the check's `sha256(eContent(data_sign))` equals our DELIVERED chain tip
+///   (`fiscal_documents::delivered_chain_tip_unsigned_xml_sha256`).
 /// - The delivered tip lies at or above every submitted document (the undelivered tail starts
 ///   above the newest one), and this document is submitted (`SENT`, its server fiscal number
 ///   stamped at the `Sending → Sent` CAS); so a delivered tip that is not this document's own
@@ -1473,26 +1412,22 @@ pub async fn held_by_newer_chain_check(
     let Some(own) = doc.unsigned_xml_sha256 else {
         return Ok(false);
     };
-    let content = prro_crypto::cms::signed_data::extract_econtent(data_sign).ok();
-    let theirs: Option<[u8; 32]> = content
-        .as_deref()
-        .map(|content| Sha256::digest(content).into());
-    if matches!(
-        tip_consistency(pool, &doc.fiscal_number, outcome).await?,
-        TipConsistency::Consistent { .. }
-    ) {
-        return Ok(theirs.is_some_and(|theirs| theirs != own));
-    }
-    // Not our tip: is it a code request chained FROM our delivered tip?
-    let Some(chained_from) = content.as_deref().and_then(code_request_chained_from) else {
+    let Ok(content) = prro_crypto::cms::signed_data::extract_econtent(data_sign) else {
         return Ok(false);
     };
-    if theirs.is_none_or(|theirs| theirs == own) {
+    let theirs: [u8; 32] = Sha256::digest(&content).into();
+    if theirs == own {
         return Ok(false);
     }
-    let delivered =
-        fiscal_documents::delivered_chain_tip_unsigned_xml_sha256(pool, &doc.fiscal_number).await?;
-    Ok(delivered.is_some_and(|tip| tip.as_slice() == chained_from.as_slice()))
+    let Some(tip) =
+        fiscal_documents::delivered_chain_tip_unsigned_xml_sha256(pool, &doc.fiscal_number).await?
+    else {
+        return Ok(false);
+    };
+    // Our tip, or a code request chained FROM our delivered tip.
+    Ok(tip.as_slice() == theirs.as_slice()
+        || code_request_chained_from(&content)
+            .is_some_and(|from| tip.as_slice() == from.as_slice()))
 }
 
 /// The chain link a T=112 code request names: `Some(h)` when `content` is a code request
@@ -1828,6 +1763,8 @@ pub enum BranchOutcome {
     /// (e2) Mid-transition shift orphan with no matching pending
     /// doc → shift→Error + node_state.shift_state→Closed.  Carries
     /// the count of orphans resolved (one FN may have multiple).
+    /// Also the answer (count 1) when a shift document the tax service
+    /// definitely refused was undone and no document waits.
     OrphanShiftResolved {
         orphans_resolved: usize,
     },
@@ -2385,292 +2322,67 @@ pub(crate) async fn initialise_fresh_node_state_tx(
     Ok(())
 }
 
-/// How many documents of the register are in flight or wait for something: everything but `ACK` /
-/// `REJECTED` / `CANCELLED` / `ABORTED` and a document a person ruled out
-/// (`fiscal_documents::is_ruled_out`). The "nothing in flight" of [`recover_refused_shift_open`]
-/// and [`recover_refused_close`].
-async fn documents_not_settled(tx: &mut WriteTxConn<'_>, fiscal_number: &str) -> sqlx::Result<i64> {
-    sqlx::query_scalar(&format!(
-        "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ? \
-           AND state NOT IN ('ACK', 'REJECTED', 'CANCELLED', 'ABORTED') AND NOT {}",
-        fiscal_documents::RULED_OUT_SQL
-    ))
-    .bind(fiscal_number)
-    .fetch_one(&mut **tx)
-    .await
-}
-
-/// P1 2026-12-13 — boot recovery of a register dead-ended by a DEFINITE tax-service
-/// refusal of its online `SHIFT_OPEN` that the inline reject arm escalated to manual
-/// reconciliation (edge 4).  The shift was never opened at the tax service (spec §16.7:
-/// edges 4 / 12 are for the AMBIGUOUS case only), so it is quarantined the boot-orphan
-/// way — shift row → `ERROR`, projection → "no active shift" — in ONE `with_immediate`
-/// with a CRITICAL `SHIFT_BOOT_REFUSED_OPEN_RECOVERED` audit row; the refused document
-/// stays `REJECTED` (D2).  Every condition is read inside the envelope; any miss →
-/// `Ok(false)` and the caller preserves the state exactly as before:
-///   1. node_state: `ONLINE`, `REQUIRES_MANUAL_RECONCILIATION`, pointing at shift S,
-///      and S itself in `REQUIRES_MANUAL_RECONCILIATION`;
-///   2. S has exactly ONE document — a `SHIFT_OPEN`, `REJECTED`, without a server
-///      number (an ambiguous open rests `SENDING` / is held, never `REJECTED`);
-///   3. the escalation is the inline SHIFT_OPEN / Z reject arm's, from `OPENING`, for
-///      that document (`INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL` — not a drain, boot,
-///      convergence or operator escalation, and not a refused Z from `CLOSING`);
-///   4. the register has nothing in flight ([`documents_not_settled`]) and no `OPENING` / `OPEN` /
-///      `DRAINING` offline session.
-async fn recover_refused_shift_open(
+/// The start's side of the undo of an online shift document the tax service DEFINITELY refused
+/// (operator decisions 2026-12-13) — [`shift_transition::undo_refused_shift_document`], the ONE
+/// definition the write path uses at once — for a refusal the process died after (the shift
+/// `OPENING` / `CLOSING`) or whose undo failed there (escalated to manual reconciliation). In ONE
+/// `with_immediate` with a CRITICAL audit row: `SHIFT_BOOT_REFUSED_OPEN_RECOVERED` (the shift was
+/// never opened) or `SHIFT_BOOT_REFUSED_CLOSE_REOPENED` (it was not closed). Whatever the node's
+/// mode and the register's other documents: a stop stays, an older undecided document goes on
+/// waiting for a person. `false` — nothing to undo, nothing written.
+async fn undo_refused_shift_document(
     pool: &SqlitePool,
     fiscal_number: &str,
 ) -> anyhow::Result<bool> {
     let fn_owned = fiscal_number.to_string();
     with_immediate(pool, move |tx| {
         Box::pin(async move {
-            // 1. The projection and the shift row.
-            let shift: Option<(Vec<u8>, String, String)> = sqlx::query_as(
-                "SELECT ns.current_shift_id, ns.mode, s.state FROM node_state ns \
-                 JOIN shifts s ON s.shift_id = ns.current_shift_id \
-                 WHERE ns.fiscal_number = ? AND ns.shift_state = 'REQUIRES_MANUAL_RECONCILIATION'",
-            )
-            .bind(&fn_owned)
-            .fetch_optional(&mut **tx)
-            .await?;
-            let Some((shift_bytes, mode, shift_row_state)) = shift else {
-                return Ok(false);
-            };
-            if mode != NodeMode::Online.as_str()
-                || shift_row_state != ShiftState::RequiresManualReconciliation.as_str()
-            {
-                return Ok(false);
-            }
-            // 2. The shift's only document: a refused SHIFT_OPEN, no server number.
-            // (document_id, lnd, doc_type, state, server_fiscal_no)
-            type ShiftDoc = (Vec<u8>, i64, String, String, Option<String>);
-            let docs: Vec<ShiftDoc> = sqlx::query_as(
-                "SELECT document_id, lnd, doc_type, state, server_fiscal_no \
-                 FROM fiscal_documents WHERE shift_id = ?",
-            )
-            .bind(&shift_bytes)
-            .fetch_all(&mut **tx)
-            .await?;
-            let [(doc_bytes, lnd, doc_type, doc_state, server_fiscal_no)] = docs.as_slice() else {
-                return Ok(false);
-            };
-            if doc_type != "SHIFT_OPEN"
-                || doc_state != "REJECTED"
-                || server_fiscal_no.as_deref().is_some_and(|s| !s.is_empty())
-            {
-                return Ok(false);
-            }
-            let doc_hex = hex_lower(doc_bytes);
-            // 3. The escalation evidence: the inline reject arm's, from OPENING, for it.
-            let evidence: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM audit_log \
-                 WHERE event_type = 'INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL' \
-                   AND json_extract(event_payload_json, '$.document_id') = ? \
-                   AND json_extract(event_payload_json, '$.current_shift_state') = 'OPENING'",
-            )
-            .bind(&doc_hex)
-            .fetch_one(&mut **tx)
-            .await?;
-            if evidence == 0 {
-                return Ok(false);
-            }
-            // 4. Nothing in flight, no live offline session.
-            let in_flight = documents_not_settled(tx, &fn_owned).await?;
-            let sessions: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM offline_sessions WHERE fiscal_number = ? \
-                   AND state IN ('OPENING', 'OPEN', 'DRAINING')",
-            )
-            .bind(&fn_owned)
-            .fetch_one(&mut **tx)
-            .await?;
-            if in_flight != 0 || sessions != 0 {
-                return Ok(false);
-            }
-            let shift_id = <[u8; 16]>::try_from(shift_bytes.as_slice())
-                .map(ShiftId::from_bytes)
-                .map_err(|_| anyhow::anyhow!("refused-open recovery: malformed shift_id"))?;
-            shift_transition::force_orphan_shift_to_error(tx, shift_id).await?;
-            let moved = shift_transition::clear_refused_open_manual_recon_projection(
-                tx, &fn_owned, shift_id,
-            )
-            .await?;
-            anyhow::ensure!(
-                moved == 1,
-                "refused-open recovery: the projection moved {moved} rows (expected 1)"
-            );
-            let payload = serde_json::json!({
-                "fiscal_number": fn_owned,
-                "shift_id": hex_lower(shift_id.as_bytes()),
-                "document_id": doc_hex,
-                "lnd": lnd,
-                "observed_shift_state_pre": "REQUIRES_MANUAL_RECONCILIATION",
-                "node_shift_state_post": "CLOSED",
-                "branch": "sw1_refused_shift_open",
-                "reason": "the tax service definitively refused the shift's SHIFT_OPEN: \
-                           the shift was never opened",
-            });
-            audit_log::append_tx(
-                tx,
-                "shift",
-                &hex_lower(shift_id.as_bytes()),
-                "SHIFT_BOOT_REFUSED_OPEN_RECOVERED",
-                crate::db::models::enums::Severity::Critical,
-                None,
-                Some(&payload.to_string()),
-            )
-            .await?;
-            Ok::<bool, anyhow::Error>(true)
-        })
-    })
-    .await
-}
-
-/// P1 2026-12-13 (operator decision) — boot recovery of a register whose online
-/// `Z_REPORT` / `SHIFT_CLOSE` the tax service DEFINITELY refused: the shift was NOT closed
-/// there, so it goes back to `OPENED` in ONE `with_immediate` with a CRITICAL
-/// `SHIFT_BOOT_REFUSED_CLOSE_REOPENED` audit row; the refused document stays `REJECTED`
-/// (D2) and keeps its Z number N, given back to the counter when it is exactly N+1
-/// (`node_state::give_back_z_report_number`).  Two shapes:
-///   * `REQUIRES_MANUAL_RECONCILIATION` — the pre-fix inline reject arm escalated it
-///     (edge 12); out through the release seam (the shift row and its projection mirror);
-///   * `CLOSING` — a crash between the refusal's commit and the inline reopen
-///     (`inline::reopen_refused_close`); edge 11 through the transition seam.  Without it
-///     the orphan branch (e2) would quarantine a shift the tax service still holds open.
-///
-/// Every condition is read inside the envelope; any miss → `Ok(false)` and the caller
-/// goes on exactly as before:
-///   1. node_state: `ONLINE`, pointing at shift S, in `REQUIRES_MANUAL_RECONCILIATION`
-///      or `CLOSING`, and S itself in that same state;
-///   2. S's newest document is a `Z_REPORT` / `SHIFT_CLOSE`, `REJECTED`, without a server
-///      number (an ambiguous Z rests `SENDING` / is held, never `REJECTED`);
-///   3. manual reconciliation only: the escalation is the inline SHIFT_OPEN / Z reject
-///      arm's, from `CLOSING`, for that document (`INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL`
-///      — not a drain, boot, convergence or operator escalation, nor a refused open);
-///   4. the register has nothing in flight ([`documents_not_settled`]) and no `OPENING` / `OPEN` /
-///      `DRAINING` offline session.
-async fn recover_refused_close(pool: &SqlitePool, fiscal_number: &str) -> anyhow::Result<bool> {
-    let fn_owned = fiscal_number.to_string();
-    with_immediate(pool, move |tx| {
-        Box::pin(async move {
-            // 1. The projection and the shift row, in the same state.
-            let shift: Option<(Vec<u8>, String, String, String)> = sqlx::query_as(
-                "SELECT ns.current_shift_id, ns.mode, ns.shift_state, s.state FROM node_state ns \
-                 JOIN shifts s ON s.shift_id = ns.current_shift_id WHERE ns.fiscal_number = ?",
-            )
-            .bind(&fn_owned)
-            .fetch_optional(&mut **tx)
-            .await?;
-            let Some((shift_bytes, mode, projected, shift_row_state)) = shift else {
-                return Ok(false);
-            };
-            let from = match projected.as_str() {
-                "REQUIRES_MANUAL_RECONCILIATION" => ShiftState::RequiresManualReconciliation,
-                "CLOSING" => ShiftState::Closing,
-                _ => return Ok(false),
-            };
-            if mode != NodeMode::Online.as_str() || shift_row_state != projected {
-                return Ok(false);
-            }
-            // 2. The shift's newest document: a refused Z / close, no server number.
-            // (document_id, lnd, doc_type, state, server_fiscal_no, z_report_number)
-            type Newest = (Vec<u8>, i64, String, String, Option<String>, Option<i64>);
-            // ordering-justified: `lnd` is unique per register (ux_fd_fn_lnd(fiscal_number,
-            // lnd)) and the WHERE pins `fiscal_number = ?` — no two rows tie.
-            let newest: Option<Newest> = sqlx::query_as(
-                "SELECT document_id, lnd, doc_type, state, server_fiscal_no, z_report_number \
-                 FROM fiscal_documents WHERE fiscal_number = ? AND shift_id = ? \
-                 ORDER BY lnd DESC LIMIT 1",
-            )
-            .bind(&fn_owned)
-            .bind(&shift_bytes)
-            .fetch_optional(&mut **tx)
-            .await?;
-            let Some((doc_bytes, lnd, doc_type, doc_state, server_fiscal_no, z_report_number)) =
-                newest
+            let Some(undone) = shift_transition::undo_refused_shift_document(tx, &fn_owned).await?
             else {
                 return Ok(false);
             };
-            if !matches!(doc_type.as_str(), "Z_REPORT" | "SHIFT_CLOSE")
-                || doc_state != "REJECTED"
-                || server_fiscal_no.as_deref().is_some_and(|s| !s.is_empty())
-            {
-                return Ok(false);
-            }
-            let doc_hex = hex_lower(&doc_bytes);
-            // 3. Manual reconciliation: the inline reject arm's escalation, from CLOSING.
-            if from == ShiftState::RequiresManualReconciliation {
-                let evidence: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM audit_log \
-                     WHERE event_type = 'INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL' \
-                       AND json_extract(event_payload_json, '$.document_id') = ? \
-                       AND json_extract(event_payload_json, '$.current_shift_state') = 'CLOSING'",
+            let shift_hex = hex_lower(undone.shift_id.as_bytes());
+            let doc_hex = hex_lower(undone.document_id.as_bytes());
+            let refused_open = undone.doc_type == crate::db::models::enums::DocType::ShiftOpen;
+            let (event, payload) = if refused_open {
+                (
+                    "SHIFT_BOOT_REFUSED_OPEN_RECOVERED",
+                    serde_json::json!({
+                        "fiscal_number": fn_owned,
+                        "shift_id": shift_hex,
+                        "document_id": doc_hex,
+                        "lnd": undone.lnd,
+                        "observed_shift_state_pre": undone.from.as_str(),
+                        "node_shift_state_post": undone.to.as_str(),
+                        "branch": "refused_open",
+                        "reason": "the tax service definitively refused the shift's SHIFT_OPEN: \
+                                   the shift was never opened",
+                    }),
                 )
-                .bind(&doc_hex)
-                .fetch_one(&mut **tx)
-                .await?;
-                if evidence == 0 {
-                    return Ok(false);
-                }
-            }
-            // 4. Nothing in flight, no live offline session.
-            let in_flight = documents_not_settled(tx, &fn_owned).await?;
-            let sessions: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM offline_sessions WHERE fiscal_number = ? \
-                   AND state IN ('OPENING', 'OPEN', 'DRAINING')",
-            )
-            .bind(&fn_owned)
-            .fetch_one(&mut **tx)
-            .await?;
-            if in_flight != 0 || sessions != 0 {
-                return Ok(false);
-            }
-            let shift_id = <[u8; 16]>::try_from(shift_bytes.as_slice())
-                .map(ShiftId::from_bytes)
-                .map_err(|_| anyhow::anyhow!("refused-close recovery: malformed shift_id"))?;
-            let moved = if from == ShiftState::RequiresManualReconciliation {
-                shift_transition::release_shift_from_manual_reconciliation(tx, &fn_owned, shift_id)
-                    .await?
             } else {
-                shift_transition::apply_shift_transition(
-                    tx,
-                    &fn_owned,
-                    shift_id,
-                    ShiftState::Closing,
-                    ShiftState::Opened,
+                (
+                    "SHIFT_BOOT_REFUSED_CLOSE_REOPENED",
+                    serde_json::json!({
+                        "fiscal_number": fn_owned,
+                        "shift_id": shift_hex,
+                        "document_id": doc_hex,
+                        "doc_type": undone.doc_type.as_str(),
+                        "lnd": undone.lnd,
+                        "z_report_number": undone.z_report_number,
+                        "z_number_given_back": undone.z_number_given_back,
+                        "observed_shift_state_pre": undone.from.as_str(),
+                        "shift_state_post": undone.to.as_str(),
+                        "branch": "refused_close",
+                        "reason": "the tax service definitively refused the shift's Z / close: \
+                                   the shift was not closed",
+                    }),
                 )
-                .await?
             };
-            anyhow::ensure!(
-                moved == crate::db::repositories::shifts::TransitionOutcome::Applied,
-                "refused-close recovery: {projected}→OPENED did not apply ({moved:?})"
-            );
-            // The refused number was never accepted: give it back (counter exactly N+1).
-            let z_number_given_back = match z_report_number {
-                Some(n) => {
-                    crate::db::repositories::node_state::give_back_z_report_number(tx, &fn_owned, n)
-                        .await?
-                }
-                None => false,
-            };
-            let payload = serde_json::json!({
-                "fiscal_number": fn_owned,
-                "shift_id": hex_lower(shift_id.as_bytes()),
-                "document_id": doc_hex,
-                "doc_type": doc_type,
-                "lnd": lnd,
-                "z_report_number": z_report_number,
-                "z_number_given_back": z_number_given_back,
-                "observed_shift_state_pre": projected,
-                "shift_state_post": "OPENED",
-                "branch": "refused_close",
-                "reason": "the tax service definitively refused the shift's Z / close: \
-                           the shift was not closed",
-            });
             audit_log::append_tx(
                 tx,
                 "shift",
-                &hex_lower(shift_id.as_bytes()),
-                "SHIFT_BOOT_REFUSED_CLOSE_REOPENED",
+                &shift_hex,
+                event,
                 crate::db::models::enums::Severity::Critical,
                 None,
                 Some(&payload.to_string()),
@@ -2742,6 +2454,25 @@ pub async fn run_boot_reconciliation(
         })
         .await?;
         return Ok(BranchOutcome::Bootstrapped);
+    };
+
+    // ── A shift document the tax service definitely refused: undo it ──
+    //
+    // Before every branch: neither the node's mode (d, f) nor another document of the register
+    // (c, e1) changes that THIS document was refused, and the mover of branch (e2) — every
+    // OPENING / CLOSING shift → ERROR — must not meet such a shift: the tax service still holds
+    // a not-closed one open. The mode is not touched; the branches below judge the register as
+    // it is after the undo.
+    let refused_document_undone = matches!(
+        row.shift_state,
+        ShiftState::Opening | ShiftState::Closing | ShiftState::RequiresManualReconciliation
+    ) && undo_refused_shift_document(pool, fiscal_number).await?;
+    let row = if refused_document_undone {
+        node_state::get(pool, fiscal_number).await?.ok_or_else(|| {
+            anyhow::anyhow!("node_state({fiscal_number}) vanished after the undo of a refusal")
+        })?
+    } else {
+        row
     };
 
     // ── Branch (d) — GoingOnline refused at boot ─────────────────
@@ -2839,21 +2570,9 @@ pub async fn run_boot_reconciliation(
     // docs (per-doc dispatch → real DPS wire on a halted FN).  Mirror the
     // drain() entry guard (backlog_drain.rs): preserve + one Info audit, no
     // dispatch.  Placed BEFORE the pending SELECT + per-doc loop.
+    // The one RMR shape boot recovers by itself — a shift whose own online document the tax
+    // service definitively refused — was undone above and is not in RMR any more.
     if row.shift_state == ShiftState::RequiresManualReconciliation {
-        // P1 2026-12-13 — the one RMR shape boot recovers by itself: a shift whose
-        // online SHIFT_OPEN the tax service definitively refused (never opened there).
-        if recover_refused_shift_open(pool, fiscal_number).await? {
-            return Ok(BranchOutcome::OrphanShiftResolved {
-                orphans_resolved: 1,
-            });
-        }
-        // P1 2026-12-13 (operator decision) — and a shift whose online Z / close the tax
-        // service definitively refused (not closed there): back to OPENED.
-        if recover_refused_close(pool, fiscal_number).await? {
-            return Ok(BranchOutcome::OrphanShiftResolved {
-                orphans_resolved: 1,
-            });
-        }
         let payload = serde_json::json!({
             "fiscal_number": fiscal_number,
             "branch": BranchOutcome::PreservedManualRecon.branch_tag(),
@@ -2913,8 +2632,16 @@ pub async fn run_boot_reconciliation(
     // W7b's `dispatch_post_sign`.)
     // Decision: pending docs?  shift_state ∈ {Opening, Closing}?
     let pending = fiscal_documents::list_pending_for_fn(pool, fiscal_number).await?;
+    if refused_document_undone && pending.is_empty() {
+        return Ok(BranchOutcome::OrphanShiftResolved {
+            orphans_resolved: 1,
+        });
+    }
 
     // ── Branch (e2) — mid-transition shift orphan (no pending) ───
+    //
+    // A shift whose own document the tax service definitely refused is not an orphan and never
+    // comes here: it was undone above.
     //
     // M3b W7b operator PR #57 Round 2 HIGH fix (2026-05-16):
     // gated on `row.mode == NodeMode::Online`.  Branch (e2)
@@ -2930,14 +2657,6 @@ pub async fn run_boot_reconciliation(
         && matches!(row.shift_state, ShiftState::Opening | ShiftState::Closing)
         && pending.is_empty()
     {
-        // P1 2026-12-13 — a CLOSING shift whose online Z / close the tax service
-        // definitively refused (a crash before the inline reopen) is NOT an orphan: the
-        // tax service still holds it open.  Back to OPENED instead of quarantined.
-        if recover_refused_close(pool, fiscal_number).await? {
-            return Ok(BranchOutcome::OrphanShiftResolved {
-                orphans_resolved: 1,
-            });
-        }
         // LOW 5 fix: SELECT shifts + per-shift UPDATE + node_state
         // reset ALL inside a single `with_immediate` envelope.  The
         // BEGIN IMMEDIATE serialisation removes the read-then-update
@@ -3133,31 +2852,35 @@ pub enum TipGuardOutcome {
     /// tip is consistent with DPS.  INFO `TIP_GUARD_OK` audit (`matched_by`); node
     /// untouched.
     TipConsistent,
-    /// `lastChk` Mismatch, or NotFound against a non-empty ACK tail — we are
-    /// behind DPS (stale restore) OR a foreign party fiscalised on our FN.
+    /// `lastChk` named a check that is not our tip — we are
+    /// behind DPS (stale restore) OR a foreign party fiscalised on our FN — or a
+    /// document of ours a person ruled "not accepted" (divergence
+    /// [`DIVERGENCE_RULED_OUT_DOCUMENT_TAKEN`]).
     /// `node_state.mode → BLOCKED` (existing W10.3 setter) + CRITICAL
     /// `TIP_GUARD_STALE_LEDGER` audit carrying both ids.
     Blocked { expected: String, observed: String },
-    /// `lastChk` failed transiently (`TransportRetry` / `DecodeEscalate` /
-    /// `Unexpected`).  The node is NOT blocked (offline-first: a boot without
+    /// The question was not answered: no answer, one that says nothing, or a refusal.
+    /// The node is NOT blocked (offline-first: a boot without
     /// network must not block the till); the guard re-runs on the next boot.
     ProbeDeferred { reason: String },
-    /// **AUD-L4-1 (2026-06-14)** — `lastChk` NotFound on a non-ACK in-flight
-    /// `SENT` tip.  This is NOT a stale-ledger divergence: the tip doc was sent
-    /// but never confirmed, and the drain's documented HIGH-C5-3 path safely
-    /// re-sends it (Sent→ER→Pattern-B).  The node is NOT blocked — the guard
-    /// DEFERS to the drain.  BLOCKing here (the pre-fix behaviour) wedged the
-    /// whole FN (the BLOCKED mode-gate then skips the drain) + refused ingress.
-    DeferredInFlightSent { expected: String },
+    /// "No document of this register", though our ledger holds submitted ones: the answer
+    /// contradicts what the tax service itself numbered and settles nothing.  No block, the node
+    /// untouched, WARNING `TIP_GUARD_DEFERRED_EMPTY_ANSWER`.  (A guard that blocked here wedged the
+    /// register: a `BLOCKED` one runs no drain — AUD-L4-1.)
+    DeferredEmptyAnswer { expected: String },
+    /// `lastChk` is a document of ours that waits for a person in manual reconciliation: the tax
+    /// service took it, the person's recheck settles it.  No block, the node untouched, WARNING
+    /// `TIP_GUARD_DEFERRED_UNDECIDED_DOCUMENT`.
+    DeferredUndecidedDocument { expected: String, observed: String },
     /// `lastChk` is our OWN outstanding code request: its answer was lost, the tax service
     /// processed it, and it could not be settled here (offline documents were chained past it —
     /// [`TipConsistency::OwnOutstandingRequest`]).  The tip is explained: no block, the node
     /// untouched, INFO `TIP_GUARD_DEFERRED_OWN_REQUEST`; the drain re-chains the undelivered
     /// documents onto it before it sends the first of them (`offline_sync::rechain`).
     DeferredOwnRequest { expected: String, observed: String },
-    /// `lastChk` is one of our own OLDER taken documents ([`TipConsistency::AnswerBehind`]): the
-    /// answer is behind and settles nothing.  No block, the node untouched, WARNING
-    /// `TIP_GUARD_DEFERRED_ANSWER_BEHIND`.
+    /// `lastChk` is one of our own OLDER taken documents or code requests
+    /// ([`TipConsistency::AnswerBehind`]): the answer is behind and settles nothing.  No block, the
+    /// node untouched, WARNING `TIP_GUARD_DEFERRED_ANSWER_BEHIND`.
     DeferredAnswerBehind { expected: String, observed: String },
 }
 
@@ -3166,9 +2889,8 @@ pub enum TipGuardOutcome {
 /// Runs per FN AFTER [`run_boot_reconciliation`] (the recovery arm-ups have
 /// already driven the tail to its final state), when runtime deps are present
 /// (the `reconcile_pending_with` path; `deps == None` boots never reach here).
-/// It re-uses the W9 [`last_chk_probe::probe`](super::last_chk_probe::probe)
-/// to compare the ledger's last (max-`lnd`) ACK doc's `server_fiscal_no`
-/// against DPS's latest check (`lastChk`), and on divergence flips
+/// It reads DPS's latest check (`lastChk`, `tax_answer`) against the register's tip as
+/// the ledger has it, and on divergence flips
 /// `node_state.mode → BLOCKED` via the existing W10.3
 /// [`node_state::set_mode_blocked_tx`] setter + a CRITICAL audit.  Why this is
 /// production-critical lives in spec §0: a node restored from an old snapshot
@@ -3203,7 +2925,6 @@ pub async fn run_boot_tip_guard(
     deps: &super::RuntimeView<'_>,
     tip_guard_enabled: bool,
 ) -> anyhow::Result<TipGuardOutcome> {
-    use super::last_chk_probe::{self, ProbeOutcome};
     use crate::db::repositories::{fiscal_documents, node_state};
 
     // Kill-switch — short-circuit BEFORE any DB read or wire call (spec §B-1.4).
@@ -3282,226 +3003,194 @@ pub async fn run_boot_tip_guard(
         return Ok(TipGuardOutcome::SkippedNoAckTail);
     };
 
-    // Step 2 — reuse the W9 probe.  Wire call, OUTSIDE any transaction
-    // (invariant #1).
-    let outcome = last_chk_probe::probe(deps.dps, deps.fn_sign, &expected).await;
+    // Step 2 — the question.  Wire call, OUTSIDE any transaction (invariant #1).
+    let asked = tax_answer::ask_whole(deps.dps, deps.fn_sign).await;
 
-    match outcome {
-        returned @ (ProbeOutcome::Match { .. } | ProbeOutcome::Mismatch { .. }) => {
-            // 2026-12-21 — an outstanding lost code-request answer is settled with THIS answer
-            // first (processed → our seed is the request's hash and the verdict below is ours).
-            crate::services::offline_sync::offline_code_replenish::settle_with_latest_check(
-                pool,
-                fiscal_number,
-                &returned,
-                crate::services::offline_sync::offline_code_replenish::TRIGGER_BOOT_TIP_GUARD,
+    // Step 3 — 2026-12-21 — an outstanding lost code-request answer is settled with THIS answer
+    // first (processed → our seed is the request's hash and the reading below is ours).
+    if let Some(returned) = asked.as_probe() {
+        crate::services::offline_sync::offline_code_replenish::settle_with_latest_check(
+            pool,
+            fiscal_number,
+            &returned,
+            crate::services::offline_sync::offline_code_replenish::TRIGGER_BOOT_TIP_GUARD,
+        )
+        .await;
+    }
+
+    // Step 4 — what the answer says about our tip, and the guard's decision on it.
+    let reading = read_tip(pool, fiscal_number, &asked, "tip_guard").await?;
+    if let Some(unanswered) = Unanswered::of(reading, &asked) {
+        // Offline-first: do NOT block; the guard re-runs on the next boot.
+        defer_probe(pool, fiscal_number, &expected, &unanswered).await?;
+        tracing::warn!(
+            fiscal_number = %fiscal_number,
+            label = unanswered.label,
+            reason = %unanswered.reason,
+            "boot tip-guard: lastChk gave no answer about the tip — deferring (offline-first), guard re-runs next boot"
+        );
+        return Ok(TipGuardOutcome::ProbeDeferred {
+            reason: unanswered.reason,
+        });
+    }
+    let mut payload = serde_json::json!({
+        "fiscal_number": fiscal_number,
+        "expected_server_fiscal_no": expected,
+        "dps_last_chk_id": asked.check().map(|check| check.id.as_str()),
+    });
+    let (event, severity, outcome) = match tip_consistency(reading, &asked.raw, &expected) {
+        TipConsistency::Consistent { matched_by, .. } => {
+            // Tip consistent with DPS — INFO audit, node untouched.
+            payload["matched_by"] = serde_json::json!(matched_by.as_str());
+            (
+                "TIP_GUARD_OK",
+                Severity::Info,
+                TipGuardOutcome::TipConsistent,
             )
-            .await;
-            // DPS returned a check: whether it is our tip is decided in ONE place,
-            // shared with the operator's `admin recheck-tip` (`tip_consistency`).
-            match tip_consistency(pool, fiscal_number, &returned).await? {
-                TipConsistency::Consistent {
-                    dps_last_chk_id,
-                    matched_by,
-                } => {
-                    // Tip consistent with DPS — INFO audit, node untouched.
-                    let payload = serde_json::json!({
-                        "fiscal_number": fiscal_number,
-                        "expected_server_fiscal_no": expected,
-                        "dps_last_chk_id": dps_last_chk_id,
-                        "matched_by": matched_by.as_str(),
-                    });
-                    audit_log::append(
-                        pool,
-                        "node_state",
-                        fiscal_number,
-                        "TIP_GUARD_OK",
-                        Severity::Info,
-                        None,
-                        Some(&payload.to_string()),
-                    )
-                    .await?;
-                    Ok(TipGuardOutcome::TipConsistent)
-                }
-                TipConsistency::OwnOutstandingRequest {
-                    dps_last_chk_id,
-                    request_sha256,
-                } => {
-                    // Explained, not a stale ledger: a BLOCK would only keep the drain, which
-                    // heals it, from running.
-                    let payload = serde_json::json!({
-                        "fiscal_number": fiscal_number,
-                        "expected_server_fiscal_no": expected,
-                        "dps_last_chk_id": dps_last_chk_id,
-                        "request_sha256": hex_lower(&request_sha256),
-                    });
-                    audit_log::append(
-                        pool,
-                        "node_state",
-                        fiscal_number,
-                        "TIP_GUARD_DEFERRED_OWN_REQUEST",
-                        Severity::Info,
-                        None,
-                        Some(&payload.to_string()),
-                    )
-                    .await?;
-                    Ok(TipGuardOutcome::DeferredOwnRequest {
-                        expected,
-                        observed: dps_last_chk_id,
-                    })
-                }
-                TipConsistency::AnswerBehind { dps_last_chk_id } => {
-                    let payload = serde_json::json!({
-                        "fiscal_number": fiscal_number,
-                        "expected_server_fiscal_no": expected,
-                        "dps_last_chk_id": dps_last_chk_id,
-                    });
-                    audit_log::append(
-                        pool,
-                        "node_state",
-                        fiscal_number,
-                        "TIP_GUARD_DEFERRED_ANSWER_BEHIND",
-                        Severity::Warning,
-                        None,
-                        Some(&payload.to_string()),
-                    )
-                    .await?;
-                    Ok(TipGuardOutcome::DeferredAnswerBehind {
-                        expected,
-                        observed: dps_last_chk_id,
-                    })
-                }
-                TipConsistency::Diverged { dps_last_chk_id } => {
-                    // **AUD-L4-1 re-examined (2026-06-14):** Mismatch STAYS a BLOCK.
-                    // `expected` is the FN's NEWEST submitted doc (max lnd), so there is
-                    // no NEWER submitted doc of ours — a different DPS tip id whose
-                    // content is not our chain tip either is a genuine divergence
-                    // (foreign fiscalisation / stale restore), which the drain itself
-                    // also treats as fatal `StructuralDrift` (NOT the safe-redrive).  So
-                    // BLOCK + CRITICAL is correct and consistent.
-                    block_on_stale_tip(
-                        pool,
-                        fiscal_number,
-                        &expected,
-                        &dps_last_chk_id,
-                        "MISMATCH",
-                    )
-                    .await?;
-                    Ok(TipGuardOutcome::Blocked {
-                        expected,
-                        observed: dps_last_chk_id,
-                    })
-                }
-            }
         }
-        ProbeOutcome::NotFound => {
-            // **AUD-L4-1 (2026-06-14):** `expected` is the newest SUBMITTED tip,
-            // which post-ruling-3 may be a non-ACK in-flight `SENT` doc — NOT a
-            // confirmed ACK.  A `lastChk` NotFound on a SENT in-flight tip is the
-            // drain's documented HIGH-C5-3 SAFE re-send (Sent→ER→Pattern-B), NOT
-            // a stale-ledger BLOCK.  The tip-guard runs BEFORE the drain, so
-            // BLOCKing here would wedge the whole FN (the BLOCKED mode-gate then
-            // skips the drain) + refuse ingress.  So DEFER to the drain for a
-            // SENT tip; BLOCK only on a genuine ACK/KVT-tail divergence (DPS lost
-            // a doc it confirmed past the send stage — a real stale ledger).
-            match fiscal_documents::newest_submitted_state(pool, fiscal_number)
-                .await?
-                .as_deref()
-            {
-                Some("SENT") => {
-                    let payload = serde_json::json!({
-                        "fiscal_number": fiscal_number,
-                        "expected_server_fiscal_no": expected,
-                        "rationale":
-                            "boot tip-guard: lastChk NotFound on a non-ACK in-flight SENT tip — \
-                             deferring to the drain's HIGH-C5-3 safe re-send (Sent→ER→Pattern-B), \
-                             NOT a stale-ledger block (AUD-L4-1)",
-                    });
-                    audit_log::append(
-                        pool,
-                        "node_state",
-                        fiscal_number,
-                        "TIP_GUARD_DEFERRED_INFLIGHT",
-                        Severity::Info,
-                        None,
-                        Some(&payload.to_string()),
-                    )
-                    .await?;
-                    Ok(TipGuardOutcome::DeferredInFlightSent { expected })
-                }
-                _ => {
-                    // Genuine ACK/KVT-tail divergence — DPS has no record of a
-                    // doc we confirmed past the send stage.  BLOCK + CRITICAL.
-                    block_on_stale_tip(pool, fiscal_number, &expected, "NotFound", "NOT_FOUND")
-                        .await?;
-                    Ok(TipGuardOutcome::Blocked {
-                        expected,
-                        observed: "NotFound".to_string(),
-                    })
-                }
-            }
+        TipConsistency::OwnOutstandingRequest {
+            dps_last_chk_id,
+            request_sha256,
+            state,
+        } => {
+            // Explained, not a stale ledger: a BLOCK would only keep the drain, which
+            // heals it, from running.
+            payload["request_sha256"] = serde_json::json!(hex_lower(&request_sha256));
+            payload["request_state"] = serde_json::json!(request_state_name(state));
+            (
+                "TIP_GUARD_DEFERRED_OWN_REQUEST",
+                Severity::Info,
+                TipGuardOutcome::DeferredOwnRequest {
+                    expected,
+                    observed: dps_last_chk_id,
+                },
+            )
         }
-        ProbeOutcome::TransportRetry { reason } => {
-            // DPS unreachable — offline-first: do NOT block; defer to next boot.
-            defer_probe(
-                pool,
-                fiscal_number,
-                &expected,
-                "TRANSPORT_RETRY",
-                &reason,
+        TipConsistency::AnswerBehind { dps_last_chk_id } => (
+            "TIP_GUARD_DEFERRED_ANSWER_BEHIND",
+            Severity::Warning,
+            TipGuardOutcome::DeferredAnswerBehind {
+                expected,
+                observed: dps_last_chk_id,
+            },
+        ),
+        TipConsistency::EmptyAnswer => (
+            "TIP_GUARD_DEFERRED_EMPTY_ANSWER",
+            Severity::Warning,
+            TipGuardOutcome::DeferredEmptyAnswer { expected },
+        ),
+        TipConsistency::UndecidedDocument {
+            dps_last_chk_id,
+            lnd,
+        } => {
+            payload["named_document_lnd"] = serde_json::json!(lnd);
+            (
+                "TIP_GUARD_DEFERRED_UNDECIDED_DOCUMENT",
                 Severity::Warning,
+                TipGuardOutcome::DeferredUndecidedDocument {
+                    expected,
+                    observed: dps_last_chk_id,
+                },
             )
-            .await?;
-            tracing::warn!(
-                fiscal_number = %fiscal_number,
-                reason = %reason,
-                "boot tip-guard: DPS transport error — deferring (offline-first), guard re-runs next boot"
-            );
-            Ok(TipGuardOutcome::ProbeDeferred { reason })
         }
-        ProbeOutcome::DecodeEscalate { reason } => {
-            // Per spec §B-1: "as TransportRetry but ERROR-log".  Same
-            // non-blocking defer; ERROR severity + log.
-            defer_probe(
+        // **AUD-L4-1 re-examined (2026-06-14):** a divergence STAYS a BLOCK.  The tip is our
+        // NEWEST submitted doc (max lnd): a check that is nothing of ours is a genuine divergence
+        // (foreign fiscalisation / stale restore), which the drain itself also treats as fatal.
+        TipConsistency::Diverged { dps_last_chk_id } => {
+            block_on_stale_tip(pool, fiscal_number, &expected, &dps_last_chk_id, "MISMATCH")
+                .await?;
+            return Ok(TipGuardOutcome::Blocked {
+                expected,
+                observed: dps_last_chk_id,
+            });
+        }
+        TipConsistency::RuledOutDocumentTaken {
+            dps_last_chk_id, ..
+        } => {
+            block_on_stale_tip(
                 pool,
                 fiscal_number,
                 &expected,
-                "DECODE_ESCALATE",
-                &reason,
-                Severity::Error,
+                &dps_last_chk_id,
+                DIVERGENCE_RULED_OUT_DOCUMENT_TAKEN,
             )
             .await?;
-            tracing::error!(
-                fiscal_number = %fiscal_number,
-                reason = %reason,
-                "boot tip-guard: lastChk decode error — deferring (offline-first), guard re-runs next boot"
-            );
-            Ok(TipGuardOutcome::ProbeDeferred { reason })
+            return Ok(TipGuardOutcome::Blocked {
+                expected,
+                observed: dps_last_chk_id,
+            });
         }
-        ProbeOutcome::Unexpected { dps_error, .. } => {
-            // FINDING (architect): spec §B-1 enumerates 5 ProbeOutcomes and
-            // does NOT mention the W9.4-L4 `Unexpected` variant (Authorization
-            // / Server{code} / Internal — wire faults that "shouldn't" surface
-            // from a query probe).  We fail-OPEN (defer, do NOT block) to honour
-            // offline-first — blocking the till on a boot-time auth/wire fault
-            // would be worse than letting the guard re-run next boot — with an
-            // ERROR log so operator alerting fires on the right signal.
-            defer_probe(
-                pool,
-                fiscal_number,
-                &expected,
-                "UNEXPECTED",
-                &dps_error,
-                Severity::Error,
-            )
-            .await?;
-            tracing::error!(
-                fiscal_number = %fiscal_number,
-                dps_error = %dps_error,
-                "boot tip-guard: unexpected lastChk error — deferring (offline-first), guard re-runs next boot"
-            );
-            Ok(TipGuardOutcome::ProbeDeferred { reason: dps_error })
-        }
+    };
+    audit_log::append(
+        pool,
+        "node_state",
+        fiscal_number,
+        event,
+        severity,
+        None,
+        Some(&payload.to_string()),
+    )
+    .await?;
+    Ok(outcome)
+}
+
+/// What `asked` says about the tip of `fiscal_number` — read once for the boot tip guard, the recheck
+/// of its block (`tip_block`) and the release of a shift (`shift_release`), after a lost code request
+/// was settled with the same answer. Writes the rows of a check whose id and content disagree, and of
+/// one that names a document of ours never sent (`tax_answer_rows`); a refused question, a ruled-out
+/// or an undecided document is named by the place's own row.
+pub(crate) async fn read_tip(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    asked: &Asked,
+    asked_by: &'static str,
+) -> sqlx::Result<Reading> {
+    let about = About {
+        fiscal_number,
+        asked_by,
+        waiting: None,
+        own_refusal_row: true,
+    };
+    let told = read_and_record(pool, &about, &Subject::Tip, asked).await?;
+    Ok(told.reading)
+}
+
+/// A question that got no answer about its subject, for the rows of the places.
+pub(crate) struct Unanswered {
+    /// `TRANSPORT_RETRY` | `DECODE_ESCALATE` | `UNOPENABLE` | `UNEXPECTED`.
+    pub(crate) label: &'static str,
+    pub(crate) reason: String,
+    /// Of the tip guard's row.
+    severity: Severity,
+    outcome_kind: transport_trace::OutcomeKind,
+    /// The tax service refused the question itself, with a code.
+    refused: bool,
+}
+
+impl Unanswered {
+    /// `None` — the reading is one about the subject.
+    pub(crate) fn of(reading: Reading, asked: &Asked) -> Option<Self> {
+        use transport_trace::OutcomeKind::{RetryableServer, RetryableTransport};
+        let (label, severity, outcome_kind) = match reading {
+            Reading::NoAnswer => ("TRANSPORT_RETRY", Severity::Warning, RetryableTransport),
+            Reading::SaysNothing(Why::Undecodable) => {
+                ("DECODE_ESCALATE", Severity::Error, RetryableServer)
+            }
+            Reading::SaysNothing(Why::Unopenable) => {
+                ("UNOPENABLE", Severity::Warning, RetryableServer)
+            }
+            Reading::SaysNothing(_) | Reading::Refused { .. } => {
+                ("UNEXPECTED", Severity::Error, RetryableServer)
+            }
+            _ => return None,
+        };
+        Some(Self {
+            label,
+            reason: asked.reason(),
+            severity,
+            outcome_kind,
+            refused: matches!(reading, Reading::Refused { .. }),
+        })
     }
 }
 
@@ -3510,9 +3199,9 @@ pub async fn run_boot_tip_guard(
 pub enum TipMatchedBy {
     /// Its id is our newest submitted document's `server_fiscal_no`.
     ServerFiscalNo,
-    /// Its id is one we never learned, but its content hashes to our delivered chain tip
+    /// Its id is not that number, but its content is our tip's: our delivered chain tip
     /// (`fiscal_documents::delivered_chain_tip_unsigned_xml_sha256`) — a check that is not a
-    /// fiscal document of ours (a T=112 code request).
+    /// fiscal document of ours (a T=112 code request) — or our newest submitted document.
     ChainTipContent,
 }
 
@@ -3526,7 +3215,12 @@ impl TipMatchedBy {
     }
 }
 
-/// The verdict of [`tip_consistency`] on a check DPS returned from `lastChk`.
+/// `divergence` of a `TIP_GUARD_STALE_LEDGER` block whose cause is a document of ours a person ruled
+/// "not accepted": the tax service holds it, as its latest.
+pub const DIVERGENCE_RULED_OUT_DOCUMENT_TAKEN: &str = "RULED_OUT_DOCUMENT_TAKEN";
+
+/// What a reading of our tip means for the boot tip guard, the recheck of its block and the release
+/// of a shift ([`tip_consistency`]). `dps_last_chk_id` — the id the tax service named.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TipConsistency {
     /// DPS's latest check is our tip.
@@ -3534,23 +3228,65 @@ pub enum TipConsistency {
         dps_last_chk_id: String,
         matched_by: TipMatchedBy,
     },
-    /// DPS's latest check is not our tip, but it IS our outstanding code request (T=112, its
-    /// answer lost — `offline_code_replenish::outstanding_ambiguity`), by content: explained,
-    /// and to be settled by the drain.  NOT `Consistent`: our chain is not on it yet.
+    /// DPS's latest check is not our tip, but it IS a code request of ours (T=112) with no later
+    /// taken document above it: explained.  `Outstanding` — its answer was lost and the drain is to
+    /// settle it; NOT `Consistent`: our chain is not on it yet.
     OwnOutstandingRequest {
         dps_last_chk_id: String,
         request_sha256: [u8; 32],
+        state: RequestState,
     },
-    /// DPS returned one of our own taken documents that is not our tip: its answer is behind.
-    /// Neither a confirmation nor a divergence — ask again.
+    /// DPS returned one of our own taken documents or code requests that is not our tip: its answer
+    /// is behind.  Neither a confirmation nor a divergence — ask again.
     AnswerBehind { dps_last_chk_id: String },
-    /// DPS's latest check is not our tip (or its content cannot be read).
+    /// "No document of this register", against a ledger that holds submitted ones: neither a
+    /// confirmation nor a divergence — ask again.
+    EmptyAnswer,
+    /// DPS's latest check is a document of ours that waits for a person: it took it.  Neither a
+    /// confirmation nor a divergence — the person's recheck settles the document.
+    UndecidedDocument { dps_last_chk_id: String, lnd: i64 },
+    /// DPS's latest check is a document of ours a person ruled "not accepted".
+    RuledOutDocumentTaken { dps_last_chk_id: String, lnd: i64 },
+    /// DPS's latest check is not our tip.
     Diverged { dps_last_chk_id: String },
+}
+
+impl TipConsistency {
+    /// The id the tax service named; `""` — it named no document.
+    pub fn dps_last_chk_id(&self) -> &str {
+        match self {
+            Self::Consistent {
+                dps_last_chk_id, ..
+            }
+            | Self::OwnOutstandingRequest {
+                dps_last_chk_id, ..
+            }
+            | Self::AnswerBehind { dps_last_chk_id }
+            | Self::UndecidedDocument {
+                dps_last_chk_id, ..
+            }
+            | Self::RuledOutDocumentTaken {
+                dps_last_chk_id, ..
+            }
+            | Self::Diverged { dps_last_chk_id } => dps_last_chk_id,
+            Self::EmptyAnswer => "",
+        }
+    }
+}
+
+/// The audit label of what became of a code request of ours.
+pub(crate) fn request_state_name(state: RequestState) -> &'static str {
+    match state {
+        RequestState::Outstanding => "OUTSTANDING",
+        RequestState::Granted => "GRANTED",
+        RequestState::ConfirmedLate => "CONFIRMED_LATE",
+        RequestState::Superseded => "SUPERSEDED",
+    }
 }
 
 /// The tax service's chain tip as its latest check (`lastChk`) shows it:
 /// `sha256(eContent(data_sign))` — the hash of the signed content it holds (an attached CMS).
-/// `None` when `data_sign` carries no readable content. The recipe [`tip_consistency`] trusts,
+/// `None` when `data_sign` carries no readable content. The recipe `tax_answer` trusts,
 /// shared with the late confirmation of a code request whose answer was lost
 /// (`offline_code_replenish::clear_ambiguity`), so the two cannot compute the tip differently.
 pub fn last_chk_content_hash(data_sign: &[u8]) -> Option<[u8; 32]> {
@@ -3560,102 +3296,81 @@ pub fn last_chk_content_hash(data_sign: &[u8]) -> Option<[u8; 32]> {
 }
 
 /// Is the check DPS returned from `lastChk` our own tip?  The ONE decision shared by the
-/// boot tip guard ([`run_boot_tip_guard`]) and the operator's `admin recheck-tip`, so the
-/// two cannot drift apart.
+/// boot tip guard ([`run_boot_tip_guard`]), the recheck of its block (`tip_block`) and the release
+/// of a shift (`shift_release`), so that they cannot drift apart: a pure function of what
+/// `tax_answer` read for [`Subject::Tip`] ([`read_tip`]).  `raw` — the answer that was read;
+/// `expected` — our newest submitted document's number, which only tells how the tip was matched.
 ///
-/// - `Match` (its id is our newest submitted `server_fiscal_no`) → consistent,
-///   [`TipMatchedBy::ServerFiscalNo`].
-/// - `Mismatch` → consistent ONLY if `sha256(eContent(data_sign))` equals our DELIVERED chain
-///   tip, read through the one projection
-///   [`fiscal_documents::delivered_chain_tip_unsigned_xml_sha256`]: the active chain tip
-///   (it folds in the T=112 witness and the rewind marker) when nothing of our chain awaits
-///   delivery, else the element our undelivered offline tail chains from →
-///   [`TipMatchedBy::ChainTipContent`].  A `data_sign` that is not an attached CMS has no
-///   content and is NOT consistent; no chain tip is NOT consistent.
-/// - `Mismatch` whose content is not our delivered tip but IS the request of the register's
-///   outstanding ambiguity → [`TipConsistency::OwnOutstandingRequest`].  Callers that settle the
-///   ambiguity with this very answer do so first (`settle_with_latest_check`): what is still
-///   outstanding here could not be settled that way, the offline documents issued since having
-///   been chained past the request.
-/// - `Mismatch` that is neither, whose id is the `server_fiscal_no` of another SUBMITTED document
-///   of ours → [`TipConsistency::AnswerBehind`].  The guard exists for a stale restore and for
-///   someone else fiscalising on our register; in both the returned check is NOT one of ours.
-/// - Any other outcome is not a returned check: `Err` (callers handle those themselves).
+/// The callers first settle a lost code request with this very answer
+/// (`settle_with_latest_check`): one still outstanding here could not be settled that way, the
+/// offline documents issued since having been chained past the request.
 ///
-/// Why the content match is safe: a T=112 code request is a check DPS records as the
+/// Why the tip matched by content is safe: a T=112 code request is a check DPS records as the
 /// register's latest, under an id we never learn, and its content hash is exactly the seed
 /// the request moved our chain to.  Offline documents issued after it chain FROM that seed
 /// and stay undelivered until the drain, so until then the request is still the last thing
 /// DPS took — the delivered tip, not the active one.  The guard exists for "the ledger is
 /// behind DPS" (stale restore) and "someone else fiscalised on our register"; in both, DPS's
-/// latest check is not where delivery of our chain stopped, so its content hash differs from
-/// our delivered tip and the verdict stays `Diverged`.
+/// latest check is nothing of our ledger's.
 ///
 /// Deliberately NOT "the delivered OR the active tip": a tail document the tax service already
 /// holds while we still count it undelivered, with the node not stopped, is exactly what a
-/// ledger restored from a mid-offline backup looks like — accepting it would let the drain send
-/// that document a second time.  The legitimate lost-answer case holds the document and puts
-/// the node in `STOP_MODE`, where the guard does not run.
+/// ledger restored from a mid-offline backup looks like (`OwnLater`) — accepting it would let the
+/// drain send that document a second time.  The legitimate lost-answer case holds the document and
+/// puts the node in `STOP_MODE`, where the guard does not run.
 ///
-/// Reads only (pool-bound, no transaction); no network.
-pub async fn tip_consistency(
-    pool: &SqlitePool,
-    fiscal_number: &str,
-    outcome: &super::last_chk_probe::ProbeOutcome,
-) -> anyhow::Result<TipConsistency> {
-    use super::last_chk_probe::ProbeOutcome;
-    match outcome {
-        ProbeOutcome::Match { ack } => Ok(TipConsistency::Consistent {
-            dps_last_chk_id: ack.id.clone(),
-            matched_by: TipMatchedBy::ServerFiscalNo,
-        }),
-        ProbeOutcome::Mismatch {
-            actual_id,
-            data_sign,
-        } => {
-            let theirs: Option<[u8; 32]> = last_chk_content_hash(data_sign);
-            let ours =
-                fiscal_documents::delivered_chain_tip_unsigned_xml_sha256(pool, fiscal_number)
-                    .await?;
-            let is_our_chain_tip = match (&ours, &theirs) {
-                (Some(ours), Some(theirs)) => ours.as_slice() == theirs.as_slice(),
-                _ => false,
+/// For a reading about the tip only; a question that got no answer is [`Unanswered`], which the
+/// callers ask about first — here it is `Diverged` with no id, the closed side.
+pub fn tip_consistency(reading: Reading, raw: &Raw, expected: &str) -> TipConsistency {
+    let (dps_last_chk_id, content) = match raw {
+        Raw::Check { id, content } => (id.clone(), Some(content)),
+        _ => (String::new(), None),
+    };
+    match reading {
+        Reading::This => {
+            let matched_by = if dps_last_chk_id == expected {
+                TipMatchedBy::ServerFiscalNo
+            } else {
+                TipMatchedBy::ChainTipContent
             };
-            if is_our_chain_tip {
-                return Ok(TipConsistency::Consistent {
-                    dps_last_chk_id: actual_id.clone(),
-                    matched_by: TipMatchedBy::ChainTipContent,
-                });
-            }
-            let outstanding =
-                crate::services::offline_sync::offline_code_replenish::outstanding_ambiguity(
-                    pool,
-                    fiscal_number,
-                )
-                .await?;
-            match outstanding {
-                Some(ambiguity) if theirs == Some(ambiguity.request_sha256) => {
-                    Ok(TipConsistency::OwnOutstandingRequest {
-                        dps_last_chk_id: actual_id.clone(),
-                        request_sha256: ambiguity.request_sha256,
-                    })
-                }
-                // One of our own taken documents: neither a stale ledger nor a foreign check.
-                _ if fiscal_documents::is_submitted_number(pool, fiscal_number, actual_id)
-                    .await? =>
-                {
-                    Ok(TipConsistency::AnswerBehind {
-                        dps_last_chk_id: actual_id.clone(),
-                    })
-                }
-                _ => Ok(TipConsistency::Diverged {
-                    dps_last_chk_id: actual_id.clone(),
-                }),
+            TipConsistency::Consistent {
+                dps_last_chk_id,
+                matched_by,
             }
         }
-        other => anyhow::bail!(
-            "tip_consistency: lastChk returned no check ({other:?}) — there is no tip to compare"
-        ),
+        // The tip has no predecessor (`tax_answer`): named with the answers that are behind.
+        Reading::OwnBehind { .. }
+        | Reading::Predecessor
+        | Reading::OwnRequest {
+            state: RequestState::Superseded,
+        } => TipConsistency::AnswerBehind { dps_last_chk_id },
+        // Every caller has a submitted document, so something always stands before the answer.
+        Reading::Empty { .. } => TipConsistency::EmptyAnswer,
+        Reading::OwnUndecided { lnd } => TipConsistency::UndecidedDocument {
+            dps_last_chk_id,
+            lnd,
+        },
+        Reading::OwnRuledOut { lnd } => TipConsistency::RuledOutDocumentTaken {
+            dps_last_chk_id,
+            lnd,
+        },
+        Reading::OwnRequest { state } => match content {
+            Some(tax_answer::Content::Opened {
+                unsigned_xml_sha256,
+            }) => TipConsistency::OwnOutstandingRequest {
+                dps_last_chk_id,
+                request_sha256: *unsigned_xml_sha256,
+                state,
+            },
+            // A request is known by its content alone: it cannot be read off an unopened check.
+            _ => TipConsistency::Diverged { dps_last_chk_id },
+        },
+        Reading::OwnLater { .. }
+        | Reading::OwnNeverOwed { .. }
+        | Reading::Foreign
+        | Reading::NoAnswer
+        | Reading::SaysNothing(_)
+        | Reading::Refused { .. } => TipConsistency::Diverged { dps_last_chk_id },
     }
 }
 
@@ -3686,13 +3401,17 @@ async fn block_on_stale_tip(
                 updated,
                 "tip-guard BLOCK: node_state row missing for FN {fn_owned} despite a non-empty ACK tail"
             );
+            let rationale = if divergence_owned == DIVERGENCE_RULED_OUT_DOCUMENT_TAKEN {
+                "boot tip-guard: the tax service's latest check is a document of ours that was ruled \"not accepted\" — it holds it, and our chain does not; node BLOCKED, no resend, no ledger repair"
+            } else {
+                "boot tip-guard: our newest SUBMITTED tip (the max-lnd submitted doc, possibly a non-ACK in-flight SENT) diverges from DPS lastChk — the node is behind DPS (stale restore) OR a foreign party fiscalised on this FN; node BLOCKED, no resend, no ledger repair"
+            };
             let payload = serde_json::json!({
                 "fiscal_number": fn_owned,
                 "divergence": divergence_owned,
                 "expected_server_fiscal_no": expected_owned,
                 "dps_last_chk_id": observed_owned,
-                "rationale":
-                    "boot tip-guard: our newest SUBMITTED tip's server_fiscal_no diverges from DPS lastChk (AUD-L4-2: the tip is the max-lnd submitted doc, which may be a non-ACK in-flight SENT — but a NotFound on a SENT tip defers to the drain and does NOT reach this block) — the node is behind DPS (stale restore) OR a foreign party fiscalised on this FN; node BLOCKED, no resend, no ledger repair",
+                "rationale": rationale,
             });
             audit_log::append_tx(
                 tx,
@@ -3716,15 +3435,13 @@ async fn defer_probe(
     pool: &SqlitePool,
     fiscal_number: &str,
     expected: &str,
-    failure_label: &str,
-    reason: &str,
-    severity: Severity,
+    unanswered: &Unanswered,
 ) -> anyhow::Result<()> {
     let payload = serde_json::json!({
         "fiscal_number": fiscal_number,
         "expected_server_fiscal_no": expected,
-        "failure_label": failure_label,
-        "failure_reason": reason,
+        "failure_label": unanswered.label,
+        "failure_reason": unanswered.reason,
         "rationale":
             "boot tip-guard: lastChk probe failed; node NOT blocked (offline-first); guard re-runs on next boot",
     });
@@ -3733,7 +3450,7 @@ async fn defer_probe(
         "node_state",
         fiscal_number,
         "TIP_GUARD_PROBE_DEFERRED",
-        severity,
+        unanswered.severity,
         None,
         Some(&payload.to_string()),
     )
@@ -3742,23 +3459,27 @@ async fn defer_probe(
 }
 
 /// W11 PR-2b — SENT crash-recovery orchestrator.  Allocates a fresh
-/// `transport_trace` row, runs `last_chk_probe::probe` (network,
-/// OUTSIDE any `with_immediate`), then dispatches on `ProbeOutcome`:
+/// `transport_trace` row, asks for the tax service's latest check (network,
+/// OUTSIDE any `with_immediate`), reads the answer about this document
+/// (`tax_answer`), then dispatches on the reading:
 ///
-/// - **Match**: `advance_sent_to_kvt1_from_probe` → state Sent → Kvt1
-///   + KVT1_RAW persisted from ack.data_sign + trace completion.
-/// - **Mismatch**: `cas_sent_to_manual_reconciliation_from_probe` →
+/// - **the document** (`This`): `advance_sent_to_kvt1_from_probe` → state Sent → Kvt1
+///   + KVT1_RAW persisted from ack.data_sign + trace completion;
+/// - **the document, without the check itself**: stays SENT, a Warning row;
+/// - **a newer element of our own chain** (`held_by_newer_chain_check`, asked of every
+///   other returned check): the tax service provably holds this document → ACK;
+/// - **a NEWER document of ours** otherwise: superseded, stays SENT;
+/// - **something older than it** — its predecessor, an older document or code request of
+///   ours, or no document at all: the answer is behind, stays SENT, with a sign after
+///   [`ANSWER_BEHIND_SHOWN_AFTER_SECS`] ([`complete_probe_trace_last_chk_behind`]).  The
+///   same for a document of ours a person ruled "not accepted", with its Error row;
+/// - **a document of ours that waits for a person**: stays SENT, an Info row;
+/// - **nothing of ours**, or a document of ours never sent (with its Critical row):
+///   `cas_sent_to_manual_reconciliation_from_probe` →
 ///   state Sent → RequiresManualReconciliation (operator handoff per
 ///   W0-3 §6.4-b; whitelist edge from prep PR #35) + trace completion
-///   with `Rejected` outcome.  Only when the returned check is not ours: one
-///   of our NEWER taken documents supersedes, one of our OLDER ones is an
-///   answer that is behind — both leave the doc in SENT.
-/// - **NotFound**: `cas_sent_not_found_to_manual_from_probe` → state
-///   Sent → RequiresManualReconciliation + node STOP + trace completion
-///   with `RetryableServer` (`retry_class = NULL`).  CS-3 S7-1 F2: a Sent
-///   doc DPS reports NotFound is issuance-AMBIGUOUS → escalate, NOT the
-///   retired two-tick Sent → ErrorRetryable redrive (R6 killed blind re-drive).
-/// - **TransportRetry / DecodeEscalate / Unexpected**:
+///   with `Rejected` outcome;
+/// - **no answer about it** (not asked, says nothing, the question refused):
 ///   `complete_probe_trace_no_state_change` → trace completion +
 ///   `BOOT_SENT_PROBE_DEFERRED` audit; doc stays in SENT for next
 ///   boot tick.
@@ -3767,20 +3488,20 @@ async fn defer_probe(
 /// requires the transport_request_id to have been recorded); we emit
 /// `BOOT_DISPATCH_ERROR` + return without further dispatch.
 ///
+/// Returns what the answer said about the document (for the operator's recheck, which tells it to a
+/// person); `None` — nothing was asked. What became of the document is in the ledger.
+///
 /// **B1 reuse (audit pass-2, 2026-06-11):** visibility raised
 /// `private → pub(crate)` so the runtime online-convergence tick
 /// (`services::reconciliation::online_convergence`) re-drives a *resting*
-/// online `SENT` doc through THE SAME arm — same probe → {Match→Kvt1 /
-/// Mismatch→Manual / NotFound→ER / TransportRetry/DecodeEscalate→hold}
-/// dispatch, not a copy.  No behaviour change; the tick simply invokes the
+/// online `SENT` doc through THE SAME arm, not a copy; the tick simply invokes the
 /// identical recovery arm outside the boot path (mirrors spec §2).
 pub(crate) async fn dispatch_sent_via_probe(
     pool: &SqlitePool,
     deps: &super::RuntimeView<'_>,
     doc: &crate::db::repositories::fiscal_documents::DocumentRow,
     histogram: &mut DispatchHistogram,
-) -> anyhow::Result<()> {
-    use super::last_chk_probe::{self, ProbeOutcome};
+) -> anyhow::Result<Option<Reading>> {
     let doc_id = doc.document_id;
 
     // Read expected wire id from the persisted SENT marker.
@@ -3797,7 +3518,7 @@ pub(crate) async fn dispatch_sent_via_probe(
                 histogram,
             )
             .await?;
-            return Ok(());
+            return Ok(None);
         }
     };
 
@@ -3837,31 +3558,40 @@ pub(crate) async fn dispatch_sent_via_probe(
     })
     .await?;
 
-    // Capture wire times around the probe (network call, no tx).
+    // Capture wire times around the question (network call, no tx).
     let wire_started = iso8601_now();
-    let outcome = last_chk_probe::probe(deps.dps, deps.fn_sign, &expected_id).await;
+    let asked = tax_answer::ask_whole(deps.dps, deps.fn_sign).await;
     let wire_finished = iso8601_now();
 
-    // A `Mismatch` whose check is a NEWER element of our own chain proves the tax service holds this
-    // document (a newer sale, or a granted T=112 code request, chained from it — or an ambiguous code
-    // request whose `<MAC>` is our delivered tip): complete it.  Without
-    // this the id-only arms below left it `SENT` for good ("superseded" — its own `lastChk` answer
-    // can never come back) or sent it to manual reconciliation (a code request's id is none of our
-    // documents) — either way blocking the shift's Z quiescence.  Read-only; decided before the
-    // id-only arms, which keep every other `Mismatch` exactly as before.
-    if held_by_newer_chain_check(pool, doc, &outcome).await? {
-        if let ProbeOutcome::Mismatch {
-            actual_id,
-            data_sign,
-        } = &outcome
-        {
+    // What the answer says about this document, and the rows about an answer that is odd.
+    let about = About {
+        fiscal_number: &doc.fiscal_number,
+        asked_by: "probe",
+        waiting: Some(doc_id),
+        own_refusal_row: true,
+    };
+    let subject = Subject::of_document(pool, doc_id).await?;
+    let told = read_and_record(pool, &about, &subject, &asked).await?;
+    let actual_id = asked.check_id();
+
+    // Another check than this document that is a NEWER element of our own chain proves the tax
+    // service holds this document (a newer sale, or a granted T=112 code request, chained from it —
+    // or an ambiguous code request whose `<MAC>` is our delivered tip): complete it.  Without
+    // this the arms below left it `SENT` for good ("superseded" — its own `lastChk` answer
+    // can never come back) — blocking the shift's Z quiescence.  Read-only; decided before them.
+    let another = asked
+        .as_probe()
+        .filter(|_| told.reading != Reading::This)
+        .zip(asked.check());
+    if let Some((outcome, tip)) = another {
+        if held_by_newer_chain_check(pool, doc, &outcome).await? {
             match complete_sent_held_by_newer_chain_check(
                 pool,
                 doc,
                 &expected_id,
                 attempt_no,
-                actual_id,
-                data_sign,
+                &tip.id,
+                &tip.data_sign,
                 &wire_started,
                 &wire_finished,
             )
@@ -3879,17 +3609,44 @@ pub(crate) async fn dispatch_sent_via_probe(
                     .await?
                 }
             }
-            return Ok(());
+            return Ok(Some(told.reading));
         }
     }
 
-    match outcome {
-        ProbeOutcome::Match { ack } => {
+    if let Some(unanswered) = Unanswered::of(told.reading, &asked) {
+        let severity = if unanswered.refused {
+            Severity::Error
+        } else {
+            Severity::Warning
+        };
+        match complete_probe_trace_no_state_change(
+            pool,
+            doc_id,
+            attempt_no,
+            &wire_started,
+            &wire_finished,
+            unanswered.outcome_kind,
+            Some(severity),
+            &format!("LAST_CHK_{}", unanswered.label),
+            &unanswered.reason,
+        )
+        .await
+        {
+            Ok(_) => histogram.sent_probe_failure_deferred += 1,
+            Err(e) => {
+                emit_dispatch_error(pool, doc_id, "c-sent-probe-unanswered", &e, histogram).await?
+            }
+        }
+        return Ok(Some(told.reading));
+    }
+
+    match (told.reading, asked.check()) {
+        (Reading::This, Some(ack)) => {
             match advance_sent_to_kvt1_from_probe(
                 pool,
                 doc_id,
                 attempt_no,
-                &ack,
+                ack,
                 &wire_started,
                 &wire_finished,
             )
@@ -3899,148 +3656,97 @@ pub(crate) async fn dispatch_sent_via_probe(
                 Err(e) => emit_dispatch_error(pool, doc_id, "c-sent-match", &e, histogram).await?,
             }
         }
-        ProbeOutcome::Mismatch { actual_id, .. } => {
-            // M1-02 fix (architect ruling item 2(b), 2026-06-11) + M2-N4
-            // (architect ruling, 2026-06-13).  A SENT doc was provably DPS-acked
-            // (SENT ⇒ WireDecision::Sent); a Mismatch means DPS's FN-scoped
-            // last_chk tip is a DIFFERENT doc.  It is a benign SUPERSESSION
-            // (hold SENT, TIP_SUPERSEDED, defer to doc-scoped confirmation)
-            // ONLY if the DPS tip `actual_id` is the `server_fiscal_no` of one
-            // of OUR newer submitted docs (lnd > this doc's).  A FOREIGN/garbage
-            // tip (someone else fiscalised on the FN, or DPS-state divergence)
-            // — even when a newer submitted doc of ours exists — is NOT benign:
-            // it is genuine structural drift → terminalise to
-            // RequiresManualReconciliation.  M2-N4 closes the prior gap where
-            // superseded was decided on local `max_lnd` alone (actual_id only
-            // forensic), which masked real drift.  Shared arm: boot SENT-recovery
-            // AND the online-convergence tick both reach here (one fix point).
-            let newer_submitted = crate::db::repositories::fiscal_documents::submitted_above_lnd(
+        // It is this document, and the check itself did not reach us, so there is no receipt to
+        // keep: nothing speaks against the document. (No wire answer has this shape today.)
+        (Reading::This, None) => {
+            match complete_probe_trace_no_state_change(
                 pool,
-                &doc.fiscal_number,
+                doc_id,
+                attempt_no,
+                &wire_started,
+                &wire_finished,
+                transport_trace::OutcomeKind::RetryableServer,
+                Some(Severity::Warning),
+                "LAST_CHK_WITHOUT_THE_CHECK",
+                &format!(
+                    "last_chk named this document (id={actual_id}) without the check itself; \
+                     held in SENT, asked again on the next pass"
+                ),
+            )
+            .await
+            {
+                Ok(_) => histogram.sent_probe_failure_deferred += 1,
+                Err(e) => {
+                    emit_dispatch_error(pool, doc_id, "c-sent-match-no-check", &e, histogram)
+                        .await?
+                }
+            }
+        }
+        // M1-02 (2026-06-11) + M2-N4 (2026-06-13): a SENT doc was provably DPS-acked; a NEWER
+        // document of OURS at the tax service supersedes it, no loss.
+        (Reading::OwnLater { lnd, .. }, _) => {
+            let max_submitted =
+                fiscal_documents::max_submitted_lnd(pool, &doc.fiscal_number).await?;
+            match complete_probe_trace_tip_superseded(
+                pool,
+                doc_id,
+                attempt_no,
+                &wire_started,
+                &wire_finished,
+                actual_id,
                 doc.lnd,
-            )
-            .await?;
-            let tip_is_ours = newer_submitted.iter().any(|(_, sfn)| sfn == &actual_id);
-            if tip_is_ours {
-                // `m` = max lnd of our newer submitted set = max_submitted_lnd
-                // (this doc's lnd is below all of them) — for the audit payload.
-                let m = newer_submitted
-                    .iter()
-                    .map(|(lnd, _)| *lnd)
-                    .max()
-                    .expect("tip_is_ours implies newer_submitted is non-empty");
-                match complete_probe_trace_tip_superseded(
-                    pool,
-                    doc_id,
-                    attempt_no,
-                    &wire_started,
-                    &wire_finished,
-                    &actual_id,
-                    doc.lnd,
-                    m,
-                )
-                .await
-                {
-                    Ok(_) => histogram.sent_mismatch_superseded += 1,
-                    Err(e) => {
-                        emit_dispatch_error(
-                            pool,
-                            doc_id,
-                            "c-sent-mismatch-superseded",
-                            &e,
-                            histogram,
-                        )
-                        .await?
-                    }
-                }
-            } else if let Some(returned_lnd) =
-                crate::db::repositories::fiscal_documents::submitted_below_lnd_with_number(
-                    pool,
-                    &doc.fiscal_number,
-                    doc.lnd,
-                    &actual_id,
-                )
-                .await?
-            {
-                // The mirror of the test above: the returned check is OURS and OLDER than this
-                // document, whose send the tax service answered with a number — the answer is
-                // behind and settles nothing. As an unanswered probe (`sent_probe_failure_deferred`):
-                // the document stays SENT, asked again on the next pass, no limit counted.
-                match complete_probe_trace_last_chk_behind(
-                    pool,
-                    &doc.fiscal_number,
-                    doc_id,
-                    attempt_no,
-                    &wire_started,
-                    &wire_finished,
-                    &actual_id,
-                    doc.lnd,
-                    returned_lnd,
-                )
-                .await
-                {
-                    Ok(_) => histogram.sent_probe_failure_deferred += 1,
-                    Err(e) => {
-                        emit_dispatch_error(pool, doc_id, "c-sent-mismatch-behind", &e, histogram)
-                            .await?
-                    }
-                }
-            } else {
-                match cas_sent_to_manual_reconciliation_from_probe(
-                    pool,
-                    doc_id,
-                    attempt_no,
-                    &actual_id,
-                    &wire_started,
-                    &wire_finished,
-                )
-                .await
-                {
-                    Ok(_) => histogram.sent_mismatch_to_manual += 1,
-                    Err(e) => {
-                        emit_dispatch_error(pool, doc_id, "c-sent-mismatch", &e, histogram).await?
-                    }
-                }
-            }
-        }
-        ProbeOutcome::NotFound => {
-            match cas_sent_not_found_to_manual_from_probe(
-                pool,
-                doc_id,
-                &doc.fiscal_number,
-                attempt_no,
-                &wire_started,
-                &wire_finished,
+                max_submitted.map_or(lnd, |max| max.max(lnd)),
             )
             .await
             {
-                Ok(_) => histogram.sent_not_found_to_manual += 1,
+                Ok(_) => histogram.sent_mismatch_superseded += 1,
                 Err(e) => {
-                    emit_dispatch_error(pool, doc_id, "c-sent-notfound", &e, histogram).await?
+                    emit_dispatch_error(pool, doc_id, "c-sent-mismatch-superseded", &e, histogram)
+                        .await?
                 }
             }
         }
-        ProbeOutcome::TransportRetry { reason } => {
-            match complete_probe_trace_no_state_change(
+        // The answer is older than this document, whose send the tax service answered with a
+        // number: it settles nothing. As an unanswered probe (`sent_probe_failure_deferred`): the
+        // document stays SENT, asked again on the next pass, no limit counted. A code request of
+        // ours that the chain proof above could not place is such an answer too: everything of ours
+        // the tax service names is held by it, and none of it speaks against this document.
+        (
+            Reading::Predecessor
+            | Reading::OwnBehind { .. }
+            | Reading::OwnRequest { .. }
+            | Reading::Empty { .. }
+            | Reading::OwnRuledOut { .. },
+            _,
+        ) => {
+            let rows = AnswerBehindRows {
+                fiscal_number: doc.fiscal_number.clone(),
+                document_id: doc_id,
+                held_in: DocState::Sent,
+                attempt_no: Some(attempt_no),
+                actual_id: actual_id.to_string(),
+                doc_lnd: doc.lnd,
+                returned_lnd: told.returned_lnd,
+                answer: told.reading.name(),
+                asked_by: "probe",
+            };
+            match complete_probe_trace_last_chk_behind(
                 pool,
-                doc_id,
+                rows,
                 attempt_no,
                 &wire_started,
                 &wire_finished,
-                transport_trace::OutcomeKind::RetryableTransport,
-                "LAST_CHK_TRANSPORT_RETRY",
-                &reason,
             )
             .await
             {
                 Ok(_) => histogram.sent_probe_failure_deferred += 1,
                 Err(e) => {
-                    emit_dispatch_error(pool, doc_id, "c-sent-probe-transport", &e, histogram)
+                    emit_dispatch_error(pool, doc_id, "c-sent-mismatch-behind", &e, histogram)
                         .await?
                 }
             }
         }
-        ProbeOutcome::DecodeEscalate { reason } => {
+        (Reading::OwnUndecided { lnd }, _) => {
             match complete_probe_trace_no_state_change(
                 pool,
                 doc_id,
@@ -4048,39 +3754,50 @@ pub(crate) async fn dispatch_sent_via_probe(
                 &wire_started,
                 &wire_finished,
                 transport_trace::OutcomeKind::RetryableServer,
-                "LAST_CHK_DECODE_ESCALATE",
-                &reason,
+                None,
+                "LAST_CHK_OWN_UNDECIDED",
+                &format!(
+                    "last_chk returned id={actual_id}, our own document (lnd={lnd}) that waits for \
+                     a person in manual reconciliation; held in SENT"
+                ),
             )
             .await
             {
                 Ok(_) => histogram.sent_probe_failure_deferred += 1,
                 Err(e) => {
-                    emit_dispatch_error(pool, doc_id, "c-sent-probe-decode", &e, histogram).await?
+                    emit_dispatch_error(pool, doc_id, "c-sent-mismatch-undecided", &e, histogram)
+                        .await?
                 }
             }
         }
-        ProbeOutcome::Unexpected { dps_error, .. } => {
-            match complete_probe_trace_no_state_change(
+        // A check that is nothing of ours is no supersession (M2-N4): genuine structural drift.
+        // (A reading without an answer was handled above.)
+        (
+            Reading::Foreign
+            | Reading::OwnNeverOwed { .. }
+            | Reading::NoAnswer
+            | Reading::SaysNothing(_)
+            | Reading::Refused { .. },
+            _,
+        ) => {
+            match cas_sent_to_manual_reconciliation_from_probe(
                 pool,
                 doc_id,
                 attempt_no,
+                actual_id,
                 &wire_started,
                 &wire_finished,
-                transport_trace::OutcomeKind::RetryableServer,
-                "LAST_CHK_UNEXPECTED",
-                &dps_error,
             )
             .await
             {
-                Ok(_) => histogram.sent_probe_failure_deferred += 1,
+                Ok(_) => histogram.sent_mismatch_to_manual += 1,
                 Err(e) => {
-                    emit_dispatch_error(pool, doc_id, "c-sent-probe-unexpected", &e, histogram)
-                        .await?
+                    emit_dispatch_error(pool, doc_id, "c-sent-mismatch", &e, histogram).await?
                 }
             }
         }
     }
-    Ok(())
+    Ok(Some(told.reading))
 }
 
 /// M3a hardening pass 1 — CAS `ErrorRetryable → RequiresManualReconciliation`
@@ -5230,7 +4947,7 @@ async fn dispatch_pending_doc(
                         // (Blocked / StopMode / CryptoDegraded at branch_f, GoingOnline
                         // at branch_d), so here it comes from an EARLIER doc of this
                         // pass flipping the mode:
-                        //  - NodeStopMode (the SENT probe's NotFound, a held send) →
+                        //  - NodeStopMode (a held send, an escalated ERROR_RETRYABLE) →
                         //    abort: the doc was never sent and could never be sent
                         //    once the register trades on (see
                         //    `abort_signed_on_mid_pass_stop`);
@@ -5271,7 +4988,9 @@ async fn dispatch_pending_doc(
             }
         },
         DocState::Sent => match deps {
-            Some(d) => dispatch_sent_via_probe(pool, d, doc, histogram).await?,
+            Some(d) => {
+                dispatch_sent_via_probe(pool, d, doc, histogram).await?;
+            }
             None => {
                 emit_ctx_needy_deferred(pool, doc_id, doc.state, deps_available).await?;
                 histogram.sent_deferred += 1;

@@ -902,12 +902,14 @@ async fn a_key_after_a_refusal() {
     .await;
     assert_eq!(rules.after(&sold), Rule::Nothing, "a new key: {sold:?}");
 
-    // A 500 is not known; its repeat tells.
-    let bad_text = fixture("refusal-sign-internal");
-    let first = post(&r, &bad_text).await;
+    // A 500 is not known; its repeat tells. (A tax group the register has not.)
+    let mut unsigned = with_key("sale-cash", "r-46-again");
+    unsigned["payload"]["goods"][0]["tax_group_1"] = json!(99);
+    let unsigned = unsigned.to_string();
+    let first = post(&r, &unsigned).await;
     assert_eq!(told(&first), (500, json!("SIGN_INTERNAL")), "{first:?}");
     assert_eq!(rules.after(&first), Rule::SameKey);
-    let again = post(&r, &bad_text).await;
+    let again = post(&r, &unsigned).await;
     assert_eq!(told(&again), (422, json!("INBOX_REJECTED")), "{again:?}");
 
     let (_, v) = post(&r, &fixture("refusal-empty-goods")).await;
@@ -1048,13 +1050,7 @@ async fn a_repeat_tells_what_became_of_the_receipt() {
             "FISCAL_REJECTED",
             Rule::NewKey,
         ),
-        (
-            "PROCESSING",
-            "ABORTED",
-            422,
-            "FISCAL_REJECTED",
-            Rule::NewKey,
-        ),
+        ("PROCESSING", "ABORTED", 422, "DOC_ABORTED", Rule::NewKey),
         (
             "PROCESSING",
             "CANCELLED",
@@ -1069,7 +1065,7 @@ async fn a_repeat_tells_what_became_of_the_receipt() {
             "AWAITS_OPERATOR_RULING",
             Rule::Person,
         ),
-        ("DONE", "CANCELLED", 500, "INBOX_LEDGER_DRIFT", Rule::Person),
+        ("DONE", "CANCELLED", 422, "FISCAL_REJECTED", Rule::NewKey),
         ("DONE", RMR, 202, "AWAITS_OPERATOR_RULING", Rule::Person),
         // A closed request over a document that was not issued is refused; over one that may be,
         // the document answers.

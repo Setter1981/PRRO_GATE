@@ -24,7 +24,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use proptest::prelude::*;
-use prro::db::invariant_scan::Violation;
 use prro::services::reconciliation::held_resolution::HELD_RESEND_MIN_GAP_SECS;
 use sha2::{Digest, Sha256};
 
@@ -167,20 +166,21 @@ pub fn codes_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
             ops.extend([Op::LinkUp, Op::Ticks(3)]);
             ops
         }),
-        // The request refused -16: the server's offline session is open and the gateway's is not.
-        // Nothing truthful brings that about (the request waits for a delivered session), so the
-        // person says of the session's BEGIN, taken by the server, that it was not accepted.
+        // The person says of the session's BEGIN, taken by the server, that it was not accepted.
+        // Refused since bd `PRRO_GATE-dv7n` (P16), and with it this lane's only way to a request
+        // refused -16: the server's offline session open and the gateway's not
+        // ([`SESSION_OPEN_REFUSAL`]: counted, not demanded).
         2 => (0..regs).prop_map(|reg| {
             let mut ops = vec![Op::LinkUp, Op::Ticks(3), Op::LinkDown(Down::Refused)];
             ops.extend(sell(reg, 1));
             ops.extend([
                 Op::DropAt { n: 2, took: true },
                 Op::Ticks(1),
+                Op::LinkUp,
                 Op::Person {
                     reg,
                     press: Press::Rule { truthful: false },
                 },
-                Op::LinkUp,
                 Op::Ticks(8),
             ]);
             ops
@@ -206,7 +206,6 @@ const DIED_AT_A_TAKEN_REQUEST: &str = "codes: the process died at a request the 
 pub const CODES_REACH: &[&str] = &[
     REQUEST_MADE,
     ANSWER_LOST,
-    SESSION_OPEN_REFUSAL,
     POOL_SHORT,
     "re-chain after a lost codes answer: a document or more",
     "re-chain after a lost codes answer: 3 documents or more",
@@ -227,8 +226,8 @@ pub const CODES_REACH: &[&str] = &[
 /// The counters of one cause: `(any, three or more, the tail accepted)`.
 fn reach_of(cause: &str) -> Option<(&'static str, &'static str, &'static str)> {
     match cause {
-        "codes_request_confirmed_late" => Some((CODES_REACH[4], CODES_REACH[5], CODES_REACH[8])),
-        "ruling_not_accepted" => Some((CODES_REACH[6], CODES_REACH[7], CODES_REACH[9])),
+        "codes_request_confirmed_late" => Some((CODES_REACH[3], CODES_REACH[4], CODES_REACH[7])),
+        "ruling_not_accepted" => Some((CODES_REACH[5], CODES_REACH[6], CODES_REACH[8])),
         _ => None,
     }
 }
@@ -259,34 +258,6 @@ pub const CODES_FINDINGS: &[CodesFinding] = &[
                (admin_ui/maintenance.rs, last_critical). Nothing found that stops or blocks on it.",
     },
     CodesFinding {
-        id: "CODES-3",
-        condition: "the register has online documents in KVT1 that the server holds, the server's \
-                    latest check is a codes request (so it took no document since), and nothing else \
-                    keeps the register from WORKING",
-        admitted: "P5 and P9 in the settle, for that register: after G4_WAIT rounds the lane makes \
-                   ONE sale on it (counted); and a SECOND one (counted apart) when the whole \
-                   condition holds again behind another request, which the server took after the \
-                   first sale. The same request again, or a third time, is red",
-        still_demanded: "WORKING after the sale, and every other property throughout",
-        reproduction: "codes_3_a_codes_request_shuts_the_confirmation_of_a_kvt1_receipt",
-        note: "The request need not be lost: an ordinary granted one does it. The check has no id of \
-               a document of ours, so the confirmation is KVT2_CONFIRM_STRUCTURAL_DRIFT on every \
-               tick and the chain proof, which would hold, is never asked. A receipt so resting \
-               refuses the shift's Z (503 Z_QUIESCENCE_PENDING), after a restart too. The five-tick \
-               bound never fires here, for a SHIFT_OPEN of the current shift either: it counts \
-               only SupersededHeld ticks, and these are errors. A newer accepted document cures \
-               it, a service cash-in too (a_codes_request_over_a_kvt1_document_is_cured_by_a_cash_in) \
-               — unless the next codes request comes before the pass that confirms: the document \
-               also lifts the stop of that request \
-               (a_cure_sale_followed_by_a_codes_request_needs_a_second_one). In production the \
-               request is not made in the sale's flow: only the probe loop's tick asks (60 s, \
-               config/mod.rs:779), when its look for codes is due (runtime/supervisor.rs:2563; every \
-               300 s, config/mod.rs:648), and the confirming pass runs every 60 s \
-               (config/mod.rs:903). So the confirmation normally comes first; the request does only \
-               when its look falls between the sale and the next confirming pass. (The lane looks \
-               for codes far more often.)",
-    },
-    CodesFinding {
         id: "CODES-4",
         condition: "the register's held document is online, not a shift document, and not at the \
                     server; the server's latest check is a codes request of that register whose \
@@ -310,18 +281,17 @@ pub const CODES_FINDINGS: &[CodesFinding] = &[
         id: "CODES-5",
         condition: "the lane's own kill fired while the POS request ran; the link's log shows that \
                     the killed call was that register's latest-check question and that the request \
-                    made no send; the register had earlier made a codes request that got no answer, \
-                    by either road: (1) the link lost the answer, or the process died at the \
-                    request, the server took it or may have taken it; (2) the request never left, \
-                    its connection could not be opened",
+                    made no send; the register had earlier made a codes request that got no answer: \
+                    the link lost the answer, or the process died at the request, the server took \
+                    it or may have taken it",
         admitted: "P6: ONE INBOX_REAPER_NO_DOC_TERMINALISED row, of that request, doc_state null",
         still_demanded: "P6 for a second such row and for any other request's; every replay of the \
                          key answers 422 INBOX_REJECTED; the next request is judged as any",
-        reproduction: "codes_5_a_kill_at_the_question_before_a_document_is_a_critical_row, \
-                       codes_5_a_kill_at_the_question_after_a_request_that_never_left_is_a_critical_row",
-        note: "THE MASK GOES, both roads of it, when bd PRRO_GATE-dc34 merges. Road (2) differs only \
-               in the way to the question: the gateway records a request that never left as a lost \
-               answer (offline_code_replenish::replenish_signed_by, tracked apart). What the row starts: \
+        reproduction: "codes_5_a_kill_at_the_question_before_a_document_is_a_critical_row",
+        note: "THE MASK GOES when bd PRRO_GATE-dc34 merges. (Its second road, a request that never \
+               left, is gone: such a request leaves nothing to ask about — \
+               codes_5_a_kill_at_the_question_after_a_request_that_never_left_is_a_critical_row.) \
+               What the row starts: \
                the problem journal records its event type as OUR defect (problems::classify, the \
                default arm) with no register named (the payload carries none), and a new such \
                problem wakes the telemetry report (problems/journal.rs, tick); the maintenance \
@@ -329,20 +299,6 @@ pub const CODES_FINDINGS: &[CodesFinding] = &[
                (inbox_reaper::apply_reap writes the inbox status and the row). The question is asked at \
                write_path/inline.rs:1503, the inbox row goes NEW -> PROCESSING only after it, at \
                write_path/stage_acquire.rs:275, so a kill there leaves it NEW.",
-    },
-    CodesFinding {
-        id: "REST-1",
-        condition: "a person ruled `not accepted, deliver the rest` over a document the server \
-                    holds, the gateway stored it, and the kept tail was delivered as it was signed",
-        admitted: "P1: one ChainBreak per such ruling, of a document of the ruling's kept_tail whose \
-                   previous hash is the ruled-out document's, while the server holds that document",
-        still_demanded: "every other violation, of that register too; the rest as for every \
-                         untruthful ruling (the register is misled)",
-        reproduction: "rest_1_deliver_the_rest_over_a_receipt_the_tax_service_holds",
-        note: "The drain's look proves the ruling untrue (the latest check IS the ruled-out \
-               document) and sends the tail as it is, but writes nothing: in the end the ruled-out \
-               receipt rests REQUIRES_MANUAL_RECONCILIATION with chain_superseded_at set and no \
-               server number, and no row says that the tax service's latest check was it.",
     },
 ];
 
@@ -402,50 +358,17 @@ pub struct Codes {
     mark: i64,
     /// The re-chained documents not yet seen accepted, and the cause.
     rechained: BTreeMap<String, String>,
-    /// CODES-3: the sales the settle made, by register.
-    cure_sales: HashMap<usize, Vec<CureSale>>,
     /// CODES-4: the hashes of the requests the server took whose answer never came back (dropped by
     /// the link, or the process died at the request).
     answer_lost: HashSet<[u8; 32]>,
     /// CODES-5: the registers whose codes request, taken or perhaps taken, lost its answer (the
     /// same two ways).
     maybe_taken: HashSet<usize>,
-    /// CODES-5, the second road: the registers whose codes request never left.
-    never_left: HashSet<usize>,
     /// CODES-5: did the request just sent die at its question, and the HTTP status it answered.
     died_at_the_question: bool,
     status: Option<u16>,
     /// CODES-5: the keys of the requests that died so, and whether the one row was admitted.
     dead_requests: HashMap<String, bool>,
-    /// REST-1: the stored rulings "deliver the rest" over a document the server held.
-    overruled: Vec<Overruled>,
-}
-
-/// A codes request the server took: its content's hash, and which one of the register's it was.
-#[derive(Debug, Clone, Copy)]
-struct Request {
-    hash: [u8; 32],
-    number: u64,
-}
-
-/// One sale of CODES-3's cure: the request it was made behind, and whether the server took it (it
-/// was the latest check right after).
-#[derive(Debug)]
-struct CureSale {
-    behind: Request,
-    sale_was_the_latest: bool,
-}
-
-/// An untruthful "not accepted — deliver the rest" the gateway stored (REST-1).
-struct Overruled {
-    fn_id: String,
-    /// The document ruled out, and its hash.
-    document_id: String,
-    hash: String,
-    /// `kept_tail` of the ruling's own `OPERATOR_COMPLETION` row.
-    kept_tail: HashSet<String>,
-    /// Its broken link was admitted (counted once).
-    seen: bool,
 }
 
 impl Case {
@@ -473,11 +396,8 @@ impl Case {
             {
                 self.codes.maybe_taken.extend(self.reg_of(&c.fn_id));
             }
-            if c.fate == Fate::NeverLeft {
-                self.codes.never_left.extend(self.reg_of(&c.fn_id));
-            }
             if c.refused == Some(-16) {
-                self.reach.insert(SESSION_OPEN_REFUSAL);
+                self.person.count(SESSION_OPEN_REFUSAL);
             }
             if c.fate == Fate::Killed && c.taken_unanswered() {
                 self.reach.insert(DIED_AT_A_TAKEN_REQUEST);
@@ -500,9 +420,8 @@ impl Case {
             .iter()
             .filter(|e| e.phase.starts_with("pos:"))
             .collect();
-        let lost = self.codes.maybe_taken.contains(&reg);
         self.codes.died_at_the_question = answer.is_none()
-            && (lost || self.codes.never_left.contains(&reg))
+            && self.codes.maybe_taken.contains(&reg)
             && its.iter().all(|e| e.kind != CallKind::Send)
             && its.last().is_some_and(|e| {
                 e.fate == Fate::Killed
@@ -510,11 +429,8 @@ impl Case {
                     && e.fn_id.as_ref() == Some(fn_id)
             });
         if self.codes.died_at_the_question {
-            self.person.count(if lost {
-                "CODES-5: died at the question, a codes answer lost"
-            } else {
-                "CODES-5: died at the question, the codes request never left"
-            });
+            self.person
+                .count("CODES-5: died at the question, a codes answer lost");
         }
     }
 
@@ -604,9 +520,10 @@ impl Case {
                     .fetch_one(self.lane.db())
                     .await
                     .unwrap();
+            // A request that never left is no lost answer: it admits nothing.
             if calls
                 .iter()
-                .any(|c| c.fn_id == register && c.fate != Fate::Served)
+                .any(|c| c.fn_id == register && !matches!(c.fate, Fate::Served | Fate::NeverLeft))
             {
                 admitted.insert(*id);
                 self.findings.insert("CODES-1");
@@ -614,102 +531,6 @@ impl Case {
             }
         }
         admitted
-    }
-
-    /// CODES-3 on register `reg` (see [`CODES_FINDINGS`]): nothing keeps it from WORKING but online
-    /// documents in `KVT1` that the server holds, and the server's latest check is a codes request
-    /// (so the server took no document of the register since: a document would be the latest). Gives
-    /// that request.
-    async fn shut_behind_a_codes_request(&self, reg: usize) -> Option<Request> {
-        let fn_id = &self.lane.registers[reg].fn_id;
-        let peer = self.lane.link.peer(fn_id);
-        let request = self.request_standing(reg)?;
-        if self.working(reg).await.is_ok() {
-            return None;
-        }
-        let holds: HashSet<String> = (peer.wire_issues().into_iter())
-            .filter_map(|w| w.document_id)
-            .collect();
-        let resting: HashSet<String> = gateway::ledger(self.lane.db(), fn_id)
-            .await
-            .into_iter()
-            .filter(|d| {
-                d.state == "KVT1" && d.offline_code.is_none() && holds.contains(&d.document_id)
-            })
-            .map(|d| d.document_id)
-            .collect();
-        (!resting.is_empty() && self.working_but_for(reg, &resting).await.is_ok())
-            .then_some(request)
-    }
-
-    /// The codes request that is the server's latest check of register `reg`, if one is.
-    fn request_standing(&self, reg: usize) -> Option<Request> {
-        let peer = self.lane.link.peer(&self.lane.registers[reg].fn_id);
-        let check = peer.latest_check()?;
-        // The id the server model mints for a request, counting them (`promote_code_request`).
-        let number = check.id.strip_prefix("PEER-T112-")?.parse().ok()?;
-        Some(Request {
-            hash: content_hash(&check.data_sign)?,
-            number,
-        })
-    }
-
-    /// CODES-3's cure, in a settle that has had [`super::G4_WAIT`] rounds: one sale — and a second
-    /// one when the first was accepted and the server took ANOTHER request after it. Everything is
-    /// asked of the register after it as of any other; the same request again, or a third time, is
-    /// red.
-    pub(super) async fn one_sale_behind_a_codes_request(&mut self, rounds: usize) {
-        if self.reads.is_some() || rounds < super::G4_WAIT {
-            return;
-        }
-        for reg in 0..self.lane.registers.len() {
-            if self.person.misled.contains(&reg) {
-                continue;
-            }
-            let Some(request) = self.shut_behind_a_codes_request(reg).await else {
-                continue;
-            };
-            let made = self.codes.cure_sales.entry(reg).or_default();
-            let counter = match made.as_slice() {
-                [] => "CODES-3: first cure sale in the settle",
-                // The sale was the latest check when it was made, so a request that stands now and
-                // that the server counted later was taken after it.
-                [first]
-                    if first.sale_was_the_latest
-                        && request.hash != first.behind.hash
-                        && request.number > first.behind.number =>
-                {
-                    "CODES-3: second cure sale in the settle"
-                }
-                made => {
-                    let made = format!("{made:?}");
-                    self.fail(
-                        "P9 (every stop that needs a person has a remedy that works)",
-                        format!(
-                            "CODES-3 on r{reg} again behind {request:?}, the sales made: {made}"
-                        ),
-                    );
-                }
-            };
-            self.findings.insert("CODES-3");
-            self.person.count(counter);
-            self.note(format!("CODES-3 on r{reg}: one sale, behind {request:?}"));
-            let gaps_before = self.all_gaps().await;
-            self.request(reg, "SELL", gateway::CASH_SALE).await;
-            let idx = self.w.reqs.len() - 1;
-            let sale_was_the_latest = {
-                let peer = self.lane.link.peer(&self.lane.registers[reg].fn_id);
-                let newest = peer.wire_issues().pop().and_then(|w| w.document_id);
-                self.request_standing(reg).is_none()
-                    && matches!(&self.w.reqs[idx].ans, Ans::Done { doc, .. } if Some(doc) == newest.as_ref())
-            };
-            (self.codes.cure_sales.entry(reg).or_default()).push(CureSale {
-                behind: request,
-                sale_was_the_latest,
-            });
-            self.p3_answer_is_the_truth(idx, None).await;
-            self.after_step(&gaps_before).await;
-        }
     }
 
     /// CODES-4 on register `reg` (see [`CODES_FINDINGS`]). What the server took and what its latest
@@ -736,7 +557,7 @@ impl Case {
 
     /// The document was sent again less than the resend's gap ago: the product refuses "not
     /// accepted" until the gap is over (`operator_completion`, `ResendInFlight`).
-    async fn a_resend_may_be_on_its_way(&self, document_id: &str) -> bool {
+    pub(super) async fn a_resend_may_be_on_its_way(&self, document_id: &str) -> bool {
         let (sends, age): (i64, Option<i64>) = sqlx::query_as(
             "SELECT COUNT(*), CAST(MIN((julianday('now') \
                       - julianday(COALESCE(wire_call_started_at, started_at))) * 86400) AS INTEGER) \
@@ -747,87 +568,6 @@ impl Case {
         .await
         .unwrap();
         sends >= 2 && age.is_some_and(|a| a < HELD_RESEND_MIN_GAP_SECS)
-    }
-
-    /// The gateway stored an untruthful "deliver the rest" over `document_id`: REST-1's register.
-    /// `window`: the press's audit rows.
-    pub(super) async fn overruled(&mut self, reg: usize, document_id: &str, window: (i64, i64)) {
-        let fn_id = self.lane.registers[reg].fn_id.clone();
-        let row: Option<String> = sqlx::query_scalar(
-            "SELECT event_payload_json FROM audit_log WHERE audit_id > ? AND audit_id <= ? \
-               AND event_type = 'OPERATOR_COMPLETION' ORDER BY audit_id DESC LIMIT 1",
-        )
-        .bind(window.0)
-        .bind(window.1)
-        .fetch_optional(self.lane.db())
-        .await
-        .unwrap();
-        let p: serde_json::Value = row
-            .and_then(|r| serde_json::from_str(&r).ok())
-            .unwrap_or_default();
-        let kept_tail = (p["kept_tail"].as_array().into_iter().flatten())
-            .filter_map(|d| d["doc"].as_str().map(String::from))
-            .collect();
-        let hash = gateway::ledger(self.lane.db(), &fn_id)
-            .await
-            .into_iter()
-            .find(|d| d.document_id == document_id)
-            .and_then(|d| d.hash)
-            .map(|h| h.iter().map(|b| format!("{b:02x}")).collect::<String>())
-            .unwrap_or_default();
-        self.codes.overruled.push(Overruled {
-            fn_id,
-            document_id: document_id.to_string(),
-            hash,
-            kept_tail,
-            seen: false,
-        });
-    }
-
-    /// `violations` less what REST-1 admits (see [`CODES_FINDINGS`]): for each such ruling ONE
-    /// broken link, of a document of its kept tail, to the document it ruled out, which the server
-    /// holds.
-    pub(super) async fn less_the_overruled(
-        &mut self,
-        violations: Vec<Violation>,
-    ) -> Vec<Violation> {
-        let mut used = HashSet::new();
-        let mut left = Vec::new();
-        for v in violations {
-            let Violation::ChainBreak {
-                fiscal_number,
-                lnd,
-                found_hex,
-                ..
-            } = &v
-            else {
-                left.push(v);
-                continue;
-            };
-            let broken = gateway::ledger(self.lane.db(), fiscal_number)
-                .await
-                .into_iter()
-                .find(|d| d.lnd == *lnd)
-                .map(|d| d.document_id)
-                .unwrap_or_default();
-            let ruling = self.codes.overruled.iter().position(|o| {
-                &o.fn_id == fiscal_number
-                    && &o.hash == found_hex
-                    && o.kept_tail.contains(&broken)
-                    && (self.lane.link.peer(fiscal_number).wire_issues().iter())
-                        .any(|w| w.document_id.as_ref() == Some(&o.document_id))
-            });
-            match ruling {
-                Some(i) if used.insert(i) => {
-                    self.findings.insert("REST-1");
-                    if !std::mem::replace(&mut self.codes.overruled[i].seen, true) {
-                        self.person.count("REST-1: one broken link admitted");
-                    }
-                }
-                _ => left.push(v),
-            }
-        }
-        left
     }
 
     /// P4's documented refusals of a pool too short for the receipt: the three codes, each only

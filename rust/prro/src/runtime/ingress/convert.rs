@@ -45,17 +45,22 @@ use super::dto::{
     DiscountDirection, FiscalLine, PaymentKind,
 };
 use crate::db::models::enums::DocType;
-use crate::db::models::ids::ShiftId;
+use crate::db::models::ids::{DriverId, ShiftId};
 use crate::db::repositories::{
     excise_sale_settings, fiscal_documents, ingress_inbox, node_state, payment_methods,
     signing_config_snapshots, tax_groups,
 };
 use crate::db::types::DbShiftId;
-use crate::services::write_path::tax_summary::{Levy, ResolvedTaxGroup, TaxResolutionSnapshot};
+use crate::runtime::tax_snapshot::driver_mapping_of;
+use crate::services::write_path::tax_summary::{
+    register_tax_group, DriverNumberMapping, Levy, ResolvedTaxGroup, TaxResolutionSnapshot,
+};
+use crate::xml::cp1251::{document_text, TextFault, TextKind};
 use crate::xml::{calc_tax, CalcTaxError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use thiserror::Error;
 
@@ -107,6 +112,13 @@ pub enum ConvertError {
     #[error("товар {item_name:?}: код товару — {reason}")]
     ArticleCodeInvalid { item_name: String, reason: String },
 
+    /// A text of the request, or the name of the register's payment form it names, that may not go
+    /// into a document ([`document_text`]; operator decision 2026-12-16: a character outside
+    /// windows-1251 is refused in plain words, not an internal error). Fail-closed pre-inbox:
+    /// nothing is minted.
+    #[error("{field} — {fault}")]
+    DocumentTextInvalid { field: String, fault: TextFault },
+
     /// A SELL/RETURN with no goods — a fiscal receipt must have ≥1 item.
     #[error("SELL/RETURN with empty goods — a fiscal receipt must carry at least one item")]
     EmptyGoods,
@@ -157,11 +169,12 @@ pub enum ConvertError {
     )]
     TaxGroupNotAllowed {
         item_name: String,
-        tax_group: u8,
+        /// The register's group, not the cash program's number of it.
+        tax_group: i64,
         letter: String,
     },
 
-    /// The register's tax table could not be read for the forbidden-group check.
+    /// The register's tax table (or the listener's mapping to it) could not be read.
     #[error("tax table read failed: {0}")]
     TaxTableRead(String),
 
@@ -174,7 +187,7 @@ pub enum ConvertError {
     )]
     ExciseSaleNotAllowed {
         item_name: String,
-        tax_group: u8,
+        tax_group: i64,
         letter: String,
     },
 
@@ -186,7 +199,7 @@ pub enum ConvertError {
     )]
     ExciseUktzedRequired {
         item_name: String,
-        tax_group: u8,
+        tax_group: i64,
         letter: String,
     },
 
@@ -308,7 +321,8 @@ pub enum ConvertError {
     ReturnCheckNumberNotSupported,
 
     /// A RETURN's `return_check_number` is not something a fiscal number can be: blank,
-    /// longer than 64 characters, or carrying whitespace / control characters.
+    /// longer than 64 characters, or carrying whitespace / control characters / a character
+    /// outside windows-1251.
     #[error("return_check_number is not a fiscal number: {reason}")]
     ReturnCheckNumberInvalid { reason: &'static str },
 
@@ -1257,16 +1271,93 @@ fn article_code_text(item_name: &str, code: &str) -> Result<String, ConvertError
             "{chars} знаків, найбільше — {MAX_ARTICLE_CODE_CHARS}"
         )));
     }
-    if let Some(c) = code.chars().find(|c| c.is_control()) {
-        return Err(invalid(format!("керівний символ U+{:04X}", u32::from(c))));
+    document_text(TextKind::Identifier, code)
+        .map(Cow::into_owned)
+        .map_err(|fault| invalid(fault.to_string()))
+}
+
+/// What `text` goes into the document of `cmd` as ([`document_text`]), or its refusal, naming the
+/// `field`. A request recorded under this key by a gateway that took the text as given is compared
+/// with it as given ([`refuse_unless_recorded`]'s rule): its repeat is that request, not a
+/// conflict. An accepted text that nothing changes costs no read.
+async fn written_text(
+    cmd: &CanonicalCommand,
+    fiscal_number: &str,
+    main_pool: &SqlitePool,
+    kind: TextKind,
+    field: impl FnOnce() -> String,
+    text: &str,
+) -> Result<String, ConvertError> {
+    match document_text(kind, text) {
+        Ok(Cow::Borrowed(same)) => Ok(same.to_string()),
+        Ok(Cow::Owned(written)) => {
+            let recorded =
+                ingress_inbox::find_by_key(main_pool, fiscal_number, &cmd.idempotency_key)
+                    .await
+                    .map_err(ConvertError::LedgerRead)?;
+            // The text as a value of the recorded payload.
+            let given = serde_json::Value::from(text).to_string();
+            let taken_as_given = recorded.is_some_and(|row| row.payload_json.contains(&given));
+            Ok(if taken_as_given {
+                text.to_string()
+            } else {
+                written
+            })
+        }
+        Err(fault) => {
+            let refusal = ConvertError::DocumentTextInvalid {
+                field: field(),
+                fault,
+            };
+            refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
+            Ok(text.to_string())
+        }
     }
-    if let Some(c) = crate::xml::cp1251::first_unmappable(code) {
-        return Err(invalid(format!(
-            "символу {c:?} (U+{:04X}) немає в windows-1251",
-            u32::from(c)
-        )));
+}
+
+/// `cmd` with its texts as they go into its document ([`written_text`]): every line's name, barcode
+/// and УКТ ЗЕД code, every bank slip's requisites; the first that may not refuses the request. The
+/// product code ([`article_code_text`]), the return's reference ([`valid_return_reference`]) and the
+/// excise stamps ([`excise_stamp_is_well_formed`]) have refusals of their own; the payment form's
+/// name is the register's ([`payment_form_for`]).
+async fn with_written_texts(
+    cmd: &CanonicalCommand,
+    fiscal_number: &str,
+    main_pool: &SqlitePool,
+) -> Result<CanonicalCommand, ConvertError> {
+    use TextKind::{Free, Identifier};
+    let mut out = cmd.clone();
+    for line in &mut out.payload.goods {
+        let field = || format!("товар {:?}: назва (name)", line.name);
+        let name = written_text(cmd, fiscal_number, main_pool, Free, field, &line.name).await?;
+        line.name = name;
+        for (what, code) in [
+            ("штрихкод (barcode)", &line.barcode),
+            ("код УКТ ЗЕД (uktzed)", &line.uktzed),
+        ] {
+            let field = || format!("товар {:?}: {what}", line.name);
+            let code = code.as_deref().unwrap_or_default();
+            // An identifier goes in as given or not at all.
+            written_text(cmd, fiscal_number, main_pool, Identifier, field, code).await?;
+        }
     }
-    Ok(code.to_string())
+    let slips = (out.payload.payments.iter_mut()).filter_map(|p| p.acquirer_slip.as_mut());
+    for slip in slips {
+        for (name, kind, text) in [
+            ("merchant_id", Identifier, &mut slip.merchant_id),
+            ("terminal_id", Identifier, &mut slip.terminal_id),
+            ("operation_type", Free, &mut slip.operation_type),
+            ("pan", Identifier, &mut slip.pan),
+            ("approval_code", Identifier, &mut slip.approval_code),
+            ("payment_system", Free, &mut slip.payment_system),
+            ("transaction_code", Identifier, &mut slip.transaction_code),
+        ] {
+            let field = || format!("реквізит термінала acquirer_slip.{name}");
+            let written = written_text(cmd, fiscal_number, main_pool, kind, field, text).await?;
+            *text = written;
+        }
+    }
+    Ok(out)
 }
 
 fn convert_item(line: &FiscalLine, dual_tax_active: bool) -> Result<CheckItemOut, ConvertError> {
@@ -1647,42 +1738,81 @@ pub fn cash_rounding_off_table(payload_json: &str) -> Option<serde_json::Value> 
 const FORBIDDEN_TAX_LETTERS: &[&str] = &["ДБ"];
 
 /// Refuse a receipt any of whose lines is taxed by a forbidden group
-/// ([`FORBIDDEN_TAX_LETTERS`]).  The group is looked up in the register's own tax table
-/// by the number the line carries, so a register that keeps `ДБ` under another number is
+/// ([`FORBIDDEN_TAX_LETTERS`]).  The group is the register's group of the line
+/// ([`LineTaxGroups::of`]), so a register that keeps `ДБ` under another number is
 /// covered and a number that means something else there is not.  A group the table does
 /// not know is not this guard's business (the signer reports it).  A request already recorded
-/// is not judged again ([`refuse_unless_recorded`]).  Pool reads only, before anything is minted.
+/// is not judged again ([`refuse_unless_recorded`]).  Before anything is minted.
 async fn refuse_forbidden_tax_groups(
     cmd: &CanonicalCommand,
+    groups: &LineTaxGroups,
     fiscal_number: &str,
     main_pool: &SqlitePool,
-    secure_pool: &SqlitePool,
 ) -> Result<(), ConvertError> {
-    let mut letters: BTreeMap<u8, Option<String>> = BTreeMap::new();
     for line in &cmd.payload.goods {
-        for tax_group in [line.tax_group_1, line.tax_group_2] {
-            if tax_group == 0 {
-                continue;
-            }
-            if let std::collections::btree_map::Entry::Vacant(slot) = letters.entry(tax_group) {
-                let row = tax_groups::find(secure_pool, fiscal_number, i64::from(tax_group))
-                    .await
-                    .map_err(|e| ConvertError::TaxTableRead(e.to_string()))?;
-                slot.insert(row.map(|group| group.letter));
-            }
-            if let Some(Some(letter)) = letters.get(&tax_group) {
-                if FORBIDDEN_TAX_LETTERS.contains(&letter.trim()) {
-                    let refusal = ConvertError::TaxGroupNotAllowed {
-                        item_name: line.name.clone(),
-                        tax_group,
-                        letter: letter.trim().to_string(),
-                    };
-                    return refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await;
-                }
+        for group in groups.of(line) {
+            let letter = group.letter.trim();
+            if FORBIDDEN_TAX_LETTERS.contains(&letter) {
+                let refusal = ConvertError::TaxGroupNotAllowed {
+                    item_name: line.name.clone(),
+                    tax_group: group.tx_num,
+                    letter: letter.to_string(),
+                };
+                return refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await;
             }
         }
     }
     Ok(())
+}
+
+/// The register's tax table and its listener's mapping of the cash program's numbers — what the
+/// ingress judges a line's tax group by.
+struct LineTaxGroups {
+    /// Every group of the table, deactivated ones too.
+    table: Vec<tax_groups::TaxGroup>,
+    mapping: Vec<DriverNumberMapping>,
+}
+
+impl LineTaxGroups {
+    /// Pool reads only. `driver_id` — the listener's; `None` — nothing is mapped.
+    async fn load(
+        driver_id: Option<&DriverId>,
+        fiscal_number: &str,
+        secure_pool: &SqlitePool,
+    ) -> Result<Self, ConvertError> {
+        let mapping = match driver_id {
+            Some(driver) => driver_mapping_of(secure_pool, driver.as_str())
+                .await
+                .map_err(|e| ConvertError::TaxTableRead(e.to_string()))?,
+            None => Vec::new(),
+        };
+        let table = tax_groups::list_for_fn(secure_pool, fiscal_number)
+            .await
+            .map_err(|e| ConvertError::TaxTableRead(e.to_string()))?;
+        Ok(Self { table, mapping })
+    }
+
+    /// The register's groups `line` is taxed by, its first number's and then its second's: each
+    /// number read the way the signer reads it ([`register_tax_group`]). The second is absent at 0
+    /// (without dual-tax mode a second group is refused later anyway); a number the mapping or the
+    /// table does not know names no group.
+    fn of(&self, line: &FiscalLine) -> impl Iterator<Item = &tax_groups::TaxGroup> {
+        let second = Some(line.tax_group_2).filter(|number| *number != 0);
+        [Some(line.tax_group_1), second]
+            .into_iter()
+            .flatten()
+            .filter_map(|number| {
+                let group = register_tax_group(&self.mapping, i64::from(number))?;
+                self.table.iter().find(|row| row.tx_num == group)
+            })
+    }
+
+    /// The first excise group `line` is taxed by ([`Levy::of_table_rate`]: a non-zero rate other
+    /// than the 7.5 % pension-fund charge — the rule that names the printed row `АКЦ.ПОД.`).
+    fn excise_of(&self, line: &FiscalLine) -> Option<&tax_groups::TaxGroup> {
+        self.of(line)
+            .find(|group| Levy::of_table_rate(group.dtpr) == Some(Levy::Excise))
+    }
 }
 
 /// A line's УКТ ЗЕД code is there: given, and not blank. The ingress puts no shape on the code
@@ -1699,12 +1829,9 @@ fn has_uktzed(line: &FiscalLine) -> bool {
 /// goods, at least 85 minimum wages (art. 73 part 2 point 23; art. 34 — the licensees' register
 /// lists the registers' fiscal numbers).
 ///
-/// A line is EXCISABLE when a group it carries (`tax_group_1`, or `tax_group_2` — checked like
-/// the forbidden-group guard does; without dual-tax mode a second group is refused later anyway)
-/// is, in the register's own tax table, a group whose levy is an excise ([`Levy::of_table_rate`]:
-/// a non-zero rate other than the 7.5 % pension-fund charge — the rule that names the printed
-/// row `АКЦ.ПОД.`). A group the table does not know is not this guard's business. Then, in this
-/// order:
+/// A line is EXCISABLE when the register taxes it by an excise group
+/// ([`LineTaxGroups::excise_of`]). A group the table does not know is not this guard's business.
+/// Then, in this order:
 /// 1. a SALE needs the register's "sale of excisable goods is allowed" setting
 ///    ([`excise_sale_settings`]; no row = not allowed) → [`ConvertError::ExciseSaleNotAllowed`]
 ///    naming the first excisable line. A RETURN does not: the fine is for selling;
@@ -1720,11 +1847,11 @@ fn has_uktzed(line: &FiscalLine) -> bool {
 /// transaction.
 async fn refuse_excise(
     cmd: &CanonicalCommand,
+    groups: &LineTaxGroups,
     fiscal_number: &str,
     main_pool: &SqlitePool,
-    secure_pool: &SqlitePool,
 ) -> Result<(), ConvertError> {
-    match excise_refusal(cmd, fiscal_number, main_pool, secure_pool).await? {
+    match excise_refusal(cmd, groups, fiscal_number, main_pool).await? {
         Some(refusal) => refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await,
         None => Ok(()),
     }
@@ -1733,36 +1860,20 @@ async fn refuse_excise(
 /// The refusal [`refuse_excise`] gives a receipt, before the inbox is asked about it.
 async fn excise_refusal(
     cmd: &CanonicalCommand,
+    groups: &LineTaxGroups,
     fiscal_number: &str,
     main_pool: &SqlitePool,
-    secure_pool: &SqlitePool,
 ) -> Result<Option<ConvertError>, ConvertError> {
-    // Per group number: `(letter, is an excise group)`; `None` — not in the table.
-    let mut groups: BTreeMap<u8, Option<(String, bool)>> = BTreeMap::new();
-    // Each excisable line, with the first excise group it carries.
-    let mut excisable: Vec<(&FiscalLine, u8, String)> = Vec::new();
-    for line in &cmd.payload.goods {
-        for tax_group in [line.tax_group_1, line.tax_group_2] {
-            if tax_group == 0 {
-                continue;
-            }
-            if let std::collections::btree_map::Entry::Vacant(slot) = groups.entry(tax_group) {
-                let row = tax_groups::find(secure_pool, fiscal_number, i64::from(tax_group))
-                    .await
-                    .map_err(|e| ConvertError::TaxTableRead(e.to_string()))?;
-                slot.insert(row.map(|group| {
-                    (
-                        group.letter.trim().to_string(),
-                        Levy::of_table_rate(group.dtpr) == Some(Levy::Excise),
-                    )
-                }));
-            }
-            if let Some(Some((letter, true))) = groups.get(&tax_group) {
-                excisable.push((line, tax_group, letter.clone()));
-                break;
-            }
-        }
-    }
+    // Each excisable line, with the first excise group it is in.
+    let excisable: Vec<(&FiscalLine, i64, String)> = cmd
+        .payload
+        .goods
+        .iter()
+        .filter_map(|line| {
+            let group = groups.excise_of(line)?;
+            Some((line, group.tx_num, group.letter.trim().to_string()))
+        })
+        .collect();
     let has_stamps = cmd
         .payload
         .goods
@@ -2031,13 +2142,13 @@ pub fn may_warn_excise(cmd: &CanonicalCommand) -> bool {
 }
 
 /// The excise warnings of a SALE ([`excise_warnings`]) with what they need read from the
-/// register: whether each line is in an excise group — the rule of [`refuse_excise`]: a group it
-/// carries (`tax_group_1` or `tax_group_2`) whose levy in the register's own tax table is an
-/// excise ([`Levy::of_table_rate`]) — and the register's two excise settings
-/// ([`excise_sale_settings`]; no row = the defaults). Empty, with nothing read, for a command
-/// [`may_warn_excise`] rules out. Pool reads only — no write, no transaction.
+/// register: whether each line is in an excise group — the rule of [`refuse_excise`]
+/// ([`LineTaxGroups::excise_of`], `driver_id` — the listener's) — and the register's two excise
+/// settings ([`excise_sale_settings`]; no row = the defaults). Empty, with nothing read, for a
+/// command [`may_warn_excise`] rules out. Pool reads only — no write, no transaction.
 pub async fn excise_warnings_of(
     cmd: &CanonicalCommand,
+    driver_id: &DriverId,
     fiscal_number: &str,
     main_pool: &SqlitePool,
     secure_pool: &SqlitePool,
@@ -2045,31 +2156,13 @@ pub async fn excise_warnings_of(
     if !may_warn_excise(cmd) {
         return Ok(Vec::new());
     }
-    // Per group number: is it an excise group (`false` — not in the table, or no excise).
-    let mut excise_groups: BTreeMap<u8, bool> = BTreeMap::new();
-    let mut on_excise_group = Vec::with_capacity(cmd.payload.goods.len());
-    for line in &cmd.payload.goods {
-        let mut in_excise_group = false;
-        for tax_group in [line.tax_group_1, line.tax_group_2] {
-            if tax_group == 0 {
-                continue;
-            }
-            if let std::collections::btree_map::Entry::Vacant(slot) = excise_groups.entry(tax_group)
-            {
-                let row = tax_groups::find(secure_pool, fiscal_number, i64::from(tax_group))
-                    .await
-                    .map_err(|e| ConvertError::TaxTableRead(e.to_string()))?;
-                slot.insert(
-                    row.is_some_and(|group| Levy::of_table_rate(group.dtpr) == Some(Levy::Excise)),
-                );
-            }
-            if excise_groups.get(&tax_group) == Some(&true) {
-                in_excise_group = true;
-                break;
-            }
-        }
-        on_excise_group.push(in_excise_group);
-    }
+    let groups = LineTaxGroups::load(Some(driver_id), fiscal_number, secure_pool).await?;
+    let on_excise_group: Vec<bool> = cmd
+        .payload
+        .goods
+        .iter()
+        .map(|line| groups.excise_of(line).is_some())
+        .collect();
     let settings = excise_sale_settings::get(main_pool, fiscal_number)
         .await
         .map_err(|e| ConvertError::ExciseCheckRead(e.to_string()))?;
@@ -2082,9 +2175,9 @@ pub async fn excise_warnings_of(
 
 /// The fiscal number of the receipt a RETURN refers to, as it goes to DPS in
 /// `Check.id_cancel`: taken as given (DPS decides whether such a receipt exists), but it
-/// must look like an identifier — non-blank, at most 64 characters, no whitespace or
-/// control characters.  DPS issues decimal numbers in production and URL-safe tokens on
-/// the test server; nothing narrower than this is assumed.
+/// must look like an identifier — non-blank, at most 64 characters, no whitespace, nothing
+/// that may not go into a document ([`document_text`]).  DPS issues decimal numbers in production
+/// and URL-safe tokens on the test server; nothing narrower than this is assumed.
 fn valid_return_reference(reference: &str) -> Result<String, ConvertError> {
     let invalid = |reason| ConvertError::ReturnCheckNumberInvalid { reason };
     if reference.is_empty() {
@@ -2093,11 +2186,12 @@ fn valid_return_reference(reference: &str) -> Result<String, ConvertError> {
     if reference.chars().count() > 64 {
         return Err(invalid("longer than 64 characters"));
     }
-    if reference
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control())
-    {
+    let fault = document_text(TextKind::Identifier, reference).err();
+    if reference.contains(char::is_whitespace) || matches!(fault, Some(TextFault::Control(_))) {
         return Err(invalid("whitespace or control characters"));
+    }
+    if fault.is_some() {
+        return Err(invalid("a character outside windows-1251"));
     }
     Ok(reference.to_string())
 }
@@ -2140,13 +2234,23 @@ fn payment_form(p: &CanonicalPayment) -> Result<(i64, Option<bool>), ConvertErro
 /// the legs stays far inside `i64`.  Above it → `ValueOverflow` (`VALUE_OVERFLOW`, 422).
 const MAX_PAYMENT_LEG_KOP: u64 = 9_999_999_999;
 
-async fn convert_payment(
+/// May this payment be made with the register's payment form it names? THE answer for every command
+/// that takes a payment — a sale's and a return's legs ([`convert_payment`]) and the cash advance's
+/// card leg: the amount is within [`MAX_PAYMENT_LEG_KOP`], the register has the form and it is
+/// active, its class is the one the payment's type means, and a bank terminal's slip is only on a
+/// non-cash form and names that form, the form's name may go into a document.
+/// `Ok` — the form's row, its name as it goes there ([`written_text`]); whether it is cash is
+/// `row.iscash`.
+///
+/// What depends on the register's settings (active, the name, the class under a slip) judges a NEW
+/// request only ([`refuse_unless_recorded`]).
+async fn payment_form_for(
     p: &CanonicalPayment,
     cmd: &CanonicalCommand,
     fiscal_number: &str,
     main_pool: &SqlitePool,
     secure_pool: &SqlitePool,
-) -> Result<CheckPaymentOut, ConvertError> {
+) -> Result<payment_methods::PaymentMethod, ConvertError> {
     if p.amount_kopecks > MAX_PAYMENT_LEG_KOP {
         return Err(ConvertError::ValueOverflow {
             value: p.amount_kopecks,
@@ -2154,7 +2258,7 @@ async fn convert_payment(
         });
     }
     let (pay_index, must_be_cash) = payment_form(p)?;
-    let row = payment_methods::find(secure_pool, fiscal_number, pay_index)
+    let mut row = payment_methods::find(secure_pool, fiscal_number, pay_index)
         .await?
         .ok_or_else(|| ConvertError::MissingPaymentMethod {
             fiscal_number: fiscal_number.to_string(),
@@ -2167,6 +2271,18 @@ async fn convert_payment(
         };
         refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
     }
+    // A name stored before its setter judged it.
+    let field = || format!("форма оплати {pay_index} {:?}: назва", row.name);
+    let name = written_text(
+        cmd,
+        fiscal_number,
+        main_pool,
+        TextKind::Free,
+        field,
+        &row.name,
+    )
+    .await?;
+    row.name = name;
     if let Some(kind_is_cash) = must_be_cash {
         if row.iscash != kind_is_cash {
             return Err(ConvertError::PaymentSlotKindMismatch {
@@ -2178,6 +2294,34 @@ async fn convert_payment(
         }
     }
     // From here on the FORM's own class decides — a payment named by number has no other.
+    if let Some(slip) = &p.acquirer_slip {
+        if row.iscash {
+            // The form's class is a setting (forms from 5 on can change theirs).
+            let refusal = ConvertError::AcquirerSlipOnCashPayment {
+                fiscal_number: fiscal_number.to_string(),
+                pay_index,
+            };
+            refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
+        }
+        if i64::from(slip.payment_form_index) != pay_index {
+            return Err(ConvertError::AcquirerSlipFormMismatch {
+                fiscal_number: fiscal_number.to_string(),
+                pay_index,
+                slip_payment_form_index: slip.payment_form_index,
+            });
+        }
+    }
+    Ok(row)
+}
+
+async fn convert_payment(
+    p: &CanonicalPayment,
+    cmd: &CanonicalCommand,
+    fiscal_number: &str,
+    main_pool: &SqlitePool,
+    secure_pool: &SqlitePool,
+) -> Result<CheckPaymentOut, ConvertError> {
+    let row = payment_form_for(p, cmd, fiscal_number, main_pool, secure_pool).await?;
     let kind_is_cash = row.iscash;
     let mut out = CheckPaymentOut {
         name: row.name,
@@ -2209,21 +2353,6 @@ async fn convert_payment(
     // The two `*_signature_placeholder` flags are print-slip layout hints
     // with no place in a fiscal document — not carried, as on the EPZ path.
     if let Some(slip) = &p.acquirer_slip {
-        if kind_is_cash {
-            // The form's class is a setting (forms from 5 on can change theirs).
-            let refusal = ConvertError::AcquirerSlipOnCashPayment {
-                fiscal_number: fiscal_number.to_string(),
-                pay_index,
-            };
-            refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
-        }
-        if i64::from(slip.payment_form_index) != pay_index {
-            return Err(ConvertError::AcquirerSlipFormMismatch {
-                fiscal_number: fiscal_number.to_string(),
-                pay_index,
-                slip_payment_form_index: slip.payment_form_index,
-            });
-        }
         let present = |value: &str| (!value.is_empty()).then(|| value.to_string());
         out.pa = present(&slip.merchant_id);
         out.pb = present(&slip.terminal_id);
@@ -2252,11 +2381,35 @@ fn finalize<T: Serialize>(out: &T) -> Result<ConvertedPayload, ConvertError> {
 /// Convert a wire [`CanonicalCommand`] into the signer-ready payload +
 /// recomputed canonical hash.  `secure_pool` holds `payment_methods`
 /// (SELL/RETURN payment names); `main_pool` holds the ledger +
-/// `node_state` for the `ZReport`/`ShiftClose` shift aggregation.
+/// `node_state` for the `ZReport`/`ShiftClose` shift aggregation;
+/// `driver_id` is the listener's — its mapping says which of the register's
+/// tax groups a line is in.
 /// All DB access is read-only and outside any write transaction
 /// (invariant #1).
+pub async fn convert_for_listener(
+    cmd: &CanonicalCommand,
+    driver_id: &DriverId,
+    fiscal_number: &str,
+    main_pool: &SqlitePool,
+    secure_pool: &SqlitePool,
+) -> Result<ConvertedPayload, ConvertError> {
+    convert(cmd, Some(driver_id), fiscal_number, main_pool, secure_pool).await
+}
+
+/// [`convert_for_listener`] of a listener that maps no tax groups — for tests.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn convert_to_signer_payload(
     cmd: &CanonicalCommand,
+    fiscal_number: &str,
+    main_pool: &SqlitePool,
+    secure_pool: &SqlitePool,
+) -> Result<ConvertedPayload, ConvertError> {
+    convert(cmd, None, fiscal_number, main_pool, secure_pool).await
+}
+
+async fn convert(
+    cmd: &CanonicalCommand,
+    driver_id: Option<&DriverId>,
     fiscal_number: &str,
     main_pool: &SqlitePool,
     secure_pool: &SqlitePool,
@@ -2310,12 +2463,14 @@ pub async fn convert_to_signer_payload(
             if cmd.payload.goods.is_empty() {
                 return Err(ConvertError::EmptyGoods);
             }
+            let cmd = &with_written_texts(cmd, fiscal_number, main_pool).await?;
             // `payload.direction` is intentionally NOT emitted — Sell vs
             // Return is carried by `command_type` (→ `WireArtifactKind`),
             // so the inner CheckJson is direction-agnostic (no data lost).
             let dual_tax_active = cmd.payload.dual_tax_mode.is_some();
-            refuse_forbidden_tax_groups(cmd, fiscal_number, main_pool, secure_pool).await?;
-            refuse_excise(cmd, fiscal_number, main_pool, secure_pool).await?;
+            let groups = LineTaxGroups::load(driver_id, fiscal_number, secure_pool).await?;
+            refuse_forbidden_tax_groups(cmd, &groups, fiscal_number, main_pool).await?;
+            refuse_excise(cmd, &groups, fiscal_number, main_pool).await?;
             let items = cmd
                 .payload
                 .goods
@@ -2639,14 +2794,20 @@ pub async fn convert_to_signer_payload(
                     count: cmd.payload.payments.len(),
                 });
             }
-            let leg = slip_legs[0];
-            let slip = leg.acquirer_slip.as_ref().expect("filtered to Some above");
+            let slip = (slip_legs[0].acquirer_slip.as_ref()).expect("filtered to Some above");
             // paymentid ≥ 2 (card form only; errCode-94 analog).
             if slip.payment_form_index < 2 {
                 return Err(ConvertError::EpzPaymentIdTooLow {
                     payment_form_index: slip.payment_form_index,
                 });
             }
+            let cmd = &with_written_texts(cmd, fiscal_number, main_pool).await?;
+            let leg = &cmd.payload.payments[0];
+            let slip = leg.acquirer_slip.as_ref().expect("the one leg, as above");
+            // The register's form by which the card is charged: what a sale's payment by it is
+            // asked. Its name goes into the document (INV-6: the full card requisites, not a
+            // summary).
+            let pm = payment_form_for(leg, cmd, fiscal_number, main_pool, secure_pool).await?;
             let sum_kop = to_i64(leg.amount_kopecks, "epz.amount_kopecks")?;
 
             // ── INV-21 guard-3c — EPZ over cash-on-hand is refused ──
@@ -2666,16 +2827,6 @@ pub async fn convert_to_signer_payload(
                     refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
                 }
             }
-
-            // Resolve the card payment-form display name from `payment_methods`
-            // (INV-6: carry the full card requisites, not a summary).
-            let pay_index = slip.payment_form_index as i64;
-            let pm = payment_methods::find(secure_pool, fiscal_number, pay_index)
-                .await?
-                .ok_or_else(|| ConvertError::MissingPaymentMethod {
-                    fiscal_number: fiscal_number.to_string(),
-                    pay_index,
-                })?;
 
             #[derive(serde::Serialize)]
             struct EpzOut {
@@ -2705,7 +2856,7 @@ pub async fn convert_to_signer_payload(
                 name:
                     "ОПЕРАЦІЯ З ВИДАЧІ ГОТІВКОВИХ КОШТІВ ДЕРЖАТЕЛЮ ЕЛЕКТРОННОГО ПЛАТІЖНОГО ЗАСОБУ"
                         .to_string(),
-                paymentid: pay_index,
+                paymentid: pm.pay_index,
                 pay_name: pm.name,
                 // WebCheck EPZ `<L>`/`<M>` slip attrs (ClassFiscal.cs:1395-1396):
                 //   PA=acquirer, PB=terminal, PC=op-type, PD=masked PAN,

@@ -1009,8 +1009,135 @@ async fn p8_a_seed_that_is_not_the_chain_tip_is_not_released() {
 #[tokio::test]
 async fn p9_a_tax_service_whose_latest_check_is_not_ours_is_not_released() {
     let stub = tax_service("SFN-1");
-    stub.push_last(Ok(ack("FOREIGN-ID", b"not a CMS".to_vec())));
+    stub.push_last(Ok(ack(
+        "FOREIGN-ID",
+        attached_cms(b"<RQ V=\"1\">SOMEONE ELSE'S CHECK</RQ>"),
+    )));
     assert_refused(false, "", stub, "SHIFT_RELEASE_TIP_DIVERGED").await;
+}
+
+/// A check that cannot be opened, under an id we do not know: the tax service was not understood —
+/// "could not be checked now", not a divergence.
+#[tokio::test]
+async fn p9_an_unopenable_latest_check_under_an_unknown_id_is_not_a_divergence() {
+    let stub = tax_service("SFN-1");
+    stub.push_last(Ok(ack("FOREIGN-ID", b"not a CMS".to_vec())));
+    assert_refused(false, "", stub, "SHIFT_RELEASE_TAX_SERVICE_UNAVAILABLE").await;
+}
+
+/// "No document of this register", in both shapes, though the tax service numbered the shift's own
+/// documents: the answer is behind — "could not be checked now", not a divergence.
+#[tokio::test]
+async fn p9_an_empty_answer_is_not_a_divergence_in_either_shape() {
+    for answer in [Ok(ack("", vec![])), Err(DpsError::NotFound)] {
+        let stub = tax_service("SFN-1");
+        stub.push_last(answer);
+        assert_refused(false, "", stub, "SHIFT_RELEASE_TAX_SERVICE_UNAVAILABLE").await;
+    }
+}
+
+/// The tax service holds the very document the operator ruled "not accepted": the release is
+/// refused, and the row says what the check is.
+#[tokio::test]
+async fn p9_a_ruled_out_document_the_tax_service_holds_is_named_in_the_refusal() {
+    let (_dir, app) = ruled_register(false).await;
+    let pool = app.db();
+    set_role(pool, CASHIER, true).await;
+    let ruled_out: Vec<u8> = sqlx::query_scalar(
+        "SELECT df.content FROM document_files df \
+         JOIN fiscal_documents fd ON fd.document_id = df.document_id \
+         WHERE df.kind = 'SIGNED_XML' AND fd.state = 'REQUIRES_MANUAL_RECONCILIATION' \
+           AND fd.chain_superseded_at IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let stub = tax_service("SFN-1");
+    stub.push_last(Ok(ack("THE-NUMBER-IT-GAVE", ruled_out)));
+    let before = snapshot(pool).await;
+
+    let refused = z_by(&app, CASHIER, "idem-z-ruled-out", &stub)
+        .await
+        .expect_err("the release must be refused");
+
+    assert!(refused.contains("SHIFT_RELEASE_TIP_DIVERGED"), "{refused}");
+    assert_eq!(snapshot(pool).await, before, "a refusal changes nothing");
+    assert_eq!(stub.send_calls(), 0, "no Z is sent");
+    let payload: String = sqlx::query_scalar(
+        "SELECT event_payload_json FROM audit_log WHERE event_type = 'SHIFT_RELEASE_REFUSED'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(payload["answer"], "own_ruled_out", "{payload}");
+}
+
+/// A request for offline codes whose answer was lost, built on the delivered tip (written by hand,
+/// as the request writes its loss), and the tax service's latest check IS that request: the release
+/// settles it with the answer it has — our tip moves to the request — and then the check is our
+/// tip: released, and the Z closes the shift.
+#[tokio::test]
+async fn p9_a_lost_code_request_the_tax_service_holds_is_settled_before_the_check_is_judged() {
+    const REQUEST: &[u8] = b"<RQ V=\"1\">T112</RQ>";
+    let (_dir, app) = ruled_register(false).await;
+    let pool = app.db();
+    set_role(pool, CASHIER, true).await;
+    let (tip, tip_lnd): (Vec<u8>, i64) = sqlx::query_as(
+        "SELECT unsigned_xml_sha256, lnd FROM fiscal_documents WHERE server_fiscal_no = 'SFN-1'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let request_hash = Sha256::digest(REQUEST);
+    prro::db::repositories::audit_log::append(
+        pool,
+        "node_state",
+        FN,
+        "OFFLINE_CODES_REQUEST_AMBIGUOUS",
+        prro::db::models::enums::Severity::Warning,
+        None,
+        Some(
+            &serde_json::json!({
+                "request_sha256": hex(&request_hash),
+                "built_on_seed": hex(&tip),
+                "accepted_lnd": tip_lnd,
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    let stub = z_accepting_tax_service();
+    stub.push_last(Ok(ack("T112-ID", attached_cms(REQUEST))));
+
+    let z = z_by(&app, CASHIER, "idem-z-after-codes", &stub).await;
+
+    assert_eq!(z, Ok(DocState::Ack));
+    assert_eq!(node_shift_state(pool).await, "CLOSED");
+    let audit = release_audit(pool).await;
+    assert_eq!(
+        audit["tax_service_tip"]["dps_last_chk_id"], "T112-ID",
+        "{audit}"
+    );
+    let witness: Vec<String> = sqlx::query_scalar(
+        "SELECT source FROM chain_seed_transitions WHERE fiscal_number = ? AND new_seed = ?",
+    )
+    .bind(FN)
+    .bind(&request_hash[..])
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(witness, ["T112_CONFIRMED_LATE"]);
+    // And the Z is chained from the request.
+    let z_previous: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT previous_hash FROM fiscal_documents WHERE server_fiscal_no = 'SFN-Z'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(z_previous.as_deref(), Some(&request_hash[..]));
 }
 
 #[tokio::test]
@@ -1108,10 +1235,10 @@ async fn p10_a_session_the_tax_service_knows_is_not_aborted() {
 // ═══════════════════ the seam's single caller ═══════════════════
 
 /// The seam out of manual reconciliation is reached from TWO places only: the release core
-/// (`shift_release.rs`, which the write path's Z pre-step in `inline.rs` calls) and the boot
-/// recovery of a shift whose online Z / close the tax service definitively refused
-/// (`boot_phase.rs`, operator decision 2026-12-13) — both through the projection pair in
-/// `transition.rs`. The whitelist keeps no edge out.
+/// (`shift_release.rs`, which the write path's Z pre-step in `inline.rs` calls) and the undo of
+/// an online Z / close the tax service definitively refused
+/// (`transition::undo_refused_shift_document`, operator decision 2026-12-13) — both through the
+/// projection pair in `transition.rs`. The whitelist keeps no edge out.
 #[test]
 fn the_release_seam_has_a_single_caller() {
     use std::process::Command;
@@ -1123,11 +1250,7 @@ fn the_release_seam_has_a_single_caller() {
         ),
         (
             "release_shift_from_manual_reconciliation",
-            &[
-                "shift/transition.rs",
-                "reconciliation/shift_release.rs",
-                "reconciliation/boot_phase.rs",
-            ],
+            &["shift/transition.rs", "reconciliation/shift_release.rs"],
         ),
         (
             "release_after_ruling",

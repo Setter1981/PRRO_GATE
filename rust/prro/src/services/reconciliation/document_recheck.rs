@@ -2,8 +2,9 @@
 //! reconciliation (`prro admin recheck-document`, the maintenance page; operator decision
 //! 2026-12-23, bd `PRRO_GATE-r2vs`).
 //!
-//! The document was answered with its fiscal number when it was sent, and then `lastChk` did not
-//! show it: an empty answer, a check that is not ours, "not found". Nothing asks about it again, and
+//! The document was answered with its fiscal number when it was sent, and then `lastChk` named a
+//! check that is not ours (an earlier version sent it there over an empty answer or "not found"
+//! too). Nothing asks about it again, and
 //! while it rests there a receipt of the shift holds the shift's Z. The action asks the SAME
 //! question again, through the SAME probe — it decides nothing itself, and sends nothing:
 //!
@@ -15,7 +16,9 @@
 //! 2. outside any transaction: `online_convergence::converge_document` — the convergence tick's own
 //!    arms. A document of an OFFLINE SESSION is not taken that way: the drain owns it (with the
 //!    return-online probe), under another lock, and it asks while it delivers the session;
-//! 3. the answer, read from the ledger as the probe left it ([`Rechecked`]).
+//! 3. the answer ([`Rechecked`]): what became of the document, from the ledger as the probe left it,
+//!    and for one that still waits — what the tax service said of it, in the one wording
+//!    (`tax_answer::Reading::said`).
 //!
 //! **A document never leaves manual reconciliation without the question being put, or a pass of the
 //! gateway that is going to put it** — so [`check`] refuses where neither is true: a stopped
@@ -35,17 +38,18 @@
 //! once the document is confirmed; not confirmed again, it stays open as any other. A sale rung
 //! again in the meantime is a second real receipt: [`SECOND_RECEIPT_WARNING`].
 //!
-//! The action never touches the node's mode. The probe does, on its not-found road
-//! (`sent_not_found`): a repeated "not found" stops the register again, as the first did.
+//! The action never touches the node's mode, and neither does the probe: "not found" again leaves the
+//! document `SENT`.
 
 use sqlx::{SqliteConnection, SqlitePool};
 
+use super::tax_answer::Reading;
 use super::RuntimeView;
 use crate::db::models::enums::{DocState, DocType, NodeMode, Severity, ShiftState};
 use crate::db::models::ids::DocumentId;
+use crate::db::repositories::audit_log;
 use crate::db::repositories::fiscal_documents::{self, ProbeEscalatedDocument, ProbeEscalation};
 use crate::db::repositories::ingress_inbox::{self, RecheckRequest};
-use crate::db::repositories::{audit_log, transport_trace};
 use crate::db::tx::with_immediate;
 
 /// The audit `event_type` of step 1 (Info, entity `fiscal_document`): the document went back to
@@ -180,23 +184,47 @@ pub async fn check(
 /// Why a rechecked document is still not confirmed — and not refused either.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotYet {
-    /// The tax service named an OLDER document of ours it had taken before: its answer is late.
-    AnswerBehind,
-    /// The tax service named a NEWER document of ours, and its check does not prove this one held.
-    Superseded,
-    /// The tax service could not be asked, or its answer said nothing.
-    NoAnswer,
+    /// The tax service was asked, and this is what its answer said of the document.
+    Answered(Reading),
+    /// The question was not put, or what it was answered was not recorded.
+    NotAsked,
     /// A document of an offline session: not asked here, the session's delivery asks.
     LeftToDelivery,
 }
 
 impl NotYet {
+    /// The stable word. The document was answered with its number once, so whatever stands before
+    /// it is an answer that is behind.
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::AnswerBehind => "ANSWER_BEHIND",
-            Self::Superseded => "SUPERSEDED",
-            Self::NoAnswer => "NO_ANSWER",
             Self::LeftToDelivery => "LEFT_TO_OFFLINE_DELIVERY",
+            Self::NotAsked => "NOT_ASKED",
+            Self::Answered(reading) => match reading {
+                Reading::NoAnswer => "NO_ANSWER",
+                Reading::SaysNothing(_) => "ANSWER_SAYS_NOTHING",
+                Reading::Refused { .. } => "QUESTION_REFUSED",
+                Reading::Empty { .. }
+                | Reading::Predecessor
+                | Reading::OwnBehind { .. }
+                | Reading::OwnRequest { .. } => "ANSWER_BEHIND",
+                Reading::OwnLater { .. } => "SUPERSEDED",
+                Reading::OwnRuledOut { .. } => "RULED_OUT_DOCUMENT_NAMED",
+                Reading::OwnUndecided { .. } => "UNDECIDED_DOCUMENT_NAMED",
+                // The document moves on these three: it rests `SENT` only when that was not
+                // recorded.
+                Reading::This | Reading::OwnNeverOwed { .. } | Reading::Foreign => "NOT_RECORDED",
+            },
+        }
+    }
+
+    /// What a person reads of it.
+    pub fn message(&self) -> String {
+        match self {
+            Self::Answered(reading) => reading.said(None),
+            Self::NotAsked => "the question was not put to the tax service".to_string(),
+            Self::LeftToDelivery => "a document of an offline session is asked about when the \
+                 session is delivered"
+                .to_string(),
         }
     }
 }
@@ -268,21 +296,24 @@ pub async fn recheck(
         .await?
         .map_err(RecheckError::Refused)?;
 
-    let offline_session = document.offline_session_id.is_some();
-    if !offline_session {
+    let mut not_yet = NotYet::LeftToDelivery;
+    if document.offline_session_id.is_none() {
         // The request is committed: a failure here is a question without an answer, and the
         // convergence tick puts it again. What the ledger holds is read below either way.
-        if let Err(e) =
+        let answer =
             super::online_convergence::converge_document(pool, view, fiscal_number, document_id)
                 .await
-        {
-            tracing::warn!(
-                fiscal_number,
-                lnd = document.lnd,
-                error = %format!("{e:#}"),
-                "recheck-document: the probe did not finish; the document is read as it was left"
-            );
-        }
+                .unwrap_or_else(|e| {
+                    tracing::warn!(
+                        fiscal_number,
+                        lnd = document.lnd,
+                        error = %format!("{e:#}"),
+                        "recheck-document: the probe did not finish; the document is read as it \
+                         was left"
+                    );
+                    None
+                });
+        not_yet = answer.map_or(NotYet::NotAsked, NotYet::Answered);
     }
 
     Ok(Rechecked {
@@ -291,7 +322,7 @@ pub async fn recheck(
         server_fiscal_no: document.server_fiscal_no,
         request_reopened,
         doc_type: document.doc_type,
-        verdict: verdict(pool, fiscal_number, document_id, offline_session).await?,
+        verdict: verdict(pool, fiscal_number, document_id, not_yet).await?,
     })
 }
 
@@ -359,32 +390,20 @@ fn hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Step 3: what the ledger says now — never what the probe was expected to do.
+/// Step 3: what the ledger says now — never what the probe was expected to do. `not_yet` — why, if
+/// the document still rests `SENT`.
 async fn verdict(
     pool: &SqlitePool,
     fiscal_number: &str,
     document_id: DocumentId,
-    offline_session: bool,
+    not_yet: NotYet,
 ) -> anyhow::Result<RecheckVerdict> {
     let state = fiscal_documents::state_by_document_id(pool, document_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("the rechecked document is gone from the ledger"))?;
     Ok(match state {
         DocState::Kvt1 | DocState::Kvt2 | DocState::Ack => RecheckVerdict::Confirmed { state },
-        DocState::Sent if offline_session => RecheckVerdict::NotYet(NotYet::LeftToDelivery),
-        DocState::Sent => {
-            // The probe's own trace of this question. None of its two "not yet" labels can be an
-            // older question's: the newest one before the move is the escalation's.
-            let label = transport_trace::list_for_document(pool, document_id)
-                .await?
-                .pop()
-                .and_then(|t| t.error_kind);
-            RecheckVerdict::NotYet(match label.as_deref() {
-                Some("LAST_CHK_BEHIND") => NotYet::AnswerBehind,
-                Some("LAST_CHK_TIP_SUPERSEDED") => NotYet::Superseded,
-                _ => NotYet::NoAnswer,
-            })
-        }
+        DocState::Sent => RecheckVerdict::NotYet(not_yet),
         DocState::RequiresManualReconciliation => {
             let escalated_by = fiscal_documents::probe_escalated_documents(pool, fiscal_number)
                 .await?

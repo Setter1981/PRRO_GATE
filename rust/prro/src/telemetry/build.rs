@@ -208,18 +208,21 @@ async fn register_settings(
     }
 }
 
-/// [`build_in_loop`] of a report that says neither its pace nor the updates' channel.
+/// [`build_in_loop`] of a report that says neither its pace, nor the updates' channel, nor the
+/// holds of ordered offlines.
 pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
-    build_in_loop(pool, i, None, None).await
+    build_in_loop(pool, i, None, None, None).await
 }
 
 /// Build the report; `pace` — the interval between reports in force, as the loop keeps it;
-/// `updates` — what the update controller says of itself.
+/// `updates` — what the update controller says of itself; `actions` — the running service's
+/// operator actions, asked whether a register's hold stands (only a running service knows).
 pub async fn build_in_loop(
     pool: &SqlitePool,
     i: Inputs<'_>,
     pace: Option<c::ReportPace>,
     updates: Option<c::Updates>,
+    actions: Option<&crate::operator_actions::ActionRunner>,
 ) -> anyhow::Result<Built> {
     let h = i.handle;
     let level2 = i.level >= 2;
@@ -259,12 +262,8 @@ pub async fn build_in_loop(
         .bind(fiscal_number)
         .fetch_optional(pool)
         .await?;
-        let free: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM offline_codes WHERE fiscal_number = ? AND consumed_at IS NULL",
-        )
-        .bind(fiscal_number)
-        .fetch_one(pool)
-        .await?;
+        let free =
+            crate::db::repositories::offline_sessions::usable_codes(pool, fiscal_number).await?;
         let held: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM delivery_reservation WHERE fiscal_number = ? \
              AND state = 'OUTCOME_OBSERVED' AND apply_state = 'PENDING_APPLY'",
@@ -396,6 +395,10 @@ pub async fn build_in_loop(
             }),
         });
         // Its offline sessions with the moments of their stages (read only).
+        let hold = match actions {
+            Some(actions) => actions.standing_hold(fiscal_number).await?,
+            None => None,
+        };
         offline_sessions.extend(
             super::offline_sessions::for_register(
                 pool,
@@ -403,6 +406,7 @@ pub async fn build_in_loop(
                 u32::try_from(n + 1).unwrap_or(u32::MAX),
                 &period_from,
                 i.now,
+                hold.as_ref(),
             )
             .await?,
         );

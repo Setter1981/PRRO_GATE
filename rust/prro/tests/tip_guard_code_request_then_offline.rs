@@ -8,9 +8,9 @@
 //! before the first backlog document is accepted — must not block the register, and a register
 //! already blocked this way must be lifted at the next start so the drain can run.
 //!
-//! The guard must still block what it exists for: a latest check that is not ours (foreign),
-//! and a code request that a SUBMITTED document has since followed (the tax service's latest
-//! check is then that document, so an old code request there means a divergence).
+//! The guard must still block what it exists for: a latest check that is not ours (foreign). A
+//! code request that a SUBMITTED document has since followed is ours, and behind: the question is
+//! asked again at the next start.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36,7 +36,7 @@ use prro::db::types::DbShiftId;
 use prro::services::offline_sync::offline_code_replenish::OfflineCodeReplenishService;
 use prro::services::offline_sync::return_online_probe;
 use prro::services::reconciliation::{
-    boot_phase, last_chk_probe, ReconcileGuard, ReconciliationRuntime, RuntimeView,
+    boot_phase, tax_answer, ReconcileGuard, ReconciliationRuntime, RuntimeView,
 };
 use prro::services::write_path::inline;
 use prro::services::write_path::stage_sign::SigningContext;
@@ -269,12 +269,6 @@ fn foreign_check() -> Result<CheckAck, DpsError> {
         "FOREIGN-ID",
         attached_cms(b"<RQ V=\"1\">SOMEONE ELSE'S CHECK</RQ>"),
     ))
-}
-
-/// A latest check the guard cannot read as our tip — what a binary that did not recognise
-/// this ledger shape saw: the block it leaves is the same `MISMATCH` block.
-fn unreadable_check() -> Result<CheckAck, DpsError> {
-    Ok(ack(CODE_REQUEST_ID, b"not a CMS".to_vec()))
 }
 
 // ─── The register ───
@@ -645,9 +639,9 @@ async fn going_online_with_the_backlog_not_yet_drained_a_restart_does_not_block_
 #[tokio::test]
 async fn a_register_already_blocked_this_way_is_lifted_at_the_next_start() {
     let (_dir, app, request) = code_request_then_offline_sales(2).await;
-    // Blocked by the guard on a MISMATCH over the code request — as a binary that did not
-    // recognise this ledger shape left it.
-    let blocked = run_guard(&app, unreadable_check()).await;
+    // Blocked by the guard on a MISMATCH — the same block a binary that did not recognise this
+    // ledger shape left over the code request.
+    let blocked = run_guard(&app, foreign_check()).await;
     assert!(
         matches!(blocked, boot_phase::TipGuardOutcome::Blocked { .. }),
         "{blocked:?}"
@@ -706,13 +700,20 @@ async fn code_request_then_submitted_then_offline_sales() -> (tempfile::TempDir,
     (dir, app, request)
 }
 
+/// Not the delivered tip, and ours: the answer is behind — deferred, not blocked.
 #[tokio::test]
 async fn a_code_request_followed_by_a_submitted_document_is_not_the_delivered_tip() {
     let (_dir, app, request) = code_request_then_submitted_then_offline_sales().await;
 
     start_answering(&app, vec![code_request_check(&request)]).await;
 
-    assert_blocked(&app, "SFN-1", CODE_REQUEST_ID).await;
+    assert_eq!(node_mode(app.db()).await, "OFFLINE");
+    assert!(audits(app.db(), "TIP_GUARD_STALE_LEDGER").await.is_empty());
+    assert!(audits(app.db(), "TIP_GUARD_OK").await.is_empty());
+    let behind = audits(app.db(), "TIP_GUARD_DEFERRED_ANSWER_BEHIND").await;
+    assert_eq!(behind.len(), 1, "{behind:?}");
+    assert_eq!(behind[0].2["expected_server_fiscal_no"], "SFN-1");
+    assert_eq!(behind[0].2["dps_last_chk_id"], CODE_REQUEST_ID);
 }
 
 #[tokio::test]
@@ -778,12 +779,14 @@ async fn a_partly_drained_backlog_matches_by_number() {
     assert_eq!(expected, "SFN-BEGIN");
     let stub = TaxServiceStub::new();
     stub.push_last(Ok(ack("SFN-BEGIN", vec![0xDE; 64])));
-    let returned = last_chk_probe::probe(&stub, &fn_sign(), &expected).await;
-    let verdict = boot_phase::tip_consistency(app.db(), FN, &returned)
+    let raw = tax_answer::ask(&stub, &fn_sign()).await;
+    let mut conn = app.db().acquire().await.unwrap();
+    let reading = tax_answer::read_for(&mut conn, FN, &tax_answer::Subject::Tip, &raw)
         .await
         .unwrap();
+    drop(conn);
     assert_eq!(
-        verdict,
+        boot_phase::tip_consistency(reading, &raw, &expected),
         boot_phase::TipConsistency::Consistent {
             dps_last_chk_id: "SFN-BEGIN".into(),
             matched_by: boot_phase::TipMatchedBy::ServerFiscalNo,
@@ -861,17 +864,19 @@ async fn two_code_requests_then_offline_sales_the_second_request_is_the_delivere
     assert_eq!(delivered(app.db()).await, Some(content_hash(&second)));
     assert_ne!(active(app.db()).await, Some(content_hash(&second)));
 
-    // The guard: the second request is our delivered tip; the first is not.
+    // The guard: the second request is our delivered tip; the first is not, but it is ours —
+    // explained, never a reason to block.
     let ok = run_guard(&app, code_request_check(&second)).await;
     assert_eq!(ok, boot_phase::TipGuardOutcome::TipConsistent);
-    let blocked = run_guard(&app, code_request_check(&first)).await;
+    let first_shown = run_guard(&app, code_request_check(&first)).await;
     assert_eq!(
-        blocked,
-        boot_phase::TipGuardOutcome::Blocked {
+        first_shown,
+        boot_phase::TipGuardOutcome::DeferredOwnRequest {
             expected: "SFN-1".into(),
             observed: CODE_REQUEST_ID.into(),
         }
     );
+    assert!(audits(app.db(), "TIP_GUARD_STALE_LEDGER").await.is_empty());
 }
 
 /// Code request → offline sales → the first offline document is not accepted

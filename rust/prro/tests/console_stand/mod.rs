@@ -48,9 +48,16 @@ const FIXTURE_CERT_DER: &[u8] = include_bytes!("../fixtures/SELF_SIGNED_ENC_6929
 #[derive(Default)]
 pub struct GenDps {
     sent: AtomicUsize,
+    last_chks: AtomicUsize,
+    last_chk_down_from: std::sync::Mutex<Option<usize>>,
 }
 
 impl GenDps {
+    /// `last_chk` answers `answers` more times, then cannot be reached (`None`: always answers).
+    pub fn last_chk_down_after(&self, answers: Option<usize>) {
+        let asked = self.last_chks.load(Ordering::SeqCst);
+        *self.last_chk_down_from.lock().unwrap() = answers.map(|n| asked + n);
+    }
     pub fn sent(&self) -> usize {
         self.sent.load(Ordering::SeqCst)
     }
@@ -76,6 +83,11 @@ impl DpsChannel for GenDps {
         })
     }
     async fn last_chk(&self, _f: &CheckSignBlob) -> Result<CheckAck, DpsError> {
+        let asked = self.last_chks.fetch_add(1, Ordering::SeqCst);
+        let down_from = *self.last_chk_down_from.lock().unwrap();
+        if down_from.is_some_and(|from| asked >= from) {
+            return Err(DpsError::Transport("stub: no link".into()));
+        }
         let n = self.sent.load(Ordering::SeqCst).saturating_sub(1);
         Ok(CheckAck {
             id: format!("70000{n:05}"),

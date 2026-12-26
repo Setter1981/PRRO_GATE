@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use common::attached_check::attached_check;
 use drain_stop_common::*;
 use prro::app::ScheduledDrainOutcome;
 use prro::crypto::errors::CryptoError;
@@ -1172,10 +1173,10 @@ async fn ready_to_drain(tip: Tip) -> (Gateway, Arc<Keys>, Ambiguity, Vec<Doc>) {
     (g, keys, ambiguity, before)
 }
 
-/// The tax service's latest check is one we cannot explain: the shift opening's bytes under a
-/// number that is not ours.
+/// The tax service's latest check is one we cannot explain: another program's, under a number that
+/// is not ours (a document of ours under a foreign number is ours — the content is believed).
 async fn show_a_foreign_check(g: &Gateway) {
-    let foreign = docs(g.app.db()).await[0].signed.clone();
+    let foreign = attached_check(b"another program's check");
     g.tax.show_content_as_latest("NOT-OURS", &foreign);
 }
 
@@ -1530,10 +1531,51 @@ async fn an_explicit_drain_does_not_look_and_is_not_interrupted() {
     assert_eq!(audit_rows(pool, INTERRUPTED).await, []);
 }
 
-/// Case 6: the tax service says it holds no check of the register — the drain is as it was.
+/// Case 6: the tax service says it holds no check of the register, in either shape, though it took
+/// the documents before the tail: its answer is late (rule G4 of the one reading), so the tip is not
+/// known and nothing is sent, as when the question got no answer; the register sells offline, and
+/// the next due drain, told the truth, delivers everything. The name is of the time when such an
+/// answer let the drain go on.
 #[tokio::test]
 async fn case_6_no_check_at_all_drains_as_before() {
-    drains_as_before(Tip::NoCheckAtAll).await;
+    for (tip, shape) in [
+        (Tip::NoCheckAtAll, None),
+        (Tip::WhatTheTailChainsFrom, Some(LastChkReply::NoDocument)),
+    ] {
+        let (g, _, _, before) = ready_to_drain(tip).await;
+        if let Some(shape) = shape {
+            g.tax.answer_last_chk_in(0, shape);
+        }
+        let sends = g.tax.sends();
+        supervisor_drain(&g).await;
+        assert_eq!(g.tax.sends(), sends, "{shape:?}: nothing sent");
+        assert_sells_offline(&g, TIP_NOT_READ, &before, 1).await;
+        if shape.is_some() {
+            probe_after(&g, 1).await;
+            assert_delivered(&g).await;
+        }
+    }
+}
+
+/// The same answers when nothing stands before the tail — the register's first document is the
+/// tail's: true, so the drain sends as it is (rule G4). The code request, its answer lost, was the
+/// register's first question to the tax service.
+#[tokio::test]
+async fn no_check_at_all_and_nothing_before_the_tail_drains_as_it_is() {
+    for shape in NO_DOCUMENT {
+        let (g, _) = recorded_gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        g.tax.say_no_document();
+        lose_a_code_request(&g).await;
+        go_offline(&g, 20).await;
+        issue(&g, CASHIER_B, "SHIFT_OPEN", "off-open", NO_GOODS).await;
+        issue(&g, CASHIER_B, "SELL", "off-a", CASH_SALE).await;
+        link_back(&g).await;
+        g.tax.answer_last_chk_in(0, shape);
+        supervisor_drain(&g).await;
+        assert_eq!(audit_rows(pool, TIP_NOT_READ).await, [], "{shape:?}");
+        assert_delivered(&g).await;
+    }
 }
 
 /// Everything is delivered: the register online, its session closed, every document accepted once.

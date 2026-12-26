@@ -1,5 +1,6 @@
 test-support	prro	prro::delivery_retry	a_copy_refusal_then_last_chk_showing_ours_accepts_it	false
 test-support	prro	prro::delivery_retry	a_latest_check_elsewhere_is_refused_chain_position_unknown	false
+test-support	prro	prro::delivery_retry	a_latest_check_that_is_behind_is_refused_answer_behind	false
 test-support	prro	prro::delivery_retry	a_lost_answer_the_tax_service_did_not_get_is_sent_again	false
 test-support	prro	prro::delivery_retry	a_lost_answer_the_tax_service_got_is_accepted_without_a_send	false
 test-support	prro	prro::delivery_retry	a_not_accepted_ruling_waits_out_the_window_of_a_resend_the_process_died_in	false

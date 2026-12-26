@@ -47,11 +47,6 @@ exclude_re = [
     # projection (would fork the DPS-legal chain). Boot uses the sibling
     # `last_issued_unsigned_xml_sha256`. See the A24 seed-fork dossier.
     "last_ack_unsigned_xml_sha256 ->",
-    # Orphaned by the M2-N4 ruling: the superseded classifier moved from an
-    # lnd-only compare against `max_submitted_lnd` to sfn-membership via
-    # `submitted_above_lnd`. The repo fn is dead; the concept lives on as local
-    # vars/audit keys of the same name (not this fn).
-    "fiscal_documents.rs.*max_submitted_lnd ->",
     # Orphaned by B10: the END-online fix removed its only caller
     # (`stage_sign::resolve_offline_dps_code_forced`). Offline-drain hot zone —
     # its stale present-tense doc-comment is doc-rot; delete-vs-rewire is an

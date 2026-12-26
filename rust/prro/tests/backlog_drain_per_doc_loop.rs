@@ -43,6 +43,7 @@
 //!      MED-PR70-R7-02 projection matrix)
 
 mod common;
+mod foreign_check;
 
 use std::sync::Arc;
 
@@ -1222,11 +1223,8 @@ async fn c4_pending_drain_shift_transient_retry_halts_chain_this_tick_no_manual(
 // non-Acked outcomes).
 //
 // 1. Acked — full Sent→ACK chain with audit shape lock.
-// 2. NotFound from DPS → StructuralDrift via SentFresh source-context
-//    matrix (plan §classify_check_result NotFound + SentFresh →
-//    StructuralDrift::NotFoundOutsideSentReplay) → Envelope
-//    1c-drift-light KVT2_CONFIRM_STRUCTURAL_DRIFT audit + BootError::
-//    Internal halts FN drain per plan §410.
+// 2. NotFound from DPS → the answer is behind: the document waits `SENT`,
+//    this tick's drain stops.
 // 3. Mismatch (DPS returns ack.id != expected) → StructuralDrift::
 //    LastChkIdMismatch → same envelope chain + halt.
 //
@@ -1255,52 +1253,36 @@ async fn w12_sent_fresh_not_found_emits_drift_audit_and_halts_via_boot_error() {
     .await
     .unwrap();
 
-    // stage_send succeeds (Sent), then lastChk returns empty id →
-    // canonical `by_server_fiscal_no` maps to DpsError::NotFound →
-    // classify_check_result(NotFound, SentFresh) → StructuralDrift::
-    // NotFoundOutsideSentReplay.  Helper emits Envelope 1c-drift-light
-    // KVT2_CONFIRM_STRUCTURAL_DRIFT audit BEFORE BootError::Internal.
+    // stage_send succeeds (Sent), then lastChk says "no document of this register": the answer is
+    // behind (rule G4 of the one reading) — the document, issued, waits for the next tick. The name
+    // of the test is of the time when this was a structural drift.
     let carriers = carriers_with_responses_and_last_chk(
         vec![Ok(ack("DPS-FRESH-NOT-FOUND"))],
         vec![Ok(last_chk_ack("", vec![]))],
     );
     let view = view_for(&carriers);
 
-    let err = backlog_drain::drain(&common::drain_test_guard(), &pool, &view, FN)
+    let summary = backlog_drain::drain(&common::drain_test_guard(), &pool, &view, FN)
         .await
-        .expect_err("SentFresh NotFound MUST halt drain via BootError::Internal");
+        .expect("an empty answer ends the tick, it does not fail the drain");
+    assert_eq!(summary.held_at_sent(), 1);
+    assert!(!summary.finalized());
 
-    // BootError::Internal per plan §410.
-    let err_str = err.to_string();
-    assert!(
-        err_str.contains("structural drift") || err_str.contains("STRUCTURAL_DRIFT"),
-        "BootError must mention structural drift; got: {err_str}"
-    );
-
-    // Doc state UNCHANGED (Envelope 1a never committed; drift envelope
-    // is audit-only).  stage_send committed Sending → Sent already.
+    // Doc state UNCHANGED (Envelope 1a never committed).
+    // stage_send committed Sending → Sent already.
     assert_eq!(read_doc_state(&pool, doc).await, "SENT");
 
-    // Envelope 1c-drift-light fired — KVT2_CONFIRM_STRUCTURAL_DRIFT
-    // audit row landed BEFORE BootError propagation.
-    assert_eq!(
-        audit_count(&pool, "KVT2_CONFIRM_STRUCTURAL_DRIFT").await,
-        1,
-        "drift envelope MUST emit forensic audit BEFORE fail-loud"
-    );
-    let drift_payloads = audit_payloads_for(&pool, "KVT2_CONFIRM_STRUCTURAL_DRIFT").await;
-    assert_eq!(drift_payloads[0]["source"], "sent_fresh");
-    assert_eq!(
-        drift_payloads[0]["drift_reason"],
-        "NOT_FOUND_OUTSIDE_SENT_REPLAY"
-    );
-    assert_eq!(drift_payloads[0]["dispatch_via"], "kvt2_confirm");
+    assert_eq!(audit_count(&pool, "KVT2_CONFIRM_STRUCTURAL_DRIFT").await, 0);
+    let behind = audit_payloads_for(&pool, "SENT_PROBE_LAST_CHK_BEHIND").await;
+    assert_eq!(behind.len(), 1);
+    assert_eq!(behind[0]["answer"], "empty");
+    assert_eq!(behind[0]["asked_by"], "drain");
 
     // Envelope 1a (Kvt1Raw + CAS chain) MUST NOT have fired.
     assert_eq!(
         audit_count(&pool, "OFFLINE_DRAIN_KVT2_ADVANCED").await,
         0,
-        "Envelope 1a MUST NOT fire on StructuralDrift path"
+        "Envelope 1a MUST NOT fire on an empty answer"
     );
     assert_eq!(audit_count(&pool, "STAGE_FINALIZE_ACK").await, 0);
 }
@@ -1332,7 +1314,10 @@ async fn w12_sent_fresh_mismatch_emits_drift_audit_and_halts_via_boot_error() {
     // classify_check_result → StructuralDrift::LastChkIdMismatch.
     let carriers = carriers_with_responses_and_last_chk(
         vec![Ok(ack("EXPECTED-A"))],
-        vec![Ok(last_chk_ack("DIFFERENT-B", vec![0xAAu8; 64]))],
+        vec![Ok(last_chk_ack(
+            "DIFFERENT-B",
+            foreign_check::foreign_data_sign(),
+        ))],
     );
     let view = view_for(&carriers);
 

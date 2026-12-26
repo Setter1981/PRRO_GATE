@@ -24,7 +24,7 @@ use sqlx::SqlitePool;
 
 use prro::db::models::ids::DocumentId;
 use prro::db::types::DbDocumentId;
-use prro::services::write_path::error_routing::{ProbeReason, RetryClass};
+use prro::services::write_path::error_routing::{route_dps_error, ProbeReason, RetryClass};
 use prro::services::write_path::stage_send::{self, StageSendOutcome};
 use prro::transports::dps::channel::DpsChannel;
 use prro::transports::dps::dto::{
@@ -32,7 +32,12 @@ use prro::transports::dps::dto::{
 };
 use prro::transports::dps::error::DpsError;
 use prro::transports::dps::gen;
-use prro::transports::dps::raw_reply::RawSendObservation;
+use prro::transports::dps::raw_reply::{RawSendObservation, RawSendReplyKind};
+use prro_domain::delivery::{
+    classify, DpsProtocolBinding, DpsProtocolId, EnvelopeHash, GrpcStatusDigest, NoResponseCause,
+    ProtocolContractVersion, RemoteStatusEvidence, SendOutcome, SendResponse, SubmissionEvidence,
+};
+use prro_domain::enums::DocType;
 
 // ─── Raw-status mock: returns the REAL decode of a raw CheckResponse ─────────────
 
@@ -302,4 +307,88 @@ async fn unknown_status_minus_4_holds_probe_required_single_wire() {
 #[tokio::test]
 async fn unknown_status_minus_17_holds_probe_required_single_wire() {
     assert_unknown_status_holds_probe(-17, 0xE7).await;
+}
+
+// ─── the two tables of a tax-service answer ──────────────────────────────────────
+
+/// The class `prro-domain`'s delivery table gives an answer (what `shadow_map::map_send_reply`,
+/// private to the crate, forwards to it).
+fn class_by_the_delivery_table(response: SendResponse) -> &'static str {
+    let evidence = SubmissionEvidence::Started {
+        response,
+        binding: DpsProtocolBinding {
+            protocol_id: DpsProtocolId::FscoZzd,
+            contract_version: ProtocolContractVersion(1),
+            capability_profile_version: None,
+            endpoint_config_revision: None,
+        },
+        envelope_hash: EnvelopeHash([0; 32]),
+    };
+    classify(&evidence)
+        .routing()
+        .expect("only an acceptance has no class")
+        .as_str()
+}
+
+/// The class `write_path/error_routing.rs` gives it — the table that still decides at
+/// `last_chk_probe::unexpected`, at the overlay of `stage_send::run` and at the trace row of a
+/// resend.
+fn class_by_the_old_table(err: &DpsError, doc_type: DocType) -> &'static str {
+    route_dps_error(err, doc_type, true).retry_class.as_str()
+}
+
+/// One answer of the tax service has one class: every code of either table, the code of neither
+/// (`-4`, unknown ones), and an error status of the call — for a document that closes a shift and
+/// for one that does not. Each answer goes through the production decode.
+#[ignore = "-4 and a carrier's error status: ProbeRequired in the delivery table, TransientRetry in error_routing (dupmap2 F1)"]
+#[test]
+fn both_tables_give_a_tax_service_answer_the_same_class() {
+    let mut differing = Vec::new();
+    let mut compare = |answer: String, old: &'static str, new: &'static str| {
+        if old != new {
+            differing.push(format!(
+                "{answer}: error_routing {old}, delivery table {new}"
+            ));
+        }
+    };
+    for doc_type in [DocType::Sell, DocType::ZReport] {
+        // Every status but an acceptance (1): 0, the named ones, those past either end.
+        for status in (-20..=0).chain([2, 7, -99]) {
+            let (legacy, observed) =
+                dto::scripted_raw_observation(RawStatusDps::new(status).resp());
+            let outcome = match observed.evidence().kind() {
+                RawSendReplyKind::ServerCode { code, digest } => {
+                    SendOutcome::from_server_code(code, doc_type, *digest)
+                }
+                RawSendReplyKind::MissingStatus { digest } => SendOutcome::missing_status(*digest),
+                other => panic!("status {status}: {other:?}"),
+            };
+            compare(
+                format!("{status} {doc_type:?}"),
+                class_by_the_old_table(&legacy.unwrap_err(), doc_type),
+                class_by_the_delivery_table(SendResponse::parsed(outcome)),
+            );
+        }
+        let digest = GrpcStatusDigest::from_transport_digest([7; 32]);
+        compare(
+            format!("a carrier's error status {doc_type:?}"),
+            class_by_the_old_table(
+                &DpsError::RemoteStatus {
+                    code: "PermissionDenied".into(),
+                    message: "refused by the server in front".into(),
+                    digest,
+                },
+                doc_type,
+            ),
+            class_by_the_delivery_table(SendResponse::remote_status(
+                RemoteStatusEvidence::RemoteAuthStatus(digest),
+            )),
+        );
+        compare(
+            format!("no answer {doc_type:?}"),
+            class_by_the_old_table(&DpsError::Transport("reset".into()), doc_type),
+            class_by_the_delivery_table(SendResponse::no_response(NoResponseCause::Timeout)),
+        );
+    }
+    assert_eq!(differing, [""; 0]);
 }

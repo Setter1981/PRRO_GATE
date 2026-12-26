@@ -43,7 +43,7 @@ use prro::transports::dps::channel::DpsChannel;
 use prro::transports::dps::dto::{
     CheckAck, CheckEnvelope, CheckSignBlob, OfflineCodesResponse, RroInfo, StatusSnapshot,
 };
-use prro::transports::dps::error::DpsError;
+use prro::transports::dps::error::{AuthorizationKind, DpsError};
 use prro::transports::dps::raw_reply::RawSendObservation;
 use serde_json::Value;
 use sqlx::SqlitePool;
@@ -54,6 +54,7 @@ const TN: &str = "12345678";
 const INTENT: &str = "OFFLINE_CODES_REQUEST_INTENT";
 const RECEIVED: &str = "OFFLINE_CODES_RECEIVED";
 const REFUSED: &str = "OFFLINE_CODES_REQUEST_REFUSED";
+const NOT_SENT: &str = "OFFLINE_CODES_REQUEST_NOT_SENT";
 const AMBIGUOUS: &str = "OFFLINE_CODES_REQUEST_AMBIGUOUS";
 const CLEARED: &str = "OFFLINE_CODES_REQUEST_CLEARED";
 const PENDING_CHECK: &str = "CODES_REQUEST_PENDING_CHECK";
@@ -69,6 +70,12 @@ enum Fate {
     Granted,
     /// Refused with this code.
     Refused(i32),
+    /// Refused with a code the channel's decoder reads as an authorization failure
+    /// (`transports/dps/dto.rs`, `try_decode_check_response`: `-1`, `-13`, `-14`).
+    NotAuthorized(i32),
+    /// The connection could not be opened: nothing of the request left. The error is the one the
+    /// gRPC channel makes of a refused connection.
+    NeverLeft,
 }
 
 /// The gateway's tax service, with the code request answered by `fate`.
@@ -101,6 +108,9 @@ impl DpsChannel for CodesCall {
         &self,
         envelope: CheckEnvelope,
     ) -> Result<OfflineCodesResponse, DpsError> {
+        if matches!(self.fate, Fate::NeverLeft) {
+            return Err(prro::transports::dps::grpc::scripted_connect_failure_of_a_code_request());
+        }
         let signed = envelope.check_sign.clone();
         let hash = hex_of(&content_hash(&signed));
         self.left.lock().unwrap().push(hash.clone());
@@ -133,6 +143,15 @@ impl DpsChannel for CodesCall {
                 code,
                 message: "stub: refused".into(),
             }),
+            Fate::NotAuthorized(code) => Err(DpsError::Authorization {
+                code,
+                kind: match code {
+                    -1 => AuthorizationKind::DocumentReject,
+                    _ => AuthorizationKind::FiscalNumberNotRegistered,
+                },
+                message: "stub: refused".into(),
+            }),
+            Fate::NeverLeft => unreachable!("answered above"),
         }
     }
     async fn send_chk(&self, envelope: CheckEnvelope) -> Result<CheckAck, DpsError> {
@@ -258,6 +277,20 @@ async fn rows(pool: &SqlitePool, event: &str) -> Vec<Value> {
     let rows = audit_rows(pool, event).await;
     assert!(rows.iter().all(|(entity, _)| entity == FN));
     rows.into_iter().map(|(_, payload)| payload).collect()
+}
+
+/// `(severity, payload)` of the rows of `event`, oldest first.
+async fn audit_severities(pool: &SqlitePool, event: &str) -> Vec<(String, Value)> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT severity, event_payload_json FROM audit_log WHERE event_type = ? ORDER BY audit_id",
+    )
+    .bind(event)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    rows.into_iter()
+        .map(|(severity, payload)| (severity, serde_json::from_str(&payload).unwrap()))
+        .collect()
 }
 
 /// The register's request rows, `(event, request_sha256)`, in the order written.
@@ -585,6 +618,122 @@ async fn an_answered_request_leaves_nothing_for_the_next_start() {
         issue_online(&g, CASHIER_A, "SELL", "after", CASH_SALE).await;
         assert_clean(pool).await;
     }
+}
+
+/// What a request with `fate` leaves behind, asked by the manual command and by the automatic tick:
+/// `(who, "no answer" rows, the register marked, questions the next online sale asked over an
+/// ordinary sale's)`, and the journal's story of each.
+async fn left_behind_by(fate: Fate) -> (Vec<(By, usize, bool, usize)>, Vec<String>) {
+    let mut left = Vec::new();
+    let mut stories = Vec::new();
+    for by in [By::Command, By::Tick] {
+        let g = selling().await;
+        let pool = g.app.db();
+        let asked = g.tax.last_chks();
+        issue_online(&g, CASHIER_A, "SELL", "ordinary", CASH_SALE).await;
+        let ordinary = g.tax.last_chks() - asked;
+
+        let call = CodesCall::new(&g, fate);
+        // No connection: no question can be asked either, until the link is back.
+        g.tax.last_chk_down(matches!(fate, Fate::NeverLeft));
+        let answer = match by {
+            By::Command => format!("{:?}", command(&g.app, &call).await),
+            By::Tick => {
+                service_tick(&g.app, &call).await;
+                "the tick answers nobody".to_string()
+            }
+        };
+        g.tax.last_chk_down(false);
+        let events: Vec<String> = story(pool)
+            .await
+            .into_iter()
+            .map(|(event, _)| event)
+            .collect();
+        let lost = rows(pool, AMBIGUOUS).await;
+        let marked = marked(&g);
+
+        let asked = g.tax.last_chks();
+        issue_online(&g, CASHIER_A, "SELL", "after", CASH_SALE).await;
+        let more = g.tax.last_chks() - asked - ordinary;
+        left.push((by, lost.len(), marked, more));
+        stories.push(format!("{by:?}: {answer}; {events:?}; {lost:?}"));
+        assert_clean(pool).await;
+    }
+    (left, stories)
+}
+
+/// Nothing is left unsettled by a request the tax service surely did not take.
+const NOTHING_UNSETTLED: [(By, usize, bool, usize); 2] =
+    [(By::Command, 0, false, 0), (By::Tick, 0, false, 0)];
+
+/// The connection never opened: the request was not sent, so there is no answer to wait for — no
+/// "no answer" row, no mark, and the next sale asks nothing about it. (Who gets here with the link
+/// down: the maintenance page's button, which asks over the service's channel and tries nothing
+/// first. `prro admin request-offline-codes` opens its own connection before the request and stops
+/// there; the service's tick tries the address first — `service_tick` gives it none — so for these
+/// two the link has to go down in between.)
+#[tokio::test]
+async fn a_request_that_never_left_is_not_a_lost_answer() {
+    let (left, stories) = left_behind_by(Fate::NeverLeft).await;
+    assert_eq!(left, NOTHING_UNSETTLED, "{stories:#?}");
+}
+
+/// Its row says so plainly, and is the outcome of its intent: the next start has nothing to record.
+#[tokio::test]
+async fn a_request_that_never_left_is_on_record_as_not_sent() {
+    let g = selling().await;
+    let call = CodesCall::new(&g, Fate::NeverLeft);
+    let before = seed(g.app.db()).await;
+
+    let answer = command(&g.app, &call).await;
+    assert!(
+        matches!(answer, Err(ReplenishError::NotSent(_))),
+        "{answer:?}"
+    );
+    service_tick(&g.app, &call).await;
+
+    let pool = g.app.db();
+    let intents = rows(pool, INTENT).await;
+    let not_sent: Vec<(String, Value)> = audit_severities(pool, NOT_SENT).await;
+    assert_eq!((intents.len(), not_sent.len()), (2, 2), "{not_sent:?}");
+    for (intent, (severity, row)) in intents.iter().zip(&not_sent) {
+        assert_eq!(severity, "WARNING");
+        assert_eq!(row["request_sha256"], intent["request_sha256"]);
+        assert!(row["error"].as_str().unwrap().contains("Unavailable"));
+    }
+    assert_eq!(seed(pool).await, before);
+    // The automatic request rests after it, as after any failure before the wire; no stop.
+    let failed = audit_rows(pool, "AUTO_REPLENISH_LOCAL_FAILURE").await;
+    assert_eq!(failed.len(), 1);
+
+    let written = story(pool).await;
+    let g = g.restart().await;
+    assert_eq!(story(g.app.db()).await, written, "nothing to record");
+    assert!(!marked(&g));
+}
+
+/// `-3` ("could not save") answers, and does not tell whether the request was taken — for a document
+/// it is no refusal either.
+#[tokio::test]
+async fn a_request_the_tax_service_could_not_save_is_not_a_refused_one() {
+    let (left, stories) = left_behind_by(Fate::Refused(-3)).await;
+    assert_eq!(
+        left,
+        [(By::Command, 1, true, 1), (By::Tick, 1, true, 1)],
+        "{stories:#?}"
+    );
+}
+
+/// The tax service answered: a definite refusal, whatever its code.
+#[tokio::test]
+async fn a_request_refused_as_not_authorized_is_not_a_lost_answer() {
+    let mut told = Vec::new();
+    for code in [-1, -13, -14] {
+        let (left, _) = left_behind_by(Fate::NotAuthorized(code)).await;
+        told.push((code, left));
+    }
+    let correct = [-1, -13, -14].map(|code| (code, NOTHING_UNSETTLED.to_vec()));
+    assert_eq!(told, correct);
 }
 
 /// Signs nothing.

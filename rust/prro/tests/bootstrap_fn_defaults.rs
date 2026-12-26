@@ -9,12 +9,19 @@
 //! rows (operator-customized via admin CLI) are NOT overwritten —
 //! INSERT OR IGNORE pattern at the SQL layer.
 
+mod admin_ui_common;
+mod admin_ui_write_common;
+mod common;
+mod console_stand;
+
+use console_stand::Stand;
+use prro::admin_w4_z0::{self as cli, CfgAdminError};
 use prro::db::open_secure_pool;
 use prro::db::repositories::fn_outgress_profile::OutgressProfile;
 use prro::db::repositories::{
     fn_integration_flags, fn_outgress_profile, payment_methods, tax_groups,
 };
-use prro::runtime::bootstrap::bootstrap_fn_defaults;
+use prro::runtime::bootstrap::{bootstrap_fn_defaults, restore_fn_defaults};
 use sqlx::SqlitePool;
 
 async fn fresh_secure_pool() -> (tempfile::TempDir, SqlitePool) {
@@ -187,10 +194,10 @@ async fn bootstrap_does_not_overwrite_operator_customised_tax_rate() {
     assert_eq!(rows.len(), 11);
 }
 
-/// Audit Round-1 (2026-05-27): plain INSERT OR IGNORE previously left
-/// soft-deleted defaults stranded.  New ON CONFLICT DO UPDATE
-/// reactivates them WITHOUT overwriting operator customisations on
-/// active rows.
+/// Audit Round-1 (2026-05-27): a removed default can be switched on
+/// again WITHOUT overwriting operator customisations — by the explicit
+/// command (`restore_fn_defaults`) only.  The bootstrap of a new
+/// register or cashier leaves it removed (W3, 2026-12-26).
 #[tokio::test]
 async fn bootstrap_reactivates_soft_deleted_default() {
     let (_dir, pool) = fresh_secure_pool().await;
@@ -206,10 +213,16 @@ async fn bootstrap_reactivates_soft_deleted_default() {
         .len();
     assert_eq!(active_count, 10, "А soft-deleted, 10 remain active");
 
-    // Re-running bootstrap reactivates the soft-deleted row.
-    bootstrap_fn_defaults(&pool, "4000000001")
+    // Re-running bootstrap leaves it removed; the explicit road reactivates it and names it.
+    bootstrap_fn_defaults(&pool, "4000000001").await.unwrap();
+    let active = tax_groups::list_active_for_fn(&pool, "4000000001")
         .await
-        .expect("recovery via re-bootstrap");
+        .unwrap();
+    assert_eq!(active.len(), 10, "still removed");
+    let restored = restore_fn_defaults(&pool, "4000000001").await;
+    restored.outcome.expect("recovery via re-bootstrap");
+    assert_eq!(restored.tax_groups, [(1, "А".to_string())]);
+    assert_eq!(restored.payment_forms, []);
 
     let active = tax_groups::list_active_for_fn(&pool, "4000000001")
         .await
@@ -265,9 +278,11 @@ async fn bootstrap_partial_failure_surfaces_row_details() {
     // Re-bootstrap.  The tx_num=1 reactivation MUST collide with the
     // active tx_num=50 active row holding the same letter.  Per-row
     // continue means OTHER defaults still seed, but the typed error
-    // surfaces.
-    let err = bootstrap_fn_defaults(&pool, "4000000001")
+    // surfaces.  (The explicit road only, W3: a new cashier's bootstrap
+    // leaves the removed row alone and has nothing to collide.)
+    let err = restore_fn_defaults(&pool, "4000000001")
         .await
+        .outcome
         .expect_err("expected PartialFailure on letter collision");
 
     match err {
@@ -293,6 +308,36 @@ async fn bootstrap_partial_failure_surfaces_row_details() {
         rows.len() >= 10,
         "remaining defaults seeded despite collision"
     );
+    bootstrap_fn_defaults(&pool, "4000000001")
+        .await
+        .expect("nothing left to create");
+}
+
+/// A default whose letter another active group already has, on a register that never had the
+/// default: the bootstrap reports the row and creates the rest.
+#[tokio::test]
+async fn a_default_that_cannot_be_created_is_reported() {
+    let (_dir, pool) = fresh_secure_pool().await;
+    let taken = tax_groups::NewTaxGroup {
+        fn_id: "4000000001".to_string(),
+        tx_num: 50,
+        letter: "А".to_string(),
+        dtpr: 0.0,
+        txpr: 18.0,
+        txal: 0,
+        txty: 0,
+    };
+    tax_groups::insert(&pool, &taken).await.unwrap();
+    let err = bootstrap_fn_defaults(&pool, "4000000001")
+        .await
+        .expect_err("the letter is taken");
+    let text = err.to_string();
+    assert!(
+        text.contains("1 row(s) failed") && text.contains("tx_num=1 letter=А"),
+        "{text}"
+    );
+    let rows = tax_groups::list_active_for_fn(&pool, "4000000001").await;
+    assert_eq!(rows.unwrap().len(), 11, "ten defaults and the taken letter");
 }
 
 /// The reactivation must NOT overwrite a customised rate on an
@@ -442,4 +487,244 @@ async fn add_operator_invokes_bootstrap_on_first_fn_registration() {
         .unwrap()
         .expect("flag seeded");
     assert_eq!(flag, "0");
+}
+
+// ── a second cashier, on a register a person has set up ─────────────────────
+
+/// A form of the settings page of the stand's register; its answer's status.
+async fn page(s: &Stand, form: &str) -> u16 {
+    let (cookie, csrf) = console_stand::sign_in(&s.router).await;
+    let path = format!("/kasa/{}/nalashtuvannia/{form}", console_stand::FN);
+    let request = admin_ui_common::post(&path, Some(&cookie), &[("csrf", &csrf)]);
+    let answer = admin_ui_common::send(&s.router, request).await;
+    answer.status.as_u16()
+}
+
+/// Adds a second cashier with their key through THE one implementation of
+/// `prro admin add-operator` and of the page's "Додати касира".
+async fn add_a_second_cashier(s: &Stand) {
+    use admin_ui_write_common::{cashier_jks, while_valid, NoNetwork};
+    let key = s.dir.path().join("second.jks");
+    std::fs::write(&key, cashier_jks("Kv1t-Pass-90417")).unwrap();
+    prro::admin::register_operator(
+        s.db(),
+        s.app.db_secure(),
+        &NoNetwork,
+        &prro::runtime::key_loader::JksOperatorKeyLoader,
+        prro::admin::AddOperatorInput {
+            operator_id: "3456789012".into(),
+            name: "Ірина Касирка".into(),
+            key_path: key.display().to_string(),
+            fiscal_number: console_stand::FN.into(),
+            password: b"Kv1t-Pass-90417".to_vec().into(),
+        },
+        while_valid(),
+        Some("admin_ui"),
+    )
+    .await
+    .expect("the second cashier");
+}
+
+/// `status error-code` of a request of the stand's register: a sale in tax group `group` paid by
+/// `pay`, or a document without goods.
+async fn ask(s: &Stand, kind: &str, idem: &str, group: i64, pay: &str) -> String {
+    use axum::body::Body;
+    use prro::db::models::enums::Protocol;
+    use prro::runtime::ingress::server::{router, IngressState};
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    let r = router(IngressState {
+        main_pool: s.db().clone(),
+        secure_pool: s.app.db_secure().clone(),
+        listener_fn: console_stand::FN.to_string(),
+        driver_id: prro::db::models::ids::DriverId::new(console_stand::DRIVER).unwrap(),
+        protocol: Protocol::Rest,
+        write_path: s.write_path.clone(),
+        key_valid_to: None,
+        registry: None,
+    });
+    let payload = match kind {
+        "SELL" => json!({
+            "direction": "SALE",
+            "goods": [{"name": "Хліб", "quantity_milli": 1000, "price_kopecks": 5000,
+                       "tax_group_1": group, "tax_group_2": 0, "article_code": 7}],
+            "payments": [{"type": pay, "amount_kopecks": 5000}],
+            "totals": {"sale_kopecks": 5000, "return_kopecks": 0},
+        }),
+        _ => json!({"direction": "SALE", "totals": {"sale_kopecks": 0, "return_kopecks": 0}}),
+    };
+    let cmd = json!({
+        "schema_version": "1.0",
+        "fiscal_number": console_stand::FN,
+        "command_type": kind,
+        "idempotency_key": idem,
+        "cashier_id": console_stand::OPENER,
+        "department": null,
+        "return_check_number": null,
+        "payload": payload,
+    });
+    let request = axum::http::Request::post("/v1/ingress/webcheck")
+        .header("content-type", "application/json")
+        .body(Body::from(cmd.to_string()))
+        .unwrap();
+    let answer = r.oneshot(request).await.unwrap();
+    let status = answer.status().as_u16();
+    let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&bytes).expect("a JSON answer");
+    format!("{status} {}", v["error_code"].as_str().unwrap_or("-"))
+}
+
+/// The numbers of the register's active tax groups and payment forms.
+async fn in_force(s: &Stand) -> (Vec<i64>, Vec<i64>) {
+    let (secure, register) = (s.app.db_secure(), console_stand::FN);
+    let groups = tax_groups::list_active_for_fn(secure, register).await;
+    let forms = payment_methods::list_active_for_fn(secure, register).await;
+    (
+        groups.unwrap().iter().map(|g| g.tx_num).collect(),
+        forms.unwrap().iter().map(|p| p.pay_index).collect(),
+    )
+}
+
+/// The events of the audit rows written after `rows` ones.
+async fn audited_after(s: &Stand, rows: usize) -> Vec<String> {
+    admin_ui_write_common::audit_after(s.db(), rows)
+        .await
+        .into_iter()
+        .map(|row| row.2)
+        .collect()
+}
+
+/// Every default a register can have, removed by a person: a new cashier brings none of them back,
+/// `bootstrap-defaults` does — all of them, but not while a shift is open —, and its audit row
+/// names each.
+#[tokio::test]
+async fn only_the_explicit_command_brings_the_removed_defaults_back() {
+    let s = console_stand::stand_with(false).await;
+    let (main, secure, register) = (s.db(), s.app.db_secure(), console_stand::FN);
+    let whole = in_force(&s).await;
+    let groups = tax_groups::list_active_for_fn(secure, register)
+        .await
+        .unwrap();
+    let forms = payment_methods::list_active_for_fn(secure, register)
+        .await
+        .unwrap();
+    assert_eq!((groups.len(), forms.len()), (11, 4));
+    for g in &groups {
+        tax_groups::soft_delete(secure, register, g.tx_num)
+            .await
+            .unwrap();
+    }
+    for f in &forms {
+        payment_methods::soft_delete(secure, register, f.pay_index)
+            .await
+            .unwrap();
+    }
+    add_a_second_cashier(&s).await;
+    let none = (Vec::new(), Vec::new());
+    assert_eq!(in_force(&s).await, none);
+
+    assert_eq!(ask(&s, "SHIFT_OPEN", "open", 0, "").await, "200 -");
+    let rows = admin_ui_write_common::audit_rows(main).await.len();
+    let refused = cli::bootstrap_defaults(main, secure, register).await;
+    assert!(
+        matches!(refused, Err(CfgAdminError::DefaultsWithShiftNotClosed(..))),
+        "{refused:?}"
+    );
+    assert_eq!(in_force(&s).await, none);
+    assert_eq!(audited_after(&s, rows).await, Vec::<String>::new());
+
+    assert_eq!(ask(&s, "Z_REPORT", "z", 0, "").await, "200 -");
+    let rows = admin_ui_write_common::audit_rows(main).await.len();
+    cli::bootstrap_defaults(main, secure, register)
+        .await
+        .expect("the shift is closed");
+    assert_eq!(in_force(&s).await, whole);
+    let audited = admin_ui_write_common::audit_after(main, rows).await;
+    assert_eq!(audited.len(), 1, "{audited:?}");
+    assert_eq!(audited[0].2, "ADMIN_FN_DEFAULTS_BOOTSTRAPPED");
+    let told = audited[0].5.as_deref().unwrap();
+    let told: serde_json::Value = serde_json::from_str(told).unwrap();
+    let named_groups = groups
+        .iter()
+        .map(|g| serde_json::json!({"tx_num": g.tx_num, "letter": g.letter}));
+    let named_forms = forms
+        .iter()
+        .map(|f| serde_json::json!({"pay_index": f.pay_index, "name": f.name}));
+    assert_eq!(
+        told,
+        serde_json::json!({
+            "fn": register,
+            "tax_groups_switched_on": named_groups.collect::<Vec<_>>(),
+            "payment_forms_switched_on": named_forms.collect::<Vec<_>>(),
+            "failed": null,
+        })
+    );
+}
+
+/// A default tax group a person removed stays removed when a second cashier is added — inside the
+/// open shift above all, where the setters refuse any change of an existing group.
+#[tokio::test]
+async fn a_second_cashier_does_not_bring_back_a_removed_tax_group() {
+    let s = console_stand::stand_with(false).await;
+    assert_eq!(page(&s, "podatky/11/vydalyty").await, 200);
+    assert_eq!(ask(&s, "SHIFT_OPEN", "open", 0, "").await, "200 -");
+    let before = in_force(&s).await;
+    assert!(!before.0.contains(&11), "{before:?}");
+    let sale_before = ask(&s, "SELL", "removed-1", 11, "CASH").await;
+
+    let rows = admin_ui_write_common::audit_rows(s.db()).await.len();
+    add_a_second_cashier(&s).await;
+    let after = in_force(&s).await;
+    let audited = audited_after(&s, rows).await;
+
+    let sales = [
+        ask(&s, "SELL", "ordinary", 1, "CASH").await,
+        ask(&s, "SELL", "removed-2", 11, "CASH").await,
+    ];
+    let z = ask(&s, "Z_REPORT", "z", 0, "").await;
+    assert_eq!(
+        after, before,
+        "audited: {audited:?}; a sale in group 11 before: {sale_before}; after, in 1 and in 11: \
+         {sales:?}; the Z: {z}"
+    );
+}
+
+/// The same of a default payment form. Only a register WITHOUT a REST listener can have one
+/// removed (forms 1–4 are fixed on a register that has one), so the requests of this test go to
+/// the ingress core with no listener in the config.
+#[tokio::test]
+async fn a_second_cashier_does_not_bring_back_a_removed_payment_form() {
+    // With a listener the default forms cannot be removed at all.
+    let served = console_stand::stand_with(false).await;
+    for form in 1..=4 {
+        let path = format!("oplaty/{form}/vydalyty");
+        assert_eq!(page(&served, &path).await, 400, "form {form}");
+    }
+
+    let s = console_stand::stand_from(false, |dir| {
+        let text = console_stand::config_toml(dir);
+        text.split("[[listeners]]").next().unwrap().to_string()
+    })
+    .await;
+    assert_eq!(page(&s, "oplaty/4/vydalyty").await, 200);
+    assert_eq!(ask(&s, "SHIFT_OPEN", "open", 0, "").await, "200 -");
+    let before = in_force(&s).await;
+    assert!(!before.1.contains(&4), "{before:?}");
+    let sale_before = ask(&s, "SELL", "removed-1", 1, "CASHLESS_3").await;
+
+    let rows = admin_ui_write_common::audit_rows(s.db()).await.len();
+    add_a_second_cashier(&s).await;
+    let after = in_force(&s).await;
+    let audited = audited_after(&s, rows).await;
+
+    let sale = ask(&s, "SELL", "removed-2", 1, "CASHLESS_3").await;
+    let z = ask(&s, "Z_REPORT", "z", 0, "").await;
+    assert_eq!(
+        after, before,
+        "audited: {audited:?}; a sale paid by form 4 before: {sale_before}, after: {sale}; the \
+         Z: {z}"
+    );
 }

@@ -16,17 +16,25 @@
 //! and that check's signed content (`data_sign`, an attached CMS whose `eContent` is the XML it
 //! received). While the hold rests, nothing of ours can reach the tax service after the held document:
 //! `STOP_MODE` refuses new documents, the delivery fence refuses every other send of the register, and
-//! a code request is refused while a reservation is active. So the latest check is exactly one of:
+//! a code request is refused while a reservation is active. What the latest check is to the held
+//! document is the ONE reading of the tax service's answer ([`tax_answer`]: the content first, the
+//! id only where the content gives nothing); [`decide`] says what this resolver does with it:
 //!
-//!   * the held document itself — `sha256(eContent) == unsigned_xml_sha256` of the held document;
-//!   * its predecessor — `sha256(eContent) == previous_hash` of the held document;
-//!   * something foreign (or unreadable).
+//!   * [`Reading::This`] — the held document itself: the only proof, and the only one that resolves
+//!     ([`Decision::Accept`], with the tax service's own id as the server fiscal number);
+//!   * [`Reading::Predecessor`], or nothing at all before the register's first document — the resend
+//!     arm, below;
+//!   * the answer is BEHIND ([`Reading::is_behind`]: "no document" of a register with history, an
+//!     older document of ours, a code request already followed by a document of ours) — it says
+//!     nothing about the held document: the hold stays, is asked about again, is nobody's to rule
+//!     on, and for the interrupted drain (below) it is no answer;
+//!   * no answer, or one that says nothing ([`Reading::is_no_answer`]) — the same;
+//!   * anything else (a foreign check, another document or code request of ours) — the hold stays, a
+//!     person's.
 //!
-//! Only the first is a proof, and only the first resolves: [`decide`] returns
-//! [`Decision::Accept`] for it, with the tax service's own id as the server fiscal number. Every other
-//! answer — predecessor, foreign, unreadable, no checks, a failed probe — keeps the hold exactly as it
-//! is (the [`super::held_evidence_probe`] audit row stays the record). There is NO `NotAccepted` in
-//! this slice: "the latest check is our predecessor" might be a lagging tax service.
+//! Every kept hold rests exactly as it was (the [`super::held_evidence_probe`] audit row stays the
+//! record). There is NO `NotAccepted` in this slice: "the latest check is our predecessor" might be
+//! a lagging tax service.
 //!
 //! ## The resend arm (slice E1a)
 //!
@@ -44,7 +52,8 @@
 //!     of a document it holds, naming it as its tip) → `lastChk` once more, and [`decide`] again:
 //!     only a `lastChk` showing our document, with its id, resolves. Never on `-12` alone;
 //!   * for an online shift open / Z, a refusal over the shift's own state (`-2` "the shift is
-//!     open", `-15` "no open shift") → the same: `lastChk` once more (below);
+//!     open", `-15` "no open shift") → the same: `lastChk` once more (below). Both are
+//!     [`resend_arm`]'s, shared with the operator's «Передати ще раз»;
 //!   * anything else → the hold stays.
 //!
 //! When the attempts are spent the resolver goes on asking `lastChk` only (our document there →
@@ -64,13 +73,13 @@
 //! ### The register's first document
 //!
 //! A held document may have NO predecessor: its `previous_hash` is `NULL` (its signed XML carries an
-//! empty `<MAC></MAC>`) and the ledger holds no document issued before it ([`HeldPredecessor`]).
+//! empty `<MAC></MAC>`) and the ledger holds no document issued before it (`tax_answer::Before`).
 //! What the tax service shows before it is "no document of this register" — `NotFound`, or the real
-//! service's OK with neither id nor content ([`ProbeOutcome::holds_no_document`]) — and for exactly
+//! service's OK with neither id nor content (`tax_answer::Raw::Empty`) — and for exactly
 //! that document the answer leads where "the predecessor" leads: the resend arm, with every rule
-//! above. For a document that has history before it, "no document" is a contradiction a person must
-//! see: the hold stays ([`KeepReason::NoChecks`]). In life the first document of a new register is
-//! an online shift open.
+//! above. For a document that has history before it, "no document" contradicts the ledger: the
+//! answer is behind ([`KeepReason::NoChecks`]), the hold stays and is asked about again. In life the
+//! first document of a new register is an online shift open.
 //!
 //! ### An online shift open and an online Z
 //!
@@ -132,7 +141,7 @@
 //! `lastChk` shows the END → accepted with the tax service's id; `lastChk` shows the document
 //! before it (the last of the backlog) → the same bytes are sent again — the seed check, the cap,
 //! the gap and the never-left rule as above; anything else → the hold stays, a verdict for a person
-//! (never an answer that cannot be read) marked as over a drain hold
+//! (never an answer that cannot be read or is behind) marked as over a drain hold
 //! ([`HELD_NEEDS_A_PERSON_EVENT`]). After the acceptance — this resolver's, «Передати ще раз»'s or
 //! a person's `Accepted` — the END rests `SENT` and the register
 //! goes `STOP_MODE → GOING_ONLINE`; the drain's next tick finalizes over the issued END (its
@@ -145,8 +154,9 @@
 //!
 //! The register sells offline while the tax service cannot be asked; once it answers something
 //! that can be read, today's rules apply unchanged. An answer that says nothing about what the tax
-//! service holds ([`says_nothing`]: an error status of the call, `-3` / `-4`, a body that does not
-//! decode, a check that cannot be opened) is no answer: it neither stops the register nor marks
+//! service holds ([`Reading::is_no_answer`]: an error status of the call, `-3` / `-4`, a body that
+//! does not decode, a check that cannot be opened under an id that is not ours), and one that is
+//! behind ([`Reading::is_behind`]), is no answer: it neither stops the register nor marks
 //! the hold for a person. A pass whose `lastChk` could not be asked, or answered so,
 //! does nothing by itself and spends no attempt: it REPORTS it
 //! ([`HeldResolution::last_chk_not_asked`]), and the supervisor's held-probe tick interrupts the
@@ -176,7 +186,7 @@
 //! [`HELD_RESEND_MAX_WIRE_ATTEMPTS`]; transient holds — online ones of its document types with the
 //! seed check, drain holds of any type without it); the operator's — a person's decision, recorded
 //! at every press — is an offline-origin drain hold of a retried class, no seed check (the
-//! predecessor is proven by `lastChk`, asked with this module's [`decide`]), or an online transient
+//! predecessor is proven by `lastChk`, read as here), or an online transient
 //! hold of this resolver's document types or the session's held END, its seed check kept; no cap,
 //! the same minimum gap (no never-left waiver) and the same bytes check. Its acceptance is this module's completion with the
 //! tax service's id ([`accept_with_tax_service_id`]), the operator as the actor, and for an online
@@ -216,15 +226,15 @@
 
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
 use sqlx::{SqliteConnection, SqlitePool};
 
 use super::delivery_resume::{manual_reconciliation, resume_after_ruling};
 use super::held_evidence_probe::{self, HeldEvidence};
-use super::last_chk_probe::{self, ProbeOutcome};
 use super::online_convergence;
 use super::operator_completion::{complete_operator_resolution_as, OperatorCompletionError};
 use super::runtime::RuntimeView;
+use super::tax_answer::{self, Asked, Content, Raw, Reading, RequestState, Subject, Why};
+use super::tax_answer_rows::{read_and_record, About};
 use crate::db::models::enums::Severity;
 use crate::db::models::ids::DocumentId;
 use crate::db::repositories::audit_log;
@@ -232,13 +242,12 @@ use crate::db::repositories::delivery_reservation::{
     CompletionResult, OperatorResolution, ResendAuthority, ReservationId,
     HELD_TRANSIENT_HOLD_FROM_WHERE,
 };
-use crate::db::repositories::fiscal_documents;
 use crate::db::tx::with_immediate;
 use crate::db::types::DbOfflineSessionId;
 use crate::services::offline_sync::backlog_drain::session_end_request_id;
-use crate::services::write_path::error_routing::RetryClass;
 use crate::services::write_path::stage_send::{self, ResendVerdict};
-use crate::transports::dps::dto::CheckAck;
+use crate::transports::dps::channel::DpsChannel;
+use crate::transports::dps::dto::CheckSignBlob;
 
 /// How often the supervisor asks about a resting hold. Hardcoded (the D6 no-knob precedent). With
 /// nothing held a tick is one SELECT per register and no wire call; with a hold resting it is one
@@ -325,6 +334,12 @@ pub(crate) const AUTO_RESOLVABLE_DOC_TYPES: &[&str] = &[
 /// service took the first send and only its `lastChk` lagged: [`resend_arm`] asks once more.
 const SHIFT_STATE_REFUSALS: [i32; 2] = [-2, -15];
 
+/// A document whose acceptance moves the shift now: an online shift open / Z (an offline one's
+/// shift moves at the drain's finalize). [`SHIFT_STATE_REFUSALS`] speak of these only.
+pub(crate) fn moves_the_shift(online: bool, doc_type: &str) -> bool {
+    online && matches!(doc_type, "SHIFT_OPEN" | "Z_REPORT")
+}
+
 /// The NC-03 marker: boot rebuilt the register's `node_state` around this reservation. Operator-only.
 pub(crate) const NC03_RESTORED_EVENT: &str = "BOOT_LEDGER_WITHOUT_NODE_STATE_RESERVATION_RESTORED";
 
@@ -332,7 +347,7 @@ pub(crate) const NC03_RESTORED_EVENT: &str = "BOOT_LEDGER_WITHOUT_NODE_STATE_RES
 /// definition: `DRAINING` (the session being delivered) or `OPEN` (the same session after the
 /// drain was interrupted while the tax service could not be asked, bd `PRRO_GATE-e69` step 3 —
 /// an offline document rests `SENDING` under an `OPEN` session only after an interrupt). Read by
-/// [`is_drain_hold`], by `delivery_retry::check` (T1) and by `accepted_check::drain_held`.
+/// [`is_drain_hold`] and by `delivery_retry::check` (T1).
 pub(crate) const DRAIN_HOLD_SESSION_STATES: [&str; 2] = ["OPEN", "DRAINING"];
 
 /// [`DRAIN_HOLD_SESSION_STATES`] as an SQL list, `('OPEN','DRAINING')` (compile-time constants
@@ -420,10 +435,10 @@ pub(crate) async fn is_held_session_end(
     Ok(manual_reconciliation(conn, &fiscal_number).await?.none())
 }
 
-/// What the tax service's latest check says about the held document.
+/// What is done with the held document on the tax service's answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
-    /// The latest check IS the held document (content hash equal) and carries an id.
+    /// The latest check IS the held document and carries an id.
     Accept { server_fiscal_no: String },
     /// Anything else: the hold stays exactly as it is.
     Keep(KeepReason),
@@ -434,21 +449,28 @@ pub enum Decision {
 pub enum KeepReason {
     /// The latest check is the held document's predecessor — not taken, or the tax service lags.
     Predecessor { actual_id: String },
-    /// The latest check is neither the held document nor its predecessor.
+    /// The latest check is nothing of ours: a person's.
     Foreign { actual_id: String },
-    /// The latest check's content cannot be read (not an attached CMS): nothing learnt.
+    /// The latest check is of ours, but neither the held document, nor what stands before it, nor
+    /// older than that (`reading` says what it is): a person's.
+    AnotherOfOurs { actual_id: String, reading: Reading },
+    /// The latest check is older than what the ledger proves the tax service has taken before the
+    /// held document: the answer is behind, nothing learnt.
+    AnswerBehind { actual_id: String, reading: Reading },
+    /// The latest check's content cannot be read (not an attached CMS), under an id that is not
+    /// ours: nothing learnt.
     Unreadable { actual_id: String },
     /// Ours by content, but with no id — there is no server fiscal number to stamp.
     NoFiscalId,
     /// The tax service has no check of this register, although this register's own chain has a
-    /// document before the held one: a contradiction, for a person.
+    /// document before the held one: the answer is behind, nothing learnt.
     NoChecks,
     /// The tax service has no check of this register, and the held document is the register's
-    /// FIRST ([`HeldPredecessor::Nothing`]): for it "nothing" is the predecessor — not taken, or
+    /// FIRST (`tax_answer::Before::Nothing`): for it "nothing" is the predecessor — not taken, or
     /// the tax service lags.
     NoChecksBeforeFirst,
-    /// The probe got no check: no answer, an answer that does not decode, an error. Whether that
-    /// says nothing or is an answer about the register is `says_nothing`'s to tell.
+    /// The question got no check: no answer, an answer that says nothing, or a refusal of the
+    /// question itself with a definite code (an answer about the register: the link is up).
     Indeterminate { reason: String },
     /// E1a: the latest check was the predecessor; the resend got no answer.
     ResendUnanswered { detail: String },
@@ -467,132 +489,69 @@ pub enum KeepReason {
     ResendTooSoon { wait_secs: i64 },
 }
 
-/// What stands before the held document in the register's own chain ([`held_predecessor`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HeldPredecessor {
-    /// Its recorded `previous_hash` (P).
-    Hash(Vec<u8>),
-    /// Nothing: no `previous_hash`, and the ledger holds no document issued before it — the
-    /// register's FIRST document.
-    Nothing,
-    /// No `previous_hash`, although the ledger holds an earlier issued document: a contradiction,
-    /// never read as "first".
-    Unknown,
-}
-
-impl HeldPredecessor {
-    fn is(&self, hash: &[u8; 32]) -> bool {
-        matches!(self, Self::Hash(p) if p.as_slice() == hash.as_slice())
-    }
-}
-
-/// What stands before the held document `lnd` of `fiscal_number`, from its stored `previous_hash`
-/// (`NULL` at genesis, where the signed XML carries an empty `<MAC></MAC>`) and the ledger. Asked
-/// under the register's write lease, so nothing is issued in between. Reads only.
-pub(crate) async fn held_predecessor(
+/// What the answer says about a held document, for this resolver and «Передати ще раз»
+/// ([`read_and_record`]). One thing is narrower than [`tax_answer::read`]: a check that cannot be
+/// opened is no answer here whatever its number names — nothing is accepted, sent again or left to
+/// a person on a number alone (bd `PRRO_GATE-e69`, the interrupted drain).
+pub(super) async fn read_about_the_held(
     pool: &SqlitePool,
     fiscal_number: &str,
-    lnd: i64,
-    previous_hash: Option<Vec<u8>>,
-) -> sqlx::Result<HeldPredecessor> {
-    if let Some(hash) = previous_hash {
-        return Ok(HeldPredecessor::Hash(hash));
-    }
-    if fiscal_documents::exists_issued_before(pool, fiscal_number, lnd).await? {
-        return Ok(HeldPredecessor::Unknown);
-    }
-    Ok(HeldPredecessor::Nothing)
+    asked_by: &'static str,
+    subject: &Subject,
+    asked: &Asked,
+) -> sqlx::Result<Reading> {
+    let about = About::nobody_waits(fiscal_number, asked_by);
+    let reading = read_and_record(pool, &about, subject, asked).await?.reading;
+    Ok(match &asked.raw {
+        Raw::Check {
+            content: Content::Unopenable,
+            ..
+        } => Reading::SaysNothing(Why::Unopenable),
+        _ => reading,
+    })
 }
 
-/// The XML inside a check's signed data, or `None` when it cannot be opened (not an attached CMS).
-fn content_of(data_sign: &[u8]) -> Option<Vec<u8>> {
-    prro_crypto::cms::signed_data::extract_econtent(data_sign).ok()
-}
-
-/// "AN ANSWER THAT SAYS NOTHING" about what the tax service holds — for a pass the same as no
-/// answer at all ([`HeldResolution::last_chk_not_asked`]):
-///
-///   * no answer, or a body that does not decode;
-///   * an error that settles nothing: an error status of the call (the server in front of the
-///     service refused it), and the service's own `-3` / `-4` — it could not answer the question.
-///     The class is the write path's own (`RetryClass::TransientRetry`), not a second list here;
-///   * a latest check whose signed data cannot be opened.
-///
-/// Everything else is an answer: a check that opens, "no document of this register"
-/// ([`ProbeOutcome::holds_no_document`]), and a code that speaks about the register or the request.
-/// Read by this resolver and by the online convergence's chain proof of a `KVT1` document
-/// (`online_convergence::complete_kvt1_held_by_newer_chain_check`).
-pub(super) fn says_nothing(probe: &ProbeOutcome) -> bool {
-    match probe {
-        ProbeOutcome::TransportRetry { .. } | ProbeOutcome::DecodeEscalate { .. } => true,
-        ProbeOutcome::Unexpected { class, .. } => *class == RetryClass::TransientRetry,
-        ProbeOutcome::NotFound => false,
-        ProbeOutcome::Match {
-            ack: CheckAck { data_sign, .. },
-        }
-        | ProbeOutcome::Mismatch { data_sign, .. } => {
-            !probe.holds_no_document() && content_of(data_sign).is_none()
-        }
-    }
-}
-
-/// The pure verdict. `held_unsigned_xml_sha256` is the held document's content hash (H),
-/// `predecessor` what stands before it in the register's own chain.
-pub fn decide(
-    held_unsigned_xml_sha256: &[u8; 32],
-    predecessor: &HeldPredecessor,
-    probe: &ProbeOutcome,
-) -> Decision {
-    // The tax service holds no document of this register: exactly what it holds BEFORE the
-    // register's first document. For any other document — a contradiction.
-    if probe.holds_no_document() {
-        return Decision::Keep(match predecessor {
-            HeldPredecessor::Nothing => KeepReason::NoChecksBeforeFirst,
-            HeldPredecessor::Hash(_) | HeldPredecessor::Unknown => KeepReason::NoChecks,
-        });
-    }
-    let (id, data_sign) = match probe {
-        ProbeOutcome::Match { ack } => (ack.id.as_str(), ack.data_sign.as_slice()),
-        ProbeOutcome::Mismatch {
-            actual_id,
-            data_sign,
-        } => (actual_id.as_str(), data_sign.as_slice()),
-        // Answered above (`holds_no_document`).
-        ProbeOutcome::NotFound => return Decision::Keep(KeepReason::NoChecks),
-        ProbeOutcome::TransportRetry { reason } | ProbeOutcome::DecodeEscalate { reason } => {
-            return Decision::Keep(KeepReason::Indeterminate {
-                reason: reason.clone(),
-            })
-        }
-        ProbeOutcome::Unexpected { dps_error, .. } => {
-            return Decision::Keep(KeepReason::Indeterminate {
-                reason: dps_error.clone(),
-            })
-        }
+/// What a reading of the answer does to a held document — this resolver's and «Передати ще раз»'s
+/// (module docs). Pure; WHAT the answer is to the document has been read already
+/// ([`tax_answer::read`]).
+pub fn decide(reading: Reading, asked: &Asked) -> Decision {
+    let actual_id = match &asked.raw {
+        Raw::Check { id, .. } => id.clone(),
+        _ => String::new(),
     };
-    let Some(content) = content_of(data_sign) else {
-        return Decision::Keep(KeepReason::Unreadable {
-            actual_id: id.to_string(),
-        });
-    };
-    let theirs: [u8; 32] = Sha256::digest(&content).into();
-    if theirs == *held_unsigned_xml_sha256 {
-        if id.trim().is_empty() {
-            Decision::Keep(KeepReason::NoFiscalId)
-        } else {
-            Decision::Accept {
-                server_fiscal_no: id.to_string(),
+    Decision::Keep(match reading {
+        Reading::This if actual_id.trim().is_empty() => KeepReason::NoFiscalId,
+        Reading::This => {
+            return Decision::Accept {
+                server_fiscal_no: actual_id,
             }
         }
-    } else if predecessor.is(&theirs) {
-        Decision::Keep(KeepReason::Predecessor {
-            actual_id: id.to_string(),
-        })
-    } else {
-        Decision::Keep(KeepReason::Foreign {
-            actual_id: id.to_string(),
-        })
-    }
+        Reading::Predecessor => KeepReason::Predecessor { actual_id },
+        // The tax service holds no document of this register: exactly what it holds BEFORE the
+        // register's first document. For any other document its answer is behind.
+        Reading::Empty {
+            nothing_before: true,
+        } => KeepReason::NoChecksBeforeFirst,
+        Reading::Empty {
+            nothing_before: false,
+        } => KeepReason::NoChecks,
+        Reading::OwnBehind { .. }
+        | Reading::OwnRequest {
+            state: RequestState::Superseded,
+        } => KeepReason::AnswerBehind { actual_id, reading },
+        Reading::SaysNothing(Why::Unopenable) => KeepReason::Unreadable { actual_id },
+        Reading::NoAnswer | Reading::SaysNothing(_) | Reading::Refused { .. } => {
+            KeepReason::Indeterminate {
+                reason: asked.reason(),
+            }
+        }
+        Reading::OwnLater { .. }
+        | Reading::OwnRequest { .. }
+        | Reading::OwnRuledOut { .. }
+        | Reading::OwnUndecided { .. }
+        | Reading::OwnNeverOwed { .. } => KeepReason::AnotherOfOurs { actual_id, reading },
+        Reading::Foreign => KeepReason::Foreign { actual_id },
+    })
 }
 
 /// What one resolution attempt did.
@@ -624,7 +583,8 @@ pub struct HeldResolution {
     pub last_resend_verdict: Option<String>,
     /// bd `PRRO_GATE-e69` step 3: the pass learnt nothing from its `lastChk`. Wider than its name:
     /// it could not be asked, or its answer says nothing about what the tax service holds
-    /// ([`says_nothing`] — an answer that cannot be read is treated as no answer). Reported only —
+    /// ([`Reading::is_no_answer`] — an answer that cannot be read is treated as no answer), or is
+    /// behind what the ledger proves ([`Reading::is_behind`]). Reported only —
     /// the supervisor's held-probe tick interrupts a drain stopped over its hold on it
     /// (`offline_sync::drain_interrupt`); the pass itself does not.
     pub last_chk_not_asked: bool,
@@ -640,17 +600,40 @@ pub async fn resolve_held_for_fn(
     fiscal_number: &str,
 ) -> anyhow::Result<Option<HeldResolution>> {
     // The probe and its audit row, exactly as step 1 records them.
-    let Some((evidence, probe)) =
+    let Some((evidence, asked)) =
         held_evidence_probe::run_tick_for_fn_observed(pool, view, fiscal_number).await?
     else {
         return Ok(None);
     };
-    // bd `PRRO_GATE-e69` step 3: `lastChk` could not be asked, or its answer says nothing —
-    // reported, nothing else (the supervisor decides about the mode). It answered and the drain is
-    // interrupted over this hold — the classic stop first, in its own short transaction, then the
-    // logic below exactly as it is: a register the tax service does not heal stays stopped, as
-    // before.
-    let last_chk_not_asked = says_nothing(&probe);
+    // What the answer says about the held document, read under the register's lease.
+    let hold = read_hold(pool, fiscal_number, &evidence).await?;
+    let reading = match &hold {
+        Ok(Hold {
+            subject: Some(subject),
+            ..
+        }) => {
+            Some(read_about_the_held(pool, fiscal_number, "held_resolver", subject, &asked).await?)
+        }
+        _ => None,
+    };
+    // bd `PRRO_GATE-e69` step 3: `lastChk` could not be asked, its answer says nothing, or it is
+    // behind — reported, nothing else (the supervisor decides about the mode). It answered and the
+    // drain is interrupted over this hold — the classic stop first, in its own short transaction,
+    // then the logic below exactly as it is: a register the tax service does not heal stays
+    // stopped, as before.
+    let last_chk_not_asked = match reading {
+        Some(reading) => reading.is_no_answer() || reading.is_behind(),
+        // Nothing to read the answer against: only whether it is one.
+        None => matches!(
+            asked.raw,
+            Raw::NoAnswer
+                | Raw::SaysNothing(_)
+                | Raw::Check {
+                    content: Content::Unopenable,
+                    ..
+                }
+        ),
+    };
     if !last_chk_not_asked {
         crate::services::offline_sync::drain_interrupt::restore_stop(
             pool,
@@ -659,7 +642,8 @@ pub async fn resolve_held_for_fn(
         )
         .await?;
     }
-    let outcome = resolve_observed(pool, view, fiscal_number, &evidence, &probe).await?;
+    let outcome =
+        resolve_observed(pool, view, fiscal_number, &evidence, hold, reading, &asked).await?;
     // What the operator needs next to the verdict: attempts used, and what the last resend got.
     // ordering-justified: `audit_id` is the rowid alias — unique, so "latest" has one winner.
     let (wire_attempts, last_resend_verdict): (i64, Option<String>) = sqlx::query_as(
@@ -683,39 +667,80 @@ pub async fn resolve_held_for_fn(
     }))
 }
 
+/// The hold the answer is about, with what the verdict needs.
+struct Hold {
+    reservation_id: ReservationId,
+    document_id: DocumentId,
+    doc_type: String,
+    online: bool,
+    /// Its content hash; `None` — it has none, and there is nothing to read an answer against.
+    unsigned_xml_sha256: Option<[u8; 32]>,
+    subject: Option<Subject>,
+}
+
+/// Re-read the hold after the question: the same predicate the probe used, shared with the resend
+/// permit (`authorize_resend`). `Err` — why it is not the hold the question was asked about.
+async fn read_hold(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    evidence: &HeldEvidence,
+) -> anyhow::Result<Result<Hold, &'static str>> {
+    #[allow(clippy::type_complexity)]
+    let row: Option<(Vec<u8>, Vec<u8>, String, bool, Option<Vec<u8>>)> = sqlx::query_as(&format!(
+        "SELECT dr.reservation_id, fd.document_id, fd.doc_type, \
+                fd.offline_fiscal_no IS NULL, fd.unsigned_xml_sha256 \
+         {HELD_TRANSIENT_HOLD_FROM_WHERE} AND dr.fiscal_number = ? LIMIT 1"
+    ))
+    .bind(fiscal_number)
+    .fetch_optional(pool)
+    .await?;
+    let Some((reservation, document, doc_type, online, unsigned)) = row else {
+        return Ok(Err("the hold no longer rests"));
+    };
+    if hex_lower(&reservation) != evidence.reservation_id_hex {
+        return Ok(Err("the hold changed under the probe"));
+    }
+    let to_arr = |what: &str, bytes: &[u8]| {
+        <[u8; 16]>::try_from(bytes).map_err(|_| anyhow::anyhow!("{what} != 16 bytes"))
+    };
+    let unsigned_xml_sha256 = unsigned.and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok());
+    let document_id = DocumentId::from_bytes(to_arr("document_id", &document)?);
+    let subject = match unsigned_xml_sha256 {
+        Some(_) => Some(Subject::of_document(pool, document_id).await?),
+        None => None,
+    };
+    Ok(Ok(Hold {
+        reservation_id: to_arr("reservation_id", &reservation)?,
+        document_id,
+        doc_type,
+        online,
+        unsigned_xml_sha256,
+        subject,
+    }))
+}
+
+/// `reading` — what `asked` says about `hold`'s document (`None`: it has nothing to be read
+/// against).
 async fn resolve_observed(
     pool: &SqlitePool,
     view: &RuntimeView<'_>,
     fiscal_number: &str,
     evidence: &HeldEvidence,
-    probe: &ProbeOutcome,
+    hold: Result<Hold, &'static str>,
+    reading: Option<Reading>,
+    asked: &Asked,
 ) -> anyhow::Result<HeldOutcome> {
-    // Re-read the hold with what the verdict needs: the same predicate the probe used, shared with
-    // the resend permit (`authorize_resend`).
-    #[allow(clippy::type_complexity)]
-    let row: Option<(Vec<u8>, Vec<u8>, String, Option<Vec<u8>>, Option<Vec<u8>>)> =
-        sqlx::query_as(&format!(
-            "SELECT dr.reservation_id, fd.document_id, fd.doc_type, fd.unsigned_xml_sha256, \
-                    fd.previous_hash \
-             {HELD_TRANSIENT_HOLD_FROM_WHERE} AND dr.fiscal_number = ? LIMIT 1"
-        ))
-        .bind(fiscal_number)
-        .fetch_optional(pool)
-        .await?;
-    let Some((reservation_blob, doc_blob, doc_type, unsigned_sha, previous_hash)) = row else {
-        return Ok(HeldOutcome::NotEligible {
-            why: "the hold no longer rests",
-        });
+    let Hold {
+        reservation_id,
+        document_id,
+        doc_type,
+        online,
+        unsigned_xml_sha256,
+        subject,
+    } = match hold {
+        Ok(hold) => hold,
+        Err(why) => return Ok(HeldOutcome::NotEligible { why }),
     };
-    if hex_lower(&reservation_blob) != evidence.reservation_id_hex {
-        return Ok(HeldOutcome::NotEligible {
-            why: "the hold changed under the probe",
-        });
-    }
-    let reservation_id: ReservationId = reservation_blob
-        .as_slice()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("reservation_id != 16 bytes"))?;
     // Slice E2: a drain hold is the resolver's whatever its type, and so is the held END of the
     // session being delivered; any other hold only of these types.
     let (drain_hold, held_end) = {
@@ -747,35 +772,27 @@ async fn resolve_observed(
             why: "node_state was rebuilt at boot around this hold (NC-03) — operator-only",
         });
     }
-    let Some(h) = unsigned_sha.and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok()) else {
+    let (Some(h), Some(subject), Some(reading)) = (unsigned_xml_sha256, subject, reading) else {
         return Ok(HeldOutcome::NotEligible {
             why: "the held document has no content hash",
         });
     };
 
-    let doc_arr: [u8; 16] = doc_blob
-        .as_slice()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("document_id != 16 bytes"))?;
-    let document_id = DocumentId::from_bytes(doc_arr);
-
-    let predecessor = held_predecessor(pool, fiscal_number, evidence.lnd, previous_hash).await?;
-    let (server_fiscal_no, proof) = match decide(&h, &predecessor, probe) {
+    let (server_fiscal_no, proof) = match decide(reading, asked) {
         Decision::Accept { server_fiscal_no } => (server_fiscal_no, PROOF_LAST_CHK),
         // E1a: the tax service shows its latest check is our predecessor — or, for the register's
         // first document, that it holds none: it does not hold the held document. Only this earns
         // a resend.
         Decision::Keep(KeepReason::Predecessor { .. } | KeepReason::NoChecksBeforeFirst) => {
-            // An online shift open / Z (a drain hold's shift moves at the drain's finalize).
-            let moves_the_shift =
-                !drain_hold && matches!(doc_type.as_str(), "SHIFT_OPEN" | "Z_REPORT");
             match resend_arm(
                 pool,
-                view,
+                view.dps,
+                view.fn_sign,
+                fiscal_number,
                 reservation_id,
-                &h,
-                &predecessor,
-                moves_the_shift,
+                &subject,
+                &ResendAuthority::held_resolver(),
+                moves_the_shift(online, &doc_type),
             )
             .await?
             {
@@ -820,22 +837,23 @@ async fn resolve_observed(
 
 /// The audit `event_type` (WARNING, entity `delivery_reservation`, once per reservation) of a pass
 /// over a hold of the delivery (a drain hold, the session's held END) that ended in a verdict for a
-/// person: the tax service's latest check is neither the held document nor its predecessor (a
-/// foreign tip), or it holds no document at all of a register with history (bd
-/// `PRRO_GATE-e69` step 3, review round R1). An answer that cannot be read is no verdict and marks
+/// person: the tax service's latest check is neither the held document nor its predecessor — a
+/// foreign tip, or another document or code request of ours (the row's `reason` names it) (bd
+/// `PRRO_GATE-e69` step 3, review round R1). An answer that cannot be read, and one that is behind
+/// ("no document" of a register with history among them), is no verdict and marks
 /// nothing; a mark written before that rule stays. A definite refusal of a resend is already recorded
 /// by the resend's own `HELD_RESEND_RESULT` row (verdict `Refused`) and gets no second row. Read
 /// by [`hold_needs_a_person`].
 pub const HELD_NEEDS_A_PERSON_EVENT: &str = "HELD_NEEDS_A_PERSON";
 
 /// The reasons a pass keeps a hold for a PERSON (review round R1): what the tax service SAID — a
-/// foreign tip, "no document" about a register with history — and the same shown by the `lastChk`
+/// foreign tip, another check of ours than the ledger explains — and the same shown by the `lastChk`
 /// asked after a resend refused as a copy. Not "the attempts are spent" (nothing was refused), not
-/// a lagging or missing answer, not one that cannot be read ([`says_nothing`]): the mark ends the
+/// a lagging, behind or missing answer, not one that cannot be read: the mark ends the
 /// interrupts of this hold for good, and nothing was learnt.
 fn needs_a_person(reason: &KeepReason) -> bool {
     match reason {
-        KeepReason::Foreign { .. } | KeepReason::NoChecks => true,
+        KeepReason::Foreign { .. } | KeepReason::AnotherOfOurs { .. } => true,
         KeepReason::DuplicateNotShown { after } => needs_a_person(after),
         _ => false,
     }
@@ -933,7 +951,7 @@ async fn resume_after_drain_hold(pool: &SqlitePool, fiscal_number: &str) {
     }
 }
 
-/// `HELD_AUTO_RESOLVED.proof`: `lastChk` showed our document.
+/// `HELD_AUTO_RESOLVED.proof` / `DELIVERY_RETRY_ACCEPTED.proof`: `lastChk` showed our document.
 pub(crate) const PROOF_LAST_CHK: &str = "last_chk";
 /// `HELD_AUTO_RESOLVED.proof`: the resend was answered with an id.
 pub(crate) const PROOF_RESEND_ANSWER: &str = "resend_answer";
@@ -945,52 +963,52 @@ pub(crate) const PROOF_RESEND_DUPLICATE_REFUSAL: &str = "resend_duplicate_refusa
 /// its id.
 const PROOF_RESEND_SHIFT_STATE_REFUSAL: &str = "resend_shift_state_refusal";
 
-/// E1a — the resend arm, entered only on `Keep(Predecessor)` or `Keep(NoChecksBeforeFirst)`.
+/// E1a — the resend arm, entered only on `Keep(Predecessor)` or `Keep(NoChecksBeforeFirst)`: this
+/// resolver's and the operator's «Передати ще раз»'s, by their `authority`.
 /// `Ok(Ok((id, proof)))`: accept with that id; `Ok(Err(reason))`: the hold stays.
-/// `moves_the_shift`: the document is an online shift open / Z.
-async fn resend_arm(
+/// `moves_the_shift`: [`moves_the_shift`] of the document.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resend_arm(
     pool: &SqlitePool,
-    view: &RuntimeView<'_>,
+    dps: &dyn DpsChannel,
+    fn_sign: &CheckSignBlob,
+    fiscal_number: &str,
     reservation_id: ReservationId,
-    held_unsigned_xml_sha256: &[u8; 32],
-    predecessor: &HeldPredecessor,
+    subject: &Subject,
+    authority: &ResendAuthority,
     moves_the_shift: bool,
 ) -> anyhow::Result<Result<(String, &'static str), KeepReason>> {
     // The scope gates (document type and online origin — or a drain hold, slice E2 — and NC-03)
-    // live in the permit itself (`delivery_reservation::authorize_resend` under the resolver's
-    // authority), so every resend under this authority meets them.
-    let verdict = stage_send::resend_held(
-        pool,
-        view.dps,
-        reservation_id,
-        &ResendAuthority::held_resolver(),
-    )
-    .await?;
+    // live in the permit itself (`delivery_reservation::authorize_resend` under the
+    // authority), so every resend under one authority meets them.
+    let verdict = stage_send::resend_held(pool, dps, reservation_id, authority).await?;
+    // The tax service may hold the document although it refused the resend: ask once more. Only
+    // `lastChk` showing our document, with its id, resolves.
+    let ask_again = || async {
+        let again = tax_answer::ask_whole(dps, fn_sign).await;
+        read_about_the_held(pool, fiscal_number, "after_a_resend", subject, &again)
+            .await
+            .map(|reading| decide(reading, &again))
+    };
     Ok(match verdict {
         ResendVerdict::Accepted { server_fiscal_no } => Ok((server_fiscal_no, PROOF_RESEND_ANSWER)),
-        ResendVerdict::AlreadyHeld => {
-            // The refusal names our document as the tax service's tip, but carries no id. Ask
-            // `lastChk` once more; only our document, with its id, resolves.
-            let again = last_chk_probe::probe(view.dps, view.fn_sign, "").await;
-            match decide(held_unsigned_xml_sha256, predecessor, &again) {
-                Decision::Accept { server_fiscal_no } => {
-                    Ok((server_fiscal_no, PROOF_RESEND_DUPLICATE_REFUSAL))
-                }
-                Decision::Keep(after) => Err(KeepReason::DuplicateNotShown {
-                    after: Box::new(after),
-                }),
+        // The refusal names our document as the tax service's tip, but carries no id.
+        ResendVerdict::AlreadyHeld => match ask_again().await? {
+            Decision::Accept { server_fiscal_no } => {
+                Ok((server_fiscal_no, PROOF_RESEND_DUPLICATE_REFUSAL))
             }
-        }
+            Decision::Keep(after) => Err(KeepReason::DuplicateNotShown {
+                after: Box::new(after),
+            }),
+        },
         ResendVerdict::Unanswered { detail } => Err(KeepReason::ResendUnanswered { detail }),
+        // The shift may already stand where this document moves it — because the tax service took
+        // the first send. The refusal itself proves neither that nor the contrary; when our
+        // document is not shown it is a definite refusal like any other.
         ResendVerdict::Refused { code, detail }
             if moves_the_shift && code.is_some_and(|c| SHIFT_STATE_REFUSALS.contains(&c)) =>
         {
-            // The shift may already stand where this document moves it — because the tax service
-            // took the first send. The refusal itself proves neither that nor the contrary: only
-            // `lastChk` showing our document, with its id, resolves; otherwise it is a definite
-            // refusal like any other.
-            let again = last_chk_probe::probe(view.dps, view.fn_sign, "").await;
-            match decide(held_unsigned_xml_sha256, predecessor, &again) {
+            match ask_again().await? {
                 Decision::Accept { server_fiscal_no } => {
                     Ok((server_fiscal_no, PROOF_RESEND_SHIFT_STATE_REFUSAL))
                 }

@@ -16,8 +16,7 @@
 //! **"No document"** ([`truthful`]) — when the service holds no document of the register, the
 //! production client can only say `Ok` with an EMPTY id: `transports/dps/grpc.rs` `last_chk` →
 //! `dto::try_decode_check_response`, whose `Status::Ok` arm returns the message's id as it is;
-//! `Err(NotFound)` is made only by `DpsChannel::by_server_fiscal_no` over that empty id and by test
-//! doubles. The channel speaks so when told to ([`super::link::LinkChannel::speak_as_production`]).
+//! `Err(NotFound)` is made only by test doubles. The channel speaks so when told to ([`super::link::LinkChannel::speak_as_production`]).
 //!
 //! **What the caller did** ([`ReadEvent`]) — each distorted question is logged with the production
 //! function that asked it ([`caller_of`], read off the call stack: every asker is a named async
@@ -35,7 +34,8 @@ use prro::transports::dps::error::DpsError;
 use prro::transports::dps::gen;
 
 use super::link::CallKind;
-use crate::common::scripted_dps::LatestCheck;
+use crate::common::attached_check::attached_check;
+use crate::common::scripted_dps::{LatestCheck, WireIssue};
 
 /// What is wrong with the answer (the design's §2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -61,6 +61,9 @@ pub enum FaultKind {
     /// give for "no document" and production's client never does. For the directed comparison of
     /// the two shapes only.
     NotFoundOfTheDoubles,
+    /// NOT a kind of the lane either: a check no program of this register made, under an id nobody
+    /// here knows. The one answer that still sends a `SENT` document to a person.
+    SomebodyElses,
 }
 
 /// Every kind, in the order of the tables.
@@ -86,7 +89,10 @@ impl FaultKind {
     pub fn ordinary(self) -> bool {
         !matches!(
             self,
-            FaultKind::Lag(_) | FaultKind::EmptyAnswer | FaultKind::NotFoundOfTheDoubles
+            FaultKind::Lag(_)
+                | FaultKind::EmptyAnswer
+                | FaultKind::NotFoundOfTheDoubles
+                | FaultKind::SomebodyElses
         )
     }
 
@@ -102,6 +108,7 @@ impl FaultKind {
             FaultKind::Lag(_) => "Lag(2)",
             FaultKind::EmptyAnswer => "EmptyAnswer",
             FaultKind::NotFoundOfTheDoubles => "Err(NotFound)",
+            FaultKind::SomebodyElses => "SomebodyElses",
         }
     }
 
@@ -121,7 +128,8 @@ impl FaultKind {
                 FaultKind::Unopenable
                 | FaultKind::Lag(_)
                 | FaultKind::EmptyAnswer
-                | FaultKind::NotFoundOfTheDoubles,
+                | FaultKind::NotFoundOfTheDoubles
+                | FaultKind::SomebodyElses,
                 CallKind::LastChk,
             ) => latest.is_some(),
             _ => false,
@@ -182,6 +190,11 @@ pub fn last_chk_under(
         FaultKind::Lag(k) => truthful(ago(k).as_ref()),
         FaultKind::EmptyAnswer => decoded(1, "", Vec::new()),
         FaultKind::NotFoundOfTheDoubles => Err(DpsError::NotFound),
+        FaultKind::SomebodyElses => decoded(
+            1,
+            "a-check-of-nobody-here",
+            attached_check(b"a check of another program"),
+        ),
         FaultKind::StatusSaysOffline => truthful(latest),
     }
 }
@@ -201,7 +214,8 @@ pub fn status_under(kind: FaultKind, truth: StatusSnapshot) -> Result<StatusSnap
         FaultKind::Unopenable
         | FaultKind::Lag(_)
         | FaultKind::EmptyAnswer
-        | FaultKind::NotFoundOfTheDoubles => Ok(truth),
+        | FaultKind::NotFoundOfTheDoubles
+        | FaultKind::SomebodyElses => Ok(truth),
     }
 }
 
@@ -276,6 +290,12 @@ const CALLERS: &[(&[&str], &str)] = &[
         &["inline::online_confirm"],
         "inline confirm (write_path::inline::online_confirm)",
     ),
+    // Both of its questions: `lastChk` first, and after a refused copy (`resend_arm`, shared).
+    (
+        &["delivery_retry::"],
+        "operator: retry-delivery (delivery_retry)",
+    ),
+    (&["accepted_check::"], "operator: a ruling (accepted_check)"),
     (
         &["held_resolution::resend_arm"],
         "held resolver: asked again after a refused copy (resend_arm)",
@@ -287,10 +307,6 @@ const CALLERS: &[(&[&str], &str)] = &[
     (
         &["return_online_probe::"],
         "return-online probe (return_online_probe::run_tick_for_fn)",
-    ),
-    (
-        &["delivery_retry::"],
-        "operator: retry-delivery (delivery_retry)",
     ),
 ];
 
@@ -415,6 +431,9 @@ pub struct ReadEvent {
     pub distorted: bool,
     /// It was told "no document" (`EmptyAnswer`, or a `Lag` over fewer documents than that).
     pub said_nothing: bool,
+    /// `lastChk`: it was told what the tax service took last before the document held then
+    /// ([`ReadEvent::held_stands_on`]).
+    pub names_the_predecessor: bool,
     pub before: RegSnap,
     /// `None`: the window is open, or (`died`) the process died before it closed.
     pub after: Option<RegSnap>,
@@ -507,6 +526,18 @@ impl ReadEvent {
             out.push(Decision::MarkedForAPerson);
         }
         out
+    }
+
+    /// Is `told` the check the register's held document (its one `SENDING`) stands on, by the tax
+    /// service's own list of what it took? Such an answer is, word for word, the true one about a
+    /// held document that was never taken: late or not, nobody can tell.
+    pub fn held_stands_on(&self, taken: &[WireIssue], told: &str) -> bool {
+        let sending = |id: &str| self.before.docs.get(id).is_some_and(|d| d.2 == "SENDING");
+        self.before.docs.values().any(|d| d.2 == "SENDING")
+            && (taken.iter())
+                .take_while(|w| !w.document_id.as_deref().is_some_and(sending))
+                .last()
+                .map_or(told.is_empty(), |w| w.id == told)
     }
 
     fn has_row(&self, event: &str) -> bool {

@@ -1,6 +1,3 @@
-test-support	prro	prro::dps_channel_smoke	by_server_fiscal_no_absent_returns_not_found	false
-test-support	prro	prro::dps_channel_smoke	by_server_fiscal_no_match_returns_ok	false
-test-support	prro	prro::dps_channel_smoke	by_server_fiscal_no_mismatch_returns_typed_mismatch	false
 test-support	prro	prro::dps_channel_smoke	grpc_timeout_metadata_set_on_every_rpc	false
 test-support	prro	prro::dps_channel_smoke	info_rro_happy_returns_rro_info	false
 test-support	prro	prro::dps_channel_smoke	last_chk_happy_returns_check_ack	false

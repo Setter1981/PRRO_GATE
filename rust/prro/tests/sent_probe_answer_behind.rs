@@ -3,9 +3,11 @@
 //! A `SENT` document carries the tax service's own answer: its send was answered with a fiscal
 //! number. When the probe of such a document is told one of our OLDER taken documents, the answer
 //! is behind: the document stays `SENT`, nothing is escalated, and it is asked about again on the
-//! next pass; the start's tip guard told the same does not block the register. Only a check that is not ours — or not one the tax service took from us — still
-//! sends the document to manual reconciliation. The offline session's BEGIN under the same answer
-//! is in `invariant_fuzzer_reads.rs`.
+//! next pass; the start's tip guard told the same does not block the register. The same for "no
+//! document of this register" in either shape, for a code request of ours, and for a document of
+//! ours a person ruled "not accepted" or has still to decide on. Only a check that is not ours — or
+//! one of ours that was never sent — still sends the document to manual reconciliation. The offline
+//! session's BEGIN under the same answer is in `invariant_fuzzer_reads.rs`.
 //!
 //! Driven through the real ingress core, write path, boot and convergence tick over a stub tax
 //! service that keeps what it took; made-up names.
@@ -18,6 +20,7 @@ mod operator_actions_common;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use common::attached_check::attached_check;
 use drain_stop_common::*;
 use prro::db::models::enums::DocType;
 use prro::db::models::ids::DocumentId;
@@ -78,9 +81,21 @@ async fn asked_by(g: Gateway, asker: Asker) -> Gateway {
 /// A shift with a confirmed sale `older`, then the online document `command` (`probed`): the tax
 /// service answered its send, the confirmation did not come — it rests `SENT`.
 async fn a_sent_document(command: &str) -> Gateway {
+    a_sent_document_after(command, None).await
+}
+
+/// [`a_sent_document`], with a request for offline codes the tax service granted just before the
+/// document of request `codes_before` (`"older"` or `"probed"`).
+async fn a_sent_document_after(command: &str, codes_before: Option<&str>) -> Gateway {
     let g = gateway(Seam::Closed).await;
     issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
+    if codes_before == Some("older") {
+        granted_code_request(g.app.db()).await;
+    }
     issue_online(&g, CASHIER_A, "SELL", "older", CASH_SALE).await;
+    if codes_before == Some("probed") {
+        granted_code_request(g.app.db()).await;
+    }
     g.tax.last_chk_down(true);
     let payload = if command == Z { NO_GOODS } else { CASH_SALE };
     let answer = drive(&g, CASHIER_A, command, "probed", payload).await;
@@ -89,6 +104,28 @@ async fn a_sent_document(command: &str) -> Gateway {
     assert_eq!(doc_state(pool, "probed").await, "SENT", "{answer:?}");
     assert_eq!(node_mode(pool).await, "ONLINE", "fixture");
     g
+}
+
+/// The signed content of the code request [`granted_code_request`] leaves.
+const CODE_REQUEST: &[u8] = b"<RQ V=\"1\">T112</RQ>";
+
+/// What an accepted code request leaves behind, written by hand: the chain seed moved to its
+/// content's hash and the witness row at the ordinal the next document will take.
+async fn granted_code_request(pool: &SqlitePool) {
+    use sha2::Digest;
+    let seed: [u8; 32] = sha2::Sha256::digest(CODE_REQUEST).into();
+    sqlx::query(
+        "INSERT INTO chain_seed_transitions (fiscal_number, lnd_at_write, new_seed, source) \
+         SELECT fiscal_number, next_lnd, ?, 'T112' FROM node_state WHERE fiscal_number = ?",
+    )
+    .bind(&seed[..])
+    .bind(FN)
+    .execute(pool)
+    .await
+    .unwrap();
+    prro::db::repositories::node_state::seed_prevhash(pool, FN, &seed)
+        .await
+        .unwrap();
 }
 
 /// The number and the `lnd` of the document of request `idem`.
@@ -252,43 +289,356 @@ async fn ticks_told_our_older_document_change_nothing_and_say_it_once() {
     }
 }
 
-/// A check whose number is none of ours: manual reconciliation, as ever.
+/// A check that opens and is nothing of ours: manual reconciliation, as ever.
 #[tokio::test]
 async fn a_check_that_is_not_ours_still_goes_to_manual_reconciliation() {
     for asker in [Asker::Start, Asker::Tick] {
         let g = a_sent_document("SELL").await;
-        g.tax
-            .show_content_as_latest("DPS-SOMEBODY-ELSE", &[0x5A; 96]);
+        g.tax.show_content_as_latest(
+            "DPS-SOMEBODY-ELSE",
+            &attached_check(b"<RQ V=\"1\">NOT OURS</RQ>"),
+        );
         let g = asked_by(g, asker).await;
         went_to_manual(g.app.db(), "DPS-SOMEBODY-ELSE", &format!("{asker:?}")).await;
     }
 }
 
+/// `probed` still rests `SENT` in a working register, told `answer` (the reading's name) about it:
+/// one Info row that says so, the row the sign of the fifteen minutes is read from.
+async fn waits(pool: &SqlitePool, answer: &str, row: &str) -> serde_json::Value {
+    assert_eq!(node_mode(pool).await, "ONLINE", "{row}");
+    rests_sent(pool, answer, row).await
+}
+
+/// [`waits`], whatever became of the register.
+async fn rests_sent(pool: &SqlitePool, answer: &str, row: &str) -> serde_json::Value {
+    assert_eq!(doc_state(pool, "probed").await, "SENT", "{row}");
+    assert!(audit_rows(pool, MISMATCH).await.is_empty(), "{row}");
+    let rows = audit_rows(pool, BEHIND).await;
+    assert_eq!(rows.len(), 1, "{row}: {rows:?}");
+    assert_eq!(rows[0].1["answer"], answer, "{row}: {rows:?}");
+    rows[0].1.clone()
+}
+
 /// Constructed by hand: the older document's state (a document with a number the tax service gave
-/// rests in none of these but by a ruling or an escalation). Its number is ours and below, but it is
-/// not one of our taken documents: manual reconciliation, as ever.
+/// rests in none of these but by a ruling or an escalation). (The name is from when it escalated.)
+/// Its number is ours, and it is what `probed` was chained from: the tax service had it BEFORE it
+/// answered the send of `probed` with a number, whatever became of it here — the answer is behind.
 #[tokio::test]
 async fn our_older_document_that_is_not_a_taken_one_is_no_proof() {
     for state in ["REJECTED", RMR] {
         for asker in [Asker::Start, Asker::Tick] {
             let g = a_sent_document("SELL").await;
             let pool = g.app.db();
-            let (older, lnd) = number_and_lnd(pool, "older").await;
-            sqlx::query(
-                "UPDATE fiscal_documents SET state = ? WHERE fiscal_number = ? AND lnd = ?",
-            )
-            .bind(state)
-            .bind(FN)
-            .bind(lnd)
-            .execute(pool)
-            .await
-            .unwrap();
-            assert_eq!(doc_state(pool, "older").await, state, "fixture");
+            let (older, _) = number_and_lnd(pool, "older").await;
+            put_by_hand(pool, "older", state, false).await;
             g.tax.show_as_latest(&older);
+            // At a start the tip guard asks too: a document that waits for a person defers it, one
+            // our ledger does not count as taken blocks the register.
             let g = asked_by(g, asker).await;
-            went_to_manual(g.app.db(), &older, &format!("{state}, {asker:?}")).await;
+            let row = format!("{state}, {asker:?}");
+            rests_sent(g.app.db(), "predecessor", &row).await;
+            let blocks = state == "REJECTED" && asker == Asker::Start;
+            let mode = if blocks { "BLOCKED" } else { "ONLINE" };
+            assert_eq!(node_mode(g.app.db()).await, mode, "{row}");
         }
     }
+}
+
+/// The document of request `idem` put into `state` by hand; `ruled_out`: with a "not accepted"
+/// ruling.
+async fn put_by_hand(pool: &SqlitePool, idem: &str, state: &str, ruled_out: bool) {
+    let (_, lnd) = number_and_lnd(pool, idem).await;
+    sqlx::query(
+        "UPDATE fiscal_documents SET state = ?, chain_superseded_at = ? \
+         WHERE fiscal_number = ? AND lnd = ?",
+    )
+    .bind(state)
+    .bind(ruled_out.then_some("2020-01-15 09:00:00"))
+    .bind(FN)
+    .bind(lnd)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(doc_state(pool, idem).await, state, "fixture");
+}
+
+/// "No document of this register", in both shapes, about a document the tax service itself numbered:
+/// the document waits, the register works (at a start, the tip guard told the same does not block
+/// it), and the truth confirms the document later.
+#[tokio::test]
+async fn an_empty_answer_leaves_the_sent_document_waiting_in_either_shape() {
+    for not_found in [true, false] {
+        for asker in [Asker::Start, Asker::Tick] {
+            let g = a_sent_document("SELL").await;
+            let (own, _) = number_and_lnd(g.app.db(), "probed").await;
+            if not_found {
+                g.tax.last_chk_holds_none();
+            } else {
+                g.tax.show_content_as_latest("", &[]);
+            }
+            let sends = g.tax.sends();
+            let g = asked_by(g, asker).await;
+            let pool = g.app.db();
+            let row = format!("NotFound: {not_found}, {asker:?}");
+            let payload = waits(pool, "empty", &row).await;
+            assert!(payload["returned_lnd"].is_null(), "{row}: {payload}");
+            assert!(audit_rows(pool, "SENT_NOT_FOUND_ESCALATED_MANUAL")
+                .await
+                .is_empty());
+            let deferred = audit_rows(pool, "TIP_GUARD_DEFERRED_EMPTY_ANSWER").await;
+            assert_eq!(deferred.len(), usize::from(asker == Asker::Start), "{row}");
+            assert_eq!(g.tax.sends(), sends, "{row}: nothing sent");
+
+            if not_found {
+                continue;
+            }
+            g.tax.show_as_latest(&own);
+            tick_online(&g).await;
+            assert_eq!(doc_state(pool, "probed").await, "ACK", "{row}");
+            prro::db::invariant_scan::assert_clean(pool).await;
+        }
+    }
+}
+
+/// The tax service names a request for offline codes it granted: what stood just before the
+/// document, or further back. Ours, and older than the document: the answer is behind.
+#[tokio::test]
+async fn a_code_request_of_ours_before_the_document_is_an_answer_that_is_behind() {
+    for (codes_before, answer) in [("probed", "predecessor"), ("older", "own_request")] {
+        for asker in [Asker::Start, Asker::Tick] {
+            let g = a_sent_document_after("SELL", Some(codes_before)).await;
+            g.tax
+                .show_content_as_latest("T112-1", &attached_check(CODE_REQUEST));
+            let g = asked_by(g, asker).await;
+            let row = format!("before {codes_before}, {asker:?}");
+            let payload = waits(g.app.db(), answer, &row).await;
+            assert!(payload["returned_lnd"].is_null(), "{row}: {payload}");
+            assert_eq!(payload["actual_id_from_dps"], "T112-1", "{row}");
+        }
+    }
+}
+
+/// The tax service names a document of ours a person ruled "not accepted": the document asked about
+/// waits as for an answer that is behind, and an Error row says which one the tax service holds.
+#[tokio::test]
+async fn a_ruled_out_document_as_the_latest_check_leaves_the_sent_one_waiting() {
+    let g = a_sent_document("SELL").await;
+    let pool = g.app.db();
+    let (open, open_lnd) = number_and_lnd(pool, "open").await;
+    put_by_hand(pool, "open", RMR, true).await;
+    g.tax.show_as_latest(&open);
+    tick_online(&g).await;
+    tick_online(&g).await;
+    waits(pool, "own_ruled_out", "ruled out").await;
+    let named = audit_rows(pool, "TAX_SERVICE_NAMES_RULED_OUT_DOCUMENT").await;
+    assert_eq!(named.len(), 1, "once in a run: {named:?}");
+    assert_eq!(named[0].1["named_document_lnd"], open_lnd);
+    assert_eq!(named[0].1["dps_last_chk_id"], open.as_str());
+}
+
+/// The tax service names a document of ours that waits for a person: it took that one, and says
+/// nothing about the document asked about. It waits; an Info row says so once in a run.
+#[tokio::test]
+async fn an_undecided_document_as_the_latest_check_leaves_the_sent_one_waiting() {
+    let g = a_sent_document("SELL").await;
+    let pool = g.app.db();
+    let (open, open_lnd) = number_and_lnd(pool, "open").await;
+    put_by_hand(pool, "open", RMR, false).await;
+    g.tax.show_as_latest(&open);
+    let mark = audit_mark(pool).await;
+    tick_online(&g).await;
+    tick_online(&g).await;
+    assert_eq!(doc_state(pool, "probed").await, "SENT");
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(
+        audit_since(pool, mark).await,
+        vec![(
+            "TAX_SERVICE_NAMES_UNDECIDED_DOCUMENT".to_string(),
+            "INFO".to_string()
+        )]
+    );
+    let named = audit_rows(pool, "TAX_SERVICE_NAMES_UNDECIDED_DOCUMENT").await;
+    assert_eq!(named[0].1["named_document_lnd"], open_lnd);
+    let said = probes(pool).await;
+    assert!(
+        said.iter()
+            .all(|(_, kind)| kind.as_deref() == Some("LAST_CHK_OWN_UNDECIDED")),
+        "{said:?}"
+    );
+}
+
+/// The tax service holds a document of ours that, by the ledger, was never sent: that is our own
+/// defect — manual reconciliation as for a foreign check, and a Critical row that names it.
+#[tokio::test]
+async fn a_never_sent_document_as_the_latest_check_goes_to_manual_reconciliation() {
+    let g = a_sent_document("SELL").await;
+    let pool = g.app.db();
+    let (open, open_lnd) = number_and_lnd(pool, "open").await;
+    put_by_hand(pool, "open", "CANCELLED", false).await;
+    g.tax.show_as_latest(&open);
+    let mark = audit_mark(pool).await;
+    tick_online(&g).await;
+    went_to_manual(pool, &open, "never owed").await;
+    let named = audit_rows(pool, "TAX_SERVICE_NAMES_NEVER_OWED_DOCUMENT").await;
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert_eq!(named[0].1["named_document_lnd"], open_lnd);
+    assert!(audit_since(pool, mark).await.contains(&(
+        "TAX_SERVICE_NAMES_NEVER_OWED_DOCUMENT".to_string(),
+        "CRITICAL".to_string()
+    )));
+}
+
+/// A check that cannot be opened, under an id we do not know, and a refusal of the question: neither
+/// says anything about the document. It waits; the row of a failed question says what came (for a
+/// refusal an Error row, with the code).
+#[tokio::test]
+async fn an_unopenable_check_and_a_refused_question_settle_nothing() {
+    for (how, label, severity, said) in [
+        (
+            LastChkReply::Named("DPS-SOMEBODY-ELSE"),
+            "LAST_CHK_UNOPENABLE",
+            "WARNING",
+            "DPS-SOMEBODY-ELSE",
+        ),
+        (
+            LastChkReply::Coded(-2),
+            "LAST_CHK_UNEXPECTED",
+            "ERROR",
+            "-2",
+        ),
+    ] {
+        let g = a_sent_document("SELL").await;
+        let pool = g.app.db();
+        let mark = audit_mark(pool).await;
+        g.tax.answer_last_chk_in(0, how);
+        let summary = tick_online(&g).await;
+        assert_eq!(summary.sent_not_converged, 1, "{how:?}: {summary:?}");
+        assert_eq!(doc_state(pool, "probed").await, "SENT", "{how:?}");
+        assert_eq!(node_mode(pool).await, "ONLINE", "{how:?}");
+        assert_eq!(
+            audit_since(pool, mark).await,
+            vec![("BOOT_SENT_PROBE_DEFERRED".to_string(), severity.to_string())],
+            "{how:?}"
+        );
+        let rows = audit_rows(pool, "BOOT_SENT_PROBE_DEFERRED").await;
+        assert_eq!(rows[0].1["failure_label"], label, "{how:?}: {rows:?}");
+        assert!(rows[0].1.to_string().contains(said), "{how:?}: {rows:?}");
+        let kinds: Vec<_> = probes(pool).await.into_iter().map(|(_, k)| k).collect();
+        assert_eq!(kinds, vec![Some(label.to_string())], "{how:?}");
+
+        tick_online(&g).await;
+        assert_eq!(doc_state(pool, "probed").await, "ACK", "{how:?}");
+    }
+}
+
+/// The document named as the latest check without the check itself (only a double answers so): there
+/// is no receipt to keep and nothing speaks against the document. It waits, a Warning row says so,
+/// and the next pass confirms it. (It went to manual reconciliation.)
+#[tokio::test]
+async fn the_document_named_without_its_check_waits_for_the_next_pass() {
+    use common::scripted_dps::ScriptedDps;
+    use prro::transports::dps::error::DpsError;
+    let g = a_sent_document("SELL").await;
+    let pool = g.app.db();
+    let (own, _) = number_and_lnd(pool, "probed").await;
+    let mark = audit_mark(pool).await;
+    let tax = ScriptedDps::new(Arc::default(), Arc::default());
+    tax.push_last(Err(DpsError::ServerFiscalIdMismatch {
+        expected_id: "ANOTHER".into(),
+        actual_id: own,
+    }));
+    let ctx = signing_ctx_for(CASHIER_A);
+    let sign = fn_sign();
+    let view = RuntimeView {
+        dps: &tax,
+        signing_ctx: &ctx,
+        fn_sign: &sign,
+    };
+    let summary = g.app.converge_online_for_fn(FN, &view).await.unwrap();
+    assert_eq!(summary.sent_not_converged, 1, "{summary:?}");
+    assert_eq!(summary.errors, 0, "{summary:?}");
+    assert_eq!(doc_state(pool, "probed").await, "SENT");
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(
+        audit_since(pool, mark).await,
+        vec![(
+            "BOOT_SENT_PROBE_DEFERRED".to_string(),
+            "WARNING".to_string()
+        )]
+    );
+    let rows = audit_rows(pool, "BOOT_SENT_PROBE_DEFERRED").await;
+    assert_eq!(
+        rows[0].1["failure_label"], "LAST_CHK_WITHOUT_THE_CHECK",
+        "{rows:?}"
+    );
+
+    tick_online(&g).await;
+    assert_eq!(doc_state(pool, "probed").await, "ACK");
+    prro::db::invariant_scan::assert_clean(pool).await;
+}
+
+/// The check's id and its content name different things: the content is believed, and a Warning row
+/// says so once in a run.
+#[tokio::test]
+async fn the_content_is_believed_over_the_id_and_the_disagreement_is_written_once() {
+    const DISAGREE: &str = "TAX_ANSWER_ID_CONTENT_DISAGREE";
+    let g = a_sent_document("SELL").await;
+    let pool = g.app.db();
+    let (own, _) = number_and_lnd(pool, "probed").await;
+    let older = stored_signed(pool, "older").await;
+    let probed = stored_signed(pool, "probed").await;
+
+    // The document's own number over the content of the one before it: it is NOT confirmed.
+    g.tax.show_content_as_latest(&own, &older);
+    tick_online(&g).await;
+    tick_online(&g).await;
+    waits(pool, "predecessor", "own number, older content").await;
+    let rows = audit_rows(pool, DISAGREE).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1["kind"], "ID_OURS_CONTENT_OTHER");
+
+    // An unknown number over the document's own content: the probe takes it for the document. (The
+    // step to `ACK` is the confirm's own question, `kvt2_confirm.rs`.)
+    g.tax.show_content_as_latest("DPS-ANOTHER-LABEL", &probed);
+    tick_online(&g).await;
+    let state = doc_state(pool, "probed").await;
+    assert!(state == "KVT1" || state == "ACK", "{state}");
+}
+
+/// The whole road of a document the tax service shows under a number we do not know: a start takes it
+/// for the document by its content and leaves it `KVT1`; the online tick, told the same, completes it
+/// — its own confirmation believes the content too. Its number stays the one its send was answered
+/// with, its request is done, the register sells.
+#[tokio::test]
+async fn a_document_taken_by_its_content_under_an_unknown_id_is_completed_by_the_tick() {
+    let g = a_sent_document("SELL").await;
+    let (own, _) = number_and_lnd(g.app.db(), "probed").await;
+    let probed = stored_signed(g.app.db(), "probed").await;
+    g.tax.show_content_as_latest("DPS-ANOTHER-LABEL", &probed);
+    let sends = g.tax.sends();
+    let g = g.restart().await;
+    let pool = g.app.db();
+    assert_eq!(doc_state(pool, "probed").await, "KVT1");
+    assert_eq!(
+        node_mode(pool).await,
+        "ONLINE",
+        "the tip guard told the same"
+    );
+
+    let summary = tick_online(&g).await;
+    assert_eq!(summary.errors, 0, "{summary:?}");
+    assert_eq!(doc_state(pool, "probed").await, "ACK");
+    assert_eq!(number_and_lnd(pool, "probed").await.0, own);
+    assert_eq!(g.tax.sends(), sends, "nothing sent");
+    let request: String =
+        sqlx::query_scalar("SELECT status FROM ingress_inbox WHERE idempotency_key = 'probed'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(request, "DONE");
+    issue_online(&g, CASHIER_A, "SELL", "after", CASH_SALE).await;
+    prro::db::invariant_scan::assert_clean(pool).await;
 }
 
 async fn went_to_manual(pool: &SqlitePool, returned: &str, row: &str) {
@@ -553,6 +903,35 @@ async fn a_waiting_document_is_in_the_status_and_on_the_maintenance_page() {
             )),
             "{command}: {said}"
         );
+    }
+}
+
+/// The new waits are shown like the old one: "no document of this register", and a document of ours
+/// ruled "not accepted".
+#[tokio::test]
+async fn an_empty_or_ruled_out_answer_is_shown_after_the_limit_too() {
+    for ruled_out in [false, true] {
+        let g = a_sent_document("SELL").await;
+        let pool = g.app.db();
+        if ruled_out {
+            let (open, _) = number_and_lnd(pool, "open").await;
+            put_by_hand(pool, "open", RMR, true).await;
+            g.tax.show_as_latest(&open);
+        } else {
+            g.tax.last_chk_holds_none();
+        }
+        tick_online(&g).await;
+        assert!(!attention(pool).await.contains(&CODE.to_string()));
+        first_seen_behind(pool, LONG_AGO).await;
+        tick_online(&g).await;
+        let row = format!("ruled out: {ruled_out}");
+        assert_eq!(audit_rows(pool, WAITS).await.len(), 1, "{row}");
+        assert!(attention(pool).await.contains(&CODE.to_string()), "{row}");
+        assert!(page(&g).await.contains(LINE), "{row}");
+        let found = problems(pool, 0).await;
+        let waits = of_kind(&found, WAITS);
+        assert_eq!(waits.len(), 1, "{row}: {found:#?}");
+        assert_eq!(waits[0].class(), ProblemClass::TaxService, "{row}");
     }
 }
 

@@ -158,7 +158,8 @@ fn doc(lnd: i64, doc_type: DocType, state: &'static str, offline: bool) -> Doc<'
 async fn offline_codes(pool: &SqlitePool, fiscal_number: &str, unused: usize, used: usize) {
     for i in 0..(unused + used) {
         sqlx::query(
-            "INSERT INTO offline_codes(fiscal_number, code_lnd, consumed_at) VALUES (?, ?, ?)",
+            "INSERT INTO offline_codes(fiscal_number, code_lnd, dps_code, consumed_at) \
+             VALUES (?1, ?2, 'CODE-' || ?2, ?3)",
         )
         .bind(fiscal_number)
         .bind(i as i64 + 1)
@@ -551,6 +552,24 @@ async fn a_healthy_register_reports_its_counters_and_an_empty_attention_list() {
     // What was there before is still there.
     assert_eq!(body["node_mode"], "ONLINE");
     assert_eq!(body["shift_state"], "OPENED");
+}
+
+/// The code rows `prro admin seed-codes` writes have no tax-service code, no document can take one:
+/// a register with only such rows has no free code, and the status says so.
+#[tokio::test]
+async fn codes_no_document_can_take_are_not_shown_as_free() {
+    let (_dir, pool, _shift) = pool().await;
+    prro::admin::seed_offline_codes(&pool, FN, 1, 5, "drill")
+        .await
+        .expect("seed-codes");
+    let key = chrono::Utc::now() + chrono::Duration::days(400);
+
+    let body = status(&pool, Some(key)).await;
+
+    assert_eq!(
+        (&body["offline_codes_free"], &body["attention"]),
+        (&json!(0), &json!(["NO_OFFLINE_CODES"]))
+    );
 }
 
 /// `HEADER_INCOMPLETE` stands in the status while the register's current header lacks the

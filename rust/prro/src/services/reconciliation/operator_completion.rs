@@ -172,29 +172,29 @@ impl DeliverRestRefused {
     }
 }
 
-/// Complete a PENDING operator resolution (CS-3 gap 4a, design §3.4). See the module docs.
-///
-/// The `resolution` is trusted administrative input (the admin facade validated the out-of-tx
-/// `status_rro` snapshot + `open_shift` agreement before opening this tx).
-pub async fn complete_operator_resolution(
-    tx: &mut WriteTxConn<'_>,
-    reservation_id: ReservationId,
-    resolution: OperatorResolution,
-) -> Result<CompletionResult, OperatorCompletionError> {
-    complete_operator_resolution_as(tx, reservation_id, resolution, None).await
+/// The held document a ruling is about.
+pub(crate) struct RuledDocument {
+    fiscal_number: String,
+    document_id: DocumentId,
+    doc_type: DocType,
+    shift_id: Option<DbShiftId>,
+    online: bool,
 }
 
-/// [`complete_operator_resolution`] with the `actor` recorded on its `OPERATOR_COMPLETION` audit row.
-/// `None` is the operator at the CLI (unchanged); bd `PRRO_GATE-6bj` step 2's automatic resolution
-/// passes `system:held-resolver` (`held_resolution::HELD_RESOLVER_ACTOR`). One implementation, two
-/// entries — the only difference is the attribution, and the row's severity with it
-/// (`held_resolution::resolution_severity`: a person's CRITICAL, the resolver's WARNING).
-pub async fn complete_operator_resolution_as(
+/// A ruling that the tax service did not accept the held document.
+pub(crate) fn rules_not_accepted(resolution: &OperatorResolution) -> bool {
+    matches!(resolution, OperatorResolution::NotAccepted) || resolution.rules_out_offline()
+}
+
+/// Steps 1 – 2a: the reservation's document, and the refusals of `resolution` that the ledger alone
+/// decides. Read twice for a person's ruling: before the tax service is asked about it
+/// (`accepted_check`: a ruling the ledger refuses asks nothing), and in the ruling's own
+/// transaction. Reads only.
+pub(crate) async fn refuse_by_the_ledger(
     tx: &mut WriteTxConn<'_>,
     reservation_id: ReservationId,
-    resolution: OperatorResolution,
-    actor: Option<&str>,
-) -> Result<CompletionResult, OperatorCompletionError> {
+    resolution: &OperatorResolution,
+) -> Result<RuledDocument, OperatorCompletionError> {
     // 1. The reservation's document + FN (the core re-reads the reservation; this is for the
     //    shift-projection decision, which the core intentionally does NOT make).
     let res: Option<(Vec<u8>, String)> = sqlx::query_as(
@@ -244,9 +244,7 @@ pub async fn complete_operator_resolution_as(
     //     `OPERATOR_DELIVERY_RETRY` row cannot: it is written only with the result, and a process
     //     that died between the send and that row leaves none. A hold with a single (first)
     //     attempt is ruled at once. `Accepted` is not restricted.
-    let not_accepted =
-        matches!(resolution, OperatorResolution::NotAccepted) || resolution.rules_out_offline();
-    if not_accepted {
+    if rules_not_accepted(resolution) {
         let newest = crate::db::repositories::transport_trace::newest_send_tx(tx, doc_id)
             .await
             .map_err(|e| OperatorCompletionError::Db(e.to_string()))?;
@@ -291,6 +289,50 @@ pub async fn complete_operator_resolution_as(
             return Err(refusal.into());
         }
     }
+    Ok(RuledDocument {
+        fiscal_number,
+        document_id: doc_id,
+        doc_type,
+        shift_id,
+        online,
+    })
+}
+
+/// Complete a PENDING operator resolution (CS-3 gap 4a, design §3.4). See the module docs.
+///
+/// The `resolution` is trusted administrative input (the admin facade validated the out-of-tx
+/// `status_rro` snapshot + `open_shift` agreement before opening this tx).
+pub async fn complete_operator_resolution(
+    tx: &mut WriteTxConn<'_>,
+    reservation_id: ReservationId,
+    resolution: OperatorResolution,
+) -> Result<CompletionResult, OperatorCompletionError> {
+    complete_operator_resolution_as(tx, reservation_id, resolution, None).await
+}
+
+/// [`complete_operator_resolution`] with the `actor` recorded on its `OPERATOR_COMPLETION` audit row.
+/// `None` is the operator at the CLI (unchanged); bd `PRRO_GATE-6bj` step 2's automatic resolution
+/// passes `system:held-resolver` (`held_resolution::HELD_RESOLVER_ACTOR`). One implementation, two
+/// entries — the only difference is the attribution, and the row's severity with it
+/// (`held_resolution::resolution_severity`: a person's CRITICAL, the resolver's WARNING).
+pub async fn complete_operator_resolution_as(
+    tx: &mut WriteTxConn<'_>,
+    reservation_id: ReservationId,
+    resolution: OperatorResolution,
+    actor: Option<&str>,
+) -> Result<CompletionResult, OperatorCompletionError> {
+    let RuledDocument {
+        fiscal_number,
+        document_id: doc_id,
+        doc_type,
+        shift_id,
+        online,
+    } = refuse_by_the_ledger(tx, reservation_id, &resolution).await?;
+    let not_accepted = rules_not_accepted(&resolution);
+    let deliver_rest = matches!(
+        resolution,
+        OperatorResolution::NotAcceptedOfflineDeliverRest
+    );
 
     // 3. Shift-state projection (design §3.4): for a shift-family document, apply the shift edge
     //    FIRST in the same tx. The operator-only rollback edges 16/17/18 are reachable ONLY here

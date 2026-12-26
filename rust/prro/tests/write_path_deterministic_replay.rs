@@ -926,19 +926,6 @@ impl RecoveryDpsStub {
         }
     }
 
-    /// Tick-2 use (e.g. fixture #6 retry tick): only `send_chk` is
-    /// exercised because the doc is in ERROR_RETRYABLE and recovery
-    /// dispatches through `stage_send::run` (ADR-M3-A9 step 5-6, NOT
-    /// via the SENT probe path).
-    fn for_send_chk(responses: Vec<Result<CheckAck, DpsError>>) -> Self {
-        Self {
-            last_chk_queue: Mutex::new(VecDeque::new()),
-            send_chk_queue: Mutex::new(responses.into()),
-            last_chk_count: AtomicUsize::new(0),
-            send_chk_count: AtomicUsize::new(0),
-        }
-    }
-
     fn last_chk_count(&self) -> usize {
         self.last_chk_count.load(Ordering::SeqCst)
     }
@@ -1264,7 +1251,8 @@ async fn fixture_5_sent_last_chk_mismatch_to_manual_reconciliation() {
     let stub = RecoveryDpsStub::for_last_chk(vec![Ok(CheckAck {
         id: actual_id.into(),
         id_sign: vec![],
-        data_sign: vec![],
+        // A check somebody else issued: its content opens, and is nothing of ours.
+        data_sign: common::attached_check::attached_check(b"<RQ V=\"1\">NOT OURS</RQ>"),
     })]);
     let signing_ctx = det_signing_ctx();
     let fn_sign = dummy_fn_sign();
@@ -1340,162 +1328,119 @@ async fn fixture_5_sent_last_chk_mismatch_to_manual_reconciliation() {
     );
 }
 
-// ─── Fixture #6 — §6.4-c SENT probe NotFound → escalate manual + STOP (S7-1 F2) ─────
+// ─── Fixture #6 — SENT probe, "no document of this register" → waits ─────
 //
-// A SENT doc whose `last_chk` returns `NotFound` is issuance-AMBIGUOUS: DPS may have accepted the
-// receipt and lost its record, or never seen it — indistinguishable. The S7-1 F2 re-audit fix
-// (external-F2 / internal-B4) escalates it ATOMICALLY to `RequiresManualReconciliation` + node
-// `STOP_MODE` in ONE tick (`sent_not_found_to_manual`), NOT the old `Sent → ErrorRetryable` two-tick
-// redrive. The old path left the node `Online` between the ER CAS and R6's later escalation, and an
-// online ER doc with a stamped SFN counts as issued, so the sibling-gate let the NEXT doc issue as a
-// chain-fork head — the exact window this fix closes.
+// A SENT doc whose `last_chk` answers that the tax service holds no document of this register, in
+// either shape: `NotFound`, or an OK with neither an id nor a content (the live one).  The tax
+// service numbered this document itself (`server_fiscal_no`), so the answer contradicts its own
+// earlier one and settles nothing — it is behind, as an older document would be.  (Changed
+// 2026-12-26, rule G4: until then the first shape escalated to manual reconciliation + `STOP_MODE`
+// and the second to manual reconciliation; the test's name is from then.)
 //
 // **Hard assertions:**
-//   (a) doc `Sent → RequiresManualReconciliation` in ONE tick (never ErrorRetryable).
-//   (b) node → STOP_MODE atomically (the '+STOP' half — the sibling-gate cannot pass a successor).
-//   (c) `sent_not_found_to_manual == 1`; ZERO send_chk (probe-only); the retired ER arms stay zero.
-//   (d) `SENT_NOT_FOUND_ESCALATED_MANUAL` Critical audit fires.
-//   (e) tick-2 is a no-op: doc stays RMR, node stays STOP, no wire, SFN unchanged.
+//   (a) doc stays SENT, node stays ONLINE — no escalation, no STOP.
+//   (b) ZERO send_chk; the probe asks once, the tip guard after it once (nothing was settled).
+//   (c) counted as a deferred probe; `sent_not_found_to_manual` stays zero.
+//   (d) Info `SENT_PROBE_LAST_CHK_BEHIND` with `answer: "empty"`: what the 15-minute sign reads.
+//   (e) the next start asks again, and the answer that names the document completes it.
 
 #[tokio::test]
 async fn fixture_6_sent_last_chk_notfound_escalates_manual_with_stop() {
-    let (_dir, app) = fresh_app().await;
-    let fn_id = "1234567890";
-    seed_fn_config(app.db(), fn_id).await;
-    seed_node_state(app.db(), fn_id, "ONLINE", "CLOSED", 1).await;
-    let expected_id = "expected-id-66";
-    let doc = seed_doc_sent_with_server_fiscal_no(app.db(), fn_id, 0x66, expected_id).await;
+    // (Two documents: the row of (d) is written once per document per run of the process.)
+    for (shape, seed) in [("NotFound", 0x66), ("empty OK", 0x67)] {
+        let empty = || match shape {
+            "NotFound" => Err(DpsError::NotFound),
+            _ => Ok(CheckAck {
+                id: String::new(),
+                id_sign: vec![],
+                data_sign: vec![],
+            }),
+        };
+        let (_dir, app) = fresh_app().await;
+        let fn_id = "1234567890";
+        seed_fn_config(app.db(), fn_id).await;
+        seed_node_state(app.db(), fn_id, "ONLINE", "CLOSED", 1).await;
+        let expected_id = "expected-id-66";
+        let doc = seed_doc_sent_with_server_fiscal_no(app.db(), fn_id, seed, expected_id).await;
 
-    // ── Tick 1 — last_chk NotFound → CAS Sent → ErrorRetryable ─────
-    let tick1_stub = RecoveryDpsStub::for_last_chk(vec![Err(DpsError::NotFound)]);
-    let signing_ctx = det_signing_ctx();
-    let fn_sign = dummy_fn_sign();
-    let tick1_deps = ReconciliationRuntime::single_fn(RuntimeView {
-        dps: &tick1_stub,
-        signing_ctx: &signing_ctx,
-        fn_sign: &fn_sign,
-    });
+        // ── Start 1 — the probe, then the tip guard, both told "no document" ─────
+        let stub = RecoveryDpsStub::for_last_chk(vec![empty(), empty()]);
+        let signing_ctx = det_signing_ctx();
+        let fn_sign = dummy_fn_sign();
+        let deps = ReconciliationRuntime::single_fn(RuntimeView {
+            dps: &stub,
+            signing_ctx: &signing_ctx,
+            fn_sign: &fn_sign,
+        });
+        let summary = app
+            .reconcile_pending_with(deps)
+            .await
+            .expect("start 1 reconcile_pending_with green");
 
-    let tick1_summary = app
-        .reconcile_pending_with(tick1_deps)
+        // (a)
+        assert_eq!(doc_state(app.db(), doc).await, "SENT", "{shape}");
+        assert_eq!(
+            read_node_mode(app.db(), fn_id).await,
+            "ONLINE",
+            "{shape}: neither the probe nor the tip guard stops the register"
+        );
+        // (b)
+        assert_eq!(stub.last_chk_count(), 2, "{shape}: the probe, the guard");
+        assert_eq!(stub.send_chk_count(), 0, "{shape}: nothing is sent");
+        // (c)
+        assert_eq!(summary.docs_advanced.sent_probe_failure_deferred, 1);
+        assert_eq!(summary.docs_advanced.sent_not_found_to_manual, 0);
+        assert_eq!(summary.docs_advanced.sent_mismatch_to_manual, 0);
+        assert_eq!(summary.docs_advanced.total_visited(), 1, "{shape}");
+        // (d)
+        let behind: Vec<(String, String)> = sqlx::query_as(
+            "SELECT severity, event_payload_json FROM audit_log \
+             WHERE event_type = 'SENT_PROBE_LAST_CHK_BEHIND'",
+        )
+        .fetch_all(app.db())
         .await
-        .expect("tick 1 reconcile_pending_with green");
+        .unwrap();
+        assert_eq!(behind.len(), 1, "{shape}: {behind:?}");
+        assert_eq!(behind[0].0, "INFO");
+        let payload: serde_json::Value = serde_json::from_str(&behind[0].1).unwrap();
+        assert_eq!(payload["answer"], "empty", "{shape}: {payload}");
+        for escalation in [
+            "SENT_NOT_FOUND_ESCALATED_MANUAL",
+            "BOOT_SENT_LAST_CHK_MISMATCH_RM",
+            "TIP_GUARD_STALE_LEDGER",
+        ] {
+            assert_eq!(audit_count(app.db(), escalation).await, 0, "{escalation}");
+        }
+        assert_eq!(
+            audit_count(app.db(), "TIP_GUARD_DEFERRED_EMPTY_ANSWER").await,
+            1,
+            "{shape}: the guard deferred on the same answer"
+        );
+        assert_eq!(count_transport_trace(app.db(), doc).await, 1, "{shape}");
 
-    // (a) doc escalated DIRECTLY to RMR — never ErrorRetryable (S7-1 F2).
-    assert_eq!(
-        doc_state(app.db(), doc).await,
-        "REQUIRES_MANUAL_RECONCILIATION",
-        "F2: NotFound escalates Sent → RMR in ONE tick (NOT the old Sent → ErrorRetryable two-tick)"
-    );
-
-    // (b) node STOP_MODE — the '+STOP' half that closes the sibling-gate window atomically.
-    assert_eq!(
-        read_node_mode(app.db(), fn_id).await,
-        "STOP_MODE",
-        "F2: the escalation halts the node atomically — no successor can issue before operator triage"
-    );
-
-    // (c) One last_chk, zero send_chk on tick 1 (probe-only, no re-wire).
-    assert_eq!(
-        tick1_stub.last_chk_count(),
-        1,
-        "tick-1: exactly one last_chk"
-    );
-    assert_eq!(
-        tick1_stub.send_chk_count(),
-        0,
-        "tick-1: send_chk MUST NOT fire — NotFound escalates without re-wiring"
-    );
-
-    // (c') Histogram — the manual-escalation counter; the retired ER arms stay zero.
-    assert_eq!(
-        tick1_summary.docs_advanced.sent_not_found_to_manual, 1,
-        "F2: NotFound increments sent_not_found_to_manual"
-    );
-    assert_eq!(
-        tick1_summary.docs_advanced.error_retryable_dispatched, 0,
-        "F2: no ER dispatch — the doc never enters the ER cohort"
-    );
-    assert_eq!(
-        tick1_summary.docs_advanced.total_visited(),
-        1,
-        "tick-1: exactly one pending doc dispatched"
-    );
-
-    // (d) Critical operator-handoff audit fired (written by `sent_not_found_to_manual`).
-    assert_eq!(
-        audit_count(app.db(), "SENT_NOT_FOUND_ESCALATED_MANUAL").await,
-        1,
-        "F2: the escalation writes the Critical operator-handoff audit exactly once"
-    );
-
-    // (e) NO direct Sent → Sending resume audit, and stage_send::run must NOT run (probe-only).
-    assert_eq!(
-        audit_count(app.db(), "BOOT_RESUME_SENDING_TO_ERROR_RETRYABLE").await,
-        0,
-        "no SENDING-resume audit (doc was SENT, not SENDING)"
-    );
-    assert_eq!(
-        audit_count(app.db(), "STAGE_SEND_RESULT").await,
-        0,
-        "stage_send::run must NOT run on the NotFound escalation (probe-only branch)"
-    );
-    assert_eq!(
-        count_transport_trace(app.db(), doc).await,
-        1,
-        "tick-1: exactly one transport_trace row (the probe recovery row)"
-    );
-
-    // ── Tick 2 — the RMR doc is TERMINAL: a second reconcile is a no-op ───
-    // A fresh happy send_chk is queued to PROVE the escalated doc is not re-driven even when a
-    // re-issuance is available (F2 is a decisive halt, not a mere failure to reach the wire).
-    let fresh_id = "fresh-fiscal-66";
-    let tick2_stub = RecoveryDpsStub::for_send_chk(vec![Ok(CheckAck {
-        id: fresh_id.into(),
-        id_sign: vec![],
-        data_sign: vec![],
-    })]);
-    let tick2_deps = ReconciliationRuntime::single_fn(RuntimeView {
-        dps: &tick2_stub,
-        signing_ctx: &signing_ctx,
-        fn_sign: &fn_sign,
-    });
-    let _tick2_summary = app
-        .reconcile_pending_with(tick2_deps)
-        .await
-        .expect("tick 2 reconcile_pending_with green");
-
-    // doc stays RMR; node stays STOP; ZERO wire; SFN unchanged (no re-issuance).
-    assert_eq!(
-        doc_state(app.db(), doc).await,
-        "REQUIRES_MANUAL_RECONCILIATION",
-        "tick-2: the RMR doc is terminal — not re-driven"
-    );
-    assert_eq!(
-        read_node_mode(app.db(), fn_id).await,
-        "STOP_MODE",
-        "tick-2: node stays halted until operator resolution"
-    );
-    assert_eq!(
-        tick2_stub.send_chk_count(),
-        0,
-        "tick-2: NO re-wire of a terminal-manual doc — an available ack is declined"
-    );
-    assert_eq!(
-        tick2_stub.last_chk_count(),
-        0,
-        "tick-2: no probe — the doc is RMR, not SENT"
-    );
-    assert_eq!(
-        read_server_fiscal_no(app.db(), doc).await.as_deref(),
-        Some(expected_id),
-        "tick-2: no re-issuance — server_fiscal_no keeps its original unconfirmed value, not {fresh_id}"
-    );
-    assert_eq!(
-        count_transport_trace(app.db(), doc).await,
-        1,
-        "tick-2: wireless — only tick-1's probe trace row exists"
-    );
+        // ── Start 2 — the tax service names the document ─────
+        let stub = RecoveryDpsStub::for_last_chk(vec![Ok(CheckAck {
+            id: expected_id.into(),
+            id_sign: vec![],
+            data_sign: vec![0xDD; 64],
+        })]);
+        let deps = ReconciliationRuntime::single_fn(RuntimeView {
+            dps: &stub,
+            signing_ctx: &signing_ctx,
+            fn_sign: &fn_sign,
+        });
+        app.reconcile_pending_with(deps)
+            .await
+            .expect("start 2 reconcile_pending_with green");
+        // (e)
+        assert_eq!(doc_state(app.db(), doc).await, "KVT1", "{shape}");
+        assert_eq!(stub.send_chk_count(), 0, "{shape}: nothing is sent");
+        assert_eq!(
+            read_server_fiscal_no(app.db(), doc).await.as_deref(),
+            Some(expected_id),
+            "{shape}"
+        );
+    }
 }
 
 // ─── Seed helpers for fixture #1 (PREPARED end-to-end) ─────────────────
@@ -3339,7 +3284,11 @@ async fn m2_n4_boot_foreign_tip_is_manual_not_superseded() {
     // A's probe → DPS tip "SFN-FOREIGN" (NOT our doc_b's sfn) → genuine drift.
     // B's probe → "SFN-B" Match → KVT1 (data_sign non-empty for the evidence).
     let stub = StubDpsChannel::new(Ok(ack("unused-send"))).with_last_chk_queue(vec![
-        Ok(ack("SFN-FOREIGN")),
+        Ok(CheckAck {
+            id: "SFN-FOREIGN".into(),
+            id_sign: vec![],
+            data_sign: common::attached_check::attached_check(b"<RQ V=\"1\">NOT OURS</RQ>"),
+        }),
         Ok(CheckAck {
             id: "SFN-B".into(),
             id_sign: vec![],

@@ -26,8 +26,11 @@
 //!    request XML bytes.
 //!    (C-i live proof 2026-07-07: DPS chain tip econtent == our request XML
 //!    verbatim; sha256 confirmed against the cabinet.)
-//! 7. On DPS server reject: NO persist, NO seed advance, typed error surfaced.
-//!    On ambiguous transport error/timeout: NO retry of the request, no codes. The
+//! 7. What a failed call proves is the classification of a document's send
+//!    (`DpsError::code_request_failure`). Refused, or never left (the connection could not be
+//!    opened): one Warning row, NO persist, NO seed advance, nothing to settle, typed error
+//!    surfaced. Anything else — no answer, or one that does not tell — is
+//!    ambiguous: NO retry of the request, no codes. The
 //!    `OFFLINE_CODES_REQUEST_AMBIGUOUS` row records the request's hash and the seed it was
 //!    built on, and the SAME call asks the tax service's latest check (`lastChk`) once —
 //!    [`clear_ambiguity`]'s rule: the request itself → the seed advances to its hash
@@ -94,10 +97,12 @@ use crate::db::repositories::{
 use crate::db::tx::with_immediate;
 use crate::runtime::fn_gate::UnsettledCodesMarks;
 use crate::services::offline_sync::auto_replenish::BATCH_CAP;
+use crate::services::reconciliation::tax_answer::{self, Asked, Raw, Reading, Subject};
+use crate::services::reconciliation::tax_answer_rows::{read_and_record, About};
 use crate::services::write_path::stage_sign::SigningContext;
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::{CheckEnvelope, CheckSignBlob, DpsCheckType};
-use crate::transports::dps::error::DpsError;
+use crate::transports::dps::error::CodeRequestFailure;
 use crate::transports::dps::t112;
 use crate::transports::dps::t112::T112Error;
 
@@ -120,7 +125,11 @@ pub const EVENT_CODES_REQUEST_INTENT: &str = "OFFLINE_CODES_REQUEST_INTENT";
 pub const EVENT_CODES_RECEIVED: &str = "OFFLINE_CODES_RECEIVED";
 /// The tax service answered the code request with a refusal: nothing stored, seed unchanged.
 pub const EVENT_CODES_REQUEST_REFUSED: &str = "OFFLINE_CODES_REQUEST_REFUSED";
-/// No answer after the request was sent: whether the tax service processed it is unknown.
+/// The connection to the tax service could not be opened: the request was not sent, nothing stored,
+/// seed unchanged, nothing to settle. The outcome of its intent, like the refusal above.
+pub const EVENT_CODES_REQUEST_NOT_SENT: &str = "OFFLINE_CODES_REQUEST_NOT_SENT";
+/// No answer after the request was sent, or one that does not tell (`-3`, `-4`, an answer that does
+/// not decode): whether the tax service processed it is unknown.
 /// Its payload records `request_sha256` (what the tax service's tip is if it processed the
 /// request), `built_on_seed` (what it is if it did not; `null` = genesis) and `accepted_lnd`
 /// (the newest accepted document then) — what [`outstanding_ambiguity`] reads.
@@ -166,7 +175,7 @@ enum Question<'a> {
         fn_sign: &'a CheckSignBlob,
     },
     /// Already asked by the caller: its answer.
-    Answered { id: &'a str, data_sign: &'a [u8] },
+    Answered(&'a Raw),
 }
 
 /// Record a code request the tax service did not accept, on the register's `node_state`
@@ -259,12 +268,15 @@ pub enum ReplenishError {
     /// The request's intent ([`EVENT_CODES_REQUEST_INTENT`]) could not be recorded, so the request
     /// was NOT sent: nothing left, nothing changed.
     IntentNotRecorded(anyhow::Error),
-    /// DPS returned a server-level error (`status < 0`).  NO codes were
+    /// The connection to the tax service could not be opened, so the request was NOT sent: nothing
+    /// left, nothing changed, nothing to settle.
+    NotSent(String),
+    /// DPS definitely refused the request (by its status code).  NO codes were
     /// persisted; seed UNCHANGED.
     DpsServer { code: i32, message: String },
-    /// Ambiguous wire/transport error (timeout, connection refused, etc.).
-    /// NO codes persisted; seed UNCHANGED; NO retry (T=112 is
-    /// non-idempotent server-side — see module docs).
+    /// Ambiguous: the request left and no answer came (timeout, connection reset, etc.), or the
+    /// answer does not tell whether it was taken. NO codes persisted; seed UNCHANGED; NO retry
+    /// (T=112 is non-idempotent server-side — see module docs).
     DpsTransport(String),
     /// bd `PRRO_GATE-knk` — an undrained offline backlog rests, so OUR chain tip is a value DPS
     /// has never accepted and the T=112 is GUARANTEED to earn `-12 ERROR_BAD_HASH_PREV`. Refused
@@ -318,6 +330,11 @@ impl std::fmt::Display for ReplenishError {
                 f,
                 "the code request could not be recorded before sending ({e}), so it was NOT sent: \
                  nothing changed"
+            ),
+            ReplenishError::NotSent(error) => write!(
+                f,
+                "the connection to the tax service could not be opened ({error}), so the code \
+                 request was NOT sent: nothing changed"
             ),
             ReplenishError::DpsServer { code, message } => {
                 write!(f, "DPS server error {code}: {message}")
@@ -467,10 +484,10 @@ fn ambiguity_of(payload: &str, age_secs: i64) -> Option<Ambiguity> {
 
 /// The newest document of the register the tax service has accepted (`SENT` … `ACK`): its `lnd`.
 /// The automatic request's stop witness reads the same (`auto_replenish`).
-pub async fn newest_accepted_lnd(
-    pool: &SqlitePool,
-    fiscal_number: &str,
-) -> sqlx::Result<Option<i64>> {
+pub async fn newest_accepted_lnd<'e, E>(pool: E, fiscal_number: &str) -> sqlx::Result<Option<i64>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     sqlx::query_scalar(
         "SELECT MAX(lnd) FROM fiscal_documents \
          WHERE fiscal_number = ? AND state IN ('SENT','KVT1','KVT2','ACK')",
@@ -497,6 +514,16 @@ pub async fn outstanding_ambiguity(
     pool: &SqlitePool,
     fiscal_number: &str,
 ) -> sqlx::Result<Option<Ambiguity>> {
+    let mut conn = pool.acquire().await?;
+    outstanding_ambiguity_on(&mut conn, fiscal_number).await
+}
+
+/// [`outstanding_ambiguity`] on the caller's own connection
+/// (`services::reconciliation::tax_answer`).
+pub async fn outstanding_ambiguity_on(
+    conn: &mut sqlx::SqliteConnection,
+    fiscal_number: &str,
+) -> sqlx::Result<Option<Ambiguity>> {
     // ordering-justified: `audit_id` is `audit_log`'s INTEGER PRIMARY KEY AUTOINCREMENT — unique
     // and strictly increasing in insertion order, so "the newest row" has exactly one winner.
     // The age is the database clock's, the form the held resolver judges its resend gap by
@@ -510,7 +537,7 @@ pub async fn outstanding_ambiguity(
     )
     .bind(fiscal_number)
     .bind(EVENT_CODES_REQUEST_AMBIGUOUS)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?;
     let Some((audit_id, payload, age_secs)) = newest else {
         return Ok(None);
@@ -530,15 +557,41 @@ pub async fn outstanding_ambiguity(
     .bind(EVENT_CODES_RECEIVED)
     .bind(EVENT_CODES_REQUEST_CLEARED)
     .bind(hex_of(&ambiguity.request_sha256))
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await?;
     if settled {
         return Ok(None);
     }
-    if newest_accepted_lnd(pool, fiscal_number).await? > ambiguity.accepted_lnd {
+    if newest_accepted_lnd(conn, fiscal_number).await? > ambiguity.accepted_lnd {
         return Ok(None);
     }
     Ok(Some(ambiguity))
+}
+
+/// The code request of the register with THIS content whose answer was lost, settled since or not:
+/// its newest `OFFLINE_CODES_REQUEST_AMBIGUOUS` row. Whether it still waits is
+/// [`outstanding_ambiguity`]'s to say. Read-only (`services::reconciliation::tax_answer`).
+pub async fn lost_request_on(
+    conn: &mut sqlx::SqliteConnection,
+    fiscal_number: &str,
+    request_sha256: &[u8; 32],
+) -> sqlx::Result<Option<Ambiguity>> {
+    // ordering-justified: `audit_id` is `audit_log`'s INTEGER PRIMARY KEY AUTOINCREMENT, as in
+    // [`outstanding_ambiguity_on`].
+    let newest: Option<(String, i64)> = sqlx::query_as(
+        "SELECT event_payload_json, \
+                CAST((julianday('now') - julianday(created_at)) * 86400 AS INTEGER) \
+         FROM audit_log \
+         WHERE entity_type = 'node_state' AND entity_id = ? AND event_type = ? \
+           AND json_extract(event_payload_json, '$.request_sha256') = ? \
+         ORDER BY audit_id DESC LIMIT 1",
+    )
+    .bind(fiscal_number)
+    .bind(EVENT_CODES_REQUEST_AMBIGUOUS)
+    .bind(hex_of(request_sha256))
+    .fetch_optional(conn)
+    .await?;
+    Ok(newest.and_then(|(payload, age_secs)| ambiguity_of(&payload, age_secs)))
 }
 
 /// A code request whose process died inside the call is the same thing as one whose answer was lost
@@ -565,12 +618,13 @@ pub(crate) async fn a_dead_request_is_a_lost_answer(
     // pass over the register's request rows (the journal is never pruned).
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT event_type, event_payload_json FROM audit_log \
-         WHERE entity_type = 'node_state' AND entity_id = ? AND event_type IN (?, ?, ?, ?, ?) \
+         WHERE entity_type = 'node_state' AND entity_id = ? AND event_type IN (?, ?, ?, ?, ?, ?) \
          ORDER BY audit_id",
     )
     .bind(fiscal_number)
     .bind(EVENT_CODES_REQUEST_INTENT)
     .bind(EVENT_CODES_RECEIVED)
+    .bind(EVENT_CODES_REQUEST_NOT_SENT)
     .bind(EVENT_CODES_REQUEST_REFUSED)
     .bind(EVENT_CODES_REQUEST_AMBIGUOUS)
     .bind(EVENT_CODES_REQUEST_CLEARED)
@@ -644,21 +698,6 @@ async fn refuse_before_the_wire(
     Ok(())
 }
 
-/// The tax service's latest check, asked now: `(id, signed content)`, `None` — it holds no check.
-/// `Err`: why it could not be read.
-pub(crate) async fn ask_latest_check(
-    dps: &dyn DpsChannel,
-    fn_sign: &CheckSignBlob,
-) -> Result<Option<(String, Vec<u8>)>, String> {
-    match dps.last_chk(fn_sign).await {
-        Ok(ack) => Ok(Some((ack.id, ack.data_sign))),
-        Err(DpsError::NotFound) => Ok(None),
-        Err(e) => Err(format!(
-            "the tax service's latest check could not be read: {e}"
-        )),
-    }
-}
-
 /// The journal row ([`EVENT_CODES_REQUEST_CLEARED`]) of a settled ambiguity.
 pub(crate) fn cleared_row(
     fiscal_number: &str,
@@ -724,17 +763,18 @@ pub(crate) async fn record_confirmed_late_tx(
 ///   `outcome: "already_there"`, nothing asked, nothing else;
 /// - `seed_now` is not the seed the request was built on (documents were issued, or another mover
 ///   ran, since) → nothing asked, nothing written;
-/// - `lastChk` (outside any transaction — frozen invariant #1), the tip computed as the boot tip
-///   guard computes it ([`last_chk_content_hash`](crate::services::reconciliation::boot_phase::last_chk_content_hash));
-///   no check at all (`NotFound`) is the genesis tip;
-/// - the tip is the request's hash → ONE write transaction: the seed advances to it by a
+/// - `lastChk` (outside any transaction — frozen invariant #1), read against the request
+///   ([`tax_answer`], `Subject::Request`);
+/// - it IS the request → ONE write transaction: the seed advances to it by a
 ///   compare-and-set on `seed_now` (a seed moved meanwhile is not overwritten and nothing is
 ///   written), the `chain_seed_transitions` witness at the ordinal the next document takes (source
 ///   `T112_CONFIRMED_LATE`), the Info row `outcome: "processed"`. No codes: none arrived;
-/// - the tip is the seed it was built on → the Info row `outcome: "not_processed"`, nothing else —
+/// - it is what the request was built on — for a request built on nothing, no document of the
+///   register at all → the Info row `outcome: "not_processed"`, nothing else —
 ///   only when the loss is [`NOT_PROCESSED_MIN_GAP_SECS`] old or more; inside the gap the request
 ///   may still be in progress at the tax service, and nothing is written;
-/// - anything else, no answer, unreadable content → nothing written.
+/// - anything else (behind, another check, no answer, one that says nothing) → nothing of the
+///   request written: it stays outstanding.
 ///
 /// `question`: ask now, or the answer a caller already holds (the start's tip guard and the
 /// recheck of its block — one question, one answer, so the clear and the guard can never judge
@@ -778,42 +818,36 @@ async fn clear_locked(
             "the chain seed has moved since the request was made".to_string(),
         ));
     }
-    // The latest check: `(id, signed content)`, `None` = the tax service holds no check.
     let asked = match question {
-        Question::Answered { id, data_sign } => Ok(Some((id.to_string(), data_sign.to_vec()))),
+        Question::Answered(raw) => Asked::without_words(raw.clone()),
         Question::Ask { dps, sign_ctx } => {
             // `rro_fn_sign` is time-stamped inside: built fresh for this one question.
             match crate::runtime::key_loader::build_fn_sign(&sign_ctx.session, fiscal_number) {
-                Ok(fn_sign) => ask_latest_check(dps, &fn_sign).await,
-                Err(e) => Err(format!(
-                    "the register's signature for the question could not be built: {e:?}"
-                )),
-            }
-        }
-        Question::AskSigned { dps, fn_sign } => ask_latest_check(dps, fn_sign).await,
-    };
-    let latest: Option<(String, Vec<u8>)> = match asked {
-        Ok(latest) => latest,
-        Err(reason) => return Ok(ClearOutcome::StillOutstanding(reason)),
-    };
-    let (tip, last_chk_id): (Option<[u8; 32]>, Option<String>) = match latest {
-        None => (None, None),
-        Some((id, data_sign)) => {
-            match crate::services::reconciliation::boot_phase::last_chk_content_hash(&data_sign) {
-                Some(hash) => (Some(hash), Some(id)),
-                None => {
+                Ok(fn_sign) => tax_answer::ask_whole(dps, &fn_sign).await,
+                Err(e) => {
                     return Ok(ClearOutcome::StillOutstanding(format!(
-                        "the tax service's latest check {id} carries no readable content"
+                        "the register's signature for the question could not be built: {e:?}"
                     )))
                 }
             }
         }
+        Question::AskSigned { dps, fn_sign } => tax_answer::ask_whole(dps, fn_sign).await,
     };
-    if tip == Some(ambiguity.request_sha256) {
+    let subject = Subject::Request {
+        sha256: ambiguity.request_sha256,
+        built_on: ambiguity.built_on,
+    };
+    let about = About::nobody_waits(fiscal_number, "lost_code_request");
+    let reading = read_and_record(pool, &about, &subject, &asked)
+        .await
+        .map_err(ReplenishError::Db)?
+        .reading;
+    let last_chk_id = asked.shown_id();
+    if reading == Reading::This {
         let new_seed = ambiguity.request_sha256;
         let expected = ambiguity.built_on;
         let fn_id = fiscal_number.to_string();
-        let row = payload("processed", last_chk_id.as_deref());
+        let row = payload("processed", last_chk_id);
         let applied = with_immediate(pool, move |tx| {
             Box::pin(async move {
                 // The fail-closed fence of the success path, in this envelope too.
@@ -853,7 +887,14 @@ async fn clear_locked(
             )
         });
     }
-    if tip == ambiguity.built_on {
+    let still_what_it_was_built_on = matches!(
+        reading,
+        Reading::Predecessor
+            | Reading::Empty {
+                nothing_before: true
+            }
+    );
+    if still_what_it_was_built_on {
         // The ruling of 2026-12-21: "not processed" is a conclusion from ABSENCE, and absence
         // inside the gap proves nothing — the tax service may still be processing the request.
         if ambiguity.age_secs < NOT_PROCESSED_MIN_GAP_SECS {
@@ -871,16 +912,23 @@ async fn clear_locked(
             EVENT_CODES_REQUEST_CLEARED,
             Severity::Info,
             None,
-            Some(&payload("not_processed", last_chk_id.as_deref()).to_string()),
+            Some(&payload("not_processed", last_chk_id).to_string()),
         )
         .await
         .map_err(ReplenishError::Db)?;
         return Ok(ClearOutcome::NotProcessed);
     }
-    Ok(ClearOutcome::StillOutstanding(format!(
-        "the tax service's latest check{} is neither the request nor the check it was built on",
-        last_chk_id.map(|id| format!(" {id}")).unwrap_or_default()
-    )))
+    let shown = last_chk_id.map(|id| format!(" {id}")).unwrap_or_default();
+    Ok(ClearOutcome::StillOutstanding(match reading {
+        Reading::NoAnswer | Reading::SaysNothing(_) | Reading::Refused { .. } => format!(
+            "the tax service's latest check{shown} could not be read: {}",
+            asked.reason()
+        ),
+        other => format!(
+            "the tax service's latest check{shown} is neither the request nor the check it was \
+             built on ({other:?})"
+        ),
+    }))
 }
 
 /// Settle the register's outstanding ambiguity, if it has one, by asking the tax service — the
@@ -1038,8 +1086,8 @@ pub(crate) async fn mark_from_the_ledger(
 /// BEFORE they judge it (`tip_consistency`). One question, one answer — no second `lastChk` at
 /// boot, and no window in which the clear's question fails while the guard's succeeds and blocks.
 ///
-/// `outcome`: the probe's answer. Only a returned check (`Match` / `Mismatch`) carries one; any
-/// other outcome settles nothing (the guard then defers or judges as it does today). The same
+/// `raw`: the answer. One that names nothing (none, one that says nothing, a refusal) settles
+/// nothing (the guard then defers or judges as it does today). The same
 /// rule as every clear ([`clear_locked`]): processed → the seed, the witness and the Info row, in
 /// one transaction, and the guard then finds the tax service's tip to be ours; not processed →
 /// the Info row, and the guard judges as usual; anything else → nothing written. The refusals
@@ -1050,21 +1098,18 @@ pub(crate) async fn mark_from_the_ledger(
 /// compare-and-set on the seed the request was built on, outside any wire call (invariant #1).
 /// Never sends anything. A failure is logged and swallowed: the guard then judges as it did
 /// before this existed.
-pub async fn settle_with_latest_check(
+pub async fn settle_with_latest_answer(
     pool: &SqlitePool,
     fiscal_number: &str,
-    outcome: &crate::services::reconciliation::last_chk_probe::ProbeOutcome,
+    raw: &Raw,
     trigger: &'static str,
 ) {
-    use crate::services::reconciliation::last_chk_probe::ProbeOutcome;
-    let (id, data_sign): (&str, &[u8]) = match outcome {
-        ProbeOutcome::Match { ack } => (&ack.id, &ack.data_sign),
-        ProbeOutcome::Mismatch {
-            actual_id,
-            data_sign,
-        } => (actual_id, data_sign),
-        _ => return,
-    };
+    if matches!(
+        raw,
+        Raw::NoAnswer | Raw::SaysNothing(_) | Raw::Refused { .. }
+    ) {
+        return;
+    }
     let settled = async {
         let Some(ambiguity) = outstanding_ambiguity(pool, fiscal_number)
             .await
@@ -1079,7 +1124,7 @@ pub async fn settle_with_latest_check(
             .ok_or(ReplenishError::NodeStateMissing)?;
         clear_locked(
             pool,
-            Question::Answered { id, data_sign },
+            Question::Answered(raw),
             fiscal_number,
             &ambiguity,
             ns.last_known_unsigned_xml_sha256,
@@ -1106,6 +1151,16 @@ pub async fn settle_with_latest_check(
              outstanding"
         ),
     }
+}
+
+/// [`settle_with_latest_answer`] for a caller that holds the probe's outcome.
+pub async fn settle_with_latest_check(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    outcome: &crate::services::reconciliation::last_chk_probe::ProbeOutcome,
+    trigger: &'static str,
+) {
+    settle_with_latest_answer(pool, fiscal_number, &Raw::from_probe(outcome), trigger).await;
 }
 
 // ── Service ─────────────────────────────────────────────────────────────────
@@ -1387,33 +1442,53 @@ impl OfflineCodeReplenishService {
         .await
         .map_err(ReplenishError::IntentNotRecorded)?;
 
-        let codes_resp = match dps.ask_offline_codes(envelope).await {
-            Ok(r) => r,
-            Err(DpsError::Server { code, message }) => {
-                // Step 7 (server reject): NO persist, NO seed advance.
-                let recorded = record_unaccepted(
-                    pool,
-                    fiscal_number,
-                    EVENT_CODES_REQUEST_REFUSED,
-                    Severity::Warning,
-                    serde_json::json!({
-                        "fiscal_number": fiscal_number,
-                        "dps_code": code,
-                        "dps_message": message,
-                        "requested_by": requested_by.as_str(),
-                        "request_sha256": hex_of(&request_sha256),
-                        "wanted": size,
-                        "asked": asked,
-                        "dead_codes": dead_codes,
-                    }),
-                )
-                .await;
-                if !recorded {
-                    // No outcome on record: see the storing transaction below.
-                    app.unsettled_codes().set(fiscal_number);
+        let answer = dps.ask_offline_codes(envelope).await;
+
+        // Step 7, the request the tax service surely did not take — it never left, or it was
+        // refused (the classification of a document's send): NO persist, NO seed advance, nothing
+        // to settle.
+        let mut row = serde_json::json!({
+            "fiscal_number": fiscal_number,
+            "requested_by": requested_by.as_str(),
+            "request_sha256": hex_of(&request_sha256),
+            "wanted": size,
+            "asked": asked,
+            "dead_codes": dead_codes,
+        });
+        let not_taken = match &answer {
+            Err(e) => match e.code_request_failure() {
+                CodeRequestFailure::NeverLeft => {
+                    row["error"] = e.to_string().into();
+                    Some((
+                        EVENT_CODES_REQUEST_NOT_SENT,
+                        ReplenishError::NotSent(e.to_string()),
+                    ))
                 }
-                return Err(ReplenishError::DpsServer { code, message });
+                CodeRequestFailure::Refused { code, message } => {
+                    row["dps_code"] = code.into();
+                    row["dps_message"] = message.into();
+                    Some((
+                        EVENT_CODES_REQUEST_REFUSED,
+                        ReplenishError::DpsServer {
+                            code,
+                            message: message.to_string(),
+                        },
+                    ))
+                }
+                CodeRequestFailure::MayHaveBeenTaken => None,
+            },
+            Ok(_) => None,
+        };
+        if let Some((event, error)) = not_taken {
+            if !record_unaccepted(pool, fiscal_number, event, Severity::Warning, row).await {
+                // No outcome on record: see the storing transaction below.
+                app.unsettled_codes().set(fiscal_number);
             }
+            return Err(error);
+        }
+
+        let codes_resp = match answer {
+            Ok(r) => r,
             Err(e) => {
                 // Step 7 (transport error/timeout): ambiguous — we cannot tell
                 // whether DPS processed the request. NO retry, NO persist: a

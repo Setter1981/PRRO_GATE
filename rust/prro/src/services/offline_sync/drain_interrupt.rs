@@ -41,12 +41,12 @@
 //!   offline document rests `SENDING` under an `OPEN` session only after an interrupt) and not
 //!   one boot restored around a lost `node_state` row (NC-03);
 //! * I6 `HOLD_NEEDS_A_PERSON` (review round R1) — the tax service has never answered about THIS
-//!   hold with a verdict for a person: a foreign tip or "no document" about a register with
-//!   history (the resolver's `HELD_NEEDS_A_PERSON` mark), a definite refusal of a resend of its
+//!   hold with a verdict for a person: a foreign tip, or another of ours the ledger does not explain
+//!   (the resolver's `HELD_NEEDS_A_PERSON` mark), a definite refusal of a resend of its
 //!   bytes (the resend's `HELD_RESEND_RESULT` row, verdict `Refused`) —
 //!   `held_resolution::hold_needs_a_person`. Such an answer is final for the hold: the register
 //!   stays stopped for a person. "The attempts are spent" is not such a verdict (nothing was
-//!   refused), nor is an answer that cannot be read (nothing was learnt);
+//!   refused), nor is an answer that cannot be read or is behind (nothing was learnt);
 //! * I5 `MODE` — the node is `GOING_ONLINE`, or `STOP_MODE` WITH such a hold (a stop without one
 //!   has another cause — 50 holds, a sent document the tax service does not know, boot — and is
 //!   not touched).
@@ -63,9 +63,10 @@
 //! to the drain function or the resolver's core, which only REPORT what they met:
 //!
 //! * the supervisor's scheduled drain tick (`runtime::supervisor`), when the drain reports its
-//!   tick held because the `lastChk` of a `SENT` / `KVT1` head could not be asked
-//!   (`DrainSummary::held_because_lastchk_not_asked`; a transport-level no-answer, NOT an answer
-//!   that does not show the document yet) — cause [`Cause::LastChkUnreachable`], under the App
+//!   tick held because the `lastChk` of a `SENT` / `KVT1` head said nothing about what the tax
+//!   service holds (`DrainSummary::held_because_lastchk_not_asked`: no answer, an error status,
+//!   `-3` / `-4`, a body that does not decode, a check that cannot be opened; NOT an answer that can
+//!   be read) — cause [`Cause::LastChkUnreachable`], under the App
 //!   reconcile mutex AND the register's write lease, in that order (`App::interrupt_drain`). The
 //!   drain's back-off is NOT cleared: the supervisor's return-online probe tick leaves a register
 //!   alone while its scheduled drain is not due (review round R3), so a half-open link cycles at
@@ -75,7 +76,7 @@
 //!   as it is: the pace does not depend on which of the two loops ticks first;
 //! * the same tick, when the drain reports that the tax service's answer about its head is behind
 //!   (`DrainSummary::held_because_answer_behind`: `lastChk` named one of the register's own OLDER
-//!   taken documents, bd `PRRO_GATE-acif`) — cause [`Cause::AnswerBehind`], the same locks, the same
+//!   taken documents, bd `PRRO_GATE-acif`, what stood before the head, or nothing at all) — cause [`Cause::AnswerBehind`], the same locks, the same
 //!   back-off. The head was taken and waits `SENT` / `KVT1`: there is no hold;
 //! * the same tick, when the drain reports that it looked before its first send and may send nothing
 //!   (`DrainSummary::nothing_may_be_sent`: the tax service's tip could not be read while a lost code
@@ -139,13 +140,14 @@ pub const INTERRUPT_ENDED_EVENT: &str = "OFFLINE_DRAIN_INTERRUPT_ENDED";
 /// Why the drain is interrupted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cause {
-    /// The drain's `lastChk` of a `SENT` / `KVT1` head could not be asked.
+    /// The drain's `lastChk` of a `SENT` / `KVT1` head could not be asked, or its answer says
+    /// nothing.
     LastChkUnreachable,
     /// The resolver's `lastChk` over a resting drain hold could not be asked, or its answer says
     /// nothing.
     HeldLastChkUnreachable,
     /// The tax service's answer about the drain's head is behind: it named one of the register's
-    /// own OLDER taken documents (the `SENT_PROBE_LAST_CHK_BEHIND` row names both).
+    /// own OLDER taken documents, or nothing (the `SENT_PROBE_LAST_CHK_BEHIND` row says which).
     AnswerBehind,
     /// The drain looked before its first send and may send nothing (the Warning
     /// `OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ` / `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED` row says why).

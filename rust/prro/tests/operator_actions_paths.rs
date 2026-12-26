@@ -51,8 +51,15 @@ fn strip_ids(mut v: Value) -> Value {
     v
 }
 
+/// A "not accepted" ruling on [`seed_pending`]'s document — the register's first — is true: the tax
+/// service, asked before the ruling, holds no document of the register.
+async fn a_ruling_is_true(stand: &mut Stand) {
+    add_test_cashier(stand);
+    stand.answered_by(vec![latest_check("", b"")]).await;
+}
+
 /// Run `request` through `path` on a fresh stand prepared by `prepare`; `form` is what the
-/// page's confirmed POST carries (CSRF and `confirm` added here).
+/// page's confirmed POST carries (CSRF and `confirm` added here); `with_doc` — a ruling.
 async fn run(
     path: Path3,
     prepare: fn(&sqlx::SqlitePool) -> futures::future::BoxFuture<'_, ()>,
@@ -61,7 +68,10 @@ async fn run(
     event: &str,
     with_doc: bool,
 ) -> Done {
-    let stand = stand(true).await;
+    let mut stand = stand(true).await;
+    if with_doc {
+        a_ruling_is_true(&mut stand).await;
+    }
     prepare(&stand.pool).await;
     let mut done = Done {
         report: None,
@@ -408,7 +418,8 @@ async fn an_action_waits_for_the_registers_write_lease() {
 /// foreign origin — refused, nothing changed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_buttons_are_guarded_and_confirmed() {
-    let stand = stand(true).await;
+    let mut stand = stand(true).await;
+    a_ruling_is_true(&mut stand).await;
     seed_pending(&stand.pool).await;
     let service = Service::start(&stand, false).await;
     let router = service.admin_router();

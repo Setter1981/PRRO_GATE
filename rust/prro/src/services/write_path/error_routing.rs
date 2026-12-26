@@ -15,8 +15,8 @@
 //!
 //! **Exhaustive match on `DpsError` (B1 close).**  `DpsError` is
 //! NOT `#[non_exhaustive]` (verified at `transports/dps/error.rs:15`).
-//! The `route_dps_error` body matches all 10 variants explicitly with
-//! NO `_` catch-all — adding an 11th variant breaks the build at
+//! The `route_dps_error` body matches all 11 variants explicitly with
+//! NO `_` catch-all — adding a 12th variant breaks the build at
 //! compile time, exactly the safety net we want.  Only the raw
 //! `Server { code: i32 }` integer dispatch carries a fail-closed
 //! `_` arm (since `i32` isn't an enum).
@@ -321,8 +321,8 @@ pub fn route_send_result(
 
 /// Pure-fn routing of a `DpsError` per W0-3 §2 + §2.1.
 ///
-/// **Exhaustive match (B1 close):** all 10 `DpsError` variants have
-/// explicit arms; NO `_` catch-all.  An 11th variant added in the
+/// **Exhaustive match (B1 close):** all 11 `DpsError` variants have
+/// explicit arms; NO `_` catch-all.  A 12th variant added in the
 /// future BREAKS the build at compile time.  Only the raw
 /// `Server { code: i32 }` integer dispatch carries a fail-closed `_`
 /// arm (since `i32` isn't an enum).
@@ -334,7 +334,8 @@ pub fn route_send_result(
 /// whose contract has NOT been audited and may change without notice.
 pub fn route_dps_error(err: &DpsError, doc_type: DocType, is_live_send: bool) -> RoutingDecision {
     match err {
-        DpsError::Transport(_) => RoutingDecision {
+        // `NeverLeft` is a code request's alone; for a document it would be this same error.
+        DpsError::Transport(_) | DpsError::NeverLeft(_) => RoutingDecision {
             target_state: DocState::ErrorRetryable,
             retry_class: RetryClass::TransientRetry,
             // F4 close: distinct audit event for transient retry —
@@ -449,7 +450,7 @@ pub fn route_dps_error(err: &DpsError, doc_type: DocType, is_live_send: bool) ->
             probe_hint: None,
             mac_recovery_hint: None,
         },
-        // NO `_` catch-all on the enum match — adding an 11th DpsError
+        // NO `_` catch-all on the enum match — adding a 12th DpsError
         // variant in the future MUST break the build (B1 close).
     }
 }

@@ -51,7 +51,7 @@ pub struct WorkerContext {
     pub document: DocumentRow,
     /// W4-Z2a piece 6 — tax-resolution snapshot for this receipt.
     /// Loaded at stage_acquire time from `pool_secure` via
-    /// `runtime::tax_snapshot::load_for_fn_driver` and persisted in
+    /// `runtime::tax_snapshot::load_for_document` and persisted in
     /// main pool via `signing_config_snapshots::insert_or_get_id`.
     ///
     /// **Resume / recovery semantics** (updated for piece 15 pre-tx

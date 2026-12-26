@@ -14,16 +14,15 @@
 //!   "maybe done" (exit 75), never "nothing changed" (69); an unreadable key file is named as
 //!   such; the key file's writer reports what blocks it.
 //!
-//! Nothing reaches the tax service: the registry's channel is a lazy one to a closed local port;
-//! the cashier key is the repository's loadable test key
-//! (`prro_crypto/tests/fixtures/test_key40a0.pfx`, see `tests/loadable_test_key.rs`).
+//! Nothing reaches the tax service: the registry's channel is a lazy one to a closed local port
+//! (the "accepted" ruling's question alone is answered, by one on a local port); the cashier key is
+//! the repository's loadable test key (`prro_crypto/tests/fixtures/test_key40a0.pfx`, see `tests/loadable_test_key.rs`).
 
 mod admin_ui_common;
 mod operator_actions_common;
 
 use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,9 +35,6 @@ use prro::operator_actions::{run_command, ActionReport, ActionRequest, Entry};
 use prro::runtime::control::{self, KEY_HEADER};
 use serde_json::Value;
 
-const TEST_KEY: &[u8] = include_bytes!("../../prro_crypto/tests/fixtures/test_key40a0.pfx");
-const TEST_CERT: &[u8] = include_bytes!("../../prro_crypto/tests/fixtures/test_key40a0.cer");
-const PASSWORD: &str = "password";
 const UNKNOWN_FN: &str = "4000000999";
 
 fn maintenance_path() -> String {
@@ -111,51 +107,6 @@ async fn operator_actions(pool: &sqlx::SqlitePool) -> Vec<(String, Value)> {
     rows.into_iter()
         .map(|(e, p)| (e, serde_json::from_str(&p).unwrap()))
         .collect()
-}
-
-/// The register's cashier with the repository's loadable test key, through `prro admin
-/// add-operator` (the password on stdin), before the service starts — so its registry holds the
-/// register's binding.
-fn add_test_cashier(stand: &Stand) {
-    let keys = stand.dir.path().join("keys");
-    std::fs::create_dir_all(&keys).unwrap();
-    let key = keys.join("cashier.pfx");
-    std::fs::write(&key, TEST_KEY).unwrap();
-    std::fs::write(keys.join("cashier.cer"), TEST_CERT).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_prro"))
-        .args([
-            "admin",
-            "add-operator",
-            "--config",
-            stand.config_path.to_str().unwrap(),
-            "--inn",
-            "1111111111",
-            "--name",
-            "Cashier",
-            "--key-path",
-            key.to_str().unwrap(),
-            "--fn",
-            FN,
-        ])
-        .env("RUST_LOG", "error")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("{PASSWORD}\n").as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "add-operator: {}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
 }
 
 // ───────────────────────────── the page ─────────────────────────────
@@ -517,14 +468,48 @@ async fn every_button_that_asks_the_tax_service_reaches_its_action() {
     service.stop().await;
 }
 
+/// An attached CMS around `content` over the committed test certificate, its signature a stub.
+fn attached_cms(content: &[u8]) -> Vec<u8> {
+    use prro_crypto::cms::{CmsBuildOptions, CmsProfile, CmsSigner, RawSigner, SignerError};
+    struct Stub;
+    impl RawSigner for Stub {
+        fn sign_digest(&self, _digest: &[u8]) -> Result<Vec<u8>, SignerError> {
+            Ok(vec![0u8; 64])
+        }
+    }
+    let options = CmsBuildOptions {
+        attached: true,
+        signing_time: Some(std::time::SystemTime::now()),
+    };
+    CmsSigner {
+        cert_der: include_bytes!("fixtures/SELF_SIGNED_ENC_6929.cer"),
+        signer: &Stub,
+        profile: CmsProfile::Dstu4145WithGost34311Pb,
+    }
+    .sign_with(content, options)
+    .expect("an attached CMS")
+    .cms_der
+}
+
 /// An "accepted" ruling is converged with the tax service at once, under the lease: the report
-/// carries the document's state afterwards (here `SENT` — the tax service is a closed port),
-/// and the page does not say the confirmation is left to the service.
+/// carries the document's state afterwards (here `SENT` — the tax service answers the ruling's
+/// question with that number and the held document's content, and the next one with an error
+/// status), and the page does not say the confirmation is left to the service.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_accepted_ruling_is_converged_at_once() {
-    let stand = stand(false).await;
+    const HELD: &[u8] = b"<CHECK>the held document</CHECK>";
+    let mut stand = stand(false).await;
     add_test_cashier(&stand);
+    stand
+        .answered_by(vec![latest_check("123456", &attached_cms(HELD))])
+        .await;
     seed_pending(&stand.pool).await;
+    sqlx::query("UPDATE fiscal_documents SET unsigned_xml_sha256 = ? WHERE lnd = ?")
+        .bind(<sha2::Sha256 as sha2::Digest>::digest(HELD).to_vec())
+        .bind(HELD_LND)
+        .execute(&stand.pool)
+        .await
+        .unwrap();
     let service = Service::start(&stand, false).await;
     let router = service.admin_router();
     let (cookie, csrf) = sign_in(&router).await;

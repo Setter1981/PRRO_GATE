@@ -13,7 +13,7 @@
 //! | `drain_started_at` | the first real send (`transport_trace`) of a document of the session |
 //! | `drain_finished_at` | [`DOCUMENT_ACK`] of the session's END; a closed session without an END: of its last document |
 //! | `node_online_at` | the drain's finalize row ([`DRAIN_FINALIZED`]) naming the session |
-//! | `held_by`, `held_until` | the register's hold, of this session and not over ([`offline_hold::shown`]) |
+//! | `held_by`, `held_until` | the register's hold of this session, when one stands ([`offline_hold::shown`], asked by the report's builder) |
 //!
 //! The session's SPAN is the stretch of `audit_log` between its own `OFFLINE_SESSION_OPENED` and
 //! `OFFLINE_SESSION_CLOSED` / `_ABORTED` rows (open-ended while it goes on): the probe's rows name
@@ -77,13 +77,15 @@ fn token(s: &str) -> String {
 }
 
 /// The sessions of `fiscal_number` that belong in a report whose period began at `period_from`:
-/// not finished, ended inside the period, or ended in the 24 hours before `now`.
+/// not finished, ended inside the period, or ended in the 24 hours before `now`. `hold` — the hold
+/// that stands on the register.
 pub async fn for_register(
     pool: &SqlitePool,
     fiscal_number: &str,
     register_ordinal: u32,
     period_from: &str,
     now: DateTime<Utc>,
+    hold: Option<&offline_hold::Hold>,
 ) -> sqlx::Result<Vec<c::OfflineSessionTiming>> {
     let day_ago = rfc3339(now - chrono::Duration::hours(24));
     let rows: Vec<(Vec<u8>, String, String, Option<String>)> = sqlx::query_as(
@@ -116,7 +118,7 @@ pub async fn for_register(
                 &state,
                 &opened_at,
                 ended_at.as_deref(),
-                now,
+                hold,
             )
             .await?,
         );
@@ -133,7 +135,7 @@ async fn one(
     state: &str,
     opened_at: &str,
     ended_at: Option<&str>,
-    now: DateTime<Utc>,
+    hold: Option<&offline_hold::Hold>,
 ) -> sqlx::Result<c::OfflineSessionTiming> {
     let hex: String = id.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
     let end_request = session_end_request_id(fiscal_number, id);
@@ -290,9 +292,7 @@ async fn one(
     .fetch_one(pool)
     .await?;
 
-    let hold = offline_hold::shown(pool, fiscal_number, now)
-        .await?
-        .filter(|h| h.session == hex);
+    let hold = hold.filter(|h| h.session == hex);
 
     Ok(c::OfflineSessionTiming {
         register_ordinal,
@@ -310,7 +310,7 @@ async fn one(
             }
             .to_string()
         }),
-        held_by: hold.as_ref().map(|h| h.by.clone()),
+        held_by: hold.map(|h| h.by.clone()),
         held_until: hold.map(|h| rfc3339(h.until)),
         last_failed_probe_at: last_failed_probe_at.as_deref().and_then(moment),
         probes_failed,

@@ -829,8 +829,11 @@ async fn tick_counts_mismatch_escalation_as_not_converged() {
     // Construction: send Ok (→SENT) + lastChk Hold (empty → rests at SENT).
     stub.push_send(Ok(ack(SERVER_FISCAL_NO, vec![])));
     stub.push_last(Ok(ack(SERVER_FISCAL_NO, vec![]))); // Hold
-                                                       // Tick: probe answers a DIFFERENT id → Mismatch → manual escalation.
-    stub.push_last(Ok(ack("DPS-FN-SOMEONE-ELSE", vec![0xDE; 64])));
+                                                       // Tick: probe answers a check that is not ours → manual escalation.
+    stub.push_last(Ok(ack(
+        "DPS-FN-SOMEONE-ELSE",
+        common::attached_check::attached_check(b"another program's check"),
+    )));
 
     build_resting_sent(&pool, &pool_secure, &stub).await;
 

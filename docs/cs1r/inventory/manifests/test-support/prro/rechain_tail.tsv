@@ -17,6 +17,7 @@ test-support	prro	prro::rechain_tail	case_3_the_lost_request_heals_and_the_whole
 test-support	prro	prro::rechain_tail	case_4_an_unexplained_tip_is_never_rechained_onto	false
 test-support	prro	prro::rechain_tail	case_5_no_answer_sends_nothing_until_the_tip_is_read	false
 test-support	prro	prro::rechain_tail	case_6_no_check_at_all_drains_as_before	false
+test-support	prro	prro::rechain_tail	no_check_at_all_and_nothing_before_the_tail_drains_as_it_is	false
 test-support	prro	prro::rechain_tail	refused_a_delivery_not_resolved	false
 test-support	prro	prro::rechain_tail	refused_a_document_in_flight	false
 test-support	prro	prro::rechain_tail	refused_a_document_of_another_session_behind_the_first	false

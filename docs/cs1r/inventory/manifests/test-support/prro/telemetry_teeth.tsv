@@ -69,6 +69,7 @@ test-support	prro	prro::telemetry_teeth	the_pulse_counts_stopped_and_blocked_reg
 test-support	prro	prro::telemetry_teeth	the_queue_keeps_exactly_max_bytes_and_drops_the_oldest_past_it	false
 test-support	prro	prro::telemetry_teeth	the_queue_size_is_the_sum_of_its_reports	false
 test-support	prro	prro::telemetry_teeth	the_ram_figures_are_the_meminfo_kilobytes_in_bytes	false
+test-support	prro	prro::telemetry_teeth	the_report_counts_the_free_codes_the_status_counts	false
 test-support	prro	prro::telemetry_teeth	the_reports_set_aside_keep_the_newest_20_and_go_with_the_consent	false
 test-support	prro	prro::telemetry_teeth	the_wal_size_is_the_two_wal_files_added_and_not_the_databases	false
 test-support	prro	prro::telemetry_teeth	volume_reads_total_and_free_of_the_data_disk	false

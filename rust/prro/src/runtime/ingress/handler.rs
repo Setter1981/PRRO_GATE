@@ -37,7 +37,7 @@
 //!
 //! 2. **Z (`ZReport`/`ShiftClose`) is NOT pre-aggregated through
 //!    [`convert`].** The ledger Z-aggregation
-//!    ([`convert::convert_to_signer_payload`]'s Z arm) happens at
+//!    ([`convert::convert_for_listener`]'s Z arm) happens at
 //!    convert-time, BEFORE any RS-3 quiescence/drain barrier — so the
 //!    handler must NOT run it here.  Instead the inbox stores the **wire
 //!    intent** (the mapped wire-shape payload).  This is purely a
@@ -59,10 +59,10 @@
 //!    switch on `error_code`, not on the HTTP status alone.
 //!
 //! [`convert`]: super::convert
-//! [`convert::convert_to_signer_payload`]: super::convert::convert_to_signer_payload
+//! [`convert::convert_for_listener`]: super::convert::convert_for_listener
 
 use super::convert::{
-    aggregate_z_payload, cash_rounding_of, change_kopecks_of, convert_to_signer_payload,
+    aggregate_z_payload, cash_rounding_of, change_kopecks_of, convert_for_listener,
     excise_warnings_of, may_warn_excise, CashRounding, ConvertError,
 };
 use super::dto::{
@@ -71,7 +71,9 @@ use super::dto::{
     XReportPayload, SCHEMA_VERSION,
 };
 use super::policy::{classify_command, CommandClass};
-use super::replay::{awaits_ruling, conflict_response, resolve_replay, ReplayResolution};
+use super::replay::{
+    awaits_ruling, conflict_response, resolve_replay, told, ReplayResolution, Told,
+};
 use super::seam::{FiscalError, FiscalOutcome, WritePathEntry};
 use crate::admin_ui::glossary;
 use crate::db::models::enums::{DocState, Protocol, Severity};
@@ -137,6 +139,9 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         | "SECONDARY_TAX_REQUIRES_DUAL_MODE"
         | "MISSING_ITEM_CODE"
         | "ARTICLE_CODE_INVALID"
+        // Another text of the document (a name, a barcode, a slip's requisite) that has a control
+        // character or one outside windows-1251; the message names the field.
+        | "DOCUMENT_TEXT_INVALID"
         | "ZERO_QUANTITY_LINE"
         | "VALUE_OVERFLOW"
         | "MISSING_PAYMENT_METHOD"
@@ -541,11 +546,13 @@ fn mapping_error_code(e: &MappingError) -> &'static str {
 
 /// Stable error_code for a [`ConvertError`] — exhaustive.  Client payload
 /// faults map to `422`, ledger/internal faults to `500` (via
-/// [`http_status_for_error_code`]).
-fn convert_error_code(e: &ConvertError) -> &'static str {
+/// [`http_status_for_error_code`]).  The Z report's sums are refused through it too
+/// (`write_path::inline`), so the X and the Z name one cause alike.
+pub(crate) fn convert_error_code(e: &ConvertError) -> &'static str {
     match e {
         ConvertError::MissingItemCode { .. } => "MISSING_ITEM_CODE",
         ConvertError::ArticleCodeInvalid { .. } => "ARTICLE_CODE_INVALID",
+        ConvertError::DocumentTextInvalid { .. } => "DOCUMENT_TEXT_INVALID",
         ConvertError::EmptyGoods => "EMPTY_GOODS",
         ConvertError::ZeroQuantityLine { .. } => "ZERO_QUANTITY_LINE",
         ConvertError::RawFramesNotSupported { .. } => "RAW_FRAMES_UNSUPPORTED",
@@ -609,55 +616,16 @@ fn convert_error_code(e: &ConvertError) -> &'static str {
     }
 }
 
-/// Disposition of a *successful* `fiscalize` outcome, keyed on its durable
-/// document state.
-#[derive(Debug, PartialEq, Eq)]
-enum OutcomeDisposition {
-    /// Terminal success (`Ack` / `OfflineLocalAck`) → 200 success envelope
-    /// (offline-ack carries a null `fiscal_id`).
-    Done,
-    /// In-flight (`Prepared`..`Kvt2`, `ErrorRetryable`): the receipt is
-    /// persisted and being driven to DPS → render the SAME `202 IN_PROGRESS`
-    /// `CanonicalErrorResponse` the replay path emits (the `dto.rs`
-    /// IN_PROGRESS contract: a blocking client switches on the 202 status and
-    /// re-polls).  Keeping first-pass and replay on ONE 202 shape is the
-    /// parity the DTO promises.
-    InProgress,
-    /// `RequiresManualReconciliation`: nobody ruled on the document yet (the
-    /// seam's contract — a ruled-out one is `Err`).  → `202
-    /// AWAITS_OPERATOR_RULING`, or the accepted answer for a receipt issued
-    /// offline, as the replay path answers both.
-    AwaitsRuling,
-    /// A terminal FAILURE state via `Ok` — a seam contract breach (failures
-    /// must be `Err(FiscalError)`) → the caller audits + 500s it.
-    Breach,
-}
-
-/// Classify a successful outcome's state.  Exhaustive over `DocState` (no
-/// `_`) so a newly-added state forces a deliberate decision here.
-fn classify_outcome(state: DocState) -> OutcomeDisposition {
-    match state {
-        DocState::Ack | DocState::OfflineLocalAck => OutcomeDisposition::Done,
-        DocState::Prepared
-        | DocState::Signed
-        | DocState::Encrypted
-        | DocState::Sending
-        | DocState::Sent
-        | DocState::Kvt1
-        | DocState::Kvt2
-        | DocState::ErrorRetryable => OutcomeDisposition::InProgress,
-        DocState::RequiresManualReconciliation => OutcomeDisposition::AwaitsRuling,
-        DocState::Rejected
-        | DocState::Cancelled
-        // Aborted is a non-issued terminal FAILURE — a refusal always returns
-        // Err(FiscalError), so an Aborted document_state on an Ok outcome is a
-        // seam-contract breach (same class as Rejected/Cancelled).
-        | DocState::Aborted => OutcomeDisposition::Breach,
-    }
+/// What an outcome of the seam is told as: the ONE table of the replay path
+/// ([`told`]), so the first answer and every repeat are alike.  A ruled-out
+/// document never comes as an outcome (the seam's contract: a failed one is
+/// `Err`), so the ruling's mark is not on it.
+fn classify_outcome(fo: &FiscalOutcome) -> Told {
+    told(fo.document_state, false, fo.offline.is_some())
 }
 
 /// Build the first-pass success envelope (HTTP 200) from the seam outcome.
-/// Only a TERMINAL-success state reaches here ([`OutcomeDisposition::Done`]);
+/// Only an issued receipt reaches here ([`Told::Issued`], [`Told::IssuedOffline`]);
 /// an in-flight outcome is rendered as the shared `202 IN_PROGRESS` error
 /// envelope (parity with replay), not a success body.  The receipt totals
 /// come from the wire `Totals` (truthful: it is what was fiscalized),
@@ -910,6 +878,7 @@ async fn audit_excise_refusal(
 /// command that cannot carry a warning ([`may_warn_excise`]).
 fn warn_excise(
     cmd: &CanonicalCommand,
+    driver_id: &DriverId,
     fiscal_number: &str,
     main_pool: &SqlitePool,
     secure_pool: &SqlitePool,
@@ -918,11 +887,12 @@ fn warn_excise(
         return;
     }
     let cmd = cmd.clone();
+    let driver_id = driver_id.clone();
     let fiscal_number = fiscal_number.to_string();
     let main_pool = main_pool.clone();
     let secure_pool = secure_pool.clone();
     tokio::spawn(async move {
-        audit_excise_warnings(&cmd, &fiscal_number, &main_pool, &secure_pool).await;
+        audit_excise_warnings(&cmd, &driver_id, &fiscal_number, &main_pool, &secure_pool).await;
     });
 }
 
@@ -939,11 +909,13 @@ fn warn_excise(
 /// — and the warning is dropped.
 async fn audit_excise_warnings(
     cmd: &CanonicalCommand,
+    driver_id: &DriverId,
     fiscal_number: &str,
     main_pool: &SqlitePool,
     secure_pool: &SqlitePool,
 ) {
-    let warnings = match excise_warnings_of(cmd, fiscal_number, main_pool, secure_pool).await {
+    let read = excise_warnings_of(cmd, driver_id, fiscal_number, main_pool, secure_pool).await;
+    let warnings = match read {
         Ok(w) => w,
         Err(e) => {
             tracing::warn!(
@@ -1083,6 +1055,7 @@ async fn handle_command_unobserved(
     }
 
     // Step 1 — map + validate (schema_version / listener-FN match / cashier).
+    let driver_id = listener_driver_id.clone();
     let canonical =
         match to_canonical_fiscal_command_with_context(cmd, listener_driver_id, listener_fn) {
             Ok(c) => c,
@@ -1098,7 +1071,7 @@ async fn handle_command_unobserved(
             canonical.payload_sha256_canonical,
         )
     } else {
-        match convert_to_signer_payload(cmd, listener_fn, main_pool, secure_pool).await {
+        match convert_for_listener(cmd, &driver_id, listener_fn, main_pool, secure_pool).await {
             Ok(cp) => (cp.payload_json, cp.payload_sha256_canonical),
             Err(e) => {
                 audit_excise_refusal(main_pool, listener_fn, cmd, &e).await;
@@ -1152,9 +1125,9 @@ async fn handle_command_unobserved(
     let resp = match outcome {
         // First time seen — fiscalize inline through the seam.
         InboxInsertOutcome::Created(row) => match write_path.fiscalize(&row).await {
-            Ok(fo) => match classify_outcome(fo.document_state) {
+            Ok(fo) => match classify_outcome(&fo) {
                 // Terminal success (Ack / OfflineLocalAck) → 200 success body.
-                OutcomeDisposition::Done => build_success(
+                Told::Issued => build_success(
                     &rid_hex,
                     cmd.command_type,
                     &cmd.payload.totals,
@@ -1169,14 +1142,14 @@ async fn handle_command_unobserved(
                 // the envelope) and switches on the 202 status; document_id is
                 // intentionally NOT surfaced here — adding it would be a
                 // deliberate change to the error DTO + replay together.
-                OutcomeDisposition::InProgress => err(
+                Told::InProgress => err(
                     &rid_hex,
                     "IN_PROGRESS",
                     "the submission is still being processed; retry".to_string(),
                 ),
                 // A receipt issued offline is issued whatever is decided about its delivery: the
                 // same accepted answer as the replay's.
-                OutcomeDisposition::AwaitsRuling if fo.offline.is_some() => build_success(
+                Told::IssuedOffline => build_success(
                     &rid_hex,
                     cmd.command_type,
                     &cmd.payload.totals,
@@ -1187,15 +1160,17 @@ async fn handle_command_unobserved(
                         ..fo
                     },
                 ),
-                OutcomeDisposition::AwaitsRuling => wrap_error(awaits_ruling(
+                Told::AwaitsRuling => wrap_error(awaits_ruling(
                     &rid_hex,
                     &request_id_to_string(fo.document_id.as_bytes()),
                     fo.fiscal_id.as_deref(),
                 )),
                 // A terminal FAILURE state via `Ok` is a seam contract breach
-                // (failures must be `Err(FiscalError)`).  Audit + 500 rather
-                // than mint a phantom 200/202 success.
-                OutcomeDisposition::Breach => {
+                // (failures must be `Err(FiscalError)`: `terminal_to_outcome`
+                // reads the same table).  Audit + 500 rather than mint a
+                // phantom 200/202 success; the repeat is told what the ledger
+                // holds.
+                Told::Failed(_) => {
                     let _ = audit_log::append(
                         main_pool,
                         "ingress_inbox",
@@ -1507,7 +1482,7 @@ async fn handle_command_unobserved(
         }
     };
     if first_time {
-        warn_excise(cmd, listener_fn, main_pool, secure_pool);
+        warn_excise(cmd, &driver_id, listener_fn, main_pool, secure_pool);
     }
     resp
 }
@@ -2646,16 +2621,17 @@ mod tests {
         assert_eq!(http_status_for_error_code("SOME_INTERNAL_BREACH_CODE"), 500);
     }
 
-    /// A3 — `classify_outcome` keys the success disposition on the durable doc
-    /// state: terminal-success → Done (200), in-flight → InProgress (202
-    /// IN_PROGRESS, parity with replay), terminal-FAILURE → Breach (the seam
-    /// contract breach the handler 500s).  Exhaustive over `DocState` so a new
-    /// state forces a decision.
+    /// A3 — the ONE table ([`told`]) by the durable doc state: terminal-success
+    /// → Issued (200), in-flight → InProgress (202 IN_PROGRESS), terminal
+    /// FAILURE → Failed (422; on an outcome of the seam — a contract breach the
+    /// handler 500s).
     #[test]
     fn classify_outcome_classifies_every_doc_state() {
+        use super::super::replay::Failure;
         use DocState::*;
-        assert_eq!(classify_outcome(Ack), OutcomeDisposition::Done);
-        assert_eq!(classify_outcome(OfflineLocalAck), OutcomeDisposition::Done);
+        let classify_outcome = |state| told(state, false, false);
+        assert_eq!(classify_outcome(Ack), Told::Issued);
+        assert_eq!(classify_outcome(OfflineLocalAck), Told::Issued);
         for s in [
             Prepared,
             Signed,
@@ -2668,21 +2644,39 @@ mod tests {
         ] {
             assert_eq!(
                 classify_outcome(s),
-                OutcomeDisposition::InProgress,
+                Told::InProgress,
                 "{s:?} is in-flight → 202 IN_PROGRESS"
             );
         }
-        // Nobody ruled on it yet (a ruled-out document is `Err`): neither done nor failed.
+        // Signed offline, not issued yet; issued offline and in the drain — the receipt.
+        for s in [Prepared, Signed, Encrypted] {
+            assert_eq!(told(s, false, true), Told::InProgress, "{s:?}");
+        }
+        for s in [Sending, Sent, Kvt1, Kvt2, ErrorRetryable] {
+            assert_eq!(told(s, false, true), Told::IssuedOffline, "{s:?}");
+        }
+        // Nobody ruled on it yet: neither done nor failed; issued offline — the receipt.
         assert_eq!(
             classify_outcome(RequiresManualReconciliation),
-            OutcomeDisposition::AwaitsRuling
+            Told::AwaitsRuling
         );
-        for s in [Rejected, Cancelled] {
+        assert_eq!(
+            told(RequiresManualReconciliation, false, true),
+            Told::IssuedOffline
+        );
+        for offline in [false, true] {
             assert_eq!(
-                classify_outcome(s),
-                OutcomeDisposition::Breach,
-                "{s:?} is a terminal failure — never an Ok outcome"
+                told(RequiresManualReconciliation, true, offline),
+                Told::Failed(Failure::RuledOut)
             );
+        }
+        for (s, how, code) in [
+            (Rejected, Failure::Rejected, "FISCAL_REJECTED"),
+            (Cancelled, Failure::Cancelled, "FISCAL_REJECTED"),
+            (Aborted, Failure::Aborted, "DOC_ABORTED"),
+        ] {
+            assert_eq!(classify_outcome(s), Told::Failed(how), "{s:?} failed");
+            assert_eq!(how.code(), code, "{s:?}");
         }
     }
 
