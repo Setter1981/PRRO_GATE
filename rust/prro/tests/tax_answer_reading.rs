@@ -936,7 +936,13 @@ async fn tie_a_ruled_out_predecessor_and_the_tax_services_word_against_the_rulin
 async fn tie_a_code_request_that_is_the_predecessor() {
     let l = Ledger::with_history().await;
     l.lost_request("Q", "d7", 7).await;
+    l.witness(8, "R2", SOURCE_T112).await;
     for (state, subject, shown) in [
+        (
+            "granted",
+            document(8, None, "d8", Some("R2")),
+            check("X9", "R2"),
+        ),
         (
             // Granted, and superseded: 5, 6 and 7 are taken.
             "superseded",
