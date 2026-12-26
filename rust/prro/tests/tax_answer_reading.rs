@@ -862,7 +862,11 @@ async fn tie_the_tip_under_a_granted_code_request() {
         &[
             ("the request", check("X9", "R2"), Reading::This),
             ("the newest number", check("N7", "d7"), Reading::This),
-            ("an older number, the request", check("N6", "R2"), Reading::This),
+            (
+                "an older number, the request",
+                check("N6", "R2"),
+                Reading::This,
+            ),
             ("an older number", check("N6", "d6"), behind(6)),
             // Unopenable, so not the request by content, and not a number of ours.
             ("an unknown id, unopenable", unopenable("X9"), CANNOT_TELL),
@@ -889,7 +893,11 @@ async fn what_has_no_variant_is_foreign() {
         &document(6, Some("N6"), "d6", Some("d5")),
         &[
             ("never owed", check("X9", "o8"), Reading::Foreign),
-            ("a seed taken over", check("X9", "taken over"), Reading::Foreign),
+            (
+                "a seed taken over",
+                check("X9", "taken over"),
+                Reading::Foreign,
+            ),
             ("no longer outstanding", check("X9", "Q"), Reading::Foreign),
         ],
     )
