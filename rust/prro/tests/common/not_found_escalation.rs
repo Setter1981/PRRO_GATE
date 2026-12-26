@@ -4,7 +4,9 @@
 
 use prro::db::models::enums::{DocState, Severity};
 use prro::db::models::ids::DocumentId;
-use prro::db::repositories::fiscal_documents::{TransitionOutcome, PROBE_NOT_FOUND_ESCALATION_EVENT};
+use prro::db::repositories::fiscal_documents::{
+    TransitionOutcome, PROBE_NOT_FOUND_ESCALATION_EVENT,
+};
 use prro::db::repositories::{audit_log, fiscal_documents, node_state};
 use prro::db::tx::with_immediate;
 use sqlx::SqlitePool;

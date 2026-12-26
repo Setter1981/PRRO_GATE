@@ -138,5 +138,8 @@ fn whoever_asks_reads_the_answer_by_the_one_reading() {
              `tax_answer_rows`?"
         );
     }
-    assert!(askers >= 10, "only {askers} files ask: the gate looks for the wrong words");
+    assert!(
+        askers >= 10,
+        "only {askers} files ask: the gate looks for the wrong words"
+    );
 }

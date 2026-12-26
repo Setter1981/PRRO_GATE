@@ -686,15 +686,14 @@ async fn read_hold(
     evidence: &HeldEvidence,
 ) -> anyhow::Result<Result<Hold, &'static str>> {
     #[allow(clippy::type_complexity)]
-    let row: Option<(Vec<u8>, Vec<u8>, String, bool, Option<Vec<u8>>)> =
-        sqlx::query_as(&format!(
-            "SELECT dr.reservation_id, fd.document_id, fd.doc_type, \
+    let row: Option<(Vec<u8>, Vec<u8>, String, bool, Option<Vec<u8>>)> = sqlx::query_as(&format!(
+        "SELECT dr.reservation_id, fd.document_id, fd.doc_type, \
                 fd.offline_fiscal_no IS NULL, fd.unsigned_xml_sha256 \
          {HELD_TRANSIENT_HOLD_FROM_WHERE} AND dr.fiscal_number = ? LIMIT 1"
-        ))
-        .bind(fiscal_number)
-        .fetch_optional(pool)
-        .await?;
+    ))
+    .bind(fiscal_number)
+    .fetch_optional(pool)
+    .await?;
     let Some((reservation, document, doc_type, online, unsigned)) = row else {
         return Ok(Err("the hold no longer rests"));
     };

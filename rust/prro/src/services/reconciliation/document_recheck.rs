@@ -47,9 +47,9 @@ use super::tax_answer::Reading;
 use super::RuntimeView;
 use crate::db::models::enums::{DocState, DocType, NodeMode, Severity, ShiftState};
 use crate::db::models::ids::DocumentId;
+use crate::db::repositories::audit_log;
 use crate::db::repositories::fiscal_documents::{self, ProbeEscalatedDocument, ProbeEscalation};
 use crate::db::repositories::ingress_inbox::{self, RecheckRequest};
-use crate::db::repositories::audit_log;
 use crate::db::tx::with_immediate;
 
 /// The audit `event_type` of step 1 (Info, entity `fiscal_document`): the document went back to

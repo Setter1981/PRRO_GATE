@@ -565,7 +565,11 @@ async fn a_document_taken_by_its_content_under_an_unknown_id_is_completed_by_the
     let g = g.restart().await;
     let pool = g.app.db();
     assert_eq!(doc_state(pool, "probed").await, "KVT1");
-    assert_eq!(node_mode(pool).await, "ONLINE", "the tip guard told the same");
+    assert_eq!(
+        node_mode(pool).await,
+        "ONLINE",
+        "the tip guard told the same"
+    );
 
     let summary = tick_online(&g).await;
     assert_eq!(summary.errors, 0, "{summary:?}");

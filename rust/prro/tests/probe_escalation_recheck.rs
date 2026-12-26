@@ -715,12 +715,7 @@ async fn an_undecided_document_and_a_refused_question_are_told_as_what_they_are(
     let g = an_unconfirmed("SELL", Says::Empty).await;
     let pool = g.app.db();
     g.tax.answer_last_chk_in(0, LastChkReply::Coded(-5));
-    assert_said(
-        &recheck(&g).await,
-        0,
-        "NOT_YET",
-        "reason=QUESTION_REFUSED ",
-    );
+    assert_said(&recheck(&g).await, 0, "NOT_YET", "reason=QUESTION_REFUSED ");
     assert_eq!(doc_state(pool, "probed").await, "SENT");
     assert_eq!(node_mode(pool).await, "ONLINE");
 }

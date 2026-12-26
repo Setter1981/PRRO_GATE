@@ -1108,7 +1108,10 @@ enum Scene {
 /// Every asker of the lane's list, by the beginning of its name: the scene, what it asks about.
 /// `None` — the lane cannot give it a broken `lastChk`; the reason is the comment.
 const DRIVEN: &[(&str, Option<(Scene, AsksAbout)>)] = &[
-    ("start: tip recheck", Some((Scene::StartBlocked, AsksAbout::Tip))),
+    (
+        "start: tip recheck",
+        Some((Scene::StartBlocked, AsksAbout::Tip)),
+    ),
     ("start: tip guard", Some((Scene::Start, AsksAbout::Tip))),
     (
         "held resolver: SENT probe after its acceptance",
@@ -1163,10 +1166,7 @@ const DRIVEN: &[(&str, Option<(Scene, AsksAbout)>)] = &[
         "held resolver: asked again after a refused copy",
         Some((Scene::HeldByTheDrainSentAgain, AsksAbout::Held)),
     ),
-    (
-        "held probe",
-        Some((Scene::HeldByTheDrain, AsksAbout::Held)),
-    ),
+    ("held probe", Some((Scene::HeldByTheDrain, AsksAbout::Held))),
     // It asks `statusRro` alone, which is not a question about a check.
     ("return-online probe", None),
 ];

@@ -22,10 +22,10 @@ mod op;
 // Task 2: the interpreter reuses the shared `ScriptedDps` + `det_signing_ctx`
 // from `tests/common/` and drives the real seams.
 mod common;
-#[path = "common/not_found_escalation.rs"]
-mod not_found_escalation;
 #[path = "invariant_fuzzer/interp.rs"]
 mod interp;
+#[path = "common/not_found_escalation.rs"]
+mod not_found_escalation;
 // Task 3: the shrink-first op-sequence generator.
 #[path = "invariant_fuzzer/strategy.rs"]
 mod strategy;

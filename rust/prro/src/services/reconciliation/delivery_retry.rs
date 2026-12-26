@@ -758,10 +758,9 @@ fn shown(reason: &KeepReason) -> String {
         KeepReason::Foreign { actual_id } => (Reading::Foreign, actual_id.as_str()),
         KeepReason::AnotherOfOurs { actual_id, reading }
         | KeepReason::AnswerBehind { actual_id, reading } => (*reading, actual_id.as_str()),
-        KeepReason::Unreadable { actual_id } => (
-            Reading::SaysNothing(Why::Unopenable),
-            actual_id.as_str(),
-        ),
+        KeepReason::Unreadable { actual_id } => {
+            (Reading::SaysNothing(Why::Unopenable), actual_id.as_str())
+        }
         KeepReason::Predecessor { actual_id } => (Reading::Predecessor, actual_id.as_str()),
         KeepReason::NoChecks | KeepReason::NoChecksBeforeFirst => {
             let nothing_before = *reason == KeepReason::NoChecksBeforeFirst;
