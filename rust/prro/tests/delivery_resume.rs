@@ -66,6 +66,7 @@ use prro::transports::dps::error::DpsError;
 use serde_json::Value;
 use sqlx::SqlitePool;
 
+use common::attached_check::attached_check;
 use common::det_signing_ctx_for;
 
 /// An invented register number.
@@ -86,13 +87,13 @@ const OLPD: &str = "OPENED_LOCAL_PENDING_DRAIN";
 /// Accepts every send: an offline document keeps the offline number it was issued with, an online
 /// one gets a fresh number; `lastChk` answers the last one accepted. Two faults on demand: the
 /// send with a given number (0-based, every send counted) is refused `-5`; or its answer is lost
-/// after the tax service took it. On demand `lastChk` shows no check at all
-/// (`DpsError::NotFound`). It remembers every offline number sent, so a test can tell
+/// after the tax service took it. On demand `lastChk` shows a check that is
+/// nothing of ours. It remembers every offline number sent, so a test can tell
 /// nothing went out twice, and the numbers it refused.
 struct TaxService {
     sends: AtomicUsize,
     last_id: Mutex<Option<String>>,
-    shows_no_check: AtomicBool,
+    shows_a_foreign_check: AtomicBool,
     reject_send: Mutex<Option<usize>>,
     lose_answer: Mutex<Option<usize>>,
     offline_sent: Mutex<Vec<String>>,
@@ -104,7 +105,7 @@ impl TaxService {
         Arc::new(TaxService {
             sends: AtomicUsize::new(0),
             last_id: Mutex::new(None),
-            shows_no_check: AtomicBool::new(false),
+            shows_a_foreign_check: AtomicBool::new(false),
             reject_send: Mutex::new(None),
             lose_answer: Mutex::new(None),
             offline_sent: Mutex::new(Vec::new()),
@@ -135,9 +136,9 @@ impl TaxService {
     fn confirm(&self, id: &str) {
         *self.last_id.lock().unwrap() = Some(id.to_string());
     }
-    /// From now on `lastChk` shows no check of the register at all.
-    fn show_no_check(&self) {
-        self.shows_no_check.store(true, Ordering::SeqCst);
+    /// From now on `lastChk` shows a check that is nothing of ours.
+    fn show_a_foreign_check(&self) {
+        self.shows_a_foreign_check.store(true, Ordering::SeqCst);
     }
     /// No offline document went out twice.
     fn assert_nothing_sent_twice(&self) {
@@ -195,8 +196,12 @@ impl DpsChannel for TaxService {
     }
 
     async fn last_chk(&self, _: &CheckSignBlob) -> Result<CheckAck, DpsError> {
-        if self.shows_no_check.load(Ordering::SeqCst) {
-            return Err(DpsError::NotFound);
+        if self.shows_a_foreign_check.load(Ordering::SeqCst) {
+            return Ok(CheckAck {
+                id: "DPS-SOMEBODY-ELSES".into(),
+                id_sign: vec![],
+                data_sign: attached_check(b"<RQ>somebody else's</RQ>"),
+            });
         }
         match self.last_id.lock().unwrap().clone() {
             Some(id) => Ok(CheckAck {
