@@ -1884,7 +1884,12 @@ async fn an_interrupted_drain_does_not_shorten_the_term_of_an_ordered_offline() 
         .await
         .expect("seed codes");
     issue(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
-    link_back(&g).await;
+    // Under the term the probe moves nothing: the drain begins as after a hold's completion.
+    sqlx::query("UPDATE node_state SET mode = 'GOING_ONLINE' WHERE fiscal_number = ?")
+        .bind(FN)
+        .execute(pool)
+        .await
+        .unwrap();
     g.tax.last_chk_down(true);
     supervisor_drain(&g).await;
     assert_eq!(node_mode(pool).await, "OFFLINE", "fixture: interrupted");
