@@ -727,7 +727,8 @@ pub async fn add_payment_method_by(
     if name.trim().is_empty() {
         return Err(CfgAdminError::EmptyArgument("name"));
     }
-    let name = document_text(TextKind::Free, name).map_err(CfgAdminError::PaymentNameNotWritable)?;
+    let name =
+        document_text(TextKind::Free, name).map_err(CfgAdminError::PaymentNameNotWritable)?;
     // Audit Round-1 (2026-05-27): pay_index=0 → XML T="-1" semantic error.
     // DB CHECK enforces it too; admin-layer rejection surfaces a typed
     // error instead of generic Infrastructure(CHECK violation).

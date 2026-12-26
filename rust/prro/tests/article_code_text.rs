@@ -303,14 +303,12 @@ async fn a_name_with_a_control_character_is_refused_before_anything_is_minted() 
 async fn a_tab_or_a_line_break_in_a_name_is_a_space_in_the_receipt() {
     let (s, r) = opened().await;
     // A payment form named before its setter judged it.
-    sqlx::query(
-        "INSERT INTO payment_methods (fn, pay_index, name, iscash) VALUES (?, 5, ?, 0)",
-    )
-    .bind(FN)
-    .bind("Картка\tбанку")
-    .execute(s.app.db_secure())
-    .await
-    .unwrap();
+    sqlx::query("INSERT INTO payment_methods (fn, pay_index, name, iscash) VALUES (?, 5, ?, 0)")
+        .bind(FN)
+        .bind("Картка\tбанку")
+        .execute(s.app.db_secure())
+        .await
+        .unwrap();
     let assert_spaces = |payload: &str, xml: &str, texts: &[&str]| {
         for text in texts {
             assert!(payload.contains(&format!(r#":"{text}""#)), "{payload}");
@@ -539,7 +537,7 @@ async fn every_text_of_a_document_is_judged_by_one_rule() {
 async fn a_payment_form_is_renamed_by_the_same_rule() {
     let s = stand_with(false).await;
     let (main, secure, rs2) = (s.db(), s.app.db_secure(), HashSet::new());
-    cli::add_payment_method(main, secure, &rs2, FN, 5, "Картка", false)
+    cli::add_payment_method(main, secure, &rs2, FN, 5, "Бонус", false)
         .await
         .expect("added");
     let rename = |name| cli::update_payment_method(main, secure, &rs2, FN, 5, Some(name), None);
