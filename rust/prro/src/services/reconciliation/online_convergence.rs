@@ -322,10 +322,14 @@ async fn converge_one_doc(
         )
         .await?
         {
-            ConfirmDrainOutcome::Advanced => summary.acked_from_kvt1 += 1,
-            // An answer that is behind (the tax service named one of our own OLDER taken documents)
-            // is a hold too: the document stays `KVT1`, recorded, and is asked about again on the
-            // next pass, as the SENT probe does.
+            // `AdvancedOverLostRequest` stops the DRAIN only: online the outstanding request is
+            // settled before the next document (`offline_code_replenish::settle_before_document`).
+            ConfirmDrainOutcome::Advanced | ConfirmDrainOutcome::AdvancedOverLostRequest => {
+                summary.acked_from_kvt1 += 1
+            }
+            // An answer that is behind (nothing at all, one of our own OLDER taken documents, what
+            // stood before this one) is a hold too: the document stays `KVT1`, recorded, and is
+            // asked about again on the next pass, as the SENT probe does.
             ConfirmDrainOutcome::HoldFnDrain { .. }
             | ConfirmDrainOutcome::AnswerBehindHeld { .. } => summary.held_kvt1 += 1,
             ConfirmDrainOutcome::SupersededHeld => {
@@ -378,18 +382,6 @@ async fn converge_one_doc(
                         summary.superseded_shift_bound_escalated += 1;
                     }
                 }
-            }
-            ConfirmDrainOutcome::SentNotFoundEscalated => {
-                // **CS-3 S7-1 F2-kvt2 (2026-07-22)**: structurally unreachable.
-                // SentNotFoundEscalated is SentReplay-exclusive (the classifier
-                // only emits SentNotFoundDowngrade for SentReplay); this online-
-                // convergence KVT1-handler confirms via Kvt1Reentry, whose NotFound
-                // routes to StructuralDrift.  Fail-loud on regression.
-                anyhow::bail!(
-                    "online-convergence: KVT1 doc {doc_id:?} produced \
-                     SentNotFoundEscalated, which is SentReplay-exclusive \
-                     (kvt2_confirm routing regression)"
-                );
             }
             ConfirmDrainOutcome::ChainSeedMismatch { document_id } => {
                 // **AUD-L2-1b (2026-06-14)**: the Kvt2→Ack step hit a chain-seed
@@ -446,9 +438,11 @@ enum ChainProof {
     /// The proof cannot hold (our delivered tip is not strictly newer than the document — not even
     /// asked; no `KVT1_RAW` evidence row) or did not hold on an answer that can be read.
     NotProven,
-    /// The proof could not be asked: the second `lastChk` said nothing about what the tax service
-    /// holds (`held_resolution::says_nothing`: no answer, an error status, `-3` / `-4`, a body that
-    /// does not decode, a check that cannot be opened). Nothing learnt, nothing written.
+    /// Nothing learnt against the document, so nothing counted: the second `lastChk` said nothing
+    /// about what the tax service holds (no answer, an error status, `-3` / `-4`, a body that does
+    /// not decode, a check that cannot be opened), or is late — empty, what stood before the
+    /// document, one of our older ones, a request of ours, a document of ours a person has yet to
+    /// rule on. A late answer never walks a shift to manual reconciliation.
     NotAsked,
 }
 
@@ -458,19 +452,19 @@ enum ChainProof {
 /// The confirm path does not hand back the check's content, so this asks `lastChk` once more —
 /// read-only, outside every transaction (invariant #1), only on a superseded hold — and decides with
 /// the SAME proof as the SENT probe ([`boot_phase::held_by_newer_chain_check`]: the check's content
-/// is our delivered chain tip, strictly newer than this document).  Proven → one short tx writes the
-/// [`KVT1_HELD_BY_NEWER_CHAIN_CHECK_EVENT`] audit row, then `kvt2_advance::advance_to_ack` from
-/// `Kvt1` completes it with the document's OWN `KVT1_RAW` (persisted when the start's probe matched
-/// it) — no send, the evidence unchanged.  Anything else → [`ChainProof::NotProven`] or, when the
-/// `lastChk` said nothing, [`ChainProof::NotAsked`]: the caller keeps its existing superseded hold,
-/// and only the former counts towards the T1 bound.
+/// is our delivered chain tip, strictly newer than this document).  Proven →
+/// [`complete_kvt1_by_chain_proof`].  Not proven → the caller keeps its existing superseded hold; a
+/// tick of the T1 bound ([`ChainProof::NotProven`]) is only an answer that can be read and does not
+/// prove the chain — a foreign check, a later document of ours that is not our tip, one a person
+/// ruled out, one never owed, a definite refusal of the question.  Everything else is
+/// [`ChainProof::NotAsked`].
 async fn complete_kvt1_held_by_newer_chain_check(
     pool: &SqlitePool,
     view: &RuntimeView<'_>,
     doc: &DocumentRow,
     server_fiscal_no: &str,
 ) -> anyhow::Result<ChainProof> {
-    use super::last_chk_probe::{self, ProbeOutcome};
+    use super::tax_answer::{Content, Raw, Reading, RequestState};
     // A proof needs our delivered chain tip to be strictly newer than this document (the check's
     // content must equal it and differ from this document's own).  If locally it is not, no
     // `lastChk` answer can prove anything — do not ask (no wire call that cannot succeed).
@@ -482,16 +476,72 @@ async fn complete_kvt1_held_by_newer_chain_check(
     if delivered.is_none_or(|tip| tip.as_slice() == own.as_slice()) {
         return Ok(ChainProof::NotProven);
     }
-    let outcome = last_chk_probe::probe(view.dps, view.fn_sign, server_fiscal_no).await;
-    if super::held_resolution::says_nothing(&outcome) {
+    let asked = super::tax_answer::ask_whole(view.dps, view.fn_sign).await;
+    let about = super::tax_answer_document::read_about_document(
+        pool,
+        &doc.fiscal_number,
+        doc.document_id,
+        &asked,
+        "kvt1_chain_proof",
+    )
+    .await?;
+    // The proof is the check's content: one that does not open proves nothing either way, whatever
+    // number it came under.
+    if matches!(
+        asked.asked.raw,
+        Raw::Check {
+            content: Content::Unopenable,
+            ..
+        }
+    ) {
         return Ok(ChainProof::NotAsked);
     }
-    if !boot_phase::held_by_newer_chain_check(pool, doc, &outcome).await? {
-        return Ok(ChainProof::NotProven);
+    match about.reading {
+        Reading::NoAnswer | Reading::SaysNothing(_) => return Ok(ChainProof::NotAsked),
+        // An answer that is late, or names something not settled yet: it does not prove the chain
+        // and says nothing against it.
+        Reading::Empty { .. }
+        | Reading::This
+        | Reading::Predecessor
+        | Reading::OwnBehind { .. }
+        | Reading::OwnUndecided { .. }
+        | Reading::OwnRequest {
+            state: RequestState::Superseded,
+        } => return Ok(ChainProof::NotAsked),
+        // The question refused with a definite code is an answer.
+        Reading::Refused { .. }
+        | Reading::OwnLater { .. }
+        | Reading::OwnRequest { .. }
+        | Reading::OwnRuledOut { .. }
+        | Reading::OwnNeverOwed { .. }
+        | Reading::Foreign => {}
     }
-    let ProbeOutcome::Mismatch { actual_id, .. } = &outcome else {
+    let Some(check) = asked.as_mismatch() else {
         return Ok(ChainProof::NotProven);
     };
+    if boot_phase::held_by_newer_chain_check(pool, doc, &check).await?
+        && complete_kvt1_by_chain_proof(pool, doc, server_fiscal_no, asked.check_id()).await?
+    {
+        return Ok(ChainProof::Completed);
+    }
+    // A code request of ours is settled by the request's own rule, never by this bound.
+    Ok(match about.reading {
+        Reading::OwnRequest { .. } => ChainProof::NotAsked,
+        _ => ChainProof::NotProven,
+    })
+}
+
+/// Complete a `KVT1` document the chain check has proven the tax service holds: the
+/// [`KVT1_HELD_BY_NEWER_CHAIN_CHECK_EVENT`] row, then `KVT1 → ACK` with the document's OWN
+/// `KVT1_RAW` — no send, the evidence unchanged.  `false` — it has no such evidence, nothing
+/// written.  Shared by the superseded hold above and by the confirmation of a `KVT1` document over a
+/// code request of ours (`kvt2_confirm`).
+pub(crate) async fn complete_kvt1_by_chain_proof(
+    pool: &SqlitePool,
+    doc: &DocumentRow,
+    server_fiscal_no: &str,
+    dps_tip_id: &str,
+) -> anyhow::Result<bool> {
     let own_kvt1_raw: Option<Vec<u8>> = sqlx::query_scalar(
         "SELECT content FROM document_files WHERE document_id = ? AND kind = 'KVT1_RAW'",
     )
@@ -499,17 +549,17 @@ async fn complete_kvt1_held_by_newer_chain_check(
     .fetch_optional(pool)
     .await?;
     let Some(own_kvt1_raw) = own_kvt1_raw.filter(|bytes| !bytes.is_empty()) else {
-        return Ok(ChainProof::NotProven);
+        return Ok(false);
     };
     let id_hex = crate::services::write_path::types::hex_encode_lower(doc.document_id.as_bytes());
     let payload = serde_json::json!({
         "document_id": id_hex,
         "doc_lnd": doc.lnd,
         "server_fiscal_no": server_fiscal_no,
-        "dps_tip_id": actual_id,
+        "dps_tip_id": dps_tip_id,
         "kvt1_raw_is": "this document's own (persisted when its probe matched), unchanged",
         "rationale":
-            "KVT1 doc superseded: the tax service's latest check is our delivered chain tip, strictly newer than this document; it chain-checks every check it takes, so it holds this document — completed KVT1 -> ACK, no send",
+            "KVT1 doc superseded: the tax service's latest check is our delivered chain tip, or a code request of ours made after this document, strictly newer than it; it chain-checks every check it takes, so it holds this document — completed KVT1 -> ACK, no send",
     });
     audit_log::append(
         pool,
@@ -531,7 +581,7 @@ async fn complete_kvt1_held_by_newer_chain_check(
     )
     .await
     .map_err(|e| anyhow::anyhow!("chain-proven KVT1 doc {:?} -> ACK: {e}", doc.document_id))?;
-    Ok(ChainProof::Completed)
+    Ok(true)
 }
 
 // ─── T1 (RULING 1 / PRRO_GATE-eid) — bounded superseded-hold for shift docs ───

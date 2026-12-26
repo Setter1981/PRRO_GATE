@@ -2030,20 +2030,22 @@ async fn a_codes_request_over_a_kvt1_document(doc: &str) -> (Lane, Vec<String>) 
     (lane, said)
 }
 
-/// CODES-3, what ends it and what does not: the five-tick bound of the convergence never counts
-/// these ticks, so a `SHIFT_OPEN` so resting does not send its shift to manual reconciliation; and a
-/// service cash-in, like a sale, brings the document to `ACK` and the shift's Z through.
+/// CODES-3, fixed (rule G9 of the one reading of the tax service's answer): the document in `KVT1`
+/// under our own codes request needs no cure any more — the request was built on the document, so the
+/// tax service holds it, and the pass itself brings it to `ACK` and says so by its row. The test
+/// keeps the name of the finding's time: a cash-in cured it then; now one after it changes nothing.
+/// No tick counts towards the five-tick bound, and the shift of a `SHIFT_OPEN` stays open.
 #[tokio::test]
 async fn a_codes_request_over_a_kvt1_document_is_cured_by_a_cash_in() {
     for doc in ["SELL", "SHIFT_OPEN"] {
         let (mut lane, mut said) = a_codes_request_over_a_kvt1_document(doc).await;
         let fn_id = lane.fns()[0].clone();
+        let now = describe(&lane, &fn_id).await;
         assert!(
-            describe(&lane, &fn_id)
-                .await
-                .contains(&format!("{doc}:KVT1")),
-            "the {doc} does not rest in KVT1 — is CODES-3 fixed?\nTRACE   {}",
-            said.join("\nTRACE   ")
+            !now.contains("KVT1") && confirmed_under_a_newer_check(&lane).await == 1,
+            "the {doc} is not confirmed under the codes request\nTRACE   {}\nTRACE   {}",
+            said.join("\nTRACE   "),
+            codes_story(&lane).await
         );
         let counted: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM audit_log WHERE event_type LIKE 'CONVERGE_SUPERSEDED_SHIFT%'",
@@ -2080,42 +2082,44 @@ async fn a_codes_request_over_a_kvt1_document_is_cured_by_a_cash_in() {
     }
 }
 
-/// CODES-3. The pool is short after an outage; the PC dies at the question about a sale the tax
-/// service has just taken, the start brings the sale to `KVT1`, and the automatic request for codes
-/// is made before the next pass that confirms documents. From then on the tax service's latest check
-/// is OUR request, which has no document and no id of ours: the pass reads it as a foreign check
-/// (`KVT2_CONFIRM_STRUCTURAL_DRIFT`), the sale rests `KVT1`, and the shift's Z waits for it — until
-/// another document is sold.
+/// The documents in `KVT1` brought to `ACK` because the tax service's latest check was built on them.
+async fn confirmed_under_a_newer_check(lane: &Lane) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE event_type = 'KVT1_HELD_BY_NEWER_CHAIN_CHECK'",
+    )
+    .fetch_one(lane.db())
+    .await
+    .unwrap()
+}
+
+/// CODES-3, fixed (rule G9 of the one reading). The pool is short after an outage; the PC dies at
+/// the question about a sale the tax service has just taken, the start brings the sale to `KVT1`,
+/// and the automatic request for codes is made before the next pass that confirms documents. From
+/// then on the tax service's latest check is OUR request, which has no document and no id of ours:
+/// the pass read it as a foreign check, the sale rested `KVT1`, and the shift's Z waited for it
+/// until another document was sold. Now the pass reads it as our request, and the Z goes through.
 #[tokio::test]
-#[ignore = "CODES-3: a finding, not fixed"]
 async fn codes_3_a_codes_request_shuts_the_confirmation_of_a_kvt1_receipt() {
     let (mut lane, mut said) = a_codes_request_over_a_kvt1_document("SELL").await;
     let fn_id = lane.fns()[0].clone();
     let z = lane.pos(0, "Z_REPORT", "z-1", NO_GOODS).await;
     said.push(format!("the Z: {z:?}"));
-    lane.reboot().await;
-    lane.ticks(10).await;
-    let z_later = lane.pos(0, "Z_REPORT", "z-2", NO_GOODS).await;
-    said.push(format!("a restart, 10 rounds, the Z: {z_later:?}"));
-    let b = lane.pos(0, "SELL", "one-more", CASH_SALE).await;
-    lane.ticks(3).await;
-    said.push(format!("one more sale: {b:?}"));
     said.push(describe(&lane, &fn_id).await);
-    let z_after = lane.pos(0, "Z_REPORT", "z-3", NO_GOODS).await;
-    said.push(format!("the Z: {z_after:?}"));
     said.push(codes_story(&lane).await);
     assert!(
-        z.is_some_and(|z| z.done()),
+        confirmed_under_a_newer_check(&lane).await == 1 && z.is_some_and(|z| z.done()),
         "\nTRACE   {}",
         said.join("\nTRACE   ")
     );
+    clean(&lane, "codes 3").await;
 }
 
 /// CODES-3 twice over (2400 cases on 52300e6a, seed 6acda9cf): the receipt resting in `KVT1` is shut
 /// behind a codes request the PC died at; the next sale settles that request first and is accepted
 /// (until bd `PRRO_GATE-ch3j` it was held, and a person put the chain right). It would confirm the
 /// receipt, but it also lifts the stop of the automatic request — the pool is still short, the next
-/// request is the tax service's latest check before the pass that confirms.
+/// request is the tax service's latest check before the pass that confirms. Since rule G9 that pass
+/// confirms the receipt under the request too.
 /// Gives how the receipt stands after the first sale and after the second, and the story.
 async fn a_cure_sale_and_the_next_codes_request() -> (bool, bool, String) {
     let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
@@ -2162,17 +2166,18 @@ async fn a_cure_sale_and_the_next_codes_request() -> (bool, bool, String) {
     (rests[0], rests[1], said.join("\nTRACE   "))
 }
 
-/// The first sale does not cure CODES-3 when a codes request follows it, and the second does.
+/// While CODES-3 stood, the first sale did not cure it when a codes request followed, and the second
+/// did (hence the name). Fixed (rule G9): after the first nothing rests in `KVT1`.
 #[tokio::test]
 async fn a_cure_sale_followed_by_a_codes_request_needs_a_second_one() {
     let (after_one, after_two, story) = a_cure_sale_and_the_next_codes_request().await;
-    assert_eq!((after_one, after_two), (true, false), "\nTRACE   {story}");
+    assert_eq!((after_one, after_two), (false, false), "\nTRACE   {story}");
     // The first sale is accepted itself, and it lifted the stop of the automatic request.
     let first = (story.lines())
         .find(|l| l.contains("the first sale"))
         .unwrap_or_default();
     assert!(
-        first.matches(":KVT1").count() == 1
+        first.matches(":KVT1").count() == 0
             && first.contains("code: \"ACK\"")
             && story.contains("AUTO_REPLENISH_RESUMED"),
         "\nTRACE   {story}"

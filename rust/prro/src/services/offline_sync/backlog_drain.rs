@@ -117,7 +117,9 @@
 //!   `STOP_MODE`). The held resolver (`reconciliation::held_resolution`, slice E2) accepts it
 //!   from `lastChk` or sends the same bytes again; the supervisor's held-probe tick interrupts
 //!   the drain while that `lastChk` cannot be asked (`drain_interrupt`).
-//! - **A `SENT` / `KVT1` head whose `lastChk` could not be asked** (a transport-level no-answer):
+//! - **A `SENT` / `KVT1` head whose `lastChk` said nothing about what the tax service holds** (no
+//!   answer, an error status, `-3` / `-4`, a body that does not decode, a check that cannot be
+//!   opened under a number that is not ours):
 //!   held as before (`HoldFnDrain`, the `consecutive_holds` counter, Tier 1 / Tier 2), and
 //!   REPORTED in the summary (`DrainSummary::held_because_lastchk_not_asked`). The drain decides
 //!   nothing about the register's mode: the supervisor's scheduled drain tick interrupts the drain
@@ -125,10 +127,13 @@
 //!   drain back-off kept) — the register sells offline while the tax service cannot be asked;
 //!   once the drain is due the return-online probe brings it back, and the drain resumes with
 //!   that document's replay.
-//!   An answer that does not show the document yet is not this: it stays the hold, as before.
-//!   An explicit drain (the operator's) does not interrupt.
+//!   An answer that can be read is not this (the document's own number without a receipt, a refusal
+//!   of the question): it stays the hold, as before. An explicit drain (the operator's) does not
+//!   interrupt.
 //! - **An answer that is behind** (bd `PRRO_GATE-acif`): `lastChk` about a just-sent, `SENT` or
-//!   `KVT1` document names one of this register's own OLDER taken documents. The document waits
+//!   `KVT1` document names one of this register's own OLDER taken documents, what stood before it (a
+//!   code request of ours too), one a person ruled out or has yet to rule on — or nothing at all: the
+//!   tax service answered this document's own send, so "no document" is late too. The document waits
 //!   where it is, recorded by the SENT probe's own rows
 //!   (`boot_phase::append_answer_behind_rows_tx`), with no `consecutive_holds` and no tier; the run
 //!   ends there and REPORTS it ([`DrainSummary::held_because_answer_behind`]), and the supervisor's
@@ -167,7 +172,8 @@
 //! answer leaves the drain as it was; a `-12` in the middle of a run stays what it is. If the tail
 //! must be re-chained and may not be (a cashier's key is not loaded, …), nothing is sent: one
 //! Warning `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED` with the named reason. With no answer to the
-//! question nothing is sent either (`OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ`): the first document's bytes
+//! question — or "no document of the register" where it took one before — nothing is sent either
+//! (`OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ`): the first document's bytes
 //! leaving is the one thing that would make the tail un-re-chainable for good. Either way the drain
 //! REPORTS it ([`DrainSummary::nothing_may_be_sent`]) and decides nothing about the register's mode:
 //! the supervisor interrupts the drain (`drain_interrupt`), so the register sells offline — a sale
@@ -280,7 +286,7 @@ pub struct DrainSummary {
     per_doc_failures: Vec<(DocumentId, String)>,
     finalized: bool,
     /// bd `PRRO_GATE-e69` step 3 — the tick was held because the `lastChk` of a `SENT` / `KVT1`
-    /// head could not be asked (a transport-level no-answer). Reported only: the drain decides
+    /// head said nothing about what the tax service holds. Reported only: the drain decides
     /// nothing about the register's mode; the supervisor's scheduled tick reads it.
     held_because_lastchk_not_asked: bool,
     /// bd `PRRO_GATE-acif` — the tick was held because the tax service's answer about the head is
@@ -354,8 +360,8 @@ impl DrainSummary {
     }
 
     /// bd `PRRO_GATE-e69` step 3 — the tick was held because the `lastChk` of a `SENT` / `KVT1`
-    /// head could not be asked (a transport-level no-answer, not an answer that does not show
-    /// the document yet). The supervisor's scheduled drain tick interrupts the drain on it
+    /// head could not be asked or its answer says nothing about what the tax service holds (not an
+    /// answer that can be read). The supervisor's scheduled drain tick interrupts the drain on it
     /// (`drain_interrupt`); the drain itself does not.
     pub fn held_because_lastchk_not_asked(&self) -> bool {
         self.held_because_lastchk_not_asked
@@ -368,7 +374,7 @@ impl DrainSummary {
     }
 
     /// bd `PRRO_GATE-acif` — the tick was held because the tax service, asked about the head, named
-    /// one of this register's own OLDER taken documents: its answer is behind. The supervisor's
+    /// one of this register's own OLDER taken documents, or nothing: its answer is behind. The supervisor's
     /// scheduled drain tick interrupts the drain on it (`drain_interrupt`); the drain itself does
     /// not.
     pub fn held_because_answer_behind(&self) -> bool {
@@ -1071,10 +1077,13 @@ enum Look {
 ///   transaction (`rechain::rechain_tail`), and the drain goes on;
 /// - what the tax service last took before the ruled-out documents the first one chains from → the
 ///   tail is re-chained onto it (`RechainCause::RulingNotAccepted`), and the drain goes on;
-/// - no answer, or a check whose content cannot be read → NOTHING is sent in this tick: whether the
+/// - no answer, a check whose content cannot be read, or "no document of the register" when it took
+///   one before the first document (its answer is late) → NOTHING is sent in this tick: whether the
 ///   tail must be re-chained is not known, and once the first document's bytes have left it never can
 ///   be. One Warning `OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ`; the next drain asks again;
-/// - anything else — a tip we cannot explain, no check at all → as it is.
+/// - "no document of the register" when nothing stands before the first one → as it is;
+/// - anything else — a tip we cannot explain → as it is, the kind of a check of ours in its own row
+///   (`tax_answer_document`, `tax_answer_rows`).
 async fn look_before_the_first_send(
     pool: &SqlitePool,
     deps: &RuntimeView<'_>,
@@ -1083,10 +1092,10 @@ async fn look_before_the_first_send(
     backlog: &[fiscal_documents::DocumentRow],
     skip_rows: SkipRows,
 ) -> Result<Look, BootError> {
-    use crate::services::offline_sync::offline_code_replenish::{
-        ask_latest_check, outstanding_ambiguity,
-    };
+    use crate::services::offline_sync::offline_code_replenish::outstanding_ambiguity;
     use crate::services::offline_sync::rechain::{rechain_tail, RechainCause, RechainError};
+    use crate::services::reconciliation::tax_answer::{self, Content, Raw, Reading};
+    use crate::services::reconciliation::tax_answer_document::read_about_document;
 
     let Some(first) = backlog
         .first()
@@ -1120,18 +1129,41 @@ async fn look_before_the_first_send(
     if ruled_out.is_empty() && ambiguity.is_none() {
         return Ok(Look::SendAsIs);
     }
-    let read = match ask_latest_check(deps.dps, deps.fn_sign).await {
-        Ok(None) => return Ok(Look::SendAsIs),
-        Ok(Some((last_chk_id, data_sign))) => {
-            crate::services::reconciliation::boot_phase::last_chk_content_hash(&data_sign)
-                .map(|tip| (last_chk_id, tip))
-                .ok_or_else(|| {
-                    "the content of the tax service's latest check could not be read".to_string()
-                })
-        }
-        Err(reason) => Err(reason),
+    let asked = tax_answer::ask_whole(deps.dps, deps.fn_sign).await;
+    let reading = read_about_document(pool, fiscal_number, first.document_id, &asked, "drain_look")
+        .await
+        .map_err(BootError::Database)?
+        .reading;
+    let last_chk_id = asked.check_id();
+    let read = match (&asked.asked.raw, &asked.answer, reading) {
+        (
+            _,
+            _,
+            Reading::Empty {
+                nothing_before: true,
+            },
+        ) => return Ok(Look::SendAsIs),
+        (_, _, Reading::Empty { .. }) => Err(
+            "the tax service says it holds no document of the register, and it took one before"
+                .to_string(),
+        ),
+        (
+            Raw::Check {
+                content:
+                    Content::Opened {
+                        unsigned_xml_sha256,
+                    },
+                ..
+            },
+            ..,
+        ) => Ok(*unsigned_xml_sha256),
+        (_, Err(error), _) => Err(format!(
+            "the tax service's latest check could not be read: {error}"
+        )),
+        // Under a number of ours too: what the tail must chain from is the check's content.
+        _ => Err("the content of the tax service's latest check could not be read".to_string()),
     };
-    let (last_chk_id, tip) = match read {
+    let tip = match read {
         Ok(read) => read,
         Err(reason) => {
             let mut payload = serde_json::json!({
@@ -1167,27 +1199,30 @@ async fn look_before_the_first_send(
             return Ok(Look::NothingMayBeSent);
         }
     };
-    if Some(tip) == first.previous_hash || Some(tip) == first.unsigned_xml_sha256 {
+    // The bytes to be sent chain from the check itself — a ruled-out document's included: the tax
+    // service holds it after all, and what chains from it is taken.
+    if Some(tip) == first.previous_hash || reading == Reading::This {
         return Ok(Look::SendAsIs);
     }
     let cause = match &ambiguity {
         Some(ambiguity) if tip == ambiguity.request_sha256 => {
             RechainCause::CodesRequestConfirmedLate {
                 ambiguity,
-                last_chk_id: &last_chk_id,
+                last_chk_id,
             }
         }
         _ if !ruled_out.is_empty() && before_the_first.hash.as_deref() == Some(&tip[..]) => {
             RechainCause::RulingNotAccepted {
                 ruled_out,
                 last_taken: tip,
-                last_chk_id: &last_chk_id,
+                last_chk_id,
             }
         }
         _ => {
             tracing::warn!(
                 fiscal_number,
                 %last_chk_id,
+                kind = reading.label(),
                 "drain: the tax service's latest check is neither what the first undelivered \
                  document chains from, nor our lost code request, nor what stands before a \
                  ruled-out document; the drain goes on as it is"
@@ -1660,10 +1695,25 @@ async fn drain_recording<'a>(
             DocVerdict::Advanced => {
                 // ACK predecessor — the strict chain may advance to lnd+1.
             }
+            DocVerdict::AdvancedOverLostRequest => {
+                // The document is confirmed, and the tax service's chain tip is a code request of
+                // ours after it that the ledger has not settled: the next document — the session's
+                // END too — does not chain from that tip and would be refused `-12`, its bytes gone.
+                // Nothing more in this run; the next one looks before its first send (step 3c) and
+                // re-chains the rest onto the request.
+                tracing::warn!(
+                    fiscal_number,
+                    document_id = %hex_lower(doc.document_id.as_bytes()),
+                    "drain: confirmed over a code request whose answer was lost; the rest waits for \
+                     the next run, which re-chains it onto the request"
+                );
+                return Ok(summary);
+            }
             DocVerdict::HoldFnDrain {
                 class,
                 projection,
                 consecutive_holds,
+                unanswered,
             } => {
                 // Transient hold: halt the chain THIS tick, NO Manual, keep
                 // the REC-1 tier budget alive (doc stays in cohort, retries
@@ -1704,11 +1754,12 @@ async fn drain_recording<'a>(
                     )
                     .await?;
                 }
-                // bd `PRRO_GATE-e69` step 3 — the head's `lastChk` could NOT BE ASKED (a
-                // transport-level no-answer): the drain only REPORTS it in its summary; the
-                // decision about the register's mode is the supervisor's scheduled drain tick's
-                // (`drain_interrupt`). An answer that does not show the document yet is not this.
-                if lastchk_could_not_be_asked(class, projection) {
+                // bd `PRRO_GATE-e69` step 3 — the head's `lastChk` SAID NOTHING about what the tax
+                // service holds (no answer, an error status, `-3` / `-4`, a body that does not
+                // decode, a check that cannot be opened): the drain only REPORTS it in its summary;
+                // the decision about the register's mode is the supervisor's scheduled drain tick's
+                // (`drain_interrupt`). An answer that can be read is not this.
+                if unanswered {
                     summary.record_held_because_lastchk_not_asked();
                 }
                 break;
@@ -1880,7 +1931,13 @@ enum DocVerdict {
         class: FailureClass,
         projection: HoldFnDrainProjection,
         consecutive_holds: i64,
+        /// `ConfirmDrainOutcome::HoldFnDrain.unanswered`: the tax service said nothing about what
+        /// it holds.
+        unanswered: bool,
     },
+    /// `ConfirmDrainOutcome::AdvancedOverLostRequest`: this document is confirmed (recorded as
+    /// [`Self::Advanced`] is), nothing after it may be sent in this run.
+    AdvancedOverLostRequest,
     /// **SEAM-B-3 (architect-locked contract, 2026-06-13)** — the
     /// SentReplay-exclusive superseded outcome
     /// (`ConfirmDrainOutcome::SupersededHeld`).  A SENT doc that is NOT the
@@ -1921,9 +1978,8 @@ enum DocVerdict {
 ///   stays `Sent` after 1c-hold trace.complete-no-state-change).
 /// - `Kvt2ConfirmSource::Kvt1Reentry` Hold → `HeldAtKvt1` (doc state
 ///   stays `Kvt1`).
-/// - `Kvt2ConfirmOutcome::SentNotFoundDowngrade` → `ErRedriveQueued`
-///   (durable state advanced to `ErrorRetryable` via Envelope 1c-post;
-///   awaiting next-tick W9b ER class-guard bounded redrive).
+/// - `ErRedriveQueued` has no producer: an empty answer about a `SENT`
+///   document is one that is behind.
 ///
 /// Routes to projection-specific [`DrainSummary`] recording method
 /// (`record_doc_held_at_kvt1` / `record_doc_held_at_sent` /
@@ -1942,16 +1998,14 @@ pub enum HoldFnDrainProjection {
     ErRedriveQueued,
 }
 
-/// bd `PRRO_GATE-e69` step 3 — a hold of a `SENT` / `KVT1` head whose `lastChk` could not be
-/// asked: the transport-level no-answer (`Kvt2ConfirmHoldReason::DpsTransport` →
-/// [`FailureClass::Transport`]). Every other hold class is an ANSWER (a server status, an
-/// authorization refusal, an undecodable reply, a receipt not usable yet) and is not this.
-fn lastchk_could_not_be_asked(class: FailureClass, projection: HoldFnDrainProjection) -> bool {
-    class == FailureClass::Transport
-        && matches!(
-            projection,
-            HoldFnDrainProjection::HeldAtSent | HoldFnDrainProjection::HeldAtKvt1
-        )
+/// The verdict of a confirmed document: may the chain go on past it in this run?
+fn advanced_verdict(confirmed: &kvt2_confirm::ConfirmDrainOutcome) -> DocVerdict {
+    match confirmed {
+        kvt2_confirm::ConfirmDrainOutcome::AdvancedOverLostRequest => {
+            DocVerdict::AdvancedOverLostRequest
+        }
+        _ => DocVerdict::Advanced,
+    }
 }
 
 /// Map `RetryClass` → "is this a manual-recon-class outcome for
@@ -2083,13 +2137,7 @@ async fn process_via_stage_send(
             // invariant).
             //
             // **SentFresh source-context routing** (helper-internal):
-            //   - Acked → Envelope 1a + Envelope 2 → Advanced.
-            //   - StructuralDrift (NotFound/Mismatch) → Envelope
-            //     1c-drift-light audit + BootError::Internal per plan
-            //     §410.
-            //   - Hold (Transport/Server/Auth/Decode/empty-data_sign)
-            //     → Envelope 1c-hold-light audit + BootError::Internal
-            //     ("Commit 6 will project to HoldFnDrain").
+            //   the table of `kvt2_confirm`'s module docs.
             let confirm_outcome = kvt2_confirm::confirm_drain_doc(
                 pool,
                 deps.dps,
@@ -2101,23 +2149,26 @@ async fn process_via_stage_send(
             )
             .await?;
             match confirm_outcome {
-                kvt2_confirm::ConfirmDrainOutcome::Advanced => {
+                kvt2_confirm::ConfirmDrainOutcome::Advanced
+                | kvt2_confirm::ConfirmDrainOutcome::AdvancedOverLostRequest => {
                     summary.record_doc_advanced(
                         &W12ConfirmOutcome::Acked {
                             server_fiscal_no: server_fiscal_no.clone(),
                         },
                         /* via_lastchk_replay */ false,
                     );
-                    Ok(DocVerdict::Advanced)
+                    Ok(advanced_verdict(&confirm_outcome))
                 }
                 kvt2_confirm::ConfirmDrainOutcome::HoldFnDrain {
                     projection,
                     consecutive_holds,
                     class,
+                    unanswered,
                 } => Ok(DocVerdict::HoldFnDrain {
                     class,
                     projection,
                     consecutive_holds,
+                    unanswered,
                 }),
                 kvt2_confirm::ConfirmDrainOutcome::SupersededHeld => {
                     // **SEAM-B-3 (2026-06-13)**: structurally unreachable.
@@ -2134,19 +2185,6 @@ async fn process_via_stage_send(
                 // Just sent, and the tax service still shows the document before it.
                 kvt2_confirm::ConfirmDrainOutcome::AnswerBehindHeld { projection } => {
                     Ok(DocVerdict::AnswerBehindHeld { projection })
-                }
-                kvt2_confirm::ConfirmDrainOutcome::SentNotFoundEscalated => {
-                    // **CS-3 S7-1 F2-kvt2 (2026-07-22)**: structurally unreachable.
-                    // SentNotFoundEscalated is SentReplay-exclusive (the classifier
-                    // only emits SentNotFoundDowngrade for SentReplay); this is the
-                    // SentFresh confirm path, which routes a NotFound to
-                    // StructuralDrift, not SentNotFoundDowngrade.  Fail-loud on
-                    // regression.
-                    Err(BootError::Internal(format!(
-                        "process_via_stage_send({id_hex}): SentNotFoundEscalated is \
-                         SentReplay-exclusive; SentFresh cannot produce it \
-                         (kvt2_confirm routing regression)"
-                    )))
                 }
                 kvt2_confirm::ConfirmDrainOutcome::ChainSeedMismatch { .. } => {
                     // **AUD-L2-1b defense-in-depth**: structurally unreachable in
@@ -2528,8 +2566,7 @@ async fn cas_er_to_manual_via_drain(
 /// — replaces the pre-W12 `last_chk_probe::probe` → `ProbeOutcome` →
 /// `apply_w12_confirmation`/`downgrade_sent_to_error_retryable_for_retry`
 /// dispatch with the canonical `confirm_drain_doc(SentReplay)` W12
-/// chain.  All wire-call semantics now flow through the W12 routing
-/// matrix (`classify_check_result` + `evaluate_lastchk`).
+/// chain; the table of what every answer means is in its module docs.
 ///
 /// **Behavioral pivot vs pre-W12** (operator runbook entry — significant
 /// audit semantics shift; see plan §412 MED-1):
@@ -2542,19 +2579,12 @@ async fn cas_er_to_manual_via_drain(
 ///   now classified `Hold(LastChkDataSignEmpty)` → `HoldFnDrain` with
 ///   transient retry (next tick re-probes).  Operator dashboards
 ///   transition from "manual recon needed" to "KVT2_CONFIRM_HOLD" audit.
-/// - **NotFound**: pre-W12 downgraded `Sent → ErrorRetryable` + per-doc
-///   `OFFLINE_DRAIN_DOC_FAILED` (Transport, manual_recon=false); W12
-///   bundles the downgrade with `transport_trace.complete_tx
-///   TransientRetry` + `OFFLINE_DRAIN_DOC_FAILED` in ONE envelope
-///   (1c-post atomic), returns `HoldFnDrain { ErRedriveQueued }` which
-///   halts current FN drain pending next-tick W9b ER-class-guard
-///   Pattern B redrive via `stage_send::run`.
-/// - **Mismatch**: pre-W12 per-doc `failure_class=Internal,
-///   manual_recon=true` (drain continued); W12 emits
-///   `KVT2_CONFIRM_STRUCTURAL_DRIFT` (Severity::Error) via bundled
+/// - **"No document of the register"**: the document was answered with its
+///   number, so the answer is late — it waits `SENT`, as for an answer that
+///   names an older document of ours; no transition, no stop, no counter.
+/// - **Mismatch**: read by `reconciliation::tax_answer`; a foreign check
+///   emits `KVT2_CONFIRM_STRUCTURAL_DRIFT` (Severity::Error) via bundled
 ///   Envelope 1c-drift, then `BootError::Internal` halts the FN drain.
-///   Mismatch is now treated as state-machine drift (drain-halting)
-///   instead of per-doc failure.
 /// - **TransportRetry / DecodeEscalate / Unexpected**: pre-W12 per-doc
 ///   failure (drain continued); W12 maps to `Hold(DpsTransport |
 ///   DpsDecode | DpsServer | DpsAuthorization)` → bundled Envelope
@@ -2562,7 +2592,7 @@ async fn cas_er_to_manual_via_drain(
 ///   drain halts; next tick re-probes via SentReplay).
 ///
 /// **Invariants**:
-/// - I1: DPS call (`evaluate_lastchk`) sits OUTSIDE any `with_immediate`
+/// - I1: DPS call (`tax_answer::ask_whole`) sits OUTSIDE any `with_immediate`
 ///   (1c-pre commits + releases tx BEFORE wire; outcome envelopes open
 ///   NEW tx after wire returns).
 /// - I4: Acked path is 5-write atomic; crash between `transport_trace.
@@ -2618,26 +2648,26 @@ async fn process_via_lastchk_replay(
     )
     .await?;
     match confirm_outcome {
-        kvt2_confirm::ConfirmDrainOutcome::Advanced => {
+        kvt2_confirm::ConfirmDrainOutcome::Advanced
+        | kvt2_confirm::ConfirmDrainOutcome::AdvancedOverLostRequest => {
             summary.record_doc_advanced(
                 &W12ConfirmOutcome::Acked {
                     server_fiscal_no: expected_server_fiscal_no.to_string(),
                 },
                 /* via_lastchk_replay */ true,
             );
-            Ok(DocVerdict::Advanced)
+            Ok(advanced_verdict(&confirm_outcome))
         }
         kvt2_confirm::ConfirmDrainOutcome::HoldFnDrain {
             projection,
             consecutive_holds,
             class,
+            unanswered,
         } => {
             // SentReplay HoldFnDrain projection maps directly to
             // DocVerdict::HoldFnDrain — drain orchestrator halts on
             // this doc this tick; next tick re-evaluates via SentReplay
-            // (HeldAtSent: doc stays Sent, next tick re-probes) OR
-            // via W9b ER cohort (ErRedriveQueued: doc advanced to ER
-            // by 1c-post, next tick re-sends via stage_send).
+            // (HeldAtSent: doc stays Sent, next tick re-probes).
             // **6.1.2**: consecutive_holds plumbed для Tier 1/2 triggers.
             // **6.2 (REC-6)**: class plumbed from kvt2_confirm — granular
             // per-Hold-reason mapping (Transport/Server/Authorization/
@@ -2646,6 +2676,7 @@ async fn process_via_lastchk_replay(
                 class,
                 projection,
                 consecutive_holds,
+                unanswered,
             })
         }
         kvt2_confirm::ConfirmDrainOutcome::SupersededHeld => {
@@ -2662,19 +2693,6 @@ async fn process_via_lastchk_replay(
         }
         kvt2_confirm::ConfirmDrainOutcome::AnswerBehindHeld { projection } => {
             Ok(DocVerdict::AnswerBehindHeld { projection })
-        }
-        kvt2_confirm::ConfirmDrainOutcome::SentNotFoundEscalated => {
-            // **CS-3 S7-1 re-audit F2-kvt2 (2026-07-22)**: the probed SENT doc's
-            // last_chk returned NotFound (issuance-ambiguous).  `confirm_drain_doc`
-            // has ALREADY escalated it atomically (Sent→RMR + node STOP_MODE +
-            // Critical SENT_NOT_FOUND_ESCALATED_MANUAL audit + trace retry_class
-            // NULL).  Map to a manual-recon Failed so the drain loop escalates the
-            // FN shift to Manual + HALTS — a blind re-send of an ambiguous doc is
-            // the double-issue hazard this campaign removes.
-            Ok(DocVerdict::Failed {
-                class: FailureClass::NotFound,
-                manual_recon: true,
-            })
         }
         kvt2_confirm::ConfirmDrainOutcome::ChainSeedMismatch { .. } => {
             // **AUD-L2-1b defense-in-depth**: structurally unreachable — SentReplay
@@ -2700,10 +2718,8 @@ async fn process_via_lastchk_replay(
 /// `apply_w12_confirmation` stub call with full W12 chain:
 /// `confirm_drain_doc(Kvt1Reentry, ...)` → Envelope 1b (Kvt1Raw +
 /// Kvt1→Kvt2 + audit) → Envelope 2 (`stage_finalize::run` Kvt2→Ack)
-/// on Acked.  NotFound/Mismatch surface as `StructuralDrift` →
-/// `BootError::Internal` per plan §410.  Hold path emits
-/// `KVT2_CONFIRM_HOLD` audit + returns BootError (HoldFnDrain
-/// projection deferred to Commit 6 per plan §413).
+/// on Acked; every other answer by the table of `kvt2_confirm`'s module
+/// docs.
 ///
 /// **MED-PR70-R11-01 handoff**: `expected_server_fiscal_no` sourced
 /// from persisted `doc.server_fiscal_no` (Kvt1 state guarantees
@@ -2759,23 +2775,26 @@ async fn process_via_w12_only(
     )
     .await?;
     match confirm_outcome {
-        kvt2_confirm::ConfirmDrainOutcome::Advanced => {
+        kvt2_confirm::ConfirmDrainOutcome::Advanced
+        | kvt2_confirm::ConfirmDrainOutcome::AdvancedOverLostRequest => {
             summary.record_doc_advanced(
                 &W12ConfirmOutcome::Acked {
                     server_fiscal_no: expected_server_fiscal_no.to_string(),
                 },
                 /* via_lastchk_replay */ false,
             );
-            Ok(DocVerdict::Advanced)
+            Ok(advanced_verdict(&confirm_outcome))
         }
         kvt2_confirm::ConfirmDrainOutcome::HoldFnDrain {
             projection,
             consecutive_holds,
             class,
+            unanswered,
         } => Ok(DocVerdict::HoldFnDrain {
             class,
             projection,
             consecutive_holds,
+            unanswered,
         }),
         kvt2_confirm::ConfirmDrainOutcome::SupersededHeld => {
             // **AUD-L5-1 (2026-06-14)**: Kvt1Reentry is now superseded-capable
@@ -2794,18 +2813,6 @@ async fn process_via_w12_only(
         }
         kvt2_confirm::ConfirmDrainOutcome::AnswerBehindHeld { projection } => {
             Ok(DocVerdict::AnswerBehindHeld { projection })
-        }
-        kvt2_confirm::ConfirmDrainOutcome::SentNotFoundEscalated => {
-            // **CS-3 S7-1 F2-kvt2 (2026-07-22)**: structurally unreachable.
-            // SentNotFoundEscalated is SentReplay-exclusive (the classifier only
-            // emits SentNotFoundDowngrade for SentReplay); this is the Kvt1Reentry
-            // path, whose NotFound routes to StructuralDrift.  Fail-loud on
-            // regression.
-            Err(BootError::Internal(format!(
-                "process_via_w12_only({id_hex}): SentNotFoundEscalated is \
-                 SentReplay-exclusive; Kvt1Reentry cannot produce it \
-                 (kvt2_confirm routing regression)"
-            )))
         }
         kvt2_confirm::ConfirmDrainOutcome::ChainSeedMismatch { .. } => {
             // **AUD-L2-1b defense-in-depth**: structurally unreachable in the
@@ -4271,6 +4278,7 @@ async fn drain_session_end_doc(
             Ok(matches!(
                 confirm,
                 kvt2_confirm::ConfirmDrainOutcome::Advanced
+                    | kvt2_confirm::ConfirmDrainOutcome::AdvancedOverLostRequest
             ))
         }
         // The END's send ended as a HOLD (`TransientRetry`: a lost answer, `-3`, a send that never
@@ -5995,16 +6003,19 @@ mod w12_control_surface_tests {
             class: FailureClass::WireRoutingProbeRequired,
             projection: HoldFnDrainProjection::HeldAtKvt1,
             consecutive_holds: 0,
+            unanswered: false,
         };
         let v_sent = DocVerdict::HoldFnDrain {
             class: FailureClass::Transport,
             projection: HoldFnDrainProjection::HeldAtSent,
             consecutive_holds: 0,
+            unanswered: true,
         };
         let v_er = DocVerdict::HoldFnDrain {
             class: FailureClass::BudgetExhausted,
             projection: HoldFnDrainProjection::ErRedriveQueued,
             consecutive_holds: 0,
+            unanswered: false,
         };
         // Construction does not panic; pattern-match arms are
         // structurally distinguishable.
@@ -6014,6 +6025,7 @@ mod w12_control_surface_tests {
                     let _ = projection; // exhaustive arm reachable
                 }
                 DocVerdict::Advanced
+                | DocVerdict::AdvancedOverLostRequest
                 | DocVerdict::Failed { .. }
                 | DocVerdict::SupersededHeld
                 | DocVerdict::AnswerBehindHeld { .. } => {

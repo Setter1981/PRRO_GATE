@@ -316,6 +316,9 @@ pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
             }
             // Asked about a document it had just taken, the tax service held none.
             "INLINE_CONFIRM_EMPTY_ANSWER" => C::TaxService,
+            // It refused the question about its latest check, or named and signed two different
+            // documents in one answer.
+            "TAX_SERVICE_REFUSED_QUESTION" | "TAX_ANSWER_ID_CONTENT_DISAGREE" => C::TaxService,
             "SUPERVISOR_ENVIRONMENT_MISMATCH"
             | "HOT_ADD_ENVIRONMENT_MISMATCH"
             | "REGISTRY_RELOAD_REGISTER_NEEDS_RESTART"

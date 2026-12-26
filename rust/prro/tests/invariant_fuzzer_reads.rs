@@ -270,7 +270,8 @@ fn a_shift_open_whose_process_died() -> ReadsCase {
 
 /// An offline sale, its receipt printed (answered done), `then`; the drain sends it, the tax service
 /// takes it, the answer to its confirmation is lost; the drain's next pass is told "no document",
-/// once, and sends it to manual reconciliation; `last`.
+/// once (it was READ-5: the sale to manual reconciliation, the register stopped; now the sale
+/// waits); `last`.
 fn a_printed_offline_sale(then: Option<Op>, last: Option<Op>) -> ReadsCase {
     let mut ops = vec![
         Op::LinkDown(Down::Refused),
@@ -705,9 +706,7 @@ async fn how_long_a_finding_lasts() {
             let label = kind.label();
             let when = format!("the drain's confirm, {label} x {calls}, {rounds} rounds later");
             say(&lane, &when, None).await;
-            if kind == FaultKind::Lag(1) {
-                assert_eq!(mode(&lane).await, "ONLINE", "after {rounds} rounds");
-            }
+            assert_eq!(mode(&lane).await, "ONLINE", "{when}");
         }
     }
 }

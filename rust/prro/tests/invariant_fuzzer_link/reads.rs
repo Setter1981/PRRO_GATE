@@ -34,6 +34,9 @@
 //! RED: it is counted instead of ending the run at its first case, and the run fails at its end if
 //! one was seen (there is none now: READ-8 and READ-9 are fixed). READ-1 and READ-11 (the request
 //! refused over its own confirmation, its document at `KVT2` for good) are fixed: PRRO_GATE-dhll.
+//! READ-5 ("no document" at the drain's replay confirm: the document and the shift to manual
+//! reconciliation, the register stopped) is fixed: the drain reads the answer by the one reading, and
+//! the document waits (rule G4). It again is a red of R1.
 //!
 //! **A Z refused over a waiting document** — a rule, not a finding ([`Case::reads_refused_z`]): a Z
 //! refused `Z_QUIESCENCE_PENDING` while an earlier document of the same register waits for its
@@ -424,20 +427,6 @@ pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
         },
     },
     ReadFinding {
-        id: "READ-5",
-        ordinary: false,
-        what: "\"no document\" (EmptyAnswer, or a Lag over that few documents) at the drain's \
-               replay confirm: the document and the shift to manual reconciliation, the register \
-               STOP_MODE (SENT_NOT_FOUND_ESCALATED_MANUAL)",
-        place: "services/offline_sync/kvt2_confirm.rs, classify_check_result, SentReplay + \
-                NotFound -> SentNotFoundDowngrade",
-        condition: |e, d| {
-            e.caller.starts_with("drain: confirm replay")
-                && e.said_nothing
-                && (to_manual(d) || matches!(d, Decision::Stopped))
-        },
-    },
-    ReadFinding {
         id: "READ-6",
         ordinary: false,
         what: "Lag / EmptyAnswer at the held resolver over a drain hold: the hold marked for a \
@@ -460,7 +449,7 @@ pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
     ReadFinding {
         id: MANUAL_TIP,
         ordinary: false,
-        what: "after READ-2 / READ-3 / READ-5: the document in manual reconciliation is the tax \
+        what: "after READ-2 / READ-3: the document in manual reconciliation is the tax \
                service's latest check, and is not taken for ours any more: on TRUE answers the \
                next start BLOCKS the register (TIP_GUARD_STALE_LEDGER), older SENT documents \
                follow it to manual reconciliation, older KVT1 ones rest for good",

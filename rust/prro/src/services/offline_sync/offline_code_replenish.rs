@@ -467,10 +467,10 @@ fn ambiguity_of(payload: &str, age_secs: i64) -> Option<Ambiguity> {
 
 /// The newest document of the register the tax service has accepted (`SENT` … `ACK`): its `lnd`.
 /// The automatic request's stop witness reads the same (`auto_replenish`).
-pub async fn newest_accepted_lnd(
-    pool: &SqlitePool,
-    fiscal_number: &str,
-) -> sqlx::Result<Option<i64>> {
+pub async fn newest_accepted_lnd<'e, E>(pool: E, fiscal_number: &str) -> sqlx::Result<Option<i64>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     sqlx::query_scalar(
         "SELECT MAX(lnd) FROM fiscal_documents \
          WHERE fiscal_number = ? AND state IN ('SENT','KVT1','KVT2','ACK')",
@@ -497,6 +497,16 @@ pub async fn outstanding_ambiguity(
     pool: &SqlitePool,
     fiscal_number: &str,
 ) -> sqlx::Result<Option<Ambiguity>> {
+    let mut conn = pool.acquire().await?;
+    outstanding_ambiguity_on(&mut conn, fiscal_number).await
+}
+
+/// [`outstanding_ambiguity`] on the caller's own connection
+/// (`services::reconciliation::tax_answer`).
+pub async fn outstanding_ambiguity_on(
+    conn: &mut sqlx::SqliteConnection,
+    fiscal_number: &str,
+) -> sqlx::Result<Option<Ambiguity>> {
     // ordering-justified: `audit_id` is `audit_log`'s INTEGER PRIMARY KEY AUTOINCREMENT — unique
     // and strictly increasing in insertion order, so "the newest row" has exactly one winner.
     // The age is the database clock's, the form the held resolver judges its resend gap by
@@ -510,7 +520,7 @@ pub async fn outstanding_ambiguity(
     )
     .bind(fiscal_number)
     .bind(EVENT_CODES_REQUEST_AMBIGUOUS)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?;
     let Some((audit_id, payload, age_secs)) = newest else {
         return Ok(None);
@@ -530,15 +540,41 @@ pub async fn outstanding_ambiguity(
     .bind(EVENT_CODES_RECEIVED)
     .bind(EVENT_CODES_REQUEST_CLEARED)
     .bind(hex_of(&ambiguity.request_sha256))
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await?;
     if settled {
         return Ok(None);
     }
-    if newest_accepted_lnd(pool, fiscal_number).await? > ambiguity.accepted_lnd {
+    if newest_accepted_lnd(conn, fiscal_number).await? > ambiguity.accepted_lnd {
         return Ok(None);
     }
     Ok(Some(ambiguity))
+}
+
+/// The code request of the register with THIS content whose answer was lost, settled since or not:
+/// its newest `OFFLINE_CODES_REQUEST_AMBIGUOUS` row. Whether it still waits is
+/// [`outstanding_ambiguity`]'s to say. Read-only (`services::reconciliation::tax_answer`).
+pub async fn lost_request_on(
+    conn: &mut sqlx::SqliteConnection,
+    fiscal_number: &str,
+    request_sha256: &[u8; 32],
+) -> sqlx::Result<Option<Ambiguity>> {
+    // ordering-justified: `audit_id` is `audit_log`'s INTEGER PRIMARY KEY AUTOINCREMENT, as in
+    // [`outstanding_ambiguity_on`].
+    let newest: Option<(String, i64)> = sqlx::query_as(
+        "SELECT event_payload_json, \
+                CAST((julianday('now') - julianday(created_at)) * 86400 AS INTEGER) \
+         FROM audit_log \
+         WHERE entity_type = 'node_state' AND entity_id = ? AND event_type = ? \
+           AND json_extract(event_payload_json, '$.request_sha256') = ? \
+         ORDER BY audit_id DESC LIMIT 1",
+    )
+    .bind(fiscal_number)
+    .bind(EVENT_CODES_REQUEST_AMBIGUOUS)
+    .bind(hex_of(request_sha256))
+    .fetch_optional(conn)
+    .await?;
+    Ok(newest.and_then(|(payload, age_secs)| ambiguity_of(&payload, age_secs)))
 }
 
 /// A code request whose process died inside the call is the same thing as one whose answer was lost

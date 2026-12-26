@@ -54,6 +54,7 @@
 //!  13. `er_guard_indeterminate_no_trace_no_wire_holds_in_er_sibling_continue`
 
 mod common;
+mod foreign_check;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1244,7 +1245,13 @@ async fn c5b2_sent_replay_lastchk_mismatch_halts_drain_with_structural_drift_aud
     // Kvt2ConfirmOutcome::StructuralDrift { LastChkIdMismatch }.
     // Drain MUST halt with BootError::Internal AND emit drift audit
     // BEFORE the halt (MED-W12C5-01 caller-level forensic contract).
-    let c = carriers(vec![], vec![Ok(ack("DPS-FN-DIFFERENT-DOC", vec![0xFF]))]);
+    let c = carriers(
+        vec![],
+        vec![Ok(ack(
+            "DPS-FN-DIFFERENT-DOC",
+            foreign_check::foreign_data_sign(),
+        ))],
+    );
     let view = view_for(&c);
 
     let result = backlog_drain::drain(&common::drain_test_guard(), &pool, &view, FN).await;
@@ -1666,27 +1673,15 @@ async fn c5b2_sent_replay_lastchk_match_persists_kvt1_raw_byte_for_byte() {
     );
 }
 
-// ─── Test 8: SentReplay lastChk NotFound → escalate Manual + STOP ──────
+// ─── Test 8: SentReplay lastChk NotFound → the document waits ──────
 
-/// **CS-3 S7-1 re-audit F2-kvt2 (2026-07-22)** — offline-drain twin of the
-/// boot-side F2 fix (`52f562f`).  A `SENT` doc whose `last_chk` probe returns
-/// `NotFound` is issuance-AMBIGUOUS (DPS may hold the receipt or never saw it).
-/// The pre-fix path CAS'd `Sent → ErrorRetryable` and queued a two-tick ER
-/// redrive (`HoldFnDrain { ErRedriveQueued }`); R6 retired that redrive, so the
-/// old arm merely WEDGED the drain (`DocsErRedriveQueued` blocks finalize) — and
-/// worse, an ER doc with a stamped SFN reads as issued, so a successor could
-/// become a chain-fork head.  The fix escalates atomically to
-/// `RequiresManualReconciliation` + node `STOP_MODE` (no blind re-drive), wiring
-/// the previously-DEAD `sent_not_found::sent_not_found_to_manual`.
+/// A `SENT` document whose `last_chk` answers "no document of this register": the tax service
+/// answered it with its number, so the answer is behind (rule G4 of the one reading of the tax
+/// service's answer) — the document waits, nothing is stopped, no shift goes to manual
+/// reconciliation, no hold is counted; the next tick asks again. No wire re-drive.
 ///
-/// Forensic chain: Envelope 1c-pre allocates the trace row → DPS `NotFound`
-/// classified to `Kvt2ConfirmOutcome::SentNotFoundDowngrade` → Envelope
-/// `1c-manual` (bundled: `Sent → RMR` + node `STOP_MODE` + Critical
-/// `SENT_NOT_FOUND_ESCALATED_MANUAL` audit + trace.complete `RetryableServer`,
-/// `retry_class = NULL`) → `ConfirmDrainOutcome::SentNotFoundEscalated` →
-/// consumer `DocVerdict::Failed { NotFound, manual_recon: true }` → the drain
-/// loop escalates the FN shift to Manual (`OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL`)
-/// and HALTS.  No wire re-drive; `er_redrive_queued` stays 0.
+/// The name is of the time when this answer sent the document and the shift to manual
+/// reconciliation and stopped the register (CS-3 S7-1 re-audit F2-kvt2, 2026-07-22).
 #[tokio::test]
 async fn c5b2_sent_replay_lastchk_not_found_escalates_manual_with_stop() {
     let (_d, pool) = fresh_pool().await;
@@ -1719,47 +1714,37 @@ async fn c5b2_sent_replay_lastchk_not_found_escalates_manual_with_stop() {
         .await
         .unwrap();
 
-    // Doc escalated to RMR (NOT downgraded to ER) — issuance-ambiguous, no
-    // blind re-drive.
-    assert_eq!(
-        read_doc_state(&pool, doc).await,
-        "REQUIRES_MANUAL_RECONCILIATION"
-    );
-    // Node halted to STOP_MODE atomically with the doc CAS (fork-guard: the
-    // SENT doc left the cohort, so a successor must not become the chain head).
-    assert_eq!(read_node_mode_state_dispatch(&pool).await, "STOP_MODE");
-    // Strict-sequential: the FN shift is escalated to Manual + the drain halts.
+    // The tax service answered the document with its number: it waits, `SENT`.
+    assert_eq!(read_doc_state(&pool, doc).await, "SENT");
+    assert_eq!(read_consecutive_holds(&pool, doc).await, 0);
+    assert_eq!(read_node_mode_state_dispatch(&pool).await, "GOING_ONLINE");
     let shift_state: String = sqlx::query_scalar("SELECT state FROM shifts WHERE shift_id = ?")
         .bind(DbShiftId(shift_id))
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(shift_state, "REQUIRES_MANUAL_RECONCILIATION");
+    assert_eq!(shift_state, "OPENED");
 
-    // R6 retired the ER redrive — the counter stays 0 (was 1 pre-fix).
-    assert_eq!(
-        summary.er_redrive_queued(),
-        0,
-        "SentNotFound no longer queues an ER redrive; it escalates Manual"
-    );
-    assert_eq!(summary.held_at_sent(), 0);
+    assert_eq!(summary.er_redrive_queued(), 0);
+    assert_eq!(summary.held_at_sent(), 1);
     assert_eq!(summary.advanced_to_kvt1(), 0);
     assert_eq!(summary.advanced_to_ack(), 0);
     assert_eq!(c.dps.send_chk_count(), 0, "no wire-resend in this tick");
     assert_eq!(c.dps.last_chk_count(), 1);
 
-    // Critical operator-handoff audit from sent_not_found_to_manual (the
-    // producer); the old OFFLINE_DRAIN_DOC_FAILED transport row is gone.
     assert_eq!(
         audit_count(&pool, "SENT_NOT_FOUND_ESCALATED_MANUAL").await,
-        1
+        0
     );
     assert_eq!(audit_count(&pool, "OFFLINE_DRAIN_DOC_FAILED").await, 0);
-    // Drain-loop halt audit from escalate_drain_to_manual.
     assert_eq!(
         audit_count(&pool, "OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL").await,
-        1
+        0
     );
+    let behind = audit_latest_payload(&pool, "SENT_PROBE_LAST_CHK_BEHIND")
+        .await
+        .expect("the row of an answer that is behind");
+    assert_eq!(behind["answer"], "empty");
 
     // The recovery trace row is completed with retry_class = NULL (R6 — no
     // dispatcher re-drives it).
@@ -2470,7 +2455,7 @@ async fn w12_kvt2_stage_finalize_typed_error_routes_to_boot_error_reconciliation
 // covering the source-context routing matrix for the `process_via_
 // w12_only` → `confirm_drain_doc(Kvt1Reentry)` chain.
 //
-// 1. NotFound → Drift (DPS empty id) → BootError + drift audit.
+// 1. NotFound (DPS empty id) → the answer is behind, the document waits.
 // 2. Mismatch → Drift (DPS different id) → BootError + drift audit.
 // 3. Transport → Hold → BootError + hold audit (HoldFnDrain
 //    projection deferred to Commit 6).
@@ -2505,32 +2490,29 @@ async fn w12_kvt1_reentry_not_found_emits_drift_audit_and_halts_via_boot_error()
     .await
     .unwrap();
 
-    // DPS returns empty id → NotFound → StructuralDrift::
-    // NotFoundOutsideSentReplay → Envelope 1c-drift-light audit
-    // → BootError.
+    // "No document of this register" about a document the tax service answered with its number (rule
+    // G4 of the one reading): the answer is behind, the document waits. The name of the test is of
+    // the time when this was a structural drift.
     let c = carriers(vec![], vec![Ok(ack("", vec![]))]);
     let view = view_for(&c);
 
-    let err = backlog_drain::drain(&common::drain_test_guard(), &pool, &view, FN)
+    let summary = backlog_drain::drain(&common::drain_test_guard(), &pool, &view, FN)
         .await
-        .expect_err("Kvt1Reentry NotFound MUST halt drain via BootError::Internal");
-    let err_str = err.to_string();
-    assert!(
-        err_str.contains("structural drift") || err_str.contains("STRUCTURAL_DRIFT"),
-        "BootError must mention structural drift; got: {err_str}"
-    );
+        .expect("an empty answer ends the tick, it does not fail the drain");
+    assert_eq!(summary.held_at_kvt1(), 1);
+    assert!(!summary.finalized());
 
     // Doc state UNCHANGED at KVT1 — Envelope 1b never fired.
     assert_eq!(read_doc_state(&pool, doc).await, "KVT1");
+    assert_eq!(read_consecutive_holds(&pool, doc).await, 0);
+    assert_eq!(read_node_mode_state_dispatch(&pool).await, "GOING_ONLINE");
 
-    // Drift envelope audit landed BEFORE BootError.
-    assert_eq!(audit_count(&pool, "KVT2_CONFIRM_STRUCTURAL_DRIFT").await, 1);
-    let drift = audit_latest_payload(&pool, "KVT2_CONFIRM_STRUCTURAL_DRIFT")
+    assert_eq!(audit_count(&pool, "KVT2_CONFIRM_STRUCTURAL_DRIFT").await, 0);
+    let behind = audit_latest_payload(&pool, "SENT_PROBE_LAST_CHK_BEHIND")
         .await
-        .unwrap();
-    assert_eq!(drift["source"], "kvt1_reentry");
-    assert_eq!(drift["drift_reason"], "NOT_FOUND_OUTSIDE_SENT_REPLAY");
-    assert_eq!(drift["dispatch_via"], "kvt2_confirm");
+        .expect("the row of an answer that is behind");
+    assert_eq!(behind["answer"], "empty");
+    assert_eq!(behind["asked_by"], "drain");
 
     // No Envelope 1b / Envelope 2 fired.
     assert_eq!(audit_count(&pool, "OFFLINE_DRAIN_KVT2_ADVANCED").await, 0);
@@ -2568,7 +2550,13 @@ async fn w12_kvt1_reentry_mismatch_emits_drift_audit_and_halts_via_boot_error() 
 
     // DPS returns different id → ServerFiscalIdMismatch →
     // StructuralDrift::LastChkIdMismatch → drift audit + BootError.
-    let c = carriers(vec![], vec![Ok(ack("DIFFERENT-KVT1", vec![0xAAu8; 64]))]);
+    let c = carriers(
+        vec![],
+        vec![Ok(ack(
+            "DIFFERENT-KVT1",
+            foreign_check::foreign_data_sign(),
+        ))],
+    );
     let view = view_for(&c);
 
     let err = backlog_drain::drain(&common::drain_test_guard(), &pool, &view, FN)
@@ -3837,7 +3825,13 @@ async fn c5b2_sent_replay_foreign_tip_is_structural_drift_not_superseded() {
 
     // doc_a probe → "DPS-FN-FOREIGN" (NOT our doc_b's sfn) → genuine drift.
     // (doc_b is never probed — the drift halts the drain at doc_a.)
-    let c = carriers(vec![], vec![Ok(ack("DPS-FN-FOREIGN", vec![0xFF]))]);
+    let c = carriers(
+        vec![],
+        vec![Ok(ack(
+            "DPS-FN-FOREIGN",
+            foreign_check::foreign_data_sign(),
+        ))],
+    );
     let view = view_for(&c);
 
     let err = backlog_drain::drain(&common::drain_test_guard(), &pool, &view, FN)

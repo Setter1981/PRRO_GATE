@@ -2583,16 +2583,27 @@ where
 /// document a second time.  The legitimate lost-answer case holds the document and puts the node
 /// in `STOP_MODE`, where the tip guard does not run.
 ///
-/// Pool-bound reads, no transaction (three reads, with a tail or without).
+/// Pool-bound reads, no transaction (three reads, with a tail or without), on one connection:
+/// [`delivered_chain_tip_unsigned_xml_sha256_on`].
 pub async fn delivered_chain_tip_unsigned_xml_sha256(
     pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<Option<Vec<u8>>> {
+    let mut conn = pool.acquire().await?;
+    delivered_chain_tip_unsigned_xml_sha256_on(&mut conn, fiscal_number).await
+}
+
+/// [`delivered_chain_tip_unsigned_xml_sha256`] on the caller's own connection
+/// (`services::reconciliation::tax_answer`).
+pub async fn delivered_chain_tip_unsigned_xml_sha256_on(
+    conn: &mut sqlx::SqliteConnection,
     fiscal_number: &str,
 ) -> sqlx::Result<Option<Vec<u8>>> {
     // The newest seed transition the tax service gave us (T=112 / MacReseed): the ONE reader,
     // same order as the active-tip projection.  `None` → the second bound does not apply.
     let accepted_transition_lnd =
         crate::db::repositories::chain_seed_transitions::latest_seed_transition(
-            pool,
+            &mut *conn,
             fiscal_number,
         )
         .await?
@@ -2622,7 +2633,7 @@ pub async fn delivered_chain_tip_unsigned_xml_sha256(
     )
     .bind(fiscal_number)
     .bind(accepted_transition_lnd)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
     let oldest_undelivered = tail.into_iter().find(|r| {
         !matches!(r.state.as_str(), "CANCELLED" | "ABORTED")
@@ -2630,10 +2641,10 @@ pub async fn delivered_chain_tip_unsigned_xml_sha256(
             && is_issued(&r.state, r.offline_fiscal_no, r.server_fiscal_no.as_deref())
     });
     match oldest_undelivered {
-        Some(r) => Ok(last_taken_before(pool, fiscal_number, r.previous_hash)
+        Some(r) => Ok(last_taken_before(conn, fiscal_number, r.previous_hash)
             .await?
             .hash),
-        None => active_chain_tip_unsigned_xml_sha256(pool, fiscal_number).await,
+        None => active_chain_tip_unsigned_xml_sha256(conn, fiscal_number).await,
     }
 }
 
