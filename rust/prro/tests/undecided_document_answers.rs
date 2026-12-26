@@ -913,7 +913,7 @@ impl FoundAs {
         let (pool, idem) = (&self.pool, self.idem.as_str());
         set_document(pool, idem, "state", &format!("'{}'", self.state.as_str())).await;
         if self.offline {
-            set_document(pool, idem, "offline_fiscal_no", &format!("'{idem}'")).await;
+            set_document(pool, idem, "offline_fiscal_no", "700001").await;
         }
         if self.ruled_out {
             rule_out(pool, idem).await;
