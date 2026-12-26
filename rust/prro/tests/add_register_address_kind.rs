@@ -232,10 +232,7 @@ async fn a_new_registers_header_is_kept_as_a_document_carries_it() {
     pool.close().await;
     assert_eq!(row.org_name.as_deref(), Some("ТОВ «Тест» та партнери"));
     assert_eq!(row.point_name.as_deref(), Some("Магазин 1"));
-    assert_eq!(
-        row.org_address.as_deref(),
-        Some("м. Київ, вул. Тестова, 1")
-    );
+    assert_eq!(row.org_address.as_deref(), Some("м. Київ, вул. Тестова, 1"));
 }
 
 /// A FISCAL register on a gateway whose address is a production one is added as before.
