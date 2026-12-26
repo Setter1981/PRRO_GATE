@@ -320,6 +320,8 @@ pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
             (_, "-3") => C::TaxService,
             // -6 no previous Z, -11 the 168 h offline limit, -13/-14 not registered.
             (_, "-6" | "-11" | "-13" | "-14") => C::OperatorAction,
+            // The outcome of a send is not known: the gateway asks the tax service about it.
+            ("STAGE_SEND_PROBE_REQUIRED", _) => C::TaxService,
             // Every other refusal of a document we built: ours until shown otherwise.
             _ => C::OurDefect,
         },
@@ -449,6 +451,10 @@ pub fn explain(source: Source, kind: &str, code: &str) -> String {
         ),
         (Source::Dps, "STAGE_SEND_OPERATOR_ESCALATION") => Some(
             "Податкова вимагає закрити попередню зміну (Z-звіт) — потрібна дія оператора.",
+        ),
+        (Source::Dps, "STAGE_SEND_PROBE_REQUIRED") => Some(
+            "Чи прийняла податкова переданий документ, з її відповіді не видно: шлюз запитує її про \
+             нього сам. Якщо документ лишиться утриманим, подивіться «Обслуговування» каси.",
         ),
         (Source::Dps, _) => Some(
             "Податкова відповіла на документ помилкою (код відповіді вказано).",

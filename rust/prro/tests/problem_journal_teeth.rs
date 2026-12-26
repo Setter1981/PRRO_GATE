@@ -587,6 +587,255 @@ fn every_decided_refusal_gets_its_decisions_class() {
     }
 }
 
+/// What was decided about the audit kinds, written down a second time: a kind that moves from one
+/// class to another moves here too, on purpose. What is neither here nor `Undecided` is `Ours`.
+const AUDIT_DECIDED: &[(Decision, &str)] = &[
+    (
+        Decision::Environment,
+        "AUTO_GO_OFFLINE BOOT_SENT_PROBE_DEFERRED INBOX_REAPER_STOPPED_BEFORE_DOCUMENT \
+         NODE_STATE_BOOT_CRYPTO_DEGRADED_PRESERVED NODE_STATE_BOOT_OFFLINE_REFUSAL \
+         OFFLINE_CODES_REQUEST_NOT_SENT OFFLINE_DRAIN_INTERRUPTED \
+         OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ OPERATOR_KEY_LOAD_FAILED PC_CLOCK_SKEWED \
+         REGISTER_ADOPT_NOT_ASKED RETURN_ONLINE_PROBE_FAILED \
+         RETURN_ONLINE_PROBE_FN_SKIPPED_NO_SIGNER SEND_NEVER_LEFT_ABORTED \
+         STAGE_ACQUIRE_CRYPTO_DEGRADED_REFUSED STAGE_ACQUIRE_GOING_ONLINE_REFUSED \
+         SUPERVISOR_DPS_UNREACHABLE_AT_BOOT TIP_GUARD_PROBE_DEFERRED",
+    ),
+    (
+        Decision::TaxService,
+        "AUTO_Z_QUIESCENCE_PENDING BOOT_ER_PROBE_DEFERRED BOOT_KVT1_HOLD_DEFERRED \
+         CONVERGE_ER_PROBE_DEFERRED CONVERGE_SUPERSEDED_SHIFT_HELD HELD_RESEND_INTENT \
+         HELD_RESEND_RESULT HELD_TRANSIENT_PROBE INLINE_CONFIRM_EMPTY_ANSWER INLINE_SEND_REJECT \
+         INLINE_SHIFT_OPEN_REFUSED_SHIFT_QUARANTINED INLINE_SHIFT_OPEN_REJECT \
+         INLINE_Z_CLOSE_REJECT INLINE_Z_QUIESCENCE_PENDING INLINE_Z_REFUSED_SHIFT_REOPENED \
+         KVT2_CONFIRM_HOLD KVT2_CONFIRM_PROLONGED_HOLD OFFLINE_CODES_REQUEST_AMBIGUOUS \
+         OFFLINE_CODES_REQUEST_REFUSED OFFLINE_DRAIN_PARTIAL OFFLINE_TAIL_RECHAINED \
+         SENT_DOCUMENT_WAITS_ANSWER_BEHIND SHIFT_BOOT_REFUSED_CLOSE_REOPENED \
+         SHIFT_BOOT_REFUSED_OPEN_RECOVERED TAX_ANSWER_ID_CONTENT_DISAGREE \
+         TAX_SERVICE_REFUSED_QUESTION TIP_GUARD_DEFERRED_ANSWER_BEHIND \
+         TIP_GUARD_DEFERRED_EMPTY_ANSWER TIP_SUPERSEDED Z_OVER_UNCONFIRMED_DOCUMENT",
+    ),
+    (
+        Decision::OperatorAction,
+        "ACCEPTED_RULING_NOT_CONFIRMED ADMIN_BACKUP_RESTORED ADMIN_OPERATOR_REGISTRATION_FAILED \
+         ADMIN_SEED_OFFLINE_CODES ADMIN_STOP_MODE_RESET ADMIN_TIP_BLOCK_KEPT ADMIN_UI_LOCKED \
+         ADMIN_UI_LOGIN_FAILED AUTO_GO_OFFLINE_NOT_ENTERED AUTO_Z_ATTEMPTS_EXHAUSTED \
+         BACKUP_ON_SAME_DEVICE CASHIER_KEY_SWITCH_FAILED COLLECTOR_OFFLINE_WISH_REFUSED \
+         CONFIG_KEY_DEPRECATED_IGNORED CONTROL_CHANNEL_REFUSED DELIVERY_RESUME_REFUSED \
+         DELIVERY_RETRY_REFUSED EXCISE_STAMP_RESALE_OBSERVED HELD_NEEDS_A_PERSON \
+         HOT_ADD_ENVIRONMENT_MISMATCH HOT_ADD_PREFLIGHT_FAILED INGRESS_EXCISE_REFUSED \
+         INGRESS_EXCISE_STAMP_REFUSED INGRESS_EXCISE_WARNING_ORDINARY_CODE \
+         INGRESS_EXCISE_WARNING_ORDINARY_GROUP INGRESS_EXCISE_WARNING_SPIRITS_NO_STAMP \
+         INGRESS_LISTENER_FN_NOT_PROVISIONED INLINE_CASHIER_SHIFT_OPEN_ELSEWHERE \
+         INLINE_Z_NO_OPEN_SHIFT NODE_STATE_BOOT_STOP_MODE_PRESERVED \
+         NOT_ACCEPTED_BUT_TAX_SERVICE_HOLDS_IT NOT_ACCEPTED_RULING_UNPROVEN \
+         OFFLINE_BEGIN_ATTEMPTS_EXHAUSTED OFFLINE_BEGIN_REFUSED_OPENER_KEY_UNAVAILABLE \
+         OFFLINE_CODES_POOL_CANNOT_BE_FILLED OFFLINE_DRAIN_FN_STOP_MODE \
+         OFFLINE_LIFECYCLE_CODE_POOL_EMPTY_REFUSED OFFLINE_MONTH_168H_PASSED_LIMIT_LIFTED \
+         OFFLINE_SESSION_36H_PASSED_LIMIT_LIFTED OFFLINE_SESSION_ABORTED \
+         OFFLINE_SHIFT_CLOSE_REFUSED OFFLINE_Z_REPORT_BACKLOG_DRAIN_PENDING_REFUSED \
+         OPERATOR_COMPLETION OPERATOR_DELIVERY_RETRY OPERATOR_ORPHAN_FN PAGE_LISTENER_NOT_SERVING \
+         POST_LOCAL_CLOSE_SALE_REFUSED REGISTER_ADOPT_REFUSED REGISTER_HAS_NO_LISTENER \
+         REGISTRY_RELOAD_DEFERRED_SHIFT_OPEN REGISTRY_RELOAD_KEPT_OLD_BINDING \
+         REGISTRY_RELOAD_REGISTER_NEEDS_RESTART REQUEST_REFUSED_CASHIER_KEY_CHANGING \
+         REQUEST_REFUSED_CASHIER_KEY_UNAVAILABLE REQUEST_REFUSED_CASHIER_NOT_REGISTERED \
+         RETURN_ONLINE_PROBE_INTERVAL_CLAMPED RULED_OUT_Z_NUMBER_LEFT_AS_GAP \
+         SHIFT_CLOSE_BY_OTHER_CASHIER SHIFT_CLOSING_IN_FLIGHT_OP_REFUSED SHIFT_FORCE_SEAM_REFUSED \
+         SHIFT_FORCE_TO_ERROR SHIFT_FORCE_TO_MANUAL_RECONCILIATION SHIFT_OPEN_MISSING_CASHIER \
+         SHIFT_OPEN_PENDING_DRAIN_OP_REFUSED SHIFT_OPEN_REFUSED_KEY_EXPIRING \
+         SHIFT_RELEASED_FROM_MANUAL_RECONCILIATION SHIFT_RELEASE_REFUSED \
+         SHIFT_RELEASE_REFUSED_AT_Z SHIFT_RELEASE_REFUSED_NOT_SENIOR SHIFT_SENIOR_CLOSE_REFUSED \
+         SIGNER_CASHIER_MISMATCH STAGE_ACQUIRE_BLOCKED_REFUSED STAGE_ACQUIRE_STOP_MODE_REFUSED \
+         SUPERVISOR_ENVIRONMENT_MISMATCH TAX_SERVICE_NAMES_RULED_OUT_DOCUMENT \
+         TIP_GUARD_BLOCK_KEPT_AT_BOOT TIP_GUARD_DEFERRED_UNDECIDED_DOCUMENT \
+         TIP_GUARD_STALE_LEDGER UPDATE_INSTALL_REFUSED_SECOND_SIGNATURE \
+         UPDATE_WAITED_FOR_CLOSED_SHIFT VAT_NUMBER_DIFFERS_FROM_TAX_SERVICE",
+    ),
+    (Decision::KnownDifference, "IDEMPOTENCY_CONFLICT"),
+    (
+        Decision::NotAProblem,
+        "ADMIN_GO_OFFLINE ADMIN_GO_ONLINE ADMIN_TIP_BLOCK_LIFTED AUTO_REPLENISH_AMBIGUOUS \
+         AUTO_REPLENISH_REFUSED DELIVERY_RESUMED_AFTER_STOP DELIVERY_RETRY_ACCEPTED \
+         HELD_AUTO_RESOLVED INLINE_REFUSED_DOC_ABORTED KVT1_HELD_BY_NEWER_CHAIN_CHECK \
+         REGISTER_ADOPTED_FROM_TAX_SERVICE REGISTER_ADOPT_Z_COUNTER_RAISED \
+         SEND_NEVER_LEFT_REISSUED SENT_HELD_BY_NEWER_CHAIN_CHECK TIP_GUARD_BLOCK_LIFTED_AT_BOOT \
+         UPDATE_RESOLVED UPDATE_SECOND_SIGNATURE UPDATE_SWAPPED",
+    ),
+];
+
+/// The same for the refusal codes.
+const REFUSALS_DECIDED: &[(Decision, &str)] = &[
+    (
+        Decision::Environment,
+        "DPS_UNREACHABLE NODE_CRYPTO_DEGRADED NODE_GOING_ONLINE \
+         SHIFT_RELEASE_TAX_SERVICE_UNAVAILABLE WRITE_GATE_SIBLING_PENDING",
+    ),
+    (Decision::TaxService, "FISCAL_REJECTED Z_QUIESCENCE_PENDING"),
+    (
+        Decision::OperatorAction,
+        "AWAITS_OPERATOR_RULING CASHIER_KEY_CHANGING CASHIER_KEY_UNAVAILABLE \
+         CASHIER_NOT_REGISTERED CASHIER_SHIFT_OPEN_ELSEWHERE CASH_CAP_EXCEEDED CASH_INSUFFICIENT \
+         CASH_INSUFFICIENT_IN_LEASE EXCISE_SALE_NOT_ALLOWED EXCISE_STAMP_COUNT_MISMATCH \
+         EXCISE_STAMP_INVALID EXCISE_STAMP_REPEATED EXCISE_UKTZED_REQUIRED FN_NOT_PROVISIONED \
+         NODE_BLOCKED NODE_STOP_MODE NO_OPEN_SHIFT OFFLINE_CODES_TOO_FEW_FOR_SHIFT \
+         OFFLINE_CODES_TOO_FEW_TO_CLOSE OFFLINE_CODE_POOL_EXHAUSTED OFFLINE_CODE_RESERVE_HELD \
+         OFFLINE_LIFECYCLE_POOL_EMPTY OFFLINE_MONTH_LIMIT_EXCEEDED OFFLINE_SESSION_LIMIT_EXCEEDED \
+         OFFLINE_SHIFT_CLOSE_NOT_SUPPORTED OPERATOR_KEY_EXPIRING POST_LOCAL_CLOSE_SALE_REFUSED \
+         SHIFT_ALREADY_OPEN SHIFT_CLOSE_BY_OTHER_CASHIER SHIFT_CLOSING_IN_FLIGHT \
+         SHIFT_DURATION_LIMIT_EXCEEDED SHIFT_IN_ERROR SHIFT_MANUAL_RECON \
+         SHIFT_OPENER_KEY_UNAVAILABLE SHIFT_OPEN_MISSING_CASHIER SHIFT_OPEN_PENDING_DRAIN \
+         SHIFT_RELEASE_CLOSE_DOCUMENT_PRESENT SHIFT_RELEASE_DELIVERY_PENDING \
+         SHIFT_RELEASE_DETACHED_SHIFT_PRESENT SHIFT_RELEASE_DOCUMENT_NOT_RULED_OUT \
+         SHIFT_RELEASE_NEEDS_SENIOR_CASHIER SHIFT_RELEASE_NODE_MODE \
+         SHIFT_RELEASE_NOT_IN_MANUAL_RECONCILIATION SHIFT_RELEASE_NO_RULING \
+         SHIFT_RELEASE_NO_SUBMITTED_TIP SHIFT_RELEASE_SEED_NOT_CHAIN_TIP \
+         SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE SHIFT_RELEASE_SESSION_UNDELIVERED \
+         SHIFT_RELEASE_SHIFT_OPEN_NOT_ACCEPTED SHIFT_RELEASE_TIP_DIVERGED \
+         SIGNER_CASHIER_MISMATCH Z_REPORT_BACKLOG_DRAIN_PENDING",
+    ),
+    (
+        Decision::KnownDifference,
+        "ACQUIRER_SLIP_FORM_MISMATCH ACQUIRER_SLIP_ON_CASH ARTICLE_CODE_INVALID BAD_REQUEST_KEY \
+         CASH_ROUNDING_NOT_SUPPORTED CASH_ROUNDING_NOT_TEN_KOPECKS CASH_ROUNDING_TOO_LARGE \
+         CASH_ROUNDING_TOTAL_NOT_POSITIVE CASH_ROUNDING_WITHOUT_CASH CHANGE_EXCEEDS_CASH \
+         DECLARED_TOTAL_MISMATCH DOCUMENT_TEXT_INVALID EMPTY_GOODS EPZ_MALFORMED_CARD_LEG \
+         EPZ_PAYMENT_ID_TOO_LOW FN_MISMATCH IDEMPOTENCY_CONFLICT IDEMPOTENCY_KEY_RESERVED \
+         INACTIVE_PAYMENT_METHOD INBOX_REJECTED INVALID_CASHIER_ID MISSING_ITEM_CODE \
+         MISSING_PAYMENT_METHOD PAYMENT_FORM_INDEX_INVALID PAYMENT_SLOT_KIND_MISMATCH \
+         RAW_FRAMES_UNSUPPORTED READ_ONLY_COMMAND RECEIPT_DISCOUNT_NOT_SUPPORTED \
+         RECEIPT_DISCOUNT_REFUSED RETURN_CHECK_NUMBER_INVALID RETURN_CHECK_NUMBER_NOT_SUPPORTED \
+         RETURN_PAYMENTS_MISMATCH SCHEMA_VERSION_MISMATCH SECONDARY_TAX_REQUIRES_DUAL_MODE \
+         TAX_GROUP_NOT_ALLOWED UNDERPAYMENT_REFUSED UNSUPPORTED_COMMAND UNSUPPORTED_COMMAND_TYPE \
+         VALUE_OVERFLOW ZERO_PAYMENT_AMOUNT ZERO_PRICE_LINE ZERO_QUANTITY_LINE",
+    ),
+];
+
+/// Nothing leaves "possibly our defect", and nothing comes back, unnoticed: the two tables agree
+/// with the lists above, both ways. `(kind, decision)` — the ones that differ, named.
+#[test]
+fn what_is_not_ours_is_exactly_what_was_decided() {
+    for (decision, words) in AUDIT_DECIDED {
+        let table: BTreeSet<&str> = AUDIT
+            .iter()
+            .filter(|k| k.rule == Rule::Always(*decision))
+            .map(|k| k.kind)
+            .collect();
+        let differ: Vec<_> = table.symmetric_difference(&set(words)).copied().collect();
+        assert_eq!(differ, Vec::<&str>::new(), "audit kinds, {decision:?}");
+    }
+    for (decision, words) in REFUSALS_DECIDED {
+        let table: BTreeSet<&str> = REFUSALS
+            .iter()
+            .filter(|(_, d)| d == decision)
+            .map(|(code, _)| *code)
+            .collect();
+        let differ: Vec<_> = table.symmetric_difference(&set(words)).copied().collect();
+        assert_eq!(differ, Vec::<&str>::new(), "refusals, {decision:?}");
+    }
+    // The three kinds decided by the row's code.
+    let by_code: BTreeSet<&str> = AUDIT
+        .iter()
+        .filter(|k| !matches!(k.rule, Rule::Always(_)))
+        .map(|k| k.kind)
+        .collect();
+    assert_eq!(
+        by_code,
+        set(
+            "AUTO_Z_SCHEDULED_ESCALATED AUTO_Z_SHIFT_LIMIT_ESCALATED \
+             INLINE_SEND_NEVER_LEFT_REFUSED"
+        )
+    );
+    let never_left = "INLINE_SEND_NEVER_LEFT_REFUSED";
+    assert_eq!(
+        classify(Source::Audit, never_left, "DPS_UNREACHABLE"),
+        ProblemClass::Environment
+    );
+    assert_eq!(
+        classify(Source::Audit, never_left, "INTERNAL_ERROR"),
+        ProblemClass::OurDefect
+    );
+    for kind in ["AUTO_Z_SCHEDULED_ESCALATED", "AUTO_Z_SHIFT_LIMIT_ESCALATED"] {
+        for (code, class) in [
+            ("NODE_STOP_MODE", ProblemClass::OperatorAction),
+            ("DPS_UNREACHABLE", ProblemClass::Environment),
+            ("FISCAL_REJECTED", ProblemClass::TaxService),
+            ("AUTO_Z_INBOX_CONFLICT", ProblemClass::OurDefect),
+        ] {
+            assert_eq!(classify(Source::Audit, kind, code), class, "{kind} {code}");
+        }
+    }
+    // The outcome of a send is not known: the tax service's matter, asked for by the gateway.
+    assert_eq!(
+        classify(Source::Dps, "STAGE_SEND_PROBE_REQUIRED", ""),
+        ProblemClass::TaxService
+    );
+}
+
+/// THE RATCHET. `Undecided` is a place-holder for a kind or a code written for several causes, one
+/// of them ours. These two numbers may only GO DOWN: a new row is decided when it is added; to
+/// decide an old one, split it or tell its causes apart by a code, then lower the number.
+#[test]
+fn the_number_of_undecided_entries_only_goes_down() {
+    let kinds = AUDIT
+        .iter()
+        .filter(|k| {
+            matches!(
+                k.rule,
+                Rule::Always(Decision::Undecided)
+                    | Rule::ForCode {
+                        otherwise: Decision::Undecided,
+                        ..
+                    }
+            )
+        })
+        .count();
+    assert_eq!(kinds, 42, "undecided audit kinds");
+    let codes = REFUSALS
+        .iter()
+        .filter(|(_, d)| *d == Decision::Undecided)
+        .count();
+    assert_eq!(codes, 6, "undecided refusal codes");
+}
+
+/// A row decided to be no problem — it ended well, or another row carries the event — stays in the
+/// audit log and never reaches the journal, whatever its severity.
+#[tokio::test]
+async fn a_row_decided_to_be_no_problem_is_not_journaled() {
+    let d = db().await;
+    let mut j = Journal::new(d.main.clone(), thresholds(), TestClock::at(Utc::now()));
+    let mut written = 0;
+    for entry in AUDIT {
+        if entry.rule == Rule::Always(Decision::NotAProblem) {
+            for severity in [Severity::Warning, Severity::Critical] {
+                audit_log::append(&d.main, "fn", FN, entry.kind, severity, None, None)
+                    .await
+                    .unwrap();
+                written += 1;
+            }
+        }
+    }
+    assert!(written > 0);
+    warn(&d.main, "PC_CLOCK_SKEWED").await;
+    let done = j.tick().await.unwrap();
+    assert_eq!(done.recorded, 1, "the clock alone");
+    let kinds: Vec<String> = store::list(&d.main, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.kind)
+        .collect();
+    assert_eq!(kinds, ["PC_CLOCK_SKEWED"]);
+    let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE entity_type = 'fn'")
+        .fetch_one(&d.main)
+        .await
+        .unwrap();
+    assert_eq!(
+        kept,
+        written + 1,
+        "every row stays, the clock's one beside them"
+    );
+}
+
 /// The audit log's sentinel (`test-support`): nobody can add a row at Warning or above without
 /// deciding what it is. An undecided kind and one that is no kind token stop the writer, by both
 /// doors; a decided one, the send stage's, an Info row and a test's own row pass.

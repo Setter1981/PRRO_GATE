@@ -1244,10 +1244,11 @@ async fn lost_answer_problems(pool: &SqlitePool) -> Vec<(String, String, String,
         .collect()
 }
 
-/// The journal takes a WARNING row and a CRITICAL one alike (it keeps no severity) and does not
-/// know this kind, so it files both as a possible defect of ours.
-fn one_problem_of_ours() -> Vec<(String, String, String, i64)> {
-    vec![("AUDIT".into(), String::new(), "OUR_DEFECT".into(), 1)]
+/// The journal takes a WARNING row and a CRITICAL one alike (it keeps no severity), and this kind
+/// is the second row of the event: the problem is the request's own row,
+/// `OFFLINE_CODES_REQUEST_AMBIGUOUS`, written before it.
+fn no_problem_of_its_own() -> Vec<(String, String, String, i64)> {
+    Vec::new()
 }
 
 /// The automatic request loses its answer, and the tax service, asked at once, shows the request
@@ -1276,7 +1277,7 @@ async fn an_automatic_request_confirmed_at_once_leaves_a_warning_not_a_critical_
         ["WARNING"],
         "the chain is confirmed, only the codes are late"
     );
-    assert_eq!(lost_answer_problems(pool).await, one_problem_of_ours());
+    assert_eq!(lost_answer_problems(pool).await, no_problem_of_its_own());
 }
 
 /// The automatic request loses its answer and nothing is settled — the question right after it is
@@ -1311,7 +1312,7 @@ async fn an_automatic_request_left_unsettled_leaves_a_critical_row() {
         );
         assert_eq!(
             lost_answer_problems(pool).await,
-            one_problem_of_ours(),
+            no_problem_of_its_own(),
             "{case}"
         );
     }
