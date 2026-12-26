@@ -3091,6 +3091,8 @@ mod held_probe_backoff_tests {
             journal::Thresholds::from_cfg(&app.config().problems),
             std::sync::Arc::new(crate::services::time_budget::SystemClock),
         )
+        // The log lines are read only with these.
+        .with_extra(journal::Extra::from_cfg(app.config()))
         .tick()
         .await
         .unwrap();

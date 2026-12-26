@@ -213,7 +213,7 @@ async fn a_key_that_did_not_load_is_one_problem_not_three() {
     let _log = tracing::subscriber::set_default(
         tracing_subscriber::registry().with(prro::telemetry::logs::ErrorCountLayer),
     );
-    let (_d_main, pool_main) = fresh_main_pool().await;
+    let (d_main, pool_main) = fresh_main_pool().await;
     let (_d_secure, pool_secure) = fresh_secure_pool().await;
     fn_cfg::insert(&pool_main, &fn_config("4000000001"))
         .await
@@ -240,6 +240,16 @@ async fn a_key_that_did_not_load_is_one_problem_not_three() {
         journal::Thresholds::from_cfg(&prro::config::ProblemsCfg::default()),
         Arc::new(prro::services::time_budget::SystemClock),
     )
+    // The log lines are read only with these.
+    .with_extra(journal::Extra {
+        crashes_dir: d_main.path().join("crashes"),
+        companions_dir: d_main.path().join("companions"),
+        db_path: d_main.path().join("main.db"),
+        memory_limit_bytes: u64::MAX,
+        memory_growth_percent: u64::MAX,
+        disk_free_min_bytes: 0,
+        db_max_bytes: u64::MAX,
+    })
     .tick()
     .await
     .unwrap();
