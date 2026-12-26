@@ -239,7 +239,7 @@ async fn seed_tax_groups(
         .await;
 
         if let Err(e) = result {
-            tracing::warn!(
+            tracing::info!(
                 target: "prro::runtime::bootstrap",
                 fn_id = %fn_id,
                 tx_num = *tx_num,
@@ -288,7 +288,7 @@ async fn seed_payment_methods(
         .await;
 
         if let Err(e) = result {
-            tracing::warn!(
+            tracing::info!(
                 target: "prro::runtime::bootstrap",
                 fn_id = %fn_id,
                 pay_index = *pay_index,

@@ -1034,7 +1034,7 @@ pub(crate) async fn settle_before_document(
     .await;
     match settled {
         Ok(None) => {}
-        Ok(Some(ClearOutcome::StillOutstanding(reason))) => tracing::warn!(
+        Ok(Some(ClearOutcome::StillOutstanding(reason))) => tracing::info!(
             fiscal_number,
             %reason,
             "a lost code-request answer is still not settled; the document goes on as it is"
@@ -1136,7 +1136,7 @@ pub async fn settle_with_latest_answer(
     }
     .await;
     match settled {
-        Ok(Some(ClearOutcome::Processed { .. })) => tracing::warn!(
+        Ok(Some(ClearOutcome::Processed { .. })) => tracing::info!(
             fiscal_number,
             trigger,
             "a lost code-request answer: the tax service processed the request — the chain seed \

@@ -337,7 +337,7 @@ async fn ingress_post(
         // review L-2: shell-level rejections are pre-fiscal (no ledger
         // effect) so they are NOT audited, but a burst (a misconfigured
         // front-end / a probe) must be operator-visible — trace it.
-        tracing::warn!(
+        tracing::info!(
             target: "prro::runtime::ingress",
             fiscal_number = %state.listener_fn,
             source = %source,
@@ -359,7 +359,7 @@ async fn ingress_post(
             // review L-1/L-2: log the parse detail SERVER-SIDE; return a
             // GENERIC message to the wire (do NOT forward a third-party
             // error's Display to the client).
-            tracing::warn!(
+            tracing::info!(
                 target: "prro::runtime::ingress",
                 fiscal_number = %state.listener_fn,
                 source = %source,
@@ -446,7 +446,7 @@ impl Attached {
 }
 
 /// The block of `source` for an answer. Never fails the answer: a refusal is `Failed` with
-/// one warning in the log; a document kind with no printed form is `Absent`.
+/// one line in the log; a document kind with no printed form is `Absent`.
 async fn block_for_answer(
     state: &IngressState,
     source: &PrintSource,
@@ -465,7 +465,7 @@ async fn block_for_answer(
             .await
         }
         Err(()) => {
-            tracing::warn!(
+            tracing::info!(
                 target: "prro::runtime::ingress",
                 fiscal_number = %state.listener_fn,
                 "print block: the width parameter is not a width; the answer goes without it"

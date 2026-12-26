@@ -477,7 +477,7 @@ pub async fn recheck_at_boot(
             matched_by,
             mode_after,
             ..
-        } => tracing::warn!(
+        } => tracing::info!(
             fiscal_number = %fiscal_number,
             matched_by = %matched_by,
             mode_after = %mode_after,
@@ -486,13 +486,13 @@ pub async fn recheck_at_boot(
         Recheck::Kept {
             expected_server_fiscal_no,
             dps_last_chk_id,
-        } => tracing::error!(
+        } => tracing::info!(
             fiscal_number = %fiscal_number,
             expected_server_fiscal_no = %expected_server_fiscal_no,
             dps_last_chk_id = %dps_last_chk_id,
             "start: the tax service's latest check is still not our tip — the register stays BLOCKED"
         ),
-        Recheck::Unavailable { reason } => tracing::warn!(
+        Recheck::Unavailable { reason } => tracing::info!(
             fiscal_number = %fiscal_number,
             reason = %reason,
             "start: a tip-guard block could not be checked with the tax service — the register \

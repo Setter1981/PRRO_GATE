@@ -1178,7 +1178,7 @@ async fn look_before_the_first_send(
                     .collect::<Vec<_>>()
                     .into();
             }
-            tracing::warn!(
+            tracing::info!(
                 fiscal_number,
                 %reason,
                 "drain: the first document may not chain from the tax service's tip (a lost \
@@ -1233,7 +1233,7 @@ async fn look_before_the_first_send(
             if matches!(cause, RechainCause::CodesRequestConfirmedLate { .. }) {
                 signers.app.unsettled_codes().clear(fiscal_number);
             }
-            tracing::warn!(
+            tracing::info!(
                 fiscal_number,
                 cause = cause.as_str(),
                 documents = rechained.documents.len(),
@@ -1255,7 +1255,7 @@ async fn look_before_the_first_send(
                 "reason": error.to_string(),
                 "dps_last_chk_id": last_chk_id,
             });
-            tracing::warn!(
+            tracing::info!(
                 fiscal_number,
                 %error,
                 "drain: the undelivered offline documents must be re-chained and could not be; \
@@ -1699,7 +1699,7 @@ async fn drain_recording<'a>(
                 // END too — does not chain from that tip and would be refused `-12`, its bytes gone.
                 // Nothing more in this run; the next one looks before its first send (step 3c) and
                 // re-chains the rest onto the request.
-                tracing::warn!(
+                tracing::info!(
                     fiscal_number,
                     document_id = %hex_lower(doc.document_id.as_bytes()),
                     "drain: confirmed over a code request whose answer was lost; the rest waits for \

@@ -878,7 +878,7 @@ async fn release_for_senior_z(
     .await
     {
         Ok(released) => {
-            tracing::warn!(
+            tracing::info!(
                 target: "prro::services::write_path",
                 fiscal_number = %row.fiscal_number,
                 cashier = %cashier,
@@ -888,7 +888,7 @@ async fn release_for_senior_z(
             None
         }
         Err(ReleaseError::Refused(refusal)) => {
-            tracing::warn!(
+            tracing::info!(
                 target: "prro::services::write_path",
                 fiscal_number = %row.fiscal_number,
                 code = refusal.code(),
@@ -1279,7 +1279,7 @@ pub async fn run(
         sign_ctx.session.cert_valid_to(),
         budget_gate.clock.now_utc(),
     ) {
-        tracing::warn!(
+        tracing::info!(
             target: "prro::services::write_path",
             fiscal_number = %row.fiscal_number,
             key_valid_to = %valid_to.to_rfc3339(),

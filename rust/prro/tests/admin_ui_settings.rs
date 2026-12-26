@@ -476,6 +476,128 @@ async fn every_settings_change_matches_the_command_line() {
     );
 }
 
+/// The two offline-code numbers in the fields of a page's form.
+fn code_fields(body: &str) -> (&str, &str) {
+    let field = |name: &str| {
+        let marker = format!("name=\"{name}\" inputmode=\"numeric\" value=\"");
+        let (_, rest) = body.split_once(marker.as_str()).expect("the field");
+        rest.split_once('"').expect("its value").0
+    };
+    (field("min_offline_codes"), field("max_offline_codes"))
+}
+
+/// The two numbers as stored: `0` — the register follows the gateway.
+async fn stored_codes(ui: &WUi, fiscal_number: &str) -> (i64, i64) {
+    let r = fn_repo::get(&ui.main, fiscal_number)
+        .await
+        .unwrap()
+        .expect("row");
+    (r.min_offline_codes, r.max_offline_codes)
+}
+
+/// «Нова каса» shows the gateway's own numbers, never zeros — the default ones and the ones the
+/// config sets — and left as they are the register is stored following the gateway.
+#[tokio::test]
+async fn a_new_register_shows_the_gateways_code_numbers_and_follows_them() {
+    let cases: [(prro::config::OfflineCfg, &'static str, &'static str); 2] = [
+        (prro::config::OfflineCfg::default(), "50", "500"),
+        (
+            prro::config::OfflineCfg {
+                auto_replenish_min_free: 120,
+                auto_replenish_batch: 900,
+                ..Default::default()
+            },
+            "120",
+            "900",
+        ),
+    ];
+    for (offline, min, max) in cases {
+        let ui = wui_with(chrono::Utc::now(), |cfg| cfg.offline = offline).await;
+        let (cookie, csrf) = sign_in(&ui.router).await;
+        let page = send(&ui.router, get("/nova-kasa", Some(&cookie))).await;
+        assert_eq!(code_fields(&page.body), (min, max));
+        let text = visible_text(&page.body);
+        assert!(
+            text.contains(&format!(
+                "Типово — як у налаштуваннях шлюзу: {min} і {max}."
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("0 — як у шлюзі"), "{text}");
+
+        let add = |fiscal_number: &'static str, numbers: (&'static str, &'static str)| {
+            let mut form = register_form(&csrf, fiscal_number, "test");
+            for (name, value) in form.iter_mut() {
+                match *name {
+                    "min_offline_codes" => *value = numbers.0,
+                    "max_offline_codes" => *value = numbers.1,
+                    _ => {}
+                }
+            }
+            send(&ui.router, post("/nova-kasa", Some(&cookie), &form))
+        };
+        ok_page(&add(FN_A, (min, max)).await);
+        assert_eq!(stored_codes(&ui, FN_A).await, (0, 0), "left untouched");
+        // Another number is the register's own.
+        ok_page(&add(FN_B, ("7", "30")).await);
+        assert_eq!(stored_codes(&ui, FN_B).await, (7, 30));
+    }
+}
+
+/// The settings page of a register: the numbers in force, its own or the gateway's; what equals
+/// the gateway's is stored as "follow the gateway", and `0` typed still means that.
+#[tokio::test]
+async fn a_registers_settings_show_the_code_numbers_in_force() {
+    let ui = wui_with(chrono::Utc::now(), |cfg| cfg.offline = Default::default()).await;
+    let (cookie, csrf) = sign_in(&ui.router).await;
+    cli_add_register(&ui, FN_A).await;
+    let path = format!("/kasa/{FN_A}/nalashtuvannia");
+    let page = send(&ui.router, get(&path, Some(&cookie))).await;
+    assert_eq!(code_fields(&page.body), ("2", "40"), "its own");
+    assert!(
+        visible_text(&page.body).contains("Типово — як у налаштуваннях шлюзу: 50 і 500."),
+        "{}",
+        page.body
+    );
+
+    let offline = format!("{path}/oflain");
+    for (typed, stored, shown) in [
+        // The gateway's numbers, and zeros: the register follows the gateway.
+        (("50", "500"), (0, 0), ("50", "500")),
+        (("0", "0"), (0, 0), ("50", "500")),
+        (("60", "700"), (60, 700), ("60", "700")),
+        // Only the second is its own.
+        (("50", "700"), (0, 700), ("50", "700")),
+        // Only the first is: the table takes no `0` beside it, so the second is kept as itself.
+        (("60", "500"), (60, 500), ("60", "500")),
+        (("70", "0"), (70, 500), ("70", "500")),
+        // An empty field keeps the register's number.
+        (("", ""), (70, 500), ("70", "500")),
+        (("50", ""), (0, 0), ("50", "500")),
+    ] {
+        let form = [
+            ("csrf", csrf.as_str()),
+            ("offline_enabled", "1"),
+            ("min_offline_codes", typed.0),
+            ("max_offline_codes", typed.1),
+        ];
+        let r = send(&ui.router, post(&offline, Some(&cookie), &form)).await;
+        ok_page(&r);
+        assert_eq!(stored_codes(&ui, FN_A).await, stored, "typed {typed:?}");
+        assert_eq!(code_fields(&r.body), shown, "typed {typed:?}");
+    }
+
+    // More free codes wanted than a request brings: refused as before, nothing changed.
+    let form = [
+        ("csrf", csrf.as_str()),
+        ("min_offline_codes", "501"),
+        ("max_offline_codes", "500"),
+    ];
+    let r = send(&ui.router, post(&offline, Some(&cookie), &form)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_eq!(stored_codes(&ui, FN_A).await, (0, 0));
+}
+
 /// The command line's own entry for the offline settings (the config file, the settings
 /// lock): only the values given change.
 #[tokio::test]

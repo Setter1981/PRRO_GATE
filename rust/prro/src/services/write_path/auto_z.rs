@@ -214,7 +214,7 @@ pub async fn run_auto_z_if_over_limit(
                 Some(&payload),
             )
             .await;
-            tracing::warn!(
+            tracing::info!(
                 fiscal_number,
                 shift = %shift_hex,
                 blocking = blocking.len(),
@@ -421,7 +421,7 @@ pub async fn run_auto_z_if_over_limit(
             if new {
                 inline::release_refused_request(pool, &row, &e).await;
             }
-            tracing::warn!(
+            tracing::info!(
                 fiscal_number,
                 shift = %shift_hex,
                 code = %code,

@@ -28,6 +28,7 @@ use crate::db::repositories::{
 };
 use crate::runtime::page_listeners::{self, Clash, Effective, NoPort};
 use crate::runtime::singleton::{self, PidLock, SettingsRefused};
+use crate::services::offline_sync::auto_replenish;
 use crate::services::register_header::{HeaderRefusal, HeaderValues};
 use crate::services::write_path::tax_summary::SnapshotBuildError;
 
@@ -367,6 +368,12 @@ async fn render(
     body.push_str(&header_section(&base, &csrf, &register));
     body.push_str(&listener_section(&base, &csrf, listener));
     // Offline.
+    let codes = s.config.offline.auto_replenish();
+    let (min, max) = shown_codes(
+        &codes,
+        register.min_offline_codes,
+        register.max_offline_codes,
+    );
     body.push_str(&format!(
         "<section class=\"card\" id=\"oflain\"><details><summary><h2>Офлайн</h2></summary>\
          <form method=\"post\" action=\"{base}/oflain\" \
@@ -374,11 +381,11 @@ async fn render(
          <div><label><input type=\"checkbox\" name=\"offline_enabled\" value=\"1\"{}> \
          Каса може працювати офлайн</label></div>\
          <div><label for=\"omin\">Мінімум вільних кодів</label>\
-         <input id=\"omin\" name=\"min_offline_codes\" inputmode=\"numeric\" value=\"{}\"></div>\
+         <input id=\"omin\" name=\"min_offline_codes\" inputmode=\"numeric\" value=\"{min}\"></div>\
          <div><label for=\"omax\">Скільки кодів просити</label>\
-         <input id=\"omax\" name=\"max_offline_codes\" inputmode=\"numeric\" value=\"{}\"></div>\
+         <input id=\"omax\" name=\"max_offline_codes\" inputmode=\"numeric\" value=\"{max}\"></div>\
          <div><button type=\"submit\">Зберегти</button></div></form>\
-         <p class=\"small\">0 — брати числа шлюзу (prro.toml, розділ [offline]). Діє одразу: \
+         <p class=\"small\">{hint} Діє одразу: \
          служба читає ці значення щоразу, коли вирішує, чи переходити в офлайн і чи просити \
          коди.</p></details></section>",
         if register.offline_enabled {
@@ -386,8 +393,7 @@ async fn render(
         } else {
             ""
         },
-        register.min_offline_codes,
-        register.max_offline_codes
+        hint = codes_hint(&codes),
     ));
 
     // Scheduled Z.
@@ -633,6 +639,37 @@ fn actor() -> Option<&'static str> {
     Some(AUDIT_ACTOR)
 }
 
+/// A register's two offline-code numbers (the least free ones, how many to ask for) as a form
+/// shows them: the numbers in force — its own, or the gateway's `[offline]` ones where it has
+/// none (`0`). `general` is `OfflineCfg::auto_replenish`, what the automatic request reads.
+pub(super) fn shown_codes(general: &auto_replenish::Settings, min: i64, max: i64) -> (i64, i64) {
+    (
+        auto_replenish::threshold(general, min),
+        if max > 0 { max } else { general.batch },
+    )
+}
+
+/// The two numbers of a form as they are stored: one equal to the gateway's is `0` (the
+/// register follows the gateway), any other is itself.
+///
+/// The table holds only `0 ≤ min ≤ max`, so beside a minimum of the register's own the second
+/// number cannot be `0`: it is stored as the number itself.
+pub(super) fn stored_codes(general: &auto_replenish::Settings, min: i64, max: i64) -> (i64, i64) {
+    let own = |typed: i64, gateways: i64| if typed == gateways { 0 } else { typed };
+    match (own(min, general.min_free), own(max, general.batch)) {
+        (min, 0) if min > 0 => (min, general.batch),
+        pair => pair,
+    }
+}
+
+/// The gateway's two numbers, said under the fields.
+pub(super) fn codes_hint(general: &auto_replenish::Settings) -> String {
+    format!(
+        "Типово — як у налаштуваннях шлюзу: {} і {}.",
+        general.min_free, general.batch
+    )
+}
+
 /// `POST /kasa/:fn/nalashtuvannia/oflain` — `prro admin set-offline`.
 pub(super) async fn offline_post(
     State(st): State<AdminUiState>,
@@ -645,7 +682,7 @@ pub(super) async fn offline_post(
         fiscal_number,
         headers,
         form,
-        |st, _s, f, form| async move {
+        |st, s, f, form| async move {
             let min = forms::int(
                 form.get("min_offline_codes").map(String::as_str),
                 "Мінімум вільних кодів",
@@ -654,13 +691,25 @@ pub(super) async fn offline_post(
                 form.get("max_offline_codes").map(String::as_str),
                 "Скільки кодів просити",
             )?;
+            // An empty field keeps the register's number.
+            let now = fiscal_number_config::get(&st.inner.main, &f)
+                .await
+                .map_err(|e| cfg_error_text(&CfgAdminError::Infrastructure(e.to_string())))?
+                .ok_or_else(|| {
+                    cfg_error_text(&CfgAdminError::FiscalNumberNotInConfig(f.clone()))
+                })?;
+            let (min, max) = stored_codes(
+                &s.config.offline.auto_replenish(),
+                min.unwrap_or(now.min_offline_codes),
+                max.unwrap_or(now.max_offline_codes),
+            );
             cfg::set_offline_settings_by(
                 &st.inner.main,
                 &f,
                 OfflineSettings {
                     offline_enabled: Some(form.contains_key("offline_enabled")),
-                    min_offline_codes: min,
-                    max_offline_codes: max,
+                    min_offline_codes: Some(min),
+                    max_offline_codes: Some(max),
                 },
                 actor(),
             )
@@ -1565,7 +1614,12 @@ pub(super) struct Prefill {
 pub(super) const LISTENER_PORT_LABEL: &str =
     "Порт для касової програми (порожньо — шлюз сам візьме вільний)";
 
-pub(super) fn register_form(sess: &Session, p: &Prefill) -> String {
+/// `codes` — the gateway's offline-code numbers ([`shown_codes`]).
+pub(super) fn register_form(
+    sess: &Session,
+    p: &Prefill,
+    codes: &auto_replenish::Settings,
+) -> String {
     let mut from_dps = String::new();
     if p.from_dps {
         from_dps.push_str(&format!(
@@ -1588,6 +1642,8 @@ pub(super) fn register_form(sess: &Session, p: &Prefill) -> String {
         }
     };
     let (test_checked, prod_checked) = (checked(FiscalMode::Test), checked(FiscalMode::Prod));
+    let (min, max) = shown_codes(codes, 0, 0);
+    let hint = codes_hint(codes);
     format!(
         "<div class=\"card\"><form method=\"post\" action=\"/nova-kasa\" class=\"stack\">{}{from_dps}\
          <div><label for=\"fn\">Фіскальний номер каси (10 цифр)</label>\
@@ -1609,10 +1665,11 @@ pub(super) fn register_form(sess: &Session, p: &Prefill) -> String {
          <input id=\"adr\" name=\"org_address\" value=\"{}\" required></div>\
          <div><label><input type=\"checkbox\" name=\"offline_enabled\" value=\"1\" checked> \
          Каса може працювати офлайн</label></div>\
-         <div><label for=\"omin\">Мінімум вільних офлайн-кодів (0 — як у шлюзі)</label>\
-         <input id=\"omin\" name=\"min_offline_codes\" inputmode=\"numeric\" value=\"0\"></div>\
-         <div><label for=\"omax\">Скільки кодів просити (0 — як у шлюзі)</label>\
-         <input id=\"omax\" name=\"max_offline_codes\" inputmode=\"numeric\" value=\"0\"></div>\
+         <div><label for=\"omin\">Мінімум вільних офлайн-кодів</label>\
+         <input id=\"omin\" name=\"min_offline_codes\" inputmode=\"numeric\" value=\"{min}\"></div>\
+         <div><label for=\"omax\">Скільки кодів просити</label>\
+         <input id=\"omax\" name=\"max_offline_codes\" inputmode=\"numeric\" value=\"{max}\">\
+         <p class=\"small\">{hint}</p></div>\
          <details><summary>Додатково</summary><div><label for=\"lport\">{LISTENER_PORT_LABEL}</label>\
          <input id=\"lport\" name=\"listener_port\" inputmode=\"numeric\" value=\"\"></div></details>\
          <div><button type=\"submit\">Додати касу</button></div></form></div>",
@@ -1636,13 +1693,16 @@ pub(super) async fn new_register_page(
     prefill: &Prefill,
     ok: bool,
 ) -> Response {
+    let Some(s) = st.inner.settings.as_ref() else {
+        return unavailable(st, sess).await;
+    };
     let keys = match super::dps_fill::known_keys(&st.inner.secure).await {
         Ok(k) => k,
         Err(e) => return internal_error("operators", &e),
     };
     let body = format!(
         "<h1>Нова каса</h1>{top}{}{}",
-        register_form(sess, prefill),
+        register_form(sess, prefill, &s.config.offline.auto_replenish()),
         super::dps_fill::card(sess, &keys)
     );
     let mut resp =
@@ -1733,6 +1793,13 @@ pub(super) async fn new_register_post(
         .unwrap_or_default();
     let outcome: Result<(FiscalMode, cfg::AddedListener), String> = async {
         let get = |k: &str| form.get(k).map(String::as_str);
+        let min = forms::int(get("min_offline_codes"), "Мінімум вільних офлайн-кодів")?;
+        let max = forms::int(get("max_offline_codes"), "Скільки кодів просити")?;
+        let (min_offline_codes, max_offline_codes) = stored_codes(
+            &s.config.offline.auto_replenish(),
+            min.unwrap_or(0),
+            max.unwrap_or(0),
+        );
         let args = AddFnArgs {
             fiscal_number: fiscal_number.clone(),
             tax_number: form
@@ -1747,13 +1814,8 @@ pub(super) async fn new_register_post(
             no_offline: !form.contains_key("offline_enabled"),
             national_check: false,
             tsp: false,
-            min_offline_codes: forms::int(
-                get("min_offline_codes"),
-                "Мінімум вільних офлайн-кодів",
-            )?
-            .unwrap_or(0),
-            max_offline_codes: forms::int(get("max_offline_codes"), "Скільки кодів просити")?
-                .unwrap_or(0),
+            min_offline_codes,
+            max_offline_codes,
         };
         let new = args.into_new_fn_config().map_err(|e| cfg_error_text(&e))?;
         let mode = new.fiscal_mode;

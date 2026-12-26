@@ -207,11 +207,14 @@ pub const KIND_USER_REPORT: &str = "USER_REPORT";
 /// Source files whose WARN lines are about the surroundings (the network, the tax service's
 /// reachability, the clock), not about us. `cashier_roles_refresh.rs`: the cashiers' roles are
 /// re-read from the tax service, and its WARN is the service not answering.
-pub const ENVIRONMENT_LOG_TARGETS: [&str; 4] = [
+/// `sqlx-core/src/logger.rs` (a dependency's file, as [`dependency_relative`] names it): its only
+/// WARN is a statement that took over a second — a slow or busy disk.
+pub const ENVIRONMENT_LOG_TARGETS: [&str; 5] = [
     "return_online_probe.rs",
     "clock_check.rs",
     "transports/",
     "cashier_roles_refresh.rs",
+    "sqlx-core/src/logger.rs",
 ];
 
 /// A dependency's source path in cargo's registry —

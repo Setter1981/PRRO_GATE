@@ -338,7 +338,7 @@ none waits): `"pending_restart": {"reason": "update", "version": "0.2.5", "since
    what was done (Linux removes the hard link). On Windows each rename of the swap, of its
    undoing and of a rollback is tried again, for some 5 s, while another process holds the
    file for a moment (the antivirus looking at a just-written or just-started program, a
-   process that has just ended) — a WARN line per retry; any other error, or a hold that
+   process that has just ended) — an INFO line per retry; any other error, or a hold that
    lasts, fails as before.
 5. **(e) restart** — see below.
 6. **(f) the new program's start** — it takes the main process lock FIRST (a start awaiting
@@ -573,7 +573,7 @@ the service (the new program confirms itself or is rolled back), or, after a ref
   it serves on); by a rollback, the new program, from `prro.exe.failed` — that start ends
   "start me again", the service manager starts the new program, and it goes on with the
   rollback (the databases are not restored twice). Only if that put-back fails as well is the
-  name left empty (a rollback logs it as an ERROR; the swap only its WARN lines): nothing can
+  name left empty (a rollback logs it as an ERROR; the swap only its INFO lines): nothing can
   be started until `prro.exe.previous` is renamed to `prro.exe` by hand, and the next start
   then finishes the job from the state file. Linux has no such gap.
 * The program started in `awaiting_confirmation` is not checked to BE the new version (a

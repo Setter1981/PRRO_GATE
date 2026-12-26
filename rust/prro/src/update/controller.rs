@@ -1122,11 +1122,11 @@ impl UpdateController {
             fetch::SecondSignatureFile::Found(second_file),
         );
         if let Err(why) = second_signature::may_install(&second) {
-            tracing::warn!(target: "prro::update", "the staged release is not installed at the start: {}", waits_for_second_signature(release.version, &why));
+            tracing::info!(target: "prro::update", "the staged release is not installed at the start: {}", waits_for_second_signature(release.version, &why));
             return false;
         }
         if let Some(failed) = self.failed_package_of(&release) {
-            tracing::warn!(target: "prro::update", "the staged release is not installed at the start: {}", not_retried(&failed));
+            tracing::info!(target: "prro::update", "the staged release is not installed at the start: {}", not_retried(&failed));
             return false;
         }
         let package = fetch::staged_package_path(&self.layout.staging_dir, &release);
@@ -1549,7 +1549,10 @@ impl UpdateController {
                     match checked {
                         Ok(line) => tracing::info!(target: "prro::update", "{line}"),
                         Err(line) => {
-                            tracing::warn!(target: "prro::update", "update check: {line}")
+                            // INFO: no internet, no address set, a release that waits for its
+                            // second signature — ordinary, and said at every check; what a
+                            // person should see has its audit row.
+                            tracing::info!(target: "prro::update", "update check: {line}")
                         }
                     }
                 }
@@ -2548,6 +2551,57 @@ mod tests {
         ] {
             assert!(!text.contains(SECRET), "{what}: {text}");
         }
+    }
+
+    /// A check that got no answer from the update source — no internet, at every check — is said in
+    /// the log and is no warning, which the problem journal would count as our defect.
+    #[tokio::test]
+    async fn a_check_without_an_answer_is_no_problem_of_the_journal() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let capture = LogCapture::default();
+        let _log = tracing::subscriber::set_default(
+            tracing_subscriber::registry()
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_writer(capture.clone())
+                        .with_ansi(false),
+                )
+                .with(crate::telemetry::logs::ErrorCountLayer),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (_, public) = crate::update::manifest::generate_key_pair().unwrap();
+        // Nothing listens on the discard port: the request fails at once, on this computer.
+        let c = UpdateController::new(
+            UpdatesCfg {
+                enabled: true,
+                manifest_url: Some("http://127.0.0.1:9/rel/manifest.json".into()),
+                ..UpdatesCfg::default()
+            },
+            Layout {
+                exe: dir.path().join("prro"),
+                staging_dir: dir.path().join("staging"),
+                db_path: dir.path().join("m.db"),
+                secure_db_path: dir.path().join("s.db"),
+            },
+            Trust::for_test(vec![public], "0.0.1".parse().unwrap(), "t"),
+            dir.path().join("prro.toml"),
+        );
+        let (stop, rx) = watch::channel(false);
+        c.check_soon();
+        let looping = c.clone().spawn_loop(rx);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while !capture.text().contains("update check:") {
+            assert!(tokio::time::Instant::now() < deadline, "no check logged");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        stop.send_replace(true);
+        looping.await.unwrap().unwrap();
+        let counted: Vec<String> = crate::telemetry::logs::snapshot()
+            .into_iter()
+            .filter(|s| s.target == "prro::update")
+            .map(|s| s.location)
+            .collect();
+        assert_eq!(counted, Vec::<String>::new());
     }
 
     /// `status` with the service stopped names the update source without credentials too.
