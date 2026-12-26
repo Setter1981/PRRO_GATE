@@ -306,8 +306,13 @@ async fn a_check_that_is_not_ours_still_goes_to_manual_reconciliation() {
 /// `probed` still rests `SENT` in a working register, told `answer` (the reading's name) about it:
 /// one Info row that says so, the row the sign of the fifteen minutes is read from.
 async fn waits(pool: &SqlitePool, answer: &str, row: &str) -> serde_json::Value {
-    assert_eq!(doc_state(pool, "probed").await, "SENT", "{row}");
     assert_eq!(node_mode(pool).await, "ONLINE", "{row}");
+    rests_sent(pool, answer, row).await
+}
+
+/// [`waits`], whatever became of the register.
+async fn rests_sent(pool: &SqlitePool, answer: &str, row: &str) -> serde_json::Value {
+    assert_eq!(doc_state(pool, "probed").await, "SENT", "{row}");
     assert!(audit_rows(pool, MISMATCH).await.is_empty(), "{row}");
     let rows = audit_rows(pool, BEHIND).await;
     assert_eq!(rows.len(), 1, "{row}: {rows:?}");
@@ -328,10 +333,14 @@ async fn our_older_document_that_is_not_a_taken_one_is_no_proof() {
             let (older, _) = number_and_lnd(pool, "older").await;
             put_by_hand(pool, "older", state, false).await;
             g.tax.show_as_latest(&older);
-            // At a start the tip guard asks too: a document that waits for a person defers it.
+            // At a start the tip guard asks too: a document that waits for a person defers it, one
+            // our ledger does not count as taken blocks the register.
             let g = asked_by(g, asker).await;
             let row = format!("{state}, {asker:?}");
-            waits(g.app.db(), "predecessor", &row).await;
+            rests_sent(g.app.db(), "predecessor", &row).await;
+            let blocks = state == "REJECTED" && asker == Asker::Start;
+            let mode = if blocks { "BLOCKED" } else { "ONLINE" };
+            assert_eq!(node_mode(g.app.db()).await, mode, "{row}");
         }
     }
 }
