@@ -467,10 +467,13 @@ fn ambiguity_of(payload: &str, age_secs: i64) -> Option<Ambiguity> {
 
 /// The newest document of the register the tax service has accepted (`SENT` … `ACK`): its `lnd`.
 /// The automatic request's stop witness reads the same (`auto_replenish`).
-pub async fn newest_accepted_lnd(
-    pool: &SqlitePool,
+pub async fn newest_accepted_lnd<'e, E>(
+    pool: E,
     fiscal_number: &str,
-) -> sqlx::Result<Option<i64>> {
+) -> sqlx::Result<Option<i64>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     sqlx::query_scalar(
         "SELECT MAX(lnd) FROM fiscal_documents \
          WHERE fiscal_number = ? AND state IN ('SENT','KVT1','KVT2','ACK')",
@@ -497,6 +500,16 @@ pub async fn outstanding_ambiguity(
     pool: &SqlitePool,
     fiscal_number: &str,
 ) -> sqlx::Result<Option<Ambiguity>> {
+    let mut conn = pool.acquire().await?;
+    outstanding_ambiguity_on(&mut conn, fiscal_number).await
+}
+
+/// [`outstanding_ambiguity`] on the caller's own connection
+/// (`services::reconciliation::tax_answer`).
+pub async fn outstanding_ambiguity_on(
+    conn: &mut sqlx::SqliteConnection,
+    fiscal_number: &str,
+) -> sqlx::Result<Option<Ambiguity>> {
     // ordering-justified: `audit_id` is `audit_log`'s INTEGER PRIMARY KEY AUTOINCREMENT — unique
     // and strictly increasing in insertion order, so "the newest row" has exactly one winner.
     // The age is the database clock's, the form the held resolver judges its resend gap by
@@ -510,7 +523,7 @@ pub async fn outstanding_ambiguity(
     )
     .bind(fiscal_number)
     .bind(EVENT_CODES_REQUEST_AMBIGUOUS)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?;
     let Some((audit_id, payload, age_secs)) = newest else {
         return Ok(None);
@@ -530,12 +543,12 @@ pub async fn outstanding_ambiguity(
     .bind(EVENT_CODES_RECEIVED)
     .bind(EVENT_CODES_REQUEST_CLEARED)
     .bind(hex_of(&ambiguity.request_sha256))
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await?;
     if settled {
         return Ok(None);
     }
-    if newest_accepted_lnd(pool, fiscal_number).await? > ambiguity.accepted_lnd {
+    if newest_accepted_lnd(conn, fiscal_number).await? > ambiguity.accepted_lnd {
         return Ok(None);
     }
     Ok(Some(ambiguity))

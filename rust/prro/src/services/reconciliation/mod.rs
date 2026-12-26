@@ -60,6 +60,9 @@ pub mod reservation_boot_pass;
 pub mod runtime;
 pub mod sent_not_found;
 pub mod shift_release;
+/// ONE reading of the tax service's answer: the wire answer, what is asked about, what the ledger
+/// knows of the check that came back → what the answer says. No place is moved onto it yet.
+pub mod tax_answer;
 pub mod tip_block;
 
 pub use guard::ReconcileGuard;
