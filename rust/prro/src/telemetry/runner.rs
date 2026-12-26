@@ -523,7 +523,7 @@ impl Runner {
         queue::purge(&self.handle.queue_dir, None);
         self.head_refused = None;
         self.soon_from = None;
-        tracing::warn!(
+        tracing::info!(
             target: "prro::telemetry",
             "the collector refused this installation: nothing more is sent"
         );

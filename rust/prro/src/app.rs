@@ -976,7 +976,7 @@ impl App {
                     },
                 })?;
                 if let boot_phase::TipGuardOutcome::Blocked { expected, observed } = &tip_outcome {
-                    tracing::error!(
+                    tracing::info!(
                         fiscal_number = %fn_cfg.fiscal_number,
                         expected_server_fiscal_no = %expected,
                         dps_last_chk_id = %observed,

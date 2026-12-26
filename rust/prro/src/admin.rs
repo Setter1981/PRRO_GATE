@@ -1507,7 +1507,7 @@ pub async fn resolve_operator_pending_by(
             Ok(None) => None,
             Ok(Some(resumed)) => Some(DeliveryResumeOutcome::Resumed(resumed)),
             Err(ResumeError::Refused(refusal)) => {
-                tracing::warn!(
+                tracing::info!(
                     fiscal_number,
                     code = refusal.code(),
                     "operator completion: delivery not resumed after the ruling — {}",
@@ -3198,7 +3198,7 @@ pub async fn add_operator_by(
             // shipped recovery CLI.
             //
             // Post-fix behaviour: bootstrap failure logs via
-            // tracing::error! + emits Critical audit
+            // tracing::info! + emits Critical audit
             // `ADMIN_FN_DEFAULTS_BOOTSTRAP_FAILED` carrying the
             // sqlite error text.  Operator row stays; add-operator
             // returns Ok.  Operator can then invoke individual
@@ -3210,7 +3210,7 @@ pub async fn add_operator_by(
                 crate::runtime::bootstrap::bootstrap_fn_defaults(pool_secure, &input.fiscal_number)
                     .await
             {
-                tracing::error!(
+                tracing::info!(
                     target: "prro::admin::add_operator",
                     fiscal_number = %input.fiscal_number,
                     cause = %e,

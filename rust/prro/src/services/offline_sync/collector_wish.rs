@@ -152,7 +152,7 @@ async fn one(
                 .await;
         }
         Err((code, why)) => {
-            tracing::warn!(target: "prro::offline", fiscal_number, code, "the collector's offline wish is refused: {why}");
+            tracing::info!(target: "prro::offline", fiscal_number, code, "the collector's offline wish is refused: {why}");
             audit_log::append(
                 pool,
                 "fn",

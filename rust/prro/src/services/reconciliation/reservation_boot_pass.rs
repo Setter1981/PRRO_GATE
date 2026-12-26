@@ -239,7 +239,7 @@ pub async fn run(
             }
             ApplyClass::Held => {
                 summary.held += 1;
-                tracing::warn!(
+                tracing::info!(
                     fiscal_number = %fscl,
                     "boot reservation pass: recorded outcome held for operator (expected — not a boot error)"
                 );

@@ -129,7 +129,7 @@ reached the tax service (else `SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE`: escal
    session `ABORTED`), then the normal Z closes it on the tax service.
 3. **Re-issue online** the receipts the tax service did not accept: they are listed in the CRITICAL
    `SHIFT_RELEASED_FROM_MANUAL_RECONCILIATION` audit row (`ruled_out_receipts`: lnd, offline number,
-   time, total, items) and in the service log (WARN, "Receipts the tax service did not accept —
+   time, total, items) and in the service log (INFO, "Receipts the tax service did not accept —
    re-issue them online"). The list also names a receipt of the shift ruled `not-accepted` while the
    register was online (no offline number): if it was rung again then, do not ring it a second time.
    The Z counts only what the tax service accepted

@@ -3023,7 +3023,7 @@ pub async fn run_boot_tip_guard(
     if let Some(unanswered) = Unanswered::of(reading, &asked) {
         // Offline-first: do NOT block; the guard re-runs on the next boot.
         defer_probe(pool, fiscal_number, &expected, &unanswered).await?;
-        tracing::warn!(
+        tracing::info!(
             fiscal_number = %fiscal_number,
             label = unanswered.label,
             reason = %unanswered.reason,

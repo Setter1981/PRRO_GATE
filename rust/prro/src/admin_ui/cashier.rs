@@ -270,12 +270,14 @@ pub(super) fn admin_error_text(e: &AdminError) -> String {
              власника сертифіката або візьміть власний ключ цього касира."
         ),
         AdminError::Infrastructure(detail) => {
-            tracing::error!(target: "prro::admin_ui", error = %detail, "adding a cashier failed");
             if detail.contains("could not be fetched from the CA") {
+                // The link or the CA: the person is told, it is no fault of the gateway.
+                tracing::info!(target: "prro::admin_ui", error = %detail, "adding a cashier failed");
                 "У файлі ключа немає сертифіката, і отримати його в АЦСК не вдалося — \
                  перевірте зв'язок з інтернетом і спробуйте ще раз."
                     .to_string()
             } else {
+                tracing::error!(target: "prro::admin_ui", error = %detail, "adding a cashier failed");
                 "Не вдалося додати касира — подробиці в журналі служби.".to_string()
             }
         }
@@ -1109,6 +1111,28 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, vec![std::ffi::OsString::from("key.jks")]);
+    }
+
+    /// The CA not reached while a cashier is added is no fault of the gateway: nothing for the
+    /// problem journal to count. Any other fault of the same kind is.
+    #[test]
+    fn a_ca_not_reached_is_no_error_line_and_a_fault_of_ours_is() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let _log = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(crate::telemetry::logs::ErrorCountLayer),
+        );
+        let counted = |detail: &str| -> usize {
+            admin_error_text(&AdminError::Infrastructure(detail.to_string()));
+            crate::telemetry::logs::snapshot()
+                .iter()
+                .filter(|s| s.target == "prro::admin_ui")
+                .count()
+        };
+        assert_eq!(
+            counted("the key file carries no certificate and it could not be fetched from the CA: x"),
+            0
+        );
+        assert_eq!(counted("INSERT operators: x"), 1);
     }
 
     /// A file that cannot be created for another reason is NOT reported as one already
