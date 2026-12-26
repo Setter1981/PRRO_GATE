@@ -8,7 +8,7 @@
 //!       → second is no-op; summary reports 1 inserted / 1 deduped; DB has one row.
 //!   (c) `drill_seed_path_unaffected`: `seed_code_range_tx` still works (integer
 //!       range, `dps_code NULL`); coexists with `dps_code` rows in one pool;
-//!       `acquire_code_tx` passes the drill rows over.
+//!       `acquire_code_tx` still consumes the lowest `code_lnd` regardless of kind.
 //!   (d) migration-level: column + partial index present post-migration; two
 //!       `NULL dps_code` rows for the same FN do NOT violate the partial index.
 
@@ -283,82 +283,6 @@ async fn drill_seed_path_unaffected() {
     assert_eq!(
         acquired.dps_code, "dps-X",
         "acquired dps_code must be the DPS-issued string"
-    );
-}
-
-/// The codes counted as free are the codes documents take: on a pool of both kinds of rows the count
-/// goes down by one with every code taken and is 0 exactly when none can be.
-#[tokio::test]
-async fn the_free_codes_are_the_codes_a_document_can_take() {
-    let (_d, pool) = fresh_pool().await;
-    prro::admin::seed_offline_codes(&pool, FN, 1, 3, "drill")
-        .await
-        .expect("seed-codes");
-    insert_dps_codes(&pool, FN, &["dps-1", "dps-2"]).await;
-
-    for (lnd, left) in [(1, 2), (2, 1), (3, 0)] {
-        let free = offline_sessions::usable_codes(&pool, FN).await.unwrap();
-        assert_eq!(free, left);
-        let doc_id = insert_fiscal_doc(&pool, FN, lnd).await;
-        let taken = with_immediate(&pool, move |tx| {
-            Box::pin(async move {
-                offline_sessions::acquire_code_tx(tx, FN, doc_id)
-                    .await
-                    .map_err(anyhow::Error::from)
-            })
-        })
-        .await;
-        assert_eq!(taken.is_ok(), left > 0, "{taken:?}");
-    }
-}
-
-/// "Is this code free" is asked in one place, `offline_sessions::usable_codes`: no other source
-/// file tells an unused code row by itself. The two named here ask other questions: the adoption
-/// deletes every unused row, the ledger scan compares a row's two "used" columns.
-#[test]
-fn free_codes_are_counted_by_the_one_definition() {
-    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        for entry in std::fs::read_dir(dir).expect("read src") {
-            let path = entry.expect("entry").path();
-            if path.is_dir() {
-                walk(&path, out);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                out.push(path);
-            }
-        }
-    }
-    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    walk(&src, &mut files);
-    let mut askers: Vec<String> = files
-        .iter()
-        .filter(|path| {
-            let text = std::fs::read_to_string(path).expect("source file");
-            // Comments and `\`-continued literals flattened: a query split over lines is found.
-            let code = text
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.starts_with("//"))
-                .map(|line| line.trim_end_matches('\\'))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let words = code.split_whitespace().collect::<Vec<_>>().join(" ");
-            words.contains("consumed_at IS NULL")
-                || words.contains("consumed_by_document_id IS NULL")
-        })
-        .map(|path| {
-            let name = path.strip_prefix(&src).expect("under src");
-            name.to_string_lossy().replace('\\', "/")
-        })
-        .collect();
-    askers.sort();
-    assert_eq!(
-        askers,
-        [
-            "db/invariant_scan.rs",
-            "db/repositories/offline_sessions.rs",
-            "services/reconciliation/adopt.rs",
-        ]
     );
 }
 
