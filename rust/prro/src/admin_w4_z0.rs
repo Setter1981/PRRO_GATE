@@ -126,6 +126,14 @@ pub enum CfgAdminError {
     )]
     PaymentFormChangeWithShiftNotClosed(String, String),
 
+    /// `bootstrap-defaults` switches removed tax groups and payment forms on again: a change of
+    /// existing ones, so not while the register has a shift that is not closed.
+    #[error(
+        "admin(w4-z0): fn {0} has a shift that is not closed (state {1}) — its default tax groups \
+         and payment forms cannot be put back until that shift is closed with a Z report"
+    )]
+    DefaultsWithShiftNotClosed(String, String),
+
     /// A tax group or a payment form would change under a document that is not finished (the
     /// shift is closed; the obstacle is always a `Document`). Nothing written.
     #[error(
@@ -2609,9 +2617,10 @@ pub fn rs2_fns_of(cfg: &crate::config::AppConfig) -> HashSet<String> {
 /// methods + outgress_profile + useecheckmegovua flag.  Operator
 /// invokes this to seed the missing rows.
 ///
-/// Idempotency semantics inherit from `bootstrap_fn_defaults`:
-/// existing active rows are preserved; soft-deleted defaults are
-/// reactivated; no row data is overwritten.
+/// The ONE entrance that switches a removed default tax group or payment form on again
+/// (`bootstrap::restore_fn_defaults`): with the register's shift closed, like every change of an
+/// existing one ([`change_with_shift_closed`]), and the audit row names each it switched on.  An
+/// active row is not touched; no row's values are overwritten.
 pub async fn bootstrap_defaults(
     pool_main: &SqlitePool,
     pool_secure: &SqlitePool,
@@ -2622,11 +2631,28 @@ pub async fn bootstrap_defaults(
     }
     ensure_fn_in_config(pool_main, fn_id).await?;
 
-    crate::runtime::bootstrap::bootstrap_fn_defaults(pool_secure, fn_id)
-        .await
-        .map_err(|e| CfgAdminError::Infrastructure(format!("bootstrap_fn_defaults: {e}")))?;
+    let (secure, register) = (pool_secure.clone(), fn_id.to_string());
+    let restored = change_with_shift_closed(
+        pool_main,
+        fn_id,
+        CfgAdminError::DefaultsWithShiftNotClosed,
+        async move { Ok(crate::runtime::bootstrap::restore_fn_defaults(&secure, &register).await) },
+    )
+    .await?;
 
-    let payload = serde_json::json!({ "fn": fn_id }).to_string();
+    // A row that failed does not undo the ones switched on: they are named either way.
+    let failed = restored.outcome.as_ref().err().map(ToString::to_string);
+    let payload = serde_json::json!({
+        "fn": fn_id,
+        "tax_groups_switched_on": restored.tax_groups.iter()
+            .map(|(tx_num, letter)| serde_json::json!({ "tx_num": tx_num, "letter": letter }))
+            .collect::<Vec<_>>(),
+        "payment_forms_switched_on": restored.payment_forms.iter()
+            .map(|(pay_index, name)| serde_json::json!({ "pay_index": pay_index, "name": name }))
+            .collect::<Vec<_>>(),
+        "failed": failed,
+    })
+    .to_string();
     audit_info(
         pool_main,
         "operator",
@@ -2635,5 +2661,8 @@ pub async fn bootstrap_defaults(
         &payload,
         None,
     )
-    .await
+    .await?;
+    restored
+        .outcome
+        .map_err(|e| CfgAdminError::Infrastructure(format!("bootstrap_fn_defaults: {e}")))
 }

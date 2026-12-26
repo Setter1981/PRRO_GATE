@@ -15,12 +15,13 @@ mod common;
 mod console_stand;
 
 use console_stand::Stand;
+use prro::admin_w4_z0::{self as cli, CfgAdminError};
 use prro::db::open_secure_pool;
 use prro::db::repositories::fn_outgress_profile::OutgressProfile;
 use prro::db::repositories::{
     fn_integration_flags, fn_outgress_profile, payment_methods, tax_groups,
 };
-use prro::runtime::bootstrap::bootstrap_fn_defaults;
+use prro::runtime::bootstrap::{bootstrap_fn_defaults, restore_fn_defaults};
 use sqlx::SqlitePool;
 
 async fn fresh_secure_pool() -> (tempfile::TempDir, SqlitePool) {
@@ -193,10 +194,10 @@ async fn bootstrap_does_not_overwrite_operator_customised_tax_rate() {
     assert_eq!(rows.len(), 11);
 }
 
-/// Audit Round-1 (2026-05-27): plain INSERT OR IGNORE previously left
-/// soft-deleted defaults stranded.  New ON CONFLICT DO UPDATE
-/// reactivates them WITHOUT overwriting operator customisations on
-/// active rows.
+/// Audit Round-1 (2026-05-27): a removed default can be switched on
+/// again WITHOUT overwriting operator customisations — by the explicit
+/// command (`restore_fn_defaults`) only.  The bootstrap of a new
+/// register or cashier leaves it removed (W3, 2026-12-26).
 #[tokio::test]
 async fn bootstrap_reactivates_soft_deleted_default() {
     let (_dir, pool) = fresh_secure_pool().await;
@@ -212,10 +213,16 @@ async fn bootstrap_reactivates_soft_deleted_default() {
         .len();
     assert_eq!(active_count, 10, "А soft-deleted, 10 remain active");
 
-    // Re-running bootstrap reactivates the soft-deleted row.
-    bootstrap_fn_defaults(&pool, "4000000001")
+    // Re-running bootstrap leaves it removed; the explicit road reactivates it and names it.
+    bootstrap_fn_defaults(&pool, "4000000001").await.unwrap();
+    let active = tax_groups::list_active_for_fn(&pool, "4000000001")
         .await
-        .expect("recovery via re-bootstrap");
+        .unwrap();
+    assert_eq!(active.len(), 10, "still removed");
+    let restored = restore_fn_defaults(&pool, "4000000001").await;
+    restored.outcome.expect("recovery via re-bootstrap");
+    assert_eq!(restored.tax_groups, [(1, "А".to_string())]);
+    assert_eq!(restored.payment_forms, []);
 
     let active = tax_groups::list_active_for_fn(&pool, "4000000001")
         .await
@@ -271,9 +278,11 @@ async fn bootstrap_partial_failure_surfaces_row_details() {
     // Re-bootstrap.  The tx_num=1 reactivation MUST collide with the
     // active tx_num=50 active row holding the same letter.  Per-row
     // continue means OTHER defaults still seed, but the typed error
-    // surfaces.
-    let err = bootstrap_fn_defaults(&pool, "4000000001")
+    // surfaces.  (The explicit road only, W3: a new cashier's bootstrap
+    // leaves the removed row alone and has nothing to collide.)
+    let err = restore_fn_defaults(&pool, "4000000001")
         .await
+        .outcome
         .expect_err("expected PartialFailure on letter collision");
 
     match err {
@@ -299,6 +308,36 @@ async fn bootstrap_partial_failure_surfaces_row_details() {
         rows.len() >= 10,
         "remaining defaults seeded despite collision"
     );
+    bootstrap_fn_defaults(&pool, "4000000001")
+        .await
+        .expect("nothing left to create");
+}
+
+/// A default whose letter another active group already has, on a register that never had the
+/// default: the bootstrap reports the row and creates the rest.
+#[tokio::test]
+async fn a_default_that_cannot_be_created_is_reported() {
+    let (_dir, pool) = fresh_secure_pool().await;
+    let taken = tax_groups::NewTaxGroup {
+        fn_id: "4000000001".to_string(),
+        tx_num: 50,
+        letter: "А".to_string(),
+        dtpr: 0.0,
+        txpr: 18.0,
+        txal: 0,
+        txty: 0,
+    };
+    tax_groups::insert(&pool, &taken).await.unwrap();
+    let err = bootstrap_fn_defaults(&pool, "4000000001")
+        .await
+        .expect_err("the letter is taken");
+    let text = err.to_string();
+    assert!(
+        text.contains("1 row(s) failed") && text.contains("tx_num=1 letter=А"),
+        "{text}"
+    );
+    let rows = tax_groups::list_active_for_fn(&pool, "4000000001").await;
+    assert_eq!(rows.unwrap().len(), 11, "ten defaults and the taken letter");
 }
 
 /// The reactivation must NOT overwrite a customised rate on an
@@ -558,10 +597,76 @@ async fn audited_after(s: &Stand, rows: usize) -> Vec<String> {
         .collect()
 }
 
+/// Every default a register can have, removed by a person: a new cashier brings none of them back,
+/// `bootstrap-defaults` does — all of them, but not while a shift is open —, and its audit row
+/// names each.
+#[tokio::test]
+async fn only_the_explicit_command_brings_the_removed_defaults_back() {
+    let s = console_stand::stand_with(false).await;
+    let (main, secure, register) = (s.db(), s.app.db_secure(), console_stand::FN);
+    let whole = in_force(&s).await;
+    let groups = tax_groups::list_active_for_fn(secure, register)
+        .await
+        .unwrap();
+    let forms = payment_methods::list_active_for_fn(secure, register)
+        .await
+        .unwrap();
+    assert_eq!((groups.len(), forms.len()), (11, 4));
+    for g in &groups {
+        tax_groups::soft_delete(secure, register, g.tx_num)
+            .await
+            .unwrap();
+    }
+    for f in &forms {
+        payment_methods::soft_delete(secure, register, f.pay_index)
+            .await
+            .unwrap();
+    }
+    add_a_second_cashier(&s).await;
+    let none = (Vec::new(), Vec::new());
+    assert_eq!(in_force(&s).await, none);
+
+    assert_eq!(ask(&s, "SHIFT_OPEN", "open", 0, "").await, "200 -");
+    let rows = admin_ui_write_common::audit_rows(main).await.len();
+    let refused = cli::bootstrap_defaults(main, secure, register).await;
+    assert!(
+        matches!(refused, Err(CfgAdminError::DefaultsWithShiftNotClosed(..))),
+        "{refused:?}"
+    );
+    assert_eq!(in_force(&s).await, none);
+    assert_eq!(audited_after(&s, rows).await, [String::new(); 0]);
+
+    assert_eq!(ask(&s, "Z_REPORT", "z", 0, "").await, "200 -");
+    let rows = admin_ui_write_common::audit_rows(main).await.len();
+    cli::bootstrap_defaults(main, secure, register)
+        .await
+        .expect("the shift is closed");
+    assert_eq!(in_force(&s).await, whole);
+    let audited = admin_ui_write_common::audit_after(main, rows).await;
+    assert_eq!(audited.len(), 1, "{audited:?}");
+    assert_eq!(audited[0].2, "ADMIN_FN_DEFAULTS_BOOTSTRAPPED");
+    let told = audited[0].5.as_deref().unwrap();
+    let told: serde_json::Value = serde_json::from_str(told).unwrap();
+    let named_groups = groups
+        .iter()
+        .map(|g| serde_json::json!({"tx_num": g.tx_num, "letter": g.letter}));
+    let named_forms = forms
+        .iter()
+        .map(|f| serde_json::json!({"pay_index": f.pay_index, "name": f.name}));
+    assert_eq!(
+        told,
+        serde_json::json!({
+            "fn": register,
+            "tax_groups_switched_on": named_groups.collect::<Vec<_>>(),
+            "payment_forms_switched_on": named_forms.collect::<Vec<_>>(),
+            "failed": null,
+        })
+    );
+}
+
 /// A default tax group a person removed stays removed when a second cashier is added — inside the
 /// open shift above all, where the setters refuse any change of an existing group.
 #[tokio::test]
-#[ignore = "adding a cashier switches a removed default tax group on again, inside the open shift, unaudited: dupmap3 W3"]
 async fn a_second_cashier_does_not_bring_back_a_removed_tax_group() {
     let s = console_stand::stand_with(false).await;
     assert_eq!(page(&s, "podatky/11/vydalyty").await, 200);
@@ -591,7 +696,6 @@ async fn a_second_cashier_does_not_bring_back_a_removed_tax_group() {
 /// removed (forms 1–4 are fixed on a register that has one), so the requests of this test go to
 /// the ingress core with no listener in the config.
 #[tokio::test]
-#[ignore = "adding a cashier switches a removed default payment form on again, unaudited (a register without a REST listener): dupmap3 W3"]
 async fn a_second_cashier_does_not_bring_back_a_removed_payment_form() {
     // With a listener the default forms cannot be removed at all.
     let served = console_stand::stand_with(false).await;

@@ -3098,11 +3098,11 @@ pub async fn add_operator_by(
             .map_err(|e| AdminError::Infrastructure(format!("audit append REGISTERED: {e}")))?;
 
             // W4-Z0 piece 7 + audit Round-1 fix (2026-05-27): per-FN
-            // config bootstrap as **best-effort**.  Idempotent
-            // (INSERT OR IGNORE for every row) so rotation /
-            // additional-cashier add-operator calls remain no-ops on
-            // the config tables.  Operator pre-customisations
-            // (set-tax-rate, set-outgress-profile=EVPZ_DPS) survive.
+            // config bootstrap as **best-effort**.  It only creates the
+            // rows the FN does not have at all, so a rotation / an
+            // additional cashier changes no existing row: what the
+            // operator customised (update-tax-rate,
+            // set-outgress-profile=EVPZ_DPS) or removed stays so.
             //
             // Pre-fix behaviour: bootstrap failure returned
             // Infrastructure error.  Operator saw "add-operator
