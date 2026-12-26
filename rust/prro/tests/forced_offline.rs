@@ -426,6 +426,15 @@ impl Rig {
         self.text("SELECT mode FROM node_state").await
     }
 
+    /// The newest document and its state, and the state of the shift.
+    async fn newest_and_shift(&self) -> String {
+        self.text(
+            "SELECT d.doc_type || ' ' || d.state || ', shift ' || s.state FROM fiscal_documents d \
+             JOIN shifts s ON s.shift_id = d.shift_id ORDER BY d.lnd DESC LIMIT 1",
+        )
+        .await
+    }
+
     async fn text(&self, sql: &str) -> String {
         sqlx::query_scalar(sql).fetch_one(self.db()).await.unwrap()
     }
@@ -817,12 +826,32 @@ impl OperatorKeyLoader for PausedLoader {
     }
 }
 
-/// The link is back while an offline sale is being signed (minted, not yet committed offline; the
-/// sale holds the register's write lease): the sale is issued offline whatever the probe does —
-/// passes the register by, or waits for the sale and moves the register then.
+/// The link is back while an offline sale is being signed: the sale is issued offline whatever the
+/// probe does — passes the register by, or waits for the sale and moves the register then.
 #[ignore = "the return probe moves OFFLINE to GOING_ONLINE under a sale in progress, which is then refused (dupmap2 M1)"]
 #[tokio::test]
 async fn the_return_probe_does_not_refuse_an_offline_sale_in_progress() {
+    let (rig, seen) = probed_while_signed("SELL", SELL_PAYLOAD).await;
+    assert_eq!(rig.newest_and_shift().await, OFFLINE_SALE, "{seen}");
+    rig.ledger_is_clean().await;
+}
+
+/// The same with the shift's Z: it is issued offline, and the shift waits for its delivery.
+#[ignore = "the return probe moves OFFLINE to GOING_ONLINE under a Z in progress: the Z is refused, its shift goes to manual reconciliation (dupmap2 M1)"]
+#[tokio::test]
+async fn the_return_probe_does_not_refuse_an_offline_z_in_progress() {
+    let (rig, seen) = probed_while_signed("Z_REPORT", "{}").await;
+    assert_eq!(rig.newest_and_shift().await, OFFLINE_Z, "{seen}");
+    rig.ledger_is_clean().await;
+}
+
+const OFFLINE_SALE: &str = "SELL OFFLINE_LOCAL_ACK, shift OPENED";
+const OFFLINE_Z: &str = "Z_REPORT OFFLINE_LOCAL_ACK, shift CLOSING_LOCAL_PENDING_DRAIN";
+
+/// A register selling offline; the probe looks at it while its next document `op` is being signed
+/// (minted, not yet committed offline; the request holds the register's write lease). The second
+/// value — what the request and the probe came to, in words.
+async fn probed_while_signed(op: &str, payload: &str) -> (Rig, String) {
     let mut rig = rig().await;
     rig.link.0.store(false, Ordering::SeqCst);
     rig.sell_offline().await; // the session's BEGIN and a first sale
@@ -841,14 +870,13 @@ async fn the_return_probe_does_not_refuse_an_offline_sale_in_progress() {
         InlineWritePath::new_with_clock(rig.app.clone(), Arc::new(registry), rig.wall.clone())
             .with_reachability(rig.link.clone());
 
-    const NEWEST_SALE: &str =
-        "SELECT state FROM fiscal_documents WHERE doc_type = 'SELL' ORDER BY lnd DESC LIMIT 1";
     gate.armed.store(true, Ordering::SeqCst);
-    let (sale, looked) = tokio::join!(rig.request("SELL", SELL_PAYLOAD), async {
+    let (request, looked) = tokio::join!(rig.request(op, payload), async {
         tokio::time::timeout(Duration::from_secs(20), gate.asked.notified())
             .await
             .expect("a signature is asked for");
-        assert_eq!(rig.text(NEWEST_SALE).await, "PREPARED", "fixture");
+        let resting = rig.newest_and_shift().await;
+        assert!(resting.starts_with(&format!("{op} PREPARED")), "{resting}");
         let fn_sign = CheckSignBlob(vec![0xAB, 0xCD]);
         let mut look = Box::pin(offline_hold::probe_unless_held(
             rig.db(),
@@ -860,7 +888,7 @@ async fn the_return_probe_does_not_refuse_an_offline_sale_in_progress() {
             FN,
             &fn_sign,
         ));
-        // A probe that waits for the sale is not waited for: the sale goes on.
+        // A probe that waits for the document is not waited for: the document goes on.
         let early = tokio::time::timeout(Duration::from_secs(3), &mut look).await;
         gate.release.notify_one();
         match early {
@@ -868,14 +896,9 @@ async fn the_return_probe_does_not_refuse_an_offline_sale_in_progress() {
             Err(_) => look.await.unwrap(),
         }
     });
-    assert_eq!(
-        sale.as_ref().ok(),
-        Some(&DocState::OfflineLocalAck),
-        "the sale: {sale:?}; its document: {}; the probe: {looked:?}; the register: {}",
-        rig.text(NEWEST_SALE).await,
-        rig.mode().await
-    );
-    rig.ledger_is_clean().await;
+    let mode = rig.mode().await;
+    let seen = format!("the request: {request:?}; the probe: {looked:?}; the register: {mode}");
+    (rig, seen)
 }
 
 // ── the collector's wishes ───────────────────────────────────────────────────────────────────
