@@ -204,3 +204,118 @@ async fn a_text_that_cannot_be_a_code_is_refused() {
     }
     assert_eq!(counts().await, before, "nothing recorded");
 }
+
+// ── the other texts of a receipt ────────────────────────────────────────────
+
+/// What a sale came to.
+#[derive(Debug)]
+struct Outcome {
+    status: u16,
+    /// The error's code, or `-`.
+    #[allow(dead_code)] // told in the failure's text
+    code: String,
+    message: String,
+    /// `(state, lnd)` of every document the sale minted.
+    minted: Vec<(String, i64)>,
+    /// Local numbers it consumed.
+    numbers: i64,
+    /// The signed XML carries a raw control character.
+    #[allow(dead_code)] // told in the failure's text
+    control_character_signed: bool,
+    #[allow(dead_code)] // told in the failure's text
+    node_mode: String,
+}
+
+impl Outcome {
+    /// Refused in plain words, naming `text`'s owner, before anything was minted.
+    fn is_a_clean_refusal(&self, named: &str) -> bool {
+        (400..500).contains(&self.status)
+            && self.message.contains(named)
+            && self.minted.is_empty()
+            && self.numbers == 0
+    }
+}
+
+async fn ring(s: &Stand, r: &Router, cmd: &Value) -> Outcome {
+    let next = "SELECT next_lnd FROM node_state WHERE fiscal_number = ?";
+    let first = count(s.db(), next).await;
+    let (status, v) = post(r, cmd).await;
+    let minted: Vec<(String, i64, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT d.state, d.lnd, f.content FROM fiscal_documents d \
+         LEFT JOIN document_files f ON f.document_id = d.document_id AND f.kind = 'PAYLOAD_XML' \
+         WHERE d.fiscal_number = ? AND d.lnd >= ? ORDER BY d.lnd",
+    )
+    .bind(FN)
+    .bind(first)
+    .fetch_all(s.db())
+    .await
+    .unwrap();
+    let node_mode = sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")
+        .bind(FN)
+        .fetch_one(s.db())
+        .await
+        .unwrap();
+    Outcome {
+        status: status.as_u16(),
+        code: v["error_code"].as_str().unwrap_or("-").to_string(),
+        message: v["error_message"].as_str().unwrap_or_default().to_string(),
+        control_character_signed: minted
+            .iter()
+            .any(|(.., xml)| xml.as_ref().is_some_and(|x| x.contains(&0x07))),
+        minted: minted.into_iter().map(|(st, lnd, _)| (st, lnd)).collect(),
+        numbers: count(s.db(), next).await - first,
+        node_mode,
+    }
+}
+
+/// The sale of [`sale`] with its good named `name`.
+fn sale_of(idem: &str, name: &str) -> Value {
+    let mut cmd = sale(idem, json!(1));
+    cmd["payload"]["goods"][0]["name"] = json!(name);
+    cmd
+}
+
+/// Operator decision 2026-12-16: a character outside windows-1251 is refused with a plain text —
+/// at the ingress, before a document is minted, like in the product code.
+#[tokio::test]
+#[ignore = "an item name outside windows-1251 is found only at signing, 500 SIGN_INTERNAL with a document minted: dupmap3 X1"]
+async fn a_name_with_a_character_outside_windows_1251_is_refused_before_anything_is_minted() {
+    let (s, r) = opened().await;
+    let told = ring(&s, &r, &sale_of("x", "Кава 🍺")).await;
+    assert!(told.is_a_clean_refusal("Кава"), "{told:?}");
+}
+
+/// A control character breaks the document's XML: refused the same way.
+#[tokio::test]
+#[ignore = "an item name's control character is taken and signed raw into the document's XML: dupmap3 X1"]
+async fn a_name_with_a_control_character_is_refused_before_anything_is_minted() {
+    let (s, r) = opened().await;
+    let told = ring(&s, &r, &sale_of("x", "Кава\u{7}")).await;
+    assert!(told.is_a_clean_refusal("Кава"), "{told:?}");
+}
+
+/// A payment form's name goes into every receipt paid with it: the setter refuses a name no
+/// receipt can carry — or, failing that, the receipt is refused before anything is minted.
+#[tokio::test]
+#[ignore = "the setter takes a payment form's name outside windows-1251 or with a control character: dupmap3 X1"]
+async fn a_payment_form_no_receipt_can_name_is_refused_by_the_setter() {
+    let (s, r) = opened().await;
+    let (cookie, csrf) = sign_in(&s.router).await;
+    let mut told = Vec::new();
+    for (index, name) in [(5, "Картка 💳"), (6, "Картка\u{7}")] {
+        let number = index.to_string();
+        let form: [(&str, &str); 3] = [("csrf", &csrf), ("pay_index", &number), ("name", name)];
+        let path = format!("/kasa/{FN}/nalashtuvannia/oplaty");
+        let page = admin_ui_common::post(&path, Some(&cookie), &form);
+        let setter = admin_ui_common::send(&s.router, page).await.status.as_u16();
+        let mut cmd = sale(&format!("p{index}"), json!(1));
+        cmd["payload"]["payments"] =
+            json!([{"type": "FORM", "form_index": index, "amount_kopecks": 5000}]);
+        let paid = ring(&s, &r, &cmd).await;
+        let correct = setter == 400 || paid.is_a_clean_refusal("Картка");
+        if !correct {
+            told.push(format!("{name:?}: the setter {setter}, the sale {paid:?}"));
+        }
+    }
+    assert!(told.is_empty(), "{told:#?}");
+}

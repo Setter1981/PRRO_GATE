@@ -4,6 +4,13 @@
 //! `remove-tax-group`) and the admin page refuse alike. A refusal changes nothing and audits
 //! nothing; adding a NEW group stays allowed.
 
+mod admin_ui_common;
+mod common;
+mod console_stand;
+
+use axum::body::Body;
+use axum::http::Request;
+use console_stand::Stand;
 use prro::admin_w4_z0::{self as cli, CfgAdminError};
 use prro::db::models::enums::FiscalMode;
 use prro::db::models::ids::ShiftId;
@@ -157,6 +164,220 @@ async fn a_new_tax_group_can_be_added_during_an_open_shift() {
     assert_eq!(
         cli::list_tax_groups(&pools.secure, FN).await.unwrap().len(),
         2
+    );
+}
+
+// ── what no document can carry ──────────────────────────────────────────────
+
+/// `(what, VAT %, levy %, algorithm)` — the tax snapshot (`TaxResolutionSnapshot::try_from_live`)
+/// refuses a negative rate and one of three decimals, the tax arithmetic (`calc_tax`) the
+/// algorithm 3.
+const UNUSABLE: [(&str, f64, f64, i64); 3] = [
+    ("a negative rate", -5.0, 0.0, 0),
+    ("a rate of three decimals", 7.125, 0.0, 0),
+    ("algorithm 3", 20.0, 5.0, 3),
+];
+
+/// Every entrance refuses each of them: `prro admin add-tax-group` / `update-tax-rate` (their
+/// `run_*` functions, over the config file) and the settings page's two forms.
+#[tokio::test]
+#[ignore = "the setters take a negative rate, a rate of three decimals and the algorithm 3: dupmap3 W1"]
+async fn a_rate_or_an_algorithm_no_document_can_carry_is_refused_by_every_setter() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("prro.toml");
+    std::fs::write(&config, console_stand::config_toml(dir.path())).unwrap();
+    let main = open_pool(&dir.path().join("main.db")).await.unwrap();
+    let secure = open_secure_pool(&dir.path().join("secure.db"))
+        .await
+        .unwrap();
+    let new = cli::AddFnArgs {
+        fiscal_number: console_stand::FN.into(),
+        tax_number: "12345678".into(),
+        fiscal_mode: "test".into(),
+        vat_payer_inn: None,
+        org_name: None,
+        point_name: None,
+        org_address: None,
+        no_offline: false,
+        national_check: false,
+        tsp: false,
+        min_offline_codes: 0,
+        max_offline_codes: 0,
+    }
+    .into_new_fn_config()
+    .unwrap();
+    cli::add_fn(&main, &secure, &new).await.unwrap();
+    main.close().await;
+    secure.close().await;
+
+    let s = console_stand::stand_with(false).await;
+    let (cookie, csrf) = console_stand::sign_in(&s.router).await;
+    let page = format!("/kasa/{}/nalashtuvannia/podatky", console_stand::FN);
+
+    let mut accepted = Vec::new();
+    for (i, (what, txpr, dtpr, txal)) in UNUSABLE.into_iter().enumerate() {
+        let (number, letter) = (12 + i as i64, ["Л", "М", "Н"][i]);
+        let register = console_stand::FN.to_string();
+        let added = cli::run_add_tax_group(
+            &config,
+            register.clone(),
+            number,
+            letter.into(),
+            dtpr,
+            txpr,
+            txal,
+        );
+        if added.await.is_ok() {
+            accepted.push(format!("add-tax-group: {what}"));
+        }
+        let changed =
+            cli::run_update_tax_rate(&config, register, 8, Some(dtpr), Some(txpr), Some(txal));
+        if changed.await.is_ok() {
+            accepted.push(format!("update-tax-rate: {what}"));
+        }
+        let (number, txpr, dtpr, txal) = (
+            number.to_string(),
+            txpr.to_string(),
+            dtpr.to_string(),
+            txal.to_string(),
+        );
+        for (form, path) in [("add", page.clone()), ("change", format!("{page}/8"))] {
+            let fields: [(&str, &str); 6] = [
+                ("csrf", csrf.as_str()),
+                ("tx_num", &number),
+                ("letter", letter),
+                ("txpr", &txpr),
+                ("dtpr", &dtpr),
+                ("txal", &txal),
+            ];
+            let request = admin_ui_common::post(&path, Some(&cookie), &fields);
+            if admin_ui_common::send(&s.router, request).await.status == 200 {
+                accepted.push(format!("the page's {form} form: {what}"));
+            }
+        }
+    }
+    let count = accepted.len();
+    assert_eq!(count, 0, "of 12 accepted: {}", accepted.join("; "));
+}
+
+/// `(status, error code)` of a request of the stand's register.
+async fn ask(s: &Stand, kind: &str, idem: &str, group: i64) -> (u16, String) {
+    use prro::db::models::enums::Protocol;
+    use prro::runtime::ingress::server::{router, IngressState};
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    let r = router(IngressState {
+        main_pool: s.db().clone(),
+        secure_pool: s.app.db_secure().clone(),
+        listener_fn: console_stand::FN.to_string(),
+        driver_id: prro::db::models::ids::DriverId::new(console_stand::DRIVER).unwrap(),
+        protocol: Protocol::Rest,
+        write_path: s.write_path.clone(),
+        key_valid_to: None,
+        registry: None,
+    });
+    let payload = match kind {
+        "SELL" => json!({
+            "direction": "SALE",
+            "goods": [{"name": "Хліб", "quantity_milli": 1000, "price_kopecks": 5000,
+                       "tax_group_1": group, "tax_group_2": 0, "article_code": 7,
+                       "uktzed": "2203001000"}],
+            "payments": [{"type": "CASH", "amount_kopecks": 5000}],
+            "totals": {"sale_kopecks": 5000, "return_kopecks": 0},
+        }),
+        _ => json!({"direction": "SALE", "totals": {"sale_kopecks": 0, "return_kopecks": 0}}),
+    };
+    let cmd = json!({
+        "schema_version": "1.0",
+        "fiscal_number": console_stand::FN,
+        "command_type": kind,
+        "idempotency_key": idem,
+        "cashier_id": console_stand::OPENER,
+        "department": null,
+        "return_check_number": null,
+        "payload": payload,
+    });
+    let request = Request::post("/v1/ingress/webcheck")
+        .header("content-type", "application/json")
+        .body(Body::from(cmd.to_string()))
+        .unwrap();
+    let answer = r.oneshot(request).await.unwrap();
+    let status = answer.status().as_u16();
+    let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&bytes).expect("a JSON answer");
+    let code = v["error_code"].as_str().unwrap_or("-");
+    (status, code.to_string())
+}
+
+/// A tax group no receipt uses, added inside the open shift (allowed), never stops the register:
+/// whatever the setter said to it, the next sale in ANOTHER group and the shift's Z are issued.
+#[tokio::test]
+#[ignore = "one unusable rate in an unused group answers every sale and the Z 500 ACQUIRE_INTERNAL, and the open shift forbids correcting it: dupmap3 W1"]
+async fn a_group_no_receipt_uses_stops_neither_the_next_sale_nor_the_z() {
+    let mut stopped = Vec::new();
+    let mut told = Vec::new();
+    for (what, txpr, dtpr, txal) in UNUSABLE {
+        let s = console_stand::stand_with(false).await;
+        let fine = (200, "-".to_string());
+        assert_eq!(ask(&s, "SHIFT_OPEN", "open", 0).await, fine);
+        assert_eq!(ask(&s, "SELL", "before", 1).await, fine);
+        let args = cli::AddTaxGroupArgs {
+            fn_id: console_stand::FN.into(),
+            tx_num: 12,
+            letter: "Л".into(),
+            dtpr,
+            txpr,
+            txal,
+        };
+        let setter = cli::add_tax_group(s.db(), s.app.db_secure(), args).await;
+
+        let sale = ask(&s, "SELL", "after", 1).await;
+        let z = ask(&s, "Z_REPORT", "z", 0).await;
+        if sale != fine || z != fine {
+            stopped.push(what);
+        }
+        // Can a person get out of it, the shift still open?
+        let (main, secure, register) = (s.db(), s.app.db_secure(), console_stand::FN);
+        let zero = Some(0.0);
+        let corrected = cli::update_tax_rate(main, secure, register, 12, zero, zero, Some(0)).await;
+        let removed = cli::remove_tax_group(main, secure, register, 12).await;
+        told.push(format!(
+            "{what}: the setter {setter:?}; the next sale {sale:?}; the Z {z:?}; shift {}; then \
+             update-tax-rate {corrected:?}, remove-tax-group {removed:?}",
+            console_stand::shift_state(s.db()).await
+        ));
+    }
+    assert!(stopped.is_empty(), "stopped by {stopped:?}: {told:#?}");
+}
+
+/// The algorithm the table takes and the arithmetic does not, in the group a receipt DOES use:
+/// the setter refuses it, or the receipt is issued.
+#[tokio::test]
+#[ignore = "the setter takes the algorithm 3, a sale in that group is minted and aborted, 500 SIGN_INTERNAL: dupmap3 W1"]
+async fn an_algorithm_the_setter_takes_is_one_a_receipt_can_be_issued_with() {
+    let s = console_stand::stand_with(false).await;
+    let args = cli::AddTaxGroupArgs {
+        fn_id: console_stand::FN.into(),
+        tx_num: 12,
+        letter: "Л".into(),
+        dtpr: 7.5,
+        txpr: 20.0,
+        txal: 3,
+    };
+    let setter = cli::add_tax_group(s.db(), s.app.db_secure(), args).await;
+    ask(&s, "SHIFT_OPEN", "open", 0).await;
+    let sale = ask(&s, "SELL", "sale", 12).await;
+    let minted: Vec<String> =
+        sqlx::query_scalar("SELECT state FROM fiscal_documents WHERE doc_type = 'SELL'")
+            .fetch_all(s.db())
+            .await
+            .unwrap();
+    assert!(
+        setter.is_err() || sale.0 == 200,
+        "the setter {setter:?}, the sale {sale:?}, minted {minted:?}"
     );
 }
 

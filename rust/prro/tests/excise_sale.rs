@@ -28,7 +28,9 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use console_stand::*;
-use prro::admin_w4_z0::{run_set_excise_sale, set_excise_sale_by, CfgAdminError};
+use prro::admin_w4_z0::{
+    add_driver_mapping, run_set_excise_sale, set_excise_sale_by, CfgAdminError,
+};
 use prro::db::models::enums::Protocol;
 use prro::db::models::ids::DriverId;
 use prro::db::repositories::excise_sale_settings;
@@ -439,6 +441,88 @@ async fn switched_off_again_a_new_sale_is_refused_but_the_retry_of_an_accepted_o
     assert_eq!(ledger(&s).await, before, "nothing new minted");
     assert_eq!(sales(&s).await, 1);
     assert_clean(&s).await;
+}
+
+// ── a listener whose cash program numbers its groups its own way ────────────
+
+/// The listener's cash program calls the register's group `group` `number`.
+async fn map(s: &Stand, number: i64, group: i64) {
+    add_driver_mapping(s.db(), s.app.db_secure(), DRIVER, number, group, None)
+        .await
+        .expect("the mapping");
+}
+
+/// The `<TX…>` tags of the signed XML of the document an answer names.
+async fn signed_tax_tags(s: &Stand, answer: &Value) -> Vec<String> {
+    let Some(id) = answer["document_id"].as_str() else {
+        return Vec::new();
+    };
+    let bytes: Vec<u8> = sqlx::query_scalar(
+        "SELECT content FROM document_files WHERE lower(hex(document_id)) = ? \
+         AND kind = 'PAYLOAD_XML'",
+    )
+    .bind(id)
+    .fetch_one(s.db())
+    .await
+    .expect("the document's XML");
+    let xml = prro::xml::cp1251::decode(&bytes).expect("cp1251 text");
+    xml.split('<')
+        .filter(|tag| tag.starts_with("TX"))
+        .map(|tag| tag.split('>').next().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// A sale of one line the cash program puts in its group `number`, on a register NOT allowed to
+/// sell excisable goods whose listener maps `number` to `group`: `(status, error code)`, and what
+/// the signed sale and the shift's signed Z say of the line's tax.
+async fn mapped_sale(number: u8, group: i64) -> ((u16, String), String) {
+    let s = stand_with(false).await;
+    let r = ingress(&s);
+    open_shift(&r).await;
+    map(&s, i64::from(number), group).await;
+    let (status, v) = post_raw(&r, &sale("sale-1", vec![line("Товар", number, 0, None)])).await;
+    let (z_status, z) = post_raw(&r, &command("Z_REPORT", "z-1", totals_only())).await;
+    let signed = format!(
+        "the sale's tax: {:?}; the Z ({z_status}): {:?}; the sale's answer: {v}",
+        signed_tax_tags(&s, &v).await,
+        signed_tax_tags(&s, &z).await,
+    );
+    let code = v["error_code"].as_str().unwrap_or("-").to_string();
+    ((status.as_u16(), code), signed)
+}
+
+/// The program's 1 is the register's `ГБ` (5): the line is signed and counted in an excise group,
+/// so on a register not allowed to sell excisable goods the sale is refused.
+#[tokio::test]
+#[ignore = "the excise guard reads the raw number, not the mapped group: an excisable sale without permission is issued: dupmap3 H1"]
+async fn a_number_mapped_to_an_excise_group_is_judged_as_that_group() {
+    let (answer, signed) = mapped_sale(1, 5).await;
+    assert_eq!(answer, (422, "EXCISE_SALE_NOT_ALLOWED".into()), "{signed}");
+}
+
+/// The program's 5 is the register's ordinary `А` (1): nothing excisable is sold, so the sale is
+/// issued without a permission and without a code.
+#[tokio::test]
+#[ignore = "the excise guard reads the raw number, not the mapped group: an ordinary sale is refused: dupmap3 H1"]
+async fn a_number_mapped_from_an_excise_number_to_an_ordinary_group_is_not_refused() {
+    let (answer, signed) = mapped_sale(5, 1).await;
+    assert_eq!(answer, (200, "-".into()), "{signed}");
+}
+
+/// The program's 1 is the register's forbidden `ДБ` (7): refused.
+#[tokio::test]
+#[ignore = "the forbidden-letter guard reads the raw number, not the mapped group: a sale in the forbidden group is issued: dupmap3 H1"]
+async fn a_number_mapped_to_the_forbidden_group_is_refused() {
+    let (answer, signed) = mapped_sale(1, 7).await;
+    assert_eq!(answer, (422, "TAX_GROUP_NOT_ALLOWED".into()), "{signed}");
+}
+
+/// The program's 7 is the register's ordinary `А` (1): issued.
+#[tokio::test]
+#[ignore = "the forbidden-letter guard reads the raw number, not the mapped group: an ordinary sale is refused: dupmap3 H1"]
+async fn a_number_mapped_from_the_forbidden_number_to_an_ordinary_group_is_not_refused() {
+    let (answer, signed) = mapped_sale(7, 1).await;
+    assert_eq!(answer, (200, "-".into()), "{signed}");
 }
 
 // ── the cash console ────────────────────────────────────────────────────────

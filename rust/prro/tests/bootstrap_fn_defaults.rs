@@ -9,6 +9,12 @@
 //! rows (operator-customized via admin CLI) are NOT overwritten —
 //! INSERT OR IGNORE pattern at the SQL layer.
 
+mod admin_ui_common;
+mod admin_ui_write_common;
+mod common;
+mod console_stand;
+
+use console_stand::Stand;
 use prro::db::open_secure_pool;
 use prro::db::repositories::fn_outgress_profile::OutgressProfile;
 use prro::db::repositories::{
@@ -442,4 +448,179 @@ async fn add_operator_invokes_bootstrap_on_first_fn_registration() {
         .unwrap()
         .expect("flag seeded");
     assert_eq!(flag, "0");
+}
+
+// ── a second cashier, on a register a person has set up ─────────────────────
+
+/// A form of the settings page of the stand's register; its answer's status.
+async fn page(s: &Stand, form: &str) -> u16 {
+    let (cookie, csrf) = console_stand::sign_in(&s.router).await;
+    let path = format!("/kasa/{}/nalashtuvannia/{form}", console_stand::FN);
+    let request = admin_ui_common::post(&path, Some(&cookie), &[("csrf", &csrf)]);
+    let answer = admin_ui_common::send(&s.router, request).await;
+    answer.status.as_u16()
+}
+
+/// Adds a second cashier with their key through THE one implementation of
+/// `prro admin add-operator` and of the page's "Додати касира".
+async fn add_a_second_cashier(s: &Stand) {
+    use admin_ui_write_common::{cashier_jks, while_valid, NoNetwork};
+    let key = s.dir.path().join("second.jks");
+    std::fs::write(&key, cashier_jks("Kv1t-Pass-90417")).unwrap();
+    prro::admin::register_operator(
+        s.db(),
+        s.app.db_secure(),
+        &NoNetwork,
+        &prro::runtime::key_loader::JksOperatorKeyLoader,
+        prro::admin::AddOperatorInput {
+            operator_id: "3456789012".into(),
+            name: "Ірина Касирка".into(),
+            key_path: key.display().to_string(),
+            fiscal_number: console_stand::FN.into(),
+            password: b"Kv1t-Pass-90417".to_vec().into(),
+        },
+        while_valid(),
+        Some("admin_ui"),
+    )
+    .await
+    .expect("the second cashier");
+}
+
+/// `status error-code` of a request of the stand's register: a sale in tax group `group` paid by
+/// `pay`, or a document without goods.
+async fn ask(s: &Stand, kind: &str, idem: &str, group: i64, pay: &str) -> String {
+    use axum::body::Body;
+    use prro::db::models::enums::Protocol;
+    use prro::runtime::ingress::server::{router, IngressState};
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    let r = router(IngressState {
+        main_pool: s.db().clone(),
+        secure_pool: s.app.db_secure().clone(),
+        listener_fn: console_stand::FN.to_string(),
+        driver_id: prro::db::models::ids::DriverId::new(console_stand::DRIVER).unwrap(),
+        protocol: Protocol::Rest,
+        write_path: s.write_path.clone(),
+        key_valid_to: None,
+        registry: None,
+    });
+    let payload = match kind {
+        "SELL" => json!({
+            "direction": "SALE",
+            "goods": [{"name": "Хліб", "quantity_milli": 1000, "price_kopecks": 5000,
+                       "tax_group_1": group, "tax_group_2": 0, "article_code": 7}],
+            "payments": [{"type": pay, "amount_kopecks": 5000}],
+            "totals": {"sale_kopecks": 5000, "return_kopecks": 0},
+        }),
+        _ => json!({"direction": "SALE", "totals": {"sale_kopecks": 0, "return_kopecks": 0}}),
+    };
+    let cmd = json!({
+        "schema_version": "1.0",
+        "fiscal_number": console_stand::FN,
+        "command_type": kind,
+        "idempotency_key": idem,
+        "cashier_id": console_stand::OPENER,
+        "department": null,
+        "return_check_number": null,
+        "payload": payload,
+    });
+    let request = axum::http::Request::post("/v1/ingress/webcheck")
+        .header("content-type", "application/json")
+        .body(Body::from(cmd.to_string()))
+        .unwrap();
+    let answer = r.oneshot(request).await.unwrap();
+    let status = answer.status().as_u16();
+    let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&bytes).expect("a JSON answer");
+    format!("{status} {}", v["error_code"].as_str().unwrap_or("-"))
+}
+
+/// The numbers of the register's active tax groups and payment forms.
+async fn in_force(s: &Stand) -> (Vec<i64>, Vec<i64>) {
+    let (secure, register) = (s.app.db_secure(), console_stand::FN);
+    let groups = tax_groups::list_active_for_fn(secure, register).await;
+    let forms = payment_methods::list_active_for_fn(secure, register).await;
+    (
+        groups.unwrap().iter().map(|g| g.tx_num).collect(),
+        forms.unwrap().iter().map(|p| p.pay_index).collect(),
+    )
+}
+
+/// The events of the audit rows written after `rows` ones.
+async fn audited_after(s: &Stand, rows: usize) -> Vec<String> {
+    admin_ui_write_common::audit_after(s.db(), rows)
+        .await
+        .into_iter()
+        .map(|row| row.2)
+        .collect()
+}
+
+/// A default tax group a person removed stays removed when a second cashier is added — inside the
+/// open shift above all, where the setters refuse any change of an existing group.
+#[tokio::test]
+#[ignore = "adding a cashier switches a removed default tax group on again, inside the open shift, unaudited: dupmap3 W3"]
+async fn a_second_cashier_does_not_bring_back_a_removed_tax_group() {
+    let s = console_stand::stand_with(false).await;
+    assert_eq!(page(&s, "podatky/11/vydalyty").await, 200);
+    assert_eq!(ask(&s, "SHIFT_OPEN", "open", 0, "").await, "200 -");
+    let before = in_force(&s).await;
+    assert!(!before.0.contains(&11), "{before:?}");
+    let sale_before = ask(&s, "SELL", "removed-1", 11, "CASH").await;
+
+    let rows = admin_ui_write_common::audit_rows(s.db()).await.len();
+    add_a_second_cashier(&s).await;
+    let after = in_force(&s).await;
+    let audited = audited_after(&s, rows).await;
+
+    let sales = [
+        ask(&s, "SELL", "ordinary", 1, "CASH").await,
+        ask(&s, "SELL", "removed-2", 11, "CASH").await,
+    ];
+    let z = ask(&s, "Z_REPORT", "z", 0, "").await;
+    assert_eq!(
+        after, before,
+        "audited: {audited:?}; a sale in group 11 before: {sale_before}; after, in 1 and in 11: \
+         {sales:?}; the Z: {z}"
+    );
+}
+
+/// The same of a default payment form. Only a register WITHOUT a REST listener can have one
+/// removed (forms 1–4 are fixed on a register that has one), so the requests of this test go to
+/// the ingress core with no listener in the config.
+#[tokio::test]
+#[ignore = "adding a cashier switches a removed default payment form on again, unaudited (a register without a REST listener): dupmap3 W3"]
+async fn a_second_cashier_does_not_bring_back_a_removed_payment_form() {
+    // With a listener the default forms cannot be removed at all.
+    let served = console_stand::stand_with(false).await;
+    for form in 1..=4 {
+        let path = format!("oplaty/{form}/vydalyty");
+        assert_eq!(page(&served, &path).await, 400, "form {form}");
+    }
+
+    let s = console_stand::stand_from(false, |dir| {
+        let text = console_stand::config_toml(dir);
+        text.split("[[listeners]]").next().unwrap().to_string()
+    })
+    .await;
+    assert_eq!(page(&s, "oplaty/4/vydalyty").await, 200);
+    assert_eq!(ask(&s, "SHIFT_OPEN", "open", 0, "").await, "200 -");
+    let before = in_force(&s).await;
+    assert!(!before.1.contains(&4), "{before:?}");
+    let sale_before = ask(&s, "SELL", "removed-1", 1, "CASHLESS_3").await;
+
+    let rows = admin_ui_write_common::audit_rows(s.db()).await.len();
+    add_a_second_cashier(&s).await;
+    let after = in_force(&s).await;
+    let audited = audited_after(&s, rows).await;
+
+    let sale = ask(&s, "SELL", "removed-2", 1, "CASHLESS_3").await;
+    let z = ask(&s, "Z_REPORT", "z", 0, "").await;
+    assert_eq!(
+        after, before,
+        "audited: {audited:?}; a sale paid by form 4 before: {sale_before}, after: {sale}; the \
+         Z: {z}"
+    );
 }

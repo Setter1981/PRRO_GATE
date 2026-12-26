@@ -43,7 +43,7 @@ use prro::transports::dps::channel::DpsChannel;
 use prro::transports::dps::dto::{
     CheckAck, CheckEnvelope, CheckSignBlob, OfflineCodesResponse, RroInfo, StatusSnapshot,
 };
-use prro::transports::dps::error::DpsError;
+use prro::transports::dps::error::{AuthorizationKind, DpsError};
 use prro::transports::dps::raw_reply::RawSendObservation;
 use serde_json::Value;
 use sqlx::SqlitePool;
@@ -69,6 +69,12 @@ enum Fate {
     Granted,
     /// Refused with this code.
     Refused(i32),
+    /// Refused with a code the channel's decoder reads as an authorization failure
+    /// (`transports/dps/dto.rs`, `try_decode_check_response`: `-1`, `-13`, `-14`).
+    NotAuthorized(i32),
+    /// The connection could not be opened: nothing of the request left. The error is the one the
+    /// gRPC channel makes of a refused connection.
+    NeverLeft,
 }
 
 /// The gateway's tax service, with the code request answered by `fate`.
@@ -101,6 +107,10 @@ impl DpsChannel for CodesCall {
         &self,
         envelope: CheckEnvelope,
     ) -> Result<OfflineCodesResponse, DpsError> {
+        if matches!(self.fate, Fate::NeverLeft) {
+            let (answer, _) = prro::transports::dps::grpc::scripted_connect_failure_observation();
+            return Err(answer.expect_err("no connection"));
+        }
         let signed = envelope.check_sign.clone();
         let hash = hex_of(&content_hash(&signed));
         self.left.lock().unwrap().push(hash.clone());
@@ -133,6 +143,15 @@ impl DpsChannel for CodesCall {
                 code,
                 message: "stub: refused".into(),
             }),
+            Fate::NotAuthorized(code) => Err(DpsError::Authorization {
+                code,
+                kind: match code {
+                    -1 => AuthorizationKind::DocumentReject,
+                    _ => AuthorizationKind::FiscalNumberNotRegistered,
+                },
+                message: "stub: refused".into(),
+            }),
+            Fate::NeverLeft => unreachable!("answered above"),
         }
     }
     async fn send_chk(&self, envelope: CheckEnvelope) -> Result<CheckAck, DpsError> {
@@ -585,6 +604,78 @@ async fn an_answered_request_leaves_nothing_for_the_next_start() {
         issue_online(&g, CASHIER_A, "SELL", "after", CASH_SALE).await;
         assert_clean(pool).await;
     }
+}
+
+/// What a request with `fate` leaves behind, asked by the manual command and by the automatic tick:
+/// `(who, "no answer" rows, the register marked, questions the next online sale asked over an
+/// ordinary sale's)`, and the journal's story of each.
+async fn left_behind_by(fate: Fate) -> (Vec<(By, usize, bool, usize)>, Vec<String>) {
+    let mut left = Vec::new();
+    let mut stories = Vec::new();
+    for by in [By::Command, By::Tick] {
+        let g = selling().await;
+        let pool = g.app.db();
+        let asked = g.tax.last_chks();
+        issue_online(&g, CASHIER_A, "SELL", "ordinary", CASH_SALE).await;
+        let ordinary = g.tax.last_chks() - asked;
+
+        let call = CodesCall::new(&g, fate);
+        // No connection: no question can be asked either, until the link is back.
+        g.tax.last_chk_down(matches!(fate, Fate::NeverLeft));
+        let answer = match by {
+            By::Command => format!("{:?}", command(&g.app, &call).await),
+            By::Tick => {
+                service_tick(&g.app, &call).await;
+                "the tick answers nobody".to_string()
+            }
+        };
+        g.tax.last_chk_down(false);
+        let events: Vec<String> = story(pool)
+            .await
+            .into_iter()
+            .map(|(event, _)| event)
+            .collect();
+        let lost = rows(pool, AMBIGUOUS).await;
+        let marked = marked(&g);
+
+        let asked = g.tax.last_chks();
+        issue_online(&g, CASHIER_A, "SELL", "after", CASH_SALE).await;
+        let more = g.tax.last_chks() - asked - ordinary;
+        left.push((by, lost.len(), marked, more));
+        stories.push(format!("{by:?}: {answer}; {events:?}; {lost:?}"));
+        assert_clean(pool).await;
+    }
+    (left, stories)
+}
+
+/// Nothing is left unsettled by a request the tax service surely did not take.
+const NOTHING_UNSETTLED: [(By, usize, bool, usize); 2] =
+    [(By::Command, 0, false, 0), (By::Tick, 0, false, 0)];
+
+/// The connection never opened: the request was not sent, so there is no answer to wait for — no
+/// "no answer" row, no mark, and the next sale asks nothing about it. (Who gets here with the link
+/// down: the maintenance page's button, which asks over the service's channel and tries nothing
+/// first. `prro admin request-offline-codes` opens its own connection before the request and stops
+/// there; the service's tick tries the address first — `service_tick` gives it none — so for these
+/// two the link has to go down in between.)
+#[tokio::test]
+#[ignore = "a code request whose connection never opened is recorded as a lost answer and marks the register: dupmap3 R1"]
+async fn a_request_that_never_left_is_not_a_lost_answer() {
+    let (left, stories) = left_behind_by(Fate::NeverLeft).await;
+    assert_eq!(left, NOTHING_UNSETTLED, "{stories:#?}");
+}
+
+/// The tax service answered: a definite refusal, whatever its code.
+#[tokio::test]
+#[ignore = "a code request refused with -1 / -13 / -14 is recorded as a lost answer and marks the register: dupmap3 R1"]
+async fn a_request_refused_as_not_authorized_is_not_a_lost_answer() {
+    let mut told = Vec::new();
+    for code in [-1, -13, -14] {
+        let (left, _) = left_behind_by(Fate::NotAuthorized(code)).await;
+        told.push((code, left));
+    }
+    let correct = [-1, -13, -14].map(|code| (code, NOTHING_UNSETTLED.to_vec()));
+    assert_eq!(told, correct);
 }
 
 /// Signs nothing.
