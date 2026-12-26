@@ -872,9 +872,9 @@ impl DpsChannel for LinkChannel {
                 }
                 answer
             }
-            (Verdict::NeverLeft, _) => Err(DpsError::Transport(
-                "link: the connection could not be opened (nothing was sent)".into(),
-            )),
+            (Verdict::NeverLeft, _) => {
+                Err(prro::transports::dps::grpc::scripted_connect_failure_of_a_code_request())
+            }
             _ => Err(DpsError::Transport(
                 "link: no answer (the call started)".into(),
             )),

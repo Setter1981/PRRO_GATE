@@ -1289,7 +1289,7 @@ fn wire_decision_to_outcome_kind(decision: &WireDecision, wire_kind: &str) -> Ou
 fn extract_wire_forensics(err: &DpsError) -> (Option<i32>, &'static str, String) {
     use crate::transports::dps::error::AuthorizationKind;
     match err {
-        DpsError::Transport(msg) => (None, "Transport", msg.clone()),
+        DpsError::Transport(msg) | DpsError::NeverLeft(msg) => (None, "Transport", msg.clone()),
         // CS-3 Slice A′ (RA: forensic tuple is a COMPATIBILITY PROJECTION kept identical to `Transport`; the slice is not behaviour-neutral overall): `Unauthenticated` / `PermissionDenied` now
         // surface as `RemoteStatus` instead of `Transport`.  The persisted
         // `transport_trace.error_kind` / `outcome_kind` are CHECK-constrained, so we keep

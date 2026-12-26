@@ -238,7 +238,7 @@ pub fn may_clear(settings: &Settings, facts: &Facts) -> Option<Why> {
 pub enum Failure {
     /// Refused before the wire because of the register's state; nothing to note.
     Skipped,
-    /// Failed on this side before the wire.
+    /// Failed on this side before the wire, the connection that could not be opened included.
     Local,
     /// The tax service said no.
     Refused,
@@ -259,6 +259,7 @@ pub fn classify(error: &ReplenishError) -> Failure {
         ReplenishError::T112Build(_)
         | ReplenishError::Sign(_)
         | ReplenishError::IntentNotRecorded(_)
+        | ReplenishError::NotSent(_)
         | ReplenishError::NodeStateMissing
         | ReplenishError::Db(_) => Failure::Local,
         // "Your previous hash is not my tip": the request was not processed, but the two

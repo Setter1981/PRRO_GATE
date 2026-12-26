@@ -1906,12 +1906,11 @@ async fn codes_5_a_kill_at_the_question_before_a_document_is_a_critical_row() {
     );
 }
 
-/// CODES-5 by a second road (1024 cases of `harness_link_multi_fn` on ffa36242, seed c84a0de8): the
-/// codes request never LEFT — its connection could not be opened — and the gateway takes that for a
-/// lost answer as well (`offline_code_replenish`, `OFFLINE_CODES_REQUEST_AMBIGUOUS`), so the next
-/// online sale asks the question first, and the PC dies there.
+/// What was CODES-5's second road (1024 cases of `harness_link_multi_fn` on ffa36242, seed
+/// c84a0de8): the codes request never LEFT — its connection could not be opened. That is no lost
+/// answer (`OFFLINE_CODES_REQUEST_NOT_SENT`), so the next online sale asks no question first: the PC
+/// dies at the sale's own send, and no Critical row is written.
 #[tokio::test]
-#[ignore = "CODES-5 (bd PRRO_GATE-dc34), after a request that never left: a finding, not fixed"]
 async fn codes_5_a_kill_at_the_question_after_a_request_that_never_left_is_a_critical_row() {
     let (reaped, _, story) =
         a_kill_at_the_question_before_the_document(link::CodesFault::Refuse).await;
@@ -1936,7 +1935,8 @@ fn codes_5_is_admitted_once_and_its_replay_is_refused_by_name() {
     codes_5_through_the_lane(link::CodesFault::Drop { took: true });
 }
 
-/// The same by the second road: the codes request never left.
+/// The same story with a codes request that never left: there is no question to die at, the death is
+/// at the sale's own send, and nothing is admitted.
 #[test]
 fn codes_5_after_a_request_that_never_left_is_admitted_once_and_its_replay_is_refused_by_name() {
     codes_5_through_the_lane(link::CodesFault::Refuse);

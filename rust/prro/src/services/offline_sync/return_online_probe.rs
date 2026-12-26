@@ -139,7 +139,7 @@ async fn own_session_at_tax_service(
 /// extend this match arm.
 fn dps_error_class(err: &DpsError) -> &'static str {
     match err {
-        DpsError::Transport(_) => "Transport",
+        DpsError::Transport(_) | DpsError::NeverLeft(_) => "Transport",
         // CS-3 Slice A′: distinct per-variant audit class (this fn is a forensic string
         // key, not routing/CHECK-constrained — the doc invites extension). Behaviour is
         // unaffected; probe-failure audit payloads gain an accurate "RemoteStatus" label

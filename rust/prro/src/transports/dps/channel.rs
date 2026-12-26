@@ -74,10 +74,12 @@ pub trait DpsChannel: Send + Sync {
     /// The caller is responsible for building the T=112 envelope (slice C3).
     /// This method only covers the transport + decode half.
     ///
-    /// Error mapping is identical to `send_chk` — server-level DPS status
-    /// codes surface as `DpsError::Server { code, message }` with the same
-    /// integer codes; a CMS-strip or XML-parse failure surfaces as
-    /// `DpsError::Decode`.
+    /// Error mapping is identical to `send_chk` — a DPS status code surfaces as
+    /// `DpsError::Server` / `DpsError::Authorization` with the same integer
+    /// codes; a CMS-strip or XML-parse failure surfaces as `DpsError::Decode` —
+    /// but for one thing: a connection that could not be opened is
+    /// `DpsError::NeverLeft`. What an error proves about the request:
+    /// `DpsError::code_request_failure`.
     async fn ask_offline_codes(
         &self,
         envelope: CheckEnvelope,
