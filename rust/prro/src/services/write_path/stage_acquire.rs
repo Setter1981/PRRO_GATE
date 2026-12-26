@@ -179,7 +179,7 @@ pub async fn run_with(
                         // → race lost → Noop.
                         //
                         // Piece 17 (round 4 C close): forensic audit
-                        // `c-acquire-snapshot-reload-failed` commits
+                        // `C_ACQUIRE_SNAPSHOT_RELOAD_FAILED` commits
                         // ONLY when was_new=true (we won the race).
                         // Losing workers commit no audit — thundering-
                         // herd spam guard.  Winner's audit is the
@@ -219,7 +219,7 @@ pub async fn run_with(
                                         tx,
                                         "fiscal_document",
                                         &format!("{doc_id:?}"),
-                                        "c-acquire-snapshot-reload-failed",
+                                        "C_ACQUIRE_SNAPSHOT_RELOAD_FAILED",
                                         Severity::Critical,
                                         None,
                                         Some(&forensic_payload),
@@ -344,7 +344,7 @@ pub async fn run_with(
                     RejectionReason::InvalidPayload {
                         detail: "command_source_hash_mismatch".to_string(),
                     },
-                    "command_inbox_mismatch",
+                    "COMMAND_INBOX_MISMATCH",
                     Severity::Critical,
                     None,
                 )
@@ -358,7 +358,7 @@ pub async fn run_with(
                     RejectionReason::InvalidPayload {
                         detail: "command_doc_type_mismatch".to_string(),
                     },
-                    "command_inbox_mismatch",
+                    "COMMAND_INBOX_MISMATCH",
                     Severity::Critical,
                     None,
                 )
@@ -469,7 +469,7 @@ pub async fn run_with(
                     try_again_key,
                     &request_id,
                     RejectionReason::MissingProfileBinding,
-                    "profile_binding_missing",
+                    "PROFILE_BINDING_MISSING",
                     Severity::Warning,
                     None,
                 )
@@ -489,7 +489,7 @@ pub async fn run_with(
                     try_again_key,
                     &request_id,
                     reason,
-                    "guard_rejected",
+                    "GUARD_REJECTED",
                     Severity::Warning,
                     Some(shift_guard_refusal_context(
                         &fn_id,
@@ -533,7 +533,7 @@ pub async fn run_with(
                                     try_again_key,
                                     &request_id,
                                     RejectionReason::ShiftInvariantViolation,
-                                    "shift_invariant_violation",
+                                    "SHIFT_INVARIANT_VIOLATION",
                                     Severity::Critical,
                                     None,
                                 )
@@ -551,7 +551,7 @@ pub async fn run_with(
                             try_again_key,
                             &request_id,
                             RejectionReason::ShiftInvariantViolation,
-                            "shift_invariant_violation",
+                            "SHIFT_INVARIANT_VIOLATION",
                             Severity::Critical,
                             None,
                         )
@@ -585,7 +585,7 @@ pub async fn run_with(
                         try_again_key,
                         &request_id,
                         RejectionReason::ShiftClosingInFlight,
-                        "guard_rejected",
+                        "GUARD_REJECTED",
                         Severity::Warning,
                         Some(shift_guard_refusal_context(
                             &fn_id,
@@ -614,7 +614,7 @@ pub async fn run_with(
                             try_again_key,
                             &request_id,
                             RejectionReason::ShiftInvariantViolation,
-                            "shift_invariant_violation",
+                            "SHIFT_INVARIANT_VIOLATION",
                             Severity::Critical,
                             None,
                         )
@@ -627,7 +627,7 @@ pub async fn run_with(
                         try_again_key,
                         &request_id,
                         RejectionReason::ShiftClosingInFlight,
-                        "guard_rejected",
+                        "GUARD_REJECTED",
                         Severity::Warning,
                         Some(shift_guard_refusal_context(
                             &fn_id,
@@ -682,7 +682,7 @@ pub async fn run_with(
                         try_again_key,
                         &request_id,
                         RejectionReason::ShiftClosingInFlight,
-                        "guard_rejected",
+                        "GUARD_REJECTED",
                         Severity::Warning,
                         Some(context),
                     )
@@ -810,7 +810,7 @@ pub async fn run_with(
                     RejectionReason::InvalidPayload {
                         detail: "terminal_document_for_request_id".to_string(),
                     },
-                    "terminal_document_for_request_id",
+                    "TERMINAL_DOCUMENT_FOR_REQUEST_ID",
                     Severity::Critical,
                     None,
                 )
@@ -971,7 +971,7 @@ pub async fn run_with(
                     try_again_key,
                     &request_id,
                     RejectionReason::WriteGateSiblingPending,
-                    "write_gate_sibling_pending",
+                    "WRITE_GATE_SIBLING_PENDING",
                     Severity::Warning,
                     None,
                 )
@@ -1079,7 +1079,7 @@ pub async fn run_with(
                                 cash_on_hand_kop,
                                 return_cash_kop: outgoing_cash_kop,
                             },
-                            "inv21_cash_insufficient_in_lease",
+                            "INV21_CASH_INSUFFICIENT_IN_LEASE",
                             Severity::Warning,
                             Some(serde_json::json!({
                                 "fn": fn_id,
@@ -1584,7 +1584,7 @@ fn shift_guard_refusal_context(
 
 /// MED-C4-2: per-spec §3.6 audit-event names for W14a-2b variants.
 /// `None` falls back to the legacy `event_type` argument passed by the
-/// caller (`guard_rejected` for pre-existing shift refusals, etc.).
+/// caller (`GUARD_REJECTED` for pre-existing shift refusals, etc.).
 fn spec_event_for(reason: &RejectionReason) -> Option<&'static str> {
     use RejectionReason::*;
     match reason {
@@ -1601,7 +1601,7 @@ fn spec_event_for(reason: &RejectionReason) -> Option<&'static str> {
         ZReportBlockedBacklogDrainPending => Some("OFFLINE_Z_REPORT_BACKLOG_DRAIN_PENDING_REFUSED"),
         OfflineLifecycleNoActiveSession => Some("OFFLINE_LIFECYCLE_NO_ACTIVE_SESSION_REFUSED"),
         OfflineLifecycleCodePoolEmpty => Some("OFFLINE_LIFECYCLE_CODE_POOL_EMPTY_REFUSED"),
-        CashInsufficientInLease { .. } => Some("inv21_cash_insufficient_in_lease"),
+        CashInsufficientInLease { .. } => Some("INV21_CASH_INSUFFICIENT_IN_LEASE"),
         _ => None,
     }
 }

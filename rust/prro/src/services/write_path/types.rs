@@ -238,7 +238,7 @@ pub enum RejectionReason {
     /// same persistence class as `ShiftOpenMissingCashier`).  RETRYABLE
     /// (503, NOT a terminal reject): the `online_convergence` resolver
     /// re-drives the blocker, then the client retries.  Audit shape:
-    /// `write_gate_sibling_pending`.
+    /// `WRITE_GATE_SIBLING_PENDING`.
     WriteGateSiblingPending,
     /// INV-21 TOCTOU close — in-lease cash-floor re-check (HOLE 2).
     ///
@@ -248,7 +248,7 @@ pub enum RejectionReason {
     /// `cash_on_hand < return_cash`.  Fail-closed PRE-MINT (no lnd, no
     /// fiscal_documents row; audit-only — same persistence class as
     /// `WriteGateSiblingPending`).  Seed NOT advanced, doc NOT issued.
-    /// Audit shape: `inv21_cash_insufficient_in_lease`.
+    /// Audit shape: `INV21_CASH_INSUFFICIENT_IN_LEASE`.
     CashInsufficientInLease {
         cash_on_hand_kop: i64,
         return_cash_kop: i64,
@@ -289,7 +289,7 @@ pub enum WorkerProcessResult {
     /// create churn under healthy retry loops).
     ///
     /// Piece 17 (round-4 B/C/G clarification): the
-    /// `c-acquire-snapshot-reload-failed` Critical audit is
+    /// `C_ACQUIRE_SNAPSHOT_RELOAD_FAILED` Critical audit is
     /// appended ONLY by the winning worker (the one whose
     /// `mark_rejected_if_new_tx` flipped NEW→REJECTED, `was_new
     /// == true`).  Race-lost workers (`was_new == false`) still

@@ -244,6 +244,10 @@ pub const AUDIT: &[AuditKind] = &[
         "Шлюз запущено, а підпис на касі недоступний ще з попереднього разу. Перевірте ключ \
          касира.",
     ),
+    environment(
+        "WRITE_GATE_SIBLING_PENDING",
+        "Запит відхилено: попередній документ каси ще в роботі. Повторіть за кілька секунд.",
+    ),
     // One kind for several causes, told apart by the code: no link and no way offline is the
     // surroundings; the others are failures of our own ledger or of the offline lane.
     AuditKind {
@@ -573,6 +577,11 @@ pub const AUDIT: &[AuditKind] = &[
          нові коди.",
     ),
     operator(
+        "INV21_CASH_INSUFFICIENT_IN_LEASE",
+        "Документ не видано: у касі недостатньо готівки для видачі. Внесіть готівку службовим \
+         внесенням.",
+    ),
+    operator(
         "EXCISE_STAMP_RESALE_OBSERVED",
         "Чек видано, але в ньому акцизна марка, яку вже продано раніше. Перевірте пляшку і чек, \
          названий у журналі каси.",
@@ -898,6 +907,10 @@ pub const AUDIT: &[AuditKind] = &[
     ours("OFFLINE_DRAIN_HALTED_NO_ESCALATABLE_SHIFT"),
     ours("SHIFT_FORCE_SEAM_TX_ISOLATION_VIOLATION"),
     ours("SHIFT_SENIOR_CLOSE_TX_ISOLATION_VIOLATION"),
+    ours("SHIFT_INVARIANT_VIOLATION"),
+    ours("TERMINAL_DOCUMENT_FOR_REQUEST_ID"),
+    ours("COMMAND_INBOX_MISMATCH"),
+    ours("C_ACQUIRE_SNAPSHOT_RELOAD_FAILED"),
     // Nothing in production writes these eight today.
     ours("MAC_RECOVERY_RESIGNED"),
     ours("MAC_RECOVERY_OFFLINE_ORIGIN_REFUSED"),
@@ -950,6 +963,8 @@ pub const AUDIT: &[AuditKind] = &[
     undecided("INBOX_REAPER_ACCEPTED_CONVERGED_DONE"),
     undecided("INBOX_REAPER_FAILED_DOC_TERMINALISED"),
     undecided("HOT_ADD_BOOT_WORK_FAILED"),
+    undecided("GUARD_REJECTED"),
+    undecided("PROFILE_BINDING_MISSING"),
 ];
 
 /// Every code a request can be refused with, decided. (A refusal's sentence is one for all of

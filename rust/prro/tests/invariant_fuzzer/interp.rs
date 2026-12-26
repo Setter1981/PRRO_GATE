@@ -5490,7 +5490,7 @@ async fn pin_hole2_serial_return_second_refused_in_lease() {
 
     // Confirm the in-lease refusal audit row was written.
     let audit_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM audit_log WHERE event_type = 'inv21_cash_insufficient_in_lease'",
+        "SELECT COUNT(*) FROM audit_log WHERE event_type = 'INV21_CASH_INSUFFICIENT_IN_LEASE'",
     )
     .fetch_one(&ctx.pool)
     .await
