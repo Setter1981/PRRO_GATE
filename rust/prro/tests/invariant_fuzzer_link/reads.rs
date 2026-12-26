@@ -37,6 +37,14 @@
 //! READ-5 ("no document" at the drain's replay confirm: the document and the shift to manual
 //! reconciliation, the register stopped) is fixed: the drain reads the answer by the one reading, and
 //! the document waits (rule G4). It again is a red of R1.
+//! READ-6 and READ-7 (a late or an empty answer to the held resolver marked the hold for a person
+//! and stopped a register selling offline) are fixed: such an answer says nothing of the hold.
+//!
+//! **A stop restored over the held document's predecessor** — a rule, not a finding: an answer late
+//! by exactly the held document is, word for word, the true answer about one that was never taken
+//! ([`ReadEvent::names_the_predecessor`]). The resolver takes it as such: the interrupted drain's
+//! stop comes back and the same bytes are sent again (the tax service refuses a copy of what it
+//! holds). Anything else an answer to the resolver does to the register is judged as before.
 //!
 //! **A Z refused over a waiting document** — a rule, not a finding ([`Case::reads_refused_z`]): a Z
 //! refused `Z_QUIESCENCE_PENDING` while an earlier document of the same register waits for its
@@ -391,10 +399,6 @@ fn to_manual(d: &Decision) -> bool {
     matches!(d, Decision::DocumentManual(_) | Decision::ShiftManual)
 }
 
-fn is_held_probe(e: &ReadEvent) -> bool {
-    e.caller.starts_with("held probe")
-}
-
 /// The lane's findings (see the module docs). The conditions name the caller, the decision and —
 /// by `ordinary` against the fault's own class ([`known`]) — the kind of the broken answer.
 pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
@@ -425,23 +429,6 @@ pub const KNOWN_READ_FINDINGS: &[ReadFinding] = &[
         condition: |e, d| {
             e.caller.starts_with("start: tip guard") && matches!(d, Decision::Blocked)
         },
-    },
-    ReadFinding {
-        id: "READ-6",
-        ordinary: false,
-        what: "Lag / EmptyAnswer at the held resolver over a drain hold: the hold marked for a \
-               person (HELD_NEEDS_A_PERSON; monotone: its drain is never interrupted again)",
-        place: "services/reconciliation/held_resolution.rs, needs_a_person / kept",
-        condition: |e, d| e.caller.starts_with("held ") && matches!(d, Decision::MarkedForAPerson),
-    },
-    ReadFinding {
-        id: "READ-7",
-        ordinary: false,
-        what: "Lag / EmptyAnswer at the held resolver while the register sells offline over an \
-               interrupted drain's hold: OFFLINE -> STOP_MODE (OFFLINE_DRAIN_INTERRUPT_ENDED), \
-               and the pass ends without resolving the hold",
-        place: "services/reconciliation/held_resolution.rs, resolve_held_for_fn -> restore_stop",
-        condition: |e, d| is_held_probe(e) && matches!(d, Decision::StopRestored),
     },
     // The three below follow from a finding above without a further broken answer: their conditions
     // are over the ledger ([`Case::reads_explains_rest`], [`Case::manual_tip`],
@@ -679,6 +666,17 @@ impl Case {
             ));
             self.r().stats.event(e);
             for d in e.decisions() {
+                // A rule, not a finding (the module docs): the stop comes back over an answer that
+                // reads "the held document was never taken".
+                if d == Decision::StopRestored
+                    && e.caller.starts_with("held probe")
+                    && e.names_the_predecessor
+                {
+                    let line =
+                        "the drain's stop restored: told the check the held document stands on";
+                    *(self.r().stats.follow_ups.entry(line.into())).or_insert(0) += 1;
+                    continue;
+                }
                 // Told the truth it would have done the same (`Unopenable` keeps the true id).
                 let followed = matches!(d, Decision::Blocked | Decision::DocumentManual(_))
                     && (e.caller.contains("tip guard") || e.caller.contains("SENT probe"))

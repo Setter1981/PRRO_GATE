@@ -35,12 +35,10 @@ use prro::services::offline_sync::offline_code_replenish::{
     EVENT_CODES_REQUEST_AMBIGUOUS, EVENT_CODES_REQUEST_CLEARED,
 };
 use prro::services::reconciliation::boot_phase::{tip_consistency, TipConsistency};
-use prro::services::reconciliation::held_resolution::{
-    decide, Decision, HeldPredecessor, KeepReason,
-};
+use prro::services::reconciliation::held_resolution::{decide, Decision, KeepReason};
 use prro::services::reconciliation::last_chk_probe::ProbeOutcome;
 use prro::services::reconciliation::tax_answer::{
-    ask, disagreement, gather, read_for, ByContent, Content, DisagreementKind, Raw, Reading,
+    ask, disagreement, gather, read_for, Asked, ByContent, Content, DisagreementKind, Raw, Reading,
     RequestState, Subject, Why,
 };
 use prro::services::write_path::error_routing::route_dps_error;
@@ -1332,7 +1330,7 @@ async fn the_tip_reads_as_tip_consistency_does() {
     assert_eq!(seen, [3, 1, 2, 5], "every verdict was compared");
 }
 
-/// The held document reads as the held resolver decides, and only splits its `Foreign`.
+/// The held resolver decides by the reading: what it does with each.
 #[tokio::test]
 async fn a_held_document_reads_as_the_held_resolver_decides() {
     let l = Ledger::with_history().await;
@@ -1349,16 +1347,18 @@ async fn a_held_document_reads_as_the_held_resolver_decides() {
         ("", vec![], empty(false)),
     ] {
         let probe = probe_of("", id, data_sign);
-        let reading = l.read(&subject, &Raw::from_probe(&probe)).await;
+        let raw = Raw::from_probe(&probe);
+        let reading = l.read(&subject, &raw).await;
         assert_eq!(reading, expected, "{probe:?}");
-        let today = decide(&h("d8"), &HeldPredecessor::Hash(h("d7").to_vec()), &probe);
+        let today = decide(reading, &Asked::without_words(raw));
         let agree = match &today {
             Decision::Accept { .. } => reading == Reading::This,
             Decision::Keep(KeepReason::Predecessor { .. }) => reading == Reading::Predecessor,
-            Decision::Keep(KeepReason::Foreign { .. }) => matches!(
-                reading,
-                Reading::Foreign | Reading::OwnBehind { .. } | Reading::OwnRuledOut { .. }
-            ),
+            Decision::Keep(KeepReason::Foreign { .. }) => reading == Reading::Foreign,
+            Decision::Keep(KeepReason::AnswerBehind { .. }) => reading == behind(6),
+            Decision::Keep(KeepReason::AnotherOfOurs { .. }) => {
+                reading == Reading::OwnRuledOut { lnd: 4 }
+            }
             Decision::Keep(KeepReason::Unreadable { .. }) => reading == CANNOT_TELL,
             Decision::Keep(KeepReason::NoChecks) => reading == empty(false),
             Decision::Keep(_) => false,

@@ -748,21 +748,42 @@ async fn t4_a_restored_hold_is_refused() {
 }
 
 /// `CHAIN_POSITION_UNKNOWN` — `lastChk` shows a document that is neither the held one nor its
-/// predecessor (here the register's online sale before the outage): nothing sent, the sentence
-/// names what the tax service showed.
+/// predecessor nor any other of this register: nothing sent, the sentence names what the tax
+/// service showed.
 #[tokio::test]
 async fn a_latest_check_elsewhere_is_refused_chain_position_unknown() {
     let g = gateway(Seam::Closed).await;
     let pool = g.app.db();
     stopped_online_shift(&g, -5).await;
-    g.tax.show_as_latest("DPS-SFN-1");
+    let foreign = g.tax.show_a_foreign_check();
     let_the_window_pass(pool).await;
     assert_refused_changing_nothing(&g, 65, "DELIVERY_RETRY_CHAIN_POSITION_UNKNOWN", true).await;
     let row = &rows(pool, RETRY_REFUSED_EVENT).await[0].2;
-    assert!(
-        row["message"].as_str().unwrap().contains("DPS-SFN-1"),
-        "{row}"
-    );
+    assert!(row["message"].as_str().unwrap().contains(foreign), "{row}");
+}
+
+/// `ANSWER_BEHIND` — `lastChk` shows an OLDER document of the register's (its online sale before the
+/// outage), or says that it holds no document of a register it has already taken documents of: its
+/// answer is behind. "Later", exit 75, nothing sent, nothing changed; its next answer (the document
+/// before the held one) sends it (G4, G7).
+#[tokio::test]
+async fn a_latest_check_that_is_behind_is_refused_answer_behind() {
+    for behind in ["older", "not-found", "empty"] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        stopped_online_shift(&g, -5).await;
+        let latest = g.tax.accepted().last().unwrap().clone();
+        let_the_window_pass(pool).await;
+        match behind {
+            "older" => g.tax.show_as_latest("DPS-SFN-1"),
+            empty => g.tax.show_no_document(empty == "not-found"),
+        }
+        assert_refused_changing_nothing(&g, 75, "DELIVERY_RETRY_ANSWER_BEHIND", false).await;
+
+        g.tax.last_chk_holds_none_no_more();
+        g.tax.show_as_latest(&latest);
+        assert_accepted(&press(&g).await, Some(2));
+    }
 }
 
 /// The stored signed file no longer hashes to the first send's envelope: never sent — refused
@@ -1317,14 +1338,15 @@ async fn an_online_sale_over_a_foreign_tip_is_refused_and_nothing_is_sent() {
     g.tax.drop_send_in(0);
     drive(&g, CASHIER_A, "SELL", "online-sell", CASH_SALE).await;
     assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture: held online");
-    g.tax.show_as_latest("DPS-SFN-0");
+    let foreign = g.tax.show_a_foreign_check();
     let_the_window_pass(pool).await;
     assert_refused_changing_nothing(&g, 65, "DELIVERY_RETRY_CHAIN_POSITION_UNKNOWN", true).await;
     let row = &rows(pool, RETRY_REFUSED_EVENT).await[0].2;
-    assert!(
-        row["message"].as_str().unwrap().contains("DPS-SFN-0"),
-        "{row}"
-    );
+    assert!(row["message"].as_str().unwrap().contains(foreign), "{row}");
+
+    // An older document of the register's is not foreign: the answer is behind (G7).
+    g.tax.show_as_latest("DPS-SFN-0");
+    assert_refused(&press(&g).await, 75, "DELIVERY_RETRY_ANSWER_BEHIND");
 }
 
 /// Case 10d. An online SHIFT_OPEN held after a lost answer, the tax service showing its predecessor

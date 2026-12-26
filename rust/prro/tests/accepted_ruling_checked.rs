@@ -1,14 +1,16 @@
-//! An `Accepted` ruling on a document the offline drain holds is checked with the tax service
-//! BEFORE it is stored (bd `PRRO_GATE-frt` part 2) — through the real entrance, the service's
-//! action runner, reached by `prro admin resolve-operator-pending` over the running service's
-//! control channel and by the maintenance page:
+//! A person's ruling on a held document is checked with the tax service BEFORE it is stored (bd
+//! `PRRO_GATE-frt` part 2 for "accepted" on a document the drain holds; every ruling, on any held
+//! document — bd `PRRO_GATE-dv7n`) — through the real entrance, the service's action runner,
+//! reached by `prro admin resolve-operator-pending` over the running service's control channel and
+//! by the maintenance page:
 //! * after a definite refusal, a number the tax service does not confirm is refused (exit 65,
 //!   one Warning row, nothing else changed, the register still stopped); the right one is accepted
 //!   and delivery resumes (part 1); the same after a lost answer;
 //! * the tax service cannot be asked → "ask later" (exit 75), nothing written above Info;
-//! * an `Accepted` ruling on an ONLINE held document is not asked anything (the rule is only the
-//!   drain's): with the tax service unreachable it works as before;
-//! * the page says the refusal in plain words.
+//! * the page says the refusal in plain words;
+//! * the four rulings by the answer: none → refused; what stands before the document → a "not
+//!   accepted" goes through; the document itself → a "not accepted" is refused; an answer that is
+//!   behind → "later"; anything else → a "not accepted" goes through with a Warning row.
 //!
 //! The real ingress core, write path, drain and rulings over a stub tax service; made-up names.
 
@@ -185,14 +187,16 @@ async fn when_the_tax_service_cannot_be_asked_the_ruling_waits() {
     channel.close().await;
 }
 
-/// The rule is only the drain's: an `Accepted` ruling on an ONLINE held document (a sale whose
-/// send crashed after the wire marker) is asked nothing — with the tax service unreachable (the
-/// registry's channel goes to a closed local port) it is carried out exactly as before, exit 0,
-/// the document `SENT`, no refusal row.
+/// An `Accepted` ruling on an ONLINE held document (a sale whose send crashed after the wire
+/// marker) is asked about like the drain's (bd `PRRO_GATE-dv7n`): with the tax service unreachable
+/// (the registry's channel goes to a closed local port) it waits — exit 75, the document still
+/// held, no refusal row. (The name is from before the rule covered online documents; a test is not
+/// renamed.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_accepted_ruling_on_an_online_held_document_is_not_asked() {
     use operator_actions_common as oac;
     let stand = oac::stand(true).await;
+    oac::add_test_cashier(&stand);
     oac::seed_pending(&stand.pool).await;
     let service = oac::Service::start(&stand, true).await;
     let report = run_command(
@@ -208,9 +212,385 @@ async fn an_accepted_ruling_on_an_online_held_document_is_not_asked() {
     )
     .await;
     service.stop().await;
-    assert_eq!(report.exit_code, 0, "{report:?}");
-    assert_eq!(oac::doc_state(&stand.pool).await, "SENT");
+    assert_eq!(report.exit_code, 75, "{report:?}");
+    assert_eq!(oac::doc_state(&stand.pool).await, "SENDING");
     assert!(oac::rows(&stand.pool, NOT_CONFIRMED).await.is_empty());
+}
+
+// ─── every ruling, by the tax service's answer (bd `PRRO_GATE-dv7n`) ─────────────────────────────
+
+const ACCEPTED: &str = "accepted";
+const RULINGS: [&str; 4] = [
+    ACCEPTED,
+    "not-accepted",
+    "not-accepted-offline",
+    "not-accepted-offline-deliver-rest",
+];
+/// The two for an offline document the drain holds; the first two are ruled here on an online one.
+const OFFLINE: [&str; 2] = [RULINGS[2], RULINGS[3]];
+
+/// The entrance a ruling comes through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum By {
+    CommandLine,
+    Page,
+}
+
+/// A held document for `ruling` — `taken` by the tax service or not — its send's window passed:
+/// an online sale (after a shift open and another sale), or the second sale of an offline backlog
+/// of three. Returns the held document's request.
+async fn held_for(ruling: &str, taken: bool) -> (Gateway, &'static str) {
+    let g = gateway(Seam::Closed).await;
+    let lose = |ahead| match taken {
+        true => g.tax.lose_answer_in(ahead),
+        false => g.tax.drop_send_in(ahead),
+    };
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+    let held = if OFFLINE.contains(&ruling) {
+        go_offline(&g, 10).await;
+        for idem in ["offline-sell-1", "offline-sell-2", "offline-sell-3"] {
+            issue(&g, CASHIER_A, "SELL", idem, CASH_SALE).await;
+        }
+        link_back(&g).await;
+        lose(2); // the BEGIN, the first sale, the second ← lost
+        stop(&g).await;
+        "offline-sell-2"
+    } else {
+        issue_online(&g, CASHIER_A, "SELL", "online-sell-1", CASH_SALE).await;
+        lose(0);
+        drive(&g, CASHIER_A, "SELL", "online-sell-2", CASH_SALE).await;
+        "online-sell-2"
+    };
+    let pool = g.app.db();
+    assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture");
+    assert_eq!(doc_state(pool, held).await, "SENDING", "fixture");
+    let_the_window_pass(pool).await;
+    (g, held)
+}
+
+/// One ruling on the resting hold; an "accepted" one with `number`. `(exit code, what a person
+/// reads)`; the page's exit code is 0 for "done" and its HTTP status otherwise.
+async fn rule_by(g: &Gateway, by: By, ruling: &str, number: &str) -> (i32, String) {
+    use admin_ui_common::{post, send};
+    let rid = pending_reservation_hex(g.app.db()).await;
+    let number = (ruling == ACCEPTED).then_some(number);
+    let (code, said) = match by {
+        By::CommandLine => {
+            let channel = open_channel(g, runner(g)).await;
+            let request = ActionRequest::ResolveOperatorPending {
+                fiscal_number: FN.into(),
+                reservation_id: rid,
+                resolution: ruling.into(),
+                accepted_fiscal_number: number.map(str::to_string),
+                mac_seed: None,
+            };
+            let report = run_command(&g.config_path, request, None).await;
+            channel.close().await;
+            (
+                report.exit_code,
+                [report.stdout, report.stderr].concat().join("\n"),
+            )
+        }
+        By::Page => {
+            let router = admin_router(g, runner(g));
+            let (cookie, csrf) = operator_actions_common::sign_in(&router).await;
+            let r = send(
+                &router,
+                post(
+                    &format!("/kasa/{FN}/obsluhovuvannia/resolve-operator-pending"),
+                    Some(&cookie),
+                    &[
+                        ("reservation_id", rid.as_str()),
+                        ("resolution", ruling),
+                        ("accepted_fiscal_number", number.unwrap_or_default()),
+                        ("csrf", csrf.as_str()),
+                        ("confirm", "1"),
+                    ],
+                ),
+            )
+            .await;
+            let status = i32::from(r.status.as_u16());
+            (if status < 400 { 0 } else { status }, r.body)
+        }
+    };
+    eprintln!("TRACE {by:?} {ruling}: {code}");
+    (code, said)
+}
+
+/// Refused — `exit` and `code` on the command line, 409 and `sentence` on the page — with nothing
+/// changed; `row` — the one row above Info it leaves.
+async fn assert_ruling_refused(
+    g: &Gateway,
+    (by, ruling, number): (By, &str, &str),
+    (exit, code, sentence): (i32, &str, &str),
+    row: Option<&str>,
+) {
+    let pool = g.app.db();
+    let before = ledger(pool).await;
+    let mark = audit_mark(pool).await;
+    let sends = g.tax.sends();
+    let (got, said) = rule_by(g, by, ruling, number).await;
+    match by {
+        By::CommandLine => {
+            assert_eq!(got, exit, "{ruling}: {said}");
+            assert!(said.contains(code), "{ruling}: {said}");
+        }
+        By::Page => {
+            assert_eq!(got, 409, "{ruling}: {said}");
+            assert!(said.contains(sentence), "{ruling}: {said}");
+        }
+    }
+    assert_eq!(g.tax.sends(), sends, "{by:?} {ruling}: nothing sent");
+    assert_eq!(ledger(pool).await, before, "{by:?} {ruling}: unchanged");
+    let above_info: Vec<(String, String)> = audit_since(pool, mark)
+        .await
+        .into_iter()
+        .filter(|(_, severity)| severity != "INFO")
+        .collect();
+    let expected: Vec<(String, String)> = row
+        .map(|event| (event.to_string(), "WARNING".to_string()))
+        .into_iter()
+        .collect();
+    assert_eq!(above_info, expected, "{by:?} {ruling}");
+}
+
+/// The refusal of a ruling the tax service could not be asked about.
+fn unavailable(ruling: &str) -> (i32, &'static str, &'static str) {
+    let code = match ruling {
+        ACCEPTED => "ACCEPTED_CHECK_UNAVAILABLE",
+        _ => "RULING_CHECK_UNAVAILABLE",
+    };
+    (
+        75,
+        code,
+        "Рішення щодо документа спершу перевіряється в податковій",
+    )
+}
+
+const BEHIND: (i32, &str, &str) = (75, "RULING_ANSWER_BEHIND", "її відповідь запізнюється");
+const HELD_THERE: &str = "NOT_ACCEPTED_BUT_TAX_SERVICE_HOLDS_IT";
+const UNPROVEN: &str = "NOT_ACCEPTED_RULING_UNPROVEN";
+
+/// The tax service cannot be asked: every ruling, true or not, is refused "later" — nothing stored,
+/// nothing provisional — through both entrances.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_the_link_down_no_ruling_is_stored() {
+    for ruling in RULINGS {
+        for (by, taken) in [(By::CommandLine, false), (By::Page, true)] {
+            let (g, _) = held_for(ruling, taken).await;
+            g.tax.last_chk_down(true);
+            assert_ruling_refused(&g, (by, ruling, "DPS-SFN-2"), unavailable(ruling), None).await;
+        }
+    }
+}
+
+/// An answer that says nothing, and a refusal of the question itself, are no answer to a ruling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_that_says_nothing_stores_no_ruling() {
+    for ruling in [ACCEPTED, "not-accepted-offline"] {
+        let (g, _) = held_for(ruling, false).await;
+        for how in [
+            LastChkReply::CarrierStatus,
+            LastChkReply::Coded(-3),
+            LastChkReply::Coded(-4),
+            LastChkReply::Undecodable,
+            LastChkReply::Named("DPS-SOMEBODY-ELSES"), // cannot be opened, the number unknown
+        ] {
+            g.tax.answer_last_chk_in(0, how);
+            let call = (By::CommandLine, ruling, "DPS-SFN-2");
+            assert_ruling_refused(&g, call, unavailable(ruling), None).await;
+        }
+    }
+    // The question refused: the same "later"; the refusal of it is the tax service's Error row.
+    let (g, held) = held_for("not-accepted-offline", false).await;
+    g.tax.answer_last_chk_in(0, LastChkReply::Coded(-5));
+    let (exit, said) = rule_by(&g, By::CommandLine, "not-accepted-offline", "").await;
+    assert_eq!(exit, 75, "{said}");
+    assert!(said.contains("RULING_CHECK_UNAVAILABLE"), "{said}");
+    assert_eq!(doc_state(g.app.db(), held).await, "SENDING");
+    let refused = audit_rows(g.app.db(), "TAX_SERVICE_REFUSED_QUESTION").await;
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0].1["code"], -5, "{refused:?}");
+}
+
+/// A true "not accepted": the tax service's latest check is what stands before the held document —
+/// each of the three goes through, by either entrance, and nothing calls it unproven.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_true_not_accepted_ruling_goes_through() {
+    for ruling in &RULINGS[1..] {
+        for by in [By::CommandLine, By::Page] {
+            let (g, held) = held_for(ruling, false).await;
+            let pool = g.app.db();
+            let (code, said) = rule_by(&g, by, ruling, "").await;
+            assert_eq!(code, 0, "{by:?} {ruling}: {said}");
+            assert_ne!(doc_state(pool, held).await, "SENDING", "{by:?} {ruling}");
+            assert_eq!(audit_rows(pool, "OPERATOR_COMPLETION").await.len(), 1);
+            assert!(audit_rows(pool, UNPROVEN).await.is_empty(), "{ruling}");
+            prro::db::invariant_scan::assert_clean(pool).await;
+        }
+    }
+}
+
+/// The register's very first document, not taken: "no document of this register", in either of its
+/// shapes, is what stands before it — the ruling is true.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_not_accepted_ruling_on_the_first_document_is_true_when_none_is_held() {
+    for coded in [true, false] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        g.tax.drop_send_in(0);
+        drive(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+        assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture");
+        let_the_window_pass(pool).await;
+        g.tax.show_no_document(coded);
+        let (code, said) = rule_by(&g, By::CommandLine, "not-accepted", "").await;
+        assert_eq!(code, 0, "coded {coded}: {said}");
+        assert_ne!(doc_state(pool, "online-open").await, "SENDING");
+        assert!(audit_rows(pool, UNPROVEN).await.is_empty());
+    }
+}
+
+/// An untrue "not accepted": the tax service holds the document. Refused, its number named, one
+/// Warning row, nothing changed; the "accepted" ruling with that number then goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_untrue_not_accepted_ruling_is_refused() {
+    let refusal = (65, HELD_THERE, "Податкова має цей документ");
+    for ruling in &RULINGS[1..] {
+        for by in [By::CommandLine, By::Page] {
+            let (g, held) = held_for(ruling, true).await;
+            let pool = g.app.db();
+            let number = g.tax.last_id.lock().unwrap().clone().expect("taken");
+            assert_ruling_refused(&g, (by, ruling, ""), refusal, Some(HELD_THERE)).await;
+            let row = &audit_rows(pool, HELD_THERE).await[0].1;
+            assert_eq!(row["tax_service_last"], number.as_str(), "{row}");
+
+            let (code, said) = rule_by(&g, by, ACCEPTED, &number).await;
+            assert_eq!(code, 0, "{by:?}: {said}");
+            assert_ne!(doc_state(pool, held).await, "SENDING", "{by:?} {ruling}");
+        }
+    }
+}
+
+/// The tax service's answer is behind (an older document of ours; "no document" of a register with
+/// a history, in either shape): "not accepted" is refused "later"; "accepted" is not confirmed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ruling_waits_out_an_answer_that_is_behind() {
+    for ruling in RULINGS {
+        for (behind, by) in [
+            ("older", By::CommandLine),
+            ("not-found", By::Page),
+            ("empty", By::CommandLine),
+        ] {
+            let (g, _) = held_for(ruling, false).await;
+            match behind {
+                "older" => g.tax.show_as_latest("DPS-SFN-0"),
+                empty => g.tax.show_no_document(empty == "not-found"),
+            }
+            let call = (by, ruling, "DPS-SFN-2");
+            if ruling == ACCEPTED {
+                let refusal = (65, "ACCEPTED_NOT_CONFIRMED", "Податкова не підтверджує");
+                assert_ruling_refused(&g, call, refusal, Some(NOT_CONFIRMED)).await;
+            } else {
+                assert_ruling_refused(&g, call, BEHIND, None).await;
+            }
+        }
+    }
+}
+
+/// The open cell: an answer that neither proves nor disproves a "not accepted" (here: a check that
+/// is nothing of ours) — the ruling goes through as before, one Warning row naming what the answer
+/// was. "Accepted" is not confirmed by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_not_accepted_ruling_over_a_foreign_check_goes_through_with_a_warning() {
+    for ruling in RULINGS {
+        let (g, held) = held_for(ruling, false).await;
+        let pool = g.app.db();
+        let foreign = g.tax.show_a_foreign_check();
+        if ruling == ACCEPTED {
+            let refusal = (65, "ACCEPTED_NOT_CONFIRMED", "");
+            let call = (By::CommandLine, ruling, "DPS-SFN-2");
+            assert_ruling_refused(&g, call, refusal, Some(NOT_CONFIRMED)).await;
+            continue;
+        }
+        let (code, said) = rule_by(&g, By::CommandLine, ruling, "").await;
+        assert_eq!(code, 0, "{ruling}: {said}");
+        assert_ne!(doc_state(pool, held).await, "SENDING", "{ruling}");
+        let unproven = audit_rows(pool, UNPROVEN).await;
+        assert_eq!(unproven.len(), 1, "{ruling}: {unproven:?}");
+        assert_eq!(unproven[0].1["reading"], "Foreign", "{unproven:?}");
+        assert_eq!(unproven[0].1["tax_service_last"], foreign, "{unproven:?}");
+    }
+}
+
+/// "Accepted" is confirmed by the document's own number even when the check cannot be opened; our
+/// document shown under ANOTHER number does not confirm the typed one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accepted_ruling_is_confirmed_by_the_number_the_tax_service_shows() {
+    let (g, held) = held_for(ACCEPTED, true).await;
+    let number = g.tax.last_id.lock().unwrap().clone().expect("taken");
+    g.tax.answer_last_chk_in(0, LastChkReply::Unopenable);
+    let (code, said) = rule_by(&g, By::CommandLine, ACCEPTED, &number).await;
+    assert_eq!(code, 0, "{said}");
+    assert_ne!(doc_state(g.app.db(), held).await, "SENDING");
+
+    let (g, _) = held_for(ACCEPTED, true).await;
+    let number = g.tax.last_id.lock().unwrap().clone().expect("taken");
+    let signed = g
+        .tax
+        .envelopes
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .check_sign
+        .clone();
+    g.tax.show_content_as_latest("DPS-OTHER-NUMBER", &signed);
+    let refusal = (65, "DPS-OTHER-NUMBER", "");
+    let call = (By::CommandLine, ACCEPTED, number.as_str());
+    assert_ruling_refused(&g, call, refusal, Some(NOT_CONFIRMED)).await;
+}
+
+/// What the ledger refuses by itself is refused before the question: a "not accepted" ruling while
+/// an operator's resend is inside its window, and a ruling already carried out pressed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_ledgers_own_refusals_come_before_the_question() {
+    let ruling = "not-accepted-offline";
+    let (g, _) = held_for(ruling, false).await;
+    let pool = g.app.db();
+    g.tax.drop_send_in(0);
+    let press = ActionRequest::RetryDelivery {
+        fiscal_number: FN.into(),
+    };
+    let channel = open_channel(&g, runner(&g)).await;
+    let report = run_command(&g.config_path, press, None).await;
+    channel.close().await;
+    assert_eq!(report.exit_code, 75, "fixture: sent, no answer: {report:?}");
+    let (asked, before) = (g.tax.last_chks(), ledger(pool).await);
+    let (code, said) = rule_by(&g, By::CommandLine, ruling, "").await;
+    assert_eq!(code, 65, "{said}");
+    assert!(said.contains("still inside its window"), "{said}");
+    assert_eq!(g.tax.last_chks(), asked, "nothing is asked");
+    assert_eq!(ledger(pool).await, before, "nothing changed");
+
+    let_the_window_pass(pool).await;
+    let rid = pending_reservation_hex(pool).await;
+    let again = ActionRequest::ResolveOperatorPending {
+        fiscal_number: FN.into(),
+        reservation_id: rid,
+        resolution: ruling.into(),
+        accepted_fiscal_number: None,
+        mac_seed: None,
+    };
+    let (code, said) = rule_by(&g, By::CommandLine, ruling, "").await;
+    assert_eq!(code, 0, "{said}");
+    let (asked, before) = (g.tax.last_chks(), ledger(pool).await);
+    let channel = open_channel(&g, runner(&g)).await;
+    let twice = run_command(&g.config_path, again, None).await;
+    channel.close().await;
+    assert_ne!(twice.exit_code, 0, "{twice:?}");
+    assert_eq!(g.tax.last_chks(), asked, "nothing is asked");
+    assert_eq!(ledger(pool).await, before, "pressed twice, ruled once");
+    assert_eq!(audit_rows(pool, "OPERATOR_COMPLETION").await.len(), 1);
 }
 
 /// The maintenance page says the refusal in plain words (409), and changes nothing.

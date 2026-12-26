@@ -2242,8 +2242,8 @@ where
 /// Does the register's ledger hold a document issued BEFORE local number `lnd` ([`is_issued`],
 /// fetch-then-filter as [`last_issued_unsigned_xml_sha256`])? `false` ⟺ the document `lnd` is the
 /// register's first issued one. Only earlier numbers: offline documents issued after a held one
-/// say nothing about what stood before it. Read by the held resolver for a held document that
-/// records no `previous_hash` (`held_resolution::held_predecessor`). Reads only.
+/// say nothing about what stood before it. Read for a document that records no `previous_hash`
+/// (`tax_answer::Before`). Reads only.
 pub async fn exists_issued_before<'e, E>(
     executor: E,
     fiscal_number: &str,

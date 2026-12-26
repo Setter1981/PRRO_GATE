@@ -685,12 +685,11 @@ async fn a_foreign_tip_or_an_unreadable_answer_keeps_a_held_end_for_a_person() {
             let h = lose_the_end(shape, Fate::NotTaken, Restart::Never).await;
             let pool = h.g.app.db();
             let_the_window_pass(pool).await;
-            let first = h.g.tax.accepted()[0].clone();
-            h.g.tax.show_as_latest(&first);
+            let foreign = h.g.tax.show_a_foreign_check();
             h.g.tax.last_chk_without_receipt(!readable);
             let sends = h.g.tax.sends();
             for _ in 0..2 {
-                let actual_id = first.clone();
+                let actual_id = foreign.to_string();
                 assert_eq!(
                     resolver_pass(&h.g).await.outcome,
                     HeldOutcome::Kept(match readable {
@@ -707,9 +706,60 @@ async fn a_foreign_tip_or_an_unreadable_answer_keeps_a_held_end_for_a_person() {
             }
             assert_held(&h).await;
             let report = press(&h.g).await;
-            assert_eq!(report.exit_code, 65, "{report:?}");
+            // An answer that cannot be read is no answer for a person either: "later" (G2).
+            let exit = if readable { 65 } else { 75 };
+            assert_eq!(report.exit_code, exit, "{report:?}");
             assert_eq!(h.g.tax.sends(), sends, "nothing sent");
             assert_held(&h).await;
+        }
+    }
+}
+
+/// `lastChk` is behind — an older document of ours, or "no document" in either of its shapes: the
+/// held END waits, nothing is sent, nobody is called, the pass learnt nothing; «Передати ще раз» is
+/// refused "the answer is behind". The next answer settles it and the delivery finishes (G4, G7).
+#[tokio::test]
+async fn an_answer_behind_leaves_a_held_end_waiting_and_calls_nobody() {
+    for shape in SHAPES {
+        for behind in ["older", "not-found", "empty"] {
+            let h = lose_the_end(shape, Fate::NotTaken, Restart::Never).await;
+            let pool = h.g.app.db();
+            let_the_window_pass(pool).await;
+            let latest = h.g.tax.accepted().last().unwrap().clone();
+            match behind {
+                "older" => h.g.tax.show_as_latest(&h.g.tax.accepted()[0].clone()),
+                empty => h.g.tax.show_no_document(empty == "not-found"),
+            }
+            let sends = h.g.tax.sends();
+            let r = resolver_pass(&h.g).await;
+            assert!(
+                matches!(
+                    r.outcome,
+                    HeldOutcome::Kept(KeepReason::AnswerBehind { .. } | KeepReason::NoChecks)
+                ),
+                "{behind}: {r:?}"
+            );
+            assert!(r.last_chk_not_asked, "{behind}: no answer for the drain");
+            assert!(
+                audit_rows(pool, HELD_NEEDS_A_PERSON_EVENT).await.is_empty(),
+                "{behind}: nobody is called"
+            );
+            let report = press(&h.g).await;
+            assert_eq!(report.exit_code, 75, "{behind}: {report:?}");
+            assert!(
+                report
+                    .stderr
+                    .join("\n")
+                    .contains("DELIVERY_RETRY_ANSWER_BEHIND"),
+                "{behind}: {report:?}"
+            );
+            assert_eq!(h.g.tax.sends(), sends, "{behind}: nothing sent");
+            assert_held(&h).await;
+
+            h.g.tax.last_chk_holds_none_no_more();
+            h.g.tax.show_as_latest(&latest);
+            let h = settle(h, Fate::NotTaken, Restart::Never).await;
+            the_delivery_finishes(h, Restart::Never).await;
         }
     }
 }

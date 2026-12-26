@@ -35,7 +35,7 @@ use prro::transports::dps::error::DpsError;
 use prro::transports::dps::gen;
 
 use super::link::CallKind;
-use crate::common::scripted_dps::LatestCheck;
+use crate::common::scripted_dps::{LatestCheck, WireIssue};
 
 /// What is wrong with the answer (the design's §2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -276,6 +276,12 @@ const CALLERS: &[(&[&str], &str)] = &[
         &["inline::online_confirm"],
         "inline confirm (write_path::inline::online_confirm)",
     ),
+    // Both of its questions: `lastChk` first, and after a refused copy (`resend_arm`, shared).
+    (
+        &["delivery_retry::"],
+        "operator: retry-delivery (delivery_retry)",
+    ),
+    (&["accepted_check::"], "operator: a ruling (accepted_check)"),
     (
         &["held_resolution::resend_arm"],
         "held resolver: asked again after a refused copy (resend_arm)",
@@ -287,10 +293,6 @@ const CALLERS: &[(&[&str], &str)] = &[
     (
         &["return_online_probe::"],
         "return-online probe (return_online_probe::run_tick_for_fn)",
-    ),
-    (
-        &["delivery_retry::"],
-        "operator: retry-delivery (delivery_retry)",
     ),
 ];
 
@@ -415,6 +417,9 @@ pub struct ReadEvent {
     pub distorted: bool,
     /// It was told "no document" (`EmptyAnswer`, or a `Lag` over fewer documents than that).
     pub said_nothing: bool,
+    /// `lastChk`: it was told what the tax service took last before the document held then
+    /// ([`ReadEvent::held_stands_on`]).
+    pub names_the_predecessor: bool,
     pub before: RegSnap,
     /// `None`: the window is open, or (`died`) the process died before it closed.
     pub after: Option<RegSnap>,
@@ -507,6 +512,18 @@ impl ReadEvent {
             out.push(Decision::MarkedForAPerson);
         }
         out
+    }
+
+    /// Is `told` the check the register's held document (its one `SENDING`) stands on, by the tax
+    /// service's own list of what it took? Such an answer is, word for word, the true one about a
+    /// held document that was never taken: late or not, nobody can tell.
+    pub fn held_stands_on(&self, taken: &[WireIssue], told: &str) -> bool {
+        let sending = |id: &str| self.before.docs.get(id).is_some_and(|d| d.2 == "SENDING");
+        self.before.docs.values().any(|d| d.2 == "SENDING")
+            && (taken.iter())
+                .take_while(|w| !w.document_id.as_deref().is_some_and(sending))
+                .last()
+                .map_or(told.is_empty(), |w| w.id == told)
     }
 
     fn has_row(&self, event: &str) -> bool {

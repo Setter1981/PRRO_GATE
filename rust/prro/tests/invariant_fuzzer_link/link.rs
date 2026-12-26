@@ -396,6 +396,7 @@ impl LinkChannel {
             caller,
             distorted,
             said_nothing,
+            names_the_predecessor: false,
             before,
             after: None,
             died: false,
@@ -780,6 +781,12 @@ impl DpsChannel for LinkChannel {
         let distorted = !read_fault::same_check(&given, &truth);
         let said_nothing = matches!(&given, Ok(a) if a.id.is_empty());
         self.open_read(&fn_id, kind, distorted, said_nothing).await;
+        if let Ok(told) = &given {
+            let issues = server.peer.wire_issues();
+            let mut reads = self.reads.lock().unwrap();
+            let asked = reads.last_mut().expect("the question just logged");
+            asked.names_the_predecessor = asked.held_stands_on(&issues, &told.id);
+        }
         given
     }
 

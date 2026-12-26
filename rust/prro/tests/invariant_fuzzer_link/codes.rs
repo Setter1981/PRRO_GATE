@@ -24,7 +24,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use proptest::prelude::*;
-use prro::db::invariant_scan::Violation;
 use prro::services::reconciliation::held_resolution::HELD_RESEND_MIN_GAP_SECS;
 use sha2::{Digest, Sha256};
 
@@ -167,20 +166,21 @@ pub fn codes_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
             ops.extend([Op::LinkUp, Op::Ticks(3)]);
             ops
         }),
-        // The request refused -16: the server's offline session is open and the gateway's is not.
-        // Nothing truthful brings that about (the request waits for a delivered session), so the
-        // person says of the session's BEGIN, taken by the server, that it was not accepted.
+        // The person says of the session's BEGIN, taken by the server, that it was not accepted.
+        // Refused since bd `PRRO_GATE-dv7n` (P16), and with it this lane's only way to a request
+        // refused -16: the server's offline session open and the gateway's not
+        // ([`SESSION_OPEN_REFUSAL`]: counted, not demanded).
         2 => (0..regs).prop_map(|reg| {
             let mut ops = vec![Op::LinkUp, Op::Ticks(3), Op::LinkDown(Down::Refused)];
             ops.extend(sell(reg, 1));
             ops.extend([
                 Op::DropAt { n: 2, took: true },
                 Op::Ticks(1),
+                Op::LinkUp,
                 Op::Person {
                     reg,
                     press: Press::Rule { truthful: false },
                 },
-                Op::LinkUp,
                 Op::Ticks(8),
             ]);
             ops
@@ -206,7 +206,6 @@ const DIED_AT_A_TAKEN_REQUEST: &str = "codes: the process died at a request the 
 pub const CODES_REACH: &[&str] = &[
     REQUEST_MADE,
     ANSWER_LOST,
-    SESSION_OPEN_REFUSAL,
     POOL_SHORT,
     "re-chain after a lost codes answer: a document or more",
     "re-chain after a lost codes answer: 3 documents or more",
@@ -227,8 +226,8 @@ pub const CODES_REACH: &[&str] = &[
 /// The counters of one cause: `(any, three or more, the tail accepted)`.
 fn reach_of(cause: &str) -> Option<(&'static str, &'static str, &'static str)> {
     match cause {
-        "codes_request_confirmed_late" => Some((CODES_REACH[4], CODES_REACH[5], CODES_REACH[8])),
-        "ruling_not_accepted" => Some((CODES_REACH[6], CODES_REACH[7], CODES_REACH[9])),
+        "codes_request_confirmed_late" => Some((CODES_REACH[3], CODES_REACH[4], CODES_REACH[7])),
+        "ruling_not_accepted" => Some((CODES_REACH[5], CODES_REACH[6], CODES_REACH[8])),
         _ => None,
     }
 }
@@ -302,20 +301,6 @@ pub const CODES_FINDINGS: &[CodesFinding] = &[
                write_path/inline.rs:1503, the inbox row goes NEW -> PROCESSING only after it, at \
                write_path/stage_acquire.rs:275, so a kill there leaves it NEW.",
     },
-    CodesFinding {
-        id: "REST-1",
-        condition: "a person ruled `not accepted, deliver the rest` over a document the server \
-                    holds, the gateway stored it, and the kept tail was delivered as it was signed",
-        admitted: "P1: one ChainBreak per such ruling, of a document of the ruling's kept_tail whose \
-                   previous hash is the ruled-out document's, while the server holds that document",
-        still_demanded: "every other violation, of that register too; the rest as for every \
-                         untruthful ruling (the register is misled)",
-        reproduction: "rest_1_deliver_the_rest_over_a_receipt_the_tax_service_holds",
-        note: "The drain's look proves the ruling untrue (the latest check IS the ruled-out \
-               document) and sends the tail as it is, but writes nothing: in the end the ruled-out \
-               receipt rests REQUIRES_MANUAL_RECONCILIATION with chain_superseded_at set and no \
-               server number, and no row says that the tax service's latest check was it.",
-    },
 ];
 
 // ─── the case's part ──────────────────────────────────────────────────────────────
@@ -387,20 +372,6 @@ pub struct Codes {
     status: Option<u16>,
     /// CODES-5: the keys of the requests that died so, and whether the one row was admitted.
     dead_requests: HashMap<String, bool>,
-    /// REST-1: the stored rulings "deliver the rest" over a document the server held.
-    overruled: Vec<Overruled>,
-}
-
-/// An untruthful "not accepted — deliver the rest" the gateway stored (REST-1).
-struct Overruled {
-    fn_id: String,
-    /// The document ruled out, and its hash.
-    document_id: String,
-    hash: String,
-    /// `kept_tail` of the ruling's own `OPERATOR_COMPLETION` row.
-    kept_tail: HashSet<String>,
-    /// Its broken link was admitted (counted once).
-    seen: bool,
 }
 
 impl Case {
@@ -432,7 +403,7 @@ impl Case {
                 self.codes.never_left.extend(self.reg_of(&c.fn_id));
             }
             if c.refused == Some(-16) {
-                self.reach.insert(SESSION_OPEN_REFUSAL);
+                self.person.count(SESSION_OPEN_REFUSAL);
             }
             if c.fate == Fate::Killed && c.taken_unanswered() {
                 self.reach.insert(DIED_AT_A_TAKEN_REQUEST);
@@ -595,7 +566,7 @@ impl Case {
 
     /// The document was sent again less than the resend's gap ago: the product refuses "not
     /// accepted" until the gap is over (`operator_completion`, `ResendInFlight`).
-    async fn a_resend_may_be_on_its_way(&self, document_id: &str) -> bool {
+    pub(super) async fn a_resend_may_be_on_its_way(&self, document_id: &str) -> bool {
         let (sends, age): (i64, Option<i64>) = sqlx::query_as(
             "SELECT COUNT(*), CAST(MIN((julianday('now') \
                       - julianday(COALESCE(wire_call_started_at, started_at))) * 86400) AS INTEGER) \
@@ -606,87 +577,6 @@ impl Case {
         .await
         .unwrap();
         sends >= 2 && age.is_some_and(|a| a < HELD_RESEND_MIN_GAP_SECS)
-    }
-
-    /// The gateway stored an untruthful "deliver the rest" over `document_id`: REST-1's register.
-    /// `window`: the press's audit rows.
-    pub(super) async fn overruled(&mut self, reg: usize, document_id: &str, window: (i64, i64)) {
-        let fn_id = self.lane.registers[reg].fn_id.clone();
-        let row: Option<String> = sqlx::query_scalar(
-            "SELECT event_payload_json FROM audit_log WHERE audit_id > ? AND audit_id <= ? \
-               AND event_type = 'OPERATOR_COMPLETION' ORDER BY audit_id DESC LIMIT 1",
-        )
-        .bind(window.0)
-        .bind(window.1)
-        .fetch_optional(self.lane.db())
-        .await
-        .unwrap();
-        let p: serde_json::Value = row
-            .and_then(|r| serde_json::from_str(&r).ok())
-            .unwrap_or_default();
-        let kept_tail = (p["kept_tail"].as_array().into_iter().flatten())
-            .filter_map(|d| d["doc"].as_str().map(String::from))
-            .collect();
-        let hash = gateway::ledger(self.lane.db(), &fn_id)
-            .await
-            .into_iter()
-            .find(|d| d.document_id == document_id)
-            .and_then(|d| d.hash)
-            .map(|h| h.iter().map(|b| format!("{b:02x}")).collect::<String>())
-            .unwrap_or_default();
-        self.codes.overruled.push(Overruled {
-            fn_id,
-            document_id: document_id.to_string(),
-            hash,
-            kept_tail,
-            seen: false,
-        });
-    }
-
-    /// `violations` less what REST-1 admits (see [`CODES_FINDINGS`]): for each such ruling ONE
-    /// broken link, of a document of its kept tail, to the document it ruled out, which the server
-    /// holds.
-    pub(super) async fn less_the_overruled(
-        &mut self,
-        violations: Vec<Violation>,
-    ) -> Vec<Violation> {
-        let mut used = HashSet::new();
-        let mut left = Vec::new();
-        for v in violations {
-            let Violation::ChainBreak {
-                fiscal_number,
-                lnd,
-                found_hex,
-                ..
-            } = &v
-            else {
-                left.push(v);
-                continue;
-            };
-            let broken = gateway::ledger(self.lane.db(), fiscal_number)
-                .await
-                .into_iter()
-                .find(|d| d.lnd == *lnd)
-                .map(|d| d.document_id)
-                .unwrap_or_default();
-            let ruling = self.codes.overruled.iter().position(|o| {
-                &o.fn_id == fiscal_number
-                    && &o.hash == found_hex
-                    && o.kept_tail.contains(&broken)
-                    && (self.lane.link.peer(fiscal_number).wire_issues().iter())
-                        .any(|w| w.document_id.as_ref() == Some(&o.document_id))
-            });
-            match ruling {
-                Some(i) if used.insert(i) => {
-                    self.findings.insert("REST-1");
-                    if !std::mem::replace(&mut self.codes.overruled[i].seen, true) {
-                        self.person.count("REST-1: one broken link admitted");
-                    }
-                }
-                _ => left.push(v),
-            }
-        }
-        left
     }
 
     /// P4's documented refusals of a pool too short for the receipt: the three codes, each only
