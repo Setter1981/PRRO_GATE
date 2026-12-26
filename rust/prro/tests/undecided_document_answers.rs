@@ -946,6 +946,112 @@ async fn the_reaper_writes_nothing_over_a_document_that_moved_under_it() {
     assert_eq!(audit_since(pool, mark).await, vec![], "no reaper row");
 }
 
+// ─── a receipt cancelled behind a ruled-out one ──────────────────────────────
+
+/// Three offline sales; the drain delivers the first, the second is refused and ruled "not accepted,
+/// cancel the rest". The third, cancelled behind it, is told as failed exactly as the second is — by
+/// the repeat of its request and by the question about its key (`ask` compares the two).
+#[tokio::test]
+#[ignore = "dupmap C1: a cancelled offline receipt over its DONE request is answered 500 INBOX_LEDGER_DRIFT, not a refusal"]
+async fn a_receipt_cancelled_behind_a_ruled_out_one_is_told_as_failed() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    stopped_online_shift(&g, -5).await;
+    // The reaper's pass, as the service runs it: the requests of issued receipts are closed.
+    sweep(pool).await;
+    assert_eq!(
+        request_row(pool, "offline-sell-3").await.0,
+        "DONE",
+        "fixture"
+    );
+    let_the_window_pass(pool).await;
+    let ruling = ActionRequest::ResolveOperatorPending {
+        fiscal_number: FN.into(),
+        reservation_id: pending_reservation_hex(pool).await,
+        resolution: "not-accepted-offline".into(),
+        accepted_fiscal_number: None,
+        mac_seed: None,
+    };
+    let command = ruling.command();
+    let action = ruling.parse().expect("well formed");
+    let said = report(command, &runner(&g).execute(&action, None).await);
+    assert_eq!(said.exit_code, 0, "{said:?}");
+    assert_eq!(doc_state(pool, "offline-sell-2").await, RMR, "fixture");
+    assert_eq!(
+        doc_state(pool, "offline-sell-3").await,
+        "CANCELLED",
+        "fixture"
+    );
+    assert_eq!(
+        request_row(pool, "offline-sell-3").await.0,
+        "DONE",
+        "fixture"
+    );
+
+    assert_failed(&ask(&g, SELL, "offline-sell-2").await);
+    assert_failed(&ask(&g, SELL, "offline-sell-3").await);
+}
+
+// ─── a refused Z undone at the start, beside an undecided document ───────────
+
+/// Yesterday's Z is undecided (the `SENT` probe was told of a check that is not ours); today's Z is
+/// refused by the tax service, and the process dies between that refusal and the reopening of the
+/// shift. The start leaves the shift as the write path would have left it: open.
+#[tokio::test]
+#[ignore = "dupmap B2: beside an older undecided document the start marks the shift of a refused Z ERROR and the register closed"]
+async fn a_refused_z_is_undone_at_the_start_beside_an_older_undecided_document() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open-1", NO_GOODS).await;
+    g.tax.last_chk_down(true);
+    ask(&g, Z, "z-1").await;
+    g.tax.last_chk_down(false);
+    assert_eq!(doc_state(pool, "z-1").await, "SENT", "fixture");
+    g.tax
+        .show_content_as_latest("DPS-SOMEBODY-ELSE", &[0x5A; 96]);
+    tick_online(&g).await;
+    assert_eq!(doc_state(pool, "z-1").await, RMR, "fixture");
+    assert_eq!(audit_rows(pool, MISMATCH).await.len(), 1, "fixture");
+
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open-2", NO_GOODS).await;
+    issue_online(&g, CASHIER_A, SELL, "sale-2", CASH_SALE).await;
+    let today = current(pool).await;
+    // The death: of all that follows the refusal's own commit nothing is written — neither the
+    // reopening nor the escalation that stands in for a failed one.
+    sqlx::query(
+        "CREATE TRIGGER test_died BEFORE INSERT ON audit_log WHEN NEW.event_type IN \
+         ('INLINE_Z_REFUSED_SHIFT_REOPENED', 'INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL') \
+         BEGIN SELECT RAISE(ABORT, 'test: the process died'); END",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    g.tax.reject_send_in(0);
+    ask(&g, Z, "z-2").await;
+    sqlx::query("DROP TRIGGER test_died")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(doc_state(pool, "z-2").await, "REJECTED", "fixture");
+    assert_eq!(
+        projection(pool).await,
+        ("CLOSING".to_string(), Some(today)),
+        "fixture"
+    );
+    assert_eq!(row_state(pool, today).await, "CLOSING", "fixture");
+    assert_eq!(node_mode(pool).await, "ONLINE", "fixture");
+
+    let g = g.restart().await;
+
+    let pool = g.app.db();
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(
+        (row_state(pool, today).await, projection(pool).await),
+        ("OPENED".to_string(), ("OPENED".to_string(), Some(today))),
+        "the tax service still holds the shift open"
+    );
+}
+
 // ─── the page over a document the recheck may settle ─────────────────────────
 
 /// The Z waits for a document the recheck may settle: the maintenance page names it with its button,
