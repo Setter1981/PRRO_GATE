@@ -1,4 +1,8 @@
+test-support	prro	prro::bootstrap_fn_defaults	a_default_that_cannot_be_created_is_reported	false
+test-support	prro	prro::bootstrap_fn_defaults	a_second_cashier_does_not_bring_back_a_removed_payment_form	false
+test-support	prro	prro::bootstrap_fn_defaults	a_second_cashier_does_not_bring_back_a_removed_tax_group	false
 test-support	prro	prro::bootstrap_fn_defaults	add_operator_invokes_bootstrap_on_first_fn_registration	false
+test-support	prro	prro::bootstrap_fn_defaults	admin_ui_write_common::sha1_known_answers	false
 test-support	prro	prro::bootstrap_fn_defaults	bootstrap_different_fns_independent	false
 test-support	prro	prro::bootstrap_fn_defaults	bootstrap_does_not_overwrite_existing_profile	false
 test-support	prro	prro::bootstrap_fn_defaults	bootstrap_does_not_overwrite_operator_customised_tax_rate	false
@@ -10,3 +14,4 @@ test-support	prro	prro::bootstrap_fn_defaults	bootstrap_is_idempotent	false
 test-support	prro	prro::bootstrap_fn_defaults	bootstrap_partial_failure_surfaces_row_details	false
 test-support	prro	prro::bootstrap_fn_defaults	bootstrap_reactivates_soft_deleted_default	false
 test-support	prro	prro::bootstrap_fn_defaults	bootstrap_reactivation_does_not_overwrite_active_customised_rate	false
+test-support	prro	prro::bootstrap_fn_defaults	only_the_explicit_command_brings_the_removed_defaults_back	false
