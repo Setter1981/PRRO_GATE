@@ -565,6 +565,129 @@ async fn the_drawer_and_the_journal_agree_again_once_the_sale_is_confirmed() {
     assert_eq!(drawer(pool).await, ((3 * KOP, 3 * KOP), vec![]));
 }
 
+/// A Z over TWO unconfirmed sales; after the drawer was stored one is escalated and the other is
+/// confirmed. The other was counted then and is counted now: it adds nothing to the difference, and
+/// the scan accepts exactly the escalated one's cash. (A receipt that adds nothing is weighed only
+/// beside one that does: with no difference the scan has nothing to ask.)
+#[tokio::test]
+async fn of_two_sales_passed_over_only_the_escalated_one_makes_the_difference() {
+    let g = a_shift_with_an_unconfirmed_sale(CashCarryMode::Carry).await;
+    let pool = g.app.db();
+    let answer = drive(&g, CASHIER_A, SELL, "waits-2", CASH_SALE).await;
+    assert_eq!(answer.status, 202, "fixture: {answer:?}");
+    go_offline(&g, 10).await;
+    shift_is_open_for(pool, 25).await;
+    issue(&g, CASHIER_A, Z, "z", NO_GOODS).await;
+    let over = vec![
+        named(pool, "waits", "SENT").await,
+        named(pool, "waits-2", "SENT").await,
+    ];
+    assert_the_z_went_over(pool, over, 3 * KOP).await;
+    deliver(&g).await;
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "next-open", NO_GOODS).await;
+    assert_eq!(previous_shift(pool).await, ("CLOSED".into(), 3 * KOP));
+
+    // One pass asks about both, the older first: that answer names a check that is not ours, the
+    // next one is the register's own latest check.
+    g.tax
+        .answer_last_chk_in(0, LastChkReply::Named("DPS-SOMEBODY-ELSE"));
+    tick_online(&g).await;
+    assert_eq!(doc_state(pool, "waits").await, RMR);
+    assert_eq!(doc_state(pool, "waits-2").await, "ACK");
+    assert_eq!(drawer(pool).await, ((2 * KOP, 3 * KOP), vec![]));
+
+    // The escalated one confirmed too: the drawer and the journal agree.
+    let own = document(pool, "waits").await.2.unwrap();
+    g.tax.show_as_latest(&own);
+    recheck(&g, "waits").await;
+    assert_eq!(doc_state(pool, "waits").await, "ACK");
+    assert_eq!(drawer(pool).await, ((3 * KOP, 3 * KOP), vec![]));
+}
+
+/// The cash of one [`CASH_SALE`], given back.
+const CASH_RETURN: &str = r#"{"direction":"RETURN","goods":[{"name":"Item","quantity_milli":1000,"price_kopecks":1500,"tax_group_1":1,"tax_group_2":0,"article_code":1}],"payments":[{"type":"CASH","amount_kopecks":1500}],"totals":{"sale_kopecks":0,"return_kopecks":1500}}"#;
+
+/// The unconfirmed document is a RETURN: it takes cash out, so once it is escalated the journal
+/// gives MORE than the drawer stored with it — the opposite sign of a sale's. The scan accepts
+/// exactly that; confirmed by the recheck, the two agree again.
+#[tokio::test]
+async fn the_drawer_stays_without_the_cash_of_a_return_escalated_after_it_was_stored() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    prro::admin_w4_z0::set_cash_carry_by(pool, FN, CashCarryMode::Carry, None)
+        .await
+        .expect("the cash mode");
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
+    issue_online(&g, CASHIER_A, SELL, "sale-1", CASH_SALE).await;
+    issue_online(&g, CASHIER_A, SELL, "sale-2", CASH_SALE).await;
+    g.tax.last_chk_down(true);
+    let answer = drive(&g, CASHIER_A, "RETURN", "gives-back", CASH_RETURN).await;
+    assert_eq!(answer.status, 202, "fixture: {answer:?}");
+    go_offline(&g, 10).await;
+    shift_is_open_for(pool, 25).await;
+    issue(&g, CASHIER_A, Z, "z", NO_GOODS).await;
+    let over = vec![named(pool, "gives-back", "SENT").await];
+    assert_the_z_went_over(pool, over, 2 * KOP).await;
+    deliver(&g).await;
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "next-open", NO_GOODS).await;
+    assert_eq!(previous_shift(pool).await, ("CLOSED".into(), KOP));
+    assert_eq!(drawer(pool).await, ((KOP, KOP), vec![]));
+
+    g.tax
+        .answer_last_chk_in(0, LastChkReply::Named("DPS-SOMEBODY-ELSE"));
+    tick_online(&g).await;
+    assert_eq!(doc_state(pool, "gives-back").await, RMR);
+    assert_eq!(drawer(pool).await, ((2 * KOP, KOP), vec![]));
+
+    let own = document(pool, "gives-back").await.2.unwrap();
+    g.tax.show_as_latest(&own);
+    recheck(&g, "gives-back").await;
+    assert_eq!(doc_state(pool, "gives-back").await, "ACK");
+    assert_eq!(drawer(pool).await, ((KOP, KOP), vec![]));
+}
+
+/// The same good as [`CASH_SALE`] (15.00): 5.00 by card, a 20.00 banknote for the rest, 10.00 of
+/// change — the drawer keeps 10.00.
+const CARD_AND_CHANGE_SALE: &str = r#"{"direction":"SALE","goods":[{"name":"Item","quantity_milli":1000,"price_kopecks":1500,"tax_group_1":1,"tax_group_2":0,"article_code":1}],"payments":[{"type":"CASH","amount_kopecks":2000},{"type":"CASHLESS_1","amount_kopecks":500}],"totals":{"sale_kopecks":1500,"return_kopecks":0}}"#;
+
+/// The unconfirmed sale is paid partly by card and in cash with change: once it is escalated, the
+/// drawer and the journal differ by the cash KEPT — neither the card's part nor the change — and
+/// the scan accepts exactly that; confirmed by the recheck, the two agree again.
+#[tokio::test]
+async fn the_difference_of_a_sale_with_a_card_part_and_change_is_the_cash_kept() {
+    const KEPT: i64 = 1000;
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    prro::admin_w4_z0::set_cash_carry_by(pool, FN, CashCarryMode::Carry, None)
+        .await
+        .expect("the cash mode");
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
+    issue_online(&g, CASHIER_A, SELL, "sure", CASH_SALE).await;
+    g.tax.last_chk_down(true);
+    let answer = drive(&g, CASHIER_A, SELL, "mixed", CARD_AND_CHANGE_SALE).await;
+    assert_eq!(answer.status, 202, "fixture: {answer:?}");
+    go_offline(&g, 10).await;
+    shift_is_open_for(pool, 25).await;
+    issue(&g, CASHIER_A, Z, "z", NO_GOODS).await;
+    let over = vec![named(pool, "mixed", "SENT").await];
+    assert_the_z_went_over(pool, over, KOP + KEPT).await;
+    deliver(&g).await;
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "next-open", NO_GOODS).await;
+    assert_eq!(previous_shift(pool).await, ("CLOSED".into(), KOP + KEPT));
+
+    g.tax
+        .answer_last_chk_in(0, LastChkReply::Named("DPS-SOMEBODY-ELSE"));
+    tick_online(&g).await;
+    assert_eq!(doc_state(pool, "mixed").await, RMR);
+    assert_eq!(drawer(pool).await, ((KOP, KOP + KEPT), vec![]));
+
+    let own = document(pool, "mixed").await.2.unwrap();
+    g.tax.show_as_latest(&own);
+    recheck(&g, "mixed").await;
+    assert_eq!(doc_state(pool, "mixed").await, "ACK");
+    assert_eq!(drawer(pool).await, ((KOP + KEPT, KOP + KEPT), vec![]));
+}
+
 /// Escalated BEFORE the drawer was stored (the service started during the outage and asked), then
 /// confirmed: the next shift opened without the sale's cash and stays so, the journal gives it with
 /// it, the scan accepts exactly that — the other sign.
