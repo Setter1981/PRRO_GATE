@@ -159,7 +159,7 @@ async fn offline_codes(pool: &SqlitePool, fiscal_number: &str, unused: usize, us
     for i in 0..(unused + used) {
         sqlx::query(
             "INSERT INTO offline_codes(fiscal_number, code_lnd, dps_code, consumed_at) \
-             VALUES (?, ?, 'CODE-' || ?2, ?)",
+             VALUES (?1, ?2, 'CODE-' || ?2, ?3)",
         )
         .bind(fiscal_number)
         .bind(i as i64 + 1)
