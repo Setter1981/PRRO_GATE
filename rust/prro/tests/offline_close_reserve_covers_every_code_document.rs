@@ -820,7 +820,12 @@ async fn the_gate_of_an_offline_z_counts_only_the_codes_the_tax_service_issued()
         .expect("seed-codes");
     let before = docs(app.db()).await;
 
-    let z = drive(&*wp, app.db(), entry("Z_REPORT", "{}", "idem-rsv-g-Z", None)).await;
+    let z = drive(
+        &*wp,
+        app.db(),
+        entry("Z_REPORT", "{}", "idem-rsv-g-Z", None),
+    )
+    .await;
 
     assert!(z.is_err(), "no usable code: {z:?}");
     assert_eq!(
