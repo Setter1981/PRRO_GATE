@@ -50,6 +50,7 @@ use crate::db::repositories::tax_groups::{
 };
 use crate::runtime::page_listeners::{self, NoPort, PageListeners, Reserved};
 use crate::services::write_path::tax_summary::{ResolvedTaxGroupBps, SnapshotBuildError};
+use crate::xml::cp1251::{text_fault, TextFault};
 
 /// Typed errors for the W4-Z0 admin command surface.  Distinct from
 /// `crate::admin::AdminError` (W2) so the CLI dispatch can map each
@@ -76,6 +77,10 @@ pub enum CfgAdminError {
     /// ([`ResolvedTaxGroupBps::of_table`]). Nothing written.
     #[error("admin(w4-z0): no document can carry such a tax group: {0}. Nothing was changed")]
     UnusableTaxGroup(#[from] SnapshotBuildError),
+
+    /// A payment form's name no receipt can carry ([`text_fault`]). Nothing written.
+    #[error("admin(w4-z0): no receipt can carry this payment form name: {0}. Nothing was changed")]
+    PaymentNameNotWritable(TextFault),
 
     #[error("admin(w4-z0): payment_method already exists: fn={0} pay_index={1}")]
     DuplicatePaymentMethod(String, i64),
@@ -713,6 +718,9 @@ pub async fn add_payment_method_by(
     if name.trim().is_empty() {
         return Err(CfgAdminError::EmptyArgument("name"));
     }
+    if let Some(fault) = text_fault(name) {
+        return Err(CfgAdminError::PaymentNameNotWritable(fault));
+    }
     // Audit Round-1 (2026-05-27): pay_index=0 → XML T="-1" semantic error.
     // DB CHECK enforces it too; admin-layer rejection surfaces a typed
     // error instead of generic Infrastructure(CHECK violation).
@@ -796,6 +804,9 @@ pub async fn update_payment_method_by(
     iscash: Option<bool>,
     actor: Option<&str>,
 ) -> Result<(), CfgAdminError> {
+    if let Some(fault) = name.and_then(text_fault) {
+        return Err(CfgAdminError::PaymentNameNotWritable(fault));
+    }
     let (secure, register, rs2_fns) = (pool_secure.clone(), fn_id.to_string(), rs2_fns.clone());
     let name = name.map(str::to_string);
     let write = async move {

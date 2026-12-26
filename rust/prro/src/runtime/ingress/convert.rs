@@ -55,6 +55,7 @@ use crate::runtime::tax_snapshot::driver_mapping_of;
 use crate::services::write_path::tax_summary::{
     register_tax_group, DriverNumberMapping, Levy, ResolvedTaxGroup, TaxResolutionSnapshot,
 };
+use crate::xml::cp1251::{text_fault, TextFault};
 use crate::xml::{calc_tax, CalcTaxError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -109,6 +110,13 @@ pub enum ConvertError {
     /// Fail-closed pre-inbox (row-less, HTTP 422).
     #[error("товар {item_name:?}: код товару — {reason}")]
     ArticleCodeInvalid { item_name: String, reason: String },
+
+    /// A text of the request, or the name of the register's payment form it names, that may not go
+    /// into a document ([`text_fault`]; operator decision 2026-12-16: a character outside
+    /// windows-1251 is refused in plain words, not an internal error). Fail-closed pre-inbox:
+    /// nothing is minted.
+    #[error("{field} — {fault}")]
+    DocumentTextInvalid { field: String, fault: TextFault },
 
     /// A SELL/RETURN with no goods — a fiscal receipt must have ≥1 item.
     #[error("SELL/RETURN with empty goods — a fiscal receipt must carry at least one item")]
@@ -312,7 +320,8 @@ pub enum ConvertError {
     ReturnCheckNumberNotSupported,
 
     /// A RETURN's `return_check_number` is not something a fiscal number can be: blank,
-    /// longer than 64 characters, or carrying whitespace / control characters.
+    /// longer than 64 characters, or carrying whitespace / control characters / a character
+    /// outside windows-1251.
     #[error("return_check_number is not a fiscal number: {reason}")]
     ReturnCheckNumberInvalid { reason: &'static str },
 
@@ -1261,16 +1270,54 @@ fn article_code_text(item_name: &str, code: &str) -> Result<String, ConvertError
             "{chars} знаків, найбільше — {MAX_ARTICLE_CODE_CHARS}"
         )));
     }
-    if let Some(c) = code.chars().find(|c| c.is_control()) {
-        return Err(invalid(format!("керівний символ U+{:04X}", u32::from(c))));
-    }
-    if let Some(c) = crate::xml::cp1251::first_unmappable(code) {
-        return Err(invalid(format!(
-            "символу {c:?} (U+{:04X}) немає в windows-1251",
-            u32::from(c)
-        )));
+    if let Some(fault) = text_fault(code) {
+        return Err(invalid(fault.to_string()));
     }
     Ok(code.to_string())
+}
+
+/// [`ConvertError::DocumentTextInvalid`] when `text` may not go into a document ([`text_fault`]).
+fn document_text(field: impl FnOnce() -> String, text: &str) -> Result<(), ConvertError> {
+    match text_fault(text) {
+        None => Ok(()),
+        Some(fault) => Err(ConvertError::DocumentTextInvalid {
+            field: field(),
+            fault,
+        }),
+    }
+}
+
+/// The texts of a request that go into its document as given — every line's name, barcode and
+/// УКТ ЗЕД code, every bank slip's requisites — the first that may not ([`document_text`]) refuses
+/// the request. The product code ([`article_code_text`]), the return's reference
+/// ([`valid_return_reference`]) and the excise stamps ([`excise_stamp_is_well_formed`]) have
+/// refusals of their own; the payment form's name is the register's ([`payment_form_for`]).
+fn refuse_unwritable_texts(cmd: &CanonicalCommand) -> Result<(), ConvertError> {
+    for line in &cmd.payload.goods {
+        for (what, text) in [
+            ("назва (name)", Some(&line.name)),
+            ("штрихкод (barcode)", line.barcode.as_ref()),
+            ("код УКТ ЗЕД (uktzed)", line.uktzed.as_ref()),
+        ] {
+            let field = || format!("товар {:?}: {what}", line.name);
+            document_text(field, text.map_or("", String::as_str))?;
+        }
+    }
+    let slips = cmd.payload.payments.iter().filter_map(|p| p.acquirer_slip.as_ref());
+    for slip in slips {
+        for (name, text) in [
+            ("merchant_id", &slip.merchant_id),
+            ("terminal_id", &slip.terminal_id),
+            ("operation_type", &slip.operation_type),
+            ("pan", &slip.pan),
+            ("approval_code", &slip.approval_code),
+            ("payment_system", &slip.payment_system),
+            ("transaction_code", &slip.transaction_code),
+        ] {
+            document_text(|| format!("реквізит термінала acquirer_slip.{name}"), text)?;
+        }
+    }
+    Ok(())
 }
 
 fn convert_item(line: &FiscalLine, dual_tax_active: bool) -> Result<CheckItemOut, ConvertError> {
@@ -2088,9 +2135,9 @@ pub async fn excise_warnings_of(
 
 /// The fiscal number of the receipt a RETURN refers to, as it goes to DPS in
 /// `Check.id_cancel`: taken as given (DPS decides whether such a receipt exists), but it
-/// must look like an identifier — non-blank, at most 64 characters, no whitespace or
-/// control characters.  DPS issues decimal numbers in production and URL-safe tokens on
-/// the test server; nothing narrower than this is assumed.
+/// must look like an identifier — non-blank, at most 64 characters, no whitespace, nothing
+/// that may not go into a document ([`text_fault`]).  DPS issues decimal numbers in production
+/// and URL-safe tokens on the test server; nothing narrower than this is assumed.
 fn valid_return_reference(reference: &str) -> Result<String, ConvertError> {
     let invalid = |reason| ConvertError::ReturnCheckNumberInvalid { reason };
     if reference.is_empty() {
@@ -2099,11 +2146,12 @@ fn valid_return_reference(reference: &str) -> Result<String, ConvertError> {
     if reference.chars().count() > 64 {
         return Err(invalid("longer than 64 characters"));
     }
-    if reference
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control())
-    {
+    let fault = text_fault(reference);
+    if reference.contains(char::is_whitespace) || matches!(fault, Some(TextFault::Control(_))) {
         return Err(invalid("whitespace or control characters"));
+    }
+    if fault.is_some() {
+        return Err(invalid("a character outside windows-1251"));
     }
     Ok(reference.to_string())
 }
@@ -2150,10 +2198,11 @@ const MAX_PAYMENT_LEG_KOP: u64 = 9_999_999_999;
 /// that takes a payment — a sale's and a return's legs ([`convert_payment`]) and the cash advance's
 /// card leg: the amount is within [`MAX_PAYMENT_LEG_KOP`], the register has the form and it is
 /// active, its class is the one the payment's type means, and a bank terminal's slip is only on a
-/// non-cash form and names that form.  `Ok` — the form's row; whether it is cash is `row.iscash`.
+/// non-cash form and names that form, the form's name may go into a document ([`text_fault`]).
+/// `Ok` — the form's row; whether it is cash is `row.iscash`.
 ///
-/// What depends on the register's settings (active, the class under a slip) judges a NEW request
-/// only ([`refuse_unless_recorded`]).
+/// What depends on the register's settings (active, the name, the class under a slip) judges a NEW
+/// request only ([`refuse_unless_recorded`]).
 async fn payment_form_for(
     p: &CanonicalPayment,
     cmd: &CanonicalCommand,
@@ -2179,6 +2228,11 @@ async fn payment_form_for(
             fiscal_number: fiscal_number.to_string(),
             pay_index,
         };
+        refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
+    }
+    // A name stored before its setter judged it.
+    let field = || format!("форма оплати {pay_index} {:?}: назва", row.name);
+    if let Err(refusal) = document_text(field, &row.name) {
         refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
     }
     if let Some(kind_is_cash) = must_be_cash {
@@ -2360,6 +2414,9 @@ async fn convert(
         CommandType::Sell | CommandType::Return => {
             if cmd.payload.goods.is_empty() {
                 return Err(ConvertError::EmptyGoods);
+            }
+            if let Err(refusal) = refuse_unwritable_texts(cmd) {
+                refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
             }
             // `payload.direction` is intentionally NOT emitted — Sell vs
             // Return is carried by `command_type` (→ `WireArtifactKind`),
@@ -2698,6 +2755,9 @@ async fn convert(
                 return Err(ConvertError::EpzPaymentIdTooLow {
                     payment_form_index: slip.payment_form_index,
                 });
+            }
+            if let Err(refusal) = refuse_unwritable_texts(cmd) {
+                refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
             }
             // The register's form by which the card is charged: what a sale's payment by it is
             // asked. Its name goes into the document (INV-6: the full card requisites, not a

@@ -139,6 +139,9 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         | "SECONDARY_TAX_REQUIRES_DUAL_MODE"
         | "MISSING_ITEM_CODE"
         | "ARTICLE_CODE_INVALID"
+        // Another text of the document (a name, a barcode, a slip's requisite) that has a control
+        // character or one outside windows-1251; the message names the field.
+        | "DOCUMENT_TEXT_INVALID"
         | "ZERO_QUANTITY_LINE"
         | "VALUE_OVERFLOW"
         | "MISSING_PAYMENT_METHOD"
@@ -549,6 +552,7 @@ pub(crate) fn convert_error_code(e: &ConvertError) -> &'static str {
     match e {
         ConvertError::MissingItemCode { .. } => "MISSING_ITEM_CODE",
         ConvertError::ArticleCodeInvalid { .. } => "ARTICLE_CODE_INVALID",
+        ConvertError::DocumentTextInvalid { .. } => "DOCUMENT_TEXT_INVALID",
         ConvertError::EmptyGoods => "EMPTY_GOODS",
         ConvertError::ZeroQuantityLine { .. } => "ZERO_QUANTITY_LINE",
         ConvertError::RawFramesNotSupported { .. } => "RAW_FRAMES_UNSUPPORTED",

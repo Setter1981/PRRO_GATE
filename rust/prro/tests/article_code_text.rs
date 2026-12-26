@@ -11,10 +11,15 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use console_stand::*;
+use prro::admin_w4_z0::{self as cli, CfgAdminError};
 use prro::db::models::enums::Protocol;
 use prro::db::models::ids::DriverId;
 use prro::runtime::ingress::server::{router, IngressState};
+use prro::services::register_header::HeaderValues;
+use prro::xml::cp1251::text_fault;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use tower::ServiceExt;
 
 /// A fresh register with its shift open, and its listener's router.
@@ -278,7 +283,6 @@ fn sale_of(idem: &str, name: &str) -> Value {
 /// Operator decision 2026-12-16: a character outside windows-1251 is refused with a plain text —
 /// at the ingress, before a document is minted, like in the product code.
 #[tokio::test]
-#[ignore = "an item name outside windows-1251 is found only at signing, 500 SIGN_INTERNAL with a document minted: dupmap3 X1"]
 async fn a_name_with_a_character_outside_windows_1251_is_refused_before_anything_is_minted() {
     let (s, r) = opened().await;
     let told = ring(&s, &r, &sale_of("x", "Кава 🍺")).await;
@@ -287,7 +291,6 @@ async fn a_name_with_a_character_outside_windows_1251_is_refused_before_anything
 
 /// A control character breaks the document's XML: refused the same way.
 #[tokio::test]
-#[ignore = "an item name's control character is taken and signed raw into the document's XML: dupmap3 X1"]
 async fn a_name_with_a_control_character_is_refused_before_anything_is_minted() {
     let (s, r) = opened().await;
     let told = ring(&s, &r, &sale_of("x", "Кава\u{7}")).await;
@@ -297,7 +300,6 @@ async fn a_name_with_a_control_character_is_refused_before_anything_is_minted() 
 /// A payment form's name goes into every receipt paid with it: the setter refuses a name no
 /// receipt can carry — or, failing that, the receipt is refused before anything is minted.
 #[tokio::test]
-#[ignore = "the setter takes a payment form's name outside windows-1251 or with a control character: dupmap3 X1"]
 async fn a_payment_form_no_receipt_can_name_is_refused_by_the_setter() {
     let (s, r) = opened().await;
     let (cookie, csrf) = sign_in(&s.router).await;
@@ -318,4 +320,139 @@ async fn a_payment_form_no_receipt_can_name_is_refused_by_the_setter() {
         }
     }
     assert!(told.is_empty(), "{told:#?}");
+}
+
+/// A card sale of 50.00 with a whole bank slip, a barcode and a УКТ ЗЕД code; `back` — the return
+/// of it, which names a receipt.
+fn full(idem: &str, back: bool) -> Value {
+    let mut cmd = sale(idem, json!("А-1"));
+    let slip = json!({
+        "payment_form_index": 2, "merchant_id": "ACQ", "terminal_id": "T1",
+        "operation_type": "Оплата", "pan": "**** 1234", "approval_code": "A1",
+        "payment_system": "Visa", "transaction_code": "R1", "fee_kopecks": 0,
+        "cashier_signature_placeholder": false, "cardholder_signature_placeholder": false,
+    });
+    let payload = &mut cmd["payload"];
+    payload["goods"][0]["barcode"] = json!("4820000000001");
+    payload["goods"][0]["uktzed"] = json!("1905");
+    payload["payments"] =
+        json!([{"type": "CASHLESS_1", "amount_kopecks": 5000, "acquirer_slip": slip}]);
+    if back {
+        payload["direction"] = json!("RETURN");
+        payload["totals"] = json!({"sale_kopecks": 0, "return_kopecks": 5000});
+        cmd["command_type"] = json!("RETURN");
+        cmd["return_check_number"] = json!("123");
+    }
+    cmd
+}
+
+/// ONE answer to "may this text go into a document": every text of a request that does, in every
+/// place, is taken or refused as `text_fault` says — the refusal names the field and nothing is
+/// minted —, and so are the payment form's name and the register's header in their setters.
+#[tokio::test]
+async fn every_text_of_a_document_is_judged_by_one_rule() {
+    const TEXTS: [&str; 6] = ["Кава-№1", "ґ«є»", "К🍺", "К→", "К\u{7}", "К\nА"];
+    const NOT_WRITABLE: &str = "DOCUMENT_TEXT_INVALID";
+    let slip = |name| (format!("/payload/payments/0/acquirer_slip/{name}"), name);
+    let good = |name| (format!("/payload/goods/0/{name}"), name);
+    let mut fields = vec![good("name"), good("barcode"), good("uktzed")];
+    fields.extend([
+        slip("merchant_id"),
+        slip("terminal_id"),
+        slip("operation_type"),
+        slip("pan"),
+        slip("approval_code"),
+        slip("payment_system"),
+        slip("transaction_code"),
+    ]);
+    let (s, r) = opened().await;
+    let mut wrong = Vec::new();
+    for (t, text) in TEXTS.into_iter().enumerate() {
+        let writable = text_fault(text).is_none();
+        assert_eq!(writable, t < 2, "{text:?}");
+        let mut judge = |field: &str, code: &str, named: &str, told: Outcome| {
+            let right = if writable {
+                told.status == 200
+            } else {
+                told.is_a_clean_refusal(named) && told.code == code
+            };
+            if !right {
+                wrong.push(format!("{field} {text:?}: {told:?}"));
+            }
+        };
+        for (at, name) in &fields {
+            let mut cmd = full(&format!("{name}-{t}"), false);
+            *cmd.pointer_mut(at).unwrap() = json!(text);
+            judge(name, NOT_WRITABLE, name, ring(&s, &r, &cmd).await);
+        }
+        let mut coded = full(&format!("code-{t}"), false);
+        coded["payload"]["goods"][0]["article_code"] = json!(text);
+        let told = ring(&s, &r, &coded).await;
+        judge("article_code", "ARTICLE_CODE_INVALID", "код товару", told);
+        let mut back = full(&format!("back-{t}"), true);
+        back["return_check_number"] = json!(text);
+        let told = ring(&s, &r, &back).await;
+        let field = "return_check_number";
+        judge(field, "RETURN_CHECK_NUMBER_INVALID", field, told);
+
+        // A payment form's name in its setter; and, stored before the setter judged it, in a sale.
+        let (main, secure) = (s.db(), s.app.db_secure());
+        let form = 10 + i64::try_from(t).unwrap();
+        let rs2 = HashSet::new();
+        let set = cli::add_payment_method(main, secure, &rs2, FN, form, text, false).await;
+        assert_eq!(set.is_ok(), writable, "the setter, {text:?}: {set:?}");
+        if !writable {
+            let refused = matches!(set, Err(CfgAdminError::PaymentNameNotWritable(_)));
+            assert!(refused, "{text:?}: {set:?}");
+            sqlx::query(
+                "INSERT INTO payment_methods (fn, pay_index, name, iscash) VALUES (?, ?, ?, 0)",
+            )
+            .bind(FN)
+            .bind(form)
+            .bind(text)
+            .execute(secure)
+            .await
+            .unwrap();
+        }
+        let mut by_form = sale(&format!("form-{t}"), json!(1));
+        by_form["payload"]["payments"] =
+            json!([{"type": "FORM", "form_index": form, "amount_kopecks": 5000}]);
+        let told = ring(&s, &r, &by_form).await;
+        judge("the form's name", NOT_WRITABLE, "форма оплати", told);
+
+        let header = HeaderValues {
+            org_name: Some(text),
+            point_name: Some(text),
+            address: Some(text),
+            tax_number: "12345678",
+            vat_number: None,
+        };
+        assert_eq!(header.check_texts().is_ok(), writable, "{text:?}");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A receipt issued with a text the ingress did not judge yet: its repeat is still answered that
+/// receipt, not the new refusal.
+#[tokio::test]
+async fn a_receipt_already_issued_is_repeated_as_it_was() {
+    let (s, r) = opened().await;
+    let (status, first) = post(&r, &sale_of("x", "Кава")).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    // Constructed: the recorded request is the one an older gateway took.
+    let (payload, _) = recorded(&s, "x").await;
+    let taken = payload.replace("Кава", "Кава\\u0007");
+    assert_ne!(taken, payload);
+    sqlx::query(
+        "UPDATE ingress_inbox SET payload_json = ?, payload_sha256_canonical = ? \
+         WHERE idempotency_key = 'x'",
+    )
+    .bind(&taken)
+    .bind(Sha256::digest(taken.as_bytes()).to_vec())
+    .execute(s.db())
+    .await
+    .unwrap();
+    let again = post(&r, &sale_of("x", "Кава\u{7}")).await;
+    assert_eq!(again.0, StatusCode::OK, "{}", again.1);
+    assert_eq!(again.1["document_id"], first["document_id"]);
 }

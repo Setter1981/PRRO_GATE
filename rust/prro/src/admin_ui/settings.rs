@@ -128,6 +128,14 @@ pub(super) fn cfg_error_text(e: &CfgAdminError) -> String {
             glossary::header_field(*field),
             u32::from(*character)
         ),
+        E::Header(HeaderRefusal::Control { field, character }) => format!(
+            "У полі «{}» є керівний символ U+{:04X}. Приберіть його.",
+            glossary::header_field(*field),
+            u32::from(*character)
+        ),
+        E::PaymentNameNotWritable(fault) => {
+            format!("Назва форми оплати не може бути в чеку: {fault}.")
+        }
         E::HeaderNothingToChange => "Немає чого змінювати в шапці.".to_string(),
         E::HeaderChangeNeedsClosedShift(_, obstacle) => format!(
             "Податковий номер та ІПН зараз змінити не можна: {}. {} Нічого не змінено.",
