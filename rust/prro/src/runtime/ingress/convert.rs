@@ -55,11 +55,12 @@ use crate::runtime::tax_snapshot::driver_mapping_of;
 use crate::services::write_path::tax_summary::{
     register_tax_group, DriverNumberMapping, Levy, ResolvedTaxGroup, TaxResolutionSnapshot,
 };
-use crate::xml::cp1251::{text_fault, TextFault};
+use crate::xml::cp1251::{document_text, TextFault, TextKind};
 use crate::xml::{calc_tax, CalcTaxError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use thiserror::Error;
 
@@ -112,7 +113,7 @@ pub enum ConvertError {
     ArticleCodeInvalid { item_name: String, reason: String },
 
     /// A text of the request, or the name of the register's payment form it names, that may not go
-    /// into a document ([`text_fault`]; operator decision 2026-12-16: a character outside
+    /// into a document ([`document_text`]; operator decision 2026-12-16: a character outside
     /// windows-1251 is refused in plain words, not an internal error). Fail-closed pre-inbox:
     /// nothing is minted.
     #[error("{field} — {fault}")]
@@ -1270,58 +1271,93 @@ fn article_code_text(item_name: &str, code: &str) -> Result<String, ConvertError
             "{chars} знаків, найбільше — {MAX_ARTICLE_CODE_CHARS}"
         )));
     }
-    if let Some(fault) = text_fault(code) {
-        return Err(invalid(fault.to_string()));
-    }
-    Ok(code.to_string())
+    document_text(TextKind::Identifier, code)
+        .map(Cow::into_owned)
+        .map_err(|fault| invalid(fault.to_string()))
 }
 
-/// [`ConvertError::DocumentTextInvalid`] when `text` may not go into a document ([`text_fault`]).
-fn document_text(field: impl FnOnce() -> String, text: &str) -> Result<(), ConvertError> {
-    match text_fault(text) {
-        None => Ok(()),
-        Some(fault) => Err(ConvertError::DocumentTextInvalid {
-            field: field(),
-            fault,
-        }),
+/// What `text` goes into the document of `cmd` as ([`document_text`]), or its refusal, naming the
+/// `field`. A request recorded under this key by a gateway that took the text as given is compared
+/// with it as given ([`refuse_unless_recorded`]'s rule): its repeat is that request, not a
+/// conflict. An accepted text that nothing changes costs no read.
+async fn written_text(
+    cmd: &CanonicalCommand,
+    fiscal_number: &str,
+    main_pool: &SqlitePool,
+    kind: TextKind,
+    field: impl FnOnce() -> String,
+    text: &str,
+) -> Result<String, ConvertError> {
+    match document_text(kind, text) {
+        Ok(Cow::Borrowed(same)) => Ok(same.to_string()),
+        Ok(Cow::Owned(written)) => {
+            let recorded =
+                ingress_inbox::find_by_key(main_pool, fiscal_number, &cmd.idempotency_key)
+                    .await
+                    .map_err(ConvertError::LedgerRead)?;
+            // The text as a value of the recorded payload.
+            let given = serde_json::Value::from(text).to_string();
+            let taken_as_given = recorded.is_some_and(|row| row.payload_json.contains(&given));
+            Ok(if taken_as_given {
+                text.to_string()
+            } else {
+                written
+            })
+        }
+        Err(fault) => {
+            let refusal = ConvertError::DocumentTextInvalid {
+                field: field(),
+                fault,
+            };
+            refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
+            Ok(text.to_string())
+        }
     }
 }
 
-/// The texts of a request that go into its document as given — every line's name, barcode and
-/// УКТ ЗЕД code, every bank slip's requisites — the first that may not ([`document_text`]) refuses
-/// the request. The product code ([`article_code_text`]), the return's reference
-/// ([`valid_return_reference`]) and the excise stamps ([`excise_stamp_is_well_formed`]) have
-/// refusals of their own; the payment form's name is the register's ([`payment_form_for`]).
-fn refuse_unwritable_texts(cmd: &CanonicalCommand) -> Result<(), ConvertError> {
-    for line in &cmd.payload.goods {
-        for (what, text) in [
-            ("назва (name)", Some(&line.name)),
-            ("штрихкод (barcode)", line.barcode.as_ref()),
-            ("код УКТ ЗЕД (uktzed)", line.uktzed.as_ref()),
+/// `cmd` with its texts as they go into its document ([`written_text`]): every line's name, barcode
+/// and УКТ ЗЕД code, every bank slip's requisites; the first that may not refuses the request. The
+/// product code ([`article_code_text`]), the return's reference ([`valid_return_reference`]) and the
+/// excise stamps ([`excise_stamp_is_well_formed`]) have refusals of their own; the payment form's
+/// name is the register's ([`payment_form_for`]).
+async fn with_written_texts(
+    cmd: &CanonicalCommand,
+    fiscal_number: &str,
+    main_pool: &SqlitePool,
+) -> Result<CanonicalCommand, ConvertError> {
+    use TextKind::{Free, Identifier};
+    let mut out = cmd.clone();
+    for line in &mut out.payload.goods {
+        let field = || format!("товар {:?}: назва (name)", line.name);
+        let name = written_text(cmd, fiscal_number, main_pool, Free, field, &line.name).await?;
+        line.name = name;
+        for (what, code) in [
+            ("штрихкод (barcode)", &line.barcode),
+            ("код УКТ ЗЕД (uktzed)", &line.uktzed),
         ] {
             let field = || format!("товар {:?}: {what}", line.name);
-            document_text(field, text.map_or("", String::as_str))?;
+            let code = code.as_deref().unwrap_or_default();
+            // An identifier goes in as given or not at all.
+            written_text(cmd, fiscal_number, main_pool, Identifier, field, code).await?;
         }
     }
-    let slips = cmd
-        .payload
-        .payments
-        .iter()
-        .filter_map(|p| p.acquirer_slip.as_ref());
+    let slips = (out.payload.payments.iter_mut()).filter_map(|p| p.acquirer_slip.as_mut());
     for slip in slips {
-        for (name, text) in [
-            ("merchant_id", &slip.merchant_id),
-            ("terminal_id", &slip.terminal_id),
-            ("operation_type", &slip.operation_type),
-            ("pan", &slip.pan),
-            ("approval_code", &slip.approval_code),
-            ("payment_system", &slip.payment_system),
-            ("transaction_code", &slip.transaction_code),
+        for (name, kind, text) in [
+            ("merchant_id", Identifier, &mut slip.merchant_id),
+            ("terminal_id", Identifier, &mut slip.terminal_id),
+            ("operation_type", Free, &mut slip.operation_type),
+            ("pan", Identifier, &mut slip.pan),
+            ("approval_code", Identifier, &mut slip.approval_code),
+            ("payment_system", Free, &mut slip.payment_system),
+            ("transaction_code", Identifier, &mut slip.transaction_code),
         ] {
-            document_text(|| format!("реквізит термінала acquirer_slip.{name}"), text)?;
+            let field = || format!("реквізит термінала acquirer_slip.{name}");
+            let written = written_text(cmd, fiscal_number, main_pool, kind, field, text).await?;
+            *text = written;
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 fn convert_item(line: &FiscalLine, dual_tax_active: bool) -> Result<CheckItemOut, ConvertError> {
@@ -2140,7 +2176,7 @@ pub async fn excise_warnings_of(
 /// The fiscal number of the receipt a RETURN refers to, as it goes to DPS in
 /// `Check.id_cancel`: taken as given (DPS decides whether such a receipt exists), but it
 /// must look like an identifier — non-blank, at most 64 characters, no whitespace, nothing
-/// that may not go into a document ([`text_fault`]).  DPS issues decimal numbers in production
+/// that may not go into a document ([`document_text`]).  DPS issues decimal numbers in production
 /// and URL-safe tokens on the test server; nothing narrower than this is assumed.
 fn valid_return_reference(reference: &str) -> Result<String, ConvertError> {
     let invalid = |reason| ConvertError::ReturnCheckNumberInvalid { reason };
@@ -2150,7 +2186,7 @@ fn valid_return_reference(reference: &str) -> Result<String, ConvertError> {
     if reference.chars().count() > 64 {
         return Err(invalid("longer than 64 characters"));
     }
-    let fault = text_fault(reference);
+    let fault = document_text(TextKind::Identifier, reference).err();
     if reference.contains(char::is_whitespace) || matches!(fault, Some(TextFault::Control(_))) {
         return Err(invalid("whitespace or control characters"));
     }
@@ -2202,8 +2238,9 @@ const MAX_PAYMENT_LEG_KOP: u64 = 9_999_999_999;
 /// that takes a payment — a sale's and a return's legs ([`convert_payment`]) and the cash advance's
 /// card leg: the amount is within [`MAX_PAYMENT_LEG_KOP`], the register has the form and it is
 /// active, its class is the one the payment's type means, and a bank terminal's slip is only on a
-/// non-cash form and names that form, the form's name may go into a document ([`text_fault`]).
-/// `Ok` — the form's row; whether it is cash is `row.iscash`.
+/// non-cash form and names that form, the form's name may go into a document.
+/// `Ok` — the form's row, its name as it goes there ([`written_text`]); whether it is cash is
+/// `row.iscash`.
 ///
 /// What depends on the register's settings (active, the name, the class under a slip) judges a NEW
 /// request only ([`refuse_unless_recorded`]).
@@ -2221,7 +2258,7 @@ async fn payment_form_for(
         });
     }
     let (pay_index, must_be_cash) = payment_form(p)?;
-    let row = payment_methods::find(secure_pool, fiscal_number, pay_index)
+    let mut row = payment_methods::find(secure_pool, fiscal_number, pay_index)
         .await?
         .ok_or_else(|| ConvertError::MissingPaymentMethod {
             fiscal_number: fiscal_number.to_string(),
@@ -2236,9 +2273,16 @@ async fn payment_form_for(
     }
     // A name stored before its setter judged it.
     let field = || format!("форма оплати {pay_index} {:?}: назва", row.name);
-    if let Err(refusal) = document_text(field, &row.name) {
-        refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
-    }
+    let name = written_text(
+        cmd,
+        fiscal_number,
+        main_pool,
+        TextKind::Free,
+        field,
+        &row.name,
+    )
+    .await?;
+    row.name = name;
     if let Some(kind_is_cash) = must_be_cash {
         if row.iscash != kind_is_cash {
             return Err(ConvertError::PaymentSlotKindMismatch {
@@ -2419,9 +2463,7 @@ async fn convert(
             if cmd.payload.goods.is_empty() {
                 return Err(ConvertError::EmptyGoods);
             }
-            if let Err(refusal) = refuse_unwritable_texts(cmd) {
-                refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
-            }
+            let cmd = &with_written_texts(cmd, fiscal_number, main_pool).await?;
             // `payload.direction` is intentionally NOT emitted — Sell vs
             // Return is carried by `command_type` (→ `WireArtifactKind`),
             // so the inner CheckJson is direction-agnostic (no data lost).
@@ -2752,17 +2794,16 @@ async fn convert(
                     count: cmd.payload.payments.len(),
                 });
             }
-            let leg = slip_legs[0];
-            let slip = leg.acquirer_slip.as_ref().expect("filtered to Some above");
+            let slip = (slip_legs[0].acquirer_slip.as_ref()).expect("filtered to Some above");
             // paymentid ≥ 2 (card form only; errCode-94 analog).
             if slip.payment_form_index < 2 {
                 return Err(ConvertError::EpzPaymentIdTooLow {
                     payment_form_index: slip.payment_form_index,
                 });
             }
-            if let Err(refusal) = refuse_unwritable_texts(cmd) {
-                refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await?;
-            }
+            let cmd = &with_written_texts(cmd, fiscal_number, main_pool).await?;
+            let leg = &cmd.payload.payments[0];
+            let slip = leg.acquirer_slip.as_ref().expect("the one leg, as above");
             // The register's form by which the card is charged: what a sale's payment by it is
             // asked. Its name goes into the document (INV-6: the full card requisites, not a
             // summary).

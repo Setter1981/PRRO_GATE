@@ -28,6 +28,7 @@
 //! reaffirms three-event-where-applicable.
 
 use sqlx::SqlitePool;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Path;
 use std::str::FromStr;
@@ -50,7 +51,7 @@ use crate::db::repositories::tax_groups::{
 };
 use crate::runtime::page_listeners::{self, NoPort, PageListeners, Reserved};
 use crate::services::write_path::tax_summary::{ResolvedTaxGroupBps, SnapshotBuildError};
-use crate::xml::cp1251::{text_fault, TextFault};
+use crate::xml::cp1251::{document_text, TextFault, TextKind};
 
 /// Typed errors for the W4-Z0 admin command surface.  Distinct from
 /// `crate::admin::AdminError` (W2) so the CLI dispatch can map each
@@ -78,7 +79,7 @@ pub enum CfgAdminError {
     #[error("admin(w4-z0): no document can carry such a tax group: {0}. Nothing was changed")]
     UnusableTaxGroup(#[from] SnapshotBuildError),
 
-    /// A payment form's name no receipt can carry ([`text_fault`]). Nothing written.
+    /// A payment form's name no receipt can carry ([`document_text`]). Nothing written.
     #[error("admin(w4-z0): no receipt can carry this payment form name: {0}. Nothing was changed")]
     PaymentNameNotWritable(TextFault),
 
@@ -726,9 +727,7 @@ pub async fn add_payment_method_by(
     if name.trim().is_empty() {
         return Err(CfgAdminError::EmptyArgument("name"));
     }
-    if let Some(fault) = text_fault(name) {
-        return Err(CfgAdminError::PaymentNameNotWritable(fault));
-    }
+    let name = document_text(TextKind::Free, name).map_err(CfgAdminError::PaymentNameNotWritable)?;
     // Audit Round-1 (2026-05-27): pay_index=0 → XML T="-1" semantic error.
     // DB CHECK enforces it too; admin-layer rejection surfaces a typed
     // error instead of generic Infrastructure(CHECK violation).
@@ -812,11 +811,11 @@ pub async fn update_payment_method_by(
     iscash: Option<bool>,
     actor: Option<&str>,
 ) -> Result<(), CfgAdminError> {
-    if let Some(fault) = name.and_then(text_fault) {
-        return Err(CfgAdminError::PaymentNameNotWritable(fault));
-    }
+    let name = name
+        .map(|name| document_text(TextKind::Free, name).map(Cow::into_owned))
+        .transpose()
+        .map_err(CfgAdminError::PaymentNameNotWritable)?;
     let (secure, register, rs2_fns) = (pool_secure.clone(), fn_id.to_string(), rs2_fns.clone());
-    let name = name.map(str::to_string);
     let write = async move {
         let current = pm_repo::find(&secure, &register, pay_index)
             .await
@@ -1839,8 +1838,14 @@ pub async fn add_fn_by(
         )
         .map_err(|e| CfgAdminError::AddressOfOtherKind(new.fiscal_number.clone(), e))?;
     }
-    check_register_header(&new.into())?;
-    insert_register(pool_main, pool_secure, new, actor).await
+    let texts = check_register_header(&new.into())?;
+    let new = crate::db::repositories::fiscal_number_config::NewFnConfig {
+        org_name: Some(texts.org_name),
+        point_name: Some(texts.point_name),
+        org_address: Some(texts.address),
+        ..new.clone()
+    };
+    insert_register(pool_main, pool_secure, &new, actor).await
 }
 
 async fn insert_register(
@@ -1934,10 +1939,11 @@ fn check_tax_numbers(tax_number: &str, vat_number: Option<&str>) -> Result<(), C
 /// THE check of a register's header (order No. 13, form rows 1-4), for every product entrance that
 /// adds a register ([`add_fn_by`]) and for its change ([`set_register_header_by`]): the two numbers
 /// by their rule, then the business's name, the point's name and the address — not empty, by the
-/// same predicate that puts `HEADER_INCOMPLETE` into the status, and encodable in windows-1251.
+/// same predicate that puts `HEADER_INCOMPLETE` into the status, and fit for a document. Returns the
+/// three texts as they are written.
 pub fn check_register_header(
     header: &crate::services::register_header::HeaderValues<'_>,
-) -> Result<(), CfgAdminError> {
+) -> Result<crate::services::register_header::HeaderTexts, CfgAdminError> {
     check_tax_numbers(header.tax_number, header.vat_number)?;
     Ok(header.check_texts()?)
 }
@@ -2025,13 +2031,16 @@ async fn write_register_header_tx(
         None => was.tax_number.clone(),
     };
     let vat_number = new(&change.vat_number, &was.vat_number).filter(|v| !v.trim().is_empty());
-    check_register_header(&HeaderValues {
+    let texts = check_register_header(&HeaderValues {
         org_name: org_name.as_deref(),
         point_name: point_name.as_deref(),
         address: address.as_deref(),
         tax_number: &tax_number,
         vat_number: vat_number.as_deref(),
     })?;
+    let org_name = Some(texts.org_name);
+    let point_name = Some(texts.point_name);
+    let address = Some(texts.address);
 
     // A blank stored VAT number is none (`fiscal_number_config::header_tn`).
     let was_vat = was.vat_number.as_ref().filter(|v| !v.trim().is_empty());
