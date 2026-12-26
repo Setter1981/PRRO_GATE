@@ -697,11 +697,11 @@ async fn a_return_and_the_recent_goods_see_every_issued_sale_and_no_dead_one() {
             (Some(1), None, true),
             (Some(1), Some("70000777"), false),
         ] {
-            sqlx::query(
-                "UPDATE fiscal_documents SET state = ?, offline_fiscal_no = ?, \
+            let written = sqlx::query(
+                "UPDATE fiscal_documents SET state = ?1, offline_fiscal_no = ?2, \
                  offline_dps_code = CASE WHEN ?2 IS NULL THEN NULL ELSE 'OFFCODE777' END, \
-                 server_fiscal_no = ?, chain_superseded_at = CASE WHEN ? THEN '2026-12-26' END \
-                 WHERE fiscal_number = ? AND doc_type = 'SELL'",
+                 server_fiscal_no = ?3, chain_superseded_at = CASE WHEN ?4 THEN '2026-12-26' END \
+                 WHERE fiscal_number = ?5 AND doc_type = 'SELL'",
             )
             .bind(state.as_str())
             .bind(offline_no)
@@ -711,6 +711,7 @@ async fn a_return_and_the_recent_goods_see_every_issued_sale_and_no_dead_one() {
             .execute(s.db())
             .await
             .unwrap();
+            assert_eq!(written.rows_affected(), 1, "fixture");
             let never_owed = matches!(state, DocState::Cancelled | DocState::Aborted)
                 || (state == DocState::Rejected && number.is_none());
             let expected = fd::is_issued(state.as_str(), offline_no, number)
