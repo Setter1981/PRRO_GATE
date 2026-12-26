@@ -1,7 +1,8 @@
 //! `prro doctor --live`, checks 3–5: the lines it prints from the facts its collector reads
 //! (`doctor::live::collect_live` → `live_fact_lines`). The expected lines below are the format
 //! strings `run_live` printed before the collector was shared with the admin page's
-//! "Перевірити зв'язок з ДПС" — the doctor's output must not change. The collector asks the
+//! "Перевірити зв'язок з ДПС" — the doctor's output must not change (one line did since: a short
+//! pool says to REQUEST codes, `seed-codes` makes rows no document can take). The collector asks the
 //! tax service `statusRro` then `lastChk`, nothing else. A scripted tax service in this
 //! process; nothing goes to the network.
 
@@ -177,6 +178,10 @@ async fn run_live_passes_in_sync_and_fails_on_a_divergence() {
 #[tokio::test]
 async fn in_sync_with_a_genesis_tip_and_a_short_pool() {
     let (_d, pool) = ledger(true, Some("7001")).await;
+    // Rows no document can take (`offline_sessions::usable_codes`): the pool is short with them.
+    prro::admin::seed_offline_codes(&pool, FN, 1, 5, "drill")
+        .await
+        .unwrap();
     let stub = Stub::new(Ok(online()), Ok(ack("7001", vec![])));
     let (got, ok) = lines(&stub, &pool).await;
     assert_eq!(
@@ -185,7 +190,8 @@ async fn in_sync_with_a_genesis_tip_and_a_short_pool() {
             "[OK]   status: open_shift=true online=true last_signer=S",
             "[OK]   last_chk: id=7001 data_sign empty — FN genesis (next <MAC> is empty)",
             "[OK]   ledger:  IN_SYNC — sfn=7001",
-            "[WARN] pool:    0 available < min=3 — seed more codes (`prro admin seed-codes`)",
+            "[WARN] pool:    0 available < min=3 — request more codes \
+             (`prro admin request-offline-codes`)",
         ]
     );
     assert!(ok);

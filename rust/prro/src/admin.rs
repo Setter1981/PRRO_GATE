@@ -1732,7 +1732,7 @@ pub async fn go_offline_by(
 /// admin page) needs an offline code: the new session's first document, its BEGIN, takes one,
 /// and with none the register would be OFFLINE and unable to issue anything. Refused with
 /// [`AdminError::NoOfflineCodes`] by the count the automatic entry asks
-/// (`auto_entry::unused_offline_codes`). Reads only, before anything is written, under the
+/// (`offline_sessions::usable_codes`). Reads only, before anything is written, under the
 /// caller's register lease. [`go_offline_by`]'s own refusals keep their place: a missing reason
 /// and a register that is unknown or not `ONLINE` pass here and are refused there. The library
 /// door [`go_offline`] does not ask.
@@ -1746,7 +1746,7 @@ pub(crate) async fn refuse_go_offline_without_codes(
     {
         return Ok(());
     }
-    let free = crate::services::offline_sync::auto_entry::unused_offline_codes(pool, fiscal_number)
+    let free = crate::db::repositories::offline_sessions::usable_codes(pool, fiscal_number)
         .await
         .map_err(|e| AdminError::Infrastructure(format!("read offline codes: {e}")))?;
     if free == 0 {

@@ -259,12 +259,8 @@ pub async fn build_in_loop(
         .bind(fiscal_number)
         .fetch_optional(pool)
         .await?;
-        let free: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM offline_codes WHERE fiscal_number = ? AND consumed_at IS NULL",
-        )
-        .bind(fiscal_number)
-        .fetch_one(pool)
-        .await?;
+        let free =
+            crate::db::repositories::offline_sessions::usable_codes(pool, fiscal_number).await?;
         let held: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM delivery_reservation WHERE fiscal_number = ? \
              AND state = 'OUTCOME_OBSERVED' AND apply_state = 'PENDING_APPLY'",

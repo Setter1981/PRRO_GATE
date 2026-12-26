@@ -158,7 +158,8 @@ fn doc(lnd: i64, doc_type: DocType, state: &'static str, offline: bool) -> Doc<'
 async fn offline_codes(pool: &SqlitePool, fiscal_number: &str, unused: usize, used: usize) {
     for i in 0..(unused + used) {
         sqlx::query(
-            "INSERT INTO offline_codes(fiscal_number, code_lnd, consumed_at) VALUES (?, ?, ?)",
+            "INSERT INTO offline_codes(fiscal_number, code_lnd, dps_code, consumed_at) \
+             VALUES (?, ?, 'CODE-' || ?2, ?)",
         )
         .bind(fiscal_number)
         .bind(i as i64 + 1)
@@ -556,7 +557,6 @@ async fn a_healthy_register_reports_its_counters_and_an_empty_attention_list() {
 /// The code rows `prro admin seed-codes` writes have no tax-service code, no document can take one:
 /// a register with only such rows has no free code, and the status says so.
 #[tokio::test]
-#[ignore = "dupmap B3: the status counts code rows without a dps_code as free, and NO_OFFLINE_CODES is not raised"]
 async fn codes_no_document_can_take_are_not_shown_as_free() {
     let (_dir, pool, _shift) = pool().await;
     prro::admin::seed_offline_codes(&pool, FN, 1, 5, "drill")
