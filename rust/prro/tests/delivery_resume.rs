@@ -1319,9 +1319,10 @@ async fn d5_a_document_ruled_not_accepted_offline_is_not_resumed_over() {
 }
 
 /// D5 for a document nobody ruled out: the held sale was ruled `Accepted` and delivery resumed,
-/// but the drain's replay of it finds that the tax service shows no check of the register at all —
-/// the sale goes to manual reconciliation (no `chain_superseded_at`: the chain still runs through
-/// it) and the register stops again. The operator lifts the stop (`reset-stop-mode`; no ruling is
+/// but the drain's replay of it finds that the tax service does not show it: its latest check is
+/// nothing of ours (an answer that names no document at all only makes the sale wait) — the sale
+/// goes to manual reconciliation (no `chain_superseded_at`: the chain still runs through it) and
+/// the register stops again. The operator lifts the stop (`reset-stop-mode`; no ruling is
 /// pending) and asks to resume: the drain would carry on with the next sale over one the tax
 /// service may not have. Refused `DOCUMENT_NOT_DELIVERABLE`, naming it as NOT ruled out; the shift
 /// stays in manual reconciliation; nothing changed but the Warning row.
@@ -1332,7 +1333,7 @@ async fn d5_a_sale_the_tax_service_does_not_show_is_not_resumed_over() {
     let shift = stopped_online_shift(&g).await;
     let ruled = rule_accepted_confirmed(&g).await;
     assert_eq!(resumed_by_the_ruling(&ruled).shifts[0].to, "OPENED");
-    g.tax.show_no_check();
+    g.tax.show_a_foreign_check();
     let ran = drain_tick(&g).await.expect("the drain tick");
     assert!(!ran.finalized(), "fixture");
     assert_eq!(doc_state(pool, "offline-sell-2").await, RMR, "fixture");

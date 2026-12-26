@@ -350,8 +350,7 @@ async fn the_sale_escalated_after_the_z_moves_no_shift() {
     let was = ledger(pool).await;
 
     let latest = g.tax.last_id.lock().unwrap().clone().unwrap();
-    g.tax
-        .show_content_as_latest("DPS-SOMEBODY-ELSE", &[0x5A; 96]);
+    g.tax.show_a_foreign_check();
     tick_online(&g).await;
     assert_eq!(doc_state(pool, "waits").await, RMR);
     let waits = document(pool, "waits").await;
@@ -537,8 +536,7 @@ async fn escalated_after_the_drawer_was_stored() -> Gateway {
     deliver(&g).await;
     issue_online(&g, CASHIER_A, "SHIFT_OPEN", "next-open", NO_GOODS).await;
     let latest = g.tax.last_id.lock().unwrap().clone().unwrap();
-    g.tax
-        .show_content_as_latest("DPS-SOMEBODY-ELSE", &[0x5A; 96]);
+    g.tax.show_a_foreign_check();
     tick_online(&g).await;
     g.tax.show_as_latest(&latest);
     assert_eq!(doc_state(g.app.db(), "waits").await, RMR, "fixture");
@@ -577,7 +575,7 @@ async fn the_drawer_lacks_the_cash_of_a_sale_escalated_before_it_was_stored() {
     // The start asks about the sale and hears of a check that is not ours, once.
     g.tax.last_chk_down(false);
     g.tax
-        .answer_last_chk_in(0, LastChkReply::Named("DPS-SOMEBODY-ELSE"));
+        .answer_last_chk_in(0, LastChkReply::Foreign("DPS-SOMEBODY-ELSE"));
     let g = g.restart().await;
     let pool = g.app.db();
     assert_eq!(doc_state(pool, "waits").await, RMR, "fixture");

@@ -408,16 +408,28 @@ fn production_resend_door_and_resend_held_each_have_exactly_one_caller() {
     );
     assert_eq!(door[0].file, STAGE_SEND_RS, "{door:#?}");
 
+    // One arm sends a held document again and reads what comes of it (`held_resolution::resend_arm`,
+    // the target table's shared arm), and it alone goes through `resend_held`…
     let resend = production_callers_of("resend_held");
-    let mut files: Vec<&str> = resend.iter().map(|site| site.file.as_str()).collect();
+    let files: Vec<&str> = resend.iter().map(|site| site.file.as_str()).collect();
+    assert_eq!(
+        files,
+        vec![HELD_RESOLUTION_RS],
+        "`stage_send::resend_held` must have EXACTLY ONE production caller — \
+         `held_resolution::resend_arm`. Found {}: {resend:#?}",
+        resend.len()
+    );
+    // …for the two who may ask for a resend, one call each: the held resolver by itself (three
+    // attempts at most) and the operator's «Передати ще раз» (no cap).
+    let arm = production_callers_of("resend_arm");
+    let mut files: Vec<&str> = arm.iter().map(|site| site.file.as_str()).collect();
     files.sort_unstable();
     assert_eq!(
         files,
         vec![DELIVERY_RETRY_RS, HELD_RESOLUTION_RS],
-        "`stage_send::resend_held` must have EXACTLY TWO production callers — the held \
-         resolver's arm and the operator's «Передати ще раз», one call each. Found {}: \
-         {resend:#?}",
-        resend.len()
+        "`held_resolution::resend_arm` must have EXACTLY TWO production callers — the held \
+         resolver and the operator's «Передати ще раз», one call each. Found {}: {arm:#?}",
+        arm.len()
     );
 
     let permit = production_callers_of("authorize_resend");
