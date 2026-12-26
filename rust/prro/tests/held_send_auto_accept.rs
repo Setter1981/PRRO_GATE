@@ -1011,11 +1011,9 @@ async fn t3b_an_answer_that_says_nothing_counts_as_not_asked() {
             }),
             true,
         ),
-        // "No document" of a register whose earlier document it took: the answer is behind, and
-        // says nothing of the hold.
-        (Err(DpsError::NotFound), true),
-        (Ok(ack("", vec![])), true),
         // Readable answers.
+        (Err(DpsError::NotFound), false),
+        (Ok(ack("", vec![])), false),
         (
             Ok(ack("FOREIGN-1", attached_cms(b"<RQ>someone else's</RQ>"))),
             false,
