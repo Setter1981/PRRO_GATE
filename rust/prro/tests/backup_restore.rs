@@ -1395,10 +1395,8 @@ async fn boot_branch_a_fresh_fn_empty_ledger_bootstraps_unchanged() {
 }
 
 // ─── Batch B (AUD-L4-1) — tip-guard NotFound on a non-ACK in-flight SENT tip ──
-//     must DEFER (not BLOCK the FN) to the drain, which — post CS-3 S7-1 R5
-//     (F2-kvt2) — escalates the issuance-ambiguous SENT doc to RMR + STOP
-//     (double-issue-safe, operator-recoverable) rather than the old auto
-//     safe-redrive Sent→ER.
+//     must DEFER (not BLOCK the FN) to the drain, which leaves the document
+//     waiting for an answer that is not behind (rule G4) and sends nothing.
 
 /// Seed an in-flight offline-origin doc (sfn set) at `state` — the AUD-L4-1
 /// scenario: the FN's newest SUBMITTED tip is a non-ACK in-flight doc.
@@ -1505,16 +1503,11 @@ async fn tip_guard_inflight_sent_notfound_defers_to_drain() {
     .unwrap();
     assert_eq!(deferred, 1, "one TIP_GUARD_DEFERRED_EMPTY_ANSWER audit");
 
-    // ── Phase 2: the drain now OWNS the deferred SENT doc.  lastChk(SFN-2) →
-    //    NotFound → CS-3 S7-1 R5 (F2-kvt2): a Sent doc DPS reports NotFound is
-    //    issuance-AMBIGUOUS, so the drain does NOT blindly re-drive it (that
-    //    second wire is the double-issue hazard R6 retired).  It escalates
-    //    atomically to RMR + node STOP + a Critical operator-handoff audit — an
-    //    operator-recoverable halt (resolve-operator-pending), NOT the old auto
-    //    Sent→ER safe-redrive.  The defer still avoids the AUD-L4-1 *permanent
-    //    silent* wedge: the drain is NOT gated out and the SENT doc reaches a
-    //    surfaced, recoverable terminal (spec §B pin — recovery is now
-    //    operator-gated + double-issue-safe, per the deliberate P2>liveness pin). ──
+    // ── Phase 2: the drain now OWNS the deferred SENT doc, and is told the same.
+    //    The tax service numbered this document itself, so "no document of this
+    //    register" is an answer that is behind: nothing is sent again, nothing is
+    //    escalated, the document waits and the next drain asks again.  (Changed
+    //    2026-12-26, rule G4: until then it went to manual reconciliation + STOP.)
     let stub_drain = DpsStub::new();
     stub_drain.push_last(Err(DpsError::NotFound));
     let view_drain = RuntimeView {
@@ -1535,31 +1528,32 @@ async fn tip_guard_inflight_sent_notfound_defers_to_drain() {
     .await
     .unwrap();
     assert_eq!(skipped, 0, "drain must NOT be gated out after the defer");
-    // ... and escalated the deferred SENT doc to RequiresManualReconciliation +
-    // node STOP (issuance-ambiguous → no blind re-drive; CS-3 S7-1 R5 F2-kvt2).
-    // The SENT doc is no longer silently stranded — it rests at a surfaced,
-    // operator-recoverable terminal instead of the old double-issue-unsafe
-    // Sent→ER auto-redrive.
+    // ... and it is not silently stranded: it waits, with the row the
+    // 15-minute sign reads.
+    assert_eq!(read_doc_state(&env.pool, 2).await, "SENT");
+    assert_eq!(node_mode(&env.pool).await, "GOING_ONLINE");
     assert_eq!(
-        read_doc_state(&env.pool, 2).await,
-        "REQUIRES_MANUAL_RECONCILIATION",
-        "the deferred SENT doc escalates to RMR (issuance-ambiguous, no blind re-drive)"
+        count_audit_like(&env.pool, "SENT_NOT_FOUND_ESCALATED_MANUAL").await,
+        0
     );
     assert_eq!(
-        node_mode(&env.pool).await,
-        "STOP_MODE",
-        "the escalation halts the node to STOP_MODE atomically (fork-guard)"
+        count_audit_like(&env.pool, "SENT_PROBE_LAST_CHK_BEHIND").await,
+        1,
+        "the document waits for an answer that is not behind"
     );
-    let escalated: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM audit_log WHERE event_type = 'SENT_NOT_FOUND_ESCALATED_MANUAL'",
-    )
-    .fetch_one(&env.pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        escalated, 1,
-        "one Critical SENT_NOT_FOUND_ESCALATED_MANUAL operator-handoff audit"
-    );
+
+    // ── Phase 3: the next drain, told of the document, completes it. ──
+    let stub_drain = DpsStub::new();
+    stub_drain.push_last(Ok(ack("SFN-2", vec![0xDE; 64])));
+    let view_drain = RuntimeView {
+        dps: &stub_drain,
+        signing_ctx: &sign_ctx,
+        fn_sign: &fn_sign,
+    };
+    backlog_drain::drain(&recon_guard(), &env.pool, &view_drain, FN)
+        .await
+        .expect("drain runs");
+    assert_eq!(read_doc_state(&env.pool, 2).await, "ACK");
 }
 
 /// Runs the guard over an EMPTY latest check (`answer`) and asserts that it settles nothing: no

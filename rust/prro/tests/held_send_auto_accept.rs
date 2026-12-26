@@ -4502,7 +4502,9 @@ async fn g9_the_operators_resend_follows_the_same_rule() {
         };
         assert_eq!(refused.code(), "DELIVERY_RETRY_ANSWER_BEHIND", "{shape}");
         assert!(
-            refused.message().contains("no check of this register"),
+            refused
+                .message()
+                .contains("named no document of this register"),
             "{shape}: {}",
             refused.message()
         );

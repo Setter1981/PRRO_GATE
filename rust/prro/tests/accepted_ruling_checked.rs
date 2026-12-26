@@ -413,9 +413,11 @@ async fn an_answer_that_says_nothing_stores_no_ruling() {
         let before = ledger(pool).await;
         g.tax.answer_last_chk_in(0, LastChkReply::Coded(-5));
         let (exit, said) = rule_by(&g, By::CommandLine, ruling, "DPS-SFN-2").await;
+        // Once per document per run of the program; the held document has one id in all four ledgers.
         let refused = audit_rows(pool, "TAX_SERVICE_REFUSED_QUESTION").await;
-        assert_eq!(refused.len(), 1, "{ruling}: {refused:?}");
-        assert_eq!(refused[0].1["code"], -5, "{refused:?}");
+        let expected = usize::from(ruling == RULINGS[0]);
+        assert_eq!(refused.len(), expected, "{ruling}: {refused:?}");
+        assert!(refused.iter().all(|row| row.1["code"] == -5), "{refused:?}");
         let unproven = audit_rows(pool, UNPROVEN).await;
         if ruling == ACCEPTED {
             assert_eq!(exit, 65, "{said}");
