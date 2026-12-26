@@ -19,10 +19,15 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Notify;
 
 use prro::admin::AdminError;
 use prro::app::App;
 use prro::config::AppConfig;
+use prro::crypto::errors::CryptoError;
+use prro::crypto::provider::{
+    CertDer, CryptoProvider, DstuVerifyResult, SignCmsRequest, SignedCmsBytes,
+};
 use prro::crypto::session::SigningSession;
 use prro::db::models::enums::{DocState, FiscalMode, Protocol};
 use prro::db::models::ids::RequestId;
@@ -741,6 +746,138 @@ async fn a_hold_is_of_its_own_session_only() {
     rig.ledger_is_clean().await;
 }
 
+// ── the probe beside a sale in progress ──────────────────────────────────────────────────────
+
+/// Signs as the register does; the first signature after `armed` waits for `release`.
+#[derive(Default)]
+struct Gate {
+    armed: AtomicBool,
+    asked: Notify,
+    release: Notify,
+}
+
+struct Paused {
+    inner: Arc<dyn CryptoProvider>,
+    gate: Arc<Gate>,
+}
+
+#[async_trait]
+impl CryptoProvider for Paused {
+    async fn sign_cms_detached(
+        &self,
+        request: SignCmsRequest<'_>,
+    ) -> Result<SignedCmsBytes, CryptoError> {
+        if self.gate.armed.swap(false, Ordering::SeqCst) {
+            self.gate.asked.notify_one();
+            self.gate.release.notified().await;
+        }
+        self.inner.sign_cms_detached(request).await
+    }
+    async fn verify_dstu(
+        &self,
+        _: &[u8],
+        _: &[u8],
+        _: &[u8],
+    ) -> Result<DstuVerifyResult, CryptoError> {
+        unreachable!("nothing is verified here")
+    }
+    async fn unwrap_envelope(
+        &self,
+        _: &[u8],
+        _: &[u8],
+        _: &SigningSession,
+    ) -> Result<Vec<u8>, CryptoError> {
+        unreachable!("nothing is unwrapped here")
+    }
+    async fn fetch_cert_by_ski(
+        &self,
+        _: &[String],
+        _: &[u8; 32],
+        _: Duration,
+    ) -> Result<CertDer, CryptoError> {
+        unreachable!("no certificate is fetched here")
+    }
+}
+
+struct PausedLoader(Arc<Gate>);
+#[async_trait]
+impl OperatorKeyLoader for PausedLoader {
+    async fn load(
+        &self,
+        operator_id: &str,
+        key_path: &Path,
+        password: &[u8],
+    ) -> Result<SigningContext, KeyLoadFailure> {
+        let mut ctx = FixtureLoader.load(operator_id, key_path, password).await?;
+        ctx.provider = Arc::new(Paused {
+            inner: ctx.provider,
+            gate: self.0.clone(),
+        });
+        Ok(ctx)
+    }
+}
+
+/// The link is back while an offline sale is being signed (minted, not yet committed offline; the
+/// sale holds the register's write lease): the sale is issued offline whatever the probe does —
+/// passes the register by, or waits for the sale and moves the register then.
+#[ignore = "the return probe moves OFFLINE to GOING_ONLINE under a sale in progress, which is then refused (dupmap2 M1)"]
+#[tokio::test]
+async fn the_return_probe_does_not_refuse_an_offline_sale_in_progress() {
+    let mut rig = rig().await;
+    rig.link.0.store(false, Ordering::SeqCst);
+    rig.sell_offline().await; // the session's BEGIN and a first sale
+    assert_eq!(rig.mode().await, "OFFLINE", "fixture");
+
+    let gate = Arc::new(Gate::default());
+    let registry = BindingsRegistry::build_from_db(
+        rig.app.db_secure(),
+        rig.app.db(),
+        Arc::new(StubDpsChannel::with_queue(vec![])),
+        &PausedLoader(gate.clone()),
+    )
+    .await
+    .unwrap();
+    rig.wp =
+        InlineWritePath::new_with_clock(rig.app.clone(), Arc::new(registry), rig.wall.clone())
+            .with_reachability(rig.link.clone());
+
+    const NEWEST_SALE: &str =
+        "SELECT state FROM fiscal_documents WHERE doc_type = 'SELL' ORDER BY lnd DESC LIMIT 1";
+    gate.armed.store(true, Ordering::SeqCst);
+    let (sale, looked) = tokio::join!(rig.request("SELL", SELL_PAYLOAD), async {
+        tokio::time::timeout(Duration::from_secs(20), gate.asked.notified())
+            .await
+            .expect("a signature is asked for");
+        assert_eq!(rig.text(NEWEST_SALE).await, "PREPARED", "fixture");
+        let fn_sign = CheckSignBlob(vec![0xAB, 0xCD]);
+        let mut look = Box::pin(offline_hold::probe_unless_held(
+            rig.db(),
+            &rig.holds,
+            rig.wall.as_ref(),
+            rig.start,
+            rig.app.config().offline.enforcement_toggles(),
+            &rig.tax,
+            FN,
+            &fn_sign,
+        ));
+        // A probe that waits for the sale is not waited for: the sale goes on.
+        let early = tokio::time::timeout(Duration::from_secs(3), &mut look).await;
+        gate.release.notify_one();
+        match early {
+            Ok(done) => done.unwrap(),
+            Err(_) => look.await.unwrap(),
+        }
+    });
+    assert_eq!(
+        sale.as_ref().ok(),
+        Some(&DocState::OfflineLocalAck),
+        "the sale: {sale:?}; its document: {}; the probe: {looked:?}; the register: {}",
+        rig.text(NEWEST_SALE).await,
+        rig.mode().await
+    );
+    rig.ledger_is_clean().await;
+}
+
 // ── the collector's wishes ───────────────────────────────────────────────────────────────────
 
 /// A local collector that answers every request with what it wishes.
@@ -1182,5 +1319,30 @@ async fn a_persons_term_replaces_the_collectors_and_stands() {
     }
     r.pass(5 * H);
     assert!(!r.asks().await, "past the collector's three hours");
+    r.ledger_is_clean().await;
+}
+
+/// The PC's clock is set forward past a person's term, of which nothing has passed: the hold
+/// stands for everybody as it does for the probe — it is shown, and the collector's "return" does
+/// not end it.
+#[ignore = "the collector's return ends a person's standing hold once the PC's clock is set past its term (dupmap2 T2)"]
+#[tokio::test]
+async fn a_clock_set_forward_does_not_give_a_persons_hold_to_the_collector() {
+    let mut r = Reporting::new("").await;
+    r.go_offline(Entry::AdminPage, 2 * H).await.unwrap();
+    assert!(!r.asks().await, "the probe has seen the hold");
+    r.wall_moves(3 * i64::from(H));
+    assert!(!r.asks().await, "the hold stands: none of its term passed");
+
+    let shown = r.hold().await.map(|h| h.by);
+    r.collector.wishes(vec![], vec![(FN, "w1")]);
+    r.answered().await;
+    r.report_soon().await;
+    assert_eq!(
+        (shown.as_deref(), r.outcome().1.as_str(), r.asks().await),
+        (Some("admin_ui"), "HELD_BY_A_PERSON", false),
+        "(whose hold is shown, what came of the return, is the tax service asked); removed: {:?}",
+        r.removed().await
+    );
     r.ledger_is_clean().await;
 }
