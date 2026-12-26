@@ -36,6 +36,25 @@ pub struct AuditEntry {
     pub created_at: String,
 }
 
+/// The sentinel of the problem journal's table (`test-support` only; a release build writes any
+/// row): a row at Warning or above of a kind nobody decided about stops the test that wrote it.
+/// Such a kind would be shown as "possibly our defect", and one that is no kind token
+/// (`problems::safe_kind`) would never be shown at all. `TEST_…` is for the tests' own rows.
+#[cfg(feature = "test-support")]
+fn refuse_an_undecided_kind(event_type: &str, severity: Severity) {
+    use crate::problems::{decisions, safe_kind};
+    if matches!(severity, Severity::Info) || event_type.starts_with("TEST_") {
+        return;
+    }
+    assert!(
+        safe_kind(event_type).is_some() && decisions::is_decided(event_type),
+        "audit kind {event_type:?} ({}) is not decided: add it to the table in \
+         src/problems/decisions.rs (a kind is an upper-case token, [A-Z][A-Z0-9_]*, at most 64 \
+         characters)",
+        severity.as_str(),
+    );
+}
+
 pub async fn append(
     pool: &SqlitePool,
     entity_type: &str,
@@ -45,6 +64,8 @@ pub async fn append(
     actor: Option<&str>,
     payload_json: Option<&str>,
 ) -> sqlx::Result<i64> {
+    #[cfg(feature = "test-support")]
+    refuse_an_undecided_kind(event_type, severity);
     let res = sqlx::query(
         "INSERT INTO audit_log (entity_type, entity_id, event_type, severity, actor, event_payload_json) \
          VALUES (?, ?, ?, ?, ?, ?)",
@@ -74,6 +95,8 @@ pub async fn append_tx(
     actor: Option<&str>,
     payload_json: Option<&str>,
 ) -> sqlx::Result<i64> {
+    #[cfg(feature = "test-support")]
+    refuse_an_undecided_kind(event_type, severity);
     let res = sqlx::query(
         "INSERT INTO audit_log (entity_type, entity_id, event_type, severity, actor, event_payload_json) \
          VALUES (?, ?, ?, ?, ?, ?)",

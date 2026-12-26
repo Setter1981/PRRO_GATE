@@ -36,7 +36,7 @@ async fn append_returns_monotonic_audit_id_and_list_returns_desc() {
         &pool,
         "fn",
         "4000000001",
-        "shift_open_recovery",
+        "TEST_SHIFT_OPEN_RECOVERY",
         Severity::Warning,
         None,
         None,
@@ -57,7 +57,7 @@ async fn append_returns_monotonic_audit_id_and_list_returns_desc() {
     assert_eq!(entries[0].audit_id, id3);
     assert_eq!(entries[1].audit_id, id2);
     assert_eq!(entries[2].audit_id, id1);
-    assert_eq!(entries[0].event_type, "shift_open_recovery");
+    assert_eq!(entries[0].event_type, "TEST_SHIFT_OPEN_RECOVERY");
     assert_eq!(entries[0].severity, Severity::Warning);
     assert_eq!(
         entries[2].event_payload_json.as_deref(),
@@ -128,7 +128,7 @@ async fn append_outlives_entity_no_fk_check() {
         &pool,
         "fn",
         "9999999999", // never registered
-        "tombstone",
+        "TEST_TOMBSTONE",
         Severity::Critical,
         Some("system"),
         None,

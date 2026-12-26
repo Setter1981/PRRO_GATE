@@ -131,7 +131,7 @@ async fn a_stopped_register_shows_its_last_critical_entry_and_the_reset() {
 
     for (entity, event, severity) in [
         (FN, "STAGE_SEND_REJECTED", Severity::Critical),
-        ("4000000099", "WRAPPER_BUG", Severity::Critical),
+        ("4000000099", "TEST_WRAPPER_BUG", Severity::Critical),
         (FN, "STAGE_SEND_RESULT", Severity::Info),
     ] {
         audit_log::append(&stand.pool, "fn", entity, event, severity, None, None)

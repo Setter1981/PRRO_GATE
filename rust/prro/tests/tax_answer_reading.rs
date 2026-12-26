@@ -257,22 +257,25 @@ impl Ledger {
             "built_on_seed": built_on.map(hex),
             "accepted_lnd": accepted_lnd,
         });
-        self.row(EVENT_CODES_REQUEST_AMBIGUOUS, payload).await;
+        self.row(EVENT_CODES_REQUEST_AMBIGUOUS, Severity::Critical, payload)
+            .await;
     }
 
     /// The lost request called `name` was settled as "not processed".
     async fn not_processed(&self, name: &str) {
         let payload = serde_json::json!({ "request_sha256": hex(name) });
-        self.row(EVENT_CODES_REQUEST_CLEARED, payload).await;
+        self.row(EVENT_CODES_REQUEST_CLEARED, Severity::Info, payload)
+            .await;
     }
 
-    async fn row(&self, event: &str, payload: serde_json::Value) {
+    /// A row as the gateway writes it: its severity included.
+    async fn row(&self, event: &str, severity: Severity, payload: serde_json::Value) {
         audit_log::append(
             &self.pool,
             "node_state",
             FN,
             event,
-            Severity::Warning,
+            severity,
             None,
             Some(&payload.to_string()),
         )

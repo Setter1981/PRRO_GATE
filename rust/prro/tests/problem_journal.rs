@@ -138,7 +138,7 @@ async fn an_audit_event_is_one_problem_and_its_repeats_count() {
     warn(
         &d.main,
         FN,
-        "SOMETHING_UNHEARD_OF",
+        "TEST_UNHEARD_OF",
         r#"{"code":"4000000001"}"#,
     )
     .await;
@@ -156,7 +156,7 @@ async fn an_audit_event_is_one_problem_and_its_repeats_count() {
     j.tick().await.unwrap();
     let r = rows(&d.main).await;
     assert_eq!(r.len(), 2, "{r:#?}");
-    let unknown = find(&r, "SOMETHING_UNHEARD_OF");
+    let unknown = find(&r, "TEST_UNHEARD_OF");
     assert_eq!((unknown.count, unknown.code.as_str()), (1, ""));
     assert_eq!(
         unknown.class(),
@@ -170,14 +170,14 @@ async fn an_audit_event_is_one_problem_and_its_repeats_count() {
 
     // Nothing new → nothing counted again.
     j.tick().await.unwrap();
-    assert_eq!(find(&rows(&d.main).await, "SOMETHING_UNHEARD_OF").count, 1);
+    assert_eq!(find(&rows(&d.main).await, "TEST_UNHEARD_OF").count, 1);
     // Two repeats → counted, same row.
-    warn(&d.main, FN, "SOMETHING_UNHEARD_OF", "{}").await;
-    warn(&d.main, FN, "SOMETHING_UNHEARD_OF", "not json at all").await;
+    warn(&d.main, FN, "TEST_UNHEARD_OF", "{}").await;
+    warn(&d.main, FN, "TEST_UNHEARD_OF", "not json at all").await;
     j.tick().await.unwrap();
     let r = rows(&d.main).await;
     assert_eq!(r.len(), 2);
-    assert_eq!(find(&r, "SOMETHING_UNHEARD_OF").count, 3);
+    assert_eq!(find(&r, "TEST_UNHEARD_OF").count, 3);
     // No payload text in the journal.
     let dump: String = r.iter().map(|x| format!("{x:?}")).collect();
     assert!(!dump.contains("Молоко"));
@@ -385,7 +385,7 @@ async fn the_ledger_oracle_plugs_into_its_seam() {
 async fn acknowledged_rows_stay_and_turn_new_on_a_repeat() {
     let d = db().await;
     let mut j = Journal::new(d.main.clone(), thresholds(), TestClock::at(Utc::now()));
-    warn(&d.main, FN, "SOMETHING_UNHEARD_OF", "{}").await;
+    warn(&d.main, FN, "TEST_UNHEARD_OF", "{}").await;
     j.tick().await.unwrap();
     let id = rows(&d.main).await[0].problem_id;
     assert!(rows(&d.main).await[0].is_new());
@@ -395,7 +395,7 @@ async fn acknowledged_rows_stay_and_turn_new_on_a_repeat() {
     let r = rows(&d.main).await;
     assert_eq!(r.len(), 1, "the mark deletes nothing");
     assert!(!r[0].is_new());
-    warn(&d.main, FN, "SOMETHING_UNHEARD_OF", "{}").await;
+    warn(&d.main, FN, "TEST_UNHEARD_OF", "{}").await;
     j.tick().await.unwrap();
     let r = rows(&d.main).await;
     assert!(r[0].is_new(), "a repeat after the mark is new again");
@@ -512,7 +512,7 @@ fn post(path: &str, cookie: &str, form: &str) -> Request<Body> {
 async fn the_page_and_the_command_line_show_the_same_lines() {
     let d = db().await;
     let mut j = Journal::new(d.main.clone(), thresholds(), TestClock::at(Utc::now()));
-    warn(&d.main, FN, "SOMETHING_UNHEARD_OF", "{}").await;
+    warn(&d.main, FN, "TEST_UNHEARD_OF", "{}").await;
     warn(&d.main, FN, "PC_CLOCK_SKEWED", "{}").await;
     warn(&d.main, "", "ADMIN_UI_LOGIN_FAILED", "{}").await;
     j.tick().await.unwrap();

@@ -11,6 +11,7 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -28,6 +29,7 @@ use prro::db::repositories::operators::{self, NewOperator};
 use prro::db::repositories::{audit_log, node_state};
 use prro::db::tx::with_immediate;
 use prro::problems as p;
+use prro::problems::decisions::{self, is_decided, Decision, Rule, AUDIT, REFUSALS};
 use prro::problems::journal::{self, Extra, Journal, Thresholds, TickSummary};
 use prro::problems::store::{self, Occurrence, ProblemRow};
 use prro::problems::{classify, explain, report, tally, ProblemClass, Source};
@@ -509,6 +511,139 @@ fn a_row_names_its_register_or_the_gateway() {
     assert_eq!(report::register_word(FN), FN);
 }
 
+// ── the table of decisions ───────────────────────────────────────────────────────────────────
+
+/// The words of a list.
+fn set(words: &str) -> BTreeSet<&str> {
+    words.split_whitespace().collect()
+}
+
+/// What each decision becomes in the journal.
+fn class_of(decision: Decision) -> ProblemClass {
+    match decision {
+        Decision::Environment => ProblemClass::Environment,
+        Decision::TaxService => ProblemClass::TaxService,
+        Decision::OperatorAction => ProblemClass::OperatorAction,
+        Decision::KnownDifference => ProblemClass::KnownDifference,
+        Decision::Ours | Decision::Undecided | Decision::NotAProblem => ProblemClass::OurDefect,
+    }
+}
+
+/// Every entry of the audit table is a token the journal can read, stands once, gets its
+/// decision's class, and — when the class is not ours — says what happened in words of its own.
+#[test]
+fn every_decided_kind_gets_its_decisions_class_and_its_own_sentence() {
+    let mut seen = BTreeSet::new();
+    let mut wrong = Vec::new();
+    for entry in AUDIT {
+        let kind = entry.kind;
+        assert!(p::safe_kind(kind).is_some(), "{kind} is no kind token");
+        assert!(seen.insert(kind), "{kind} stands twice");
+        assert!(is_decided(kind), "{kind}");
+        let cases = match entry.rule {
+            Rule::Always(decision) => vec![("", decision), ("ANY_CODE", decision)],
+            Rule::ForCode {
+                code,
+                then,
+                otherwise,
+            } => vec![(code, then), ("", otherwise), ("ANY_CODE", otherwise)],
+            Rule::AsTheRefusal => vec![
+                ("NODE_STOP_MODE", Decision::OperatorAction),
+                ("FISCAL_REJECTED", Decision::TaxService),
+                ("NO_SUCH_REFUSAL", Decision::Undecided),
+            ],
+        };
+        for (code, decision) in cases {
+            if decisions::audit(kind, code) != Some(decision) {
+                wrong.push(format!("{kind} / {code:?}: not {decision:?}"));
+            }
+            let class = classify(Source::Audit, kind, code);
+            if class != class_of(decision) {
+                wrong.push(format!("{kind} / {code:?}: {class:?}, want {decision:?}"));
+            }
+            let text = explain(Source::Audit, kind, code);
+            let its_own = !text.starts_with("Подія журналу");
+            if class != ProblemClass::OurDefect && !its_own {
+                wrong.push(format!("{kind} / {code:?}: no sentence of its own"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The other half of the table: a refusal code stands once and gets its decision's class.
+#[test]
+fn every_decided_refusal_gets_its_decisions_class() {
+    let mut seen = BTreeSet::new();
+    for (code, decision) in REFUSALS {
+        assert!(seen.insert(*code), "{code} stands twice");
+        assert_eq!(p::safe_code(code), Some(*code), "{code} is no code token");
+        assert_eq!(decisions::refusal(code), Some(*decision), "{code}");
+        assert_eq!(
+            classify(Source::Refusal, p::KIND_INGRESS_REFUSED, code),
+            class_of(*decision),
+            "{code}"
+        );
+    }
+}
+
+/// The audit log's sentinel (`test-support`): nobody can add a row at Warning or above without
+/// deciding what it is. An undecided kind and one that is no kind token stop the writer, by both
+/// doors; a decided one, the send stage's, an Info row and a test's own row pass.
+#[tokio::test]
+async fn an_undecided_audit_kind_cannot_be_written() {
+    let d = db().await;
+    let write = |event: &'static str, severity: Severity, in_tx: bool| {
+        let pool = d.main.clone();
+        tokio::spawn(async move {
+            if in_tx {
+                with_immediate(&pool, move |tx| {
+                    Box::pin(async move {
+                        audit_log::append_tx(tx, "fn", FN, event, severity, None, None).await?;
+                        Ok::<_, anyhow::Error>(())
+                    })
+                })
+                .await
+                .unwrap();
+            } else {
+                audit_log::append(&pool, "fn", FN, event, severity, None, None)
+                    .await
+                    .unwrap();
+            }
+        })
+    };
+    for in_tx in [false, true] {
+        for (event, severity) in [
+            ("SOMETHING_UNHEARD_OF", Severity::Warning),
+            ("SOMETHING_UNHEARD_OF", Severity::Error),
+            ("SOMETHING_UNHEARD_OF", Severity::Critical),
+            ("STAGE_SEND_SOMETHING_NEW", Severity::Warning),
+            ("pc_clock_skewed", Severity::Warning),
+        ] {
+            let refused = write(event, severity, in_tx).await.unwrap_err();
+            let said = refused.into_panic();
+            let said = said.downcast_ref::<String>().expect("a message");
+            assert!(
+                said.contains(event) && said.contains("src/problems/decisions.rs"),
+                "{said}"
+            );
+        }
+        for (event, severity) in [
+            ("PC_CLOCK_SKEWED", Severity::Warning),
+            ("STAGE_SEND_REJECTED", Severity::Critical),
+            ("SOMETHING_UNHEARD_OF", Severity::Info),
+            ("TEST_ANYTHING", Severity::Critical),
+        ] {
+            assert!(write(event, severity, in_tx).await.is_ok(), "{event}");
+        }
+    }
+    let written: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE entity_type = 'fn'")
+        .fetch_one(&d.main)
+        .await
+        .unwrap();
+    assert_eq!(written, 8, "the refused rows were not written");
+}
+
 // ── a tick ───────────────────────────────────────────────────────────────────────────────────
 
 /// A document waiting for the tax service's late answer reaches the collector without the report's
@@ -547,7 +682,7 @@ async fn a_tick_counts_what_it_recorded_and_wakes_the_reporter_only_for_a_new_de
     let mut j = Journal::new(d.main.clone(), thresholds(), TestClock::at(Utc::now()))
         .with_wake(wake.clone());
     // One suspected defect, two problems of the surroundings.
-    warn(&d.main, "SOMETHING_UNHEARD_OF").await;
+    warn(&d.main, "TEST_UNHEARD_OF").await;
     warn(&d.main, "PC_CLOCK_SKEWED").await;
     warn(&d.main, "RETURN_ONLINE_PROBE_FAILED").await;
     assert_eq!(
@@ -561,7 +696,7 @@ async fn a_tick_counts_what_it_recorded_and_wakes_the_reporter_only_for_a_new_de
     assert!(woken(&wake).await, "a new defect wakes the reporter");
 
     // A repeat: recorded, nothing new.
-    warn(&d.main, "SOMETHING_UNHEARD_OF").await;
+    warn(&d.main, "TEST_UNHEARD_OF").await;
     assert_eq!(
         j.tick().await.unwrap(),
         TickSummary {
