@@ -60,6 +60,7 @@ live-dps	prro	prro::invariant_fuzzer_link	plumbing_three_registers_one_link_thei
 live-dps	prro	prro::invariant_fuzzer_link	rest_1_deliver_the_rest_over_a_receipt_the_tax_service_holds	false
 live-dps	prro	prro::invariant_fuzzer_link	rounding_meets_each_of_its_paths_over_the_link	false
 live-dps	prro	prro::invariant_fuzzer_link	the_codes_of_delivered_receipts_are_made_up_for	false
+live-dps	prro	prro::invariant_fuzzer_link	the_one_codes_request_after_an_adoption_is_made_with_the_shift_closed	false
 live-dps	prro	prro::invariant_fuzzer_link	witness_a_late_replay_of_an_old_z	false
 live-dps	prro	prro::invariant_fuzzer_link	witness_a_refused_shift_open_asked_again_is_the_newest	false
 live-dps	prro	prro::invariant_fuzzer_link	witness_a_refused_shift_open_asked_again_may_complete	false

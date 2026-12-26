@@ -1,0 +1,11 @@
+test-support	prro	prro::codes_after_taken	a_not_asked_row_does_not_lift_a_stop	false
+test-support	prro	prro::codes_after_taken	a_refusal_is_not_retried	false
+test-support	prro	prro::codes_after_taken	added_register_that_may_not_ask_puts_no_question	false
+test-support	prro	prro::codes_after_taken	added_register_with_a_check_or_no_answer_asks_nothing	false
+test-support	prro	prro::codes_after_taken	added_register_with_no_document_asks_once	false
+test-support	prro	prro::codes_after_taken	adoption_asks_once_with_the_shift_closed	false
+test-support	prro	prro::codes_after_taken	an_adoption_in_the_service_says_how_many_codes_came	false
+test-support	prro	prro::codes_after_taken	each_other_condition_still_refuses	false
+test-support	prro	prro::codes_after_taken	other_adoption_outcomes_ask_nothing	false
+test-support	prro	prro::codes_after_taken	the_page_says_how_many_codes_came_after_an_adoption	false
+test-support	prro	prro::codes_after_taken	the_shift_does_not_matter_after_a_register_was_taken	false

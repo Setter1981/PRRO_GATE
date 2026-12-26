@@ -1,5 +1,7 @@
+test-support	prro	prro::admin_ui_settings	a_new_register_shows_the_gateways_code_numbers_and_follows_them	false
 test-support	prro	prro::admin_ui_settings	a_production_register_is_production_and_a_missing_listener_is_said	false
 test-support	prro	prro::admin_ui_settings	a_register_is_added_as_add_fn_adds_it_and_shows_in_the_overview	false
+test-support	prro	prro::admin_ui_settings	a_registers_settings_show_the_code_numbers_in_force	false
 test-support	prro	prro::admin_ui_settings	a_settings_command_running_beside_the_service_blocks_a_change	false
 test-support	prro	prro::admin_ui_settings	admin_ui_write_common::sha1_known_answers	false
 test-support	prro	prro::admin_ui_settings	every_settings_change_matches_the_command_line	false

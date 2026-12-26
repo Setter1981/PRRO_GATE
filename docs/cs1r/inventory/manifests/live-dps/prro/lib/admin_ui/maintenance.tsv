@@ -12,4 +12,5 @@ live-dps	prro	prro	admin_ui::maintenance::tests::an_adoption_refused_for_the_mod
 live-dps	prro	prro	admin_ui::maintenance::tests::every_hold_class_reads_as_its_own_sentence	false
 live-dps	prro	prro	admin_ui::maintenance::tests::modes_and_document_types_read_in_plain_words	false
 live-dps	prro	prro	admin_ui::maintenance::tests::the_check_before_deregistration_says_what_to_do_in_plain_words	false
+live-dps	prro	prro	admin_ui::maintenance::tests::the_codes_after_an_adoption_are_told_as_they_happened	false
 live-dps	prro	prro	admin_ui::maintenance::tests::the_readopt_confirmation_names_the_codes_only_when_there_are_some	false

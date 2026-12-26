@@ -1,5 +1,6 @@
 live-dps	prro	prro	admin_ui::diagnostics::tests::every_kind_of_tax_service_error_has_its_own_words	false
 live-dps	prro	prro	admin_ui::diagnostics::tests::every_offline_session_state_has_its_own_words	false
+live-dps	prro	prro	admin_ui::diagnostics::tests::only_an_answer_that_could_not_be_read_warns	false
 live-dps	prro	prro	admin_ui::diagnostics::tests::the_backup_lines_say_what_is_set	false
 live-dps	prro	prro	admin_ui::diagnostics::tests::the_clock_line_counts_the_checks_without_an_answer	false
 live-dps	prro	prro	admin_ui::diagnostics::tests::the_clock_line_names_the_direction_of_a_wrong_clock	false
