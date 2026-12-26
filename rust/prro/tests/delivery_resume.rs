@@ -87,8 +87,8 @@ const OLPD: &str = "OPENED_LOCAL_PENDING_DRAIN";
 /// Accepts every send: an offline document keeps the offline number it was issued with, an online
 /// one gets a fresh number; `lastChk` answers the last one accepted. Two faults on demand: the
 /// send with a given number (0-based, every send counted) is refused `-5`; or its answer is lost
-/// after the tax service took it. On demand `lastChk` shows a check that is
-/// nothing of ours. It remembers every offline number sent, so a test can tell
+/// after the tax service took it. On demand `lastChk` shows, once, a check
+/// that is nothing of ours. It remembers every offline number sent, so a test can tell
 /// nothing went out twice, and the numbers it refused.
 struct TaxService {
     sends: AtomicUsize,
@@ -136,8 +136,8 @@ impl TaxService {
     fn confirm(&self, id: &str) {
         *self.last_id.lock().unwrap() = Some(id.to_string());
     }
-    /// From now on `lastChk` shows a check that is nothing of ours.
-    fn show_a_foreign_check(&self) {
+    /// The next `lastChk` shows a check that is nothing of ours, once.
+    fn show_a_foreign_check_once(&self) {
         self.shows_a_foreign_check.store(true, Ordering::SeqCst);
     }
     /// No offline document went out twice.
@@ -196,7 +196,7 @@ impl DpsChannel for TaxService {
     }
 
     async fn last_chk(&self, _: &CheckSignBlob) -> Result<CheckAck, DpsError> {
-        if self.shows_a_foreign_check.load(Ordering::SeqCst) {
+        if self.shows_a_foreign_check.swap(false, Ordering::SeqCst) {
             return Ok(CheckAck {
                 id: "DPS-SOMEBODY-ELSES".into(),
                 id_sign: vec![],
@@ -473,6 +473,23 @@ async fn drain_tick(g: &Gateway) -> Result<DrainSummary, String> {
 async fn tick(g: &Gateway) -> (usize, usize, bool) {
     let s = drain_tick(g).await.expect("a drain tick");
     (s.backlog_size_before(), s.advanced_to_ack(), s.finalized())
+}
+
+/// What the service asks and settles when it starts.
+async fn start_again(g: &Gateway) {
+    let ctx = det_signing_ctx_for(CASHIER_A);
+    let sign = fn_sign();
+    let view = RuntimeView {
+        dps: &*g.tax,
+        signing_ctx: &ctx,
+        fn_sign: &sign,
+    };
+    g.app
+        .reconcile_pending_with(
+            prro::services::reconciliation::ReconciliationRuntime::single_fn(view),
+        )
+        .await
+        .expect("the start's reconciliation");
 }
 
 /// The drain's tick that meets the refused send: the register stops.
@@ -1323,14 +1340,14 @@ async fn d5_a_document_ruled_not_accepted_offline_is_not_resumed_over() {
     .await;
 }
 
-/// D5 for a document nobody ruled out: the held sale was ruled `Accepted` and delivery resumed,
-/// but the drain's replay of it finds that the tax service does not show it: its latest check is
-/// nothing of ours (an answer that names no document at all only makes the sale wait) — the sale
-/// goes to manual reconciliation (no `chain_superseded_at`: the chain still runs through it) and
-/// the register stops again. The operator lifts the stop (`reset-stop-mode`; no ruling is
-/// pending) and asks to resume: the drain would carry on with the next sale over one the tax
-/// service may not have. Refused `DOCUMENT_NOT_DELIVERABLE`, naming it as NOT ruled out; the shift
-/// stays in manual reconciliation; nothing changed but the Warning row.
+/// D5 for a document nobody ruled out: the held sale was ruled `Accepted` and delivery resumed;
+/// the service starts again before the drain carries on, asks about the sale, and the tax service
+/// shows a check that is nothing of ours — the sale goes to manual reconciliation (no
+/// `chain_superseded_at`: the chain still runs through it). (An answer that names no document at
+/// all only makes the sale wait.) The next sale is refused and the register stops again; it is
+/// ruled `Accepted`, no ruling is pending, and the operator asks to resume: the drain would carry
+/// on over a sale the tax service may not have. Refused `DOCUMENT_NOT_DELIVERABLE`, naming it as
+/// NOT ruled out; the shift stays in manual reconciliation; nothing changed but the Warning row.
 #[tokio::test]
 async fn d5_a_sale_the_tax_service_does_not_show_is_not_resumed_over() {
     let g = gateway(Seam::Closed).await;
@@ -1338,14 +1355,13 @@ async fn d5_a_sale_the_tax_service_does_not_show_is_not_resumed_over() {
     let shift = stopped_online_shift(&g).await;
     let ruled = rule_accepted_confirmed(&g).await;
     assert_eq!(resumed_by_the_ruling(&ruled).shifts[0].to, "OPENED");
-    g.tax.show_a_foreign_check();
-    let ran = drain_tick(&g).await.expect("the drain tick");
-    assert!(!ran.finalized(), "fixture");
+    g.tax.show_a_foreign_check_once();
+    start_again(&g).await;
     assert_eq!(doc_state(pool, "offline-sell-2").await, RMR, "fixture");
-    assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture: stopped again");
-    prro::admin::reset_stop_mode(pool, FN, "the tax service was checked by hand")
-        .await
-        .expect("fixture: no ruling is pending");
+    g.tax.reject_send_in(0); // the third sale
+    stop(&g).await;
+    rule_accepted_confirmed(&g).await;
+    assert_eq!(doc_state(pool, "offline-sell-2").await, RMR, "fixture");
     assert_eq!(node_mode(pool).await, "GOING_ONLINE", "fixture");
     assert_eq!(
         projection(pool).await,
