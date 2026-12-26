@@ -508,19 +508,20 @@ async fn a_foreign_tip_or_an_unreadable_answer_keeps_the_hold_for_a_person() {
         for readable in [true, false] {
             let g = held_with_history(command).await;
             let pool = g.app.db();
-            // The register's first document of all: neither the held one nor its predecessor.
-            g.tax.show_as_latest("DPS-SFN-0");
+            let foreign = g.tax.show_a_foreign_check();
             g.tax.last_chk_without_receipt(!readable);
             let (sends, before) = (g.tax.sends(), ledger(pool).await);
             let r = resolver_pass(&g).await;
-            let actual_id = "DPS-SFN-0".to_string();
+            let actual_id = foreign.to_string();
             let reason = match readable {
                 true => KeepReason::Foreign { actual_id },
                 false => KeepReason::Unreadable { actual_id },
             };
             assert_eq!(r.outcome, HeldOutcome::Kept(reason), "{command}");
             let report = press(&g).await;
-            assert_eq!(report.exit_code, 65, "{report:?}");
+            // An answer that cannot be read is no answer for a person either: "later" (G2).
+            let exit = if readable { 65 } else { 75 };
+            assert_eq!(report.exit_code, exit, "{report:?}");
             assert_eq!(g.tax.sends(), sends, "{command}: nothing sent");
             assert_eq!(ledger(pool).await, before, "{command}: nothing changed");
             assert_held(&g, command, "held").await;
@@ -528,7 +529,48 @@ async fn a_foreign_tip_or_an_unreadable_answer_keeps_the_hold_for_a_person() {
             let last = probe.last().expect("the probe's record");
             assert_eq!(last.0, "WARNING");
             assert_eq!(last.2["verdict"], "PeerHoldsOther", "{last:?}");
-            assert_eq!(last.2["detail"], "DPS-SFN-0", "{last:?}");
+            assert_eq!(last.2["detail"], foreign, "{last:?}");
+        }
+    }
+}
+
+/// `lastChk` is behind — the register's first document of all, or "no document" in either of its
+/// shapes: an online opening or Z that is held waits, nothing is sent, nobody is called, and
+/// «Передати ще раз» is refused "the answer is behind" (G4, G7).
+#[tokio::test]
+async fn an_answer_behind_leaves_the_hold_waiting_and_calls_nobody() {
+    use prro::services::reconciliation::held_resolution::HELD_NEEDS_A_PERSON_EVENT;
+    for command in [OPEN, Z] {
+        for behind in ["older", "not-found", "empty"] {
+            let g = held_with_history(command).await;
+            let pool = g.app.db();
+            match behind {
+                "older" => g.tax.show_as_latest("DPS-SFN-0"),
+                empty => g.tax.show_no_document(empty == "not-found"),
+            }
+            let (sends, before) = (g.tax.sends(), ledger(pool).await);
+            let r = resolver_pass(&g).await;
+            assert!(
+                matches!(
+                    r.outcome,
+                    HeldOutcome::Kept(KeepReason::AnswerBehind { .. } | KeepReason::NoChecks)
+                ),
+                "{command} {behind}: {r:?}"
+            );
+            assert!(r.last_chk_not_asked, "{command} {behind}");
+            assert!(
+                rows(pool, HELD_NEEDS_A_PERSON_EVENT).await.is_empty(),
+                "{command} {behind}: nobody is called"
+            );
+            let report = press(&g).await;
+            assert_eq!(report.exit_code, 75, "{command} {behind}: {report:?}");
+            assert!(
+                report.stderr.join("\n").contains("DELIVERY_RETRY_ANSWER_BEHIND"),
+                "{command} {behind}: {report:?}"
+            );
+            assert_eq!(g.tax.sends(), sends, "{command} {behind}: nothing sent");
+            assert_eq!(ledger(pool).await, before, "{command} {behind}: nothing changed");
+            assert_held(&g, command, "held").await;
         }
     }
 }
@@ -724,6 +766,60 @@ async fn a_resend_refused_over_the_shifts_state_is_accepted_once_last_chk_shows_
         assert_eq!(auto[0].2["proof"], "resend_shift_state_refusal", "{auto:?}");
         the_replay_answers_it_as_issued(&g, command, "held").await;
         all_clean(&g).await;
+    }
+}
+
+/// The same through «Передати ще раз»: refused `-2` / `-15`, `lastChk` is asked once more — it shows
+/// the document (accepted, the shift moves), or still the one before it (refused again, the shift
+/// does not move).
+#[tokio::test]
+async fn the_operators_resend_refused_over_the_shifts_state_asks_again() {
+    for (command, code, taken) in [
+        (OPEN, -2, true),
+        (Z, -15, true),
+        (OPEN, -2, false),
+        (Z, -15, false),
+    ] {
+        let g = gateway(Seam::Closed).await;
+        a_day(&g).await;
+        if command == Z {
+            a_shift_to_close(&g).await;
+        }
+        let fate = if taken { Fate::Taken } else { Fate::NotTaken };
+        let g = issue_and_lose(g, command, "held", fate, Restart::Never).await;
+        let pool = g.app.db();
+        let_the_window_pass(pool).await;
+        if taken {
+            g.tax.lag_once();
+        }
+        g.tax.reject_send_with(0, code);
+        let (sends, asked, before) = (g.tax.sends(), g.tax.last_chks(), ledger(pool).await);
+        let report = press(&g).await;
+        assert_eq!(g.tax.sends(), sends + 1, "{command} {code}: one resend");
+        if taken {
+            assert_eq!(report.exit_code, 0, "{command} {code}: {report:?}");
+            assert_eq!(node_mode(pool).await, "ONLINE");
+            let accepted = rows(
+                pool,
+                prro::services::reconciliation::delivery_retry::RETRY_ACCEPTED_EVENT,
+            )
+            .await;
+            assert_eq!(
+                accepted[0].2["proof"], "resend_shift_state_refusal",
+                "{accepted:?}"
+            );
+            the_replay_answers_it_as_issued(&g, command, "held").await;
+            all_clean(&g).await;
+        } else {
+            assert_ne!(report.exit_code, 0, "{command} {code}: {report:?}");
+            assert_eq!(
+                g.tax.last_chks(),
+                asked + 2,
+                "{command} {code}: asked before the resend and once after"
+            );
+            assert_eq!(ledger(pool).await, before, "{command}: nothing changed");
+            assert_held(&g, command, "held").await;
+        }
     }
 }
 

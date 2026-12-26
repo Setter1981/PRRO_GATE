@@ -546,6 +546,27 @@ pub(super) fn says_nothing(probe: &ProbeOutcome) -> bool {
     }
 }
 
+/// What the answer says about a held document, for this resolver and «Передати ще раз»
+/// ([`read_and_record`]). One thing is narrower than [`tax_answer::read`]: a check that cannot be
+/// opened is no answer here whatever its number names — nothing is accepted, sent again or left to
+/// a person on a number alone (bd `PRRO_GATE-e69`, the interrupted drain).
+pub(super) async fn read_about_the_held(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    asked_by: &'static str,
+    subject: &Subject,
+    asked: &Asked,
+) -> sqlx::Result<Reading> {
+    let reading = read_and_record(pool, fiscal_number, asked_by, subject, asked).await?;
+    Ok(match &asked.raw {
+        Raw::Check {
+            content: Content::Unopenable,
+            ..
+        } => Reading::SaysNothing(Why::Unopenable),
+        _ => reading,
+    })
+}
+
 /// What a reading of the answer does to a held document — this resolver's and «Передати ще раз»'s
 /// (module docs). Pure; WHAT the answer is to the document has been read already
 /// ([`tax_answer::read`]).
@@ -647,7 +668,7 @@ pub async fn resolve_held_for_fn(
             subject: Some(subject),
             ..
         }) => {
-            Some(read_and_record(pool, fiscal_number, "held_resolver", subject, &asked).await?)
+            Some(read_about_the_held(pool, fiscal_number, "held_resolver", subject, &asked).await?)
         }
         _ => None,
     };
@@ -1028,7 +1049,7 @@ pub(crate) async fn resend_arm(
     // `lastChk` showing our document, with its id, resolves.
     let ask_again = || async {
         let again = tax_answer::ask_in_words(dps, fn_sign).await;
-        read_and_record(pool, fiscal_number, "after_a_resend", subject, &again)
+        read_about_the_held(pool, fiscal_number, "after_a_resend", subject, &again)
             .await
             .map(|reading| decide(reading, &again))
     };

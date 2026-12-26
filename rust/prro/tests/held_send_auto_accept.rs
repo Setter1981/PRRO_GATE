@@ -4245,8 +4245,8 @@ async fn g8_a_drain_hold_with_a_predecessor_is_marked_for_a_person() {
 }
 
 /// G11 — a drain hold, and the tax service names an OLDER document of ours than the one before it:
-/// its answer is behind, as in G8 — whether its content can be opened or only its id is ours. The
-/// next answer, the predecessor, sends the document again.
+/// its answer is behind, as in G8. A check that cannot be opened under that same number is no
+/// answer at all. Either way the next answer, the predecessor, sends the document again.
 #[tokio::test]
 async fn g11_a_drain_hold_under_an_answer_behind_waits_and_is_then_sent_again() {
     for opens in [true, false] {
@@ -4273,9 +4273,14 @@ async fn g11_a_drain_hold_under_an_answer_behind_waits_and_is_then_sent_again() 
         let r = resolve(&app, &tax).await.expect("a hold rests");
         assert_eq!(
             r.outcome,
-            HeldOutcome::Kept(KeepReason::AnswerBehind {
-                actual_id: "SFN-BEGIN".into(),
-                reading: Reading::OwnBehind { lnd: 1 },
+            HeldOutcome::Kept(match opens {
+                true => KeepReason::AnswerBehind {
+                    actual_id: "SFN-BEGIN".into(),
+                    reading: Reading::OwnBehind { lnd: 1 },
+                },
+                false => KeepReason::Unreadable {
+                    actual_id: "SFN-BEGIN".into(),
+                },
             }),
             "opens: {opens}"
         );

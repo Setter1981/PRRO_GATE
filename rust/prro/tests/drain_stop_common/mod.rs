@@ -273,6 +273,23 @@ impl TaxService {
         *self.last_id.lock().unwrap() = Some(id.to_string());
         *self.last_sign.lock().unwrap() = Some(signed.to_vec());
     }
+    /// `lastChk` answers a check that is nothing of this register's ledger: neither its number nor
+    /// its content (which opens). Returns its number.
+    pub fn show_a_foreign_check(&self) -> &'static str {
+        const FOREIGN: &str = "DPS-SOMEBODY-ELSES";
+        self.show_content_as_latest(FOREIGN, &attached_cms(b"<RQ>somebody else's</RQ>"));
+        FOREIGN
+    }
+    /// `lastChk` answers "no document of this register" in one of its two shapes: the code, or an
+    /// OK with neither an id nor a content.
+    pub fn show_no_document(&self, coded: bool) {
+        if coded {
+            self.last_chk_holds_none();
+        } else {
+            *self.last_id.lock().unwrap() = None;
+            self.say_no_document();
+        }
+    }
     /// It holds the document `id` with the signed bytes `signed` already, as its latest check.
     pub fn hold(&self, id: &str, signed: &[u8]) {
         self.take(id, signed);
@@ -385,6 +402,10 @@ impl TaxService {
     /// `lastChk` answers that it holds no check of the register — until it takes a document.
     pub fn last_chk_holds_none(&self) {
         self.last_chk_none.store(true, Ordering::SeqCst);
+    }
+    /// It answers with its latest check again.
+    pub fn last_chk_holds_none_no_more(&self) {
+        self.last_chk_none.store(false, Ordering::SeqCst);
     }
     /// A document it holds, sent again, is refused `-12` naming its own hash.
     pub fn refuse_copies(&self) {

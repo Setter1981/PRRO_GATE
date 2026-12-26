@@ -89,11 +89,10 @@ use sqlx::{SqliteConnection, SqlitePool};
 
 use super::delivery_resume::{resume_after_ruling, DeliveryResumeOutcome, ResumeError};
 use super::held_resolution::{
-    self, decide, Decision, KeepReason, AUTO_RESOLVABLE_DOC_TYPES, NC03_RESTORED_EVENT,
-    PROOF_LAST_CHK,
+    self, decide, read_about_the_held, Decision, KeepReason, AUTO_RESOLVABLE_DOC_TYPES,
+    NC03_RESTORED_EVENT, PROOF_LAST_CHK,
 };
 use super::tax_answer::{self, Reading};
-use super::tax_answer_rows::read_and_record;
 use crate::db::models::enums::Severity;
 use crate::db::models::ids::DocumentId;
 use crate::db::repositories::audit_log;
@@ -565,7 +564,7 @@ pub async fn retry_delivery(
     // Step 2 — where the tax service's chain ends: the resolver's own question and verdict.
     let asked = tax_answer::ask_in_words(dps, fn_sign).await;
     let reading =
-        read_and_record(pool, fiscal_number, "retry_delivery", &subject, &asked).await?;
+        read_about_the_held(pool, fiscal_number, "retry_delivery", &subject, &asked).await?;
     match decide(reading, &asked) {
         Decision::Accept { server_fiscal_no } => {
             return accept(
