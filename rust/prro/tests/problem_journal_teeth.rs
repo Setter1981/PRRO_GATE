@@ -660,7 +660,7 @@ const AUDIT_DECIDED: &[(Decision, &str)] = &[
          HELD_AUTO_RESOLVED INLINE_REFUSED_DOC_ABORTED KVT1_HELD_BY_NEWER_CHAIN_CHECK \
          REGISTER_ADOPTED_FROM_TAX_SERVICE REGISTER_ADOPT_Z_COUNTER_RAISED \
          SEND_NEVER_LEFT_REISSUED SENT_HELD_BY_NEWER_CHAIN_CHECK TIP_GUARD_BLOCK_LIFTED_AT_BOOT \
-         UPDATE_RESOLVED UPDATE_SECOND_SIGNATURE UPDATE_SWAPPED",
+         UPDATE_RESOLVED UPDATE_SWAPPED",
     ),
 ];
 
@@ -788,7 +788,7 @@ fn the_number_of_undecided_entries_only_goes_down() {
             )
         })
         .count();
-    assert_eq!(kinds, 44, "undecided audit kinds");
+    assert_eq!(kinds, 45, "undecided audit kinds");
     let codes = REFUSALS
         .iter()
         .filter(|(_, d)| *d == Decision::Undecided)

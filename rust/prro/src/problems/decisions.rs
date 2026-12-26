@@ -831,7 +831,6 @@ pub const AUDIT: &[AuditKind] = &[
     ),
     // ── not a problem: it ended well, or another row carries the event ───────────────────────
     not_a_problem("UPDATE_SWAPPED"),
-    not_a_problem("UPDATE_SECOND_SIGNATURE"),
     not_a_problem("UPDATE_RESOLVED"),
     not_a_problem("REGISTER_ADOPTED_FROM_TAX_SERVICE"),
     not_a_problem("REGISTER_ADOPT_Z_COUNTER_RAISED"),
@@ -920,6 +919,10 @@ pub const AUDIT: &[AuditKind] = &[
     // ── undecided: several causes, one of them ours ──────────────────────────────────────────
     undecided("UPDATE_ABORTED"),
     undecided("UPDATE_REFUSED"),
+    // A release that waits for its second signature (the surroundings) and one whose second
+    // signature is bad (ours) write the same row: which of the two says its `result`, and the
+    // journal reads only a code.
+    undecided("UPDATE_SECOND_SIGNATURE"),
     undecided("AUTO_REPLENISH_LOCAL_FAILURE"),
     undecided("BOOT_DISPATCH_DEFERRED"),
     undecided("WRITE_PATH_DISPATCH_REFUSED"),
