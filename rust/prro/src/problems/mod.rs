@@ -364,6 +364,9 @@ pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
             // between documents from then on (code = its version, `V<major>_<minor>_<patch>`):
             // the shifts of this shop are never all closed — worth knowing, not a defect.
             KIND_RELEASE_WAITED_FOR_CLOSED_SHIFT => C::OperatorAction,
+            // The backup folder is on the disk of the live database (the default folder is):
+            // advice about the installation, not a defect.
+            "BACKUP_ON_SAME_DEVICE" => C::OperatorAction,
             _ => C::OurDefect,
         },
         Source::Dps => match (kind, code) {
@@ -601,6 +604,11 @@ pub fn explain(source: Source, kind: &str, code: &str) -> String {
             "Звичайне оновлення програми кілька днів не знаходило моменту, коли всі зміни \
              закриті (поріг — [updates] escalate_after_days), і тепер встановлюється між \
              документами, як термінове. Версію вказано в коді (V0_2_5 — 0.2.5).",
+        ),
+        (Source::Audit, "BACKUP_ON_SAME_DEVICE") => Some(
+            "Копії бази даних лежать на тому самому диску, що й сама база: відмова одного диска \
+             знищить і базу, і копії. Вкажіть для копій теку на іншому диску (налаштування \
+             [backup] dir).",
         ),
         _ => None,
     };

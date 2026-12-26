@@ -2500,10 +2500,12 @@ async fn backup_tick(app: &App, first_tick: &mut bool) {
     .await;
 }
 
-/// Emit a WARN advisory (log + `BACKUP_ON_SAME_DEVICE` audit) once if
-/// `backup_dir` shares a physical device with the live main DB — a single disk
-/// failure would then lose BOTH the ledger and its backups.  Best-effort: a
-/// metadata/audit error is logged-and-swallowed, never fails the loop.
+/// Emit an advisory (a log line + a Warning `BACKUP_ON_SAME_DEVICE` audit row) once
+/// if `backup_dir` shares a physical device with the live main DB — a single disk
+/// failure would then lose BOTH the ledger and its backups.  The log line is INFO:
+/// the problem journal counts every WARN line, and the audit row already is this
+/// advice's one entry there.  Best-effort: a metadata/audit error is
+/// logged-and-swallowed, never fails the loop.
 async fn backup_same_device_advisory(app: &App, backup_dir: &std::path::Path) {
     #[cfg(unix)]
     {
@@ -2511,7 +2513,7 @@ async fn backup_same_device_advisory(app: &App, backup_dir: &std::path::Path) {
         let live = app.config().database.db_path.clone();
         if let (Ok(d), Ok(l)) = (std::fs::metadata(backup_dir), std::fs::metadata(&live)) {
             if d.dev() == l.dev() {
-                tracing::warn!(
+                tracing::info!(
                     target: "prro::runtime::supervisor",
                     backup_dir = %backup_dir.display(),
                     live_db = %live.display(),
@@ -2983,6 +2985,54 @@ mod held_probe_backoff_tests {
         );
         assert!(b.at_pass(STOPPED, at(1319), true).0);
         assert!(!b.at_pass(STOPPED, at(1320), true).0);
+    }
+
+    /// The advice about a backup folder on the database's own disk is ONE problem — its audit
+    /// row: the log line beside it is not counted as a second one.
+    #[tokio::test]
+    async fn the_same_disk_backup_advice_is_one_problem_not_two() {
+        use crate::problems::{journal, store};
+        use tracing_subscriber::layer::SubscriberExt;
+        let _log = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(crate::telemetry::logs::ErrorCountLayer),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir
+            .path()
+            .join("advice.db")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let cfg = crate::config::AppConfig::from_toml(&format!(
+            "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{db}\"\n\
+             secure_db_path = \"{db}_secure\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:8443\"\n"
+        ))
+        .unwrap();
+        let app = crate::app::App::boot(cfg).await.unwrap();
+        let mut journal = journal::Journal::new(
+            app.db().clone(),
+            journal::Thresholds::from_cfg(&app.config().problems),
+            std::sync::Arc::new(crate::services::time_budget::SystemClock),
+        )
+        .with_extra(journal::Extra::from_cfg(app.config()));
+
+        super::backup_same_device_advisory(&app, dir.path()).await;
+        journal.tick().await.unwrap();
+
+        let of_the_advice: Vec<(String, i64)> = store::list(app.db(), None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.kind.starts_with("BACKUP_") || p.code.contains("supervisor.rs"))
+            .map(|p| (p.kind, p.count))
+            .collect();
+        // Where the system does not tell the disks apart there is no advice at all.
+        let expected = if cfg!(unix) {
+            vec![("BACKUP_ON_SAME_DEVICE".to_string(), 1)]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(of_the_advice, expected);
     }
 
     /// A pass over three registers reports "a register was stopped" wherever the stopped one is

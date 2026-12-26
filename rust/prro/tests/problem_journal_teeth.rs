@@ -180,6 +180,7 @@ fn each_known_code_gets_its_class() {
         (Source::Audit, "ADMIN_UI_LOGIN_FAILED", "", Op),
         (Source::Audit, "SHIFT_FORCE_SEAM_REFUSED", "", Op),
         (Source::Audit, "OPERATOR_ORPHAN_FN", "", Op),
+        (Source::Audit, "BACKUP_ON_SAME_DEVICE", "", Op),
         (Source::Audit, "SOMETHING_UNHEARD_OF", "", Ours),
         (
             Source::Dps,
@@ -435,6 +436,12 @@ fn each_known_problem_gets_its_own_explanation() {
             "ADMIN_UI_LOGIN_FAILED",
             "",
             "неправильний PIN",
+        ),
+        (
+            Source::Audit,
+            "BACKUP_ON_SAME_DEVICE",
+            "",
+            "теку на іншому диску (налаштування [backup] dir)",
         ),
         // Without a sentence of its own: by its class.
         (Source::Audit, "SOMETHING_UNHEARD_OF", "", "можлива вада"),
