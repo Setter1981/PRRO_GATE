@@ -1303,7 +1303,11 @@ fn refuse_unwritable_texts(cmd: &CanonicalCommand) -> Result<(), ConvertError> {
             document_text(field, text.map_or("", String::as_str))?;
         }
     }
-    let slips = cmd.payload.payments.iter().filter_map(|p| p.acquirer_slip.as_ref());
+    let slips = cmd
+        .payload
+        .payments
+        .iter()
+        .filter_map(|p| p.acquirer_slip.as_ref());
     for slip in slips {
         for (name, text) in [
             ("merchant_id", &slip.merchant_id),

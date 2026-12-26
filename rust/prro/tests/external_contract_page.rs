@@ -902,12 +902,14 @@ async fn a_key_after_a_refusal() {
     .await;
     assert_eq!(rules.after(&sold), Rule::Nothing, "a new key: {sold:?}");
 
-    // A 500 is not known; its repeat tells.
-    let bad_text = fixture("refusal-sign-internal");
-    let first = post(&r, &bad_text).await;
+    // A 500 is not known; its repeat tells. (A tax group the register has not.)
+    let mut unsigned = with_key("sale-cash", "r-46-again");
+    unsigned["payload"]["goods"][0]["tax_group_1"] = json!(9);
+    let unsigned = unsigned.to_string();
+    let first = post(&r, &unsigned).await;
     assert_eq!(told(&first), (500, json!("SIGN_INTERNAL")), "{first:?}");
     assert_eq!(rules.after(&first), Rule::SameKey);
-    let again = post(&r, &bad_text).await;
+    let again = post(&r, &unsigned).await;
     assert_eq!(told(&again), (422, json!("INBOX_REJECTED")), "{again:?}");
 
     let (_, v) = post(&r, &fixture("refusal-empty-goods")).await;

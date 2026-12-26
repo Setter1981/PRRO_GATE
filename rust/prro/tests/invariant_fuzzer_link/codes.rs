@@ -595,9 +595,10 @@ impl Case {
                     .await
                     .unwrap();
             // A request that never left is no lost answer: it admits nothing.
-            if calls.iter().any(|c| {
-                c.fn_id == register && !matches!(c.fate, Fate::Served | Fate::NeverLeft)
-            }) {
+            if calls
+                .iter()
+                .any(|c| c.fn_id == register && !matches!(c.fate, Fate::Served | Fate::NeverLeft))
+            {
                 admitted.insert(*id);
                 self.findings.insert("CODES-1");
                 self.person.count(format!("CODES-1 admitted: {event}"));

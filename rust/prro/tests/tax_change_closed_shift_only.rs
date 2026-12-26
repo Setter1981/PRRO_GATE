@@ -406,6 +406,10 @@ async fn a_row_no_document_can_carry_stops_only_a_sale_in_it() {
     for (what, txpr, dtpr, txal) in UNUSABLE {
         let s = console_stand::stand_with(false).await;
         stored_before(&s, txpr, dtpr, txal).await;
+        // With a levy the group is an excise one: the sale in it must reach the snapshot.
+        cli::set_excise_sale_by(s.db(), console_stand::FN, Some(true), None, None)
+            .await
+            .unwrap();
         let fine = (200, "-".to_string());
         assert_eq!(ask(&s, "SHIFT_OPEN", "open", 0).await, fine, "{what}");
         assert_eq!(ask(&s, "SELL", "other", 1).await, fine, "{what}");
