@@ -529,7 +529,7 @@ document, before the question is put; `request_reopened` says whether its reques
 |---|---|---|---|
 | `TRANSPORT_TRACE_ORPHAN_CLOSED` | Info | Boot scanner closes trace row orphaned by crash (SIGKILL/OOM/power) | Monitor rate; spike → investigate host stability |
 | `KVT2_CONFIRM_STRUCTURAL_DRIFT` | Error | StructuralDrift halts FN drain (the tax service names a document that is not ours) | Investigate — possible state-machine breach |
-| `OFFLINE_DRAIN_DOC_FAILED` | Warning | SentReplay NotFound → ER cohort (safe Pattern B redrive) | Monitor; auto-retries via W9b |
+| `OFFLINE_DRAIN_DOC_FAILED` | Warning | A document was not delivered in this drain; its class is in the row | Monitor; see the row that stops the register, if one follows |
 
 ### 4.3 Drain orchestrator events
 
@@ -546,7 +546,7 @@ document, before the question is put; `request_reopened` says whether its reques
 | `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED` | Warning | The same was needed and could not be done; `code` says why, nothing was changed or sent, the register goes back to selling offline and the next due drain tries again (§6e) |
 | `OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ` | Warning | A code request's answer was lost, or the document before the undelivered ones was ruled "not accepted — deliver the rest", and the tax service did not say what its latest check is, or said that it holds none though it took documents of the register before: nothing was sent (a document once sent can never be put onto another tip), the register goes back to selling offline and the next due drain asks again (§6e) |
 | `TIP_GUARD_DEFERRED_OWN_REQUEST` | Info | At the start the tax service's latest check is our own code request whose answer was lost, with offline documents issued after it: the register is not blocked, the drain settles it (§6e). No action |
-| `TIP_GUARD_DEFERRED_ANSWER_BEHIND` | Warning | At the start the tax service named one of our own OLDER accepted documents as its latest check: its answer is behind, the register is not blocked. No action |
+| `TIP_GUARD_DEFERRED_ANSWER_BEHIND` | Warning | At the start the tax service named one of our own OLDER accepted documents, or a code request it granted before our newest document, as its latest check: its answer is behind, the register is not blocked. The recheck of a block («Перевірити в ДПС») told the same neither lifts nor confirms it: press again later. No action |
 | `SENT_PROBE_LAST_CHK_BEHIND` | Info | The same answer, one that names our own code request made before it, or "no document of this register" (`answer`), to the question about a document already sent: it stays `SENT` and is asked about again on the next pass (one row per document per run; `asked_by`: `probe`; `drain` — a document of the offline session being delivered, `SENT` or `KVT1`; `sale` — the question right after an online send, of any document). No action |
 | `INLINE_CONFIRM_EMPTY_ANSWER` | Warning | Asked about a document it had just taken online, the tax service answered that it holds no document of the register. The document is issued: the program is answered "in progress", the online pass asks again. No action |
 | `INLINE_CONFIRM_DRIFT` | Error | The same question answered with a check that is not ours, or with one of ours that cannot be the latest: `expected`, `observed`, `kind`. The document is issued and stays `SENT`; the next online pass asks again and, if the answer is the same, sends it to manual reconciliation. Seen again — support |
