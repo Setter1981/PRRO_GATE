@@ -639,7 +639,6 @@ async fn a_cash_advance_is_refused_on_a_form_that_refuses_a_sale() {
 ///
 /// The change is stopped between the two from outside: somebody else is writing the secure
 /// database, so its write waits (SQLite's busy timeout, 5 s) while its reads do not.
-#[ignore = "a tax rate changes under an open shift, whose Z is then refused Z_DISPATCH_INTERNAL (dupmap2 F5)"]
 #[tokio::test]
 async fn a_tax_rate_does_not_change_under_a_shift_opened_meanwhile() {
     let s = stand_with(false).await;
@@ -678,4 +677,37 @@ async fn a_tax_rate_does_not_change_under_a_shift_opened_meanwhile() {
         shift_state(s.db()).await
     );
     assert_clean(&s).await;
+}
+
+/// A tax table that did change under an open shift (written past the settings' own door, as an older
+/// version could): the Z names the cause, as the X does, and nothing is issued.
+#[tokio::test]
+async fn the_z_names_a_changed_tax_table_as_the_x_does() {
+    let (s, r) = opened(0).await;
+    let cash = json!({"type": "CASH", "amount_kopecks": 10_000});
+    post_ok(&r, &sale("before", 10_000, 1, cash.clone())).await;
+    sqlx::query("UPDATE tax_groups SET txpr = 7.0 WHERE fn = ? AND tx_num = 1")
+        .bind(FN)
+        .execute(s.app.db_secure())
+        .await
+        .unwrap();
+    post_ok(&r, &sale("after", 10_000, 1, cash)).await;
+
+    let sent = s.dps.sent();
+    let x = answer(&r, &command("X_REPORT", "x", totals_only(0, 0))).await;
+    let z = answer(&r, &command("Z_REPORT", "z", totals_only(0, 0))).await;
+    assert_eq!(x, (500, "TAX_CONFIG_DRIFT".to_string()));
+    assert_eq!(z, x);
+    let cause: String = sqlx::query_scalar(
+        "SELECT event_payload_json FROM audit_log WHERE event_type = 'INLINE_Z_AGGREGATE_ERROR'",
+    )
+    .fetch_one(s.db())
+    .await
+    .unwrap();
+    assert!(
+        cause.contains("TAX_CONFIG_DRIFT") && cause.contains("\"cause\""),
+        "{cause}"
+    );
+    assert_eq!((docs_of(s.db(), "Z_REPORT").await, s.dps.sent()), (0, sent));
+    assert_eq!(shift_state(s.db()).await, "OPENED");
 }

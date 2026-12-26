@@ -81,6 +81,11 @@ pub(super) fn cfg_error_text(e: &CfgAdminError) -> String {
              форми оплати не змінюються і не видаляються (нову додати можна). Спершу закрийте \
              зміну Z-звітом."
             .to_string(),
+        E::ChangeWithDocumentNotFinished(_, obstacle) => format!(
+            "Ставки податкових груп та форми оплати зараз змінити не можна: {}. Дочекайтеся, поки \
+             його буде передано в ДПС. Нічого не змінено.",
+            obstacle_text(obstacle)
+        ),
         E::DuplicatePaymentMethod(_, i) => format!("Форма оплати № {i} уже є."),
         E::DuplicatePaymentName(_, n) => format!("Форма оплати з назвою «{n}» уже є."),
         E::PaymentMethodNotFound(_, i) => format!("Форми оплати № {i} немає."),
@@ -116,22 +121,14 @@ pub(super) fn cfg_error_text(e: &CfgAdminError) -> String {
             u32::from(*character)
         ),
         E::HeaderNothingToChange => "Немає чого змінювати в шапці.".to_string(),
-        E::HeaderChangeNeedsClosedShift(_, HeaderChangeObstacle::Shift { state }) => format!(
-            "Податковий номер та ІПН зараз змінити не можна: зміну каси не закрито (стан: {}). \
-             Спершу закрийте її Z-звітом. Нічого не змінено.",
-            glossary::shift_state(state).map_or(state.as_str(), |(words, _)| words)
-        ),
-        E::HeaderChangeNeedsClosedShift(
-            _,
-            HeaderChangeObstacle::Document {
-                document_id,
-                lnd,
-                state,
-            },
-        ) => format!(
-            "Податковий номер та ІПН зараз змінити не можна: документ № {lnd} (стан {state}, id \
-             {document_id}) ще не завершено. Дочекайтеся, поки його буде передано в ДПС. Нічого \
-             не змінено."
+        E::HeaderChangeNeedsClosedShift(_, obstacle) => format!(
+            "Податковий номер та ІПН зараз змінити не можна: {}. {} Нічого не змінено.",
+            obstacle_text(obstacle),
+            match obstacle {
+                HeaderChangeObstacle::Shift { .. } => "Спершу закрийте її Z-звітом.",
+                HeaderChangeObstacle::Document { .. } =>
+                    "Дочекайтеся, поки його буде передано в ДПС.",
+            }
         ),
         E::InvalidOfflineCodeRange(min, max) => {
             format!("Офлайн-коди: потрібно 0 ≤ мінімум ≤ максимум (зараз {min} і {max}).")
@@ -147,6 +144,21 @@ pub(super) fn cfg_error_text(e: &CfgAdminError) -> String {
             "Не вдалося зберегти — подробиці в журналі служби.".to_string()
         }
         other => other.to_string(),
+    }
+}
+
+/// What still uses the settings a document is built from.
+fn obstacle_text(obstacle: &HeaderChangeObstacle) -> String {
+    match obstacle {
+        HeaderChangeObstacle::Shift { state } => format!(
+            "зміну каси не закрито (стан: {})",
+            glossary::shift_state(state).map_or(state.as_str(), |(words, _)| words)
+        ),
+        HeaderChangeObstacle::Document {
+            document_id,
+            lnd,
+            state,
+        } => format!("документ № {lnd} (стан {state}, id {document_id}) ще не завершено"),
     }
 }
 

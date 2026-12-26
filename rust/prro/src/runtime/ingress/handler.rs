@@ -541,8 +541,9 @@ fn mapping_error_code(e: &MappingError) -> &'static str {
 
 /// Stable error_code for a [`ConvertError`] — exhaustive.  Client payload
 /// faults map to `422`, ledger/internal faults to `500` (via
-/// [`http_status_for_error_code`]).
-fn convert_error_code(e: &ConvertError) -> &'static str {
+/// [`http_status_for_error_code`]).  The Z report's sums are refused through it too
+/// (`write_path::inline`), so the X and the Z name one cause alike.
+pub(crate) fn convert_error_code(e: &ConvertError) -> &'static str {
     match e {
         ConvertError::MissingItemCode { .. } => "MISSING_ITEM_CODE",
         ConvertError::ArticleCodeInvalid { .. } => "ARTICLE_CODE_INVALID",

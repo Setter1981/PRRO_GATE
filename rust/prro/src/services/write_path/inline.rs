@@ -38,6 +38,7 @@ use crate::db::tx::with_immediate;
 use crate::db::types::{DbDocState, DbDocType};
 use crate::runtime::ingress::canonical_builder::build_canonical;
 use crate::runtime::ingress::convert::aggregate_z_payload_for_shift;
+use crate::runtime::ingress::handler::convert_error_code;
 use crate::runtime::ingress::replay::is_terminally_failed;
 use crate::runtime::ingress::seam::{FiscalError, FiscalOutcome, OfflineIssue, ServerRefusal};
 use crate::runtime::ingress::z_builder::{
@@ -3732,16 +3733,21 @@ async fn run_z_dispatch(
     // Aggregate the quiesced shift's receipts into the signer-ready Z body.
     let aggregated = match aggregate_z_payload_for_shift(pool, &fiscal_number, shift_id).await {
         Ok(a) => a,
-        Err(_e) => {
+        // The cause is told, as the X report tells it for the same sums: one mapping. What it says
+        // (which tax group) is kept in the audit row.
+        Err(e) => {
             let fe = FiscalError::Internal {
                 request_id,
-                code: codes::Z_DISPATCH_INTERNAL,
+                code: convert_error_code(&e),
             };
-            return match terminalise_inbox_pre_acquire(
+            let cause = serde_json::Map::from_iter([("cause".to_string(), e.to_string().into())]);
+            return match terminalise_inbox_pre_acquire_with(
                 pool,
                 row,
                 "INLINE_Z_AGGREGATE_ERROR",
                 code_of(&fe),
+                Some(cause),
+                TryAgainKey::Recorded,
             )
             .await?
             {
