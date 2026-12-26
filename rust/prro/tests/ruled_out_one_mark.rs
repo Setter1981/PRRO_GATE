@@ -1118,3 +1118,53 @@ fn ruled_out_and_undecided_split_manual_reconciliation_by_the_mark() {
     assert!(is_ruled_out(RMR, true) && !is_undecided(RMR, true));
     assert!(is_undecided(RMR, false) && !is_ruled_out(RMR, false));
 }
+
+// ─── the automatic Z over a ledger of an earlier version ─────────────────────
+
+/// An automatic Z ruled "not accepted" by a version without the mark is undecided, its shift open
+/// again: the first attempt stands. Every later tick says the shift waits for a person — never that
+/// its Z was issued — and makes no second Z.
+#[tokio::test]
+async fn an_automatic_z_ruled_out_before_the_mark_existed_is_not_told_as_issued() {
+    use prro::services::reconciliation::RuntimeView;
+    use prro::services::{time_budget::FixedClock, write_path::AutoZOutcome};
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
+    issue_online(&g, CASHIER_A, "SELL", "sell", CASH_SALE).await;
+    let due = FixedClock::new(chrono::Utc::now() + chrono::Duration::hours(24));
+    let (ctx, sign) = (signing_ctx_for(CASHIER_A), fn_sign());
+    let view = RuntimeView {
+        dps: &*g.tax,
+        signing_ctx: &ctx,
+        fn_sign: &sign,
+    };
+    let z_tick = || async {
+        g.app
+            .auto_z_close_over_limit_for_fn(FN, &due, &view)
+            .await
+            .expect("a tick")
+    };
+    g.tax.drop_send_in(0);
+    z_tick().await;
+    rule(&g, "not-accepted").await;
+    without_the_mark(pool).await;
+    assert_eq!(projection(pool).await.0, "OPENED");
+
+    assert_eq!(
+        z_tick().await,
+        AutoZOutcome::Escalated {
+            code: "AWAITS_OPERATOR_RULING".into()
+        },
+        "the shift is open and its Z waits for a person"
+    );
+    assert_eq!(projection(pool).await.0, "OPENED");
+    let made: Vec<String> = sqlx::query_scalar(
+        "SELECT state FROM fiscal_documents WHERE fiscal_number = ? AND doc_type = 'Z_REPORT'",
+    )
+    .bind(FN)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(made, vec![RMR], "no second Z");
+}

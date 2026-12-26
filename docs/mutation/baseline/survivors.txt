@@ -222,3 +222,5 @@ prro/src/services/offline_sync/offline_code_replenish.rs:751:31: replace < with 
 prro/src/services/offline_sync/offline_code_replenish.rs:392:9: replace ClearOutcome::is_settled -> bool with false
 prro/src/runtime/ingress/convert.rs:2408:33: replace > with >= in convert_to_signer_payload
 prro/src/db/repositories/fiscal_documents.rs:1031:20: replace match guard o.state == DocState::Aborted with true in terminal_outcome_by_request_id_on
+prro/src/runtime/ingress/replay.rs:154:9: delete field server_fiscal_no from struct TerminalOutcome expression in as_issued_offline
+prro/src/runtime/ingress/replay.rs:155:9: delete field first_kvt1_at from struct TerminalOutcome expression in as_issued_offline
