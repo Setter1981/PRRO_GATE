@@ -1142,8 +1142,10 @@ async fn a_refused_z_is_undone_at_the_start_beside_an_older_undecided_document()
     ask(&g, Z, "z-1").await;
     g.tax.last_chk_down(false);
     assert_eq!(doc_state(pool, "z-1").await, "SENT", "fixture");
-    g.tax
-        .show_content_as_latest("DPS-SOMEBODY-ELSE", &[0x5A; 96]);
+    g.tax.show_content_as_latest(
+        "DPS-SOMEBODY-ELSE",
+        &attached_check(b"another program's check"),
+    );
     tick_online(&g).await;
     assert_eq!(doc_state(pool, "z-1").await, RMR, "fixture");
     assert_eq!(audit_rows(pool, MISMATCH).await.len(), 1, "fixture");
