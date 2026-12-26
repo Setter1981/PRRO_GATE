@@ -1359,8 +1359,8 @@ async fn a_clock_set_forward_does_not_give_a_persons_hold_to_the_collector() {
 
     let shown = r.hold().await.map(|h| h.by);
     r.collector.wishes(vec![], vec![(FN, "w1")]);
-    r.answered().await;
-    r.report_soon().await;
+    r.answered().await; // hours later by the PC's clock: a pulse is due too
+    r.answered().await; // said by now, whichever answer brought the wish
     assert_eq!(
         (shown.as_deref(), r.outcome().1.as_str(), r.asks().await),
         (Some("admin_ui"), "HELD_BY_A_PERSON", false),
