@@ -79,10 +79,7 @@ mod tests {
             else {
                 panic!("a returned check is not {outcome:?}");
             };
-            assert_eq!(
-                (actual_id.as_str(), handed_on.as_slice()),
-                (id, data_sign)
-            );
+            assert_eq!((actual_id.as_str(), handed_on.as_slice()), (id, data_sign));
             assert_eq!(Raw::from_probe(&outcome), asked.raw);
         }
         for reply in [
