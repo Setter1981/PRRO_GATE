@@ -497,6 +497,18 @@ async fn a_foreign_latest_check_still_blocks() {
     assert_blocked(&app, &outcome, "FOREIGN-ID").await;
 }
 
+/// The guard left the register alone and wrote one deferral row, `event`.
+async fn assert_deferred(app: &App, event: &str) {
+    assert_eq!(node_mode(app.db()).await, "ONLINE", "mode unchanged");
+    let rows = audits(app.db(), event).await;
+    assert_eq!(rows.len(), 1, "one {event} row: {rows:?}");
+    assert_eq!(rows[0].0, "WARNING");
+    assert!(audits(app.db(), "TIP_GUARD_STALE_LEDGER").await.is_empty());
+    assert!(audits(app.db(), "TIP_GUARD_OK").await.is_empty());
+}
+
+/// (The name is from when it blocked.) The request is ours: the answer is behind the document
+/// issued after it, as it would be with an older document.
 #[tokio::test]
 async fn a_code_request_that_is_no_longer_our_tip_still_blocks() {
     let (_dir, app) = boot_app().await;
@@ -513,9 +525,18 @@ async fn a_code_request_that_is_no_longer_our_tip_still_blocks() {
     )));
     let outcome = run_guard(&app, &stub).await;
 
-    assert_blocked(&app, &outcome, CODE_REQUEST_ID).await;
+    assert_eq!(
+        outcome,
+        boot_phase::TipGuardOutcome::DeferredAnswerBehind {
+            expected: "SFN-1".into(),
+            observed: CODE_REQUEST_ID.into(),
+        }
+    );
+    assert_deferred(&app, "TIP_GUARD_DEFERRED_ANSWER_BEHIND").await;
 }
 
+/// (The name is from when it blocked.) A check that cannot be opened, under an id we do not know:
+/// the tax service was not understood — the question is asked again, nothing is concluded.
 #[tokio::test]
 async fn an_unreadable_latest_check_still_blocks() {
     let (_dir, app) = boot_app().await;
@@ -527,7 +548,111 @@ async fn an_unreadable_latest_check_still_blocks() {
     stub.push_last(Ok(ack(CODE_REQUEST_ID, b"not a CMS".to_vec())));
     let outcome = run_guard(&app, &stub).await;
 
-    assert_blocked(&app, &outcome, CODE_REQUEST_ID).await;
+    assert!(
+        matches!(
+            outcome,
+            boot_phase::TipGuardOutcome::ProbeDeferred { ref reason }
+                if reason.contains("cannot be opened")
+        ),
+        "{outcome:?}"
+    );
+    assert_deferred(&app, "TIP_GUARD_PROBE_DEFERRED").await;
+}
+
+/// "No document of this register", in both shapes, against a ledger that holds a submitted one:
+/// the guard asks again at the next start, the register trades.
+#[tokio::test]
+async fn an_empty_latest_check_does_not_block_in_either_shape() {
+    for empty in [Ok(ack("", vec![])), Err(DpsError::NotFound)] {
+        let (_dir, app) = boot_app().await;
+        seed_online_register(app.db()).await;
+        issue_receipt(&app, 1, "SFN-1").await;
+
+        let what = format!("{empty:?}");
+        let stub = TaxServiceStub::new();
+        stub.push_last(empty);
+        let outcome = run_guard(&app, &stub).await;
+
+        assert_eq!(
+            outcome,
+            boot_phase::TipGuardOutcome::DeferredEmptyAnswer {
+                expected: "SFN-1".into()
+            },
+            "{what}"
+        );
+        assert_deferred(&app, "TIP_GUARD_DEFERRED_EMPTY_ANSWER").await;
+    }
+}
+
+/// The content of the document with number `sfn`, as the tax service gives it back, and that
+/// document left in the state `UPDATE … SET <set>` puts it in.
+async fn check_of_and_put(app: &App, sfn: &str, set: &str) -> Result<CheckAck, DpsError> {
+    let xml: String = format!("<RQ V=\"1\">{sfn}</RQ>");
+    let hash: [u8; 32] = Sha256::digest(xml.as_bytes()).into();
+    sqlx::query(&format!(
+        "UPDATE fiscal_documents SET unsigned_xml_sha256 = ?, {set} WHERE server_fiscal_no = ?"
+    ))
+    .bind(&hash[..])
+    .bind(sfn)
+    .execute(app.db())
+    .await
+    .unwrap();
+    Ok(ack(sfn, attached_cms(xml.as_bytes())))
+}
+
+/// Our own newest document, waiting for a person: the tax service took it. The guard waits for the
+/// person's recheck, and the register trades.
+#[tokio::test]
+async fn an_undecided_document_of_ours_as_the_latest_check_is_deferred() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    issue_receipt(&app, 1, "SFN-1").await;
+    issue_receipt(&app, 2, "SFN-2").await;
+    let shown = check_of_and_put(
+        &app,
+        "SFN-2",
+        "state = 'REQUIRES_MANUAL_RECONCILIATION'",
+    )
+    .await;
+
+    let stub = TaxServiceStub::new();
+    stub.push_last(shown);
+    let outcome = run_guard(&app, &stub).await;
+
+    assert_eq!(
+        outcome,
+        boot_phase::TipGuardOutcome::DeferredUndecidedDocument {
+            expected: "SFN-1".into(),
+            observed: "SFN-2".into(),
+        }
+    );
+    assert_deferred(&app, "TIP_GUARD_DEFERRED_UNDECIDED_DOCUMENT").await;
+}
+
+/// The same document ruled "not accepted": the tax service holds what a person said it did not
+/// take. The register is blocked, by a cause that names it.
+#[tokio::test]
+async fn a_ruled_out_document_of_ours_as_the_latest_check_blocks_by_its_own_cause() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    issue_receipt(&app, 1, "SFN-1").await;
+    issue_receipt(&app, 2, "SFN-2").await;
+    let shown = check_of_and_put(
+        &app,
+        "SFN-2",
+        "state = 'REQUIRES_MANUAL_RECONCILIATION', \
+         chain_superseded_at = '2026-12-08T13:00:00Z'",
+    )
+    .await;
+
+    let stub = TaxServiceStub::new();
+    stub.push_last(shown);
+    let outcome = run_guard(&app, &stub).await;
+
+    assert_blocked(&app, &outcome, "SFN-2").await;
+    let stale = audits(app.db(), "TIP_GUARD_STALE_LEDGER").await;
+    let payload: serde_json::Value = serde_json::from_str(&stale[0].1).unwrap();
+    assert_eq!(payload["divergence"], "RULED_OUT_DOCUMENT_TAKEN");
 }
 
 #[tokio::test]

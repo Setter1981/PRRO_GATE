@@ -17,9 +17,11 @@
 //! [`release_after_ruling`] is that proof plus the release, one call:
 //! 1. read-only preconditions P1–P8, P10 and P11 (fail-closed; a refusal writes a WARNING
 //!    `SHIFT_RELEASE_REFUSED` row and nothing else);
-//! 2. P9 — ONE `lastChk` outside any transaction (invariant #1): the tax service's latest
+//! 2. P9 — ONE `lastChk` outside any transaction (invariant #1). A lost code request is settled
+//!    with this answer first, as the boot tip guard does; then the tax service's latest
 //!    check must be our tip ([`boot_phase::tip_consistency`], the decision the boot tip guard
-//!    and `admin recheck-tip` make); unreachable → refused;
+//!    and `admin recheck-tip` make); unreachable, or an answer that is behind or empty → refused,
+//!    to be repeated;
 //! 3. ONE `with_immediate` transaction that re-checks P1–P8 and P10 and then moves the shift
 //!    `REQUIRES_MANUAL_RECONCILIATION → OPENED` (operator-only seam #3 in the `shifts`
 //!    repository, with the projection mirror of `services::shift::transition`), aborts the
@@ -36,8 +38,9 @@
 
 use sqlx::{SqliteConnection, SqlitePool};
 
-use super::boot_phase::{tip_consistency, TipConsistency};
-use super::last_chk_probe::{self, ProbeOutcome};
+use super::boot_phase::{read_tip, tip_consistency, TipConsistency, Unanswered};
+use super::tax_answer;
+use super::tip_block::settles_nothing;
 use crate::db::models::enums::{OfflineSessionState, Severity};
 use crate::db::models::ids::{OfflineSessionId, ShiftId};
 use crate::db::repositories::shifts::TransitionOutcome;
@@ -48,6 +51,10 @@ use crate::services::shift::transition;
 use crate::services::write_path::types::hex_encode_lower as hex_lower;
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::CheckSignBlob;
+
+/// `trigger` of the rows a lost code request is settled with here
+/// (`offline_code_replenish::settle_with_latest_check`).
+const TRIGGER_SHIFT_RELEASE: &str = "shift_release";
 
 /// Why the release was refused — one per precondition. Each refusal is a stable `code()`
 /// (the write path's refusal code, and the `SHIFT_RELEASE_REFUSED` audit's `code`).
@@ -79,8 +86,10 @@ pub enum ReleaseRefused {
     TipDiverged {
         expected: String,
         dps_last_chk_id: String,
+        /// What the check is (`tax_answer::Reading::name`): `"foreign"`, `"own_request"`, ….
+        answer: &'static str,
     },
-    /// P9 — the tax service could not be asked, or its answer is behind.
+    /// P9 — the tax service could not be asked, or its answer is behind (or names no document).
     TaxServiceUnavailable { reason: String },
     /// P9 — the register has no submitted document to compare with.
     NoSubmittedTip,
@@ -153,6 +162,7 @@ impl ReleaseRefused {
             Self::TipDiverged {
                 expected,
                 dps_last_chk_id,
+                ..
             } => format!(
                 "the tax service's latest check ({dps_last_chk_id}) is not our tip \
                  ({expected}) — the shift is not released"
@@ -614,11 +624,15 @@ async fn refuse(
 }
 
 fn refusal_payload(fiscal_number: &str, refusal: &ReleaseRefused) -> serde_json::Value {
-    serde_json::json!({
+    let mut payload = serde_json::json!({
         "fiscal_number": fiscal_number,
         "code": refusal.code(),
         "message": refusal.message(),
-    })
+    });
+    if let ReleaseRefused::TipDiverged { answer, .. } = refusal {
+        payload["answer"] = serde_json::json!(answer);
+    }
+    payload
 }
 
 /// Release a shift out of manual reconciliation after the operator's ruling (module docs).
@@ -657,42 +671,45 @@ pub async fn release_after_ruling(
         )
         .await;
     };
-    let verdict = match last_chk_probe::probe(dps, fn_sign, &expected).await {
-        returned @ (ProbeOutcome::Match { .. } | ProbeOutcome::Mismatch { .. }) => {
-            tip_consistency(pool, fiscal_number, &returned).await?
-        }
-        ProbeOutcome::NotFound => TipConsistency::Diverged {
-            dps_last_chk_id: "NotFound".to_string(),
-        },
-        ProbeOutcome::TransportRetry { reason } | ProbeOutcome::DecodeEscalate { reason } => {
-            let refusal = ReleaseRefused::TaxServiceUnavailable { reason };
-            return refuse(pool, fiscal_number, requested_by, refusal).await;
-        }
-        ProbeOutcome::Unexpected { dps_error, .. } => {
-            let refusal = ReleaseRefused::TaxServiceUnavailable { reason: dps_error };
-            return refuse(pool, fiscal_number, requested_by, refusal).await;
-        }
-    };
-    let (dps_last_chk_id, matched_by) = match verdict {
+    let asked = tax_answer::ask_whole(dps, fn_sign).await;
+    // A lost code request is settled with THIS answer first, as the boot tip guard does: the tax
+    // service holding it moves our tip to it. The caller holds the register's write lease; the
+    // transaction below re-checks every precondition on the ledger it left.
+    if let Some(returned) = asked.as_probe() {
+        crate::services::offline_sync::offline_code_replenish::settle_with_latest_check(
+            pool,
+            fiscal_number,
+            &returned,
+            TRIGGER_SHIFT_RELEASE,
+        )
+        .await;
+    }
+    let reading = read_tip(pool, fiscal_number, &expected, &asked, "shift_release").await?;
+    if let Some(unanswered) = Unanswered::of(reading, &asked) {
+        let refusal = ReleaseRefused::TaxServiceUnavailable {
+            reason: unanswered.reason,
+        };
+        return refuse(pool, fiscal_number, requested_by, refusal).await;
+    }
+    let (dps_last_chk_id, matched_by) = match tip_consistency(reading, &asked.raw, &expected) {
         TipConsistency::Consistent {
             dps_last_chk_id,
             matched_by,
         } => (dps_last_chk_id, matched_by.as_str()),
-        // Not a divergence: the answer is behind and says nothing about our tip — repeat later.
-        TipConsistency::AnswerBehind { .. } => {
+        // Not a divergence: the answer says nothing about our tip — repeat later.
+        verdict @ (TipConsistency::AnswerBehind { .. } | TipConsistency::EmptyAnswer) => {
             let refusal = ReleaseRefused::TaxServiceUnavailable {
-                reason: super::tip_block::REASON_ANSWER_BEHIND.to_string(),
+                reason: settles_nothing(&verdict).unwrap_or_default().to_string(),
             };
             return refuse(pool, fiscal_number, requested_by, refusal).await;
         }
-        // Our outstanding code request is not our tip either: the release needs OUR tip confirmed.
-        TipConsistency::Diverged { dps_last_chk_id }
-        | TipConsistency::OwnOutstandingRequest {
-            dps_last_chk_id, ..
-        } => {
+        // The release needs OUR tip confirmed: our own code request, or another document of ours,
+        // is not it either.
+        verdict => {
             let refusal = ReleaseRefused::TipDiverged {
                 expected,
-                dps_last_chk_id,
+                dps_last_chk_id: verdict.dps_last_chk_id().to_string(),
+                answer: reading.name(),
             };
             return refuse(pool, fiscal_number, requested_by, refusal).await;
         }

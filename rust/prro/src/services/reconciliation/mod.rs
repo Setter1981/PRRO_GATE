@@ -61,8 +61,11 @@ pub mod runtime;
 pub mod sent_not_found;
 pub mod shift_release;
 /// ONE reading of the tax service's answer: the wire answer, what is asked about, what the ledger
-/// knows of the check that came back → what the answer says. No place is moved onto it yet.
+/// knows of the check that came back → what the answer says.
 pub mod tax_answer;
+/// The audit rows about an answer that names an unexpected document of ours, one writer for every
+/// place.
+pub mod tax_answer_rows;
 pub mod tip_block;
 
 pub use guard::ReconcileGuard;

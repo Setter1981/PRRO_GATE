@@ -1906,6 +1906,20 @@ fn refusal_text(e: &AdminError) -> String {
              запізнюється. Нічого не змінено — перевірте ще раз пізніше."
                 .to_string()
         }
+        AdminError::TipRecheckUnavailable { reason, .. }
+            if reason == crate::services::reconciliation::tip_block::REASON_EMPTY_ANSWER =>
+        {
+            "ДПС відповіла, але не назвала жодного документа цієї каси, хоча раніше їх приймала: її \
+             відповідь запізнюється. Нічого не змінено — перевірте ще раз пізніше."
+                .to_string()
+        }
+        AdminError::TipRecheckUnavailable { reason, .. }
+            if reason == crate::services::reconciliation::tip_block::REASON_UNDECIDED_DOCUMENT =>
+        {
+            "ДПС назвала документ цієї каси, що чекає рішення людини: спершу вирішіть щодо нього. \
+             Нічого не змінено."
+                .to_string()
+        }
         AdminError::TipRecheckUnavailable { .. } => {
             "ДПС зараз недоступна. Нічого не змінено — спробуйте пізніше.".to_string()
         }
@@ -2330,6 +2344,16 @@ mod tests {
             text(crate::services::reconciliation::tip_block::REASON_ANSWER_BEHIND),
             "ДПС відповіла, але назвала старіший документ цієї каси, а не останній: її відповідь \
              запізнюється. Нічого не змінено — перевірте ще раз пізніше."
+        );
+        assert_eq!(
+            text(crate::services::reconciliation::tip_block::REASON_EMPTY_ANSWER),
+            "ДПС відповіла, але не назвала жодного документа цієї каси, хоча раніше їх приймала: \
+             її відповідь запізнюється. Нічого не змінено — перевірте ще раз пізніше."
+        );
+        assert_eq!(
+            text(crate::services::reconciliation::tip_block::REASON_UNDECIDED_DOCUMENT),
+            "ДПС назвала документ цієї каси, що чекає рішення людини: спершу вирішіть щодо нього. \
+             Нічого не змінено."
         );
         assert_eq!(
             text("connection refused"),

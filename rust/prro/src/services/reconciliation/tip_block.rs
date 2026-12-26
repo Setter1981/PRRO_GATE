@@ -1,5 +1,5 @@
-//! Lift a block the boot tip guard put on a tip MISMATCH, once the tax service confirms
-//! that its latest check is our tip.
+//! Lift a block the boot tip guard put on a tip MISMATCH, or on a document ruled "not accepted" the
+//! tax service was seen to hold, once the tax service confirms that its latest check is our tip.
 //!
 //! One core ([`recheck`]), two callers, told apart by [`Asker`] only for the audit event
 //! names:
@@ -12,17 +12,24 @@
 //!
 //! The verdict is [`boot_phase::tip_consistency`] — the SAME decision the guard makes — so
 //! the guard, the start and the operator cannot drift apart. A real divergence (a stale
-//! restore, someone else fiscalising on our register) stays blocked whoever asks.
+//! restore, someone else fiscalising on our register) stays blocked whoever asks. An answer that
+//! settles nothing — behind, empty, naming a document that waits for a person — neither lifts the
+//! block nor confirms it: nothing is written, ask again.
 //!
-//! A tip that is our OWN outstanding code request (its answer was lost, offline documents were
-//! chained past it) lifts the block exactly as a confirmed tip does, named
-//! [`MATCHED_BY_OWN_REQUEST`]: the guard would not block it now, and only the drain, which a
-//! `BLOCKED` register never runs, can settle it.
+//! A latest check that is our OWN code request — outstanding (its answer was lost, offline documents
+//! were chained past it), [`MATCHED_BY_OWN_REQUEST`], or a granted one that is not our tip,
+//! [`MATCHED_BY_GRANTED_REQUEST`] — lifts the block exactly as a confirmed tip does: the guard would
+//! not block it now, and only the drain, which a `BLOCKED` register never runs, can settle a lost
+//! one.
+//!
+//! [`boot_phase::tip_consistency`]: super::boot_phase::tip_consistency
 
 use sqlx::{SqliteConnection, SqlitePool};
 
-use super::boot_phase::{tip_consistency, TipConsistency};
-use super::last_chk_probe::{self, ProbeOutcome};
+use super::boot_phase::{
+    read_tip, tip_consistency, TipConsistency, Unanswered, DIVERGENCE_RULED_OUT_DOCUMENT_TAKEN,
+};
+use super::tax_answer::{self, RequestState};
 use crate::db::models::enums::Severity;
 use crate::db::repositories::{audit_log, fiscal_documents};
 use crate::db::tx::with_immediate;
@@ -33,8 +40,8 @@ use crate::transports::dps::dto::CheckSignBlob;
 /// `BLOCKED` — one per writer of `node_state.mode = 'BLOCKED'`:
 ///
 /// - `TIP_GUARD_STALE_LEDGER` — the boot tip guard (`boot_phase::block_on_stale_tip`);
-///   entity `node_state` / the register; payload `divergence` = `MISMATCH` | `NOT_FOUND` |
-///   `MALFORMED_TAIL`.
+///   entity `node_state` / the register; payload `divergence` = `MISMATCH` |
+///   `RULED_OUT_DOCUMENT_TAKEN` | `MALFORMED_TAIL` (and `NOT_FOUND`, of earlier versions).
 /// - `BOOT_LEDGER_WITHOUT_NODE_STATE_BLOCKED` — boot found the ledger but no `node_state`
 ///   row (NC-03, `boot_phase`); entity `node_state` / the register.
 /// - `STAGE_SEND_NODE_BLOCKED` — the tax service's `-11` (over the offline ceiling):
@@ -54,11 +61,37 @@ pub const BLOCK_CAUSE_EVENTS: [&str; 3] = [
 /// (`TipConsistency::OwnOutstandingRequest`): the drain has still to settle it.
 pub const MATCHED_BY_OWN_REQUEST: &str = "OWN_OUTSTANDING_REQUEST";
 
-/// [`Recheck::Unavailable`]'s reason when the tax service DID answer, with one of our own older
-/// documents (`TipConsistency::AnswerBehind`): it settles nothing, the block is neither lifted nor
+/// The same for a code request the tax service granted, or was later seen to hold, that is not our
+/// tip: nothing is left to settle.
+pub const MATCHED_BY_GRANTED_REQUEST: &str = "OWN_GRANTED_REQUEST";
+
+/// [`Recheck::Unavailable`]'s reason when the tax service DID answer, with something older of ours
+/// (`TipConsistency::AnswerBehind`): it settles nothing, the block is neither lifted nor
 /// confirmed. The admin page words this case by it.
 pub const REASON_ANSWER_BEHIND: &str =
     "its answer is behind: it names an older document of this register, not the latest one";
+
+/// The same for "no document of this register" (`TipConsistency::EmptyAnswer`).
+pub const REASON_EMPTY_ANSWER: &str =
+    "its answer is behind: it names no document of this register at all";
+
+/// The same for a document of ours that waits for a person (`TipConsistency::UndecidedDocument`).
+pub const REASON_UNDECIDED_DOCUMENT: &str =
+    "it names a document of this register that waits for a person in manual reconciliation";
+
+/// Why a verdict settles nothing about the tip — the reason a person reads; `None` — it does.
+/// One for the recheck and the release of a shift (`shift_release`).
+pub(crate) fn settles_nothing(verdict: &TipConsistency) -> Option<&'static str> {
+    match verdict {
+        TipConsistency::AnswerBehind { .. } => Some(REASON_ANSWER_BEHIND),
+        TipConsistency::EmptyAnswer => Some(REASON_EMPTY_ANSWER),
+        TipConsistency::UndecidedDocument { .. } => Some(REASON_UNDECIDED_DOCUMENT),
+        TipConsistency::Consistent { .. }
+        | TipConsistency::OwnOutstandingRequest { .. }
+        | TipConsistency::RuledOutDocumentTaken { .. }
+        | TipConsistency::Diverged { .. } => None,
+    }
+}
 
 /// Who asks for the recheck — decides only the audit event names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,8 +122,8 @@ impl Asker {
 /// and `Unavailable` asked the tax service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Recheck {
-    /// The tax service confirmed our tip — or its latest check is our own outstanding code
-    /// request ([`MATCHED_BY_OWN_REQUEST`]); the block was lifted to `mode_after`
+    /// The tax service confirmed our tip — or its latest check is our own code
+    /// request ([`MATCHED_BY_OWN_REQUEST`], [`MATCHED_BY_GRANTED_REQUEST`]); the block was lifted to `mode_after`
     /// (`GOING_ONLINE` with an offline session to drain, else `ONLINE`).
     Lifted {
         expected_server_fiscal_no: String,
@@ -107,14 +140,15 @@ pub enum Recheck {
     NoNodeState,
     /// The register is not `BLOCKED`.
     NotBlocked { observed_mode: String },
-    /// The newest block event is not the tip guard's on a MISMATCH (`cause` names it).
+    /// The newest block event is not one a matching tip explains ([`BlockCause::TipMismatch`];
+    /// `cause` names it).
     NotTipMismatch { cause: String },
     /// An `OUTCOME_OBSERVED + PENDING_APPLY` reservation awaits operator completion.
     PendingApply,
     /// No submitted document — no tip to recheck.
     NoSubmittedTip,
     /// The tax service could not be asked (transport / decode / unexpected error), or its answer
-    /// is behind ([`REASON_ANSWER_BEHIND`]): ask again later.
+    /// settles nothing ([`settles_nothing`]): ask again later.
     Unavailable { reason: String },
 }
 
@@ -123,8 +157,9 @@ pub enum Recheck {
 pub enum BlockCause {
     /// No block event of the register is recorded.
     Unrecorded,
-    /// The boot tip guard's, on a MISMATCH — the one block a matching tip can explain (the
-    /// recheck) or the operator's re-adoption can lift (`adopt`). The ids its row names: the
+    /// The boot tip guard's, on a check that is not our tip — a MISMATCH, or a document of ours
+    /// ruled "not accepted" that the tax service holds — the one block a matching tip can explain
+    /// (the recheck) or the operator's re-adoption can lift (`adopt`). The ids its row names: the
     /// tax service's latest document and our newest submitted one.
     TipMismatch {
         dps_last_chk_id: Option<String>,
@@ -156,7 +191,7 @@ pub async fn block_cause(
             .and_then(|v| v[key].as_str().map(str::to_string))
     };
     Ok(match field("divergence").as_deref() {
-        Some("MISMATCH") => BlockCause::TipMismatch {
+        Some("MISMATCH" | DIVERGENCE_RULED_OUT_DOCUMENT_TAKEN) => BlockCause::TipMismatch {
             dps_last_chk_id: field("dps_last_chk_id"),
             expected_server_fiscal_no: field("expected_server_fiscal_no"),
         },
@@ -212,16 +247,17 @@ async fn newest_block_cause(
 /// step 5:
 /// 1. `node_state` row present and `mode = BLOCKED`.
 /// 2. The newest block event of the register is `TIP_GUARD_STALE_LEDGER` with divergence
-///    `MISMATCH` (a `NOT_FOUND` / `MALFORMED_TAIL` block, or any other cause, is not
-///    something a matching tip can explain).
+///    `MISMATCH` or `RULED_OUT_DOCUMENT_TAKEN` (a `NOT_FOUND` / `MALFORMED_TAIL` block, or any
+///    other cause, is not something a matching tip can explain).
 /// 3. No `OUTCOME_OBSERVED + PENDING_APPLY` delivery reservation.
 /// 4. A submitted tip exists (`last_submitted_server_fiscal_no`).
 /// 5. ONE `lastChk`, outside any transaction (invariant #1).
-/// 6. Our tip, or our own outstanding code request → ONE `with_immediate`: CAS `BLOCKED → GOING_ONLINE` when the register has an
+/// 6. Our tip, or our own code request → ONE `with_immediate`: CAS `BLOCKED → GOING_ONLINE` when the register has an
 ///    offline session to drain (`OPENING`/`OPEN`/`DRAINING`), else `BLOCKED → ONLINE`
 ///    (operator completion's rule — the drain never promotes a session-less
 ///    `GOING_ONLINE` register); exactly one row or the envelope rolls back (`Err`); plus a
-///    CRITICAL lifted event. Not our tip → a WARNING kept event, mode untouched.
+///    CRITICAL lifted event. Not our tip → a WARNING kept event, mode untouched. An answer that
+///    settles nothing → `Unavailable`, nothing written.
 ///
 /// `Err` only for a database failure or a lift that found the register no longer
 /// `BLOCKED` (nothing written).
@@ -259,7 +295,7 @@ pub async fn recheck_as(
         return Ok(Recheck::NotBlocked { observed_mode });
     }
 
-    // (2) The block must be the tip guard's, on a tip MISMATCH.
+    // (2) The block must be the tip guard's, on a check that is not our tip.
     let cause = {
         let mut conn = pool.acquire().await?;
         block_cause(&mut conn, fiscal_number).await?
@@ -295,31 +331,30 @@ pub async fn recheck_as(
     };
 
     // (5) ONE lastChk, outside any transaction (invariant #1).
-    let outcome = last_chk_probe::probe(dps, fn_sign, &expected).await;
-    let verdict = match outcome {
-        returned @ (ProbeOutcome::Match { .. } | ProbeOutcome::Mismatch { .. }) => {
-            // 2026-12-21 — a block left by an outstanding lost code-request answer: settled with
-            // THIS answer first, as the start's guard does.
-            crate::services::offline_sync::offline_code_replenish::settle_with_latest_check(
-                pool,
-                fiscal_number,
-                &returned,
-                crate::services::offline_sync::offline_code_replenish::TRIGGER_TIP_RECHECK,
-            )
-            .await;
-            tip_consistency(pool, fiscal_number, &returned).await?
-        }
-        // The tax service has no check at all: not our tip.
-        ProbeOutcome::NotFound => TipConsistency::Diverged {
-            dps_last_chk_id: "NotFound".to_string(),
-        },
-        ProbeOutcome::TransportRetry { reason } | ProbeOutcome::DecodeEscalate { reason } => {
-            return Ok(Recheck::Unavailable { reason });
-        }
-        ProbeOutcome::Unexpected { dps_error, .. } => {
-            return Ok(Recheck::Unavailable { reason: dps_error });
-        }
-    };
+    let asked = tax_answer::ask_whole(dps, fn_sign).await;
+    if let Some(returned) = asked.as_probe() {
+        // 2026-12-21 — a block left by an outstanding lost code-request answer: settled with
+        // THIS answer first, as the start's guard does.
+        crate::services::offline_sync::offline_code_replenish::settle_with_latest_check(
+            pool,
+            fiscal_number,
+            &returned,
+            crate::services::offline_sync::offline_code_replenish::TRIGGER_TIP_RECHECK,
+        )
+        .await;
+    }
+    let reading = read_tip(pool, fiscal_number, &expected, &asked, "tip_recheck").await?;
+    if let Some(unanswered) = Unanswered::of(reading, &asked) {
+        return Ok(Recheck::Unavailable {
+            reason: unanswered.reason,
+        });
+    }
+    let verdict = tip_consistency(reading, &asked.raw, &expected);
+    if let Some(reason) = settles_nothing(&verdict) {
+        return Ok(Recheck::Unavailable {
+            reason: reason.to_string(),
+        });
+    }
 
     let (dps_last_chk_id, matched_by) = match verdict {
         TipConsistency::Consistent {
@@ -327,18 +362,24 @@ pub async fn recheck_as(
             matched_by,
         } => (dps_last_chk_id, matched_by.as_str()),
         TipConsistency::OwnOutstandingRequest {
-            dps_last_chk_id, ..
-        } => (dps_last_chk_id, MATCHED_BY_OWN_REQUEST),
-        TipConsistency::AnswerBehind { .. } => {
-            return Ok(Recheck::Unavailable {
-                reason: REASON_ANSWER_BEHIND.to_string(),
-            });
-        }
-        TipConsistency::Diverged { dps_last_chk_id } => {
+            dps_last_chk_id,
+            state,
+            ..
+        } => (
+            dps_last_chk_id,
+            match state {
+                RequestState::Outstanding => MATCHED_BY_OWN_REQUEST,
+                _ => MATCHED_BY_GRANTED_REQUEST,
+            },
+        ),
+        // Not our tip; what settles nothing has returned above.
+        other => {
+            let dps_last_chk_id = other.dps_last_chk_id().to_string();
             let payload = serde_json::json!({
                 "fiscal_number": fiscal_number,
                 "expected_server_fiscal_no": expected,
                 "dps_last_chk_id": dps_last_chk_id,
+                "answer": reading.name(),
                 "rationale": "tip recheck: the tax service's latest check is not our tip — the register stays BLOCKED",
             });
             audit_log::append(
@@ -424,7 +465,7 @@ pub async fn recheck_as(
 /// The start's recheck of ONE register, run by `App::reconcile_one_fn` BEFORE the register's
 /// boot reconciliation, on the runtime path (`deps` present) with the tip guard enabled.
 ///
-/// A register the guard blocked on a MISMATCH is asked about once more: lifted → the normal
+/// A register the guard blocked on another check than our tip is asked about once more: lifted → the normal
 /// boot work follows (and the guard after it reports `TIP_GUARD_OK`); kept → it stays
 /// `BLOCKED` and the boot preserves it. Every other register — not blocked, blocked for
 /// another reason, a pending apply, no submitted tip — gets no wire call and no audit row,

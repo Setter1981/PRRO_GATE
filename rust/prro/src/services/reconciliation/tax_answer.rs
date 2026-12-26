@@ -13,8 +13,7 @@
 //!
 //! It reads: no transaction of its own, nothing written; only [`ask`] goes to the network. The
 //! caller holds the register's write lease when its decision needs the ledger not to move in
-//! between. What a place DOES with a reading is the place's own; no place is moved onto this module
-//! yet.
+//! between. What a place DOES with a reading is the place's own.
 //!
 //! # Matching: content first, number second
 //!
@@ -79,7 +78,9 @@
 //!
 //! ```text
 //! place                          | Empty            | This        | Predecessor        | OwnBehind        | OwnLater             | OwnRequest             | Foreign
-//! SENT probe (boot_phase)        | manual           | KVT1        | behind; request =F | stays, "behind"  | tip: ACK; else stays | ACK if our tip         | manual
+//! SENT probe (boot_phase)        | stays, "behind"  | KVT1        | stays, "behind"    | stays, "behind"  | tip: ACK; else stays | ACK if our tip or      | manual
+//!                                |                  |             |                    |                  |                      |   chained from it;     |
+//!                                |                  |             |                    |                  |                      |   else stays, "behind" |
 //! inline confirm                 | stays SENT, row  | ACK         | behind; request =F | stays, "behind"  | cannot be            | =F                     | stays, row
 //! drain confirm, fresh           | run fails        | ACK         | behind; request =F | waits, no count  | cannot be            | =F                     | run fails
 //! drain confirm, replay          | manual, stop     | ACK         | behind; request =F | waits, no count  | shift to manual      | =F                     | run fails
@@ -87,20 +88,24 @@
 //!                                |                  |             |                    |                  |   asks chain proof   |                        |
 //! KVT1 chain proof               | not proven       | not proven  | not proven         | not proven       | ACK if our tip       | ACK if our tip         | not proven
 //! held resolver, delivery retry  | first: resend    | accept      | resend             | =F               | =F                   | =F                     | a person's
-//! tip guard                      | blocks           | ok          | -                  | deferred         | blocks               | outstanding: deferred  | blocks
-//! block recheck                  | kept             | lifted      | -                  | nothing written  | kept                 | outstanding: lifted    | kept
-//! shift release                  | refused          | release     | -                  | refused, retry   | refused              | refused                | refused
+//! tip guard                      | deferred         | ok          | -                  | deferred         | blocks               | deferred               | blocks
+//! block recheck                  | nothing written  | lifted      | -                  | nothing written  | kept                 | lifted                 | kept
+//! shift release                  | refused, retry   | release     | -                  | refused, retry   | refused              | refused                | refused
 //! accepted check                 | refused          | confirmed   | refused            | refused          | refused              | refused                | refused
 //! lost code request              | outstanding      | processed   | not processed      | outstanding      | outstanding          | outstanding            | outstanding
 //! drain's look                   | not sent / as is | as is       | as is              | as is            | as is                | outstanding: re-chain  | as is
 //! ```
 //!
-//! `OwnRuledOut`, `OwnUndecided`, `OwnNeverOwed` and a superseded request are read as foreign by
-//! every place today. No place reads both the content and the number by the rule above:
+//! The SENT probe, the tip guard, the block recheck and the shift release read by this module: a
+//! superseded request is an answer that is behind; `OwnRuledOut` — the probe waits as for an answer
+//! that is behind, the guard blocks with a cause of its own; `OwnUndecided` — the probe waits, the
+//! guard defers, the recheck writes nothing; `OwnNeverOwed` =F, with a Critical row. By every other
+//! place those four are read as foreign, and none of them reads both the content and the number by
+//! the rule above:
 //!
 //! - held resolver, delivery retry, lost code request, drain's look compare content alone: an id of
 //!   ours over a content that is nothing of ours is foreign to them;
-//! - the others compare numbers, some of them also the content of our own tip: an unknown id over
+//! - the rest compare numbers, some of them also the content of our own tip: an unknown id over
 //!   another content of ours is foreign to them, and an id of ours over the content of another of
 //!   ours is the id's.
 
@@ -182,9 +187,55 @@ pub struct ContentNotKept {
 /// It lives here and not beside those two: they return types of their own, which lose what [`Raw`]
 /// keeps.
 pub async fn ask(channel: &dyn DpsChannel, fn_sign: &CheckSignBlob) -> Raw {
+    ask_whole(channel, fn_sign).await.raw
+}
+
+/// [`ask`]'s answer with what [`Raw`] leaves out, for a place that stores the check as evidence or
+/// writes the error's text in its row. Nothing here is read a second time: the meaning is `raw`'s.
+#[derive(Debug, Clone)]
+pub struct Asked {
+    pub raw: Raw,
+    /// The check as it came; `Some` exactly when the call was an `Ok`, an empty one included.
+    pub ack: Option<CheckAck>,
+    /// The error's text; `""` for an `Ok`.
+    pub error: String,
+}
+
+/// [`ask`], keeping the check's bytes and the error's text. One call, as [`ask`].
+pub async fn ask_whole(channel: &dyn DpsChannel, fn_sign: &CheckSignBlob) -> Asked {
     match channel.last_chk(fn_sign).await {
-        Ok(ack) => Raw::check(&ack.id, &ack.data_sign),
-        Err(err) => Raw::of_error(&err),
+        Ok(ack) => Asked {
+            raw: Raw::check(&ack.id, &ack.data_sign),
+            ack: Some(ack),
+            error: String::new(),
+        },
+        Err(err) => Asked {
+            raw: Raw::of_error(&err),
+            ack: None,
+            error: match &err {
+                DpsError::Transport(text) | DpsError::Decode(text) => text.clone(),
+                other => other.to_string(),
+            },
+        },
+    }
+}
+
+impl Asked {
+    /// The returned check, when one came back that is not "no document of this register".
+    pub fn check(&self) -> Option<&CheckAck> {
+        self.ack
+            .as_ref()
+            .filter(|_| matches!(self.raw, Raw::Check { .. }))
+    }
+
+    /// The returned check for the two helpers that take a probe's outcome and judge a check by its
+    /// content (`boot_phase::held_by_newer_chain_check`,
+    /// `offline_code_replenish::settle_with_latest_check`).
+    pub fn as_probe(&self) -> Option<ProbeOutcome> {
+        self.check().map(|ack| ProbeOutcome::Mismatch {
+            actual_id: ack.id.clone(),
+            data_sign: ack.data_sign.clone(),
+        })
     }
 }
 
@@ -291,6 +342,19 @@ pub enum Subject {
     },
     /// The register's tip as the ledger has it.
     Tip,
+}
+
+impl Subject {
+    /// The document of `row`. One whose content hash the ledger does not have (it was never signed,
+    /// or a damaged ledger lost it) is found by its number alone: no content hashes to zeros.
+    pub fn document(row: &fiscal_documents::DocumentRow) -> Self {
+        Self::Document {
+            lnd: row.lnd,
+            server_fiscal_no: row.server_fiscal_no.clone().filter(|n| !n.is_empty()),
+            unsigned_xml_sha256: row.unsigned_xml_sha256.unwrap_or_default(),
+            previous_hash: row.previous_hash,
+        }
+    }
 }
 
 // ─── 3. The ledger's side ───
@@ -420,6 +484,27 @@ pub enum Reading {
     },
     /// None of the above.
     Foreign,
+}
+
+impl Reading {
+    /// The kind of the reading, for the rows of the places.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NoAnswer => "no_answer",
+            Self::SaysNothing(_) => "says_nothing",
+            Self::Refused { .. } => "refused",
+            Self::Empty { .. } => "empty",
+            Self::This => "this",
+            Self::Predecessor => "predecessor",
+            Self::OwnBehind { .. } => "own_behind",
+            Self::OwnLater { .. } => "own_later",
+            Self::OwnRequest { .. } => "own_request",
+            Self::OwnRuledOut { .. } => "own_ruled_out",
+            Self::OwnUndecided { .. } => "own_undecided",
+            Self::OwnNeverOwed { .. } => "own_never_owed",
+            Self::Foreign => "foreign",
+        }
+    }
 }
 
 /// A returned check, ready to be compared.
@@ -620,6 +705,36 @@ pub async fn read_for(
     Ok(read(raw, subject, &ours))
 }
 
+/// [`read_for`]'s reading with what the places' rows name beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Told {
+    pub reading: Reading,
+    pub disagreement: Option<Disagreement>,
+    /// The `lnd` of the document of ours the check is, whatever the reading; `None` — it is a code
+    /// request, a seed taken over, nothing of ours, or no check.
+    pub returned_lnd: Option<i64>,
+}
+
+/// [`read_for`], for a place that writes rows about the answer.
+pub async fn read_told(
+    conn: &mut SqliteConnection,
+    fiscal_number: &str,
+    subject: &Subject,
+    raw: &Raw,
+) -> sqlx::Result<Told> {
+    let ours = gather(conn, fiscal_number, subject, raw).await?;
+    let returned = match (&ours.same_content, ours.request) {
+        (Some(doc), _) => Some(doc),
+        (None, Some(_)) => None,
+        (None, None) => ours.named.as_ref(),
+    };
+    Ok(Told {
+        reading: read(raw, subject, &ours),
+        disagreement: disagreement(raw, &ours),
+        returned_lnd: returned.map(|doc| doc.lnd),
+    })
+}
+
 /// What the ledger of `fiscal_number` knows about the check in `raw` and about `subject`; about the
 /// subject alone when the answer is "no document of this register"; nothing, without a read, for
 /// any other answer without a check. Several short reads on the caller's connection, no transaction
@@ -811,8 +926,8 @@ async fn recorded_request(
     }))
 }
 
-/// The document of ours that carries `number`, in ANY state (`is_submitted_number` and
-/// `submitted_below_lnd_with_number` see only the submitted ones).
+/// The document of ours that carries `number`, in ANY state (`submitted_below_lnd_with_number`
+/// sees only the submitted ones).
 async fn document_with_number(
     conn: &mut SqliteConnection,
     fiscal_number: &str,

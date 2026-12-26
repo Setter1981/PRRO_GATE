@@ -184,7 +184,8 @@ async fn online_confirm_record(
                     attempt_no: None,
                     actual_id: observed,
                     doc_lnd,
-                    returned_lnd,
+                    returned_lnd: Some(returned_lnd),
+                    answer: "own_behind",
                     asked_by: "sale",
                 };
                 commit_answer_behind_envelope(pool, rows, None).await?;
