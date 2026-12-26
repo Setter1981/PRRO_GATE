@@ -334,6 +334,23 @@ async fn an_answer_that_does_not_decode_is_named_so_in_the_questions_row() {
     assert_eq!(doc_state(pool, "probed").await, "SENT");
 }
 
+/// A start whose question got no answer counts it in its own summary: one probe that settled
+/// nothing.
+#[tokio::test]
+async fn a_start_without_an_answer_counts_the_deferred_probe() {
+    let g = a_sent_document("SELL").await;
+    g.tax.last_chk_down(true);
+    let g = g.restart().await;
+    let pool = g.app.db();
+    assert_eq!(doc_state(pool, "probed").await, "SENT");
+    let summaries = audit_rows(pool, "NODE_STATE_BOOT_RECONCILED").await;
+    let (_, summary) = summaries.last().expect("the start's summary row");
+    assert_eq!(
+        summary["by_outcome"]["sent_probe_failure_deferred"], 1,
+        "{summary}"
+    );
+}
+
 /// A check that opens and is nothing of ours: manual reconciliation, as ever.
 #[tokio::test]
 async fn a_check_that_is_not_ours_still_goes_to_manual_reconciliation() {
