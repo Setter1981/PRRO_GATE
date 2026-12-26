@@ -49,7 +49,8 @@ use crate::admin::{
 use crate::db::models::ids::DocumentId;
 use crate::db::repositories::delivery_reservation::{OperatorResolution, ReservationId};
 use crate::runtime::bindings::{BindingsRegistry, RegistryHandle};
-use crate::services::offline_sync::offline_hold;
+use crate::services::offline_sync::auto_entry::{DpsReachability, TcpReachability};
+use crate::services::offline_sync::{auto_replenish, offline_hold};
 use crate::transports::dps::dto::CheckSignBlob;
 use crate::App;
 
@@ -735,6 +736,7 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
         ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::Adopted {
             fiscal_number,
             adopted,
+            codes_after,
         }) => {
             use crate::services::write_path::types::hex_encode_lower as hex;
             let mut lines = vec![format!(
@@ -766,19 +768,11 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
                     }
                 ));
             }
-            if let Some(dropped) = adopted
-                .offline_codes_dropped
-                .as_ref()
-                .filter(|d| d.count > 0)
-            {
-                lines.push(format!(
-                    "ADMIN_ADOPT_REGISTER NOTE {} unused offline codes dropped (first {}, last {}) \
-                     — the other program may hold the same ones; request new ones: prro admin \
-                     request-offline-codes",
-                    dropped.count,
-                    dropped.first.as_deref().unwrap_or("-"),
-                    dropped.last.as_deref().unwrap_or("-"),
-                ));
+            if let Some(words) = codes_after_adoption_words(
+                adopted.offline_codes_dropped.as_ref(),
+                codes_after.as_ref(),
+            ) {
+                lines.push(format!("ADMIN_ADOPT_REGISTER NOTE {}", words.command_line));
             }
             ok(lines)
         }
@@ -822,6 +816,130 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
         }) => dry_run_report(fiscal_number, endpoint.as_deref(), report),
         ActionOutcome::DeregistrationChecked(checked) => deregistration_report(checked),
     }
+}
+
+/// The register's offline codes after an adoption, for both entrances.
+pub(crate) struct CodesWords {
+    pub(crate) command_line: String,
+    pub(crate) page: String,
+}
+
+/// The register's offline codes after an adoption, in words: the unused ones it `dropped`, and what
+/// the one request for new ones came to (`after`; `None` — not made: the service was stopped). `None`
+/// when there is nothing to say: none dropped, none asked for.
+pub(crate) fn codes_after_adoption_words(
+    dropped: Option<&crate::services::reconciliation::adopt::DroppedCodes>,
+    after: Option<&auto_replenish::Outcome>,
+) -> Option<CodesWords> {
+    use auto_replenish::{Failure, Outcome, Why};
+    const COMMAND: &str = "prro admin request-offline-codes";
+    const BUTTON: &str = "«Запросити офлайн-коди»";
+    let by_hand = |en: &str, uk: &str| {
+        (
+            format!("{en}; request them: {COMMAND}"),
+            format!("{uk} — запросіть їх ({BUTTON})"),
+        )
+    };
+    let dropped = dropped.filter(|d| d.count > 0);
+    let (en, uk) = match after {
+        // Nobody asked, by the setting or with the service stopped: the person does.
+        None | Some(Outcome::NotAsked(Why::Disabled)) => {
+            dropped?;
+            (
+                format!("request new ones: {COMMAND}"),
+                format!("запросіть нові ({BUTTON})"),
+            )
+        }
+        Some(Outcome::Granted { inserted }) => (
+            format!("new codes received: {inserted}"),
+            format!("отримано нових: {inserted}"),
+        ),
+        // Settled by the gateway itself: before the next online document, or by the next request.
+        Some(Outcome::Failed(Failure::Ambiguous)) => (
+            "new ones were asked for, the tax service's answer has not come yet; the gateway finds \
+             out by itself and gets the codes once the shift is open"
+                .to_string(),
+            "нові запитано, але відповіді ДПС ще немає — шлюз з'ясує це сам і отримає коди після \
+             відкриття зміни"
+                .to_string(),
+        ),
+        Some(Outcome::Failed(Failure::Refused)) => by_hand(
+            "new ones were asked for and the tax service refused",
+            "нові запитано, але ДПС відмовила",
+        ),
+        Some(Outcome::Failed(Failure::ForkSuspected)) => (
+            "new ones were asked for and the tax service's chain does not continue ours; the \
+             gateway asks for no codes until a later document is accepted"
+                .to_string(),
+            "нові запитано, але ланцюжок у ДПС не збігається з нашим — шлюз не проситиме кодів, \
+             доки ДПС не прийме наступний документ"
+                .to_string(),
+        ),
+        Some(Outcome::NotAsked(Why::EnoughCodes)) => (
+            "no new ones were asked for: the register has enough".to_string(),
+            "нових не запитано: у каси їх достатньо".to_string(),
+        ),
+        Some(Outcome::NotAsked(Why::RegisterOfflineDisabled)) => (
+            "no new ones were asked for: offline work is off for the register".to_string(),
+            "нових не запитано: офлайн-роботу для каси вимкнено".to_string(),
+        ),
+        Some(Outcome::NotAsked(Why::Stopped | Why::PendingClear)) => (
+            "no new ones were asked for: the outcome of an earlier request is not known yet"
+                .to_string(),
+            "нових не запитано: чим закінчився попередній запит, ще не відомо".to_string(),
+        ),
+        Some(Outcome::NotAsked(
+            Why::NotOnline
+            | Why::ShiftNotOpened
+            | Why::UndrainedBacklog
+            | Why::DocumentInFlight
+            | Why::LedgerHasDocuments
+            | Why::NotSaidToBeNew,
+        )) => by_hand(
+            "no new ones were asked for: the register was busy",
+            "нових не запитано: каса була зайнята",
+        ),
+        Some(Outcome::NotAsked(
+            Why::BatchNotAboveThreshold | Why::DeadCodesFillTheRequest,
+        )) => (
+            "no new ones were asked for: one request cannot bring them above the register's \
+             minimum"
+                .to_string(),
+            "нових не запитано: одним запитом не отримати більше, ніж мінімум каси".to_string(),
+        ),
+        Some(Outcome::Unreachable) => by_hand(
+            "no new ones were asked for: no connection to the tax service",
+            "нових не запитано: немає зв'язку з ДПС",
+        ),
+        Some(
+            Outcome::Resting
+            | Outcome::NotReady
+            | Outcome::Failed(Failure::Skipped | Failure::Local),
+        ) => by_hand(
+            "no new ones were received: the request could not be made",
+            "нових не отримано: запит зробити не вдалося",
+        ),
+    };
+    Some(match dropped {
+        Some(d) => CodesWords {
+            command_line: format!(
+                "{} unused offline codes dropped (first {}, last {}) — the other program may hold \
+                 the same ones; {en}",
+                d.count,
+                d.first.as_deref().unwrap_or("-"),
+                d.last.as_deref().unwrap_or("-"),
+            ),
+            page: format!(
+                "Невикористані офлайн-коди ({}) вилучено — інша програма могла отримати ті самі: \
+                 {uk}.",
+                d.count
+            ),
+        },
+        None => CodesWords {
+            command_line: format!("offline codes: {en}"),
+            page: format!("Офлайн-коди: {uk}."),
+        },
+    })
 }
 
 /// The lines of the resume that follows a ruling or an acceptance (bd `PRRO_GATE-frt`): its report
@@ -1161,6 +1279,30 @@ impl ActionRunner {
         }
     }
 
+    /// The one request for offline codes after an adoption, inside the running service
+    /// (`auto_replenish::ask_once_after_adoption`). The caller has given the register's lease back.
+    async fn ask_codes_after_adoption(
+        &self,
+        registry: &BindingsRegistry,
+        fiscal_number: &str,
+    ) -> auto_replenish::Outcome {
+        let Some(binding) = registry.get(fiscal_number) else {
+            return auto_replenish::Outcome::NotReady;
+        };
+        let own = registry
+            .endpoint_of(fiscal_number)
+            .and_then(TcpReachability::for_endpoint);
+        auto_replenish::ask_once_after_adoption(
+            &self.app,
+            binding.dps.as_ref(),
+            &binding.sign_ctx,
+            own.as_ref().map(|probe| probe as &dyn DpsReachability),
+            &self.app.config().offline.auto_replenish(),
+            fiscal_number,
+        )
+        .await
+    }
+
     /// Run `action`, its own audit rows carrying `actor`. THE implementation of every ledger
     /// action (module docs).
     pub async fn execute(
@@ -1303,13 +1445,22 @@ impl ActionRunner {
                 };
                 // Both tax-service calls run under the lease, outside every write transaction
                 // (the dry run too: what it reports is not moved by a sale meanwhile).
-                let _lease = self.lease(fiscal_number).await?;
-                if *dry_run {
+                let lease = self.lease(fiscal_number).await?;
+                let mut done = if *dry_run {
                     admin::dry_run_adopt_register_with(pool, fiscal_number, tax, opts).await
                 } else {
                     admin::adopt_register_with(pool, fiscal_number, tax, actor, opts).await
+                }?;
+                // The one request for codes takes the lease itself.
+                drop(lease);
+                if let (Registers::Live(_), AdoptRegisterOutcome::Adopted { codes_after, .. }) =
+                    (&self.registers, &mut done)
+                {
+                    *codes_after = Some(
+                        Box::pin(self.ask_codes_after_adoption(&registry, fiscal_number)).await,
+                    );
                 }
-                .map(ActionOutcome::RegisterAdopted)
+                Ok(ActionOutcome::RegisterAdopted(done))
             }
             OperatorAction::CheckHeld { fiscal_number } => {
                 let (registry, fn_sign) = self.register(fiscal_number).await?;

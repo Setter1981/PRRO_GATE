@@ -404,6 +404,9 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "REGISTER_ADOPT_ABORTED" => "прийняття каси з ДПС перервано — нічого не записано",
         "REGISTER_ADOPT_NOTHING_TO_DO" => "звірка з ДПС: ланцюжок уже продовжує останній документ",
         "REGISTER_CHAIN_START_CONFIRMED" => "ДПС підтвердила: документів цієї каси ще немає",
+        "OFFLINE_CODES_AFTER_TAKEN_NOT_ASKED" => {
+            "касу додано чи прийнято, але офлайн-коди для неї не запитано"
+        }
         // Operators / registry.
         "OPERATOR_KEY_LOAD_FAILED" => "не вдалося завантажити ключ касира",
         "OPERATOR_KEY_EXPIRING" => "ключ касира скоро закінчується",

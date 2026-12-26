@@ -51,6 +51,8 @@ use crate::runtime::bindings::{
     BindingsRegistry, OperatorBindings, OperatorKeyLoader, RegistryHandle, RegistryPublisher,
 };
 use crate::runtime::page_listeners::PageListeners;
+use crate::services::offline_sync::auto_entry::{DpsReachability, TcpReachability};
+use crate::services::offline_sync::auto_replenish;
 use crate::services::reconciliation::RuntimeView;
 use crate::transports::dps::channel::DpsChannel;
 
@@ -874,6 +876,9 @@ fn watch_loop(
                                 )
                                 .await;
                             }
+                            // Once per register: `known` keeps it from being brought up again.
+                            ask_codes_for_added(&app, &live.current(), &done.brought_up, &shutdown_rx)
+                                .await;
                             applied = Some(now);
                             deferred = done.deferred;
                             not_ready = done.not_ready;
@@ -886,6 +891,39 @@ fn watch_loop(
             }
         }
     })
+}
+
+/// The one request for offline codes of each register just brought up
+/// (`auto_replenish::ask_once_after_added`). No lease is held here; nothing is propagated — what
+/// happened is in the audit log. A register not asked for before a shutdown is not asked for.
+async fn ask_codes_for_added(
+    app: &App,
+    registry: &BindingsRegistry,
+    brought_up: &[String],
+    shutdown: &watch::Receiver<bool>,
+) {
+    let settings = app.config().offline.auto_replenish();
+    for fiscal_number in brought_up {
+        if *shutdown.borrow() {
+            return;
+        }
+        let Some(binding) = registry.get(fiscal_number) else {
+            continue;
+        };
+        let own = registry
+            .endpoint_of(fiscal_number)
+            .and_then(TcpReachability::for_endpoint);
+        let outcome = auto_replenish::ask_once_after_added(
+            app,
+            binding.dps.as_ref(),
+            &binding.sign_ctx,
+            own.as_ref().map(|probe| probe as &dyn DpsReachability),
+            &settings,
+            fiscal_number,
+        )
+        .await;
+        tracing::info!(target: "prro::runtime::registry_reload", fiscal_number, ?outcome, "offline codes: the one request for a register just added");
+    }
 }
 
 #[cfg(test)]

@@ -155,6 +155,26 @@ pub struct CodesCall {
     pub hash: Option<[u8; 32]>,
     /// `node_state.shift_state` of the register when it was asked.
     pub shift_state: String,
+    /// What the gateway was doing ([`LinkChannel::set_phase`]).
+    pub phase: &'static str,
+    /// The register when it was asked, but for the shift.
+    pub at: AskedAt,
+}
+
+/// A register at the moment of its request for codes, read from the ledger by the lane's own words.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct AskedAt {
+    pub mode: String,
+    /// Its offline documents not delivered yet.
+    pub undelivered: i64,
+    /// Its documents on the wire, or held after it.
+    pub in_flight: i64,
+    /// The codes no document took.
+    pub free: i64,
+    /// Its requests since its latest adoption, this one among them; 0 — never adopted.
+    pub since_adoption: i64,
+    /// The automation's row before the one of this request.
+    pub row_before: Option<String>,
 }
 
 impl CodesCall {
@@ -863,6 +883,31 @@ impl DpsChannel for LinkChannel {
                 .fetch_one(&self.pool)
                 .await
                 .map_err(|e| DpsError::Internal(format!("link: the register's row: {e}")))?;
+        let phase = *self.phase.lock().unwrap();
+        let at: AskedAt = sqlx::query_as(
+            "SELECT mode, \
+                (SELECT COUNT(*) FROM fiscal_documents d WHERE d.fiscal_number = n.fiscal_number \
+                   AND offline_fiscal_no IS NOT NULL \
+                   AND state IN ('OFFLINE_LOCAL_ACK', 'ERROR_RETRYABLE')) AS undelivered, \
+                (SELECT COUNT(*) FROM fiscal_documents d WHERE d.fiscal_number = n.fiscal_number \
+                   AND state = 'SENDING') AS in_flight, \
+                (SELECT COUNT(*) FROM offline_codes c WHERE c.fiscal_number = n.fiscal_number \
+                   AND consumed_at IS NULL) AS free, \
+                (SELECT COUNT(*) FROM audit_log a WHERE a.entity_id = n.fiscal_number \
+                   AND event_type = 'OFFLINE_CODES_REQUEST_INTENT' \
+                   AND audit_id > (SELECT MAX(audit_id) FROM audit_log \
+                                   WHERE entity_id = n.fiscal_number \
+                                     AND event_type = 'REGISTER_ADOPTED_FROM_TAX_SERVICE')) \
+                  AS since_adoption, \
+                (SELECT event_type FROM audit_log a WHERE a.entity_id = n.fiscal_number \
+                   AND entity_type = 'offline_code_replenish' \
+                 ORDER BY audit_id DESC LIMIT 1 OFFSET 1) AS row_before \
+             FROM node_state n WHERE fiscal_number = ?",
+        )
+        .bind(&fn_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| DpsError::Internal(format!("link: the register when it asked: {e}")))?;
         let hash = content_hash(&envelope.check_sign);
         let verdict = self.on_call(CallKind::Codes, Some(fn_id.clone()), hash);
         let (reached, fate) = match verdict {
@@ -897,6 +942,8 @@ impl DpsChannel for LinkChannel {
             },
             hash,
             shift_state,
+            phase,
+            at,
         });
         match (verdict, answered) {
             (Verdict::Kill { .. }, _) => self.die(),

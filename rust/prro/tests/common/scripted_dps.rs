@@ -1875,7 +1875,11 @@ impl DpsChannel for ScriptedDps {
     }
 
     async fn info_rro(&self, _: &CheckSignBlob) -> Result<RroInfo, DpsError> {
-        unreachable!("stub: info_rro not exercised");
+        // The registry's watch loop asks for a new register's operators (cashier roles). No list to
+        // give: "no answer", as `StubDpsChannel` does, rather than a panic inside the loop.
+        Err(DpsError::Transport(
+            "stub: no operator list (info_rro)".into(),
+        ))
     }
 
     async fn ask_offline_codes(

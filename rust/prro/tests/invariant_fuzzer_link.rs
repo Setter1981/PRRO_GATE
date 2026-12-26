@@ -1520,6 +1520,35 @@ async fn plumbing_the_loop_asks_for_codes_and_the_server_gives_fresh_ones() {
     clean(&lane, "after the codes").await;
 }
 
+/// The one request after an adoption, through the lane: the register worked under another program and
+/// is adopted before its first shift, with no codes; the server gives them before the shift is open
+/// (P10 admits it), and an outage right after the shift open is sold through. Later the register is
+/// adopted again with its shift closed: the server's latest document is its own, so nothing is asked.
+#[test]
+fn the_one_codes_request_after_an_adoption_is_made_with_the_shift_closed() {
+    use lane::Op;
+    lane::run_case(
+        1,
+        &[
+            Op::Codes(gateway::Pool::Empty),
+            Op::OtherProgramBefore { reg: 0 },
+            Op::LinkDown(lane::Down::Refused),
+            A_SALE,
+            Op::LinkUp,
+            Op::Ticks(4),
+            Op::ZReport { reg: 0 },
+            Op::Person {
+                reg: 0,
+                press: lane::person::Press::AdoptRegister,
+            },
+            Op::Ticks(2),
+            Op::ShiftOpen { reg: 0 },
+            A_SALE,
+        ],
+    );
+    assert_eq!(lane::reached("codes: the one request after an adoption"), 1);
+}
+
 /// The answer of a taken request lost, the link down, two sales on the OLD tip, the link up: the
 /// drain finds the request as the tax service's latest check, re-chains the tail and delivers it.
 #[tokio::test]

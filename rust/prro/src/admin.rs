@@ -1137,6 +1137,9 @@ pub enum AdoptRegisterOutcome {
     Adopted {
         fiscal_number: String,
         adopted: crate::services::reconciliation::adopt::Adopted,
+        /// What the one request for offline codes that follows an adoption came to; `None` — not
+        /// made: only the running service asks (`operator_actions::ActionRunner::execute`).
+        codes_after: Option<crate::services::offline_sync::auto_replenish::Outcome>,
     },
     /// The tax service's latest document already is our chain seed; `z_raised` — only the Z
     /// counter was raised (the operator's number, or the tax service's last Z + 1).
@@ -1218,6 +1221,7 @@ pub async fn adopt_register_with(
         Adoption::Adopted(adopted) => Ok(AdoptRegisterOutcome::Adopted {
             fiscal_number: fn_owned(),
             adopted,
+            codes_after: None,
         }),
         Adoption::AlreadyInStep {
             dps_last_chk_id,

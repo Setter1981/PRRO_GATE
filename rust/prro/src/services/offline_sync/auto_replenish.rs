@@ -29,6 +29,15 @@
 //! that both sides agree on the tip again. An [`EVENT_AMBIGUOUS`] row is no longer a stop (the
 //! outstanding ambiguity is). This module moves no seed itself: the chain seed is moved by the
 //! replenish service — its success path, and its settling of a lost answer.
+//!
+//! ## A register just taken into work
+//!
+//! The periodic rule needs an OPENED shift, so a register just taken into work would have no codes
+//! until its first shift is opened online. Right after a person's action took it into work
+//! ([`Taken`]) ONE request is made for it ([`ask_once_after_adoption`], [`ask_once_after_added`]):
+//! by the same rule, only without the shift ([`decide_after_taken`]), with the same rows, `cause`
+//! in them. Nothing retries it and nothing remembers that it was owed: the periodic rule goes on
+//! from what it left.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -45,6 +54,8 @@ use crate::services::offline_sync::auto_entry::DpsReachability;
 use crate::services::offline_sync::offline_code_replenish::{
     self, ClearOutcome, OfflineCodeReplenishService, ReplenishError, RequestedBy,
 };
+use crate::services::reconciliation::tax_answer::{self, Reading, Subject};
+use crate::services::reconciliation::tax_answer_rows::{read_and_record, About};
 use crate::services::write_path::stage_sign::SigningContext;
 use crate::transports::dps::channel::DpsChannel;
 
@@ -71,6 +82,11 @@ pub const EVENT_RESUMED: &str = "AUTO_REPLENISH_RESUMED";
 /// ([`Why::DeadCodesFillTheRequest`]): not asked. Not a stop — the numbers are looked at again
 /// every pass, and the row is written again only when they have changed.
 pub const EVENT_POOL_CANNOT_BE_FILLED: &str = "OFFLINE_CODES_POOL_CANNOT_BE_FILLED";
+/// The one request for a register just taken into work was not made, and why. NOT under
+/// [`AUDIT_ENTITY`]: the stop is that entity's latest row, and this row must not hide it.
+pub const EVENT_AFTER_TAKEN_NOT_ASKED: &str = "OFFLINE_CODES_AFTER_TAKEN_NOT_ASKED";
+/// The entity of [`EVENT_AFTER_TAKEN_NOT_ASKED`].
+const NOT_ASKED_ENTITY: &str = "node_state";
 
 /// The tax service's "your previous hash is not my tip".
 const ERROR_BAD_HASH_PREV: i32 = -12;
@@ -141,6 +157,58 @@ pub enum Why {
     /// An earlier request's lost answer is not settled yet and could not be settled now
     /// (`offline_code_replenish::outstanding_ambiguity`); the register rests for the back-off.
     PendingClear,
+    /// Only for a register just added ([`ask_once_after_added`]): the ledger holds a document of it.
+    LedgerHasDocuments,
+    /// Only for a register just added: the tax service did not say that it holds no document of it —
+    /// it named one, or gave no answer that says so.
+    NotSaidToBeNew,
+}
+
+impl Why {
+    /// The reason as the rows name it.
+    fn name(self) -> &'static str {
+        match self {
+            Why::Disabled => "disabled",
+            Why::RegisterOfflineDisabled => "register_offline_disabled",
+            Why::Stopped => "stopped",
+            Why::NotOnline => "not_online",
+            Why::ShiftNotOpened => "shift_not_opened",
+            Why::UndrainedBacklog => "undrained_backlog",
+            Why::DocumentInFlight => "document_in_flight",
+            Why::EnoughCodes => "enough_codes",
+            Why::BatchNotAboveThreshold => "batch_not_above_threshold",
+            Why::DeadCodesFillTheRequest => "dead_codes_fill_the_request",
+            Why::PendingClear => "pending_clear",
+            Why::LedgerHasDocuments => "ledger_has_documents",
+            Why::NotSaidToBeNew => "not_said_to_be_new",
+        }
+    }
+}
+
+/// A person's action that took a register into work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Taken {
+    /// Added to the running service (`runtime::registry_reload`), new to the tax service too.
+    Added,
+    /// Adopted from the tax service after another program (`adopt-register`).
+    Adopted,
+}
+
+impl Taken {
+    /// `cause` in the rows of the one request made for it.
+    pub fn cause(self) -> &'static str {
+        match self {
+            Taken::Added => "after_register_added",
+            Taken::Adopted => "after_adoption",
+        }
+    }
+}
+
+/// Whether the register's shift must be OPENED for a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shift {
+    MustBeOpened,
+    DoesNotMatter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,6 +230,16 @@ pub fn threshold(settings: &Settings, register_min: i64) -> i64 {
 /// Ask for codes now? `size` is the stock of usable codes wanted; the replenish service adds the
 /// dead ones to it.
 pub fn decide(settings: &Settings, facts: &Facts) -> Decision {
+    decide_with(settings, facts, Shift::MustBeOpened)
+}
+
+/// [`decide`] for a register just taken into work ([`Taken`]): every condition but the shift, which
+/// is not open yet. A shift document whose fate is unknown still refuses: it is in flight.
+pub fn decide_after_taken(settings: &Settings, facts: &Facts) -> Decision {
+    decide_with(settings, facts, Shift::DoesNotMatter)
+}
+
+fn decide_with(settings: &Settings, facts: &Facts, shift: Shift) -> Decision {
     if !settings.enabled {
         return Decision::No(Why::Disabled);
     }
@@ -178,7 +256,7 @@ pub fn decide(settings: &Settings, facts: &Facts) -> Decision {
     }
     // OPENED exactly: the pending-drain states have a backlog, OPENING / CLOSING may have a
     // shift document whose fate is unknown, and the rest are not an open shift.
-    if facts.shift_state != ShiftState::Opened {
+    if shift == Shift::MustBeOpened && facts.shift_state != ShiftState::Opened {
         return Decision::No(Why::ShiftNotOpened);
     }
     if facts.undrained > 0 {
@@ -427,15 +505,201 @@ pub async fn tick_for_register(
     memory: &mut Memory,
     now: Instant,
 ) -> Outcome {
+    let look = Look {
+        app,
+        dps,
+        sign_ctx,
+        reachability,
+        settings,
+        fiscal_number,
+        now,
+        taken: None,
+    };
+    match may_ask(&look, memory).await {
+        Ok(ready) => ask(&look, ready, memory).await,
+        Err(not_asked) => not_asked,
+    }
+}
+
+/// The one request for a register just ADOPTED from the tax service ([`Taken::Adopted`]): its chain
+/// goes on from the tax service's latest document. The caller does not hold the register's lease —
+/// the request takes it.
+pub async fn ask_once_after_adoption(
+    app: &App,
+    dps: &dyn DpsChannel,
+    sign_ctx: &SigningContext,
+    reachability: Option<&dyn DpsReachability>,
+    settings: &Settings,
+    fiscal_number: &str,
+) -> Outcome {
+    let look = Look {
+        app,
+        dps,
+        sign_ctx,
+        reachability,
+        settings,
+        fiscal_number,
+        now: Instant::now(),
+        taken: Some(Taken::Adopted),
+    };
+    let mut memory = Memory::default();
+    match may_ask(&look, &mut memory).await {
+        Ok(ready) => ask(&look, ready, &mut memory).await,
+        Err(not_asked) => look.not_asked(not_asked, None).await,
+    }
+}
+
+/// The one request for a register just ADDED to the running service ([`Taken::Added`]) — only for one
+/// that is new on both sides: the ledger holds no document of it, and the tax service, asked once for
+/// its latest check, says it holds none either. A register another program worked with is adopted
+/// first; that adoption asks. The caller does not hold the register's lease — the request takes it.
+pub async fn ask_once_after_added(
+    app: &App,
+    dps: &dyn DpsChannel,
+    sign_ctx: &SigningContext,
+    reachability: Option<&dyn DpsReachability>,
+    settings: &Settings,
+    fiscal_number: &str,
+) -> Outcome {
+    let look = Look {
+        app,
+        dps,
+        sign_ctx,
+        reachability,
+        settings,
+        fiscal_number,
+        now: Instant::now(),
+        taken: Some(Taken::Added),
+    };
+    let mut memory = Memory::default();
+    let ready = match may_ask(&look, &mut memory).await {
+        Ok(ready) => ready,
+        Err(not_asked) => return look.not_asked(not_asked, None).await,
+    };
+    match look.new_on_both_sides().await {
+        Ok(()) => ask(&look, ready, &mut memory).await,
+        Err((not_asked, reading)) => look.not_asked(not_asked, reading).await,
+    }
+}
+
+/// One look at one register.
+struct Look<'a> {
+    app: &'a App,
+    dps: &'a dyn DpsChannel,
+    sign_ctx: &'a SigningContext,
+    reachability: Option<&'a dyn DpsReachability>,
+    settings: &'a Settings,
+    fiscal_number: &'a str,
+    now: Instant,
+    /// `None` — the periodic look; `Some` — the one after a person's action.
+    taken: Option<Taken>,
+}
+
+/// A register that may ask: what its request is made of.
+struct Ready {
+    register: fiscal_number_config::FnConfig,
+    size: u32,
+    free: i64,
+    accepted: Option<i64>,
+}
+
+impl Look<'_> {
+    /// The rule for this look.
+    fn decide(&self, facts: &Facts) -> Decision {
+        match self.taken {
+            None => decide(self.settings, facts),
+            Some(_) => decide_after_taken(self.settings, facts),
+        }
+    }
+
+    /// `payload` with the cause of the request, when it has one of its own.
+    fn with_cause(&self, mut payload: serde_json::Value) -> serde_json::Value {
+        if let Some(taken) = self.taken {
+            payload["cause"] = taken.cause().into();
+        }
+        payload
+    }
+
+    /// Records that the one request after a person's action was not made, and why; `reading` — what
+    /// the tax service's latest check was read as. Nothing for a gateway whose automation is off.
+    async fn not_asked(&self, outcome: Outcome, reading: Option<&'static str>) -> Outcome {
+        let why = match &outcome {
+            Outcome::NotAsked(Why::Disabled) => return outcome,
+            Outcome::NotAsked(why) => why.name(),
+            Outcome::Unreachable => "unreachable",
+            Outcome::Resting | Outcome::NotReady | Outcome::Granted { .. } | Outcome::Failed(_) => {
+                "not_ready"
+            }
+        };
+        let mut payload = self.with_cause(serde_json::json!({ "why": why }));
+        if let Some(reading) = reading {
+            payload["reading"] = reading.into();
+        }
+        let _ = audit_log::append(
+            self.app.db(),
+            NOT_ASKED_ENTITY,
+            self.fiscal_number,
+            EVENT_AFTER_TAKEN_NOT_ASKED,
+            Severity::Info,
+            None,
+            Some(&payload.to_string()),
+        )
+        .await;
+        outcome
+    }
+
+    /// Neither side has a document of the register: none in the ledger, in any state, and the tax
+    /// service's latest check — asked for here, once, outside any transaction — is "no document of
+    /// this register". Otherwise the outcome, and what the answer was read as.
+    async fn new_on_both_sides(&self) -> Result<(), (Outcome, Option<&'static str>)> {
+        let pool = self.app.db();
+        match fiscal_documents::max_lnd_any_state(pool, self.fiscal_number).await {
+            Ok(None) => {}
+            Ok(Some(_)) => return Err((Outcome::NotAsked(Why::LedgerHasDocuments), None)),
+            Err(_) => return Err((Outcome::NotReady, None)),
+        }
+        // `rro_fn_sign` is time-stamped inside: built fresh for this one question.
+        let Ok(fn_sign) =
+            crate::runtime::key_loader::build_fn_sign(&self.sign_ctx.session, self.fiscal_number)
+        else {
+            return Err((Outcome::NotReady, None));
+        };
+        let asked = tax_answer::ask_whole(self.dps, &fn_sign).await;
+        let about = About::nobody_waits(self.fiscal_number, "codes_after_added");
+        let Ok(told) = read_and_record(pool, &about, &Subject::Tip, &asked).await else {
+            return Err((Outcome::NotReady, None));
+        };
+        match told.reading {
+            Reading::Empty {
+                nothing_before: true,
+            } => Ok(()),
+            other => Err((Outcome::NotAsked(Why::NotSaidToBeNew), Some(other.name()))),
+        }
+    }
+}
+
+/// Is the register running low, and may it ask now? Settles an earlier lost answer on the way.
+/// `Err` — what the look came to without a request.
+async fn may_ask(look: &Look<'_>, memory: &mut Memory) -> Result<Ready, Outcome> {
+    let Look {
+        app,
+        dps,
+        sign_ctx,
+        reachability,
+        settings,
+        fiscal_number,
+        now,
+        taken,
+    } = *look;
     if memory.resting(fiscal_number, now) {
-        return Outcome::Resting;
+        return Err(Outcome::Resting);
     }
     let pool = app.db();
     let Ok(Some(register)) = fiscal_number_config::get(pool, fiscal_number).await else {
-        return Outcome::NotReady;
+        return Err(Outcome::NotReady);
     };
     let Ok(Some(node)) = node_state::get(pool, fiscal_number).await else {
-        return Outcome::NotReady;
+        return Err(Outcome::NotReady);
     };
     let (Ok(undrained), Ok(fence_active), Ok(free), Ok(dead_codes), Ok(accepted), Ok(latest)) = (
         fiscal_documents::count_undrained_diverging_offline_docs(pool, fiscal_number).await,
@@ -445,7 +709,7 @@ pub async fn tick_for_register(
         accepted_lnd(pool, fiscal_number).await,
         latest_row(pool, fiscal_number).await,
     ) else {
-        return Outcome::NotReady;
+        return Err(Outcome::NotReady);
     };
 
     // A stop, and whether a later accepted document has lifted it.
@@ -488,11 +752,11 @@ pub async fn tick_for_register(
     // and no row is written for an attempt that could not ask.
     let Ok(pending) = offline_code_replenish::outstanding_ambiguity(pool, fiscal_number).await
     else {
-        return Outcome::NotReady;
+        return Err(Outcome::NotReady);
     };
     if pending.is_some() {
         if let Some(why) = may_clear(settings, &facts) {
-            return Outcome::NotAsked(why);
+            return Err(Outcome::NotAsked(why));
         }
         match offline_code_replenish::clear_ambiguity(
             app,
@@ -513,15 +777,16 @@ pub async fn tick_for_register(
             ) => {}
             Ok(Some(ClearOutcome::StillOutstanding(_))) | Err(_) => {
                 memory.rest(fiscal_number, now + settings.backoff);
-                return Outcome::NotAsked(Why::PendingClear);
+                return Err(Outcome::NotAsked(Why::PendingClear));
             }
         }
     }
 
-    let size = match decide(settings, &facts) {
+    let size = match look.decide(&facts) {
         Decision::Request { size } => size,
         Decision::No(why) => {
-            if why == Why::DeadCodesFillTheRequest {
+            // The periodic look's row: the look after a person's action has its own.
+            if why == Why::DeadCodesFillTheRequest && taken.is_none() {
                 // One row while the numbers stand: nothing of the automation is written between two
                 // passes that both end here, so an unchanged state has this very row as the latest.
                 // Never over a stop: a stopped register is answered `Stopped`.
@@ -544,7 +809,7 @@ pub async fn tick_for_register(
                     .await;
                 }
             }
-            return Outcome::NotAsked(why);
+            return Err(Outcome::NotAsked(why));
         }
     };
 
@@ -552,9 +817,36 @@ pub async fn tick_for_register(
     // become an "outcome unknown".
     if let Some(probe) = reachability {
         if !probe.reachable(settings.reach_timeout).await {
-            return Outcome::Unreachable;
+            return Err(Outcome::Unreachable);
         }
     }
+    Ok(Ready {
+        register,
+        size,
+        free,
+        accepted,
+    })
+}
+
+/// The request itself: the intent, the wire (under the register's lease, taken by the replenish
+/// service), one outcome row.
+async fn ask(look: &Look<'_>, ready: Ready, memory: &mut Memory) -> Outcome {
+    let Look {
+        app,
+        dps,
+        sign_ctx,
+        settings,
+        fiscal_number,
+        now,
+        ..
+    } = *look;
+    let Ready {
+        register,
+        size,
+        free,
+        accepted,
+    } = ready;
+    let pool = app.db();
 
     // The intent, before the wire. Without it on record nothing is sent.
     let intent = note(
@@ -562,7 +854,11 @@ pub async fn tick_for_register(
         fiscal_number,
         EVENT_ATTEMPT,
         Severity::Info,
-        serde_json::json!({ "accepted_lnd": accepted, "size": size, "free": free }),
+        look.with_cause(serde_json::json!({
+            "accepted_lnd": accepted,
+            "size": size,
+            "free": free,
+        })),
     )
     .await;
     if intent.is_err() {
@@ -591,12 +887,12 @@ pub async fn tick_for_register(
                 fiscal_number,
                 EVENT_GRANTED,
                 Severity::Info,
-                serde_json::json!({
+                look.with_cause(serde_json::json!({
                     "received": summary.codes_received,
                     "inserted": summary.inserted,
                     "deduped": summary.deduped,
                     "free": free_now,
-                }),
+                })),
             )
             .await;
             // Granted and still short (the service gave fewer than asked, or the same ones
@@ -628,7 +924,10 @@ pub async fn tick_for_register(
                 fiscal_number,
                 event,
                 severity,
-                serde_json::json!({ "accepted_lnd": accepted, "error": error.to_string() }),
+                look.with_cause(serde_json::json!({
+                    "accepted_lnd": accepted,
+                    "error": error.to_string(),
+                })),
             )
             .await;
             match failure {
