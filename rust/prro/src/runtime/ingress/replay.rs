@@ -359,16 +359,16 @@ pub async fn resolve_replay(
             format!("prior submission ended in inbox status {}", replayed.status),
         ))
     };
-    let drift =
-        |text: String| ReplayResolution::Failed(error(&rid, "INBOX_LEDGER_DRIFT", text));
-    let row = replayed.status.as_str();
+    let drift = |text: String| ReplayResolution::Failed(error(&rid, "INBOX_LEDGER_DRIFT", text));
+    let refused = matches!(replayed.status.as_str(), "REJECTED" | "ERROR");
+    let done = replayed.status == "DONE";
     let resolution = match fd {
         // No document: the row is all there is.
-        None => match row {
-            "REJECTED" | "ERROR" => refused_by_the_row(),
-            "DONE" => drift("inbox DONE but no fiscal document for this request_id".to_string()),
-            _ => in_progress(),
-        },
+        None if refused => refused_by_the_row(),
+        None if done => {
+            drift("inbox DONE but no fiscal document for this request_id".to_string())
+        }
+        None => in_progress(),
         // The document answers ([`told`]), whatever became of the row — still open; DONE at
         // `OFFLINE_LOCAL_ACK`; REJECTED wrongly over a live document.
         Some(o) => match told_of(&o) {
@@ -382,11 +382,7 @@ pub async fn resolve_replay(
             // A document that ended with its request's own refusal: the row says it, as when no
             // document was made. (Ruled out or cancelled, it was issued before, and it failed by a
             // person's decision — not by the refusal the row records.)
-            Told::Failed(Failure::Rejected | Failure::Aborted)
-                if matches!(row, "REJECTED" | "ERROR") =>
-            {
-                refused_by_the_row()
-            }
+            Told::Failed(Failure::Rejected | Failure::Aborted) if refused => refused_by_the_row(),
             Told::Failed(how) => ReplayResolution::Failed(error(&rid, how.code(), how.text())),
             // DONE over an offline-issued doc on its way through the drain: the client gets the
             // SAME completed answer it got at `OFFLINE_LOCAL_ACK` (its offline number and business
@@ -395,7 +391,7 @@ pub async fn resolve_replay(
             Told::InProgress if issued_offline_in_drain => {
                 build_accepted(&rid, &as_issued_offline(o))
             }
-            Told::InProgress if row == "DONE" => drift(format!(
+            Told::InProgress if done => drift(format!(
                 "inbox DONE but fiscal document is {} (not terminal-accepted)",
                 o.state.as_str()
             )),

@@ -291,9 +291,11 @@ async fn change_with_shift_closed<T: Send + 'static>(
                 Some(HeaderChangeObstacle::Shift { state }) => {
                     Err(shift_open(fiscal_number, state).into())
                 }
-                Some(document) => {
-                    Err(CfgAdminError::ChangeWithDocumentNotFinished(fiscal_number, document).into())
-                }
+                Some(document) => Err(CfgAdminError::ChangeWithDocumentNotFinished(
+                    fiscal_number,
+                    document,
+                )
+                .into()),
                 None => Ok(write.await?),
             }
         })
@@ -301,7 +303,9 @@ async fn change_with_shift_closed<T: Send + 'static>(
     .await
     .map_err(|e| match e.downcast::<CfgAdminError>() {
         Ok(refused) => refused,
-        Err(other) => CfgAdminError::Infrastructure(format!("change with the shift closed: {other}")),
+        Err(other) => {
+            CfgAdminError::Infrastructure(format!("change with the shift closed: {other}"))
+        }
     })
 }
 

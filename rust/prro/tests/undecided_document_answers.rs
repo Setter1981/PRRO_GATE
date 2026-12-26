@@ -902,7 +902,7 @@ async fn a_closed_request_over_a_live_document_is_answered_by_the_document() {
 struct FoundAs {
     write_path: std::sync::Arc<dyn WritePathEntry>,
     pool: SqlitePool,
-    idem: &'static str,
+    idem: String,
     state: DocState,
     offline: bool,
     ruled_out: bool,
@@ -910,7 +910,7 @@ struct FoundAs {
 
 impl FoundAs {
     async fn put(&self) {
-        let (pool, idem) = (&self.pool, self.idem);
+        let (pool, idem) = (&self.pool, self.idem.as_str());
         set_document(pool, idem, "state", &format!("'{}'", self.state.as_str())).await;
         if self.offline {
             set_document(pool, idem, "offline_fiscal_no", &format!("'{idem}'")).await;
@@ -946,47 +946,50 @@ async fn every_state_of_a_document_is_told_alike_by_every_answer() {
     const BY_THE_ROW: Told = (422, Some("INBOX_REJECTED"));
     const DRIFT: Told = (500, Some("INBOX_LEDGER_DRIFT"));
     use DocState::*;
-    // (state, issued offline, ruled out) — told over an open request, a DONE one, a refused one.
-    let table: [(&str, DocState, bool, bool, [Told; 3]); 23] = [
-        ("prepared", Prepared, false, false, [ON_ITS_WAY, DRIFT, ON_ITS_WAY]),
-        ("signed", Signed, false, false, [ON_ITS_WAY, DRIFT, ON_ITS_WAY]),
-        ("encrypted", Encrypted, false, false, [ON_ITS_WAY, DRIFT, ON_ITS_WAY]),
-        ("sending", Sending, false, false, [ON_ITS_WAY, DRIFT, ON_ITS_WAY]),
-        ("sent", Sent, false, false, [ON_ITS_WAY, DRIFT, ON_ITS_WAY]),
-        ("kvt1", Kvt1, false, false, [ON_ITS_WAY, DRIFT, ON_ITS_WAY]),
-        ("kvt2", Kvt2, false, false, [ON_ITS_WAY, DRIFT, ON_ITS_WAY]),
-        ("retryable", ErrorRetryable, false, false, [ON_ITS_WAY, DRIFT, ON_ITS_WAY]),
+    const OFFLINE: bool = true;
+    const RULED_OUT: bool = true;
+    let in_flight = [Prepared, Signed, Encrypted, Sending, Sent, Kvt1, Kvt2];
+    let drained = [Sending, Sent, Kvt1, Kvt2, ErrorRetryable];
+    let undecided = RequiresManualReconciliation;
+    // (states, issued offline, ruled out) — told over an open request, a DONE one, a refused one.
+    let table: [(&[DocState], bool, bool, [Told; 3]); 12] = [
+        (&in_flight, !OFFLINE, false, [ON_ITS_WAY, DRIFT, ON_ITS_WAY]),
+        (
+            &[ErrorRetryable],
+            !OFFLINE,
+            false,
+            [ON_ITS_WAY, DRIFT, ON_ITS_WAY],
+        ),
         // On its way through the drain: its request was closed when it was issued.
-        ("off-sending", Sending, true, false, [ON_ITS_WAY, ISSUED, ON_ITS_WAY]),
-        ("off-sent", Sent, true, false, [ON_ITS_WAY, ISSUED, ON_ITS_WAY]),
-        ("off-kvt1", Kvt1, true, false, [ON_ITS_WAY, ISSUED, ON_ITS_WAY]),
-        ("off-kvt2", Kvt2, true, false, [ON_ITS_WAY, ISSUED, ON_ITS_WAY]),
-        ("off-retryable", ErrorRetryable, true, false, [ON_ITS_WAY, ISSUED, ON_ITS_WAY]),
-        ("ack", Ack, false, false, [ISSUED; 3]),
-        ("off-local-ack", OfflineLocalAck, true, false, [ISSUED; 3]),
-        ("waits", RequiresManualReconciliation, false, false, [PERSON; 3]),
-        ("off-waits", RequiresManualReconciliation, true, false, [ISSUED; 3]),
-        ("ruled", RequiresManualReconciliation, false, true, [FAILED; 3]),
-        ("off-ruled", RequiresManualReconciliation, true, true, [FAILED; 3]),
-        ("cancelled", Cancelled, false, false, [FAILED; 3]),
-        ("off-cancelled", Cancelled, true, false, [FAILED; 3]),
-        ("rejected", Rejected, false, false, [FAILED, FAILED, BY_THE_ROW]),
-        ("aborted", Aborted, false, false, [ABORTED, ABORTED, BY_THE_ROW]),
+        (&drained, OFFLINE, false, [ON_ITS_WAY, ISSUED, ON_ITS_WAY]),
+        (&[Ack], !OFFLINE, false, [ISSUED; 3]),
+        (&[OfflineLocalAck, Ack], OFFLINE, false, [ISSUED; 3]),
+        (&[undecided], !OFFLINE, false, [PERSON; 3]),
+        (&[undecided], OFFLINE, false, [ISSUED; 3]),
+        (&[undecided, Cancelled], !OFFLINE, RULED_OUT, [FAILED; 3]),
+        (&[undecided, Cancelled], OFFLINE, RULED_OUT, [FAILED; 3]),
+        (&[Cancelled], OFFLINE, false, [FAILED; 3]),
+        (&[Rejected], !OFFLINE, false, [FAILED, FAILED, BY_THE_ROW]),
+        (&[Aborted], !OFFLINE, false, [ABORTED, ABORTED, BY_THE_ROW]),
     ];
-
     for state in DocState::ALL {
-        assert!(table.iter().any(|row| row.1 == *state), "{state:?}");
+        assert!(table.iter().any(|row| row.0.contains(state)), "{state:?}");
     }
+    let cases = table.iter().flat_map(|(states, offline, ruled_out, told)| {
+        (states.iter()).map(move |state| (*state, *offline, *ruled_out, *told))
+    });
 
     let g = gateway(Seam::Closed).await;
     let pool = g.app.db();
     issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
     let mut wrong = Vec::new();
-    for (idem, state, offline, ruled_out, [open, done, refused]) in table {
+    for (state, offline, ruled_out, [open, done, refused]) in cases {
+        let idem = format!("{}-{offline}-{ruled_out}", state.as_str());
+        let idem = idem.as_str();
         let found = FoundAs {
             write_path: g.wp.clone(),
             pool: pool.clone(),
-            idem,
+            idem: idem.to_string(),
             state,
             offline,
             ruled_out,

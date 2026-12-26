@@ -131,7 +131,11 @@ async fn settings(ui: &WUi) -> String {
 
 /// `change`, while another writer of the main database commits `meanwhile`: the change starts when
 /// the row is written and not committed yet, so a look outside the write lock sees nothing of it.
-async fn over<T>(ui: &WUi, meanwhile: Meanwhile, change: impl std::future::Future<Output = T>) -> T {
+async fn over<T>(
+    ui: &WUi,
+    meanwhile: Meanwhile,
+    change: impl std::future::Future<Output = T>,
+) -> T {
     let mut writer = ui.main.acquire().await.unwrap();
     sqlx::query("BEGIN IMMEDIATE")
         .execute(&mut *writer)

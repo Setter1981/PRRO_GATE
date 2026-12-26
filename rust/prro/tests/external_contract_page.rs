@@ -1048,13 +1048,7 @@ async fn a_repeat_tells_what_became_of_the_receipt() {
             "FISCAL_REJECTED",
             Rule::NewKey,
         ),
-        (
-            "PROCESSING",
-            "ABORTED",
-            422,
-            "DOC_ABORTED",
-            Rule::NewKey,
-        ),
+        ("PROCESSING", "ABORTED", 422, "DOC_ABORTED", Rule::NewKey),
         (
             "PROCESSING",
             "CANCELLED",

@@ -666,7 +666,11 @@ async fn a_cash_advance_is_judged_by_its_payment_form_as_a_sale_is() {
     );
 
     for (idem, leg, code) in [
-        ("other-form", leg(5, 10_000, 2), "ACQUIRER_SLIP_FORM_MISMATCH"),
+        (
+            "other-form",
+            leg(5, 10_000, 2),
+            "ACQUIRER_SLIP_FORM_MISMATCH",
+        ),
         ("no-form", leg(9, 10_000, 9), "MISSING_PAYMENT_METHOD"),
         ("too-much", leg(5, 10_000_000_000, 5), "VALUE_OVERFLOW"),
     ] {
