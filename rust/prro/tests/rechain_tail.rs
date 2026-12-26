@@ -1745,6 +1745,18 @@ async fn a_restart_before_the_drain_leaves_our_own_request_to_it() {
     assert_healed(&g, &before, &onto).await;
 }
 
+/// The start's row of our own request says what became of the request: its answer was lost and
+/// nothing has settled it.
+#[tokio::test]
+async fn the_starts_row_of_our_own_request_names_its_state() {
+    let (g, ..) = ready_to_drain(Tip::TheLostRequest).await;
+    let pool = g.app.db();
+    restart(&g).await;
+    let deferred = audit_rows(pool, DEFERRED).await;
+    assert_eq!(deferred.len(), 1, "{deferred:?}");
+    assert_eq!(deferred[0].1["request_state"], "OUTSTANDING");
+}
+
 /// A register the tip guard BLOCKED on a MISMATCH while a lost request is outstanding (blocked by
 /// the real guard: the tax service's latest check was one we could not explain). The drain does not
 /// run for it.
