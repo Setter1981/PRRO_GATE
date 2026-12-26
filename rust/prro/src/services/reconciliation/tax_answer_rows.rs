@@ -149,6 +149,40 @@ pub(crate) async fn read_and_record(
     })
 }
 
+/// [`DISAGREEMENT_EVENT`] for a number the ledger does not have: the check came back under the number
+/// a PERSON says the document has, opened, and is not that document. `subject` — the document under
+/// the typed number; `told` — what the answer was read as.
+pub(crate) async fn record_typed_number_disagrees(
+    pool: &SqlitePool,
+    about: &About<'_>,
+    subject: &Subject,
+    asked: &Asked,
+    told: Told,
+) {
+    let by_content = match told.reading {
+        Reading::OwnRequest { .. } => Some(ByContent::Request),
+        _ => told.returned_lnd.map(|lnd| ByContent::Document { lnd }),
+    };
+    let found = Disagreement {
+        by_number: told.asked_lnd,
+        by_content,
+        kind: match by_content {
+            Some(_) => DisagreementKind::IdOursContentOther,
+            None => DisagreementKind::IdOursContentUnknown,
+        },
+    };
+    let row = Row {
+        about,
+        subject,
+        newest_submitted: None,
+        reading: told.reading,
+        dps_last_chk_id: asked.shown_id(),
+    };
+    let what = disagreement_detail(found);
+    row.write(pool, DISAGREEMENT_EVENT, Severity::Warning, what)
+        .await;
+}
+
 /// [`read_and_record`] about the document `document_id` of ours that waits for the answer, as it
 /// stands in the ledger now.
 pub(crate) async fn read_about_document(

@@ -6,16 +6,23 @@
 //!
 //! | the answer | "accepted" | "not accepted" (all three) |
 //! |---|---|---|
-//! | our document under the typed number | [`Verdict::MayRule`] | — |
+//! | our document's content under the typed number | [`Verdict::MayRule`] | — |
 //! | our document | [`Verdict::NotConfirmed`], its number shown | [`Verdict::TaxServiceHoldsIt`] |
 //! | what stands before it | `NotConfirmed` | `MayRule`: the ruling is true |
 //! | behind | `NotConfirmed` | [`Verdict::AnswerBehind`] |
 //! | anything else it names | `NotConfirmed` | `MayRule`, one Warning [`UNPROVEN_EVENT`] row |
 //! | the question refused with a definite code | `NotConfirmed` | the same, the row naming the code |
-//! | none, or one that says nothing | [`Verdict::Unavailable`] | `Unavailable` |
+//! | a check that cannot be opened | [`Verdict::Unavailable`], whatever its number | by its number |
+//! | none, or one that says nothing | `Unavailable` | `Unavailable` |
 //!
 //! A refused question is an answer: a register taken off the tax service's books is refused every
 //! question for good, and a document held on it could never be ruled on otherwise.
+//!
+//! **"Accepted" is confirmed by the CONTENT alone** ([`tax_answer`]'s "content first"): the check
+//! opens, and what was signed in it is the held document. The typed number is the person's word, not
+//! the ledger's: another program's check under that very number is not our document
+//! (`TAX_ANSWER_ID_CONTENT_DISAGREE` says so), and one that does not open proves nothing — as for the
+//! held resolver.
 //!
 //! An `Accepted` ruling stored unchecked with a wrong number wedges the register: the drain's
 //! replay of the `SENT` document meets `LASTCHK_ID_MISMATCH` (`KVT2_CONFIRM_STRUCTURAL_DRIFT`),
@@ -30,8 +37,8 @@
 
 use sqlx::SqlitePool;
 
-use super::tax_answer::{self, Asked, Reading, Subject};
-use super::tax_answer_rows::{read_and_record, About};
+use super::tax_answer::{self, Asked, Content, Raw, Reading, Subject, Why};
+use super::tax_answer_rows::{read_and_record, record_typed_number_disagrees, About};
 use crate::db::models::enums::Severity;
 use crate::db::models::ids::DocumentId;
 use crate::db::repositories::audit_log;
@@ -126,17 +133,23 @@ pub async fn ask(
         } => Some(typed.as_str()),
         _ => None,
     };
+    // Read as the ledger has it: the typed number is only what the person says.
     let subject = Subject::of_document(pool, held.document_id).await?;
-    let subject = match typed {
-        Some(typed) => subject.under_the_number(typed),
-        None => subject,
-    };
     let asked = tax_answer::ask_whole(dps, fn_sign).await;
     let about = About::nobody_waits(fiscal_number, "ruling");
-    let reading = read_and_record(pool, &about, &subject, &asked)
-        .await?
-        .reading;
-    let (verdict, event) = judge(typed, reading, &asked);
+    let told = read_and_record(pool, &about, &subject, &asked).await?;
+    let (reading, (verdict, event)) = match typed {
+        Some(typed) => {
+            let shows = shows(&asked, &subject);
+            if shows == Shows::AnotherContent && asked.shown_id() == Some(typed) {
+                let subject = subject.under_the_number(typed);
+                record_typed_number_disagrees(pool, &about, &subject, &asked, told).await;
+            }
+            let reading = by_the_content(shows, told.reading);
+            (reading, judge_accepted(typed, shows, reading, &asked))
+        }
+        None => (told.reading, judge_not_accepted(told.reading, &asked)),
+    };
     if let Some(event) = event {
         let reservation_hex = hex_lower(&held.reservation_id);
         let mut payload = serde_json::json!({
@@ -168,21 +181,70 @@ pub async fn ask(
     Ok(verdict)
 }
 
-/// The table of the module docs: the verdict and the row it leaves. `typed` — the number of an
-/// "accepted" ruling, `None` — "not accepted".
-fn judge(typed: Option<&str>, reading: Reading, asked: &Asked) -> (Verdict, Option<&'static str>) {
-    let shown = asked.shown_id().map(str::to_string);
+/// What the check that came back carries, against the held document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shows {
+    ItsContent,
+    AnotherContent,
+    Unopenable,
+    /// No check came back.
+    NoCheck,
+}
+
+fn shows(asked: &Asked, subject: &Subject) -> Shows {
+    let Raw::Check { content, .. } = &asked.raw else {
+        return Shows::NoCheck;
+    };
+    match (content, subject) {
+        (Content::Unopenable, _) => Shows::Unopenable,
+        (
+            Content::Opened {
+                unsigned_xml_sha256: shown,
+            },
+            Subject::Document {
+                unsigned_xml_sha256: own,
+                ..
+            },
+        ) if shown == own => Shows::ItsContent,
+        _ => Shows::AnotherContent,
+    }
+}
+
+/// `reading` without what the check's number alone said: for an "accepted" ruling a number proves
+/// nothing.
+fn by_the_content(shows: Shows, reading: Reading) -> Reading {
+    match shows {
+        Shows::Unopenable => Reading::SaysNothing(Why::Unopenable),
+        Shows::AnotherContent if reading == Reading::This => Reading::Foreign,
+        _ => reading,
+    }
+}
+
+/// The "accepted" column of the module docs' table: the verdict and the row it leaves.
+fn judge_accepted(
+    typed: &str,
+    shows: Shows,
+    reading: Reading,
+    asked: &Asked,
+) -> (Verdict, Option<&'static str>) {
     if reading.is_no_answer() {
         let reason = asked.reason();
         return (Verdict::Unavailable { reason, reading }, None);
     }
-    if let Some(typed) = typed {
-        return if reading == Reading::This && shown.as_deref() == Some(typed) {
-            (Verdict::MayRule, None)
-        } else {
-            let refused = Verdict::NotConfirmed { shown, reading };
-            (refused, Some(NOT_CONFIRMED_EVENT))
-        };
+    if shows == Shows::ItsContent && asked.shown_id() == Some(typed) {
+        return (Verdict::MayRule, None);
+    }
+    let shown = asked.shown_id().map(str::to_string);
+    let refused = Verdict::NotConfirmed { shown, reading };
+    (refused, Some(NOT_CONFIRMED_EVENT))
+}
+
+/// The "not accepted" column: the verdict and the row it leaves.
+fn judge_not_accepted(reading: Reading, asked: &Asked) -> (Verdict, Option<&'static str>) {
+    let shown = asked.shown_id().map(str::to_string);
+    if reading.is_no_answer() {
+        let reason = asked.reason();
+        return (Verdict::Unavailable { reason, reading }, None);
     }
     match reading {
         Reading::This => (

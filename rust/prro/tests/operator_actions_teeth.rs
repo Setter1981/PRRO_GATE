@@ -468,18 +468,48 @@ async fn every_button_that_asks_the_tax_service_reaches_its_action() {
     service.stop().await;
 }
 
+/// An attached CMS around `content` over the committed test certificate, its signature a stub.
+fn attached_cms(content: &[u8]) -> Vec<u8> {
+    use prro_crypto::cms::{CmsBuildOptions, CmsProfile, CmsSigner, RawSigner, SignerError};
+    struct Stub;
+    impl RawSigner for Stub {
+        fn sign_digest(&self, _digest: &[u8]) -> Result<Vec<u8>, SignerError> {
+            Ok(vec![0u8; 64])
+        }
+    }
+    let options = CmsBuildOptions {
+        attached: true,
+        signing_time: Some(std::time::SystemTime::now()),
+    };
+    CmsSigner {
+        cert_der: include_bytes!("fixtures/SELF_SIGNED_ENC_6929.cer"),
+        signer: &Stub,
+        profile: CmsProfile::Dstu4145WithGost34311Pb,
+    }
+    .sign_with(content, options)
+    .expect("an attached CMS")
+    .cms_der
+}
+
 /// An "accepted" ruling is converged with the tax service at once, under the lease: the report
 /// carries the document's state afterwards (here `SENT` — the tax service answers the ruling's
-/// question with that number, and the next one with an error status), and the page does not say the
-/// confirmation is left to the service.
+/// question with that number and the held document's content, and the next one with an error
+/// status), and the page does not say the confirmation is left to the service.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_accepted_ruling_is_converged_at_once() {
+    const HELD: &[u8] = b"<CHECK>the held document</CHECK>";
     let mut stand = stand(false).await;
     add_test_cashier(&stand);
     stand
-        .answered_by(vec![latest_check("123456", b"not opened")])
+        .answered_by(vec![latest_check("123456", &attached_cms(HELD))])
         .await;
     seed_pending(&stand.pool).await;
+    sqlx::query("UPDATE fiscal_documents SET unsigned_xml_sha256 = ? WHERE lnd = ?")
+        .bind(<sha2::Sha256 as sha2::Digest>::digest(HELD).to_vec())
+        .bind(HELD_LND)
+        .execute(&stand.pool)
+        .await
+        .unwrap();
     let service = Service::start(&stand, false).await;
     let router = service.admin_router();
     let (cookie, csrf) = sign_in(&router).await;

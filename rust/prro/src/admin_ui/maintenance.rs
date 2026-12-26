@@ -43,6 +43,7 @@ use crate::services::reconciliation::document_recheck::{
     self, NotYet, RecheckRefused, RecheckVerdict,
 };
 use crate::services::reconciliation::operator_completion::DeliverRestRefused;
+use crate::services::reconciliation::tax_answer::Reading;
 
 /// The button «Перевірити в ДПС ще раз» and its confirmation's title (bd `PRRO_GATE-r2vs`).
 const RECHECK_ACTION: &str = "Перевірити в ДПС ще раз";
@@ -1884,6 +1885,25 @@ fn refusal_text(e: &AdminError) -> String {
         AdminError::DeliverRestRefused { refusal, .. } => {
             format!("{} Нічого не змінено.", deliver_rest_refusal_text(*refusal))
         }
+        AdminError::AcceptedNotConfirmed {
+            tax_service_last: Some(last),
+            typed,
+            reading: Reading::This,
+            ..
+        } => format!(
+            "Податкова має цей документ під №{last}, а не під №{typed}. Перевірте номер у кабінеті \
+             платника. Нічого не змінено."
+        ),
+        AdminError::AcceptedNotConfirmed {
+            tax_service_last: Some(last),
+            typed,
+            reading,
+            ..
+        } if last == typed => format!(
+            "Під №{typed} податкова має інший документ, не цей. {} Перевірте номер у кабінеті \
+             платника. Нічого не змінено.",
+            glossary::tax_answer_said(*reading)
+        ),
         AdminError::AcceptedNotConfirmed {
             tax_service_last: Some(last),
             ..
