@@ -905,8 +905,11 @@ async fn when_the_seed_moved_since_the_request_nothing_is_written() {
 
 // ─── 4a: "no document of this register", in both its shapes, and an answer that is behind ───
 
+/// An answer to `lastChk`, made anew at every use.
+type Answered = fn() -> Result<CheckAck, DpsError>;
+
 /// The two shapes "no document of this register" comes in: the code `-2` and an empty check.
-fn empty_shapes() -> [(&'static str, fn() -> Result<CheckAck, DpsError>); 2] {
+fn empty_shapes() -> [(&'static str, Answered); 2] {
     [
         ("-2", || Err(DpsError::NotFound)),
         ("an empty check", || Ok(ack("", vec![]))),
