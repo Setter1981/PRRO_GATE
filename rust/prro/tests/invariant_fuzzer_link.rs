@@ -1546,10 +1546,7 @@ fn the_one_codes_request_after_an_adoption_is_made_with_the_shift_closed() {
             A_SALE,
         ],
     );
-    assert_eq!(
-        lane::reached("codes: the one request after an adoption"),
-        1
-    );
+    assert_eq!(lane::reached("codes: the one request after an adoption"), 1);
 }
 
 /// The answer of a taken request lost, the link down, two sales on the OLD tip, the link up: the

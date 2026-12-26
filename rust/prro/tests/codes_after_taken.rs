@@ -618,10 +618,12 @@ async fn an_adoption_in_the_service_says_how_many_codes_came() {
     assert!(
         matches!(
             &result,
-            Ok(ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::Adopted {
-                codes_after: Some(Outcome::Granted { inserted: 60 }),
-                ..
-            }))
+            Ok(ActionOutcome::RegisterAdopted(
+                AdoptRegisterOutcome::Adopted {
+                    codes_after: Some(Outcome::Granted { inserted: 60 }),
+                    ..
+                }
+            ))
         ),
         "{result:?}"
     );

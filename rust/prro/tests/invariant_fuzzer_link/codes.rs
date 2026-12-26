@@ -640,7 +640,9 @@ impl Case {
             if !may {
                 self.fail(
                     P10,
-                    format!("asked inside a person's action, not as the one after an adoption: {c:?}"),
+                    format!(
+                        "asked inside a person's action, not as the one after an adoption: {c:?}"
+                    ),
                 );
             }
             self.reach.insert(AFTER_ADOPTION);
