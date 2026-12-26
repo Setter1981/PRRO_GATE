@@ -326,6 +326,25 @@ fn a_late_answer_is_the_tax_services_problem() {
     }
 }
 
+/// The tax service's latest check is a document of ours a person ruled out, or has yet to rule on:
+/// the person's matter. The question refused with a definite code: the tax service's.
+#[test]
+fn a_ruled_out_an_undecided_and_a_refused_question_are_not_our_defects() {
+    for (kind, class) in [
+        (
+            "TIP_GUARD_DEFERRED_UNDECIDED_DOCUMENT",
+            ProblemClass::OperatorAction,
+        ),
+        (
+            "TAX_SERVICE_NAMES_RULED_OUT_DOCUMENT",
+            ProblemClass::OperatorAction,
+        ),
+        ("TAX_SERVICE_REFUSED_QUESTION", ProblemClass::TaxService),
+    ] {
+        assert_eq!(classify(Source::Audit, kind, ""), class, "{kind}");
+    }
+}
+
 /// The explanation is chosen by where a problem was seen and what it is: each known pair
 /// carries the sentence that tells the technician what happened.
 #[test]
