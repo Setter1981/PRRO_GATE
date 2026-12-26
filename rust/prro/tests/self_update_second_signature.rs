@@ -403,10 +403,10 @@ fn every_install_stage_and_download_goes_through_the_one_decision() {
 
 // ─── the problem journal: a release that keeps waiting ───
 
-/// A release that waits for its second signature, checked again and again, reaches the
-/// problem journal as ONE problem (`UPDATE_SECOND_SIGNATURE`, from its WARNING audit row,
-/// written once per release and answer) — as a package not tried again does
-/// (`UPDATE_NOT_RETRIED`) — not as one per check.
+/// A release that waits for its second signature, checked again and again, leaves ONE audit row
+/// (`UPDATE_SECOND_SIGNATURE`, WARNING, written once per release and answer), not one per check.
+/// The wait is the ordinary course of a release: since the table of decisions
+/// (`problems::decisions`, 2026-12-26) the row is no problem and the journal does not take it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_release_that_keeps_waiting_is_one_problem_in_the_journal() {
     use wiremock::matchers::{method, path};
@@ -477,16 +477,17 @@ async fn a_release_that_keeps_waiting_is_one_problem_in_the_journal() {
     );
     journal.tick().await.unwrap();
     let rows = prro::problems::store::list(&pool, None).await.unwrap();
-    let waiting: Vec<_> = rows
-        .iter()
-        .filter(|r| r.kind == "UPDATE_SECOND_SIGNATURE")
-        .collect();
-    assert_eq!(waiting.len(), 1, "{rows:#?}");
-    assert_eq!(
-        waiting[0].count, 1,
-        "one problem, not one per check: {rows:#?}"
+    assert!(
+        rows.iter().all(|r| r.kind != "UPDATE_SECOND_SIGNATURE"),
+        "the wait is no problem: {rows:#?}"
     );
-    assert_eq!(waiting[0].source, "AUDIT");
+    let written: Vec<String> = sqlx::query_scalar(
+        "SELECT severity FROM audit_log WHERE event_type = 'UPDATE_SECOND_SIGNATURE'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(written, ["WARNING"], "one row, not one per check");
     // Nothing was downloaded meanwhile.
     let asked: usize = server
         .received_requests()

@@ -4241,7 +4241,7 @@ mod tests {
                     .unwrap()
             };
 
-            let said = close_unless_the_document_may_have_left(&pool, &row, "TEST", fe()).await;
+            let said = close_unless_the_document_may_have_left(&pool, &row, "TEST_X", fe()).await;
             assert_eq!(
                 doc_state_by_request(&pool, &request_id).await,
                 left_in,
@@ -4268,7 +4268,7 @@ mod tests {
                 .execute(&pool)
                 .await
                 .unwrap();
-            let said = close_unless_the_document_may_have_left(&pool, &row, "TEST", fe()).await;
+            let said = close_unless_the_document_may_have_left(&pool, &row, "TEST_X", fe()).await;
             assert_eq!(code_of(&said.unwrap_err()), codes::SEND_INTERNAL, "{state}");
             assert_eq!(request().await, "PROCESSING", "{state}");
         }
