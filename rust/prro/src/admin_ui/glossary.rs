@@ -335,6 +335,19 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "ACCEPTED_RULING_NOT_CONFIRMED" => {
             "рішення «прийнято» не записано: податкова не підтверджує номер документа"
         }
+        "NOT_ACCEPTED_BUT_TAX_SERVICE_HOLDS_IT" => {
+            "рішення «не прийнято» не записано: податкова має цей документ"
+        }
+        "NOT_ACCEPTED_RULING_UNPROVEN" => {
+            "рішення «не прийнято» ухвалено, хоча відповідь податкової його не доводить"
+        }
+        "TAX_SERVICE_NAMES_NEVER_OWED_DOCUMENT" => {
+            "податкова показує документ каси, який за обліком шлюзу не надсилався"
+        }
+        "TAX_ANSWER_ID_CONTENT_DISAGREE" => {
+            "у відповіді податкової номер і вміст документа не збігаються"
+        }
+        "TAX_SERVICE_REFUSED_QUESTION" => "податкова відмовила у відповіді про останній документ каси",
         "OPERATOR_DELIVERY_RETRY" => "документ передано ще раз (рішення оператора)",
         "DELIVERY_RETRY_ACCEPTED" => {
             "податкова прийняла документ, переданий ще раз (або вже мала його)"

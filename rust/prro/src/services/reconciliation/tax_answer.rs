@@ -13,8 +13,7 @@
 //!
 //! It reads: no transaction of its own, nothing written; only [`ask`] goes to the network. The
 //! caller holds the register's write lease when its decision needs the ledger not to move in
-//! between. What a place DOES with a reading is the place's own; no place is moved onto this module
-//! yet.
+//! between. What a place DOES with a reading is the place's own.
 //!
 //! # Matching: content first, number second
 //!
@@ -182,9 +181,53 @@ pub struct ContentNotKept {
 /// It lives here and not beside those two: they return types of their own, which lose what [`Raw`]
 /// keeps.
 pub async fn ask(channel: &dyn DpsChannel, fn_sign: &CheckSignBlob) -> Raw {
+    ask_in_words(channel, fn_sign).await.raw
+}
+
+/// An answer with the words of the error it came as: [`Raw`] keeps what an answer MEANS, a person
+/// reads what was said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asked {
+    pub raw: Raw,
+    /// The error's text; `None` — a check, or "no document of this register", or an answer a caller
+    /// passed on without its words.
+    pub words: Option<String>,
+}
+
+impl Asked {
+    /// An answer whose words are not kept.
+    pub fn without_words(raw: Raw) -> Self {
+        Self { raw, words: None }
+    }
+
+    /// The id of the check that came back.
+    pub fn shown_id(&self) -> Option<&str> {
+        match &self.raw {
+            Raw::Check { id, .. } if !id.trim().is_empty() => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Why nothing was learnt, for a person: the error's words, else what the answer was.
+    pub fn reason(&self) -> String {
+        self.words
+            .clone()
+            .unwrap_or_else(|| format!("{:?}", self.raw))
+    }
+}
+
+/// [`ask`], with the error's words.
+pub async fn ask_in_words(channel: &dyn DpsChannel, fn_sign: &CheckSignBlob) -> Asked {
     match channel.last_chk(fn_sign).await {
-        Ok(ack) => Raw::check(&ack.id, &ack.data_sign),
-        Err(err) => Raw::of_error(&err),
+        Ok(ack) => Asked::without_words(Raw::check(&ack.id, &ack.data_sign)),
+        Err(err) => Asked {
+            raw: Raw::of_error(&err),
+            words: match &err {
+                DpsError::NotFound => None,
+                DpsError::Transport(text) | DpsError::Decode(text) => Some(text.clone()),
+                other => Some(other.to_string()),
+            },
+        },
     }
 }
 
@@ -346,7 +389,7 @@ pub enum Before {
     Nothing,
     Element(ChainElement),
     /// Not known: the ledger records nothing before the subject and yet holds an earlier issued
-    /// document (`held_resolution::HeldPredecessor::Unknown`); or not looked up; or the subject is
+    /// document; or not looked up; or the subject is
     /// the tip of a register with a history.
     #[default]
     Unknown,
@@ -420,6 +463,29 @@ pub enum Reading {
     },
     /// None of the above.
     Foreign,
+}
+
+impl Reading {
+    /// The tax service could not be asked, or its answer says nothing: one case for every place.
+    pub fn is_no_answer(self) -> bool {
+        matches!(self, Self::NoAnswer | Self::SaysNothing(_))
+    }
+
+    /// The answer is older than what the ledger proves the tax service has taken: "no document"
+    /// although something stands before the subject, an older document of ours, a code request with
+    /// a later document of ours taken after it. To be asked again; it says nothing for or against
+    /// the subject.
+    pub fn is_behind(self) -> bool {
+        matches!(
+            self,
+            Self::Empty {
+                nothing_before: false
+            } | Self::OwnBehind { .. }
+                | Self::OwnRequest {
+                    state: RequestState::Superseded
+                }
+        )
+    }
 }
 
 /// A returned check, ready to be compared.
@@ -696,9 +762,9 @@ pub async fn gather(
 /// `lnd` after it, when the ledger holds it.
 ///
 /// `last_taken_before` answers "genesis" from the recorded hash alone. Whether that is "nothing" is
-/// asked as `held_resolution::held_predecessor` asks it: an issued document below the element that
-/// claims genesis contradicts it. That element is the last superseded document passed over on the
-/// way back, or the asked one when none was.
+/// asked of the ledger (`fiscal_documents::exists_issued_before`): an issued document below the
+/// element that claims genesis contradicts it. That element is the last superseded document passed
+/// over on the way back, or the asked one when none was.
 async fn before(
     conn: &mut SqliteConnection,
     fiscal_number: &str,

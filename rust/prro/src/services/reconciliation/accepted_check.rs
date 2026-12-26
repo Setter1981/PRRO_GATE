@@ -1,181 +1,202 @@
-//! An `Accepted` ruling on a document the offline drain holds is checked with the tax service
-//! BEFORE it is stored (bd `PRRO_GATE-frt`, part 2).
+//! A person's ruling on a held document is checked with the tax service BEFORE it is stored (bd
+//! `PRRO_GATE-frt`, part 2; every ruling — bd `PRRO_GATE-dv7n`). One implementation behind the
+//! command line and the maintenance page (`operator_actions::ActionRunner`).
 //!
-//! The operator types the fiscal number of an `Accepted` ruling; stored unchecked, a wrong number
-//! wedges the register: the drain's replay of the `SENT` document meets `LASTCHK_ID_MISMATCH`
-//! (`KVT2_CONFIRM_STRUCTURAL_DRIFT`), every tick errors, the node stays `GOING_ONLINE` with no
-//! reservation left to rule on. So for the held document of a drain stop — an offline document of
-//! the register's live `DRAINING` session ([`drain_held`]) — the ruling first asks the tax service
-//! the question the drain's replay will ask, compared the way the replay compares
-//! ([`kvt2_confirm::ask_lastchk_about`], one function for both), and [`ask`] answers:
-//! * [`Verdict::Confirmed`] — the tax service holds the typed number as this document: the ruling
-//!   proceeds exactly as before;
-//! * [`Verdict::NotConfirmed`] — it answered and does not confirm it: the ruling is refused, one
-//!   Warning `ACCEPTED_RULING_NOT_CONFIRMED` row ([`record_not_confirmed`]), nothing else;
-//! * [`Verdict::Unavailable`] — it could not be asked (no link, an error answer to the question):
-//!   the ruling is refused as "ask later", nothing written (the drain could not go on without the
-//!   tax service anyway).
+//! `lastChk` is read against the held document ([`tax_answer`]), and [`ask`] answers:
 //!
-//! Every other `Accepted` ruling (an online document, a register that is not draining) is not
-//! asked anything. The caller — `operator_actions::ActionRunner`, the one entrance the command
-//! line and the maintenance page share — asks under the register's write lease and OUTSIDE any
-//! write transaction (invariant #1), before the ruling's own transaction.
+//! | the answer | "accepted" | "not accepted" (all three) |
+//! |---|---|---|
+//! | our document under the typed number | [`Verdict::MayRule`] | — |
+//! | our document | [`Verdict::NotConfirmed`], its number shown | [`Verdict::TaxServiceHoldsIt`] |
+//! | what stands before it | `NotConfirmed` | `MayRule`: the ruling is true |
+//! | behind | `NotConfirmed` | [`Verdict::AnswerBehind`] |
+//! | anything else it names | `NotConfirmed` | `MayRule`, one Warning [`UNPROVEN_EVENT`] row |
+//! | none, one that says nothing, a refusal of the question | [`Verdict::Unavailable`] | `Unavailable` |
 //!
-//! [`kvt2_confirm::ask_lastchk_about`]: crate::services::offline_sync::kvt2_confirm::ask_lastchk_about
+//! An `Accepted` ruling stored unchecked with a wrong number wedges the register: the drain's
+//! replay of the `SENT` document meets `LASTCHK_ID_MISMATCH` (`KVT2_CONFIRM_STRUCTURAL_DRIFT`),
+//! every tick errors, the node stays `GOING_ONLINE` with no reservation left to rule on. A false
+//! "not accepted" takes a document the tax service holds out of the chain. A refused ruling
+//! changes nothing; `NotConfirmed` and `TaxServiceHoldsIt` leave one Warning row, the others none.
+//!
+//! The caller asks under the register's write lease and OUTSIDE any write transaction (invariant
+//! #1), before the ruling's own transaction, which itself checks again that the document is still
+//! held (`delivery_reservation::complete_operator_pending`). A MAC reseed is not a ruling on a
+//! document and is not asked about.
 
 use sqlx::SqlitePool;
 
-use crate::app::BootError;
+use super::held_resolution::held_subject;
+use super::tax_answer::{self, Asked, Reading, Subject};
+use super::tax_answer_rows::read_and_record;
 use crate::db::models::enums::Severity;
 use crate::db::models::ids::DocumentId;
 use crate::db::repositories::audit_log;
-use crate::db::repositories::delivery_reservation::ReservationId;
-use crate::services::offline_sync::kvt2_confirm::{
-    self, Kvt2ConfirmOutcome, Kvt2ConfirmSource, Kvt2ConfirmStructuralReason,
+use crate::db::repositories::delivery_reservation::{
+    OperatorResolution, ReservationId, RESTING_HOLD_FROM_WHERE,
 };
 use crate::services::write_path::types::hex_encode_lower as hex_lower;
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::CheckSignBlob;
 
-/// The Warning row of a ruling the tax service did not confirm (entity: the reservation).
+/// The Warning row of an "accepted" ruling the tax service did not confirm (entity: the
+/// reservation, as for the two below).
 pub const NOT_CONFIRMED_EVENT: &str = "ACCEPTED_RULING_NOT_CONFIRMED";
+/// The Warning row of a "not accepted" ruling on a document the tax service holds.
+pub const TAX_SERVICE_HOLDS_IT_EVENT: &str = "NOT_ACCEPTED_BUT_TAX_SERVICE_HOLDS_IT";
+/// The Warning row of a "not accepted" ruling the answer neither proves nor disproves; the ruling
+/// goes on.
+pub const UNPROVEN_EVENT: &str = "NOT_ACCEPTED_RULING_UNPROVEN";
 
-/// The held document of a drain stop: the reservation's document, an offline document of the
-/// register's live `DRAINING` session.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DrainHeld {
-    pub document_id: DocumentId,
-    pub lnd: i64,
-    pub doc_type: String,
+/// The held document a ruling is about.
+#[derive(Debug, Clone)]
+pub struct HeldDocument {
+    reservation_id: ReservationId,
+    document_id: DocumentId,
+    lnd: i64,
+    doc_type: String,
+    unsigned_xml_sha256: [u8; 32],
+    previous_hash: Option<Vec<u8>>,
 }
 
-/// What the tax service says of the typed number.
+/// What the tax service's answer means for the ruling (module docs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
-    /// It holds the typed number as this document (the replay's `Acked`).
-    Confirmed,
-    /// It answered and does not confirm it; `shown` — its latest document for the register, when
-    /// it named one.
-    NotConfirmed { shown: Option<String> },
-    /// It could not be asked (the replay's `Hold`: no link, an error answer, an unusable one).
-    Unavailable { reason: String },
+    MayRule,
+    /// `shown` — its latest document for the register, when it named one.
+    NotConfirmed {
+        shown: Option<String>,
+    },
+    /// `number` — the number it holds the document under, when it named one.
+    TaxServiceHoldsIt {
+        number: Option<String>,
+    },
+    AnswerBehind {
+        shown: Option<String>,
+    },
+    Unavailable {
+        reason: String,
+    },
 }
 
-/// The reservation's document when it is the held document of a drain stop (an offline
-/// document of the register's live `DRAINING` session); `None` for any other ruling. Reads only.
-pub async fn drain_held(
+/// The document `reservation_id` holds on this register; `None` — it rests in no hold (or has no
+/// content hash to be asked about): there is nothing to ask, the ruling's own transaction judges.
+pub async fn held_document(
     pool: &SqlitePool,
     fiscal_number: &str,
     reservation_id: ReservationId,
-) -> sqlx::Result<Option<DrainHeld>> {
-    // The register's live session of a drain hold: DRAINING, or OPEN after an interrupted drain
-    // (`held_resolution::DRAIN_HOLD_SESSION_STATES`, the one definition).
-    let row: Option<(Vec<u8>, i64, String)> = sqlx::query_as(&format!(
-        "SELECT fd.document_id, fd.lnd, fd.doc_type \
-         FROM delivery_reservation r \
-         JOIN fiscal_documents fd ON fd.document_id = r.document_id \
-         JOIN offline_sessions s ON s.offline_session_id = fd.offline_session_id \
-         WHERE r.reservation_id = ? AND r.fiscal_number = ? AND fd.fiscal_number = ? \
-           AND s.fiscal_number = ? AND s.state IN {}",
-        crate::services::reconciliation::held_resolution::drain_hold_session_states_sql()
-    ))
-    .bind(&reservation_id[..])
-    .bind(fiscal_number)
-    .bind(fiscal_number)
-    .bind(fiscal_number)
-    .fetch_optional(pool)
-    .await?;
-    row.map(|(id, lnd, doc_type)| {
-        let bytes = <[u8; 16]>::try_from(id.as_slice())
-            .map_err(|_| sqlx::Error::Decode("document_id is not 16 bytes".into()))?;
-        Ok(DrainHeld {
-            document_id: DocumentId::from_bytes(bytes),
-            lnd,
-            doc_type,
-        })
-    })
-    .transpose()
+) -> sqlx::Result<Option<HeldDocument>> {
+    #[allow(clippy::type_complexity)]
+    let row: Option<(Vec<u8>, i64, String, Option<Vec<u8>>, Option<Vec<u8>>)> =
+        sqlx::query_as(&format!(
+            "SELECT fd.document_id, fd.lnd, fd.doc_type, fd.unsigned_xml_sha256, fd.previous_hash \
+             {RESTING_HOLD_FROM_WHERE} AND dr.reservation_id = ? AND dr.fiscal_number = ?"
+        ))
+        .bind(&reservation_id[..])
+        .bind(fiscal_number)
+        .fetch_optional(pool)
+        .await?;
+    let Some((document_id, lnd, doc_type, Some(unsigned), previous_hash)) = row else {
+        return Ok(None);
+    };
+    let decode = |what: &str| sqlx::Error::Decode(what.to_string().into());
+    Ok(Some(HeldDocument {
+        reservation_id,
+        document_id: DocumentId::from_bytes(
+            <[u8; 16]>::try_from(document_id.as_slice())
+                .map_err(|_| decode("document_id is not 16 bytes"))?,
+        ),
+        lnd,
+        doc_type,
+        unsigned_xml_sha256: <[u8; 32]>::try_from(unsigned.as_slice())
+            .map_err(|_| decode("unsigned_xml_sha256 is not 32 bytes"))?,
+        previous_hash,
+    }))
 }
 
-/// Ask the tax service whether it holds `typed` as `held` — the drain replay's own question and
-/// comparison ([`kvt2_confirm::ask_lastchk_about`], as `SentReplay`: the state the ruling would
-/// leave the document in). No transport row is allocated for the question (the attempt number the
-/// replay's classification echoes is never read here). No write; the wire call outside any
-/// transaction.
+/// Ask the tax service about `held` and judge `resolution` by its answer (module docs). The wire
+/// call is outside any transaction; the only write is a Warning row.
 pub async fn ask(
     pool: &SqlitePool,
     dps: &dyn DpsChannel,
     fn_sign: &CheckSignBlob,
     fiscal_number: &str,
-    held: &DrainHeld,
-    typed: &str,
-) -> Result<Verdict, BootError> {
-    let (outcome, _) = kvt2_confirm::ask_lastchk_about(
-        pool,
-        dps,
-        fn_sign,
-        fiscal_number,
+    held: &HeldDocument,
+    resolution: &OperatorResolution,
+    actor: Option<&str>,
+) -> sqlx::Result<Verdict> {
+    let typed = match resolution {
+        OperatorResolution::Accepted {
+            fiscal_number: typed,
+        } => Some(typed.as_str()),
+        _ => None,
+    };
+    let subject: Subject = held_subject(
         held.lnd,
-        typed,
-        Kvt2ConfirmSource::SentReplay,
-        Some(0),
-    )
-    .await?;
-    Ok(match outcome {
-        Kvt2ConfirmOutcome::Acked { .. } => Verdict::Confirmed,
-        Kvt2ConfirmOutcome::Hold { reason, .. } => Verdict::Unavailable {
-            reason: format!("{}: {reason:?}", reason.audit_label()),
-        },
-        Kvt2ConfirmOutcome::StructuralDrift {
-            reason: Kvt2ConfirmStructuralReason::LastChkIdMismatch { observed, .. },
-            ..
-        } => Verdict::NotConfirmed {
-            shown: Some(observed),
-        },
-        Kvt2ConfirmOutcome::SupersededHold { dps_tip_id, .. } => Verdict::NotConfirmed {
-            shown: Some(dps_tip_id),
-        },
-        // The answer is behind: one of our own older documents. The typed number is a person's
-        // word, and a late answer does not confirm it.
-        Kvt2ConfirmOutcome::AnswerBehind { dps_tip_id, .. } => Verdict::NotConfirmed {
-            shown: Some(dps_tip_id),
-        },
-        // The tax service named no document (an empty `lastChk`), or any other drift: it does
-        // not confirm the number.
-        Kvt2ConfirmOutcome::SentNotFoundDowngrade { .. }
-        | Kvt2ConfirmOutcome::StructuralDrift { .. } => Verdict::NotConfirmed { shown: None },
-    })
+        typed.map(str::to_string),
+        held.unsigned_xml_sha256,
+        held.previous_hash.clone(),
+    )?;
+    let asked = tax_answer::ask_in_words(dps, fn_sign).await;
+    let reading = read_and_record(pool, fiscal_number, "ruling", &subject, &asked).await?;
+    let (verdict, event) = judge(typed, reading, &asked);
+    if let Some(event) = event {
+        let reservation_hex = hex_lower(&held.reservation_id);
+        let mut payload = serde_json::json!({
+            "fiscal_number": fiscal_number,
+            "reservation_id": reservation_hex,
+            "document_id": hex_lower(held.document_id.as_bytes()),
+            "lnd": held.lnd,
+            "doc_type": held.doc_type,
+            "reading": format!("{reading:?}"),
+            "tax_service_last": asked.shown_id(),
+        });
+        if let Some(typed) = typed {
+            payload["typed_fiscal_number"] = typed.into();
+        }
+        audit_log::append(
+            pool,
+            "delivery_reservation",
+            &reservation_hex,
+            event,
+            Severity::Warning,
+            actor,
+            Some(&payload.to_string()),
+        )
+        .await?;
+    }
+    Ok(verdict)
 }
 
-/// The one Warning row of a ruling the tax service did not confirm.
-pub async fn record_not_confirmed(
-    pool: &SqlitePool,
-    fiscal_number: &str,
-    reservation_id: ReservationId,
-    held: &DrainHeld,
-    typed: &str,
-    shown: Option<&str>,
-    actor: Option<&str>,
-) -> sqlx::Result<()> {
-    let reservation_hex = hex_lower(&reservation_id);
-    let payload = serde_json::json!({
-        "fiscal_number": fiscal_number,
-        "reservation_id": reservation_hex,
-        "document_id": hex_lower(held.document_id.as_bytes()),
-        "lnd": held.lnd,
-        "doc_type": held.doc_type,
-        "typed_fiscal_number": typed,
-        "tax_service_last": shown,
-    });
-    audit_log::append(
-        pool,
-        "delivery_reservation",
-        &reservation_hex,
-        NOT_CONFIRMED_EVENT,
-        Severity::Warning,
-        actor,
-        Some(&payload.to_string()),
-    )
-    .await?;
-    Ok(())
+/// The table of the module docs: the verdict and the row it leaves. `typed` — the number of an
+/// "accepted" ruling, `None` — "not accepted".
+fn judge(
+    typed: Option<&str>,
+    reading: Reading,
+    asked: &Asked,
+) -> (Verdict, Option<&'static str>) {
+    let shown = asked.shown_id().map(str::to_string);
+    if reading.is_no_answer() || matches!(reading, Reading::Refused { .. }) {
+        let reason = asked.reason();
+        return (Verdict::Unavailable { reason }, None);
+    }
+    if let Some(typed) = typed {
+        return if reading == Reading::This && shown.as_deref() == Some(typed) {
+            (Verdict::MayRule, None)
+        } else {
+            (Verdict::NotConfirmed { shown }, Some(NOT_CONFIRMED_EVENT))
+        };
+    }
+    match reading {
+        Reading::This => (
+            Verdict::TaxServiceHoldsIt { number: shown },
+            Some(TAX_SERVICE_HOLDS_IT_EVENT),
+        ),
+        Reading::Predecessor
+        | Reading::Empty {
+            nothing_before: true,
+        } => (Verdict::MayRule, None),
+        behind if behind.is_behind() => (Verdict::AnswerBehind { shown }, None),
+        _ => (Verdict::MayRule, Some(UNPROVEN_EVENT)),
+    }
 }

@@ -35,12 +35,14 @@ use prro::db::repositories::{fiscal_number_config as fn_repo, fiscal_number_conf
 use prro::db::types::DbShiftId;
 use prro::runtime::ingress::seam::FiscalOutcome;
 use prro::services::reconciliation::held_resolution::{
-    self, Decision, HeldOutcome, HeldPredecessor, HeldResolution, KeepReason,
-    HELD_AUTO_RESOLVED_EVENT, HELD_RESEND_BYTES_DIFFER_EVENT, HELD_RESEND_INTENT_EVENT,
-    HELD_RESEND_MAX_WIRE_ATTEMPTS, HELD_RESEND_MIN_GAP_SECS, HELD_RESEND_RESULT_EVENT,
-    HELD_RESOLVER_ACTOR,
+    self, Decision, HeldOutcome, HeldResolution, KeepReason, HELD_AUTO_RESOLVED_EVENT,
+    HELD_RESEND_BYTES_DIFFER_EVENT, HELD_RESEND_INTENT_EVENT, HELD_RESEND_MAX_WIRE_ATTEMPTS,
+    HELD_RESEND_MIN_GAP_SECS, HELD_RESEND_RESULT_EVENT, HELD_RESOLVER_ACTOR,
 };
 use prro::services::reconciliation::last_chk_probe::ProbeOutcome;
+use prro::services::reconciliation::tax_answer::{
+    self, Asked, Before, ChainElement, Ours, Raw, Reading, RequestState, Subject, Why,
+};
 use prro::services::reconciliation::{ReconciliationRuntime, RuntimeView};
 use prro::services::write_path::error_routing::RetryClass;
 use prro::services::write_path::inline;
@@ -3974,8 +3976,8 @@ async fn g2_the_first_document_the_tax_service_holds_is_accepted_without_a_resen
     assert_eq!(payload(&auto[0])["proof"], "last_chk");
 }
 
-/// G3 — a held document WITH a predecessor, and the tax service says it holds nothing: a
-/// contradiction for a person. Kept, nothing sent, in either shape.
+/// G3 — a held document WITH a predecessor, and the tax service says it holds nothing: its answer
+/// is behind. Kept, nothing sent, in either shape.
 #[tokio::test]
 async fn g3_a_document_with_a_predecessor_is_kept_when_the_tax_service_holds_nothing() {
     let (_dir, app) = boot_app().await;
@@ -4206,8 +4208,9 @@ async fn g7_the_first_document_held_in_the_drain_is_sent_again_and_the_drain_goe
     }
 }
 
-/// G8 — a drain hold WITH a predecessor, and the tax service says it holds nothing: kept, and
-/// marked for a person once (`HELD_NEEDS_A_PERSON`).
+/// G8 — a drain hold WITH a predecessor, and the tax service says it holds nothing: kept, and NOT
+/// marked for a person — the answer is behind (`HELD_NEEDS_A_PERSON` is not written; reported as no
+/// answer). The name is from before that rule.
 #[tokio::test]
 async fn g8_a_drain_hold_with_a_predecessor_is_marked_for_a_person() {
     for (shape, nothing) in no_document_answers() {
@@ -4229,20 +4232,220 @@ async fn g8_a_drain_hold_with_a_predecessor_is_marked_for_a_person() {
             HeldOutcome::Kept(KeepReason::NoChecks),
             "{shape}"
         );
+        assert!(r.last_chk_not_asked, "{shape}: nothing was learnt");
         assert_eq!(tax.sends(), sends_before, "{shape}: nothing sent");
         assert_eq!(
             audits(app.db(), held_resolution::HELD_NEEDS_A_PERSON_EVENT)
                 .await
                 .len(),
-            1,
-            "{shape}: marked for a person"
+            0,
+            "{shape}: nobody is called"
         );
     }
 }
 
+/// G11 — a drain hold, and the tax service names an OLDER document of ours than the one before it:
+/// its answer is behind, as in G8 — whether its content can be opened or only its id is ours. The
+/// next answer, the predecessor, sends the document again.
+#[tokio::test]
+async fn g11_a_drain_hold_under_an_answer_behind_waits_and_is_then_sent_again() {
+    for opens in [true, false] {
+        let (_dir, app) = boot_app().await;
+        let tax = TaxService::new();
+        hold_in_the_first_drain(
+            &app,
+            &tax,
+            vec![
+                Send::Accept("SFN-BEGIN"),
+                Send::Accept("SFN-S1"),
+                Send::LostNotTaken,
+            ],
+        )
+        .await;
+        let sends_before = tax.sends();
+        let begin = match opens {
+            true => tax.envelopes()[0].check_sign.clone(),
+            false => vec![0xDE; 64],
+        };
+
+        let_the_window_pass(app.db()).await;
+        tax.script_last(Ok(ack("SFN-BEGIN", begin)));
+        let r = resolve(&app, &tax).await.expect("a hold rests");
+        assert_eq!(
+            r.outcome,
+            HeldOutcome::Kept(KeepReason::AnswerBehind {
+                actual_id: "SFN-BEGIN".into(),
+                reading: Reading::OwnBehind { lnd: 1 },
+            }),
+            "opens: {opens}"
+        );
+        assert!(r.last_chk_not_asked, "opens: {opens}");
+        assert_eq!(tax.sends(), sends_before, "nothing sent");
+        assert!(
+            audits(app.db(), held_resolution::HELD_NEEDS_A_PERSON_EVENT)
+                .await
+                .is_empty(),
+            "nobody is called"
+        );
+
+        // The real tax service's own answer: the predecessor.
+        tax.will(Send::Accept("SFN-S2"));
+        let r = resolve(&app, &tax).await.expect("the hold still rests");
+        assert_eq!(
+            r.outcome,
+            HeldOutcome::Accepted {
+                server_fiscal_no: "SFN-S2".into(),
+                document_state: "SENT".into(),
+            },
+            "opens: {opens}"
+        );
+    }
+}
+
+/// G12 — a drain hold, and the tax service names a document of ours it cannot be explained by (one
+/// ruled "not accepted", one that waits for a person, one never sent): a person's, as a foreign
+/// check is — the row says which; a document that was never owed is its own Critical row, once.
+#[tokio::test]
+async fn g12_another_document_of_ours_is_a_persons_and_named() {
+    for (state, superseded, reading) in [
+        (
+            "REQUIRES_MANUAL_RECONCILIATION",
+            true,
+            Reading::OwnRuledOut { lnd: 1 },
+        ),
+        (
+            "REQUIRES_MANUAL_RECONCILIATION",
+            false,
+            Reading::OwnUndecided { lnd: 1 },
+        ),
+        ("ABORTED", false, Reading::OwnNeverOwed { lnd: 1 }),
+    ] {
+        let (_dir, app) = boot_app().await;
+        let tax = TaxService::new();
+        hold_in_the_first_drain(
+            &app,
+            &tax,
+            vec![
+                Send::Accept("SFN-BEGIN"),
+                Send::Accept("SFN-S1"),
+                Send::LostNotTaken,
+            ],
+        )
+        .await;
+        let sends_before = tax.sends();
+        let begin = tax.envelopes()[0].check_sign.clone();
+        // A ledger as it is after a ruling, or a stop, on an earlier document (set by hand).
+        sqlx::query(
+            "UPDATE fiscal_documents SET state = ?, \
+                    chain_superseded_at = CASE WHEN ? THEN '2026-01-01T00:00:00Z' END \
+             WHERE fiscal_number = ? AND lnd = 1",
+        )
+        .bind(state)
+        .bind(superseded)
+        .bind(FN)
+        .execute(app.db())
+        .await
+        .unwrap();
+
+        let_the_window_pass(app.db()).await;
+        for _ in 0..2 {
+            tax.script_last(Ok(ack("SFN-BEGIN", begin.clone())));
+            let r = resolve(&app, &tax).await.expect("a hold rests");
+            assert_eq!(
+                r.outcome,
+                HeldOutcome::Kept(KeepReason::AnotherOfOurs {
+                    actual_id: "SFN-BEGIN".into(),
+                    reading,
+                })
+            );
+            assert!(!r.last_chk_not_asked, "{reading:?}: an answer");
+        }
+        assert_eq!(tax.sends(), sends_before, "{reading:?}: nothing sent");
+        let marks = audits(app.db(), held_resolution::HELD_NEEDS_A_PERSON_EVENT).await;
+        assert_eq!(marks.len(), 1, "{reading:?}: marked for a person once");
+        let kind = format!("{reading:?}");
+        let kind = kind.split(' ').next().unwrap();
+        assert!(marks[0].1.contains(kind), "{kind}: {}", marks[0].1);
+        let never_owed = audits(app.db(), "TAX_SERVICE_NAMES_NEVER_OWED_DOCUMENT").await;
+        assert_eq!(
+            never_owed.len(),
+            usize::from(state == "ABORTED"),
+            "{reading:?}"
+        );
+    }
+}
+
+/// G13 — the tax service refuses the QUESTION with a definite code: an answer (the interrupted
+/// drain ends on it), the hold stays, nobody is called, one Error row names the code.
+#[tokio::test]
+async fn g13_a_refused_question_is_recorded_once_and_the_hold_stays() {
+    let (_dir, app) = boot_app().await;
+    let tax = TaxService::new();
+    hold_in_the_first_drain(
+        &app,
+        &tax,
+        vec![Send::Accept("SFN-BEGIN"), Send::LostNotTaken],
+    )
+    .await;
+    let_the_window_pass(app.db()).await;
+    for _ in 0..2 {
+        tax.script_last(Err(DpsError::Server {
+            code: -5,
+            message: "ERROR_FN".into(),
+        }));
+        let r = resolve(&app, &tax).await.expect("a hold rests");
+        assert!(
+            matches!(
+                r.outcome,
+                HeldOutcome::Kept(KeepReason::Indeterminate { .. })
+            ),
+            "{:?}",
+            r.outcome
+        );
+        assert!(!r.last_chk_not_asked, "it answered");
+    }
+    let rows = audits(app.db(), "TAX_SERVICE_REFUSED_QUESTION").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(payload(&rows[0])["code"], -5);
+    assert!(
+        audits(app.db(), held_resolution::HELD_NEEDS_A_PERSON_EVENT)
+            .await
+            .is_empty()
+    );
+}
+
+/// G14 — the predecessor's id over a content nothing of ours has: read by the id (the predecessor),
+/// and one Warning row says the two disagree.
+#[tokio::test]
+async fn g14_an_id_and_a_content_that_disagree_are_recorded_once() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    let sends_before = tax.sends();
+    for _ in 0..2 {
+        tax.script_last(Ok(ack("SFN-1", attached_cms(b"<RQ>not ours</RQ>"))));
+        let r = resolve(&app, &tax).await.expect("a hold rests");
+        assert!(
+            matches!(
+                r.outcome,
+                HeldOutcome::Kept(KeepReason::ResendTooSoon { .. })
+            ),
+            "the resend arm: {:?}",
+            r.outcome
+        );
+        assert_hold_untouched(&app, 2, res).await;
+    }
+    assert_eq!(tax.sends(), sends_before, "nothing sent");
+    let rows = audits(app.db(), "TAX_ANSWER_ID_CONTENT_DISAGREE").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(payload(&rows[0])["by_number"], 1);
+}
+
 /// G9 — the operator's «Передати ще раз» asks the same question with the same verdict: the
 /// register's first document, refused by the tax service (a cause since removed), the service
-/// still holding nothing — sent again and accepted; a document with a predecessor — refused.
+/// still holding nothing — sent again and accepted; a document with a predecessor — refused, the
+/// answer is behind.
 #[tokio::test]
 async fn g9_the_operators_resend_follows_the_same_rule() {
     use prro::services::reconciliation::delivery_retry::{retry_delivery, RetryError};
@@ -4293,11 +4496,7 @@ async fn g9_the_operators_resend_follows_the_same_rule() {
         let RetryError::Refused(refused) = refused else {
             panic!("{shape}: {refused}");
         };
-        assert_eq!(
-            refused.code(),
-            "DELIVERY_RETRY_CHAIN_POSITION_UNKNOWN",
-            "{shape}"
-        );
+        assert_eq!(refused.code(), "DELIVERY_RETRY_ANSWER_BEHIND", "{shape}");
         assert!(
             refused.message().contains("no check of this register"),
             "{shape}: {}",
@@ -4330,6 +4529,105 @@ async fn g10_an_id_without_content_is_not_no_document() {
 }
 
 // ─── The pure verdict ───
+
+/// The resolver's verdict on `probe` for a held document of content `h` with `before` before it.
+fn decide(h: &[u8; 32], before: Before, probe: &ProbeOutcome) -> Decision {
+    let subject = Subject::Document {
+        lnd: 2,
+        server_fiscal_no: None,
+        unsigned_xml_sha256: *h,
+        previous_hash: None,
+    };
+    let ours = Ours {
+        before,
+        ..Ours::default()
+    };
+    let raw = Raw::from_probe(probe);
+    let words = match probe {
+        ProbeOutcome::TransportRetry { reason } | ProbeOutcome::DecodeEscalate { reason } => {
+            Some(reason.clone())
+        }
+        ProbeOutcome::Unexpected { dps_error, .. } => Some(dps_error.clone()),
+        _ => None,
+    };
+    held_resolution::decide(
+        tax_answer::read(&raw, &subject, &ours),
+        &Asked { raw, words },
+    )
+}
+
+/// What the resolver does with every reading a check can have beside those of `decide_table`.
+#[test]
+fn decide_by_the_reading() {
+    let asked = Asked::without_words(Raw::Check {
+        id: "ID".into(),
+        content: tax_answer::Content::Unopenable,
+    });
+    let of = |reading| match held_resolution::decide(reading, &asked) {
+        Decision::Accept { .. } => "accept",
+        Decision::Keep(KeepReason::AnswerBehind {
+            actual_id,
+            reading: named,
+        }) => {
+            assert_eq!((actual_id.as_str(), named), ("ID", reading));
+            "behind"
+        }
+        Decision::Keep(KeepReason::AnotherOfOurs {
+            actual_id,
+            reading: named,
+        }) => {
+            assert_eq!((actual_id.as_str(), named), ("ID", reading));
+            "a person's"
+        }
+        Decision::Keep(KeepReason::Indeterminate { .. }) => "no answer",
+        Decision::Keep(KeepReason::Unreadable { .. }) => "unreadable",
+        Decision::Keep(_) => "another",
+    };
+    for (reading, expected) in [
+        (Reading::This, "accept"),
+        (Reading::OwnBehind { lnd: 1 }, "behind"),
+        (
+            Reading::OwnRequest {
+                state: RequestState::Superseded,
+            },
+            "behind",
+        ),
+        (
+            Reading::OwnRequest {
+                state: RequestState::Outstanding,
+            },
+            "a person's",
+        ),
+        (
+            Reading::OwnRequest {
+                state: RequestState::Granted,
+            },
+            "a person's",
+        ),
+        (
+            Reading::OwnRequest {
+                state: RequestState::ConfirmedLate,
+            },
+            "a person's",
+        ),
+        (
+            Reading::OwnLater {
+                lnd: 9,
+                is_our_tip: true,
+            },
+            "a person's",
+        ),
+        (Reading::OwnRuledOut { lnd: 1 }, "a person's"),
+        (Reading::OwnUndecided { lnd: 1 }, "a person's"),
+        (Reading::OwnNeverOwed { lnd: 1 }, "a person's"),
+        (Reading::SaysNothing(Why::Unopenable), "unreadable"),
+        (Reading::SaysNothing(Why::Undecodable), "no answer"),
+        (Reading::Refused { code: Some(-5) }, "no answer"),
+        (Reading::NoAnswer, "no answer"),
+    ] {
+        assert_eq!(of(reading), expected, "{reading:?}");
+    }
+}
 
 #[test]
 fn decide_table() {
@@ -4401,17 +4699,21 @@ fn decide_table() {
             }),
         ),
     ];
+    let predecessor = Before::Element(ChainElement {
+        hash: p,
+        server_fiscal_no: None,
+    });
     for (probe, expected) in rows {
         assert_eq!(
-            held_resolution::decide(&h, &HeldPredecessor::Hash(p.to_vec()), &probe),
+            decide(&h, predecessor.clone(), &probe),
             expected,
             "probe {probe:?}"
         );
     }
     // Genesis (no predecessor): the predecessor's content is foreign.
-    for no_hash in [HeldPredecessor::Nothing, HeldPredecessor::Unknown] {
+    for no_hash in [Before::Nothing, Before::Unknown] {
         assert_eq!(
-            held_resolution::decide(&h, &no_hash, &mismatch("ID-PREV", attached_cms(prev))),
+            decide(&h, no_hash, &mismatch("ID-PREV", attached_cms(prev))),
             Decision::Keep(KeepReason::Foreign {
                 actual_id: "ID-PREV".into()
             })
@@ -4426,11 +4728,11 @@ fn decide_table() {
         },
     ] {
         assert_eq!(
-            held_resolution::decide(&h, &HeldPredecessor::Nothing, &nothing),
+            decide(&h, Before::Nothing, &nothing),
             Decision::Keep(KeepReason::NoChecksBeforeFirst)
         );
         assert_eq!(
-            held_resolution::decide(&h, &HeldPredecessor::Unknown, &nothing),
+            decide(&h, Before::Unknown, &nothing),
             Decision::Keep(KeepReason::NoChecks)
         );
     }

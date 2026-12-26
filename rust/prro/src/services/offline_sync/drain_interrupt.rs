@@ -41,12 +41,12 @@
 //!   offline document rests `SENDING` under an `OPEN` session only after an interrupt) and not
 //!   one boot restored around a lost `node_state` row (NC-03);
 //! * I6 `HOLD_NEEDS_A_PERSON` (review round R1) — the tax service has never answered about THIS
-//!   hold with a verdict for a person: a foreign tip or "no document" about a register with
-//!   history (the resolver's `HELD_NEEDS_A_PERSON` mark), a definite refusal of a resend of its
+//!   hold with a verdict for a person: a foreign tip, or another of ours the ledger does not explain
+//!   (the resolver's `HELD_NEEDS_A_PERSON` mark), a definite refusal of a resend of its
 //!   bytes (the resend's `HELD_RESEND_RESULT` row, verdict `Refused`) —
 //!   `held_resolution::hold_needs_a_person`. Such an answer is final for the hold: the register
 //!   stays stopped for a person. "The attempts are spent" is not such a verdict (nothing was
-//!   refused), nor is an answer that cannot be read (nothing was learnt);
+//!   refused), nor is an answer that cannot be read or is behind (nothing was learnt);
 //! * I5 `MODE` — the node is `GOING_ONLINE`, or `STOP_MODE` WITH such a hold (a stop without one
 //!   has another cause — 50 holds, a sent document the tax service does not know, boot — and is
 //!   not touched).

@@ -39,18 +39,23 @@
 //!   [`RETRIED_CLASSES`]; online — `TransientRetry` only); T4 `RESTORED_HOLD` — not a hold boot
 //!   rebuilt around a lost `node_state` row (NC-03).
 //! * **Step 2 — where the tax service's chain ends**: the automatic resolver's own question and
-//!   classification (`last_chk_probe::probe` + `held_resolution::decide`). Our document already
+//!   reading (`tax_answer` + `held_resolution::decide`). Our document already
 //!   there → nothing is sent, the document is accepted with the tax service's id; its predecessor
-//!   (for the register's first document: no document at all) → step 3; no answer → "ask later",
-//!   nothing written above Info; anything else → refused `CHAIN_POSITION_UNKNOWN`, nothing sent.
+//!   (for the register's first document: no document at all) → step 3; no answer, or one that says
+//!   nothing → "ask later" (a definite code on the question itself is this too, and is on record as
+//!   an Error); an answer that is behind — "no document" of a register with history, an older
+//!   document of ours → `ANSWER_BEHIND`, "ask later"; nothing written above Info for these;
+//!   anything else → refused `CHAIN_POSITION_UNKNOWN`, nothing sent.
 //! * **Step 3 — the re-send** through the EXISTING door, `stage_send::resend_held`, under the
 //!   operator's authority (`ResendAuthority::Operator`): the same stored bytes (checked against the
 //!   first send's envelope hash), no cap of three, the minimum gap kept, no seed check for a drain
 //!   hold (an online document keeps the resolver's). The door
 //!   records the attempt, its intent and result rows, and one CRITICAL
 //!   [`OPERATOR_DELIVERY_RETRY_EVENT`] row with the result.
-//! * **Step 4 — the answer**: an id → accepted with it; "I already hold exactly this" (`-12` naming
-//!   the document's own hash) → `lastChk` and `decide` once more, only our document resolves;
+//! * **Step 4 — the answer** (the resolver's own, `held_resolution::resend_arm`): an id → accepted
+//!   with it; "I already hold exactly this" (`-12` naming the document's own hash), and for an
+//!   online shift open / Z a refusal over the shift's state (`-2` / `-15`) → `lastChk` once more,
+//!   only our document resolves;
 //!   refused again → NOTHING changes (the hold, the node, the shifts; the reservation's evidence
 //!   stays the first attempt's); no answer → the hold stays, "try again later" — the next press
 //!   starts at step 2, which tells whether that attempt reached the tax service.
@@ -84,10 +89,11 @@ use sqlx::{SqliteConnection, SqlitePool};
 
 use super::delivery_resume::{resume_after_ruling, DeliveryResumeOutcome, ResumeError};
 use super::held_resolution::{
-    self, decide, held_predecessor, Decision, KeepReason, AUTO_RESOLVABLE_DOC_TYPES,
-    NC03_RESTORED_EVENT, PROOF_LAST_CHK, PROOF_RESEND_ANSWER, PROOF_RESEND_DUPLICATE_REFUSAL,
+    self, decide, Decision, KeepReason, AUTO_RESOLVABLE_DOC_TYPES, NC03_RESTORED_EVENT,
+    PROOF_LAST_CHK,
 };
-use super::last_chk_probe;
+use super::tax_answer::{self, Reading};
+use super::tax_answer_rows::read_and_record;
 use crate::db::models::enums::Severity;
 use crate::db::models::ids::DocumentId;
 use crate::db::repositories::audit_log;
@@ -95,7 +101,6 @@ use crate::db::repositories::delivery_reservation::{
     ResendAuthority, ReservationId, RESTING_HOLD_FROM_WHERE,
 };
 use crate::services::time_budget::Clock;
-use crate::services::write_path::stage_send::{self, ResendVerdict};
 use crate::services::write_path::types::hex_encode_lower as hex_lower;
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::CheckSignBlob;
@@ -187,8 +192,10 @@ pub enum RetryRefused {
     /// Step 3 — the door refused to send (the stored bytes differ from the first send's, the signed
     /// file is missing, …).
     NotPermitted { why: String },
-    /// Step 2 — the tax service could not be asked.
+    /// Step 2 — the tax service could not be asked, or its answer says nothing.
     TaxServiceUnavailable { reason: String },
+    /// Step 2 — its answer is behind what the ledger proves it has taken before this document.
+    AnswerBehind { shown: String },
     /// Step 3 — the newest attempt may still be in flight: wait.
     TooSoon { wait_secs: i64 },
     /// Step 4 — no answer to the re-send.
@@ -211,6 +218,7 @@ impl RetryRefused {
             Self::RefusedAgain { .. } => "DELIVERY_RETRY_REFUSED_AGAIN",
             Self::NotPermitted { .. } => "DELIVERY_RETRY_NOT_PERMITTED",
             Self::TaxServiceUnavailable { .. } => "DELIVERY_RETRY_TAX_SERVICE_UNAVAILABLE",
+            Self::AnswerBehind { .. } => "DELIVERY_RETRY_ANSWER_BEHIND",
             Self::TooSoon { .. } => "DELIVERY_RETRY_TOO_SOON",
             Self::NoAnswer { .. } => "DELIVERY_RETRY_NO_ANSWER",
             Self::CopyNotShown { .. } => "DELIVERY_RETRY_COPY_NOT_SHOWN",
@@ -257,6 +265,10 @@ impl RetryRefused {
                 "the tax service could not be asked where its chain ends ({reason}) — nothing was \
                  sent; try again later"
             ),
+            Self::AnswerBehind { shown } => format!(
+                "the tax service's answer is behind ({shown}, although it has taken newer documents \
+                 of this register) — nothing was sent; try again later"
+            ),
             Self::TooSoon { wait_secs } => format!(
                 "the previous attempt may still be on its way to the tax service — wait {wait_secs} \
                  s and press again; nothing was sent"
@@ -288,6 +300,7 @@ impl RetryRefused {
             | Self::RefusedAgain { .. }
             | Self::NotPermitted { .. } => 65,
             Self::TaxServiceUnavailable { .. }
+            | Self::AnswerBehind { .. }
             | Self::TooSoon { .. }
             | Self::NoAnswer { .. }
             | Self::CopyNotShown { .. }
@@ -343,7 +356,8 @@ pub struct Retried {
     /// The wire attempt this press made (the first send was 1); `None` — nothing was sent, the
     /// tax service already had the document.
     pub sent: Option<i64>,
-    /// Where the id came from: `last_chk`, `resend_answer`, `resend_duplicate_refusal`.
+    /// Where the id came from: `last_chk`, `resend_answer`, `resend_duplicate_refusal`,
+    /// `resend_shift_state_refusal`.
     pub proof: &'static str,
     /// Part 1's resume after the acceptance (`None`: nothing to resume, e.g. after a lost answer or
     /// for an online document).
@@ -540,13 +554,19 @@ pub async fn retry_delivery(
         Ok(hold) => hold,
         Err(refusal) => return Err(refuse(pool, fiscal_number, actor, refusal).await),
     };
-    let own = hold.unsigned_xml_sha256;
-    let predecessor =
-        held_predecessor(pool, fiscal_number, hold.lnd, hold.previous_hash.clone()).await?;
+    // A hold has no number: the tax service's id is what this action is to find.
+    let subject = held_resolution::held_subject(
+        hold.lnd,
+        None,
+        hold.unsigned_xml_sha256,
+        hold.previous_hash.clone(),
+    )?;
 
     // Step 2 — where the tax service's chain ends: the resolver's own question and verdict.
-    let probe = last_chk_probe::probe(dps, fn_sign, "").await;
-    match decide(&own, &predecessor, &probe) {
+    let asked = tax_answer::ask_in_words(dps, fn_sign).await;
+    let reading =
+        read_and_record(pool, fiscal_number, "retry_delivery", &subject, &asked).await?;
+    match decide(reading, &asked) {
         Decision::Accept { server_fiscal_no } => {
             return accept(
                 pool,
@@ -566,6 +586,17 @@ pub async fn retry_delivery(
                 reason,
             }))
         }
+        // An answer that cannot be read is no answer.
+        Decision::Keep(unreadable @ KeepReason::Unreadable { .. }) => {
+            return Err(RetryError::Refused(RetryRefused::TaxServiceUnavailable {
+                reason: shown(&unreadable),
+            }))
+        }
+        Decision::Keep(behind @ (KeepReason::NoChecks | KeepReason::AnswerBehind { .. })) => {
+            return Err(RetryError::Refused(RetryRefused::AnswerBehind {
+                shown: shown(&behind),
+            }))
+        }
         Decision::Keep(other) => {
             let refusal = RetryRefused::ChainPositionUnknown {
                 shown: shown(&other),
@@ -574,80 +605,52 @@ pub async fn retry_delivery(
         }
     }
 
-    // Step 3 — the re-send, through the door, under the operator's authority.
-    let verdict = stage_send::resend_held(
+    // Steps 3 and 4 — the re-send, through the door, under the operator's authority, and the
+    // answer: the resolver's own resend arm.
+    let resent = held_resolution::resend_arm(
         pool,
         dps,
+        fn_sign,
+        fiscal_number,
         hold.reservation_id,
+        &subject,
         &ResendAuthority::operator(actor),
+        held_resolution::moves_the_shift(hold.online, &hold.doc_type),
     )
     .await?;
-
-    // Step 4 — the answer.
-    match verdict {
-        ResendVerdict::Accepted { server_fiscal_no } => {
+    let refusal = match resent {
+        Ok((server_fiscal_no, proof)) => {
             let sent = Some(wire_attempts(pool, hold.document_id).await?);
-            accept(
+            return accept(
                 pool,
                 fiscal_number,
                 &hold,
                 server_fiscal_no,
-                PROOF_RESEND_ANSWER,
+                proof,
                 sent,
                 actor,
                 clock,
             )
-            .await
+            .await;
         }
-        ResendVerdict::AlreadyHeld => {
-            let sent = Some(wire_attempts(pool, hold.document_id).await?);
-            let again = last_chk_probe::probe(dps, fn_sign, "").await;
-            match decide(&own, &predecessor, &again) {
-                Decision::Accept { server_fiscal_no } => {
-                    accept(
-                        pool,
-                        fiscal_number,
-                        &hold,
-                        server_fiscal_no,
-                        PROOF_RESEND_DUPLICATE_REFUSAL,
-                        sent,
-                        actor,
-                        clock,
-                    )
-                    .await
-                }
-                Decision::Keep(after) => Err(RetryError::Refused(RetryRefused::CopyNotShown {
-                    after: shown(&after),
-                })),
-            }
+        Err(KeepReason::DuplicateNotShown { after }) => RetryRefused::CopyNotShown {
+            after: shown(&after),
+        },
+        Err(KeepReason::ResendRefused { code, detail }) => {
+            RetryRefused::RefusedAgain { code, text: detail }
         }
-        ResendVerdict::Refused { code, detail } => {
-            Err(RetryError::Refused(RetryRefused::RefusedAgain {
-                code,
-                text: detail,
-            }))
-        }
-        ResendVerdict::Unanswered { detail } => {
-            Err(RetryError::Refused(RetryRefused::NoAnswer { detail }))
-        }
-        ResendVerdict::TooSoon { wait_secs } => {
-            Err(RetryError::Refused(RetryRefused::TooSoon { wait_secs }))
-        }
-        ResendVerdict::NotPermitted { why } => Err(refuse(
-            pool,
-            fiscal_number,
-            actor,
-            RetryRefused::NotPermitted { why },
-        )
-        .await),
+        Err(KeepReason::ResendUnanswered { detail }) => RetryRefused::NoAnswer { detail },
+        Err(KeepReason::ResendTooSoon { wait_secs }) => RetryRefused::TooSoon { wait_secs },
+        Err(KeepReason::ResendNotPermitted { why }) => RetryRefused::NotPermitted { why },
         // Not under the operator's authority (no cap); kept total.
-        ResendVerdict::AttemptsSpent { used } => {
-            let refusal = RetryRefused::NotPermitted {
-                why: format!("wire attempts spent: {used}"),
-            };
-            Err(refuse(pool, fiscal_number, actor, refusal).await)
-        }
-    }
+        Err(KeepReason::ResendAttemptsSpent { used }) => RetryRefused::NotPermitted {
+            why: format!("wire attempts spent: {used}"),
+        },
+        Err(other) => RetryRefused::NotPermitted {
+            why: format!("{other:?}"),
+        },
+    };
+    Err(refuse(pool, fiscal_number, actor, refusal).await)
 }
 
 /// The acceptance with the tax service's own id (the resolver's completion, the operator as the
@@ -768,6 +771,28 @@ fn shown(reason: &KeepReason) -> String {
         KeepReason::Foreign { actual_id } => {
             format!("its latest check is {actual_id}, neither this document nor the one before it")
         }
+        KeepReason::AnotherOfOurs { actual_id, reading } => {
+            let what = match reading {
+                Reading::OwnRuledOut { lnd } => {
+                    format!("this register's document {lnd}, ruled \"not accepted\"")
+                }
+                Reading::OwnUndecided { lnd } => {
+                    format!("this register's document {lnd}, which waits for a person")
+                }
+                Reading::OwnNeverOwed { lnd } => {
+                    format!("this register's document {lnd}, which was never sent by the ledger")
+                }
+                Reading::OwnLater { lnd, .. } => format!("this register's later document {lnd}"),
+                _ => "a code request of this register".to_string(),
+            };
+            format!("its latest check is {actual_id}, {what}")
+        }
+        KeepReason::AnswerBehind { actual_id, reading } => match reading {
+            Reading::OwnBehind { lnd } => {
+                format!("its latest check is {actual_id}, this register's older document {lnd}")
+            }
+            _ => format!("its latest check is {actual_id}, an older code request"),
+        },
         KeepReason::Unreadable { actual_id } => {
             format!("its latest check {actual_id} cannot be read")
         }
@@ -836,6 +861,11 @@ mod tests {
             (
                 RetryRefused::TaxServiceUnavailable { reason: "x".into() },
                 "DELIVERY_RETRY_TAX_SERVICE_UNAVAILABLE",
+                75,
+            ),
+            (
+                RetryRefused::AnswerBehind { shown: "x".into() },
+                "DELIVERY_RETRY_ANSWER_BEHIND",
                 75,
             ),
             (
