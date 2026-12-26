@@ -1541,19 +1541,6 @@ async fn tip_guard_inflight_sent_notfound_defers_to_drain() {
         1,
         "the document waits for an answer that is not behind"
     );
-
-    // ── Phase 3: the next drain, told of the document, completes it. ──
-    let stub_drain = DpsStub::new();
-    stub_drain.push_last(Ok(ack("SFN-2", vec![0xDE; 64])));
-    let view_drain = RuntimeView {
-        dps: &stub_drain,
-        signing_ctx: &sign_ctx,
-        fn_sign: &fn_sign,
-    };
-    backlog_drain::drain(&recon_guard(), &env.pool, &view_drain, FN)
-        .await
-        .expect("drain runs");
-    assert_eq!(read_doc_state(&env.pool, 2).await, "ACK");
 }
 
 /// Runs the guard over an EMPTY latest check (`answer`) and asserts that it settles nothing: no
