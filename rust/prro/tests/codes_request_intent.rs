@@ -653,10 +653,11 @@ const NOTHING_UNSETTLED: [(By, usize, bool, usize); 2] =
     [(By::Command, 0, false, 0), (By::Tick, 0, false, 0)];
 
 /// The connection never opened: the request was not sent, so there is no answer to wait for — no
-/// "no answer" row, no mark, and the next sale asks nothing about it. (The service's tick first
-/// tries to open the connection where it has an address to try, and asks nothing when it cannot;
-/// `service_tick` has none, so its half is a link that goes down between the two. The manual command
-/// tries nothing first.)
+/// "no answer" row, no mark, and the next sale asks nothing about it. (Who gets here with the link
+/// down: the maintenance page's button, which asks over the service's channel and tries nothing
+/// first. `prro admin request-offline-codes` opens its own connection before the request and stops
+/// there; the service's tick tries the address first — `service_tick` gives it none — so for these
+/// two the link has to go down in between.)
 #[tokio::test]
 #[ignore = "a code request whose connection never opened is recorded as a lost answer and marks the register: dupmap3 R1"]
 async fn a_request_that_never_left_is_not_a_lost_answer() {
