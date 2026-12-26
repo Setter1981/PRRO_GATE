@@ -739,6 +739,40 @@ async fn a_foreign_check_under_the_typed_number_does_not_confirm_an_accepted_rul
     }
 }
 
+/// The same, and the check under the typed number is a code request of OURS: the row says so, not
+/// that the content is nothing we know.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn our_code_request_under_the_typed_number_is_named_as_one() {
+    use sha2::{Digest, Sha256};
+    const TYPED: &str = "DPS-OUR-REQUEST";
+    const REQUEST: &[u8] = b"<RQ V=\"1\"><C T=\"112\"/></RQ>";
+    let (g, held) = held_for(ACCEPTED, false).await;
+    let pool = g.app.db();
+    // Granted before the register's first document.
+    sqlx::query(
+        "INSERT INTO chain_seed_transitions (fiscal_number, lnd_at_write, new_seed, source) \
+         VALUES (?, 1, ?, 'T112')",
+    )
+    .bind(FN)
+    .bind(&Sha256::digest(REQUEST)[..])
+    .execute(pool)
+    .await
+    .unwrap();
+    g.tax.show_content_as_latest(TYPED, &attached_cms(REQUEST));
+
+    let (exit, said) = rule_by(&g, By::CommandLine, ACCEPTED, TYPED).await;
+    assert_eq!(exit, 65, "{said}");
+    assert!(said.contains("ACCEPTED_NOT_CONFIRMED"), "{said}");
+    assert_eq!(doc_state(pool, held).await, "SENDING");
+
+    let rows = audit_rows(pool, "TAX_ANSWER_ID_CONTENT_DISAGREE").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0].1;
+    assert_eq!(row["reading"], "own_request", "{row}");
+    assert_eq!(row["content_is"], "code_request", "{row}");
+    assert_eq!(row["kind"], "ID_OURS_CONTENT_OTHER", "{row}");
+}
+
 /// What the ledger refuses by itself is refused before the question: a "not accepted" ruling while
 /// an operator's resend is inside its window, and a ruling already carried out pressed again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
