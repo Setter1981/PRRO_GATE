@@ -24,6 +24,8 @@ use crate::op::{
     ReturnShape, RoundedReceipt, WireResponse, WrongRounding, DPS_RECOVERY_TIP,
 };
 use prro::db::models::enums::{DocState, DocType, NodeMode, OfflineSessionState, ShiftState};
+use prro::services::write_path::stage_acquire::shift_guard_admits;
+use prro::services::write_path::types::Channel;
 
 /// U1 D3 — model-local FORK of the offline-origin "issued" set.  Deliberately a
 /// SEPARATE literal from the prod SSOT const
@@ -2577,29 +2579,17 @@ impl RefModel {
         }
         // B10 — the `run_staged` hoist mints the lazy DocType=9 BEGIN for ANY
         // offline doc-type (HOLE-A fix), SHIFT_OPEN included, and it runs
-        // BEFORE the business doc's acquire guards: a SHIFT_OPEN refused for
-        // an already-open shift still leaves the just-minted BEGIN resting
-        // (the op's observable is then the BEGIN mutation alone).  Same
-        // first-principles prediction as the offline sell lane (`apply_sell`):
-        // too few codes for the BEGIN and the doc → the pre-mint pool guard
-        // refuses the WHOLE op (no rows); else the BEGIN mints FIRST (lowest
-        // lnd, code#1, seed advance).
-        // Business acquire guard (runs AFTER the hoist in the impl): SHIFT_OPEN
-        // needs a Closed shift.  A duplicate shift-open still mints the session
-        // BEGIN first (+code, +seed) and THEN refuses SHIFT_ALREADY_OPEN — a
-        // composite (issued BEGIN row + Refused outcome) the pure model defers
-        // to the fault-oracle re-sync (which restores `session_has_begin` from
-        // the adopted ledger).  Directed pin:
-        // `offline_shift_open_refused_after_lazy_begin_mints_begin_row`.
-        if self.shift_state != ShiftState::Closed {
-            if !self.session_has_begin {
-                if self.codes_too_few_for_a_begin() {
-                    // Pre-mint pool guard fires BEFORE the shift guard →
-                    // whole-op 503 refusal, no rows.
-                    return ExpectedOutcome::NoMutation;
-                }
-                return ExpectedOutcome::Fault;
-            }
+        // BEFORE the business doc's acquire guards — but only for a doc its own
+        // shift guard would admit (PRRO_GATE-12fx).  The same rule here, by the
+        // guard's own function: a SHIFT_OPEN over an open shift is refused
+        // `SHIFT_ALREADY_OPEN` with no BEGIN, no code and no seed move.
+        // Directed pin: `offline_shift_open_refused_after_lazy_begin_mints_begin_row`.
+        if !shift_guard_admits(
+            DocType::ShiftOpen,
+            self.shift_state,
+            Channel::Offline,
+            false,
+        ) {
             return ExpectedOutcome::NoMutation;
         }
         // Operator's decision 2 of 2026-12-20 (PRRO_GATE-eww): an offline open of a CLOSED shift
@@ -2757,23 +2747,15 @@ impl RefModel {
             return ExpectedOutcome::NoMutation;
         }
         // B10 — the lazy DocType=9 BEGIN precedes ANY first offline doc of the
-        // session (the `run_staged` hoist), the offline Z included, and it
-        // runs BEFORE the business doc's acquire guards (see
-        // `apply_offline_shift_open`).
-        // Business acquire guard (runs AFTER the hoist in the impl): the
-        // offline Z needs an open(-pending) shift.  The BEGIN-then-refuse
-        // composite defers to the fault-oracle re-sync (see
-        // `apply_offline_shift_open`).
-        if !matches!(
+        // session (the `run_staged` hoist), the offline Z included — but only
+        // where the Z's own shift guard would admit it (see
+        // `apply_offline_shift_open`): refused, it brings no BEGIN.
+        if !shift_guard_admits(
+            DocType::ZReport,
             self.shift_state,
-            ShiftState::Opened | ShiftState::OpenedLocalPendingDrain
+            Channel::Offline,
+            false,
         ) {
-            if !self.session_has_begin {
-                if self.codes_consumed >= self.codes_issued {
-                    return ExpectedOutcome::NoMutation;
-                }
-                return ExpectedOutcome::Fault;
-            }
             return ExpectedOutcome::NoMutation;
         }
         if !self.session_has_begin {

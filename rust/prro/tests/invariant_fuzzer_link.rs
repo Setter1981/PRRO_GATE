@@ -187,12 +187,11 @@ async fn a_flapping_link_over_an_old_z_leaves_the_open_shift_alone() {
     );
 }
 
-/// Pins TODAY's behaviour (PRRO_GATE-12fx): expected to change with its fix.
-///
 /// `harness_link_multi_fn` at 2400 cases: a shift open asked with the link down over a shift
-/// already open is refused, yet the register is offline by then and its session's BEGIN was issued
-/// before the refusal. The register has a document to deliver: a link that comes back and breaks at
-/// that BEGIN's send stops it as any held drain does, and it sells again within [`lane::K`] rounds.
+/// already open is refused, and the register is offline by then. Before the fix of PRRO_GATE-12fx
+/// its session's BEGIN was issued before the refusal and was left in delivery (the name states
+/// that); now nothing is issued for the refused open — no document, nothing to deliver — so a link
+/// that comes back and breaks again and again leaves nothing held, and the register sells at once.
 #[tokio::test]
 async fn a_refused_shift_open_leaves_a_begin_to_deliver() {
     let mut lane = Lane::new(1).await;
@@ -209,10 +208,7 @@ async fn a_refused_shift_open_leaves_a_begin_to_deliver() {
         .into_iter()
         .map(|d| format!("{}:{}", d.doc_type, d.state))
         .collect();
-    assert_eq!(
-        docs,
-        ["SHIFT_OPEN:ACK", "OFFLINE_SESSION_BEGIN:OFFLINE_LOCAL_ACK"]
-    );
+    assert_eq!(docs, ["SHIFT_OPEN:ACK"], "nothing issued for the refusal");
 
     let mut seen = Vec::new();
     for _ in 0..3 {
@@ -220,27 +216,18 @@ async fn a_refused_shift_open_leaves_a_begin_to_deliver() {
         assert!(lane.ticks(4).await);
         seen.push(describe(&lane, &fn_id).await);
     }
-    let mut waited = 0;
-    loop {
-        let a = lane
-            .pos(0, "SELL", &format!("sale-{waited}"), CASH_SALE)
-            .await
-            .expect("no kill");
-        seen.push(format!("{waited} rounds: {} {}", a.status, a.code));
-        if a.done() || waited > lane::K {
-            break;
-        }
-        assert!(lane.ticks(1).await);
-        waited += 1;
-    }
+    let a = lane
+        .pos(0, "SELL", "sale-0", CASH_SALE)
+        .await
+        .expect("no kill");
+    seen.push(format!("the sale: {} {}", a.status, a.code));
     eprintln!("TRACE {}", seen.join("\nTRACE "));
-    assert!(waited <= lane::K, "\nTRACE {}", seen.join("\nTRACE "));
+    assert!(a.done(), "\nTRACE {}", seen.join("\nTRACE "));
     clean(&lane, "selling again").await;
 }
 
-/// Pins TODAY's behaviour (PRRO_GATE-12fx): expected to change with its fix.
-///
-/// The same through the lane: its witness must know the BEGIN a refused shift open left.
+/// The same through the lane, whose witness counts nothing in delivery for a refused shift open
+/// (the name states the behaviour before the fix of PRRO_GATE-12fx): P4 demands the sale at once.
 #[test]
 fn witness_a_refused_shift_open_leaves_something_in_delivery() {
     use lane::{Kind, Op};
