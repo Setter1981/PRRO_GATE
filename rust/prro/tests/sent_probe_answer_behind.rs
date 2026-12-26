@@ -318,6 +318,22 @@ async fn the_questions_row_names_the_older_document_that_came_back() {
     assert!(rationale.contains(&came_back), "the reason: {rationale}");
 }
 
+/// An answer whose body does not decode is named as one in the question's own row, not as any
+/// unexpected answer; the document stays `SENT`.
+#[tokio::test]
+async fn an_answer_that_does_not_decode_is_named_so_in_the_questions_row() {
+    let g = a_sent_document("SELL").await;
+    let pool = g.app.db();
+    g.tax.answer_last_chk_in(0, LastChkReply::Undecodable);
+    tick_online(&g).await;
+    let undecodable = (
+        Some("RETRYABLE_SERVER".to_string()),
+        Some("LAST_CHK_DECODE_ESCALATE".to_string()),
+    );
+    assert_eq!(probes(pool).await, vec![undecodable]);
+    assert_eq!(doc_state(pool, "probed").await, "SENT");
+}
+
 /// A check that opens and is nothing of ours: manual reconciliation, as ever.
 #[tokio::test]
 async fn a_check_that_is_not_ours_still_goes_to_manual_reconciliation() {
