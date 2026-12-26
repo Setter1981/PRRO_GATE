@@ -695,7 +695,9 @@ pub(super) async fn offline_post(
             let now = fiscal_number_config::get(&st.inner.main, &f)
                 .await
                 .map_err(|e| cfg_error_text(&CfgAdminError::Infrastructure(e.to_string())))?
-                .ok_or_else(|| cfg_error_text(&CfgAdminError::FiscalNumberNotInConfig(f.clone())))?;
+                .ok_or_else(|| {
+                    cfg_error_text(&CfgAdminError::FiscalNumberNotInConfig(f.clone()))
+                })?;
             let (min, max) = stored_codes(
                 &s.config.offline.auto_replenish(),
                 min.unwrap_or(now.min_offline_codes),
