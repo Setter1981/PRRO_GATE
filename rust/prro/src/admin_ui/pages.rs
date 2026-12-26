@@ -1405,12 +1405,7 @@ fn login_page(
         .map(|m| format!("<p class=\"err\" role=\"alert\">{}</p>", esc(m)))
         .unwrap_or_default();
     let next = next
-        .map(|n| {
-            format!(
-                "<input type=\"hidden\" name=\"next\" value=\"{}\">",
-                esc(n)
-            )
-        })
+        .map(|n| format!("<input type=\"hidden\" name=\"next\" value=\"{}\">", esc(n)))
         .unwrap_or_default();
     let body = format!(
         "<div class=\"login card\"><h1>Вхід</h1>{msg}\
