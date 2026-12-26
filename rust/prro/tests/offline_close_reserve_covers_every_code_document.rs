@@ -804,7 +804,7 @@ async fn codes_the_tax_service_did_not_issue_do_not_close_a_shift() {
 /// before the Z. CONSTRUCTED: the close reserve keeps two usable codes behind every document of an
 /// open shift, so the two left are taken away by hand here; no path of the product known to do it.
 #[tokio::test]
-#[ignore = "dupmap B3: stage_acquire's gate counts code rows without a dps_code; the Z is minted, finds no code and the shift goes to manual reconciliation"]
+#[ignore = "dupmap B3: stage_acquire's gate counts code rows without a dps_code; the Z is minted, finds no code and is ABORTED, the register left CLOSING_LOCAL_PENDING_DRAIN"]
 async fn the_gate_of_an_offline_z_counts_only_the_codes_the_tax_service_issued() {
     let (app, wp) = boot_offline_opened_shift().await;
     seed_codes(app.db(), 4).await;

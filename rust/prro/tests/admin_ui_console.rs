@@ -646,6 +646,12 @@ async fn an_issued_sale_not_confirmed_yet_is_found_for_a_return_by_its_number() 
     let page = console_page(&s, &cookie, "").await;
     let key = form_field(&page.body, &konsol("prodazh"), "idem");
     submit(&s, &cookie, &csrf, "prodazh", &key, OPENER, "2101", SALE).await;
+    let (state, number) = the_issued_sale(&s).await;
+    assert_eq!(state, "OFFLINE_LOCAL_ACK", "fixture");
+    assert!(
+        found_for_a_return(&s, &cookie, &number).await,
+        "before the drain the same sale is found by the same number"
+    );
     prro::admin::go_online(s.db(), FN, "console test: network back")
         .await
         .expect("GO_ONLINE");
