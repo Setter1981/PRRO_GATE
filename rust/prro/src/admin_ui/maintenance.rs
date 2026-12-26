@@ -700,7 +700,7 @@ async fn render(
     }
 
     // Actions by mode.
-    if actions_on {
+    if let Some(runner) = &st.inner.actions {
         body.push_str("<h2>Дії</h2>");
         let reason_field =
             "<div><label>Причина (піде в журнал)</label><input name=\"reason\" required></div>";
@@ -758,7 +758,7 @@ async fn render(
         }
         if matches!(mode_s.as_str(), "OFFLINE" | "GOING_OFFLINE") {
             any = true;
-            let hold = match offline_hold::shown(pool, fiscal_number, chrono::Utc::now()).await {
+            let hold = match runner.standing_hold(fiscal_number).await {
                 Ok(h) => h,
                 Err(e) => return internal_error("offline hold", &e),
             };

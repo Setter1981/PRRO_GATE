@@ -24,7 +24,7 @@ use chrono::Utc;
 use console_stand::*;
 use prro::admin_w4_z0::{
     add_driver_mapping, add_payment_method, add_tax_group, remove_payment_method, remove_tax_group,
-    update_payment_method, AddTaxGroupArgs,
+    update_payment_method, update_tax_rate, AddTaxGroupArgs,
 };
 use prro::db::models::enums::Protocol;
 use prro::db::models::ids::DriverId;
@@ -582,4 +582,184 @@ async fn the_retry_of_a_sale_with_change_reaches_the_inbox_after_its_form_became
     add_form(&s, 5, "Готівка 2", true).await;
     let make = |idem: &str| sale(idem, 10_000, 1, form(5, 20_000));
     retry_after_the_forms_class_changed(&s, &r, make, 5, false, "CHANGE_EXCEEDS_CASH").await;
+}
+
+/// What the ingress answers a new `cmd`: the status and the refusal's code (`""` — accepted).
+async fn answer(r: &Router, cmd: &Value) -> (u16, String) {
+    let (status, v) = post_raw(r, cmd).await;
+    let code = v["error_code"].as_str().unwrap_or_default().to_string();
+    (status.as_u16(), code)
+}
+
+/// A payment form that takes no sale by card takes no cash advance by card either: a removed form
+/// (5) and a cash one (6). The same leg — the form, the sum, the terminal's slip — in both.
+#[tokio::test]
+async fn a_cash_advance_is_refused_on_a_form_that_refuses_a_sale() {
+    let s = stand_with(false).await;
+    add_form(&s, 5, "Термінал 2", false).await;
+    remove_payment_method(s.db(), s.app.db_secure(), &rest_registers(), FN, 5)
+        .await
+        .expect("the form is removed");
+    add_form(&s, 6, "Готівка 2", true).await;
+    let r = ingress(&s);
+    post_ok(&r, &command("SHIFT_OPEN", "open", totals_only(0, 0))).await;
+    post_ok(&r, &service_in("float", 50_000)).await;
+
+    let mut sales = Vec::new();
+    let mut advances = Vec::new();
+    for index in [5, 6] {
+        let mut leg = form(index, 10_000);
+        leg["acquirer_slip"] = slip(index);
+        let mut advance = cash_advance(&format!("advance-{index}"), 10_000);
+        advance["payload"]["payments"] = json!([leg.clone()]);
+        sales.push(answer(&r, &sale(&format!("sale-{index}"), 10_000, 1, leg)).await);
+        advances.push(answer(&r, &advance).await);
+    }
+    assert_eq!(
+        sales,
+        [
+            (422, "INACTIVE_PAYMENT_METHOD".to_string()),
+            (422, "ACQUIRER_SLIP_ON_CASH".to_string()),
+        ],
+        "fixture: what refuses the sale"
+    );
+    assert_eq!(
+        advances,
+        sales,
+        "the cash advance is answered as the sale; cash advances issued: {}",
+        docs_of(s.db(), "CASH_ADVANCE_EPZ").await
+    );
+    assert_clean(&s).await;
+}
+
+/// A cash advance on the register's own card form (5) is issued under that form's name; what
+/// contradicts itself or is above the largest single payment is refused as in a sale; and the
+/// retry of the issued one is answered with the document after the form was removed.
+#[tokio::test]
+async fn a_cash_advance_is_judged_by_its_payment_form_as_a_sale_is() {
+    let (s, r) = opened(50_000).await;
+    add_form(&s, 5, "Термінал 2", false).await;
+    let by = |idem: &str, leg: Value| {
+        let mut advance = cash_advance(idem, 10_000);
+        advance["payload"]["payments"] = json!([leg]);
+        advance
+    };
+    let leg = |index: u8, kop: u64, slip_of: u8| {
+        let mut leg = form(index, kop);
+        leg["acquirer_slip"] = slip(slip_of);
+        leg
+    };
+
+    let cmd = by("issued", leg(5, 10_000, 5));
+    let first = post_ok(&r, &cmd).await;
+    let payload: String = sqlx::query_scalar(
+        "SELECT payload_json FROM fiscal_documents WHERE doc_type = 'CASH_ADVANCE_EPZ'",
+    )
+    .fetch_one(s.db())
+    .await
+    .unwrap();
+    let payload: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(
+        (&payload["paymentid"], &payload["pay_name"]),
+        (&json!(5), &json!("Термінал 2")),
+        "{payload}"
+    );
+
+    for (idem, leg, code) in [
+        (
+            "other-form",
+            leg(5, 10_000, 2),
+            "ACQUIRER_SLIP_FORM_MISMATCH",
+        ),
+        ("no-form", leg(9, 10_000, 9), "MISSING_PAYMENT_METHOD"),
+        ("too-much", leg(5, 10_000_000_000, 5), "VALUE_OVERFLOW"),
+    ] {
+        answered_with(&s, &r, &by(idem, leg.clone()), 422, code).await;
+        answered_with(&s, &r, &sale(idem, 10_000, 1, leg), 422, code).await;
+    }
+
+    close_shift(&r).await;
+    remove_payment_method(s.db(), s.app.db_secure(), &rest_registers(), FN, 5)
+        .await
+        .expect("the form is removed");
+    answered_as_before(&s, &r, &cmd, &first).await;
+}
+
+/// A shift is opened between the look of a tax rate's change ("is the shift closed?") and its
+/// write: the change is refused, or it waits — the shift's receipts are under one set of rates and
+/// its Z is issued.
+///
+/// The change is stopped between the two from outside: somebody else is writing the secure
+/// database, so its write waits (SQLite's busy timeout, 5 s) while its reads do not.
+#[tokio::test]
+async fn a_tax_rate_does_not_change_under_a_shift_opened_meanwhile() {
+    let s = stand_with(false).await;
+    let r = ingress(&s);
+    let cash = json!({"type": "CASH", "amount_kopecks": 10_000});
+    let opened = tokio::sync::Notify::new();
+
+    let mut writer = s.app.db_secure().acquire().await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let (change, (), ()) = tokio::join!(
+        update_tax_rate(s.db(), s.app.db_secure(), FN, 1, None, Some(7.0), None),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await; // it has looked
+            post_ok(&r, &command("SHIFT_OPEN", "open", totals_only(0, 0))).await;
+            post_ok(&r, &sale("before", 10_000, 1, cash.clone())).await;
+            opened.notify_one();
+        },
+        async {
+            // An opening that waits for the change is not waited for.
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(3), opened.notified()).await;
+            sqlx::query("COMMIT").execute(&mut *writer).await.unwrap();
+        }
+    );
+    post_ok(&r, &sale("after", 10_000, 1, cash.clone())).await;
+    // The X takes the same sums as the Z, and names what is wrong with them.
+    let x = answer(&r, &command("X_REPORT", "x", totals_only(0, 0))).await;
+    let z = answer(&r, &command("Z_REPORT", "z", totals_only(0, 0))).await;
+    assert_eq!(
+        [x, z],
+        [(200, String::new()), (200, String::new())],
+        "the shift's X and Z; the change of the rate: {change:?}; the shift: {}",
+        shift_state(s.db()).await
+    );
+    assert_clean(&s).await;
+}
+
+/// A tax table that did change under an open shift (written past the settings' own door, as an older
+/// version could): the Z names the cause, as the X does, and nothing is issued.
+#[tokio::test]
+async fn the_z_names_a_changed_tax_table_as_the_x_does() {
+    let (s, r) = opened(0).await;
+    let cash = json!({"type": "CASH", "amount_kopecks": 10_000});
+    post_ok(&r, &sale("before", 10_000, 1, cash.clone())).await;
+    sqlx::query("UPDATE tax_groups SET txpr = 7.0 WHERE fn = ? AND tx_num = 1")
+        .bind(FN)
+        .execute(s.app.db_secure())
+        .await
+        .unwrap();
+    post_ok(&r, &sale("after", 10_000, 1, cash)).await;
+
+    let sent = s.dps.sent();
+    let x = answer(&r, &command("X_REPORT", "x", totals_only(0, 0))).await;
+    let z = answer(&r, &command("Z_REPORT", "z", totals_only(0, 0))).await;
+    assert_eq!(x, (500, "TAX_CONFIG_DRIFT".to_string()));
+    assert_eq!(z, x);
+    let cause: String = sqlx::query_scalar(
+        "SELECT event_payload_json FROM audit_log WHERE event_type = 'INLINE_Z_AGGREGATE_ERROR'",
+    )
+    .fetch_one(s.db())
+    .await
+    .unwrap();
+    assert!(
+        cause.contains("TAX_CONFIG_DRIFT") && cause.contains("\"cause\""),
+        "{cause}"
+    );
+    assert_eq!((docs_of(s.db(), "Z_REPORT").await, s.dps.sent()), (0, sent));
+    assert_eq!(shift_state(s.db()).await, "OPENED");
 }

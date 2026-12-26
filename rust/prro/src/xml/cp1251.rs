@@ -28,10 +28,28 @@ pub(super) fn encode(s: &str) -> Result<Vec<u8>, XmlBuildError> {
     Ok(out)
 }
 
-/// The first character of `s` that windows-1251 does not have — what [`encode`] refuses —, by the
-/// one table below. `None`: the whole text can be written into a document.
-pub fn first_unmappable(s: &str) -> Option<char> {
-    s.chars().find(|c| encode_char(*c).is_none())
+/// Why a text may not go into a document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TextFault {
+    /// It would break the document's XML.
+    #[error("керівний символ U+{:04X}", u32::from(*.0))]
+    Control(char),
+    /// The document's encoding has no such character ([`encode`] refuses it).
+    #[error("символу {:?} (U+{:04X}) немає в windows-1251", .0, u32::from(*.0))]
+    NotInCp1251(char),
+}
+
+/// May this text go into a document? THE answer for every text that does — the ingress
+/// (`runtime::ingress::convert`) and the setters of the texts kept for later documents: no control
+/// character, every character in windows-1251, by the one table below. `None`: it may. A blank or
+/// a too long text is each field's own matter.
+pub fn text_fault(s: &str) -> Option<TextFault> {
+    if let Some(c) = s.chars().find(|c| c.is_control()) {
+        return Some(TextFault::Control(c));
+    }
+    s.chars()
+        .find(|c| encode_char(*c).is_none())
+        .map(TextFault::NotInCp1251)
 }
 
 /// Decode a cp1251 byte stream (what [`encode`] produced) back to text — the exact inverse of

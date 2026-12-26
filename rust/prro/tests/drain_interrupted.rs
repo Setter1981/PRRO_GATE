@@ -1926,6 +1926,7 @@ async fn an_interrupted_drain_does_not_shorten_the_term_of_an_ordered_offline() 
         Some(offline_hold::BY_CLI),
         &SystemClock,
         3600,
+        None,
     )
     .await
     .expect("GO_OFFLINE for an hour");
@@ -1934,19 +1935,22 @@ async fn an_interrupted_drain_does_not_shorten_the_term_of_an_ordered_offline() 
         .await
         .expect("seed codes");
     issue(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
-    link_back(&g).await;
+    // Under the term the probe moves nothing: the drain begins as after a hold's completion.
+    sqlx::query("UPDATE node_state SET mode = 'GOING_ONLINE' WHERE fiscal_number = ?")
+        .bind(FN)
+        .execute(pool)
+        .await
+        .unwrap();
     g.tax.last_chk_down(true);
     supervisor_drain(&g).await;
     assert_eq!(node_mode(pool).await, "OFFLINE", "fixture: interrupted");
     assert_eq!(session_states(pool).await, vec!["OPEN"], "fixture");
     assert_eq!(audit_rows(pool, INTERRUPTED).await.len(), 1, "fixture");
-    assert!(
-        offline_hold::shown(pool, FN, chrono::Utc::now())
-            .await
-            .unwrap()
-            .is_some(),
-        "fixture: the term still runs"
-    );
+    let toggles = g.app.config().offline.enforcement_toggles();
+    let hold = offline_hold::shown(pool, g.app.offline_holds(), &SystemClock, toggles, FN)
+        .await
+        .unwrap();
+    assert!(hold.is_some(), "fixture: the term still runs");
     clean(pool).await;
 
     // The tax service answers again and the drain is due: only the term keeps the register.
@@ -1964,7 +1968,7 @@ async fn an_interrupted_drain_does_not_shorten_the_term_of_an_ordered_offline() 
     assert_eq!(audit_since(pool, mark).await, vec![], "nothing written");
     assert_eq!(node_mode(pool).await, "OFFLINE");
     let outcome = offline_hold::probe_unless_held(
-        pool,
+        &g.app,
         &offline_hold::Deadlines::default(),
         &SystemClock,
         std::time::Instant::now(),

@@ -827,6 +827,7 @@ pub async fn go_offline(ctx: &FuzzCtx) -> Result<String, String> {
         None,
         ctx.clock(),
         0,
+        None,
     )
     .await
     .map(|o| o.offline_session_id)

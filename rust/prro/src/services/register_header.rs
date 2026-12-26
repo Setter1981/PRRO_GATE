@@ -6,6 +6,7 @@
 use thiserror::Error;
 
 use crate::db::repositories::fiscal_number_config::{self, FnConfig, NewFnConfig};
+use crate::xml::cp1251::{text_fault, TextFault};
 
 /// A requisite of the header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,7 +82,7 @@ impl HeaderValues<'_> {
     }
 
     /// Refuse a header with an empty requisite, or with a character a document cannot hold (the
-    /// check of every text that goes into one, `xml::cp1251`). The first field at fault is named.
+    /// check of every text that goes into one, [`text_fault`]). The first field at fault is named.
     /// The digits of the two numbers are checked by `admin_w4_z0::check_register_header`.
     pub fn check_texts(&self) -> Result<(), HeaderRefusal> {
         if let Some(field) = self.empty_fields().first() {
@@ -92,8 +93,14 @@ impl HeaderValues<'_> {
             (HeaderField::PointName, self.point_name),
             (HeaderField::Address, self.address),
         ] {
-            if let Some(character) = text.and_then(crate::xml::cp1251::first_unmappable) {
-                return Err(HeaderRefusal::Character { field, character });
+            match text.and_then(text_fault) {
+                None => {}
+                Some(TextFault::NotInCp1251(character)) => {
+                    return Err(HeaderRefusal::Character { field, character })
+                }
+                Some(TextFault::Control(character)) => {
+                    return Err(HeaderRefusal::Control { field, character })
+                }
             }
         }
         Ok(())
@@ -111,6 +118,11 @@ pub enum HeaderRefusal {
         .field.words(), *.character as u32
     )]
     Character { field: HeaderField, character: char },
+    #[error(
+        "HEADER_FIELD_CONTROL_CHARACTER: {} has the control character U+{:04X}",
+        .field.words(), *.character as u32
+    )]
+    Control { field: HeaderField, character: char },
 }
 
 #[cfg(test)]
@@ -200,6 +212,16 @@ mod tests {
         let mut h = whole();
         h.address = text;
         assert_eq!(h.check_texts(), refused(HeaderField::Address));
+        h.address = Some("м. Умовне\u{7}");
+        let control = HeaderRefusal::Control {
+            field: HeaderField::Address,
+            character: '\u{7}',
+        };
+        assert_eq!(h.check_texts(), Err(control));
+        assert_eq!(
+            control.to_string(),
+            "HEADER_FIELD_CONTROL_CHARACTER: the point's address has the control character U+0007"
+        );
     }
 
     #[test]

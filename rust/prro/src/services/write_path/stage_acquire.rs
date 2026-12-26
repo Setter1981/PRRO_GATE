@@ -119,14 +119,14 @@ pub async fn run_with(
     // The same one read gives the register's tax letters (every group, deactivated ones
     // included) for the document's header snapshot (migration 056): a document's rates and
     // letters are of one moment, and nothing of the secure database is read inside the write
-    // transaction.
-    let (tax_snapshot, tax_letters) =
-        crate::runtime::tax_snapshot::load_for_fn_driver_with_letters(
-            pool_secure,
-            &peeked_fn_id,
-            driver_id,
-        )
-        .await?;
+    // transaction. A tax group no document can carry fails here only a document that uses it.
+    let (tax_snapshot, tax_letters) = crate::runtime::tax_snapshot::load_for_document(
+        pool_secure,
+        &peeked_fn_id,
+        driver_id,
+        &command.payload_json,
+    )
+    .await?;
 
     // W4-Z2a piece 15 (review round 2 M2 close) — Resume snapshot
     // reload hoist.  If a pending fiscal_documents row exists for
@@ -921,14 +921,7 @@ pub async fn run_with(
                     )
                     .await;
                 }
-                let unconsumed: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM offline_codes \
-                     WHERE fiscal_number = ? AND consumed_at IS NULL",
-                )
-                .bind(&fn_id)
-                .fetch_one(&mut **tx)
-                .await?;
-                if unconsumed == 0 {
+                if offline_sessions::usable_codes(&mut **tx, &fn_id).await? == 0 {
                     return reject(
                         tx,
                         try_again_key,

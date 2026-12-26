@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use prro::services::offline_sync::auto_entry::{DpsReachability, TcpReachability};
 use prro::transports::dps::dto::{CheckEnvelope, DpsCheckType};
+use prro::transports::dps::error::CodeRequestFailure;
 use prro::transports::dps::{DpsChannel, DpsError, GrpcDpsChannel, RawSendReplyKind};
 use prro_domain::delivery::NoResponseCause;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -154,6 +155,35 @@ async fn a_connection_that_dies_after_the_request_was_written_stays_ambiguous() 
         cause_of(observation.evidence().kind()),
         NoResponseCause::CallFailedWithoutTrustedDpsEnvelope,
         "bytes may have reached the server: never classified as not sent"
+    );
+}
+
+/// The request for offline codes tells the same two apart, by its error alone.
+#[tokio::test]
+async fn a_code_request_tells_never_left_from_no_answer_too() {
+    let closed = closed_port().await;
+    let (relay, _) = accept_and_close_relay().await;
+    let (server, saw_request) = close_after_the_request_arrived().await;
+    let ask = |url: String| async move {
+        GrpcDpsChannel::connect_lazy(&url, Duration::from_secs(5))
+            .unwrap()
+            .ask_offline_codes(envelope())
+            .await
+            .expect_err("nobody answers")
+    };
+
+    for unopened in [format!("http://{closed}"), format!("https://{relay}")] {
+        let e = ask(unopened).await;
+        assert!(matches!(e, DpsError::NeverLeft(_)), "{e:?}");
+        assert_eq!(e.code_request_failure(), CodeRequestFailure::NeverLeft);
+    }
+
+    let e = ask(format!("http://{server}")).await;
+    assert!(saw_request.load(Ordering::SeqCst));
+    assert_eq!(
+        e.code_request_failure(),
+        CodeRequestFailure::MayHaveBeenTaken,
+        "{e:?}"
     );
 }
 

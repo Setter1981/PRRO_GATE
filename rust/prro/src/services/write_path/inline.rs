@@ -34,7 +34,8 @@ use crate::db::tx::with_immediate;
 use crate::db::types::{DbDocState, DbDocType};
 use crate::runtime::ingress::canonical_builder::build_canonical;
 use crate::runtime::ingress::convert::aggregate_z_payload_for_shift;
-use crate::runtime::ingress::replay::is_terminally_failed;
+use crate::runtime::ingress::handler::convert_error_code;
+use crate::runtime::ingress::replay::{is_terminally_failed, told_of, Failure, Told};
 use crate::runtime::ingress::seam::{FiscalError, FiscalOutcome, OfflineIssue, ServerRefusal};
 use crate::runtime::ingress::z_builder::{
     build_z_canonical, ensure_full_z_surface_ready, z_gate, ZGate,
@@ -215,17 +216,11 @@ fn hex32_to_document_id(s: &str) -> Option<DocumentId> {
 /// Pure ledger-state → `FiscalOutcome`/`FiscalError` projection (no IO).
 ///
 /// Used by the replay-resolve arms (Noop / ResolveReplay / a post-`Sent`
-/// advance failure): the durable ledger row is the truth, mapped per the seam
-/// `document_state` contract —
-///   - `Ack` / `OfflineLocalAck` (terminal SUCCESS) → `FiscalOutcome` (200);
-///   - `Rejected` (terminal FAILURE) → `DpsRejected` (422);
-///   - `RequiresManualReconciliation` — by its standing (`fiscal_documents::is_ruled_out`): nobody
-///     ruled on it → `FiscalOutcome` (202 AWAITS_OPERATOR_RULING; never a refusal, the request
-///     stays open for the ruling), ruled out → `DpsRejected` (422);
-///   - `Cancelled` / a malformed `document_id` → `Internal`
-///     (`REPLAY_LEDGER_DRIFT`, 500);
-///   - anything else (in-flight: Prepared/Signed/…/Sent/Kvt1/Kvt2/
-///     ErrorRetryable) → `FiscalOutcome` (202 IN_PROGRESS).
+/// advance failure): the durable ledger row is the truth. What is told about the document is the
+/// ONE table's ([`told_of`]) — a failed one → `Err` (422: `DOC_ABORTED` for one aborted before it
+/// was issued, else `DpsRejected`), any other → `FiscalOutcome`, which the handler reads by the same
+/// table (200, 202 IN_PROGRESS, 202 AWAITS_OPERATOR_RULING). A malformed `document_id` →
+/// `Internal` (`REPLAY_LEDGER_DRIFT`, 500).
 fn terminal_to_outcome(
     o: TerminalOutcome,
     request_id: [u8; 16],
@@ -235,56 +230,29 @@ fn terminal_to_outcome(
         code: codes::REPLAY_LEDGER_DRIFT,
     })?;
     let offline = OfflineIssue::from_ledger(&o);
-    let ruled_out = o.is_ruled_out();
-    match o.state {
-        DocState::Ack | DocState::OfflineLocalAck => Ok(FiscalOutcome {
-            document_id,
-            fiscal_id: o.server_fiscal_no,
-            fiscal_ts: o.first_kvt1_at,
-            document_state: o.state,
-            report_xml: None,
-            offline,
-        }),
-        DocState::Rejected => Err(FiscalError::DpsRejected {
+    match told_of(&o) {
+        // Non-issued terminal: an operation refused before issuance.  The original reason is
+        // not stored on the row.
+        Told::Failed(how @ Failure::Aborted) => Err(FiscalError::OfflineRefused {
             request_id,
-            server_refusal: None,
+            code: how.code(),
         }),
-        DocState::RequiresManualReconciliation if ruled_out => Err(FiscalError::DpsRejected {
-            request_id,
-            server_refusal: None,
-        }),
-        DocState::Cancelled => Err(FiscalError::Internal {
-            request_id,
-            code: codes::REPLAY_LEDGER_DRIFT,
-        }),
-        // Non-issued terminal: an operation refused before issuance.  A re-submit
-        // resolving against this row gets a typed refusal (the original reason is
-        // not stored on the row) — never a false 202-in-flight or 200-success.
-        DocState::Aborted => Err(FiscalError::OfflineRefused {
-            request_id,
-            code: codes::DOC_ABORTED,
-        }),
-        // In-flight states → 202 IN_PROGRESS (deterministic replay/poll).
-        // EXPLICITLY enumerated (review OCF-4): a future DocState variant
-        // must be deliberately classified here — a new TERMINAL state
-        // silently mapping to 202-in-flight would be a fiscal-truth bug.
-        // `RequiresManualReconciliation` here is undecided (ruled out: above).
-        DocState::RequiresManualReconciliation
-        | DocState::Prepared
-        | DocState::Signed
-        | DocState::Encrypted
-        | DocState::Sending
-        | DocState::Sent
-        | DocState::Kvt1
-        | DocState::Kvt2
-        | DocState::ErrorRetryable => Ok(FiscalOutcome {
-            document_id,
-            fiscal_id: o.server_fiscal_no,
-            fiscal_ts: o.first_kvt1_at,
-            document_state: o.state,
-            report_xml: None,
-            offline,
-        }),
+        Told::Failed(Failure::Rejected | Failure::Cancelled | Failure::RuledOut) => {
+            Err(FiscalError::DpsRejected {
+                request_id,
+                server_refusal: None,
+            })
+        }
+        Told::Issued | Told::IssuedOffline | Told::InProgress | Told::AwaitsRuling => {
+            Ok(FiscalOutcome {
+                document_id,
+                fiscal_id: o.server_fiscal_no,
+                fiscal_ts: o.first_kvt1_at,
+                document_state: o.state,
+                report_xml: None,
+                offline,
+            })
+        }
     }
 }
 
@@ -337,7 +305,7 @@ async fn resolve_against_ledger(
 
 /// Is a ledger-resolve `Err` a TERMINAL VERDICT (the ledger POSITIVELY says
 /// the receipt terminally failed) — vs an UNKNOWN-truth drift (no doc row /
-/// DB read error / malformed id / Cancelled-lumped)?  A document waiting for a
+/// DB read error / malformed id)?  A document waiting for a
 /// person's ruling is neither: it resolves to an outcome, not an `Err`.
 ///
 /// Only a terminal verdict may terminalise our inbox lease: `stage_finalize`
@@ -2894,15 +2862,7 @@ async fn close_reserve(
             else {
                 return Ok::<Option<(i64, Option<DocState>)>, anyhow::Error>(None);
             };
-            // free_codes — identical predicate to `acquire_code_tx`'s WHERE and to
-            // the BEGIN seam's own count (kept in lockstep on purpose).
-            let free: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM offline_codes \
-                 WHERE fiscal_number = ? AND consumed_at IS NULL AND dps_code IS NOT NULL",
-            )
-            .bind(&fn_owned)
-            .fetch_one(&mut **tx)
-            .await?;
+            let free = offline_sessions::usable_codes(&mut **tx, &fn_owned).await?;
             let begin_state = session_begin_state_tx(tx, &fn_owned, session_id).await?;
             Ok(Some((free, begin_state)))
         })
@@ -3202,15 +3162,7 @@ async fn ensure_offline_session_begin(
                 return Ok::<BeginProbe, anyhow::Error>(None);
             };
             let st = session_begin_state_tx(tx, &fn_owned, session_id).await?;
-            // A DPS-issued code is available iff a row has `consumed_at IS NULL AND
-            // dps_code IS NOT NULL` (mirrors `acquire_code_tx`'s WHERE).
-            let free_codes: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM offline_codes \
-                 WHERE fiscal_number = ? AND consumed_at IS NULL AND dps_code IS NOT NULL",
-            )
-            .bind(&fn_owned)
-            .fetch_one(&mut **tx)
-            .await?;
+            let free_codes = offline_sessions::usable_codes(&mut **tx, &fn_owned).await?;
             let fenced =
                 crate::services::offline_sync::drain_interrupt::offline_issuance_fenced_tx(
                     tx, &fn_owned,
@@ -3656,16 +3608,21 @@ async fn run_z_dispatch(
     // Aggregate the quiesced shift's receipts into the signer-ready Z body.
     let aggregated = match aggregate_z_payload_for_shift(pool, &fiscal_number, shift_id).await {
         Ok(a) => a,
-        Err(_e) => {
+        // The cause is told, as the X report tells it for the same sums: one mapping. What it says
+        // (which tax group) is kept in the audit row.
+        Err(e) => {
             let fe = FiscalError::Internal {
                 request_id,
-                code: codes::Z_DISPATCH_INTERNAL,
+                code: convert_error_code(&e),
             };
-            return match terminalise_inbox_pre_acquire(
+            let cause = serde_json::Map::from_iter([("cause".to_string(), e.to_string().into())]);
+            return match terminalise_inbox_pre_acquire_with(
                 pool,
                 row,
                 "INLINE_Z_AGGREGATE_ERROR",
                 code_of(&fe),
+                Some(cause),
+                TryAgainKey::Recorded,
             )
             .await?
             {
@@ -3943,11 +3900,17 @@ mod tests {
         assert_eq!(r.document_state, DocState::Sent);
     }
 
-    /// Terminal-failed Rejected → DpsRejected (422).
+    /// Terminal-failed Rejected, and Cancelled → DpsRejected (422), a verdict that closes the
+    /// request; Aborted → its own code (422).
     #[test]
     fn terminal_rejected_is_dps_rejected() {
-        let e = terminal_to_outcome(term(DocState::Rejected, None), RID).unwrap_err();
-        assert!(matches!(e, FiscalError::DpsRejected { .. }));
+        for state in [DocState::Rejected, DocState::Cancelled] {
+            let e = terminal_to_outcome(term(state, None), RID).unwrap_err();
+            assert!(matches!(e, FiscalError::DpsRejected { .. }), "{state:?}");
+            assert!(is_terminal_ledger_verdict(&e), "{state:?}");
+        }
+        let e = terminal_to_outcome(term(DocState::Aborted, None), RID).unwrap_err();
+        assert_eq!(code_of(&e), codes::DOC_ABORTED);
     }
 
     /// RequiresManualReconciliation by its standing: nobody ruled on it → an outcome carrying the

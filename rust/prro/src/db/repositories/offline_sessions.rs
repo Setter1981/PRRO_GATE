@@ -395,10 +395,28 @@ pub async fn seed_code_range_tx(
 
 /// The offline codes a document can take: unused, and issued by the tax service (`dps_code`) —
 /// not the ordinal-only rows `seed-codes` writes (B8-1). ONE definition: the selection that
-/// takes a code ([`acquire_code_tx`]) and the count of what is left to take
-/// (`auto_entry::unused_offline_codes`, asked before the register goes offline) are both
-/// built from it.
-pub(crate) const USABLE_CODE: &str = "consumed_at IS NULL AND dps_code IS NOT NULL";
+/// takes a code ([`acquire_code_tx`]) and the count of what is left to take ([`usable_codes`])
+/// are both built from it.
+const USABLE_CODE: &str = "consumed_at IS NULL AND dps_code IS NOT NULL";
+
+/// How many offline codes the register has that a document can take ([`USABLE_CODE`]) — the ONE
+/// count of free codes: the write path's gates and close reserve, "may it go offline" (the
+/// automatic entry and a person's), the automatic code request, the status with its
+/// `NO_OFFLINE_CODES`, the report to the collector and the doctor all ask it.
+///
+/// Not asked by the adoption (`reconciliation::adopt`), which counts the rows it would DELETE:
+/// every unused one, usable or not.
+pub async fn usable_codes(
+    db: impl sqlx::SqliteExecutor<'_>,
+    fiscal_number: &str,
+) -> sqlx::Result<i64> {
+    sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM offline_codes WHERE fiscal_number = ? AND {USABLE_CODE}"
+    ))
+    .bind(fiscal_number)
+    .fetch_one(db)
+    .await
+}
 
 /// Atomically pick the lowest available `code_lnd` for the FN and
 /// mark it consumed by `document_id`.
@@ -723,8 +741,9 @@ pub struct InsertedSummary {
 /// Rows seeded by [`seed_code_range_tx`] carry `dps_code NULL`.  Both kinds
 /// share the same `offline_codes` table; the partial UNIQUE index ignores
 /// NULL rows (SQLite partial predicate `WHERE dps_code IS NOT NULL`).
-/// [`acquire_code_tx`] consumes codes by `code_lnd ASC` regardless of
-/// whether `dps_code` is set — the pool is kind-agnostic.
+/// [`acquire_code_tx`] takes only rows with a `dps_code` ([`USABLE_CODE`]), by
+/// `code_lnd ASC`: a drill row is passed over, never consumed and never
+/// counted as free ([`usable_codes`]).
 ///
 /// ## Tx-bound discipline (W5 review axis 2)
 ///

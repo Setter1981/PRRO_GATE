@@ -34,7 +34,12 @@ use super::{documents_of, Case};
 pub const P12: &str = "P12 (no terminal refusal for a document the tax service took)";
 
 /// What `runtime/ingress/replay.rs` answers a recorded request that is over for good.
-const FINAL_CODES: [&str; 3] = ["INBOX_REJECTED", "FISCAL_REJECTED", "INBOX_LEDGER_DRIFT"];
+const FINAL_CODES: [&str; 4] = [
+    "INBOX_REJECTED",
+    "FISCAL_REJECTED",
+    "DOC_ABORTED",
+    "INBOX_LEDGER_DRIFT",
+];
 
 /// One answer a request's key was given, and what was wrong around it.
 #[derive(Debug, Clone)]

@@ -8,13 +8,19 @@
 //!
 //! ## Idempotency
 //!
-//! `bootstrap_fn_defaults` is safe to call repeatedly.  All inserts
-//! use SQLite's `INSERT OR IGNORE` form, which silently skips any row
-//! whose primary key already exists.  This means:
+//! `bootstrap_fn_defaults` is safe to call repeatedly: it only CREATES
+//! the rows the FN does not have at all.  A row that is there — changed
+//! by the operator, or removed by them (`is_active = 0`) — is not
+//! touched.  This means:
 //!
 //!   * Re-running `add-operator` for an FN that already has a cashier
-//!     (rotation, additional cashiers) is a no-op for the config
-//!     tables — operator's prior customisations are preserved.
+//!     (rotation, additional cashiers) changes no existing row: the
+//!     operator's customisations are preserved and a default tax group
+//!     or payment form they removed stays removed (W3: until 2026-12-26
+//!     it was switched on again, inside an open shift too).
+//!   * Switching a removed default on again is the explicit command's
+//!     job alone (`prro admin bootstrap-defaults` → [`restore_fn_defaults`],
+//!     with the shift closed, audited by name).
 //!   * If operator pre-customised a tax-group rate via
 //!     `prro admin update-tax-rate` BEFORE registering the first
 //!     cashier, that customisation survives the bootstrap call.
@@ -79,11 +85,11 @@ impl RowFailure {
     }
 }
 
-/// Seed per-FN config defaults if not already present.  Idempotent
-/// (`INSERT OR IGNORE` for all rows).  Called from `add_operator`
-/// admin CLI after the operator row INSERT succeeds.
+/// Seed the per-FN config defaults the FN does not have at all; an
+/// existing row — a removed one included — is not touched.  Idempotent.
+/// Called when a register or a cashier is added.
 ///
-/// Inserts (each is OR IGNORE → no-op if PK exists):
+/// Creates:
 ///   * 11 `tax_groups` rows (А=20%, Б=0%, В=7%, ГА=20+5,
 ///     ГБ=0+5, ДА=20+7.5, ДБ=0+7.5, Е=0, Ж=0, З=0, К=14%)
 ///   * 4 `payment_methods` rows (1=Готівка cash, 2=Картка,
@@ -105,16 +111,88 @@ pub async fn bootstrap_fn_defaults(
     failures.extend(seed_payment_methods(pool_secure, fn_id).await?);
     failures.extend(seed_outgress_profile(pool_secure, fn_id).await?);
     failures.extend(seed_integration_flags(pool_secure, fn_id).await?);
+    all_or_partial(failures)
+}
 
-    if !failures.is_empty() {
-        let first_summary = failures[0].summary();
-        return Err(BootstrapError::PartialFailure {
-            count: failures.len(),
-            first_summary,
-            failures,
-        });
+fn all_or_partial(failures: Vec<RowFailure>) -> Result<(), BootstrapError> {
+    let Some(first) = failures.first() else {
+        return Ok(());
+    };
+    Err(BootstrapError::PartialFailure {
+        count: failures.len(),
+        first_summary: first.summary(),
+        failures,
+    })
+}
+
+/// What [`restore_fn_defaults`] did.
+#[derive(Debug)]
+pub struct Restored {
+    /// The removed default tax groups it switched on again: `(tx_num, letter)`.
+    pub tax_groups: Vec<(i64, String)>,
+    /// The removed default payment forms it switched on again: `(pay_index, name)`.
+    pub payment_forms: Vec<(i64, String)>,
+    /// Whether every default is in force now; a failed row does not stop the others.
+    pub outcome: Result<(), BootstrapError>,
+}
+
+/// Switch on again the default tax groups and payment forms a person removed — with the values
+/// they had, nothing else of the row changes — and create the defaults the FN does not have
+/// ([`bootstrap_fn_defaults`]). The explicit command only (`admin_w4_z0::bootstrap_defaults`,
+/// which holds the shift closed around it and audits every row named here).
+pub async fn restore_fn_defaults(pool_secure: &SqlitePool, fn_id: &str) -> Restored {
+    let mut failures = Vec::new();
+    let mut tax_groups = Vec::new();
+    for (tx_num, letter, ..) in DEFAULT_TAX_GROUPS {
+        let switched_on: Result<Option<String>, sqlx::Error> = sqlx::query_scalar(
+            "UPDATE tax_groups SET is_active = 1 \
+             WHERE fn = ? AND tx_num = ? AND is_active = 0 RETURNING letter",
+        )
+        .bind(fn_id)
+        .bind(*tx_num)
+        .fetch_optional(pool_secure)
+        .await;
+        match switched_on {
+            Ok(row) => tax_groups.extend(row.map(|letter| (*tx_num, letter))),
+            Err(e) => failures.push(RowFailure {
+                table: "tax_groups",
+                identifier: format!("tx_num={tx_num} letter={letter}"),
+                cause: e.to_string(),
+            }),
+        }
     }
-    Ok(())
+    let mut payment_forms = Vec::new();
+    for (pay_index, name, _) in DEFAULT_PAYMENT_METHODS {
+        let switched_on: Result<Option<String>, sqlx::Error> = sqlx::query_scalar(
+            "UPDATE payment_methods SET is_active = 1 \
+             WHERE fn = ? AND pay_index = ? AND is_active = 0 RETURNING name",
+        )
+        .bind(fn_id)
+        .bind(*pay_index)
+        .fetch_optional(pool_secure)
+        .await;
+        match switched_on {
+            Ok(row) => payment_forms.extend(row.map(|name| (*pay_index, name))),
+            Err(e) => failures.push(RowFailure {
+                table: "payment_methods",
+                identifier: format!("pay_index={pay_index} name={name}"),
+                cause: e.to_string(),
+            }),
+        }
+    }
+    let outcome = match bootstrap_fn_defaults(pool_secure, fn_id).await {
+        Err(BootstrapError::PartialFailure { failures: more, .. }) => {
+            failures.extend(more);
+            all_or_partial(failures)
+        }
+        Ok(()) => all_or_partial(failures),
+        Err(e) => Err(e),
+    };
+    Restored {
+        tax_groups,
+        payment_forms,
+        outcome,
+    }
 }
 
 /// WebCheck-derived defaults per `Directorys.cs:346` in the
@@ -138,19 +216,18 @@ async fn seed_tax_groups(
     pool: &SqlitePool,
     fn_id: &str,
 ) -> Result<Vec<RowFailure>, BootstrapError> {
-    // Audit Round-1..3 (2026-05-27): ON CONFLICT DO UPDATE
-    // reactivates soft-deleted defaults; per-row failures are
-    // collected (not aborted, not swallowed); aggregated at
-    // `bootstrap_fn_defaults` for the caller's audit emission.
+    // Only a row that is not there at all is created — a removed one
+    // (`is_active = 0`) is there.  Per-row failures (another active
+    // group has the letter) are collected (not aborted, not swallowed);
+    // aggregated at `bootstrap_fn_defaults` for the caller's audit
+    // emission.
     let mut failures = Vec::new();
     for (tx_num, letter, dtpr, txpr, txal) in DEFAULT_TAX_GROUPS {
         let result = sqlx::query(
             "INSERT INTO tax_groups \
                 (fn, tx_num, letter, dtpr, txpr, txal, txty) \
-             VALUES (?, ?, ?, ?, ?, ?, 0) \
-             ON CONFLICT(fn, tx_num) DO UPDATE \
-               SET is_active = 1 \
-               WHERE tax_groups.is_active = 0",
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, 0 \
+             WHERE NOT EXISTS (SELECT 1 FROM tax_groups WHERE fn = ?1 AND tx_num = ?2)",
         )
         .bind(fn_id)
         .bind(*tx_num)
@@ -200,10 +277,8 @@ async fn seed_payment_methods(
         let result = sqlx::query(
             "INSERT INTO payment_methods \
                 (fn, pay_index, name, iscash) \
-             VALUES (?, ?, ?, ?) \
-             ON CONFLICT(fn, pay_index) DO UPDATE \
-               SET is_active = 1 \
-               WHERE payment_methods.is_active = 0",
+             SELECT ?1, ?2, ?3, ?4 \
+             WHERE NOT EXISTS (SELECT 1 FROM payment_methods WHERE fn = ?1 AND pay_index = ?2)",
         )
         .bind(fn_id)
         .bind(*pay_index)

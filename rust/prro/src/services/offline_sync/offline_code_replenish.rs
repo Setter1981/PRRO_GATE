@@ -26,8 +26,11 @@
 //!    request XML bytes.
 //!    (C-i live proof 2026-07-07: DPS chain tip econtent == our request XML
 //!    verbatim; sha256 confirmed against the cabinet.)
-//! 7. On DPS server reject: NO persist, NO seed advance, typed error surfaced.
-//!    On ambiguous transport error/timeout: NO retry of the request, no codes. The
+//! 7. What a failed call proves is the classification of a document's send
+//!    (`DpsError::code_request_failure`). Refused, or never left (the connection could not be
+//!    opened): one Warning row, NO persist, NO seed advance, nothing to settle, typed error
+//!    surfaced. Anything else — no answer, or one that does not tell — is
+//!    ambiguous: NO retry of the request, no codes. The
 //!    `OFFLINE_CODES_REQUEST_AMBIGUOUS` row records the request's hash and the seed it was
 //!    built on, and the SAME call asks the tax service's latest check (`lastChk`) once —
 //!    [`clear_ambiguity`]'s rule: the request itself → the seed advances to its hash
@@ -99,7 +102,7 @@ use crate::services::reconciliation::tax_answer_rows::{read_and_record, About};
 use crate::services::write_path::stage_sign::SigningContext;
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::{CheckEnvelope, CheckSignBlob, DpsCheckType};
-use crate::transports::dps::error::DpsError;
+use crate::transports::dps::error::{CodeRequestFailure, DpsError};
 use crate::transports::dps::t112;
 use crate::transports::dps::t112::T112Error;
 
@@ -122,7 +125,11 @@ pub const EVENT_CODES_REQUEST_INTENT: &str = "OFFLINE_CODES_REQUEST_INTENT";
 pub const EVENT_CODES_RECEIVED: &str = "OFFLINE_CODES_RECEIVED";
 /// The tax service answered the code request with a refusal: nothing stored, seed unchanged.
 pub const EVENT_CODES_REQUEST_REFUSED: &str = "OFFLINE_CODES_REQUEST_REFUSED";
-/// No answer after the request was sent: whether the tax service processed it is unknown.
+/// The connection to the tax service could not be opened: the request was not sent, nothing stored,
+/// seed unchanged, nothing to settle. The outcome of its intent, like the refusal above.
+pub const EVENT_CODES_REQUEST_NOT_SENT: &str = "OFFLINE_CODES_REQUEST_NOT_SENT";
+/// No answer after the request was sent, or one that does not tell (`-3`, `-4`, an answer that does
+/// not decode): whether the tax service processed it is unknown.
 /// Its payload records `request_sha256` (what the tax service's tip is if it processed the
 /// request), `built_on_seed` (what it is if it did not; `null` = genesis) and `accepted_lnd`
 /// (the newest accepted document then) — what [`outstanding_ambiguity`] reads.
@@ -261,12 +268,15 @@ pub enum ReplenishError {
     /// The request's intent ([`EVENT_CODES_REQUEST_INTENT`]) could not be recorded, so the request
     /// was NOT sent: nothing left, nothing changed.
     IntentNotRecorded(anyhow::Error),
-    /// DPS returned a server-level error (`status < 0`).  NO codes were
+    /// The connection to the tax service could not be opened, so the request was NOT sent: nothing
+    /// left, nothing changed, nothing to settle.
+    NotSent(String),
+    /// DPS definitely refused the request (by its status code).  NO codes were
     /// persisted; seed UNCHANGED.
     DpsServer { code: i32, message: String },
-    /// Ambiguous wire/transport error (timeout, connection refused, etc.).
-    /// NO codes persisted; seed UNCHANGED; NO retry (T=112 is
-    /// non-idempotent server-side — see module docs).
+    /// Ambiguous: the request left and no answer came (timeout, connection reset, etc.), or the
+    /// answer does not tell whether it was taken. NO codes persisted; seed UNCHANGED; NO retry
+    /// (T=112 is non-idempotent server-side — see module docs).
     DpsTransport(String),
     /// bd `PRRO_GATE-knk` — an undrained offline backlog rests, so OUR chain tip is a value DPS
     /// has never accepted and the T=112 is GUARANTEED to earn `-12 ERROR_BAD_HASH_PREV`. Refused
@@ -320,6 +330,11 @@ impl std::fmt::Display for ReplenishError {
                 f,
                 "the code request could not be recorded before sending ({e}), so it was NOT sent: \
                  nothing changed"
+            ),
+            ReplenishError::NotSent(error) => write!(
+                f,
+                "the connection to the tax service could not be opened ({error}), so the code \
+                 request was NOT sent: nothing changed"
             ),
             ReplenishError::DpsServer { code, message } => {
                 write!(f, "DPS server error {code}: {message}")
@@ -603,12 +618,13 @@ pub(crate) async fn a_dead_request_is_a_lost_answer(
     // pass over the register's request rows (the journal is never pruned).
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT event_type, event_payload_json FROM audit_log \
-         WHERE entity_type = 'node_state' AND entity_id = ? AND event_type IN (?, ?, ?, ?, ?) \
+         WHERE entity_type = 'node_state' AND entity_id = ? AND event_type IN (?, ?, ?, ?, ?, ?) \
          ORDER BY audit_id",
     )
     .bind(fiscal_number)
     .bind(EVENT_CODES_REQUEST_INTENT)
     .bind(EVENT_CODES_RECEIVED)
+    .bind(EVENT_CODES_REQUEST_NOT_SENT)
     .bind(EVENT_CODES_REQUEST_REFUSED)
     .bind(EVENT_CODES_REQUEST_AMBIGUOUS)
     .bind(EVENT_CODES_REQUEST_CLEARED)
@@ -1426,33 +1442,53 @@ impl OfflineCodeReplenishService {
         .await
         .map_err(ReplenishError::IntentNotRecorded)?;
 
-        let codes_resp = match dps.ask_offline_codes(envelope).await {
-            Ok(r) => r,
-            Err(DpsError::Server { code, message }) => {
-                // Step 7 (server reject): NO persist, NO seed advance.
-                let recorded = record_unaccepted(
-                    pool,
-                    fiscal_number,
-                    EVENT_CODES_REQUEST_REFUSED,
-                    Severity::Warning,
-                    serde_json::json!({
-                        "fiscal_number": fiscal_number,
-                        "dps_code": code,
-                        "dps_message": message,
-                        "requested_by": requested_by.as_str(),
-                        "request_sha256": hex_of(&request_sha256),
-                        "wanted": size,
-                        "asked": asked,
-                        "dead_codes": dead_codes,
-                    }),
-                )
-                .await;
-                if !recorded {
-                    // No outcome on record: see the storing transaction below.
-                    app.unsettled_codes().set(fiscal_number);
+        let answer = dps.ask_offline_codes(envelope).await;
+
+        // Step 7, the request the tax service surely did not take — it never left, or it was
+        // refused (the classification of a document's send): NO persist, NO seed advance, nothing
+        // to settle.
+        let mut row = serde_json::json!({
+            "fiscal_number": fiscal_number,
+            "requested_by": requested_by.as_str(),
+            "request_sha256": hex_of(&request_sha256),
+            "wanted": size,
+            "asked": asked,
+            "dead_codes": dead_codes,
+        });
+        let not_taken = match &answer {
+            Err(e) => match e.code_request_failure() {
+                CodeRequestFailure::NeverLeft => {
+                    row["error"] = e.to_string().into();
+                    Some((
+                        EVENT_CODES_REQUEST_NOT_SENT,
+                        ReplenishError::NotSent(e.to_string()),
+                    ))
                 }
-                return Err(ReplenishError::DpsServer { code, message });
+                CodeRequestFailure::Refused { code, message } => {
+                    row["dps_code"] = code.into();
+                    row["dps_message"] = message.into();
+                    Some((
+                        EVENT_CODES_REQUEST_REFUSED,
+                        ReplenishError::DpsServer {
+                            code,
+                            message: message.to_string(),
+                        },
+                    ))
+                }
+                CodeRequestFailure::MayHaveBeenTaken => None,
+            },
+            Ok(_) => None,
+        };
+        if let Some((event, error)) = not_taken {
+            if !record_unaccepted(pool, fiscal_number, event, Severity::Warning, row).await {
+                // No outcome on record: see the storing transaction below.
+                app.unsettled_codes().set(fiscal_number);
             }
+            return Err(error);
+        }
+
+        let codes_resp = match answer {
+            Ok(r) => r,
             Err(e) => {
                 // Step 7 (transport error/timeout): ambiguous — we cannot tell
                 // whether DPS processed the request. NO retry, NO persist: a

@@ -566,6 +566,9 @@ pub struct DroppedCodes {
 /// unique `(fiscal_number, dps_code)`) skip the same code for ever. Consumed codes — and the
 /// documents bound to them — stay. New codes come from `request-offline-codes` (the command, the
 /// maintenance page) or the service's automatic request; none is asked for here.
+///
+/// Every unused row, not only the usable ones (`offline_sessions::usable_codes`): the question here
+/// is what rows to remove, not what a document can take, and an ordinal-only row goes with the rest.
 async fn drop_unused_offline_codes_tx(
     tx: &mut crate::db::tx::WriteTxConn<'_>,
     fiscal_number: &str,
@@ -945,6 +948,7 @@ pub(super) async fn observe(
     }
     let our_last_delivered =
         fiscal_documents::last_submitted_server_fiscal_no(&mut *conn, fiscal_number).await?;
+    // The rows the adoption would delete (`drop_unused_offline_codes_tx`), usable or not.
     let unused_codes: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM offline_codes WHERE fiscal_number = ? AND consumed_at IS NULL",
     )

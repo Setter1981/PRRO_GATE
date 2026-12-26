@@ -238,7 +238,7 @@ pub fn may_clear(settings: &Settings, facts: &Facts) -> Option<Why> {
 pub enum Failure {
     /// Refused before the wire because of the register's state; nothing to note.
     Skipped,
-    /// Failed on this side before the wire.
+    /// Failed on this side before the wire, the connection that could not be opened included.
     Local,
     /// The tax service said no.
     Refused,
@@ -259,6 +259,7 @@ pub fn classify(error: &ReplenishError) -> Failure {
         ReplenishError::T112Build(_)
         | ReplenishError::Sign(_)
         | ReplenishError::IntentNotRecorded(_)
+        | ReplenishError::NotSent(_)
         | ReplenishError::NodeStateMissing
         | ReplenishError::Db(_) => Failure::Local,
         // "Your previous hash is not my tip": the request was not processed, but the two
@@ -339,18 +340,6 @@ pub enum Outcome {
 /// lifts a stop when it moves.
 async fn accepted_lnd(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<Option<i64>> {
     offline_code_replenish::newest_accepted_lnd(pool, fiscal_number).await
-}
-
-/// Codes a sale could take: unused AND issued by the tax service — the very condition the
-/// write path consumes a code under.
-async fn free_codes(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<i64> {
-    sqlx::query_scalar(
-        "SELECT COUNT(*) FROM offline_codes \
-         WHERE fiscal_number = ? AND consumed_at IS NULL AND dps_code IS NOT NULL",
-    )
-    .bind(fiscal_number)
-    .fetch_one(pool)
-    .await
 }
 
 /// The latest row of the automation for a register: its event and its payload (`null` when it has
@@ -451,7 +440,7 @@ pub async fn tick_for_register(
     let (Ok(undrained), Ok(fence_active), Ok(free), Ok(dead_codes), Ok(accepted), Ok(latest)) = (
         fiscal_documents::count_undrained_diverging_offline_docs(pool, fiscal_number).await,
         delivery_reservation::fn_fence_active_pool(pool, fiscal_number).await,
-        free_codes(pool, fiscal_number).await,
+        offline_sessions::usable_codes(pool, fiscal_number).await,
         offline_sessions::codes_spent_never_delivered(pool, fiscal_number).await,
         accepted_lnd(pool, fiscal_number).await,
         latest_row(pool, fiscal_number).await,
@@ -594,7 +583,9 @@ pub async fn tick_for_register(
 
     match result {
         Ok(summary) => {
-            let free_now = free_codes(pool, fiscal_number).await.unwrap_or(free);
+            let free_now = offline_sessions::usable_codes(pool, fiscal_number)
+                .await
+                .unwrap_or(free);
             let _ = note(
                 pool,
                 fiscal_number,

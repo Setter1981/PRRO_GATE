@@ -202,7 +202,9 @@ pub async fn ask_whole(channel: &dyn DpsChannel, fn_sign: &CheckSignBlob) -> Ask
 fn words_of(reply: &Result<CheckAck, DpsError>) -> Option<String> {
     match reply {
         Ok(_) | Err(DpsError::NotFound) => None,
-        Err(DpsError::Transport(text) | DpsError::Decode(text)) => Some(text.clone()),
+        Err(DpsError::Transport(text) | DpsError::NeverLeft(text) | DpsError::Decode(text)) => {
+            Some(text.clone())
+        }
         Err(other) => Some(other.to_string()),
     }
 }
@@ -272,7 +274,8 @@ impl Raw {
     fn of_error(err: &DpsError) -> Self {
         match err {
             DpsError::NotFound => Self::Empty,
-            DpsError::Transport(_) => Self::NoAnswer,
+            // `NeverLeft` is a code request's alone; of a question it would say the same.
+            DpsError::Transport(_) | DpsError::NeverLeft(_) => Self::NoAnswer,
             // Our own side, nothing was asked. The gRPC channel's `lastChk` answers neither:
             // `QueryNotSupported` is `query_by_local_identity`'s alone, `Internal` a test double's
             // with nothing scripted.
@@ -1413,6 +1416,7 @@ mod tests {
     fn the_words_of_an_error_are_kept() {
         for (err, words) in [
             (DpsError::Transport("reset".into()), "reset"),
+            (DpsError::NeverLeft("refused".into()), "refused"),
             (DpsError::Decode("bad bytes".into()), "bad bytes"),
             (remote_status(), "the server in front"),
             (indeterminate(), "unknown"),
