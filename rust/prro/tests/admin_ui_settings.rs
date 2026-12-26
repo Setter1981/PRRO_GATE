@@ -24,7 +24,7 @@ fn args(fiscal_number: &str, mode: &str) -> AddFnArgs {
         vat_payer_inn: Some("123456789012".into()),
         org_name: Some("ТОВ Ромашка".into()),
         point_name: Some("Кіоск".into()),
-        org_address: None,
+        org_address: Some("м. Київ".into()),
         no_offline: false,
         national_check: false,
         tsp: false,
@@ -51,7 +51,7 @@ fn register_form<'a>(
         ("vat_payer_inn", "123456789012"),
         ("org_name", "ТОВ Ромашка"),
         ("point_name", "Кіоск"),
-        ("org_address", ""),
+        ("org_address", "м. Київ"),
         ("offline_enabled", "1"),
         ("min_offline_codes", "2"),
         ("max_offline_codes", "40"),
@@ -772,5 +772,5 @@ async fn the_settings_page_lists_its_groups_and_each_link_finds_its_card() {
         .map(|s| &s[..s.find('"').unwrap()])
         .collect();
     assert_eq!(listed, cards, "{toc}");
-    assert_eq!(cards.len(), 8, "{cards:?}");
+    assert_eq!(cards.len(), 10, "{cards:?}");
 }

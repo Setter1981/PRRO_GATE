@@ -196,6 +196,21 @@ pub async fn codes_request_pending_check(
     )
 }
 
+/// The reason of a register whose current header lacks a requisite its receipts and reports must
+/// carry ([`header_incomplete`]). `GET /v1/status/:fn` puts it last: the register works and its
+/// documents print, without the line that is empty.
+pub const HEADER_INCOMPLETE: &str = "HEADER_INCOMPLETE";
+
+/// Whether the register's CURRENT header lacks a requisite — the same predicate that refuses such
+/// a header when a register is added or its header is changed
+/// ([`super::register_header::HeaderValues::empty_fields`]). Documents already issued print under
+/// the header they were issued under, whatever this says. Never a refusal here.
+pub fn header_incomplete(register: &fiscal_number_config::FnConfig) -> bool {
+    !super::register_header::HeaderValues::from(register)
+        .empty_fields()
+        .is_empty()
+}
+
 /// [`attention_with_held`] for a register that may have a request for offline codes waiting
 /// for its check ([`codes_request_pending_check`]): `CODES_REQUEST_PENDING_CHECK`, last. With
 /// nothing waiting the answer is [`attention_with_held`]'s.

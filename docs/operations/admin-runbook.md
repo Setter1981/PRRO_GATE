@@ -413,7 +413,7 @@ time it shows is that moment, NOT the time the document was sent.
 
 **What goes on meanwhile**: the register sells. The Z report is refused until the document is
 confirmed when the document is a receipt (a sale, a return, service cash, a cash advance); the page
-says so for such a document only.
+says so for such a document only. (One exception: an `OFFLINE` register's shift over 24 h, §6d.2.)
 
 **On the return from offline** the same happens to a document the register is delivering: it stays
 where it is, no error is written, and the register goes back to selling offline in the same session (a
@@ -443,7 +443,9 @@ did not find any («ДПС не знайшла документ» — the regist
 manual reconciliation, and the gateway does not ask about it again by itself. For a sale, a return,
 service cash or a cash advance, issued online or offline, the shift's Z report is refused
 (`Z_QUIESCENCE_PENDING`) until the document is confirmed or ruled "not accepted"; the page says so for
-such a document only, and the refusal itself names the document and what to do. Another receipt with a
+such a document only, and the refusal itself names the document and what to do. The refused Z is not
+recorded: once the document is settled, the same request (or one with a new key) is the Z. Another
+receipt with a
 tax-service number waiting in manual reconciliation (an offline one whose delivery was refused) holds
 the Z report the same way: the page then says «Документ № … (…) очікує рішення … Зверніться до
 адміністратора.»
@@ -818,9 +820,10 @@ shows the issued document's own numbers (local number, fiscal number or offline 
 - **One document per form.** A form carries its own key; sending it twice (double click, browser
   resubmit) shows the document already issued and issues nothing.
 - **Cash received.** «Отримано готівкою» on the sale form: what the customer handed over when
-  paying in cash. Empty — the cash leg is the total, no change; filled — the leg is that amount
-  and the write path gives the change, shown as «Решта» on the result (and on the document page
-  beside the cash leg). Less than the total is refused by the page. Ignored for a non-cash form.
+  paying in cash. Empty — the cash leg is the sum to pay (the total, rounded as §6d.7 says), no
+  change; filled — the leg is that amount and the write path gives the change, shown as «Решта» on
+  the result (and on the document page beside the cash leg). Less than the sum to pay is refused by
+  the page. Ignored for a non-cash form.
 - **Barcode.** «Штрихкод» on each sale line (optional): sent as typed (trimmed) as the item's
   barcode — the receipt prints it as «ШК …», the document page shows it beside the UKTZED code,
   «Нещодавні товари» lists it. The page checks nothing in it (the write path has no rule for it
@@ -861,6 +864,39 @@ While the register is not serving (`GOING_ONLINE`, `STOP_MODE`, `BLOCKED`, `CRYP
 automatic Z waits and spends no attempt: the first tick after the register is back issues it. A new
 attempt is made only when the last one can no longer produce a Z (no document, or one refused,
 aborted, cancelled or ruled out); a Z that is held or waits for a person's ruling gets none.
+
+**A shift over 24 h in an outage, with a sale not confirmed yet** (operator decision 2026-12-25). As a
+rule the Z waits for every receipt of its shift (`Z_QUIESCENCE_PENDING`). One case does not wait: the
+register is `OFFLINE`, the shift is over 24 h (whatever `enforce_shift_24h` says), and all it waits
+for are receipts issued ONLINE which the tax service answered with a number and has not confirmed.
+They cannot be confirmed until the link is back, and closing the shift in time matters more. The Z —
+automatic, or asked for by the till, the console or 1C — is issued offline, its totals include those
+receipts, the caller gets the ordinary answer, and the journal gets one row:
+
+| Event | Severity | Meaning |
+|-------|----------|---------|
+| `Z_OVER_UNCONFIRMED_DOCUMENT` | Warning | The Z was issued over receipts not confirmed yet: `z_document_id` and per receipt `document_id`, `state`, `lnd`, `server_fiscal_no`. |
+
+Nothing to do: once the link is back the service confirms the receipts by itself. Anything else the
+shift waits for holds the Z as always — a receipt with no answer, one issued offline that is on its
+way, one in manual reconciliation (§3.7) — and so does a shift under 24 h or a register that is not
+`OFFLINE`.
+
+*If the tax service then does not confirm such a receipt* (it goes to manual reconciliation, §3.7), the
+Z stays as it was signed and delivered, with the receipt in it. What a person sees until it is settled:
+the admin page's ledger works the shift's turnover out from the documents, without that receipt, so it
+is lower than the signed Z by its sum. «Перевірити в ДПС ще раз» (§3.7) puts it right: once the
+receipt is confirmed the two agree again.
+
+*The drawer* matters only on a register whose cash is carried between shifts (`carry`, §6d.3). The
+closing drawer is worked out once, when the offline Z has been delivered:
+
+- the receipt was still in the totals then (the usual order): the next shift opens with its cash,
+  whatever becomes of the receipt later;
+- the receipt had already gone to manual reconciliation (a service start during the outage asked about
+  it): the next shift opens WITHOUT its cash, although the money is in the drawer, and the later
+  confirmation does not change an opening already taken. Bring the register's figure to the money by a
+  service deposit of that cash in the new shift.
 
 ### 6d.3 Cash in the drawer across shifts per register
 
@@ -1003,13 +1039,30 @@ times.
 | … `422 FISCAL_REJECTED` | Refused by the tax service, or ruled "not accepted" by a person (`error_message` ends `ruled not accepted`). No receipt stands under the key; the sale, if still wanted, goes under a new key. |
 | … `422 INBOX_REJECTED` | The request is closed and no receipt stands under it: a new key is right. As a rule nothing was ever issued; the one exception is an offline receipt cancelled together with an earlier one ruled "not accepted" — the customer has the paper, and the sale is to be issued again. |
 | … `500 INBOX_LEDGER_DRIFT` | For support. |
-| `404 REQUEST_NOT_FOUND` | The gateway holds no request under this key at this moment: it never arrived, or it was refused before it was accepted (such a refusal records nothing, or frees the key). No receipt was issued under it. `key` in the answer is the key as the gateway read it. |
-| `400 BAD_REQUEST_KEY` | `key` is missing, empty, given twice, or not percent-encoded UTF-8. |
+| `404 REQUEST_NOT_FOUND` | The gateway holds no request under this key at this moment: it never arrived, or it was refused before it was accepted, or refused "try again later" (`503`) with no document made (such a refusal records nothing, or frees the key). No receipt was issued under it. `key` in the answer is the key as the gateway read it. |
+| `400 BAD_REQUEST_KEY` | `key` is missing, empty or nothing but spaces, given twice, or not percent-encoded UTF-8. |
 | `422 IDEMPOTENCY_KEY_RESERVED` | The key starts with `offline-reissue-` (the gateway's own), as on the `POST`. |
 | `403 FN_FORBIDDEN` | Another register's number: each address answers for its own register. |
 | any `500`, any `503`, no answer | Unknown. NOT "no receipt": ask again (`500 INBOX_LEDGER_DRIFT` — support). |
 | `404` without the code `REQUEST_NOT_FOUND` | Unknown: this gateway does not have the route (below). |
 
+**What a refused `POST` means, by its status**, and what to do with the key:
+
+| Status | Meaning | The key |
+|---|---|---|
+| `422` | Refused, nothing issued. Among them `SHIFT_OPEN_MISSING_CASHIER` (a shift open that names no cashier), `SHIFT_CLOSE_BY_OTHER_CASHIER` (a Z by a cashier who neither opened the shift nor is a senior one), `DOC_ABORTED` (the document was made and is over) — they used to read `500`. | Put right what the code names, then a new key. |
+| `503` | Nothing issued: the register is not working, or its state does not allow it now. | **The same key**, later: once the cause is gone the repeat is carried out as a new request, once. This holds for `NODE_GOING_ONLINE`, `NODE_BLOCKED`, `NODE_STOP_MODE`, `NODE_CRYPTO_DEGRADED`, `WRITE_GATE_SIBLING_PENDING`, `Z_QUIESCENCE_PENDING`, `SHIFT_RELEASE_TAX_SERVICE_UNAVAILABLE`, `OFFLINE_LIFECYCLE_NO_SESSION` (an offline register with no offline session), `OFFLINE_LIFECYCLE_POOL_EMPTY` (no offline code left for the shift's document) and the older ones (`DPS_UNREACHABLE`, the offline-code reserve, the time limits). A new key works as well — for a Z too, where this page used to ask for one. |
+| `500` | Unknown: ask here, or repeat under the same key. | The same key. |
+| `400 BAD_REQUEST_KEY` | `idempotency_key` is empty or nothing but spaces: such a key belongs to every request that forgot to fill it. Nothing is recorded. | Fill it. A key with other characters in it is taken as it is, never trimmed. |
+
+- **A `503` decided after the document was made** (the register stopped between the signature and
+  the send, or the send never left and offline is not possible) closes the request: the repeat is
+  answered `422 INBOX_REJECTED` — nothing was issued, and a new key is right. A caller that repeats a
+  `503` under its key and takes a new one on that `422` is right in every case.
+- **A freed request still leaves its trace.** Its `ingress_inbox` row is gone; the audit log keeps the
+  refusal's own row (for example `STAGE_ACQUIRE_STOP_MODE_REFUSED`, `INLINE_Z_QUIESCENCE_PENDING`)
+  and an Info row `INGRESS_NEW_ROW_RELEASED` with the register, the document type and the code,
+  both under the same request id; the problem journal counts the refusal by its code as any other.
 - **"Not found" is the CODE `REQUEST_NOT_FOUND`, never the status `404` alone.** A gateway older
   than this route answers the unknown path with `404 Not Found`, `Content-Length: 0`, an empty body
   and no `Content-Type`. Read that as "unknown", never as "no request".
@@ -1024,6 +1077,145 @@ times.
 - The key belongs to the register, whatever the source in the `POST`'s address.
 - The address answers only on this computer and has no password (decision D2): a local program that
   knows a key can read that request's answer — the same program could repeat the `POST`.
+
+### 6d.7 Cash rounding, a text article code and the accepted sources (the ingress contract)
+
+**Cash rounding.** A sale or a return may state `cash_rounding_kopecks` in its payload: signed
+kopecks, above zero — the customer pays more than the goods come to, below — less. The calling
+program computes it; the gateway checks it, signs it and never rounds by itself. Without the field,
+or with 0, a receipt is what it always was, a cash total that is no multiple of 10 kopecks included.
+
+- What is owed is the goods' total plus the rounding: the change, the underpayment, the exact sum of
+  a return, the limit on a cash settlement and the drawer all count it. The goods' total, the
+  declared total, the taxes and the turnover in the Z stay without it.
+- On a receipt paid partly in cash only the cash is rounded: the goods' total less the other
+  payments (100.37 with 50.00 by card — 50.37 rounded to 50.40, 100.40 to pay in all); that part is
+  what the checks below, the signed `SMB` and the note's `goods_kop` are about. A receipt paid by two
+  cash forms is treated likewise: the larger one carries the rounding, the other counts as given.
+- The answer carries `cash_rounding_kopecks` and `to_pay_kopecks`; a sale prints «СУМА» (before
+  rounding), «ЗАОКРУГЛЕННЯ» and «ДО СПЛАТИ»; a rounded return prints «ПРОМІЖНА СУМА» (before
+  rounding), «ЗАОКРУГЛЕННЯ» and «СУМА» — the money handed out, as the return form asks (order No. 13,
+  form ФКЧ-2, row 19); X, Z and the period report show the totals rounded down and up, of sales and
+  of returns, when they are not zero.
+- The cash console is such a calling program; the register's setting below says how it rounds. A
+  non-cash receipt is never rounded, a total the rule would take to zero is left as it is. A cash
+  return of a WHOLE rounded sale is rounded as that sale was, whatever the setting — the customer
+  gets back what was paid; a return of a part, or of a sale that was not rounded, goes by the
+  setting. The result shows «Заокруглення» and «До сплати» (on a return — «Повернуто покупцю»).
+
+**How the cash console rounds, per register.** The National Bank's resolution No. 25 of 15.03.2018
+(as amended by No. 115 of 08.09.2025) has two rules, by the coins the till has:
+
+| `--mode` | When | Rule |
+|----------|------|------|
+| `ten` (the default, also for every existing register) | no coins under 10 kopecks (point 4) | to 10 kopecks: an ending of 1–4 down, 5–9 up |
+| `fifty` | no 10-kopeck coins either (point 4-1, since 01.10.2025) | to 50 kopecks: 1–24 down to 00, 25–49 up to 50, 51–74 down to 50, 75–99 up to 00 |
+| `none` | the till has small coins | the console sends no rounding |
+
+Set it on the register's «Налаштування» page («Заокруглення готівки в касі-консолі») or:
+
+```bash
+prro admin set-cash-rounding --config <cfg> --fn <FN> --mode ten|fifty|none
+```
+
+Stored in the main DB (`cash_rounding_settings`, migration 059; no row = `ten`); runs beside a
+serving gateway and applies from the console's **next receipt**, an open shift or not. It governs
+the console **only**: a cash-register program states the rounding of its own receipts. Going back to
+a program without 059 drops the table — such a program's console does not round.
+
+| Event | Severity | Meaning |
+|-------|----------|---------|
+| `ADMIN_FN_CASH_ROUNDING_SET` | Info | The mode changed (`mode`, `previous`, `previous_set` — `false` when the previous mode was the default); actor `admin_ui` from the page. |
+
+**What the gateway refuses and notes**, whoever computed the rounding.
+
+Refused before anything is minted (422), in this order, after the declared total's check:
+
+| Code | Refused |
+|------|---------|
+| `CASH_ROUNDING_TOO_LARGE` | more than 50 kopecks either way |
+| `CASH_ROUNDING_WITHOUT_CASH` | no cash payment on the receipt |
+| `CASH_ROUNDING_TOTAL_NOT_POSITIVE` | nothing left to pay in cash, before the rounding or after it (a sale's non-cash payments above the goods' total are refused `CHANGE_EXCEEDS_CASH` before this) |
+| `CASH_ROUNDING_NOT_TEN_KOPECKS` | the rounded cash is no multiple of 10 kopecks |
+| `CASH_ROUNDING_NOT_SUPPORTED` | a rounding on a command that is neither a sale nor a return |
+
+Neither of the National Bank's two rules is enforced. A receipt rounded by neither is issued and noted
+once, on its document:
+
+| Event | Severity | Meaning |
+|-------|----------|---------|
+| `CASH_ROUNDING_OFF_TABLE` | Info | The rounding is neither to 10 kopecks nor by the table (`goods_kop`, `rounding`; what the two rules give — `ten_rounding`, `table_rounding`). Not written when the table would take the total to zero. |
+
+**Article code.** `article_code` of a line is a number or text (`"А-12"`, `"007"`), signed and
+printed exactly as given; `101` and `"101"` are the same code. Blank text, more than 64 characters,
+a control character or one that is not in windows-1251 is refused `ARTICLE_CODE_INVALID` (422).
+
+**Accepted sources.** `<source>` of `POST /v1/ingress/<source>` is one of the names listed in the
+configuration, any other answers `404 UNKNOWN_SOURCE`:
+
+```toml
+[ingress]
+sources = ["webcheck", "pos-b"]   # default: ["webcheck"]
+```
+
+The list replaces the default — keep `webcheck` in it if a program uses it. A name is lower-case
+Latin letters, digits, `-` and `_`, at most 32 characters; a bad name or an empty list stops the
+gateway at start with the reason. Every source sends the same payload and gets the same answers. The
+name is a **label that is not stored**: neither the inbox nor the document says which source a
+request came through, and a register's idempotency keys are shared by all of them.
+
+### 6d.8 What the printed reports and the header show
+
+**The header** of every document and report: the business's name, the point's name, the address,
+then ONE tax number — «ПН» and the VAT number when the register has one, otherwise «ІД» and the tax
+number. An empty line is left out, and printing is never refused for it: the register's status says
+`HEADER_INCOMPLETE` instead (`attention` of `GET /v1/status/:fn`, the same sentence on the admin
+pages and in the diagnostics report) while the business's name, the point's name, the address or
+both tax numbers are missing. The header is given when the register is added (`prro admin add-fn`,
+«Нова каса» — filled from the tax service's directory or by hand). A register is not added without
+the business's name, the point's name and the address.
+
+**Changing the header.** On the register's «Налаштування» page («Шапка чека») or:
+
+```bash
+prro admin set-header --config <cfg> --fn <FN> [--name "…"] [--point-name "…"] [--address "…"] \
+    [--tax-number <8-12 digits>] [--vat-number <12 digits>]   # --vat-number "" clears it
+```
+
+A value not given keeps the stored one; the header that results must be whole, so a register added
+long ago without a name and an address gets all the missing ones in one command. Runs beside a
+serving gateway, in any node mode, and applies from the **next document**: a document already issued
+keeps the header it was issued under, also in a reprint, so one shift may have receipts under two
+headers. The X report and the period report print today's header — the period report over old Z
+reports too.
+
+The business's name, the point's name and the address change at any time, with a shift open too. The
+**tax number and the VAT number** are in the signed document, so they change only when the
+register's shift is closed (one that waits for its delivery or for a person counts as not closed)
+and no document is being signed, sent or waiting for its delivery. The refusal names the shift's
+state or the document; nothing of the request is written, the names included.
+
+| Refusal (exit 64) | Meaning |
+|-------------------|---------|
+| `HEADER_FIELD_EMPTY` | the named requisite would be empty (`add-fn` too) |
+| `HEADER_FIELD_NOT_CP1251` | the named text has a character windows-1251 does not have (`add-fn` too) |
+| `HEADER_CHANGE_NEEDS_CLOSED_SHIFT` | the tax number or the VAT number cannot change now, and why |
+
+| Event | Severity | Meaning |
+|-------|----------|---------|
+| `ADMIN_FN_HEADER_SET` | Info | The header changed (`name`, `point_name`, `address`, `tax_number`, `vat_number` and the `previous` ones); actor `admin_ui` from the page. The same values again write nothing. |
+
+**Z, X and the period report:**
+
+- «ЧЕКІВ ПРОДАЖУ» — the sale receipts; «ЧЕКІВ ПОВЕРНЕННЯ», inside «ПОВЕРНЕНІ» — the return
+  receipts (the period report has no counts).
+- «НЕ ОБКЛАДАЄТЬСЯ ПДВ», right before «ПОДАТОК», of the sales and of the returns, 0.00 too — the
+  turnover of goods on which no VAT is charged. A group with a zero VAT rate is printed as not
+  subject to VAT, whatever its number and whether or not it carries an excise. The cash rounding is
+  not in the line. It is computed when the report is printed, so a Z issued before the line existed
+  prints it as well.
+- «ПОВЕРНЕНІ» prints on a Z and an X only when there were returns; the period report always says
+  their total — «ЗАГ. СУМА 0.00» when there were none.
 
 ### 6d.9 Reports to the developer: «Очікує підтвердження службою підтримки»
 

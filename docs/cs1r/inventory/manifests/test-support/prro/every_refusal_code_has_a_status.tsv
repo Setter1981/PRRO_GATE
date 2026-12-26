@@ -1,0 +1,2 @@
+test-support	prro	prro::every_refusal_code_has_a_status	every_code_a_command_is_answered_has_a_status_of_its_own	false
+test-support	prro	prro::every_refusal_code_has_a_status	the_six_refusals_that_read_as_unknown_are_refusals	false

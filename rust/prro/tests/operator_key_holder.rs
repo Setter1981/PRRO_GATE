@@ -197,6 +197,12 @@ fn gateway(dir: &Path) -> String {
             "12345678",
             "--fiscal-mode",
             "test",
+            "--org-name",
+            "ТОВ Тест",
+            "--point-name",
+            "Магазин 1",
+            "--org-address",
+            "м. Київ",
         ],
         "",
     );

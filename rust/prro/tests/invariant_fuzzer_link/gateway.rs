@@ -224,6 +224,8 @@ pub struct Answer {
     /// The tax service's number of the document that waits for a person.
     pub server_fiscal_no: Option<String>,
     pub message: String,
+    /// What a success says of the money.
+    pub money: Option<crate::cash_line::Answered>,
 }
 
 impl Answer {
@@ -727,6 +729,7 @@ pub async fn submit(gw: &Gw, fn_id: &str, body: &str) -> Answer {
     match resp.body {
         IngressBody::Success(cr) => Answer {
             status: resp.http_status,
+            money: Some(crate::cash_line::Answered::of(&cr)),
             code: cr.document_state,
             document_id: Some(cr.document_id),
             fiscal_id: cr.fiscal_id,
@@ -740,6 +743,7 @@ pub async fn submit(gw: &Gw, fn_id: &str, body: &str) -> Answer {
             fiscal_id: None,
             server_fiscal_no: er.server_fiscal_no,
             message: er.error_message,
+            money: None,
         },
         IngressBody::XReport(_) => unreachable!("no X-report in this lane"),
     }
@@ -769,8 +773,12 @@ pub async fn ask_about(gw: &Gw, fn_id: &str, idem: &str) -> Answer {
         .expect("the body");
     let body: serde_json::Value = serde_json::from_slice(&body).expect("a JSON answer");
     let text = |field: &str| body[field].as_str().map(str::to_string);
+    // A success alone parses as one: an error's body has no document.
+    let success: Option<prro::runtime::ingress::dto::CanonicalResponse> =
+        serde_json::from_value(body.clone()).ok();
     Answer {
         status,
+        money: success.as_ref().map(crate::cash_line::Answered::of),
         code: text("error_code")
             .or_else(|| text("document_state"))
             .unwrap_or_default(),

@@ -24,9 +24,12 @@ use crate::services::shift::transition;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
+use super::inline_map::{code_of, map_rejection};
+use super::refused_key::{self, TryAgainKey};
 use super::tax_summary::TaxResolutionSnapshot;
 use super::types::{
-    CanonicalFiscalCommand, Channel, RejectionReason, WorkerContext, WorkerProcessResult,
+    hex_encode_lower, CanonicalFiscalCommand, Channel, RejectionReason, UnconfirmedReceipt,
+    WorkerContext, WorkerProcessResult,
 };
 
 /// Public stage-1 entry.  Opens one `with_immediate` envelope and
@@ -48,7 +51,8 @@ use super::types::{
 ///   `resume_detected` appended.
 /// - On `Noop`: NO state mutation; tx commits an empty diff.
 /// - On `Rejected`: ingress_inbox.status=REJECTED + audit row
-///   appended.  NO fiscal_documents row, NO lnd advance.
+///   appended.  NO fiscal_documents row, NO lnd advance.  ([`run_with`]
+///   may free the key of a "try again later" refusal instead.)
 ///
 /// A shift open beside a shift closing in the offline drain is refused
 /// (`SHIFT_CLOSING_IN_FLIGHT`), as always: [`run_with`] with the slice-2 seam closed.
@@ -59,7 +63,17 @@ pub async fn run(
     request_id: [u8; 16],
     command: CanonicalFiscalCommand,
 ) -> anyhow::Result<WorkerProcessResult> {
-    run_with(pool, pool_secure, driver_id, request_id, command, false).await
+    run_with(
+        pool,
+        pool_secure,
+        driver_id,
+        request_id,
+        command,
+        false,
+        TryAgainKey::Recorded,
+        Vec::new(),
+    )
+    .await
 }
 
 /// [`run`] with the answer of the slice-2 seam of the design "a new shift during a long outage"
@@ -68,6 +82,14 @@ pub async fn run(
 /// on a register whose current shift is closing in the offline drain (the DETACHING open,
 /// Step 5′ and the offline arm of Step 8′). `false` in every production build. Temporary: slice
 /// 6 of the design removes the argument with the seam.
+///
+/// `try_again_key`: what a refusal "try again later" does with the request's row
+/// ([`refused_key`]); with `Freed` such a `Rejected` leaves NO inbox row, only audit rows.
+///
+/// `over_unconfirmed`: the receipts the Z gate let this Z through over (`z_builder::z_gate`;
+/// empty for anything else). Written as ONE Warning row [`Z_OVER_UNCONFIRMED_DOCUMENT_EVENT`] in
+/// the transaction that mints the Z: no Z of that kind without the row, no row without the Z.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_with(
     pool: &SqlitePool,
     pool_secure: &SqlitePool,
@@ -75,6 +97,8 @@ pub async fn run_with(
     request_id: [u8; 16],
     command: CanonicalFiscalCommand,
     shift_open_beside_closing: bool,
+    try_again_key: TryAgainKey,
+    over_unconfirmed: Vec<UnconfirmedReceipt>,
 ) -> anyhow::Result<WorkerProcessResult> {
     // W4-Z2a piece 6b.3 — secure-pool hoist.  Load tax_snapshot
     // BEFORE opening the main with_immediate envelope to avoid
@@ -270,6 +294,7 @@ pub async fn run_with(
         let tax_snapshot = tax_snapshot_for_tx.clone();
         let preloaded_resume = preloaded_resume_for_tx.clone();
         let excise_stamps = excise_stamps.clone();
+        let over_unconfirmed = over_unconfirmed.clone();
         Box::pin(async move {
             // [Step 1] Acquire lease — CAS NEW → PROCESSING.
             let inbox = match ingress_inbox::acquire_lease(tx, &request_id).await? {
@@ -314,6 +339,7 @@ pub async fn run_with(
             if command.source_sha256 != inbox.payload_sha256_canonical {
                 return reject(
                     tx,
+                    try_again_key,
                     &request_id,
                     RejectionReason::InvalidPayload {
                         detail: "command_source_hash_mismatch".to_string(),
@@ -327,6 +353,7 @@ pub async fn run_with(
             if command.doc_type.as_str() != inbox.operation_type {
                 return reject(
                     tx,
+                    try_again_key,
                     &request_id,
                     RejectionReason::InvalidPayload {
                         detail: "command_doc_type_mismatch".to_string(),
@@ -365,6 +392,7 @@ pub async fn run_with(
                     // audit-severity gate.
                     return reject(
                         tx,
+                        try_again_key,
                         &request_id,
                         RejectionReason::NodeGoingOnlineDrainInFlight,
                         "node_going_online_drain_in_flight",
@@ -381,6 +409,7 @@ pub async fn run_with(
                 NodeMode::Blocked => {
                     return reject(
                         tx,
+                        try_again_key,
                         &request_id,
                         RejectionReason::NodeBlocked,
                         "node_blocked",
@@ -397,6 +426,7 @@ pub async fn run_with(
                 NodeMode::StopMode => {
                     return reject(
                         tx,
+                        try_again_key,
                         &request_id,
                         RejectionReason::NodeStopMode,
                         "node_stop_mode",
@@ -413,6 +443,7 @@ pub async fn run_with(
                 NodeMode::CryptoDegraded => {
                     return reject(
                         tx,
+                        try_again_key,
                         &request_id,
                         RejectionReason::NodeCryptoDegraded,
                         "node_crypto_degraded",
@@ -435,6 +466,7 @@ pub async fn run_with(
             {
                 return reject(
                     tx,
+                    try_again_key,
                     &request_id,
                     RejectionReason::MissingProfileBinding,
                     "profile_binding_missing",
@@ -454,6 +486,7 @@ pub async fn run_with(
             ) {
                 return reject(
                     tx,
+                    try_again_key,
                     &request_id,
                     reason,
                     "guard_rejected",
@@ -497,6 +530,7 @@ pub async fn run_with(
                                 // node_state mirror — structural breach.
                                 return reject(
                                     tx,
+                                    try_again_key,
                                     &request_id,
                                     RejectionReason::ShiftInvariantViolation,
                                     "shift_invariant_violation",
@@ -514,6 +548,7 @@ pub async fn run_with(
                         // shift_state says open but current_shift_id IS NULL.
                         return reject(
                             tx,
+                            try_again_key,
                             &request_id,
                             RejectionReason::ShiftInvariantViolation,
                             "shift_invariant_violation",
@@ -547,6 +582,7 @@ pub async fn run_with(
                 if node_state.mode != NodeMode::Offline {
                     return reject(
                         tx,
+                        try_again_key,
                         &request_id,
                         RejectionReason::ShiftClosingInFlight,
                         "guard_rejected",
@@ -575,6 +611,7 @@ pub async fn run_with(
                     _ => {
                         return reject(
                             tx,
+                            try_again_key,
                             &request_id,
                             RejectionReason::ShiftInvariantViolation,
                             "shift_invariant_violation",
@@ -587,6 +624,7 @@ pub async fn run_with(
                 if !closing_issued_in_open_session_tx(tx, &fn_id, closing_shift_id).await? {
                     return reject(
                         tx,
+                        try_again_key,
                         &request_id,
                         RejectionReason::ShiftClosingInFlight,
                         "guard_rejected",
@@ -641,6 +679,7 @@ pub async fn run_with(
                     }
                     return reject(
                         tx,
+                        try_again_key,
                         &request_id,
                         RejectionReason::ShiftClosingInFlight,
                         "guard_rejected",
@@ -766,6 +805,7 @@ pub async fn run_with(
             if fd::exists_terminal_by_request_id_tx(tx, &request_id_typed).await? {
                 return reject(
                     tx,
+                    try_again_key,
                     &request_id,
                     RejectionReason::InvalidPayload {
                         detail: "terminal_document_for_request_id".to_string(),
@@ -796,6 +836,7 @@ pub async fn run_with(
             {
                 return reject(
                     tx,
+                    try_again_key,
                     &request_id,
                     RejectionReason::ShiftOpenMissingCashier,
                     "shift_open_missing_cashier",
@@ -827,6 +868,7 @@ pub async fn run_with(
                     {
                         return reject(
                             tx,
+                            try_again_key,
                             &request_id,
                             RejectionReason::ShiftCloseByOtherCashier,
                             "shift_close_by_other_cashier",
@@ -870,6 +912,7 @@ pub async fn run_with(
                 {
                     return reject(
                         tx,
+                        try_again_key,
                         &request_id,
                         RejectionReason::OfflineLifecycleNoActiveSession,
                         "offline_lifecycle_no_active_session",
@@ -888,6 +931,7 @@ pub async fn run_with(
                 if unconsumed == 0 {
                     return reject(
                         tx,
+                        try_again_key,
                         &request_id,
                         RejectionReason::OfflineLifecycleCodePoolEmpty,
                         "offline_lifecycle_code_pool_empty",
@@ -931,6 +975,7 @@ pub async fn run_with(
             {
                 return reject(
                     tx,
+                    try_again_key,
                     &request_id,
                     RejectionReason::WriteGateSiblingPending,
                     "write_gate_sibling_pending",
@@ -1035,6 +1080,7 @@ pub async fn run_with(
                     if cash_on_hand_kop < outgoing_cash_kop {
                         return reject(
                             tx,
+                            try_again_key,
                             &request_id,
                             RejectionReason::CashInsufficientInLease {
                                 cash_on_hand_kop,
@@ -1393,6 +1439,18 @@ pub async fn run_with(
             )
             .await?;
 
+            // [Step 9′] A Z the gate let through over unconfirmed receipts names them, once, in
+            //           the transaction that mints it (operator's decision 2026-12-25).
+            if !over_unconfirmed.is_empty() {
+                record_z_over_unconfirmed(
+                    tx,
+                    active_shift.as_ref().map(|s| s.shift_id),
+                    document_id,
+                    &over_unconfirmed,
+                )
+                .await?;
+            }
+
             // [Step 10] Build the freshly-inserted DocumentRow snapshot
             //          to hand to the next stage.  We could re-SELECT,
             //          but the values we just INSERTed are deterministic.
@@ -1437,9 +1495,52 @@ pub async fn run_with(
     .await
 }
 
-/// Apply a guard rejection: mark inbox REJECTED + append audit row.
-/// No `fiscal_documents` row, no lnd allocation — the inbox carries
-/// the rejection.
+/// The audit `event_type` of a Z issued over receipts the tax service has not confirmed yet
+/// ([`record_z_over_unconfirmed`]).
+pub const Z_OVER_UNCONFIRMED_DOCUMENT_EVENT: &str = "Z_OVER_UNCONFIRMED_DOCUMENT";
+
+/// The one Warning row of a Z let through over unconfirmed receipts, on the shift it closes: the Z
+/// and, per receipt, its id, state, local number and the tax service's number — the shift and its
+/// documents, no money and no cashier.
+async fn record_z_over_unconfirmed(
+    tx: &mut crate::db::tx::WriteTxConn<'_>,
+    shift_id: Option<ShiftId>,
+    z_document_id: DocumentId,
+    over_unconfirmed: &[UnconfirmedReceipt],
+) -> anyhow::Result<()> {
+    let shift_id_hex = shift_id
+        .map(|s| hex_encode_lower(s.as_bytes()))
+        .context("a Z over unconfirmed receipts closes a shift")?;
+    let documents: Vec<Value> = over_unconfirmed
+        .iter()
+        .map(|d| {
+            json!({
+                "document_id": hex_encode_lower(d.document_id.as_bytes()),
+                "state": d.state.as_str(),
+                "lnd": d.lnd,
+                "server_fiscal_no": d.server_fiscal_no,
+            })
+        })
+        .collect();
+    let payload = json!({
+        "shift_id": shift_id_hex,
+        "z_document_id": hex_encode_lower(z_document_id.as_bytes()),
+        "documents": documents,
+    })
+    .to_string();
+    audit_log::append_tx(
+        tx,
+        "shift",
+        &shift_id_hex,
+        Z_OVER_UNCONFIRMED_DOCUMENT_EVENT,
+        Severity::Warning,
+        None,
+        Some(&payload),
+    )
+    .await?;
+    Ok(())
+}
+
 /// MED-C4-2: build per-spec §3.6 audit payload for mode-guard refusals.
 /// Shape: `{fiscal_number, doc_type, current_mode, requested_channel?}`.
 fn mode_refusal_context(
@@ -1555,15 +1656,18 @@ fn expect_applied(
     }
 }
 
+/// Apply a guard rejection: append the audit row, then mark the inbox row REJECTED — or, for a
+/// refusal "try again later" of a client's request, delete it (`refused_key`). No
+/// `fiscal_documents` row, no lnd allocation.
 async fn reject(
     tx: &mut crate::db::tx::WriteTxConn<'_>,
+    try_again_key: TryAgainKey,
     request_id: &[u8; 16],
     reason: RejectionReason,
     legacy_event_type: &'static str,
     severity: Severity,
     extra_context: Option<Value>,
 ) -> anyhow::Result<WorkerProcessResult> {
-    ingress_inbox::mark_rejected_tx(tx, request_id).await?;
     // MED-C4-2: derive spec §3.6 event name for W14a-2b variants.
     let event_type = spec_event_for(&reason).unwrap_or(legacy_event_type);
     // MED-C4-2: build per-spec audit payload; legacy callers pass
@@ -1586,6 +1690,12 @@ async fn reject(
         Some(&payload.to_string()),
     )
     .await?;
+    // The code the ingress answers decides: "try again later" with no document of this request
+    // leaves no row (`refused_key`), everything else is recorded.
+    let code = code_of(&map_rejection(&reason, *request_id));
+    if !refused_key::free_refused_tx(tx, try_again_key, request_id, code).await? {
+        ingress_inbox::mark_rejected_tx(tx, request_id).await?;
+    }
     Ok(WorkerProcessResult::Rejected { reason })
 }
 

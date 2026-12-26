@@ -21,6 +21,12 @@ mod admin_ui_common;
 mod common;
 mod drain_stop_common;
 
+// P15, the cash line, and the cashier's rounded requests: shared with the main fuzzer.
+#[path = "invariant_fuzzer/cash_line.rs"]
+mod cash_line;
+#[path = "invariant_fuzzer/rounded_request.rs"]
+mod rounded_request;
+
 #[path = "invariant_fuzzer_link/gateway.rs"]
 mod gateway;
 #[path = "invariant_fuzzer_link/lane.rs"]
@@ -464,6 +470,34 @@ fn witness_a_refused_shift_open_asked_again_is_the_newest() {
     );
 }
 
+/// P14, directed: a sale refused `503 NODE_STOP_MODE` over another sale held after a lost answer
+/// left no record — once the resolver has settled the hold, the same request is the sale.
+#[tokio::test]
+async fn p14_a_sale_refused_over_a_hold_goes_under_its_own_key_once_the_hold_is_settled() {
+    use lane::Op;
+    let ops = [
+        Op::DropAt { n: 1, took: true },
+        A_SALE,
+        A_SALE,
+        Op::LinkUp,
+        Op::Ticks(10),
+        Op::ReplayLast { reg: 0 },
+    ];
+    let mut case = lane::Case::new(1, &ops, None).await;
+    case.run().await;
+    let idem = case.w.reqs.last().expect("requests").idem.clone();
+    let given = case.answers_given(&idem);
+    // The repeat, then the end of the case asking every key once more.
+    assert_eq!(
+        given,
+        [
+            (Some(503), "NODE_STOP_MODE"),
+            (Some(200), "ACK"),
+            (Some(200), "ACK")
+        ]
+    );
+}
+
 /// The person's ruling by the truth on register 0's held document.
 const TRUTHFUL_RULING: lane::Op = lane::Op::Person {
     reg: 0,
@@ -671,6 +705,76 @@ fn person_5_a_shift_is_closed_with_no_z_at_the_tax_service() {
         );
     }
     lane::run_case(1, &ops);
+}
+
+/// PERSON-5 one step on: the register `CLOSED` and `ONLINE`, the link up, then `more`.
+fn after_a_shift_closed_with_no_z(more: &[lane::Op]) -> Vec<lane::Op> {
+    use lane::Op;
+    let mut ops = vec![
+        Op::DropAt { n: 1, took: false },
+        Op::ZReport { reg: 0 },
+        TRUTHFUL_RULING,
+    ];
+    ops.extend(a_z_cancelled_by_a_ruling(4));
+    ops.extend([Op::LinkUp, Op::Ticks(3)]);
+    ops.extend_from_slice(more);
+    ops
+}
+
+/// PERSON-5, the next morning — fixed with the one definition of "ruled out" (see PERSON-8 below;
+/// the names are the findings' and are kept). It was: the tax service still held the shift the
+/// gateway called `CLOSED`, so the next shift's opening was refused `-2 shift is already open` (P6:
+/// the refusal's Critical row). Now the shift is in manual reconciliation, not `CLOSED`, and the
+/// opening is refused here before anything is sent.
+#[test]
+fn person_5_the_next_shift_is_refused_by_the_tax_service() {
+    lane::run_case(
+        1,
+        &after_a_shift_closed_with_no_z(&[lane::Op::ShiftOpen { reg: 0 }]),
+    );
+}
+
+/// The same, the opening's first send lost — fixed likewise. It was: the opening held, every resend
+/// refused `-2`, the register in `STOP_MODE` for good (P5). `harness_link` found it at 1024 cases
+/// without a seed (2026-12-24, on 2acb8263, cc
+/// 7394c5dfc8ac7a3720352ad0092ff14ee8ba2c6d5c1313120fe51c9e08940afd, shrunk to a long case with
+/// rounded receipts among its steps; it needs none, as here), and again on 2026-12-25 (PERSON-8).
+#[test]
+fn person_5_the_next_shifts_lost_opening_stops_the_register_for_good() {
+    let opening = [
+        lane::Op::DropAt { n: 1, took: false },
+        lane::Op::ShiftOpen { reg: 0 },
+    ];
+    lane::run_case(1, &after_a_shift_closed_with_no_z(&opening));
+}
+
+/// PERSON-8 (bd `PRRO_GATE-azii`), fixed with the one definition of "ruled out". It was PERSON-5 and
+/// the next morning: an online Z ruled "not accepted" was still counted as a live closing document,
+/// so after the second, offline Z was ruled out too the drain closed the shift `CLOSED` with no Z
+/// at the tax service, which held it open; a new opening lost on its way was then held for good —
+/// every resend refused `-2` "shift is already open" (`harness_link` at a random seed, 2026-12-25,
+/// cc 763d46fd3dc723df6af66d5e396f608e00981b1972c55854369ab9a2b45fd536, in the corpus). Now the
+/// shift whose closing documents are all dead goes to manual reconciliation, the opening is
+/// refused before anything is sent, and the senior cashier's Z closes the shift here and there.
+/// The name is the finding's and is kept.
+#[test]
+fn person_8_a_shift_open_over_a_shift_closed_with_no_z_is_held_for_good() {
+    use lane::Op;
+    lane::run_case(
+        1,
+        &[
+            Op::DropAt { n: 1, took: false },
+            Op::ZReport { reg: 0 },
+            TRUTHFUL_RULING,
+            Op::ZReport { reg: 0 },
+            Op::DropAt { n: 2, took: false },
+            Op::Ticks(1),
+            TRUTHFUL_RULING,
+            Op::Ticks(1),
+            Op::DropAt { n: 1, took: false },
+            Op::ShiftOpen { reg: 0 },
+        ],
+    );
 }
 
 /// A sale issued offline and printed; the drain sends it, the tax service takes it, the answer is
@@ -947,6 +1051,94 @@ fn p12_a_sale_before_a_document_truthfully_ruled_out_is_answered() {
     ops[5] = TRUTHFUL_RULING;
     let hits = lane::run_case_masked(1, &ops, false);
     assert!(hits.is_empty(), "{hits:#?}");
+}
+
+/// Cash rounding over the link, every property judged (P15 among them): each of its paths once —
+/// online with change, returned, in a Z, the same request again and with another rounding, the six
+/// wrong requests and the freed key; offline and delivered; held after a lost answer; never left and
+/// re-issued offline; signed on the old tip and re-chained after a lost codes answer. The generated
+/// cases of a PR's size meet them by chance; this holds them all.
+#[test]
+fn rounding_meets_each_of_its_paths_over_the_link() {
+    use lane::{Down, Op};
+    use rounded_request::{RoundedReceipt, WrongRounding};
+    let paid = |is_return, goods_kop, rounding_kop, over_kop, card_kop, wrong| Op::Rounded {
+        reg: 0,
+        receipt: RoundedReceipt {
+            is_return,
+            goods_kop,
+            rounding_kop,
+            over_kop,
+            split_kop: 0,
+            card_kop,
+            wrong,
+        },
+    };
+    let ask =
+        |is_return, goods, rounding, over, wrong| paid(is_return, goods, rounding, over, 0, wrong);
+    let sale = |goods, rounding| ask(false, goods, rounding, 0, None);
+    let wrong = |w, goods, rounding| ask(false, goods, rounding, 0, Some(w));
+    let codes_lost = Op::OnCodes {
+        fault: link::CodesFault::Drop { took: true },
+        down: false,
+    };
+    let cases: [Vec<Op>; 5] = [
+        vec![
+            ask(false, 23_837, 13, 150, None),
+            Op::ReplayLast { reg: 0 },
+            Op::OtherRounding { reg: 0 },
+            ask(true, 23_837, 13, 0, None),
+            wrong(WrongRounding::TooLarge, 2_007, -57),
+            wrong(WrongRounding::WithoutCash, 2_007, 3),
+            paid(false, 6_051, 10, 0, 1_001, None),
+            paid(
+                false,
+                2_007,
+                10,
+                0,
+                2_100,
+                Some(WrongRounding::CardAboveGoods),
+            ),
+            wrong(WrongRounding::TotalNotPositive, 37, -37),
+            wrong(WrongRounding::NotTenKopecks, 2_007, 4),
+            wrong(WrongRounding::NotSupported, 2_007, 3),
+            sale(2_007, 3),
+            Op::ZReport { reg: 0 },
+        ],
+        vec![
+            Op::LinkDown(Down::Refused),
+            sale(5_051, -1),
+            ask(true, 5_051, -1, 0, None),
+            Op::ZReport { reg: 0 },
+            Op::LinkUp,
+            Op::Ticks(3),
+        ],
+        vec![Op::DropAt { n: 1, took: true }, sale(5_051, -1)],
+        vec![
+            Op::RefuseAt { n: 1 },
+            sale(5_051, -1),
+            Op::ReplayLast { reg: 0 },
+        ],
+        vec![
+            Op::Codes(gateway::Pool::Few),
+            Op::LinkDown(Down::Refused),
+            A_SALE,
+            Op::LinkUp,
+            codes_lost,
+            Op::Ticks(6),
+            sale(5_051, -1),
+            sale(23_837, 13),
+            Op::LinkUp,
+            Op::Ticks(3),
+        ],
+    ];
+    for ops in &cases {
+        lane::run_case(1, ops);
+    }
+    let unmet: Vec<&&str> = (lane::rounding::ROUNDING_REACH.iter())
+        .filter(|name| lane::reached(name) == 0)
+        .collect();
+    assert!(unmet.is_empty(), "never met: {unmet:?}");
 }
 
 /// The ledger oracle is clean.

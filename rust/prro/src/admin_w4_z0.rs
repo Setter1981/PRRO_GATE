@@ -145,6 +145,25 @@ pub enum CfgAdminError {
     #[error("admin: vat_payer_inn {0:?} must be exactly 12 digits")]
     InvalidVatPayerInn(String),
 
+    /// The header lacks a requisite, or has a character a document cannot hold
+    /// ([`check_register_header`]). Nothing written.
+    #[error("admin: {0}")]
+    Header(#[from] crate::services::register_header::HeaderRefusal),
+
+    #[error(
+        "admin: set-header needs at least one of --name, --point-name, --address, --tax-number, \
+         --vat-number"
+    )]
+    HeaderNothingToChange,
+
+    /// The tax number or the VAT number would change under a shift or a document that still uses
+    /// it ([`set_register_header_by`]). Nothing of the request written.
+    #[error(
+        "admin: HEADER_CHANGE_NEEDS_CLOSED_SHIFT: the tax number and the VAT number of register \
+         {0} cannot change now: {1}. Nothing was changed"
+    )]
+    HeaderChangeNeedsClosedShift(String, HeaderChangeObstacle),
+
     #[error("admin: offline code range min={0} max={1} is invalid (need 0 <= min <= max)")]
     InvalidOfflineCodeRange(i64, i64),
 
@@ -156,6 +175,9 @@ pub enum CfgAdminError {
 
     #[error("admin: --mode must be `carry` or `reset`, got {0:?}")]
     InvalidCashCarryMode(String),
+
+    #[error("admin: --mode must be `ten`, `fifty` or `none`, got {0:?}")]
+    InvalidCashRoundingMode(String),
 
     #[error("admin: --allowed / --whole-bottles must be `yes` or `no`, got {0:?}")]
     InvalidExciseSale(String),
@@ -173,6 +195,22 @@ pub enum CfgAdminError {
 
     #[error("admin(w4-z0): infrastructure: {0}")]
     Infrastructure(String),
+}
+
+/// What stands in the way of a change of a register's tax numbers.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum HeaderChangeObstacle {
+    #[error("it has a shift that is not closed (state {state}) — close it with a Z report first")]
+    Shift { state: String },
+    #[error(
+        "its document {document_id} (local number {lnd}, state {state}) is not finished — let \
+         it be delivered to the tax service first"
+    )]
+    Document {
+        document_id: String,
+        lnd: i64,
+        state: String,
+    },
 }
 
 impl CfgAdminError {
@@ -1668,7 +1706,8 @@ pub async fn add_fn(
 /// register's mode and the DPS address `supervisor` gives that mode are not of one kind: the
 /// check `supervisor::run` makes at start ([`crate::runtime::environment_guard::route`]),
 /// over this register. Added anyway, such a register would stop the gateway's next start
-/// (and with it the admin page, which the service serves).
+/// (and with it the admin page, which the service serves). A header that lacks a requisite is
+/// refused the same way ([`check_register_header`]).
 pub async fn add_fn_by(
     pool_main: &SqlitePool,
     pool_secure: &SqlitePool,
@@ -1686,6 +1725,7 @@ pub async fn add_fn_by(
         )
         .map_err(|e| CfgAdminError::AddressOfOtherKind(new.fiscal_number.clone(), e))?;
     }
+    check_register_header(&new.into())?;
     insert_register(pool_main, pool_secure, new, actor).await
 }
 
@@ -1702,14 +1742,7 @@ async fn insert_register(
             new.fiscal_number.clone(),
         ));
     }
-    if !(8..=12).contains(&new.tax_number.len()) || !all_digits(&new.tax_number) {
-        return Err(CfgAdminError::InvalidTaxNumber(new.tax_number.clone()));
-    }
-    if let Some(inn) = new.vat_payer_inn.as_deref() {
-        if inn.len() != 12 || !all_digits(inn) {
-            return Err(CfgAdminError::InvalidVatPayerInn(inn.to_string()));
-        }
-    }
+    check_tax_numbers(&new.tax_number, new.vat_payer_inn.as_deref())?;
     check_offline_code_range(new.min_offline_codes, new.max_offline_codes)?;
     let existing = fn_repo::get(pool_main, &new.fiscal_number)
         .await
@@ -1769,6 +1802,211 @@ async fn insert_register(
         actor,
     )
     .await
+}
+
+/// The rule for a register's two tax numbers (the table's CHECK).
+fn check_tax_numbers(tax_number: &str, vat_number: Option<&str>) -> Result<(), CfgAdminError> {
+    if !(8..=12).contains(&tax_number.len()) || !all_digits(tax_number) {
+        return Err(CfgAdminError::InvalidTaxNumber(tax_number.to_string()));
+    }
+    if let Some(inn) = vat_number {
+        if inn.len() != 12 || !all_digits(inn) {
+            return Err(CfgAdminError::InvalidVatPayerInn(inn.to_string()));
+        }
+    }
+    Ok(())
+}
+
+/// THE check of a register's header (order No. 13, form rows 1-4), for every product entrance that
+/// adds a register ([`add_fn_by`]) and for its change ([`set_register_header_by`]): the two numbers
+/// by their rule, then the business's name, the point's name and the address — not empty, by the
+/// same predicate that puts `HEADER_INCOMPLETE` into the status, and encodable in windows-1251.
+pub fn check_register_header(
+    header: &crate::services::register_header::HeaderValues<'_>,
+) -> Result<(), CfgAdminError> {
+    check_tax_numbers(header.tax_number, header.vat_number)?;
+    Ok(header.check_texts()?)
+}
+
+/// What [`set_register_header_by`] changes: only the values that are `Some`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeaderChange {
+    pub org_name: Option<String>,
+    pub point_name: Option<String>,
+    pub address: Option<String>,
+    pub tax_number: Option<String>,
+    /// An empty text clears it (the business is not a VAT payer).
+    pub vat_number: Option<String>,
+}
+
+/// The audit event of a change of a register's header.
+pub const HEADER_AUDIT_EVENT: &str = "ADMIN_FN_HEADER_SET";
+
+/// Change a register's header: the business's name, the point's name and address, the tax number,
+/// the VAT number. ONE implementation for both entries: `prro admin set-header` and the register's
+/// settings page of the admin UI. A value not given keeps the stored one; the header that results
+/// must pass [`check_register_header`]. In force from the next document minted, with a shift open
+/// and in any node mode: a stored document keeps the header it was issued under (migration 056).
+/// Returns whether anything changed — no change writes nothing, no audit row either.
+///
+/// The two NUMBERS go into the signed XML (`<DAT TN>`), and it is built from the current settings:
+/// by `stage_sign` for a document minted before, and by `offline_sync::rechain`, which must rebuild
+/// an undelivered document byte for byte. So a change of either is refused
+/// (`HEADER_CHANGE_NEEDS_CLOSED_SHIFT`), the whole request with it, while the register has a shift
+/// that is not closed or a document in one of `fiscal_documents::TAX_NUMBER_IN_USE_STATES` (the
+/// BEGIN of an offline session may wait with no shift at all).
+///
+/// This does NOT take the register's write lease (the command line is another process and cannot).
+/// It does not need it: the look and the write are ONE `BEGIN IMMEDIATE` transaction, and a
+/// document is minted — `PREPARED`, its header snapshot pinned — in another. The change comes
+/// either before the minting (snapshot and signature both read the new number) or after it (the
+/// `PREPARED` row refuses the change until the document is signed and settled).
+pub async fn set_register_header_by(
+    pool_main: &SqlitePool,
+    fn_id: &str,
+    change: HeaderChange,
+    actor: Option<&str>,
+) -> Result<bool, CfgAdminError> {
+    if fn_id.trim().is_empty() {
+        return Err(CfgAdminError::EmptyArgument("fn"));
+    }
+    if change == HeaderChange::default() {
+        return Err(CfgAdminError::HeaderNothingToChange);
+    }
+    ensure_fn_in_config(pool_main, fn_id).await?;
+    let fiscal_number = fn_id.to_string();
+    let actor = actor.map(str::to_string);
+    crate::db::tx::with_immediate(pool_main, move |tx| {
+        Box::pin(async move {
+            write_register_header_tx(tx, &fiscal_number, &change, actor.as_deref()).await
+        })
+    })
+    .await
+    .map_err(|e| match e.downcast::<CfgAdminError>() {
+        Ok(refused) => refused,
+        Err(other) => CfgAdminError::Infrastructure(format!("header write: {other}")),
+    })
+}
+
+/// The body of [`set_register_header_by`]'s transaction: read, check, write, audit.
+async fn write_register_header_tx(
+    tx: &mut crate::db::tx::WriteTxConn<'_>,
+    fiscal_number: &str,
+    change: &HeaderChange,
+    actor: Option<&str>,
+) -> anyhow::Result<bool> {
+    use crate::db::repositories::{
+        audit_log, document_header_snapshots, fiscal_documents, fiscal_number_config, shifts,
+    };
+    use crate::services::register_header::HeaderValues;
+
+    let was = document_header_snapshots::current_header_tx(tx, fiscal_number).await?;
+    let new = |given: &Option<String>, stored: &Option<String>| match given {
+        Some(text) => Some(text.trim().to_string()),
+        None => stored.clone(),
+    };
+    let org_name = new(&change.org_name, &was.org_name);
+    let point_name = new(&change.point_name, &was.point_name);
+    let address = new(&change.address, &was.address);
+    let tax_number = match &change.tax_number {
+        Some(number) => number.trim().to_string(),
+        None => was.tax_number.clone(),
+    };
+    let vat_number = new(&change.vat_number, &was.vat_number).filter(|v| !v.trim().is_empty());
+    check_register_header(&HeaderValues {
+        org_name: org_name.as_deref(),
+        point_name: point_name.as_deref(),
+        address: address.as_deref(),
+        tax_number: &tax_number,
+        vat_number: vat_number.as_deref(),
+    })?;
+
+    // A blank stored VAT number is none (`fiscal_number_config::header_tn`).
+    let was_vat = was.vat_number.as_ref().filter(|v| !v.trim().is_empty());
+    let numbers_change = tax_number != was.tax_number || vat_number.as_ref() != was_vat;
+    let texts_change =
+        org_name != was.org_name || point_name != was.point_name || address != was.address;
+    if !numbers_change && !texts_change {
+        return Ok(false);
+    }
+    if numbers_change {
+        let refused = |obstacle| {
+            CfgAdminError::HeaderChangeNeedsClosedShift(fiscal_number.to_string(), obstacle)
+        };
+        if let Some(state) = shifts::unclosed_shift_state_for_fn(&mut **tx, fiscal_number).await? {
+            return Err(refused(HeaderChangeObstacle::Shift { state }).into());
+        }
+        if let Some((document_id, lnd, state)) =
+            fiscal_documents::first_using_tax_number_tx(tx, fiscal_number).await?
+        {
+            return Err(refused(HeaderChangeObstacle::Document {
+                document_id,
+                lnd,
+                state,
+            })
+            .into());
+        }
+    }
+
+    fiscal_number_config::update_header_tx(
+        tx,
+        fiscal_number,
+        org_name.as_deref(),
+        point_name.as_deref(),
+        address.as_deref(),
+        &tax_number,
+        vat_number.as_deref(),
+    )
+    .await?;
+    let payload = serde_json::json!({
+        "fn": fiscal_number,
+        "name": org_name,
+        "point_name": point_name,
+        "address": address,
+        "tax_number": tax_number,
+        "vat_number": vat_number,
+        "previous": {
+            "name": was.org_name,
+            "point_name": was.point_name,
+            "address": was.address,
+            "tax_number": was.tax_number,
+            "vat_number": was.vat_number,
+        },
+    })
+    .to_string();
+    audit_log::append_tx(
+        tx,
+        "operator",
+        fiscal_number,
+        HEADER_AUDIT_EVENT,
+        crate::db::models::enums::Severity::Info,
+        actor,
+        Some(&payload),
+    )
+    .await?;
+    Ok(true)
+}
+
+/// `prro admin set-header`: a register's setting, so it runs beside a serving gateway
+/// (`admin::open_for_settings`), whose next document is minted under the new header. Returns
+/// whether anything changed.
+pub async fn run_set_header(
+    cfg: &Path,
+    fn_id: String,
+    change: HeaderChange,
+) -> Result<bool, CfgAdminError> {
+    let cfg_text = std::fs::read_to_string(cfg)
+        .map_err(|e| CfgAdminError::Infrastructure(format!("read config: {e}")))?;
+    let cfg = crate::config::AppConfig::from_toml(&cfg_text)
+        .map_err(|e| CfgAdminError::Infrastructure(format!("parse config: {e}")))?;
+    let pools = crate::admin::open_for_settings(&cfg)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(e.to_string()))?;
+    let result = set_register_header_by(&pools.main, &fn_id, change, None).await;
+    pools.secure.close().await;
+    pools.main.close().await;
+    drop(pools);
+    result
 }
 
 /// The rule for a register's own offline-code numbers (the table's CHECK): 0 ≤ min ≤ max.
@@ -2041,6 +2279,88 @@ pub async fn run_set_cash_carry(
         .await
         .map_err(|e| CfgAdminError::Infrastructure(e.to_string()))?;
     let result = set_cash_carry_by(&pools.main, &fn_id, mode, None).await;
+    pools.secure.close().await;
+    pools.main.close().await;
+    drop(pools);
+    result
+}
+
+/// The audit event of a change of how a register's cash console rounds a cash receipt.
+pub const CASH_ROUNDING_AUDIT_EVENT: &str = "ADMIN_FN_CASH_ROUNDING_SET";
+
+/// How a register's cash console rounds a cash receipt (the National Bank's resolution № 25 as
+/// amended by № 115): to 10 kopecks (the default; no row = that), by the table to a whole or a half
+/// hryvnia, or not at all. ONE implementation for both entries: `prro admin set-cash-rounding` and
+/// the register's settings page of the admin UI. Applies from the console's NEXT receipt; the
+/// ingress never reads it (a cash-register program states its own rounding). The row and its audit
+/// row (`ADMIN_FN_CASH_ROUNDING_SET`, with the previous mode in force) are written in ONE short
+/// `BEGIN IMMEDIATE` transaction.
+pub async fn set_cash_rounding_by(
+    pool_main: &SqlitePool,
+    fn_id: &str,
+    mode: crate::db::repositories::cash_rounding_settings::CashRoundingMode,
+    actor: Option<&str>,
+) -> Result<(), CfgAdminError> {
+    use crate::db::repositories::{audit_log, cash_rounding_settings};
+
+    if fn_id.trim().is_empty() {
+        return Err(CfgAdminError::EmptyArgument("fn"));
+    }
+    ensure_fn_in_config(pool_main, fn_id).await?;
+    let previous = cash_rounding_settings::get_stored(pool_main, fn_id)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(format!("cash rounding read: {e}")))?;
+    let payload = serde_json::json!({
+        "fn": fn_id,
+        "mode": mode.as_cli_str(),
+        "previous": previous
+            .unwrap_or(cash_rounding_settings::CashRoundingMode::DEFAULT)
+            .as_cli_str(),
+        // `false` — the register had no row: the previous mode was the default.
+        "previous_set": previous.is_some(),
+    })
+    .to_string();
+    let fiscal_number = fn_id.to_string();
+    let actor = actor.map(str::to_string);
+    let updated_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    crate::db::tx::with_immediate(pool_main, move |tx| {
+        Box::pin(async move {
+            cash_rounding_settings::upsert(tx, &fiscal_number, mode, &updated_at).await?;
+            audit_log::append_tx(
+                tx,
+                "operator",
+                &fiscal_number,
+                CASH_ROUNDING_AUDIT_EVENT,
+                crate::db::models::enums::Severity::Info,
+                actor.as_deref(),
+                Some(&payload),
+            )
+            .await?;
+            Ok::<(), anyhow::Error>(())
+        })
+    })
+    .await
+    .map_err(|e| CfgAdminError::Infrastructure(format!("cash rounding write: {e}")))
+}
+
+/// `prro admin set-cash-rounding --mode ten|fifty|none`: a register's setting, so it runs beside a
+/// serving gateway (`admin::open_for_settings`), whose console reads it for its next receipt.
+pub async fn run_set_cash_rounding(
+    cfg: &Path,
+    fn_id: String,
+    mode: &str,
+) -> Result<(), CfgAdminError> {
+    let mode =
+        crate::db::repositories::cash_rounding_settings::CashRoundingMode::from_cli_str(mode)
+            .ok_or_else(|| CfgAdminError::InvalidCashRoundingMode(mode.to_string()))?;
+    let cfg_text = std::fs::read_to_string(cfg)
+        .map_err(|e| CfgAdminError::Infrastructure(format!("read config: {e}")))?;
+    let cfg = crate::config::AppConfig::from_toml(&cfg_text)
+        .map_err(|e| CfgAdminError::Infrastructure(format!("parse config: {e}")))?;
+    let pools = crate::admin::open_for_settings(&cfg)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(e.to_string()))?;
+    let result = set_cash_rounding_by(&pools.main, &fn_id, mode, None).await;
     pools.secure.close().await;
     pools.main.close().await;
     drop(pools);

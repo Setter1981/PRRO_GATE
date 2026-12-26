@@ -165,6 +165,7 @@ golden! {
     golden_sale_offline => "sale_offline",
     golden_sale_test => "sale_test",
     golden_return => "return",
+    golden_return_rounded => "return_rounded",
     golden_service_in => "service_in",
     golden_service_out => "service_out",
     golden_cash_advance => "cash_advance",

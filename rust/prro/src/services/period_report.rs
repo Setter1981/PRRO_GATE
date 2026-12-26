@@ -52,12 +52,28 @@ pub struct PeriodZ {
     pub fiscal_number_of_document: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct PeriodPayment {
     pub type_code: String,
     pub name: String,
     pub sum_in_kop: i64,
     pub sum_out_kop: i64,
+    /// The form's cash rounding (the signed Z's `SMIM` / `SMIP` / `SMOM` / `SMOP`): sales rounded
+    /// down / up, returns rounded down / up; the sums above are after it. Zero — and then no
+    /// field in the JSON — without rounding, a Z stored before these existed included.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub smim: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub smip: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub smom: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub smop: i64,
+}
+
+/// `skip_serializing_if` of the rounding totals.
+fn is_zero(n: &i64) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -133,6 +149,14 @@ struct StoredPayment {
     sum_in_kop: i64,
     sum_out_kop: i64,
     type_code: String,
+    #[serde(default)]
+    smim: i64,
+    #[serde(default)]
+    smip: i64,
+    #[serde(default)]
+    smom: i64,
+    #[serde(default)]
+    smop: i64,
 }
 
 #[derive(Deserialize)]
@@ -189,6 +213,10 @@ pub fn z_totals(payload_json: &str) -> Result<ZTotals, serde_json::Error> {
                 name: p.name,
                 sum_in_kop: p.sum_in_kop,
                 sum_out_kop: p.sum_out_kop,
+                smim: p.smim,
+                smip: p.smip,
+                smom: p.smom,
+                smop: p.smop,
             })
             .collect(),
         tax_summaries: z
@@ -300,7 +328,7 @@ pub async fn period_report(
     let mut z_reports = Vec::new();
     let mut sell_count = 0u64;
     let mut return_count = 0u64;
-    let mut payments: BTreeMap<(String, String), (i64, i64)> = BTreeMap::new();
+    let mut payments: BTreeMap<(String, String), PeriodPayment> = BTreeMap::new();
     // `[smi, smo, txi, txo]` and the excise `[dti, dto]` (`None` once a Z's cannot be computed).
     let mut taxes: BTreeMap<TaxKey, ([i64; 4], Option<[i64; 2]>)> = BTreeMap::new();
     let mut service: BTreeMap<String, (i64, i64)> = BTreeMap::new();
@@ -340,8 +368,12 @@ pub async fn period_report(
             .ok_or(PeriodReportError::SumOverflow)?;
         for p in z.payments {
             let sums = payments.entry((p.type_code, p.name)).or_default();
-            add(&mut sums.0, p.sum_in_kop)?;
-            add(&mut sums.1, p.sum_out_kop)?;
+            add(&mut sums.sum_in_kop, p.sum_in_kop)?;
+            add(&mut sums.sum_out_kop, p.sum_out_kop)?;
+            add(&mut sums.smim, p.smim)?;
+            add(&mut sums.smip, p.smip)?;
+            add(&mut sums.smom, p.smom)?;
+            add(&mut sums.smop, p.smop)?;
         }
         for t in z.tax_summaries {
             // This Z's own excise, summed: the period carries what each Z carried.
@@ -394,14 +426,11 @@ pub async fn period_report(
         return_count,
         payments: payments
             .into_iter()
-            .map(
-                |((type_code, name), (sum_in_kop, sum_out_kop))| PeriodPayment {
-                    type_code,
-                    name,
-                    sum_in_kop,
-                    sum_out_kop,
-                },
-            )
+            .map(|((type_code, name), sums)| PeriodPayment {
+                type_code,
+                name,
+                ..sums
+            })
             .collect(),
         tax_summaries: taxes
             .into_iter()

@@ -100,6 +100,7 @@ fn z_report_doc() -> CanonicalDoc {
             sum_in: 5000,
             sum_out: 0,
             type_code: "0".into(),
+            ..Default::default()
         }],
         service_sums: Vec::new(),
         check_count: ZReportCheckCount {
@@ -198,8 +199,7 @@ fn sell_extended_doc() -> CanonicalDoc {
             pf: Some(100),
             psnm: Some("VISA".into()),
             rrn: Some("RRN-000123456".into()),
-            rm: None,
-            smp: None,
+            ..Default::default()
         }],
         total_sum: 26200,
         check_level_adjustments: vec![CheckLevelAdjustment {
@@ -265,12 +265,14 @@ fn z_report_extended_doc() -> CanonicalDoc {
                 sum_in: 7700,
                 sum_out: 0,
                 type_code: "2".into(),
+                ..Default::default()
             },
             ZReportPaymentSum {
                 name: "CASH".into(),
                 sum_in: 5000,
                 sum_out: 0,
                 type_code: "0".into(),
+                ..Default::default()
             },
         ],
         service_sums: vec![

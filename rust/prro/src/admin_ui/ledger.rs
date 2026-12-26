@@ -26,6 +26,7 @@ use crate::db::models::enums::DocType;
 use crate::db::models::ids::ShiftId;
 use crate::db::repositories::fiscal_number_config;
 use crate::db::repositories::register_views::{self, DocumentView, ShiftSummary};
+use crate::runtime::ingress::convert::{cash_rounding_of, CashRounding};
 use crate::services::print_view::{self, Selector};
 
 /// Shifts per page.
@@ -109,11 +110,38 @@ pub(super) struct ZTotals {
     pub(super) return_count: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub(super) struct ZPayment {
     pub(super) name: String,
     pub(super) sum_in_kop: i64,
     pub(super) sum_out_kop: i64,
+    /// Cash rounding: sales down / up, returns down / up; absent = none.
+    #[serde(default)]
+    pub(super) smim: i64,
+    #[serde(default)]
+    pub(super) smip: i64,
+    #[serde(default)]
+    pub(super) smom: i64,
+    #[serde(default)]
+    pub(super) smop: i64,
+}
+
+/// A form's cash rounding over a report, `sales down / sales up / returns down / returns up`:
+/// one line, `None` when nothing was rounded.
+pub(super) fn rounding_line(form: &str, [smim, smip, smom, smop]: [i64; 4]) -> Option<String> {
+    ([smim, smip, smom, smop] != [0; 4]).then(|| {
+        format!(
+            "<p class=\"small\">{}</p>",
+            esc(&format!(
+                "Заокруглення ({form}): продажі — у менший бік {}, у більший бік {}; \
+                 повернення — у менший бік {}, у більший бік {}",
+                money(smim),
+                money(smip),
+                money(smom),
+                money(smop)
+            ))
+        )
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -134,6 +162,17 @@ impl ZTotals {
     fn receipts(&self) -> u64 {
         self.sell_count + self.return_count
     }
+}
+
+/// A rounded receipt's two entries after `Сума` (the total before rounding): the rounding and
+/// the sum to pay.
+fn rounding_rows(r: CashRounding) -> String {
+    format!(
+        "<dt>Заокруглення</dt><dd id=\"rounding\">{}</dd>\
+         <dt>До сплати</dt><dd id=\"to-pay\">{}</dd>",
+        esc(&money(r.rounding_kop)),
+        esc(&money(r.to_pay_kop))
+    )
 }
 
 /// The shift's totals — the Z aggregation itself; `None` when it cannot be built.
@@ -388,6 +427,11 @@ pub(super) async fn shift(
             body.push_str(&parts.join("; "));
             body.push_str("</p>");
         }
+        for p in &t.payments {
+            if let Some(line) = rounding_line(&p.name, [p.smim, p.smip, p.smom, p.smop]) {
+                body.push_str(&line);
+            }
+        }
         for sv in &t.service_sums {
             body.push_str(&format!(
                 "<p class=\"small\">{}</p>",
@@ -565,12 +609,15 @@ pub(super) async fn receipt(
     ));
     body.push_str(&format!(
         "<h1>{} № {}</h1><section class=\"card\"><dl><dt>Час</dt><dd>{}</dd><dt>Стан</dt><dd>{}</dd>\
-         <dt>Фіскальний номер</dt><dd>{number_line}</dd><dt>Сума</dt><dd>{}</dd>{}</dl></section>",
+         <dt>Фіскальний номер</dt><dd>{number_line}</dd><dt>Сума</dt><dd>{}</dd>{}{}</dl></section>",
         esc(kind),
         d.lnd,
         esc(&kyiv_str(&d.business_ts)),
         doc_state_badge(&d),
         opt_money(d.total_sum_kop),
+        cash_rounding_of(&d.payload_json)
+            .map(rounding_rows)
+            .unwrap_or_default(),
         d.signed_by_cashier_id
             .as_deref()
             .map(|c| format!("<dt>Касир</dt><dd>{}</dd>", esc(&who(&names, c))))
@@ -953,6 +1000,11 @@ pub(super) async fn period(
         esc(&money(pin)),
         esc(&money(pout))
     ));
+    for p in &report.payments {
+        if let Some(line) = rounding_line(&p.name, [p.smim, p.smip, p.smom, p.smop]) {
+            body.push_str(&line);
+        }
+    }
     body.push_str(
         "<h2>За податковими групами</h2><div class=\"table-wrap\"><table><thead><tr>\
          <th class=\"num\">Група</th><th class=\"num\">Ставка</th><th class=\"num\">Обіг продажів</th>\
@@ -1110,11 +1162,13 @@ mod tests {
                     name: "a".into(),
                     sum_in_kop: 700,
                     sum_out_kop: 100,
+                    ..ZPayment::default()
                 },
                 ZPayment {
                     name: "b".into(),
                     sum_in_kop: 300,
                     sum_out_kop: 0,
+                    ..ZPayment::default()
                 },
             ],
             service_sums: vec![],

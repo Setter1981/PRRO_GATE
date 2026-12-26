@@ -207,7 +207,8 @@ fn is_hash_hex(h: &str) -> bool {
 // ── shared blocks ───────────────────────────────────────────────────────────
 
 /// ФКЧ-1 rows 1–5 (reports: постанова № 199 п. 18). Each line centered; an empty one is
-/// skipped (spec R4 — the settings page warns about it, the paper does not invent it).
+/// skipped — the paper does not invent it; the gateway says so in the register's status
+/// (`HEADER_INCOMPLETE`). A VAT payer's header carries `ПН`, everybody else's `ІД`: never both.
 fn header(out: &mut Vec<PrintItem>, p: &RegisterProfile) {
     for text in [&p.org_name, &p.point_name, &p.address] {
         // Rows 1, 2, 3.
@@ -222,9 +223,8 @@ fn header(out: &mut Vec<PrintItem>, p: &RegisterProfile) {
             lbl::VAT_NUMBER,
             vat.trim()
         )));
-    }
-    // Row 5: printed whenever set, as the incumbent (both rows when both are set).
-    if !p.tax_number.trim().is_empty() {
+    } else if !p.tax_number.trim().is_empty() {
+        // Row 5: everybody else.
         out.push(PrintItem::center(format!(
             "{} {}",
             lbl::TAX_NUMBER,
@@ -481,23 +481,36 @@ fn receipt_doc(
     // Rows 18–19.
     receipt_payments(out, &r.payments, is_return);
     out.push(PrintItem::Separator);
-    // Row 20 (ФКЧ-2 row 19).
-    out.push(PrintItem::split_bold(
-        lbl::TOTAL,
-        with_currency(r.total_kop),
-    ));
+    let after_rounding = r.total_kop + r.rounding_kop.unwrap_or(0);
+    // Row 20: a sale's total before rounding. ФКЧ-2 row 19: what a return hands out — after
+    // rounding, the goods' total and the rounding standing above it as its interim calculation
+    // (section I point 5; the form has no row for them).
+    let total = if is_return {
+        if let Some(rnd) = r.rounding_kop {
+            out.push(PrintItem::split(
+                lbl::INTERIM_TOTAL,
+                with_currency(r.total_kop),
+            ));
+            out.push(PrintItem::split(lbl::ROUNDING, money(rnd)));
+        }
+        after_rounding
+    } else {
+        r.total_kop
+    };
+    out.push(PrintItem::split_bold(lbl::TOTAL, with_currency(total)));
     // Rows 21–22.
     for t in &r.taxes {
         out.push(PrintItem::split(tax_label(t), money(t.tax_kop)));
     }
-    // Row 23: rounding, when the view carries it.
-    if let Some(rnd) = r.rounding_kop {
-        out.push(PrintItem::split(lbl::ROUNDING, money(rnd)));
-    }
-    // Row 24: always on a sale (ФКЧ-2 has no such row).
+    // Rows 23 (when the view carries a rounding) and 24 (always): a sale only.
     if !is_return {
-        let to_pay = r.total_kop + r.rounding_kop.unwrap_or(0);
-        out.push(PrintItem::split_bold(lbl::TO_PAY, with_currency(to_pay)));
+        if let Some(rnd) = r.rounding_kop {
+            out.push(PrintItem::split(lbl::ROUNDING, money(rnd)));
+        }
+        out.push(PrintItem::split_bold(
+            lbl::TO_PAY,
+            with_currency(after_rounding),
+        ));
     }
     // Row 25: change for a cash payment, when the view carries it.
     if let Some(change) = r.change_kop {
@@ -590,11 +603,12 @@ fn cash_advance(
 
 // ── reports (постанова № 199 п. 15, 17, 18) ─────────────────────────────────
 
-/// One direction's totals: receipt count, payments by class with their forms, turnover and
-/// tax per group, totals, rounding.
-fn report_section(out: &mut Vec<PrintItem>, s: &ReportSection) {
+/// One direction's totals: receipt count (under the direction's own label), payments by class
+/// with their forms, turnover and tax per group, the turnover not subject to VAT, totals,
+/// rounding.
+fn report_section(out: &mut Vec<PrintItem>, s: &ReportSection, count_label: &str) {
     if let Some(n) = s.receipt_count {
-        out.push(PrintItem::split(lbl::RECEIPT_COUNT, n.to_string()));
+        out.push(PrintItem::split(count_label, n.to_string()));
     }
     for class in [PayClass::Cash, PayClass::Cashless, PayClass::Other] {
         let forms: Vec<_> = s.payments.iter().filter(|p| p.class == class).collect();
@@ -615,6 +629,11 @@ fn report_section(out: &mut Vec<PrintItem>, s: &ReportSection) {
     for t in &s.taxes {
         out.push(PrintItem::split(tax_label(t), money(t.tax_kop)));
     }
+    // A requisite of the report whatever its value: 0.00 prints too.
+    out.push(PrintItem::split(
+        lbl::NOT_SUBJECT_TO_VAT,
+        money(s.not_subject_to_vat_kop),
+    ));
     out.push(PrintItem::split(lbl::TAX_TOTAL, money(s.tax_total_kop)));
     out.push(PrintItem::split(lbl::GRAND_TOTAL, money(s.total_kop)));
     if let Some(v) = s.rounding_down_kop {
@@ -628,7 +647,7 @@ fn report_section(out: &mut Vec<PrintItem>, s: &ReportSection) {
 fn returns_block(out: &mut Vec<PrintItem>, returns: Option<&ReportSection>) {
     if let Some(r) = returns {
         out.push(PrintItem::center(lbl::RETURNS));
-        report_section(out, r);
+        report_section(out, r, lbl::RETURN_RECEIPT_COUNT);
         out.push(PrintItem::Separator);
     }
 }
@@ -643,7 +662,7 @@ fn advances_block(out: &mut Vec<PrintItem>, advances: Option<&AdvanceTotals>) {
 
 /// The common body of Z and X.
 fn shift_body(out: &mut Vec<PrintItem>, r: &ShiftReport) {
-    report_section(out, &r.sales);
+    report_section(out, &r.sales, lbl::SALE_RECEIPT_COUNT);
     out.push(PrintItem::Separator);
     returns_block(out, r.returns.as_ref());
     out.push(PrintItem::split(lbl::SERVICE_IN, money(r.service_in_kop)));
@@ -723,8 +742,15 @@ fn period_report(
     ));
     out.push(PrintItem::split(lbl::PERIOD_Z_COUNT, r.z_count.to_string()));
     out.push(PrintItem::Separator);
-    report_section(out, &r.sales);
+    report_section(out, &r.sales, lbl::SALE_RECEIPT_COUNT);
     out.push(PrintItem::Separator);
+    if r.returns.is_none() {
+        // The total of the returns is a requisite of THIS report whatever its value (Z and X
+        // carry it only when there were returns).
+        out.push(PrintItem::center(lbl::RETURNS));
+        out.push(PrintItem::split(lbl::GRAND_TOTAL, money(0)));
+        out.push(PrintItem::Separator);
+    }
     returns_block(out, r.returns.as_ref());
     advances_block(out, r.advances.as_ref());
     date_line(out, at);

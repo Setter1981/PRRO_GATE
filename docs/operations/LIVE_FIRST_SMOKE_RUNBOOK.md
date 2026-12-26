@@ -65,7 +65,8 @@ $PRRO doctor  --config prro.toml          # expect: == ALL LOCAL CHECKS PASSED =
 
 ```bash
 $PRRO admin add-fn --config prro.toml \
-    --fn 4000162280 --tax-number 13667753 --fiscal-mode test
+    --fn 4000162280 --tax-number 13667753 --fiscal-mode test \
+    --org-name "..." --point-name "..." --org-address "..."
 # expect: add-fn: OK
 
 $PRRO admin add-operator --config prro.toml \

@@ -1,0 +1,3 @@
+{"schema_version": "1.0", "fiscal_number": "4000000055", "command_type": "SERVICE_IN", "idempotency_key": "r-08", "cashier_id": "1111111111",
+ "payload": {"discount": {"direction": "DISCOUNT", "name": "Знижка", "amount_kopecks": 100},
+             "totals": {"sale_kopecks": 5000, "return_kopecks": 0}}}

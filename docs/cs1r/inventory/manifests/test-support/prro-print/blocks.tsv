@@ -1,5 +1,7 @@
 test-support	prro-print	prro-print::blocks	a_long_barcode_wraps_label_first_on_both_papers_and_a_short_one_fits	false
+test-support	prro-print	prro-print::blocks	a_period_report_without_returns_prints_their_zero_total_a_z_and_an_x_do_not	false
 test-support	prro-print	prro-print::blocks	a_return_and_an_offline_receipt_print_the_barcode_too	false
+test-support	prro-print	prro-print::blocks	a_rounded_return_totals_what_was_handed_out	false
 test-support	prro-print	prro-print::blocks	barcode_line_is_labelled_shk_after_the_article_code_and_before_the_excise_stamp	false
 test-support	prro-print	prro-print::blocks	card_slip_block_follows_the_profile_switch_and_the_data	false
 test-support	prro-print	prro-print::blocks	comment_blocks_only_when_present	false
@@ -21,5 +23,8 @@ test-support	prro-print	prro-print::blocks	sale_lists_each_cashless_payment_with
 test-support	prro-print	prro-print::blocks	tax_rows_print_rates_special_texts_and_levies	false
 test-support	prro-print	prro-print::blocks	test_mode_replaces_the_fiscal_title_everywhere_it_is_printed	false
 test-support	prro-print	prro-print::blocks	the_barcode_is_a_plain_left_line_like_the_uktzed_code_also_in_json	false
+test-support	prro-print	prro-print::blocks	the_header_carries_the_vat_number_or_the_tax_number_never_both	false
+test-support	prro-print	prro-print::blocks	the_sale_and_the_return_counts_are_named_apart	false
+test-support	prro-print	prro-print::blocks	the_turnover_not_subject_to_vat_prints_before_the_tax_total_also_when_zero	false
 test-support	prro-print	prro-print::blocks	titles_per_kind	false
 test-support	prro-print	prro-print::blocks	uktzed_code_and_excise_lines_sit_between_quantity_and_name_only_when_present	false

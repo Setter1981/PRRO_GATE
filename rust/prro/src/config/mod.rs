@@ -28,6 +28,11 @@ pub struct AppConfig {
     #[serde(default)]
     pub listeners: Vec<ListenerCfg>,
 
+    /// What the ingress accepts on every listener of this gateway. Optional; the default
+    /// accepts the one source it always did.
+    #[serde(default)]
+    pub ingress: IngressCfg,
+
     /// RS-1 (2026-05-30) — runtime supervisor (composition root + boot
     /// reconcile + drain/probe loops).  Optional + default-disabled:
     /// existing M1-M3b configs with no `[supervisor]` section parse
@@ -414,6 +419,61 @@ pub struct ListenerCfg {
 
 fn default_listen_addr() -> String {
     "127.0.0.1".to_string()
+}
+
+/// The longest source name (`[ingress] sources`), in characters.
+pub const MAX_SOURCE_NAME_CHARS: usize = 32;
+
+/// `[ingress]` — what every listener accepts.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct IngressCfg {
+    /// The names a register program may post under (`POST /v1/ingress/<name>`); any other is
+    /// `404 UNKNOWN_SOURCE`. A name is a label: every listed source speaks the same canonical
+    /// payload, the register and the driver come from the listener, and the name is not stored
+    /// — only the service's own log lines carry it. List a program only when it reads an answer
+    /// without a `fiscal_id` (an offline receipt has none): one that needs it would take an
+    /// issued offline receipt for a failure.
+    pub sources: Vec<String>,
+}
+
+impl Default for IngressCfg {
+    fn default() -> Self {
+        Self {
+            sources: vec!["webcheck".to_string()],
+        }
+    }
+}
+
+impl IngressCfg {
+    /// A source name is a path segment: 1 to [`MAX_SOURCE_NAME_CHARS`] of `a-z`, `0-9`, `-`,
+    /// `_`. Anything else could never be posted to as written, and an empty list would refuse
+    /// every receipt: both are refused when the config is read.
+    pub fn refuse_bad_sources(&self) -> anyhow::Result<()> {
+        if self.sources.is_empty() {
+            anyhow::bail!(
+                "[ingress] sources is empty: every receipt would be refused — name at least one \
+                 source, or leave the setting out"
+            );
+        }
+        for name in &self.sources {
+            let fits = (1..=MAX_SOURCE_NAME_CHARS).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b));
+            if !fits {
+                anyhow::bail!(
+                    "[ingress] sources: {name:?} is not a source name — lower-case Latin letters, \
+                     digits, `-` and `_`, 1 to {MAX_SOURCE_NAME_CHARS} characters"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn accepts(&self, source: &str) -> bool {
+        self.sources.iter().any(|s| s == source)
+    }
 }
 
 /// RS-2 D2 — error from binding-address validation of a `RestHttp`
@@ -1287,6 +1347,7 @@ impl AppConfig {
         let cfg: Self = toml::from_str(s)?;
         cfg.updates.refuse_credentials()?;
         cfg.offline.refuse_contradictory_limits()?;
+        cfg.ingress.refuse_bad_sources()?;
         Ok(cfg)
     }
 }
@@ -1416,6 +1477,45 @@ mod tests {
         );
         let o = load("emergency_regime = false\nenforce_offline_session_36h = true").unwrap();
         assert!(o.session_36h_enforced() && o.month_168h_enforced());
+    }
+
+    /// `[ingress] sources`: `webcheck` alone when nothing is said; a list replaces it; a name no
+    /// path could carry as written, and an empty list, are refused when the config is read.
+    #[test]
+    fn source_names_are_a_list_and_a_bad_one_is_refused_at_load() {
+        let load = |section: &str| {
+            AppConfig::from_toml(&format!(
+                "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"var/m.db\"\n\
+                 secure_db_path = \"var/s.db\"\n\n[admin_ui]\nenabled = false\n\
+                 listen = \"127.0.0.1:0\"\n\n{section}\n"
+            ))
+        };
+        for section in ["", "[ingress]"] {
+            assert_eq!(load(section).unwrap().ingress.sources, ["webcheck"]);
+        }
+        let longest = "a".repeat(32);
+        let cfg = load(&format!(
+            "[ingress]\nsources = [\"webcheck\", \"pos-2_a\", \"{longest}\"]"
+        ))
+        .unwrap();
+        for name in ["webcheck", "pos-2_a", &longest] {
+            assert!(cfg.ingress.accepts(name), "{name}");
+        }
+        assert!(!cfg.ingress.accepts("pos-2"));
+        // A list replaces the default, it does not add to it.
+        assert!(!load("[ingress]\nsources = [\"pos\"]")
+            .unwrap()
+            .ingress
+            .accepts("webcheck"));
+        for bad in ["", "WebCheck", "a b", "a/b", "каса", "a.b", &"a".repeat(33)] {
+            let e = format!(
+                "{:#}",
+                load(&format!("[ingress]\nsources = [\"webcheck\", \"{bad}\"]")).expect_err(bad)
+            );
+            assert!(e.contains(&format!("{bad:?}")), "{e}");
+        }
+        let e = format!("{:#}", load("[ingress]\nsources = []").unwrap_err());
+        assert!(e.contains("[ingress] sources is empty"), "{e}");
     }
 
     /// `listen_addr` is optional in TOML and defaults to loopback.

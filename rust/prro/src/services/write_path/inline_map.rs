@@ -17,8 +17,10 @@
 //!
 //! HTTP classes (operator-signed 2026-06-09): ShiftNotOpen 422 · ShiftGuardRefused
 //! 422 (T1 shift-state + Q-A signer-cashier) · DpsRejected 422 · OfflineRefused
-//! 503 (M1 node modes) · SignFailure 500 (crypto-sign ONLY) · Internal 500
-//! (every other structural/runtime breach) · ZSurfaceNotReady 501.
+//! 503 (M1 node modes; 422 for the two codes of a document already minted and over,
+//! DOC_ABORTED / OFFLINE_CODE_POOL_EXHAUSTED — the CODE decides) · SignFailure 500
+//! (crypto-sign ONLY) · Internal 500 (every other structural/runtime breach) ·
+//! ZSurfaceNotReady 501.
 //!
 //! These mappers are CONSUMED by the A2.1b orchestrator
 //! (`super::inline::run`) and fence-tested below.
@@ -154,14 +156,11 @@ pub(crate) mod codes {
     pub const OFFLINE_SESSION_LIMIT_EXCEEDED: &str = "OFFLINE_SESSION_LIMIT_EXCEEDED";
     pub const OFFLINE_MONTH_LIMIT_EXCEEDED: &str = "OFFLINE_MONTH_LIMIT_EXCEEDED";
     /// PR-Z2 — a live Z was submitted while the shift still has in-flight
-    /// receipts (C10 quiescence pending).  RETRYABLE → 503.  STOP-S6 ruling (B):
-    /// carried on `OfflineRefused` for boundary discipline (no ingress/seam
-    /// change) — a dedicated `FiscalError::QuiescencePending` variant + a
-    /// handler-aware SAME-KEY retry is a NAMED RESIDUAL (option C, co-scoped with
-    /// the recovery increment).  Client contract: retry the shift-close with a
-    /// NEW idempotency key after the runtime drains the blockers; the SAME key
-    /// then resolves to 422 `INBOX_REJECTED` (NOT "shift closed with error" — no
-    /// Z was ever issued).
+    /// receipts (C10 quiescence pending).  RETRYABLE → 503, carried on
+    /// `OfflineRefused`; no Z was issued.  Client contract: repeat the shift-close
+    /// once the runtime has settled the receipts — the SAME idempotency key is
+    /// carried out then (the refusal left no recorded request, `refused_key`), and
+    /// a NEW one too.
     pub const Z_QUIESCENCE_PENDING: &str = "Z_QUIESCENCE_PENDING";
 
     // ── Internal → 500 (structural/runtime breaches; → 500 via the handler's
@@ -216,10 +215,12 @@ pub(crate) mod codes {
     pub const OFFLINE_CROSS_FN_MISMATCH: &str = "OFFLINE_CROSS_FN_MISMATCH";
     /// Doc row absent at offline-ack pre-check (should exist post-sign).
     pub const OFFLINE_DOC_NOT_FOUND: &str = "OFFLINE_DOC_NOT_FOUND";
-    /// Offline code pool exhausted at offline-ack (`acquire_code_tx`).  Unlike
-    /// the race/structural codes above (→ 500), this is a LEGITIMATE operational
-    /// refusal (no codes left) → `OfflineRefused`/503 (node_refused), the typed
-    /// replacement for the former raw-anyhow → DISPATCH_INTERNAL.
+    /// Offline code pool exhausted at offline-ack (`acquire_code_tx`) → 422: unlike
+    /// the race/structural codes above (→ 500) a legitimate refusal (no codes left),
+    /// and not a 503 either — the document was minted and ended never issued, so the
+    /// same key can only be answered the recorded refusal.  Nothing constructs it
+    /// today: the code is taken at the signature, and an empty pool there ends as
+    /// `OFFLINE_UNSTAMPED_BARE_MAC_ABORTED`.
     pub const OFFLINE_CODE_POOL_EXHAUSTED: &str = "OFFLINE_CODE_POOL_EXHAUSTED";
     /// B9 merge-blocker fix — an offline doc reached offline-ack UNSTAMPED
     /// (signed with a BARE `<MAC>`, no `ID`), so it can never validly drain
@@ -228,7 +229,7 @@ pub(crate) mod codes {
     /// absent at sign but present at ack — crash/lease-release edge) → 500
     /// (`internal`), and the operator re-issues a fresh receipt.
     pub const OFFLINE_UNSTAMPED_BARE_MAC_ABORTED: &str = "OFFLINE_UNSTAMPED_BARE_MAC_ABORTED";
-    // STOP-O3-1 fix (a) — pre-mint offline shift-lifecycle refusals (503).
+    // STOP-O3-1 fix (a) — pre-mint offline shift-lifecycle refusals (503; the key is freed).
     pub const OFFLINE_LIFECYCLE_NO_SESSION: &str = "OFFLINE_LIFECYCLE_NO_SESSION";
     pub const OFFLINE_LIFECYCLE_POOL_EMPTY: &str = "OFFLINE_LIFECYCLE_POOL_EMPTY";
     /// Not carried by a `FiscalError`: the ingress's own 202 answer for a request whose document
@@ -238,7 +239,8 @@ pub(crate) mod codes {
     pub const AWAITS_OPERATOR_RULING: &str = "AWAITS_OPERATOR_RULING";
     /// Replay-resolve of a doc in the non-issued terminal `Aborted` (a refusal
     /// landed there).  The original refusal reason is not stored on the row, so
-    /// the replay surfaces a generic refusal (`OfflineRefused`/503).
+    /// the replay surfaces a generic refusal → 422: the request is over, a repeat
+    /// needs a NEW idempotency key.
     pub const DOC_ABORTED: &str = "DOC_ABORTED";
 }
 
@@ -275,7 +277,8 @@ pub(crate) fn code_of(e: &FiscalError) -> &'static str {
 }
 
 /// `WorkerProcessResult::Rejected{reason}` → typed `FiscalError`.  stage_acquire
-/// has ALREADY terminalised the inbox (REJECTED + audit); this only renders the
+/// has ALREADY settled the inbox row (REJECTED + audit, or the key freed —
+/// `refused_key`, which asks this map for the code); this only renders the
 /// HTTP-facing error.  Exhaustive over `RejectionReason` (no `_`).
 pub(crate) fn map_rejection(reason: &RejectionReason, request_id: [u8; 16]) -> FiscalError {
     use RejectionReason as R;
@@ -444,8 +447,8 @@ pub(crate) fn map_offline_refusal(
         R::CrossFnMismatch { .. } => internal(request_id, codes::OFFLINE_CROSS_FN_MISMATCH),
         R::DocNotFound => internal(request_id, codes::OFFLINE_DOC_NOT_FOUND),
         // Code pool exhausted is a LEGITIMATE operational refusal (no codes
-        // left), NOT a race/structural breach → OfflineRefused/503 (precise
-        // code), the typed replacement for the former raw-anyhow DISPATCH_INTERNAL.
+        // left), NOT a race/structural breach → its precise code, 422 (the
+        // document is minted and over; see the code's own note).
         R::CodePoolExhausted => node_refused(request_id, codes::OFFLINE_CODE_POOL_EXHAUSTED),
         // B9 — unstamped bare-MAC doc: aborted terminally in-envelope (the doc
         // is already `Aborted` when this surfaces).  A structural anomaly (no
@@ -543,6 +546,11 @@ mod tests {
             codes::SIGNER_CASHIER_MISMATCH,
             codes::SHIFT_OPENER_KEY_UNAVAILABLE,
             codes::IDEMPOTENCY_KEY_RESERVED,
+            codes::SHIFT_OPEN_MISSING_CASHIER,
+            codes::SHIFT_CLOSE_BY_OTHER_CASHIER,
+            // Carried by `OfflineRefused`, but the document was minted and is over.
+            codes::OFFLINE_CODE_POOL_EXHAUSTED,
+            codes::DOC_ABORTED,
         ] {
             assert_eq!(http(c), 422, "{c} must route to 422 (ShiftGuardRefused)");
         }
@@ -555,6 +563,9 @@ mod tests {
             codes::OFFLINE_SESSION_BEGIN_PENDING,
             codes::OFFLINE_CODES_TOO_FEW_FOR_SHIFT,
             codes::OFFLINE_CODES_TOO_FEW_TO_CLOSE,
+            codes::OFFLINE_LIFECYCLE_NO_SESSION,
+            codes::OFFLINE_LIFECYCLE_POOL_EMPTY,
+            codes::Z_QUIESCENCE_PENDING,
         ] {
             assert_eq!(http(c), 503, "{c} must route to 503 (OfflineRefused)");
         }

@@ -1,0 +1,2 @@
+test-support	prro	prro	db::repositories::cash_rounding_settings::tests::stored_and_command_line_spellings_round_trip_and_nothing_else_parses	false
+test-support	prro	prro	db::repositories::cash_rounding_settings::tests::the_default_is_to_ten_kopecks	false

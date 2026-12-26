@@ -15,6 +15,7 @@ use crate::op::{
     Basket, DpsScript, L5Kind, Op, OperatorResolutionKind, PaidShape, PeerTruth, ReplenishLeaf,
     ReturnShape, Stage, WireResponse,
 };
+use crate::rounded_request::{Bits, RoundedReceipt};
 
 /// The result-able wire-response shapes for a wire op.  `timeout_at_call` is
 /// intentionally EXCLUDED — the timeout SCENARIO is realized via `Crash`
@@ -321,11 +322,12 @@ pub fn with_baskets<T: std::fmt::Debug>(
 
 /// A flat intent-stream of 1..=8 ops — shrink-first, no precondition gating. The print oracle's
 /// baskets are put between them by a pure function of the drawn ops ([`with_baskets`]), and so
-/// are the time steps ([`with_time`]).
+/// are the time steps ([`with_time`]) and the cash-rounding steps ([`with_rounding`]).
 pub fn op_sequence() -> impl Strategy<Value = Vec<Op>> {
     prop::collection::vec(op(), 1..=8).prop_map(|ops| {
         let steps = with_baskets(ops, |_, b| Op::Basket(b));
-        with_time(steps, |_, op| op)
+        let steps = with_time(steps, |_, op| op);
+        with_rounding(steps, |_| 0, |_, op| op)
     })
 }
 
@@ -338,7 +340,8 @@ pub fn op_sequence() -> impl Strategy<Value = Vec<Op>> {
 pub fn multi_fn_op_sequence() -> impl Strategy<Value = Vec<(usize, Op)>> {
     prop::collection::vec((0..2usize, op()), 1..=10).prop_map(|steps| {
         let steps = with_baskets(steps, |(r, _), b| (*r, Op::Basket(b)));
-        with_time(steps, |(r, _), op| (*r, op))
+        let steps = with_time(steps, |(r, _), op| (*r, op));
+        with_rounding(steps, |(r, _)| *r, |(r, _), op| (*r, op))
     })
 }
 
@@ -397,6 +400,72 @@ pub fn with_time<T: std::fmt::Debug>(steps: Vec<T>, time_step: impl Fn(&T, Op) -
     for (i, step) in steps.into_iter().enumerate() {
         if let Some(op) = time_at(&case, i) {
             out.push(time_step(&step, op));
+        }
+        out.push(step);
+    }
+    out
+}
+
+// ─── Cash rounding ───
+
+/// The share of steps a cash-rounding story is put before ([`with_rounding`]), in percent —
+/// about one per case.
+const ROUNDING_PERCENT: u64 = 18;
+
+/// The cash-rounding steps put before one step: a sale, a return of the register's last one, a
+/// wrong request and the same sent again right, a request sent twice.
+fn rounding_story(bits: &mut Bits, last_sale: &mut Option<RoundedReceipt>) -> Vec<Op> {
+    use crate::rounded_request::{return_of, wrong};
+    let sent = |r| Op::Rounded(r, DpsScript::ack_path());
+    // (The register's last sale before this story.)
+    let before = *last_sale;
+    let mut sale = |bits: &mut Bits| {
+        let r = crate::rounded_request::sale(bits);
+        *last_sale = Some(r);
+        r
+    };
+    match bits.below(20) {
+        0..=6 => vec![sent(sale(bits))],
+        7..=9 => {
+            let first = sent(sale(bits));
+            let other = bits.below(2) == 0;
+            vec![first, Op::RoundedRepeat { other }]
+        }
+        10..=11 => vec![Op::RoundedRepeat {
+            other: bits.below(2) == 0,
+        }],
+        12..=13 => vec![sent(wrong(bits)), sent(sale(bits))],
+        // (Nothing sold yet: one in three of these asks for money the drawer may not have.)
+        14 => vec![sent(return_of(before, bits))],
+        15..=16 if before.is_some() => vec![sent(return_of(before, bits))],
+        _ => {
+            let r = sale(bits);
+            vec![sent(r), sent(return_of(Some(r), bits))]
+        }
+    }
+}
+
+/// Put cash-rounding steps ([`rounding_story`]) before some steps of a drawn case, on the register
+/// of the step they precede (`register`; `rounding_step` makes the step from it). A pure function
+/// of what was drawn, like [`with_baskets`] and [`with_time`], and applied after them: every seed
+/// and every deterministic pin decodes to the steps it decoded to before, plus these. This is
+/// where a goods total of any number of kopecks comes from — the alphabet's own receipts keep
+/// their round amounts.
+pub fn with_rounding<T: std::fmt::Debug>(
+    steps: Vec<T>,
+    register: impl Fn(&T) -> usize,
+    rounding_step: impl Fn(&T, Op) -> T,
+) -> Vec<T> {
+    let case = format!("{steps:?}");
+    let mut last_sales = std::collections::BTreeMap::new();
+    let mut out = Vec::with_capacity(steps.len() * 2);
+    for (i, step) in steps.into_iter().enumerate() {
+        let mut bits = Bits::of("cash rounding", &case, i);
+        if bits.below(100) < ROUNDING_PERCENT {
+            let last_sale = last_sales.entry(register(&step)).or_default();
+            for op in rounding_story(&mut bits, last_sale) {
+                out.push(rounding_step(&step, op));
+            }
         }
         out.push(step);
     }

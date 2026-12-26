@@ -21,3 +21,4 @@ cc 0e218b8fe8fc9e12098ab84647a399c285ae4892333e069972f5904142baaedc # 2400 cases
 cc f09b82e25412982093650cc5fdb5d1d751dace790c643e545765935099ff3795 # 2400 cases on 44038efa: P12, the same after a start made its inbox row DONE: 500 INBOX_LEDGER_DRIFT
 cc bd10b513d28852293208b5ac982bed5f31d4b35b1950c65216f6b6e0399535b5 # 1024 cases on 9c47a059: P12, a Z wrongly ruled "not accepted" online, marked superseded since the one mark
 cc 4729d7bc3b6b3f41615075a61ad2912b0bcdf543629c15441bfcc668ebee98f2 # 1024 cases on 06087626: P4, a Z refused over an empty pool left a BEGIN in delivery (PRRO_GATE-03el)
+cc 763d46fd3dc723df6af66d5e396f608e00981b1972c55854369ab9a2b45fd536 # PRRO_GATE-azii: P5, an online SHIFT_OPEN held, the register in STOP_MODE after the settle

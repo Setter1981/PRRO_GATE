@@ -1302,7 +1302,7 @@ struct CheckPaymentJson {
     name: String,
     sum_kop: i64,
     type_code: String,
-    // W4-Z1 piece 7 — EPZ acquirer-slip + cash-only RM/SMP.
+    // W4-Z1 piece 7 — EPZ acquirer-slip + cash-only RM/SMB/SMM/SMP.
     #[serde(default)]
     pa: Option<String>,
     #[serde(default)]
@@ -1321,6 +1321,11 @@ struct CheckPaymentJson {
     rrn: Option<String>,
     #[serde(default)]
     rm: Option<i64>,
+    // The receipt's cash rounding: absent on a receipt that is not rounded.
+    #[serde(default)]
+    smb: Option<i64>,
+    #[serde(default)]
+    smm: Option<i64>,
     #[serde(default)]
     smp: Option<i64>,
 }
@@ -1402,6 +1407,16 @@ struct ZReportPaymentSumJson {
     sum_in_kop: i64,
     sum_out_kop: i64,
     type_code: String,
+    /// The form's cash rounding totals — absent in a Z of a shift without rounding and in
+    /// every Z stored before they existed: zero.
+    #[serde(default)]
+    smim: i64,
+    #[serde(default)]
+    smip: i64,
+    #[serde(default)]
+    smom: i64,
+    #[serde(default)]
+    smop: i64,
 }
 
 /// W4-Z2 (PR-Z1) — one aggregated `<TXS>` row from the Z conversion layer.
@@ -1622,6 +1637,10 @@ fn build_canonical_doc(
                         sum_in: m.sum_in_kop,
                         sum_out: m.sum_out_kop,
                         type_code: m.type_code,
+                        smim: m.smim,
+                        smip: m.smip,
+                        smom: m.smom,
+                        smop: m.smop,
                     })
                     .collect(),
                 // ★ L3 — ZReportJson handoff: thread service_sums through to ZReportPayload
@@ -1916,6 +1935,8 @@ fn check_payload_from(
             psnm: p.psnm,
             rrn: p.rrn,
             rm: p.rm,
+            smb: p.smb,
+            smm: p.smm,
             smp: p.smp,
         })
         .collect();

@@ -13,6 +13,7 @@ test-support	prro	prro	config::tests::rs2_loopback_guard_ignores_non_rest_http_l
 test-support	prro	prro	config::tests::rs2_loopback_guard_refuses_unspecified_and_routable	false
 test-support	prro	prro	config::tests::rs2_loopback_guard_rejects_hostname_fail_closed	false
 test-support	prro	prro	config::tests::shutdown_grace_clamps_and_defaults_in_range	false
+test-support	prro	prro	config::tests::source_names_are_a_list_and_a_bad_one_is_refused_at_load	false
 test-support	prro	prro	config::tests::supervisor_absent_defaults_disabled_and_boots	false
 test-support	prro	prro	config::tests::supervisor_disabled_ignores_set_endpoint	false
 test-support	prro	prro	config::tests::supervisor_enabled_with_endpoint_resolves	false

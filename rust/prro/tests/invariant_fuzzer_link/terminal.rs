@@ -15,7 +15,8 @@
 //! **Terminal** — a refusal after which the key is closed: the request's inbox row stands
 //! `REJECTED` / `ERROR` right after the answer, or the answer is one of the replay's own final
 //! refusals ([`FINAL_CODES`]). A refusal that leaves the key open (503 while the register is
-//! stopped: nothing recorded, or the row still in progress) is not one.
+//! stopped: nothing recorded, or the row still in progress) is not one; that a 503 with no document
+//! made does leave it open is P14 ([`Given::nothing_made`]).
 //!
 //! **The masks** ([`P12_KNOWN`]) — by name, each reproduced by a directed test. A document in manual
 //! reconciliation that nobody ruled on has none: its replay answers `202 AWAITS_OPERATOR_RULING`, or
@@ -41,6 +42,8 @@ pub struct Given {
     pub status: Option<u16>,
     pub code: String,
     pub terminal: bool,
+    /// Answered `503`, "try again later", and the request has no document: P14's word on the key.
+    pub nothing_made: bool,
     /// The documents the server took while this answer was being made.
     taken: Vec<String>,
     /// The broken answers the gateway was given while making it.
@@ -182,7 +185,10 @@ impl Case {
         let refused = answer.is_some_and(|a| a.status >= 400);
         let code = answer.map(|a| a.code.clone()).unwrap_or_default();
         let closed = matches!(row.as_deref(), Some("REJECTED" | "ERROR"));
+        let nothing_made = answer.is_some_and(|a| a.status == 503)
+            && documents_of(self.lane.db(), &fn_id, idem).await.is_empty();
         self.given.push(Given {
+            nothing_made,
             idem: idem.to_string(),
             status: answer.map(|a| a.status),
             terminal: refused && (closed || FINAL_CODES.contains(&code.as_str())),

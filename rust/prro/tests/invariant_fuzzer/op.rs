@@ -373,7 +373,22 @@ pub enum Op {
     /// case's clock): a shift at or past 24 h is closed by its Z, online or offline by the node's
     /// mode; otherwise nothing. **Appended LAST**, generated like [`Op::AdvanceClock`].
     AutoZTick,
+    /// Cash rounding — a sale or a return of a kopeck total settled in cash, with the rounding the
+    /// client asks for (`cash_rounding_kopecks`), through the ingress handler itself
+    /// (`handle_command`) and the write path behind it; or a wrong request, refused there. The
+    /// script answers an online one. **Appended LAST**, generated like [`Op::Basket`]: put between
+    /// the drawn steps by a pure function of them (`strategy::with_rounding`).
+    Rounded(RoundedReceipt, DpsScript),
+    /// Cash rounding — the cashier sends the register's last [`Op::Rounded`] request again under
+    /// the same key: as it was, or (`other`) with another rounding. **Appended LAST**.
+    RoundedRepeat {
+        other: bool,
+    },
 }
+
+/// The request of an [`Op::Rounded`] (shared with the link lanes). The model makes its legs
+/// itself.
+pub use crate::rounded_request::{RoundedReceipt, WrongRounding};
 
 /// Paid receipts — the goods of every paid receipt: one line of 12 000 kop (tax group 1).
 /// Documentation only: the interpreter and the model each keep their own copy of the amounts
@@ -473,7 +488,8 @@ impl Op {
             | Op::OnlineServiceOut(s)
             | Op::OnlineEpz(s)
             | Op::OnlineShiftOpen(s)
-            | Op::OnlineZReport(s) => Some(s),
+            | Op::OnlineZReport(s)
+            | Op::Rounded(_, s) => Some(s),
             _ => None,
         }
     }

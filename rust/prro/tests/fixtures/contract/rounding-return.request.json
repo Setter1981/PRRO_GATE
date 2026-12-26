@@ -1,0 +1,25 @@
+{
+  "schema_version": "1.0",
+  "fiscal_number": "4000000055",
+  "command_type": "RETURN",
+  "idempotency_key": "till1-000011",
+  "cashier_id": "1111111111",
+  "payload": {
+    "direction": "RETURN",
+    "goods": [
+      {
+        "name": "Сірники",
+        "article_code": 513,
+        "quantity_milli": 1000,
+        "price_kopecks": 1013,
+        "tax_group_1": 1,
+        "tax_group_2": 0
+      }
+    ],
+    "payments": [
+      {"type": "CASH", "amount_kopecks": 1000}
+    ],
+    "totals": {"sale_kopecks": 0, "return_kopecks": 1013},
+    "cash_rounding_kopecks": -13
+  }
+}

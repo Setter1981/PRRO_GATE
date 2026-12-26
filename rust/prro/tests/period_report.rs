@@ -231,6 +231,7 @@ async fn the_z_reports_of_the_period_are_summed_by_what_each_of_them_reports() {
         name: name.into(),
         sum_in_kop,
         sum_out_kop,
+        ..PeriodPayment::default()
     };
     assert_eq!(
         report.payments,

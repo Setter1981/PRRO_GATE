@@ -323,8 +323,9 @@ pub enum FiscalError {
 /// and recorded nothing under the request's key, so the same request sent again is
 /// a first request (PRRO_GATE-91d; the production binding does this at ONE place,
 /// `inline_binding::InlineWritePath::fiscalize_attached` →
-/// `inline::release_refused_request`). The handler itself releases only for
-/// `NotImplemented`. A row left `NEW` would answer a retry of that key
+/// `inline::release_refused_request`; a "try again later" refusal — answered 503 — that
+/// is decided under the lease deletes the row in its own transaction,
+/// `write_path::refused_key`). The handler itself releases only for `NotImplemented`. A row left `NEW` would answer a retry of that key
 /// `202 IN_PROGRESS` until the inbox reaper turned it into `INBOX_REJECTED`
 /// (`replay.rs`, `inbox_reaper.rs`).
 #[async_trait]

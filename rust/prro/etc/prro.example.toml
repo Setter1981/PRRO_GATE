@@ -8,7 +8,8 @@
 # First run, in order (see docs/operations/FIRST_RUN_RUNBOOK.md):
 #   prro migrate --config prro.toml
 #   prro doctor  --config prro.toml
-#   prro admin add-fn       --config prro.toml --fn <FN> --tax-number <TN> --fiscal-mode test
+#   prro admin add-fn       --config prro.toml --fn <FN> --tax-number <TN> --fiscal-mode test \
+#                          --org-name <NAME> --point-name <POINT> --org-address <ADDRESS>
 #   prro admin add-operator --config prro.toml ...
 #   prro serve   --config prro.toml
 

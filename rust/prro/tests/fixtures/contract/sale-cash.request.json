@@ -1,0 +1,34 @@
+{
+  "schema_version": "1.0",
+  "fiscal_number": "4000000055",
+  "command_type": "SELL",
+  "idempotency_key": "till1-000003",
+  "cashier_id": "1111111111",
+  "payload": {
+    "direction": "SALE",
+    "goods": [
+      {
+        "name": "Яблука",
+        "article_code": 303,
+        "quantity_milli": 1500,
+        "price_kopecks": 4000,
+        "tax_group_1": 1,
+        "tax_group_2": 0
+      },
+      {
+        "name": "Пакет",
+        "article_code": "PKT-1",
+        "barcode": "4820000000017",
+        "quantity_milli": 1000,
+        "price_kopecks": 300,
+        "tax_group_1": 1,
+        "tax_group_2": 0,
+        "discount": {"direction": "DISCOUNT", "name": "Знижка", "amount_kopecks": 50}
+      }
+    ],
+    "payments": [
+      {"type": "CASH", "amount_kopecks": 10000}
+    ],
+    "totals": {"sale_kopecks": 6250, "return_kopecks": 0}
+  }
+}
