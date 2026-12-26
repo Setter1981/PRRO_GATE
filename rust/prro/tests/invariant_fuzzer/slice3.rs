@@ -507,6 +507,26 @@ impl S3Model {
         ) || (st == DocState::RequiresManualReconciliation && self.superseded.contains(&lnd))
     }
 
+    /// Does the release's own `lastChk` settle a lost code-request answer as processed
+    /// (`offline_code_replenish::settle_with_latest_check`): nothing accepted since the loss, the
+    /// seed still the one the request was built on, the peer's latest check the request. An
+    /// undelivered backlog or a fence, which also stop the settling, are refused before it
+    /// (P3, P6). The model's seed moves where the Z's own arm settles it
+    /// (`RefModel::settle_before_online_document`): the end state is the same.
+    fn settles_a_lost_request(&self, model: &RefModel) -> bool {
+        let accepted = model.docs.iter().rev().find(|(_, s)| {
+            matches!(
+                s,
+                DocState::Sent | DocState::Kvt1 | DocState::Kvt2 | DocState::Ack
+            )
+        });
+        model.pending_t112.is_some_and(|pending| {
+            accepted.map(|(lnd, _)| *lnd) <= pending.accepted_lnd
+                && model.seed == pending.built_on
+                && pending.peer_latest_is_request
+        })
+    }
+
     /// `ZBy` — the write path's pre-step (`inline.rs` `release_for_senior_z`) and the release's
     /// preconditions (`shift_release.rs` `check` + P9), in production's order.
     pub fn predict_z_by(&self, model: &RefModel, cashier: &str) -> ZByVerdict {
@@ -576,7 +596,9 @@ impl S3Model {
         //     fuzzer's tax service gives every document the same id, so any document matches;
         //   - a code request (T=112, an id we never learn) is Consistent only when its signed
         //     content IS our delivered chain tip — the request's hash is the seed it installed,
-        //     so: when the peer's tip (the request) is our seed;
+        //     so: when the peer's tip (the request) is our seed. A request whose answer was lost is
+        //     settled with this very answer first, as the start's tip guard does, and then it is
+        //     our tip too;
         //   - no check at all settles nothing: "cannot be asked now", not a divergence.
         let submitted = model.docs.values().any(|s| {
             matches!(
@@ -594,7 +616,9 @@ impl S3Model {
         let consistent = !model.peer_unknown
             && match latest {
                 ModelTipClass::Doc(_) => true,
-                ModelTipClass::NonDoc => model.peer_tip == model.seed,
+                ModelTipClass::NonDoc => {
+                    model.peer_tip == model.seed || self.settles_a_lost_request(model)
+                }
                 ModelTipClass::Genesis => false,
             };
         if !consistent {

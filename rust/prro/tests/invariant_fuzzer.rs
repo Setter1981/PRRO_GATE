@@ -7099,7 +7099,7 @@ async fn ext_step(
         return None; // the process is dead — nothing reaches the gateway before the reboot
     }
     let label = format!("{step:?}");
-    let prior_tip = ctx.read_seed().await;
+    let mut prior_tip = ctx.read_seed().await;
     let doc_count_before = ctx.observed_doc_count().await;
     let next_lnd_before = ctx.read_next_lnd().await;
     let codes_before = ctx.consumed_codes_count().await;
@@ -7134,6 +7134,11 @@ async fn ext_step(
         S3Op::ZBy { senior, script } => {
             let (verdict, expected) = s3.apply_z_by(model, *senior, script);
             let real = slice3::z_by(ctx, s3, *senior, script).await;
+            // The release settles a lost code-request answer with its own question, before the Z:
+            // the tip the Z is held to is the one the settling left (as in `harness_step`).
+            if verdict == slice3::ZByVerdict::Released && model.settled_before_document.is_some() {
+                prior_tip = ctx.newest_confirmed_late_seed().await;
+            }
             oracle::check_differential(&real, &expected, prior_tip.as_deref()).unwrap_or_else(
                 |d| {
                     panic!(
@@ -10297,13 +10302,15 @@ async fn assert_z_of_new_shift_leaves_the_earlier_sale_out(ctx: &interp::FuzzCtx
 
 /// A start whose OWN per-document pass stops the register must not strand a later, never-sent
 /// `SIGNED` document (the #192/P1 ledger pin: no document rests PREPARED/SIGNED/ENCRYPTED at a
-/// quiescent boundary).  Real flow, step by step:
+/// quiescent boundary).  Step by step:
 ///   1. an online sale whose send fails ambiguously rests `SENDING` under a hold (STOP_MODE);
 ///   2. the operator completes it `Accepted` → `SENT`, the chain seed advances onto it, ONLINE;
 ///   3. the next sale is signed and the process dies before its send (`Crash(Sign)`);
-///   4. the start (`App::reconcile_pending_for`) probes the `SENT` document first; the tax service
-///      has no latest check → `NotFound` → that document goes to manual reconciliation and the
-///      register to STOP_MODE (CS-3 S7-1 F2) — IN THE MIDDLE of the per-document pass;
+///   4. the start (`App::reconcile_pending_for`) meets the first document `ERROR_RETRYABLE` (put
+///      there by hand: until 2026-12-26 it was the probe of the `SENT` one that stopped the
+///      register here, on "no document" — an answer that settles nothing now) → that document goes
+///      to manual reconciliation and the register to STOP_MODE — IN THE MIDDLE of the per-document
+///      pass;
 ///   5. the dispatcher then refuses the `SIGNED` sale with `NodeStopMode`.
 ///
 /// Step 5 used to DEFER the sale (it rested `SIGNED`): the live write path aborts the same
@@ -10353,18 +10360,22 @@ async fn teeth_boot_aborts_signed_doc_stranded_by_mid_pass_stop() {
     );
 
     // 4–5. The start.
+    sqlx::query("UPDATE fiscal_documents SET state = 'ERROR_RETRYABLE' WHERE lnd = 1")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
     let _ = interp::run_op(&mut ctx, &Op::Reboot).await;
 
     assert_eq!(
         ctx.read_node_mode().await,
         NodeMode::StopMode,
-        "the NotFound probe of the SENT document stops the register"
+        "the retryable document's escalation stops the register"
     );
     let ledger = ctx.read_ledger().await;
     assert_eq!(
         ledger.get(&1),
         Some(&DocState::RequiresManualReconciliation),
-        "the SENT document the tax service does not know goes to manual reconciliation"
+        "a retryable document is not sent again by a start"
     );
     assert_eq!(
         ledger.get(&2),
