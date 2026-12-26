@@ -1565,28 +1565,22 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
             adopted,
             codes_after,
             ..
-        }) if adopted.history.is_some() =>
-        {
-            (
-                Tone::Ok,
-                format!(
-                    "Касу прийнято заново: ланцюжок підписів продовжено від останнього документа \
+        }) if adopted.history.is_some() => (
+            Tone::Ok,
+            format!(
+                "Касу прийнято заново: ланцюжок підписів продовжено від останнього документа \
                      в ДПС ({}). Номер наступного Z-звіту: {}.{} Історія документів у шлюзі \
                      збережена. Тепер можна відкривати зміну.{}",
-                    adopted.dps_last_chk_id,
-                    adopted.z_after,
-                    if adopted.block_lifted {
-                        " Блокування знято."
-                    } else {
-                        ""
-                    },
-                    codes_text(
-                        adopted.offline_codes_dropped.as_ref(),
-                        codes_after.as_ref()
-                    ),
-                ),
-            )
-        }
+                adopted.dps_last_chk_id,
+                adopted.z_after,
+                if adopted.block_lifted {
+                    " Блокування знято."
+                } else {
+                    ""
+                },
+                codes_text(adopted.offline_codes_dropped.as_ref(), codes_after.as_ref()),
+            ),
+        ),
         ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::Adopted {
             adopted,
             codes_after,
@@ -1607,10 +1601,7 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
                         t.configured
                     ),
                 },
-                codes_text(
-                    adopted.offline_codes_dropped.as_ref(),
-                    codes_after.as_ref()
-                ),
+                codes_text(adopted.offline_codes_dropped.as_ref(), codes_after.as_ref()),
             ),
         ),
         ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::AlreadyInStep {
@@ -2641,8 +2632,9 @@ mod tests {
             codes_text(Some(&dropped), Some(&off)),
             codes_text(Some(&dropped), None)
         );
-        assert!(codes_text(Some(&dropped), None)
-            .ends_with("запросіть нові («Запросити офлайн-коди»)."));
+        assert!(
+            codes_text(Some(&dropped), None).ends_with("запросіть нові («Запросити офлайн-коди»).")
+        );
         assert_eq!(codes_text(None, Some(&off)), "");
     }
 

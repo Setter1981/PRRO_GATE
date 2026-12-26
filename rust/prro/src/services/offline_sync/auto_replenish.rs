@@ -627,10 +627,9 @@ impl Look<'_> {
             Outcome::NotAsked(Why::Disabled) => return outcome,
             Outcome::NotAsked(why) => why.name(),
             Outcome::Unreachable => "unreachable",
-            Outcome::Resting
-            | Outcome::NotReady
-            | Outcome::Granted { .. }
-            | Outcome::Failed(_) => "not_ready",
+            Outcome::Resting | Outcome::NotReady | Outcome::Granted { .. } | Outcome::Failed(_) => {
+                "not_ready"
+            }
         };
         let mut payload = self.with_cause(serde_json::json!({ "why": why }));
         if let Some(reading) = reading {
