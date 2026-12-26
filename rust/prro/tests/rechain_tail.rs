@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use common::attached_check::attached_check;
 use drain_stop_common::*;
 use prro::app::ScheduledDrainOutcome;
 use prro::crypto::errors::CryptoError;
@@ -1172,10 +1173,10 @@ async fn ready_to_drain(tip: Tip) -> (Gateway, Arc<Keys>, Ambiguity, Vec<Doc>) {
     (g, keys, ambiguity, before)
 }
 
-/// The tax service's latest check is one we cannot explain: the shift opening's bytes under a
-/// number that is not ours.
+/// The tax service's latest check is one we cannot explain: another program's, under a number that
+/// is not ours (a document of ours under a foreign number is ours — the content is believed).
 async fn show_a_foreign_check(g: &Gateway) {
-    let foreign = docs(g.app.db()).await[0].signed.clone();
+    let foreign = attached_check(b"another program's check");
     g.tax.show_content_as_latest("NOT-OURS", &foreign);
 }
 

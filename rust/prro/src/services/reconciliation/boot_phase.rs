@@ -162,8 +162,8 @@ async fn abort_signed_on_offline_code_exhaustion(
 /// The same abort for a dispatcher refusal `NodeStopMode` met INSIDE the per-document pass.
 ///
 /// The pass never starts on a STOP_MODE register (branch f short-circuits it), so this refusal
-/// means an EARLIER document of the same pass stopped the register — the `SENT` probe's
-/// `NotFound` (CS-3 S7-1 F2, `sent_not_found_to_manual`) or a held send.  The refused document
+/// means an EARLIER document of the same pass stopped the register — a held send or an
+/// `ERROR_RETRYABLE` one escalated (`stop_node_for_escalated_doc`).  The refused document
 /// was signed but never sent: an online document advances the chain seed only at SEND, so it is
 /// not issued.  Deferring it (resting `SIGNED`) is not a transient: once the operator lifts the
 /// stop and the register trades on, the seed moves past it and stage_send's pre-wire predecessor
@@ -5159,7 +5159,7 @@ async fn dispatch_pending_doc(
                         // (Blocked / StopMode / CryptoDegraded at branch_f, GoingOnline
                         // at branch_d), so here it comes from an EARLIER doc of this
                         // pass flipping the mode:
-                        //  - NodeStopMode (the SENT probe's NotFound, a held send) →
+                        //  - NodeStopMode (a held send, an escalated ERROR_RETRYABLE) →
                         //    abort: the doc was never sent and could never be sent
                         //    once the register trades on (see
                         //    `abort_signed_on_mid_pass_stop`);
