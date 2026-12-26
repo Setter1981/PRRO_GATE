@@ -365,8 +365,14 @@ pub async fn undo_refused_shift_document(
     .bind(DbShiftId(shift_id))
     .fetch_optional(&mut **tx)
     .await?;
-    let Some((DbDocumentId(document_id), DbDocType(doc_type), lnd, z_report_number, true, of_shift)) =
-        newest
+    let Some((
+        DbDocumentId(document_id),
+        DbDocType(doc_type),
+        lnd,
+        z_report_number,
+        true,
+        of_shift,
+    )) = newest
     else {
         return Ok(None);
     };
@@ -435,7 +441,9 @@ async fn escalated_by_refusal_of(
     shift_id: ShiftId,
     document_id: DocumentId,
 ) -> anyhow::Result<Option<ShiftState>> {
-    let latest: Option<(String, Option<String>, Option<DbShiftState>)> = sqlx::query_as(
+    // ordering-justified: `audit_id` is the table's INTEGER PRIMARY KEY AUTOINCREMENT — no two
+    // rows tie, and the highest is the latest written.
+    let latest:Option<(String, Option<String>, Option<DbShiftState>)> = sqlx::query_as(
         "SELECT event_type, json_extract(event_payload_json, '$.document_id'), \
                 json_extract(event_payload_json, '$.current_shift_state') \
          FROM audit_log WHERE entity_type = 'shift' AND entity_id = ? \

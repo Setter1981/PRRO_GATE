@@ -558,8 +558,7 @@ async fn undo_refused_shift_document(
     let fn_owned = fiscal_number.to_string();
     with_immediate(pool, move |tx| {
         Box::pin(async move {
-            let Some(undone) =
-                shift_transition::undo_refused_shift_document(tx, &fn_owned).await?
+            let Some(undone) = shift_transition::undo_refused_shift_document(tx, &fn_owned).await?
             else {
                 return Ok(false);
             };
@@ -3579,12 +3578,7 @@ mod tests {
                 if !matches!(doc_type, OfflineSessionBegin | OfflineSessionEnd) {
                     assert_eq!(
                         admitted,
-                        stage_acquire::shift_guard_admits(
-                            doc_type,
-                            state,
-                            Channel::Offline,
-                            false
-                        ),
+                        stage_acquire::shift_guard_admits(doc_type, state, Channel::Offline, false),
                         "the guard and the BEGIN's admission: {doc_type:?} over {state:?}"
                     );
                 }

@@ -2337,15 +2337,13 @@ async fn undo_refused_shift_document(
     let fn_owned = fiscal_number.to_string();
     with_immediate(pool, move |tx| {
         Box::pin(async move {
-            let Some(undone) =
-                shift_transition::undo_refused_shift_document(tx, &fn_owned).await?
+            let Some(undone) = shift_transition::undo_refused_shift_document(tx, &fn_owned).await?
             else {
                 return Ok(false);
             };
             let shift_hex = hex_lower(undone.shift_id.as_bytes());
             let doc_hex = hex_lower(undone.document_id.as_bytes());
-            let refused_open =
-                undone.doc_type == crate::db::models::enums::DocType::ShiftOpen;
+            let refused_open = undone.doc_type == crate::db::models::enums::DocType::ShiftOpen;
             let (event, payload) = if refused_open {
                 (
                     "SHIFT_BOOT_REFUSED_OPEN_RECOVERED",

@@ -1180,6 +1180,10 @@ async fn a_refused_shift_open_is_undone_at_the_start_beside_an_older_undecided_d
     let never_opened = current(pool).await;
     assert_eq!(row_state(pool, never_opened).await, "OPENING", "fixture");
     assert_eq!(node_mode(pool).await, "ONLINE", "fixture");
+    // The check that is not ours was one answer: at the start the tax service names the last
+    // document it took, yesterday's Z (otherwise the tip guard blocks the register).
+    let yesterdays = server_number(pool, "z-1").await.unwrap();
+    g.tax.show_as_latest(&yesterdays);
 
     let g = g.restart().await;
 

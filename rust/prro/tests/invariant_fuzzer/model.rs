@@ -2750,12 +2750,7 @@ impl RefModel {
         // session (the `run_staged` hoist), the offline Z included — but only
         // where the Z's own shift guard would admit it (see
         // `apply_offline_shift_open`): refused, it brings no BEGIN.
-        if !shift_guard_admits(
-            DocType::ZReport,
-            self.shift_state,
-            Channel::Offline,
-            false,
-        ) {
+        if !shift_guard_admits(DocType::ZReport, self.shift_state, Channel::Offline, false) {
             return ExpectedOutcome::NoMutation;
         }
         if !self.session_has_begin {
