@@ -443,7 +443,7 @@ async fn escalated_by_refusal_of(
 ) -> anyhow::Result<Option<ShiftState>> {
     // ordering-justified: `audit_id` is the table's INTEGER PRIMARY KEY AUTOINCREMENT — no two
     // rows tie, and the highest is the latest written.
-    let latest:Option<(String, Option<String>, Option<DbShiftState>)> = sqlx::query_as(
+    let latest: Option<(String, Option<String>, Option<DbShiftState>)> = sqlx::query_as(
         "SELECT event_type, json_extract(event_payload_json, '$.document_id'), \
                 json_extract(event_payload_json, '$.current_shift_state') \
          FROM audit_log WHERE entity_type = 'shift' AND entity_id = ? \
