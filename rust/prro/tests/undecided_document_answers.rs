@@ -1127,47 +1127,96 @@ async fn a_receipt_cancelled_behind_a_ruled_out_one_is_told_as_failed() {
     assert_failed(&ask(&g, SELL, "offline-sell-3").await);
 }
 
-// ─── a refused Z undone at the start, beside an undecided document ───────────
+// ─── a refused Z / shift open undone at the start, beside an undecided document ──
 
-/// Yesterday's Z is undecided (the `SENT` probe was told of a check that is not ours); today's Z is
-/// refused by the tax service, and the process dies between that refusal and the reopening of the
-/// shift. The start leaves the shift as the write path would have left it: open.
-#[tokio::test]
-#[ignore = "dupmap B2: beside an older undecided document the start marks the shift of a refused Z ERROR and the register closed"]
-async fn a_refused_z_is_undone_at_the_start_beside_an_older_undecided_document() {
-    let g = gateway(Seam::Closed).await;
+/// Yesterday's Z is undecided: the `SENT` probe was told of a check that is not ours.
+async fn yesterdays_z_is_undecided(g: &Gateway) {
     let pool = g.app.db();
-    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open-1", NO_GOODS).await;
+    issue_online(g, CASHIER_A, "SHIFT_OPEN", "open-1", NO_GOODS).await;
     g.tax.last_chk_down(true);
-    ask(&g, Z, "z-1").await;
+    ask(g, Z, "z-1").await;
     g.tax.last_chk_down(false);
     assert_eq!(doc_state(pool, "z-1").await, "SENT", "fixture");
-    g.tax
-        .show_content_as_latest("DPS-SOMEBODY-ELSE", &[0x5A; 96]);
-    tick_online(&g).await;
+    g.tax.show_content_as_latest(
+        "DPS-SOMEBODY-ELSE",
+        &attached_check(b"another program's check"),
+    );
+    tick_online(g).await;
     assert_eq!(doc_state(pool, "z-1").await, RMR, "fixture");
     assert_eq!(audit_rows(pool, MISMATCH).await.len(), 1, "fixture");
+}
 
-    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open-2", NO_GOODS).await;
-    issue_online(&g, CASHIER_A, SELL, "sale-2", CASH_SALE).await;
-    let today = current(pool).await;
-    // The death: of all that follows the refusal's own commit nothing is written — neither the
-    // reopening nor the escalation that stands in for a failed one.
+/// The tax service refuses the request and the process dies: of all that follows the refusal's own
+/// commit nothing is written — neither the undo nor the escalation that stands in for a failed one.
+async fn refused_and_died(g: &Gateway, command: &str, key: &str) {
+    let pool = g.app.db();
     sqlx::query(
         "CREATE TRIGGER test_died BEFORE INSERT ON audit_log WHEN NEW.event_type IN \
-         ('INLINE_Z_REFUSED_SHIFT_REOPENED', 'INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL') \
+         ('INLINE_Z_REFUSED_SHIFT_REOPENED', 'INLINE_SHIFT_OPEN_REFUSED_SHIFT_QUARANTINED', \
+          'INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL') \
          BEGIN SELECT RAISE(ABORT, 'test: the process died'); END",
     )
     .execute(pool)
     .await
     .unwrap();
     g.tax.reject_send_in(0);
-    ask(&g, Z, "z-2").await;
+    drive(g, CASHIER_A, command, key, NO_GOODS).await;
     sqlx::query("DROP TRIGGER test_died")
         .execute(pool)
         .await
         .unwrap();
-    assert_eq!(doc_state(pool, "z-2").await, "REJECTED", "fixture");
+    assert_eq!(doc_state(pool, key).await, "REJECTED", "fixture");
+}
+
+/// Yesterday's Z is undecided; today's shift open is refused by the tax service, and the process
+/// dies between that refusal and its undo. The start leaves the register as the write path would
+/// have left it: no shift, and the next open is issued. Yesterday's Z goes on waiting.
+#[tokio::test]
+async fn a_refused_shift_open_is_undone_at_the_start_beside_an_older_undecided_document() {
+    let g = gateway(Seam::Closed).await;
+    yesterdays_z_is_undecided(&g).await;
+    refused_and_died(&g, "SHIFT_OPEN", "open-2").await;
+    let pool = g.app.db();
+    let never_opened = current(pool).await;
+    assert_eq!(row_state(pool, never_opened).await, "OPENING", "fixture");
+    assert_eq!(node_mode(pool).await, "ONLINE", "fixture");
+    // The check that is not ours was one answer: at the start the tax service names the last
+    // document it took, yesterday's Z (otherwise the tip guard blocks the register).
+    let yesterdays = server_number(pool, "z-1").await.unwrap();
+    g.tax.show_as_latest(&yesterdays);
+
+    let g = g.restart().await;
+
+    let pool = g.app.db();
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(
+        (row_state(pool, never_opened).await, projection(pool).await),
+        ("ERROR".to_string(), ("CLOSED".to_string(), None)),
+        "the tax service never opened the shift"
+    );
+    assert_eq!(
+        audit_rows(pool, "SHIFT_BOOT_REFUSED_OPEN_RECOVERED")
+            .await
+            .len(),
+        1
+    );
+    assert_eq!(doc_state(pool, "z-1").await, RMR, "still a person's");
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open-3", NO_GOODS).await;
+}
+
+/// Yesterday's Z is undecided (the `SENT` probe was told of a check that is not ours); today's Z is
+/// refused by the tax service, and the process dies between that refusal and the reopening of the
+/// shift. The start leaves the shift as the write path would have left it: open.
+#[tokio::test]
+async fn a_refused_z_is_undone_at_the_start_beside_an_older_undecided_document() {
+    let g = gateway(Seam::Closed).await;
+    yesterdays_z_is_undecided(&g).await;
+
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open-2", NO_GOODS).await;
+    issue_online(&g, CASHIER_A, SELL, "sale-2", CASH_SALE).await;
+    let pool = g.app.db();
+    let today = current(pool).await;
+    refused_and_died(&g, Z, "z-2").await;
     assert_eq!(
         projection(pool).await,
         ("CLOSING".to_string(), Some(today)),

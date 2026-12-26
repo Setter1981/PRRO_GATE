@@ -1692,6 +1692,19 @@ async fn reject(
     Ok(WorkerProcessResult::Rejected { reason })
 }
 
+/// Would the shift guard ADMIT a document of `doc_type` over a shift in `shift_state`? The guard's
+/// own rule ([`check_shift_guard`], the one table), for whoever must know it before the document is
+/// at the guard: the BEGIN of an offline session is minted only for a document its own guard would
+/// admit, and the close reserve is judged only for one (`inline`). Pure.
+pub fn shift_guard_admits(
+    doc_type: DocType,
+    shift_state: ShiftState,
+    channel: Channel,
+    shift_open_beside_closing: bool,
+) -> bool {
+    check_shift_guard(doc_type, shift_state, channel, shift_open_beside_closing).is_none()
+}
+
 /// Stage 2 shift-state guard — W14a-2b Commit 4 channel-aware.
 /// Returns `Some(reason)` if the (doc_type, shift_state, channel)
 /// triple is forbidden, `None` if allowed.

@@ -720,8 +720,8 @@ async fn an_offline_shift_close_takes_the_begins_code_and_its_own_or_none() {
 
 /// The acquire's own refusal of an empty pool (`OFFLINE_LIFECYCLE_POOL_EMPTY`, answered 500) is a
 /// backstop nothing reaches: a session's first document of any type, on any small pool, over an open
-/// shift and over a closed one, is issued, or refused under another code — and a BEGIN stands alone
-/// only behind a shift open refused over an open shift (PRRO_GATE-12fx).
+/// shift and over a closed one, is issued, or refused under another code — and a refused one leaves
+/// no BEGIN standing alone.
 #[tokio::test]
 async fn no_first_document_of_a_session_is_refused_for_an_empty_pool_behind_its_begin() {
     for shift_open in [true, false] {
@@ -747,9 +747,7 @@ async fn no_first_document_of_a_session_is_refused_for_an_empty_pool_behind_its_
                 assert!(!story.contains("OFFLINE_LIFECYCLE_POOL_EMPTY"), "{story}");
                 assert!(!story.contains("ABORTED"), "{story}");
                 let begin_alone = res.is_err() && docs.iter().any(|d| d.contains("BEGIN"));
-                let guard = matches!(&res, Err(FiscalError::ShiftGuardRefused { .. }))
-                    || matches!(&res, Err(FiscalError::ShiftNotOpen { .. }));
-                assert!(!begin_alone || guard, "{story}");
+                assert!(!begin_alone, "{story}");
             }
         }
     }
@@ -758,7 +756,6 @@ async fn no_first_document_of_a_session_is_refused_for_an_empty_pool_behind_its_
 /// A second shift open over an open shift, offline, the session without its BEGIN yet: refused
 /// `SHIFT_ALREADY_OPEN` with nothing issued for it — no BEGIN, no code spent.
 #[tokio::test]
-#[ignore = "PRRO_GATE-12fx (dupmap A1): the session's BEGIN is issued and a code spent before the shift open is refused"]
 async fn a_repeated_shift_open_over_an_open_shift_issues_no_begin_and_spends_no_code() {
     let (app, wp) = boot_offline_opened_shift().await;
     seed_codes(app.db(), 5).await;

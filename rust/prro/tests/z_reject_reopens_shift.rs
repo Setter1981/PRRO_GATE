@@ -1001,9 +1001,43 @@ async fn preserved_when(sql: &str) {
     assert_preserved(&s).await;
 }
 
+/// `sql` (bound: FN) changes something of the register that is NOT part of the undo's condition
+/// (`transition::undo_refused_shift_document` — the ONE condition the write path is judged by
+/// too): the refused Z of the stuck register is undone all the same.
+async fn undone_whatever(sql: &str) -> Refused {
+    let s = stuck("Z_REPORT").await;
+    let pool = s.app.db();
+    exec(pool, sql).await;
+    boot(pool).await;
+    assert_eq!(node(pool).await.0, "OPENED");
+    assert_eq!(shift_row_state(pool, &s.shift_id).await, "OPENED");
+    assert_eq!(node(pool).await.4, s.z_no, "the Z number is given back");
+    assert_eq!(
+        audit(pool, "SHIFT_BOOT_REFUSED_CLOSE_REOPENED").await.len(),
+        1
+    );
+    s
+}
+
+async fn node_mode(pool: &SqlitePool) -> String {
+    sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")
+        .bind(FN)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The node's mode is not part of the condition (the name states the start's own old one): the
+/// refusal is undone in any mode, and the mode — a stop included — stays as it was.
 #[tokio::test]
 async fn boot_preserves_refused_z_when_node_not_online() {
-    preserved_when("UPDATE node_state SET mode = 'OFFLINE' WHERE fiscal_number = ?").await;
+    for mode in ["OFFLINE", "STOP_MODE", "BLOCKED"] {
+        let s = undone_whatever(&format!(
+            "UPDATE node_state SET mode = '{mode}' WHERE fiscal_number = ?"
+        ))
+        .await;
+        assert_eq!(node_mode(s.app.db()).await, mode, "the mode is not touched");
+    }
 }
 
 #[tokio::test]
@@ -1084,20 +1118,216 @@ async fn boot_preserves_refused_z_when_escalation_is_not_from_closing() {
     .await;
 }
 
+/// Another document of the register, in flight or undecided, is another matter (the name states the
+/// start's own old condition): the refusal of the Z is undone beside it.
 #[tokio::test]
 async fn boot_preserves_refused_z_when_a_document_is_in_flight() {
-    preserved_when(
-        "UPDATE fiscal_documents SET state = 'SENDING' WHERE fiscal_number = ? \
-         AND doc_type = 'SELL'",
-    )
-    .await;
+    for state in ["SENDING", "REQUIRES_MANUAL_RECONCILIATION"] {
+        undone_whatever(&format!(
+            "UPDATE fiscal_documents SET state = '{state}' WHERE fiscal_number = ? \
+             AND doc_type = 'SELL'"
+        ))
+        .await;
+    }
 }
 
+const LIVE_SESSION: &str =
+    "INSERT INTO offline_sessions (offline_session_id, fiscal_number, state, opened_at) \
+     VALUES (x'0F0F0F0F0F0F0F0F0F0F0F0F0F0F0F0F', ?, 'OPEN', '2026-12-13T00:00:00Z')";
+
+/// What the start's old condition "no live offline session" protected, expressed for the
+/// document itself: a Z that is a DOCUMENT OF an offline session was issued here before the tax
+/// service saw it — its refusal is the drain's, never undone here. A live session beside an
+/// online Z is not that: undone.
 #[tokio::test]
 async fn boot_preserves_refused_z_when_an_offline_session_is_live() {
-    preserved_when(
-        "INSERT INTO offline_sessions (offline_session_id, fiscal_number, state, opened_at) \
-         VALUES (randomblob(16), ?, 'OPEN', '2026-12-13T00:00:00Z')",
+    undone_whatever(LIVE_SESSION).await;
+
+    let s = stuck("Z_REPORT").await;
+    let pool = s.app.db();
+    exec(pool, LIVE_SESSION).await;
+    exec(
+        pool,
+        "UPDATE fiscal_documents SET offline_session_id = x'0F0F0F0F0F0F0F0F0F0F0F0F0F0F0F0F' \
+         WHERE fiscal_number = ? AND state = 'REJECTED'",
     )
     .await;
+    assert_preserved(&s).await;
+}
+
+/// The LATEST escalation decides: a shift released since the refusal and escalated again for
+/// another cause waits for that cause, whatever the older row says.
+#[tokio::test]
+async fn boot_preserves_a_refused_z_escalated_again_for_another_cause() {
+    let s = stuck("Z_REPORT").await;
+    let pool = s.app.db();
+    exec(
+        pool,
+        "INSERT INTO audit_log (entity_type, entity_id, event_type, severity, event_payload_json) \
+         SELECT entity_type, entity_id, 'CONVERGE_SUPERSEDED_SHIFT_BOUND_ESCALATE_MANUAL', \
+           severity, json_set(event_payload_json, '$.current_shift_state', 'OPENED') \
+         FROM audit_log WHERE event_type = 'INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL' \
+           AND ? IS NOT NULL",
+    )
+    .await;
+    assert_preserved(&s).await;
+}
+
+// ── one definition: the write path and the start ──────────────────────────────
+
+/// `(projected shift state, a current shift, the shift row, the next Z number)`.
+async fn shift_as_it_is(pool: &SqlitePool, shift_id: &[u8]) -> (String, bool, String, i64) {
+    let (state, current, _, _, z_next) = node(pool).await;
+    (
+        state,
+        current.is_some(),
+        shift_row_state(pool, shift_id).await,
+        z_next,
+    )
+}
+
+/// A register with a refused `doc` (`SHIFT_OPEN` / `Z_REPORT` / `SHIFT_CLOSE`), the shift as the
+/// write path left it. `beside` (bound: FN) runs before the refused command; `on_refusal` is a
+/// change of the refused document in the refusal's own transaction (SET clause; empty = none).
+/// `undo_fails`: the write path's undo is rolled back and so is its escalation — the ledger of a
+/// process that died right after the refusal.
+async fn refused_ledger(
+    doc: &str,
+    beside: &str,
+    on_refusal: &str,
+    undo_fails: bool,
+) -> (App, Vec<u8>) {
+    let (app, dps, wp) = fresh_harness().await;
+    let pool = app.db().clone();
+    assert_eq!(drive(&app, &*wp, "SHIFT_OPEN", "h-open").await.status, 200);
+    sell(&app, &*wp, "h-sell", 1500).await;
+    assert_eq!(drive(&app, &*wp, "Z_REPORT", "h-z").await.status, 200);
+    if doc != "SHIFT_OPEN" {
+        assert_eq!(drive(&app, &*wp, "SHIFT_OPEN", "open").await.status, 200);
+    }
+    if !beside.is_empty() {
+        exec(&pool, beside).await;
+    }
+    if !on_refusal.is_empty() {
+        sqlx::query(&format!(
+            "CREATE TRIGGER test_refusal AFTER UPDATE OF state ON fiscal_documents \
+             WHEN NEW.state = 'REJECTED' BEGIN UPDATE fiscal_documents SET {on_refusal} \
+               WHERE document_id = NEW.document_id; END"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    if undo_fails {
+        sqlx::query(
+            "CREATE TRIGGER test_died BEFORE INSERT ON audit_log WHEN NEW.event_type IN \
+             ('INLINE_Z_REFUSED_SHIFT_REOPENED', 'INLINE_SHIFT_OPEN_REFUSED_SHIFT_QUARANTINED', \
+              'INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL') \
+             BEGIN SELECT RAISE(ABORT, 'test: the process died here'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    dps.refuse_next(-16);
+    drive(&app, &*wp, doc, "refused").await;
+    for trigger in ["test_refusal", "test_died"] {
+        sqlx::query(&format!("DROP TRIGGER IF EXISTS {trigger}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let shift_id: Vec<u8> = sqlx::query_scalar(
+        "SELECT shift_id FROM fiscal_documents WHERE fiscal_number = ? ORDER BY lnd DESC LIMIT 1",
+    )
+    .bind(FN)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    (app, shift_id)
+}
+
+/// The gate of "one question — one definition": for the same ledger the write path (at once) and
+/// the start (after a process that died right after the refusal) leave the SAME shift state.
+#[tokio::test]
+async fn the_write_path_and_the_start_undo_a_refusal_to_the_same_shift_state() {
+    let undecided = "UPDATE fiscal_documents SET state = 'REQUIRES_MANUAL_RECONCILIATION' \
+                     WHERE fiscal_number = ? AND doc_type = 'SELL'";
+    let ruled_out = "UPDATE fiscal_documents SET state = 'REQUIRES_MANUAL_RECONCILIATION', \
+                     chain_superseded_at = '2026-12-13T00:00:00Z' \
+                     WHERE fiscal_number = ? AND doc_type = 'SELL'";
+    for doc in ["Z_REPORT", "SHIFT_CLOSE", "SHIFT_OPEN"] {
+        for (what, beside) in [
+            ("nothing beside", ""),
+            ("an undecided sale", undecided),
+            ("a ruled-out sale", ruled_out),
+            ("a live offline session", LIVE_SESSION),
+        ] {
+            let (app, shift) = refused_ledger(doc, beside, "", false).await;
+            let at_once = shift_as_it_is(app.db(), &shift).await;
+            let expected = if doc == "SHIFT_OPEN" {
+                ("CLOSED".to_string(), false, "ERROR".to_string(), 2)
+            } else {
+                ("OPENED".to_string(), true, "OPENED".to_string(), 2)
+            };
+            assert_eq!(at_once, expected, "the write path: {doc}, {what}");
+
+            let (app, shift) = refused_ledger(doc, beside, "", true).await;
+            let pool = app.db();
+            let moving = if doc == "SHIFT_OPEN" {
+                "OPENING"
+            } else {
+                "CLOSING"
+            };
+            assert_eq!(node(pool).await.0, moving, "died after the refusal: {doc}");
+            boot(pool).await;
+            assert_eq!(
+                shift_as_it_is(pool, &shift).await,
+                at_once,
+                "the start: {doc}, {what}"
+            );
+            assert!(
+                audit(pool, "SHIFT_BOOT_ORPHAN_ERROR").await.is_empty(),
+                "{doc}, {what}"
+            );
+        }
+    }
+}
+
+/// The other half of the gate: a document that is not a definite refusal without a number — the
+/// tax service numbered it, or it is no longer `REJECTED` (aborted, cancelled, ruled out) — is
+/// undone by NEITHER.
+#[tokio::test]
+async fn what_is_not_a_bare_refusal_is_undone_by_neither() {
+    for on_refusal in [
+        "server_fiscal_no = 'TEST-SFN'",
+        "state = 'ABORTED'",
+        "state = 'CANCELLED'",
+        "state = 'REQUIRES_MANUAL_RECONCILIATION', chain_superseded_at = '2026-12-13T00:00:00Z'",
+    ] {
+        for doc in ["Z_REPORT", "SHIFT_OPEN"] {
+            let (app, _) = refused_ledger(doc, "", on_refusal, false).await;
+            let pool = app.db();
+            assert_eq!(
+                node(pool).await.0,
+                "REQUIRES_MANUAL_RECONCILIATION",
+                "the write path escalates: {doc}, {on_refusal}"
+            );
+            let (app, _) = refused_ledger(doc, "", on_refusal, true).await;
+            boot(app.db()).await;
+            for pool in [pool, app.db()] {
+                for event in [
+                    "INLINE_Z_REFUSED_SHIFT_REOPENED",
+                    "INLINE_SHIFT_OPEN_REFUSED_SHIFT_QUARANTINED",
+                    "SHIFT_BOOT_REFUSED_CLOSE_REOPENED",
+                    "SHIFT_BOOT_REFUSED_OPEN_RECOVERED",
+                ] {
+                    assert!(
+                        audit(pool, event).await.is_empty(),
+                        "{doc}, {on_refusal}: {event}"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -20,13 +20,13 @@
 //! every function here is pure SQL on the caller's `WriteTxConn` — the
 //! caller owns the `with_immediate` envelope and the atomicity.
 
-use crate::db::models::enums::{Severity, ShiftState};
-use crate::db::models::ids::ShiftId;
-use crate::db::repositories::audit_log;
+use crate::db::models::enums::{DocType, Severity, ShiftState};
+use crate::db::models::ids::{DocumentId, ShiftId};
 use crate::db::repositories::cash_carry_settings::CashCarryMode;
 use crate::db::repositories::shifts::{self, ShiftRow, TransitionOutcome};
+use crate::db::repositories::{audit_log, node_state};
 use crate::db::tx::WriteTxConn;
-use crate::db::types::DbShiftId;
+use crate::db::types::{DbDocType, DbDocumentId, DbShiftId, DbShiftState};
 use crate::services::cash_ledger;
 use crate::services::write_path::types::hex_encode_lower as hex_lower;
 
@@ -146,9 +146,8 @@ async fn persist_closing_cash_tx(
 /// (operator-only seam #3, [`shifts::release_from_manual_reconciliation_tx`]) AND the
 /// `node_state` projection mirror, inside the caller's envelope — the same pairing as
 /// [`apply_shift_transition`], for the one move the whitelist deliberately does not hold.
-/// Callers: `services::reconciliation::shift_release`, and the boot recovery of a shift whose
-/// online Z / close the tax service definitively refused (`boot_phase::recover_refused_close`,
-/// operator decision 2026-12-13).
+/// Callers: `services::reconciliation::shift_release`, and the undo of an online Z / close the
+/// tax service definitively refused ([`undo_refused_shift_document`]).
 pub async fn release_shift_from_manual_reconciliation(
     tx: &mut WriteTxConn<'_>,
     fiscal_number: &str,
@@ -281,15 +280,195 @@ pub async fn clear_active_shift_projection(
     Ok(())
 }
 
-/// The projection half of the boot recovery of a register whose online `SHIFT_OPEN`
-/// the tax service DEFINITELY refused while the shift was escalated to
-/// `REQUIRES_MANUAL_RECONCILIATION` (`boot_phase::recover_refused_shift_open`): reset
+/// What [`undo_refused_shift_document`] undid — for its caller's own audit row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedShiftDocument {
+    pub shift_id: ShiftId,
+    /// The refused document: a `SHIFT_OPEN`, a `Z_REPORT` or a `SHIFT_CLOSE`.
+    pub document_id: DocumentId,
+    pub doc_type: DocType,
+    pub lnd: i64,
+    /// The state the shift was taken back from: `OPENING`, `CLOSING`, or manual
+    /// reconciliation the refusal itself had put it in.
+    pub from: ShiftState,
+    /// The register's shift state now: `OPENED` (a refused close) or `CLOSED` — no active
+    /// shift (a refused open).
+    pub to: ShiftState,
+    pub z_report_number: Option<i64>,
+    pub z_number_given_back: bool,
+}
+
+/// THE undo of a shift document the tax service DEFINITELY refused and never numbered
+/// (operator decisions of 2026-12-13): the shift was not opened / not closed there, so the
+/// register's current shift goes back —
+///   * a refused `Z_REPORT` / `SHIFT_CLOSE`: `CLOSING → OPENED` (edge 11), and its Z number
+///     goes back to the counter when that stands exactly one above it;
+///   * a refused `SHIFT_OPEN`: the never-opened row → `ERROR`, the register → no active shift
+///     (`CLOSED`, no pointer).
+///
+/// ONE definition, two callers: the write path at once (`write_path::inline`), and the start
+/// (`reconciliation::boot_phase`) for a refusal the process died after, or whose undo failed.
+/// Each writes its own audit row in the same envelope. The refused document stays `REJECTED`,
+/// the chain does not move (D2).
+///
+/// The condition, read here, in the caller's envelope; any miss → `None`, nothing written:
+///   1. the register's current shift, the row and the projection in the same state;
+///   2. its newest document is `REJECTED` with no tax-service number, and is not a document of
+///      an offline session — such a one was issued here before the tax service saw it, and its
+///      refusal in the drain is another matter (spec §16.7, trigger family 1). A document a
+///      person ruled out, a cancelled or an aborted one is not `REJECTED`: those have their own
+///      rules (`fiscal_documents::is_ruled_out`, `backlog_drain::dead_anchor_of`);
+///   3. that document is what the shift was moving by: a `Z_REPORT` / `SHIFT_CLOSE` of a
+///      `CLOSING` shift, or the `SHIFT_OPEN` of an `OPENING` one — which then holds no other
+///      document;
+///   4. a shift in manual reconciliation counts as in the state it was escalated from, and only
+///      when its latest escalation is the write path's own over THIS refusal
+///      ([`escalated_by_refusal_of`]): any other cause is a person's.
+///
+/// Deliberately NOT asked: the node's mode, a live offline session, the register's other
+/// documents. An older undecided document goes on waiting for a person, and a stopped register
+/// stays stopped — neither changes that THIS document was refused.
+pub async fn undo_refused_shift_document(
+    tx: &mut WriteTxConn<'_>,
+    fiscal_number: &str,
+) -> anyhow::Result<Option<RefusedShiftDocument>> {
+    let shift: Option<(DbShiftId, DbShiftState)> = sqlx::query_as(
+        "SELECT s.shift_id, s.state FROM node_state ns \
+         JOIN shifts s ON s.shift_id = ns.current_shift_id \
+         WHERE ns.fiscal_number = ? AND s.state = ns.shift_state",
+    )
+    .bind(fiscal_number)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((DbShiftId(shift_id), DbShiftState(from))) = shift else {
+        return Ok(None);
+    };
+    if !matches!(
+        from,
+        ShiftState::Opening | ShiftState::Closing | ShiftState::RequiresManualReconciliation
+    ) {
+        return Ok(None);
+    }
+    // (document_id, doc_type, lnd, z_report_number, refused, documents of the shift)
+    type Newest = (DbDocumentId, DbDocType, i64, Option<i64>, bool, i64);
+    // ordering-justified: `lnd` is unique per register (ux_fd_fn_lnd(fiscal_number, lnd)) and
+    // the WHERE pins `fiscal_number = ?` — no two rows tie.
+    let newest: Option<Newest> = sqlx::query_as(
+        "SELECT document_id, doc_type, lnd, z_report_number, \
+                state = 'REJECTED' AND COALESCE(server_fiscal_no, '') = '' \
+                  AND offline_session_id IS NULL, \
+                (SELECT COUNT(*) FROM fiscal_documents own WHERE own.shift_id = fd.shift_id) \
+         FROM fiscal_documents fd WHERE fiscal_number = ? AND shift_id = ? \
+         ORDER BY lnd DESC LIMIT 1",
+    )
+    .bind(fiscal_number)
+    .bind(DbShiftId(shift_id))
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((
+        DbDocumentId(document_id),
+        DbDocType(doc_type),
+        lnd,
+        z_report_number,
+        true,
+        of_shift,
+    )) = newest
+    else {
+        return Ok(None);
+    };
+    let moving = match from {
+        ShiftState::RequiresManualReconciliation => {
+            escalated_by_refusal_of(tx, shift_id, document_id).await?
+        }
+        state => Some(state),
+    };
+    let mut undone = RefusedShiftDocument {
+        shift_id,
+        document_id,
+        doc_type,
+        lnd,
+        from,
+        to: ShiftState::Opened,
+        z_report_number,
+        z_number_given_back: false,
+    };
+    match (moving, doc_type) {
+        (Some(ShiftState::Closing), DocType::ZReport | DocType::ShiftClose) => {
+            let moved = if from == ShiftState::RequiresManualReconciliation {
+                release_shift_from_manual_reconciliation(tx, fiscal_number, shift_id).await?
+            } else {
+                apply_shift_transition(tx, fiscal_number, shift_id, from, ShiftState::Opened)
+                    .await?
+            };
+            anyhow::ensure!(
+                moved == TransitionOutcome::Applied,
+                "undo of a refused close ({fiscal_number}): {from} → OPENED did not apply ({moved:?})",
+                from = from.as_str(),
+            );
+            if let Some(n) = z_report_number {
+                undone.z_number_given_back =
+                    node_state::give_back_z_report_number(tx, fiscal_number, n).await?;
+            }
+        }
+        (Some(ShiftState::Opening), DocType::ShiftOpen) if of_shift == 1 => {
+            force_orphan_shift_to_error(tx, shift_id).await?;
+            if from == ShiftState::RequiresManualReconciliation {
+                let moved =
+                    clear_refused_open_manual_recon_projection(tx, fiscal_number, shift_id).await?;
+                anyhow::ensure!(
+                    moved == 1,
+                    "undo of a refused open ({fiscal_number}): the projection moved {moved} rows \
+                     (expected 1)"
+                );
+            } else {
+                clear_active_shift_projection(tx, fiscal_number).await?;
+            }
+            undone.to = ShiftState::Closed;
+        }
+        _ => return Ok(None),
+    }
+    Ok(Some(undone))
+}
+
+/// The state `shift_id` was in when its LATEST escalation to manual reconciliation took it, if
+/// that escalation is the write path's own over the refusal of `document_id`
+/// (`INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL`); `None` for any other latest cause. The latest one:
+/// a shift released since and escalated again waits for that later cause. Every row of an
+/// escalation is `backlog_drain::escalate_fn_to_manual_recon`'s (its event names end in
+/// `_ESCALATE_MANUAL`) or the force seam's.
+async fn escalated_by_refusal_of(
+    tx: &mut WriteTxConn<'_>,
+    shift_id: ShiftId,
+    document_id: DocumentId,
+) -> anyhow::Result<Option<ShiftState>> {
+    // ordering-justified: `audit_id` is the table's INTEGER PRIMARY KEY AUTOINCREMENT — no two
+    // rows tie, and the highest is the latest written.
+    let latest: Option<(String, Option<String>, Option<DbShiftState>)> = sqlx::query_as(
+        "SELECT event_type, json_extract(event_payload_json, '$.document_id'), \
+                json_extract(event_payload_json, '$.current_shift_state') \
+         FROM audit_log WHERE entity_type = 'shift' AND entity_id = ? \
+           AND (event_type LIKE '%ESCALATE_MANUAL' \
+                OR event_type = 'SHIFT_FORCE_TO_MANUAL_RECONCILIATION') \
+         ORDER BY audit_id DESC LIMIT 1",
+    )
+    .bind(hex_lower(shift_id.as_bytes()))
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(latest
+        .filter(|(event, doc, _)| {
+            event == "INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL"
+                && doc.as_deref() == Some(hex_lower(document_id.as_bytes()).as_str())
+        })
+        .and_then(|(_, _, state)| state.map(|s| s.0)))
+}
+
+/// The projection half of the undo of a refused `SHIFT_OPEN` whose shift the refusal had
+/// escalated to `REQUIRES_MANUAL_RECONCILIATION` ([`undo_refused_shift_document`]): reset
 /// the FN to "no active shift" (`shift_state = 'CLOSED'`, `current_shift_id = NULL`),
 /// guarded on the projection still pointing at `shift_id` in manual reconciliation —
 /// [`clear_active_shift_projection`] is scoped to `OPENING` / `CLOSING` and stays so.
-/// The caller quarantines the row with [`force_orphan_shift_to_error`] in the same
-/// envelope.  Returns the rows moved (1, or 0 when the guard missed).
-pub async fn clear_refused_open_manual_recon_projection(
+/// Returns the rows moved (1, or 0 when the guard missed).
+async fn clear_refused_open_manual_recon_projection(
     tx: &mut WriteTxConn<'_>,
     fiscal_number: &str,
     shift_id: ShiftId,

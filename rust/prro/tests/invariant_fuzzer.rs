@@ -5404,16 +5404,18 @@ async fn differential_offline_shift_open_enters_opened_pending_drain() {
     );
 }
 
-/// B10 composite pin — a duplicate OfflineShiftOpen (shift already open) is
-/// REFUSED by the acquire shift-guard, but the `run_staged` lazy-BEGIN hoist
-/// has ALREADY minted the session BEGIN by then: the refusal leaves exactly
-/// one issued BEGIN row resting (OLA), one code consumed, and the seed
-/// advanced — with the shift untouched.  The pure model defers this composite
-/// to the fault-oracle re-sync; this pin keeps the impl semantics from
-/// drifting silently.
+/// A duplicate OfflineShiftOpen (shift already open) is refused by the shift guard, and the
+/// `run_staged` lazy-BEGIN hoist — which mints a BEGIN only for a document that guard would admit
+/// — mints nothing before it: no document, no code, the seed and the shift untouched
+/// (PRRO_GATE-12fx; the name states the behaviour before it).  The model predicts `NoMutation`.
 #[tokio::test]
 async fn offline_shift_open_refused_after_lazy_begin_mints_begin_row() {
     let mut ctx = interp::FuzzCtx::new_offline_open_shift(2).await;
+    let predicted = RefModel::new_offline_open_shift(2).apply(&Op::OfflineShiftOpen);
+    assert!(
+        matches!(predicted, crate::model::ExpectedOutcome::NoMutation),
+        "{predicted:?}"
+    );
 
     let doc_count_before = ctx.observed_doc_count().await;
     let codes_before = ctx.consumed_codes_count().await;
@@ -5427,19 +5429,15 @@ async fn offline_shift_open_refused_after_lazy_begin_mints_begin_row() {
     );
     assert_eq!(
         ctx.observed_doc_count().await,
-        doc_count_before + 1,
-        "the lazy BEGIN row must rest despite the refusal"
+        doc_count_before,
+        "nothing minted for the refused open"
     );
     assert_eq!(
         ctx.consumed_codes_count().await,
-        codes_before + 1,
-        "the BEGIN consumes one offline pool code"
+        codes_before,
+        "no code spent"
     );
-    assert_ne!(
-        ctx.read_seed().await,
-        seed_before,
-        "the BEGIN advances the offline seed"
-    );
+    assert_eq!(ctx.read_seed().await, seed_before, "the seed unmoved");
     assert_eq!(
         ctx.read_shift_state().await,
         ShiftState::Opened,
@@ -8973,8 +8971,10 @@ fn slice3_generator_emits_every_new_intent_and_scenario() {
 /// model gap). Register 1 (online) goes offline, sells (the session's BEGIN + the sale), drains
 /// clean (+ the session's END) and goes offline AGAIN: a second session with no BEGIN yet.
 /// Register 0 (the offline fixture: its shift open, its session without a BEGIN) then tries an
-/// offline shift open — production mints register 0's BEGIN and refuses `SHIFT_ALREADY_OPEN`, a
-/// fault, so the multi driver re-grounds every bystander. Register 1's re-sync read its boundary
+/// offline shift open — production minted register 0's BEGIN and refused `SHIFT_ALREADY_OPEN`, a
+/// fault, so the multi driver re-grounded every bystander. (Since PRRO_GATE-12fx that open mints
+/// nothing and is no fault: the second drive reaches the re-grounding by a drain of register 0
+/// whose documents rest mid-wire.) Register 1's re-sync read its boundary
 /// flags through the frozen register-wide read alone (any BEGIN of the register: the FIRST
 /// session's, `ACK`), and the model predicted the next sale without a BEGIN; production's
 /// per-session probe (`inline.rs` `session_begin_state_tx`) finds none for the second session and
@@ -8989,6 +8989,19 @@ fn regression_s3_multi_bystander_resync_reads_the_begin_of_its_own_session() {
         (1, S3Op::Core(Op::GoOnline(DpsScript::ack_path()))),
         (1, S3Op::GoOffline),
         (0, S3Op::Core(Op::OfflineShiftOpen)),
+        (1, S3Op::Core(Op::OnlineSell(DpsScript::ack_path()))),
+    ]);
+    drive_s3_multi(&[
+        (1, S3Op::GoOffline),
+        (1, S3Op::Core(Op::OnlineSell(DpsScript::ack_path()))),
+        (1, S3Op::Core(Op::GoOnline(DpsScript::ack_path()))),
+        (1, S3Op::GoOffline),
+        (0, S3Op::Core(Op::OfflineSell)),
+        (
+            0,
+            S3Op::Core(Op::GoOnline(DpsScript::send_ack_then_last_not_found())),
+        ),
+        (0, S3Op::Core(Op::RepeatDrain)),
         (1, S3Op::Core(Op::OnlineSell(DpsScript::ack_path()))),
     ]);
 }
