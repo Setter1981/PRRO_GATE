@@ -3464,8 +3464,8 @@ async fn defer_probe(
 /// (`tax_answer`), then dispatches on the reading:
 ///
 /// - **the document** (`This`): `advance_sent_to_kvt1_from_probe` → state Sent → Kvt1
-///   + KVT1_RAW persisted from ack.data_sign + trace completion; without the check itself: stays
-///   SENT, a Warning row;
+///   + KVT1_RAW persisted from ack.data_sign + trace completion;
+/// - **the document, without the check itself**: stays SENT, a Warning row;
 /// - **a newer element of our own chain** (`held_by_newer_chain_check`, asked of every
 ///   other returned check): the tax service provably holds this document → ACK;
 /// - **a NEWER document of ours** otherwise: superseded, stays SENT;
