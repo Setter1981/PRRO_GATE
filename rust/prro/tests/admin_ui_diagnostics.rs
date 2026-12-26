@@ -996,7 +996,11 @@ async fn nothing_is_served_without_a_session() {
     ] {
         let r = send(&s.router, get(&path, None)).await;
         assert_eq!(r.status, StatusCode::SEE_OTHER, "{path}");
-        assert_eq!(r.location(), Some("/login"), "{path}");
+        assert_eq!(
+            r.location(),
+            Some(format!("/login?next={path}").as_str()),
+            "{path}"
+        );
         assert!(!r.body.contains("ДІАГНОСТИКА") && !r.body.contains("<CHECK>"));
     }
     let r = send(
