@@ -1913,11 +1913,11 @@ async fn review_for(s: &Stand, mode: &str, fiscal_number: &str) -> (String, Resp
 #[tokio::test]
 async fn the_review_shows_the_gateways_code_numbers_and_stores_only_other_ones() {
     let s = stand(CommandUrl::Stub).await;
-    for (fiscal_number, min, max, stored) in [
-        ("4000000011", "77", "500", (0, 0)),
-        ("4000000012", "20", "300", (20, 300)),
+    for (fiscal_number, mode, min, max, stored) in [
+        ("4000000011", "prod", "77", "500", (0, 0)),
+        ("4000000012", "test", "20", "300", (20, 300)),
     ] {
-        let (d, review) = review_for(&s, "prod", fiscal_number).await;
+        let (d, review) = review_for(&s, mode, fiscal_number).await;
         for shown in [
             "name=\"min_offline_codes\" inputmode=\"numeric\" value=\"77\"",
             "name=\"max_offline_codes\" inputmode=\"numeric\" value=\"500\"",
