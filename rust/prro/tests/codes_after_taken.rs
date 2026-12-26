@@ -555,14 +555,14 @@ async fn a_not_asked_row_does_not_lift_a_stop() {
 
     assert_eq!(r.adopted().await, Outcome::NotAsked(Why::Stopped));
 
-    assert_eq!(
-        r.not_asked().await,
-        vec![serde_json::json!({ "why": "stopped", "cause": "after_adoption" })]
-    );
     assert!(is_stopped(r.app.db(), FN).await.unwrap(), "still stopped");
     r.shift("OPENED").await;
     assert_eq!(r.periodic().await, Outcome::NotAsked(Why::Stopped));
     assert!(r.dps.calls().is_empty());
+    assert_eq!(
+        r.not_asked().await,
+        vec![serde_json::json!({ "why": "stopped", "cause": "after_adoption" })]
+    );
 }
 
 // ─── the adoption, through the running service's action runner ─────────────
