@@ -904,7 +904,7 @@ async fn a_key_after_a_refusal() {
 
     // A 500 is not known; its repeat tells. (A tax group the register has not.)
     let mut unsigned = with_key("sale-cash", "r-46-again");
-    unsigned["payload"]["goods"][0]["tax_group_1"] = json!(9);
+    unsigned["payload"]["goods"][0]["tax_group_1"] = json!(99);
     let unsigned = unsigned.to_string();
     let first = post(&r, &unsigned).await;
     assert_eq!(told(&first), (500, json!("SIGN_INTERNAL")), "{first:?}");
