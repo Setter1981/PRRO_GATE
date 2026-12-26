@@ -682,21 +682,6 @@ async fn refuse_before_the_wire(
     Ok(())
 }
 
-/// The tax service's latest check, asked now: `(id, signed content)`, `None` — it holds no check.
-/// `Err`: why it could not be read.
-pub(crate) async fn ask_latest_check(
-    dps: &dyn DpsChannel,
-    fn_sign: &CheckSignBlob,
-) -> Result<Option<(String, Vec<u8>)>, String> {
-    match dps.last_chk(fn_sign).await {
-        Ok(ack) => Ok(Some((ack.id, ack.data_sign))),
-        Err(DpsError::NotFound) => Ok(None),
-        Err(e) => Err(format!(
-            "the tax service's latest check could not be read: {e}"
-        )),
-    }
-}
-
 /// The journal row ([`EVENT_CODES_REQUEST_CLEARED`]) of a settled ambiguity.
 pub(crate) fn cleared_row(
     fiscal_number: &str,

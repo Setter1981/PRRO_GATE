@@ -230,7 +230,6 @@ use sqlx::{SqliteConnection, SqlitePool};
 
 use super::delivery_resume::{manual_reconciliation, resume_after_ruling};
 use super::held_evidence_probe::{self, HeldEvidence};
-use super::last_chk_probe::ProbeOutcome;
 use super::online_convergence;
 use super::operator_completion::{complete_operator_resolution_as, OperatorCompletionError};
 use super::runtime::RuntimeView;
@@ -246,10 +245,9 @@ use crate::db::repositories::delivery_reservation::{
 use crate::db::tx::with_immediate;
 use crate::db::types::DbOfflineSessionId;
 use crate::services::offline_sync::backlog_drain::session_end_request_id;
-use crate::services::write_path::error_routing::RetryClass;
 use crate::services::write_path::stage_send::{self, ResendVerdict};
 use crate::transports::dps::channel::DpsChannel;
-use crate::transports::dps::dto::{CheckAck, CheckSignBlob};
+use crate::transports::dps::dto::CheckSignBlob;
 
 /// How often the supervisor asks about a resting hold. Hardcoded (the D6 no-knob precedent). With
 /// nothing held a tick is one SELECT per register and no wire call; with a hold resting it is one
@@ -489,38 +487,6 @@ pub enum KeepReason {
     /// E1a: the latest check was the predecessor, but the newest attempt may still be in flight;
     /// a pass after `wait_secs` may resend.
     ResendTooSoon { wait_secs: i64 },
-}
-
-/// The XML inside a check's signed data, or `None` when it cannot be opened (not an attached CMS).
-fn content_of(data_sign: &[u8]) -> Option<Vec<u8>> {
-    prro_crypto::cms::signed_data::extract_econtent(data_sign).ok()
-}
-
-/// "AN ANSWER THAT SAYS NOTHING" about what the tax service holds, on a [`ProbeOutcome`] (this
-/// resolver asks its [`Reading`]):
-///
-///   * no answer, or a body that does not decode;
-///   * an error that settles nothing: an error status of the call (the server in front of the
-///     service refused it), and the service's own `-3` / `-4` — it could not answer the question.
-///     The class is the write path's own (`RetryClass::TransientRetry`), not a second list here;
-///   * a latest check whose signed data cannot be opened.
-///
-/// Everything else is an answer: a check that opens, "no document of this register"
-/// ([`ProbeOutcome::holds_no_document`]), and a code that speaks about the register or the request.
-/// Read by the online convergence's chain proof of a `KVT1` document
-/// (`online_convergence::complete_kvt1_held_by_newer_chain_check`).
-pub(super) fn says_nothing(probe: &ProbeOutcome) -> bool {
-    match probe {
-        ProbeOutcome::TransportRetry { .. } | ProbeOutcome::DecodeEscalate { .. } => true,
-        ProbeOutcome::Unexpected { class, .. } => *class == RetryClass::TransientRetry,
-        ProbeOutcome::NotFound => false,
-        ProbeOutcome::Match {
-            ack: CheckAck { data_sign, .. },
-        }
-        | ProbeOutcome::Mismatch { data_sign, .. } => {
-            !probe.holds_no_document() && content_of(data_sign).is_none()
-        }
-    }
 }
 
 /// What the answer says about a held document, for this resolver and «Передати ще раз»

@@ -76,7 +76,7 @@ const AUDIT_ENTITY_DOC: &str = "fiscal_document";
 #[derive(Debug, thiserror::Error)]
 pub enum ConfirmError {
     /// State-machine invariant breach during the advance: empty evidence
-    /// bytes (a `classify_check_result` routing regression), or
+    /// bytes (a `kvt2_confirm::is_usable_receipt` routing regression), or
     /// `stage_finalize::run` observing `StateConflict` / `DocumentMissing`
     /// after Envelope 1 just committed the `Kvt1 → Kvt2` CAS.  Fail-loud
     /// (drain → `BootError::Internal`; online → 500/Internal).  `detail`
@@ -148,8 +148,8 @@ pub async fn advance_to_ack(
 ) -> Result<(), ConfirmError> {
     let id_hex = hex_encode_lower(doc_id.as_bytes());
 
-    // Defensive non-empty guard.  `classify_check_result` routes empty
-    // `data_sign` to Hold(LastChkDataSignEmpty), so a non-empty Acked
+    // Defensive non-empty guard.  `kvt2_confirm::is_usable_receipt` refuses
+    // an empty `data_sign`, so a non-empty Acked
     // carrying empty bytes is an upstream routing regression — fail-loud
     // BEFORE persisting an empty `Kvt1Raw` row that would silently corrupt
     // forensic evidence.

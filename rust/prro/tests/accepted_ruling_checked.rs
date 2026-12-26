@@ -10,7 +10,9 @@
 //! * the page says the refusal in plain words;
 //! * the four rulings by the answer: none → refused; what stands before the document → a "not
 //!   accepted" goes through; the document itself → a "not accepted" is refused; an answer that is
-//!   behind → "later"; anything else → a "not accepted" goes through with a Warning row.
+//!   behind → "later"; anything else, a definite refusal of the question included (a register taken
+//!   off the books answers so for good) → a "not accepted" goes through with a Warning row,
+//!   "accepted" is not confirmed.
 //!
 //! The real ingress core, write path, drain and rulings over a stub tax service; made-up names.
 
@@ -384,7 +386,10 @@ async fn with_the_link_down_no_ruling_is_stored() {
     }
 }
 
-/// An answer that says nothing, and a refusal of the question itself, are no answer to a ruling.
+/// An answer that says nothing is no answer to a ruling. A definite refusal of the question itself is
+/// one, and proves nothing: "not accepted" goes through unproven, the Warning naming the code —
+/// otherwise a register the tax service has taken off its books could never be ruled on; "accepted"
+/// is not confirmed by it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_that_says_nothing_stores_no_ruling() {
     for ruling in [ACCEPTED, "not-accepted-offline"] {
@@ -401,16 +406,32 @@ async fn an_answer_that_says_nothing_stores_no_ruling() {
             assert_ruling_refused(&g, call, unavailable(ruling), None).await;
         }
     }
-    // The question refused: the same "later"; the refusal of it is the tax service's Error row.
-    let (g, held) = held_for("not-accepted-offline", false).await;
-    g.tax.answer_last_chk_in(0, LastChkReply::Coded(-5));
-    let (exit, said) = rule_by(&g, By::CommandLine, "not-accepted-offline", "").await;
-    assert_eq!(exit, 75, "{said}");
-    assert!(said.contains("RULING_CHECK_UNAVAILABLE"), "{said}");
-    assert_eq!(doc_state(g.app.db(), held).await, "SENDING");
-    let refused = audit_rows(g.app.db(), "TAX_SERVICE_REFUSED_QUESTION").await;
-    assert_eq!(refused.len(), 1, "{refused:?}");
-    assert_eq!(refused[0].1["code"], -5, "{refused:?}");
+    // The question refused with a definite code; the refusal of it is the tax service's Error row.
+    for ruling in RULINGS {
+        let (g, held) = held_for(ruling, false).await;
+        let pool = g.app.db();
+        let before = ledger(pool).await;
+        g.tax.answer_last_chk_in(0, LastChkReply::Coded(-5));
+        let (exit, said) = rule_by(&g, By::CommandLine, ruling, "DPS-SFN-2").await;
+        let refused = audit_rows(pool, "TAX_SERVICE_REFUSED_QUESTION").await;
+        assert_eq!(refused.len(), 1, "{ruling}: {refused:?}");
+        assert_eq!(refused[0].1["code"], -5, "{refused:?}");
+        let unproven = audit_rows(pool, UNPROVEN).await;
+        if ruling == ACCEPTED {
+            assert_eq!(exit, 65, "{said}");
+            assert!(said.contains("ACCEPTED_NOT_CONFIRMED"), "{said}");
+            assert!(said.contains("code -5"), "why, for a person: {said}");
+            assert_eq!(ledger(pool).await, before, "nothing changed");
+            assert_eq!(audit_rows(pool, NOT_CONFIRMED).await.len(), 1);
+            assert!(unproven.is_empty(), "{unproven:?}");
+            continue;
+        }
+        assert_eq!(exit, 0, "{ruling}: {said}");
+        assert_ne!(doc_state(pool, held).await, "SENDING", "{ruling}");
+        assert_eq!(unproven.len(), 1, "{ruling}: {unproven:?}");
+        assert_eq!(unproven[0].1["code"], -5, "{unproven:?}");
+        prro::db::invariant_scan::assert_clean(pool).await;
+    }
 }
 
 /// A true "not accepted": the tax service's latest check is what stands before the held document —

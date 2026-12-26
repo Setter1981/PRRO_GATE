@@ -2020,11 +2020,11 @@ mod directed {
         watch_end(watch, ctx, Step::S3(&step)).await;
     }
 
-    /// A planted fault in the place of a start: production's own escalation run over document
-    /// `lnd`, judged as the start's stop.
+    /// A planted fault in the place of a start: the escalation of an earlier version run over
+    /// document `lnd`, judged as the start's stop.
     async fn a_start_that_stops_over(ctx: &FuzzCtx, lnd: i64) {
+        use crate::not_found_escalation::escalate_not_found;
         use prro::db::models::ids::DocumentId;
-        use prro::services::reconciliation::sent_not_found::sent_not_found_to_manual;
         assert_eq!(
             ctx.read_ledger().await.get(&lnd),
             Some(&DocState::Sent),
@@ -2040,17 +2040,8 @@ mod directed {
         .await
         .unwrap();
         let doc = DocumentId::from_bytes(<[u8; 16]>::try_from(doc.as_slice()).unwrap());
-        let fiscal_number = ctx.fn_id().to_string();
         let watch = watch_begin(ctx).await;
-        prro::db::tx::with_immediate(&ctx.pool, move |tx| {
-            Box::pin(async move {
-                sent_not_found_to_manual(tx, doc, &fiscal_number)
-                    .await
-                    .map_err(anyhow::Error::from)
-            })
-        })
-        .await
-        .unwrap();
+        escalate_not_found(&ctx.pool, doc, ctx.fn_id()).await;
         watch_end(watch, ctx, Step::S3(&S3Op::Core(Op::Reboot))).await;
     }
 

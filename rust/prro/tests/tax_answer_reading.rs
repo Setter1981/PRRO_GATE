@@ -86,7 +86,7 @@ fn ack(id: &str, data_sign: Vec<u8>) -> CheckAck {
 }
 
 fn raw(result: Result<CheckAck, DpsError>) -> Raw {
-    Raw::from_check_result(&result).expect("the content was kept")
+    Raw::of_reply(&result)
 }
 
 /// The latest check: `id`, and the content called `name`.
@@ -1346,7 +1346,7 @@ async fn the_tip_reads_as_tip_consistency_does() {
         (("", vec![]), TipConsistency::EmptyAnswer),
     ];
     for ((id, data_sign), expected) in shown {
-        let raw = Raw::from_check_result(&Ok(ack(id, data_sign))).unwrap();
+        let raw = Raw::of_reply(&Ok(ack(id, data_sign)));
         let reading = l.read(&Subject::Tip, &raw).await;
         assert_eq!(
             tip_consistency(reading, &raw, "N7"),
@@ -1356,7 +1356,7 @@ async fn the_tip_reads_as_tip_consistency_does() {
     }
     // A check that cannot be opened under an unknown id is no answer: the callers ask about that
     // first, and it never reads as our tip.
-    let raw = Raw::from_check_result(&Ok(ack("X9", vec![0xFF; 80]))).unwrap();
+    let raw = Raw::of_reply(&Ok(ack("X9", vec![0xFF; 80])));
     let reading = l.read(&Subject::Tip, &raw).await;
     assert_eq!(reading, CANNOT_TELL);
     assert!(matches!(

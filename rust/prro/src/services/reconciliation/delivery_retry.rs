@@ -92,7 +92,7 @@ use super::held_resolution::{
     self, decide, read_about_the_held, Decision, KeepReason, AUTO_RESOLVABLE_DOC_TYPES,
     NC03_RESTORED_EVENT, PROOF_LAST_CHK,
 };
-use super::tax_answer::{self, Reading, Subject};
+use super::tax_answer::{self, Reading, Subject, Why};
 use crate::db::models::enums::Severity;
 use crate::db::models::ids::DocumentId;
 use crate::db::repositories::audit_log;
@@ -191,7 +191,7 @@ pub enum RetryRefused {
     /// file is missing, …).
     NotPermitted { why: String },
     /// Step 2 — the tax service could not be asked, or its answer says nothing.
-    TaxServiceUnavailable { reason: String },
+    TaxServiceUnavailable { reason: String, reading: Reading },
     /// Step 2 — its answer is behind what the ledger proves it has taken before this document.
     AnswerBehind { shown: String },
     /// Step 3 — the newest attempt may still be in flight: wait.
@@ -259,9 +259,10 @@ impl RetryRefused {
             Self::NotPermitted { why } => {
                 format!("the document was not sent ({why}) — contact support")
             }
-            Self::TaxServiceUnavailable { reason } => format!(
-                "the tax service could not be asked where its chain ends ({reason}) — nothing was \
-                 sent; try again later"
+            Self::TaxServiceUnavailable { reason, reading } => format!(
+                "the tax service was asked where its chain ends, and {} ({reason}) — nothing was \
+                 sent; try again later",
+                reading.said(None)
             ),
             Self::AnswerBehind { shown } => format!(
                 "the tax service's answer is behind ({shown}, although it has taken newer documents \
@@ -571,15 +572,11 @@ pub async fn retry_delivery(
             .await
         }
         Decision::Keep(KeepReason::Predecessor { .. } | KeepReason::NoChecksBeforeFirst) => {}
-        Decision::Keep(KeepReason::Indeterminate { reason }) => {
-            return Err(RetryError::Refused(RetryRefused::TaxServiceUnavailable {
-                reason,
-            }))
-        }
         // An answer that cannot be read is no answer.
-        Decision::Keep(unreadable @ KeepReason::Unreadable { .. }) => {
+        Decision::Keep(KeepReason::Indeterminate { .. } | KeepReason::Unreadable { .. }) => {
             return Err(RetryError::Refused(RetryRefused::TaxServiceUnavailable {
-                reason: shown(&unreadable),
+                reason: asked.reason(),
+                reading,
             }))
         }
         Decision::Keep(behind @ (KeepReason::NoChecks | KeepReason::AnswerBehind { .. })) => {
@@ -757,46 +754,25 @@ async fn wire_attempts(pool: &SqlitePool, document_id: DocumentId) -> sqlx::Resu
 
 /// What the tax service showed, for the refusal's sentence.
 fn shown(reason: &KeepReason) -> String {
-    match reason {
-        KeepReason::Foreign { actual_id } => {
-            format!("its latest check is {actual_id}, neither this document nor the one before it")
-        }
-        KeepReason::AnotherOfOurs { actual_id, reading } => {
-            let what = match reading {
-                Reading::OwnRuledOut { lnd } => {
-                    format!("this register's document {lnd}, ruled \"not accepted\"")
-                }
-                Reading::OwnUndecided { lnd } => {
-                    format!("this register's document {lnd}, which waits for a person")
-                }
-                Reading::OwnNeverOwed { lnd } => {
-                    format!("this register's document {lnd}, which was never sent by the ledger")
-                }
-                Reading::OwnLater { lnd, .. } => format!("this register's later document {lnd}"),
-                _ => "a code request of this register".to_string(),
-            };
-            format!("its latest check is {actual_id}, {what}")
-        }
-        KeepReason::AnswerBehind { actual_id, reading } => match reading {
-            Reading::OwnBehind { lnd } => {
-                format!("its latest check is {actual_id}, this register's older document {lnd}")
-            }
-            _ => format!("its latest check is {actual_id}, an older code request"),
-        },
-        KeepReason::Unreadable { actual_id } => {
-            format!("its latest check {actual_id} cannot be read")
+    let (reading, id) = match reason {
+        KeepReason::Foreign { actual_id } => (Reading::Foreign, actual_id.as_str()),
+        KeepReason::AnotherOfOurs { actual_id, reading }
+        | KeepReason::AnswerBehind { actual_id, reading } => (*reading, actual_id.as_str()),
+        KeepReason::Unreadable { actual_id } => (
+            Reading::SaysNothing(Why::Unopenable),
+            actual_id.as_str(),
+        ),
+        KeepReason::Predecessor { actual_id } => (Reading::Predecessor, actual_id.as_str()),
+        KeepReason::NoChecks | KeepReason::NoChecksBeforeFirst => {
+            let nothing_before = *reason == KeepReason::NoChecksBeforeFirst;
+            (Reading::Empty { nothing_before }, "")
         }
         KeepReason::NoFiscalId => {
-            "its latest check is this document, but without a fiscal number".to_string()
+            return format!("{}, but without a fiscal number", Reading::This.said(None))
         }
-        KeepReason::NoChecks | KeepReason::NoChecksBeforeFirst => {
-            "it has no check of this register".to_string()
-        }
-        KeepReason::Predecessor { actual_id } => {
-            format!("its latest check is {actual_id}, the document before this one")
-        }
-        other => format!("{other:?}"),
-    }
+        other => return format!("{other:?}"),
+    };
+    reading.said(Some(id).filter(|id| !id.trim().is_empty()))
 }
 
 #[cfg(test)]
@@ -849,7 +825,10 @@ mod tests {
                 65,
             ),
             (
-                RetryRefused::TaxServiceUnavailable { reason: "x".into() },
+                RetryRefused::TaxServiceUnavailable {
+                    reason: "x".into(),
+                    reading: Reading::NoAnswer,
+                },
                 "DELIVERY_RETRY_TAX_SERVICE_UNAVAILABLE",
                 75,
             ),

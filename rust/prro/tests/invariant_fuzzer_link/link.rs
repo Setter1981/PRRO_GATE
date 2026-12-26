@@ -230,6 +230,8 @@ pub struct LinkChannel {
     as_production: AtomicBool,
     /// The registers' read faults.
     read_faults: Mutex<HashMap<String, ReadFault>>,
+    /// The broken answers kept for one asker's next `lastChk` ([`LinkChannel::break_answer_to`]).
+    kept_for: Mutex<Vec<(&'static str, FaultKind)>>,
     /// The distorted questions since the lane last took them; a window without its `after` is open.
     reads: Mutex<Vec<ReadEvent>>,
     /// The requests for offline codes since the lane last took them.
@@ -291,6 +293,7 @@ impl LinkChannel {
             pool: pool.clone(),
             as_production: AtomicBool::new(false),
             read_faults: Mutex::new(HashMap::new()),
+            kept_for: Mutex::new(Vec::new()),
             reads: Mutex::new(Vec::new()),
             codes_calls: Mutex::new(Vec::new()),
             codes_arrived: Mutex::new(HashMap::new()),
@@ -357,6 +360,18 @@ impl LinkChannel {
         )
     }
 
+    /// The next `lastChk` `caller` (one of [`read_fault::callers`]) asks is answered under `kind`,
+    /// whoever else is told the truth before it. For the directed tests (one register); a fault of
+    /// [`Self::set_read_fault`] waits meanwhile.
+    pub fn break_answer_to(&self, caller: &'static str, kind: FaultKind) {
+        self.kept_for.lock().unwrap().push((caller, kind));
+    }
+
+    /// The broken answers of [`Self::break_answer_to`] nobody has asked for yet.
+    pub fn answers_kept(&self) -> usize {
+        self.kept_for.lock().unwrap().len()
+    }
+
     /// The register's live read fault.
     pub fn read_fault(&self, fn_id: &str) -> Option<ReadFault> {
         let faults = self.read_faults.lock().unwrap();
@@ -373,6 +388,16 @@ impl LinkChannel {
     fn use_read_fault(&self, fn_id: &str, call: CallKind) -> Option<FaultKind> {
         let peer = &self.servers.get(fn_id)?.peer;
         let (latest, session_open) = (peer.latest_check(), peer.server_session_open());
+        let mut kept = self.kept_for.lock().unwrap();
+        if call == CallKind::LastChk && !kept.is_empty() {
+            let asker = read_fault::caller_of();
+            let at = (kept.iter()).position(|(caller, kind)| {
+                asker.as_ref() == Ok(caller) && kind.applies(call, latest.as_ref(), session_open)
+            });
+            if let Some(at) = at {
+                return Some(kept.remove(at).1);
+            }
+        }
         let mut faults = self.read_faults.lock().unwrap();
         let fault = faults.get_mut(fn_id)?;
         if fault.calls_left == 0 || !fault.kind.applies(call, latest.as_ref(), session_open) {
@@ -389,6 +414,8 @@ impl LinkChannel {
             Ok(name) => name,
             Err(stack) => panic!("LANE BUG: an asker the lane does not know: {stack}"),
         };
+        // Said into the same log the gateway says its reading into (`tax_answer_rows`).
+        tracing::debug!(target: "read_fault", asker = caller, "a broken answer");
         let before = read_fault::snapshot(&self.pool, fn_id).await;
         self.reads.lock().unwrap().push(ReadEvent {
             fn_id: fn_id.to_string(),

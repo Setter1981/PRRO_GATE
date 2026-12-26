@@ -505,7 +505,7 @@ impl ActionReport {
 pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> ActionReport {
     use crate::db::repositories::fiscal_documents::ProbeEscalation;
     use crate::services::reconciliation::document_recheck::{
-        NotYet, RecheckVerdict, SECOND_RECEIPT_WARNING,
+        RecheckVerdict, SECOND_RECEIPT_WARNING,
     };
     use crate::services::reconciliation::held_resolution::HeldOutcome;
     let ok = |lines: Vec<String>| ActionReport {
@@ -580,17 +580,7 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
                     format!(
                         "document_state=SENT reason={} — {}; the gateway asks again by itself",
                         why.as_str(),
-                        match why {
-                            NotYet::AnswerBehind =>
-                                "the tax service named an older document of ours, its answer is late",
-                            NotYet::Superseded =>
-                                "the tax service named a newer document of ours, which does not \
-                                 prove this one held",
-                            NotYet::NoAnswer => "the tax service gave no answer",
-                            NotYet::LeftToDelivery =>
-                                "a document of an offline session is asked about when the session \
-                                 is delivered",
-                        }
+                        why.message()
                     ),
                 )]),
                 RecheckVerdict::NotConfirmed(why) => ActionReport {
@@ -1503,28 +1493,32 @@ impl ActionRunner {
         let fiscal_number = fiscal_number.to_string();
         Err(match verdict {
             Verdict::MayRule => return Ok(()),
-            Verdict::NotConfirmed { shown } => AdminError::AcceptedNotConfirmed {
+            Verdict::NotConfirmed { shown, reading } => AdminError::AcceptedNotConfirmed {
                 fiscal_number,
                 typed: typed.cloned().unwrap_or_default(),
                 tax_service_last: shown,
+                reading,
             },
             Verdict::TaxServiceHoldsIt { number } => AdminError::NotAcceptedButHeld {
                 fiscal_number,
                 number,
             },
-            Verdict::AnswerBehind { shown } => AdminError::RulingAnswerBehind {
+            Verdict::AnswerBehind { shown, reading } => AdminError::RulingAnswerBehind {
                 fiscal_number,
                 tax_service_last: shown,
+                reading,
             },
-            Verdict::Unavailable { reason } if typed.is_some() => {
+            Verdict::Unavailable { reason, reading } if typed.is_some() => {
                 AdminError::AcceptedCheckUnavailable {
                     fiscal_number,
                     reason,
+                    reading,
                 }
             }
-            Verdict::Unavailable { reason } => AdminError::RulingCheckUnavailable {
+            Verdict::Unavailable { reason, reading } => AdminError::RulingCheckUnavailable {
                 fiscal_number,
                 reason,
+                reading,
             },
         })
     }

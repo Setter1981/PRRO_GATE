@@ -754,7 +754,7 @@ pub async fn resume_sending_to_error_retryable(
 }
 
 /// W9 freeze §4.5 (HIGH 1+5+8+9 fixes consolidated) — advance a
-/// `Sent` doc to `Kvt1` after the `last_chk_probe::probe` matched.
+/// `Sent` doc to `Kvt1` after `lastChk` named it (`tax_answer::Reading::This`).
 ///
 /// Single `with_immediate` envelope, four atomic writes:
 ///   1. CAS `Sent → Kvt1` on `fiscal_documents`.
@@ -3703,6 +3703,9 @@ async fn defer_probe(
 /// requires the transport_request_id to have been recorded); we emit
 /// `BOOT_DISPATCH_ERROR` + return without further dispatch.
 ///
+/// Returns what the answer said about the document (for the operator's recheck, which tells it to a
+/// person); `None` — nothing was asked. What became of the document is in the ledger.
+///
 /// **B1 reuse (audit pass-2, 2026-06-11):** visibility raised
 /// `private → pub(crate)` so the runtime online-convergence tick
 /// (`services::reconciliation::online_convergence`) re-drives a *resting*
@@ -3713,7 +3716,7 @@ pub(crate) async fn dispatch_sent_via_probe(
     deps: &super::RuntimeView<'_>,
     doc: &crate::db::repositories::fiscal_documents::DocumentRow,
     histogram: &mut DispatchHistogram,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<Reading>> {
     let doc_id = doc.document_id;
 
     // Read expected wire id from the persisted SENT marker.
@@ -3730,7 +3733,7 @@ pub(crate) async fn dispatch_sent_via_probe(
                 histogram,
             )
             .await?;
-            return Ok(());
+            return Ok(None);
         }
     };
 
@@ -3821,7 +3824,7 @@ pub(crate) async fn dispatch_sent_via_probe(
                     .await?
                 }
             }
-            return Ok(());
+            return Ok(Some(told.reading));
         }
     }
 
@@ -3849,7 +3852,7 @@ pub(crate) async fn dispatch_sent_via_probe(
                 emit_dispatch_error(pool, doc_id, "c-sent-probe-unanswered", &e, histogram).await?
             }
         }
-        return Ok(());
+        return Ok(Some(told.reading));
     }
 
     match (told.reading, asked.check()) {
@@ -3984,7 +3987,7 @@ pub(crate) async fn dispatch_sent_via_probe(
             }
         }
     }
-    Ok(())
+    Ok(Some(told.reading))
 }
 
 /// M3a hardening pass 1 — CAS `ErrorRetryable → RequiresManualReconciliation`
@@ -5175,7 +5178,9 @@ async fn dispatch_pending_doc(
             }
         },
         DocState::Sent => match deps {
-            Some(d) => dispatch_sent_via_probe(pool, d, doc, histogram).await?,
+            Some(d) => {
+                dispatch_sent_via_probe(pool, d, doc, histogram).await?;
+            }
             None => {
                 emit_ctx_needy_deferred(pool, doc_id, doc.state, deps_available).await?;
                 histogram.sent_deferred += 1;

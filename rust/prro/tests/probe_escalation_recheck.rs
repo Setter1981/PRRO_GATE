@@ -12,11 +12,14 @@
 mod admin_ui_common;
 mod common;
 mod drain_stop_common;
+#[path = "common/not_found_escalation.rs"]
+mod not_found_escalation;
 mod operator_actions_common;
 
 use admin_ui_common::{get, post, send, visible_text};
 use common::attached_check::attached_check;
 use drain_stop_common::*;
+use not_found_escalation::escalate_not_found;
 use prro::db::models::enums::{DocState, Protocol};
 use prro::db::models::ids::{DocumentId, DriverId};
 use prro::db::repositories::fiscal_documents::{
@@ -31,7 +34,6 @@ use prro::runtime::bindings::{BindingsRegistry, KeyLoadFailure, OperatorKeyLoade
 use prro::runtime::ingress::dto::CanonicalCommand;
 use prro::runtime::ingress::handler::{handle_command, IngressBody};
 use prro::services::reconciliation::online_convergence::TickSummary;
-use prro::services::reconciliation::sent_not_found::sent_not_found_to_manual;
 use prro::services::reconciliation::{inbox_reaper, RuntimeView};
 use prro::services::write_path::stage_sign::SigningContext;
 use serde_json::Value;
@@ -116,22 +118,12 @@ async fn a_sent_document(command: &str) -> Gateway {
 ///
 /// This version's probe sends a document there for a check that is not ours only: told that there is
 /// no document, it waits. The other two are what an EARLIER version left in the ledger — the same
-/// row with an empty number; and the "not found" road (the drain's confirm still takes it), run here
-/// by production's own function.
+/// row with an empty number; and the "not found" road (`common/not_found_escalation.rs`).
 async fn an_unconfirmed(command: &str, says: Says) -> Gateway {
     let g = a_sent_document(command).await;
     let pool = g.app.db();
     if says == Says::NotFound {
-        let id = id_of(pool, "probed").await;
-        with_immediate(pool, move |tx| {
-            Box::pin(async move {
-                sent_not_found_to_manual(tx, id, FN)
-                    .await
-                    .map_err(anyhow::Error::from)
-            })
-        })
-        .await
-        .expect("the escalation");
+        escalate_not_found(pool, id_of(pool, "probed").await, FN).await;
     } else {
         say(&g, Says::SomebodyElse);
         tick_online(&g).await;
@@ -694,6 +686,43 @@ async fn no_answer_leaves_it_to_the_next_start() {
     assert_eq!(doc_state(pool, "probed").await, "ACK");
     assert_eq!(g.tax.sends(), sends, "nothing sent");
     prro::db::invariant_scan::assert_clean(pool).await;
+}
+
+/// The answer is told by its own kind, never as "no answer": the tax service names another document of
+/// ours that waits for a person's ruling; it refuses the question itself with a definite code. Either
+/// way the document rests `SENT` and the register works.
+#[tokio::test]
+async fn an_undecided_document_and_a_refused_question_are_told_as_what_they_are() {
+    let g = an_unconfirmed("SELL", Says::Empty).await;
+    let pool = g.app.db();
+    let open = server_number(pool, "open").await.expect("its number");
+    // Constructed by hand: nothing puts the opening of a working shift there.
+    sqlx::query(
+        "UPDATE fiscal_documents SET state = 'REQUIRES_MANUAL_RECONCILIATION' \
+         WHERE fiscal_number = ? AND server_fiscal_no = ?",
+    )
+    .bind(FN)
+    .bind(&open)
+    .execute(pool)
+    .await
+    .unwrap();
+    g.tax.show_as_latest(&open);
+    let told = "reason=UNDECIDED_DOCUMENT_NAMED ";
+    assert_said(&recheck(&g).await, 0, "NOT_YET", told);
+    assert_eq!(doc_state(pool, "probed").await, "SENT");
+    assert_eq!(node_mode(pool).await, "ONLINE");
+
+    let g = an_unconfirmed("SELL", Says::Empty).await;
+    let pool = g.app.db();
+    g.tax.answer_last_chk_in(0, LastChkReply::Coded(-5));
+    assert_said(
+        &recheck(&g).await,
+        0,
+        "NOT_YET",
+        "reason=QUESTION_REFUSED ",
+    );
+    assert_eq!(doc_state(pool, "probed").await, "SENT");
+    assert_eq!(node_mode(pool).await, "ONLINE");
 }
 
 /// A document of an offline session is the delivery's in ANY mode: the action asks nothing about it,

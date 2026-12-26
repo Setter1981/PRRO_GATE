@@ -39,7 +39,9 @@ use crate::db::repositories::fiscal_number_config;
 use crate::operator_actions::{self, ActionOutcome, ActionRequest, Entry};
 use crate::services::offline_sync::offline_hold;
 use crate::services::reconciliation::delivery_resume::{DeliveryResumeOutcome, ResumeRefused};
-use crate::services::reconciliation::document_recheck::{self, RecheckRefused, RecheckVerdict};
+use crate::services::reconciliation::document_recheck::{
+    self, NotYet, RecheckRefused, RecheckVerdict,
+};
 use crate::services::reconciliation::operator_completion::DeliverRestRefused;
 
 /// The button «Перевірити в ДПС ще раз» and its confirmation's title (bd `PRRO_GATE-r2vs`).
@@ -1395,7 +1397,6 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
                  ({expected_server_fiscal_no}). Каса лишається заблокованою — потрібна перевірка."
             ),
         ),
-        // Which "not yet" it was is in the command's own line, shown under the banner.
         ActionOutcome::DocumentRechecked(o) => match &o.verdict {
             RecheckVerdict::Confirmed { .. } if o.may_be_a_second_receipt() => (
                 Tone::Ok,
@@ -1405,9 +1406,18 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
                 ),
             ),
             RecheckVerdict::Confirmed { .. } => (Tone::Ok, "ДПС підтвердила документ.".to_string()),
-            RecheckVerdict::NotYet(_) => (
+            RecheckVerdict::NotYet(why) => (
                 Tone::Warn,
-                "ДПС ще не підтвердила документ. Шлюз питатиме сам.".to_string(),
+                match why {
+                    NotYet::Answered(reading) => format!(
+                        "ДПС ще не підтвердила документ. Шлюз питатиме сам. {}",
+                        glossary::tax_answer_said(*reading)
+                    ),
+                    // Which it was is in the command's own line, shown under the banner.
+                    NotYet::NotAsked | NotYet::LeftToDelivery => {
+                        "ДПС ще не підтвердила документ. Шлюз питатиме сам.".to_string()
+                    }
+                },
             ),
             RecheckVerdict::NotConfirmed(_) => (
                 Tone::Bad,
@@ -1875,21 +1885,31 @@ fn refusal_text(e: &AdminError) -> String {
             format!("{} Нічого не змінено.", deliver_rest_refusal_text(*refusal))
         }
         AdminError::AcceptedNotConfirmed {
-            tax_service_last, ..
+            tax_service_last: Some(last),
+            ..
         } => format!(
-            "Податкова не підтверджує цей номер: останній документ каси в неї — №{}. Перевірте \
-             номер у кабінеті платника.",
-            tax_service_last.as_deref().unwrap_or("немає")
+            "Податкова не підтверджує цей номер: останній документ каси в неї — №{last}. Перевірте \
+             номер у кабінеті платника."
         ),
-        AdminError::AcceptedCheckUnavailable { .. } | AdminError::RulingCheckUnavailable { .. } => {
-            "Рішення щодо документа спершу перевіряється в податковій, а відповіді від неї зараз \
-             немає. Спробуйте пізніше. Нічого не змінено."
-                .to_string()
-        }
-        AdminError::RulingAnswerBehind { .. } => "Податкова відповіла, але її відповідь \
-             запізнюється: вона ще не показує документів цієї каси, які вже прийняла. Спробуйте \
-             пізніше. Нічого не змінено."
-            .to_string(),
+        AdminError::AcceptedNotConfirmed {
+            tax_service_last: None,
+            reading,
+            ..
+        } => format!(
+            "Податкова не підтверджує цей номер. {} Перевірте номер у кабінеті платника.",
+            glossary::tax_answer_said(*reading)
+        ),
+        AdminError::AcceptedCheckUnavailable { reading, .. }
+        | AdminError::RulingCheckUnavailable { reading, .. } => format!(
+            "Рішення щодо документа спершу перевіряється в податковій. {} Спробуйте пізніше. \
+             Нічого не змінено.",
+            glossary::tax_answer_said(*reading)
+        ),
+        AdminError::RulingAnswerBehind { reading, .. } => format!(
+            "Податкова відповіла, але її відповідь запізнюється: вона ще не показує документів \
+             цієї каси, які вже прийняла. {} Спробуйте пізніше. Нічого не змінено.",
+            glossary::tax_answer_said(*reading)
+        ),
         AdminError::NotAcceptedButHeld { number, .. } => format!(
             "Податкова має цей документ{} — рішення «не прийнято» тут неправильне. Виберіть \
              «прийнято» з цим номером. Нічого не змінено.",
@@ -2058,9 +2078,10 @@ fn retry_refusal_text(
         R::NotPermitted { .. } => "Документ не надіслано: збережений документ не збігається з \
              тим, що надсилався, або його немає — зверніться до підтримки."
             .to_string(),
-        R::TaxServiceUnavailable { .. } => "Зв'язку з податковою зараз немає. Нічого не \
-             надіслано — спробуйте пізніше."
-            .to_string(),
+        R::TaxServiceUnavailable { reading, .. } => format!(
+            "{} Нічого не надіслано — спробуйте пізніше.",
+            glossary::tax_answer_said(*reading)
+        ),
         R::AnswerBehind { .. } => "Податкова відповіла, але її відповідь запізнюється: вона ще не \
              показує документів цієї каси, які вже прийняла. Нічого не надіслано — спробуйте \
              пізніше."

@@ -48,8 +48,13 @@ pub trait DpsChannel: Send + Sync {
     ) -> (Result<CheckAck, DpsError>, RawSendObservation);
 
     /// `lastChk` — fetch the last receipt the server has on file for
-    /// the FN encoded in `fn_sign`.  Used by recovery and by the
-    /// `by_server_fiscal_no` lookup (PRRO_GATE-5js).
+    /// the FN encoded in `fn_sign`.  DPS has no "lookup by fiscal id"
+    /// RPC: this is the only question about a document it answers.
+    ///
+    /// Asked through `services::reconciliation::tax_answer::ask_whole`,
+    /// which is also where the answer is read; the places that still
+    /// call it themselves are listed, each with its reason, in
+    /// `tests/one_reading_of_the_tax_answer.rs`.
     async fn last_chk(&self, fn_sign: &CheckSignBlob) -> Result<CheckAck, DpsError>;
 
     /// `ping` — connectivity probe; sends a `Check` envelope and
@@ -82,38 +87,6 @@ pub trait DpsChannel: Send + Sync {
         &self,
         envelope: CheckEnvelope,
     ) -> Result<OfflineCodesResponse, DpsError>;
-
-    /// Server-side fiscal-id lookup (PRRO_GATE-5js).
-    ///
-    /// DPS does not expose a direct "lookup by fiscal id" RPC.  The
-    /// canonical semantic per W0-1 is: send `lastChk(fn_sign)`, then
-    /// match `response.id` against the caller's `expected_id`:
-    ///
-    /// - `response.id` empty           → `DpsError::NotFound`
-    /// - `response.id != expected_id`  → `DpsError::ServerFiscalIdMismatch`
-    /// - `response.id == expected_id`  → `Ok(ack)`
-    ///
-    /// Default body lives in the trait so impls cannot diverge —
-    /// there is one canonical implementation.  C4 mock asserts the
-    /// match / mismatch / absent triple end-to-end.
-    async fn by_server_fiscal_no(
-        &self,
-        fn_sign: &CheckSignBlob,
-        expected_id: &str,
-    ) -> Result<CheckAck, DpsError> {
-        crate::db::tx::assert_not_in_with_immediate("by_server_fiscal_no");
-        let ack = self.last_chk(fn_sign).await?;
-        if ack.id.is_empty() {
-            return Err(DpsError::NotFound);
-        }
-        if ack.id != expected_id {
-            return Err(DpsError::ServerFiscalIdMismatch {
-                expected_id: expected_id.to_string(),
-                actual_id: ack.id,
-            });
-        }
-        Ok(ack)
-    }
 
     /// Lookup by local-identity (per-FN local document number / lnd).
     ///

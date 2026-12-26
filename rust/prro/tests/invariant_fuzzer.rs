@@ -22,6 +22,8 @@ mod op;
 // Task 2: the interpreter reuses the shared `ScriptedDps` + `det_signing_ctx`
 // from `tests/common/` and drives the real seams.
 mod common;
+#[path = "common/not_found_escalation.rs"]
+mod not_found_escalation;
 #[path = "invariant_fuzzer/interp.rs"]
 mod interp;
 // Task 3: the shrink-first op-sequence generator.
@@ -374,8 +376,8 @@ async fn teeth_d2_mid_transition_deferral_not_flagged() {
 // ── U1 D5 — promote deterministic exotic-drain scripts to predicted Mutated ──
 
 /// U1 D5 (POS tooth) — a `[Superseded]` drain is now DIFFERENTIAL-CHECKED, not
-/// Fault-adopted.  Empirically probe-derived (the `classify_check_result`
-/// Superseded arm applied by the strict-sequential drain): the HEAD backlog doc
+/// Fault-adopted.  Empirically probe-derived (the drain's `OwnLater`
+/// arm, `SupersededHold`, applied by the strict-sequential drain): the HEAD backlog doc
 /// → `ERROR_RETRYABLE` and the shift escalates to RMR (EscalateManual, M3b
 /// §16.7); successors held at OFFLINE_LOCAL_ACK.  With the CORRECT promotion this
 /// completes; a WRONG predicted terminal makes run_harness's ledger-delta PANIC

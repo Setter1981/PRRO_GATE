@@ -71,43 +71,38 @@
 //! request whose answer was lost, which was settled as "not processed" and has no later taken
 //! document above it — the tax service showing it contradicts what settled it.
 //!
-//! # What each place does with a reading TODAY (short; "=F" — the same as for a foreign check)
+//! # What each place does with a reading (short)
 //!
-//! Not in the table: adoption takes any readable check of the register, whatever the reading; the
-//! check before deregistration and the doctor compare with the newest document and only print.
+//! "Behind" is [`Reading::is_behind`]; "waits" — no transition, nothing counted, asked again on the
+//! next pass, the rows of an answer that is behind. `Predecessor` is behind too for a document that
+//! has left. The rows every place writes the same way are `tax_answer_rows`'.
 //!
 //! ```text
-//! place                          | Empty            | This        | Predecessor        | OwnBehind        | OwnLater             | OwnRequest             | Foreign
-//! SENT probe (boot_phase)        | stays, "behind"  | KVT1        | stays, "behind"    | stays, "behind"  | tip: ACK; else stays | ACK if our tip or      | manual
-//!                                |                  |             |                    |                  |                      |   chained from it;     |
-//!                                |                  |             |                    |                  |                      |   else stays, "behind" |
-//! inline confirm                 | stays SENT, row  | ACK         | behind; request =F | stays, "behind"  | cannot be            | =F                     | stays, row
-//! drain confirm, fresh           | run fails        | ACK         | behind; request =F | waits, no count  | cannot be            | =F                     | run fails
-//! drain confirm, replay          | manual, stop     | ACK         | behind; request =F | waits, no count  | shift to manual      | =F                     | run fails
-//! KVT1 re-entry                  | run fails        | ACK         | behind; request =F | waits, no count  | drain manual; tick   | =F                     | run fails
-//!                                |                  |             |                    |                  |   asks chain proof   |                        |
-//! KVT1 chain proof               | not proven       | not proven  | not proven         | not proven       | ACK if our tip       | ACK if our tip         | not proven
-//! held resolver, delivery retry  | first: resend    | accept      | resend             | =F               | =F                   | =F                     | a person's
-//! tip guard                      | deferred         | ok          | -                  | deferred         | blocks               | deferred               | blocks
-//! block recheck                  | nothing written  | lifted      | -                  | nothing written  | kept                 | lifted                 | kept
-//! shift release                  | refused, retry   | release     | -                  | refused, retry   | refused              | refused                | refused
-//! accepted check                 | refused          | confirmed   | refused            | refused          | refused              | refused                | refused
-//! lost code request              | outstanding      | processed   | not processed      | outstanding      | outstanding          | outstanding            | outstanding
-//! drain's look                   | not sent / as is | as is       | as is              | as is            | as is                | outstanding: re-chain  | as is
+//! place                | This      | Predecessor   | behind        | OwnLater             | OwnRequest (not superseded)  | OwnRuledOut  | OwnUndecided | Foreign, OwnNeverOwed
+//! SENT probe           | KVT1      | waits         | waits         | tip: ACK; else waits | ACK if chained, else waits   | waits        | waits        | manual reconciliation
+//! a sale's own confirm | ACK       | stays SENT, whatever the answer: a row for each kind
+//! drain confirm, fresh | ACK       | waits         | waits         | run fails            | ACK if chained, else waits   | waits        | waits        | run fails
+//! ... replay, KVT1     | ACK       | waits         | waits         | drain: manual;       | ACK if chained, else waits   | waits        | waits        | run fails
+//!                      |           |               |               |   tick: chain proof  |                              |              |              |
+//! KVT1 chain proof     | no tick   | no tick       | no tick       | ACK if our tip       | ACK if our tip, else no tick | a tick       | no tick      | a tick
+//! held resolver, retry | accept    | resend        | hold stays    | a person's           | a person's                   | a person's   | a person's   | a person's
+//! tip guard            | ok        | -             | deferred      | blocks               | deferred                     | blocks (own) | deferred     | blocks
+//! block recheck        | lifted    | -             | nothing       | kept                 | outstanding: lifted, else    | kept         | nothing      | kept
+//!                      |           |               |               |                      |   nothing                    |              |              |
+//! shift release        | release   | -             | refused later | refused              | refused                      | refused      | refused      | refused
+//! ruling "accepted"    | confirmed | not confirmed, for every other answer that says something
+//! other rulings        | refused   | true: stored  | refused later | stored, unproven     | stored, unproven             | the same     | the same     | stored, unproven
+//! lost code request    | processed | not processed | outstanding   | outstanding          | outstanding                  | outstanding  | outstanding  | outstanding
+//! drain's look         | sends     | sends         | see there: it re-chains the tail onto the CONTENT of the check when that is explained, else sends
 //! ```
 //!
-//! The SENT probe, the tip guard, the block recheck and the shift release read by this module: a
-//! superseded request is an answer that is behind; `OwnRuledOut` — the probe waits as for an answer
-//! that is behind, the guard blocks with a cause of its own; `OwnUndecided` — the probe waits, the
-//! guard defers, the recheck writes nothing; `OwnNeverOwed` =F, with a Critical row. By every other
-//! place those four are read as foreign, and none of them reads both the content and the number by
-//! the rule above:
+//! `Empty` with nothing before the subject: the held resolver and the retry send the document again,
+//! a ruling "not accepted" is true, a lost request was not processed, the drain's look sends.
+//! `Refused`: no transition anywhere, one Error row naming the code; a ruling "not accepted" is
+//! stored, unproven. No answer, or one that says nothing: nothing is concluded, asked again later.
 //!
-//! - held resolver, delivery retry, lost code request, drain's look compare content alone: an id of
-//!   ours over a content that is nothing of ours is foreign to them;
-//! - the rest compare numbers, some of them also the content of our own tip: an unknown id over
-//!   another content of ours is foreign to them, and an id of ours over the content of another of
-//!   ours is the id's.
+//! Not moved yet, each with its own call of `lastChk`: adoption (it takes any readable check), the
+//! check before deregistration and the doctor (they compare with the newest document and print).
 
 use sqlx::{SqliteConnection, SqlitePool};
 
@@ -160,12 +155,11 @@ pub enum Content {
 pub enum Raw {
     /// The call failed at the transport.
     NoAnswer,
-    /// An answer that says nothing — the set of `held_resolution::says_nothing`, but for a check
-    /// that cannot be opened: that one is a [`Raw::Check`], its id may still name one of ours.
+    /// An answer that says nothing. A check that cannot be opened is not one of these: that one is a
+    /// [`Raw::Check`], its id may still name one of ours.
     SaysNothing(Why),
-    /// Any other definite code of the tax service. [`ask`] always has the code. `None` comes from
-    /// the older constructors only: the wrapper kept no code ([`ProbeOutcome::Unexpected`]), or the
-    /// error is our own (`Internal`, `QueryNotSupported`), which today is no "says nothing" either.
+    /// Any other definite code of the tax service. [`ask`] always has the code; `None` — it went
+    /// through [`ProbeOutcome::Unexpected`], which keeps none.
     Refused { code: Option<i32> },
     /// "No document of this register", in both its shapes: an OK answer with an empty id and an
     /// empty content (the real service), and `NotFound`.
@@ -174,20 +168,10 @@ pub enum Raw {
     Check { id: String, content: Content },
 }
 
-/// `by_server_fiscal_no` got a check of another id and threw its content away
-/// (`DpsError::ServerFiscalIdMismatch`): what is left cannot be read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContentNotKept {
-    pub actual_id: String,
-}
-
 /// **The one question**: "what is the latest check of this register?" (`lastChk`), and its answer
-/// with nothing lost — the code of a refusal and the content of every check are kept. The request is
-/// the one [`super::last_chk_probe::probe`] and `DpsChannel::by_server_fiscal_no` send. One call, no
-/// retry; never inside a write transaction.
-///
-/// It lives here and not beside those two: they return types of their own, which lose what [`Raw`]
-/// keeps.
+/// with nothing lost — the code of a refusal and the content of every check are kept. One call, no
+/// retry; never inside a write transaction. Nobody else in the gateway sends it, but for the places
+/// `tests/one_reading_of_the_tax_answer.rs` lists.
 pub async fn ask(channel: &dyn DpsChannel, fn_sign: &CheckSignBlob) -> Raw {
     ask_whole(channel, fn_sign).await.raw
 }
@@ -207,21 +191,19 @@ pub struct Asked {
 /// [`ask`], with the reply and the error's text kept. One call, as [`ask`].
 pub async fn ask_whole(channel: &dyn DpsChannel, fn_sign: &CheckSignBlob) -> Asked {
     let reply = channel.last_chk(fn_sign).await;
-    let (raw, words) = match &reply {
-        Ok(ack) => (Raw::check(&ack.id, &ack.data_sign), None),
-        Err(err) => (
-            Raw::of_error(err),
-            match err {
-                DpsError::NotFound => None,
-                DpsError::Transport(text) | DpsError::Decode(text) => Some(text.clone()),
-                other => Some(other.to_string()),
-            },
-        ),
-    };
     Asked {
-        raw,
-        words,
+        raw: Raw::of_reply(&reply),
+        words: words_of(&reply),
         reply: Some(reply),
+    }
+}
+
+/// [`Asked::words`] of a reply.
+fn words_of(reply: &Result<CheckAck, DpsError>) -> Option<String> {
+    match reply {
+        Ok(_) | Err(DpsError::NotFound) => None,
+        Err(DpsError::Transport(text) | DpsError::Decode(text)) => Some(text.clone()),
+        Err(other) => Some(other.to_string()),
     }
 }
 
@@ -268,11 +250,8 @@ impl Asked {
 
     /// Why nothing was learnt, for a person: the error's words, else what the answer was.
     pub fn reason(&self) -> String {
-        if let Raw::Check { id, .. } = &self.raw {
-            return format!(
-                "the tax service's latest check (id {id:?}) cannot be opened, and its id is none \
-                 of ours"
-            );
+        if let Raw::Check { .. } = &self.raw {
+            return Reading::SaysNothing(Why::Unopenable).said(self.shown_id());
         }
         self.words
             .clone()
@@ -281,6 +260,14 @@ impl Asked {
 }
 
 impl Raw {
+    /// The reply of a `lastChk` call.
+    pub fn of_reply(reply: &Result<CheckAck, DpsError>) -> Self {
+        match reply {
+            Ok(ack) => Self::check(&ack.id, &ack.data_sign),
+            Err(err) => Self::of_error(err),
+        }
+    }
+
     /// An error of the `lastChk` call itself.
     fn of_error(err: &DpsError) -> Self {
         match err {
@@ -292,13 +279,14 @@ impl Raw {
             DpsError::Internal(_) | DpsError::QueryNotSupported(_) => Self::NoAnswer,
             DpsError::Decode(_) => Self::SaysNothing(Why::Undecodable),
             DpsError::RemoteStatus { .. } => Self::SaysNothing(Why::CallStatus),
-            // `by_server_fiscal_no`'s own, never `lastChk`'s: a check whose content is not here.
+            // Never `lastChk`'s own (test doubles script it): a check whose content is not here.
             DpsError::ServerFiscalIdMismatch { actual_id, .. } => Self::Check {
                 id: actual_id.clone(),
                 content: Content::Unopenable,
             },
-            // The tax service answered with a code. The class is the one the probe gives the same
-            // error (`last_chk_probe::unexpected`).
+            // The tax service answered with a code. The class is the write path's own, not a second
+            // list here. The write path classes an error per document type only for a document that
+            // closes a shift (`-2`, `-15`); a question about the latest check is no such document.
             DpsError::Server { code, .. }
             | DpsError::Indeterminate { code, .. }
             | DpsError::Authorization { code, .. } => {
@@ -313,7 +301,7 @@ impl Raw {
         }
     }
 
-    /// From [`super::last_chk_probe::probe`].
+    /// From the older type of an answer (`last_chk_probe`).
     pub fn from_probe(outcome: &ProbeOutcome) -> Self {
         match outcome {
             ProbeOutcome::Match { ack } => Self::check(&ack.id, &ack.data_sign),
@@ -331,22 +319,10 @@ impl Raw {
         }
     }
 
-    /// From a direct `DpsChannel::last_chk`, or from `DpsChannel::by_server_fiscal_no`.
-    pub fn from_check_result(result: &Result<CheckAck, DpsError>) -> Result<Self, ContentNotKept> {
-        match result {
-            Ok(ack) => Ok(Self::check(&ack.id, &ack.data_sign)),
-            Err(DpsError::ServerFiscalIdMismatch { actual_id, .. }) => Err(ContentNotKept {
-                actual_id: actual_id.clone(),
-            }),
-            // As the places that hold such a result read it today; [`ask`] says `NoAnswer`.
-            Err(DpsError::Internal(_) | DpsError::QueryNotSupported(_)) => {
-                Ok(Self::Refused { code: None })
-            }
-            Err(err) => Ok(Self::of_error(err)),
-        }
-    }
-
-    /// The one place that says what "empty" is ([`ProbeOutcome::holds_no_document`]'s rule).
+    /// The one place that says what "empty" is. Strict on purpose: an id without a content, or a
+    /// content without an id, says the tax service holds SOMETHING — a document must not be sent
+    /// again on it. (Adoption reads "no document" off the empty content alone, `adopt::observe`: it
+    /// sends nothing on it.)
     fn check(id: &str, data_sign: &[u8]) -> Self {
         if id.trim().is_empty() && data_sign.is_empty() {
             return Self::Empty;
@@ -602,6 +578,47 @@ impl Reading {
             Self::OwnUndecided { .. } => "own_undecided",
             Self::OwnNeverOwed { .. } => "own_never_owed",
             Self::Foreign => "foreign",
+        }
+    }
+
+    /// **What a person reads of the answer**, one wording for each kind: the recheck of a document,
+    /// the refusals of a ruling and of «Передати ще раз». `id` — the check's, when the caller has it
+    /// ([`Asked::shown_id`]). The maintenance page says the same in Ukrainian
+    /// (`admin_ui::glossary::tax_answer_said`).
+    pub fn said(self, id: Option<&str>) -> String {
+        let check = |what: &str| {
+            let id = id.map(|id| format!(" (id {id})")).unwrap_or_default();
+            format!("the tax service's latest check{id} is {what}")
+        };
+        match self {
+            Self::NoAnswer => "the tax service gave no answer".to_string(),
+            Self::SaysNothing(Why::Unopenable) => check("one that cannot be opened"),
+            Self::SaysNothing(_) => {
+                "the tax service answered, but its answer does not say what it holds".to_string()
+            }
+            Self::Refused { code: Some(code) } => {
+                format!("the tax service refused the question with code {code}")
+            }
+            Self::Refused { code: None } => "the tax service refused the question".to_string(),
+            Self::Empty { .. } => "the tax service named no document of this register".to_string(),
+            Self::This => check("this document"),
+            Self::Predecessor => check("what stands right before this document"),
+            Self::OwnBehind { lnd } => check(&format!("this register's older document {lnd}")),
+            Self::OwnLater { lnd, .. } => check(&format!("this register's later document {lnd}")),
+            Self::OwnRequest {
+                state: RequestState::Superseded,
+            } => check("an older code request of this register"),
+            Self::OwnRequest { .. } => check("a code request of this register"),
+            Self::OwnRuledOut { lnd } => check(&format!(
+                "this register's document {lnd}, which was ruled \"not accepted\""
+            )),
+            Self::OwnUndecided { lnd } => check(&format!(
+                "this register's document {lnd}, which waits for a person's ruling"
+            )),
+            Self::OwnNeverOwed { lnd } => check(&format!(
+                "this register's document {lnd}, which was never sent by the ledger"
+            )),
+            Self::Foreign => check("nothing of this register's ledger"),
         }
     }
 }
@@ -1017,8 +1034,7 @@ async fn recorded_request(
     }))
 }
 
-/// The document of ours that carries `number`, in ANY state (`submitted_below_lnd_with_number`
-/// sees only the submitted ones).
+/// The document of ours that carries `number`, in ANY state.
 async fn document_with_number(
     conn: &mut SqliteConnection,
     fiscal_number: &str,
@@ -1098,7 +1114,6 @@ fn hash32(bytes: Vec<u8>) -> sqlx::Result<Hash> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::reconciliation::held_resolution::says_nothing;
     use prro_domain::delivery::{DecodedResponseDigest, GrpcStatusDigest};
     use sha2::{Digest, Sha256};
 
@@ -1154,7 +1169,7 @@ mod tests {
         }
     }
 
-    /// What `last_chk_probe::probe` makes of the same wire answer.
+    /// The same wire answer in the older type.
     fn probed(result: &Result<CheckAck, DpsError>, expected: &str) -> ProbeOutcome {
         match result {
             Ok(a) if a.id == expected => ProbeOutcome::Match {
@@ -1191,7 +1206,7 @@ mod tests {
         }
     }
 
-    /// Every shape of the wire: `(name, answer, through from_check_result, through from_probe)`.
+    /// Every shape of the wire: `(name, answer, through of_reply, through from_probe)`.
     fn wire() -> Vec<(&'static str, Result<CheckAck, DpsError>, Raw, Raw)> {
         let same = |raw: Raw| (raw.clone(), raw);
         let content: Hash = Sha256::digest(b"<X/>").into();
@@ -1238,7 +1253,7 @@ mod tests {
             (
                 "our own fault",
                 Err(DpsError::Internal("bug".into())),
-                same(Raw::Refused { code: None }),
+                (Raw::NoAnswer, Raw::Refused { code: None }),
             ),
             (
                 "empty, not found",
@@ -1280,7 +1295,7 @@ mod tests {
     #[test]
     fn each_shape_of_the_wire_has_one_raw_through_either_wrapper() {
         for (name, result, direct, through_probe) in wire() {
-            assert_eq!(Raw::from_check_result(&result), Ok(direct), "{name}");
+            assert_eq!(Raw::of_reply(&result), direct, "{name}");
             for expected in ["A1", "", "other"] {
                 assert_eq!(
                     Raw::from_probe(&probed(&result, expected)),
@@ -1291,37 +1306,128 @@ mod tests {
         }
     }
 
-    /// `by_server_fiscal_no` keeps no content of a check with another id: said, never guessed.
+    /// The answers the held resolver learns nothing from, named one by one (the rule it had of its own
+    /// is gone); a check that cannot be opened is among them, and keeps its id here.
     #[test]
-    fn a_check_whose_content_the_wrapper_threw_away_is_not_a_raw() {
-        assert_eq!(
-            Raw::from_check_result(&Err(DpsError::ServerFiscalIdMismatch {
-                expected_id: "A1".into(),
-                actual_id: "B2".into(),
-            })),
-            Err(ContentNotKept {
-                actual_id: "B2".into()
+    fn says_nothing_is_the_set_the_held_resolver_has() {
+        let nothing: Vec<&str> = wire()
+            .into_iter()
+            .filter(|(_, result, ..)| {
+                matches!(
+                    Raw::of_reply(result),
+                    Raw::NoAnswer
+                        | Raw::SaysNothing(_)
+                        | Raw::Check {
+                            content: Content::Unopenable,
+                            ..
+                        }
+                )
             })
+            .map(|(name, ..)| name)
+            .collect();
+        assert_eq!(
+            nothing,
+            [
+                "transport",
+                "undecodable",
+                "error status",
+                "-3",
+                "-4",
+                "our own fault",
+                "a check that cannot be opened",
+                "an id without a content",
+            ]
         );
     }
 
-    /// "Says nothing" is the set the held resolver calls so, but for the check that cannot be
-    /// opened, which keeps its id here.
+    /// A check that is the subject beyond doubt is read without the ledger: the reading, and "no
+    /// disagreement", are the ones the full road gives over whatever the ledger holds of it.
     #[test]
-    fn says_nothing_is_the_set_the_held_resolver_has() {
-        for (name, result, ..) in wire() {
-            let probe = probed(&result, "A1");
-            let ours = matches!(
-                Raw::from_probe(&probe),
-                Raw::NoAnswer
-                    | Raw::SaysNothing(_)
-                    | Raw::Check {
-                        content: Content::Unopenable,
-                        ..
+    fn the_short_road_of_a_plain_check_reads_as_the_full_one() {
+        let subject = document(Some("N5"));
+        let mut plain = 0;
+        for (id, content) in [
+            ("N5", opened(SUBJECT)),
+            ("N5", Content::Unopenable),
+            ("N5", opened(PREV)),
+            ("N5", opened(OTHER)),
+            ("A1", opened(SUBJECT)),
+            ("A1", Content::Unopenable),
+            ("", opened(SUBJECT)),
+        ] {
+            let raw = check(id, content);
+            if !is_plainly_the_subject(&Shown::new(id, &content), &subject) {
+                continue;
+            }
+            plain += 1;
+            // The subject's own row carries the number, and has the content unless the ledger lost it;
+            // what stands before it, a request and the tip may be anything.
+            let row = own(5, Some("N5"), SUBJECT, Standing::Alive);
+            for standing in [
+                Standing::Alive,
+                Standing::RuledOut,
+                Standing::Undecided,
+                Standing::NeverOwed,
+            ] {
+                let row = OwnDocument {
+                    standing,
+                    ..row.clone()
+                };
+                let shows_content = matches!(content, Content::Opened { .. });
+                for before in [
+                    Before::Nothing,
+                    Before::Unknown,
+                    Before::Element(ChainElement {
+                        hash: PREV,
+                        server_fiscal_no: Some("N4".into()),
+                    }),
+                ] {
+                    for delivered_tip in [None, Some(SUBJECT), Some(PREV)] {
+                        let full = Ours {
+                            named: Some(row.clone()),
+                            same_content: shows_content.then(|| row.clone()),
+                            request: None,
+                            before: before.clone(),
+                            above_from: 0,
+                            newest_submitted: Some(row.clone()),
+                            delivered_tip,
+                        };
+                        let short = Ours::default();
+                        assert_eq!(read(&raw, &subject, &full), Reading::This, "{raw:?}");
+                        assert_eq!(
+                            read(&raw, &subject, &short),
+                            read(&raw, &subject, &full),
+                            "{raw:?} over {full:?}"
+                        );
+                        assert_eq!(disagreement(&raw, &short), disagreement(&raw, &full));
                     }
-            );
-            assert_eq!(ours, says_nothing(&probe), "{name}");
+                }
+            }
         }
+        assert_eq!(plain, 2, "its own number over its own content, or none");
+    }
+
+    /// The error's words reach the person: the transport's and the decoder's as they came, a code
+    /// and an error status with their text.
+    #[test]
+    fn the_words_of_an_error_are_kept() {
+        for (err, words) in [
+            (DpsError::Transport("reset".into()), "reset"),
+            (DpsError::Decode("bad bytes".into()), "bad bytes"),
+            (remote_status(), "the server in front"),
+            (indeterminate(), "unknown"),
+            (server(-2), "-2"),
+        ] {
+            let raw = Raw::of_error(&err);
+            let asked = Asked {
+                words: words_of(&Err(err)),
+                raw: raw.clone(),
+                reply: None,
+            };
+            assert!(asked.reason().contains(words), "{raw:?}: {asked:?}");
+        }
+        assert_eq!(words_of(&Err(DpsError::NotFound)), None);
+        assert_eq!(words_of(&Ok(ack("", vec![]))), None);
     }
 
     fn document(number: Option<&str>) -> Subject {

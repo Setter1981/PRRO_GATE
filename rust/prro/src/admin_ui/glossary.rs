@@ -4,6 +4,8 @@
 //! Every function returns `None` for a name it does not know; the page then shows the raw
 //! name (escaped) — only audit event types are expected to hit that path.
 
+use crate::services::reconciliation::tax_answer::Reading;
+
 /// Tone of a status word — colour is never the only signal, the word is always shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
@@ -524,6 +526,40 @@ pub fn rechain_refusal(code: &str) -> String {
             "підписати не вдалося; служба спробує ще раз сама.".to_string()
         }
         other => format!("{other}. Зверніться до підтримки: документи збережено, їх не скасовано."),
+    }
+}
+
+/// What the tax service's answer said about a document, one sentence for each kind — what the command
+/// line says by `Reading::said`.
+pub fn tax_answer_said(reading: Reading) -> String {
+    match reading {
+        Reading::NoAnswer => "ДПС не відповіла.".to_string(),
+        Reading::SaysNothing(_) => {
+            "ДПС відповіла, але з відповіді не видно, які документи каси вона має.".to_string()
+        }
+        Reading::Refused { code } => format!(
+            "ДПС відмовила у відповіді про останній документ каси{}.",
+            code.map(|c| format!(" (код {c})")).unwrap_or_default()
+        ),
+        Reading::Empty { .. } => "ДПС не назвала жодного документа цієї каси.".to_string(),
+        Reading::This => "Останній документ каси в ДПС — саме цей.".to_string(),
+        Reading::Predecessor => "Останній у ДПС — той, що стоїть перед цим документом.".to_string(),
+        Reading::OwnBehind { lnd } => format!("Останній у ДПС — старіший документ каси, № {lnd}."),
+        Reading::OwnLater { lnd, .. } => {
+            format!("Останній у ДПС — пізніший документ каси, № {lnd}.")
+        }
+        Reading::OwnRequest { .. } => "Останній у ДПС — запит офлайн-кодів цієї каси.".to_string(),
+        Reading::OwnRuledOut { lnd } => format!(
+            "Останній у ДПС — документ каси № {lnd}, щодо якого ухвалено рішення «не прийнято»."
+        ),
+        Reading::OwnUndecided { lnd } => format!(
+            "Останній у ДПС — документ каси № {lnd}, що чекає рішення людини: спершу вирішіть щодо \
+             нього."
+        ),
+        Reading::OwnNeverOwed { lnd } => format!(
+            "Останній у ДПС — документ каси № {lnd}, який, за даними шлюзу, не надсилався."
+        ),
+        Reading::Foreign => "Останній у ДПС — документ, якого шлюз не знає.".to_string(),
     }
 }
 

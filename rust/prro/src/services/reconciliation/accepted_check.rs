@@ -11,7 +11,11 @@
 //! | what stands before it | `NotConfirmed` | `MayRule`: the ruling is true |
 //! | behind | `NotConfirmed` | [`Verdict::AnswerBehind`] |
 //! | anything else it names | `NotConfirmed` | `MayRule`, one Warning [`UNPROVEN_EVENT`] row |
-//! | none, one that says nothing, a refusal of the question | [`Verdict::Unavailable`] | `Unavailable` |
+//! | the question refused with a definite code | `NotConfirmed` | the same, the row naming the code |
+//! | none, or one that says nothing | [`Verdict::Unavailable`] | `Unavailable` |
+//!
+//! A refused question is an answer: a register taken off the tax service's books is refused every
+//! question for good, and a document held on it could never be ruled on otherwise.
 //!
 //! An `Accepted` ruling stored unchecked with a wrong number wedges the register: the drain's
 //! replay of the `SENT` document meets `LASTCHK_ID_MISMATCH` (`KVT2_CONFIRM_STRUCTURAL_DRIFT`),
@@ -61,9 +65,11 @@ pub struct HeldDocument {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     MayRule,
-    /// `shown` — its latest document for the register, when it named one.
+    /// `shown` — its latest document for the register, when it named one; `reading` — what the
+    /// answer said of the held document.
     NotConfirmed {
         shown: Option<String>,
+        reading: Reading,
     },
     /// `number` — the number it holds the document under, when it named one.
     TaxServiceHoldsIt {
@@ -71,9 +77,11 @@ pub enum Verdict {
     },
     AnswerBehind {
         shown: Option<String>,
+        reading: Reading,
     },
     Unavailable {
         reason: String,
+        reading: Reading,
     },
 }
 
@@ -143,6 +151,9 @@ pub async fn ask(
         if let Some(typed) = typed {
             payload["typed_fiscal_number"] = typed.into();
         }
+        if let Reading::Refused { code } = reading {
+            payload["code"] = code.into();
+        }
         audit_log::append(
             pool,
             "delivery_reservation",
@@ -161,15 +172,16 @@ pub async fn ask(
 /// "accepted" ruling, `None` — "not accepted".
 fn judge(typed: Option<&str>, reading: Reading, asked: &Asked) -> (Verdict, Option<&'static str>) {
     let shown = asked.shown_id().map(str::to_string);
-    if reading.is_no_answer() || matches!(reading, Reading::Refused { .. }) {
+    if reading.is_no_answer() {
         let reason = asked.reason();
-        return (Verdict::Unavailable { reason }, None);
+        return (Verdict::Unavailable { reason, reading }, None);
     }
     if let Some(typed) = typed {
         return if reading == Reading::This && shown.as_deref() == Some(typed) {
             (Verdict::MayRule, None)
         } else {
-            (Verdict::NotConfirmed { shown }, Some(NOT_CONFIRMED_EVENT))
+            let refused = Verdict::NotConfirmed { shown, reading };
+            (refused, Some(NOT_CONFIRMED_EVENT))
         };
     }
     match reading {
@@ -181,7 +193,7 @@ fn judge(typed: Option<&str>, reading: Reading, asked: &Asked) -> (Verdict, Opti
         | Reading::Empty {
             nothing_before: true,
         } => (Verdict::MayRule, None),
-        behind if behind.is_behind() => (Verdict::AnswerBehind { shown }, None),
+        behind if behind.is_behind() => (Verdict::AnswerBehind { shown, reading }, None),
         _ => (Verdict::MayRule, Some(UNPROVEN_EVENT)),
     }
 }

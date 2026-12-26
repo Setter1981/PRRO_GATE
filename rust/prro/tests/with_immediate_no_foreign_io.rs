@@ -8,7 +8,7 @@
 //! - Method calls to M2 substrate denylist (`sign_cms_detached`,
 //!   `verify_dstu`, `unwrap_envelope`, `fetch_cert_by_ski`,
 //!   `send_chk`, `last_chk`, `ping`, `status_rro`, `info_rro`,
-//!   `by_server_fiscal_no`, `query_by_local_identity`).
+//!   `query_by_local_identity`).
 //! - Function calls to `tokio::task::spawn_blocking` /
 //!   `tokio::task::block_in_place` (matched on the last path
 //!   segment so both qualified `tokio::task::spawn_blocking(...)`
@@ -46,7 +46,6 @@ const SUBSTRATE_METHODS: &[&str] = &[
     "ping",
     "status_rro",
     "info_rro",
-    "by_server_fiscal_no",
     "query_by_local_identity",
 ];
 

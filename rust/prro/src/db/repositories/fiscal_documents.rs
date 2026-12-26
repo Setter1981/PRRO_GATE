@@ -1278,61 +1278,6 @@ pub async fn max_submitted_lnd(
     .await
 }
 
-/// **M2-N4 (architect ruling, 2026-06-13)** — the `(lnd, server_fiscal_no)` of
-/// every SUBMITTED doc on `fiscal_number` with `lnd > min_lnd_exclusive`.
-/// "Submitted" is the same cohort as [`max_submitted_lnd`]
-/// (`state IN {SENT,KVT1,KVT2,ACK}` with a non-empty `server_fiscal_no`).
-///
-/// Used by the superseded decision of the drain's SentReplay:
-/// a `last_chk` tip id is a LEGITIMATE supersession ONLY if it equals the
-/// `server_fiscal_no` of one of OUR newer submitted docs.  A foreign / garbage
-/// tip (someone else fiscalised on the FN, or DPS-state divergence) is NOT a
-/// benign supersession — it is genuine structural drift, and trusting local
-/// `max_lnd` alone would mask it.  Pool-bound read, no write-tx.
-pub async fn submitted_above_lnd(
-    pool: &SqlitePool,
-    fiscal_number: &str,
-    min_lnd_exclusive: i64,
-) -> sqlx::Result<Vec<(i64, String)>> {
-    sqlx::query_as::<_, (i64, String)>(
-        "SELECT lnd, server_fiscal_no FROM fiscal_documents \
-         WHERE fiscal_number = ? AND lnd > ? AND state IN ('SENT', 'KVT1', 'KVT2', 'ACK') \
-               AND server_fiscal_no IS NOT NULL AND length(server_fiscal_no) > 0",
-    )
-    .bind(fiscal_number)
-    .bind(min_lnd_exclusive)
-    .fetch_all(pool)
-    .await
-}
-
-/// The other side of [`submitted_above_lnd`]: the `lnd` of the SUBMITTED document of
-/// `fiscal_number` (the same cohort) BELOW `max_lnd_exclusive` that carries `server_fiscal_no`;
-/// `None` — no such document of ours.
-///
-/// Used by the offline drain's question
-/// (`kvt2_confirm::ask_lastchk_about`) and by the online send's own confirmation
-/// (`inline::online_confirm_on_ledger`): a `lastChk` answer naming one of our OLDER taken documents
-/// is an answer that is behind, not a mismatch. The number is asked for here (its twin hands back
-/// the rows): below a document lies the register's whole history.
-/// Pool-bound read, no write-tx.
-pub async fn submitted_below_lnd_with_number(
-    pool: &SqlitePool,
-    fiscal_number: &str,
-    max_lnd_exclusive: i64,
-    server_fiscal_no: &str,
-) -> sqlx::Result<Option<i64>> {
-    sqlx::query_scalar::<_, Option<i64>>(
-        "SELECT MAX(lnd) FROM fiscal_documents \
-         WHERE fiscal_number = ? AND lnd < ? AND state IN ('SENT', 'KVT1', 'KVT2', 'ACK') \
-               AND server_fiscal_no = ? AND length(server_fiscal_no) > 0",
-    )
-    .bind(fiscal_number)
-    .bind(max_lnd_exclusive)
-    .bind(server_fiscal_no)
-    .fetch_one(pool)
-    .await
-}
-
 /// A document waiting for the tax service's answer that is behind ([`waiting_answer_behind`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnswerBehindDocument {
@@ -1428,9 +1373,8 @@ where
 /// not this document (`boot_phase::cas_sent_to_manual_reconciliation_from_probe`).
 pub const PROBE_MISMATCH_ESCALATION_EVENT: &str = "BOOT_SENT_LAST_CHK_MISMATCH_RM";
 
-/// The audit `event_type` of the `SENT` probe's not-found escalation: `lastChk` found no document
-/// (`sent_not_found::sent_not_found_to_manual`: the drain's; the start and the tick wrote it too, up
-/// to the version that made them wait).
+/// The audit `event_type` of the `SENT` probe's not-found escalation: `lastChk` found no document.
+/// Written by earlier versions only: this one makes the document wait (`tax_answer::Reading::Empty`).
 pub const PROBE_NOT_FOUND_ESCALATION_EVENT: &str = "SENT_NOT_FOUND_ESCALATED_MANUAL";
 
 /// What the `SENT` probe was told when it sent a document to manual reconciliation.

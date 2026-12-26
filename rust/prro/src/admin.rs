@@ -47,6 +47,7 @@ use crate::db::tx::with_immediate;
 use crate::services::reconciliation::operator_completion::{
     complete_operator_resolution_as, OperatorCompletionError,
 };
+use crate::services::reconciliation::tax_answer::Reading;
 use sqlx::SqlitePool;
 use std::path::Path;
 use thiserror::Error;
@@ -436,53 +437,56 @@ pub enum AdminError {
     #[error(
         "admin: resolve-operator-pending for fiscal_number {fiscal_number:?} refused \
          (ACCEPTED_NOT_CONFIRMED): the tax service does not confirm {typed:?} for the held \
-         document — its latest document for the register is {} — check the number in the \
-         taxpayer's cabinet (nothing was mutated)",
-        .tax_service_last.as_deref().unwrap_or("none")
+         document — {} — check the number in the taxpayer's cabinet (nothing was mutated)",
+        .reading.said(.tax_service_last.as_deref())
     )]
     AcceptedNotConfirmed {
         fiscal_number: String,
         typed: String,
         tax_service_last: Option<String>,
+        reading: Reading,
     },
 
     /// `resolve-operator-pending --resolution accepted`: the tax service could not be asked the
-    /// check's question (no link, an error answer, one that says nothing). Not done, nothing
-    /// written — ask later (exit 75, as `TipRecheckUnavailable`).
+    /// check's question, or its answer says nothing. Not done, nothing written — ask later (exit
+    /// 75, as `TipRecheckUnavailable`).
     #[error(
         "admin: resolve-operator-pending for fiscal_number {fiscal_number:?} not done \
          (ACCEPTED_CHECK_UNAVAILABLE): an accepted ruling is checked with the tax service first, \
-         and it could not be asked ({reason}); rule again when the tax service answers \
-         (nothing was mutated)"
+         and {} ({reason}); rule again when the tax service answers (nothing was mutated)",
+        .reading.said(None)
     )]
     AcceptedCheckUnavailable {
         fiscal_number: String,
         reason: String,
+        reading: Reading,
     },
 
     /// The same for a "not accepted" ruling, any of the three (bd `PRRO_GATE-dv7n`).
     #[error(
         "admin: resolve-operator-pending for fiscal_number {fiscal_number:?} not done \
          (RULING_CHECK_UNAVAILABLE): a \"not accepted\" ruling is checked with the tax service \
-         first, and it could not be asked ({reason}); rule again when the tax service answers \
-         (nothing was mutated)"
+         first, and {} ({reason}); rule again when the tax service answers (nothing was mutated)",
+        .reading.said(None)
     )]
     RulingCheckUnavailable {
         fiscal_number: String,
         reason: String,
+        reading: Reading,
     },
 
     /// A "not accepted" ruling: the tax service's answer is behind what the ledger proves it has
     /// taken before the held document — it says nothing of this one. Ask later (exit 75).
     #[error(
         "admin: resolve-operator-pending for fiscal_number {fiscal_number:?} not done \
-         (RULING_ANSWER_BEHIND): the tax service's answer is behind — its latest document for the \
-         register is {}, although it has taken newer ones; rule again later (nothing was mutated)",
-        .tax_service_last.as_deref().unwrap_or("none")
+         (RULING_ANSWER_BEHIND): the answer is behind — {}, although the tax service has taken newer \
+         documents of the register; rule again later (nothing was mutated)",
+        .reading.said(.tax_service_last.as_deref())
     )]
     RulingAnswerBehind {
         fiscal_number: String,
         tax_service_last: Option<String>,
+        reading: Reading,
     },
 
     /// A "not accepted" ruling on a document the tax service holds. Refused, nothing mutated but

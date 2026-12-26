@@ -869,16 +869,16 @@ async fn how_long_a_finding_over_a_drained_document_lasts() {
 }
 
 /// "No document" in the shape production's client gives (OK, an empty id) and in the shape the test
-/// doubles give (`Err(NotFound)`): the same question by the same caller over the same ledger. The
-/// start's callers and the tick's SENT probe do the same with both, and stop nothing (rule G4 of the
-/// one reading of the tax service's answer).
+/// doubles give (`Err(NotFound)`): the same question by the same caller over the same ledger. EVERY
+/// caller does the same with both, and the start's callers and the tick's SENT probe stop nothing
+/// (rule G4 of the one reading of the tax service's answer).
 #[tokio::test]
 async fn no_document_the_two_shapes_and_what_each_caller_does() {
     let shapes = [FaultKind::EmptyAnswer, FaultKind::NotFoundOfTheDoubles];
     let mut rows: Vec<String> = Vec::new();
-    // What the callers that read the answer by the one reading did, by shape.
-    let mut moved: [Vec<(String, &'static str, String)>; 2] = [Vec::new(), Vec::new()];
-    for (shape, moved) in shapes.into_iter().zip(&mut moved) {
+    // What every caller did, by shape: the scene, the caller, what it did.
+    let mut given: [Vec<(String, &'static str, String)>; 2] = [Vec::new(), Vec::new()];
+    for (shape, given) in shapes.into_iter().zip(&mut given) {
         let fn_id = gateway::FNS[0];
         // Every scene must have reached the asker it is about.
         let mut put = |at: &str, asker: &str, seen: Vec<(&'static str, String)>| {
@@ -888,9 +888,7 @@ async fn no_document_the_two_shapes_and_what_each_caller_does() {
             );
             for (caller, what) in seen {
                 rows.push(format!("{} | {at} | {caller} | {what}", shape.label()));
-                if caller.starts_with("start: ") || caller.starts_with("tick: SENT probe") {
-                    moved.push((at.to_string(), caller, what));
-                }
+                given.push((at.to_string(), caller, what));
             }
         };
         // The start over a confirmed tip, then the next start.
@@ -969,15 +967,17 @@ async fn no_document_the_two_shapes_and_what_each_caller_does() {
             "held probe",
             did(&lane).await,
         );
+        let end = mode(&lane).await;
         rows.push(format!(
-            "{} | ... and eight rounds later the register is {}",
+            "{} | ... and eight rounds later the register is {end}",
             shape.label(),
-            gateway::node_mode(lane.db(), fn_id).await
         ));
+        given.push(("eight rounds later".into(), "the register", end));
     }
     // The truth itself, no fault: the register's FIRST document — a shift open, online: a first
     // shift is never opened offline (auto_entry, ShiftNotOpened) — was lost before the service took
-    // it: the service holds no document of the register when the held probe asks.
+    // it: the service holds no document of the register when the held probe asks. Either way the
+    // opening is sent again and taken, once.
     for production in [true, false] {
         let mut lane = Lane::new(1).await;
         if production {
@@ -994,6 +994,14 @@ async fn no_document_the_two_shapes_and_what_each_caller_does() {
             .unwrap();
         lane.link.set(link::LinkState::Up);
         lane.ticks(30).await;
+        assert_eq!(
+            (
+                mode(&lane).await.as_str(),
+                lane.link.peer(fn_id).wire_issues().len()
+            ),
+            ("ONLINE", 1),
+            "the truth, production's shape: {production}"
+        );
         rows.push(format!(
             "THE TRUTH, {} | the held resolver, the service holds nothing | 30 rounds later the \
              register is {}, the service holds {} documents",
@@ -1012,10 +1020,383 @@ async fn no_document_the_two_shapes_and_what_each_caller_does() {
     for row in &rows {
         eprintln!("TRACE SHAPE {row}");
     }
-    let [empty, not_found] = &moved;
+    let [empty, not_found] = &given;
     assert_eq!(empty, not_found, "the two shapes of \"no document\"");
     assert!(
-        (empty.iter()).all(|(_, _, what)| what == "held" || what == "re-asked"),
+        (empty.iter())
+            .filter(|(_, caller, _)| caller.starts_with("start: ")
+                || caller.starts_with("tick: SENT probe"))
+            .all(|(_, _, what)| what == "held" || what == "re-asked"),
         "{empty:?}"
     );
+}
+
+// ─── one reading for every caller ─────────────────────────────────────────────────────
+
+/// What a caller asks about, as far as the kind of the reading depends on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AsksAbout {
+    /// A document that carries the tax service's number, the latest one it took.
+    Numbered,
+    /// A document held after a lost answer: no number known here; the tax service took it last.
+    Held,
+    /// The register's tip.
+    Tip,
+    /// A numbered document with ONE newer document of ours taken after it.
+    OvertakenByOne,
+}
+
+/// The kind of the reading (`Reading::name`) of an answer under `fault` — by the answer and by what
+/// is asked about, never by who asks. The register took two sales before the document asked about.
+fn kind_of(fault: FaultKind, about: AsksAbout) -> &'static str {
+    use AsksAbout::{Held, Numbered, OvertakenByOne, Tip};
+    match (fault, about) {
+        (FaultKind::Silent, _) => "no_answer",
+        (FaultKind::Indeterminate | FaultKind::ServerError | FaultKind::Undecodable, _) => {
+            "says_nothing"
+        }
+        // The content cannot be opened: the number decides, where one is known here.
+        (FaultKind::Unopenable, Numbered | Tip) => "this",
+        (FaultKind::Unopenable, Held) => "says_nothing",
+        (FaultKind::Unopenable, OvertakenByOne) => "own_later",
+        (FaultKind::Lag(1), Numbered | Held) => "predecessor",
+        // The tip has no predecessor.
+        (FaultKind::Lag(1), Tip) => "own_behind",
+        (FaultKind::Lag(1), OvertakenByOne) => "this",
+        (FaultKind::Lag(_), OvertakenByOne) => "predecessor",
+        (FaultKind::Lag(_), _) => "own_behind",
+        (FaultKind::EmptyAnswer, _) => "empty",
+        (
+            FaultKind::StatusSaysOffline
+            | FaultKind::NotFoundOfTheDoubles
+            | FaultKind::SomebodyElses,
+            _,
+        ) => unreachable!("not one of the test's kinds"),
+    }
+}
+
+/// How the lane brings a caller to its question.
+#[derive(Debug, Clone, Copy)]
+enum Scene {
+    /// A start over a confirmed tip.
+    Start,
+    /// A start over a register blocked by somebody else's check.
+    StartBlocked,
+    /// A sale's own confirmation.
+    Sale,
+    /// A start, or rounds of the loops, over an online sale left `SENT`.
+    StartOverASentSale,
+    RoundsOverASentSale,
+    /// An online sale resting `KVT1`, one more sale after it, rounds.
+    RoundsOverAnOvertakenSale,
+    /// An outage with a sale, rounds with the link back.
+    Drain,
+    /// ... the first confirmation told nothing it could use.
+    DrainAskedAgain,
+    /// ... the BEGIN's confirmation lost, a start in between: the BEGIN rests `KVT1`.
+    DrainOverAReceipt,
+    /// An online sale whose answer was lost; rounds.
+    HeldSale,
+    /// An offline sale the drain holds after a lost answer; rounds; «Передати ще раз»; a ruling.
+    HeldByTheDrain,
+    HeldByTheDrainRetried,
+    HeldByTheDrainRuled,
+    /// ... and the tax service first says it never came: it is sent again and refused as a copy.
+    HeldByTheDrainSentAgain,
+}
+
+/// Every asker of the lane's list, by the beginning of its name: the scene, what it asks about.
+/// `None` — the lane cannot give it a broken `lastChk`; the reason is the comment.
+const DRIVEN: &[(&str, Option<(Scene, AsksAbout)>)] = &[
+    ("start: tip recheck", Some((Scene::StartBlocked, AsksAbout::Tip))),
+    ("start: tip guard", Some((Scene::Start, AsksAbout::Tip))),
+    (
+        "held resolver: SENT probe after its acceptance",
+        Some((Scene::HeldSale, AsksAbout::Numbered)),
+    ),
+    (
+        "held resolver: confirm after its acceptance",
+        Some((Scene::HeldSale, AsksAbout::Numbered)),
+    ),
+    (
+        "tick: KVT1 newer-chain check",
+        Some((Scene::RoundsOverAnOvertakenSale, AsksAbout::OvertakenByOne)),
+    ),
+    (
+        "tick: SENT probe",
+        Some((Scene::RoundsOverASentSale, AsksAbout::Numbered)),
+    ),
+    (
+        "tick: confirm re-entry",
+        Some((Scene::RoundsOverASentSale, AsksAbout::Numbered)),
+    ),
+    (
+        "start: SENT probe",
+        Some((Scene::StartOverASentSale, AsksAbout::Numbered)),
+    ),
+    (
+        "drain: confirm fresh, the session END",
+        Some((Scene::Drain, AsksAbout::Numbered)),
+    ),
+    (
+        "drain: confirm fresh (",
+        Some((Scene::Drain, AsksAbout::Numbered)),
+    ),
+    (
+        "drain: confirm replay",
+        Some((Scene::DrainAskedAgain, AsksAbout::Numbered)),
+    ),
+    (
+        "drain: confirm re-entry",
+        Some((Scene::DrainOverAReceipt, AsksAbout::Numbered)),
+    ),
+    ("inline confirm", Some((Scene::Sale, AsksAbout::Numbered))),
+    (
+        "operator: retry-delivery",
+        Some((Scene::HeldByTheDrainRetried, AsksAbout::Held)),
+    ),
+    (
+        "operator: a ruling",
+        Some((Scene::HeldByTheDrainRuled, AsksAbout::Held)),
+    ),
+    (
+        "held resolver: asked again after a refused copy",
+        Some((Scene::HeldByTheDrainSentAgain, AsksAbout::Held)),
+    ),
+    (
+        "held probe",
+        Some((Scene::HeldByTheDrain, AsksAbout::Held)),
+    ),
+    // It asks `statusRro` alone, which is not a question about a check.
+    ("return-online probe", None),
+];
+
+/// The gateway's own lines about its readings and the link's about its broken answers, in this
+/// thread, while the guard lives.
+#[derive(Clone, Default)]
+struct Readings(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Readings {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Readings {
+    fn watch() -> (Self, tracing::subscriber::DefaultGuard) {
+        let readings = Readings::default();
+        let writer = readings.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(
+                "off,read_fault=debug,\
+                 prro::services::reconciliation::tax_answer_rows=debug",
+            )
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        (readings, tracing::subscriber::set_default(subscriber))
+    }
+
+    /// The kind `caller` read in the last broken answer given to it; `Err` — what was said.
+    fn of(&self, caller: &str) -> Result<String, String> {
+        let said = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        let field = |line: &str, name: &str| {
+            let (_, after) = line.split_once(&format!("{name}=\""))?;
+            Some(after.split('"').next()?.to_string())
+        };
+        let lines: Vec<&str> = said.lines().collect();
+        (lines.iter())
+            .rposition(|l| field(l, "asker").as_deref() == Some(caller))
+            .and_then(|at| lines[at + 1..].first().and_then(|l| field(l, "reading")))
+            .ok_or(said)
+    }
+}
+
+/// Bring `caller` to its question by `scene` and answer it under `fault`.
+async fn ask_through(scene: Scene, caller: &'static str, fault: FaultKind) -> Lane {
+    use prro::operator_actions::ActionRequest;
+    let fn_id = gateway::FNS[0];
+    let mut lane = a_register_that_sells().await;
+    let a = ask(&mut lane, "SELL", "sale-1b", gateway::CASH_SALE).await;
+    assert!(a.done(), "{a:?}");
+    let link = lane.link.clone();
+    let sale_left_sent = matches!(
+        scene,
+        Scene::StartOverASentSale | Scene::RoundsOverASentSale | Scene::RoundsOverAnOvertakenSale
+    );
+    if sale_left_sent {
+        link.set_read_fault(fn_id, FaultKind::Silent, 1);
+        ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+    }
+    let outage = matches!(
+        scene,
+        Scene::Drain
+            | Scene::DrainAskedAgain
+            | Scene::DrainOverAReceipt
+            | Scene::HeldByTheDrain
+            | Scene::HeldByTheDrainRetried
+            | Scene::HeldByTheDrainRuled
+            | Scene::HeldByTheDrainSentAgain
+    );
+    if outage {
+        link.set(link::LinkState::Refused);
+        let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+        assert!(a.done(), "{a:?}");
+    }
+    let held_by_the_drain = matches!(
+        scene,
+        Scene::HeldByTheDrain
+            | Scene::HeldByTheDrainRetried
+            | Scene::HeldByTheDrainRuled
+            | Scene::HeldByTheDrainSentAgain
+    );
+    if held_by_the_drain {
+        link.drop_at(2, true); // the BEGIN's send
+        lane.ticks(1).await;
+        link.set(link::LinkState::Up);
+    }
+    match scene {
+        Scene::Start => {
+            link.break_answer_to(caller, fault);
+            lane.reboot().await;
+        }
+        Scene::StartBlocked => {
+            link.set_read_fault(fn_id, FaultKind::SomebodyElses, 1);
+            lane.reboot().await;
+            assert_eq!(mode(&lane).await, "BLOCKED", "fixture");
+            link.break_answer_to(caller, fault);
+            lane.reboot().await;
+        }
+        Scene::Sale => {
+            link.break_answer_to(caller, fault);
+            ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+        }
+        Scene::StartOverASentSale => {
+            link.break_answer_to(caller, fault);
+            lane.reboot().await;
+        }
+        Scene::RoundsOverASentSale => {
+            link.break_answer_to(caller, fault);
+            lane.ticks(3).await;
+        }
+        Scene::RoundsOverAnOvertakenSale => {
+            let reentry = read_fault::callers()
+                .find(|c| c.starts_with("tick: confirm re-entry"))
+                .unwrap();
+            link.break_answer_to(reentry, FaultKind::Silent);
+            lane.ticks(1).await;
+            assert_eq!(link.answers_kept(), 0, "fixture");
+            let a = ask(&mut lane, "SELL", "sale-3", gateway::CASH_SALE).await;
+            assert!(a.done(), "{a:?}");
+            link.break_answer_to(caller, fault);
+            lane.ticks(3).await;
+        }
+        Scene::Drain => {
+            link.set(link::LinkState::Up);
+            link.break_answer_to(caller, fault);
+            lane.ticks(3).await;
+        }
+        Scene::DrainAskedAgain => {
+            link.set(link::LinkState::Up);
+            link.set_read_fault(fn_id, FaultKind::EmptyAnswer, 1);
+            lane.ticks(1).await;
+            link.break_answer_to(caller, fault);
+            lane.ticks(8).await;
+        }
+        Scene::DrainOverAReceipt => {
+            link.drop_at(3, true);
+            lane.ticks(1).await;
+            link.set(link::LinkState::Up);
+            lane.reboot().await;
+            link.break_answer_to(caller, fault);
+            lane.ticks(8).await;
+        }
+        Scene::HeldSale => {
+            link.drop_at(1, true);
+            ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+            link.set(link::LinkState::Up);
+            link.break_answer_to(caller, fault);
+            lane.ticks(8).await;
+        }
+        Scene::HeldByTheDrain => {
+            link.break_answer_to(caller, fault);
+            lane.ticks(8).await;
+        }
+        Scene::HeldByTheDrainSentAgain => {
+            let probe = read_fault::callers()
+                .find(|c| c.starts_with("held probe"))
+                .unwrap();
+            link.break_answer_to(probe, FaultKind::Lag(1));
+            link.break_answer_to(caller, fault);
+            lane.ticks(8).await;
+        }
+        Scene::HeldByTheDrainRetried => {
+            link.break_answer_to(caller, fault);
+            let action = ActionRequest::RetryDelivery {
+                fiscal_number: fn_id.into(),
+            };
+            lane.press(action).await.expect("no kill");
+        }
+        Scene::HeldByTheDrainRuled => {
+            link.break_answer_to(caller, fault);
+            let reservation_id: String = sqlx::query_scalar(
+                "SELECT lower(hex(active_delivery_reservation_id)) FROM node_state \
+                 WHERE fiscal_number = ?",
+            )
+            .bind(fn_id)
+            .fetch_one(lane.db())
+            .await
+            .unwrap();
+            let action = ActionRequest::ResolveOperatorPending {
+                fiscal_number: fn_id.into(),
+                reservation_id,
+                resolution: "not-accepted-offline".into(),
+                accepted_fiscal_number: None,
+                mac_seed: None,
+            };
+            lane.press(action).await.expect("no kill");
+        }
+    }
+    lane
+}
+
+/// **One reading for every caller** (the operator's rule of 2026-12-26: one question, one
+/// definition). Each asker of the lane's list is given each broken answer of the lane; the KIND it
+/// reads is [`kind_of`]'s, which knows nothing of the asker. What the asker then DOES may differ. An
+/// asker that classifies an answer by itself writes no reading, or another one: red. An asker the
+/// lane does not know stops the link (`LANE BUG`), one it knows and this test does not is red below.
+#[tokio::test]
+async fn every_caller_reads_the_same_kind_in_the_same_broken_answer() {
+    let mut red: Vec<String> = Vec::new();
+    for caller in read_fault::callers() {
+        let mut named = DRIVEN.iter().filter(|(name, _)| caller.starts_with(name));
+        let (_, driven) = (named.next())
+            .unwrap_or_else(|| panic!("{caller}: neither driven nor listed with a reason"));
+        assert!(named.next().is_none(), "{caller}: listed twice");
+        let Some((scene, about)) = *driven else {
+            continue;
+        };
+        let checks = read_fault::KINDS
+            .into_iter()
+            .filter(|kind| *kind != FaultKind::StatusSaysOffline); // a `statusRro` answer
+        for fault in checks {
+            let (readings, _watching) = Readings::watch();
+            let lane = ask_through(scene, caller, fault).await;
+            let what = format!("{caller} | {} | {about:?}", fault.label());
+            if lane.link.answers_kept() > 0 {
+                red.push(format!("{what}: never asked — {:?}", docs(&lane).await));
+                continue;
+            }
+            match readings.of(caller) {
+                Ok(kind) if kind == kind_of(fault, about) => {}
+                Ok(kind) => red.push(format!("{what}: read as {kind}")),
+                Err(said) => red.push(format!("{what}: no reading — {said}")),
+            }
+        }
+    }
+    assert!(red.is_empty(), "\n{}", red.join("\n"));
 }

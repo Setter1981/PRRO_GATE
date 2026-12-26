@@ -279,7 +279,7 @@ pub struct DrainSummary {
     /// (SentFresh + SentReplay Hold).  Blocks finalize via `DocsHeldAtSent` reason.
     held_at_sent: usize,
     /// **M3b W12 Commit 2** — counter for `HoldFnDrainProjection::ErRedriveQueued`
-    /// (SentNotFoundDowngrade).  Blocks finalize via `DocsErRedriveQueued` reason;
+    /// (no producer any more).  Blocks finalize via `DocsErRedriveQueued` reason;
     /// distinct from KVT1 hold because durable state is `ErrorRetryable`,
     /// awaiting next-tick ER class-guard bounded redrive.
     er_redrive_queued: usize,
@@ -464,8 +464,7 @@ impl DrainSummary {
     }
 
     /// **M3b W12 Commit 2** — record a `HoldFnDrainProjection::ErRedriveQueued`
-    /// outcome.  Fed by `Kvt2ConfirmOutcome::SentNotFoundDowngrade` ONLY
-    /// (per plan §"Source-context routing matrix").  Durable state is
+    /// outcome.  No producer any more ([`HoldFnDrainProjection`]).  Durable state is
     /// `ErrorRetryable` after Envelope 1c-post; awaiting next-tick W9b ER
     /// class-guard bounded redrive (`MAX_BOOT_ATTEMPTS=5`).  Blocks
     /// `finalize_eligibility` with `DocsErRedriveQueued` reason (NOT
@@ -601,8 +600,7 @@ impl DrainSummary {
         self.held_at_sent
     }
 
-    /// **M3b W12 Commit 2** — count of SentNotFoundDowngrade outcomes
-    /// recorded via [`record_doc_er_redrive_queued`].
+    /// **M3b W12 Commit 2** — count of the outcomes recorded via [`record_doc_er_redrive_queued`].
     pub fn er_redrive_queued(&self) -> usize {
         self.er_redrive_queued
     }
@@ -651,8 +649,8 @@ pub enum NotEligibleReason {
     /// this tick.  Next tick re-enters via Sent-replay cohort dispatch.
     DocsHeldAtSent { count: usize },
     /// **M3b W12 Commit 2** — at least one doc returned
-    /// `DocVerdict::HoldFnDrain { projection: ErRedriveQueued }` from
-    /// `Kvt2ConfirmOutcome::SentNotFoundDowngrade`.  Durable state
+    /// `DocVerdict::HoldFnDrain { projection: ErRedriveQueued }`
+    /// (no producer any more).  Durable state
     /// advanced `Sent → ErrorRetryable` via Envelope 1c-post; awaiting
     /// next-tick W9b ER class-guard bounded Pattern B redrive.
     /// Distinct from `DocsHeldAtKvt1` because durable state is ER, not
@@ -1994,7 +1992,6 @@ pub enum HoldFnDrainProjection {
     HeldAtSent,
     /// Doc state advanced `Sent → ErrorRetryable` via Envelope 1c-post;
     /// next-tick ER cohort dispatch + bounded Pattern B redrive.
-    /// Exclusive to `SentNotFoundDowngrade` outcome.
     ErRedriveQueued,
 }
 
@@ -2123,8 +2120,8 @@ async fn process_via_stage_send(
         }) => {
             // **M3b W12 Commit 4b.3 (2026-05-22)** — Sent-source W12
             // wiring per plan §410.  stage_send committed doc to Sent
-            // inside its own 4-b envelope; we now ask DPS via canonical
-            // `last_chk` / `by_server_fiscal_no` whether the receipt
+            // inside its own 4-b envelope; we now ask DPS
+            // (`tax_answer::ask_whole`) whether the receipt
             // is recognized, then on Acked converge Sent→Kvt1→Kvt2→Ack
             // via Envelope 1a (atomic) + Envelope 2 (`stage_finalize::
             // run` Kvt2→Ack).
@@ -2563,7 +2560,7 @@ async fn cas_er_to_manual_via_drain(
 /// (stage_send 4-b stamps both atomically with the CAS Sending→Sent);
 /// surfaces as a per-doc Internal-class failure for forensic audit.
 /// **M3b W12 Commit 5b.2 (plan §412 production wiring, 2026-05-24)**
-/// — replaces the pre-W12 `last_chk_probe::probe` → `ProbeOutcome` →
+/// — replaces the pre-W12 probe →
 /// `apply_w12_confirmation`/`downgrade_sent_to_error_retryable_for_retry`
 /// dispatch with the canonical `confirm_drain_doc(SentReplay)` W12
 /// chain; the table of what every answer means is in its module docs.

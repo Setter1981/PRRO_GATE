@@ -16,8 +16,7 @@
 //! **"No document"** ([`truthful`]) — when the service holds no document of the register, the
 //! production client can only say `Ok` with an EMPTY id: `transports/dps/grpc.rs` `last_chk` →
 //! `dto::try_decode_check_response`, whose `Status::Ok` arm returns the message's id as it is;
-//! `Err(NotFound)` is made only by `DpsChannel::by_server_fiscal_no` over that empty id and by test
-//! doubles. The channel speaks so when told to ([`super::link::LinkChannel::speak_as_production`]).
+//! `Err(NotFound)` is made only by test doubles. The channel speaks so when told to ([`super::link::LinkChannel::speak_as_production`]).
 //!
 //! **What the caller did** ([`ReadEvent`]) — each distorted question is logged with the production
 //! function that asked it ([`caller_of`], read off the call stack: every asker is a named async

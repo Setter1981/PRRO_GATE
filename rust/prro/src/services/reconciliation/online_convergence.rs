@@ -11,8 +11,8 @@
 //!
 //! Reuse map (spec §2):
 //! - `SENT`: the boot Sent-arm [`super::boot_phase::dispatch_sent_via_probe`]
-//!   (same function, not a copy) — `last_chk` probe → {Match → `Sent→Kvt1`,
-//!   Mismatch → Manual, NotFound → ER, Transport/Decode → hold}.
+//!   (same function, not a copy): the document → `Sent→Kvt1`; nothing of ours
+//!   → manual reconciliation; anything else leaves it `SENT`.
 //! - `KVT1`: the drain `Kvt1Reentry` confirm path
 //!   [`crate::services::offline_sync::kvt2_confirm::confirm_drain_doc`] —
 //!   `last_chk` → Acked(non-empty) → `kvt2_advance::advance_to_ack(.., Kvt1)`
@@ -47,6 +47,7 @@ use crate::services::offline_sync::backlog_drain::EscalationOutcome;
 use crate::services::offline_sync::kvt2_confirm::{self, ConfirmDrainOutcome, Kvt2ConfirmSource};
 
 use super::boot_phase::{self, DispatchHistogram};
+use super::tax_answer::Reading;
 use super::RuntimeView;
 
 const LOG_TARGET: &str = "prro::services::reconciliation::online_convergence";
@@ -69,7 +70,7 @@ pub struct TickSummary {
     /// answer can never come back.
     pub acked_held_by_newer_chain_check: usize,
     /// `SENT` arm left the doc off the convergence ladder this tick
-    /// (Mismatch → Manual, NotFound → ER, or a transport-class hold at `SENT`).
+    /// (a check that is nothing of ours → manual reconciliation, or a hold at `SENT`).
     pub sent_not_converged: usize,
     /// `KVT1` confirm held (empty / transient `last_chk`) — doc stays `KVT1`.
     pub held_kvt1: usize,
@@ -206,49 +207,46 @@ pub async fn run_tick_for_fn(
 /// Same guards as [`run_tick_for_fn`] (node `Online`, no RMR shift), and only a `SENT` / `KVT1`
 /// row: an `ERROR_RETRYABLE` sibling is NOT re-driven here, so this never calls `send_chk`. The
 /// caller holds the register's write lease. A document not resting `SENT` / `KVT1` is a no-op.
+///
+/// Returns what the tax service's answer said about a `SENT` document; `None` — it was not asked
+/// about as one. What became of the document is in the ledger.
 pub async fn converge_document(
     pool: &SqlitePool,
     view: &RuntimeView<'_>,
     fiscal_number: &str,
     document_id: DocumentId,
-) -> anyhow::Result<TickSummary> {
+) -> anyhow::Result<Option<Reading>> {
     let Some(ns) = node_state::get(pool, fiscal_number).await? else {
-        return Ok(TickSummary::new(fiscal_number));
+        return Ok(None);
     };
-    if ns.mode != NodeMode::Online {
-        return Ok(TickSummary::skipped_mode(fiscal_number));
+    if ns.mode != NodeMode::Online || ns.shift_state == ShiftState::RequiresManualReconciliation {
+        return Ok(None);
     }
-    if ns.shift_state == ShiftState::RequiresManualReconciliation {
-        return Ok(TickSummary::new(fiscal_number));
-    }
-    let mut summary = TickSummary::new(fiscal_number);
     let Some(doc) = fiscal_documents::list_pending_for_fn(pool, fiscal_number)
         .await?
         .into_iter()
         .find(|d| d.document_id == document_id)
     else {
-        return Ok(summary);
+        return Ok(None);
     };
     // Explicit, not folded into the lookup: ONLY a `SENT` / `KVT1` row converges here (an
     // `ERROR_RETRYABLE` one would be a re-send, which this path must never make).
     if !matches!(doc.state, DocState::Sent | DocState::Kvt1) {
-        return Ok(summary);
+        return Ok(None);
     }
-    summary.scanned = 1;
-    converge_one_doc(pool, view, doc, &mut summary).await?;
-    Ok(summary)
+    converge_one_doc(pool, view, doc, &mut TickSummary::new(fiscal_number)).await
 }
 
 /// Cascade one doc `SENT → KVT1 → ACK` using the reused arms.  A `SENT` doc
 /// runs the SENT-handler, is re-read, and (if it advanced to `KVT1`) falls
 /// through to the KVT1-handler in the same tick; a `KVT1` doc runs only the
-/// KVT1-handler.
+/// KVT1-handler.  Returns what the SENT-handler's question was answered.
 async fn converge_one_doc(
     pool: &SqlitePool,
     view: &RuntimeView<'_>,
     doc: DocumentRow,
     summary: &mut TickSummary,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<Reading>> {
     let doc_id = doc.document_id;
     let fiscal_number = doc.fiscal_number.clone();
     let mut doc = doc;
@@ -258,18 +256,20 @@ async fn converge_one_doc(
     // it through `er_redrive_policy` and return.  (A `Redrive` that advances the
     // doc to `Sent` un-gates the FN; the next tick converges Sent→ACK.)
     if doc.state == DocState::ErrorRetryable {
-        return converge_error_retryable_doc(pool, view, &doc, summary).await;
+        converge_error_retryable_doc(pool, view, &doc, summary).await?;
+        return Ok(None);
     }
+    let mut told = None;
 
     // SENT-handler — the boot Sent-arm, invoked outside boot (same function).
     if doc.state == DocState::Sent {
         let mut hist = DispatchHistogram::default();
-        boot_phase::dispatch_sent_via_probe(pool, view, &doc, &mut hist).await?;
+        told = boot_phase::dispatch_sent_via_probe(pool, view, &doc, &mut hist).await?;
         // Completed `SENT → ACK` by the arm itself (the tax service's latest check is a newer
         // element of our chain): nothing left for the KVT1-handler.
         if hist.sent_held_by_newer_chain_check > 0 {
             summary.acked_held_by_newer_chain_check += 1;
-            return Ok(());
+            return Ok(told);
         }
         // Re-read to observe the committed advance (Sent → Kvt1 on Match) via
         // the read-only pending list.  NB (architect review fix): Mismatch CASes
@@ -286,16 +286,16 @@ async fn converge_one_doc(
             // (or, defensively, a concurrent delete).  The arm owns the audit
             // trail; the tick only records the non-convergence.
             summary.sent_not_converged += 1;
-            return Ok(());
+            return Ok(told);
         };
         doc = reread;
         if doc.state == DocState::Kvt1 {
             summary.advanced_sent_to_kvt1 += 1;
             // fall through to the KVT1-handler — cascade within this tick.
         } else {
-            // Mismatch → Manual, NotFound → ER, or transport-class hold at SENT.
+            // The arm left it where it is: SENT, or manual reconciliation.
             summary.sent_not_converged += 1;
-            return Ok(());
+            return Ok(told);
         }
     }
 
@@ -340,7 +340,7 @@ async fn converge_one_doc(
                 let proof = complete_kvt1_held_by_newer_chain_check(pool, view, &doc, &sfn).await?;
                 if proof == ChainProof::Completed {
                     summary.acked_held_by_newer_chain_check += 1;
-                    return Ok(());
+                    return Ok(told);
                 }
                 // **AUD-L5-1 (2026-06-14)**: a resting KVT1 whose DPS last_chk
                 // tip was superseded by a newer submitted doc is a BENIGN hold,
@@ -422,7 +422,7 @@ async fn converge_one_doc(
             }
         }
     }
-    Ok(())
+    Ok(told)
 }
 
 /// The audit `event_type` of a `KVT1` document completed because the tax service's latest check is
@@ -464,7 +464,7 @@ async fn complete_kvt1_held_by_newer_chain_check(
     doc: &DocumentRow,
     server_fiscal_no: &str,
 ) -> anyhow::Result<ChainProof> {
-    use super::tax_answer::{Content, Raw, Reading, RequestState};
+    use super::tax_answer::{Content, Raw, RequestState};
     // A proof needs our delivered chain tip to be strictly newer than this document (the check's
     // content must equal it and differ from this document's own).  If locally it is not, no
     // `lastChk` answer can prove anything — do not ask (no wire call that cannot succeed).

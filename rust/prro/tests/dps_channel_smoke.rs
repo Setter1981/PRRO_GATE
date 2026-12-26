@@ -41,11 +41,6 @@
 //!     so it maps to DpsError::Transport rather than Authorization;
 //!     see ADR-M3-A6 prereq.)
 //!
-//! ByServerFiscalNo (PRRO_GATE-5js):
-//!   - by_server_fiscal_no_match_returns_ok
-//!   - by_server_fiscal_no_mismatch_returns_typed_mismatch
-//!   - by_server_fiscal_no_absent_returns_not_found
-//!
 //! QueryNotSupported + grpc-timeout:
 //!   - query_by_local_identity_returns_query_not_supported_without_hitting_server
 //!   - grpc_timeout_metadata_set_on_every_rpc (all 5 RPCs in one
@@ -795,69 +790,6 @@ async fn tonic_unauthenticated_routes_to_transport() {
         matches!(err, DpsError::Transport(_)),
         "plaintext (Unproven) channel must route gRPC Unauthenticated to Transport, not \
          RemoteStatus (R1 provenance-forgery fix); got {err:?}"
-    );
-}
-
-// ─── ByServerFiscalNo (PRRO_GATE-5js) ─────────────────────────────────
-
-#[tokio::test]
-async fn by_server_fiscal_no_match_returns_ok() {
-    let h = start_mock().await;
-    h.state
-        .last_chk
-        .lock()
-        .unwrap()
-        .push_back(Ok(ok_check_response("FN-MATCH")));
-    let ch = channel(&h.endpoint).await;
-    let ack = ch
-        .by_server_fiscal_no(&fn_sign(), "FN-MATCH")
-        .await
-        .expect("match must return Ok");
-    assert_eq!(ack.id, "FN-MATCH");
-}
-
-#[tokio::test]
-async fn by_server_fiscal_no_mismatch_returns_typed_mismatch() {
-    let h = start_mock().await;
-    h.state
-        .last_chk
-        .lock()
-        .unwrap()
-        .push_back(Ok(ok_check_response("FN-WHAT-SERVER-HAS")));
-    let ch = channel(&h.endpoint).await;
-    let err = ch
-        .by_server_fiscal_no(&fn_sign(), "FN-WHAT-CALLER-EXPECTS")
-        .await
-        .expect_err("mismatch must error");
-    match err {
-        DpsError::ServerFiscalIdMismatch {
-            expected_id,
-            actual_id,
-        } => {
-            assert_eq!(expected_id, "FN-WHAT-CALLER-EXPECTS");
-            assert_eq!(actual_id, "FN-WHAT-SERVER-HAS");
-        }
-        other => panic!("expected ServerFiscalIdMismatch, got {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn by_server_fiscal_no_absent_returns_not_found() {
-    let h = start_mock().await;
-    // Empty id signals "no record for this FN" per W0-1 + 5js.
-    h.state
-        .last_chk
-        .lock()
-        .unwrap()
-        .push_back(Ok(ok_check_response("")));
-    let ch = channel(&h.endpoint).await;
-    let err = ch
-        .by_server_fiscal_no(&fn_sign(), "FN-ANYTHING")
-        .await
-        .expect_err("absent must error");
-    assert!(
-        matches!(err, DpsError::NotFound),
-        "expected NotFound, got {err:?}"
     );
 }
 

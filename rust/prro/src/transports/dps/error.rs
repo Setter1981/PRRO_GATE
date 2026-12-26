@@ -129,17 +129,16 @@ pub enum DpsError {
     #[error("DPS server status {code}: {message}")]
     Server { code: i32, message: String },
 
-    /// `by_server_fiscal_no` absent path: server returned a
-    /// well-formed response but no record exists for the FN
-    /// (`response.id` empty / documented absent-shape).
+    /// "No record of the FN".  The gRPC channel never yields it (its
+    /// `lastChk` answers an OK with an empty id); test doubles do.
     #[error("DPS lookup not found for the requested fiscal id")]
     NotFound,
 
-    /// `by_server_fiscal_no` mismatch path (PRRO_GATE-5js): server's
-    /// `lastChk` returned a fiscal id that does NOT match what the
-    /// caller expected.  Distinct variant so callers can route this
-    /// to a reconciliation flow without pattern-matching on
-    /// `Server { code, .. }` substrings.
+    /// A check of another fiscal id than the expected one.  Nothing in
+    /// the gateway makes it any more (the lookup by number that did is
+    /// gone: `services::reconciliation::tax_answer` reads the check's
+    /// content and its number); the error routing keeps its arm, and
+    /// test doubles script it.
     #[error("DPS fiscal id mismatch: expected {expected_id}, server returned {actual_id}")]
     ServerFiscalIdMismatch {
         expected_id: String,

@@ -97,6 +97,15 @@ pub(crate) async fn read_and_record(
         tax_answer::gather(&mut conn, about.fiscal_number, subject, &asked.raw).await?
     };
     let reading = tax_answer::read(&asked.raw, subject, &ours);
+    // Every question of a place goes through here: one line for each. The fuzzer's read-answers lane
+    // compares the kinds by it.
+    tracing::debug!(
+        target: "prro::services::reconciliation::tax_answer_rows",
+        fiscal_number = about.fiscal_number,
+        asked_by = about.asked_by,
+        reading = reading.name(),
+        "the tax service's answer was read"
+    );
     let row = Row {
         about,
         subject,

@@ -18,51 +18,8 @@
 //! | `OwnLater`                                 | structural drift  | superseded        | superseded        |
 //! | `OwnNeverOwed`, `Foreign`                  | structural drift  | structural drift  | structural drift  |
 //!
-//! The sections below are the history of the first version; [`classify_check_result`] and
-//! [`ask_lastchk_about`] serve the operator's check of a number only.
-//!
-//! ## Commit 1 surface (this file)
-//!
-//! - Typed enums: [`Kvt2ConfirmSource`], [`Kvt2ConfirmOutcome`],
-//!   [`Kvt2ConfirmHoldReason`], [`Kvt2ConfirmStructuralReason`].
-//! - Pure evidence-routing function [`classify_check_result`] —
-//!   maps `Result<CheckAck, DpsError>` from
-//!   [`crate::transports::dps::channel::DpsChannel::by_server_fiscal_no`]
-//!   into a [`Kvt2ConfirmOutcome`] variant per plan §"Source-context
-//!   routing matrix".  No DB writes.  No DPS calls.
-//! - Async helper [`evaluate_lastchk`] — orchestrates the canonical
-//!   typed lookup + classification.  Calls
-//!   `dps.by_server_fiscal_no(fn_sign, expected_server_fiscal_no)`
-//!   OUTSIDE any `with_immediate` per I1.  No DB writes.
-//!
-//! ## Deferred to Commits 4 / 5 / 5b
-//!
-//! - Full `confirm_drain_doc(pool, dps, doc: &DocumentRow,
-//!   expected_server_fiscal_no, fn_sign, source)` helper-heavy
-//!   ownership (envelope commits per source × outcome) — plan
-//!   §"Helper vs caller envelope ownership".
-//! - Drain dispatcher rewires (`process_via_stage_send`,
-//!   `process_via_w12_only`, `process_via_lastchk_replay`).
-//! - `DrainSummary` triple-counter projection split.
-//! - `DocVerdict::HoldFnDrain` + `HoldFnDrainProjection`.
-//! - Cohort widening to include `DocState::Kvt2`.
-//!
-//! ## Routing matrix anchor (plan §Source-context routing matrix)
-//!
-//! Helper surface: `dps.by_server_fiscal_no(fn_sign, expected_id)`
-//! per `channel.rs:53-69`.  Rows correspond to `Result<CheckAck,
-//! DpsError>` variants the canonical helper produces.
-//!
-//! | Evidence outcome           | SentFresh       | SentReplay              | Kvt1Reentry     |
-//! |---                         |---              |---                      |---              |
-//! | Ok(ack) + non-empty signed | Acked           | Acked                   | Acked           |
-//! | Ok(ack) + empty data_sign  | Hold            | Hold                    | Hold            |
-//! | Err(NotFound)              | StructuralDrift | **SentNotFoundDowngrade** | StructuralDrift |
-//! | Err(ServerFiscalIdMismatch)| StructuralDrift | StructuralDrift         | StructuralDrift |
-//! | Err(Transport)             | Hold            | Hold                    | Hold            |
-//! | Err(Server)                | Hold            | Hold                    | Hold            |
-//! | Err(Authorization)         | Hold            | Hold                    | Hold            |
-//! | Err(Decode)                | Hold            | Hold                    | Hold            |
+//! The question goes out OUTSIDE any `with_immediate` (invariant #1); the writes per source and
+//! outcome are the envelopes below (plan §"Helper vs caller envelope ownership").
 
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
@@ -95,9 +52,8 @@ use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::{CheckAck, CheckSignBlob};
 use crate::transports::dps::error::DpsError;
 
-/// Source-context for [`evaluate_lastchk`] invocation.  Identical
-/// lastChk evidence outcomes route to context-specific verdicts per
-/// the source-context routing matrix.
+/// Where [`confirm_drain_doc`] was called from.  Identical lastChk
+/// evidence routes to context-specific verdicts (the module's table).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kvt2ConfirmSource {
     /// Caller = `process_via_stage_send`, immediately after
@@ -140,8 +96,8 @@ impl Kvt2ConfirmSource {
 /// they do not allocate a W12-owned trace row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kvt2ConfirmOutcome {
-    /// lastChk evidence matched (canonical id-match by
-    /// `by_server_fiscal_no` + non-empty `data_sign`).  Caller invokes
+    /// lastChk evidence matched ([`Reading::This`] with a usable
+    /// `data_sign`).  Caller invokes
     /// Envelope 1a / 1a-replay / 1b chain per source then Envelope 2
     /// (`stage_finalize::run`) for `Kvt2 → Ack`.  `kvt1_raw_bytes` is
     /// the persisted-byte-for-byte KVT1_RAW evidence (HIGH-C5-2).
@@ -165,15 +121,9 @@ pub enum Kvt2ConfirmOutcome {
         reason: Kvt2ConfirmStructuralReason,
         sent_replay_trace_attempt_no: Option<i64>,
     },
-    /// The tax service said it holds no document of this register, asked as `SentReplay`.  Yielded by
-    /// [`classify_check_result`] only, i.e. for the operator's check of a number
-    /// (`reconciliation::accepted_check`): the drain reads an empty answer as one that is behind.
-    SentNotFoundDowngrade { trace_attempt_no: i64 },
     /// **SEAM-B-3 (architect-locked contract, 2026-06-13)** —
-    /// SentReplay-exclusive non-fatal outcome.  A `ServerFiscalIdMismatch`
-    /// on a SENT doc that is NOT the FN's newest submitted doc
-    /// (`doc.lnd < max_submitted_lnd`): a NEWER submitted doc became the
-    /// DPS `last_chk` tip.  The ACK status of THIS doc is UNKNOWN from
+    /// non-fatal outcome of [`Reading::OwnLater`]: a NEWER submitted doc
+    /// became the DPS `last_chk` tip.  The ACK status of THIS doc is UNKNOWN from
     /// `last_chk` — the probe only reports that a newer submitted doc is
     /// now the FN tip; this SENT doc may be acked-then-superseded OR never
     /// acked.  So we HOLD in SENT and do NOT conclude (mirrors boot's
@@ -189,21 +139,16 @@ pub enum Kvt2ConfirmOutcome {
     /// (a superseded predecessor is non-self-resolving; see
     /// `ConfirmDrainOutcome::SupersededHeld`).  `dps_tip_id` is the DPS tip's
     /// `server_fiscal_no`, threaded into the trace + audit for forensics.
-    /// **M2-N4**: the `superseded` verdict is computed by the caller from the
-    /// DPS `actual_id` (it must equal the `server_fiscal_no` of a submitted
-    /// doc with `lnd > doc.lnd`; a foreign tip → `StructuralDrift`), threaded
-    /// as a pure `bool` so `classify_check_result` stays pure.
     SupersededHold {
         dps_tip_id: String,
         sent_replay_trace_attempt_no: Option<i64>,
     },
     /// The answer is behind (bd `PRRO_GATE-acif`): `lastChk` named (`dps_tip_id`) one of this
-    /// register's own taken documents BELOW the asked one, or — [`confirm_drain_doc`]
-    /// only — nothing at all, a code request of ours that stood before it, a document of ours a
+    /// register's own taken documents BELOW the asked one, nothing at all, a code request of ours
+    /// that stood before it, or a document of ours a
     /// person ruled out or has yet to rule on.  `returned_lnd` — the document's, when it named one.
     /// The document asked about was answered with its number, so this
-    /// says nothing against it — for all three sources.  Never yielded by
-    /// [`classify_check_result`]: it is read from the ledger.  Document state UNCHANGED.
+    /// says nothing against it — for all three sources.  Document state UNCHANGED.
     AnswerBehind {
         dps_tip_id: String,
         returned_lnd: Option<i64>,
@@ -266,13 +211,9 @@ pub enum Kvt2ConfirmStructuralReason {
         to: DocState,
         observed: DocState,
     },
-    /// `DpsError::ServerFiscalIdMismatch` — non-empty differing
-    /// `ack.id`.  Uniform structural drift across all 3 contexts.
+    /// The check is not one that may stand there: [`Reading::Foreign`],
+    /// [`Reading::OwnNeverOwed`], or a later document of ours right after a send.
     LastChkIdMismatch { observed: String, expected: String },
-    /// `DpsError::NotFound` from a context with no safe-redrive
-    /// interpretation (Sent-fresh or Kvt1 re-entry).  NotFound from
-    /// these contexts indicates state-machine drift, not absent-history.
-    NotFoundOutsideSentReplay { source: Kvt2ConfirmSource },
 }
 
 impl Kvt2ConfirmStructuralReason {
@@ -288,7 +229,6 @@ impl Kvt2ConfirmStructuralReason {
             Self::ServerFiscalNoMissing => "SERVER_FISCAL_NO_MISSING",
             Self::CasMissOnAdvance { .. } => "CAS_MISS_ON_ADVANCE",
             Self::LastChkIdMismatch { .. } => "LASTCHK_ID_MISMATCH",
-            Self::NotFoundOutsideSentReplay { .. } => "NOT_FOUND_OUTSIDE_SENT_REPLAY",
         }
     }
 
@@ -311,92 +251,6 @@ impl Kvt2ConfirmStructuralReason {
             // expected fields — preserves operator triage signal.
             other => format!("{other:?}"),
         }
-    }
-}
-
-/// Pure evidence-routing function.  Maps the
-/// `dps.by_server_fiscal_no(fn_sign, expected_id)` result + source
-/// context into a [`Kvt2ConfirmOutcome`] variant per plan
-/// §"Source-context routing matrix".
-///
-/// **No DB writes.  No DPS calls.  No envelope work.**
-///
-/// `sent_replay_trace_attempt_no` MUST be `Some(_)` when source ==
-/// [`Kvt2ConfirmSource::SentReplay`]; the value is threaded through
-/// to the outcome so the SentReplay post-outcome envelope (1a-replay
-/// / 1c-post / 1c-hold / 1c-drift) can complete the exact trace row
-/// allocated in Envelope 1c-pre.  Panics if SentReplay + NotFound
-/// arrives with `None` — that violates the MED-PR70-R5-02 +
-/// MED-PR70-R6-01 lifecycle contract.
-///
-/// **SEAM-B-3 (2026-06-13)** — `superseded` is the caller-computed
-/// M1-02 verdict for the `ServerFiscalIdMismatch` arm: `true` when the
-/// probed SENT doc is NOT the FN's newest submitted doc
-/// (`doc.lnd < max_submitted_lnd`).  The caller reads the repo +
-/// `doc.lnd` BEFORE calling this function so the classifier stays PURE.
-/// Only the `ServerFiscalIdMismatch` arm reads it (all other arms ignore
-/// it).  It is `true` only on the SentReplay path; every other source /
-/// outcome passes `false` (boot-parity scope: superseded is a
-/// SentReplay-exclusive exception).
-pub fn classify_check_result(
-    result: Result<CheckAck, DpsError>,
-    source: Kvt2ConfirmSource,
-    sent_replay_trace_attempt_no: Option<i64>,
-    superseded: bool,
-) -> Kvt2ConfirmOutcome {
-    match result {
-        // `by_server_fiscal_no` has already verified `ack.id ==
-        // expected_id` per `channel.rs:60-69`.
-        Ok(ack) => receipt_of(ack, sent_replay_trace_attempt_no),
-        Err(DpsError::NotFound) => match source {
-            Kvt2ConfirmSource::SentReplay => {
-                let trace_attempt_no = sent_replay_trace_attempt_no.expect(
-                    "SentReplay context requires pre-allocated trace attempt_no \
-                     per MED-PR70-R5-02 + MED-PR70-R6-01 lifecycle contract",
-                );
-                Kvt2ConfirmOutcome::SentNotFoundDowngrade { trace_attempt_no }
-            }
-            Kvt2ConfirmSource::SentFresh | Kvt2ConfirmSource::Kvt1Reentry => {
-                Kvt2ConfirmOutcome::StructuralDrift {
-                    reason: Kvt2ConfirmStructuralReason::NotFoundOutsideSentReplay { source },
-                    sent_replay_trace_attempt_no,
-                }
-            }
-        },
-        Err(DpsError::ServerFiscalIdMismatch {
-            expected_id,
-            actual_id,
-        }) => {
-            if superseded {
-                // **SEAM-B-3**: the probed SENT doc is NOT the FN's newest
-                // submitted doc — a newer submitted doc became the DPS
-                // last_chk tip.  The ACK status of THIS doc is UNKNOWN from
-                // last_chk (it may be acked-then-superseded OR never acked);
-                // last_chk only tells us a newer doc is now the tip.  So we
-                // do NOT conclude — non-fatal: caller HOLDS it in SENT, emits
-                // TIP_SUPERSEDED, and the drain continues (M1-02 parity:
-                // boot holds, does not terminalise).
-                Kvt2ConfirmOutcome::SupersededHold {
-                    dps_tip_id: actual_id,
-                    sent_replay_trace_attempt_no,
-                }
-            } else {
-                // Mismatch on the ACTUAL newest doc (no newer submitted
-                // doc) → genuine state-machine drift → fatal/escalates
-                // (UNCHANGED pre-SEAM-B-3 behaviour).
-                Kvt2ConfirmOutcome::StructuralDrift {
-                    reason: Kvt2ConfirmStructuralReason::LastChkIdMismatch {
-                        observed: actual_id,
-                        expected: expected_id,
-                    },
-                    sent_replay_trace_attempt_no,
-                }
-            }
-        }
-        Err(err) => Kvt2ConfirmOutcome::Hold {
-            reason: hold_reason_of(err),
-            sent_replay_trace_attempt_no,
-        },
     }
 }
 
@@ -456,50 +310,6 @@ fn hold_reason_of(err: DpsError) -> Kvt2ConfirmHoldReason {
     }
 }
 
-/// Async evidence-routing orchestrator.  Calls
-/// `dps.by_server_fiscal_no(fn_sign, expected_server_fiscal_no)` —
-/// the canonical typed lookup surface per `channel.rs:53-69` — and
-/// classifies the result into a [`Kvt2ConfirmOutcome`] variant.
-///
-/// **No DB writes.  No envelope work.**  The DPS call sits OUTSIDE
-/// any `with_immediate` per I1 (the underlying helper asserts this
-/// via `assert_not_in_with_immediate` at `channel.rs:58`).
-///
-/// For [`Kvt2ConfirmSource::SentReplay`], caller MUST have allocated
-/// a `transport_trace` recovery row before invoking this function
-/// and pass its `attempt_no` in `sent_replay_trace_attempt_no`.
-///
-/// Full helper `confirm_drain_doc` (Commits 4 / 5 / 5b) wraps this
-/// with the source-specific envelope chain.
-pub async fn evaluate_lastchk(
-    dps: &dyn DpsChannel,
-    fn_sign: &CheckSignBlob,
-    expected_server_fiscal_no: &str,
-    source: Kvt2ConfirmSource,
-    sent_replay_trace_attempt_no: Option<i64>,
-    // **M2-N4 (architect ruling, 2026-06-13)** — the `server_fiscal_no`s of the
-    // FN's submitted docs with `lnd > doc.lnd` (caller-fetched; see
-    // `confirm_drain_doc`).  A `ServerFiscalIdMismatch` is "superseded" (NOT
-    // structural drift) ONLY if the DPS tip `actual_id` is one of these — i.e.
-    // a NEWER submitted doc of OURS became the tip.  A foreign/garbage tip is
-    // genuine drift.  This subsumes the lnd-only SEAM-B-3 check (a non-empty
-    // set ⟺ `doc.lnd < max_submitted_lnd`).  The membership test is done HERE
-    // (post-DPS, where `actual_id` is known) so `classify_check_result` stays a
-    // PURE `bool` consumer.  Empty for non-SentReplay sources.
-    newer_submitted_sfns: &[String],
-) -> Kvt2ConfirmOutcome {
-    let result = dps
-        .by_server_fiscal_no(fn_sign, expected_server_fiscal_no)
-        .await;
-    let superseded = match &result {
-        Err(DpsError::ServerFiscalIdMismatch { actual_id, .. }) => {
-            newer_submitted_sfns.iter().any(|sfn| sfn == actual_id)
-        }
-        _ => false,
-    };
-    classify_check_result(result, source, sent_replay_trace_attempt_no, superseded)
-}
-
 // ─── M3b W12 Commit 4 — confirm_drain_doc + Envelope 1a ─────────────
 
 /// Drain-projected outcome of [`confirm_drain_doc`].
@@ -507,8 +317,7 @@ pub async fn evaluate_lastchk(
 /// **Commit 4b production surface** wires only the `Advanced` variant
 /// (SentFresh happy path; `process_via_stage_send` consumer).  Commits
 /// 5 / 5b / 6 will extend this enum with `Hold` (HoldFnDrain
-/// projection), `SentNotFoundDowngrade` (SentReplay safe-redrive), and
-/// source-specific projections per plan §"Helper vs caller envelope
+/// projection) and source-specific projections per plan §"Helper vs caller envelope
 /// ownership".  Pre-Commit-6 callers observe non-Acked outcomes as
 /// [`BootError::Internal`] (defensive fail-loud until HoldFnDrain
 /// projection wiring lands in Commit 6).
@@ -616,81 +425,6 @@ pub enum ConfirmDrainOutcome {
     /// origin docs skip stage_finalize's online-origin seed guard, so this is
     /// structurally unreachable in the drain).
     ChainSeedMismatch { document_id: DocumentId },
-}
-
-/// The question about a document's NUMBER and its comparison, for the operator's `Accepted` ruling
-/// (the drain's own confirmation reads the answer by `reconciliation::tax_answer`):
-/// the FN's submitted documents with `lnd > doc_lnd` (the only legitimate supersession
-/// candidates, read for `SentReplay` / `Kvt1Reentry`; empty for `SentFresh`), then
-/// [`evaluate_lastchk`] — `lastChk` compared with `expected_server_fiscal_no`
-/// (`by_server_fiscal_no`) and classified by [`classify_check_result`]. Returns the outcome and
-/// the newest such `lnd`. One pool read before the wire; the wire call outside any transaction
-/// (invariant #1); no write.
-///
-/// An id that matches neither is asked of the ledger once more, after the wire: the number of one
-/// of the register's own taken documents BELOW `doc_lnd` is an answer that is behind
-/// ([`Kvt2ConfirmOutcome::AnswerBehind`], the SENT probe's rule and read); any other id stays the
-/// classifier's structural drift.
-///
-/// Asked by the operator's `Accepted` ruling on a document the drain holds, checked before it is
-/// stored (`services::reconciliation::accepted_check`, bd `PRRO_GATE-frt` part 2).
-#[allow(clippy::too_many_arguments)] // the question's inputs, as confirm_drain_doc passes them
-pub(crate) async fn ask_lastchk_about(
-    pool: &SqlitePool,
-    dps: &dyn DpsChannel,
-    fn_sign: &CheckSignBlob,
-    fiscal_number: &str,
-    doc_lnd: i64,
-    expected_server_fiscal_no: &str,
-    source: Kvt2ConfirmSource,
-    sent_replay_trace_attempt_no: Option<i64>,
-) -> Result<(Kvt2ConfirmOutcome, Option<i64>), BootError> {
-    let newer_submitted: Vec<(i64, String)> = match source {
-        Kvt2ConfirmSource::SentReplay | Kvt2ConfirmSource::Kvt1Reentry => {
-            fiscal_documents::submitted_above_lnd(pool, fiscal_number, doc_lnd)
-                .await
-                .map_err(BootError::Database)?
-        }
-        _ => Vec::new(),
-    };
-    let superseded_max_lnd: Option<i64> = newer_submitted.iter().map(|(lnd, _)| *lnd).max();
-    let newer_submitted_sfns: Vec<String> =
-        newer_submitted.into_iter().map(|(_, sfn)| sfn).collect();
-    let outcome = evaluate_lastchk(
-        dps,
-        fn_sign,
-        expected_server_fiscal_no,
-        source,
-        sent_replay_trace_attempt_no,
-        &newer_submitted_sfns,
-    )
-    .await;
-    let outcome = match outcome {
-        Kvt2ConfirmOutcome::StructuralDrift {
-            reason: Kvt2ConfirmStructuralReason::LastChkIdMismatch { observed, expected },
-            sent_replay_trace_attempt_no,
-        } => match fiscal_documents::submitted_below_lnd_with_number(
-            pool,
-            fiscal_number,
-            doc_lnd,
-            &observed,
-        )
-        .await
-        .map_err(BootError::Database)?
-        {
-            Some(returned_lnd) => Kvt2ConfirmOutcome::AnswerBehind {
-                dps_tip_id: observed,
-                returned_lnd: Some(returned_lnd),
-                sent_replay_trace_attempt_no,
-            },
-            None => Kvt2ConfirmOutcome::StructuralDrift {
-                reason: Kvt2ConfirmStructuralReason::LastChkIdMismatch { observed, expected },
-                sent_replay_trace_attempt_no,
-            },
-        },
-        other => other,
-    };
-    Ok((outcome, superseded_max_lnd))
 }
 
 /// W12 high-level helper — orchestrates the full Sent-source W12
@@ -897,10 +631,9 @@ pub(crate) async fn confirm_drain_doc(
     match outcome {
         Kvt2ConfirmOutcome::Acked { kvt1_raw_bytes, .. } => {
             // **LOW-W12C4A-07 fix (4b.3, 2026-05-22)**: defensive
-            // non-empty guard.  classify_check_result routes empty
-            // data_sign to Hold(LastChkDataSignEmpty) per
-            // kvt2_confirm.rs:188-192 — empty kvt1_raw_bytes
-            // reaching Acked here means Commit 1 routing regression.
+            // non-empty guard.  `receipt_of` routes empty
+            // data_sign to Hold(LastChkDataSignEmpty) — empty
+            // kvt1_raw_bytes reaching Acked here means a routing regression.
             // Fail-loud BEFORE persisting empty Kvt1Raw row that
             // would silently corrupt forensic evidence.
             // **RS-3 A2.1a**: this OUTER guard covers ALL three sources
@@ -911,9 +644,9 @@ pub(crate) async fn confirm_drain_doc(
             if kvt1_raw_bytes.is_empty() {
                 return Err(BootError::Internal(format!(
                     "confirm_drain_doc({source:?}): Acked outcome with empty \
-                     kvt1_raw_bytes for doc {id_hex} — classify_check_result \
+                     kvt1_raw_bytes for doc {id_hex} — receipt_of \
                      invariant violated (should route empty data_sign to \
-                     Hold(LastChkDataSignEmpty); see kvt2_confirm.rs:188-192)"
+                     Hold(LastChkDataSignEmpty))"
                 )));
             }
             // **RS-3 A2.1a (2026-06-09, plan §A2.1a decision a)**: the
@@ -1137,12 +870,6 @@ pub(crate) async fn confirm_drain_doc(
                 }
             }
         }
-        // `classify_check_result`'s own, for the operator's check of a number; an empty answer is
-        // read as `AnswerBehind` above.
-        Kvt2ConfirmOutcome::SentNotFoundDowngrade { .. } => Err(BootError::Internal(format!(
-            "confirm_drain_doc({source:?}): SentNotFoundDowngrade for doc {id_hex} — the reading \
-             of an empty answer yields AnswerBehind (routing regression)"
-        ))),
         Kvt2ConfirmOutcome::SupersededHold { dps_tip_id, .. } => {
             // **SEAM-B-3 (architect-locked contract, 2026-06-13)**:
             // SentReplay-exclusive non-fatal outcome.  A SENT doc that is
@@ -1570,13 +1297,8 @@ fn iso8601_now() -> String {
 ///     matched id but returned empty data_sign; internal contract
 ///     violation, NOT server-side error).
 ///
-/// Note: `SentNotFoundDowngrade` outcome (NotFound from DPS) is
-/// dispatched separately в `confirm_drain_doc` з hardcoded
-/// `FailureClass::NotFound` (NOT через this helper — distinct
-/// outcome variant, distinct semantic).  Rationale: NotFound is
-/// application-level negative result with healthy DPS — must NOT
-/// trigger auto-offline false-positive per memory
-/// `feedback_offline_transition_strategy`.
+/// "No document of this register" is no hold reason: it reads as an
+/// answer that is behind ([`Kvt2ConfirmOutcome::AnswerBehind`]).
 fn map_hold_reason_to_class(reason: &Kvt2ConfirmHoldReason) -> FailureClass {
     match reason {
         Kvt2ConfirmHoldReason::DpsTransport(_) => FailureClass::Transport,
@@ -1974,8 +1696,7 @@ async fn commit_sent_replay_envelope_1c_hold(
 /// `KVT2_CONFIRM_STRUCTURAL_DRIFT` audit (Severity::Error).
 ///
 /// Per plan §412: SentReplay structurally drifts only via
-/// `LastChkIdMismatch` (NotFoundOutsideSentReplay can NOT reach
-/// SentReplay by definition of routing matrix).  Caller propagates
+/// `LastChkIdMismatch`.  Caller propagates
 /// `BootError::Internal` after this envelope commits.
 #[allow(clippy::too_many_arguments)] // 8 args — bundled envelope shape
 async fn commit_sent_replay_envelope_1c_drift(
@@ -2230,8 +1951,7 @@ mod tests {
 
     #[test]
     fn ok_with_data_sign_returns_acked_sent_fresh() {
-        let result = Ok(ack("FN-001", vec![0xAA; 64]));
-        let outcome = classify_check_result(result, Kvt2ConfirmSource::SentFresh, None, false);
+        let outcome = receipt_of(ack("FN-001", vec![0xAA; 64]), None);
         match outcome {
             Kvt2ConfirmOutcome::Acked {
                 kvt1_raw_bytes,
@@ -2246,8 +1966,7 @@ mod tests {
 
     #[test]
     fn ok_with_data_sign_returns_acked_sent_replay_threads_trace_attempt_no() {
-        let result = Ok(ack("FN-001", vec![0xDE; 64]));
-        let outcome = classify_check_result(result, Kvt2ConfirmSource::SentReplay, Some(7), false);
+        let outcome = receipt_of(ack("FN-001", vec![0xDE; 64]), Some(7));
         match outcome {
             Kvt2ConfirmOutcome::Acked {
                 kvt1_raw_bytes,
@@ -2260,25 +1979,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ok_with_data_sign_returns_acked_kvt1_reentry() {
-        let result = Ok(ack("FN-001", vec![0xFF; 64]));
-        let outcome = classify_check_result(result, Kvt2ConfirmSource::Kvt1Reentry, None, false);
-        assert!(matches!(
-            outcome,
-            Kvt2ConfirmOutcome::Acked {
-                sent_replay_trace_attempt_no: None,
-                ..
-            }
-        ));
-    }
-
     // ─── Hold variants per W0b §97-102 + R3-02 routing matrix ────────
 
     #[test]
     fn ok_with_empty_data_sign_returns_hold_data_sign_empty() {
-        let result = Ok(ack("FN-001", vec![]));
-        let outcome = classify_check_result(result, Kvt2ConfirmSource::SentReplay, Some(3), false);
+        let outcome = receipt_of(ack("FN-001", vec![]), Some(3));
         assert!(matches!(
             outcome,
             Kvt2ConfirmOutcome::Hold {
@@ -2290,189 +1995,52 @@ mod tests {
 
     #[test]
     fn err_transport_returns_hold_dps_transport() {
-        let result = Err(DpsError::Transport("conn reset".into()));
-        let outcome = classify_check_result(result, Kvt2ConfirmSource::SentFresh, None, false);
-        match outcome {
-            Kvt2ConfirmOutcome::Hold {
-                reason: Kvt2ConfirmHoldReason::DpsTransport(msg),
-                sent_replay_trace_attempt_no: None,
-            } => assert_eq!(msg, "conn reset"),
-            other => panic!("expected Hold::DpsTransport, got {other:?}"),
-        }
+        assert_eq!(
+            hold_reason_of(DpsError::Transport("conn reset".into())),
+            Kvt2ConfirmHoldReason::DpsTransport("conn reset".into())
+        );
     }
 
     #[test]
     fn err_server_returns_hold_dps_server_with_code_in_msg() {
-        let result = Err(DpsError::Server {
+        match hold_reason_of(DpsError::Server {
             code: -42,
             message: "internal".into(),
-        });
-        let outcome = classify_check_result(result, Kvt2ConfirmSource::Kvt1Reentry, None, false);
-        match outcome {
-            Kvt2ConfirmOutcome::Hold {
-                reason: Kvt2ConfirmHoldReason::DpsServer(msg),
-                ..
-            } => {
+        }) {
+            Kvt2ConfirmHoldReason::DpsServer(msg) => {
                 assert!(msg.contains("-42"), "msg should carry status code: {msg}");
                 assert!(msg.contains("internal"), "msg should carry message: {msg}");
             }
-            other => panic!("expected Hold::DpsServer, got {other:?}"),
+            other => panic!("expected DpsServer, got {other:?}"),
         }
     }
 
     #[test]
     fn err_authorization_returns_hold_dps_authorization() {
-        let result = Err(DpsError::Authorization {
-            code: -13,
-            kind: AuthorizationKind::FiscalNumberNotRegistered,
-            message: "FN not registered".into(),
-        });
-        let outcome = classify_check_result(result, Kvt2ConfirmSource::SentReplay, Some(1), false);
         assert!(matches!(
-            outcome,
-            Kvt2ConfirmOutcome::Hold {
-                reason: Kvt2ConfirmHoldReason::DpsAuthorization(_),
-                sent_replay_trace_attempt_no: Some(1),
-            }
+            hold_reason_of(DpsError::Authorization {
+                code: -13,
+                kind: AuthorizationKind::FiscalNumberNotRegistered,
+                message: "FN not registered".into(),
+            }),
+            Kvt2ConfirmHoldReason::DpsAuthorization(_)
         ));
     }
 
     #[test]
     fn err_decode_returns_hold_dps_decode() {
-        let result = Err(DpsError::Decode("invalid proto".into()));
-        let outcome = classify_check_result(result, Kvt2ConfirmSource::SentFresh, None, false);
-        match outcome {
-            Kvt2ConfirmOutcome::Hold {
-                reason: Kvt2ConfirmHoldReason::DpsDecode(msg),
-                ..
-            } => assert_eq!(msg, "invalid proto"),
-            other => panic!("expected Hold::DpsDecode, got {other:?}"),
-        }
+        assert_eq!(
+            hold_reason_of(DpsError::Decode("invalid proto".into())),
+            Kvt2ConfirmHoldReason::DpsDecode("invalid proto".into())
+        );
     }
 
     #[test]
     fn err_other_variant_falls_back_to_hold_dps_server_defensively() {
-        let result = Err(DpsError::QueryNotSupported("byLocalIdentity"));
-        let outcome = classify_check_result(result, Kvt2ConfirmSource::SentFresh, None, false);
         assert!(matches!(
-            outcome,
-            Kvt2ConfirmOutcome::Hold {
-                reason: Kvt2ConfirmHoldReason::DpsServer(_),
-                ..
-            }
+            hold_reason_of(DpsError::QueryNotSupported("byLocalIdentity")),
+            Kvt2ConfirmHoldReason::DpsServer(_)
         ));
-    }
-
-    // ─── StructuralDrift: ServerFiscalIdMismatch uniform across contexts ──
-
-    #[test]
-    fn err_mismatch_returns_structural_drift_sent_fresh() {
-        let result = Err(DpsError::ServerFiscalIdMismatch {
-            expected_id: "FN-A".into(),
-            actual_id: "FN-B".into(),
-        });
-        let outcome = classify_check_result(result, Kvt2ConfirmSource::SentFresh, None, false);
-        match outcome {
-            Kvt2ConfirmOutcome::StructuralDrift {
-                reason: Kvt2ConfirmStructuralReason::LastChkIdMismatch { observed, expected },
-                ..
-            } => {
-                assert_eq!(observed, "FN-B");
-                assert_eq!(expected, "FN-A");
-            }
-            other => panic!("expected StructuralDrift::LastChkIdMismatch, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn err_mismatch_returns_structural_drift_sent_replay() {
-        let result = Err(DpsError::ServerFiscalIdMismatch {
-            expected_id: "FN-A".into(),
-            actual_id: "FN-B".into(),
-        });
-        let outcome = classify_check_result(result, Kvt2ConfirmSource::SentReplay, Some(9), false);
-        assert!(matches!(
-            outcome,
-            Kvt2ConfirmOutcome::StructuralDrift {
-                reason: Kvt2ConfirmStructuralReason::LastChkIdMismatch { .. },
-                sent_replay_trace_attempt_no: Some(9),
-            }
-        ));
-    }
-
-    #[test]
-    fn err_mismatch_returns_structural_drift_kvt1_reentry() {
-        let result = Err(DpsError::ServerFiscalIdMismatch {
-            expected_id: "FN-A".into(),
-            actual_id: "FN-B".into(),
-        });
-        let outcome = classify_check_result(result, Kvt2ConfirmSource::Kvt1Reentry, None, false);
-        assert!(matches!(
-            outcome,
-            Kvt2ConfirmOutcome::StructuralDrift {
-                reason: Kvt2ConfirmStructuralReason::LastChkIdMismatch { .. },
-                ..
-            }
-        ));
-    }
-
-    // ─── NotFound: context-discriminating per HIGH-PR70-R4-01 ────────
-
-    #[test]
-    fn err_not_found_sent_replay_returns_sent_not_found_downgrade() {
-        let result = Err(DpsError::NotFound);
-        let outcome = classify_check_result(result, Kvt2ConfirmSource::SentReplay, Some(5), false);
-        assert!(matches!(
-            outcome,
-            Kvt2ConfirmOutcome::SentNotFoundDowngrade {
-                trace_attempt_no: 5
-            }
-        ));
-    }
-
-    #[test]
-    fn err_not_found_sent_fresh_returns_structural_drift() {
-        let result = Err(DpsError::NotFound);
-        let outcome = classify_check_result(result, Kvt2ConfirmSource::SentFresh, None, false);
-        match outcome {
-            Kvt2ConfirmOutcome::StructuralDrift {
-                reason:
-                    Kvt2ConfirmStructuralReason::NotFoundOutsideSentReplay {
-                        source: Kvt2ConfirmSource::SentFresh,
-                    },
-                sent_replay_trace_attempt_no: None,
-            } => {}
-            other => panic!(
-                "expected StructuralDrift::NotFoundOutsideSentReplay{{SentFresh}}, got {other:?}"
-            ),
-        }
-    }
-
-    #[test]
-    fn err_not_found_kvt1_reentry_returns_structural_drift() {
-        let result = Err(DpsError::NotFound);
-        let outcome = classify_check_result(result, Kvt2ConfirmSource::Kvt1Reentry, None, false);
-        assert!(matches!(
-            outcome,
-            Kvt2ConfirmOutcome::StructuralDrift {
-                reason: Kvt2ConfirmStructuralReason::NotFoundOutsideSentReplay {
-                    source: Kvt2ConfirmSource::Kvt1Reentry,
-                },
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    #[should_panic(expected = "SentReplay context requires pre-allocated trace attempt_no")]
-    fn err_not_found_sent_replay_without_trace_attempt_no_panics() {
-        // Contract violation: SentReplay + NotFound but caller failed
-        // to allocate trace row pre-DPS-call.  Helper-heavy ownership
-        // contract makes this structurally impossible in production,
-        // but the panic guards against a future implementation bug
-        // that bypasses Envelope 1c-pre.
-        let result = Err(DpsError::NotFound);
-        let _ = classify_check_result(result, Kvt2ConfirmSource::SentReplay, None, false);
     }
 
     // ─── REC-6 Phase 2b helper unit test ────────────────────────────
@@ -2531,12 +2099,8 @@ mod tests {
                 ),
             },
         ] {
-            let out = classify_check_result(Err(err), Kvt2ConfirmSource::SentFresh, None, false);
-            match out {
-                Kvt2ConfirmOutcome::Hold {
-                    reason: Kvt2ConfirmHoldReason::DpsServer(_),
-                    ..
-                } => {}
+            match hold_reason_of(err) {
+                Kvt2ConfirmHoldReason::DpsServer(_) => {}
                 other => panic!("expected Hold(DpsServer) for RA compat projection, got {other:?}"),
             }
         }

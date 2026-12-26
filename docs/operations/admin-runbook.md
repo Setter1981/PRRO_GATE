@@ -174,15 +174,20 @@ the tax service's cabinet under a fiscal number).
    `DELIVERY_RESUME_REFUSED` row) or the service stopped before it: `prro admin resume-delivery
    --config <path> --fn <FN>`, or «Продовжити передачу» on the maintenance page (shown exactly when
    the checks pass; otherwise the reason is shown in its place). Exit 0 — resumed; 64 — refused.
-4. The ruling is checked before it is stored (bd `PRRO_GATE-frt` part 2): the gateway first asks
-   the tax service the drain replay's own question about the held document. A number it does not
-   confirm is refused — exit 65, `ACCEPTED_NOT_CONFIRMED`, the message (and the page) names the
-   tax service's latest document for the register and the typed number, one WARNING
+4. EVERY ruling on a held document, online or offline, is checked before it is stored: the gateway
+   first asks the tax service for its latest document. `accepted` with a number it does not confirm
+   is refused — exit 65, `ACCEPTED_NOT_CONFIRMED`, the message (and the page) names the tax
+   service's latest document for the register and the typed number, one WARNING
    `ACCEPTED_RULING_NOT_CONFIRMED` row, nothing else changes (the document stays held, the register
-   `STOP_MODE`): check the number in the taxpayer's cabinet and rule again. If the tax service
-   cannot be asked — exit 75, `ACCEPTED_CHECK_UNAVAILABLE`, nothing written: rule again when the link
-   is back (the drain could not go on without it anyway). An `accepted` ruling on any other
-   document (an online one) is not asked anything.
+   `STOP_MODE`): check the number in the taxpayer's cabinet and rule again. A "not accepted" of a
+   document the tax service holds is refused — exit 65, `NOT_ACCEPTED_BUT_TAX_SERVICE_HOLDS_IT`, its
+   number named: rule `accepted` with it. If its answer is behind — exit 75, `RULING_ANSWER_BEHIND`;
+   if it cannot be asked, or its answer says nothing — exit 75, `ACCEPTED_CHECK_UNAVAILABLE` /
+   `RULING_CHECK_UNAVAILABLE`: nothing written, rule again later. Any other answer proves nothing:
+   a "not accepted" is then stored, with one WARNING `NOT_ACCEPTED_RULING_UNPROVEN` row that says
+   what the answer was. So it is for a register the tax service has taken off its books: it refuses
+   the question itself with a code (`code` in the row), and the held document can be ruled "not
+   accepted", never `accepted`.
 
 **Refusals** (nothing changes but one WARNING `DELIVERY_RESUME_REFUSED` row naming the code; on the
 ruling's post-step `NOTHING_TO_RESUME` writes nothing):
@@ -399,7 +404,7 @@ Exit 0 — accepted; 64 — not a document this sends again (nothing changed but
 | `DELIVERY_RETRY_CHAIN_POSITION_UNKNOWN` | the tax service's latest document is neither this one nor the one before it | check the register in the cabinet; escalate (support) |
 | `DELIVERY_RETRY_REFUSED_AGAIN` | the tax service refused the document again (its code and text) | remove the cause, press again |
 | `DELIVERY_RETRY_NOT_PERMITTED` | the stored document differs from what was sent (a CRITICAL `HELD_RESEND_BYTES_DIFFER` row), or it is missing | escalate (support) |
-| `DELIVERY_RETRY_TOO_SOON` / `_NO_ANSWER` / `_TAX_SERVICE_UNAVAILABLE` / `_COPY_NOT_SHOWN` / `_NOT_STORED` | wait, no answer, no link, the tax service's answers disagree, the acceptance not stored | press again later |
+| `DELIVERY_RETRY_TOO_SOON` / `_NO_ANSWER` / `_TAX_SERVICE_UNAVAILABLE` / `_ANSWER_BEHIND` / `_COPY_NOT_SHOWN` / `_NOT_STORED` | wait, no answer, no link, the tax service names something older than it took from this register, the tax service's answers disagree, the acceptance not stored | press again later |
 
 ### 3.6 The tax service answers late (`TAX_ANSWER_BEHIND`)
 
@@ -407,7 +412,7 @@ Exit 0 — accepted; 64 — not a document this sends again (nothing changed but
 відповідає із запізненням: документ № … чекає підтвердження з …».
 
 **What it means**: the tax service took the document (it answered the send with a fiscal number), but
-asked for its latest document it keeps naming an OLDER one of this register. Nothing is wrong with
+asked for its latest document it keeps naming an OLDER one of this register, or none. Nothing is wrong with
 the document. The line appears 15 minutes after the tax service was first seen to answer late. The
 time it shows is that moment, NOT the time the document was sent.
 
@@ -437,9 +442,10 @@ entry of the tax service's class, `SENT_DOCUMENT_WAITS_ANSWER_BEHIND`.
 «Документ № … (…) шлюз не зміг підтвердити в ДПС (…): …».
 
 **What it means**: the tax service answered the document's send with a fiscal number, and then, asked
-for its latest document, it did not show this one: it named no document at all («ДПС відповіла, що
-документів каси немає»), named one that is not ours («ДПС назвала останнім інший документ (№ …)»), or
-did not find any («ДПС не знайшла документ» — the register is stopped as well). The document is in
+for its latest document, it named one that is not ours («ДПС назвала останнім інший документ (№ …)»).
+(An earlier version sent a document here also when the tax service named no document at all — «ДПС
+відповіла, що документів каси немає», or «ДПС не знайшла документ», the register stopped as well. Now
+such a document waits, §3.6.) The document is in
 manual reconciliation, and the gateway does not ask about it again by itself. For a sale, a return,
 service cash or a cash advance, issued online or offline, the shift's Z report is refused
 (`Z_QUIESCENCE_PENDING`) until the document is confirmed or ruled "not accepted"; the page says so for
@@ -463,7 +469,7 @@ question again. Nothing is sent, the document is not re-signed or renumbered. Th
 | Page | Command | What now |
 |---|---|---|
 | «ДПС підтвердила документ.» | `CONFIRMED`, exit 0 | the line and the code are gone, the Z report is no longer held by it. A confirmed document never lifts a stop: «Зняти стоп» does, and it comes before the recheck (below) |
-| «ДПС ще не підтвердила документ. Шлюз питатиме сам.» | `NOT_YET`, exit 0; `reason`: `ANSWER_BEHIND` (it names an older document of ours), `SUPERSEDED` (a newer one that proves nothing about this one), `NO_ANSWER`, `LEFT_TO_OFFLINE_DELIVERY` (a document of an offline session: asked about when the session is delivered) | nothing: the document rests `SENT`, the service asks again by itself |
+| «ДПС ще не підтвердила документ. Шлюз питатиме сам.» | `NOT_YET`, exit 0; `reason`: `ANSWER_BEHIND` (it names an older document of ours, or none), `SUPERSEDED` (a newer one that proves nothing about this one), `NO_ANSWER`, `ANSWER_SAYS_NOTHING`, `QUESTION_REFUSED` (with a definite code — see the `TAX_SERVICE_REFUSED_QUESTION` row), `RULED_OUT_DOCUMENT_NAMED` / `UNDECIDED_DOCUMENT_NAMED` (it names a document of ours ruled "not accepted" / still waiting for a ruling: settle that one), `NOT_RECORDED`, `NOT_ASKED`, `LEFT_TO_OFFLINE_DELIVERY` (a document of an offline session: asked about when the session is delivered) | nothing: the document rests `SENT`, the service asks again by itself |
 | «ДПС не підтверджує документ. Зверніться до підтримки.» | `NOT_CONFIRMED`, exit 65, with the number the tax service named | support |
 
 **The request behind the document.** While nobody has ruled on a document in manual reconciliation its
@@ -486,8 +492,7 @@ after `NOT_YET` look yourself whether the sale was rung again (`request_reopened
 below).
 
 After `NOT_CONFIRMED` the document is in the state it was in before the press — the same number, bytes
-and place in the chain; the audit rows of the attempt stay. If the tax service's answer was "not found"
-again, the register is STOPPED again, as the first time. A second ruling — "the tax service does not
+and place in the chain; the audit rows of the attempt stay. A second ruling — "the tax service does not
 hold this document" — does not exist yet: do not edit the database, go to support.
 
 Refused, exit 64, nothing changed (the page shows the reason in the button's place):
@@ -523,7 +528,7 @@ document, before the question is put; `request_reopened` says whether its reques
 | Event | Severity | Fires when | Operator action |
 |---|---|---|---|
 | `TRANSPORT_TRACE_ORPHAN_CLOSED` | Info | Boot scanner closes trace row orphaned by crash (SIGKILL/OOM/power) | Monitor rate; spike → investigate host stability |
-| `KVT2_CONFIRM_STRUCTURAL_DRIFT` | Error | StructuralDrift halts FN drain (NotFound/Mismatch) | Investigate — possible state-machine breach |
+| `KVT2_CONFIRM_STRUCTURAL_DRIFT` | Error | StructuralDrift halts FN drain (the tax service names a document that is not ours) | Investigate — possible state-machine breach |
 | `OFFLINE_DRAIN_DOC_FAILED` | Warning | SentReplay NotFound → ER cohort (safe Pattern B redrive) | Monitor; auto-retries via W9b |
 
 ### 4.3 Drain orchestrator events
@@ -546,8 +551,16 @@ document, before the question is put; `request_reopened` says whether its reques
 | `INLINE_CONFIRM_EMPTY_ANSWER` | Warning | Asked about a document it had just taken online, the tax service answered that it holds no document of the register. The document is issued: the program is answered "in progress", the online pass asks again. No action |
 | `INLINE_CONFIRM_DRIFT` | Error | The same question answered with a check that is not ours, or with one of ours that cannot be the latest: `expected`, `observed`, `kind`. The document is issued and stays `SENT`; the next online pass asks again and, if the answer is the same, sends it to manual reconciliation. Seen again — support |
 | `SENT_DOCUMENT_WAITS_ANSWER_BEHIND` | Warning | The same, 15 minutes after the first such answer about the document: one row per document for good, with the time of that first answer (`first_behind_at`), the document's number, the number the tax service names instead and, for a receipt, `"blocks": "Z_REPORT"` (§3.6) |
-| `BOOT_SENT_LAST_CHK_MISMATCH_RM` | Error | Asked about a document already sent, the tax service named one that is not ours (`actual_id_from_dps`), or none (empty): the document is in manual reconciliation (§3.7) |
-| `SENT_NOT_FOUND_ESCALATED_MANUAL` | Critical | The same question answered "not found": the document is in manual reconciliation and the register is stopped (§3.7) |
+| `BOOT_SENT_LAST_CHK_MISMATCH_RM` | Error | Asked about a document already sent, the tax service named one that is not ours (`actual_id_from_dps`; empty — written by an earlier version): the document is in manual reconciliation (§3.7) |
+| `SENT_NOT_FOUND_ESCALATED_MANUAL` | Critical | Written by an earlier version only: the same question answered "not found", the document put in manual reconciliation and the register stopped (§3.7) |
+| `TIP_GUARD_DEFERRED_EMPTY_ANSWER` | Warning | At the start the tax service said it holds no document of a register it took documents of: the register is not blocked. No action |
+| `TIP_GUARD_DEFERRED_UNDECIDED_DOCUMENT` | Warning | At the start its latest check is a document of ours that waits for a person's ruling: the register is not blocked. Settle that document (§3.7) |
+| `TAX_SERVICE_NAMES_UNDECIDED_DOCUMENT` | Info | The same answer to the question about another document (`lnd`; `named_document_lnd` — the one it holds): that other document waits as it is. Settle the named one |
+| `TAX_SERVICE_NAMES_RULED_OUT_DOCUMENT` | Error | The tax service's latest check is a document a person ruled "not accepted" (`named_document_lnd`): it holds it after all. The document asked about waits; at a start the register is `BLOCKED` with the cause `RULED_OUT_DOCUMENT_TAKEN`. Support |
+| `TAX_SERVICE_NAMES_NEVER_OWED_DOCUMENT` | Critical | Its latest check is a document that by our ledger was never sent. Support |
+| `TAX_ANSWER_ID_CONTENT_DISAGREE` | Warning | The number and the content of its latest check name different things (`kind`). The content is believed when it is ours; the service goes on. Seen often — support |
+| `TAX_SERVICE_REFUSED_QUESTION` | Error | The question about the latest check was refused with a definite code (`code`): nothing is concluded, no document moves. The code says what to do (a register or a key taken off the books) |
+| `NOT_ACCEPTED_RULING_UNPROVEN` | Warning | A "not accepted" ruling was stored though the tax service's answer neither proves nor disproves it (`reading`; `code` — it refused the question) (§3.4) |
 | `OPERATOR_DOCUMENT_RECHECK_REQUESTED` | Info | «Перевірити в ДПС ще раз» / `recheck-document`: such a document went back to `SENT` to be asked about again; `escalated_by` — the row above it came from, `entrance` — `page` or `cli` (§3.7) |
 
 ---

@@ -551,6 +551,37 @@ async fn the_content_is_believed_over_the_id_and_the_disagreement_is_written_onc
     assert!(state == "KVT1" || state == "ACK", "{state}");
 }
 
+/// The whole road of a document the tax service shows under a number we do not know: a start takes it
+/// for the document by its content and leaves it `KVT1`; the online tick, told the same, completes it
+/// — its own confirmation believes the content too. Its number stays the one its send was answered
+/// with, its request is done, the register sells.
+#[tokio::test]
+async fn a_document_taken_by_its_content_under_an_unknown_id_is_completed_by_the_tick() {
+    let g = a_sent_document("SELL").await;
+    let (own, _) = number_and_lnd(g.app.db(), "probed").await;
+    let probed = stored_signed(g.app.db(), "probed").await;
+    g.tax.show_content_as_latest("DPS-ANOTHER-LABEL", &probed);
+    let sends = g.tax.sends();
+    let g = g.restart().await;
+    let pool = g.app.db();
+    assert_eq!(doc_state(pool, "probed").await, "KVT1");
+    assert_eq!(node_mode(pool).await, "ONLINE", "the tip guard told the same");
+
+    let summary = tick_online(&g).await;
+    assert_eq!(summary.errors, 0, "{summary:?}");
+    assert_eq!(doc_state(pool, "probed").await, "ACK");
+    assert_eq!(number_and_lnd(pool, "probed").await.0, own);
+    assert_eq!(g.tax.sends(), sends, "nothing sent");
+    let request: String =
+        sqlx::query_scalar("SELECT status FROM ingress_inbox WHERE idempotency_key = 'probed'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(request, "DONE");
+    issue_online(&g, CASHIER_A, "SELL", "after", CASH_SALE).await;
+    prro::db::invariant_scan::assert_clean(pool).await;
+}
+
 async fn went_to_manual(pool: &SqlitePool, returned: &str, row: &str) {
     assert_eq!(doc_state(pool, "probed").await, RMR, "{row}");
     let rows = audit_rows(pool, MISMATCH).await;

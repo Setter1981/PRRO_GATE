@@ -24,11 +24,9 @@
 //!
 //! - **B: Kvt1Reentry lastChk live response shape** —
 //!   `live_smoke_b_kvt1_reentry_by_server_fiscal_no_typed_response`:
-//!   exercises the actual W12 SentReplay / Kvt1Reentry routing
-//!   surface (`DpsChannel::by_server_fiscal_no`).  Uses fictitious
-//!   `expected_id`; expects NotFound / Mismatch / Server /
-//!   Authorization / Decode — any typed application-level response
-//!   confirms W12 routing matrix would correctly handle real DPS.
+//!   the gateway's own question (`tax_answer::ask_whole`) and what it
+//!   makes of a real answer; any answer but "no answer" passes.  (The
+//!   name is from when the question went through a lookup by number.)
 //!
 //! ## Important caveats (per operator memory)
 //!
@@ -49,6 +47,7 @@
 //!    integration test з real fiscal_documents seeding (out of
 //!    smoke scope).
 
+use prro::services::reconciliation::tax_answer::{ask_whole, Raw};
 use prro::transports::dps::channel::DpsChannel;
 use prro::transports::dps::dto::CheckSignBlob;
 use prro::transports::dps::error::DpsError;
@@ -173,23 +172,17 @@ async fn live_smoke_a_dps_reachability_ping() {
     }
 }
 
-/// **Live Smoke B — Kvt1Reentry by_server_fiscal_no live response (2026-05-25)**.
+/// **Live Smoke B — the gateway's own question, live response (2026-05-25)**.
 ///
-/// **Purpose**: exercises the actual W12 SentReplay / Kvt1Reentry
-/// routing surface (`DpsChannel::by_server_fiscal_no` = canonical
-/// `evaluate_lastchk` call site per W12 closure work).  Confirms
-/// hardening layer would correctly route real-DPS responses.
+/// **Purpose**: the one question every place asks
+/// (`tax_answer::ask_whole`) and the shape it gives a real answer.
 ///
-/// **Method**: `by_server_fiscal_no(dummy_sign, fictitious_id)`.
-/// Default trait impl calls `last_chk` then matches response.id.
-/// Fictitious id will never match real fiscal data → expect
-/// `NotFound` (most likely) OR `ServerFiscalIdMismatch` (if DPS
-/// happens to return some echo).
+/// **Method**: `ask_whole(dummy_sign)`.
 ///
 /// **Pass/Fail criteria**:
-/// - PASS: any typed application-level response (NotFound /
-///   Mismatch / Server / Authorization / Decode / unexpected Ok).
-/// - FAIL: `Transport` — hardening layer would auto-offline на
+/// - PASS: any answer (a refusal, an answer that says nothing, "no
+///   document", a check).
+/// - FAIL: `Raw::NoAnswer` — hardening layer would auto-offline на
 ///   wire issue.
 ///
 /// **Significance**: combined з Smoke A passing, validates that
@@ -201,7 +194,7 @@ async fn live_smoke_a_dps_reachability_ping() {
 #[ignore = "live DPS endpoint required; opt-in via cargo test -- --ignored"]
 async fn live_smoke_b_kvt1_reentry_by_server_fiscal_no_typed_response() {
     let endpoint = resolve_endpoint();
-    println!("\n=== Live Smoke B: by_server_fiscal_no typed response ===");
+    println!("\n=== Live Smoke B: the gateway's own question ===");
     println!("Endpoint: {endpoint}");
     println!("Timeout:  {SMOKE_TIMEOUT_SECS}s\n");
 
@@ -210,74 +203,15 @@ async fn live_smoke_b_kvt1_reentry_by_server_fiscal_no_typed_response() {
         .unwrap_or_else(|e| panic!("Smoke B FAIL: GrpcDpsChannel::connect — {e:?}"));
 
     let dummy_sign = CheckSignBlob(vec![0u8; 32]);
-    let fictitious_expected = "FAKE-W12-HARDENING-SMOKE-2026-05-25";
-    let result = channel
-        .by_server_fiscal_no(&dummy_sign, fictitious_expected)
-        .await;
+    let asked = ask_whole(&channel, &dummy_sign).await;
 
-    println!("Response: {result:?}\n");
-    match result {
-        Err(DpsError::NotFound) => {
-            println!(
-                "Smoke B PASS: NotFound — the SentReplay SentNotFound path now \
-                 escalates to RequiresManualReconciliation + node STOP (CS-3 \
-                 S7-1 F2-kvt2; R6 retired the old ErRedriveQueued redrive)."
-            );
-        }
-        Err(DpsError::ServerFiscalIdMismatch {
-            expected_id,
-            actual_id,
-        }) => {
-            println!(
-                "Smoke B PASS: Mismatch — W12 StructuralDrift path would \
-                 correctly halt FN drain з KVT2_CONFIRM_STRUCTURAL_DRIFT \
-                 audit.  expected={expected_id} actual={actual_id}"
-            );
-        }
-        Err(DpsError::Server { code, message }) => {
-            println!(
-                "Smoke B PASS: Server error — W12 Hold(DpsServer) routing \
-                 would map to FailureClass::Server (REC-6 granular).  \
-                 code={code} message={message}"
-            );
-        }
-        Err(DpsError::Authorization {
-            code,
-            kind,
-            message,
-        }) => {
-            println!(
-                "Smoke B PASS: Authorization — W12 Hold(DpsAuthorization) \
-                 routing would map to FailureClass::Authorization (REC-6).  \
-                 code={code} kind={kind:?} message={message}"
-            );
-        }
-        Err(DpsError::Decode(msg)) => {
-            println!(
-                "Smoke B PASS: Decode — W12 Hold(DpsDecode) routing would \
-                 map to FailureClass::Decode (REC-6).  Error: {msg}"
-            );
-        }
-        Ok(ack) => {
-            println!(
-                "Smoke B PASS (unexpected ack — fictitious id matched real \
-                 registration OR DPS quirk): ack.id={:?}, data_sign_len={}",
-                ack.id,
-                ack.data_sign.len()
-            );
-        }
-        Err(DpsError::Transport(msg)) => {
-            panic!(
-                "Smoke B FAIL: Transport error на by_server_fiscal_no path — \
-                 hardening layer would treat as auto-offline trigger per \
-                 memory feedback_offline_transition_strategy.  Error: {msg}"
-            );
-        }
-        Err(other) => {
-            panic!(
-                "Smoke B FAIL: unhandled DpsError variant — W12 routing \
-                 matrix may not cover this case.  Variant: {other:?}"
-            );
-        }
-    }
+    println!("Response: {asked:?}\n");
+    assert_ne!(
+        asked.raw,
+        Raw::NoAnswer,
+        "Smoke B FAIL: no answer — hardening layer would treat it as an \
+         auto-offline trigger.  Error: {}",
+        asked.reason()
+    );
+    println!("Smoke B PASS: {:?}", asked.raw);
 }
