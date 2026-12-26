@@ -590,7 +590,7 @@ async fn of_two_sales_passed_over_only_the_escalated_one_makes_the_difference() 
     // One pass asks about both, the older first: that answer names a check that is not ours, the
     // next one is the register's own latest check.
     g.tax
-        .answer_last_chk_in(0, LastChkReply::Named("DPS-SOMEBODY-ELSE"));
+        .answer_last_chk_in(0, LastChkReply::Foreign("DPS-SOMEBODY-ELSE"));
     tick_online(&g).await;
     assert_eq!(doc_state(pool, "waits").await, RMR);
     assert_eq!(doc_state(pool, "waits-2").await, "ACK");
@@ -634,7 +634,7 @@ async fn the_drawer_stays_without_the_cash_of_a_return_escalated_after_it_was_st
     assert_eq!(drawer(pool).await, ((KOP, KOP), vec![]));
 
     g.tax
-        .answer_last_chk_in(0, LastChkReply::Named("DPS-SOMEBODY-ELSE"));
+        .answer_last_chk_in(0, LastChkReply::Foreign("DPS-SOMEBODY-ELSE"));
     tick_online(&g).await;
     assert_eq!(doc_state(pool, "gives-back").await, RMR);
     assert_eq!(drawer(pool).await, ((2 * KOP, KOP), vec![]));
@@ -676,7 +676,7 @@ async fn the_difference_of_a_sale_with_a_card_part_and_change_is_the_cash_kept()
     assert_eq!(previous_shift(pool).await, ("CLOSED".into(), KOP + KEPT));
 
     g.tax
-        .answer_last_chk_in(0, LastChkReply::Named("DPS-SOMEBODY-ELSE"));
+        .answer_last_chk_in(0, LastChkReply::Foreign("DPS-SOMEBODY-ELSE"));
     tick_online(&g).await;
     assert_eq!(doc_state(pool, "mixed").await, RMR);
     assert_eq!(drawer(pool).await, ((KOP, KOP + KEPT), vec![]));
