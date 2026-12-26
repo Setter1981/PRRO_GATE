@@ -24,7 +24,7 @@ use chrono::Utc;
 use console_stand::*;
 use prro::admin_w4_z0::{
     add_driver_mapping, add_payment_method, add_tax_group, remove_payment_method, remove_tax_group,
-    update_payment_method, AddTaxGroupArgs,
+    update_payment_method, update_tax_rate, AddTaxGroupArgs,
 };
 use prro::db::models::enums::Protocol;
 use prro::db::models::ids::DriverId;
@@ -582,4 +582,100 @@ async fn the_retry_of_a_sale_with_change_reaches_the_inbox_after_its_form_became
     add_form(&s, 5, "Готівка 2", true).await;
     let make = |idem: &str| sale(idem, 10_000, 1, form(5, 20_000));
     retry_after_the_forms_class_changed(&s, &r, make, 5, false, "CHANGE_EXCEEDS_CASH").await;
+}
+
+/// What the ingress answers a new `cmd`: the status and the refusal's code (`""` — accepted).
+async fn answer(r: &Router, cmd: &Value) -> (u16, String) {
+    let (status, v) = post_raw(r, cmd).await;
+    let code = v["error_code"].as_str().unwrap_or_default().to_string();
+    (status.as_u16(), code)
+}
+
+/// A payment form that takes no sale by card takes no cash advance by card either: a removed form
+/// (5) and a cash one (6). The same leg — the form, the sum, the terminal's slip — in both.
+#[ignore = "a cash advance is issued on a removed payment form and on a cash one (dupmap2 F10)"]
+#[tokio::test]
+async fn a_cash_advance_is_refused_on_a_form_that_refuses_a_sale() {
+    let s = stand_with(false).await;
+    add_form(&s, 5, "Термінал 2", false).await;
+    remove_payment_method(s.db(), s.app.db_secure(), &rest_registers(), FN, 5)
+        .await
+        .expect("the form is removed");
+    add_form(&s, 6, "Готівка 2", true).await;
+    let r = ingress(&s);
+    post_ok(&r, &command("SHIFT_OPEN", "open", totals_only(0, 0))).await;
+    post_ok(&r, &service_in("float", 50_000)).await;
+
+    let mut sales = Vec::new();
+    let mut advances = Vec::new();
+    for index in [5, 6] {
+        let mut leg = form(index, 10_000);
+        leg["acquirer_slip"] = slip(index);
+        let mut advance = cash_advance(&format!("advance-{index}"), 10_000);
+        advance["payload"]["payments"] = json!([leg.clone()]);
+        sales.push(answer(&r, &sale(&format!("sale-{index}"), 10_000, 1, leg)).await);
+        advances.push(answer(&r, &advance).await);
+    }
+    assert_eq!(
+        sales,
+        [
+            (422, "INACTIVE_PAYMENT_METHOD".to_string()),
+            (422, "ACQUIRER_SLIP_ON_CASH".to_string()),
+        ],
+        "fixture: what refuses the sale"
+    );
+    assert_eq!(
+        advances,
+        sales,
+        "the cash advance is answered as the sale; cash advances issued: {}",
+        docs_of(s.db(), "CASH_ADVANCE_EPZ").await
+    );
+    assert_clean(&s).await;
+}
+
+/// A shift is opened between the look of a tax rate's change ("is the shift closed?") and its
+/// write: the change is refused, or it waits — the shift's receipts are under one set of rates and
+/// its Z is issued.
+///
+/// The change is stopped between the two from outside: somebody else is writing the secure
+/// database, so its write waits (SQLite's busy timeout, 5 s) while its reads do not.
+#[ignore = "a tax rate changes under an open shift, whose Z is then refused Z_DISPATCH_INTERNAL (dupmap2 F5)"]
+#[tokio::test]
+async fn a_tax_rate_does_not_change_under_a_shift_opened_meanwhile() {
+    let s = stand_with(false).await;
+    let r = ingress(&s);
+    let cash = json!({"type": "CASH", "amount_kopecks": 10_000});
+    let opened = tokio::sync::Notify::new();
+
+    let mut writer = s.app.db_secure().acquire().await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let (change, (), ()) = tokio::join!(
+        update_tax_rate(s.db(), s.app.db_secure(), FN, 1, None, Some(7.0), None),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await; // it has looked
+            post_ok(&r, &command("SHIFT_OPEN", "open", totals_only(0, 0))).await;
+            post_ok(&r, &sale("before", 10_000, 1, cash.clone())).await;
+            opened.notify_one();
+        },
+        async {
+            // An opening that waits for the change is not waited for.
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(3), opened.notified()).await;
+            sqlx::query("COMMIT").execute(&mut *writer).await.unwrap();
+        }
+    );
+    post_ok(&r, &sale("after", 10_000, 1, cash.clone())).await;
+    // The X takes the same sums as the Z, and names what is wrong with them.
+    let x = answer(&r, &command("X_REPORT", "x", totals_only(0, 0))).await;
+    let z = answer(&r, &command("Z_REPORT", "z", totals_only(0, 0))).await;
+    assert_eq!(
+        [x, z],
+        [(200, String::new()), (200, String::new())],
+        "the shift's X and Z; the change of the rate: {change:?}; the shift: {}",
+        shift_state(s.db()).await
+    );
+    assert_clean(&s).await;
 }
