@@ -135,13 +135,7 @@ async fn an_audit_event_is_one_problem_and_its_repeats_count() {
     let clock = TestClock::at(Utc::now());
     let mut j = Journal::new(d.main.clone(), thresholds(), clock.clone());
     // A code field is taken only as a token: a fiscal number in it is dropped.
-    warn(
-        &d.main,
-        FN,
-        "TEST_UNHEARD_OF",
-        r#"{"code":"4000000001"}"#,
-    )
-    .await;
+    warn(&d.main, FN, "TEST_UNHEARD_OF", r#"{"code":"4000000001"}"#).await;
     warn(
         &d.main,
         FN,

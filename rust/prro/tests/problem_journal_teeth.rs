@@ -741,10 +741,8 @@ fn what_is_not_ours_is_exactly_what_was_decided() {
         .collect();
     assert_eq!(
         by_code,
-        set(
-            "AUTO_Z_SCHEDULED_ESCALATED AUTO_Z_SHIFT_LIMIT_ESCALATED \
-             INLINE_SEND_NEVER_LEFT_REFUSED"
-        )
+        set("AUTO_Z_SCHEDULED_ESCALATED AUTO_Z_SHIFT_LIMIT_ESCALATED \
+             INLINE_SEND_NEVER_LEFT_REFUSED")
     );
     let never_left = "INLINE_SEND_NEVER_LEFT_REFUSED";
     assert_eq!(
@@ -887,10 +885,11 @@ async fn an_undecided_audit_kind_cannot_be_written() {
             assert!(write(event, severity, in_tx).await.is_ok(), "{event}");
         }
     }
-    let written: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE entity_type = 'fn'")
-        .fetch_one(&d.main)
-        .await
-        .unwrap();
+    let written: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE entity_type = 'fn'")
+            .fetch_one(&d.main)
+            .await
+            .unwrap();
     assert_eq!(written, 8, "the refused rows were not written");
 }
 

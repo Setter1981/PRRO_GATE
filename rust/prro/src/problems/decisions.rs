@@ -106,17 +106,14 @@ const fn undecided(name: &'static str) -> AuditKind {
 
 /// The decision on an audit row of `kind` with `code`; `None` — the table does not know the kind.
 pub fn audit(kind: &str, code: &str) -> Option<Decision> {
-    AUDIT
-        .iter()
-        .find(|k| k.kind == kind)
-        .map(|k| match k.rule {
-            Rule::Always(decision) => decision,
-            Rule::ForCode {
-                code: told, then, ..
-            } if told == code => then,
-            Rule::ForCode { otherwise, .. } => otherwise,
-            Rule::AsTheRefusal => refusal(code).unwrap_or(Decision::Undecided),
-        })
+    AUDIT.iter().find(|k| k.kind == kind).map(|k| match k.rule {
+        Rule::Always(decision) => decision,
+        Rule::ForCode {
+            code: told, then, ..
+        } if told == code => then,
+        Rule::ForCode { otherwise, .. } => otherwise,
+        Rule::AsTheRefusal => refusal(code).unwrap_or(Decision::Undecided),
+    })
 }
 
 /// The sentence of an audit row of `kind` with `code`, when it has one of its own.
@@ -1019,10 +1016,7 @@ pub const REFUSALS: &[(&str, Decision)] = &[
         Decision::OperatorAction,
     ),
     ("SHIFT_RELEASE_NO_RULING", Decision::OperatorAction),
-    (
-        "SHIFT_RELEASE_SEED_NOT_CHAIN_TIP",
-        Decision::OperatorAction,
-    ),
+    ("SHIFT_RELEASE_SEED_NOT_CHAIN_TIP", Decision::OperatorAction),
     ("SHIFT_RELEASE_TIP_DIVERGED", Decision::OperatorAction),
     ("SHIFT_RELEASE_NO_SUBMITTED_TIP", Decision::OperatorAction),
     (
