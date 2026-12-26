@@ -461,7 +461,7 @@ impl PageListeners {
             let Some(port) = inner.fronts.page_port(fiscal_number) else {
                 continue;
             };
-            let activator = port.activator();
+            let activator = port.activator(&inner.app.config().ingress);
             if activator.is_active() {
                 continue;
             }
