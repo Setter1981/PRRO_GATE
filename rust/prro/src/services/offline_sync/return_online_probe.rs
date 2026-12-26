@@ -101,7 +101,7 @@ use super::offline_hold::AskAgain;
 /// The tax service took the document: its send was answered (`Sending → Sent`) and nothing since
 /// said otherwise. The states of the "submitted" cohort of
 /// `fiscal_documents::last_submitted_server_fiscal_no`.
-fn tax_service_took(state: DocState) -> bool {
+pub(crate) fn tax_service_took(state: DocState) -> bool {
     matches!(
         state,
         DocState::Sent | DocState::Kvt1 | DocState::Kvt2 | DocState::Ack

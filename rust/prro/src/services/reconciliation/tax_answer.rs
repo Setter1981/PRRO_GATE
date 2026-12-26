@@ -43,7 +43,8 @@
 //!    3. a document of ours: the subject's own row → `This` (for the tip: the newest submitted
 //!       document), else [`Reading::OwnRuledOut`], [`Reading::OwnUndecided`],
 //!       [`Reading::OwnNeverOwed`] by how it stands, else by its place against the subject
-//!       [`Reading::OwnBehind`] / [`Reading::OwnLater`];
+//!       [`Reading::OwnBehind`] / [`Reading::OwnLater`] (for the tip: `OwnBehind` only of a document
+//!       the tax service took by our own record, `OwnLater` of any other, wherever it stands);
 //!    4. [`Reading::OwnRequest`].
 //! 3. By the number, when the content gave nothing: 1–3 of the same list.
 //! 4. [`Reading::Foreign`] when the check opened, [`Reading::SaysNothing`]`(`[`Why::Unopenable`]`)`
@@ -108,7 +109,7 @@ use sqlx::{SqliteConnection, SqlitePool};
 
 use super::boot_phase::last_chk_content_hash;
 use super::last_chk_probe::ProbeOutcome;
-use crate::db::models::enums::DocType;
+use crate::db::models::enums::{DocState, DocType};
 use crate::db::models::ids::DocumentId;
 use crate::db::repositories::chain_seed_transitions::{
     latest_seed_transition, SOURCE_T112, SOURCE_T112_CONFIRMED_LATE,
@@ -118,6 +119,7 @@ use crate::db::types::DbDocumentId;
 use crate::services::offline_sync::offline_code_replenish::{
     lost_request_on, newest_accepted_lnd, outstanding_ambiguity_on,
 };
+use crate::services::offline_sync::return_online_probe::tax_service_took;
 use crate::services::write_path::error_routing::{route_dps_error, RetryClass};
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::{CheckAck, CheckSignBlob};
@@ -422,6 +424,8 @@ pub struct OwnDocument {
     pub server_fiscal_no: Option<String>,
     pub unsigned_xml_sha256: Option<Hash>,
     pub standing: Standing,
+    /// The tax service took it, by our own record (`return_online_probe::tax_service_took`).
+    pub taken: bool,
 }
 
 /// An element of our chain: a document (then with its number, when it has one), a code request, or
@@ -517,7 +521,9 @@ pub enum Reading {
         lnd: i64,
     },
     /// It is a document of ours above the subject. `is_our_tip`: its content is where delivery of
-    /// our chain stands. For [`Subject::Tip`]: a document we do not count as delivered.
+    /// our chain stands. For [`Subject::Tip`]: a document we do not count as delivered, wherever it
+    /// stands — the tax service holds more than our ledger knows it to (a ledger restored from a
+    /// backup made before the delivery), which is not an answer that is behind.
     OwnLater {
         lnd: i64,
         is_our_tip: bool,
@@ -734,11 +740,15 @@ fn of_document(doc: &OwnDocument, subject: &Subject, ours: &Ours, is_our_tip: bo
     if is_subject {
         return Reading::This;
     }
+    // About the tip: only a document we know the tax service took is behind it.
+    let may_be_behind = *subject != Subject::Tip || doc.taken;
     match doc.standing {
         Standing::RuledOut => Reading::OwnRuledOut { lnd },
         Standing::Undecided => Reading::OwnUndecided { lnd },
         Standing::NeverOwed => Reading::OwnNeverOwed { lnd },
-        Standing::Alive if lnd < above_from(subject, ours) => Reading::OwnBehind { lnd },
+        Standing::Alive if may_be_behind && lnd < above_from(subject, ours) => {
+            Reading::OwnBehind { lnd }
+        }
         Standing::Alive => Reading::OwnLater { lnd, is_our_tip },
     }
 }
@@ -891,9 +901,8 @@ pub async fn gather(
             if let Some(number) = newest {
                 ours.newest_submitted = document_with_number(conn, fiscal_number, &number).await?;
             }
-            let submitted = ours.newest_submitted.as_ref().map_or(0, |d| d.lnd + 1);
-            let witnessed = witness.map_or(0, |(_seed, lnd_at_write)| lnd_at_write);
-            ours.above_from = submitted.max(witnessed);
+            // Not the seed witness's ordinal: a document below it may be undelivered.
+            ours.above_from = ours.newest_submitted.as_ref().map_or(0, |d| d.lnd + 1);
         }
     }
     Ok(ours)
@@ -1104,6 +1113,7 @@ fn own_document(row: DocumentFacts) -> sqlx::Result<OwnDocument> {
         server_fiscal_no: row.server_fiscal_no.filter(|n| !n.is_empty()),
         unsigned_xml_sha256: row.unsigned_xml_sha256.map(hash32).transpose()?,
         standing,
+        taken: DocState::from_sql_str(&row.state).is_some_and(tax_service_took),
     })
 }
 
@@ -1456,6 +1466,7 @@ mod tests {
             server_fiscal_no: number.map(str::to_string),
             unsigned_xml_sha256: Some(hash),
             standing,
+            taken: true,
         }
     }
 
@@ -1668,6 +1679,42 @@ mod tests {
                 };
                 assert_eq!(
                     read(&check("A1", opened(OTHER)), &subject, &ours),
+                    expected,
+                    "{subject:?}"
+                );
+            }
+        }
+    }
+
+    /// A document we do not know the tax service took: about the tip it is never "behind", wherever
+    /// it stands; about a document or a code request its place alone decides, as of any other.
+    #[test]
+    fn an_undelivered_document_is_behind_everything_but_the_tip() {
+        for lnd in [4, 7, 9] {
+            let ours = Ours {
+                same_content: Some(OwnDocument {
+                    taken: false,
+                    ..own(lnd, None, OTHER, Standing::Alive)
+                }),
+                above_from: 8,
+                ..Ours::default()
+            };
+            let later = Reading::OwnLater {
+                lnd,
+                is_our_tip: false,
+            };
+            for (subject, behind) in [
+                (document(Some("N5")), lnd < 5),
+                (request(), lnd < 8),
+                (Subject::Tip, false),
+            ] {
+                let expected = if behind {
+                    Reading::OwnBehind { lnd }
+                } else {
+                    later
+                };
+                assert_eq!(
+                    read(&check("X9", opened(OTHER)), &subject, &ours),
                     expected,
                     "{subject:?}"
                 );
