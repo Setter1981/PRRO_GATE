@@ -1561,8 +1561,11 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
                 o.codes_received, o.inserted
             ),
         ),
-        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::Adopted { adopted, .. })
-            if adopted.history.is_some() =>
+        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::Adopted {
+            adopted,
+            codes_after,
+            ..
+        }) if adopted.history.is_some() =>
         {
             (
                 Tone::Ok,
@@ -1577,15 +1580,22 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
                     } else {
                         ""
                     },
-                    codes_dropped_text(adopted.offline_codes_dropped.as_ref()),
+                    codes_text(
+                        adopted.offline_codes_dropped.as_ref(),
+                        codes_after.as_ref()
+                    ),
                 ),
             )
         }
-        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::Adopted { adopted, .. }) => (
+        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::Adopted {
+            adopted,
+            codes_after,
+            ..
+        }) => (
             Tone::Ok,
             format!(
                 "Касу прийнято з ДПС: ланцюжок підписів продовжено від останнього документа в \
-                 ДПС ({}). Номер наступного Z-звіту: {}. Тепер можна відкривати зміну.{}",
+                 ДПС ({}). Номер наступного Z-звіту: {}. Тепер можна відкривати зміну.{}{}",
                 adopted.dps_last_chk_id,
                 adopted.z_after,
                 match &adopted.taxpayer_differs {
@@ -1596,7 +1606,11 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
                         t.document.as_deref().unwrap_or("(немає)"),
                         t.configured
                     ),
-                }
+                },
+                codes_text(
+                    adopted.offline_codes_dropped.as_ref(),
+                    codes_after.as_ref()
+                ),
             ),
         ),
         ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::AlreadyInStep {
@@ -1827,18 +1841,15 @@ fn dereg_blocker_text(
     }
 }
 
-/// The offline codes a re-adoption dropped, in words (a leading space; empty when none).
-fn codes_dropped_text(
+/// The offline codes after an adoption, in words (`codes_after_adoption_words`; a leading space;
+/// empty when there is nothing to say).
+fn codes_text(
     dropped: Option<&crate::services::reconciliation::adopt::DroppedCodes>,
+    after: Option<&crate::services::offline_sync::auto_replenish::Outcome>,
 ) -> String {
-    match dropped {
-        Some(d) if d.count > 0 => format!(
-            " Невикористані офлайн-коди ({}) вилучено — інша програма могла отримати ті самі: \
-             запросіть нові («Запросити офлайн-коди»).",
-            d.count
-        ),
-        _ => String::new(),
-    }
+    crate::operator_actions::codes_after_adoption_words(dropped, after)
+        .map(|words| format!(" {}", words.page))
+        .unwrap_or_default()
 }
 
 /// A refusal in plain words (the command line's own sentence is shown under it).
@@ -2497,6 +2508,7 @@ mod tests {
                     last: Some("C-98".into()),
                 }),
             },
+            codes_after: None,
         })
     }
 
@@ -2532,7 +2544,106 @@ mod tests {
             ),
             "{text}"
         );
-        assert_eq!(codes_dropped_text(None), "");
+        assert_eq!(codes_text(None, None), "");
+    }
+
+    /// The codes after an adoption, the page's words and the command line's: how many came, asked
+    /// and not answered yet, or not asked and why — with codes dropped and without. Nobody asked
+    /// (the setting off): as with the service stopped.
+    #[test]
+    fn the_codes_after_an_adoption_are_told_as_they_happened() {
+        use crate::operator_actions::codes_after_adoption_words;
+        use crate::services::offline_sync::auto_replenish::{Failure, Outcome, Why};
+        use crate::services::reconciliation::adopt::DroppedCodes;
+        let dropped = DroppedCodes {
+            count: 98,
+            first: Some("C-1".into()),
+            last: Some("C-98".into()),
+        };
+        let words = |dropped: Option<&DroppedCodes>, after: Outcome| {
+            let words = codes_after_adoption_words(dropped, Some(&after)).expect("said");
+            (words.command_line, words.page)
+        };
+        assert_eq!(
+            words(Some(&dropped), Outcome::Granted { inserted: 500 }),
+            (
+                "98 unused offline codes dropped (first C-1, last C-98) — the other program may \
+                 hold the same ones; new codes received: 500"
+                    .to_string(),
+                "Невикористані офлайн-коди (98) вилучено — інша програма могла отримати ті самі: \
+                 отримано нових: 500."
+                    .to_string()
+            )
+        );
+        for (after, en, uk) in [
+            (
+                Outcome::Granted { inserted: 500 },
+                "offline codes: new codes received: 500",
+                "Офлайн-коди: отримано нових: 500.",
+            ),
+            (
+                Outcome::Failed(Failure::Ambiguous),
+                "the tax service's answer has not come yet",
+                "відповіді ДПС ще немає",
+            ),
+            (
+                Outcome::Failed(Failure::Refused),
+                "the tax service refused; request them: prro admin request-offline-codes",
+                "ДПС відмовила — запросіть їх («Запросити офлайн-коди»).",
+            ),
+            (
+                Outcome::Failed(Failure::ForkSuspected),
+                "until a later document is accepted",
+                "доки ДПС не прийме наступний документ.",
+            ),
+            (
+                Outcome::Failed(Failure::Local),
+                "the request could not be made",
+                "запит зробити не вдалося",
+            ),
+            (
+                Outcome::NotAsked(Why::EnoughCodes),
+                "the register has enough",
+                "у каси їх достатньо.",
+            ),
+            (
+                Outcome::NotAsked(Why::RegisterOfflineDisabled),
+                "offline work is off for the register",
+                "офлайн-роботу для каси вимкнено.",
+            ),
+            (
+                Outcome::NotAsked(Why::PendingClear),
+                "an earlier request is not known yet",
+                "чим закінчився попередній запит, ще не відомо.",
+            ),
+            (
+                Outcome::NotAsked(Why::DocumentInFlight),
+                "the register was busy",
+                "каса була зайнята",
+            ),
+            (
+                Outcome::NotAsked(Why::BatchNotAboveThreshold),
+                "above the register's minimum",
+                "мінімум каси.",
+            ),
+            (
+                Outcome::Unreachable,
+                "no connection to the tax service",
+                "немає зв'язку з ДПС",
+            ),
+        ] {
+            let said = words(None, after.clone());
+            assert!(said.0.contains(en), "{after:?}: {}", said.0);
+            assert!(said.1.contains(uk), "{after:?}: {}", said.1);
+        }
+        let off = Outcome::NotAsked(Why::Disabled);
+        assert_eq!(
+            codes_text(Some(&dropped), Some(&off)),
+            codes_text(Some(&dropped), None)
+        );
+        assert!(codes_text(Some(&dropped), None)
+            .ends_with("запросіть нові («Запросити офлайн-коди»)."));
+        assert_eq!(codes_text(None, Some(&off)), "");
     }
 
     /// The mode a register is left in reads in plain words in the report.

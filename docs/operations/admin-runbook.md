@@ -1335,7 +1335,21 @@ emergency_regime = true      # default false: the 36 h and 168 h limits refuse n
 outage, and codes are requested only while the register is ONLINE (the automatic request also
 needs the shift OPENED, nothing undelivered and no document in flight;
 `services/offline_sync/auto_replenish.rs`). When the link drops the register has roughly its
-minimum — it asks again when its free codes fall to it — so size the MINIMUM to the outage:
+minimum — it asks again when its free codes fall to it — so size the MINIMUM to the outage.
+
+A register just taken into work does not wait for its first shift: with `[offline]
+auto_replenish_codes = true` the running service asks for codes ONCE, with the shift still closed,
+right after a register is added to it (`add-fn` + `add-operator`, or the settings page) for which the
+tax service, asked for its latest check, holds no document — and right after `adopt-register` has
+adopted one («Прийняти касу з ДПС» / «Прийняти касу заново»; the answer of the action says how many
+codes came, or why none). Same minimum, batch and other conditions as above; the journal rows are the
+automatic request's own with `"cause": "after_register_added"` / `"after_adoption"`, and an Info row
+`OFFLINE_CODES_AFTER_TAKEN_NOT_ASKED` with `why` when nothing was asked. The attempt is not repeated:
+after a refusal, a restart in between, or an adoption with the service stopped, the codes come with
+the first shift opened online, or by hand (`prro admin request-offline-codes`, «Запросити
+офлайн-коди»).
+
+The numbers:
 
 - every document issued offline takes one code: the session's start document, each sale, return,
   service cash in / out and cash advance, an offline shift open, and the Z;

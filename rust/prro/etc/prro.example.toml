@@ -111,6 +111,8 @@ request_timeout_seconds = 30
 # settled. A request that breaks off half-way, or a tax service that says the chains differ,
 # stops the automation for that register (the status says AUTO_REPLENISH_STOPPED) until the
 # tax service has accepted a later document of that register.
+# With it on, the running service also asks ONCE, whatever the shift, right after a register was
+# added to it that is new for the tax service, and right after a register was adopted.
 # Default: off - codes then come only from `prro admin request-offline-codes`.
 # auto_replenish_codes = true
 # auto_replenish_min_free = 50                    # 1..2000
