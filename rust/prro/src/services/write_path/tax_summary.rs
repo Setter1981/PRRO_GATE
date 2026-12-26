@@ -101,6 +101,24 @@ pub struct DriverNumberMapping {
     pub canonical_tx_num: i64,
 }
 
+/// THE register's tax group of a line: what the number its cash program sent means under the
+/// listener's mapping. No mapping — the number is the register's own; a mapping without the
+/// number — `None`. Asked by the signer and the Z's totals (through the document's snapshot,
+/// [`TaxResolutionSnapshot::resolve_driver_number`]) and by the ingress's checks of a line's group
+/// (`runtime::ingress::convert`).
+pub fn register_tax_group(
+    driver_mapping: &[DriverNumberMapping],
+    driver_number: i64,
+) -> Option<i64> {
+    if driver_mapping.is_empty() {
+        return Some(driver_number);
+    }
+    driver_mapping
+        .iter()
+        .find(|m| m.driver_number == driver_number)
+        .map(|m| m.canonical_tx_num)
+}
+
 /// BPS-storage variant of [`ResolvedTaxGroup`].  Used for canonical
 /// snapshot payload.  Converted to `ResolvedTaxGroup` (f64) via
 /// [`TaxResolutionSnapshot::to_calc_map`] at calc_tax boundary.
@@ -179,15 +197,7 @@ impl TaxResolutionSnapshot {
     /// canonical) OR if the lookup misses (operator should treat
     /// miss as `RequiresManualReconciliation`).
     pub fn resolve_driver_number(&self, driver_number: i64) -> Option<i64> {
-        if self.driver_mapping.is_empty() {
-            // 1:1 identity: assume driver_number IS canonical tx_num.
-            // (Pre-pilot common case where POS coding matches ФСКО.)
-            return Some(driver_number);
-        }
-        self.driver_mapping
-            .iter()
-            .find(|m| m.driver_number == driver_number)
-            .map(|m| m.canonical_tx_num)
+        register_tax_group(&self.driver_mapping, driver_number)
     }
 
     /// Construct from live (REAL/f64) tax_groups config + driver

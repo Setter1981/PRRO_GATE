@@ -45,13 +45,16 @@ use super::dto::{
     DiscountDirection, FiscalLine, PaymentKind,
 };
 use crate::db::models::enums::DocType;
-use crate::db::models::ids::ShiftId;
+use crate::db::models::ids::{DriverId, ShiftId};
 use crate::db::repositories::{
     excise_sale_settings, fiscal_documents, ingress_inbox, node_state, payment_methods,
     signing_config_snapshots, tax_groups,
 };
 use crate::db::types::DbShiftId;
-use crate::services::write_path::tax_summary::{Levy, ResolvedTaxGroup, TaxResolutionSnapshot};
+use crate::runtime::tax_snapshot::driver_mapping_of;
+use crate::services::write_path::tax_summary::{
+    register_tax_group, DriverNumberMapping, Levy, ResolvedTaxGroup, TaxResolutionSnapshot,
+};
 use crate::xml::{calc_tax, CalcTaxError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -157,11 +160,12 @@ pub enum ConvertError {
     )]
     TaxGroupNotAllowed {
         item_name: String,
-        tax_group: u8,
+        /// The register's group, not the cash program's number of it.
+        tax_group: i64,
         letter: String,
     },
 
-    /// The register's tax table could not be read for the forbidden-group check.
+    /// The register's tax table (or the listener's mapping to it) could not be read.
     #[error("tax table read failed: {0}")]
     TaxTableRead(String),
 
@@ -174,7 +178,7 @@ pub enum ConvertError {
     )]
     ExciseSaleNotAllowed {
         item_name: String,
-        tax_group: u8,
+        tax_group: i64,
         letter: String,
     },
 
@@ -186,7 +190,7 @@ pub enum ConvertError {
     )]
     ExciseUktzedRequired {
         item_name: String,
-        tax_group: u8,
+        tax_group: i64,
         letter: String,
     },
 
@@ -1647,42 +1651,81 @@ pub fn cash_rounding_off_table(payload_json: &str) -> Option<serde_json::Value> 
 const FORBIDDEN_TAX_LETTERS: &[&str] = &["ДБ"];
 
 /// Refuse a receipt any of whose lines is taxed by a forbidden group
-/// ([`FORBIDDEN_TAX_LETTERS`]).  The group is looked up in the register's own tax table
-/// by the number the line carries, so a register that keeps `ДБ` under another number is
+/// ([`FORBIDDEN_TAX_LETTERS`]).  The group is the register's group of the line
+/// ([`LineTaxGroups::of`]), so a register that keeps `ДБ` under another number is
 /// covered and a number that means something else there is not.  A group the table does
 /// not know is not this guard's business (the signer reports it).  A request already recorded
-/// is not judged again ([`refuse_unless_recorded`]).  Pool reads only, before anything is minted.
+/// is not judged again ([`refuse_unless_recorded`]).  Before anything is minted.
 async fn refuse_forbidden_tax_groups(
     cmd: &CanonicalCommand,
+    groups: &LineTaxGroups,
     fiscal_number: &str,
     main_pool: &SqlitePool,
-    secure_pool: &SqlitePool,
 ) -> Result<(), ConvertError> {
-    let mut letters: BTreeMap<u8, Option<String>> = BTreeMap::new();
     for line in &cmd.payload.goods {
-        for tax_group in [line.tax_group_1, line.tax_group_2] {
-            if tax_group == 0 {
-                continue;
-            }
-            if let std::collections::btree_map::Entry::Vacant(slot) = letters.entry(tax_group) {
-                let row = tax_groups::find(secure_pool, fiscal_number, i64::from(tax_group))
-                    .await
-                    .map_err(|e| ConvertError::TaxTableRead(e.to_string()))?;
-                slot.insert(row.map(|group| group.letter));
-            }
-            if let Some(Some(letter)) = letters.get(&tax_group) {
-                if FORBIDDEN_TAX_LETTERS.contains(&letter.trim()) {
-                    let refusal = ConvertError::TaxGroupNotAllowed {
-                        item_name: line.name.clone(),
-                        tax_group,
-                        letter: letter.trim().to_string(),
-                    };
-                    return refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await;
-                }
+        for group in groups.of(line) {
+            let letter = group.letter.trim();
+            if FORBIDDEN_TAX_LETTERS.contains(&letter) {
+                let refusal = ConvertError::TaxGroupNotAllowed {
+                    item_name: line.name.clone(),
+                    tax_group: group.tx_num,
+                    letter: letter.to_string(),
+                };
+                return refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await;
             }
         }
     }
     Ok(())
+}
+
+/// The register's tax table and its listener's mapping of the cash program's numbers — what the
+/// ingress judges a line's tax group by.
+struct LineTaxGroups {
+    /// Every group of the table, deactivated ones too.
+    table: Vec<tax_groups::TaxGroup>,
+    mapping: Vec<DriverNumberMapping>,
+}
+
+impl LineTaxGroups {
+    /// Pool reads only. `driver_id` — the listener's; `None` — nothing is mapped.
+    async fn load(
+        driver_id: Option<&DriverId>,
+        fiscal_number: &str,
+        secure_pool: &SqlitePool,
+    ) -> Result<Self, ConvertError> {
+        let mapping = match driver_id {
+            Some(driver) => driver_mapping_of(secure_pool, driver.as_str())
+                .await
+                .map_err(|e| ConvertError::TaxTableRead(e.to_string()))?,
+            None => Vec::new(),
+        };
+        let table = tax_groups::list_for_fn(secure_pool, fiscal_number)
+            .await
+            .map_err(|e| ConvertError::TaxTableRead(e.to_string()))?;
+        Ok(Self { table, mapping })
+    }
+
+    /// The register's groups `line` is taxed by, its first number's and then its second's: each
+    /// number read the way the signer reads it ([`register_tax_group`]). The second is absent at 0
+    /// (without dual-tax mode a second group is refused later anyway); a number the mapping or the
+    /// table does not know names no group.
+    fn of(&self, line: &FiscalLine) -> impl Iterator<Item = &tax_groups::TaxGroup> {
+        let second = Some(line.tax_group_2).filter(|number| *number != 0);
+        [Some(line.tax_group_1), second]
+            .into_iter()
+            .flatten()
+            .filter_map(|number| {
+                let group = register_tax_group(&self.mapping, i64::from(number))?;
+                self.table.iter().find(|row| row.tx_num == group)
+            })
+    }
+
+    /// The first excise group `line` is taxed by ([`Levy::of_table_rate`]: a non-zero rate other
+    /// than the 7.5 % pension-fund charge — the rule that names the printed row `АКЦ.ПОД.`).
+    fn excise_of(&self, line: &FiscalLine) -> Option<&tax_groups::TaxGroup> {
+        self.of(line)
+            .find(|group| Levy::of_table_rate(group.dtpr) == Some(Levy::Excise))
+    }
 }
 
 /// A line's УКТ ЗЕД code is there: given, and not blank. The ingress puts no shape on the code
@@ -1699,12 +1742,9 @@ fn has_uktzed(line: &FiscalLine) -> bool {
 /// goods, at least 85 minimum wages (art. 73 part 2 point 23; art. 34 — the licensees' register
 /// lists the registers' fiscal numbers).
 ///
-/// A line is EXCISABLE when a group it carries (`tax_group_1`, or `tax_group_2` — checked like
-/// the forbidden-group guard does; without dual-tax mode a second group is refused later anyway)
-/// is, in the register's own tax table, a group whose levy is an excise ([`Levy::of_table_rate`]:
-/// a non-zero rate other than the 7.5 % pension-fund charge — the rule that names the printed
-/// row `АКЦ.ПОД.`). A group the table does not know is not this guard's business. Then, in this
-/// order:
+/// A line is EXCISABLE when the register taxes it by an excise group
+/// ([`LineTaxGroups::excise_of`]). A group the table does not know is not this guard's business.
+/// Then, in this order:
 /// 1. a SALE needs the register's "sale of excisable goods is allowed" setting
 ///    ([`excise_sale_settings`]; no row = not allowed) → [`ConvertError::ExciseSaleNotAllowed`]
 ///    naming the first excisable line. A RETURN does not: the fine is for selling;
@@ -1720,11 +1760,11 @@ fn has_uktzed(line: &FiscalLine) -> bool {
 /// transaction.
 async fn refuse_excise(
     cmd: &CanonicalCommand,
+    groups: &LineTaxGroups,
     fiscal_number: &str,
     main_pool: &SqlitePool,
-    secure_pool: &SqlitePool,
 ) -> Result<(), ConvertError> {
-    match excise_refusal(cmd, fiscal_number, main_pool, secure_pool).await? {
+    match excise_refusal(cmd, groups, fiscal_number, main_pool).await? {
         Some(refusal) => refuse_unless_recorded(cmd, fiscal_number, main_pool, refusal).await,
         None => Ok(()),
     }
@@ -1733,36 +1773,20 @@ async fn refuse_excise(
 /// The refusal [`refuse_excise`] gives a receipt, before the inbox is asked about it.
 async fn excise_refusal(
     cmd: &CanonicalCommand,
+    groups: &LineTaxGroups,
     fiscal_number: &str,
     main_pool: &SqlitePool,
-    secure_pool: &SqlitePool,
 ) -> Result<Option<ConvertError>, ConvertError> {
-    // Per group number: `(letter, is an excise group)`; `None` — not in the table.
-    let mut groups: BTreeMap<u8, Option<(String, bool)>> = BTreeMap::new();
-    // Each excisable line, with the first excise group it carries.
-    let mut excisable: Vec<(&FiscalLine, u8, String)> = Vec::new();
-    for line in &cmd.payload.goods {
-        for tax_group in [line.tax_group_1, line.tax_group_2] {
-            if tax_group == 0 {
-                continue;
-            }
-            if let std::collections::btree_map::Entry::Vacant(slot) = groups.entry(tax_group) {
-                let row = tax_groups::find(secure_pool, fiscal_number, i64::from(tax_group))
-                    .await
-                    .map_err(|e| ConvertError::TaxTableRead(e.to_string()))?;
-                slot.insert(row.map(|group| {
-                    (
-                        group.letter.trim().to_string(),
-                        Levy::of_table_rate(group.dtpr) == Some(Levy::Excise),
-                    )
-                }));
-            }
-            if let Some(Some((letter, true))) = groups.get(&tax_group) {
-                excisable.push((line, tax_group, letter.clone()));
-                break;
-            }
-        }
-    }
+    // Each excisable line, with the first excise group it is in.
+    let excisable: Vec<(&FiscalLine, i64, String)> = cmd
+        .payload
+        .goods
+        .iter()
+        .filter_map(|line| {
+            let group = groups.excise_of(line)?;
+            Some((line, group.tx_num, group.letter.trim().to_string()))
+        })
+        .collect();
     let has_stamps = cmd
         .payload
         .goods
@@ -2031,13 +2055,13 @@ pub fn may_warn_excise(cmd: &CanonicalCommand) -> bool {
 }
 
 /// The excise warnings of a SALE ([`excise_warnings`]) with what they need read from the
-/// register: whether each line is in an excise group — the rule of [`refuse_excise`]: a group it
-/// carries (`tax_group_1` or `tax_group_2`) whose levy in the register's own tax table is an
-/// excise ([`Levy::of_table_rate`]) — and the register's two excise settings
-/// ([`excise_sale_settings`]; no row = the defaults). Empty, with nothing read, for a command
-/// [`may_warn_excise`] rules out. Pool reads only — no write, no transaction.
+/// register: whether each line is in an excise group — the rule of [`refuse_excise`]
+/// ([`LineTaxGroups::excise_of`], `driver_id` — the listener's) — and the register's two excise
+/// settings ([`excise_sale_settings`]; no row = the defaults). Empty, with nothing read, for a
+/// command [`may_warn_excise`] rules out. Pool reads only — no write, no transaction.
 pub async fn excise_warnings_of(
     cmd: &CanonicalCommand,
+    driver_id: &DriverId,
     fiscal_number: &str,
     main_pool: &SqlitePool,
     secure_pool: &SqlitePool,
@@ -2045,31 +2069,13 @@ pub async fn excise_warnings_of(
     if !may_warn_excise(cmd) {
         return Ok(Vec::new());
     }
-    // Per group number: is it an excise group (`false` — not in the table, or no excise).
-    let mut excise_groups: BTreeMap<u8, bool> = BTreeMap::new();
-    let mut on_excise_group = Vec::with_capacity(cmd.payload.goods.len());
-    for line in &cmd.payload.goods {
-        let mut in_excise_group = false;
-        for tax_group in [line.tax_group_1, line.tax_group_2] {
-            if tax_group == 0 {
-                continue;
-            }
-            if let std::collections::btree_map::Entry::Vacant(slot) = excise_groups.entry(tax_group)
-            {
-                let row = tax_groups::find(secure_pool, fiscal_number, i64::from(tax_group))
-                    .await
-                    .map_err(|e| ConvertError::TaxTableRead(e.to_string()))?;
-                slot.insert(
-                    row.is_some_and(|group| Levy::of_table_rate(group.dtpr) == Some(Levy::Excise)),
-                );
-            }
-            if excise_groups.get(&tax_group) == Some(&true) {
-                in_excise_group = true;
-                break;
-            }
-        }
-        on_excise_group.push(in_excise_group);
-    }
+    let groups = LineTaxGroups::load(Some(driver_id), fiscal_number, secure_pool).await?;
+    let on_excise_group: Vec<bool> = cmd
+        .payload
+        .goods
+        .iter()
+        .map(|line| groups.excise_of(line).is_some())
+        .collect();
     let settings = excise_sale_settings::get(main_pool, fiscal_number)
         .await
         .map_err(|e| ConvertError::ExciseCheckRead(e.to_string()))?;
@@ -2273,11 +2279,35 @@ fn finalize<T: Serialize>(out: &T) -> Result<ConvertedPayload, ConvertError> {
 /// Convert a wire [`CanonicalCommand`] into the signer-ready payload +
 /// recomputed canonical hash.  `secure_pool` holds `payment_methods`
 /// (SELL/RETURN payment names); `main_pool` holds the ledger +
-/// `node_state` for the `ZReport`/`ShiftClose` shift aggregation.
+/// `node_state` for the `ZReport`/`ShiftClose` shift aggregation;
+/// `driver_id` is the listener's — its mapping says which of the register's
+/// tax groups a line is in.
 /// All DB access is read-only and outside any write transaction
 /// (invariant #1).
+pub async fn convert_for_listener(
+    cmd: &CanonicalCommand,
+    driver_id: &DriverId,
+    fiscal_number: &str,
+    main_pool: &SqlitePool,
+    secure_pool: &SqlitePool,
+) -> Result<ConvertedPayload, ConvertError> {
+    convert(cmd, Some(driver_id), fiscal_number, main_pool, secure_pool).await
+}
+
+/// [`convert_for_listener`] of a listener that maps no tax groups — for tests.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn convert_to_signer_payload(
     cmd: &CanonicalCommand,
+    fiscal_number: &str,
+    main_pool: &SqlitePool,
+    secure_pool: &SqlitePool,
+) -> Result<ConvertedPayload, ConvertError> {
+    convert(cmd, None, fiscal_number, main_pool, secure_pool).await
+}
+
+async fn convert(
+    cmd: &CanonicalCommand,
+    driver_id: Option<&DriverId>,
     fiscal_number: &str,
     main_pool: &SqlitePool,
     secure_pool: &SqlitePool,
@@ -2335,8 +2365,9 @@ pub async fn convert_to_signer_payload(
             // Return is carried by `command_type` (→ `WireArtifactKind`),
             // so the inner CheckJson is direction-agnostic (no data lost).
             let dual_tax_active = cmd.payload.dual_tax_mode.is_some();
-            refuse_forbidden_tax_groups(cmd, fiscal_number, main_pool, secure_pool).await?;
-            refuse_excise(cmd, fiscal_number, main_pool, secure_pool).await?;
+            let groups = LineTaxGroups::load(driver_id, fiscal_number, secure_pool).await?;
+            refuse_forbidden_tax_groups(cmd, &groups, fiscal_number, main_pool).await?;
+            refuse_excise(cmd, &groups, fiscal_number, main_pool).await?;
             let items = cmd
                 .payload
                 .goods

@@ -88,6 +88,22 @@ pub async fn load_for_fn_driver(
         .map(|(snapshot, _)| snapshot)
 }
 
+/// A listener's mapping of its cash program's group numbers, as
+/// [`crate::services::write_path::tax_summary::register_tax_group`] reads it. Empty — none.
+pub async fn driver_mapping_of(
+    pool_secure: &SqlitePool,
+    driver_id: &str,
+) -> Result<Vec<DriverNumberMapping>, DriverTaxMappingRepoError> {
+    let rows = driver_tax_mapping::list_active_for_driver(pool_secure, driver_id).await?;
+    Ok(rows
+        .into_iter()
+        .map(|m| DriverNumberMapping {
+            driver_number: m.driver_number,
+            canonical_tx_num: m.canonical_tx_num,
+        })
+        .collect())
+}
+
 /// The tax letters of a register by group number — EVERY group its table has, deactivated
 /// ("removed") ones included: what a document records in its header snapshot (migration 056).
 pub type TaxLetters = BTreeMap<i64, String>;
@@ -117,19 +133,12 @@ pub async fn load_for_fn_driver_with_letters(
     // groups + driver mapping) so `check_payload_from` can
     // deterministically translate driver_number→canonical even on
     // MAC recovery via persisted snapshot_id.
-    let raw_mappings = driver_tax_mapping::list_active_for_driver(pool_secure, driver_id)
+    let driver_mappings = driver_mapping_of(pool_secure, driver_id)
         .await
         .map_err(|source| LoadSnapshotError::DriverMappingLoad {
             driver_id: driver_id.to_string(),
             source,
         })?;
-    let driver_mappings: Vec<DriverNumberMapping> = raw_mappings
-        .into_iter()
-        .map(|m| DriverNumberMapping {
-            driver_number: m.driver_number,
-            canonical_tx_num: m.canonical_tx_num,
-        })
-        .collect();
 
     let rows: Vec<(String, i64, f64, f64, i64, i64)> = raw
         .into_iter()

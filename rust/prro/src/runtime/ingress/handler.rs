@@ -37,7 +37,7 @@
 //!
 //! 2. **Z (`ZReport`/`ShiftClose`) is NOT pre-aggregated through
 //!    [`convert`].** The ledger Z-aggregation
-//!    ([`convert::convert_to_signer_payload`]'s Z arm) happens at
+//!    ([`convert::convert_for_listener`]'s Z arm) happens at
 //!    convert-time, BEFORE any RS-3 quiescence/drain barrier — so the
 //!    handler must NOT run it here.  Instead the inbox stores the **wire
 //!    intent** (the mapped wire-shape payload).  This is purely a
@@ -59,10 +59,10 @@
 //!    switch on `error_code`, not on the HTTP status alone.
 //!
 //! [`convert`]: super::convert
-//! [`convert::convert_to_signer_payload`]: super::convert::convert_to_signer_payload
+//! [`convert::convert_for_listener`]: super::convert::convert_for_listener
 
 use super::convert::{
-    aggregate_z_payload, cash_rounding_of, change_kopecks_of, convert_to_signer_payload,
+    aggregate_z_payload, cash_rounding_of, change_kopecks_of, convert_for_listener,
     excise_warnings_of, may_warn_excise, CashRounding, ConvertError,
 };
 use super::dto::{
@@ -874,6 +874,7 @@ async fn audit_excise_refusal(
 /// command that cannot carry a warning ([`may_warn_excise`]).
 fn warn_excise(
     cmd: &CanonicalCommand,
+    driver_id: &DriverId,
     fiscal_number: &str,
     main_pool: &SqlitePool,
     secure_pool: &SqlitePool,
@@ -882,11 +883,12 @@ fn warn_excise(
         return;
     }
     let cmd = cmd.clone();
+    let driver_id = driver_id.clone();
     let fiscal_number = fiscal_number.to_string();
     let main_pool = main_pool.clone();
     let secure_pool = secure_pool.clone();
     tokio::spawn(async move {
-        audit_excise_warnings(&cmd, &fiscal_number, &main_pool, &secure_pool).await;
+        audit_excise_warnings(&cmd, &driver_id, &fiscal_number, &main_pool, &secure_pool).await;
     });
 }
 
@@ -903,11 +905,13 @@ fn warn_excise(
 /// — and the warning is dropped.
 async fn audit_excise_warnings(
     cmd: &CanonicalCommand,
+    driver_id: &DriverId,
     fiscal_number: &str,
     main_pool: &SqlitePool,
     secure_pool: &SqlitePool,
 ) {
-    let warnings = match excise_warnings_of(cmd, fiscal_number, main_pool, secure_pool).await {
+    let read = excise_warnings_of(cmd, driver_id, fiscal_number, main_pool, secure_pool).await;
+    let warnings = match read {
         Ok(w) => w,
         Err(e) => {
             tracing::warn!(
@@ -1047,6 +1051,7 @@ async fn handle_command_unobserved(
     }
 
     // Step 1 — map + validate (schema_version / listener-FN match / cashier).
+    let driver_id = listener_driver_id.clone();
     let canonical =
         match to_canonical_fiscal_command_with_context(cmd, listener_driver_id, listener_fn) {
             Ok(c) => c,
@@ -1062,7 +1067,7 @@ async fn handle_command_unobserved(
             canonical.payload_sha256_canonical,
         )
     } else {
-        match convert_to_signer_payload(cmd, listener_fn, main_pool, secure_pool).await {
+        match convert_for_listener(cmd, &driver_id, listener_fn, main_pool, secure_pool).await {
             Ok(cp) => (cp.payload_json, cp.payload_sha256_canonical),
             Err(e) => {
                 audit_excise_refusal(main_pool, listener_fn, cmd, &e).await;
@@ -1473,7 +1478,7 @@ async fn handle_command_unobserved(
         }
     };
     if first_time {
-        warn_excise(cmd, listener_fn, main_pool, secure_pool);
+        warn_excise(cmd, &driver_id, listener_fn, main_pool, secure_pool);
     }
     resp
 }
