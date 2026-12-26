@@ -86,7 +86,7 @@ pub async fn for_register(
     period_from: &str,
     now: DateTime<Utc>,
     hold: Option<&offline_hold::Hold>,
-)-> sqlx::Result<Vec<c::OfflineSessionTiming>> {
+) -> sqlx::Result<Vec<c::OfflineSessionTiming>> {
     let day_ago = rfc3339(now - chrono::Duration::hours(24));
     let rows: Vec<(Vec<u8>, String, String, Option<String>)> = sqlx::query_as(
         "SELECT offline_session_id, state, opened_at, ended_at FROM ( \

@@ -379,7 +379,10 @@ enum Judged {
     /// No row.
     None,
     /// A row — its exact text — that holds nothing any more, and why.
-    Over { text: String, why: &'static str },
+    Over {
+        text: String,
+        why: &'static str,
+    },
     Stands(Hold),
 }
 
