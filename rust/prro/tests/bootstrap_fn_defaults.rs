@@ -634,7 +634,7 @@ async fn only_the_explicit_command_brings_the_removed_defaults_back() {
         "{refused:?}"
     );
     assert_eq!(in_force(&s).await, none);
-    assert_eq!(audited_after(&s, rows).await, [String::new(); 0]);
+    assert_eq!(audited_after(&s, rows).await, Vec::<String>::new());
 
     assert_eq!(ask(&s, "Z_REPORT", "z", 0, "").await, "200 -");
     let rows = admin_ui_write_common::audit_rows(main).await.len();

@@ -737,18 +737,18 @@ mod tests {
         }
         assert_eq!(told, "?RR??RRRRRRRRRRRR??", "statuses 0, -1, … -18");
 
-        let calls: [(fn() -> Status, PeerAuth, char); 6] = [
-            (scripted_connect_failure, PeerAuth::TlsProven, 'N'),
-            (scripted_connect_failure, PeerAuth::Unproven, 'N'),
-            (|| Status::unavailable("u"), PeerAuth::TlsProven, '?'),
-            (|| Status::deadline_exceeded("t"), PeerAuth::TlsProven, '?'),
-            (|| Status::unauthenticated("a"), PeerAuth::TlsProven, '?'),
-            (|| Status::unauthenticated("a"), PeerAuth::Unproven, '?'),
-        ];
-        for (status, peer, expected) in calls {
-            let request = of_request(&map_code_request_status(status(), peer));
-            let document = of_document(&observe_tonic_status(&status(), peer).0);
-            assert_eq!((request, document), (expected, expected), "{:?}", status());
+        for (status, peer, expected) in [
+            (scripted_connect_failure(), PeerAuth::TlsProven, 'N'),
+            (scripted_connect_failure(), PeerAuth::Unproven, 'N'),
+            (Status::unavailable("u"), PeerAuth::TlsProven, '?'),
+            (Status::deadline_exceeded("t"), PeerAuth::TlsProven, '?'),
+            (Status::unauthenticated("a"), PeerAuth::TlsProven, '?'),
+            (Status::unauthenticated("a"), PeerAuth::Unproven, '?'),
+        ] {
+            let document = of_document(&observe_tonic_status(&status, peer).0);
+            let told = format!("{status:?}");
+            let request = of_request(&map_code_request_status(status, peer));
+            assert_eq!((request, document), (expected, expected), "{told}");
         }
     }
 
