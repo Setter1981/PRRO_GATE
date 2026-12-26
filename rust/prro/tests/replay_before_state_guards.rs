@@ -639,7 +639,7 @@ async fn a_cash_advance_is_refused_on_a_form_that_refuses_a_sale() {
 ///
 /// The change is stopped between the two from outside: somebody else is writing the secure
 /// database, so its write waits (SQLite's busy timeout, 5 s) while its reads do not.
-#[ignore = "a tax rate changes under an open shift, whose Z is then refused TAX_CONFIG_DRIFT (dupmap2 F5)"]
+#[ignore = "a tax rate changes under an open shift, whose Z is then refused Z_DISPATCH_INTERNAL (dupmap2 F5)"]
 #[tokio::test]
 async fn a_tax_rate_does_not_change_under_a_shift_opened_meanwhile() {
     let s = stand_with(false).await;
@@ -668,11 +668,13 @@ async fn a_tax_rate_does_not_change_under_a_shift_opened_meanwhile() {
         }
     );
     post_ok(&r, &sale("after", 10_000, 1, cash.clone())).await;
+    // The X takes the same sums as the Z, and names what is wrong with them.
+    let x = answer(&r, &command("X_REPORT", "x", totals_only(0, 0))).await;
     let z = answer(&r, &command("Z_REPORT", "z", totals_only(0, 0))).await;
     assert_eq!(
-        z,
-        (200, String::new()),
-        "the shift's Z; the change of the rate: {change:?}; the shift: {}",
+        [x, z],
+        [(200, String::new()), (200, String::new())],
+        "the shift's X and Z; the change of the rate: {change:?}; the shift: {}",
         shift_state(s.db()).await
     );
     assert_clean(&s).await;
