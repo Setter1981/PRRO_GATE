@@ -44,9 +44,10 @@
 //! - P7, P8 (a refused and a read-only action change nothing) and P9 (every stop that needs a
 //!   person has a remedy that works; the table [`person::REMEDIES`], G3 and G4 its first rows):
 //!   [`person`];
-//! - P10 (offline codes) and P11 (printed hashes), and the findings CODES-1, -3, -4, -5 and REST-1,
+//! - P10 (offline codes) and P11 (printed hashes), and the findings CODES-1, -4, -5 and REST-1,
 //!   each under its exact condition ([`codes::CODES_FINDINGS`]): [`codes`] (CODES-2, a death at a
-//!   taken codes request, is fixed: bd `PRRO_GATE-ch3j`);
+//!   taken codes request, is fixed: bd `PRRO_GATE-ch3j`; so is CODES-3, a document in `KVT1` shut
+//!   behind our own codes request: rule G9 of the one reading of the tax service's answer);
 //! - P12 (no terminal refusal for a document the tax service took), at the end of every case, the
 //!   "read answers" lanes' too: [`terminal`];
 //! - P13 [`Case::p13_ask`] before every request sent: `GET /v1/request/:fn` about its key writes
@@ -2037,7 +2038,6 @@ impl Case {
         let mut ruled: HashSet<String> = HashSet::new();
         let mut rounds = 0;
         loop {
-            self.one_sale_behind_a_codes_request(rounds).await;
             let mut not_working = self.ask_refused_z_again().await;
             for reg in 0..self.lane.registers.len() {
                 if self.person.misled.contains(&reg) {
@@ -2129,11 +2129,6 @@ impl Case {
 
     /// WORKING (the design's §4, P5) for register `reg`, or why not.
     async fn working(&self, reg: usize) -> Result<(), String> {
-        self.working_but_for(reg, &HashSet::new()).await
-    }
-
-    /// WORKING, were it not for the documents `admitted` (by id) that are not delivered.
-    async fn working_but_for(&self, reg: usize, admitted: &HashSet<String>) -> Result<(), String> {
         let pool = self.lane.db();
         let fn_id = self.lane.registers[reg].fn_id.as_str();
         let (mode, shift_state, active): (String, String, bool) = sqlx::query_as(
@@ -2161,8 +2156,8 @@ impl Case {
         if live_sessions(pool, fn_id).await > 0 {
             return Err("a live offline session".into());
         }
-        let resting: Vec<(String, String)> = sqlx::query_as(
-            "SELECT lower(hex(document_id)), lnd || ':' || doc_type || ':' || state \
+        let resting: Vec<String> = sqlx::query_scalar(
+            "SELECT lnd || ':' || doc_type || ':' || state \
              FROM fiscal_documents \
              WHERE fiscal_number = ? AND state IN ('PREPARED', 'SIGNED', 'ENCRYPTED', 'SENDING', \
                'SENT', 'KVT1', 'KVT2', 'ERROR_RETRYABLE', 'OFFLINE_LOCAL_ACK')",
@@ -2171,10 +2166,6 @@ impl Case {
         .fetch_all(pool)
         .await
         .unwrap();
-        let resting: Vec<String> = (resting.into_iter())
-            .filter(|(id, _)| !admitted.contains(id))
-            .map(|(_, what)| what)
-            .collect();
         if !resting.is_empty() {
             return Err(format!("documents not delivered: {resting:?}"));
         }
