@@ -271,6 +271,59 @@ async fn held_for(ruling: &str, taken: bool) -> (Gateway, &'static str) {
     (g, held)
 }
 
+/// `resolution`, given to the service's action runner as it is (the command line stops an empty
+/// number itself), on a held online sale the tax service took: refused in the ruling's own words
+/// `words`, the tax service asked nothing, nothing changed.
+async fn refused_without_a_question(
+    resolution: prro::db::repositories::delivery_reservation::OperatorResolution,
+    words: &str,
+) {
+    use prro::operator_actions::{report, OperatorAction};
+    let (g, held) = held_for(ACCEPTED, true).await;
+    let pool = g.app.db();
+    let reservation_id: Vec<u8> = sqlx::query_scalar(
+        "SELECT reservation_id FROM delivery_reservation \
+         WHERE fiscal_number = ? AND apply_state = 'PENDING_APPLY'",
+    )
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let action = OperatorAction::ResolveOperatorPending {
+        fiscal_number: FN.into(),
+        reservation_id: reservation_id.try_into().expect("16 bytes"),
+        resolution,
+    };
+    let (before, asked) = (ledger(pool).await, g.tax.last_chks());
+    let result = runner(&g).execute(&action, None).await;
+    assert_eq!(g.tax.last_chks(), asked, "the tax service asked nothing");
+    let refused = report("resolve-operator-pending", &result);
+    assert_ne!(refused.exit_code, 0, "{refused:?}");
+    assert!(refused.stderr.join("\n").contains(words), "{refused:?}");
+    assert_eq!(ledger(pool).await, before, "nothing changed");
+    assert_eq!(doc_state(pool, held).await, "SENDING");
+    assert_eq!(node_mode(pool).await, "STOP_MODE");
+    assert!(audit_rows(pool, NOT_CONFIRMED).await.is_empty());
+}
+
+/// "Accepted" with an empty number: there is nothing to compare an answer with.
+#[tokio::test]
+async fn an_empty_accepted_number_is_refused_without_a_question() {
+    use prro::db::repositories::delivery_reservation::OperatorResolution;
+    let empty = OperatorResolution::Accepted {
+        fiscal_number: String::new(),
+    };
+    refused_without_a_question(empty, "Accepted requires a non-empty fiscal number").await;
+}
+
+/// The operator's reseed says nothing about whether the document was taken.
+#[tokio::test]
+async fn a_reseed_ruling_asks_the_tax_service_nothing() {
+    use prro::db::repositories::delivery_reservation::OperatorResolution;
+    let reseed = OperatorResolution::MacReseed { seed: [0x5A; 32] };
+    refused_without_a_question(reseed, "MacReseed is only valid for a MacReseedPending").await;
+}
+
 /// One ruling on the resting hold; an "accepted" one with `number`. `(exit code, what a person
 /// reads)`; the page's exit code is 0 for "done" and its HTTP status otherwise.
 async fn rule_by(g: &Gateway, by: By, ruling: &str, number: &str) -> (i32, String) {

@@ -361,6 +361,25 @@ async fn a_number_that_is_not_ours_is_still_drift() {
 /// The content of a check no ledger of ours knows.
 const FOREIGN: &[u8] = b"<CHECK>of another program</CHECK>";
 
+/// Just sent (`SentFresh`), and the latest check is a LATER document of ours, one that waits for its
+/// own send: there can be none after the one just taken, so it is drift, not the hold of a document
+/// that stands behind a later one. CRAFTED: the service shows what it was given before the send.
+#[tokio::test]
+async fn a_later_document_of_ours_right_after_the_send_is_drift() {
+    let g = backlog_of_three().await;
+    let pool = g.app.db();
+    let later = doc(pool, "offline-sell-2").await;
+    assert_eq!(later.state, "OFFLINE_LOCAL_ACK", "fixture: not sent");
+    assert!(later.lnd > begin(pool).await.lnd, "fixture: a later one");
+    let sends = g.tax.sends();
+    g.tax
+        .show_content_as_latest("DPS-LATER", &stored_signed(pool, "offline-sell-2").await);
+    g.tax.lag_in(0);
+    is_still_drift(&g, "DPS-LATER", "a later document of ours").await;
+    assert_eq!(g.tax.sends(), sends + 1, "the BEGIN, nothing past it");
+    assert!(audit_rows(pool, "TIP_SUPERSEDED").await.is_empty());
+}
+
 /// The other register's document is taken, older by its `lnd`, and in the same database.
 #[tokio::test]
 async fn the_number_of_another_registers_document_is_still_drift() {

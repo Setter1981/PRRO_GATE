@@ -289,6 +289,35 @@ async fn ticks_told_our_older_document_change_nothing_and_say_it_once() {
     }
 }
 
+/// The question's own row says in words which document came back — its number and its `lnd` — and so
+/// does the reason in the row of the answer that is behind.
+#[tokio::test]
+async fn the_questions_row_names_the_older_document_that_came_back() {
+    let g = a_sent_document("SELL").await;
+    let pool = g.app.db();
+    let (older, older_lnd) = number_and_lnd(pool, "older").await;
+    let (_, lnd) = number_and_lnd(pool, "probed").await;
+    g.tax.show_as_latest(&older);
+    tick_online(&g).await;
+    let said: Vec<String> = sqlx::query_scalar(
+        "SELECT COALESCE(tt.error_message, '') FROM transport_trace tt \
+         JOIN fiscal_documents fd ON fd.document_id = tt.document_id \
+         WHERE fd.fiscal_number = ? AND fd.lnd = ? AND tt.is_probe = 1 \
+           AND tt.error_kind = 'LAST_CHK_BEHIND'",
+    )
+    .bind(FN)
+    .bind(lnd)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(said.len(), 1, "one question: {said:?}");
+    let came_back = format!("id={older}, our own document (lnd={older_lnd})");
+    assert!(said[0].contains(&came_back), "the question's row: {said:?}");
+    let rows = audit_rows(pool, BEHIND).await;
+    let rationale = rows[0].1["rationale"].as_str().expect("a rationale");
+    assert!(rationale.contains(&came_back), "the reason: {rationale}");
+}
+
 /// A check that opens and is nothing of ours: manual reconciliation, as ever.
 #[tokio::test]
 async fn a_check_that_is_not_ours_still_goes_to_manual_reconciliation() {

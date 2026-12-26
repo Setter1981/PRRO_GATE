@@ -209,6 +209,35 @@ async fn the_command_line_adds_a_test_register_on_a_test_address() {
         .expect("the gateway starts with its test registers");
 }
 
+/// The header's texts are kept as a document will carry them: a tab and a line break (as pasted from
+/// a form) are a space each, in the organisation's name, the point's name and the address alike.
+#[tokio::test]
+async fn a_new_registers_header_is_kept_as_a_document_carries_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let address = test_address().await;
+    let (cfg, _) = gateway(dir.path(), Some(&address)).await;
+    let mut pasted = args("4000000001", "test");
+    pasted.org_name = Some("ТОВ\t«Тест»\r\nта партнери".into());
+    pasted.point_name = Some("Магазин\n1".into());
+    pasted.org_address = Some("м. Київ,\tвул. Тестова, 1".into());
+    run_add_fn(&cfg, pasted).await.expect("a test register");
+
+    let pool = open_pool(&dir.path().join("main.db"))
+        .await
+        .expect("main db");
+    let row = fn_repo::get(&pool, "4000000001")
+        .await
+        .expect("read")
+        .expect("the register's row");
+    pool.close().await;
+    assert_eq!(row.org_name.as_deref(), Some("ТОВ «Тест» та партнери"));
+    assert_eq!(row.point_name.as_deref(), Some("Магазин 1"));
+    assert_eq!(
+        row.org_address.as_deref(),
+        Some("м. Київ, вул. Тестова, 1")
+    );
+}
+
 /// A FISCAL register on a gateway whose address is a production one is added as before.
 #[tokio::test]
 async fn the_command_line_adds_a_fiscal_register_on_a_production_address() {
