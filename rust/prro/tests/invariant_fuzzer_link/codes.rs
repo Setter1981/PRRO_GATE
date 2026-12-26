@@ -8,7 +8,9 @@
 //! saw used it gave; the gateway's codes are, code by code, what [`Held`] says of the answers that
 //! came back (most of an answer is codes the register already has), the documents and the
 //! adoptions, and its own counts (`inserted`, `deduped`, `free`) are true; no code still free here
-//! is one the server saw used; a request is made only with the shift `OPENED`.
+//! is one the server saw used; a request is made only with the shift `OPENED` — but for the ONE that
+//! follows a person's adoption of the register, inside that action, with every other condition of the
+//! automatic request met ([`Case::p10_when_it_asked`]; the prefix's adoption too).
 //!
 //! **P11 — the printed hash** ([`Case::p11_printed_hashes`], after every round and every step): a
 //! document's hash changes only by an `OFFLINE_TAIL_RECHAINED` row that names the old one and the
@@ -201,6 +203,8 @@ const HELD_AGAIN: &str = "codes: a request returned codes the register already h
 const SPENT_AGAIN: &str =
     "codes: a request returned a code the register had spent locally and not delivered";
 const DIED_AT_A_TAKEN_REQUEST: &str = "codes: the process died at a request the server took";
+/// Counted, not demanded.
+const AFTER_ADOPTION: &str = "codes: the one request after an adoption";
 
 /// Demanded as the lane's [`super::REACH`].
 pub const CODES_REACH: &[&str] = &[
@@ -607,14 +611,49 @@ impl Case {
         short
     }
 
+    /// P10, when a request may be made. By the loop: only with the shift `OPENED`. Inside a person's
+    /// action: only the adoption asks, once, whatever the shift is; the automatic request is on, the
+    /// register ONLINE, nothing undelivered, nothing in flight, the free codes at the minimum or
+    /// below, the automation not stopped (its latest row neither a request without an outcome nor a
+    /// suspected fork). Not looked at: the codes of documents never delivered against the largest
+    /// request — the lane's register never has so many.
+    fn p10_when_it_asked(&mut self, calls: &[CodesCall]) {
+        let on = (self.lane.gw().app.config().offline).auto_replenish_codes;
+        for c in calls {
+            if c.phase != "operator" {
+                if c.shift_state != "OPENED" {
+                    self.fail(P10, format!("asked with the shift not OPENED: {c:?}"));
+                }
+                continue;
+            }
+            let stopped = matches!(
+                c.at.row_before.as_deref(),
+                Some("AUTO_REPLENISH_ATTEMPT" | "AUTO_REPLENISH_FORK_SUSPECTED")
+            );
+            let may = on
+                && c.at.since_adoption == 1
+                && c.at.mode == "ONLINE"
+                && c.at.undelivered == 0
+                && c.at.in_flight == 0
+                && c.at.free <= gateway::ASK_AT
+                && !stopped;
+            if !may {
+                self.fail(
+                    P10,
+                    format!("asked inside a person's action, not as the one after an adoption: {c:?}"),
+                );
+            }
+            self.reach.insert(AFTER_ADOPTION);
+            self.person.count(AFTER_ADOPTION);
+        }
+    }
+
     /// P10 (see the module docs).
     pub(super) async fn p10_codes(&mut self, rows: &[AuditRow], calls: &[CodesCall]) {
         if self.reads.is_some() {
             return;
         }
-        if let Some(c) = calls.iter().find(|c| c.shift_state != "OPENED") {
-            self.fail(P10, format!("asked with the shift not OPENED: {c:?}"));
-        }
+        self.p10_when_it_asked(calls);
         for reg in 0..self.lane.registers.len() {
             let fn_id = self.lane.registers[reg].fn_id.clone();
             let docs = gateway::ledger(self.lane.db(), &fn_id).await;
@@ -920,6 +959,9 @@ impl Case {
         self.codes.mark = self.audit_mark;
         let calls = self.lane.link.take_codes_calls();
         self.look_at_codes_calls(&calls);
+        if self.reads.is_none() {
+            self.p10_when_it_asked(&calls);
+        }
         // The codes the register began with, and those of the prefix's answers.
         for reg in 0..self.lane.registers.len() {
             let came = (self.lane.link).codes_arrived(&self.lane.registers[reg].fn_id);
