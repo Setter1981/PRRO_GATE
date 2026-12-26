@@ -45,7 +45,7 @@ use crate::services::offline_sync::kvt2_confirm::{
 };
 use crate::services::reconciliation::boot_phase::AnswerBehindRows;
 use crate::services::reconciliation::tax_answer::{self, Reading, RequestState};
-use crate::services::reconciliation::tax_answer_rows::{read_about_document, Told};
+use crate::services::reconciliation::tax_answer_rows::{self, read_about_document};
 use crate::services::shift::transition as shift_transition;
 use crate::services::time_budget::{self, TimeBudgetGate};
 use crate::services::write_path::dispatch::{dispatch_post_sign, PostSignRoute};
@@ -134,7 +134,7 @@ async fn online_confirm_record(
     doc_id: DocumentId,
     server_fiscal_no: &str,
     check_id: &str,
-    about: Told,
+    about: tax_answer_rows::Told,
 ) -> anyhow::Result<()> {
     // A document is always asked about here.
     let doc_lnd = about.asked_lnd.unwrap_or_default();

@@ -102,7 +102,7 @@ use crate::services::reconciliation::tax_answer_rows::{read_and_record, About};
 use crate::services::write_path::stage_sign::SigningContext;
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::{CheckEnvelope, CheckSignBlob, DpsCheckType};
-use crate::transports::dps::error::{CodeRequestFailure, DpsError};
+use crate::transports::dps::error::CodeRequestFailure;
 use crate::transports::dps::t112;
 use crate::transports::dps::t112::T112Error;
 
