@@ -207,16 +207,21 @@ fn each_known_code_gets_its_class() {
         (
             Source::Refusal,
             p::KIND_INGRESS_REFUSED,
-            "CASHIER_NOT_SENIOR",
+            "SHIFT_ALREADY_OPEN",
             Op,
         ),
         (
             Source::Refusal,
             p::KIND_INGRESS_REFUSED,
-            "OFFLINE_LIMIT_REACHED",
+            "EXCISE_SALE_NOT_ALLOWED",
             Op,
         ),
-        (Source::Refusal, p::KIND_INGRESS_REFUSED, "STOP_MODE", Op),
+        (
+            Source::Refusal,
+            p::KIND_INGRESS_REFUSED,
+            "NODE_STOP_MODE",
+            Op,
+        ),
         (
             Source::Refusal,
             p::KIND_INGRESS_REFUSED,
@@ -449,7 +454,7 @@ fn each_known_problem_gets_its_own_explanation() {
             Source::Audit,
             "SHIFT_RELEASE_REFUSED",
             "",
-            "потрібна дія оператора",
+            "Зупинену зміну не звільнено",
         ),
     ];
     let wrong: Vec<String> = table
@@ -568,7 +573,7 @@ async fn a_tick_counts_what_it_recorded_and_wakes_the_reporter_only_for_a_new_de
     assert!(!woken(&wake).await, "a repeat wakes nobody");
 
     // A new problem of the surroundings only.
-    warn(&d.main, "TRANSPORT_RETRY").await;
+    warn(&d.main, "OPERATOR_KEY_LOAD_FAILED").await;
     assert_eq!(
         j.tick().await.unwrap(),
         TickSummary {

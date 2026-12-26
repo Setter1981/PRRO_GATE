@@ -22,13 +22,15 @@
 //!   runs none;
 //! * a previous unclean stop — the run marker in `gateway_meta` ([`journal::note_start`]).
 //!
-//! **Class** — a small typed table from (source, kind, code) to a class ([`classify`]); an
-//! unknown pair is [`ProblemClass::OurDefect`] (fail closed, like `error_routing`).
+//! **Class** — from (source, kind, code) to a class ([`classify`]): the audit kinds and the
+//! refusal codes by ONE table of decisions ([`decisions`]); an unknown one is
+//! [`ProblemClass::OurDefect`] (fail closed, like `error_routing`).
 //!
 //! Nothing on the fiscal path reads or waits on any of this: the journal's writes are single
 //! statements on its own table, outside every transaction of the write path, never under a
 //! register's write lease (frozen invariants #1, #2).
 
+pub mod decisions;
 pub mod journal;
 pub mod report;
 pub mod store;
@@ -36,9 +38,7 @@ pub mod tally;
 
 use sha2::{Digest, Sha256};
 
-use crate::services::offline_sync::offline_code_replenish::EVENT_CODES_REQUEST_NOT_SENT;
-use crate::services::reconciliation::boot_phase::SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT;
-use crate::services::reconciliation::tax_answer_rows;
+use decisions::Decision;
 
 /// The gateway's version as the journal and the reports name it: the package version, plus
 /// the commit when the build was given one (`PRRO_GIT_SHA` at compile time).
@@ -304,71 +304,11 @@ pub fn fingerprint(source: Source, kind: &str, code: &str) -> String {
 pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
     use ProblemClass as C;
     match source {
-        Source::Audit => match kind {
-            "PC_CLOCK_SKEWED"
-            | "RETURN_ONLINE_PROBE_FAILED"
-            | "SUPERVISOR_DPS_UNREACHABLE_AT_BOOT"
-            | "TRANSPORT_RETRY"
-            // No connection to ask for codes over: the request was not sent.
-            | EVENT_CODES_REQUEST_NOT_SENT
-            | "OPERATOR_KEY_LOAD_FAILED"
-            | "RETURN_ONLINE_PROBE_FN_SKIPPED_NO_SIGNER" => C::Environment,
-            "KVT2_CONFIRM_HOLD" | "KVT2_CONFIRM_PROLONGED_HOLD" => C::TaxService,
-            // The tax service names an older document of ours as its latest, or none at all: it
-            // answers late.
-            SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT
-            | "TIP_GUARD_DEFERRED_ANSWER_BEHIND"
-            | "TIP_GUARD_DEFERRED_EMPTY_ANSWER"
-            // Its check has one document's id and another's content.
-            | tax_answer_rows::DISAGREEMENT_EVENT => C::TaxService,
-            // The tax service holds a document of ours that waits for a person's recheck, or that a
-            // person ruled "not accepted": a person goes on from here.
-            "TIP_GUARD_DEFERRED_UNDECIDED_DOCUMENT"
-            | tax_answer_rows::RULED_OUT_DOCUMENT_EVENT => C::OperatorAction,
-            // Asked about a document it had just taken, the tax service held none.
-            "INLINE_CONFIRM_EMPTY_ANSWER" => C::TaxService,
-            // It refused the question about its latest check.
-            tax_answer_rows::QUESTION_REFUSED_EVENT => C::TaxService,
-            "SUPERVISOR_ENVIRONMENT_MISMATCH"
-            | "HOT_ADD_ENVIRONMENT_MISMATCH"
-            | "REGISTRY_RELOAD_REGISTER_NEEDS_RESTART"
-            | "REGISTRY_RELOAD_DEFERRED_SHIFT_OPEN"
-            | "REGISTRY_RELOAD_KEPT_OLD_BINDING"
-            | "INGRESS_LISTENER_FN_NOT_PROVISIONED"
-            | "REGISTER_HAS_NO_LISTENER"
-            // A page-made listener's port is taken by another program, or clashes with the file.
-            | crate::runtime::page_listeners::NOT_SERVING_EVENT
-            | "CONFIG_KEY_DEPRECATED_IGNORED"
-            | "NODE_STATE_BOOT_STOP_MODE_PRESERVED"
-            | "NODE_STATE_BOOT_BLOCKED_PRESERVED"
-            | "OFFLINE_DRAIN_FN_STOP_MODE"
-            | "ADMIN_UI_LOGIN_FAILED"
-            | "ADMIN_OPERATOR_REGISTRATION_FAILED"
-            | "SHIFT_SENIOR_CLOSE_REFUSED"
-            | "SHIFT_RELEASE_REFUSED"
-            | "SHIFT_FORCE_SEAM_REFUSED"
-            | "OPERATOR_ORPHAN_FN"
-            // The gateway used up its attempts at a request of its own
-            // (`services::write_path::internal_attempts`): a person goes on from here.
-            | "AUTO_Z_ATTEMPTS_EXHAUSTED"
-            | "OFFLINE_BEGIN_ATTEMPTS_EXHAUSTED"
-            // The excise warnings of a receipt that was issued (`runtime::ingress::convert::
-            // ExciseWarningKind`): the operator checks the goods' code, group or stamps.
-            | "INGRESS_EXCISE_WARNING_SPIRITS_NO_STAMP"
-            | "INGRESS_EXCISE_WARNING_ORDINARY_GROUP"
-            | "INGRESS_EXCISE_WARNING_ORDINARY_CODE" => C::OperatorAction,
-            // The audit rows of the excise refusals (`runtime::ingress::handler`, code = the
-            // refusal's code): the shop's catalogue or the register's settings need attention.
-            "INGRESS_EXCISE_REFUSED" | "INGRESS_EXCISE_STAMP_REFUSED" => C::OperatorAction,
-            // A normal release found no moment with every shift closed for days and installs
-            // between documents from then on (code = its version, `V<major>_<minor>_<patch>`):
-            // the shifts of this shop are never all closed — worth knowing, not a defect.
-            KIND_RELEASE_WAITED_FOR_CLOSED_SHIFT => C::OperatorAction,
-            // The backup folder is on the disk of the live database (the default folder is):
-            // advice about the installation, not a defect.
-            "BACKUP_ON_SAME_DEVICE" => C::OperatorAction,
-            _ => C::OurDefect,
-        },
+        // A kind that is not journaled has no class; only a row an older version stored is ever
+        // asked about, and it keeps the class stored with it.
+        Source::Audit => decisions::audit(kind, code)
+            .and_then(Decision::class)
+            .unwrap_or(C::OurDefect),
         Source::Dps => match (kind, code) {
             ("STAGE_SEND_TRANSIENT_RETRY", "RETRYABLE_TRANSPORT") => C::Environment,
             ("STAGE_SEND_TRANSIENT_RETRY", _) => C::TaxService,
@@ -383,54 +323,9 @@ pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
             // Every other refusal of a document we built: ours until shown otherwise.
             _ => C::OurDefect,
         },
-        Source::Refusal => match code {
-            "NO_OPEN_SHIFT"
-            | "SHIFT_ALREADY_OPEN"
-            | "SHIFT_NOT_OPEN"
-            | "SHIFT_CLOSING"
-            | "SHIFT_REQUIRES_MANUAL_RECONCILIATION"
-            | "SHIFT_IN_ERROR"
-            | "FN_NOT_PROVISIONED"
-            | "CASHIER_NOT_FOUND"
-            | "UNKNOWN_CASHIER"
-            | "CASHIER_NOT_SENIOR"
-            | "OFFLINE_DISABLED"
-            | "OFFLINE_LIMIT_REACHED"
-            | "OFFLINE_CODES_EXHAUSTED"
-            | "NODE_BLOCKED"
-            | "NODE_STOP_MODE"
-            | "STOP_MODE" => C::OperatorAction,
-            // The excise refusals (`runtime::ingress::convert`): the shop's catalogue or the
-            // register's settings need attention.
-            "EXCISE_SALE_NOT_ALLOWED"
-            | "EXCISE_UKTZED_REQUIRED"
-            | "EXCISE_STAMP_INVALID"
-            | "EXCISE_STAMP_REPEATED"
-            | "EXCISE_STAMP_COUNT_MISMATCH" => C::OperatorAction,
-            "FISCAL_REJECTED" => C::TaxService,
-            "READ_ONLY_COMMAND"
-            | "UNSUPPORTED_COMMAND"
-            | "UNSUPPORTED_COMMAND_TYPE"
-            | "FN_MISMATCH"
-            | "SCHEMA_VERSION_MISMATCH"
-            | "IDEMPOTENCY_CONFLICT"
-            | "RAW_FRAMES_UNSUPPORTED"
-            | "EMPTY_GOODS"
-            | "SECONDARY_TAX_REQUIRES_DUAL_MODE"
-            | "MISSING_ITEM_CODE"
-            | "ZERO_QUANTITY_LINE"
-            | "VALUE_OVERFLOW"
-            | "MISSING_PAYMENT_METHOD"
-            | "PAYMENT_FORM_INDEX_INVALID"
-            | "INACTIVE_PAYMENT_METHOD"
-            | "PAYMENT_SLOT_KIND_MISMATCH"
-            | "ACQUIRER_SLIP_ON_CASH"
-            | "ACQUIRER_SLIP_FORM_MISMATCH"
-            | "RETURN_CHECK_NUMBER_NOT_SUPPORTED"
-            | "TAX_GROUP_NOT_ALLOWED"
-            | "RETURN_CHECK_NUMBER_INVALID" => C::KnownDifference,
-            _ => C::OurDefect,
-        },
+        Source::Refusal => decisions::refusal(code)
+            .and_then(Decision::class)
+            .unwrap_or(C::OurDefect),
         Source::Watchdog => match (kind, code) {
             (KIND_NODE_MODE_STUCK, "STOP_MODE" | "BLOCKED") => C::OperatorAction,
             (KIND_NODE_MODE_STUCK, "CRYPTO_DEGRADED") => C::Environment,
@@ -584,37 +479,17 @@ pub fn explain(source: Source, kind: &str, code: &str) -> String {
         (Source::Process, KIND_FAILED_STOP) => Some(
             "Шлюз зупинився через збій однієї з власних фонових задач — повідомте розробника.",
         ),
-        (Source::Audit, "PC_CLOCK_SKEWED") => Some(
-            "Годинник комп'ютера розходиться з годинником податкової. Налаштуйте синхронізацію \
-             часу Windows.",
-        ),
-        (Source::Audit, "SUPERVISOR_LOOP_DIED") => {
-            Some("Фонова задача шлюзу аварійно завершилась — повідомте розробника.")
-        }
-        (Source::Audit, "OPERATOR_KEY_LOAD_FAILED") => Some(
-            "Ключ касира не вдалося відкрити (файл, пароль або строк дії ключа).",
-        ),
-        (Source::Audit, "RETURN_ONLINE_PROBE_FAILED" | "SUPERVISOR_DPS_UNREACHABLE_AT_BOOT") => {
-            Some("Податкова недоступна з цього комп'ютера (мережа).")
-        }
-        (Source::Audit, "ADMIN_UI_LOGIN_FAILED") => {
-            Some("Невдала спроба входу в адмінку (неправильний PIN).")
-        }
-        (Source::Audit, KIND_RELEASE_WAITED_FOR_CLOSED_SHIFT) => Some(
-            "Звичайне оновлення програми кілька днів не знаходило моменту, коли всі зміни \
-             закриті (поріг — [updates] escalate_after_days), і тепер встановлюється між \
-             документами, як термінове. Версію вказано в коді (V0_2_5 — 0.2.5).",
-        ),
-        (Source::Audit, "BACKUP_ON_SAME_DEVICE") => Some(
-            "Копії бази даних лежать на тому самому диску, що й сама база: відмова одного диска \
-             знищить і базу, і копії. Вкажіть для копій теку на іншому диску (налаштування \
-             [backup] dir).",
-        ),
+        (Source::Audit, _) => decisions::sentence(kind, code),
         _ => None,
     };
-    let _ = code;
     match specific {
         Some(text) => text.to_string(),
+        // Stored by an older version, before it was decided to be no problem.
+        None if source == Source::Audit
+            && decisions::audit(kind, code) == Some(Decision::NotAProblem) =>
+        {
+            format!("Подія журналу «{kind}»: це не проблема, нічого робити не треба.")
+        }
         None => {
             let class = classify(source, kind, code);
             match class {

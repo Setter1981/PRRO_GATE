@@ -14,6 +14,7 @@ use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
+use super::decisions::{self, Decision};
 use super::store::{self, ts, Occurrence};
 use super::{
     safe_code, safe_kind, tally, ProblemClass, Source, KIND_DOC_STUCK, KIND_FAILED_STOP,
@@ -342,7 +343,8 @@ impl Journal {
 
     /// New WARNING / ERROR / CRITICAL audit rows — the send stage's (`STAGE_SEND_*`) among them,
     /// read as the tax service's answers. Its two INFO rows, the intent marker written before
-    /// every send and the accepted answer, are never problems.
+    /// every send and the accepted answer, are never problems; neither is a kind decided to be
+    /// none ([`Decision::NotAProblem`]).
     async fn read_audit(&mut self, found: &mut Vec<Occurrence>) -> anyhow::Result<()> {
         let registers = self.known_registers().await?;
         let mut position: i64 = store::meta_get(&self.pool, META_AUDIT_POSITION)
@@ -409,6 +411,9 @@ impl Journal {
                 let Some(kind) = safe_kind(event_type) else {
                     continue;
                 };
+                if decisions::audit(kind, "") == Some(Decision::NotAProblem) {
+                    continue;
+                }
                 let document_id = if entity_type == "fiscal_document" {
                     parse_document_id(entity_id)
                 } else {
