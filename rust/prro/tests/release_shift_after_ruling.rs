@@ -1235,10 +1235,10 @@ async fn p10_a_session_the_tax_service_knows_is_not_aborted() {
 // ═══════════════════ the seam's single caller ═══════════════════
 
 /// The seam out of manual reconciliation is reached from TWO places only: the release core
-/// (`shift_release.rs`, which the write path's Z pre-step in `inline.rs` calls) and the boot
-/// recovery of a shift whose online Z / close the tax service definitively refused
-/// (`boot_phase.rs`, operator decision 2026-12-13) — both through the projection pair in
-/// `transition.rs`. The whitelist keeps no edge out.
+/// (`shift_release.rs`, which the write path's Z pre-step in `inline.rs` calls) and the undo of
+/// an online Z / close the tax service definitively refused
+/// (`transition::undo_refused_shift_document`, operator decision 2026-12-13) — both through the
+/// projection pair in `transition.rs`. The whitelist keeps no edge out.
 #[test]
 fn the_release_seam_has_a_single_caller() {
     use std::process::Command;
@@ -1250,11 +1250,7 @@ fn the_release_seam_has_a_single_caller() {
         ),
         (
             "release_shift_from_manual_reconciliation",
-            &[
-                "shift/transition.rs",
-                "reconciliation/shift_release.rs",
-                "reconciliation/boot_phase.rs",
-            ],
+            &["shift/transition.rs", "reconciliation/shift_release.rs"],
         ),
         (
             "release_after_ruling",
