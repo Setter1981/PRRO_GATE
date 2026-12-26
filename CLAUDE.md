@@ -265,6 +265,14 @@ a new place that decides one of these calls the function, it does not restate th
 - The outcome of a send — never left, definitely refused (`DpsReject::of_code`), no answer — is
   classified the same for a document and for a code request: a code request that never left
   (`OFFLINE_CODES_REQUEST_NOT_SENT`) or was refused is not ambiguous; `-3` is.
+- A shift's opening / closing document that the tax service refused and never numbered is undone
+  by one function, `transition::undo_refused_shift_document`, in the write path and at the start
+  (before the start's orphan branch, in any node mode, the mode left alone); an older undecided
+  document does not stop it; a document of an offline session is not this case — its refusal is
+  the drain's.
+- Would the shift guard admit a document of this type over a shift in this state:
+  `stage_acquire::shift_guard_admits` — the guard, the offline session's BEGIN and the close
+  reserve; a repeated SHIFT_OPEN over an open shift issues no BEGIN and spends no code.
 
 **An answer that is behind** (bd `PRRO_GATE-l78f`): when `lastChk` names one of this register's
 own taken documents BELOW the one asked about (`Reading::OwnBehind`), or names no document at all
