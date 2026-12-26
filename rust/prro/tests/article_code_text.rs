@@ -212,6 +212,7 @@ async fn a_text_that_cannot_be_a_code_is_refused() {
 struct Outcome {
     status: u16,
     /// The error's code, or `-`.
+    #[allow(dead_code)] // told in the failure's text
     code: String,
     message: String,
     /// `(state, lnd)` of every document the sale minted.
