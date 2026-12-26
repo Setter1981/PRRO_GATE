@@ -805,6 +805,63 @@ async fn a_granted_code_request_that_is_not_our_tip_neither_lifts_the_block_nor_
     assert_settles_nothing(&app, answer, REASON_ANSWER_BEHIND).await;
 }
 
+/// The tax service names a document of ours below a later seed witness. One we know it took: the
+/// answer is behind, the block is neither lifted nor confirmed. One we hold undelivered — never
+/// sent, or its send's answer lost: the tax service holds more than our ledger knows, the block is
+/// kept.
+#[tokio::test]
+async fn an_undelivered_document_of_ours_keeps_the_block_and_a_taken_one_settles_nothing() {
+    use prro::services::reconciliation::tip_block::REASON_ANSWER_BEHIND;
+    const UNDELIVERED: &[u8] = b"<RQ V=\"1\">UNDELIVERED</RQ>";
+    for state in ["OFFLINE_LOCAL_ACK", "SENDING"] {
+        let (_dir, app) = boot_app().await;
+        seed_online_register(app.db()).await;
+        sell(&app, 1, Ok(ack("SFN-1", vec![]))).await;
+        sell(&app, 2, Ok(ack("SFN-2", vec![]))).await;
+        let hash: [u8; 32] = Sha256::digest(UNDELIVERED).into();
+        sqlx::query(
+            "INSERT INTO fiscal_documents(document_id, request_id, fiscal_number, lnd, doc_type, \
+                state, backend_profile_id, transport_profile_id, fs_mode, business_ts, \
+                payload_json, payload_sha256_canonical, unsigned_xml_sha256, offline_fiscal_no) \
+             VALUES (?1, ?1, ?2, 3, 'SELL', ?3, 'b', 't', 'OFFLINE', '2026-12-08T12:00:00Z', \
+                '{}', ?4, ?4, 1)",
+        )
+        .bind(&[0x33u8; 16][..])
+        .bind(FN)
+        .bind(state)
+        .bind(&hash[..])
+        .execute(app.db())
+        .await
+        .unwrap();
+        sqlx::query("UPDATE node_state SET next_lnd = 4 WHERE fiscal_number = ?")
+            .bind(FN)
+            .execute(app.db())
+            .await
+            .unwrap();
+        seed_code_request_witness(app.db()).await;
+        tip_guard_blocks(&app, foreign_check()).await;
+
+        assert_settles_nothing(&app, Ok(ack("SFN-1", vec![])), REASON_ANSWER_BEHIND).await;
+
+        let stub = TaxServiceStub::new();
+        stub.push_last(Ok(ack("SFN-3", attached_cms(UNDELIVERED))));
+        let outcome = recheck(&app, &stub).await.expect("recheck-tip runs");
+        assert_eq!(
+            outcome,
+            RecheckTipOutcome::Kept {
+                fiscal_number: FN.into(),
+                expected_server_fiscal_no: "SFN-2".into(),
+                dps_last_chk_id: "SFN-3".into(),
+            },
+            "{state}"
+        );
+        assert_eq!(node_mode(app.db()).await, "BLOCKED", "{state}");
+        let kept = audits(app.db(), "ADMIN_TIP_BLOCK_KEPT").await;
+        assert_eq!(kept.len(), 1, "{state}: {kept:?}");
+        assert_eq!(kept[0].1["answer"], "own_later", "{state}: {kept:?}");
+    }
+}
+
 /// A check that cannot be opened, under an id we do not know: the tax service was not understood.
 #[tokio::test]
 async fn an_unopenable_check_under_an_unknown_id_neither_lifts_the_block_nor_confirms_it() {

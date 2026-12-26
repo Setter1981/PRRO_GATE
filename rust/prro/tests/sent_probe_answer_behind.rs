@@ -306,8 +306,13 @@ async fn a_check_that_is_not_ours_still_goes_to_manual_reconciliation() {
 /// `probed` still rests `SENT` in a working register, told `answer` (the reading's name) about it:
 /// one Info row that says so, the row the sign of the fifteen minutes is read from.
 async fn waits(pool: &SqlitePool, answer: &str, row: &str) -> serde_json::Value {
-    assert_eq!(doc_state(pool, "probed").await, "SENT", "{row}");
     assert_eq!(node_mode(pool).await, "ONLINE", "{row}");
+    rests_sent(pool, answer, row).await
+}
+
+/// [`waits`], whatever became of the register.
+async fn rests_sent(pool: &SqlitePool, answer: &str, row: &str) -> serde_json::Value {
+    assert_eq!(doc_state(pool, "probed").await, "SENT", "{row}");
     assert!(audit_rows(pool, MISMATCH).await.is_empty(), "{row}");
     let rows = audit_rows(pool, BEHIND).await;
     assert_eq!(rows.len(), 1, "{row}: {rows:?}");
@@ -328,10 +333,14 @@ async fn our_older_document_that_is_not_a_taken_one_is_no_proof() {
             let (older, _) = number_and_lnd(pool, "older").await;
             put_by_hand(pool, "older", state, false).await;
             g.tax.show_as_latest(&older);
-            // At a start the tip guard asks too: a document that waits for a person defers it.
+            // At a start the tip guard asks too: a document that waits for a person defers it, one
+            // our ledger does not count as taken blocks the register.
             let g = asked_by(g, asker).await;
             let row = format!("{state}, {asker:?}");
-            waits(g.app.db(), "predecessor", &row).await;
+            rests_sent(g.app.db(), "predecessor", &row).await;
+            let blocks = state == "REJECTED" && asker == Asker::Start;
+            let mode = if blocks { "BLOCKED" } else { "ONLINE" };
+            assert_eq!(node_mode(g.app.db()).await, mode, "{row}");
         }
     }
 }
@@ -521,6 +530,52 @@ async fn an_unopenable_check_and_a_refused_question_settle_nothing() {
         tick_online(&g).await;
         assert_eq!(doc_state(pool, "probed").await, "ACK", "{how:?}");
     }
+}
+
+/// The document named as the latest check without the check itself (only a double answers so): there
+/// is no receipt to keep and nothing speaks against the document. It waits, a Warning row says so,
+/// and the next pass confirms it. (It went to manual reconciliation.)
+#[tokio::test]
+async fn the_document_named_without_its_check_waits_for_the_next_pass() {
+    use common::scripted_dps::ScriptedDps;
+    use prro::transports::dps::error::DpsError;
+    let g = a_sent_document("SELL").await;
+    let pool = g.app.db();
+    let (own, _) = number_and_lnd(pool, "probed").await;
+    let mark = audit_mark(pool).await;
+    let tax = ScriptedDps::new(Arc::default(), Arc::default());
+    tax.push_last(Err(DpsError::ServerFiscalIdMismatch {
+        expected_id: "ANOTHER".into(),
+        actual_id: own,
+    }));
+    let ctx = signing_ctx_for(CASHIER_A);
+    let sign = fn_sign();
+    let view = RuntimeView {
+        dps: &tax,
+        signing_ctx: &ctx,
+        fn_sign: &sign,
+    };
+    let summary = g.app.converge_online_for_fn(FN, &view).await.unwrap();
+    assert_eq!(summary.sent_not_converged, 1, "{summary:?}");
+    assert_eq!(summary.errors, 0, "{summary:?}");
+    assert_eq!(doc_state(pool, "probed").await, "SENT");
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(
+        audit_since(pool, mark).await,
+        vec![(
+            "BOOT_SENT_PROBE_DEFERRED".to_string(),
+            "WARNING".to_string()
+        )]
+    );
+    let rows = audit_rows(pool, "BOOT_SENT_PROBE_DEFERRED").await;
+    assert_eq!(
+        rows[0].1["failure_label"], "LAST_CHK_WITHOUT_THE_CHECK",
+        "{rows:?}"
+    );
+
+    tick_online(&g).await;
+    assert_eq!(doc_state(pool, "probed").await, "ACK");
+    prro::db::invariant_scan::assert_clean(pool).await;
 }
 
 /// The check's id and its content name different things: the content is believed, and a Warning row

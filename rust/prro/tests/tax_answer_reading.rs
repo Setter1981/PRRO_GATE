@@ -513,6 +513,49 @@ async fn the_tip_against_an_undelivered_offline_document() {
     .await;
 }
 
+/// The same document BELOW a later seed witness, and below a later taken one: still not behind the
+/// tip — we do not know that the tax service took it. About a document or a code request above it,
+/// it is an older document of ours, as any other. A taken one is behind them all.
+#[tokio::test]
+async fn an_undelivered_document_below_what_moved_the_chain_since() {
+    for (state, number, about_the_tip) in [
+        ("OFFLINE_LOCAL_ACK", None, later(8, false)),
+        ("SENDING", None, later(8, false)),
+        ("ERROR_RETRYABLE", None, later(8, false)),
+        ("SENT", Some("N8"), behind(8)),
+        ("ACK", Some("N8"), behind(8)),
+    ] {
+        let l = Ledger::with_history().await;
+        let mut below = Doc::new(8, state, "o8", Some("d7")).offline();
+        below.number = number;
+        l.doc(below).await;
+        l.doc(Doc::new(9, "OFFLINE_LOCAL_ACK", "o9", Some("o8")).offline())
+            .await;
+        l.witness(10, "W", SOURCE_T112_CONFIRMED_LATE).await;
+        let shown = check("N8", "o8");
+        // Behind only where it is not the newest submitted one itself.
+        let tip = match number {
+            Some(_) => Reading::This,
+            None => about_the_tip,
+        };
+        assert_eq!(l.read(&Subject::Tip, &shown).await, tip, "{state}");
+        l.doc(Doc::new(10, "SENT", "d10", Some("W")).number("N10"))
+            .await;
+        for (subject, expected) in [
+            (Subject::Tip, about_the_tip),
+            (document(10, Some("N10"), "d10", Some("W")), behind(8)),
+            (request("Q", Some("W")), behind(8)),
+            (document(7, Some("N7"), "d7", Some("d6")), later(8, false)),
+        ] {
+            assert_eq!(
+                l.read(&subject, &shown).await,
+                expected,
+                "{state}, {subject:?}"
+            );
+        }
+    }
+}
+
 /// The register that issued nothing: whatever comes back is above it.
 #[tokio::test]
 async fn the_tip_of_an_empty_ledger() {
