@@ -13,24 +13,21 @@
 //! inbox row) — NEVER inside a write transaction (invariant #1), NEVER a
 //! write-path stage.
 //!
-//! Matrix (operator-locked acceptance):
-//!   - fd in manual reconciliation, ANY inbox status — its standing answers
-//!     (`fiscal_documents::is_ruled_out`): UNDECIDED → `202
-//!     AWAITS_OPERATOR_RULING`, or, issued offline, `Completed` with the answer
-//!     given at `OFFLINE_LOCAL_ACK`; ruled out → `Failed`.
-//!   - inbox `REJECTED`/`ERROR` + no fd / fd terminally failed → `Failed` (typed
-//!     error); + any other fd → the document answers, as for `NEW`/`PROCESSING`.
-//!   - inbox `DONE` → MUST find a terminal-accepted fiscal doc; missing or
-//!     non-accepted (drift) → `Failed` (do NOT trust the inbox alone).
-//!     Exception: an OFFLINE-origin doc in a drain state (SENDING/SENT/KVT1/
-//!     KVT2/ERROR_RETRYABLE) — its row was reaped to DONE at
+//! Matrix (operator-locked acceptance): the document answers, by the ONE table [`told`], for ANY
+//! inbox status —
+//!   - accepted (`ACK`/`OFFLINE_LOCAL_ACK`, a client-terminal ACCEPTED state) → `Completed`;
+//!   - in manual reconciliation, UNDECIDED → `202 AWAITS_OPERATOR_RULING`, or, issued offline,
+//!     `Completed` with the answer given at `OFFLINE_LOCAL_ACK`;
+//!   - ruled out, cancelled, refused, aborted → `Failed`;
+//!   - in flight → `InProgress` (deterministic retry; NEVER a fake success).
+//!
+//! The row adds what the document cannot say:
+//!   - no fd: `REJECTED`/`ERROR` → `Failed`; `DONE` → `Failed` (drift: do NOT trust the inbox
+//!     alone); `NEW`/`PROCESSING` → `InProgress`;
+//!   - `REJECTED`/`ERROR` + fd refused or aborted → the row's refusal, as with no fd;
+//!   - `DONE` + fd in flight → `Failed` (drift). Exception: an OFFLINE-origin doc in a drain state
+//!     (SENDING/SENT/KVT1/KVT2/ERROR_RETRYABLE) — its row was reaped to DONE at
 //!     `OFFLINE_LOCAL_ACK` — answers that `OFFLINE_LOCAL_ACK` completion.
-//!   - inbox `NEW`/`PROCESSING` + fd accepted (`ACK`/`OFFLINE_LOCAL_ACK`) →
-//!     `Completed` (incl. offline: `OFFLINE_LOCAL_ACK` is a client-terminal
-//!     ACCEPTED state, NOT a failure).
-//!   - inbox `NEW`/`PROCESSING` + fd terminally failed → `Failed`.
-//!   - inbox `NEW`/`PROCESSING` + no fd / fd still in-flight → `InProgress`
-//!     (deterministic retry; NEVER a fake success).
 
 use super::dto::{
     receipt_identity, request_id_to_string, CanonicalErrorResponse, CanonicalResponse,
@@ -59,12 +56,97 @@ pub enum ReplayResolution {
     Failed(CanonicalErrorResponse),
 }
 
-/// D-R3 SSOT — the doc-state → replay-verdict classifiers.  `pub(crate)` so the
-/// RS-3 inbox-reaper (`services::reconciliation::inbox_reaper`) terminalises a
-/// stuck row against the EXACT SAME truth `resolve_replay` answers with; the two
-/// cannot diverge by construction (a single shared fn).
+/// What the cash program is told about a document ([`told`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Told {
+    /// Issued: `200` with its receipt.
+    Issued,
+    /// Issued offline, and its delivery waits for a person: `200`, the answer it got at
+    /// `OFFLINE_LOCAL_ACK` — the customer holds the receipt.
+    IssuedOffline,
+    /// On its way: `202 IN_PROGRESS`.
+    InProgress,
+    /// Waits for a person: `202 AWAITS_OPERATOR_RULING`.
+    AwaitsRuling,
+    /// Failed: `422`, [`Failure::code`].
+    Failed(Failure),
+}
+
+/// How a document failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Failure {
+    /// The tax service refused it.
+    Rejected,
+    /// Ended before it was issued, by the gateway itself.  (One served again offline is told as its
+    /// re-issue: `fiscal_documents::terminal_outcome_by_request_id`'s redirect.)
+    Aborted,
+    /// Cancelled behind a document a person ruled out.
+    Cancelled,
+    /// A person ruled it "not accepted".
+    RuledOut,
+}
+
+impl Failure {
+    /// The code of the refusal, as the published contract names it.
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Aborted => codes::DOC_ABORTED,
+            Self::Rejected | Self::Cancelled | Self::RuledOut => "FISCAL_REJECTED",
+        }
+    }
+
+    pub(crate) fn text(self) -> String {
+        let what = match self {
+            Self::Rejected => DocState::Rejected.as_str(),
+            Self::Aborted => DocState::Aborted.as_str(),
+            Self::Cancelled => DocState::Cancelled.as_str(),
+            Self::RuledOut => "ruled not accepted",
+        };
+        format!("fiscal document terminally failed: {what}")
+    }
+}
+
+/// THE table: what the cash program is told about a document, by its state and by what the ledger
+/// knows of it — `superseded`, the mark of a person's "not accepted" ruling, and `issued_offline`.
+/// Asked by every answer: the first one (`write_path::inline::terminal_to_outcome`, then
+/// `handler`), the repeat's and `GET /v1/request`'s ([`resolve_replay`]); and by the inbox reaper,
+/// through [`is_accepted`] / [`is_terminally_failed`], so it closes a request as it is answered.
+///
+/// Exhaustive over `DocState` (no `_`): a new state forces a decision here.
+pub(crate) fn told(state: DocState, superseded: bool, issued_offline: bool) -> Told {
+    match state {
+        DocState::Ack | DocState::OfflineLocalAck => Told::Issued,
+        DocState::Prepared
+        | DocState::Signed
+        | DocState::Encrypted
+        | DocState::Sending
+        | DocState::Sent
+        | DocState::Kvt1
+        | DocState::Kvt2
+        | DocState::ErrorRetryable => Told::InProgress,
+        DocState::RequiresManualReconciliation => {
+            if fiscal_documents::is_ruled_out(state.as_str(), superseded) {
+                Told::Failed(Failure::RuledOut)
+            } else if issued_offline {
+                Told::IssuedOffline
+            } else {
+                Told::AwaitsRuling
+            }
+        }
+        DocState::Rejected => Told::Failed(Failure::Rejected),
+        DocState::Cancelled => Told::Failed(Failure::Cancelled),
+        DocState::Aborted => Told::Failed(Failure::Aborted),
+    }
+}
+
+/// [`told`] of a document as read from the ledger.
+pub(crate) fn told_of(o: &TerminalOutcome) -> Told {
+    told(o.state, o.chain_superseded, o.issued_offline)
+}
+
+/// The document is issued and answered as such ([`told`]).
 pub(crate) fn is_accepted(state: DocState) -> bool {
-    matches!(state, DocState::Ack | DocState::OfflineLocalAck)
+    told(state, false, false) == Told::Issued
 }
 
 /// The states an offline-issued doc passes through in the drain AFTER
@@ -94,18 +176,11 @@ async fn is_offline_origin(pool: &SqlitePool, request_id: &[u8; 16]) -> sqlx::Re
     Ok(hit.is_some())
 }
 
-/// D-R3 SSOT — see [`is_accepted`].  A document in manual reconciliation failed only once a person
-/// ruled it "not accepted" (`fiscal_documents::is_ruled_out`): an UNDECIDED one is neither accepted
-/// nor failed — nobody is told it failed, and its request stays as it is (`awaits_ruling`).
+/// The document failed ([`told`]).  In manual reconciliation it did only once a person ruled it "not
+/// accepted" (`fiscal_documents::is_ruled_out`): an UNDECIDED one is neither accepted nor failed —
+/// nobody is told it failed, and its request stays as it is (`awaits_ruling`).
 pub(crate) fn is_terminally_failed(o: &TerminalOutcome) -> bool {
-    matches!(
-        o.state,
-        DocState::Rejected
-            | DocState::Cancelled
-            // Aborted is a non-issued terminal (refused before issuance) — a
-            // replay of an aborted request is a terminal FAILURE, never 202.
-            | DocState::Aborted
-    ) || o.is_ruled_out()
+    matches!(told_of(o), Told::Failed(_))
 }
 
 /// What the cashier is told about an undecided document.
@@ -130,20 +205,6 @@ pub(super) fn awaits_ruling(
             AWAITS_RULING_TEXT.to_string(),
         )
     }
-}
-
-/// The document failed ([`is_terminally_failed`]).
-fn fiscal_rejected(request_id: &str, o: &TerminalOutcome) -> CanonicalErrorResponse {
-    let what = if o.is_ruled_out() {
-        "ruled not accepted"
-    } else {
-        o.state.as_str()
-    };
-    error(
-        request_id,
-        "FISCAL_REJECTED",
-        format!("fiscal document terminally failed: {what}"),
-    )
 }
 
 /// A receipt issued offline as it was answered at `OFFLINE_LOCAL_ACK`: its offline number and
@@ -283,69 +344,63 @@ pub async fn resolve_replay(
         _ => false,
     };
 
-    let resolution = match (replayed.status.as_str(), fd) {
-        // A document in manual reconciliation: its standing answers, whatever became of the row
-        // (still open; DONE at `OFFLINE_LOCAL_ACK`; REJECTED by the reaper of an earlier version).
-        // Undecided and issued offline — the customer holds the receipt: the SAME completed answer
-        // it got at `OFFLINE_LOCAL_ACK`, as for one on its way through the drain below.
-        (_, Some(o)) if o.is_undecided() && o.issued_offline => {
-            build_accepted(&rid, &as_issued_offline(o))
-        }
-        (_, Some(o)) if o.is_undecided() => ReplayResolution::InProgress(awaits_ruling(
-            &rid,
-            &o.document_id,
-            o.server_fiscal_no.as_deref(),
-        )),
-        (_, Some(o)) if o.is_ruled_out() => ReplayResolution::Failed(fiscal_rejected(&rid, &o)),
-
-        // Inbox terminally-failed states (acceptance #6) — the row decides only when the ledger
-        // has nothing to say: no document, or one that is terminal and was not issued. A closed
-        // row over any other document (issued, in flight) was closed wrongly: the document answers,
-        // by the open row's arms below.
-        ("REJECTED" | "ERROR", found) if found.as_ref().is_none_or(is_terminally_failed) => {
-            ReplayResolution::Failed(error(
-                &rid,
-                "INBOX_REJECTED",
-                format!("prior submission ended in inbox status {}", replayed.status),
-            ))
-        }
-
-        // DONE must be backed by a terminal-accepted fiscal doc.
-        ("DONE", Some(o)) if is_accepted(o.state) => build_accepted(&rid, &o),
-        // ... or by an offline-issued doc on its way through the drain: the
-        // client gets the SAME completed answer it got at `OFFLINE_LOCAL_ACK`
-        // (its offline number and business time — carried by `..o`; not the
-        // DPS id / KVT1 time the drain may have stamped by now), never a
-        // failure — the receipt WAS issued.
-        ("DONE", Some(o)) if issued_offline_in_drain => build_accepted(&rid, &as_issued_offline(o)),
-        ("DONE", found) => ReplayResolution::Failed(error(
-            &rid,
-            "INBOX_LEDGER_DRIFT",
-            match found {
-                Some(o) => format!(
-                    "inbox DONE but fiscal document is {} (not terminal-accepted)",
-                    o.state.as_str()
-                ),
-                None => "inbox DONE but no fiscal document for this request_id".to_string(),
-            },
-        )),
-
-        // NEW/PROCESSING (or closed over a live document): an accepted ledger doc
-        // means it IS complete (incl. OFFLINE_LOCAL_ACK — a client-terminal
-        // accepted state).
-        (_, Some(o)) if is_accepted(o.state) => build_accepted(&rid, &o),
-
-        // A terminally-failed ledger doc.
-        (_, Some(o)) if is_terminally_failed(&o) => {
-            ReplayResolution::Failed(fiscal_rejected(&rid, &o))
-        }
-
-        // No ledger doc yet, or it is still in-flight → genuinely pending.
-        _ => ReplayResolution::InProgress(error(
+    let in_progress = || {
+        ReplayResolution::InProgress(error(
             &rid,
             "IN_PROGRESS",
             "the submission is still being processed; retry".to_string(),
-        )),
+        ))
+    };
+    // The row's own refusal (acceptance #6): it closed the request, and nothing was issued.
+    let refused_by_the_row = || {
+        ReplayResolution::Failed(error(
+            &rid,
+            "INBOX_REJECTED",
+            format!("prior submission ended in inbox status {}", replayed.status),
+        ))
+    };
+    let drift =
+        |text: String| ReplayResolution::Failed(error(&rid, "INBOX_LEDGER_DRIFT", text));
+    let row = replayed.status.as_str();
+    let resolution = match fd {
+        // No document: the row is all there is.
+        None => match row {
+            "REJECTED" | "ERROR" => refused_by_the_row(),
+            "DONE" => drift("inbox DONE but no fiscal document for this request_id".to_string()),
+            _ => in_progress(),
+        },
+        // The document answers ([`told`]), whatever became of the row — still open; DONE at
+        // `OFFLINE_LOCAL_ACK`; REJECTED wrongly over a live document.
+        Some(o) => match told_of(&o) {
+            Told::Issued => build_accepted(&rid, &o),
+            Told::IssuedOffline => build_accepted(&rid, &as_issued_offline(o)),
+            Told::AwaitsRuling => ReplayResolution::InProgress(awaits_ruling(
+                &rid,
+                &o.document_id,
+                o.server_fiscal_no.as_deref(),
+            )),
+            // A document that ended with its request's own refusal: the row says it, as when no
+            // document was made. (Ruled out or cancelled, it was issued before, and it failed by a
+            // person's decision — not by the refusal the row records.)
+            Told::Failed(Failure::Rejected | Failure::Aborted)
+                if matches!(row, "REJECTED" | "ERROR") =>
+            {
+                refused_by_the_row()
+            }
+            Told::Failed(how) => ReplayResolution::Failed(error(&rid, how.code(), how.text())),
+            // DONE over an offline-issued doc on its way through the drain: the client gets the
+            // SAME completed answer it got at `OFFLINE_LOCAL_ACK` (its offline number and business
+            // time; not the DPS id / KVT1 time the drain may have stamped by now), never a failure
+            // — the receipt WAS issued.
+            Told::InProgress if issued_offline_in_drain => {
+                build_accepted(&rid, &as_issued_offline(o))
+            }
+            Told::InProgress if row == "DONE" => drift(format!(
+                "inbox DONE but fiscal document is {} (not terminal-accepted)",
+                o.state.as_str()
+            )),
+            Told::InProgress => in_progress(),
+        },
     };
     // The change and the cash rounding of a completed receipt: read off the inbox row's
     // converted payload — the SAME bytes the first answer read them from (`handler.rs`), so a

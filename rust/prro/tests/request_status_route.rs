@@ -354,7 +354,11 @@ fn situations() -> Vec<Situation> {
             "doc-aborted",
             "PROCESSING",
             vec![online(DocState::Aborted)],
-            failed("fiscal document terminally failed: ABORTED"),
+            Want::Refused {
+                status: 422,
+                code: "DOC_ABORTED",
+                message: "fiscal document terminally failed: ABORTED",
+            },
         ),
         // The inbox and the ledger disagree.
         s(

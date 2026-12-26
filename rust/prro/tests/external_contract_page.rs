@@ -1052,7 +1052,7 @@ async fn a_repeat_tells_what_became_of_the_receipt() {
             "PROCESSING",
             "ABORTED",
             422,
-            "FISCAL_REJECTED",
+            "DOC_ABORTED",
             Rule::NewKey,
         ),
         (
@@ -1069,7 +1069,7 @@ async fn a_repeat_tells_what_became_of_the_receipt() {
             "AWAITS_OPERATOR_RULING",
             Rule::Person,
         ),
-        ("DONE", "CANCELLED", 500, "INBOX_LEDGER_DRIFT", Rule::Person),
+        ("DONE", "CANCELLED", 422, "FISCAL_REJECTED", Rule::NewKey),
         ("DONE", RMR, 202, "AWAITS_OPERATOR_RULING", Rule::Person),
         // A closed request over a document that was not issued is refused; over one that may be,
         // the document answers.

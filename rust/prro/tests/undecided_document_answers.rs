@@ -867,8 +867,8 @@ async fn an_error_before_the_send_closes_the_request_and_aborts_the_document() {
 
 /// A request closed as refused by an earlier version (or by the reaper before a person ruled
 /// "accepted") over a document the ledger holds: the document answers — accepted with its receipt, or
-/// in flight. Only a document that is terminal and was not issued, or no document, leaves the answer
-/// to the row.
+/// in flight, or cancelled behind a ruled-out one. Only a document that ended without being issued, or
+/// no document, leaves the answer to the row.
 #[tokio::test]
 async fn a_closed_request_over_a_live_document_is_answered_by_the_document() {
     let g = gateway(Seam::Closed).await;
@@ -887,12 +887,140 @@ async fn a_closed_request_over_a_live_document_is_answered_by_the_document() {
         ("KVT2", (202, Some("IN_PROGRESS"))),
         ("REJECTED", (422, Some("INBOX_REJECTED"))),
         ("ABORTED", (422, Some("INBOX_REJECTED"))),
-        ("CANCELLED", (422, Some("INBOX_REJECTED"))),
+        ("CANCELLED", (422, Some("FISCAL_REJECTED"))),
     ] {
         set_document(pool, "taken", "state", &format!("'{state}'")).await;
         let (status, body) = ask(&g, SELL, "taken").await;
         assert_eq!((status, body["error_code"].as_str()), answer, "{state}");
     }
+}
+
+// ─── one table for every answer ──────────────────────────────────────────────
+
+/// Constructed: the production write path, its sale issued and then found as the case says — so that
+/// the FIRST answer is read from the ledger, as after a race over the request.
+struct FoundAs {
+    write_path: std::sync::Arc<dyn WritePathEntry>,
+    pool: SqlitePool,
+    idem: &'static str,
+    state: DocState,
+    offline: bool,
+    ruled_out: bool,
+}
+
+impl FoundAs {
+    async fn put(&self) {
+        let (pool, idem) = (&self.pool, self.idem);
+        set_document(pool, idem, "state", &format!("'{}'", self.state.as_str())).await;
+        if self.offline {
+            set_document(pool, idem, "offline_fiscal_no", &format!("'{idem}'")).await;
+        }
+        if self.ruled_out {
+            rule_out(pool, idem).await;
+        }
+        set_request_status(pool, idem, "PROCESSING").await;
+    }
+}
+
+#[async_trait::async_trait]
+impl WritePathEntry for FoundAs {
+    async fn fiscalize(&self, row: &InboxRow) -> Result<FiscalOutcome, FiscalError> {
+        let issued = self.write_path.fiscalize(row).await.expect("the sale");
+        assert_eq!(issued.document_state, DocState::Ack, "fixture");
+        self.put().await;
+        self.write_path.fiscalize(row).await
+    }
+}
+
+/// What the cash program is told about a document in EVERY state, by every road: the first answer,
+/// the repeat of the request and the question about its key (`ask` compares the two), over a request
+/// still open, closed as done and closed as refused.
+#[tokio::test]
+async fn every_state_of_a_document_is_told_alike_by_every_answer() {
+    type Told = (u16, Option<&'static str>);
+    const ISSUED: Told = (200, None);
+    const ON_ITS_WAY: Told = (202, Some("IN_PROGRESS"));
+    const PERSON: Told = (202, Some(WAITS));
+    const FAILED: Told = (422, Some("FISCAL_REJECTED"));
+    const ABORTED: Told = (422, Some("DOC_ABORTED"));
+    const BY_THE_ROW: Told = (422, Some("INBOX_REJECTED"));
+    const DRIFT: Told = (500, Some("INBOX_LEDGER_DRIFT"));
+    use DocState::*;
+    // (state, issued offline, ruled out) — told over an open request, a DONE one, a refused one.
+    let table: [(&str, DocState, bool, bool, [Told; 3]); 23] = [
+        ("prepared", Prepared, false, false, [ON_ITS_WAY, DRIFT, ON_ITS_WAY]),
+        ("signed", Signed, false, false, [ON_ITS_WAY, DRIFT, ON_ITS_WAY]),
+        ("encrypted", Encrypted, false, false, [ON_ITS_WAY, DRIFT, ON_ITS_WAY]),
+        ("sending", Sending, false, false, [ON_ITS_WAY, DRIFT, ON_ITS_WAY]),
+        ("sent", Sent, false, false, [ON_ITS_WAY, DRIFT, ON_ITS_WAY]),
+        ("kvt1", Kvt1, false, false, [ON_ITS_WAY, DRIFT, ON_ITS_WAY]),
+        ("kvt2", Kvt2, false, false, [ON_ITS_WAY, DRIFT, ON_ITS_WAY]),
+        ("retryable", ErrorRetryable, false, false, [ON_ITS_WAY, DRIFT, ON_ITS_WAY]),
+        // On its way through the drain: its request was closed when it was issued.
+        ("off-sending", Sending, true, false, [ON_ITS_WAY, ISSUED, ON_ITS_WAY]),
+        ("off-sent", Sent, true, false, [ON_ITS_WAY, ISSUED, ON_ITS_WAY]),
+        ("off-kvt1", Kvt1, true, false, [ON_ITS_WAY, ISSUED, ON_ITS_WAY]),
+        ("off-kvt2", Kvt2, true, false, [ON_ITS_WAY, ISSUED, ON_ITS_WAY]),
+        ("off-retryable", ErrorRetryable, true, false, [ON_ITS_WAY, ISSUED, ON_ITS_WAY]),
+        ("ack", Ack, false, false, [ISSUED; 3]),
+        ("off-local-ack", OfflineLocalAck, true, false, [ISSUED; 3]),
+        ("waits", RequiresManualReconciliation, false, false, [PERSON; 3]),
+        ("off-waits", RequiresManualReconciliation, true, false, [ISSUED; 3]),
+        ("ruled", RequiresManualReconciliation, false, true, [FAILED; 3]),
+        ("off-ruled", RequiresManualReconciliation, true, true, [FAILED; 3]),
+        ("cancelled", Cancelled, false, false, [FAILED; 3]),
+        ("off-cancelled", Cancelled, true, false, [FAILED; 3]),
+        ("rejected", Rejected, false, false, [FAILED, FAILED, BY_THE_ROW]),
+        ("aborted", Aborted, false, false, [ABORTED, ABORTED, BY_THE_ROW]),
+    ];
+
+    for state in DocState::ALL {
+        assert!(table.iter().any(|row| row.1 == *state), "{state:?}");
+    }
+
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
+    let mut wrong = Vec::new();
+    for (idem, state, offline, ruled_out, [open, done, refused]) in table {
+        let found = FoundAs {
+            write_path: g.wp.clone(),
+            pool: pool.clone(),
+            idem,
+            state,
+            offline,
+            ruled_out,
+        };
+        let first = ask_through(&g, &found, SELL, idem).await;
+        let mut check = |road: &str, answer: &(u16, Value), want: Told| {
+            let got = (answer.0, answer.1["error_code"].as_str());
+            if got != want {
+                wrong.push(format!("{idem}, {road}: {got:?}, not {want:?}"));
+            }
+        };
+        check("the first answer", &first, open);
+        for (status, want) in [
+            ("NEW", open),
+            ("PROCESSING", open),
+            ("DONE", done),
+            ("REJECTED", refused),
+            ("ERROR", refused),
+        ] {
+            set_request_status(pool, idem, status).await;
+            let again = ask(&g, SELL, idem).await;
+            check(status, &again, want);
+            // The same words too, not only the code — but for a refusal's, which says who refused.
+            if want == open && open.0 < 400 {
+                assert_eq!(again, first, "{idem} over {status}");
+            }
+        }
+        // The register sells on: the next case.
+        set_document(pool, idem, "state", "'ACK'").await;
+        set_document(pool, idem, "chain_superseded_at", "NULL").await;
+        set_document(pool, idem, "offline_fiscal_no", "NULL").await;
+        set_request_status(pool, idem, "DONE").await;
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 // ─── the reaper beside a live worker ─────────────────────────────────────────
@@ -952,7 +1080,6 @@ async fn the_reaper_writes_nothing_over_a_document_that_moved_under_it() {
 /// cancel the rest". The third, cancelled behind it, is told as failed exactly as the second is — by
 /// the repeat of its request and by the question about its key (`ask` compares the two).
 #[tokio::test]
-#[ignore = "dupmap C1: a cancelled offline receipt over its DONE request is answered 500 INBOX_LEDGER_DRIFT, not a refusal"]
 async fn a_receipt_cancelled_behind_a_ruled_out_one_is_told_as_failed() {
     let g = gateway(Seam::Closed).await;
     let pool = g.app.db();
