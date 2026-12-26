@@ -7,8 +7,8 @@
 //! `check-before-deregistration` and four rulings of `resolve-operator-pending` (the fourth, "not
 //! accepted — deliver the rest", in blocks of its own: [`rest_block`]), at any point of a case,
 //! always through the service's ONE action runner ([`gateway::Lane::press`]). Not generated:
-//! `request-offline-codes`, and the `mac-reseed` ruling — pressed only as the remedy of
-//! [`Cause::ChainRefused`]. Most presses are "sensible"
+//! `request-offline-codes`, and the `mac-reseed` ruling (it was CODES-2's remedy; that one is
+//! fixed, and no other cause of this lane needs it). Most presses are "sensible"
 //! ([`Case::sensible`]: the buttons whose precondition the lane sees met), a smaller share out of
 //! place, a small share ([`UNTRUTHFUL_WEIGHT`]) rulings that say the opposite of the truth. A
 //! ruling is truthful when it says what the simulated server holds: `accepted` with the server's
@@ -76,15 +76,11 @@ pub enum Ruling {
     /// "Not accepted — deliver the rest": the documents behind the held one are kept, re-chained
     /// at the next drain and delivered.
     DeliverRest,
-    /// The new chain seed, over an online document refused for the chain: only as a remedy
-    /// ([`Cause::ChainRefused`]), never drawn.
-    MacReseed,
 }
 
 impl Ruling {
     fn resolution(self) -> &'static str {
         match self {
-            Ruling::MacReseed => "mac-reseed",
             Ruling::DeliverRest => "not-accepted-offline-deliver-rest",
             Ruling::Accepted => "accepted",
             Ruling::NotAccepted => "not-accepted",
@@ -98,7 +94,6 @@ impl Ruling {
             Ruling::NotAccepted => "ruling not-accepted",
             Ruling::NotAcceptedOffline => "ruling not-accepted-offline",
             Ruling::DeliverRest => "ruling deliver-the-rest",
-            Ruling::MacReseed => "ruling mac-reseed",
         }
     }
 }
@@ -133,9 +128,6 @@ pub enum Press {
     /// A ruling out of place: over a hold the server does not have, the button of the OTHER
     /// origin; else the ruling on a reservation already resolved (or none).
     RuleOutOfPlace(Ruling),
-    /// The `mac-reseed` ruling over the document held now, with the seed the tax service's latest
-    /// check gives (never drawn: a remedy only).
-    MacReseed,
     /// Not a button and never generated: the Z a SENIOR cashier sends from the POS, the way out
     /// the product names for a shift whose own Z a ruling cancelled (admin-runbook §3.3).
     SeniorCashiersZ,
@@ -552,8 +544,6 @@ pub enum Cause {
     ShiftDocumentHeld,
     /// The person sent the register offline and nobody has brought it back.
     SentOffline,
-    /// An online receipt refused for the chain after a kill at a taken codes request (CODES-2).
-    ChainRefused,
     /// An online receipt that never arrived, held behind our own codes request whose answer was
     /// lost (CODES-4).
     HeldBehindOurRequest,
@@ -607,14 +597,6 @@ pub const REMEDIES: &[Remedy] = &[
         press: &[Press::Rule { truthful: true }],
         told: "the maintenance page over a held document: «Прийнято ДПС…» / «Не прийнято ДПС…»; \
                admin-runbook §3.4 (\"accepted\" with the number in the cabinet)",
-    },
-    Remedy {
-        cause: Cause::ChainRefused,
-        name: "remedy: an online receipt refused for the chain (CODES-2)",
-        when: When::Once(G4_WAIT),
-        press: &[Press::MacReseed],
-        told: "admin-runbook §3.5 (\"The refusal is the chain mismatch (`-12`): `mac-reseed`\"); \
-               the maintenance page: \"mac-reseed — only by prro admin resolve-operator-pending\"",
     },
     Remedy {
         cause: Cause::HeldBehindOurRequest,
@@ -683,7 +665,9 @@ pub struct PersonFinding {
 }
 
 /// The findings of this lane (their conditions: [`Case::dead_end`], [`Case::apply`]). The first
-/// two the runbook knows and says of them "none: escalate" (§3.5; bd `PRRO_GATE-1m91`).
+/// two the runbook knows and says of them "none: escalate" (§3.5; bd `PRRO_GATE-1m91`). PERSON-5
+/// and PERSON-6 are fixed ("ruled out" is one mark, online and offline: bd `PRRO_GATE-4j3w`,
+/// `PRRO_GATE-p08e`); a shift in PERSON-5's case ends in PERSON-1.
 pub const PERSON_FINDINGS: &[PersonFinding] = &[
     PersonFinding {
         id: "PERSON-1",
@@ -719,61 +703,6 @@ pub const PERSON_FINDINGS: &[PersonFinding] = &[
                    (in PERSON-1 too)",
         reproduction: "person_4_an_unconfirmed_opening_shuts_the_senior_cashiers_way_out",
     },
-    PersonFinding {
-        id: "PERSON-5",
-        condition: "the current shift is CLOSED (or CLOSING_LOCAL_PENDING_DRAIN) while the tax \
-                    service accepted no Z of it: its last Z was CANCELLED by a truthful \
-                    not-accepted-offline, and an earlier Z of the same shift, given up by a \
-                    ruling before, rests in manual reconciliation",
-        admitted: "as PERSON-1",
-        reproduction: "person_5_a_shift_is_closed_with_no_z_at_the_tax_service",
-    },
-    PersonFinding {
-        id: "PERSON-6",
-        condition: "the current shift is in manual reconciliation, its own Z was CANCELLED by a \
-                    truthful not-accepted-offline, the server holds nothing of that session, and an \
-                    online document of the shift that the person truthfully ruled not-accepted, and \
-                    the server does not hold, rests in manual reconciliation (the ruling writes \
-                    nothing but the state: no chain_superseded_at, no other mark, and \
-                    shift_release::RULED_OUT_SQL asks for an offline number); and every button of \
-                    the table, pressed once, answered the refusal named in REFUSED_IN_PERSON_6. (An \
-                    ordinary Z would not be refused for that receipt: the quiescence check wants a \
-                    server number on it.)",
-        admitted: "as PERSON-1",
-        reproduction: "person_6_an_online_receipt_ruled_out_shuts_the_senior_cashiers_way_out",
-    },
-];
-
-/// What each button of the table answers in PERSON-6 (one of the names); another answer is red.
-const REFUSED_IN_PERSON_6: &[(Press, &[&str])] = &[
-    (Press::RetryDelivery, &["DELIVERY_RETRY_NOT_A_DRAIN_HOLD"]),
-    // Nothing is held: over the last reservation, resolved long ago.
-    (Press::Rule { truthful: true }, &["ACCEPTED_NOT_CONFIRMED"]),
-    (
-        Press::MacReseed,
-        &["reservation is not OUTCOME_OBSERVED / PENDING_APPLY"],
-    ),
-    (
-        Press::DeliverRest { truthful: true },
-        &["DELIVER_REST_OVER_SESSION_BEGIN"],
-    ),
-    (Press::GoOnline, &["expected OFFLINE or GOING_OFFLINE"]),
-    (Press::CheckHeld, &["NOTHING_HELD"]),
-    (Press::ResetStopMode, &["expected STOP_MODE"]),
-    (Press::RecheckTip, &["expected BLOCKED"]),
-    (Press::AdoptRegister, &["ADOPT_NODE_MODE"]),
-    (
-        Press::ResumeDelivery,
-        &[
-            "DELIVERY_RESUME_SHIFTS_DOCUMENT_CANCELLED",
-            // PERSON-3: the ruling was given while the drain was interrupted.
-            "DELIVERY_RESUME_NOT_A_DRAIN_STOP",
-        ],
-    ),
-    (
-        Press::SeniorCashiersZ,
-        &["SHIFT_RELEASE_DOCUMENT_NOT_RULED_OUT"],
-    ),
 ];
 
 fn remedy(cause: Cause) -> Option<&'static Remedy> {
@@ -881,10 +810,6 @@ pub struct Person {
     /// Documents a truthful `not-accepted-offline` gave up: never at the server, never a receipt
     /// again.
     pub given_up: HashSet<String>,
-    /// Online documents a truthful `not-accepted` gave up.
-    ruled_out_online: HashSet<String>,
-    /// PERSON-6: the registers every button of the table was pressed on, each refused by its name.
-    no_way_out: HashSet<usize>,
     /// The `audit_id`s written during the presses: `(after, up to)`.
     windows: Vec<(i64, i64)>,
     /// Presses and faults, by name (see [`PERSON_REACH`] and the module docs).
@@ -971,6 +896,15 @@ pub fn after_every_remedy(ops: &[Op]) -> (Result<(), String>, String) {
                 d.lnd, d.doc_type, d.state, d.server_fiscal_no
             ));
         }
+        let shift: String = sqlx::query_scalar(
+            "SELECT s.state FROM node_state ns JOIN shifts s ON s.shift_id = ns.current_shift_id \
+             WHERE ns.fiscal_number = ?",
+        )
+        .bind(&case.lane.registers[0].fn_id)
+        .fetch_one(case.lane.db())
+        .await
+        .unwrap();
+        case.trace.push(format!("the shift: {shift}"));
         (said, case.trace.join("\nTRACE   "))
     })
 }
@@ -1167,24 +1101,6 @@ impl Case {
                     ),
                 }
             }
-            Press::MacReseed => {
-                let Some(hold) = active_hold(self.lane.db(), &fiscal_number).await else {
-                    return self.ruling_on_nothing(reg, Ruling::MacReseed).await;
-                };
-                let tip = self
-                    .lane
-                    .link
-                    .peer(&fiscal_number)
-                    .tip()
-                    .unwrap_or_default();
-                let mut action =
-                    ruling_of(fiscal_number, &hold, Ruling::MacReseed, String::new(), true);
-                if let ActionRequest::ResolveOperatorPending { mac_seed, .. } = &mut action.request
-                {
-                    *mac_seed = Some(tip.iter().map(|b| format!("{b:02x}")).collect());
-                }
-                action
-            }
             Press::RuleOutOfPlace(ruling) => {
                 let hold = active_hold(self.lane.db(), &fiscal_number).await;
                 match hold {
@@ -1228,7 +1144,7 @@ impl Case {
                 resolution: ruling.resolution().into(),
                 accepted_fiscal_number: (ruling == Ruling::Accepted)
                     .then(|| MADE_UP_NUMBER.to_string()),
-                mac_seed: (ruling == Ruling::MacReseed).then(|| "00".repeat(32)),
+                mac_seed: None,
             },
             ruled: None,
         }
@@ -1323,9 +1239,6 @@ impl Case {
             }
             (h, _) => h.cloned(),
         };
-        if let (Some((Ruling::NotAccepted, true)), Some(h)) = (&action.ruled, &resolved) {
-            self.person.ruled_out_online.insert(h.document_id.clone());
-        }
         if let (Some((ruling, false)), Some(h)) = (&action.ruled, &hold) {
             let stored = resolved.is_some();
             self.person.count(format!(
@@ -1423,139 +1336,12 @@ impl Case {
             .map(|(_, doc_type, accepted)| (doc_type, accepted))
     }
 
-    /// The current shift is being closed, or is `CLOSED`, by a Z that a truthful ruling cancelled:
-    /// an earlier Z of it, given up too, passed for a live one (PERSON-5). Its state.
-    pub(super) async fn closed_without_a_z(&self, reg: usize) -> Option<String> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT lower(hex(z.document_id)), s.state FROM node_state ns \
-             JOIN shifts s ON s.shift_id = ns.current_shift_id \
-             JOIN fiscal_documents z ON z.shift_id = s.shift_id \
-             WHERE ns.fiscal_number = ? AND s.state IN ('CLOSING_LOCAL_PENDING_DRAIN', 'CLOSED') \
-               AND z.doc_type = 'Z_REPORT' AND z.state = 'CANCELLED' \
-               AND EXISTS (SELECT 1 FROM fiscal_documents e \
-                           WHERE e.shift_id = s.shift_id AND e.doc_type = 'Z_REPORT' \
-                             AND e.lnd < z.lnd AND e.server_fiscal_no IS NULL \
-                             AND e.state = 'REQUIRES_MANUAL_RECONCILIATION') \
-               AND NOT EXISTS (SELECT 1 FROM fiscal_documents a \
-                               WHERE a.shift_id = s.shift_id AND a.doc_type = 'Z_REPORT' \
-                                 AND a.server_fiscal_no IS NOT NULL)",
-        )
-        .bind(&self.lane.registers[reg].fn_id)
-        .fetch_all(self.lane.db())
-        .await
-        .unwrap();
-        rows.into_iter()
-            .find(|(id, _)| self.person.given_up.contains(id))
-            .map(|(_, state)| state)
-    }
-
-    /// PERSON-6's condition on register `reg`, but for the buttons (see [`PERSON_FINDINGS`]). What
-    /// the server holds is the server's word; what was ruled, the lane's own record of the presses.
-    async fn shut_by_a_receipt_ruled_out(&self, reg: usize) -> bool {
-        let Some((doc_type, _)) = self.shift_cancelled_by_a_ruling(reg).await else {
-            return false;
-        };
-        if doc_type != "Z_REPORT" || self.unconfirmed_document(reg).await {
-            return false;
-        }
-        let fn_id = &self.lane.registers[reg].fn_id;
-        let held: HashSet<String> = (self.lane.link.peer(fn_id).wire_issues().into_iter())
-            .filter_map(|w| w.document_id)
-            .collect();
-        let of_the_sessions: Vec<(String, String)> = sqlx::query_as(
-            "SELECT lower(hex(z.document_id)), lower(hex(fd.document_id)) FROM node_state ns \
-             JOIN fiscal_documents z ON z.shift_id = ns.current_shift_id \
-              AND z.doc_type = 'Z_REPORT' AND z.state = 'CANCELLED' \
-             JOIN fiscal_documents fd ON fd.offline_session_id = z.offline_session_id \
-             WHERE ns.fiscal_number = ?",
-        )
-        .bind(fn_id)
-        .fetch_all(self.lane.db())
-        .await
-        .unwrap();
-        let nothing_taken = (of_the_sessions.iter())
-            .filter(|(z, _)| self.person.given_up.contains(z))
-            .all(|(_, d)| !held.contains(d));
-        let resting: Vec<String> = sqlx::query_scalar(
-            "SELECT lower(hex(fd.document_id)) FROM node_state ns \
-             JOIN fiscal_documents fd ON fd.shift_id = ns.current_shift_id \
-             WHERE ns.fiscal_number = ? AND fd.offline_fiscal_no IS NULL \
-               AND fd.state = 'REQUIRES_MANUAL_RECONCILIATION'",
-        )
-        .bind(fn_id)
-        .fetch_all(self.lane.db())
-        .await
-        .unwrap();
-        nothing_taken
-            && (resting.iter())
-                .any(|d| self.person.ruled_out_online.contains(d) && !held.contains(d))
-    }
-
-    /// PERSON-6's proof, once per register, in a settle that has had [`G4_WAIT`] rounds: every
-    /// button of the table pressed once, each answering the refusal named for it.
-    pub(super) async fn every_button_refused(&mut self, rounds: usize) {
-        if self.reads.is_some() || rounds < G4_WAIT {
-            return;
-        }
-        for reg in 0..self.lane.registers.len() {
-            if self.person.misled.contains(&reg)
-                || self.person.no_way_out.contains(&reg)
-                || !self.shut_by_a_receipt_ruled_out(reg).await
-            {
-                continue;
-            }
-            self.note(format!("PERSON-6 on r{reg}: every button once"));
-            let gaps_before = self.all_gaps().await;
-            let mut pressed: Vec<Press> = Vec::new();
-            for press in REMEDIES.iter().flat_map(|row| row.press) {
-                if pressed.contains(press) {
-                    continue;
-                }
-                pressed.push(*press);
-                let Some(said) = self.person_presses(reg, *press).await else {
-                    // The process died inside the press: from the start next round.
-                    self.after_step(&gaps_before).await;
-                    return;
-                };
-                let answer = match (press, self.w.reqs.last().map(|r| &r.ans)) {
-                    (Press::SeniorCashiersZ, Some(Ans::Refused(code))) => code.clone(),
-                    (Press::SeniorCashiersZ, other) => format!("{other:?}"),
-                    _ => self.person.last_report.clone(),
-                };
-                let names = REFUSED_IN_PERSON_6
-                    .iter()
-                    .find(|(p, _)| p == press)
-                    .map_or(&[][..], |(_, names)| *names);
-                if said == Said::Done || !names.iter().any(|n| answer.contains(n)) {
-                    self.note_the_last_rows().await;
-                    self.fail(
-                        P9,
-                        format!(
-                            "register {reg}: PERSON-6 is not what it was: {press:?} answered \
-                             {said:?} {answer}, not one of {names:?}"
-                        ),
-                    );
-                }
-            }
-            self.person.no_way_out.insert(reg);
-            self.person
-                .count("PERSON-6: a register left with no way out");
-            self.after_step(&gaps_before).await;
-        }
-    }
-
-    /// Does the register stand in PERSON-1, -2, -4, -5 or -6 (see [`PERSON_FINDINGS`])?
+    /// Does the register stand in PERSON-1, -2 or -4 (see [`PERSON_FINDINGS`])?
     pub(super) async fn dead_end(&self, reg: usize) -> Option<&'static str> {
-        if self.closed_without_a_z(reg).await.as_deref() == Some("CLOSED") {
-            return Some("PERSON-5");
-        }
         match self.shift_cancelled_by_a_ruling(reg).await? {
             (doc_type, _) if doc_type == "SHIFT_OPEN" => Some("PERSON-2"),
             (_, true) => Some("PERSON-1"),
-            (_, false) if self.unconfirmed_document(reg).await => Some("PERSON-4"),
-            (_, false) => (self.person.no_way_out.contains(&reg)
-                && self.shut_by_a_receipt_ruled_out(reg).await)
-                .then_some("PERSON-6"),
+            (_, false) => (self.unconfirmed_document(reg).await).then_some("PERSON-4"),
         }
     }
 
@@ -1647,16 +1433,10 @@ impl Case {
             self.person.sent_offline.remove(&reg);
         }
         let Some(h) = resolved else { return };
-        if matches!(action.ruled, Some((Ruling::MacReseed, _))) {
-            self.the_tip_is_explained(reg);
-        }
         let given_up = matches!(
             action.ruled,
             Some((
-                Ruling::NotAccepted
-                    | Ruling::NotAcceptedOffline
-                    | Ruling::DeliverRest
-                    | Ruling::MacReseed,
+                Ruling::NotAccepted | Ruling::NotAcceptedOffline | Ruling::DeliverRest,
                 _
             ))
         );
@@ -1713,13 +1493,6 @@ impl Case {
             return;
         }
         let gaps = self.gaps(reg).await;
-        if self.tip_unexplained(reg) {
-            if self.freed_by_a_reseed(reg).await {
-                self.early_remedy(reg, Cause::ChainRefused, rounds, &gaps, ruled)
-                    .await;
-            }
-            return;
-        }
         if gaps.g3 {
             self.early_remedy(reg, Cause::AttemptsSpent, rounds, &gaps, ruled)
                 .await;

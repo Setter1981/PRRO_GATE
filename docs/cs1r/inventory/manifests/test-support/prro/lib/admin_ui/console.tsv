@@ -1,5 +1,6 @@
 test-support	prro	prro	admin_ui::console::tests::a_derived_code_is_pinned_across_releases	false
 test-support	prro	prro	admin_ui::console::tests::a_derived_code_is_stable_and_a_recent_one_wins	false
+test-support	prro	prro	admin_ui::console::tests::a_document_waiting_for_a_person_is_told_in_the_answers_own_words	false
 test-support	prro	prro	admin_ui::console::tests::a_name_is_one_to_128_characters	false
 test-support	prro	prro	admin_ui::console::tests::a_sale_line_is_refused_with_the_row_number_the_cashier_sees	false
 test-support	prro	prro	admin_ui::console::tests::a_sign_is_not_a_digit	false

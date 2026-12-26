@@ -125,6 +125,8 @@ struct Doc {
     server_fiscal_no: Option<&'static str>,
     confirmed_at: Option<&'static str>,
     offline_number: Option<&'static str>,
+    /// A person ruled it "not accepted" (`chain_superseded_at` set).
+    ruled_out: bool,
     /// Stored under the request id of the offline re-issue, not under the request's own.
     reissue: bool,
 }
@@ -134,7 +136,14 @@ const ONLINE: Doc = Doc {
     server_fiscal_no: None,
     confirmed_at: None,
     offline_number: None,
+    ruled_out: false,
     reissue: false,
+};
+
+/// In manual reconciliation, nobody ruled on it.
+const WAITS: Doc = Doc {
+    state: DocState::RequiresManualReconciliation,
+    ..ONLINE
 };
 
 fn online(state: DocState) -> Doc {
@@ -169,6 +178,10 @@ enum Want {
         status: u16,
         code: &'static str,
         message: &'static str,
+    },
+    /// `202 AWAITS_OPERATOR_RULING` with the document's id, and its tax-service number if it has one.
+    AwaitsRuling {
+        server_fiscal_no: Option<&'static str>,
     },
 }
 
@@ -207,6 +220,16 @@ fn failed(message: &'static str) -> Want {
     Want::Refused {
         status: 422,
         code: "FISCAL_REJECTED",
+        message,
+    }
+}
+
+const RULED_OUT: &str = "fiscal document terminally failed: ruled not accepted";
+
+fn inbox_rejected(message: &'static str) -> Want {
+    Want::Refused {
+        status: 422,
+        code: "INBOX_REJECTED",
         message,
     }
 }
@@ -299,21 +322,13 @@ fn situations() -> Vec<Situation> {
             "inbox-rejected",
             "REJECTED",
             vec![],
-            Want::Refused {
-                status: 422,
-                code: "INBOX_REJECTED",
-                message: "prior submission ended in inbox status REJECTED",
-            },
+            inbox_rejected("prior submission ended in inbox status REJECTED"),
         ),
         s(
             "inbox-error",
             "ERROR",
             vec![],
-            Want::Refused {
-                status: 422,
-                code: "INBOX_REJECTED",
-                message: "prior submission ended in inbox status ERROR",
-            },
+            inbox_rejected("prior submission ended in inbox status ERROR"),
         ),
         s(
             "doc-rejected",
@@ -330,8 +345,10 @@ fn situations() -> Vec<Situation> {
         s(
             "doc-manual",
             "PROCESSING",
-            vec![online(DocState::RequiresManualReconciliation)],
-            failed("fiscal document terminally failed: REQUIRES_MANUAL_RECONCILIATION"),
+            vec![WAITS],
+            Want::AwaitsRuling {
+                server_fiscal_no: None,
+            },
         ),
         s(
             "doc-aborted",
@@ -357,6 +374,109 @@ fn situations() -> Vec<Situation> {
             "PROCESSING",
             vec![online(DocState::Ack)],
             drift("fiscal document is ACK but has no server_fiscal_no"),
+        ),
+        // In manual reconciliation, nobody ruled on it: it waits, whatever became of the row
+        // (an earlier version closed it) ...
+        s(
+            "waits-with-a-number",
+            "PROCESSING",
+            vec![Doc {
+                server_fiscal_no: Some("777005"),
+                ..WAITS
+            }],
+            Want::AwaitsRuling {
+                server_fiscal_no: Some("777005"),
+            },
+        ),
+        s(
+            "waits-over-a-closed-row",
+            "REJECTED",
+            vec![Doc {
+                server_fiscal_no: Some("777006"),
+                ..WAITS
+            }],
+            Want::AwaitsRuling {
+                server_fiscal_no: Some("777006"),
+            },
+        ),
+        // ... and a receipt issued offline is answered as it was when it was issued.
+        s(
+            "waits-issued-offline",
+            "PROCESSING",
+            vec![Doc {
+                server_fiscal_no: Some("777007"),
+                offline_number: Some("oFf-5_e"),
+                ..WAITS
+            }],
+            receipt_offline("OFFLINE_LOCAL_ACK", "oFf-5_e"),
+        ),
+        s(
+            "waits-issued-offline-done",
+            "DONE",
+            vec![Doc {
+                offline_number: Some("oFf-6_f"),
+                ..WAITS
+            }],
+            receipt_offline("OFFLINE_LOCAL_ACK", "oFf-6_f"),
+        ),
+        // Ruled "not accepted": failed, over an open row, a closed one, an offline receipt's.
+        s(
+            "ruled-out",
+            "PROCESSING",
+            vec![Doc {
+                server_fiscal_no: Some("777008"),
+                ruled_out: true,
+                ..WAITS
+            }],
+            failed(RULED_OUT),
+        ),
+        s(
+            "ruled-out-over-a-closed-row",
+            "REJECTED",
+            vec![Doc {
+                ruled_out: true,
+                ..WAITS
+            }],
+            failed(RULED_OUT),
+        ),
+        s(
+            "ruled-out-issued-offline",
+            "DONE",
+            vec![Doc {
+                offline_number: Some("oFf-7_g"),
+                ruled_out: true,
+                ..WAITS
+            }],
+            failed(RULED_OUT),
+        ),
+        // Closed by the gateway's own fault over a document that may have left: the document
+        // answers. Over one that ended without being issued, the row does.
+        s(
+            "closed-over-sent",
+            "REJECTED",
+            vec![Doc {
+                server_fiscal_no: Some("777009"),
+                ..online(DocState::Sent)
+            }],
+            PENDING,
+        ),
+        s(
+            "closed-over-sending",
+            "REJECTED",
+            vec![online(DocState::Sending)],
+            PENDING,
+        ),
+        s(
+            "closed-over-ack",
+            "REJECTED",
+            vec![confirmed("777010")],
+            receipt_online("777010"),
+        ),
+        s(
+            "closed-over-rejected",
+            "REJECTED",
+            vec![online(DocState::Rejected)],
+            inbox_rejected("prior submission ended in inbox status REJECTED"),
         ),
     ]
 }
@@ -406,6 +526,18 @@ impl Situation {
                     r#"{{"ok":false,"request_id":"{request_id}","schema_version":"1.0","error_code":"{code}","error_message":"{message}","config_drift":false}}"#
                 ),
             ),
+            Want::AwaitsRuling { server_fiscal_no } => {
+                let document_id = hex(doc_id(i, 0));
+                let number = server_fiscal_no
+                    .map(|n| format!(r#","server_fiscal_no":"{n}""#))
+                    .unwrap_or_default();
+                (
+                    StatusCode::ACCEPTED,
+                    format!(
+                        r#"{{"ok":false,"request_id":"{request_id}","schema_version":"1.0","error_code":"AWAITS_OPERATOR_RULING","error_message":"Документ очікує рішення адміністратора. Повторно не пробивайте.","config_drift":false,"document_id":"{document_id}"{number}}}"#
+                    ),
+                )
+            }
         }
     }
 
@@ -473,13 +605,15 @@ async fn plant_doc(
     .expect("insert_prepared");
     sqlx::query(
         "UPDATE fiscal_documents SET state = ?, server_fiscal_no = ?, first_kvt1_at = ?, \
-         offline_fiscal_no = ?, offline_dps_code = ? WHERE document_id = ?",
+         offline_fiscal_no = ?, offline_dps_code = ?, chain_superseded_at = ? \
+         WHERE document_id = ?",
     )
     .bind(doc.state.as_str())
     .bind(doc.server_fiscal_no)
     .bind(doc.confirmed_at)
     .bind(doc.offline_number.map(|_| 1 + seq))
     .bind(doc.offline_number)
+    .bind(doc.ruled_out.then_some("2026-06-07 09:00:00"))
     .bind(&document_id[..])
     .execute(pool)
     .await
@@ -496,7 +630,9 @@ async fn planted() -> (Stand, Router) {
     (s, r)
 }
 
-/// The golden of the POST's replay answers, taken on the code of before the route existed.
+/// The golden of the POST's replay answers: taken on the code of before the route existed, but for a
+/// document in manual reconciliation and a closed row over a live document, which are answered by
+/// the document's standing.
 #[tokio::test]
 async fn a_repeated_post_is_answered_with_these_bytes() {
     let (_s, r) = planted().await;

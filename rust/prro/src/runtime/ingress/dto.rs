@@ -274,13 +274,19 @@ pub struct CanonicalErrorResponse {
     /// Stable machine code (e.g. `PAYLOAD_SCHEMA`, `FN_MISMATCH`,
     /// `NOT_IMPLEMENTED`, `IDEMPOTENCY_CONFLICT`).
     ///
-    /// CONSUMER NOTE — `error_code == "IN_PROGRESS"` (HTTP 202) is the ONE
-    /// non-terminal value: the receipt is still being fiscalized (a replay of
-    /// an in-flight key), NOT rejected.  A blocking client (the WebCheck COM
-    /// shim) MUST re-poll (`GET /v1/request/:fn?key=…` or a bounded re-POST) rather
-    /// than surface it to the cashier as a failure — it switches on the HTTP
-    /// status (202 = retry), not just `ok:false`.  Every OTHER `error_code`
-    /// here is terminal for this submission.
+    /// CONSUMER NOTE — two values are not terminal, both HTTP 202: the receipt
+    /// is NOT rejected.
+    ///   - `"IN_PROGRESS"`: still being fiscalized (a replay of an in-flight
+    ///     key).  A blocking client (the WebCheck COM shim) MUST re-poll
+    ///     (`GET /v1/request/:fn?key=…` or a bounded re-POST) rather than
+    ///     surface it to the cashier as a failure.
+    ///   - `"AWAITS_OPERATOR_RULING"`: the document waits for a person
+    ///     (`document_id`, and `server_fiscal_no` when it has one).  Polling
+    ///     does not settle it: show `error_message` to the cashier and do NOT
+    ///     ring the receipt again; the same request asked later is answered
+    ///     with what the person decided.
+    ///
+    /// Every OTHER `error_code` here is terminal for this submission.
     pub error_code: String,
     pub error_message: String,
     /// MED-2 — `true` when an idempotency `Conflict` stems from an
@@ -292,6 +298,15 @@ pub struct CanonicalErrorResponse {
     /// still open, as the tax service named it.  Absent from the JSON otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other_fiscal_number: Option<String>,
+    /// The gateway's id of the document a person has to settle: `AWAITS_OPERATOR_RULING` — the
+    /// request's own; `Z_QUIESCENCE_PENDING` — the (first) one the Z report waits for, when it
+    /// waits for a person.  Absent from the JSON otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_id: Option<String>,
+    /// The tax service's number of `document_id`'s document, when it has one.  Not
+    /// `fiscal_id`: a success answer's field, and this answer is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_fiscal_no: Option<String>,
 }
 
 /// `GET /v1/request/:fn` — `404 REQUEST_NOT_FOUND`: the error envelope, then the key as the
@@ -360,8 +375,14 @@ pub struct StatusResponse {
     pub key_expiry_warning: bool,
     /// Documents issued offline that the tax service has not confirmed yet. Additive.
     pub offline_backlog: i64,
-    /// Documents held for manual reconciliation — each waits for a person. Additive.
+    /// Documents held for manual reconciliation that nobody ruled on yet — each waits for a
+    /// person. Additive.
     pub manual_reconciliation: i64,
+    /// Documents a person ruled "not accepted": settled, waiting for nobody, never in
+    /// `attention`. Additive; OMITTED when 0 and read as 0 when absent, as
+    /// [`Self::detached_shifts`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ruled_out_documents: i64,
     /// Unused offline codes. Additive.
     pub offline_codes_free: i64,
     /// Seconds of offline work this calendar month, and the legal limit. Additive.
@@ -378,14 +399,16 @@ pub struct StatusResponse {
     pub pending_restart: Option<PendingRestart>,
     /// How many DETACHED shifts the register holds — shifts closed offline whose Z the tax
     /// service has not received yet, after which the next shift was opened (design "a new shift
-    /// during a long outage"; `shifts::detached_for_fn`). Additive, and the ONE exception to the
-    /// null policy above: OMITTED when 0, so the answer for a register without one is
-    /// byte-for-byte what it was before the field existed; read as 0 when absent.
+    /// during a long outage"; `shifts::detached_for_fn`). Additive, and with
+    /// [`Self::ruled_out_documents`] the exception to the null policy above: OMITTED when 0, so
+    /// the answer for a register without one is byte-for-byte what it was before the field
+    /// existed; read as 0 when absent.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub detached_shifts: i64,
 }
 
-/// `skip_serializing_if` of [`StatusResponse::detached_shifts`].
+/// `skip_serializing_if` of [`StatusResponse::detached_shifts`] and
+/// [`StatusResponse::ruled_out_documents`].
 fn is_zero(n: &i64) -> bool {
     *n == 0
 }
@@ -1002,12 +1025,13 @@ mod response_tests {
             error_message: "write-path not yet implemented".to_string(),
             config_drift: false,
             other_fiscal_number: None,
+            document_id: None,
+            server_fiscal_no: None,
         };
         let json = serde_json::to_string(&e).unwrap();
-        assert!(
-            !json.contains("other_fiscal_number"),
-            "absent when None: {json}"
-        );
+        for absent in ["other_fiscal_number", "document_id", "server_fiscal_no"] {
+            assert!(!json.contains(absent), "{absent} absent when None: {json}");
+        }
         assert!(json.contains(r#""ok":false"#));
         assert!(json.contains(r#""error_code":"NOT_IMPLEMENTED""#));
         assert!(json.contains(r#""error_message":"#));
@@ -1026,6 +1050,8 @@ mod response_tests {
             error_message: "payload hash differs".to_string(),
             config_drift: true,
             other_fiscal_number: None,
+            document_id: None,
+            server_fiscal_no: None,
         };
         let json = serde_json::to_string(&e).unwrap();
         assert!(

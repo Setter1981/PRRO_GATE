@@ -409,41 +409,51 @@ async fn pin2_pool2_no_begin_offline_z_allowed_draws_reserve_closes_shift() {
 
 // ════════════════════════════════════════════════════════════════════════════
 // PIN 3 — pool=1, BEGIN already issued → offline SELL REFUSED (would leave
-//         free=0 < required=1: only Z left to reserve), but offline Z ALLOWED
-//         (draws the last code). BEGIN is pre-issued by driving one Z-less
-//         offline SELL first with a fatter pool, then trimming — but the
-//         cleanest construction is: seed pool=3, drive an offline SELL (mints
-//         BEGIN + SELL, pool→1), then assert a SECOND SELL is refused while a Z
-//         is allowed on that remaining single code.
+//         free=0 < required=2: Z(1) + the BEGIN of a next session(1)), but
+//         offline Z ALLOWED (draws the last code). BEGIN is pre-issued by
+//         driving one Z-less offline SELL first: seed pool=4, drive an offline
+//         SELL (mints BEGIN + SELL, pool→2), take one unused code away
+//         (pool→1), then assert a SECOND SELL is refused while a Z is allowed
+//         on that remaining single code.
 // ════════════════════════════════════════════════════════════════════════════
 #[tokio::test]
 async fn pin3_pool1_begin_present_sell_refused_z_allowed() {
     let (app, wp) = boot_offline_opened_shift().await;
-    // Seed 3: the first offline SELL mints BEGIN (1) + itself (1) → pool 3→1,
-    // and free=1 with reserve=1 (BEGIN present, Z needed) is the admit boundary
-    // (1 >= 1 + 0? no — see below). To reach "BEGIN present, pool=1" we seed 3
-    // and let the first SELL consume BEGIN+SELL, leaving exactly 1.
-    seed_codes(app.db(), 3).await;
+    // Seed 4: the first offline SELL mints BEGIN (1) + itself (1) → pool 4→2.
+    // Sales alone can no longer bring the pool to 1 with the BEGIN present: the
+    // reserve keeps two codes from them (the Z's and the BEGIN's of a next
+    // session, PRRO_GATE-03el) — that is the reserve doing its job. So one
+    // UNUSED code is removed by SQL below to reach "BEGIN present, pool=1".
+    seed_codes(app.db(), 4).await;
     let first = drive(
         &*wp,
         app.db(),
         entry("SELL", SELL_PAYLOAD, "idem-t2-p3-SELL-A", Some(TOTAL_KOP)),
     )
     .await
-    .expect("first offline SELL admitted (free=3 >= 1 + reserve=2)");
+    .expect("first offline SELL admitted (free=4 >= 1 + reserve=3)");
     assert_eq!(first.document_state, DocState::OfflineLocalAck);
     assert_eq!(
         doc_count_by_type(app.db(), "OFFLINE_SESSION_BEGIN").await,
         1,
         "BEGIN now issued"
     );
+    sqlx::query(
+        "DELETE FROM offline_codes WHERE fiscal_number = ?1 AND code_lnd = \
+         (SELECT MAX(code_lnd) FROM offline_codes \
+          WHERE fiscal_number = ?1 AND consumed_at IS NULL)",
+    )
+    .bind(FN)
+    .execute(app.db())
+    .await
+    .unwrap();
     assert_eq!(
         free_codes(app.db()).await,
         1,
         "pool trimmed to 1 (BEGIN+SELL)"
     );
 
-    // Second SELL: free=1, BEGIN present (reserve = 0+Z(1) = 1) → need 1+1=2 > 1
+    // Second SELL: free=1, BEGIN present (reserve = 0+Z(1)+next BEGIN(1) = 2) → need 1+2=3 > 1
     // → REFUSE, no consume.
     let sell2 = entry("SELL", SELL_PAYLOAD, "idem-t2-p3-SELL-B", Some(TOTAL_KOP));
     let sell2_rid = sell2.request_id;

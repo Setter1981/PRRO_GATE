@@ -651,6 +651,8 @@ async fn request_get(
                     error_message: "Запиту з таким ключем немає, чек за ним не видано.".to_string(),
                     config_drift: false,
                     other_fiscal_number: None,
+                    document_id: None,
+                    server_fiscal_no: None,
                 },
                 key,
             }),
@@ -825,6 +827,8 @@ fn reprint_refused(fiscal_number: &str, e: &PrintBlockError) -> Response {
         error_message: format!("nothing printed: {}", e.code()),
         config_drift: false,
         other_fiscal_number: None,
+        document_id: None,
+        server_fiscal_no: None,
     };
     let wrapped = WithPrint {
         answer: &body,
@@ -1038,7 +1042,11 @@ pub async fn build_status_at(
         crate::services::register_health::tax_answer_behind(main_pool, fiscal_number)
             .await
             .map_err(read("tax_answer_behind"))?;
-    let attention = crate::services::register_health::attention_with_answer_behind(
+    let document_not_confirmed =
+        crate::services::register_health::document_not_confirmed(main_pool, fiscal_number)
+            .await
+            .map_err(read("document_not_confirmed"))?;
+    let attention = crate::services::register_health::attention_with_document_not_confirmed(
         ns.mode,
         ns.shift_state,
         key_valid_to.is_some(),
@@ -1048,6 +1056,7 @@ pub async fn build_status_at(
         held_selling_offline,
         codes_request_pending_check,
         tax_answer_behind,
+        document_not_confirmed,
     );
 
     Ok(StatusResponse {
@@ -1067,6 +1076,7 @@ pub async fn build_status_at(
         key_expiry_warning,
         offline_backlog: counters.offline_backlog,
         manual_reconciliation: counters.manual_reconciliation,
+        ruled_out_documents: counters.ruled_out,
         offline_codes_free: counters.offline_codes_free,
         offline_month_seconds_used: counters.offline_month_seconds_used,
         offline_month_seconds_limit: crate::services::time_budget::OFFLINE_MONTH_MAX_SECONDS,
@@ -1121,6 +1131,8 @@ pub(super) fn adapter_error(
         error_message,
         config_drift: false,
         other_fiscal_number: None,
+        document_id: None,
+        server_fiscal_no: None,
     };
     (status, Json(body)).into_response()
 }

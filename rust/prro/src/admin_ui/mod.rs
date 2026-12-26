@@ -22,7 +22,7 @@
 //!   service, [`dps_fill`] — the key is chosen by its cashier, never shown).
 //!
 //! **Operator actions (slice D)** — the ledger-changing actions of `prro admin`
-//! (`reset-stop-mode`, `recheck-tip`, `check-held`, `resolve-operator-pending`, `go-offline`,
+//! (`reset-stop-mode`, `recheck-tip`, `recheck-document`, `check-held`, `resolve-operator-pending`, `go-offline`,
 //! `go-online`, `request-offline-codes`, `adopt-register`) on the register's "Обслуговування" page
 //! ([`maintenance`]): run by the service's own [`crate::operator_actions::ActionRunner`] — the
 //! one its control channel runs the command line's requests with — under the register's write

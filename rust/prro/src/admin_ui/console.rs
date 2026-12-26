@@ -1546,7 +1546,7 @@ pub(super) async fn post(
     let (outcome_code, document_id) = match &resp.body {
         IngressBody::Success(r) => ("OK".to_string(), Some(r.document_id.clone())),
         IngressBody::XReport(_) => ("OK".to_string(), None),
-        IngressBody::Error(e) => (e.error_code.clone(), None),
+        IngressBody::Error(e) => (e.error_code.clone(), e.document_id.clone()),
     };
     audit(
         &st,
@@ -1694,8 +1694,8 @@ async fn result_html(
         return s;
     };
     let kind = glossary::doc_type(&d.doc_type).unwrap_or(&d.doc_type);
-    let (state_word, tone) =
-        glossary::doc_state(&d.state, d.offline_origin).unwrap_or(("невідомий стан", Tone::Warn));
+    let (state_word, tone) = glossary::doc_state(&d.state, d.offline_origin, d.ruled_out)
+        .unwrap_or(("невідомий стан", Tone::Warn));
     s.push_str(&format!("<h2>Видано: {} № {}</h2><dl>", esc(kind), d.lnd));
     match (&d.server_fiscal_no, d.offline_origin) {
         (Some(n), _) => s.push_str(&format!(
@@ -1803,8 +1803,17 @@ fn x_report_html(turnover: &serde_json::Value, cash_on_hand_kop: i64, print_link
 }
 
 /// The refusal shown to the cashier: the table's line — except a cashier's shift open on
-/// another register whose number the tax service named (carried as its own field).
+/// another register whose number the tax service named (carried as its own field), and a document
+/// that waits for a person (`document_id`): the answer's own text names it and says what to do.
 fn refusal_message(op: ConsoleOp, e: &CanonicalErrorResponse) -> String {
+    if e.document_id.is_some()
+        && matches!(
+            e.error_code.as_str(),
+            "AWAITS_OPERATOR_RULING" | "Z_QUIESCENCE_PENDING"
+        )
+    {
+        return e.error_message.clone();
+    }
     match (e.error_code.as_str(), e.other_fiscal_number.as_deref()) {
         ("CASHIER_SHIFT_OPEN_ELSEWHERE", Some(other)) => {
             format!("Зміну не відкрито: у касира вже відкрита зміна на касі {other}")
@@ -1875,10 +1884,16 @@ fn refusal_text(op: ConsoleOp, code: &str) -> String {
         "ZERO_PRICE_LINE" => "рядок із нульовою сумою",
         "IDEMPOTENCY_CONFLICT" => "цю форму вже надіслано з іншими даними — оновіть сторінку",
         "IN_PROGRESS" => "документ ще обробляється — перевірте журнал каси за хвилину",
+        "Z_QUIESCENCE_PENDING" => {
+            "у зміні є документ, який ще не підтверджено, — повторіть за хвилину"
+        }
         "DPS_UNREACHABLE" => "податкова не відповідає, а перейти в офлайн каса зараз не може",
         "OFFLINE_CODE_RESERVE_HELD" => "закінчуються офлайн-коди — їх залишено для закриття зміни",
         "OFFLINE_CODES_TOO_FEW_FOR_SHIFT" => {
             "замало офлайн-кодів, щоб відкрити зміну і потім закрити її Z-звітом"
+        }
+        "OFFLINE_CODES_TOO_FEW_TO_CLOSE" => {
+            "замало офлайн-кодів, щоб закрити зміну без зв'язку — повторіть, коли зв'язок повернеться"
         }
         "NODE_STOP_MODE" => "касу зупинено — див. сторінку «Обслуговування»",
         "NODE_BLOCKED" => "касу заблоковано",
@@ -2301,6 +2316,8 @@ mod tests {
             error_message: "tax service code -2: …".to_string(),
             config_drift: false,
             other_fiscal_number: other.map(str::to_string),
+            document_id: None,
+            server_fiscal_no: None,
         };
         assert_eq!(
             refusal_message(
@@ -2326,6 +2343,41 @@ mod tests {
                 &refusal("FISCAL_REJECTED", Some("4000000099"))
             ),
             refusal_text(ConsoleOp::OpenShift, "FISCAL_REJECTED")
+        );
+    }
+
+    /// A document that waits for a person: the cashier reads the answer's own text (it names the
+    /// document and the action), never "not issued". A Z report that waits for documents settling
+    /// by themselves carries no document and keeps the table's line.
+    #[test]
+    fn a_document_waiting_for_a_person_is_told_in_the_answers_own_words() {
+        let answer = |code: &str, text: &str, document_id: Option<&str>| CanonicalErrorResponse {
+            ok: false,
+            request_id: "r".to_string(),
+            schema_version: SCHEMA_VERSION.to_string(),
+            error_code: code.to_string(),
+            error_message: text.to_string(),
+            config_drift: false,
+            other_fiscal_number: None,
+            document_id: document_id.map(str::to_string),
+            server_fiscal_no: None,
+        };
+        for (op, code) in [
+            (ConsoleOp::Sale, "AWAITS_OPERATOR_RULING"),
+            (ConsoleOp::ZReport, "Z_QUIESCENCE_PENDING"),
+        ] {
+            assert_eq!(
+                refusal_message(op, &answer(code, "Документ очікує", Some("ab"))),
+                "Документ очікує",
+                "{code}"
+            );
+        }
+        assert_eq!(
+            refusal_message(
+                ConsoleOp::ZReport,
+                &answer("Z_QUIESCENCE_PENDING", "node refused", None)
+            ),
+            refusal_text(ConsoleOp::ZReport, "Z_QUIESCENCE_PENDING")
         );
     }
 
@@ -2360,9 +2412,11 @@ mod tests {
             "ZERO_PRICE_LINE",
             "IDEMPOTENCY_CONFLICT",
             "IN_PROGRESS",
+            "Z_QUIESCENCE_PENDING",
             "DPS_UNREACHABLE",
             "OFFLINE_CODE_RESERVE_HELD",
             "OFFLINE_CODES_TOO_FEW_FOR_SHIFT",
+            "OFFLINE_CODES_TOO_FEW_TO_CLOSE",
             "NODE_STOP_MODE",
             "NODE_BLOCKED",
             "NODE_GOING_ONLINE",

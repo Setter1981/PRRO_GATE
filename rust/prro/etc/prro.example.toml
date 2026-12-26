@@ -30,7 +30,7 @@ listen = "127.0.0.1:8443"
 
 [control]
 # The control channel. A `prro admin` command that changes the ledger (reset-stop-mode,
-# recheck-tip, check-held, resolve-operator-pending, go-offline, go-online,
+# recheck-tip, recheck-document, check-held, resolve-operator-pending, go-offline, go-online,
 # request-offline-codes) run while the service runs is handed to the SERVICE, which runs it
 # under the register's lock and sends back what the command prints — the command never writes
 # the database beside the service. With the service stopped the command runs by itself.

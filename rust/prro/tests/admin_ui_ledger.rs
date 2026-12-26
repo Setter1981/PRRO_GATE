@@ -292,7 +292,7 @@ async fn the_list_shows_codes_and_the_receipts_cancelled_with_the_rejected_one()
     assert_eq!(shift.status, StatusCode::OK);
     for (b, code, word) in [
         (0x08, "EARLIER-9", "офлайн"),
-        (HELD, "Bh9nYI-5zwI", "не прийнято — потрібна людина"),
+        (HELD, "Bh9nYI-5zwI", "не прийнято — рішення ухвалено"),
         (0x11, "ALzOp7ybYi0", "скасовано"),
     ] {
         let r = row_of(&shift.body, b);

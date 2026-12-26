@@ -96,7 +96,7 @@ The real run stops at the first refusal; use the dry run to see all of them.
 | `ADOPT_DOCUMENT_IN_FLIGHT` | A document is still in progress: let it finish or resolve it. |
 | `ADOPT_LEDGER_HAS_ISSUED_DOCUMENTS` | This ledger already issued documents: only re-adoption, with `--resume-after-other-program` (section 9). |
 | `ADOPT_OFFLINE_BACKLOG` | Documents issued offline here have not reached the tax service: `go-online`, let them be delivered. |
-| `ADOPT_MANUAL_RECONCILIATION` | An issued document here is held for manual reconciliation: settle it first. |
+| `ADOPT_MANUAL_RECONCILIATION` | An issued document here is held for manual reconciliation and nobody ruled on it: settle it first (one ruled "not accepted" is settled). |
 | `ADOPT_NO_DOCUMENT_ON_SERVER` | The register issued documents here, but the tax service has none of it: check the address (test or production) and the register number. |
 | `ADOPT_OFFLINE_SESSION_OPEN` | An offline session here is open: `go-online`, let its documents be delivered. |
 | `ADOPT_SHIFT_OPEN` | The shift here is not closed: close it. |

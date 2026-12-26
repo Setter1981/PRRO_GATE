@@ -311,8 +311,8 @@ fn number_html(d: &DocumentView) -> String {
 }
 
 fn doc_state_badge(d: &DocumentView) -> String {
-    let (w, t) =
-        glossary::doc_state(&d.state, d.offline_origin).unwrap_or(("невідомий стан", Tone::Warn));
+    let (w, t) = glossary::doc_state(&d.state, d.offline_origin, d.ruled_out)
+        .unwrap_or(("невідомий стан", Tone::Warn));
     badge(w, t)
 }
 
@@ -722,8 +722,13 @@ const RECEIPT_FILES: [(&str, &str, &str, &str, &str); 2] = [
     ),
 ];
 
-/// Why a document holds no tax-service reply, by its state.
-fn no_reply_reason(state: &str) -> &'static str {
+/// Why a document holds no tax-service reply, by its state. `ruled_out` — a person ruled it "not
+/// accepted" (`fiscal_documents::is_ruled_out`): said as the page's badge says it
+/// ([`glossary::doc_state`]), nobody is waited for.
+fn no_reply_reason(state: &str, ruled_out: bool) -> &'static str {
+    if ruled_out {
+        return "не прийнято — рішення ухвалено, квитанції не буде";
+    }
     match state {
         "OFFLINE_LOCAL_ACK" => {
             "офлайн-документ ще не передано в ДПС — квитанції поки немає; вона з'явиться, коли \
@@ -760,7 +765,7 @@ fn files_section(fiscal_number: &str, doc_hex: &str, d: &DocumentView, kinds: &[
     let reply = if has("KVT1_RAW") {
         link("kvytantsiia", "Завантажити квитанцію ДПС (.p7s)")
     } else {
-        esc(no_reply_reason(&d.state))
+        esc(no_reply_reason(&d.state, d.ruled_out))
     };
     format!(
         "<h2>Файли</h2><section class=\"card\"><dl><dt>XML документа</dt><dd>{xml}</dd>\
@@ -805,7 +810,7 @@ pub(super) async fn receipt_file(
                 let why = if *kind == "PAYLOAD_XML" {
                     "XML цього документа немає: документ ще не підписано."
                 } else {
-                    no_reply_reason(&d.state)
+                    no_reply_reason(&d.state, d.ruled_out)
                 };
                 return not_found(&sess.csrf, why);
             }
@@ -1134,6 +1139,7 @@ mod tests {
     /// "not confirmed yet" — not the fallback "not stored", which would read as a lost reply.
     #[test]
     fn the_missing_reply_is_explained_by_the_documents_state() {
+        let no_reply_reason = |state| super::no_reply_reason(state, false);
         for state in [
             "PREPARED",
             "SIGNED",

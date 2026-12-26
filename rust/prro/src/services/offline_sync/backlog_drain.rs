@@ -3481,9 +3481,10 @@ async fn escalate_detached_shifts_alone(
 /// A shift resting in `OpenedLocalPendingDrain` / `ClosingLocalPendingDrain` leaves that state
 /// only when its anchor drains (offline `SHIFT_OPEN` for OLPD; offline `SHIFT_CLOSE` /
 /// `Z_REPORT` for CLPD — edge 5 / 13). If every such document of the shift is `ABORTED` /
-/// `REJECTED` / `CANCELLED` — none in flight, none locally issued — the exit can never fire.
-/// This is the predicate the ledger oracle reports as `OrphanedPendingDrainShift`
-/// (`db/invariant_scan.rs`), and the ONE implementation of acting on it:
+/// `REJECTED` / `CANCELLED` or ruled out by a person — none in flight, none locally issued — the
+/// exit can never fire. This is the predicate the ledger oracle reports as
+/// `OrphanedPendingDrainShift` (`db/invariant_scan.rs`),
+/// and the ONE implementation of acting on it:
 ///
 /// * boot sweep SW-2 (`boot_phase.rs`) — the backstop for a crash before the escalation;
 /// * operator completion (`admin::resolve_operator_pending`, bd PRRO_GATE-wcq) — a
@@ -3565,7 +3566,11 @@ async fn orphaned_current_shift_anchor(
 }
 
 /// `None` when `shift_id` has a live document of `anchor_types` (not `ABORTED` / `REJECTED` /
-/// `CANCELLED`); otherwise `Some(the latest dead one, or the zero id when there is none)`.
+/// `CANCELLED`, and not ruled out by a person — `fiscal_documents::is_ruled_out`, bd
+/// `PRRO_GATE-4j3w`: an online Z ruled "not accepted" earlier in the shift passed for its live
+/// closing document, and the drain closed the shift with no Z at the tax service). A document in
+/// manual reconciliation nobody ruled out is live: the tax service may have it. Otherwise
+/// `Some(the latest dead one, or the zero id when there is none)`.
 async fn dead_anchor_of(
     pool: &SqlitePool,
     fiscal_number: &str,
@@ -3576,7 +3581,8 @@ async fn dead_anchor_of(
         "SELECT COUNT(*) FROM fiscal_documents \
          WHERE fiscal_number = ? AND shift_id = ? \
            AND doc_type IN {anchor_types} \
-           AND state NOT IN ('ABORTED','REJECTED','CANCELLED')"
+           AND state NOT IN ('ABORTED','REJECTED','CANCELLED') AND NOT {}",
+        fiscal_documents::RULED_OUT_SQL
     ))
     .bind(fiscal_number)
     .bind(crate::db::types::DbShiftId(shift_id))

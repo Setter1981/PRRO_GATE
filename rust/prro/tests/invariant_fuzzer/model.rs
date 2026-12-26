@@ -370,8 +370,8 @@ pub struct RefModel {
     /// shift is not in manual reconciliation by a drain stop (another escalation, or none).
     pub drain_stop_from: Option<ShiftState>,
 
-    /// lnds a `NotAcceptedOffline` ruling put out of the chain — prod's `chain_superseded_at` on
-    /// the held document itself (never cleared).
+    /// lnds a "not accepted" ruling (`NotAccepted` online, `NotAcceptedOffline` offline) took
+    /// out — prod's `chain_superseded_at` on the held document itself (never cleared).
     pub ruled_out_lnds: BTreeSet<i64>,
 
     /// The first lnd of the register's latest offline session (its BEGIN): an offline-origin
@@ -1041,7 +1041,8 @@ impl RefModel {
     /// callers have established: mode Offline, session Open, and a shift that owes a Z — the
     /// open shift for an ordinary document, the shift a CLOSED register's offline SHIFT_OPEN
     /// opens (operator's decision 2 of 2026-12-20) — so the Z term is 1):
-    ///   reserve = (BEGIN missing ? 1 : 0) + 1;  refuse ⟺ free_codes < 1 + reserve
+    ///   reserve = (this session's BEGIN missing ? 1 : 0) + 1 (the Z) + 1 (the BEGIN of a next
+    ///   session);  refuse ⟺ free_codes < 1 + reserve
     /// BEGIN "present" == `session_has_begin` (the model's ISSUED-BEGIN flag). Boundary
     /// hand-off (as prod): an EMPTY pool with no BEGIN yet is the lazy-BEGIN pre-mint guard's
     /// domain (503 `OFFLINE_SESSION_BEGIN_PENDING`), so the gate defers — both predict
@@ -1053,8 +1054,17 @@ impl RefModel {
         if free_codes == 0 && !self.session_has_begin {
             return false;
         }
-        let reserve = i64::from(!self.session_has_begin) + 1;
+        let reserve = i64::from(!self.session_has_begin) + 1 + 1;
         free_codes < 1 + reserve
+    }
+
+    /// PRRO_GATE-03el — is the document that would open the session (its BEGIN not issued)
+    /// refused before the BEGIN is minted? Mirrors prod `ensure_offline_session_begin`: the pool
+    /// must hold the BEGIN's code and the document's own, else neither is minted, whatever the
+    /// document's type. For a document held to the close reserve that has answered first already.
+    fn codes_too_few_for_a_begin(&self) -> bool {
+        let free_codes = self.codes_issued - self.codes_consumed;
+        free_codes < 1 + 1
     }
 
     /// The OBSERVABLE consumed-code count — the CUMULATIVE `COUNT(*) WHERE
@@ -1558,6 +1568,11 @@ impl RefModel {
             _ => DocState::RequiresManualReconciliation,
         };
         self.docs.insert(held_lnd, new_doc_state);
+        // An ONLINE "not accepted" marks the document too (`delivery_reservation.rs`
+        // `mark_ruled_out`); the chain does not move by it. `MacReseed` leaves no mark.
+        if matches!(kind, OperatorResolutionKind::NotAccepted) {
+            self.ruled_out_lnds.insert(held_lnd);
+        }
         self.mode = node_mode_from_str(witness.node_mode);
         // k3y: the §3.4 shift edge commits with the rest of the completion (ONE tx).
         if let Some(to) = shift_after {
@@ -2180,8 +2195,10 @@ impl RefModel {
     /// applies it after a completed ruling (the predicate the ledger oracle calls
     /// `OrphanedPendingDrainShift`): a shift resting in `OpenedLocalPendingDrain` /
     /// `ClosingLocalPendingDrain` whose anchor documents — SHIFT_OPEN for OLPD, SHIFT_CLOSE /
-    /// Z_REPORT for CLPD — are ALL dead (`ABORTED` / `REJECTED` / `CANCELLED`), or absent, can
-    /// never drain out of that state and is escalated to `RequiresManualReconciliation`.
+    /// Z_REPORT for CLPD — are ALL dead (`ABORTED` / `REJECTED` / `CANCELLED`, or ruled out:
+    /// `ruled_out_lnds`, filled by the ruling itself), or absent, can never drain out of that
+    /// state and is escalated to `RequiresManualReconciliation`. A document in manual
+    /// reconciliation nobody ruled out is live.
     ///
     /// "Of this shift" is read off the lnds: the current shift began at the latest SHIFT_OPEN
     /// (a pending-drain shift admits no further open), so its closing documents are the
@@ -2200,12 +2217,13 @@ impl RefModel {
             _ => return,
         };
         let live = anchors.iter().any(|lnd| {
-            self.docs.get(lnd).is_some_and(|state| {
-                !matches!(
-                    state,
-                    DocState::Aborted | DocState::Rejected | DocState::Cancelled
-                )
-            })
+            !self.ruled_out_lnds.contains(lnd)
+                && self.docs.get(lnd).is_some_and(|state| {
+                    !matches!(
+                        state,
+                        DocState::Aborted | DocState::Rejected | DocState::Cancelled
+                    )
+                })
         });
         if !live {
             self.shift_state = ShiftState::RequiresManualReconciliation;
@@ -2430,10 +2448,9 @@ impl RefModel {
         // an already-open shift still leaves the just-minted BEGIN resting
         // (the op's observable is then the BEGIN mutation alone).  Same
         // first-principles prediction as the offline sell lane (`apply_sell`):
-        // 0 codes → the pre-mint pool guard refuses the WHOLE op (no rows);
-        // else the BEGIN mints FIRST (lowest lnd, code#1, seed advance); a
-        // post-BEGIN empty pool aborts the business doc at offline-ack
-        // (Aborted row).
+        // too few codes for the BEGIN and the doc → the pre-mint pool guard
+        // refuses the WHOLE op (no rows); else the BEGIN mints FIRST (lowest
+        // lnd, code#1, seed advance).
         // Business acquire guard (runs AFTER the hoist in the impl): SHIFT_OPEN
         // needs a Closed shift.  A duplicate shift-open still mints the session
         // BEGIN first (+code, +seed) and THEN refuses SHIFT_ALREADY_OPEN — a
@@ -2443,7 +2460,7 @@ impl RefModel {
         // `offline_shift_open_refused_after_lazy_begin_mints_begin_row`.
         if self.shift_state != ShiftState::Closed {
             if !self.session_has_begin {
-                if self.codes_consumed >= self.codes_issued {
+                if self.codes_too_few_for_a_begin() {
                     // Pre-mint pool guard fires BEFORE the shift guard →
                     // whole-op 503 refusal, no rows.
                     return ExpectedOutcome::NoMutation;
@@ -2466,13 +2483,11 @@ impl RefModel {
         if self.cashier_busy_elsewhere {
             return ExpectedOutcome::NoMutation;
         }
-        let mut just_minted_begin = false;
         if !self.session_has_begin {
-            if self.codes_consumed >= self.codes_issued {
+            if self.codes_too_few_for_a_begin() {
                 return ExpectedOutcome::NoMutation;
             }
             self.session_has_begin = true;
-            just_minted_begin = true;
             let begin_lnd = self.next_lnd;
             let begin_unsigned = synth_unsigned_hash(begin_lnd);
             self.mint_doc(begin_lnd, DocState::OfflineLocalAck, self.seed);
@@ -2486,13 +2501,9 @@ impl RefModel {
             // Shift-class offline docs are refused ROW-LESS on pool
             // exhaustion (the lane guard refuses pre-dispatch — unlike the
             // SELL/RETURN lane, whose exhausted business doc aborts WITH a
-            // row at offline-ack).  The BEGIN-consumed-the-last-code
-            // composite defers to the fault re-sync.
-            return if just_minted_begin {
-                ExpectedOutcome::Fault
-            } else {
-                ExpectedOutcome::NoMutation
-            };
+            // row at offline-ack).  Never behind a BEGIN minted just now: that
+            // one is minted only with this doc's code beside its own.
+            return ExpectedOutcome::NoMutation;
         }
 
         let lnd = self.next_lnd;
@@ -2632,13 +2643,13 @@ impl RefModel {
             }
             return ExpectedOutcome::NoMutation;
         }
-        let mut just_minted_begin = false;
         if !self.session_has_begin {
-            if self.codes_consumed >= self.codes_issued {
+            // PRRO_GATE-03el: the Z is not held to the close reserve; this count is its only one
+            // (`OFFLINE_CODES_TOO_FEW_TO_CLOSE`, row-less, no code taken).
+            if self.codes_too_few_for_a_begin() {
                 return ExpectedOutcome::NoMutation;
             }
             self.session_has_begin = true;
-            just_minted_begin = true;
             let begin_lnd = self.next_lnd;
             let begin_unsigned = synth_unsigned_hash(begin_lnd);
             self.mint_doc(begin_lnd, DocState::OfflineLocalAck, self.seed);
@@ -2650,11 +2661,7 @@ impl RefModel {
         }
         if self.codes_consumed >= self.codes_issued {
             // Row-less refusal on exhaustion (see `apply_offline_shift_open`).
-            return if just_minted_begin {
-                ExpectedOutcome::Fault
-            } else {
-                ExpectedOutcome::NoMutation
-            };
+            return ExpectedOutcome::NoMutation;
         }
 
         let lnd = self.next_lnd;
@@ -2860,6 +2867,7 @@ impl RefModel {
                 // Refused; NO ledger mutation) when granting its code would leave
                 // fewer free codes than the shift needs to CLOSE offline:
                 //   reserve = (BEGIN missing ? 1 : 0) + (offline Z needed ? 1 : 0)
+                //             + 1 (the BEGIN of a next session)
                 //   admit  ⟺  free_codes >= 1 + reserve
                 // Here the shift is Open (asserted above) → a Z is still owed, so the
                 // Z term is 1.  BEGIN "present" == `session_has_begin` (the model's

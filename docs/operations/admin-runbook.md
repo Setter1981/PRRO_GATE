@@ -19,6 +19,7 @@
 | The offline session's END is held after a lost answer (the register `STOP_MODE`, the whole backlog delivered, no shift in manual reconciliation) | nothing at first — the service heals it by itself once the tax service answers, and the session closes; its own three attempts spent: «Передати ще раз» (§3.5). It is never ruled `not-accepted` (exit 65, `SESSION_END_ONLY_DELIVERED`) |
 | A request for offline codes got no answer (`OFFLINE_CODES_REQUEST_AMBIGUOUS`; status `CODES_REQUEST_PENDING_CHECK`) | nothing — the service asks the tax service at once and before every next request whether it processed the lost one, and moves the chain accordingly (`OFFLINE_CODES_REQUEST_CLEARED`); a request made before that is settled is refused `CODES_REQUEST_PENDING_CLEAR` with nothing sent (§6e, "A code request whose answer was lost") |
 | The status says `TAX_ANSWER_BEHIND`, the maintenance page «ДПС відповідає із запізненням: документ № … чекає підтвердження з …» | nothing at first — sales go on and the service asks again every minute; a Z report is refused until a waiting receipt is confirmed; longer than an hour — support (§3.6) |
+| The status says `DOCUMENT_NOT_CONFIRMED`, the maintenance page «Документ № … шлюз не зміг підтвердити в ДПС …» | «Перевірити в ДПС ще раз» / `prro admin recheck-document --config <path> --fn <FN> --document <document id>` — the same question put to the tax service once more, nothing is sent; still not confirmed — support (§3.7) |
 | FN seeing repeated Tier 1 warnings (>= 10 holds) | Investigate DPS / cert / network; intervene preventively if pattern persists |
 | `TRANSPORT_TRACE_ORPHAN_CLOSED` audit spike | Investigate host stability (OOM / SIGKILL / power events) |
 | Pre-pilot deployment | Run `prro doctor --config <path>` preflight checks |
@@ -129,7 +130,9 @@ reached the tax service (else `SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE`: escal
 3. **Re-issue online** the receipts the tax service did not accept: they are listed in the CRITICAL
    `SHIFT_RELEASED_FROM_MANUAL_RECONCILIATION` audit row (`ruled_out_receipts`: lnd, offline number,
    time, total, items) and in the service log (WARN, "Receipts the tax service did not accept —
-   re-issue them online"). The Z counts only what the tax service accepted
+   re-issue them online"). The list also names a receipt of the shift ruled `not-accepted` while the
+   register was online (no offline number): if it was rung again then, do not ring it a second time.
+   The Z counts only what the tax service accepted
    (`next_z_preview` in the same row). Then open the next shift as usual.
 
 **Refusals** (the Z is refused, nothing changes, a WARNING `SHIFT_RELEASE_REFUSED` row names the
@@ -141,9 +144,9 @@ code; HTTP 422 unless noted):
 | `SHIFT_RELEASE_NODE_MODE` | the register is not `GOING_ONLINE`/`ONLINE` | resolve the stop / block first |
 | `SHIFT_RELEASE_DELIVERY_PENDING` | a delivery reservation is open or awaits a ruling | `resolve-operator-pending` |
 | `SHIFT_RELEASE_SHIFT_OPEN_NOT_ACCEPTED` | the shift was not opened online with the tax service | escalate (not covered) |
-| `SHIFT_RELEASE_CLOSE_DOCUMENT_PRESENT` | the shift already has a closing document | escalate |
+| `SHIFT_RELEASE_CLOSE_DOCUMENT_PRESENT` | the shift already has a closing document (one ruled "not accepted" does not count) | escalate |
 | `SHIFT_RELEASE_DOCUMENT_NOT_RULED_OUT` | a document of the shift is in flight / undelivered / not ruled on | let the drain finish or rule first |
-| `SHIFT_RELEASE_NO_RULING` | no ruling on the shift | `resolve-operator-pending` first |
+| `SHIFT_RELEASE_NO_RULING` | no "not accepted" ruling on an offline document of the shift | `resolve-operator-pending` first |
 | `SHIFT_RELEASE_SEED_NOT_CHAIN_TIP` | the ledger's chain seed is not its tip | escalate (ledger repair) |
 | `SHIFT_RELEASE_TIP_DIVERGED` | the tax service's latest check is not our tip | escalate (divergence) |
 | `SHIFT_RELEASE_TAX_SERVICE_UNAVAILABLE` (503) | the tax service could not be asked, or its answer is behind (it named an older document of ours) | retry later |
@@ -347,6 +350,29 @@ shift open (`SHIFT_OPEN`) and a Z report (`Z_REPORT`): accepted, the shift opens
 An online `SHIFT_CLOSE` is NOT sent again: `resolve-operator-pending`. The offline session's END (an
 online document too) IS, while its session is being delivered (above).
 
+**After `not-accepted` on such an online document** the register is `ONLINE` at once and the document
+is settled, exactly as one ruled `not-accepted-offline`: it stays in manual reconciliation with the
+mark of the ruling, the page shows it «не прийнято — рішення ухвалено», and it asks for nothing — it
+is not among the documents that need a person (`manual_reconciliation` and `attention` of
+`/v1/status`; it is counted apart, `ruled_out_documents`), and it stops neither the senior cashier's
+Z (§3.3), nor `adopt-register`, nor `check-before-deregistration`, nor the start's recoveries. The
+chain does not move: such a document was never part of it. A receipt is rung again; its excise stamps
+are free for that. A Z's number goes back to the counter in the ruling itself (`z_numbers_given_back`
+in the `OPERATOR_COMPLETION` row) and the shift, open again, closes with a new Z that carries it (an
+automatic or scheduled Z is made again by the next tick).
+Rule so only when the tax service really does not have the document. An online document ruled
+`not-accepted` by a version before this one carries no mark: it goes on being shown and counted as
+waiting for a person («не прийнято — потрібна людина»), and nothing marks it afterwards.
+
+**A Z ruled `not-accepted` online by an earlier version, its shift still open after the update.** Such a
+Z has no mark, so the check "is every closing document of the shift dead" still takes it for a live
+one. If that same shift is then closed offline and its offline Z is cancelled by a
+`not-accepted-offline` ruling, the shift is not sent to manual reconciliation: the drain finishes and
+the shift is shown `CLOSED` though the tax service has no Z of it. Before such a shift is closed
+offline, or if it is found `CLOSED` this way, escalate; do not correct the row by hand. If that Z was
+the automatic one, the gateway does not make another for the shift: a cashier closes it. A Z ruled by
+this version or a later one is not exposed.
+
 **What «Передати ще раз» does** (bd `PRRO_GATE-frt` part 3): the service asks the tax service its
 latest document first. Already ours — the document is recorded as accepted with the tax service's
 number, nothing is sent. The one before ours (for the register's first document: no document at
@@ -405,6 +431,78 @@ confirms the document by itself; the line and the code then go away by themselve
 hour — support: compare the document's number with the taxpayer's cabinet. The problem journal has one
 entry of the tax service's class, `SENT_DOCUMENT_WAITS_ANSWER_BEHIND`.
 
+### 3.7 The tax service did not confirm a document (`DOCUMENT_NOT_CONFIRMED`)
+
+**Symptom**: the register's status carries `DOCUMENT_NOT_CONFIRMED`, and the maintenance page says
+«Документ № … (…) шлюз не зміг підтвердити в ДПС (…): …».
+
+**What it means**: the tax service answered the document's send with a fiscal number, and then, asked
+for its latest document, it did not show this one: it named no document at all («ДПС відповіла, що
+документів каси немає»), named one that is not ours («ДПС назвала останнім інший документ (№ …)»), or
+did not find any («ДПС не знайшла документ» — the register is stopped as well). The document is in
+manual reconciliation, and the gateway does not ask about it again by itself. For a sale, a return,
+service cash or a cash advance, issued online or offline, the shift's Z report is refused
+(`Z_QUIESCENCE_PENDING`) until the document is confirmed or ruled "not accepted"; the page says so for
+such a document only, and the refusal itself names the document and what to do. Another receipt with a
+tax-service number waiting in manual reconciliation (an offline one whose delivery was refused) holds
+the Z report the same way: the page then says «Документ № … (…) очікує рішення … Зверніться до
+адміністратора.»
+
+**What to do**: «Перевірити в ДПС ще раз» on the maintenance page, or
+
+```bash
+prro admin recheck-document --config <path> --fn <FN> --document <document id>
+```
+
+(the id is the `document_id` of the journal's `BOOT_SENT_LAST_CHK_MISMATCH_RM` /
+`SENT_NOT_FOUND_ESCALATED_MANUAL` row). The document goes back to `SENT` and the gateway puts its own
+question again. Nothing is sent, the document is not re-signed or renumbered. The answers:
+
+| Page | Command | What now |
+|---|---|---|
+| «ДПС підтвердила документ.» | `CONFIRMED`, exit 0 | the line and the code are gone, the Z report is no longer held by it. A confirmed document never lifts a stop: «Зняти стоп» does, and it comes before the recheck (below) |
+| «ДПС ще не підтвердила документ. Шлюз питатиме сам.» | `NOT_YET`, exit 0; `reason`: `ANSWER_BEHIND` (it names an older document of ours), `SUPERSEDED` (a newer one that proves nothing about this one), `NO_ANSWER`, `LEFT_TO_OFFLINE_DELIVERY` (a document of an offline session: asked about when the session is delivered) | nothing: the document rests `SENT`, the service asks again by itself |
+| «ДПС не підтверджує документ. Зверніться до підтримки.» | `NOT_CONFIRMED`, exit 65, with the number the tax service named | support |
+
+**The request behind the document.** While nobody has ruled on a document in manual reconciliation its
+request stays open, and the client (1C, the till) asking for it is answered HTTP 202 with the code
+`AWAITS_OPERATOR_RULING`, the document's id, its tax-service number and the text «Документ очікує
+рішення адміністратора. Повторно не пробивайте.» — never "rejected". For a receipt issued OFFLINE the
+client gets the accepted answer it got when the receipt was issued: the customer holds it. Once the
+document is confirmed, the same request answers "accepted" with the receipt, and the receipt is in the
+shift's totals; once it is ruled "not accepted", the request answers 422 and is closed. Nothing has to
+be done to the request itself.
+
+*A document escalated by an earlier version*: that version closed the request "rejected" while the
+document waited, so the client had been told so. The recheck reopens such a request. **A sale rung
+again in the meantime is a second real receipt**: the tax service holds both. For a receipt (a sale, a return, service cash, a cash advance) the page then adds to «ДПС
+підтвердила документ.», and the command prints on a second line: «Якщо цей чек після відмови пробивали
+повторно, у ДПС два чеки: за потреби оформіть повернення.» A Z report, a shift opening or an offline
+session's start / end gets the first sentence only. Not
+confirmed again, the request stays open and waits with the document. The sentence comes with "confirmed" only:
+after `NOT_YET` look yourself whether the sale was rung again (`request_reopened` in the audit row
+below).
+
+After `NOT_CONFIRMED` the document is in the state it was in before the press — the same number, bytes
+and place in the chain; the audit rows of the attempt stay. If the tax service's answer was "not found"
+again, the register is STOPPED again, as the first time. A second ruling — "the tax service does not
+hold this document" — does not exist yet: do not edit the database, go to support.
+
+Refused, exit 64, nothing changed (the page shows the reason in the button's place):
+
+| Code | Meaning | Action |
+|---|---|---|
+| `RECHECK_REGISTER_STOPPED` | the register is `STOP_MODE`, `BLOCKED` or `CRYPTO_DEGRADED`: nothing asks the tax service there | return the register to work first («Зняти стоп» / `reset-stop-mode`; `BLOCKED`: `recheck-tip`), then recheck |
+| `RECHECK_REGISTER_NOT_ONLINE` | a document issued online, and the register is not `ONLINE` | repeat when the register is back online |
+| `RECHECK_SHIFT_IN_MANUAL_RECONCILIATION` | the register's current shift is in manual reconciliation | the shift first (§3.4) |
+| `RECHECK_NOT_A_PROBE_ESCALATION` | not such a document: another state, or a person's ruling put it there | — |
+| `RECHECK_REQUEST_NOT_REOPENABLE` | the document's request rests in a state the recheck may not reopen (it was not the service that closed it over this document) | support |
+| no code: «Ключ касира для цієї каси не завантажено …» / `has no loaded operator key` | the service has no loaded cashier key of the register, it cannot ask in its name | see to the key («Касири каси»), then recheck |
+
+Every press that is not refused leaves an Info row `OPERATOR_DOCUMENT_RECHECK_REQUESTED` against the
+document, before the question is put; `request_reopened` says whether its request had been closed, and
+`request_id` names it then.
+
 ---
 
 ## 4. Audit event glossary
@@ -446,6 +544,9 @@ entry of the tax service's class, `SENT_DOCUMENT_WAITS_ANSWER_BEHIND`.
 | `INLINE_CONFIRM_EMPTY_ANSWER` | Warning | Asked about a document it had just taken online, the tax service answered that it holds no document of the register. The document is issued: the program is answered "in progress", the online pass asks again. No action, unless that answer is empty too: the document then goes to manual reconciliation — support |
 | `INLINE_CONFIRM_DRIFT` | Error | The same question answered with a number that is not ours (or not of an older accepted document): `expected`, `observed`. The document is issued and stays `SENT`; the next online pass asks again and, if the answer is the same, sends it to manual reconciliation. Seen again — support |
 | `SENT_DOCUMENT_WAITS_ANSWER_BEHIND` | Warning | The same, 15 minutes after the first such answer about the document: one row per document for good, with the time of that first answer (`first_behind_at`), the document's number, the number the tax service names instead and, for a receipt, `"blocks": "Z_REPORT"` (§3.6) |
+| `BOOT_SENT_LAST_CHK_MISMATCH_RM` | Error | Asked about a document already sent, the tax service named one that is not ours (`actual_id_from_dps`), or none (empty): the document is in manual reconciliation (§3.7) |
+| `SENT_NOT_FOUND_ESCALATED_MANUAL` | Critical | The same question answered "not found": the document is in manual reconciliation and the register is stopped (§3.7) |
+| `OPERATOR_DOCUMENT_RECHECK_REQUESTED` | Info | «Перевірити в ДПС ще раз» / `recheck-document`: such a document went back to `SENT` to be asked about again; `escalated_by` — the row above it came from, `entrance` — `page` or `cli` (§3.7) |
 
 ---
 
@@ -895,7 +996,13 @@ times.
 
 | Answer | Meaning |
 |---|---|
-| what a repeat of the request would be answered now, byte for byte (`print=1` works the same) | The gateway holds the request: `200` — issued (online or offline); `202 IN_PROGRESS` — still being processed, ask again; `422 INBOX_REJECTED` / `FISCAL_REJECTED` — refused; `500 INBOX_LEDGER_DRIFT` — for support. |
+| what a repeat of the request would be answered now, byte for byte (`print=1` works the same) | The gateway holds the request; the rows below say what the answer means. |
+| … `200` | Issued, online or offline. A receipt issued offline is answered so also while a person has yet to rule on its delivery: the customer holds it. |
+| … `202 IN_PROGRESS` | Still being processed: ask again. |
+| … `202 AWAITS_OPERATOR_RULING` | Not an outcome: the document (`document_id`, and `server_fiscal_no` when the tax service gave it a number) waits for a person (section 3.7, "The request behind the document"). Show `error_message` to the cashier and do NOT issue the sale again, under this key or a new one. Asking often does not help; once the person has decided, the same question is answered `200` or `422`. |
+| … `422 FISCAL_REJECTED` | Refused by the tax service, or ruled "not accepted" by a person (`error_message` ends `ruled not accepted`). No receipt stands under the key; the sale, if still wanted, goes under a new key. |
+| … `422 INBOX_REJECTED` | The request is closed and no receipt stands under it: a new key is right. As a rule nothing was ever issued; the one exception is an offline receipt cancelled together with an earlier one ruled "not accepted" — the customer has the paper, and the sale is to be issued again. |
+| … `500 INBOX_LEDGER_DRIFT` | For support. |
 | `404 REQUEST_NOT_FOUND` | The gateway holds no request under this key at this moment: it never arrived, or it was refused before it was accepted (such a refusal records nothing, or frees the key). No receipt was issued under it. `key` in the answer is the key as the gateway read it. |
 | `400 BAD_REQUEST_KEY` | `key` is missing, empty, given twice, or not percent-encoded UTF-8. |
 | `422 IDEMPOTENCY_KEY_RESERVED` | The key starts with `offline-reissue-` (the gateway's own), as on the `POST`. |
@@ -906,7 +1013,8 @@ times.
 - **"Not found" is the CODE `REQUEST_NOT_FOUND`, never the status `404` alone.** A gateway older
   than this route answers the unknown path with `404 Not Found`, `Content-Length: 0`, an empty body
   and no `Content-Type`. Read that as "unknown", never as "no request".
-- **`202` is not an outcome:** the request is still being processed; ask again until another answer.
+- **`202` is not an outcome.** Read its `error_code`: `IN_PROGRESS` — ask again until another answer;
+  `AWAITS_OPERATOR_RULING` — a person must rule first, so tell the cashier instead of waiting.
 - **Percent-encode the key.** A space is `%20`; a plus may be sent as it is or as `%2B`. After a
   `404 REQUEST_NOT_FOUND` compare `key` in the answer with the key you sent: if they differ, the
   answer is about another key.
@@ -990,8 +1098,15 @@ emergency_regime = true      # default false: the 36 h and 168 h limits refuse n
   sessions in which no receipt was registered online (Order 317, section V, point 10): coming
   online without an online sale does not reset it.
 - What still refuses with the limits lifted — the codes:
-  - a receipt that would take the code the shift's offline Z needs: `OFFLINE_CODE_RESERVE_HELD`
-    (the Z itself always gets its code);
+  - a receipt that would take a code the shift's close needs: `OFFLINE_CODE_RESERVE_HELD`. Two
+    codes stay in reserve after every offline receipt (and after an offline shift open —
+    `OFFLINE_CODES_TOO_FEW_FOR_SHIFT`, with the numbers): one for the Z, one for the BEGIN of the
+    next offline session, should the link come back and drop again before the Z. So a receipt needs
+    3 free codes, the first document of an offline session 4 (its BEGIN takes one);
+  - the Z itself is not held to the reserve, but as the FIRST document of an offline session it
+    needs 2 free codes (the session's BEGIN and its own). With fewer it is refused
+    `OFFLINE_CODES_TOO_FEW_TO_CLOSE` (503, both numbers in the answer): nothing is issued and no
+    code is taken; the same request closes the shift once the link is back or codes arrive;
   - an empty pool before the session's first document: `OFFLINE_SESSION_BEGIN_PENDING` (the code's
     name does not say "no codes"; the admin page's console words it neither — known);
   - the session's BEGIN could not be issued (its signature failed, the service died over it): the
@@ -1023,6 +1138,14 @@ minimum — it asks again when its free codes fall to it — so size the MINIMUM
   `auto_replenish::BATCH_CAP = 2000`, and the request builder `transports/dps/t112.rs` clamps
   `SIZE` to 2000, noted there as WebCheck's cap). The tax service's own maximum is not stated in
   the code. A minimum above what one request brings needs several requests while online.
+
+A code printed on a receipt that will never be delivered (ruled «not accepted», or cancelled behind
+such a one) is never used again, but the tax service keeps returning it in every answer, inside the
+number asked for. So every request, manual or automatic, asks for the usable codes wanted plus these
+dead ones, at most 2000 (`wanted`, `dead_codes` and `asked` in the request's journal rows). When even
+2000 would leave the register at or below its minimum, the service asks for nothing by itself and
+writes one warning, `OFFLINE_CODES_POOL_CANNOT_BE_FILLED`, until the numbers change — lower the
+minimum.
 
 **A code request whose answer was lost** (manual or automatic). A code request is a link of the
 tax service's chain: if it processed the request and the answer was lost, its tip is the request
@@ -1092,7 +1215,18 @@ while the register's chain is not, and the next document would earn `-12`. Nobod
   `OWN_OUTSTANDING_REQUEST`, to `GOING_ONLINE` — the drain goes on from there;
 - the journal row of the loss, `OFFLINE_CODES_REQUEST_AMBIGUOUS` (Critical), records the request's
   hash (`request_sha256`) and the seed it was built on (`built_on_seed`). A row written before this
-  version carries neither and waits for nothing.
+  version carries neither and waits for nothing;
+- the same row with `"cause": "process_died"`: the request left and its outcome never got on record —
+  the service ended inside the call (a power cut, a kill), or it lived on but the database refused
+  the write (the codes of a granted request could not be stored: they are not lost, the next request
+  brings them). Every request leaves `OFFLINE_CODES_REQUEST_INTENT` (Info) before it is sent; an
+  intent with no later row of the same `request_sha256` is such a request. The row is written by
+  whichever comes first — the next start, the next code request, or, when the service lived on, the
+  next document or a «Перевірити в ДПС» — so its time is NOT the time of the loss: that is the
+  intent's. A start writes it before its tip guard asks the latest check, so the request explains the
+  tax service's tip and the register is not blocked (the link down: the drain or the next online
+  document settles it). Nobody has to act: it is settled as any lost answer above. If the service had not ended,
+  look for why the database refused the write (disk space, the service's log).
 
 ---
 

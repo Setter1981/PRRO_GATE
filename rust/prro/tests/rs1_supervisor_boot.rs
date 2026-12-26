@@ -94,6 +94,90 @@ async fn supervisor_run_with_empty_registry_awaits_shutdown_and_returns() {
     assert!(res.is_ok(), "supervisor must shut down cleanly: {res:?}");
 }
 
+/// bd `PRRO_GATE-dc34`: a request the service died on before any document of it existed (leased or
+/// not) is closed at the START as what it is — a Warning of its own name, no Critical. Met by the
+/// pass of the live process it is our fault: Critical, as before.
+#[tokio::test]
+async fn a_request_without_a_document_is_a_warning_at_the_start_and_critical_in_the_live_process() {
+    use prro::db::models::enums::Protocol;
+    use prro::db::models::ids::RequestId;
+    use prro::db::repositories::ingress_inbox;
+    use prro::services::reconciliation::inbox_reaper;
+
+    const FN: &str = "4000000001";
+    async fn request(pool: &sqlx::SqlitePool, key: &str, status: &str) {
+        let entry = ingress_inbox::NewInboxEntry {
+            request_id: *RequestId::new().as_bytes(),
+            fiscal_number: FN.into(),
+            protocol: Protocol::Rest,
+            operation_type: "SELL".into(),
+            idempotency_key: key.into(),
+            payload_json: "{}".into(),
+            payload_sha256_canonical: [0; 32],
+            correlation_id: None,
+            signed_by_cashier_id: None,
+            driver_id: None,
+            business_ts: None,
+            total_sum_kop: None,
+        };
+        ingress_inbox::insert(pool, &entry).await.expect("a row");
+        sqlx::query("UPDATE ingress_inbox SET status = ? WHERE idempotency_key = ?")
+            .bind(status)
+            .bind(key)
+            .execute(pool)
+            .await
+            .expect("its status");
+    }
+    /// `(request's key, its status, event, severity, prior status)` of a reaper row.
+    type Reaped = (String, String, String, String, String);
+    async fn reaped(pool: &sqlx::SqlitePool) -> Vec<Reaped> {
+        sqlx::query_as(
+            "SELECT i.idempotency_key, i.status, a.event_type, a.severity, \
+                    json_extract(a.event_payload_json, '$.prior_status') \
+             FROM audit_log a JOIN ingress_inbox i ON lower(hex(i.request_id)) = a.entity_id \
+             WHERE a.event_type LIKE 'INBOX_REAPER_%' ORDER BY i.idempotency_key",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("the reaper's rows")
+    }
+    fn row(key: &str, event: &str, severity: &str, prior: &str) -> Reaped {
+        let [key, status, event, severity, prior] =
+            [key, "REJECTED", event, severity, prior].map(String::from);
+        (key, status, event, severity, prior)
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = AppConfig::from_toml(&cfg_toml(dir.path())).expect("parse cfg");
+    let app = App::boot(cfg).await.expect("boot");
+    fn_cfg::insert(app.db(), &fn_config(FN))
+        .await
+        .expect("seed FN config");
+    request(app.db(), "a-leased", "PROCESSING").await;
+    request(app.db(), "b-new", "NEW").await;
+
+    let registry = empty_registry(&app).await;
+    let res = supervisor::run_with_registry(app, registry, async {}).await;
+    assert!(res.is_ok(), "the service starts and stops: {res:?}");
+
+    let pool = prro::db::open_pool(&dir.path().join("main.db"))
+        .await
+        .expect("the database again");
+    let stopped = "INBOX_REAPER_STOPPED_BEFORE_DOCUMENT";
+    let at_the_start = vec![
+        row("a-leased", stopped, "WARNING", "PROCESSING"),
+        row("b-new", stopped, "WARNING", "NEW"),
+    ];
+    assert_eq!(reaped(&pool).await, at_the_start);
+
+    request(&pool, "c-live", "NEW").await;
+    inbox_reaper::sweep(&pool, None).await.expect("a sweep");
+    let live = "INBOX_REAPER_NO_DOC_TERMINALISED";
+    let mut all = at_the_start;
+    all.push(row("c-live", live, "CRITICAL", "NEW"));
+    assert_eq!(reaped(&pool).await, all);
+}
+
 /// A loader that returns a SigningContext whose session carries the REAL cert
 /// fixture, so the supervisor's per-tick `build_fn_sign` succeeds and the
 /// drain/probe tick bodies are actually exercised (the empty-cert

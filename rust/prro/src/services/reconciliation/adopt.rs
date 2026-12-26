@@ -38,8 +38,8 @@
 //! the register `ONLINE` or `BLOCKED` by the tip guard on a MISMATCH
 //! (`tip_block::block_cause`), no delivery in flight or awaiting a ruling, no document in
 //! flight, no undelivered offline document ([`Refused::OfflineBacklog`]), no issued document
-//! held for manual reconciliation ([`Refused::ManualReconciliation`]), no offline session, the
-//! shift closed. Without the consent a ledger that issued documents is refused
+//! held for manual reconciliation that nobody ruled on ([`Refused::ManualReconciliation`]), no
+//! offline session, the shift closed. Without the consent a ledger that issued documents is refused
 //! (`ADOPT_LEDGER_HAS_ISSUED_DOCUMENTS`) before the tax service is asked. A tax service that
 //! holds no document of a register with history is refused ([`Refused::NoDocumentOnServer`]).
 //! The write is the one above, in the same transaction, plus the move `BLOCKED → ONLINE` of a
@@ -98,10 +98,11 @@ pub const NOTHING_TO_DO_EVENT: &str = "REGISTER_ADOPT_NOTHING_TO_DO";
 pub const CHAIN_START_CONFIRMED_EVENT: &str = "REGISTER_CHAIN_START_CONFIRMED";
 
 /// The non-issued states a document may rest in on a register that is adopted: the artifacts
-/// of refusals (`REJECTED` / `ABORTED` / `CANCELLED`) and an online document the operator ruled
-/// not accepted (`REQUIRES_MANUAL_RECONCILIATION` without a server number — what a refused first
-/// shift open leaves after `resolve-operator-pending --resolution not-accepted`). Every other
-/// state is in flight or awaiting something. An ISSUED document refuses on its own.
+/// of refusals (`REJECTED` / `ABORTED` / `CANCELLED`) and an online document in manual
+/// reconciliation without a server number (`REQUIRES_MANUAL_RECONCILIATION` — ruled not accepted
+/// before the ruling marked it, or left by a `MacReseed`; a MARKED one is settled before this list
+/// is asked, `fiscal_documents::is_ruled_out`). Every other state is in flight or awaiting
+/// something. An ISSUED document refuses on its own.
 pub(super) const RESTING_NON_ISSUED_STATES: [&str; 4] = [
     "REJECTED",
     "ABORTED",
@@ -779,7 +780,8 @@ pub(super) struct DocStats {
     pub(super) in_flight: Option<Refused>,
     /// The offline backlog: how many, the first one's lnd.
     pub(super) backlog: Option<(i64, i64)>,
-    /// Issued documents held for manual reconciliation: how many, the first one's lnd and type.
+    /// Issued documents held for manual reconciliation that nobody ruled on
+    /// (`fiscal_documents::is_undecided`): how many, the first one's lnd and type.
     pub(super) manual: Option<(i64, i64, String)>,
 }
 
@@ -792,10 +794,15 @@ impl DocStats {
         state: String,
         offline_fiscal_no: Option<i64>,
         server_fiscal_no: Option<&str>,
+        chain_superseded: bool,
     ) {
         let issued = fiscal_documents::is_issued(&state, offline_fiscal_no, server_fiscal_no);
         if issued {
             self.issued += 1;
+        }
+        // Settled by a person's ruling, online or offline: nothing waits for anything.
+        if fiscal_documents::is_ruled_out(&state, chain_superseded) {
+            return;
         }
         if offline_fiscal_no.is_some() && OFFLINE_BACKLOG_STATES.contains(&state.as_str()) {
             self.backlog = Some(match self.backlog {
@@ -804,7 +811,7 @@ impl DocStats {
             });
             return;
         }
-        if issued && state == "REQUIRES_MANUAL_RECONCILIATION" {
+        if issued && fiscal_documents::is_undecided(&state, chain_superseded) {
             self.manual = Some(match self.manual.take() {
                 None => (1, lnd, doc_type),
                 Some((count, first, first_type)) => (count + 1, first, first_type),
@@ -812,7 +819,7 @@ impl DocStats {
             return;
         }
         // Settled: an issued document the tax service took or refused for good; a non-issued
-        // artifact of a refusal (and an online document ruled not accepted).
+        // artifact of a refusal (and an online document in manual reconciliation).
         let settled = if issued {
             SETTLED_ISSUED_STATES.contains(&state.as_str())
         } else {
@@ -847,7 +854,7 @@ pub(super) struct Local {
 }
 
 type NodeRow = (String, String, i64, Option<Vec<u8>>, i64, Option<Vec<u8>>);
-type DocRow = (i64, String, String, Option<i64>, Option<String>);
+type DocRow = (i64, String, String, Option<i64>, Option<String>, bool);
 
 /// Read what L0–L5 look at, on `conn` (a pool connection before the wire, the write
 /// transaction's after it). Read-only.
@@ -911,13 +918,20 @@ pub(super) async fn observe(
         // scoped to one register, so `lnd` is a total order — the first offending document is
         // always the same.
         let mut rows = sqlx::query_as::<_, DocRow>(
-            "SELECT lnd, doc_type, state, offline_fiscal_no, server_fiscal_no \
+            "SELECT lnd, doc_type, state, offline_fiscal_no, server_fiscal_no, \
+                    chain_superseded_at IS NOT NULL \
              FROM fiscal_documents WHERE fiscal_number = ? ORDER BY lnd ASC",
         )
         .bind(fiscal_number)
         .fetch(&mut *conn);
-        while let Some((lnd, doc_type, state, offline_fiscal_no, server_fiscal_no)) =
-            rows.try_next().await?
+        while let Some((
+            lnd,
+            doc_type,
+            state,
+            offline_fiscal_no,
+            server_fiscal_no,
+            chain_superseded,
+        )) = rows.try_next().await?
         {
             docs.add(
                 lnd,
@@ -925,6 +939,7 @@ pub(super) async fn observe(
                 state,
                 offline_fiscal_no,
                 server_fiscal_no.as_deref(),
+                chain_superseded,
             );
         }
     }

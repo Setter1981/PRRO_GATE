@@ -79,8 +79,12 @@ pub struct FiscalOutcome {
     /// `OfflineLocalAck` → 200) or an in-flight state (`Sending` / `Sent` /
     /// `Kvt1` / `Kvt2` / `ErrorRetryable` / …) the receipt is persisted at
     /// while being driven to DPS → the handler renders `202 IN_PROGRESS` and
-    /// the client polls/replays for the terminal answer.  A terminal FAILURE
-    /// state never arrives here — those are `Err(FiscalError)`.
+    /// the client polls/replays for the terminal answer.  Or
+    /// `RequiresManualReconciliation`, ONLY of a document nobody ruled on
+    /// (`fiscal_documents::is_undecided`): not a failure — the handler answers
+    /// `202 AWAITS_OPERATOR_RULING`, or, for a receipt issued offline
+    /// (`offline` is `Some`), the accepted answer it already gave.  A terminal
+    /// FAILURE state never arrives here — those are `Err(FiscalError)`.
     pub document_state: DocState,
     /// Q4 — raw Z-report XML for WebCheck, produced at RS-3's
     /// sign/build-artifact boundary.  PASSTHROUGH only: RS-2 never builds
@@ -139,7 +143,9 @@ pub struct ServerRefusal {
 /// that auto-offlines is a SUCCESS, not an error — it returns
 /// `Ok(FiscalOutcome { document_state: OfflineLocalAck, fiscal_id: None, … })`
 /// (200 + OFFLINE_LOCAL_ACK), NEVER `Err`.  A still-in-flight send is also a
-/// success (`Ok` with a non-terminal `document_state` → 202 IN_PROGRESS).
+/// success (`Ok` with a non-terminal `document_state` → 202 IN_PROGRESS), and so
+/// is a document waiting for a person's ruling (`Ok` with
+/// `RequiresManualReconciliation` → 202 AWAITS_OPERATOR_RULING).
 /// Only a hard, TERMINAL refusal (shift-not-open, sign failure, DPS reject,
 /// offline-refused) is `Err`.  `replay.rs` encodes the same asymmetry
 /// (OfflineLocalAck is an ACCEPTED replay state; OfflineRefusal is Failed) —
@@ -211,8 +217,9 @@ pub enum FiscalError {
 
     /// An OFFLINE `SHIFT_OPEN` refused locally, row-less, before anything is minted (operator's
     /// decision 2 of 2026-12-20): after the open takes its own offline code — and the session
-    /// BEGIN one, when the BEGIN is not issued yet — the register would not hold the code the
-    /// shift's Z needs. The close reserve every offline document inside a shift is held to
+    /// BEGIN one, when the BEGIN is not issued yet — the register would not hold the codes the
+    /// shift's close needs: its Z's, and the BEGIN's of a next session. The close reserve every
+    /// offline document inside a shift is held to
     /// (`inline::enforce_offline_close_reserve`), with the same notion of a usable code.
     /// `free_codes` — the usable codes the register holds; `codes_needed` — what the open needs.
     /// → `503 OFFLINE_CODES_TOO_FEW_FOR_SHIFT`, retryable like `OFFLINE_CODE_RESERVE_HELD`: the
@@ -222,6 +229,22 @@ pub enum FiscalError {
          request_id={request_id:02x?}"
     )]
     OfflineCodesTooFewForShift {
+        request_id: [u8; 16],
+        free_codes: i64,
+        codes_needed: i64,
+    },
+
+    /// An OFFLINE `Z_REPORT` / `SHIFT_CLOSE` refused locally, row-less, before anything is minted
+    /// (bd `PRRO_GATE-03el`): it would be its offline session's first document, and the register
+    /// does not hold both codes that takes — the session BEGIN's and its own
+    /// (`inline::ensure_offline_session_begin`). → `503 OFFLINE_CODES_TOO_FEW_TO_CLOSE`,
+    /// retryable: the refusal frees the request's key, and the same request is carried out once
+    /// the link is back or codes arrive.
+    #[error(
+        "offline shift close refused: {free_codes} offline codes held, {codes_needed} needed; \
+         request_id={request_id:02x?}"
+    )]
+    OfflineCodesTooFewToClose {
         request_id: [u8; 16],
         free_codes: i64,
         codes_needed: i64,

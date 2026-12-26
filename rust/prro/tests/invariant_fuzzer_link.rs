@@ -258,6 +258,156 @@ fn witness_a_refused_shift_open_leaves_something_in_delivery() {
     );
 }
 
+/// Three sales offline — a fourth is refused, the reserve holds the last two codes — and the link
+/// comes back, its request for codes lost: two codes left, the session closed.
+async fn an_outage_sold_down_to_the_reserve(lane: &mut Lane, fn_id: &str) {
+    open_online(lane).await;
+    lane.link.set(LinkState::Refused);
+    for n in 1..=3 {
+        sale_done(lane, &format!("offline-{n}")).await;
+    }
+    let refused = lane
+        .pos(0, "SELL", "offline-4", CASH_SALE)
+        .await
+        .expect("no kill");
+    assert_eq!(refused.code, "OFFLINE_CODE_RESERVE_HELD", "{refused:?}");
+    assert_eq!(codes_of(lane, fn_id).await.1, 2);
+}
+
+/// The link back for two rounds, the automatic request for codes lost, the pool not refilled.
+async fn back_without_a_refill(lane: &mut Lane, fn_id: &str, unused: i64) {
+    lane.link.set(LinkState::Up);
+    lane.link.on_codes(link::CodesFault::Drop { took: false });
+    assert!(lane.ticks(2).await);
+    lane.link.set(LinkState::Up);
+    let now = describe(lane, fn_id).await;
+    assert_eq!(node_mode(lane.db(), fn_id).await, "ONLINE", "{now}");
+    assert_eq!(codes_of(lane, fn_id).await.1, unused, "{now}");
+}
+
+/// PRRO_GATE-03el, the reserve: an outage sold down to the reserve, the link back without a Z and
+/// without a refill, a second outage. Its sale is refused with nothing minted; its Z closes the
+/// shift, the session's BEGIN and itself on the two codes kept.
+#[tokio::test]
+async fn a_second_outage_after_selling_to_the_reserve_still_closes_the_shift() {
+    let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
+    let fn_id = lane.fns()[0].clone();
+    an_outage_sold_down_to_the_reserve(&mut lane, &fn_id).await;
+    back_without_a_refill(&mut lane, &fn_id, 2).await;
+    let before = describe(&lane, &fn_id).await;
+
+    lane.link.set(LinkState::Refused);
+    let sale = lane
+        .pos(0, "SELL", "second-outage", CASH_SALE)
+        .await
+        .expect("no kill");
+    assert_eq!(sale.code, "OFFLINE_CODE_RESERVE_HELD", "{sale:?}");
+    assert_eq!(
+        describe(&lane, &fn_id).await,
+        before.replace("ONLINE", "OFFLINE"),
+        "no BEGIN minted for it"
+    );
+    assert_eq!(codes_of(&lane, &fn_id).await.1, 2, "no code taken");
+
+    let z = lane
+        .pos(0, "Z_REPORT", "z", NO_GOODS)
+        .await
+        .expect("no kill");
+    let now = describe(&lane, &fn_id).await;
+    assert_eq!(z.code, "OFFLINE_LOCAL_ACK", "{z:?}\nTRACE {now}");
+    assert_eq!(codes_of(&lane, &fn_id).await.1, 0);
+    lane.link.set(LinkState::Up);
+    assert!(lane.ticks(10).await);
+    let now = describe(&lane, &fn_id).await;
+    assert_eq!(node_mode(lane.db(), &fn_id).await, "ONLINE", "{now}");
+    clean(&lane, "back").await;
+    server_is_the_ledgers_chain(&lane, &fn_id, "back").await;
+}
+
+/// PRRO_GATE-03el, the count before the BEGIN (1024 cases on 06087626, seed 4729d7bc). One free
+/// offline code — an outage sold down to the reserve and closed by its Z — and no refill; the next
+/// shift opened online, the link goes down, the cashier closes the shift. The code is not enough for
+/// the session's BEGIN and the Z: refused by name, nothing minted, nothing to deliver. The link
+/// back, the same request closes the shift.
+#[tokio::test]
+async fn a_z_over_one_code_is_refused_by_name_and_leaves_nothing_to_deliver() {
+    let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
+    let fn_id = lane.fns()[0].clone();
+    an_outage_sold_down_to_the_reserve(&mut lane, &fn_id).await;
+    let z = lane.pos(0, "Z_REPORT", "z-1", NO_GOODS).await;
+    assert!(z.as_ref().is_some_and(|z| z.done()), "{z:?}");
+    back_without_a_refill(&mut lane, &fn_id, 1).await;
+    let open = lane.pos(0, "SHIFT_OPEN", "open-2", NO_GOODS).await;
+    assert!(open.as_ref().is_some_and(|a| a.code == "ACK"), "{open:?}");
+    let before = describe(&lane, &fn_id).await;
+
+    lane.link.set(LinkState::Refused);
+    let z = lane
+        .pos(0, "Z_REPORT", "z-2", NO_GOODS)
+        .await
+        .expect("no kill");
+    assert_eq!(
+        (z.status, z.code.as_str()),
+        (503, "OFFLINE_CODES_TOO_FEW_TO_CLOSE"),
+        "{z:?}"
+    );
+    assert_eq!(
+        describe(&lane, &fn_id).await,
+        before.replace("ONLINE", "OFFLINE"),
+        "nothing minted, nothing to deliver"
+    );
+    assert_eq!(codes_of(&lane, &fn_id).await.1, 1, "no code taken");
+
+    lane.link.set(LinkState::Up);
+    assert!(lane.ticks(1).await);
+    let z = lane
+        .pos(0, "Z_REPORT", "z-2", NO_GOODS)
+        .await
+        .expect("no kill");
+    let now = describe(&lane, &fn_id).await;
+    assert_eq!(z.code, "ACK", "the same request: {z:?}\nTRACE {now}");
+    assert_eq!(node_mode(lane.db(), &fn_id).await, "ONLINE", "{now}");
+    clean(&lane, "back").await;
+}
+
+/// The same through the lane (PRRO_GATE-03el): the Z refused over one free code left nothing in
+/// delivery, so the witness demands that the register sell at once — a drop at the second call of
+/// each round finds nothing to hold.
+#[test]
+fn witness_a_z_refused_over_an_empty_pool_leaves_something_in_delivery() {
+    use lane::Op;
+    let drop = Op::DropAt { n: 2, took: false };
+    let codes_lost = link::CodesFault::Drop { took: false };
+    lane::run_case(
+        1,
+        &[
+            Op::Codes(gateway::Pool::Few),
+            Op::LinkDown(lane::Down::Refused),
+            A_SALE,
+            A_SALE,
+            A_SALE,
+            Op::ZReport { reg: 0 },
+            Op::LinkUp,
+            Op::OnCodes {
+                fault: codes_lost,
+                down: false,
+            },
+            Op::Ticks(2),
+            Op::LinkUp,
+            Op::ShiftOpen { reg: 0 },
+            Op::LinkDown(lane::Down::Refused),
+            Op::ZReport { reg: 0 },
+            drop.clone(),
+            Op::Ticks(4),
+            drop.clone(),
+            Op::Ticks(4),
+            drop,
+            Op::Ticks(4),
+            A_SALE,
+        ],
+    );
+}
+
 /// Night run 2026-12-22 (seeds dbf0646d…, 1eca948b…): with the shift closed and the link down a
 /// shift open is refused; the program asks the SAME request again, its answer is lost (202), and
 /// the gateway finishes the opening by itself. The witness must know the shift may have moved.
@@ -472,49 +622,38 @@ fn person_4_an_unconfirmed_opening_shuts_the_senior_cashiers_way_out() {
     assert_eq!(working, Ok(()), "\nTRACE   {trace}");
 }
 
-/// PERSON-6 (GitHub, the baseline of a mutation shard of #632). A sale goes out over a half-open
-/// link and never arrives; support answers the truth, "not accepted", and the shop goes on selling.
-/// The link goes, a sale and the Z offline, the delivery stops at the session's BEGIN, the truthful
-/// "not accepted (offline)" cancels the Z. The way out is the senior cashier's Z — and it is refused
-/// `SHIFT_RELEASE_DOCUMENT_NOT_RULED_OUT` because of the FIRST sale, which was ruled out long ago:
-/// `shift_release::RULED_OUT_SQL` knows a ruled-out document in manual reconciliation only by its
-/// offline number, and an online one has none. Nothing is left to rule on. Without that first sale
-/// the same steps end well: `a_shift_whose_z_a_ruling_cancelled_is_closed_by_a_senior_cashiers_z`.
+/// PERSON-6, fixed (bd `PRRO_GATE-p08e`; GitHub, the baseline of a mutation shard of #632). A sale
+/// goes out over a half-open link and never arrives; support answers the truth, "not accepted", and
+/// the shop goes on selling. The link goes, a sale and the Z offline, the delivery stops at the
+/// session's BEGIN, the truthful "not accepted (offline)" cancels the Z. The way out is the senior
+/// cashier's Z. It was refused `SHIFT_RELEASE_DOCUMENT_NOT_RULED_OUT` because of the FIRST sale,
+/// ruled out long ago: the release knew a ruled-out document only by its offline number, and an
+/// online one has none. Here after every remedy, and through the lane: the settle brings the
+/// register back with the table's remedy, as without that first sale
+/// (`a_shift_whose_z_a_ruling_cancelled_is_closed_by_a_senior_cashiers_z`).
 #[test]
-#[ignore = "PERSON-6 (bd PRRO_GATE-p08e): a finding, not fixed"]
 fn person_6_an_online_receipt_ruled_out_shuts_the_senior_cashiers_way_out() {
-    let (working, trace) = lane::person::after_every_remedy(&a_receipt_then_a_z_ruled_out());
-    assert_eq!(working, Ok(()), "\nTRACE   {trace}");
-}
-
-fn a_receipt_then_a_z_ruled_out() -> Vec<lane::Op> {
     let mut ops = vec![
         lane::Op::LinkDown(lane::Down::HalfOpen),
         A_SALE,
         TRUTHFUL_RULING,
     ];
     ops.extend(a_z_cancelled_by_a_ruling(2));
-    ops
+    let (working, trace) = lane::person::after_every_remedy(&ops);
+    assert_eq!(working, Ok(()), "\nTRACE   {trace}");
+    lane::run_case(1, &ops);
 }
 
-/// PERSON-6 through the lane: every button of the table pressed once, each answering its named
-/// refusal, and only then the settle ends for the register. A fix of the product turns this red.
-#[test]
-fn person_6_is_admitted_only_after_every_button_said_its_refusal() {
-    lane::run_case(1, &a_receipt_then_a_z_ruled_out());
-}
-
-/// PERSON-5. The day's Z is sent online and never leaves; support answers the truth, "not
-/// accepted", and the shop goes on selling (the shift is open). The link goes, a sale and the Z
-/// again, offline; the delivery stops at the sale; support answers the truth again, "not accepted
-/// (offline)": the sale is given up, the Z behind it cancelled. Where the shift would go to manual
-/// reconciliation (PERSON-1), here the first Z, given up long ago, passes for the shift's live
-/// closing document (`backlog_drain::dead_anchor_of` leaves out `ABORTED` / `REJECTED` /
-/// `CANCELLED`, not a document ruled out), the drain finishes, and the shift is `CLOSED`, the
+/// PERSON-5, fixed (bd `PRRO_GATE-4j3w`). The day's Z is sent online and never leaves; support
+/// answers the truth, "not accepted", and the shop goes on selling (the shift is open). The link
+/// goes, a sale and the Z again, offline; the delivery stops at the sale; support answers the truth
+/// again, "not accepted (offline)": the sale is given up, the Z behind it cancelled. The first Z,
+/// given up long ago, passed for the shift's live closing document, and the shift was `CLOSED`, the
 /// register `ONLINE`, nobody told — while the tax service has no Z of that shift and holds it open.
-/// A new Z is refused `NO_OPEN_SHIFT`.
+/// Now the shift goes to manual reconciliation as it does without the first Z: this is PERSON-1,
+/// its way out refused by the same name, and the lane admits it as that and nothing else. (The
+/// day PERSON-1 is fixed, the end asserted here changes with it.)
 #[test]
-#[ignore = "PERSON-5: a known finding, not fixed"]
 fn person_5_a_shift_is_closed_with_no_z_at_the_tax_service() {
     use lane::Op;
     let mut ops = vec![
@@ -523,8 +662,15 @@ fn person_5_a_shift_is_closed_with_no_z_at_the_tax_service() {
         TRUTHFUL_RULING,
     ];
     ops.extend(a_z_cancelled_by_a_ruling(4));
-    let (working, trace) = lane::person::after_every_remedy(&ops);
-    assert_eq!(working, Ok(()), "\nTRACE   {trace}");
+    for ops in [&ops[..], &a_z_cancelled_by_a_ruling(4)] {
+        let (_, trace) = lane::person::after_every_remedy(ops);
+        assert!(
+            trace.contains("the shift: REQUIRES_MANUAL_RECONCILIATION")
+                && trace.contains("Z_REPORT -> 422 SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE"),
+            "\nTRACE   {trace}"
+        );
+    }
+    lane::run_case(1, &ops);
 }
 
 /// A sale issued offline and printed; the drain sends it, the tax service takes it, the answer is
@@ -584,8 +730,7 @@ fn p12_an_online_sale_wrongly_ruled_out_is_not_refused() {
 }
 
 /// The same lie after a restart (2400 cases, seed f09b82e2): the start's inbox reaper made the row
-/// `DONE` while the receipt rested `OFFLINE_LOCAL_ACK`, and the replay answers 500
-/// `INBOX_LEDGER_DRIFT` over it — READ-5's third face, by a ruling.
+/// `DONE` while the receipt rested `OFFLINE_LOCAL_ACK`; the replay refuses it as the others.
 #[test]
 #[ignore = "PRRO_GATE-dv7n: a finding, not fixed: \"not accepted (offline)\" over a printed receipt the \
             tax service holds, its inbox row DONE since a start"]
@@ -600,15 +745,14 @@ fn after_a_restart(press: lane::person::Press) -> Vec<lane::Op> {
     ops
 }
 
-/// The lie harms the document BEFORE it (1024 cases, two registers, seed 4d4290ac). An online sale is
+/// The lie reaches the document BEFORE it (1024 cases, two registers, seed 4d4290ac). An online sale is
 /// taken, its confirmation lost (202, `SENT`); the drain sends the next document, the tax service
 /// takes it, the answer is lost; support rules that one "not accepted". Its number is in no submitted
 /// row of ours, so the sale's own question (`boot_phase::dispatch_sent_via_probe`) reads the tax
 /// service's latest check as a foreign one (`BOOT_SENT_LAST_CHK_MISMATCH_RM`) and sends the sale —
-/// nobody ruled on it — to manual reconciliation; the replay of its key is refused.
+/// nobody ruled on it — to manual reconciliation. The replay of its key was refused; since
+/// PRRO_GATE-3sjt it is told that a person must decide.
 #[test]
-#[ignore = "PRRO_GATE-dv7n: a finding, not fixed: \"not accepted (offline)\" over a document the tax \
-            service holds refuses the sale before it"]
 fn p12_a_sale_before_a_document_wrongly_ruled_out_is_not_refused() {
     lane::run_case_masked(1, &a_sale_before_a_document_wrongly_ruled_out(), false);
 }
@@ -722,41 +866,34 @@ async fn go_online_inside_the_drains_back_off_costs_one_round() {
     }
 }
 
-/// Each as the lane judges it: seen once, as its known case and no other — after a restart, with 500
-/// over the row the reaper made `DONE`, the case of that name.
+/// Each as the lane judges it: seen once, as its known case and no other — after a restart too, over
+/// the row the reaper made `DONE` — and refused as a ruled-out document is.
 #[test]
 fn p12_knows_a_document_wrongly_ruled_out_by_each_ruling() {
-    let dv7n = "an untruthful ruling / PRRO_GATE-dv7n";
-    let done_row = "PRRO_GATE-dv7n / PRRO_GATE-3sjt item 5 (the reaper's DONE row over a receipt \
-                    that rests OFFLINE_LOCAL_ACK)";
-    let cases: [(Vec<lane::Op>, &str, &str); 5] = [
+    let id = "an untruthful ruling / PRRO_GATE-dv7n";
+    let cases: [(Vec<lane::Op>, &str); 5] = [
         (
             a_printed_sale_wrongly_ruled_out(DELIVER_THE_REST_A_LIE).into(),
             "ruling deliver-the-rest",
-            dv7n,
         ),
         (
             a_printed_sale_wrongly_ruled_out(NOT_ACCEPTED_A_LIE).into(),
             "ruling not-accepted-offline",
-            dv7n,
         ),
         (
             AN_ONLINE_SALE_WRONGLY_RULED_OUT.into(),
             "ruling not-accepted",
-            dv7n,
         ),
         (
             after_a_restart(DELIVER_THE_REST_A_LIE),
             "ruling deliver-the-rest",
-            done_row,
         ),
         (
             after_a_restart(NOT_ACCEPTED_A_LIE),
             "ruling not-accepted-offline",
-            done_row,
         ),
     ];
-    for (ops, ruling, id) in cases {
+    for (ops, ruling) in cases {
         let hits = lane::run_case_masked(1, &ops, true);
         let [hit] = hits.as_slice() else {
             panic!("{ruling}: one request is refused though its document is taken: {hits:#?}");
@@ -767,41 +904,39 @@ fn p12_knows_a_document_wrongly_ruled_out_by_each_ruling() {
             .collect();
         assert_eq!(known, [id], "{}", hit.text());
         assert_eq!(hit.wrongly_ruled, Some(ruling), "{}", hit.text());
-        let drift = hit.given[hit.at].code == "INBOX_LEDGER_DRIFT";
-        assert_eq!(drift, id == done_row, "{}", hit.text());
+        assert_eq!(hit.given[hit.at].code, "FISCAL_REJECTED", "{}", hit.text());
     }
 }
 
-/// The sale before it, as the lane judges it: seen once, as its known case and no other. The same
-/// refusal with no untruthful ruling stored, or over a number that belongs to no document of the
-/// register, is known by no name — it would be red.
+/// The sale before it was a known case of P12, by a name of its own; since PRRO_GATE-3sjt it is none.
+/// The sale does stand in manual reconciliation, nobody having ruled on it; its key is answered that
+/// a person must decide, and P12 finds nothing.
 #[tokio::test]
 async fn p12_knows_the_sale_before_a_document_wrongly_ruled_out() {
-    let known = |hits: &[lane::terminal::Hit], when: &str| -> Vec<&'static str> {
-        let [hit] = hits else {
-            panic!("{when}: one request is refused though its document is taken: {hits:#?}");
-        };
-        (lane::terminal::P12_KNOWN.iter())
-            .filter(|k| (k.condition)(hit))
-            .map(|k| k.id)
-            .collect()
-    };
     let ops = a_sale_before_a_document_wrongly_ruled_out();
     let mut case = lane::Case::new(1, &ops, None).await;
     case.run().await;
-    let id = "PRRO_GATE-dv7n (the document before the one ruled out)";
-    assert_eq!(known(&case.p12_seen, "as it was"), [id]);
-    let ruling = Some("ruling not-accepted-offline");
-    assert_eq!(case.p12_seen[0].told_of_the_ruled_out, ruling);
-    let unruled = case.p12_hits_without_the_ruling().await;
-    let nobody: [&str; 0] = [];
-    assert_eq!(known(&unruled, "no ruling"), nobody, "NOT the known case");
-    let nobodys = case.p12_hits_with_nobodys_number().await;
+    let undecided: Vec<String> = sqlx::query_scalar(
+        "SELECT i.idempotency_key FROM fiscal_documents fd \
+         JOIN ingress_inbox i ON i.request_id = fd.request_id \
+         JOIN audit_log a ON a.entity_id = lower(hex(fd.document_id)) \
+         WHERE fd.state = 'REQUIRES_MANUAL_RECONCILIATION' AND fd.chain_superseded_at IS NULL \
+           AND a.event_type = 'BOOT_SENT_LAST_CHK_MISMATCH_RM'",
+    )
+    .fetch_all(case.lane.db())
+    .await
+    .unwrap();
+    let [sale] = undecided.as_slice() else {
+        panic!("fixture: one sale nobody ruled on: {undecided:?}");
+    };
+    let given = case.answers_given(sale);
+    assert_eq!(given.first(), Some(&(Some(202), "IN_PROGRESS")));
     assert_eq!(
-        known(&nobodys, "nobody's number"),
-        nobody,
-        "NOT the known case"
+        given.last(),
+        Some(&(Some(202), "AWAITS_OPERATOR_RULING")),
+        "{given:?}"
     );
+    assert!(case.p12_seen.is_empty(), "{:#?}", case.p12_seen);
 }
 
 /// The same steps, the drain's document never taken and the ruling true: no request is refused.
@@ -1397,21 +1532,20 @@ async fn after_a_kill_at_a_taken_codes_request(
 }
 
 /// CODES-2, the link up at the start. The PC dies at the automatic request for offline codes, after
-/// the tax service took it; nothing in the ledger explains the tax service's tip (only
-/// `AUTO_REPLENISH_ATTEMPT` is written before the call), and the start's tip guard blocks the
-/// register. No document (a sale and a senior cashier's Z: `NODE_BLOCKED`), no ruling (nothing is
-/// held), no adoption (`ADOPT_SHIFT_OPEN`: a request is made only with the shift open), and
-/// `recheck-tip` keeps the block: the shop stands, and nothing the product offers brings it back.
+/// the tax service took it. Before bd `PRRO_GATE-ch3j` nothing in the ledger explained the tax
+/// service's tip, the start's tip guard blocked the register, and nothing the product offers brought
+/// it back. Now the request's intent is on record before the call: the start makes it a lost answer,
+/// finds the tax service's latest check to be it, and the register sells.
 #[tokio::test]
-#[ignore = "CODES-2: a known finding, not fixed"]
 async fn codes_2_a_kill_at_a_taken_codes_request_blocks_the_register() {
     let acts = [
         "recheck-tip",
         "adopt-register",
         "check-held",
         "mac-reseed",
-        "z",
+        // The sale before the Z: the register sells now, so the Z closes the shift.
         "sale",
+        "z",
     ];
     let (sale, mode, story) =
         after_a_kill_at_a_taken_codes_request(AfterTheKill::LinkUp, &acts).await;
@@ -1422,12 +1556,11 @@ async fn codes_2_a_kill_at_a_taken_codes_request_blocks_the_register() {
     );
 }
 
-/// CODES-2, the link down at the start and a sale made offline: the drain does not explain the tax
-/// service's tip, the session's BEGIN is refused for the chain and held. `mac-reseed`, which the
-/// refusal of `retry-delivery` names, is "not defined for an offline-origin document"; "deliver the
-/// rest" is refused over a BEGIN.
+/// CODES-2, the link down at the start and a sale made offline. Before bd `PRRO_GATE-ch3j` the drain
+/// could not explain the tax service's tip and the session's BEGIN was refused for the chain and
+/// held, with no way out but the customer's receipt cancelled. Now the start's lost answer explains
+/// it: the drain re-chains the tail onto the request and delivers it.
 #[tokio::test]
-#[ignore = "CODES-2: a known finding, not fixed"]
 async fn codes_2_a_kill_at_a_taken_codes_request_holds_the_offline_tail() {
     let acts = [
         "retry-delivery",
@@ -1445,24 +1578,10 @@ async fn codes_2_a_kill_at_a_taken_codes_request_holds_the_offline_tail() {
     );
 }
 
-/// The same register's only way out, and its price: "not accepted (offline)" cancels the receipt
-/// the customer holds, the next sale is stopped for the chain, and `mac-reseed` over THAT one — an
-/// online document — gives the seed right.
-#[tokio::test]
-async fn a_kill_at_a_taken_codes_request_offline_costs_two_receipts() {
-    let acts = ["not-accepted", "sale", "mac-reseed", "sale", "sale"];
-    let (sale, mode, story) =
-        after_a_kill_at_a_taken_codes_request(AfterTheKill::OfflineSale, &acts).await;
-    assert_eq!(
-        (sale.as_str(), mode.as_str()),
-        ("ACK", "ONLINE"),
-        "\nTRACE   {story}"
-    );
-    assert!(story.contains("SELL:CANCELLED"), "\nTRACE   {story}");
-}
-
-/// CODES-2 with an online sale after it: held for the chain, and `mac-reseed` with the seed the tax
-/// service's latest check gives brings the register back (the sale itself is not registered).
+/// CODES-2 with an online sale after it, the link down at the start and back before the sale. The
+/// sale used to be held for the chain until a `mac-reseed` (and was not registered itself). Now the
+/// start marked the register, the sale's own step settles the request first, and nothing is left for
+/// the person's two buttons.
 #[tokio::test]
 async fn a_kill_at_a_taken_codes_request_then_an_online_sale_is_freed_by_mac_reseed() {
     let acts = ["retry-delivery", "mac-reseed", "sale", "sale"];
@@ -1472,6 +1591,14 @@ async fn a_kill_at_a_taken_codes_request_then_an_online_sale_is_freed_by_mac_res
         (sale.as_str(), mode.as_str()),
         ("ACK", "ONLINE"),
         "\nTRACE   {story}"
+    );
+    assert!(
+        story.contains("the lost answer settled: [\"processed by before_document\"]")
+            && story
+                .matches("Some(Answer { status: 200, code: \"ACK\"")
+                .count()
+                == 3,
+        "the sale after the death, and the two more\nTRACE   {story}"
     );
 }
 
@@ -1512,6 +1639,30 @@ async fn a_receipt_held_behind_our_own_lost_codes_request_is_ruled_not_accepted(
     assert!(
         story.contains("the lost answer settled: [\"processed by before_document\"]"),
         "\nTRACE   {story}"
+    );
+}
+
+/// CODES-4 through the lane by a second road: the request's answer is lost because the process died
+/// at it (the link gone with it; the start made it a lost answer), the receipt is sold over a
+/// half-open link. The settle's one truthful ruling brings the register back.
+#[test]
+fn codes_4_after_a_death_at_the_request_is_ruled_once_in_the_settle() {
+    use lane::Op;
+    lane::run_case(
+        1,
+        &[
+            Op::Codes(gateway::Pool::Few),
+            Op::LinkDown(lane::Down::Refused),
+            A_SALE,
+            Op::LinkUp,
+            Op::OnCodes {
+                fault: link::CodesFault::Kill { took: true },
+                down: true,
+            },
+            Op::Ticks(6),
+            Op::LinkDown(lane::Down::HalfOpen),
+            A_SALE,
+        ],
     );
 }
 
@@ -1599,25 +1750,37 @@ fn codes_5_after_a_request_that_never_left_is_admitted_once_and_its_replay_is_re
     codes_5_through_the_lane(link::CodesFault::Refuse);
 }
 
+/// The same by a third road: the process died at the codes request, the link gone with it, and the
+/// start made the request a lost answer.
+#[test]
+fn codes_5_after_a_death_at_the_request_is_admitted_once_and_its_replay_is_refused_by_name() {
+    codes_5_through_the_lane(link::CodesFault::Kill { took: true });
+}
+
 fn codes_5_through_the_lane(fault: link::CodesFault) {
     use lane::Op;
-    lane::run_case(
-        1,
-        &[
-            Op::Codes(gateway::Pool::Few),
-            Op::LinkDown(lane::Down::Refused),
-            A_SALE,
-            Op::LinkUp,
-            Op::OnCodes { fault, down: false },
-            Op::Ticks(6),
-            Op::LinkDown(lane::Down::HalfOpen),
-            Op::Kill { n: 1, took: false },
-            A_SALE,
-            Op::ReplayLast { reg: 0 },
-            Op::LinkUp,
-            A_SALE,
-        ],
-    );
+    let down = matches!(fault, link::CodesFault::Kill { .. });
+    let mut ops = vec![
+        Op::Codes(gateway::Pool::Few),
+        Op::LinkDown(lane::Down::Refused),
+        A_SALE,
+        Op::LinkUp,
+        Op::OnCodes { fault, down },
+        Op::Ticks(6),
+        Op::LinkDown(lane::Down::HalfOpen),
+    ];
+    if down {
+        // P4 demands a sale by then, so the lane's own kill has to be excused.
+        ops.push(Op::Ticks(10));
+    }
+    ops.extend([
+        Op::Kill { n: 1, took: false },
+        A_SALE,
+        Op::ReplayLast { reg: 0 },
+        Op::LinkUp,
+        A_SALE,
+    ]);
+    lane::run_case(1, &ops);
 }
 
 /// CODES-1. The link drops the answer of the automatic request for offline codes, and the journal
@@ -1663,7 +1826,10 @@ async fn a_codes_request_over_a_kvt1_document(doc: &str) -> (Lane, Vec<String>) 
         let z = lane.pos(0, "Z_REPORT", "z-0", NO_GOODS).await;
         said.push(format!("the Z of the shift before: {z:?}"));
     }
-    lane.link.kill_at(2, true);
+    // At the question about the document, right after its send. A sale has one call more in front:
+    // the death at the codes request is a lost answer, and the register's next document asks about
+    // it first. (The `SHIFT_OPEN` comes after a Z, whose acceptance settled it.)
+    lane.link.kill_at(if doc == "SELL" { 3 } else { 2 }, true);
     let a = lane.pos(0, doc, "killed", payload).await;
     said.push(format!("the {doc}: {a:?}"));
     said.push(describe(&lane, &fn_id).await);
@@ -1754,12 +1920,12 @@ async fn codes_3_a_codes_request_shuts_the_confirmation_of_a_kvt1_receipt() {
 }
 
 /// CODES-3 twice over (2400 cases on 52300e6a, seed 6acda9cf): the receipt resting in `KVT1` is shut
-/// behind a codes request the PC died at; the person puts the chain right (`mac-reseed`), and the one
-/// sale that would confirm the receipt also lifts the stop of the automatic request — the pool is
-/// still short, the next request is the tax service's latest check before the pass that confirms.
+/// behind a codes request the PC died at; the next sale settles that request first and is accepted
+/// (until bd `PRRO_GATE-ch3j` it was held, and a person put the chain right). It would confirm the
+/// receipt, but it also lifts the stop of the automatic request — the pool is still short, the next
+/// request is the tax service's latest check before the pass that confirms.
 /// Gives how the receipt stands after the first sale and after the second, and the story.
 async fn a_cure_sale_and_the_next_codes_request() -> (bool, bool, String) {
-    use prro::operator_actions::ActionRequest;
     let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
     let fn_id = lane.fns()[0].clone();
     open_online(&mut lane).await;
@@ -1774,7 +1940,8 @@ async fn a_cure_sale_and_the_next_codes_request() -> (bool, bool, String) {
         lane.ticks(1).await;
     }
     let mut said = vec![describe(&lane, &fn_id).await];
-    lane.link.kill_at(2, true);
+    // The question about the dead codes request, the send, the question about the sale.
+    lane.link.kill_at(3, true);
     let a = lane.pos(0, "SELL", "rests", CASH_SALE).await;
     said.push(format!(
         "a sale: {a:?} -> {}",
@@ -1791,32 +1958,6 @@ async fn a_cure_sale_and_the_next_codes_request() -> (bool, bool, String) {
         describe(&lane, &fn_id).await
     ));
     lane.link.set(LinkState::Up);
-    let a = lane.pos(0, "SELL", "held", CASH_SALE).await;
-    said.push(format!(
-        "a sale: {a:?} -> {}",
-        describe(&lane, &fn_id).await
-    ));
-    let held: Option<String> = sqlx::query_scalar(
-        "SELECT lower(hex(active_delivery_reservation_id)) FROM node_state \
-         WHERE fiscal_number = ? AND active_delivery_reservation_id IS NOT NULL",
-    )
-    .bind(&fn_id)
-    .fetch_optional(lane.db())
-    .await
-    .unwrap();
-    let seed = (lane.link.peer(&fn_id).tip())
-        .map(|t| t.iter().map(|b| format!("{b:02x}")).collect::<String>());
-    let report = lane
-        .press(ActionRequest::ResolveOperatorPending {
-            fiscal_number: fn_id.clone(),
-            reservation_id: held.unwrap_or_default(),
-            resolution: "mac-reseed".into(),
-            accepted_fiscal_number: None,
-            mac_seed: seed,
-        })
-        .await
-        .map(|p| p.report);
-    said.push(format!("mac-reseed: {report:?}"));
     let mut rests = Vec::new();
     for idem in ["first", "second"] {
         let a = lane.pos(0, "SELL", idem, CASH_SALE).await;
@@ -2000,16 +2141,15 @@ async fn the_codes_of_delivered_receipts_are_made_up_for() {
 }
 
 /// CODES-6. The codes of receipts given up by a ruling "not accepted" are spent in the gateway for
-/// good (`offline_codes.consumed_at` never goes back) and unused at the tax service. Every request
-/// returns them, they count towards the size asked for, and the gateway skips them as codes it has
-/// a row of: a request brings as many usable codes FEWER as there are such codes. The register's
-/// pool shrinks with every ruling, and nothing makes up for it: here the three outages sell 3, 1
-/// and 0 receipts (`OFFLINE_CODE_RESERVE_HELD`), with four such codes and six asked for.
+/// good (`offline_codes.consumed_at` never goes back) and unused at the tax service: every request
+/// returns them, inside the size asked for, and the gateway skips them as codes it has a row of.
+/// Before bd `PRRO_GATE-3ckw` the pool shrank with every ruling (the three outages sold 3, 0 and 0
+/// receipts, `OFFLINE_CODE_RESERVE_HELD`); now a request asks for such codes on top of the usable
+/// ones wanted, and every outage sells as the first did.
 ///
-/// The lane does not go red on it: P4 excuses a refusal of a pool too short for the receipt
+/// The lane itself never went red on it: P4 excuses a refusal of a pool too short for the receipt
 /// (`Case::the_pool_is_short`), whatever made it short.
 #[tokio::test]
-#[ignore = "CODES-6: a finding, not fixed"]
 async fn codes_6_the_codes_of_receipts_ruled_out_shrink_the_pool_for_good() {
     let (sold, free, story) = three_outages_of_a_small_pool(true).await;
     assert_eq!(sold, [3, 3, 3], "free: {free:?}\nTRACE   {story}");

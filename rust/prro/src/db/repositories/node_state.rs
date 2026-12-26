@@ -456,9 +456,10 @@ pub async fn allocate_z_report_number(tx: &mut WriteTxConn<'_>, fn_id: &str) -> 
 }
 
 /// Operator decision 2026-12-13 — give back the Z number `n` of a Z / close the tax
-/// service DEFINITELY refused, or a person ruled out (`NotAcceptedOffline`, the ruled-out Z itself
-/// or one cancelled behind it): the number was never accepted, so the retried Z carries it
-/// again (no gap in the numbering).  The inverse of [`allocate_z_report_number`], guarded:
+/// service DEFINITELY refused, or a person ruled out (a "not accepted" ruling, online or offline:
+/// the ruled-out Z itself, or one cancelled behind an offline document): the number was never
+/// accepted, so the retried Z carries it again (no gap in the numbering).
+/// The inverse of [`allocate_z_report_number`], guarded:
 /// only when the counter is exactly `n + 1` (nothing allocated since); otherwise nothing
 /// moves.  The refused document keeps `n`; migrations 050 / 057 let the retry carry it beside a
 /// `REJECTED` / ruled-out one.  Caller owns the `with_immediate` envelope.  Returns whether it moved.

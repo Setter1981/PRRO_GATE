@@ -1531,6 +1531,7 @@ mod tests {
             lnd: 7,
             doc_type: "SELL".into(),
             state: "ACK".into(),
+            ruled_out: false,
             business_ts: "2026-12-13T07:30:05Z".into(),
             total_sum_kop: Some(100),
             server_fiscal_no: Some("7000000001".into()),

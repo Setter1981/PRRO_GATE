@@ -401,7 +401,10 @@ async fn an_automatic_z_waiting_for_the_offline_codes_spends_no_attempt() {
     go_offline(&g, 0).await;
     let due = Trigger::Limit.due(&g).await;
     for _ in 0..7 {
-        assert_eq!(z_tick(&g, due).await, Trigger::Limit.escalated(PENDING));
+        assert_eq!(
+            z_tick(&g, due).await,
+            Trigger::Limit.escalated("OFFLINE_CODES_TOO_FEW_TO_CLOSE")
+        );
         assert_eq!(attempts(pool, Z).await, are(&[]));
     }
     let codes: Vec<String> = (0..5).map(|i| format!("LATE-{i}")).collect();

@@ -645,15 +645,12 @@ async fn replay(fx: &Fixture) -> (Expected, Observed) {
     // B10: an offline session lazily mints a DocType=9 BEGIN at the first offline
     // doc (offline-shaped, consumes +1 code) and a DocType=10 END at drain
     // finalize (ONLINE issuance, bare `<MAC>`, +1 wire send, consumes NO code).
-    // Seed `driven.len() + 2` codes anyway (a harmless upper bound — the END
-    // leaves its slot unused); the drain sends `driven.len() + 2` docs
+    // Seed `driven.len() + 3` codes: the BEGIN's, and the two the close reserve
+    // keeps from the last sale (the Z's and the BEGIN's of a next session,
+    // PRRO_GATE-03el), left unused here; the drain sends `driven.len() + 2` docs
     // (BEGIN + content + END).
     let boundary_docs = if offline { 2 } else { 0 };
-    let codes = if offline {
-        driven.len() as i64 + boundary_docs
-    } else {
-        0
-    };
+    let codes = if offline { driven.len() as i64 + 3 } else { 0 };
     let mode = if offline {
         NodeMode::Offline
     } else {

@@ -244,23 +244,22 @@ async fn post_sent_online_rmr_blocks_quiescence() {
     );
 }
 
-/// C10 NARROWNESS (paired control): the disjunct is guarded by
-/// `offline_fiscal_no IS NULL` — an OFFLINE-origin RMR (offline_fiscal_no set)
-/// is NOT online-issued-unconfirmed and must NOT block Z-quiescence via this
-/// disjunct (its manual-recon is owned by the drain path, not the Z boundary).
+/// C10 NARROWNESS (paired control): an undecided document WITHOUT a tax-service
+/// number does not block Z-quiescence; with a number it blocks whatever its
+/// origin — see `undecided_document_answers.rs`.
 /// Proves the C10 widening did not over-block all RMR.
 #[tokio::test]
 async fn offline_origin_rmr_does_not_block_quiescence() {
     let pool = fresh_pool().await;
     let shift = seed_open_shift(&pool).await;
     seed_receipt(&pool, shift, 1, "ACK").await;
-    // offline-origin (offline_fiscal_no set) RMR → excluded by the disjunct guard.
+    // offline-origin (offline_fiscal_no set) RMR the tax service never numbered.
     seed_receipt_d3(
         &pool,
         shift,
         2,
         "REQUIRES_MANUAL_RECONCILIATION",
-        Some("70000003"),
+        None,
         Some(9001),
     )
     .await;

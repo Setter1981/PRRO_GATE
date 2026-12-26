@@ -40,6 +40,10 @@ pub mod delivery_retry;
 /// May this register be taken off the tax service's books? — READ-ONLY
 /// (`prro admin check-before-deregistration`): nothing written, nothing sent but two questions.
 pub mod deregistration_check;
+/// «Перевірити в ДПС ще раз» — the operator's action on a document the `SENT` probe sent to manual
+/// reconciliation: back to `SENT`, and the same probe asks once more; nothing is sent
+/// (`prro admin recheck-document`, the maintenance page; bd `PRRO_GATE-r2vs`).
+pub mod document_recheck;
 pub mod er_redrive_policy;
 pub mod guard;
 /// bd `PRRO_GATE-6bj` step 1 — ask DPS what it holds while a transient outcome is HELD, and record

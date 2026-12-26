@@ -103,19 +103,26 @@ pub(crate) mod codes {
     /// T2 (RULING 3.5) — an ORDINARY offline op (SELL/RETURN) was refused
     /// fail-closed PRE-MINT because granting its code would starve the dynamic
     /// legal close-reserve (the codes reserved so the shift can always be closed
-    /// offline: the lazy DocType=9 BEGIN, if not yet issued, plus the offline Z).
+    /// offline: the lazy DocType=9 BEGIN, if not yet issued, plus the offline Z, plus
+    /// the BEGIN of a next session).
     /// RETRYABLE 503: the operator seeds more codes (seed-codes / T=112) and the
     /// SAME op retries.  Close-path ops (offline Z, the BEGIN mint, the DocType=10
     /// END) are NEVER blocked by this gate — they always draw the reserve.
     /// Invariant: «a shift is NEVER wedged un-closable for lack of a code».
     pub const OFFLINE_CODE_RESERVE_HELD: &str = "OFFLINE_CODE_RESERVE_HELD";
     /// An OFFLINE `SHIFT_OPEN` refused fail-closed PRE-MINT (before its lazy BEGIN) because,
-    /// after its own code and the BEGIN's (when not issued yet), the register would hold no code
-    /// for the shift's Z — the same close reserve as `OFFLINE_CODE_RESERVE_HELD`, the same 503
-    /// and the same retry (operator's decision 2 of 2026-12-20). Carried by its own variant,
+    /// after its own code and the BEGIN's (when not issued yet), the register would not hold the
+    /// codes of the shift's close (its Z, and the BEGIN of a next session) — the same close
+    /// reserve as `OFFLINE_CODE_RESERVE_HELD`, the same 503 and the same retry (operator's
+    /// decision 2 of 2026-12-20). Carried by its own variant,
     /// `FiscalError::OfflineCodesTooFewForShift`, so the answer can name the codes held and
     /// needed.
     pub const OFFLINE_CODES_TOO_FEW_FOR_SHIFT: &str = "OFFLINE_CODES_TOO_FEW_FOR_SHIFT";
+    /// An OFFLINE `Z_REPORT` / `SHIFT_CLOSE` refused fail-closed PRE-MINT: it would be its
+    /// session's first document and the register does not hold the BEGIN's code and its own
+    /// (bd `PRRO_GATE-03el`). The same 503 and retry as `OFFLINE_SESSION_BEGIN_PENDING`. Carried
+    /// by its own variant, `FiscalError::OfflineCodesTooFewToClose`, which names the numbers.
+    pub const OFFLINE_CODES_TOO_FEW_TO_CLOSE: &str = "OFFLINE_CODES_TOO_FEW_TO_CLOSE";
     /// The tax service could not be reached for a register that is ONLINE, and the
     /// register may not work offline right now (shift not open / offline not enabled /
     /// no offline code / monthly limit used up), so it was NOT moved offline
@@ -224,6 +231,11 @@ pub(crate) mod codes {
     // STOP-O3-1 fix (a) — pre-mint offline shift-lifecycle refusals (503).
     pub const OFFLINE_LIFECYCLE_NO_SESSION: &str = "OFFLINE_LIFECYCLE_NO_SESSION";
     pub const OFFLINE_LIFECYCLE_POOL_EMPTY: &str = "OFFLINE_LIFECYCLE_POOL_EMPTY";
+    /// Not carried by a `FiscalError`: the ingress's own 202 answer for a request whose document
+    /// rests in manual reconciliation with nobody having ruled on it
+    /// (`fiscal_documents::is_undecided`) — the first answer and every replay
+    /// (`replay::awaits_ruling`). The request is not closed: a person decides.
+    pub const AWAITS_OPERATOR_RULING: &str = "AWAITS_OPERATOR_RULING";
     /// Replay-resolve of a doc in the non-issued terminal `Aborted` (a refusal
     /// landed there).  The original refusal reason is not stored on the row, so
     /// the replay surfaces a generic refusal (`OfflineRefused`/503).
@@ -255,6 +267,7 @@ pub(crate) fn code_of(e: &FiscalError) -> &'static str {
         FiscalError::DpsRejected { .. } => "FISCAL_REJECTED",
         FiscalError::CashierShiftOpenElsewhere { .. } => "CASHIER_SHIFT_OPEN_ELSEWHERE",
         FiscalError::OfflineCodesTooFewForShift { .. } => codes::OFFLINE_CODES_TOO_FEW_FOR_SHIFT,
+        FiscalError::OfflineCodesTooFewToClose { .. } => codes::OFFLINE_CODES_TOO_FEW_TO_CLOSE,
         FiscalError::SignFailure { .. } => "SIGN_FAILED",
         FiscalError::ZSurfaceNotReady { .. } => "Z_SURFACE_NOT_READY",
         FiscalError::NotImplemented { .. } => "NOT_IMPLEMENTED",
@@ -447,7 +460,7 @@ pub(crate) enum SendDisposition {
     /// `Sent` — proceed to KVT2-confirm (A2.1a) then finalize.
     Proceed { server_fiscal_no: String },
     /// A terminal failure (`Err(FiscalError)`): a terminal DPS reject
-    /// (`DpsRejected`/422) or a structural send breach (`Internal`/500).
+    /// (`DpsRejected`/422) or a signer-guard refusal (before the wire).
     Reject(FiscalError),
     /// A transient send (`target_state: ErrorRetryable`): NOT terminal — the
     /// receipt is persisted and the ledger retries via drain/B1.  The
@@ -472,7 +485,7 @@ pub(crate) enum SendDisposition {
 /// transient (`ErrorRetryable`) → `InProgress` (202, NOT a terminal Err);
 /// idempotent/race no-wire outcomes (`StateConflict`/`DocumentMissing`) →
 /// `ResolveReplay` (resolve from the ledger, NOT a phantom 500); a signer-guard
-/// refusal → the Q-A split; an (unreachable) other target → structural breach.
+/// refusal → the Q-A split; an (unreachable) other target → `ResolveReplay` too.
 pub(crate) fn classify_send_outcome(
     outcome: StageSendOutcome,
     request_id: [u8; 16],
@@ -491,8 +504,11 @@ pub(crate) fn classify_send_outcome(
             // the orchestrator serves the same request again offline.
             DocState::Aborted => SendDisposition::NeverLeft,
             // stage_send only ever routes to Rejected | ErrorRetryable | Aborted (never left)
-            // (error_routing.rs); any other target is a structural breach.
-            _ => SendDisposition::Reject(internal(request_id, codes::SEND_INTERNAL)),
+            // (error_routing.rs); any other target is our own fault after the send, not a verdict
+            // on the document: the ledger answers.
+            other => SendDisposition::ResolveReplay {
+                observed: Some(other),
+            },
         },
         // No-wire idempotent re-entry / race — NOT a failure (review HIGH).
         StageSendOutcome::StateConflict { observed } => SendDisposition::ResolveReplay {
@@ -538,9 +554,11 @@ mod tests {
             codes::WRITE_GATE_SIBLING_PENDING,
             codes::OFFLINE_SESSION_BEGIN_PENDING,
             codes::OFFLINE_CODES_TOO_FEW_FOR_SHIFT,
+            codes::OFFLINE_CODES_TOO_FEW_TO_CLOSE,
         ] {
             assert_eq!(http(c), 503, "{c} must route to 503 (OfflineRefused)");
         }
+        assert_eq!(http(codes::AWAITS_OPERATOR_RULING), 202);
         for c in [
             codes::SHIFT_MANUAL_RECON,
             codes::SHIFT_IN_ERROR,
@@ -765,6 +783,13 @@ mod tests {
         assert!(matches!(
             classify_send_outcome(StageSendOutcome::DocumentMissing, RID),
             SendDisposition::ResolveReplay { observed: None }
+        ));
+        // A target the send never routes to is no verdict → the ledger answers.
+        assert!(matches!(
+            classify_send_outcome(routed(DocState::Sending), RID),
+            SendDisposition::ResolveReplay {
+                observed: Some(DocState::Sending)
+            }
         ));
     }
 

@@ -309,6 +309,7 @@ async fn k6_offline_local_ack_drains_to_ack() {
     seed_offline_code(&pool, 1).await;
     seed_offline_code(&pool, 2).await;
     seed_offline_code(&pool, 3).await;
+    seed_offline_code(&pool, 4).await; // PRRO_GATE-03el: +1, the BEGIN of a next session
     let row = seed_inbox_sell(&pool).await;
 
     // ── Phase 1: full inline::run on the offline node — terminates at
@@ -1430,6 +1431,7 @@ async fn m2_two_offline_receipts_real_chain_drains_both_to_ack() {
     seed_offline_code(&pool, 2).await;
     seed_offline_code(&pool, 3).await;
     seed_offline_code(&pool, 4).await;
+    seed_offline_code(&pool, 5).await; // PRRO_GATE-03el: +1, the BEGIN of a next session
 
     let sign_ctx = det_signing_ctx();
     let fn_sign = fn_sign_blob();
@@ -1687,6 +1689,7 @@ async fn m2_online_offline_boundary_chain_continuous() {
     seed_offline_code(&pool, 1).await;
     seed_offline_code(&pool, 2).await;
     seed_offline_code(&pool, 3).await; // T2 close-reserve: +1 reserved for the offline Z (1 offline sell)
+    seed_offline_code(&pool, 4).await; // PRRO_GATE-03el: +1, the BEGIN of a next session
     let row1 = seed_inbox_sell_keyed(&pool, "idem-m2-boundary-1").await;
     let stub1 = ScriptedDps::new(Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     {
@@ -1768,6 +1771,7 @@ async fn m2x1_mac_recovery_refuses_offline_origin_doc() {
     seed_offline_code(&pool, 2).await;
     seed_offline_code(&pool, 3).await;
     seed_offline_code(&pool, 4).await;
+    seed_offline_code(&pool, 5).await; // PRRO_GATE-03el: +1, the BEGIN of a next session
 
     let sign_ctx = det_signing_ctx();
     let fn_sign = fn_sign_blob();
@@ -1985,6 +1989,7 @@ async fn m2_n1_three_real_offline_sells_strict_drain_halts_on_reject() {
     seed_offline_code(&pool, 3).await;
     seed_offline_code(&pool, 4).await; // B10: +1 for the lazy BEGIN
     seed_offline_code(&pool, 5).await; // T2 close-reserve: +1 reserved for the offline Z (3 sells)
+    seed_offline_code(&pool, 6).await; // PRRO_GATE-03el: +1, the BEGIN of a next session
 
     let sign_ctx = det_signing_ctx();
     let fn_sign = fn_sign_blob();
@@ -2179,6 +2184,7 @@ async fn k8_halted_strict_drain_is_idempotent_under_retick() {
     seed_offline_code(&pool, 3).await;
     seed_offline_code(&pool, 4).await; // B10: +1 for the lazy BEGIN
     seed_offline_code(&pool, 5).await; // T2 close-reserve: +1 reserved for the offline Z (3 sells)
+    seed_offline_code(&pool, 6).await; // PRRO_GATE-03el: +1, the BEGIN of a next session
 
     let sign_ctx = det_signing_ctx();
     let fn_sign = fn_sign_blob();
@@ -2374,6 +2380,8 @@ async fn k9_offline_seed_survives_restart_chain_not_forked() {
     seed_offline_code(&pool, 2).await;
     seed_offline_code(&pool, 3).await;
     seed_offline_code(&pool, 4).await;
+    // PRRO_GATE-03el: +1, the BEGIN of a next session (so SELL1 now needs free>=4, SELL2 free>=3).
+    seed_offline_code(&pool, 5).await;
 
     let sign_ctx = det_signing_ctx();
     let fn_sign = fn_sign_blob();
@@ -2585,6 +2593,7 @@ async fn drain_kvt1_reentry_superseded_escalates_manual() {
     seed_offline_code(&pool, 2).await;
     seed_offline_code(&pool, 3).await; // B10: +1 for the lazy BEGIN
     seed_offline_code(&pool, 4).await; // T2 close-reserve: +1 reserved for the offline Z (2 sells)
+    seed_offline_code(&pool, 5).await; // PRRO_GATE-03el: +1, the BEGIN of a next session
 
     let send_calls = Arc::new(AtomicUsize::new(0));
     let last_calls = Arc::new(AtomicUsize::new(0));
@@ -3209,6 +3218,7 @@ async fn drain_superseded_on_nonescalatable_shift_fails_loud_not_busyloop() {
     seed_offline_code(&pool, 2).await;
     seed_offline_code(&pool, 3).await; // B10: +1 for the lazy BEGIN
     seed_offline_code(&pool, 4).await; // T2 close-reserve: +1 reserved for the offline Z (2 sells)
+    seed_offline_code(&pool, 5).await; // PRRO_GATE-03el: +1, the BEGIN of a next session
 
     let send_calls = Arc::new(AtomicUsize::new(0));
     let last_calls = Arc::new(AtomicUsize::new(0));

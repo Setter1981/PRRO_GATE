@@ -38,6 +38,7 @@ use crate::db::tx::with_immediate;
 use crate::db::types::{DbDocState, DbDocType};
 use crate::runtime::ingress::canonical_builder::build_canonical;
 use crate::runtime::ingress::convert::aggregate_z_payload_for_shift;
+use crate::runtime::ingress::replay::is_terminally_failed;
 use crate::runtime::ingress::seam::{FiscalError, FiscalOutcome, OfflineIssue, ServerRefusal};
 use crate::runtime::ingress::z_builder::{
     build_z_canonical, ensure_full_z_surface_ready, quiesce_shift_before_z, QuiescenceOutcome,
@@ -291,7 +292,9 @@ fn hex32_to_document_id(s: &str) -> Option<DocumentId> {
 /// `document_state` contract —
 ///   - `Ack` / `OfflineLocalAck` (terminal SUCCESS) → `FiscalOutcome` (200);
 ///   - `Rejected` (terminal FAILURE) → `DpsRejected` (422);
-///   - `RequiresManualReconciliation` → `Internal` (`SHIFT_MANUAL_RECON`, 500);
+///   - `RequiresManualReconciliation` — by its standing (`fiscal_documents::is_ruled_out`): nobody
+///     ruled on it → `FiscalOutcome` (202 AWAITS_OPERATOR_RULING; never a refusal, the request
+///     stays open for the ruling), ruled out → `DpsRejected` (422);
 ///   - `Cancelled` / a malformed `document_id` → `Internal`
 ///     (`REPLAY_LEDGER_DRIFT`, 500);
 ///   - anything else (in-flight: Prepared/Signed/…/Sent/Kvt1/Kvt2/
@@ -305,6 +308,7 @@ fn terminal_to_outcome(
         code: codes::REPLAY_LEDGER_DRIFT,
     })?;
     let offline = OfflineIssue::from_ledger(&o);
+    let ruled_out = o.is_ruled_out();
     match o.state {
         DocState::Ack | DocState::OfflineLocalAck => Ok(FiscalOutcome {
             document_id,
@@ -318,9 +322,9 @@ fn terminal_to_outcome(
             request_id,
             server_refusal: None,
         }),
-        DocState::RequiresManualReconciliation => Err(FiscalError::Internal {
+        DocState::RequiresManualReconciliation if ruled_out => Err(FiscalError::DpsRejected {
             request_id,
-            code: codes::SHIFT_MANUAL_RECON,
+            server_refusal: None,
         }),
         DocState::Cancelled => Err(FiscalError::Internal {
             request_id,
@@ -337,7 +341,9 @@ fn terminal_to_outcome(
         // EXPLICITLY enumerated (review OCF-4): a future DocState variant
         // must be deliberately classified here — a new TERMINAL state
         // silently mapping to 202-in-flight would be a fiscal-truth bug.
-        DocState::Prepared
+        // `RequiresManualReconciliation` here is undecided (ruled out: above).
+        DocState::RequiresManualReconciliation
+        | DocState::Prepared
         | DocState::Signed
         | DocState::Encrypted
         | DocState::Sending
@@ -403,22 +409,91 @@ async fn resolve_against_ledger(
 }
 
 /// Is a ledger-resolve `Err` a TERMINAL VERDICT (the ledger POSITIVELY says
-/// the receipt terminally failed / needs manual recon) — vs an UNKNOWN-truth
-/// drift (no doc row / DB read error / malformed id / Cancelled-lumped)?
+/// the receipt terminally failed) — vs an UNKNOWN-truth drift (no doc row /
+/// DB read error / malformed id / Cancelled-lumped)?  A document waiting for a
+/// person's ruling is neither: it resolves to an outcome, not an `Err`.
 ///
-/// Only a terminal verdict may terminalise our inbox lease: marking REJECTED
-/// on unknown truth would let a doc that is durably `Sent` (and later
-/// converges to ACK via the boot SENT-probe) replay as `Failed` — the
-/// REJECTED inbox short-circuits `replay::resolve_replay` BEFORE the ledger
-/// join (replay.rs), i.e. the gateway would lie about a fiscalized receipt.
+/// Only a terminal verdict may terminalise our inbox lease: `stage_finalize`
+/// closes the request of a confirmed document only from `PROCESSING`, so a row
+/// marked REJECTED on unknown truth keeps a durably `Sent` document from ever
+/// reaching ACK (`InboxDoneMissing`).
 /// On unknown truth the lease stays PROCESSING: replay answers from the
 /// ledger (202 / Failed honestly), and B1/boot recovery owns convergence.
 fn is_terminal_ledger_verdict(fe: &FiscalError) -> bool {
-    match fe {
-        FiscalError::DpsRejected { .. } => true,
-        FiscalError::Internal { code, .. } => *code == codes::SHIFT_MANUAL_RECON,
-        _ => false,
+    matches!(fe, FiscalError::DpsRejected { .. })
+}
+
+/// An INTERNAL error `fe` met at or after the online send: the request is closed as refused only on
+/// a verdict of the ledger, and an error after the document may have left is not one
+/// (bd `PRRO_GATE-3sjt` item 2). `stage_send`'s first transaction writes `SENDING` and authorizes
+/// the one send together, so the document's state says which side of it the error fell on:
+/// - `PREPARED` / `SIGNED` / `ENCRYPTED` — nothing was sent: closed with `fe`, the document aborted
+///   with it ([`terminalise_inbox`]);
+/// - terminal and not issued ([`is_terminally_failed`]) — closed with `fe`;
+/// - anything else — the request stays open and is answered as the document stands
+///   ([`terminal_to_outcome`]);
+/// - the document cannot be read — `fe`, the request stays open.
+///
+/// No wire call; the read is outside any write transaction.
+async fn close_unless_the_document_may_have_left(
+    pool: &SqlitePool,
+    row: &InboxRow,
+    event_type: &'static str,
+    fe: FiscalError,
+) -> Result<FiscalOutcome, FiscalError> {
+    let request_id = row.request_id;
+    let code = code_of(&fe);
+    let document = match fiscal_documents::terminal_outcome_by_request_id(pool, &request_id).await {
+        Ok(Some(o)) => o,
+        unread => {
+            tracing::error!(
+                request_id = %hex_encode_lower(&request_id),
+                event_type,
+                code,
+                read = ?unread.map(|o| o.is_some()),
+                "internal error at the send and the document could not be read; request left open"
+            );
+            return Err(fe);
+        }
+    };
+    let never_sent = matches!(
+        document.state,
+        DocState::Prepared | DocState::Signed | DocState::Encrypted
+    );
+    if never_sent || is_terminally_failed(&document) {
+        terminalise_inbox(pool, row, event_type, code).await?;
+        return Err(fe);
     }
+    // The one durable trace of the error: nothing else is written for it.  Best effort — the
+    // database may be what failed.
+    let payload = serde_json::json!({
+        "request_id": hex_encode_lower(&request_id),
+        "fiscal_number": row.fiscal_number,
+        "operation_type": row.operation_type,
+        "code": code,
+        "at": event_type,
+        "document_state": document.state.as_str(),
+    })
+    .to_string();
+    let recorded = audit_log::append(
+        pool,
+        "ingress_inbox",
+        &hex_encode_lower(&request_id),
+        "INLINE_ERROR_REQUEST_LEFT_OPEN",
+        Severity::Warning,
+        None,
+        Some(&payload),
+    )
+    .await;
+    tracing::error!(
+        request_id = %hex_encode_lower(&request_id),
+        event_type,
+        code,
+        document_state = document.state.as_str(),
+        recorded = recorded.is_ok(),
+        "internal error after the document may have left; request left open, the document answers"
+    );
+    terminal_to_outcome(document, request_id)
 }
 
 /// Outcome of the pre-acquire terminalise (the Z/SHIFT_OPEN / BuildReject
@@ -1563,14 +1638,15 @@ async fn run_staged(
     // mint AND before stage_acquire mints any row/lnd, refuse an ORDINARY offline
     // op (every document that takes a code inside the shift — SELL/RETURN/service
     // cash/EPZ …) when granting its code would starve the codes the shift
-    // needs to CLOSE offline (the lazy BEGIN, if not yet issued, + the offline Z).
+    // needs to CLOSE offline (the lazy BEGIN, if not yet issued, + the offline Z + the
+    // BEGIN of a NEXT session, should the link return and drop again before the Z).
     // A row-less, pool-less, fail-closed 503 (mirrors ensure_offline_session_begin
     // below).  Close-path ops (offline Z / BEGIN / END) bypass by doc-type — they
     // always draw the reserve.  Placed HERE (not deeper at acquire) so a refused
     // SELL does NOT even trigger its lazy-BEGIN mint, keeping the pool intact for
     // the eventual BEGIN+Z close.  Invariant: «a shift is NEVER wedged
     // un-closable for lack of a code».  An offline SHIFT_OPEN is held to it too (operator's
-    // decision 2 of 2026-12-20): it must leave the code of its own shift's Z.
+    // decision 2 of 2026-12-20): it must leave the codes of its own shift's close.
     enforce_offline_close_reserve(pool, row, doc_type, beside_closing).await?;
 
     // T3 (RULING 3.2/3.3) — the document-derived TIME-budget enforcement gate.
@@ -1777,8 +1853,18 @@ async fn run_staged(
                 Ok(o) => o,
                 Err(e) => {
                     let fe = map_send_error(&e, request_id);
-                    terminalise_inbox(pool, row, "INLINE_SEND_ERROR", code_of(&fe)).await?;
-                    return Err(fe);
+                    tracing::error!(
+                        request_id = %hex_encode_lower(&request_id),
+                        error = %format!("{e:#}"),
+                        "inline send failed inside the gateway"
+                    );
+                    return close_unless_the_document_may_have_left(
+                        pool,
+                        row,
+                        "INLINE_SEND_ERROR",
+                        fe,
+                    )
+                    .await;
                 }
             };
             // GOTCHA (arch-planner): `classify_send_outcome` drops `attempt_no`
@@ -2071,23 +2157,20 @@ async fn run_staged(
                                 Err(ConfirmError::StructuralDrift { .. }) => {
                                     // A routing/structural drift (NOT a chain-seed breach):
                                     // the doc stays durably at `Sent`/`Kvt2` (the advance
-                                    // envelopes rolled back). Terminalise the inbox REJECTED
-                                    // + audit — an INTENTIONAL, AUDITED divergence (Sent doc
-                                    // + REJECTED inbox = the breach surface for B1/recon,
-                                    // invariant #8, not silent) — and 500. This inline lane
-                                    // is DORMANT (UnimplementedWritePath-bound in prod).
+                                    // envelopes rolled back) — sent, so our own error is no
+                                    // verdict on it: audited, the request left open, answered
+                                    // as the document stands. No producer reaches this arm.
                                     let fe = FiscalError::Internal {
                                         request_id,
                                         code: codes::REPLAY_LEDGER_DRIFT,
                                     };
-                                    terminalise_inbox(
+                                    close_unless_the_document_may_have_left(
                                         pool,
                                         row,
                                         "INLINE_ADVANCE_DRIFT",
-                                        code_of(&fe),
+                                        fe,
                                     )
-                                    .await?;
-                                    Err(fe)
+                                    .await
                                 }
                                 Err(ConfirmError::Database { .. })
                                 | Err(ConfirmError::Infrastructure { .. }) => {
@@ -2295,7 +2378,7 @@ async fn reissue_never_left(
             // leaves an ISSUED receipt behind a failed answer. The re-issue's own document decides
             // — an issued one is the request's answer, never a refusal.
             match fiscal_documents::terminal_outcome_of_request(pool, &derived_id).await {
-                Ok(Some(o)) if is_issued_reissue(o.state) => {
+                Ok(Some(o)) if is_issued_reissue(&o) => {
                     let outcome = terminal_to_outcome(o, request_id)?;
                     close_reissued(pool, row, aborted, derived_id, outcome.document_id).await;
                     return Ok(outcome);
@@ -2331,11 +2414,13 @@ async fn reissue_never_left(
     }
 }
 
-/// Is the re-issue's document ISSUED: accepted (`OFFLINE_LOCAL_ACK` / `ACK`) or on its way
-/// through the drain — the same states the replay answers as completed.
-fn is_issued_reissue(state: DocState) -> bool {
-    crate::runtime::ingress::replay::is_accepted(state)
-        || crate::runtime::ingress::replay::is_offline_drain_state(state)
+/// Is the re-issue's document ISSUED: accepted (`OFFLINE_LOCAL_ACK` / `ACK`), on its way through the
+/// drain, or waiting for a person's ruling about its delivery — the same documents the replay
+/// answers as completed.
+fn is_issued_reissue(o: &TerminalOutcome) -> bool {
+    crate::runtime::ingress::replay::is_accepted(o.state)
+        || crate::runtime::ingress::replay::is_offline_drain_state(o.state)
+        || o.is_undecided()
 }
 
 /// Close the original request of a send that never left: its inbox row `DONE`, audited
@@ -2613,7 +2698,7 @@ async fn cashier_shift_open_elsewhere(
 /// the shift or carry the session, which draw the reserve itself (`ZReport`, `ShiftClose`,
 /// `OfflineSessionBegin`, `OfflineSessionEnd` — the lazy BEGIN's own sub-drive re-enters
 /// `run_staged` as `OfflineSessionBegin`). `ShiftOpen` is held too (operator's decision 2 of
-/// 2026-12-20, PRRO_GATE-eww): an offline open must leave the code of the Z of the shift it
+/// 2026-12-20, PRRO_GATE-eww): an offline open must leave the codes of the close of the shift it
 /// opens — it is judged against THAT shift, see [`owes_an_offline_z`]. A doc type added later is
 /// held by default — the safe side.
 fn held_to_offline_close_reserve(doc_type: DocType) -> bool {
@@ -2653,22 +2738,27 @@ fn owes_an_offline_z(doc_type: DocType, shift_state: ShiftState, beside_closing:
 /// an offline code inside the shift — SELL / RETURN / SERVICE_IN / SERVICE_OUT /
 /// CASH_ADVANCE_EPZ …) fail-closed PRE-MINT when granting its pool code would leave fewer free
 /// codes than the shift needs to be CLOSED offline — and, by the same formula, an offline
-/// SHIFT_OPEN that would leave the shift it opens no code for its Z (operator's decision 2 of
-/// 2026-12-20, PRRO_GATE-eww; refused [`FiscalError::OfflineCodesTooFewForShift`], which names
-/// the codes held and needed).  The dynamic legal reserve (per contract):
+/// SHIFT_OPEN that would leave the shift it opens fewer codes than its close needs (operator's
+/// decision 2 of 2026-12-20, PRRO_GATE-eww; refused
+/// [`FiscalError::OfflineCodesTooFewForShift`], which names the codes held and needed).  The
+/// dynamic legal reserve:
 ///
 /// ```text
-///   reserve = (session BEGIN missing ? 1 : 0) + (offline Z still needed ? 1 : 0)
+///   reserve = (this session's BEGIN missing ? 1 : 0) + 1 (the offline Z)
+///             + 1 (the BEGIN of a next session)
 ///   admit an ordinary offline document  ⟺  free_codes >= 1 + reserve
 /// ```
 ///
 /// The `1 +` is the op's OWN code.  The BEGIN term is complementary across the
 /// admit-cost / close-cost sides (admitting the op mints the BEGIN, so it is
-/// present thereafter and does not need reserving twice) — the reduced form
-/// above is exactly the contract's `required_codes_to_close` (arch adjudication
-/// 2026-07-10).  Example pins: pool=2 + BEGIN-missing + Z-needed → need
-/// `1+2=3 > 2` → REFUSE; pool=1 + BEGIN-present + Z-needed → need `1+1=2 > 1` →
-/// REFUSE; pool=3 + BEGIN-missing + Z-needed → `3 >= 3` → ADMIT.
+/// present thereafter and does not need reserving twice) — arch adjudication
+/// 2026-07-10.  The last term (bd `PRRO_GATE-03el`): the codes are the shift's, not the
+/// session's.  The link may return without a Z and drop again: the next outage is a new session,
+/// whose BEGIN takes a code before the Z can (the END is issued online and takes none), so with
+/// one code left the shift could not be closed offline.  A third outage without a refill is not
+/// reserved for — there [`ensure_offline_session_begin`]'s own count refuses the Z by name.
+/// Example pins: pool=3 + BEGIN-missing → need `1+3=4 > 3` → REFUSE; pool=4 → ADMIT, two codes
+/// left; pool=2 + BEGIN-present → need `1+2=3 > 2` → REFUSE; pool=3 → ADMIT.
 ///
 /// SCOPE (bypass = fall through to the normal flow, admit):
 ///   - doc-type: [`held_to_offline_close_reserve`].  Close-path ops
@@ -2784,11 +2874,12 @@ struct CloseReserve {
 }
 
 impl CloseReserve {
-    /// The codes one more document of a shift that owes an offline Z needs: its own, the Z's, and
-    /// the BEGIN's while it is missing.
+    /// The codes one more document of a shift that owes an offline Z needs: its own, the Z's,
+    /// the BEGIN's while it is missing, and the BEGIN of a next session (bd `PRRO_GATE-03el`).
     fn need(&self) -> i64 {
-        let reserve = i64::from(!self.begin_present) + 1;
-        1 + reserve
+        // (BEGIN missing?1:0) + Z(1, the shift owes a Z here) + the BEGIN of a next session(1)
+        let reserve = i64::from(!self.begin_present) + 1 + 1;
+        1 + reserve // this op's own code + the close-reserve
     }
 
     fn short(&self) -> bool {
@@ -2828,7 +2919,7 @@ async fn close_reserve(
                 return Ok::<Option<(i64, Option<DocState>)>, anyhow::Error>(None);
             };
             // free_codes — identical predicate to `acquire_code_tx`'s WHERE and to
-            // the BEGIN seam's `has_code` probe (kept in lockstep on purpose).
+            // the BEGIN seam's own count (kept in lockstep on purpose).
             let free: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM offline_codes \
                  WHERE fiscal_number = ? AND consumed_at IS NULL AND dps_code IS NOT NULL",
@@ -3110,21 +3201,21 @@ async fn ensure_offline_session_begin(
     // double-mint.  Still gated on an active OPEN session (nothing to bracket
     // otherwise).  INV-1 static-scan: INLINE closure, captures hoisted.
     let fn_owned = fiscal_number.to_string();
-    // Returns `Some((session_id, begin_state, pool_has_code))` when an active OPEN
-    // session exists, else `None`.  `pool_has_code` is the pre-mint fail-closed
-    // guard: an empty pool must refuse the BEGIN BEFORE minting one (else we'd
-    // mint a bare BEGIN that immediately aborts — needless doc churn; the pre-B10
-    // offline shift-lifecycle refusal was clean pre-mint).
-    // `pool_has_code` is also `false` while the register's S7-2 fence is up (an in-flight
-    // delivery reservation): the BEGIN's sign would be refused its code by that very fence
-    // (`stage_sign`) and the BEGIN would rest ABORTED — one of the few attempts its session has
+    // Returns `Some((session_id, begin_state, free_codes, fenced, begin_held_offline))` when an
+    // active OPEN session exists, else `None`.  `free_codes` is the pre-mint fail-closed guard
+    // (bd `PRRO_GATE-03el`): a BEGIN is minted only when the pool holds its code AND the code of
+    // the document that triggers it — else the last code would go to a BEGIN alone, the document
+    // refused behind it, and a session holding nothing but its BEGIN left in delivery.
+    // `fenced` — the register's S7-2 fence is up (an in-flight delivery reservation): the
+    // BEGIN's sign would be refused its code by that very fence (`stage_sign`) and the BEGIN
+    // would rest ABORTED — one of the few attempts its session has
     // (`internal_attempts::MAX_ATTEMPTS`). Same pre-mint refusal, nothing minted (S3-F2).
     // bd `PRRO_GATE-e69` step 3: the fence's one exemption (`drain_interrupt`) — a drain hold
     // resting under an interrupted drain. When that hold is this session's BEGIN itself (its
     // first send lost), the BEGIN rests `SENDING` though it was issued (offline, at its
     // OFFLINE_LOCAL_ACK, the seed advanced): `begin_held_offline`, the documents after it chain
     // as always.
-    type BeginProbe = Option<(OfflineSessionId, Option<DocState>, bool, bool)>;
+    type BeginProbe = Option<(OfflineSessionId, Option<DocState>, i64, bool, bool)>;
     let probe = crate::db::tx::with_immediate(pool, move |tx| {
         Box::pin(async move {
             // Require an active OPEN session (the doc would defer at offline-ack
@@ -3137,12 +3228,12 @@ async fn ensure_offline_session_begin(
             let st = session_begin_state_tx(tx, &fn_owned, session_id).await?;
             // A DPS-issued code is available iff a row has `consumed_at IS NULL AND
             // dps_code IS NOT NULL` (mirrors `acquire_code_tx`'s WHERE).
-            let has_code: Option<i64> = sqlx::query_scalar(
-                "SELECT 1 FROM offline_codes \
-                 WHERE fiscal_number = ? AND consumed_at IS NULL AND dps_code IS NOT NULL LIMIT 1",
+            let free_codes: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM offline_codes \
+                 WHERE fiscal_number = ? AND consumed_at IS NULL AND dps_code IS NOT NULL",
             )
             .bind(&fn_owned)
-            .fetch_optional(&mut **tx)
+            .fetch_one(&mut **tx)
             .await?;
             let fenced =
                 crate::services::offline_sync::drain_interrupt::offline_issuance_fenced_tx(
@@ -3169,7 +3260,8 @@ async fn ensure_offline_session_begin(
             Ok(Some((
                 session_id,
                 st,
-                has_code.is_some() && !fenced,
+                free_codes,
+                fenced,
                 begin_held_offline,
             )))
         })
@@ -3180,11 +3272,17 @@ async fn ensure_offline_session_begin(
         code: codes::ACQUIRE_INTERNAL,
     })?;
 
-    let Some((session_id, begin_state, pool_has_code, begin_held_offline)) = probe else {
+    let Some((session_id, begin_state, free_codes, fenced, begin_held_offline)) = probe else {
         // No active OPEN session → nothing to bracket yet.  The doc proceeds;
         // offline-ack defers it (NoActiveSession) per the established asymmetry.
         return Ok(());
     };
+    // The BEGIN's code + the triggering document's: every document that reaches here takes one at
+    // signing (`stage_sign::resolve_offline_dps_code`, whatever its type).  For the documents the
+    // close reserve does not hold — the Z and the shift close — this is the only count there is
+    // (bd `PRRO_GATE-03el`).
+    let codes_needed: i64 = 1 + 1;
+    let codes_too_few = free_codes < codes_needed;
 
     match begin_state {
         // Issued (or drained): the seed already advanced — proceed.
@@ -3205,13 +3303,20 @@ async fn ensure_offline_session_begin(
             | DocState::RequiresManualReconciliation,
         )
         | None
-            if !pool_has_code =>
+            if fenced || codes_too_few =>
         {
-            // Pre-mint fail-closed: an empty code pool refuses the first offline
-            // doc RETRYABLE (503) WITHOUT minting a bare BEGIN that would only
-            // abort — the operator seeds codes (seed-codes / T=112) and retries.
-            // Keeps the empty-pool case clean (no aborted-BEGIN churn), matching
-            // the pre-B10 offline shift-lifecycle pre-mint refusal spirit.
+            // Pre-mint fail-closed: too few codes for the BEGIN and the document
+            // behind it refuse the session's first doc RETRYABLE (503), nothing
+            // minted and no code taken — the operator seeds codes (seed-codes /
+            // T=112) or the link returns, and the same request is carried out.
+            // The refusal of a document that closes the shift names the numbers.
+            if !fenced && matches!(command.doc_type, DocType::ZReport | DocType::ShiftClose) {
+                return Err(FiscalError::OfflineCodesTooFewToClose {
+                    request_id,
+                    free_codes,
+                    codes_needed,
+                });
+            }
             Err(FiscalError::OfflineRefused {
                 request_id,
                 code: codes::OFFLINE_SESSION_BEGIN_PENDING,
@@ -3770,6 +3875,7 @@ mod tests {
             business_ts: "2026-12-12T09:00:00+00:00".to_string(),
             issued_offline: false,
             offline_code: None,
+            chain_superseded: false,
         }
     }
 
@@ -3839,18 +3945,25 @@ mod tests {
         assert!(matches!(e, FiscalError::DpsRejected { .. }));
     }
 
-    /// RequiresManualReconciliation → Internal(SHIFT_MANUAL_RECON) (500).
+    /// RequiresManualReconciliation by its standing: nobody ruled on it → an outcome carrying the
+    /// document and its number (202), never an error; ruled out → DpsRejected (422).
     #[test]
     fn terminal_manual_recon_is_internal_manual_recon() {
-        let e = terminal_to_outcome(term(DocState::RequiresManualReconciliation, None), RID)
-            .unwrap_err();
-        assert!(
-            matches!(e, FiscalError::Internal { code, .. } if code == codes::SHIFT_MANUAL_RECON)
-        );
+        let undecided = term(DocState::RequiresManualReconciliation, Some("DPS-FN-9"));
+        let ruled_out = TerminalOutcome {
+            chain_superseded: true,
+            ..undecided.clone()
+        };
+        let r = terminal_to_outcome(undecided, RID).expect("undecided is not a failure");
+        assert_eq!(r.document_state, DocState::RequiresManualReconciliation);
+        assert_eq!(r.fiscal_id.as_deref(), Some("DPS-FN-9"));
+        let e = terminal_to_outcome(ruled_out, RID).unwrap_err();
+        assert!(matches!(e, FiscalError::DpsRejected { .. }));
+        assert!(is_terminal_ledger_verdict(&e));
     }
 
     /// The terminalise-on-resolver-Err discriminator: ONLY a positive
-    /// terminal verdict (DpsRejected / manual-recon) may terminalise our
+    /// terminal verdict (DpsRejected) may terminalise our
     /// lease; unknown-truth drift must NOT (a doc still converging to ACK
     /// via boot recovery would otherwise replay as a false `Failed`).
     #[test]
@@ -3860,7 +3973,8 @@ mod tests {
             request_id: RID2,
             server_refusal: None,
         }));
-        assert!(is_terminal_ledger_verdict(&FiscalError::Internal {
+        // The SHIFT waits for a person: says nothing about this request's document.
+        assert!(!is_terminal_ledger_verdict(&FiscalError::Internal {
             request_id: RID2,
             code: codes::SHIFT_MANUAL_RECON,
         }));
@@ -4050,10 +4164,11 @@ mod tests {
         );
     }
 
-    /// SW-4 paired negative: the StructuralDrift arm behaves the OLD way —
-    /// `terminalise_inbox` marks the inbox REJECTED (+500) and does NOT touch the
-    /// shift (no RMR escalation). Proves the split is real: only ChainSeedMismatch
-    /// escalates.
+    /// SW-4 paired negative, on the seam itself: `terminalise_inbox` marks the inbox
+    /// REJECTED and does NOT touch the shift (no RMR escalation) — only
+    /// ChainSeedMismatch escalates. (The StructuralDrift arm now comes here only for a
+    /// document that was never sent or not issued:
+    /// `close_unless_the_document_may_have_left`.)
     #[tokio::test]
     async fn structural_drift_terminalises_without_escalation() {
         let pool = sw4_pool().await;
@@ -4205,6 +4320,85 @@ mod tests {
             .fetch_one(pool)
             .await
             .unwrap()
+    }
+
+    /// bd `PRRO_GATE-3sjt` item 2 — an internal error at or after the send closes the request only
+    /// when the document was never sent (it is aborted then) or is terminal and not issued; over
+    /// any other document, and over one that cannot be read, the request stays open.
+    #[tokio::test]
+    async fn an_internal_error_closes_the_request_only_on_a_verdict_of_the_ledger() {
+        const RULED_OUT: &str = "REQUIRES_MANUAL_RECONCILIATION', \
+             chain_superseded_at = 'x";
+        // (the document, the state it is left in, whether the request is closed)
+        for (state, left_in, closed) in [
+            ("PREPARED", "ABORTED", true),
+            ("SIGNED", "ABORTED", true),
+            ("REJECTED", "REJECTED", true),
+            ("CANCELLED", "CANCELLED", true),
+            ("ABORTED", "ABORTED", true),
+            (RULED_OUT, "REQUIRES_MANUAL_RECONCILIATION", true),
+            (
+                "REQUIRES_MANUAL_RECONCILIATION",
+                "REQUIRES_MANUAL_RECONCILIATION",
+                false,
+            ),
+            ("SENDING", "SENDING", false),
+            ("SENT", "SENT", false),
+            ("KVT1", "KVT1", false),
+            ("KVT2", "KVT2", false),
+            ("ERROR_RETRYABLE", "ERROR_RETRYABLE", false),
+            ("ACK", "ACK", false),
+        ] {
+            let pool = sw4_pool().await;
+            let shift = seed_opened_shift_and_node(&pool).await;
+            let request_id = [0x64u8; 16];
+            let row = seed_leased_inbox_with_signed_doc(&pool, request_id, "SELL", shift).await;
+            sqlx::query(&format!("UPDATE fiscal_documents SET state = '{state}'"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            let fe = || FiscalError::Internal {
+                request_id,
+                code: codes::SEND_INTERNAL,
+            };
+            let request = || async {
+                sqlx::query_scalar::<_, String>("SELECT status FROM ingress_inbox")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            };
+
+            let said = close_unless_the_document_may_have_left(&pool, &row, "TEST", fe()).await;
+            assert_eq!(
+                doc_state_by_request(&pool, &request_id).await,
+                left_in,
+                "{state}"
+            );
+            if closed {
+                assert_eq!(code_of(&said.unwrap_err()), codes::SEND_INTERNAL, "{state}");
+                assert_eq!(request().await, "REJECTED", "{state}");
+                continue;
+            }
+            assert_eq!(said.unwrap().document_state.as_str(), left_in, "{state}");
+            assert_eq!(request().await, "PROCESSING", "{state}");
+            let recorded: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM audit_log \
+                 WHERE event_type = 'INLINE_ERROR_REQUEST_LEFT_OPEN'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(recorded, 1, "{state}");
+
+            // The document cannot be read: the error itself, the request still open.
+            sqlx::query("ALTER TABLE fiscal_documents RENAME TO unreadable")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let said = close_unless_the_document_may_have_left(&pool, &row, "TEST", fe()).await;
+            assert_eq!(code_of(&said.unwrap_err()), codes::SEND_INTERNAL, "{state}");
+            assert_eq!(request().await, "PROCESSING", "{state}");
+        }
     }
 
     #[tokio::test]

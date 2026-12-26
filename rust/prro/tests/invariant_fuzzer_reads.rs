@@ -51,7 +51,17 @@ fn harness(
         Ok(())
     });
     eprintln!("TRACE {title}: {:.0} s", started.elapsed().as_secs_f64());
-    let red = reads::print_stats(title, cases, lane::fuzz_cases());
+    let mut red = reads::print_stats(title, cases, lane::fuzz_cases());
+    let behind = lane::reached(lane::ANSWER_BEHIND);
+    eprintln!("TRACE   reach {behind:>5}  {}", lane::ANSWER_BEHIND);
+    // The link lane's rule: a zero is a generator defect from 256 new cases on. (With the link up
+    // for the whole case there is no drain.)
+    if link_too && behind == 0 && cases >= 256 {
+        red.push(format!(
+            "REACH — not reached once in {cases} new cases (a generator defect): {}",
+            lane::ANSWER_BEHIND
+        ));
+    }
     if let Err(e) = result {
         panic!("{title}: {e}");
     }
@@ -208,31 +218,26 @@ fn p12_a_sale_answered_in_progress_is_not_refused_after_a_late_answer_to_a_start
     reads::run_case_masked(&case, false, false);
 }
 
-/// P12 over READ-2: the tick is told "no document of this register", once, and sends the sale to
-/// manual reconciliation; from then on the key is refused.
+/// P12 over READ-2, green since PRRO_GATE-3sjt: the tick is told "no document of this register", once,
+/// and sends the sale to manual reconciliation; the key is told that a person must decide.
 #[test]
-#[ignore = "PRRO_GATE-3sjt over READ-2: a finding, not fixed: a sale answered 202 and taken is refused \
-            for good after one \"no document\" to the tick"]
 fn p12_a_sale_answered_in_progress_is_not_refused_after_no_document_was_told_to_the_tick() {
     let case = a_sale_in_progress_then(FaultKind::EmptyAnswer, Op::Ticks(1));
     reads::run_case_masked(&case, false, false);
 }
 
-/// P12 over READ-3: the same, told to a start.
+/// P12 over READ-3, green since PRRO_GATE-3sjt: the same, told to a start.
 #[test]
-#[ignore = "PRRO_GATE-3sjt over READ-3: a finding, not fixed: a sale answered 202 and taken is refused \
-            for good after one \"no document\" to a start"]
 fn p12_a_sale_answered_in_progress_is_not_refused_after_no_document_was_told_to_a_start() {
     let case = a_sale_in_progress_then(FaultKind::EmptyAnswer, Op::Reboot);
     reads::run_case_masked(&case, false, false);
 }
 
-/// P12 over READ-3, the caller never answered (1024 cases, seed ada04ba7): the process dies over a
-/// shift open the tax service took; the start is told "no document", once, and sends it to manual
-/// reconciliation; the POS asks again, as it must after no answer, and is refused for good.
+/// P12 over READ-3, the caller never answered (1024 cases, seed ada04ba7), green since PRRO_GATE-3sjt:
+/// the process dies over a shift open the tax service took; the start is told "no document", once, and
+/// sends it to manual reconciliation; the POS asks again, as it must after no answer, and was refused
+/// for good.
 #[test]
-#[ignore = "PRRO_GATE-3sjt over READ-3: a finding, not fixed: a shift open whose process died is \
-            refused for good after one \"no document\" to a start"]
 fn p12_a_shift_open_whose_process_died_is_not_refused_after_no_document_was_told_to_a_start() {
     reads::run_case_masked(&a_shift_open_whose_process_died(), true, false);
 }
@@ -288,62 +293,41 @@ fn a_printed_offline_sale(then: Option<Op>, last: Option<Op>) -> ReadsCase {
     }
 }
 
-/// P12 over READ-5: the replay of the printed receipt's key is refused.
+/// P12 over READ-5, green since PRRO_GATE-3sjt: the replay of the printed receipt's key was refused.
 #[test]
-#[ignore = "PRRO_GATE-3sjt item 5 over READ-5: a finding, not fixed: the replay of a printed offline \
-            sale the tax service took is refused after one \"no document\" to the drain"]
 fn p12_a_printed_offline_sale_is_not_refused_after_no_document_was_told_to_the_drain() {
     reads::run_case_masked(&a_printed_offline_sale(None, None), true, false);
 }
 
-/// The known cases of P12, as the lanes judge them: each is seen, once, under its own name and with
-/// its own code — a start's reaper closes the row of a failed document (`INBOX_REJECTED`), and
-/// makes that of a resting offline receipt `DONE` (`INBOX_LEDGER_DRIFT` later).
+/// The six cases P12 knew by name in this lane until PRRO_GATE-3sjt was fixed, each refused with its
+/// own code: over an open row, over one the reaper closed, over one it made `DONE` while the receipt
+/// rested offline. None is a case any more: no key is refused, and P12 is asked without its masks.
 #[test]
 fn p12_knows_each_of_its_cases_by_name() {
     let empty = FaultKind::EmptyAnswer;
-    let printed = "READ-5 / PRRO_GATE-3sjt item 5";
-    let died = "READ-3 / PRRO_GATE-3sjt (the process died, no answer)";
     let cases = [
         (
+            "READ-2",
             a_sale_in_progress_then(empty, Op::Ticks(1)),
-            "READ-2 / PRRO_GATE-3sjt",
-            "FISCAL_REJECTED",
+            false,
         ),
+        ("READ-3", a_sale_in_progress_then(empty, Op::Reboot), false),
+        ("READ-3, died", a_shift_open_whose_process_died(), true),
+        ("READ-5", a_printed_offline_sale(None, None), true),
         (
-            a_sale_in_progress_then(empty, Op::Reboot),
-            "READ-3 / PRRO_GATE-3sjt",
-            "INBOX_REJECTED",
-        ),
-        (a_shift_open_whose_process_died(), died, "INBOX_REJECTED"),
-        (
-            a_printed_offline_sale(None, None),
-            printed,
-            "FISCAL_REJECTED",
-        ),
-        (
+            "READ-5, a start after it",
             a_printed_offline_sale(None, Some(Op::Reboot)),
-            printed,
-            "INBOX_REJECTED",
+            true,
         ),
         (
+            "READ-5, a start before it",
             a_printed_offline_sale(Some(Op::Reboot), None),
-            printed,
-            "INBOX_LEDGER_DRIFT",
+            true,
         ),
     ];
-    for (case, id, code) in cases {
-        let hits = reads::run_case_masked(&case, id == printed || id == died, true);
-        let [hit] = hits.as_slice() else {
-            panic!("{id}: one request is refused though its document is taken: {hits:#?}");
-        };
-        let known: Vec<&str> = (lane::terminal::P12_KNOWN.iter())
-            .filter(|k| (k.condition)(hit))
-            .map(|k| k.id)
-            .collect();
-        assert_eq!(known, [id], "{}", hit.text());
-        assert_eq!(hit.given[hit.at].code, code, "{}", hit.text());
-        assert_eq!(hit.reaped, code == "INBOX_REJECTED", "{}", hit.text());
+    for (name, case, link_too) in cases {
+        let hits = reads::run_case_masked(&case, link_too, false);
+        assert!(hits.is_empty(), "{name}: {hits:#?}");
     }
 }
 
@@ -418,6 +402,159 @@ async fn a_begin_the_start_was_told_nothing_new_about_lets_the_register_sell_and
     let end = docs(&lane).await;
     assert_eq!(mode(&lane).await, "ONLINE", "{end:?}");
     assert!(end.iter().all(|d| d.ends_with(":ACK")), "{end:?}");
+}
+
+/// The same BEGIN, the start told that the tax service holds NO document of the register: it goes to
+/// manual reconciliation. «Перевірити в ДПС ще раз» (bd `PRRO_GATE-r2vs`) puts it back to `SENT` and
+/// asks nothing itself — a document of an offline session is the delivery's — and on true answers
+/// the register comes back online by itself with every document confirmed.
+#[tokio::test]
+async fn a_begin_rechecked_by_a_person_is_left_to_the_delivery_and_the_register_comes_back() {
+    let mut lane = a_register_that_sells().await;
+    lane.link.set(link::LinkState::Refused);
+    let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+    assert!(a.done(), "{a:?}");
+    lane.link.drop_at(3, true);
+    lane.ticks(1).await;
+    lane.link.set(link::LinkState::Up);
+    lane.link
+        .set_read_fault(gateway::FNS[0], FaultKind::EmptyAnswer, 1);
+    lane.reboot().await;
+    lane.link.clear_read_faults();
+    let begin = |docs: &[String]| docs.iter().find(|d| d.contains("SESSION_BEGIN")).cloned();
+    let after = docs(&lane).await;
+    assert!(
+        begin(&after).is_some_and(|d| d.ends_with(":REQUIRES_MANUAL_RECONCILIATION")),
+        "fixture: {after:?}"
+    );
+    assert_eq!(mode(&lane).await, "OFFLINE", "fixture");
+
+    let document_id: String = sqlx::query_scalar(
+        "SELECT lower(hex(document_id)) FROM fiscal_documents \
+         WHERE fiscal_number = ? AND doc_type = 'OFFLINE_SESSION_BEGIN'",
+    )
+    .bind(gateway::FNS[0])
+    .fetch_one(lane.db())
+    .await
+    .unwrap();
+    let probes = |lane: &Lane| {
+        let (pool, id) = (lane.db().clone(), document_id.clone());
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM transport_trace WHERE lower(hex(document_id)) = ?",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let asked = probes(&lane).await;
+    did(&lane).await;
+    let pressed = lane
+        .press(prro::operator_actions::ActionRequest::RecheckDocument {
+            fiscal_number: gateway::FNS[0].into(),
+            document_id: document_id.clone(),
+        })
+        .await
+        .expect("no kill");
+    assert_eq!(pressed.exit_code, 0, "{pressed:?}");
+    assert!(
+        pressed.report.contains("reason=LEFT_TO_OFFLINE_DELIVERY "),
+        "{pressed:?}"
+    );
+    assert_eq!(probes(&lane).await, asked, "the action put no question");
+    assert_eq!(did(&lane).await, vec![], "nor asked the tax service at all");
+    let after = docs(&lane).await;
+    assert!(
+        begin(&after).is_some_and(|d| d.ends_with(":SENT")),
+        "{after:?}"
+    );
+    assert_eq!(mode(&lane).await, "OFFLINE", "the mode is not its business");
+
+    lane.ticks(10).await;
+    let end = docs(&lane).await;
+    assert_eq!(mode(&lane).await, "ONLINE", "{end:?}");
+    assert!(end.iter().all(|d| d.ends_with(":ACK")), "{end:?}");
+    prro::db::invariant_scan::assert_clean(lane.db()).await;
+}
+
+/// The offline SALE of the outage under the same action. Its request was closed `DONE` when the
+/// receipt was issued offline (the inbox reaper, over an outage longer than fifteen minutes): the
+/// recheck leaves that row as it is, and the delivery confirms the document with it.
+#[tokio::test]
+async fn an_offline_sale_rechecked_by_a_person_is_delivered_with_its_request_untouched() {
+    let mut lane = a_register_that_sells().await;
+    lane.link.set(link::LinkState::Refused);
+    let a = ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+    assert!(a.done(), "{a:?}");
+    prro::services::reconciliation::inbox_reaper::sweep(lane.db(), None)
+        .await
+        .expect("a sweep");
+    let request = |lane: &Lane| {
+        let pool = lane.db().clone();
+        async move {
+            sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT status, processed_at FROM ingress_inbox WHERE idempotency_key = 'sale-2'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let was = request(&lane).await;
+    assert_eq!(was.0, "DONE", "fixture");
+    lane.link.drop_at(5, true);
+    lane.ticks(1).await;
+    lane.link.set(link::LinkState::Up);
+    lane.link
+        .set_read_fault(gateway::FNS[0], FaultKind::EmptyAnswer, 1);
+    lane.reboot().await;
+    lane.link.clear_read_faults();
+    let after = docs(&lane).await;
+    assert!(
+        after
+            .last()
+            .is_some_and(|d| d.ends_with(":SELL:REQUIRES_MANUAL_RECONCILIATION")),
+        "fixture: {after:?}"
+    );
+    assert_eq!(request(&lane).await, was, "fixture");
+
+    let document_id: String = sqlx::query_scalar(
+        "SELECT lower(hex(fd.document_id)) FROM fiscal_documents fd \
+         JOIN ingress_inbox i ON i.request_id = fd.request_id \
+         WHERE i.idempotency_key = 'sale-2'",
+    )
+    .fetch_one(lane.db())
+    .await
+    .unwrap();
+    let pressed = lane
+        .press(prro::operator_actions::ActionRequest::RecheckDocument {
+            fiscal_number: gateway::FNS[0].into(),
+            document_id,
+        })
+        .await
+        .expect("no kill");
+    assert_eq!(pressed.exit_code, 0, "{pressed:?}");
+    assert!(
+        pressed.report.contains("reason=LEFT_TO_OFFLINE_DELIVERY "),
+        "{pressed:?}"
+    );
+    let payload: String = sqlx::query_scalar(
+        "SELECT event_payload_json FROM audit_log \
+         WHERE event_type = 'OPERATOR_DOCUMENT_RECHECK_REQUESTED'",
+    )
+    .fetch_one(lane.db())
+    .await
+    .unwrap();
+    assert!(payload.contains(r#""request_reopened":false"#), "{payload}");
+
+    lane.ticks(10).await;
+    let end = docs(&lane).await;
+    assert_eq!(mode(&lane).await, "ONLINE", "{end:?}");
+    assert!(end.iter().all(|d| d.ends_with(":ACK")), "{end:?}");
+    assert_eq!(request(&lane).await, was, "the request row is untouched");
+    prro::db::invariant_scan::assert_clean(lane.db()).await;
 }
 
 // ─── directed ─────────────────────────────────────────────────────────────────────

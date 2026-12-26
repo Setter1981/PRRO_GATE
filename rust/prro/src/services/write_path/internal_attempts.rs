@@ -22,6 +22,7 @@ use sqlx::SqlitePool;
 
 use crate::db::models::enums::{DocState, Severity};
 use crate::db::repositories::audit_log;
+use crate::db::repositories::fiscal_documents;
 use crate::db::repositories::ingress_inbox::{self, InboxInsertOutcome, InboxRow, NewInboxEntry};
 use crate::db::tx::{with_immediate, WriteTxConn};
 use crate::db::types::DbDocState;
@@ -51,13 +52,15 @@ pub(crate) fn request_id_of(key: &str) -> [u8; 16] {
 }
 
 /// Is a document of this state owed to the tax service by nobody, and never will be? A `REJECTED`
-/// one only without a number of the tax service's, one in manual reconciliation only when a
-/// person's ruling took it out of the chain (`chain_superseded_at`).
+/// one only without a number of the tax service's, one in manual reconciliation only when a person
+/// ruled it out ([`fiscal_documents::is_ruled_out`]).
 fn never_owed(state: DocState, has_server_number: bool, superseded: bool) -> bool {
     match state {
         DocState::Aborted | DocState::Cancelled => true,
         DocState::Rejected => !has_server_number,
-        DocState::RequiresManualReconciliation => superseded,
+        DocState::RequiresManualReconciliation => {
+            fiscal_documents::is_ruled_out(state.as_str(), superseded)
+        }
         DocState::Prepared
         | DocState::Signed
         | DocState::Encrypted

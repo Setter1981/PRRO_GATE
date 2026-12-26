@@ -894,15 +894,24 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for ShiftPendingRow {
 /// scoped to the current shift + SELL/RETURN only:
 ///   PREPARED, SIGNED, ENCRYPTED, SENDING, SENT, KVT1, KVT2, ERROR_RETRYABLE.
 /// Issued (`ACK` / `OFFLINE_LOCAL_ACK`) are NOT pending — they are what the
-/// aggregate counts. Terminal non-issued (`REJECTED` / `CANCELLED` /
-/// `REQUIRES_MANUAL_RECONCILIATION`) are NOT pending — they neither block
-/// nor count. Read-only (`fetch_all`), runtime `query_as`, NO write-tx.
+/// aggregate counts. Terminal non-issued (`REJECTED` / `CANCELLED`) are NOT
+/// pending — they neither block nor count.
+///
+/// **In manual reconciliation** the document's standing decides ([`is_ruled_out`]'s table):
+/// - UNDECIDED with a tax-service number — BLOCKS, whatever its origin
+///   ([`UNDECIDED_WITH_NUMBER_SQL`]): the tax service answered its send, so it may hold it, and the
+///   Z neither counts it nor may leave it out. A person settles it first (`recheck-document`, a
+///   ruling);
+/// - undecided without a number — does not block and is not counted, as before;
+/// - RULED OUT — does not block and is not counted: the tax service does not have it.
+///
+/// Read-only (`fetch_all`), runtime `query_as`, NO write-tx.
 pub async fn list_shift_pending_receipts_for_z_quiescence(
     pool: &SqlitePool,
     fn_id: &str,
     shift_id: ShiftId,
 ) -> sqlx::Result<Vec<(DocumentId, DocState)>> {
-    let rows = sqlx::query_as::<_, ShiftPendingRow>(
+    let rows = sqlx::query_as::<_, ShiftPendingRow>(&format!(
         "SELECT document_id, state \
          FROM fiscal_documents \
          WHERE fiscal_number = ? AND shift_id = ? \
@@ -910,19 +919,10 @@ pub async fn list_shift_pending_receipts_for_z_quiescence(
            AND ( \
                  state IN ('PREPARED','SIGNED','ENCRYPTED','SENDING','SENT', \
                            'KVT1','KVT2','ERROR_RETRYABLE') \
-                 OR ( \
-                   /* A.3 / C10 (design v3 §9.3 ruling): a post-SENT online RMR \
-                      doc is ISSUED-BUT-UNCONFIRMED (lnd consumed, sfn set, seed \
-                      advanced) — DPS may still hold it, so Z-quiescence MUST \
-                      BLOCK on it rather than close the shift over it.  Aggregation \
-                      is unchanged (counts only ACK/OFFLINE_LOCAL_ACK = confirmed). */ \
-                   state = 'REQUIRES_MANUAL_RECONCILIATION' \
-                   AND offline_fiscal_no IS NULL \
-                   AND server_fiscal_no IS NOT NULL AND server_fiscal_no != '' \
-                 ) \
+                 OR {UNDECIDED_WITH_NUMBER_SQL} \
                ) \
-         ORDER BY lnd",
-    )
+         ORDER BY lnd"
+    ))
     .bind(fn_id)
     .bind(DbShiftId(shift_id))
     .fetch_all(pool)
@@ -969,6 +969,21 @@ pub struct TerminalOutcome {
     /// as the request's `id_offline`.  Never `offline_fiscal_no` — that is our ordinal of the
     /// consumed code, a number nobody outside the gateway knows.  `None` for an online receipt.
     pub offline_code: Option<String>,
+    /// `chain_superseded_at IS NOT NULL` — the mark of a person's "not accepted" ruling. Read
+    /// through [`TerminalOutcome::is_undecided`] / [`TerminalOutcome::is_ruled_out`].
+    pub chain_superseded: bool,
+}
+
+impl TerminalOutcome {
+    /// The document waits for a person's ruling ([`is_undecided`]): nobody is told it failed.
+    pub fn is_undecided(&self) -> bool {
+        is_undecided(self.state.as_str(), self.chain_superseded)
+    }
+
+    /// A person ruled the document "not accepted" ([`is_ruled_out`]): it failed.
+    pub fn is_ruled_out(&self) -> bool {
+        is_ruled_out(self.state.as_str(), self.chain_superseded)
+    }
 }
 
 // Manual `FromRow` (CS-1b): `state` / `doc_type` are the pure (sqlx-free)
@@ -989,6 +1004,7 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for TerminalOutcome {
             business_ts: row.try_get("business_ts")?,
             issued_offline: row.try_get("issued_offline")?,
             offline_code: row.try_get("offline_code")?,
+            chain_superseded: row.try_get("chain_superseded")?,
         })
     }
 }
@@ -997,13 +1013,23 @@ pub async fn terminal_outcome_by_request_id(
     pool: &SqlitePool,
     request_id: &[u8; 16],
 ) -> sqlx::Result<Option<TerminalOutcome>> {
-    let own = terminal_outcome_of_request(pool, request_id).await?;
+    let mut conn = pool.acquire().await?;
+    terminal_outcome_by_request_id_on(&mut conn, request_id).await
+}
+
+/// [`terminal_outcome_by_request_id`] on the caller's connection — inside its write transaction,
+/// where what is read cannot change before what is written.
+pub async fn terminal_outcome_by_request_id_on(
+    conn: &mut sqlx::SqliteConnection,
+    request_id: &[u8; 16],
+) -> sqlx::Result<Option<TerminalOutcome>> {
+    let own = terminal_outcome_of_request(&mut *conn, request_id).await?;
     // The replay redirect of a request whose send never left: its own document rests
     // `ABORTED` and the request was served again, offline, under the derived request id —
     // that document is the request's answer (to the first pass, to every replay, to the reaper).
     match &own {
         Some(o) if o.state == DocState::Aborted => {
-            match terminal_outcome_of_request(pool, &reissue_request_id(request_id)).await? {
+            match terminal_outcome_of_request(conn, &reissue_request_id(request_id)).await? {
                 Some(reissued) => Ok(Some(reissued)),
                 None => Ok(own),
             }
@@ -1038,21 +1064,25 @@ pub fn reissue_idempotency_key(original: &[u8; 16]) -> String {
 }
 
 /// The request's OWN document, without the re-issue redirect.
-pub(crate) async fn terminal_outcome_of_request(
-    pool: &SqlitePool,
+pub(crate) async fn terminal_outcome_of_request<'e, E>(
+    executor: E,
     request_id: &[u8; 16],
-) -> sqlx::Result<Option<TerminalOutcome>> {
+) -> sqlx::Result<Option<TerminalOutcome>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     sqlx::query_as::<_, TerminalOutcome>(
         "SELECT lower(hex(document_id)) AS document_id, \
                 state, doc_type, server_fiscal_no, first_kvt1_at, total_sum_kop, \
                 business_ts, offline_fiscal_no IS NOT NULL AS issued_offline, \
-                NULLIF(offline_dps_code, '') AS offline_code \
+                NULLIF(offline_dps_code, '') AS offline_code, \
+                chain_superseded_at IS NOT NULL AS chain_superseded \
          FROM fiscal_documents \
          WHERE request_id = ? \
          LIMIT 1",
     )
     .bind(&request_id[..])
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await
 }
 
@@ -1188,8 +1218,8 @@ pub async fn newest_submitted_doc(
 }
 
 /// One Z report or offline-session BEGIN / END of a register:
-/// `(lnd, doc_type, state, offline_fiscal_no, server_fiscal_no)`.
-pub type ClosingDocRow = (i64, String, String, Option<i64>, Option<String>);
+/// `(lnd, doc_type, state, offline_fiscal_no, server_fiscal_no, chain_superseded_at IS NOT NULL)`.
+pub type ClosingDocRow = (i64, String, String, Option<i64>, Option<String>, bool);
 
 /// The register's Z reports and offline-session BEGIN / END documents (the offline notices), in
 /// chain order — the documents Order 317 (section III point 2) wants delivered before a
@@ -1202,7 +1232,8 @@ pub async fn z_and_offline_notice_docs(
     sqlx::query_as::<_, ClosingDocRow>(
         // ordering-justified: `ux_fd_fn_lnd(fiscal_number, lnd)` is UNIQUE and the query is scoped
         // to one register, so `lnd` is a total order — the first one reported is always the same.
-        "SELECT lnd, doc_type, state, offline_fiscal_no, server_fiscal_no FROM fiscal_documents \
+        "SELECT lnd, doc_type, state, offline_fiscal_no, server_fiscal_no, \
+                chain_superseded_at IS NOT NULL FROM fiscal_documents \
          WHERE fiscal_number = ? \
            AND doc_type IN ('Z_REPORT', 'OFFLINE_SESSION_BEGIN', 'OFFLINE_SESSION_END') \
          ORDER BY lnd ASC",
@@ -1335,15 +1366,20 @@ impl AnswerBehindDocument {
     /// Whether the register refuses the Z report of the shift while this document rests `SENT`: it
     /// is of the types [`list_shift_pending_receipts_for_z_quiescence`] waits for.
     pub fn blocks_z_report(&self) -> bool {
-        matches!(
-            self.doc_type,
-            DocType::Sell
-                | DocType::Return
-                | DocType::ServiceIn
-                | DocType::ServiceOut
-                | DocType::CashAdvanceEpz
-        )
+        is_z_quiescence_receipt(self.doc_type)
     }
+}
+
+/// The document types [`list_shift_pending_receipts_for_z_quiescence`] waits for: the receipts.
+pub(crate) fn is_z_quiescence_receipt(doc_type: DocType) -> bool {
+    matches!(
+        doc_type,
+        DocType::Sell
+            | DocType::Return
+            | DocType::ServiceIn
+            | DocType::ServiceOut
+            | DocType::CashAdvanceEpz
+    )
 }
 
 /// The documents of `fiscal_number` that rest `SENT` now and about which the tax service has named
@@ -1393,6 +1429,243 @@ where
             },
         )
         .collect())
+}
+
+/// The audit `event_type` of the `SENT` probe's mismatch escalation: `lastChk` named a check that is
+/// not this document (`boot_phase::cas_sent_to_manual_reconciliation_from_probe`).
+pub const PROBE_MISMATCH_ESCALATION_EVENT: &str = "BOOT_SENT_LAST_CHK_MISMATCH_RM";
+
+/// The audit `event_type` of the `SENT` probe's not-found escalation: `lastChk` found no document
+/// (`sent_not_found::sent_not_found_to_manual`, the start's, the tick's and the drain's).
+pub const PROBE_NOT_FOUND_ESCALATION_EVENT: &str = "SENT_NOT_FOUND_ESCALATED_MANUAL";
+
+/// What the `SENT` probe was told when it sent a document to manual reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeEscalation {
+    /// Another check than this document ([`PROBE_MISMATCH_ESCALATION_EVENT`]). `named` is its id;
+    /// `None` — the answer's id was empty: the tax service named no document at all.
+    Mismatch { named: Option<String> },
+    /// No document ([`PROBE_NOT_FOUND_ESCALATION_EVENT`]).
+    NotFound,
+}
+
+impl ProbeEscalation {
+    /// The audit `event_type` this is read from.
+    pub fn event(&self) -> &'static str {
+        match self {
+            Self::Mismatch { .. } => PROBE_MISMATCH_ESCALATION_EVENT,
+            Self::NotFound => PROBE_NOT_FOUND_ESCALATION_EVENT,
+        }
+    }
+}
+
+/// A document the `SENT` probe sent to manual reconciliation ([`probe_escalated_documents`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeEscalatedDocument {
+    pub document_id: DocumentId,
+    pub lnd: i64,
+    pub doc_type: DocType,
+    /// The number its send was answered with.
+    pub server_fiscal_no: Option<String>,
+    /// The offline number it was issued under, for a document issued offline.
+    pub offline_fiscal_no: Option<i64>,
+    pub offline_session_id: Option<OfflineSessionId>,
+    pub escalated_by: ProbeEscalation,
+    /// `created_at` of the escalation's audit row.
+    pub escalated_at: String,
+}
+
+impl ProbeEscalatedDocument {
+    /// Whether the register refuses the Z report of the shift while this document rests in manual
+    /// reconciliation — [`list_shift_pending_receipts_for_z_quiescence`]'s own condition for that
+    /// state: an undecided receipt that has its server number, issued online or offline.
+    pub fn blocks_z_report(&self) -> bool {
+        is_z_quiescence_receipt(self.doc_type) && self.server_fiscal_no.is_some()
+    }
+}
+
+type ProbeEscalatedRow = (
+    DbDocumentId,
+    i64,
+    DbDocType,
+    Option<String>,
+    Option<i64>,
+    Option<DbOfflineSessionId>,
+    String,
+    Option<String>,
+    String,
+);
+
+/// The documents of `fiscal_number` that rest in `REQUIRES_MANUAL_RECONCILIATION` now because the
+/// `SENT` probe sent them there, by `lnd`; not one a ruling took out of the chain
+/// (`chain_superseded_at`).
+///
+/// THE one read of "the tax service did not confirm this document, and nobody has ruled on it": the
+/// action `recheck-document`, the maintenance page's line and the status's `DOCUMENT_NOT_CONFIRMED`
+/// all take it. "Because of the probe" = the document's NEWEST audit row, by `audit_id`, among ALL
+/// the events that move a document into that state is one of the probe's two. The events, one per
+/// production edge into the state:
+///
+/// - [`PROBE_MISMATCH_ESCALATION_EVENT`], [`PROBE_NOT_FOUND_ESCALATION_EVENT`] — the probe's;
+/// - `BOOT_ER_ESCALATED_TO_MANUAL`, `BOOT_ER_BUDGET_EXHAUSTED`,
+///   `OFFLINE_DRAIN_ER_ESCALATED_TO_MANUAL` — a re-drive that is not allowed;
+/// - `OPERATOR_COMPLETION` — a person's ruling, written against the RESERVATION (joined through
+///   `delivery_reservation`), any `resolution` but `Accepted`, the one that leaves the document
+///   `SENT`.
+///
+/// A new edge into the state must add its event here, or an old probe row would answer for it.
+pub async fn probe_escalated_documents<'e, E>(
+    executor: E,
+    fiscal_number: &str,
+) -> sqlx::Result<Vec<ProbeEscalatedDocument>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let rows: Vec<ProbeEscalatedRow> = sqlx::query_as(
+        "SELECT fd.document_id, fd.lnd, fd.doc_type, fd.server_fiscal_no, fd.offline_fiscal_no, \
+                fd.offline_session_id, a.event_type, \
+                json_extract(a.event_payload_json, '$.actual_id_from_dps'), a.created_at \
+         FROM fiscal_documents fd \
+         JOIN audit_log a ON a.audit_id = MAX( \
+                COALESCE((SELECT MAX(e.audit_id) FROM audit_log e \
+                           WHERE e.entity_type = 'fiscal_document' \
+                             AND e.entity_id = lower(hex(fd.document_id)) \
+                             AND e.event_type IN (?2, ?3, 'BOOT_ER_ESCALATED_TO_MANUAL', \
+                                                  'BOOT_ER_BUDGET_EXHAUSTED', \
+                                                  'OFFLINE_DRAIN_ER_ESCALATED_TO_MANUAL')), 0), \
+                COALESCE((SELECT MAX(r.audit_id) FROM audit_log r \
+                           WHERE r.entity_type = 'delivery_reservation' \
+                             AND r.entity_id IN (SELECT lower(hex(dr.reservation_id)) \
+                                                   FROM delivery_reservation dr \
+                                                  WHERE dr.document_id = fd.document_id) \
+                             AND r.event_type = 'OPERATOR_COMPLETION' \
+                             AND json_extract(r.event_payload_json, '$.resolution') \
+                                 IS NOT 'Accepted'), 0)) \
+         WHERE fd.fiscal_number = ?1 AND fd.state = 'REQUIRES_MANUAL_RECONCILIATION' \
+           AND fd.chain_superseded_at IS NULL AND a.event_type IN (?2, ?3) \
+         ORDER BY fd.lnd",
+    )
+    .bind(fiscal_number)
+    .bind(PROBE_MISMATCH_ESCALATION_EVENT)
+    .bind(PROBE_NOT_FOUND_ESCALATION_EVENT)
+    .fetch_all(executor)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| ProbeEscalatedDocument {
+            document_id: r.0 .0,
+            lnd: r.1,
+            doc_type: r.2 .0,
+            server_fiscal_no: r.3.filter(|n| !n.is_empty()),
+            offline_fiscal_no: r.4,
+            offline_session_id: r.5.map(|s| s.0),
+            escalated_by: if r.6 == PROBE_NOT_FOUND_ESCALATION_EVENT {
+                ProbeEscalation::NotFound
+            } else {
+                ProbeEscalation::Mismatch {
+                    named: r.7.filter(|id| !id.is_empty()),
+                }
+            },
+            escalated_at: r.8,
+        })
+        .collect())
+}
+
+/// A document in manual reconciliation nobody ruled on ([`undecided_documents`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndecidedDocument {
+    pub document_id: DocumentId,
+    pub lnd: i64,
+    pub doc_type: DocType,
+    /// The number its send was answered with, if it was.
+    pub server_fiscal_no: Option<String>,
+    pub shift_id: Option<ShiftId>,
+    /// The `SENT` probe sent it there ([`probe_escalated_documents`]): the recheck may settle it.
+    /// Otherwise the administrator does.
+    pub probe_escalated: bool,
+}
+
+impl UndecidedDocument {
+    /// Whether the Z report of the document's shift waits for it —
+    /// [`list_shift_pending_receipts_for_z_quiescence`]'s own condition for an undecided document.
+    pub fn blocks_z_report(&self) -> bool {
+        is_z_quiescence_receipt(self.doc_type) && self.server_fiscal_no.is_some()
+    }
+}
+
+/// The undecided documents of `fiscal_number` ([`is_undecided`]), by `lnd`, with what a person needs
+/// to act on them: the refusal of a Z report and the maintenance page name them. Pool reads only.
+pub async fn undecided_documents(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<Vec<UndecidedDocument>> {
+    type Row = (
+        DbDocumentId,
+        i64,
+        DbDocType,
+        Option<String>,
+        Option<DbShiftId>,
+    );
+    let rows: Vec<Row> = sqlx::query_as(&format!(
+        "SELECT document_id, lnd, doc_type, NULLIF(server_fiscal_no, ''), shift_id \
+         FROM fiscal_documents \
+         WHERE fiscal_number = ? AND {UNDECIDED_SQL} \
+         ORDER BY lnd"
+    ))
+    .bind(fiscal_number)
+    .fetch_all(pool)
+    .await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let probe = probe_escalated_documents(pool, fiscal_number).await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(document_id, lnd, doc_type, server_fiscal_no, shift_id)| UndecidedDocument {
+                document_id: document_id.0,
+                lnd,
+                doc_type: doc_type.0,
+                server_fiscal_no,
+                shift_id: shift_id.map(|s| s.0),
+                probe_escalated: probe.iter().any(|p| p.document_id == document_id.0),
+            },
+        )
+        .collect())
+}
+
+/// Operator-only seam (operator decision 2026-12-23, "recheck a document"): return a document the
+/// `SENT` probe sent to manual reconciliation to `SENT`, for the SAME probe to ask about it again.
+///
+/// Contract — NOT routed through the [`allowed_transition`] whitelist (no whitelist edge leaves
+/// `REQUIRES_MANUAL_RECONCILIATION`, and none is added; as the shifts' operator-only seams, this one
+/// has its own contract):
+/// - the ONLY source is `REQUIRES_MANUAL_RECONCILIATION` of a document no ruling took out of the
+///   chain (`chain_superseded_at IS NULL`), and the ONLY target is `SENT`; the UPDATE is guarded on
+///   both. Nothing but the state is written: the document's number, bytes, hashes and the chain seed
+///   are what its send left (`SENT` ⇐ the send was answered with its number);
+/// - transaction-bound (`WriteTxConn`): the caller owns the envelope, the audit row and the
+///   precondition that it was the PROBE that sent it there ([`probe_escalated_documents`]) — a
+///   refused re-drive's or a ruling's document must not come back this way;
+/// - its ONE caller (pinned by `tests/s7_p2_2_sole_seam.rs`) is
+///   `services::reconciliation::document_recheck`, which runs it only where the question is then put
+///   or a pass of the gateway is going to put it.
+///
+/// Returns `true` — exactly this row moved; `false` — nothing was written (no such row, another
+/// state, or superseded).
+pub async fn return_probe_escalated_to_sent_tx(
+    tx: &mut WriteTxConn<'_>,
+    document_id: DocumentId,
+) -> sqlx::Result<bool> {
+    let res = sqlx::query(
+        "UPDATE fiscal_documents SET state = 'SENT' \
+         WHERE document_id = ? AND state = 'REQUIRES_MANUAL_RECONCILIATION' \
+           AND chain_superseded_at IS NULL",
+    )
+    .bind(DbDocumentId(document_id))
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected() == 1)
 }
 
 /// NC-04 (external-critic finding, adjudicated 2026-06-11) — the FN's NEWEST
@@ -1532,6 +1805,73 @@ pub fn is_issued(
     }
 }
 
+/// **Where a document in manual reconciliation stands** — the ONE definition, read by everything
+/// that asks "does a person still have to decide about this document?". Derived from the row,
+/// never stored:
+///
+/// | standing | `state` | `chain_superseded_at` | meaning |
+/// |---|---|---|---|
+/// | **ruled out** ([`is_ruled_out`], [`RULED_OUT_SQL`]) | `REQUIRES_MANUAL_RECONCILIATION` | set | a person ruled "not accepted" (`NotAccepted`, `NotAcceptedOffline`, `NotAcceptedOfflineDeliverRest`): the tax service does not have it, nothing will ever send it — a dead document that asks for nothing |
+/// | **undecided** ([`is_undecided`], [`UNDECIDED_SQL`]) | `REQUIRES_MANUAL_RECONCILIATION` | NULL | nobody ruled: it waits for a person |
+/// | **never owed** ([`NEVER_OWED_SQL`]) | `CANCELLED`, `ABORTED`; `REJECTED` without a server number | — | never the tax service's: cancelled behind a ruled-out document, refused before it was issued, or refused by the tax service |
+/// | everything else | any other state | — | as [`is_issued`], [`holds`], [`counted_in_turnover`] and the state itself say |
+///
+/// Neither the document's origin nor its numbers enter the first two rows: the mark alone tells
+/// them apart. It is written with the ruling, in its transaction, by one statement for every "not
+/// accepted" ruling (`delivery_reservation::complete_operator_pending`), and by nothing else: a
+/// `MacReseed` leaves its document unmarked, undecided. An ONLINE document ruled `NotAccepted`
+/// before the mark was written for it (2026-12-24) has none and stays undecided; it is not
+/// backfilled.
+///
+/// The mark's column keeps the name of its first use (`chain_superseded_at`, migration 039). It
+/// says "a person's ruling took the document out", which for an offline document also rewinds the
+/// chain past it. An online document never moved the chain: its `previous_hash` IS the tip, so a
+/// marked one gives every reader of the chain the tip they had
+/// ([`active_chain_tip_unsigned_xml_sha256`]).
+pub fn is_ruled_out(state: &str, chain_superseded: bool) -> bool {
+    state == DocState::RequiresManualReconciliation.as_str() && chain_superseded
+}
+
+/// The document rests in manual reconciliation and nobody ruled on it: it waits for a person. The
+/// table is [`is_ruled_out`]'s.
+pub fn is_undecided(state: &str, chain_superseded: bool) -> bool {
+    state == DocState::RequiresManualReconciliation.as_str() && !chain_superseded
+}
+
+/// [`is_ruled_out`] in SQL, over a `fiscal_documents` row named by the alias prefix given (`""` —
+/// the bare columns). One text for every query: [`RULED_OUT_SQL`] and its aliased forms.
+macro_rules! ruled_out_sql {
+    ($alias:literal) => {
+        concat!(
+            "(",
+            $alias,
+            "state = 'REQUIRES_MANUAL_RECONCILIATION' AND ",
+            $alias,
+            "chain_superseded_at IS NOT NULL)"
+        )
+    };
+}
+pub(crate) use ruled_out_sql;
+
+/// [`is_ruled_out`] over the bare columns of `fiscal_documents`.
+pub(crate) const RULED_OUT_SQL: &str = ruled_out_sql!("");
+
+/// [`is_undecided`] over the bare columns of `fiscal_documents`.
+pub(crate) const UNDECIDED_SQL: &str =
+    "(state = 'REQUIRES_MANUAL_RECONCILIATION' AND chain_superseded_at IS NULL)";
+
+/// [`is_undecided`] with a tax-service number, over the bare columns of `fiscal_documents`: the tax
+/// service answered the document's send, so it may hold it. The shift's Z waits for such a receipt
+/// ([`list_shift_pending_receipts_for_z_quiescence`]) and nobody is told to issue it again
+/// (`register_views::held_offline_documents`).
+pub(crate) const UNDECIDED_WITH_NUMBER_SQL: &str =
+    "(state = 'REQUIRES_MANUAL_RECONCILIATION' AND chain_superseded_at IS NULL \
+      AND COALESCE(server_fiscal_no, '') != '')";
+
+/// "Never owed" of the table at [`is_ruled_out`], over the bare columns of `fiscal_documents`.
+pub(crate) const NEVER_OWED_SQL: &str = "(state IN ('CANCELLED','ABORTED') \
+     OR (state = 'REJECTED' AND COALESCE(server_fiscal_no, '') = ''))";
+
 /// Operator decisions 2026-12-16 (the excise stamp ledger, migration 055) — does a SALE in this
 /// state still HOLD the excise stamps it carries (a later sale of one of them is a resale)? A
 /// RETURN gives its stamps back only once it is ISSUED ([`is_issued`], see
@@ -1539,18 +1879,15 @@ pub fn is_issued(
 ///
 /// `offline_origin` is the discriminator [`is_issued`] uses: `offline_fiscal_no IS NOT NULL`.
 /// `ruled_not_accepted` — `chain_superseded_at IS NOT NULL`: the operator ruled the document NOT
-/// ACCEPTED offline (`NotAcceptedOffline`, the only writer of that column,
-/// `delivery_reservation::complete_operator_pending`; the same mark `shift_release` and
-/// `register_views::held_offline_documents` read as "the ruling's held document").
+/// ACCEPTED, online or offline (the mark of [`is_ruled_out`]).
 ///
 /// - a document on its way, issued, or waiting for a decision holds: `PREPARED` … `ENCRYPTED`
 ///   (in flight), `SENDING` … `ACK`, `OFFLINE_LOCAL_ACK`, `ERROR_RETRYABLE` (it may still be
 ///   issued);
 /// - `REQUIRES_MANUAL_RECONCILIATION` holds — the tax service may have it — UNTIL the operator
-///   rules it not accepted: then it frees (operator decision 2026-12-16 — the receipt is rung again,
-///   and the new one must not be taken for a resale of its own predecessor). Only the OFFLINE
-///   ruling leaves a mark on the document; an ONLINE `NotAccepted` lands in the same state with no
-///   mark, so it still holds (see the S1 report);
+///   rules it not accepted ([`is_undecided`]): then it frees (operator decision 2026-12-16 — the
+///   receipt is rung again, and the new one must not be taken for a resale of its own
+///   predecessor), whether it was issued online or offline;
 /// - `ABORTED` never was a receipt: frees;
 /// - `CANCELLED` — an offline receipt the `NotAcceptedOffline` rollback cancelled: frees (operator
 ///   decision 2026-12-16 — those receipts are rung again to make them lawful, and the re-rung
@@ -1574,7 +1911,7 @@ pub fn holds(state: DocState, offline_origin: bool, ruled_not_accepted: bool) ->
         | DocState::Ack
         | DocState::OfflineLocalAck
         | DocState::ErrorRetryable => true,
-        DocState::RequiresManualReconciliation => !ruled_not_accepted,
+        DocState::RequiresManualReconciliation => is_undecided(state.as_str(), ruled_not_accepted),
         DocState::Aborted => false,
         DocState::Cancelled => false,
         DocState::Rejected => offline_origin,

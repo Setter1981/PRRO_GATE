@@ -1782,6 +1782,7 @@ mod tests {
             key_expiry_warning: false,
             offline_backlog: backlog,
             manual_reconciliation: 0,
+            ruled_out_documents: 0,
             offline_codes_free: 3,
             offline_month_seconds_used: 0,
             offline_month_seconds_limit: OFFLINE_MONTH_MAX_SECONDS,

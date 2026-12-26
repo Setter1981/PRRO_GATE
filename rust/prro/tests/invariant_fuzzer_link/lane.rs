@@ -44,8 +44,9 @@
 //! - P7, P8 (a refused and a read-only action change nothing) and P9 (every stop that needs a
 //!   person has a remedy that works; the table [`person::REMEDIES`], G3 and G4 its first rows):
 //!   [`person`];
-//! - P10 (offline codes) and P11 (printed hashes), and the findings CODES-1 … -5 and REST-1, each
-//!   under its exact condition ([`codes::CODES_FINDINGS`]): [`codes`];
+//! - P10 (offline codes) and P11 (printed hashes), and the findings CODES-1, -3, -4, -5 and REST-1,
+//!   each under its exact condition ([`codes::CODES_FINDINGS`]): [`codes`] (CODES-2, a death at a
+//!   taken codes request, is fixed: bd `PRRO_GATE-ch3j`);
 //! - P12 (no terminal refusal for a document the tax service took), at the end of every case, the
 //!   "read answers" lanes' too: [`terminal`];
 //! - P13 [`Case::p13_ask`] before every request sent: `GET /v1/request/:fn` about its key writes
@@ -57,9 +58,9 @@
 //! `NoAnswer`, as a death is.
 //!
 //! **The gaps** ([`KNOWN_GAPS`]) — G1–G4 the design's table, each under its exact condition, and
-//! `PRRO_GATE-12fx`, a production behaviour the witness mirrors until it is fixed. The
-//! lane's findings, FINDING-1 … FINDING-7, are fixed: none is masked. The end of each test prints
-//! the reach counters and the settle's distribution.
+//! `PRRO_GATE-12fx`, a production behaviour the witness mirrors until it is
+//! fixed. The lane's findings, FINDING-1 … FINDING-7, are fixed: none is masked. The end of each
+//! test prints the reach counters and the settle's distribution.
 //!
 //! **What this lane does not reach** — a green run says nothing about these (R1–R6: the points of
 //! the interrupted drain's review round, each with its own test in `tests/drain_interrupted.rs`;
@@ -689,6 +690,18 @@ pub const REACH: &[&str] = &[
     "G4 entered",
 ];
 
+/// The third cause of an interrupted drain (bd `PRRO_GATE-acif`): the tax service named an older
+/// document of ours about the drain's head. Not in [`REACH`]: this lane's server always answers
+/// with its latest check. `harness_reads_and_link` breaks that answer, and demands it.
+pub const ANSWER_BEHIND: &str = "interrupt: answer_behind";
+
+/// In how many cases of the run `name` was reached.
+pub fn reached(name: &str) -> usize {
+    let guard = STATS.lock().unwrap();
+    let s = guard.as_ref();
+    s.and_then(|s| s.reach.get(name)).copied().unwrap_or(0)
+}
+
 /// Print the lane's statistics (how many cases ran to their end, the reach counters, the settle's
 /// rounds, the provisional list). `asked` — the new cases the harness asked for out of
 /// `fuzz_cases`; the committed regression seeds run besides them. Gives the reach counters at zero,
@@ -719,6 +732,10 @@ pub fn print_stats(title: &str, asked: u32, fuzz_cases: u32) -> Vec<&'static str
         };
         eprintln!("TRACE   reach {n:>5}  {name}{mark}");
     }
+    eprintln!(
+        "TRACE   reach {:>5}  {ANSWER_BEHIND}   (not demanded: this lane's server is never behind)",
+        s.reach.get(ANSWER_BEHIND).copied().unwrap_or(0)
+    );
     let count = |name: &str| s.person.get(name).copied().unwrap_or(0);
     for name in person::PERSON_REACH {
         let mark = if count(name) == 0 {
@@ -1361,6 +1378,7 @@ impl Case {
             self.reach.insert("... and its Replay");
         }
         let before = self.w.reqs[idx].ans.clone();
+        self.p3_undecided_is_never_refused(idx, &ans).await;
         if self.reads_admits_replay(idx, &ans).await {
             return;
         }
@@ -1519,6 +1537,9 @@ impl Case {
                     Some("held_lastchk_unreachable") => {
                         self.reach.insert("interrupt: held_lastchk_unreachable");
                     }
+                    Some("answer_behind") => {
+                        self.reach.insert(ANSWER_BEHIND);
+                    }
                     _ => {}
                 },
                 "OFFLINE_DRAIN_INTERRUPT_ENDED" => {
@@ -1552,8 +1573,7 @@ impl Case {
         self.p2_server_holds_what_was_issued().await;
         self.reads_state().await;
         self.p10_codes(&rows, &calls).await;
-        let mut admitted = self.codes_rows_admitted(&rows, &calls).await;
-        admitted.extend(self.rows_of_unexplained_tips(&rows).await);
+        let admitted = self.codes_rows_admitted(&rows, &calls).await;
         self.p6_no_critical_row(&rows, gaps_before, &gaps_after, &admitted);
         if let Some((last, ..)) = rows.last() {
             self.audit_mark = *last;
@@ -1645,6 +1665,40 @@ impl Case {
                 }
                 last = doc.lnd;
             }
+        }
+    }
+
+    /// P3 on a replay whose document waits for a person (manual reconciliation nobody ruled on,
+    /// `fiscal_documents::is_undecided`): it is never answered refused — `202
+    /// AWAITS_OPERATOR_RULING`, or the accepted answer of a receipt issued offline. No finding
+    /// admits it, whatever sent the document there.
+    async fn p3_undecided_is_never_refused(&self, idx: usize, ans: &Ans) {
+        let req = &self.w.reqs[idx];
+        let Ans::Refused(code) = ans else {
+            return;
+        };
+        let undecided: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM fiscal_documents fd \
+             JOIN ingress_inbox i ON i.request_id = fd.request_id \
+             WHERE fd.fiscal_number = ?1 AND fd.state = 'REQUIRES_MANUAL_RECONCILIATION' \
+               AND fd.chain_superseded_at IS NULL \
+               AND (i.idempotency_key = ?2 OR i.idempotency_key IN ( \
+                    SELECT 'offline-reissue-' || lower(hex(i2.request_id)) FROM ingress_inbox i2 \
+                    WHERE i2.idempotency_key = ?2))",
+        )
+        .bind(&self.lane.registers[req.reg].fn_id)
+        .bind(&req.idem)
+        .fetch_one(self.lane.db())
+        .await
+        .unwrap();
+        if undecided > 0 {
+            self.fail(
+                "P3 (an answer is the truth)",
+                format!(
+                    "the replay of {} is refused ({code}) over a document nobody ruled on",
+                    req.idem
+                ),
+            );
         }
     }
 
@@ -1776,10 +1830,7 @@ impl Case {
         before: &Gaps,
         asked_with: LinkState,
     ) {
-        if matches!(ans, Ans::Done { .. })
-            || self.person.misled.contains(&reg)
-            || self.tip_unexplained(reg)
-        {
+        if matches!(ans, Ans::Done { .. }) || self.person.misled.contains(&reg) {
             return;
         }
         let now = self.gaps(reg).await;
@@ -1835,10 +1886,6 @@ impl Case {
         if refused_code.is_some() && self.shift_cancelled_by_a_ruling(reg).await.is_some() {
             return;
         }
-        if refused_code.is_some() && self.closed_without_a_z(reg).await.is_some() {
-            self.findings.insert("PERSON-5");
-            return;
-        }
         let r = &self.w.regs[reg];
         let demanded = (self.w.rounds_since_change >= K || !r.in_delivery_at_change)
             && r.rounds_since_press.is_none_or(|n| n >= K);
@@ -1888,12 +1935,9 @@ impl Case {
         let mut rounds = 0;
         loop {
             self.one_sale_behind_a_codes_request(rounds).await;
-            self.every_button_refused(rounds).await;
             let mut not_working = self.ask_refused_z_again().await;
             for reg in 0..self.lane.registers.len() {
-                if self.person.misled.contains(&reg)
-                    || (self.tip_unexplained(reg) && !self.freed_by_a_reseed(reg).await)
-                {
+                if self.person.misled.contains(&reg) {
                     continue;
                 }
                 if let Err(why) = self.working(reg).await {
@@ -2082,10 +2126,7 @@ impl Case {
     async fn p2_final(&mut self) {
         let mut unconfirmed: Vec<String> = Vec::new();
         for (reg, r) in self.lane.registers.iter().enumerate() {
-            if self.masked_regs.contains(&reg)
-                || self.person.misled.contains(&reg)
-                || self.tip_unexplained(reg)
-            {
+            if self.masked_regs.contains(&reg) || self.person.misled.contains(&reg) {
                 continue;
             }
             let issues = self.lane.link.peer(&r.fn_id).wire_issues();

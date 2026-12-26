@@ -38,7 +38,7 @@
 use sqlx::SqlitePool;
 use tokio::sync::OwnedMutexGuard;
 
-use crate::db::models::enums::{NodeMode, Protocol, Severity, ShiftState};
+use crate::db::models::enums::{DocState, NodeMode, Protocol, Severity, ShiftState};
 use crate::db::repositories::audit_log;
 use crate::db::repositories::ingress_inbox::NewInboxEntry;
 use crate::db::repositories::node_state;
@@ -389,6 +389,11 @@ pub async fn run_auto_z_if_over_limit(
     )
     .await
     {
+        // The standing request's Z waits for a person's ruling: it is not issued by this tick, and
+        // no other attempt is made over it.
+        Ok(outcome) if outcome.document_state == DocState::RequiresManualReconciliation => {
+            Ok(escalated(codes::AWAITS_OPERATOR_RULING))
+        }
         Ok(outcome) => {
             tracing::info!(
                 fiscal_number,
@@ -469,6 +474,9 @@ fn fiscal_error_code(e: &FiscalError) -> String {
         FiscalError::OfflineCodesTooFewForShift { .. } => {
             "OFFLINE_CODES_TOO_FEW_FOR_SHIFT".to_string()
         }
+        FiscalError::OfflineCodesTooFewToClose { .. } => {
+            "OFFLINE_CODES_TOO_FEW_TO_CLOSE".to_string()
+        }
         FiscalError::SignFailure { .. } => "SIGN_FAILED".to_string(),
         FiscalError::ZSurfaceNotReady { .. } => "Z_SURFACE_NOT_READY".to_string(),
         FiscalError::NotImplemented { .. } => "NOT_IMPLEMENTED".to_string(),
@@ -514,6 +522,14 @@ mod tests {
                     codes_needed: 3,
                 },
                 "OFFLINE_CODES_TOO_FEW_FOR_SHIFT",
+            ),
+            (
+                FiscalError::OfflineCodesTooFewToClose {
+                    request_id,
+                    free_codes: 1,
+                    codes_needed: 2,
+                },
+                "OFFLINE_CODES_TOO_FEW_TO_CLOSE",
             ),
             (
                 FiscalError::ZSurfaceNotReady { request_id },

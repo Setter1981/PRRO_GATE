@@ -1060,11 +1060,11 @@ async fn b8_a_restart_in_the_interrupted_state_restores_the_stop_then_the_resolv
 /// the codes run out.
 #[tokio::test]
 async fn b9_the_offline_limits_still_bite_while_interrupted() {
-    // The codes: six — the BEGIN and three sales took four; one sale more, and the last code is
+    // The codes: seven — the BEGIN and three sales took four; one sale more, and the last two are
     // the close's reserve (T2): the next sale refused.
     let g = gateway(Seam::Closed).await;
     let pool = g.app.db();
-    held_second_sale(&g, 6, sale_lost_on_its_way).await;
+    held_second_sale(&g, 7, sale_lost_on_its_way).await;
     let opened_before: String =
         sqlx::query_scalar("SELECT opened_at FROM offline_sessions WHERE fiscal_number = ?")
             .bind(FN)
@@ -2041,11 +2041,11 @@ async fn the_back_off_grows_with_failed_drains_and_only_a_drain_resets_it() {
 
 /// R4. The held document is the session's BEGIN (its first send lost), the drain interrupted,
 /// exactly `free` offline codes left: the BEGIN's code is already spent, so the close's reserve
-/// is the Z's alone — 0 or 1 free code: the sale refused before anything is minted
-/// (`OFFLINE_CODE_RESERVE_HELD`, no document, no code taken); 2 or 3: the sale passes.
+/// is the Z's and a next session's BEGIN's — 0, 1 or 2 free codes: the sale refused before anything
+/// is minted (`OFFLINE_CODE_RESERVE_HELD`, no document, no code taken); 3 or 4: the sale passes.
 #[tokio::test]
 async fn r4_the_close_reserve_over_a_held_begin() {
-    for free in 0..=3_i64 {
+    for free in 0..=4_i64 {
         let g = gateway(Seam::Closed).await;
         let pool = g.app.db();
         issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
@@ -2089,7 +2089,7 @@ async fn r4_the_close_reserve_over_a_held_begin() {
         let before = counts().await;
         assert_eq!(before.1, free, "fixture: {free} free codes");
         let answer = drive(&g, CASHIER_A, "SELL", "r4-sell", CASH_SALE).await;
-        if free < 2 {
+        if free < 3 {
             assert_eq!(
                 answer.code, "OFFLINE_CODE_RESERVE_HELD",
                 "{free}: {answer:?}"
