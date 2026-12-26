@@ -196,6 +196,7 @@ async fn when_the_tax_service_cannot_be_asked_the_ruling_waits() {
 async fn an_accepted_ruling_on_an_online_held_document_is_not_asked() {
     use operator_actions_common as oac;
     let stand = oac::stand(true).await;
+    oac::add_test_cashier(&stand);
     oac::seed_pending(&stand.pool).await;
     let service = oac::Service::start(&stand, true).await;
     let report = run_command(

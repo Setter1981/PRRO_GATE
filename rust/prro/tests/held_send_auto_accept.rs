@@ -1000,19 +1000,22 @@ async fn t3b_an_answer_that_says_nothing_counts_as_not_asked() {
         (Err(server(-12)), false),
         (Err(server(-15)), false),
         (Err(server(-16)), false),
-        // Our own defects, never made by the real `lastChk`: as before.
-        (Err(DpsError::Internal("wrapper".into())), false),
-        (Err(DpsError::QueryNotSupported("query")), false),
+        // Our own defects, never made by the real `lastChk`: nothing was asked, or the check's
+        // content was thrown away (the one definition, `tax_answer`).
+        (Err(DpsError::Internal("wrapper".into())), true),
+        (Err(DpsError::QueryNotSupported("query")), true),
         (
             Err(DpsError::ServerFiscalIdMismatch {
                 expected_id: "A".into(),
                 actual_id: "B".into(),
             }),
-            false,
+            true,
         ),
+        // "No document" of a register whose earlier document it took: the answer is behind, and
+        // says nothing of the hold.
+        (Err(DpsError::NotFound), true),
+        (Ok(ack("", vec![])), true),
         // Readable answers.
-        (Err(DpsError::NotFound), false),
-        (Ok(ack("", vec![])), false),
         (
             Ok(ack("FOREIGN-1", attached_cms(b"<RQ>someone else's</RQ>"))),
             false,
