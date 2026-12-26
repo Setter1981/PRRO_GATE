@@ -109,7 +109,7 @@ impl DpsChannel for CodesCall {
     ) -> Result<OfflineCodesResponse, DpsError> {
         if matches!(self.fate, Fate::NeverLeft) {
             let (answer, _) = prro::transports::dps::grpc::scripted_connect_failure_observation();
-            return Err(answer.err().expect("no connection"));
+            return Err(answer.expect_err("no connection"));
         }
         let signed = envelope.check_sign.clone();
         let hash = hex_of(&content_hash(&signed));
