@@ -231,7 +231,10 @@ async fn a_key_that_did_not_load_is_one_problem_not_three() {
         BindingsRegistry::build_from_db(&pool_secure, &pool_main, dps(), &FirstCashiersKeyFails)
             .await
             .unwrap();
-    assert!(registry.is_empty(), "no other cashier takes the first's place");
+    assert!(
+        registry.is_empty(),
+        "no other cashier takes the first's place"
+    );
     journal::Journal::new(
         pool_main.clone(),
         journal::Thresholds::from_cfg(&prro::config::ProblemsCfg::default()),

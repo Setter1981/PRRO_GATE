@@ -1129,7 +1129,9 @@ mod tests {
                 .count()
         };
         assert_eq!(
-            counted("the key file carries no certificate and it could not be fetched from the CA: x"),
+            counted(
+                "the key file carries no certificate and it could not be fetched from the CA: x"
+            ),
             0
         );
         assert_eq!(counted("INSERT operators: x"), 1);
