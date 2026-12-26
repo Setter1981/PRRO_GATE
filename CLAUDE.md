@@ -231,9 +231,14 @@ row and is never "foreign" (`TAX_SERVICE_NAMES_RULED_OUT_DOCUMENT` / `…_UNDECI
 undecided one defers it (`TIP_GUARD_DEFERRED_UNDECIDED_DOCUMENT`). Every ruling of a person asks
 first: with no answer it is refused (`RULING_CHECK_UNAVAILABLE` / `ACCEPTED_CHECK_UNAVAILABLE`, exit
 75), "not accepted" over a document the tax service holds is refused
-(`NOT_ACCEPTED_BUT_TAX_SERVICE_HOLDS_IT`), `Accepted` that the answer does not confirm is refused
-(`ACCEPTED_NOT_CONFIRMED`), and "not accepted" over an answer that proves nothing (a refused
-question included) goes through with the Warning `NOT_ACCEPTED_RULING_UNPROVEN`. An id and a content
+(`NOT_ACCEPTED_BUT_TAX_SERVICE_HOLDS_IT` — also when the latest check is a later document of ours
+whose `previous_hash` chain reaches the held one), `Accepted` that the answer does not confirm is
+refused (`ACCEPTED_NOT_CONFIRMED`): it is confirmed only by a check that opens and whose content is
+the held document's own — never by the typed number alone, and a check that does not open says
+nothing (`ACCEPTED_CHECK_UNAVAILABLE`). "Not accepted" over an answer that proves nothing (a refused
+question included) goes through with the Warning `NOT_ACCEPTED_RULING_UNPROVEN`. Open: where the
+latest check is a later document of ours that chains through the held one, a person can rule
+neither way (a ledger behind the tax service — support; bd `PRRO_GATE-rwtj`). An id and a content
 that disagree are a Warning `TAX_ANSWER_ID_CONTENT_DISAGREE`. Adoption, the deregistration check and
 the doctor still ask by themselves; the source gate `one_reading_of_the_tax_answer` lists them with
 the reason, and the fuzzer's `every_caller_reads_the_same_kind…` drives the callers over the same
@@ -253,9 +258,13 @@ a new place that decides one of these calls the function, it does not restate th
 - A line's tax group is `tax_summary::register_tax_group`'s answer (the driver mapping applied) in
   every ingress check, the signer and the Z.
 - A payment form of a sale, a return and a cash advance: `payment_form_for`.
-- May a text go into a document: `cp1251::text_fault` — a character outside windows-1251 or a control
-  character is refused at the ingress `422 DOCUMENT_TEXT_INVALID` naming the field, before a document
-  or a number exists; the setters of such text refuse by the same rule.
+- What a text becomes in a document, or why it is refused: `cp1251::document_text(kind, text)`. In
+  free text (an item's name, a payment form's name, the slip's free-text fields, the header's lines)
+  a tab or a line break becomes one space and the receipt is issued; in an identifier (product code,
+  barcode, УКТ ЗЕД, the slip's codes, a return's check number) nothing is normalised. Any other
+  control character, and a character outside windows-1251, is refused at the ingress
+  `422 DOCUMENT_TEXT_INVALID` naming the field, before a document or a number exists; the setters of
+  such text use the same function.
 - What the cash program is told about a document: the one table `replay::told`.
 - A receipt is offered for a return if it is issued (`issued_sql!`, pinned to `is_issued`), not ruled
   out and not never owed.
@@ -282,7 +291,9 @@ the tax service's answer is behind our own proof — not a foreign check. The SE
 `SENT_PROBE_LAST_CHK_BEHIND` once per document per run, asked again on the next pass, counted
 toward no limit. The boot tip guard and `admin recheck-tip` read the same answer as
 `TipConsistency::AnswerBehind` (`TIP_GUARD_DEFERRED_ANSWER_BEHIND`): no block, and a standing block
-is neither lifted nor confirmed by it. A check that is not ours still escalates / blocks as before;
+is neither lifted nor confirmed by it. At the tip, "behind" is said only of a document the tax
+service took; a live document of ours that was never delivered diverges and blocks (a ledger
+restored from a copy made in the middle of an offline session). A check that is not ours still escalates / blocks as before;
 an EMPTY answer against a `SENT` document no longer escalates — it waits with the same sign.
 Fifteen minutes after the document's first such row (`ANSWER_BEHIND_SHOWN_AFTER_SECS`, by SQLite's
 clock; the one read is `fiscal_documents::waiting_answer_behind`) a person is shown it, in every
