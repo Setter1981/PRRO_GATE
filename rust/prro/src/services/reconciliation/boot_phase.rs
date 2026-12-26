@@ -3464,7 +3464,8 @@ async fn defer_probe(
 /// (`tax_answer`), then dispatches on the reading:
 ///
 /// - **the document** (`This`): `advance_sent_to_kvt1_from_probe` → state Sent → Kvt1
-///   + KVT1_RAW persisted from ack.data_sign + trace completion;
+///   + KVT1_RAW persisted from ack.data_sign + trace completion; without the check itself: stays
+///   SENT, a Warning row;
 /// - **a newer element of our own chain** (`held_by_newer_chain_check`, asked of every
 ///   other returned check): the tax service provably holds this document → ACK;
 /// - **a NEWER document of ours** otherwise: superseded, stays SENT;
@@ -3655,6 +3656,32 @@ pub(crate) async fn dispatch_sent_via_probe(
                 Err(e) => emit_dispatch_error(pool, doc_id, "c-sent-match", &e, histogram).await?,
             }
         }
+        // It is this document, and the check itself did not reach us, so there is no receipt to
+        // keep: nothing speaks against the document. (No wire answer has this shape today.)
+        (Reading::This, None) => {
+            match complete_probe_trace_no_state_change(
+                pool,
+                doc_id,
+                attempt_no,
+                &wire_started,
+                &wire_finished,
+                transport_trace::OutcomeKind::RetryableServer,
+                Some(Severity::Warning),
+                "LAST_CHK_WITHOUT_THE_CHECK",
+                &format!(
+                    "last_chk named this document (id={actual_id}) without the check itself; \
+                     held in SENT, asked again on the next pass"
+                ),
+            )
+            .await
+            {
+                Ok(_) => histogram.sent_probe_failure_deferred += 1,
+                Err(e) => {
+                    emit_dispatch_error(pool, doc_id, "c-sent-match-no-check", &e, histogram)
+                        .await?
+                }
+            }
+        }
         // M1-02 (2026-06-11) + M2-N4 (2026-06-13): a SENT doc was provably DPS-acked; a NEWER
         // document of OURS at the tax service supersedes it, no loss.
         (Reading::OwnLater { lnd, .. }, _) => {
@@ -3744,11 +3771,10 @@ pub(crate) async fn dispatch_sent_via_probe(
             }
         }
         // A check that is nothing of ours is no supersession (M2-N4): genuine structural drift.
-        // (`This` always has its check; a reading without an answer was handled above.)
+        // (A reading without an answer was handled above.)
         (
             Reading::Foreign
             | Reading::OwnNeverOwed { .. }
-            | Reading::This
             | Reading::NoAnswer
             | Reading::SaysNothing(_)
             | Reading::Refused { .. },
