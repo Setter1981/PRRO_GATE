@@ -1634,6 +1634,7 @@ pub(super) async fn pin_post(
                 .remove_subject(UiRole::Admin, ADMIN_SUBJECT);
             login_page(
                 &security::random_token(),
+                None,
                 Some(&locked_message(until)),
                 StatusCode::TOO_MANY_REQUESTS,
             )
