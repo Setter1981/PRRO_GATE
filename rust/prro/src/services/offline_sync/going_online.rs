@@ -12,7 +12,7 @@
 //! | | a person | the probe |
 //! |---|---|---|
 //! | takes `GOING_OFFLINE` | yes | no |
-//! | the hold of an ordered offline | removes it | does not move while one stands |
+//! | the hold of an ordered offline | removes it, here | does not come here while one stands ([`offline_hold::AskAgain`], under the same lease) |
 
 use crate::db::models::enums::{NodeMode, Severity};
 use crate::db::repositories::{audit_log, delivery_reservation, node_state};
@@ -38,8 +38,6 @@ pub(crate) enum GoingOnline {
     /// An unresolved delivery reservation rests (bd `PRRO_GATE-e69` step 3, the S7-2 fence): only
     /// that hold's completion takes the register to `GOING_ONLINE`.
     DeliveryHeld,
-    /// The register is held offline for the term of a command ([`offline_hold`]). The probe only.
-    HeldOffline,
     /// Its mode is not one this entrance moves (or it has no `node_state` row).
     NotOffline,
 }
@@ -52,11 +50,6 @@ pub(crate) async fn go_online_tx(
 ) -> anyhow::Result<GoingOnline> {
     if delivery_reservation::fn_fence_active_tx(tx, fiscal_number).await? {
         return Ok(GoingOnline::DeliveryHeld);
-    }
-    if matches!(entrance, Entrance::Probe { .. })
-        && offline_hold::written_tx(tx, fiscal_number).await?
-    {
-        return Ok(GoingOnline::HeldOffline);
     }
     let mode: Option<String> =
         sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")

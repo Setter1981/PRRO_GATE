@@ -2121,3 +2121,35 @@ async fn two_never_left_sales_in_a_row_are_two_reissues_under_their_own_ids() {
     assert_eq!(answered[1], hex(second.document_id.as_bytes()));
     assert_ne!(answered[0], answered[1]);
 }
+
+/// The issued re-issue behind a failed answer has gone further than its offline commit: the drain
+/// (it does not take the register's write lease) has sent it, or it waits for a person's ruling. It
+/// is issued all the same: the original request is answered by it — never refused, or the sale is
+/// rung a second time. CONSTRUCTED as `an_issued_reissue_behind_a_failed_answer_is_the_answer_never_a_refusal`.
+#[tokio::test]
+async fn an_issued_reissue_past_its_offline_commit_is_the_answer_too() {
+    for (state, now) in [
+        ("SENT", DocState::Sent),
+        (
+            "REQUIRES_MANUAL_RECONCILIATION",
+            DocState::RequiresManualReconciliation,
+        ),
+    ] {
+        let (relay, _accepted) = accept_and_close_relay().await;
+        let rig = link_rig(&format!("https://{relay}"), &[], true).await;
+        let pool = rig.app.db();
+        seed_codes(pool, 5).await;
+        rig.link.cut.store(true, Ordering::SeqCst);
+        let sale = inbox_row(pool, sell("idem-nl-10")).await;
+        let derived = fiscal_documents::reissue_request_id(&sale.request_id);
+        let planted = plant_sale_doc(pool, &derived, state).await;
+
+        let outcome = rig.wp.fiscalize(&sale).await.unwrap_or_else(|e| {
+            panic!("{state}: the re-issue is issued, its request was refused: {e:?}")
+        });
+        assert_eq!(outcome.document_state, now);
+        assert_eq!(hex(outcome.document_id.as_bytes()), planted, "{state}");
+        assert_eq!(inbox_state(pool, &sale.request_id).await, "DONE", "{state}");
+        assert_eq!(issued_for(pool, &sale.request_id).await, 1, "{state}");
+    }
+}

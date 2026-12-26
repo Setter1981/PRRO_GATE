@@ -1378,3 +1378,19 @@ async fn the_command_lines_refusal_says_why_in_words() {
         );
     }
 }
+
+/// The tax service names a NEWER document of ours that is not our latest one: it proves nothing
+/// about this one, which rests `SENT`. The person is told so — not that the tax service gave no
+/// answer.
+#[tokio::test]
+async fn a_newer_document_that_is_not_our_latest_is_told_as_such() {
+    let g = an_unconfirmed("SELL", Says::Empty).await;
+    let pool = g.app.db();
+    issue_online(&g, CASHIER_A, "SELL", "newer", CASH_SALE).await;
+    issue_online(&g, CASHIER_A, "SELL", "newest", CASH_SALE).await;
+    let newer = server_number(pool, "newer").await.expect("its number");
+    g.tax.show_as_latest(&newer);
+    let said = recheck(&g).await;
+    assert_eq!(doc_state(pool, "probed").await, "SENT");
+    assert_said(&said, 0, "NOT_YET", "reason=SUPERSEDED ");
+}

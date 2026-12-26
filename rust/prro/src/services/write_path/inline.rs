@@ -2938,15 +2938,7 @@ async fn close_reserve(
             else {
                 return Ok::<Option<(i64, Option<DocState>)>, anyhow::Error>(None);
             };
-            // free_codes — identical predicate to `acquire_code_tx`'s WHERE and to
-            // the BEGIN seam's own count (kept in lockstep on purpose).
-            let free: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM offline_codes \
-                 WHERE fiscal_number = ? AND consumed_at IS NULL AND dps_code IS NOT NULL",
-            )
-            .bind(&fn_owned)
-            .fetch_one(&mut **tx)
-            .await?;
+            let free = offline_sessions::usable_codes(&mut **tx, &fn_owned).await?;
             let begin_state = session_begin_state_tx(tx, &fn_owned, session_id).await?;
             Ok(Some((free, begin_state)))
         })
@@ -3246,15 +3238,7 @@ async fn ensure_offline_session_begin(
                 return Ok::<BeginProbe, anyhow::Error>(None);
             };
             let st = session_begin_state_tx(tx, &fn_owned, session_id).await?;
-            // A DPS-issued code is available iff a row has `consumed_at IS NULL AND
-            // dps_code IS NOT NULL` (mirrors `acquire_code_tx`'s WHERE).
-            let free_codes: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM offline_codes \
-                 WHERE fiscal_number = ? AND consumed_at IS NULL AND dps_code IS NOT NULL",
-            )
-            .bind(&fn_owned)
-            .fetch_one(&mut **tx)
-            .await?;
+            let free_codes = offline_sessions::usable_codes(&mut **tx, &fn_owned).await?;
             let fenced =
                 crate::services::offline_sync::drain_interrupt::offline_issuance_fenced_tx(
                     tx, &fn_owned,

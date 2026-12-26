@@ -1672,9 +1672,10 @@ pub(crate) async fn go_offline_as(
 /// the one their monthly-limit refusal reads), and the register HELD offline for `hold_s`
 /// seconds (`offline_sync::offline_hold`; `0` — not held).
 ///
-/// A register that is offline and held already gets the new term in place of the old one — a
-/// person's in place of anybody's, the collector's in place of its own only
-/// ([`AdminError::HeldByAPerson`]).
+/// `standing` — the hold that stands on the register, as the caller has it from the one answer
+/// (`ActionRunner::standing_hold`; under the same lease). A register that is offline and held gets
+/// the new term in place of the old one — a person's in place of anybody's, the collector's in
+/// place of its own only ([`AdminError::HeldByAPerson`]).
 pub async fn go_offline_by(
     pool: &SqlitePool,
     fiscal_number: &str,
@@ -1682,6 +1683,7 @@ pub async fn go_offline_by(
     actor: Option<&str>,
     clock: &dyn crate::services::time_budget::Clock,
     hold_s: u32,
+    standing: Option<crate::services::offline_sync::offline_hold::Hold>,
 ) -> Result<GoOfflineOutcome, AdminError> {
     use crate::services::offline_sync::offline_hold;
     crate::services::offline_sync::offline_surface::ensure_full_offline_surface_ready()
@@ -1689,10 +1691,6 @@ pub async fn go_offline_by(
     let by = actor.unwrap_or(offline_hold::BY_CLI);
     if hold_s > 0 && !reason.trim().is_empty() && read_mode(pool, fiscal_number).await? == "OFFLINE"
     {
-        let now = clock.now_utc();
-        let standing = offline_hold::shown(pool, fiscal_number, now)
-            .await
-            .map_err(|e| AdminError::Infrastructure(format!("read the offline hold: {e}")))?;
         if let Some(was) = standing {
             if by == offline_hold::BY_COLLECTOR && was.by_a_person() {
                 return Err(AdminError::HeldByAPerson {
@@ -1701,7 +1699,7 @@ pub async fn go_offline_by(
                     until: was.until,
                 });
             }
-            let hold = offline_hold::Hold::new(&was.session, by, hold_s, now);
+            let hold = offline_hold::Hold::new(&was.session, by, hold_s, clock.now_utc());
             offline_hold::replace(pool, fiscal_number, &was, hold.clone(), reason)
                 .await
                 .map_err(|e| {
@@ -1732,7 +1730,7 @@ pub async fn go_offline_by(
 /// admin page) needs an offline code: the new session's first document, its BEGIN, takes one,
 /// and with none the register would be OFFLINE and unable to issue anything. Refused with
 /// [`AdminError::NoOfflineCodes`] by the count the automatic entry asks
-/// (`auto_entry::unused_offline_codes`). Reads only, before anything is written, under the
+/// (`offline_sessions::usable_codes`). Reads only, before anything is written, under the
 /// caller's register lease. [`go_offline_by`]'s own refusals keep their place: a missing reason
 /// and a register that is unknown or not `ONLINE` pass here and are refused there. The library
 /// door [`go_offline`] does not ask.
@@ -1746,7 +1744,7 @@ pub(crate) async fn refuse_go_offline_without_codes(
     {
         return Ok(());
     }
-    let free = crate::services::offline_sync::auto_entry::unused_offline_codes(pool, fiscal_number)
+    let free = crate::db::repositories::offline_sessions::usable_codes(pool, fiscal_number)
         .await
         .map_err(|e| AdminError::Infrastructure(format!("read offline codes: {e}")))?;
     if free == 0 {
@@ -2060,14 +2058,11 @@ async fn go_online_inner(
         GoingOnline::DeliveryHeld => Err(AdminError::DeliveryHeld {
             fiscal_number: fiscal_number.to_string(),
         }),
-        // `HeldOffline` is the probe's alone: a person's command removes the hold.
-        GoingOnline::NotOffline | GoingOnline::HeldOffline => {
-            Err(AdminError::Infrastructure(format!(
-                "go_online envelope: admin: race detected during go_online for \
-                 fn={fiscal_number} — mode CAS rows_affected=0 (concurrent state change; re-run \
-                 command)"
-            )))
-        }
+        GoingOnline::NotOffline => Err(AdminError::Infrastructure(format!(
+            "go_online envelope: admin: race detected during go_online for \
+             fn={fiscal_number} — mode CAS rows_affected=0 (concurrent state change; re-run \
+             command)"
+        ))),
     }
 }
 

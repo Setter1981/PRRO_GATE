@@ -921,14 +921,7 @@ pub async fn run_with(
                     )
                     .await;
                 }
-                let unconsumed: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM offline_codes \
-                     WHERE fiscal_number = ? AND consumed_at IS NULL",
-                )
-                .bind(&fn_id)
-                .fetch_one(&mut **tx)
-                .await?;
-                if unconsumed == 0 {
+                if offline_sessions::usable_codes(&mut **tx, &fn_id).await? == 0 {
                     return reject(
                         tx,
                         try_again_key,

@@ -87,6 +87,7 @@ use crate::db::models::enums::{DocState, NodeMode, Severity};
 use crate::db::models::ids::OfflineSessionId;
 use crate::db::repositories::{audit_log, node_state, offline_sessions};
 use crate::db::tx::with_immediate;
+use crate::services::time_budget::SystemClock;
 use crate::services::write_path::inline::session_begin_state_tx;
 use crate::services::write_path::types::hex_encode_lower as hex_lower;
 use crate::transports::dps::channel::DpsChannel;
@@ -95,6 +96,7 @@ use crate::transports::dps::error::{AuthorizationKind, DpsError};
 use crate::App;
 
 use super::going_online::{go_online_tx, Entrance, GoingOnline};
+use super::offline_hold::AskAgain;
 
 /// The tax service took the document: its send was answered (`Sending → Sent`) and nothing since
 /// said otherwise. The states of the "submitted" cohort of
@@ -321,13 +323,15 @@ pub enum FailureReason {
 ///      delivery held or a hold written meanwhile → skipped, no row.
 ///
 /// The hold of a command's term is judged BEFORE the question by its caller,
-/// [`super::offline_hold::probe_unless_held`] — what the supervisor's loop runs.
+/// [`super::offline_hold::probe_unless_held`] — what the supervisor's loop runs — and again
+/// by `hold`, under the lease, just before the move's transaction.
 pub(crate) async fn look(
     pool: &SqlitePool,
     dps: &dyn DpsChannel,
     fiscal_number: &str,
     fn_sign: &CheckSignBlob,
     lease: Lease<'_>,
+    hold: Option<AskAgain<'_>>,
 ) -> anyhow::Result<TickOutcome> {
     // ─── Step 1: read mode (pool-bound, BEFORE wire call) ───────
     let ns_pre = match node_state::get(pool, fiscal_number).await? {
@@ -469,6 +473,15 @@ pub(crate) async fn look(
     let fn_owned = fiscal_number.to_string();
     let moved = {
         let _lease = lease.hold(fiscal_number).await;
+        if let Some(hold) = hold {
+            if hold.standing(pool, fiscal_number).await? {
+                // As before the question: passed by, no row.
+                return Ok(TickOutcome::Skipped {
+                    fiscal_number: fiscal_number.to_string(),
+                    reason: SkipReason::HeldOffline,
+                });
+            }
+        }
         with_immediate(pool, move |tx| {
             Box::pin(async move {
                 let entrance = Entrance::Probe {
@@ -479,22 +492,20 @@ pub(crate) async fn look(
         })
         .await?
     };
-    let skipped = match moved {
+    match moved {
         GoingOnline::Moved => {
             return Ok(TickOutcome::Success {
                 fiscal_number: fiscal_number.to_string(),
             });
         }
         // What the look before the question passes by without a row, found only now.
-        GoingOnline::DeliveryHeld => Some(SkipReason::DeliveryHeld),
-        GoingOnline::HeldOffline => Some(SkipReason::HeldOffline),
-        GoingOnline::NotOffline => None,
-    };
-    if let Some(reason) = skipped {
-        return Ok(TickOutcome::Skipped {
-            fiscal_number: fiscal_number.to_string(),
-            reason,
-        });
+        GoingOnline::DeliveryHeld => {
+            return Ok(TickOutcome::Skipped {
+                fiscal_number: fiscal_number.to_string(),
+                reason: SkipReason::DeliveryHeld,
+            });
+        }
+        GoingOnline::NotOffline => {}
     }
     // CAS miss — mode flipped under us between step-1 read
     // and step-5 write.  Concurrent W4-W6 offline session
@@ -537,7 +548,7 @@ pub async fn run_tick_for_fn(
     fiscal_number: &str,
     fn_sign: &CheckSignBlob,
 ) -> anyhow::Result<TickOutcome> {
-    look(pool, dps, fiscal_number, fn_sign, Lease::Held).await
+    look(pool, dps, fiscal_number, fn_sign, Lease::Held, None).await
 }
 
 /// Spawn the single-task probe loop for a fixed set of FNs.
@@ -601,12 +612,19 @@ pub(crate) fn spawn_loop(
                 }
                 _ = tick_iv.tick() => {
                     for spec in &fns {
+                        let hold = app.as_ref().map(|app| AskAgain {
+                            deadlines: app.offline_holds(),
+                            clock: &SystemClock,
+                            mono: std::time::Instant::now(),
+                            toggles: app.config().offline.enforcement_toggles(),
+                        });
                         match look(
                             &pool,
                             dps.as_ref(),
                             &spec.fiscal_number,
                             &spec.fn_sign,
                             app.as_ref().map_or(Lease::Held, Lease::Take),
+                            hold,
                         )
                         .await
                         {

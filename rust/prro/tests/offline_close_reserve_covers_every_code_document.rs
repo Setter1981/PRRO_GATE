@@ -785,7 +785,7 @@ async fn a_repeated_shift_open_over_an_open_shift_issues_no_begin_and_spends_no_
 /// Code rows without a tax-service code (`prro admin seed-codes`) close no shift: the Z and the shift
 /// close are refused by name before anything is minted, the shift stays open. The session has no
 /// BEGIN here, and it is the BEGIN's own count that refuses (`inline::ensure_offline_session_begin`),
-/// before `stage_acquire`'s gate, which counts every unused row, is asked.
+/// before `stage_acquire`'s gate, which counts the same codes, is asked.
 #[tokio::test]
 async fn codes_the_tax_service_did_not_issue_do_not_close_a_shift() {
     for op in ["Z_REPORT", "SHIFT_CLOSE"] {
@@ -804,7 +804,6 @@ async fn codes_the_tax_service_did_not_issue_do_not_close_a_shift() {
 /// before the Z. CONSTRUCTED: the close reserve keeps two usable codes behind every document of an
 /// open shift, so the two left are taken away by hand here; no path of the product known to do it.
 #[tokio::test]
-#[ignore = "dupmap B3: stage_acquire's gate counts code rows without a dps_code; the Z is minted, finds no code and is ABORTED, the register left CLOSING_LOCAL_PENDING_DRAIN"]
 async fn the_gate_of_an_offline_z_counts_only_the_codes_the_tax_service_issued() {
     let (app, wp) = boot_offline_opened_shift().await;
     seed_codes(app.db(), 4).await;
