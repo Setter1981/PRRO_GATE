@@ -7,9 +7,17 @@
 //! * One `gateway_meta` row per register ([`key`]), written in the go-offline's own transaction
 //!   and bound to THAT offline session: a row of a session that is over holds nothing and is
 //!   removed at the first look.
+//! * ONE answer to "does a hold stand": [`judge`]'s. The return probe ([`standing`]), the
+//!   collector's "return online" ([`end_for_collector`]), a new term in place of the old one
+//!   (`admin::go_offline_by`), the admin page and the report ([`shown`]) all have it from there.
+//!   [`Hold::until`] is only a text to show beside a hold that stands.
 //! * The term: the row keeps its wall-clock end and its length. A running service counts by the
-//!   monotonic clock ([`Deadlines`]); a start takes the remainder of the wall-clock end, never
-//!   more than the term — a clock set back does not prolong it.
+//!   monotonic clock ([`Deadlines`], one per App), from the command itself: setting the computer's
+//!   clock changes nothing. The wall clock is read ONCE, at the first look of a run at a row it
+//!   did not write — nothing else tells how long the service stood: what is left of the
+//!   wall-clock end, never more than the term. So a clock set FORWARD past the end while the
+//!   service stood ends the hold at the start, and one set BACK gives it at most the whole term
+//!   again.
 //! * Protective: a hold never outlives offline selling. When the write path itself would refuse the
 //!   next sale for an offline limit — the session's 36 h or the month's 168 h
 //!   ([`Budgets::admission_refusal`], as enforced), or too few codes left for the sale and the
@@ -19,7 +27,7 @@
 //!   moves the register as it always did), or the end of its session. Audited: [`REMOVED`].
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
@@ -140,20 +148,20 @@ async fn session_open(pool: &SqlitePool, fiscal_number: &str, hold: &Hold) -> sq
     .await
 }
 
-/// The register's hold, for a page, a report or another command: of its open session and with
-/// time left by the wall clock. Changes nothing.
+/// The hold that stands on the register now ([`judge`]) — for a page, a report or another command.
+/// Changes nothing.
 pub async fn shown(
     pool: &SqlitePool,
+    deadlines: &Deadlines,
+    clock: &dyn Clock,
+    toggles: EnforcementToggles,
     fiscal_number: &str,
-    now: DateTime<Utc>,
-) -> sqlx::Result<Option<Hold>> {
-    let Some((_, Some(hold))) = stored(pool, fiscal_number).await? else {
-        return Ok(None);
-    };
-    if hold.left(now).is_zero() || !session_open(pool, fiscal_number, &hold).await? {
-        return Ok(None);
+) -> anyhow::Result<Option<Hold>> {
+    let mono = clock.monotonic();
+    match judge(pool, deadlines, clock, mono, toggles, fiscal_number).await? {
+        Judged::Stands(hold) => Ok(Some(hold)),
+        Judged::None | Judged::Over { .. } => Ok(None),
     }
-    Ok(Some(hold))
 }
 
 /// Write `hold` inside the caller's transaction.
@@ -286,13 +294,17 @@ pub(crate) async fn remove(
 /// a person at this PC is not the collector's to end: it is returned, and stays.
 pub(crate) async fn end_for_collector(
     pool: &SqlitePool,
+    deadlines: &Deadlines,
+    clock: &dyn Clock,
+    toggles: EnforcementToggles,
     fiscal_number: &str,
-    now: DateTime<Utc>,
 ) -> anyhow::Result<Option<Hold>> {
-    if let Some(hold) = shown(pool, fiscal_number, now).await? {
-        if hold.by_a_person() {
-            return Ok(Some(hold));
-        }
+    let mono = clock.monotonic();
+    let Some(hold) = settled(pool, deadlines, clock, mono, toggles, fiscal_number).await? else {
+        return Ok(None);
+    };
+    if hold.by_a_person() {
+        return Ok(Some(hold));
     }
     remove(
         pool,
@@ -306,11 +318,18 @@ pub(crate) async fn end_for_collector(
 }
 
 /// When each hold ends by the monotonic clock of this run of the service: by register, the row's
-/// text it was taken from and the moment. Empty at a start.
-#[derive(Debug, Default)]
-pub struct Deadlines(Mutex<HashMap<String, (String, Instant)>>);
+/// text it was taken from and the moment. Empty at a start. One per App (`App::offline_holds`;
+/// a clone is the same one): everybody who asks counts from the same first look.
+#[derive(Debug, Default, Clone)]
+pub struct Deadlines(Arc<Mutex<HashMap<String, (String, Instant)>>>);
 
 impl Deadlines {
+    /// As at a start of the service: nothing counted yet.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn forget_for_testing(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
     /// The end of the hold stored as `text`: as first seen by this run — then what was left by
     /// the wall clock.
     fn of(
@@ -355,18 +374,28 @@ async fn selling_stops(
     Ok(short.then_some(why::TOO_FEW_CODES))
 }
 
-/// Does a hold stand on the register now? One that has ended — by its session, its term, or an
-/// offline limit — is removed here, and audited.
-pub async fn standing(
+/// What [`judge`] finds.
+enum Judged {
+    /// No row.
+    None,
+    /// A row — its exact text — that holds nothing any more, and why.
+    Over { text: String, why: &'static str },
+    Stands(Hold),
+}
+
+/// Does a hold stand on the register now? The ONE answer (the module docs): not of a session that
+/// is over, not past its term — by the monotonic clock, [`Deadlines`] — and not where offline
+/// selling stops. Changes nothing in the database.
+async fn judge(
     pool: &SqlitePool,
     deadlines: &Deadlines,
     clock: &dyn Clock,
     mono: Instant,
     toggles: EnforcementToggles,
     fiscal_number: &str,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Judged> {
     let Some((text, hold)) = stored(pool, fiscal_number).await? else {
-        return Ok(false);
+        return Ok(Judged::None);
     };
     let over = match &hold {
         None => Some(why::SESSION_OVER),
@@ -376,8 +405,29 @@ pub async fn standing(
         }
         Some(_) => selling_stops(pool, clock, toggles, fiscal_number).await?,
     };
-    let Some(over) = over else {
-        return Ok(true);
+    Ok(match (hold, over) {
+        (Some(hold), None) => Judged::Stands(hold),
+        (_, over) => Judged::Over {
+            text,
+            why: over.unwrap_or(why::SESSION_OVER),
+        },
+    })
+}
+
+/// The hold that stands on the register now ([`judge`]). One that has ended is removed here, and
+/// audited.
+async fn settled(
+    pool: &SqlitePool,
+    deadlines: &Deadlines,
+    clock: &dyn Clock,
+    mono: Instant,
+    toggles: EnforcementToggles,
+    fiscal_number: &str,
+) -> anyhow::Result<Option<Hold>> {
+    let (text, over) = match judge(pool, deadlines, clock, mono, toggles, fiscal_number).await? {
+        Judged::None => return Ok(None),
+        Judged::Stands(hold) => return Ok(Some(hold)),
+        Judged::Over { text, why } => (text, why),
     };
     remove(pool, fiscal_number, Some(&text), over, None).await?;
     tracing::info!(
@@ -386,7 +436,23 @@ pub async fn standing(
         why = over,
         "the register is held offline no more: the return probe asks the tax service again"
     );
-    Ok(false)
+    Ok(None)
+}
+
+/// Does a hold stand on the register now ([`settled`])?
+pub async fn standing(
+    pool: &SqlitePool,
+    deadlines: &Deadlines,
+    clock: &dyn Clock,
+    mono: Instant,
+    toggles: EnforcementToggles,
+    fiscal_number: &str,
+) -> anyhow::Result<bool> {
+    Ok(
+        settled(pool, deadlines, clock, mono, toggles, fiscal_number)
+            .await?
+            .is_some(),
+    )
 }
 
 /// The return probe's look at one register ([`run_tick_for_fn`]), unless it is held offline: then

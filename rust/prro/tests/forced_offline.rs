@@ -7,8 +7,11 @@
 //! runner against a local stub collector. One hand-moved clock serves them all; the probe's
 //! monotonic clock is moved with it or apart from it. The ledger is scanned at the end of each.
 
+mod admin_ui_common;
 mod common;
+mod operator_actions_common;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -42,13 +45,14 @@ use prro::runtime::ingress::inline_binding::InlineWritePath;
 use prro::runtime::ingress::seam::{FiscalError, WritePathEntry};
 use prro::services::offline_sync::auto_entry::DpsReachability;
 use prro::services::offline_sync::backlog_drain;
+use prro::services::offline_sync::collector_wish;
 use prro::services::offline_sync::offline_hold::{self, Deadlines, Hold};
 use prro::services::offline_sync::return_online_probe::{SkipReason, TickOutcome};
 use prro::services::reconciliation::runtime::RuntimeView;
 use prro::services::time_budget::Clock;
 use prro::services::write_path::stage_sign::SigningContext;
 use prro::telemetry::runner::Runner;
-use prro::telemetry::{consent, queue, TelemetryHandle};
+use prro::telemetry::{build, consent, queue, TelemetryHandle};
 use prro::transports::dps::channel::DpsChannel;
 use prro::transports::dps::dto::{
     CheckAck, CheckEnvelope, CheckSignBlob, OfflineCodesResponse, RroInfo, StatusSnapshot,
@@ -93,11 +97,14 @@ impl OperatorKeyLoader for FixtureLoader {
     }
 }
 
-/// The clock of the wall, moved by hand.
-struct Wall(Mutex<DateTime<Utc>>);
+/// The clock of the wall, moved by hand; beside it the monotonic one ([`Rig::pass`]).
+struct Wall(Mutex<DateTime<Utc>>, Mutex<Instant>);
 impl Clock for Wall {
     fn now_utc(&self) -> DateTime<Utc> {
         *self.0.lock().unwrap()
+    }
+    fn monotonic(&self) -> Instant {
+        *self.1.lock().unwrap()
     }
 }
 
@@ -229,7 +236,8 @@ async fn rig_with(url: &str, extra: &str) -> Rig {
     .execute(app.db())
     .await
     .unwrap();
-    let wall = Arc::new(Wall(Mutex::new(t(START))));
+    let start = Instant::now();
+    let wall = Arc::new(Wall(Mutex::new(t(START)), Mutex::new(start)));
     let link = Arc::new(Link(AtomicBool::new(true)));
     let wp = InlineWritePath::new_with_clock(app.clone(), registry.clone(), wall.clone())
         .with_reachability(link.clone());
@@ -237,6 +245,7 @@ async fn rig_with(url: &str, extra: &str) -> Rig {
         ActionRunner::in_service(app.clone(), RegistryHandle::fixed(registry))
             .with_clock(wall.clone()),
     );
+    let holds = app.offline_holds().clone();
     let rig = Rig {
         _dir: dir,
         app,
@@ -244,9 +253,9 @@ async fn rig_with(url: &str, extra: &str) -> Rig {
         link,
         wall,
         mono: AtomicU64::new(0),
-        start: Instant::now(),
+        start,
         actions,
-        holds: Deadlines::default(),
+        holds,
         tax: Answers(AtomicUsize::new(0)),
         telemetry,
     };
@@ -278,12 +287,15 @@ impl Rig {
     fn pass(&self, secs: u32) {
         self.wall_moves(i64::from(secs));
         self.mono.fetch_add(u64::from(secs), Ordering::SeqCst);
+        *self.wall.1.lock().unwrap() += Duration::from_secs(u64::from(secs));
     }
 
     /// The service is started again: nothing in memory is left.
     fn restart(&mut self) {
-        self.holds = Deadlines::default();
+        self.holds.forget_for_testing();
         self.start = Instant::now() + Duration::from_secs(1_000_000);
+        let passed = Duration::from_secs(self.mono.load(Ordering::SeqCst));
+        *self.wall.1.lock().unwrap() = self.start + passed;
     }
 
     async fn codes(&self, n: usize) {
@@ -445,7 +457,8 @@ impl Rig {
 
     /// The hold in force.
     async fn hold(&self) -> Option<Hold> {
-        offline_hold::shown(self.db(), FN, self.now())
+        let toggles = self.app.config().offline.enforcement_toggles();
+        offline_hold::shown(self.db(), &self.holds, self.wall.as_ref(), toggles, FN)
             .await
             .unwrap()
     }
@@ -1058,6 +1071,106 @@ impl Reporting {
     }
 }
 
+/// What came of the collector's wish (`c::ForcedOffline` / `c::ReturnOnline`), given to the runner
+/// straight: its code.
+async fn wished(rig: &Rig, away: bool, wish: &str) -> String {
+    let (fiscal_number, wish) = (FN.to_string(), wish.to_string());
+    let mut advice = c::Advice::default();
+    if away {
+        advice.forced_offline.push(c::ForcedOffline {
+            fiscal_number,
+            for_s: H,
+            wish,
+        });
+    } else {
+        advice.return_online.push(c::ReturnOnline {
+            fiscal_number,
+            wish,
+        });
+    }
+    assert!(collector_wish::answer(&rig.actions, &advice, rig.now()).await);
+    let mut said = collector_wish::for_report(rig.db()).await.unwrap();
+    assert_eq!(said.len(), 1, "{said:?}");
+    said.remove(0).code
+}
+
+/// Everybody who asks whether a person's hold stands is answered as the return probe is — the
+/// admin page, the report, the collector's go-offline and its "return" — with the PC's clock left
+/// alone, set forward past the term and set a day back, before anybody has looked at the hold;
+/// while the term runs and once it is over.
+#[tokio::test]
+async fn everybody_is_told_of_a_hold_what_the_probe_is_told_whatever_the_pcs_clock() {
+    for moved in [0, 3 * i64::from(H), -24 * i64::from(H)] {
+        for ended in [false, true] {
+            let rig = rig().await;
+            rig.go_offline(Entry::AdminPage, 2 * H).await.unwrap();
+            if ended {
+                rig.pass(2 * H);
+            }
+            rig.wall_moves(moved);
+
+            let admin = prro::admin_ui::AdminUiState::with_clock(
+                rig.db().clone(),
+                rig.app.db_secure().clone(),
+                None,
+                admin_ui_common::BOUND.parse().unwrap(),
+                Arc::new(prro::services::time_budget::SystemClock),
+                10,
+            )
+            .with_actions(rig.actions.clone());
+            let router = prro::admin_ui::router(admin);
+            let (cookie, _) = operator_actions_common::sign_in(&router).await;
+            let page = admin_ui_common::get(
+                &format!("/kasa/{FN}/obsluhovuvannia"),
+                Some(cookie.as_str()),
+            );
+            let page = admin_ui_common::send(&router, page).await;
+            assert_eq!(page.status.as_u16(), 200, "{}", page.body);
+
+            let report = build::build_in_loop(
+                rig.db(),
+                build::Inputs {
+                    handle: &rig.telemetry,
+                    level: 1,
+                    now: rig.now(),
+                    refusals_before: &BTreeMap::new(),
+                    clock: None,
+                },
+                None,
+                None,
+                Some(rig.actions.as_ref()),
+            )
+            .await
+            .unwrap()
+            .report;
+            let away = wished(&rig, true, "w1").await;
+            let back = wished(&rig, false, "w2").await;
+
+            let answers = (
+                page.body.contains("Офлайн за командою до"),
+                report.offline_sessions[0].held_by.as_deref(),
+                away.as_str(),
+                back.as_str(),
+                rig.asks().await,
+            );
+            let expected = if ended {
+                (false, None, "MODE_OFFLINE", "DONE", true)
+            } else {
+                let refused = "HELD_BY_A_PERSON";
+                (true, Some("admin_ui"), refused, refused, false)
+            };
+            assert_eq!(
+                answers, expected,
+                "(page, report, collector's go-offline, its return, is the tax service asked); \
+                 clock moved by {moved} s, term over: {ended}"
+            );
+            let removed = if ended { because("TERM_ENDED") } else { vec![] };
+            assert_eq!(rig.removed().await, removed, "moved {moved}, over {ended}");
+            rig.ledger_is_clean().await;
+        }
+    }
+}
+
 fn said(wish: &str, code: &str) -> (String, String) {
     (wish.to_string(), code.to_string())
 }
@@ -1347,7 +1460,6 @@ async fn a_persons_term_replaces_the_collectors_and_stands() {
 /// The PC's clock is set forward past a person's term, of which nothing has passed: the hold
 /// stands for everybody as it does for the probe — it is shown, and the collector's "return" does
 /// not end it.
-#[ignore = "the collector's return ends a person's standing hold once the PC's clock is set past its term (dupmap2 T2)"]
 #[tokio::test]
 async fn a_clock_set_forward_does_not_give_a_persons_hold_to_the_collector() {
     let mut r = Reporting::new("").await;

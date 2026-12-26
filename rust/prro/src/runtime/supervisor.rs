@@ -1755,8 +1755,7 @@ pub async fn probe_tick_under_shutdown_for_testing(
     fn_ids: &[String],
     shutdown: &watch::Receiver<bool>,
 ) {
-    let holds = offline_hold::Deadlines::default();
-    probe_tick(app, registry, fn_ids, &holds, shutdown).await;
+    probe_tick(app, registry, fn_ids, app.offline_holds(), shutdown).await;
 }
 
 /// The supervisor's online-convergence pass ([`convergence_tick`], the real one) over `fn_ids`,
@@ -2562,8 +2561,6 @@ fn spawn_probe_loop(
         let codes = app.config().offline.auto_replenish();
         let mut codes_due = auto_replenish::Schedule::starting(std::time::Instant::now());
         let mut codes_memory = auto_replenish::Memory::default();
-        // When the holds of ordered offlines end, by this run's monotonic clock.
-        let holds = offline_hold::Deadlines::default();
         // F1 INVARIANT: this loop must return `Ok(())` ONLY (on watch-exit).
         // A `?`/`return Err(_)` added here would surface as a pre-flip
         // loop-death → CRITICAL audit + process restart.  Per-FN errors are
@@ -2581,7 +2578,7 @@ fn spawn_probe_loop(
                     // The registry in force at this tick, and its registers.
                     let registry = live.current();
                     let fn_ids = registered(&registry);
-                    probe_tick(&app, &registry, &fn_ids, &holds, &tick_shutdown).await;
+                    probe_tick(&app, &registry, &fn_ids, app.offline_holds(), &tick_shutdown).await;
                     // The cashiers' roles ride on this loop: read from the tax service
                     // on its first tick (not at boot — an unreachable service must not
                     // delay the start), then on `RefreshSchedule`'s terms.

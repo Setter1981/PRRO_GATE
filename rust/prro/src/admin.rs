@@ -1672,9 +1672,10 @@ pub(crate) async fn go_offline_as(
 /// the one their monthly-limit refusal reads), and the register HELD offline for `hold_s`
 /// seconds (`offline_sync::offline_hold`; `0` — not held).
 ///
-/// A register that is offline and held already gets the new term in place of the old one — a
-/// person's in place of anybody's, the collector's in place of its own only
-/// ([`AdminError::HeldByAPerson`]).
+/// `standing` — the hold that stands on the register, as the caller has it from the one answer
+/// (`ActionRunner::standing_hold`; under the same lease). A register that is offline and held gets
+/// the new term in place of the old one — a person's in place of anybody's, the collector's in
+/// place of its own only ([`AdminError::HeldByAPerson`]).
 pub async fn go_offline_by(
     pool: &SqlitePool,
     fiscal_number: &str,
@@ -1682,6 +1683,7 @@ pub async fn go_offline_by(
     actor: Option<&str>,
     clock: &dyn crate::services::time_budget::Clock,
     hold_s: u32,
+    standing: Option<crate::services::offline_sync::offline_hold::Hold>,
 ) -> Result<GoOfflineOutcome, AdminError> {
     use crate::services::offline_sync::offline_hold;
     crate::services::offline_sync::offline_surface::ensure_full_offline_surface_ready()
@@ -1689,10 +1691,6 @@ pub async fn go_offline_by(
     let by = actor.unwrap_or(offline_hold::BY_CLI);
     if hold_s > 0 && !reason.trim().is_empty() && read_mode(pool, fiscal_number).await? == "OFFLINE"
     {
-        let now = clock.now_utc();
-        let standing = offline_hold::shown(pool, fiscal_number, now)
-            .await
-            .map_err(|e| AdminError::Infrastructure(format!("read the offline hold: {e}")))?;
         if let Some(was) = standing {
             if by == offline_hold::BY_COLLECTOR && was.by_a_person() {
                 return Err(AdminError::HeldByAPerson {
@@ -1701,7 +1699,7 @@ pub async fn go_offline_by(
                     until: was.until,
                 });
             }
-            let hold = offline_hold::Hold::new(&was.session, by, hold_s, now);
+            let hold = offline_hold::Hold::new(&was.session, by, hold_s, clock.now_utc());
             offline_hold::replace(pool, fiscal_number, &was, hold.clone(), reason)
                 .await
                 .map_err(|e| {

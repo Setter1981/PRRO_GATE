@@ -49,6 +49,7 @@ use crate::admin::{
 use crate::db::models::ids::DocumentId;
 use crate::db::repositories::delivery_reservation::{OperatorResolution, ReservationId};
 use crate::runtime::bindings::{BindingsRegistry, RegistryHandle};
+use crate::services::offline_sync::offline_hold;
 use crate::transports::dps::dto::CheckSignBlob;
 use crate::App;
 
@@ -1076,9 +1077,36 @@ impl ActionRunner {
         &self.app
     }
 
-    /// Now by the clock the offline limits are judged by.
-    pub(crate) fn now_utc(&self) -> chrono::DateTime<chrono::Utc> {
-        self.clock.now_utc()
+    /// The hold of an ordered offline that stands on the register now, as the return probe finds
+    /// it (`offline_hold::shown`). Changes nothing.
+    pub(crate) async fn standing_hold(
+        &self,
+        fiscal_number: &str,
+    ) -> anyhow::Result<Option<offline_hold::Hold>> {
+        offline_hold::shown(
+            self.app.db(),
+            self.app.offline_holds(),
+            self.clock.as_ref(),
+            self.app.config().offline.enforcement_toggles(),
+            fiscal_number,
+        )
+        .await
+    }
+
+    /// The collector's "return online" (`offline_hold::end_for_collector`; the caller holds the
+    /// register's lease): a person's standing hold is returned and stays.
+    pub(crate) async fn end_hold_for_collector(
+        &self,
+        fiscal_number: &str,
+    ) -> anyhow::Result<Option<offline_hold::Hold>> {
+        offline_hold::end_for_collector(
+            self.app.db(),
+            self.app.offline_holds(),
+            self.clock.as_ref(),
+            self.app.config().offline.enforcement_toggles(),
+            fiscal_number,
+        )
+        .await
     }
 
     /// The count of actions running inside the service right now (through
@@ -1182,16 +1210,25 @@ impl ActionRunner {
                     reason,
                 )
                 .await?;
-                admin::go_offline_by(
+                let standing = self.standing_hold(fiscal_number).await.map_err(|e| {
+                    AdminError::Infrastructure(format!("read the offline hold: {e:#}"))
+                })?;
+                let went = admin::go_offline_by(
                     pool,
                     fiscal_number,
                     reason,
                     actor,
                     self.clock.as_ref(),
                     *for_s,
+                    standing,
                 )
-                .await
-                .map(ActionOutcome::WentOffline)
+                .await?;
+                // The term just given is counted from now, not from the probe's next look. Done
+                // already: a look that fails here is only a later start of the count.
+                if let Err(e) = self.standing_hold(fiscal_number).await {
+                    tracing::warn!(target: "prro::offline", fiscal_number, error = %e, "the hold just given could not be read");
+                }
+                Ok(ActionOutcome::WentOffline(went))
             }
             OperatorAction::GoOnline {
                 fiscal_number,
