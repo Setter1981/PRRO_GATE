@@ -1195,9 +1195,13 @@ pub async fn end_refused_ago(pool: &SqlitePool, secs: i64) {
         "UPDATE fiscal_documents SET updated_at = datetime('now', '-{secs} seconds') \
          WHERE doc_type = 'OFFLINE_SESSION_END' AND state = 'REJECTED'"
     );
+    // One transaction on one connection: another connection of the pool may still know the old
+    // schema.
+    let mut tx = pool.begin().await.unwrap();
     for sql in ["DROP TRIGGER fd_updated_at", &aged, &trigger] {
-        sqlx::query(sql).execute(pool).await.unwrap();
+        sqlx::query(sql).execute(&mut *tx).await.unwrap();
     }
+    tx.commit().await.unwrap();
 }
 
 /// The stored signed file of the document of request `idem`.

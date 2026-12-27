@@ -585,9 +585,10 @@ async fn an_end_a_person_ruled_out_leaves_the_shift_in_manual_reconciliation() {
     assert_eq!(report.exit_code, 0, "{report:?}");
     let rests = format!("GOING_ONLINE | DRAINING | {shift} | {documents}:{RMR}");
     assert_eq!(state(&g).await, rests);
-    eprintln!("TRACE ruled out: shown {:?}", shown(&g).await);
+    let reasons = ["SHIFT_REQUIRES_MANUAL_RECONCILIATION", REASON];
+    assert_eq!(shown(&g).await, (reasons.map(String::from).into(), Some(-6)));
     let sends = g.tax.sends();
-    assert_refused(&press(&g).await, 64, "DELIVERY_RETRY_NOT_PERMITTED");
+    assert_refused(&press(&g).await, 65, "DELIVERY_RETRY_NOT_PERMITTED");
     minutes(&g, 90).await;
     assert_eq!(state(&g).await, rests);
     assert_eq!(g.tax.sends(), sends);
