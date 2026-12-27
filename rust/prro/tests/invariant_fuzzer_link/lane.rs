@@ -2257,6 +2257,7 @@ impl Case {
     /// P2 (the end) — every `Done` answer's document is at the server exactly once; every
     /// document at the server is a `Done` answer's, or a session BEGIN / END.
     async fn p2_final(&mut self) {
+        let mut undecided_for_good = 0;
         for (reg, r) in self.lane.registers.iter().enumerate() {
             if self.masked_regs.contains(&reg) {
                 continue;
@@ -2309,6 +2310,14 @@ impl Case {
                 if self.reads_admits_at_server(&id) {
                     continue;
                 }
+                // Taken, its answer lost, and the register over before the question was asked: the
+                // verdict freezes it undecided, and its request is told "in progress".
+                let undecided =
+                    row.is_some_and(|d| matches!(d.state.as_str(), "SENDING" | "ERROR_RETRYABLE"));
+                if undecided && self.off_the_books(reg) {
+                    undecided_for_good += 1;
+                    continue;
+                }
                 {
                     self.fail(
                         "P2 (the server holds what was issued, once)",
@@ -2320,6 +2329,10 @@ impl Case {
                     );
                 }
             }
+        }
+        for _ in 0..undecided_for_good {
+            self.person
+                .count("registration: a document taken and undecided when the register was over");
         }
     }
 
