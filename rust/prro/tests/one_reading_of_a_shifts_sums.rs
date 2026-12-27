@@ -55,10 +55,7 @@ fn who_has(needle: &str) -> Vec<(String, usize)> {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     rust_sources(&src, &mut files);
-    assert!(
-        files.len() > 100,
-        "the gateway's sources were not found"
-    );
+    assert!(files.len() > 100, "the gateway's sources were not found");
     let mut found: Vec<(String, usize)> = files
         .iter()
         .map(|file| {

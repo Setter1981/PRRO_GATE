@@ -39,8 +39,7 @@
 use sqlx::SqlitePool;
 
 use crate::db::repositories::fiscal_documents::{
-    pass_back_over_superseded, ruled_out_sql, stands_sql,
-    superseded_documents,
+    pass_back_over_superseded, ruled_out_sql, stands_sql, superseded_documents,
 };
 use crate::services::write_path::types::hex_encode_lower;
 

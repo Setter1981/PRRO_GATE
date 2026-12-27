@@ -208,7 +208,10 @@ pub async fn z_gate(
         }
         QuiescenceOutcome::Pending { blocking } => blocking,
     };
-    let exempt = match node_state::get(pool, fiscal_number).await?.map(|ns| ns.mode) {
+    let exempt = match node_state::get(pool, fiscal_number)
+        .await?
+        .map(|ns| ns.mode)
+    {
         Some(NodeMode::Offline) => true,
         Some(NodeMode::Online) => time_budget::compute_budgets_for_fn(pool, clock, fiscal_number)
             .await?
