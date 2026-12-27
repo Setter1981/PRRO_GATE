@@ -242,7 +242,7 @@ fn reach_of(cause: &str) -> Option<(&'static str, &'static str, &'static str)> {
 
 // ─── the findings ─────────────────────────────────────────────────────────────────
 
-/// A finding of the codes' part, known and not fixed (as [`super::person::PersonFinding`]).
+/// A finding of the codes' part, known and not fixed.
 pub struct CodesFinding {
     pub id: &'static str,
     pub condition: &'static str,

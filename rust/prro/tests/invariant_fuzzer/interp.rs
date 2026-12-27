@@ -357,6 +357,9 @@ pub struct FuzzCtx {
     /// PRRO_GATE-91b — the case's time limits (limits ON; the emergency regime lifts the
     /// offline ones), shared with every sibling register.
     limits: FuzzLimits,
+    /// A new shift during a long outage — production's test-only seam is open for every request of
+    /// this ctx ([`FuzzCtx::open_shift_beside_closing`]); closed in every lane but the outage ones.
+    beside_closing: bool,
 }
 
 impl FuzzCtx {
@@ -396,6 +399,7 @@ impl FuzzCtx {
             peer: PeerLedger::new(peer_pool, FN.to_string()),
             clock: Arc::new(FuzzClock::start()),
             limits: FuzzLimits::of(crate::time_model::Lifted::default()),
+            beside_closing: false,
         }
     }
 
@@ -441,6 +445,7 @@ impl FuzzCtx {
             peer: PeerLedger::new(peer_pool, fn_id.to_string()),
             clock: Arc::clone(&self.clock),
             limits: self.limits,
+            beside_closing: self.beside_closing,
         }
     }
 
@@ -485,6 +490,7 @@ impl FuzzCtx {
             peer: PeerLedger::new(peer_pool, fn_id.to_string()),
             clock: Arc::clone(&self.clock),
             limits: self.limits,
+            beside_closing: self.beside_closing,
         }
     }
 
@@ -526,6 +532,7 @@ impl FuzzCtx {
             peer: PeerLedger::new(peer_pool, fn_id.to_string()),
             clock: Arc::clone(&self.clock),
             limits: self.limits,
+            beside_closing: self.beside_closing,
         }
     }
 
@@ -580,6 +587,11 @@ impl FuzzCtx {
         )
         .with_lifted_limits(self.limits.lifted)
         .with_unsettled_codes(self.app.unsettled_codes());
+        let gate = if self.beside_closing {
+            gate.with_shift_open_beside_closing()
+        } else {
+            gate
+        };
         match self.register_keys.as_ref().and_then(|r| r.get(&self.fn_id)) {
             Some(keys) => gate.with_register_keys(keys),
             None => gate,
@@ -610,6 +622,13 @@ impl FuzzCtx {
     /// sibling made after it shares it).
     pub fn set_lifted(&mut self, lifted: crate::time_model::Lifted) {
         self.limits = FuzzLimits::of(lifted);
+    }
+
+    /// Open production's seam: a shift may be opened offline beside the closing one (set before the
+    /// first op, on the primary; a sibling made after it shares it). The twin of
+    /// `RefModel::with_shift_beside_closing`.
+    pub fn open_shift_beside_closing(&mut self) {
+        self.beside_closing = true;
     }
 
     /// The clock's now as every inbox row of the case carries it (`business_ts`), in the
@@ -655,6 +674,7 @@ impl FuzzCtx {
             peer: PeerLedger::new(peer_pool, FN.to_string()),
             clock: Arc::new(FuzzClock::start()),
             limits: FuzzLimits::of(crate::time_model::Lifted::default()),
+            beside_closing: false,
         }
     }
 
@@ -688,6 +708,7 @@ impl FuzzCtx {
             peer: PeerLedger::new(peer_pool, FN.to_string()),
             clock: Arc::new(FuzzClock::start()),
             limits: FuzzLimits::of(crate::time_model::Lifted::default()),
+            beside_closing: false,
         }
     }
 
@@ -727,6 +748,7 @@ impl FuzzCtx {
             peer: PeerLedger::new(peer_pool, FN.to_string()),
             clock: Arc::new(FuzzClock::start()),
             limits: FuzzLimits::of(crate::time_model::Lifted::default()),
+            beside_closing: false,
         }
     }
 
@@ -764,6 +786,7 @@ impl FuzzCtx {
             peer: PeerLedger::new(peer_pool, FN.to_string()),
             clock: Arc::new(FuzzClock::start()),
             limits: FuzzLimits::of(crate::time_model::Lifted::default()),
+            beside_closing: false,
         }
     }
 
@@ -2545,7 +2568,7 @@ async fn crash_after_sign(ctx: &mut FuzzCtx) -> RealOutcome {
         // the BOOT resume of this crashed doc runs the stage_send signer guard
         // on the Online lane, and a NULL signer is a structural refusal
         // (`SignerIdMissing`) that would false-strand the doc at SIGNED.
-        signed_by_cashier_id: Some(CashierId::new(CASHIER).expect("fixture cashier id")),
+        signed_by_cashier_id: Some(CashierId::new(&ctx.cashier).expect("the acting cashier's id")),
         driver_id: None,
     };
     let driver_id = row
@@ -2614,7 +2637,7 @@ async fn crash_after_offline_ack(ctx: &mut FuzzCtx) -> RealOutcome {
         payload_sha256_canonical: row.payload_sha256_canonical,
         source_sha256: row.payload_sha256_canonical,
         // Signer attributed like the real inline path (see crash_after_sign).
-        signed_by_cashier_id: Some(CashierId::new(CASHIER).expect("fixture cashier id")),
+        signed_by_cashier_id: Some(CashierId::new(&ctx.cashier).expect("the acting cashier's id")),
         driver_id: None,
     };
     let driver_id = row
@@ -3702,8 +3725,9 @@ impl prro::transports::dps::channel::DpsChannel for ServerWithContent<'_> {
 }
 
 /// Does the register's resting TRANSIENT hold hold the END of its offline session being delivered
-/// (`DRAINING`), no shift of the register in manual reconciliation? Such an END is the held
-/// resolver's, and a person's "not accepted" of it is refused. Production's one definition,
+/// (`DRAINING`), no shift of the register in manual reconciliation — or the current shift there
+/// because a ruling cancelled its own document of that session, and the drain did not stop over the
+/// END? Such an END is the held resolver's, and a person's "not accepted" of it is refused. Production's one definition,
 /// `held_resolution::is_held_session_end`, written out here; the END is named by its own request id
 /// (`sha256("b10-end-<fn>-<session hex>")[..16]`, `slice3::end_request_id`, which the other
 /// binaries sharing this file do not carry).
@@ -3712,9 +3736,18 @@ pub async fn held_session_end(pool: &SqlitePool, fiscal_number: &str) -> bool {
         "SELECT fd.request_id, (SELECT lower(hex(s.offline_session_id)) FROM offline_sessions s \
                 WHERE s.fiscal_number = dr.fiscal_number AND s.state = 'DRAINING') \
          {} AND dr.fiscal_number = ? \
-           AND ns.shift_state <> 'REQUIRES_MANUAL_RECONCILIATION' \
-           AND NOT EXISTS(SELECT 1 FROM shifts sh WHERE sh.fiscal_number = dr.fiscal_number \
-                            AND sh.state = 'REQUIRES_MANUAL_RECONCILIATION')",
+           AND ((ns.shift_state <> 'REQUIRES_MANUAL_RECONCILIATION' \
+                 AND NOT EXISTS(SELECT 1 FROM shifts sh WHERE sh.fiscal_number = dr.fiscal_number \
+                                  AND sh.state = 'REQUIRES_MANUAL_RECONCILIATION')) \
+             OR (EXISTS(SELECT 1 FROM fiscal_documents own \
+                         JOIN offline_sessions s ON s.offline_session_id = own.offline_session_id \
+                        WHERE own.shift_id = ns.current_shift_id AND own.state = 'CANCELLED' \
+                          AND own.doc_type IN ('SHIFT_OPEN', 'Z_REPORT', 'SHIFT_CLOSE') \
+                          AND s.state = 'DRAINING') \
+                 AND NOT EXISTS(SELECT 1 FROM audit_log a \
+                                 WHERE a.event_type = 'OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL' \
+                                   AND json_extract(a.event_payload_json, '$.document_id') = \
+                                       lower(hex(fd.document_id)))))",
         prro::db::repositories::delivery_reservation::HELD_TRANSIENT_HOLD_FROM_WHERE
     ))
     .bind(fiscal_number)

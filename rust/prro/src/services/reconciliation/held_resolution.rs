@@ -228,7 +228,9 @@ use std::time::Duration;
 
 use sqlx::{SqliteConnection, SqlitePool};
 
-use super::delivery_resume::{manual_reconciliation, resume_after_ruling};
+use super::delivery_resume::{
+    manual_reconciliation, resume_after_ruling, session_to_finish_beside_the_shift,
+};
 use super::held_evidence_probe::{self, HeldEvidence};
 use super::online_convergence;
 use super::operator_completion::{complete_operator_resolution_as, OperatorCompletionError};
@@ -409,7 +411,10 @@ pub(crate) async fn is_drain_hold(
 /// `backlog_drain::session_end_request_id` names for its `DRAINING` session (an ONLINE issuance, so
 /// no session on its row; an interrupt never leaves an END under an `OPEN` one) — AND the stop over
 /// it sent no shift to manual reconciliation (as for a drain hold: a drain that escalated judged the
-/// outcome one for a person). Read by this resolver's scope, by the resend permit under either
+/// outcome one for a person), or the shift was there BEFORE the END was sent: the session is finished
+/// beside a shift whose own document a ruling cancelled
+/// (`delivery_resume::session_to_finish_beside_the_shift`, which knows an END the drain stopped over
+/// by its row). Read by this resolver's scope, by the resend permit under either
 /// authority (`delivery_reservation::authorize_resend`), by «Передати ще раз»
 /// (`delivery_retry::check`) and by the refusal of a "not accepted" ruling
 /// (`operator_completion`). Reads only, on the caller's connection.
@@ -432,7 +437,10 @@ pub(crate) async fn is_held_session_end(
     if session_end_request_id(&fiscal_number, session.0).as_bytes()[..] != request_id[..] {
         return Ok(false);
     }
-    Ok(manual_reconciliation(conn, &fiscal_number).await?.none())
+    Ok(manual_reconciliation(conn, &fiscal_number).await?.none()
+        || session_to_finish_beside_the_shift(conn, &fiscal_number)
+            .await?
+            .is_some())
 }
 
 /// The types of an ONLINE document over whose resting hold the register sells offline while the tax
@@ -569,6 +577,37 @@ pub enum KeepReason {
     /// E1a: the latest check was the predecessor, but the newest attempt may still be in flight;
     /// a pass after `wait_secs` may resend.
     ResendTooSoon { wait_secs: i64 },
+}
+
+/// What a person reads, in the command's language and in the maintenance page's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SaidToAPerson {
+    pub en: &'static str,
+    pub uk: &'static str,
+}
+
+/// What a person is told when the tax service's latest check is this register's own code request
+/// whose answer was lost (`None` — the hold is kept for anything else): the held document was signed
+/// on what stood before that request, so no send of it can be taken — the way out is the ruling. ONE
+/// sentence for the check of the held document (the command and the page) and for «Передати ще раз».
+pub fn own_request_stands_before(reason: &KeepReason) -> Option<SaidToAPerson> {
+    match reason {
+        KeepReason::AnotherOfOurs {
+            reading:
+                Reading::OwnRequest {
+                    state: RequestState::Outstanding,
+                },
+            ..
+        } => Some(SaidToAPerson {
+            en: "the tax service's latest check is this register's own request for offline codes \
+                 (its answer was lost), and the held document was signed without it: as it is, it \
+                 will not be taken — rule it \"not accepted\" and make the receipt again",
+            uk: "Останній у ДПС — запит офлайн-кодів цієї каси, відповідь на який загубилась, а \
+                 утриманий документ підписано без нього: у такому вигляді ДПС його не прийме. \
+                 Ухваліть рішення «не прийнято» і пробийте чек ще раз.",
+        }),
+        _ => None,
+    }
 }
 
 /// What the answer says about a held document, for this resolver and «Передати ще раз»

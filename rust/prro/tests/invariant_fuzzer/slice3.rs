@@ -71,6 +71,10 @@ pub enum S3Op {
     /// reconciliation — the #459 release trigger. The interpreter arm refuses up front on any
     /// other shift state (the alphabet's other Z ops own those), and the model predicts the same.
     ZBy { senior: bool, script: DpsScript },
+    /// An offline SHIFT_OPEN by a named cashier of the outage lanes
+    /// (`outage_days::CASHIERS`): opened, the shift is theirs and so are the requests after it;
+    /// refused, the register's cashier is who they were.
+    OfflineShiftOpenBy(u8),
 }
 
 /// The register a slice-3 case starts from, and the fixed prefix (run through the FULL harness,
@@ -573,8 +577,15 @@ impl S3Model {
         let Some(&open_lnd) = model.shift_open_lnds.iter().next_back() else {
             return ZByVerdict::Refused("SHIFT_RELEASE_SHIFT_OPEN_NOT_ACCEPTED");
         };
-        // P4 — the shift's SHIFT_OPEN accepted (ACK carries its server number).
-        if model.docs.get(&open_lnd) != Some(&DocState::Ack) {
+        // P4 — the shift's SHIFT_OPEN accepted (`shift_release.rs` `accepted_sql`): ACK (it carries
+        // its server number), or issued online with that number and waiting for its confirmation.
+        let accepted = |lnd: i64, st: DocState| {
+            st == DocState::Ack
+                || (matches!(st, DocState::Sent | DocState::Kvt1 | DocState::Kvt2)
+                    && !model.offline_origin_lnds.contains(&lnd)
+                    && self.sfn_lnds.contains(&lnd))
+        };
+        if !(model.docs.get(&open_lnd)).is_some_and(|st| accepted(open_lnd, *st)) {
             return ZByVerdict::Refused("SHIFT_RELEASE_SHIFT_OPEN_NOT_ACCEPTED");
         }
         let shift_docs: Vec<(i64, DocState)> = model
@@ -592,15 +603,18 @@ impl S3Model {
         }
         // P6 — every document of the shift accepted or dead.
         for (lnd, st) in &shift_docs {
-            if *st != DocState::Ack && !self.dead(*lnd, *st) {
+            if !accepted(*lnd, *st) && !self.dead(*lnd, *st) {
                 return ZByVerdict::Refused("SHIFT_RELEASE_DOCUMENT_NOT_RULED_OUT");
             }
         }
         // P7 — an OFFLINE ruling happened in this shift: only it follows an escalation of the
-        // shift (an online ruling never does).
-        if !shift_docs.iter().any(|(lnd, _)| {
-            self.superseded.contains(lnd) && model.offline_origin_lnds.contains(lnd)
-        }) {
+        // shift (an online ruling never does). P11 — and no detached shift stands beside it: with
+        // one the offline ruling itself is refused, so P7 is the clause that answers there.
+        if !model.detached.is_empty()
+            || !shift_docs.iter().any(|(lnd, _)| {
+                self.superseded.contains(lnd) && model.offline_origin_lnds.contains(lnd)
+            })
+        {
             return ZByVerdict::Refused("SHIFT_RELEASE_NO_RULING");
         }
         // P8 — the seed is the active chain tip. Not re-derived: the harness's phase-C tip check
