@@ -1183,6 +1183,23 @@ pub async fn let_the_window_pass(pool: &SqlitePool) {
     .unwrap();
 }
 
+/// Every refused END of an offline session was refused `secs` seconds ago; nothing else of its row
+/// moves (the table's own trigger, away meanwhile, would write `updated_at` over).
+pub async fn end_refused_ago(pool: &SqlitePool, secs: i64) {
+    let trigger: String =
+        sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE name = 'fd_updated_at'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let aged = format!(
+        "UPDATE fiscal_documents SET updated_at = datetime('now', '-{secs} seconds') \
+         WHERE doc_type = 'OFFLINE_SESSION_END' AND state = 'REJECTED'"
+    );
+    for sql in ["DROP TRIGGER fd_updated_at", &aged, &trigger] {
+        sqlx::query(sql).execute(pool).await.unwrap();
+    }
+}
+
 /// The stored signed file of the document of request `idem`.
 pub async fn stored_signed(pool: &SqlitePool, idem: &str) -> Vec<u8> {
     sqlx::query_scalar(
