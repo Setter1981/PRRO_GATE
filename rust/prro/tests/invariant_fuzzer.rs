@@ -7510,6 +7510,13 @@ async fn harness_step(
     let sends_before = ctx.send_calls(); // wire send count BEFORE the op (A3 no-resend)
     let shift_before = ctx.read_shift_state().await; // real shift_state BEFORE the op
 
+    // AUD-K8-1: the one send over a shift in manual reconciliation — the model's own condition.
+    let end_beside_the_shift = matches!(
+        op,
+        Op::GoOnline(_) | Op::Drain(_) | Op::RepeatDrain | Op::GoOnlineWithoutBacklog
+    ) && model.session_is_finished_beside_the_shift();
+    let sent_before = sent_documents(ctx).await.len();
+
     // D2 (operator ruling 2026-12-12): an active offline session with NO documents, under a
     // shift state that allows it, is closed by the drain's EMPTY-session finalize (node
     // GOING_ONLINE → ONLINE) — from such a start the go-online / drain MODE outcome is no longer
@@ -8335,10 +8342,20 @@ async fn harness_step(
     // regardless of mode — including the `GoingOnline` window where the
     // SETTLED-mode scan gate suppresses `assert_clean`.  This is the
     // mode-independent home of the teeth the SETTLED gate must NOT blunt.
+    // One send is the drain's own: the END it makes to finish the session beside a shift whose
+    // own document a ruling cancelled (`delivery_resume::session_to_finish_beside_the_shift`) —
+    // that document, once, and nothing of the backlog.
     if shift_before == ShiftState::RequiresManualReconciliation {
+        let sent = sent_documents(ctx).await.split_off(sent_before);
+        let the_end = end_beside_the_shift
+            && matches!(sent.as_slice(), [(lnd, kind)]
+                if *lnd >= next_lnd_before && kind == "OFFLINE_SESSION_END");
+        if the_end {
+            interp::cover("aud-k8-1: the END beside a shift in manual reconciliation".into());
+        }
         assert_eq!(
             ctx.send_calls(),
-            sends_before,
+            sends_before + usize::from(the_end),
             "AUD-K8-1: op {op:?} on an RMR FN made a NEW wire send — the drain \
                  re-entry guard (backlog_drain.rs:725) must halt a re-tick on a \
                  manual-reconciliation FN"

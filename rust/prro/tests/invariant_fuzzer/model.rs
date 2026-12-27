@@ -784,10 +784,27 @@ impl RefModel {
     /// The refusal is kept in `time.refusal` for the harness, which holds production's answer to
     /// it.
     pub fn judge_time(&mut self, doc: DocType) -> Option<&'static str> {
+        if self.close_reserve_refuses(doc) {
+            return None;
+        }
+        self.judge_limits(doc)
+    }
+
+    /// The request of a step over a register a suspicion holds: it mints nothing, but on its way
+    /// to that refusal it meets the time limits — and not the close reserve (`inline::run_staged`
+    /// asks for no reserve under a suspicion).
+    pub fn judge_time_under_a_suspicion(&mut self, op: &Op) {
+        self.time.refusal = None;
+        if let Some(doc) = self.time_judged_doc(op) {
+            self.judge_limits(doc);
+        }
+    }
+
+    fn judge_limits(&mut self, doc: DocType) -> Option<&'static str> {
         use crate::time_model::{
             kyiv_month_key, verdict, Crossing, MONTH_LIMIT_SECONDS, SESSION_LIMIT_SECONDS,
         };
-        if !crate::time_model::refused_past_a_limit(doc) || self.close_reserve_refuses(doc) {
+        if !crate::time_model::refused_past_a_limit(doc) {
             return None;
         }
         let shift = self
@@ -3326,6 +3343,18 @@ impl RefModel {
     /// the shift not moved. An END already there is deferred (Fault): whose it is — on its way, or
     /// refused — the model does not hold.
     fn drain_beside_the_shift(&mut self, script: &DpsScript) -> ExpectedOutcome {
+        if !self.session_is_finished_beside_the_shift() {
+            return ExpectedOutcome::NoMutation;
+        }
+        if self.session_has_end || self.end_refused {
+            return ExpectedOutcome::Fault;
+        }
+        self.mode = NodeMode::GoingOnline;
+        self.drain_backlog(script)
+    }
+
+    /// The condition of [`Self::drain_beside_the_shift`]; the shift is in manual reconciliation.
+    pub fn session_is_finished_beside_the_shift(&self) -> bool {
         let opened_at = self.shift_open_lnds.iter().next_back().copied();
         let of_the_session = |lnd: &&i64| self.of_the_session(**lnd);
         let own_cancelled = self
@@ -3349,18 +3378,9 @@ impl RefModel {
             self.session,
             Some(OfflineSessionState::Open | OfflineSessionState::Draining)
         );
-        if !(live
-            && own_cancelled
+        live && own_cancelled
             && done
-            && self.ruled_out_lnds.iter().any(|l| self.of_the_session(*l)))
-        {
-            return ExpectedOutcome::NoMutation;
-        }
-        if self.session_has_end || self.end_refused {
-            return ExpectedOutcome::Fault;
-        }
-        self.mode = NodeMode::GoingOnline;
-        self.drain_backlog(script)
+            && self.ruled_out_lnds.iter().any(|l| self.of_the_session(*l))
     }
 
     /// The post-step of a ruling over a shift the tax service never opened

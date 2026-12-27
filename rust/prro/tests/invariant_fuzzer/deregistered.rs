@@ -110,10 +110,16 @@ pub async fn silent_step(
                 ),
                 _ => true,
             };
-            assert!(
-                adopts || matches!(model.apply(op), ExpectedOutcome::NoMutation),
-                "{mode:?}, {op:?}: the model moves"
-            );
+            if adopts {
+                // What it still knows: a limit config lifts, passed by the refused request, is
+                // recorded once.
+                model.judge_time_under_a_suspicion(op);
+            } else {
+                assert!(
+                    matches!(model.apply(op), ExpectedOutcome::NoMutation),
+                    "{mode:?}, {op:?}: the model moves"
+                );
+            }
             format!("{:?}", Box::pin(interp::run_op(ctx, op)).await)
         }
         S3Op::GoOffline => {
