@@ -1985,11 +1985,11 @@ async fn a_kill_at_the_question_before_the_document(
     (reaped, answers, said.join("\nTRACE   "))
 }
 
-/// CODES-5 (2400 cases on 34f41565, seed 3f840654). The PC dies while a sale waits for the answer
-/// that settles a lost codes request: nothing was fiscalised, and the start writes a Critical row
-/// (`INBOX_REAPER_NO_DOC_TERMINALISED`) for an ordinary power cut.
+/// What was CODES-5 (2400 cases on 34f41565, seed 3f840654; fixed, bd `PRRO_GATE-dc34`). The PC
+/// dies while a sale waits for the answer that settles a lost codes request: nothing was
+/// fiscalised, and the start writes a Warning (`INBOX_REAPER_STOPPED_BEFORE_DOCUMENT`), no Critical
+/// row, for an ordinary power cut.
 #[tokio::test]
-#[ignore = "CODES-5 (bd PRRO_GATE-dc34): a finding, not fixed"]
 async fn codes_5_a_kill_at_the_question_before_a_document_is_a_critical_row() {
     let (reaped, _, story) =
         a_kill_at_the_question_before_the_document(link::CodesFault::Drop { took: true }).await;
@@ -2013,7 +2013,7 @@ async fn codes_5_a_kill_at_the_question_after_a_request_that_never_left_is_a_cri
     );
 }
 
-/// What CODES-5 costs: the same request is refused for good, a new one sells.
+/// What such a death costs: the same request is refused for good, a new one sells.
 #[tokio::test]
 async fn a_request_that_died_before_its_document_is_refused_and_a_new_one_sells() {
     let (_, answers, story) =
@@ -2021,28 +2021,29 @@ async fn a_request_that_died_before_its_document_is_refused_and_a_new_one_sells(
     assert_eq!(answers, ["", "INBOX_REJECTED", "ACK"], "\nTRACE   {story}");
 }
 
-/// CODES-5 through the lane, over a half-open link (P4 judges a sale asked so): the one row
-/// admitted, the killed request excused, its replay refused by name, a new sale judged as any.
+/// The death at the question through the lane, over a half-open link (P4 judges a sale asked so):
+/// no Critical row (P6 admits none), the killed request excused, its replay refused by name, a new
+/// sale judged as any.
 #[test]
-fn codes_5_is_admitted_once_and_its_replay_is_refused_by_name() {
-    codes_5_through_the_lane(link::CodesFault::Drop { took: true });
+fn a_death_at_the_question_writes_no_critical_row_after_a_lost_answer() {
+    a_death_at_the_question_through_the_lane(link::CodesFault::Drop { took: true });
 }
 
 /// The same story with a codes request that never left: there is no question to die at, the death is
-/// at the sale's own send, and nothing is admitted.
+/// at the sale's own send.
 #[test]
-fn codes_5_after_a_request_that_never_left_is_admitted_once_and_its_replay_is_refused_by_name() {
-    codes_5_through_the_lane(link::CodesFault::Refuse);
+fn a_death_at_the_question_writes_no_critical_row_after_a_request_that_never_left() {
+    a_death_at_the_question_through_the_lane(link::CodesFault::Refuse);
 }
 
 /// The same by a third road: the process died at the codes request, the link gone with it, and the
 /// start made the request a lost answer.
 #[test]
-fn codes_5_after_a_death_at_the_request_is_admitted_once_and_its_replay_is_refused_by_name() {
-    codes_5_through_the_lane(link::CodesFault::Kill { took: true });
+fn a_death_at_the_question_writes_no_critical_row_after_a_death_at_the_request() {
+    a_death_at_the_question_through_the_lane(link::CodesFault::Kill { took: true });
 }
 
-fn codes_5_through_the_lane(fault: link::CodesFault) {
+fn a_death_at_the_question_through_the_lane(fault: link::CodesFault) {
     use lane::Op;
     let down = matches!(fault, link::CodesFault::Kill { .. });
     let mut ops = vec![

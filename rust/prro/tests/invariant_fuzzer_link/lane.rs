@@ -43,9 +43,10 @@
 //! - P7, P8 (a refused and a read-only action change nothing) and P9 (every stop that needs a
 //!   person has a remedy that works; the table [`person::REMEDIES`], G3 and G4 its first rows):
 //!   [`person`];
-//! - P10 (offline codes) and P11 (printed hashes), and the findings CODES-1, -4 and -5, each under
+//! - P10 (offline codes) and P11 (printed hashes), and the findings CODES-1 and -4, each under
 //!   its exact condition ([`codes::CODES_FINDINGS`]): [`codes`] (CODES-2, a death at a taken codes
-//!   request, is fixed: bd `PRRO_GATE-ch3j`; so is REST-1: bd `PRRO_GATE-dv7n`; so is CODES-3, a
+//!   request, is fixed: bd `PRRO_GATE-ch3j`; so is CODES-5, the Critical row of a death before the
+//!   document: bd `PRRO_GATE-dc34`; so is REST-1: bd `PRRO_GATE-dv7n`; so is CODES-3, a
 //!   document in `KVT1` shut behind our own codes request: rule G9 of the one reading of the tax
 //!   service's answer);
 //! - P12 (no terminal refusal for a document the tax service took), at the end of every case, the
