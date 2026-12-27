@@ -331,7 +331,8 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         // Resume delivery (bd PRRO_GATE-frt): after the Accepted ruling on the document the
         // offline drain stopped at, the shifts return to their states before the stop.
         "DELIVERY_RESUMED_AFTER_STOP" => {
-            "передачу офлайн-документів продовжено: зміни повернуто до стану перед зупинкою"
+            "передачу офлайн-документів продовжено: зміни повернуто до стану перед зупинкою (зміну, \
+             відкриття якої скасовано рішенням, закрито)"
         }
         "DELIVERY_RESUME_REFUSED" => "передачу офлайн-документів не продовжено (відмова)",
         "ACCEPTED_RULING_NOT_CONFIRMED" => {

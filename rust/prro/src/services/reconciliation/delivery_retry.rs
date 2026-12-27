@@ -89,8 +89,8 @@ use sqlx::{SqliteConnection, SqlitePool};
 
 use super::delivery_resume::{resume_after_ruling, DeliveryResumeOutcome, ResumeError};
 use super::held_resolution::{
-    self, decide, read_about_the_held, Decision, KeepReason, AUTO_RESOLVABLE_DOC_TYPES,
-    NC03_RESTORED_EVENT, PROOF_LAST_CHK,
+    self, decide, own_request_stands_before, read_about_the_held, Decision, KeepReason,
+    AUTO_RESOLVABLE_DOC_TYPES, NC03_RESTORED_EVENT, PROOF_LAST_CHK,
 };
 use super::tax_answer::{self, Reading, Subject, Why};
 use crate::db::models::enums::Severity;
@@ -754,6 +754,9 @@ async fn wire_attempts(pool: &SqlitePool, document_id: DocumentId) -> sqlx::Resu
 
 /// What the tax service showed, for the refusal's sentence.
 fn shown(reason: &KeepReason) -> String {
+    if let Some(said) = own_request_stands_before(reason) {
+        return said.en.to_string();
+    }
     let (reading, id) = match reason {
         KeepReason::Foreign { actual_id } => (Reading::Foreign, actual_id.as_str()),
         KeepReason::AnotherOfOurs { actual_id, reading }
@@ -777,6 +780,21 @@ fn shown(reason: &KeepReason) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CODES-4 (a): over this register's own code request, its answer lost, the refusal says the
+    /// ruling is the way out — the same sentence the check of the held document gives.
+    #[test]
+    fn a_document_behind_our_own_lost_request_is_told_the_ruling() {
+        use super::super::tax_answer::RequestState;
+        let behind = |state| {
+            shown(&KeepReason::AnotherOfOurs {
+                actual_id: "77".into(),
+                reading: Reading::OwnRequest { state },
+            })
+        };
+        assert!(behind(RequestState::Outstanding).contains("rule it \"not accepted\""));
+        assert!(behind(RequestState::Granted).ends_with("a code request of this register"));
+    }
 
     /// Every refusal has its own code; the preconditions are 64, the tax service's answers 65,
     /// "later" 75.

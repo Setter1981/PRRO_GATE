@@ -1338,20 +1338,26 @@ async fn drain_recording<'a>(
     // a whole too (operator's decision 3: across a shift boundary the register stops until
     // support). One pool read, only when the current shift is not in manual reconciliation.
     //
-    // The one thing done here: the shifts' return after a `NotAcceptedOffline` ruling, when the
-    // process died between the ruling's transaction and that second one. The start leaves a
+    // Two things are done here. The shifts' return after a `NotAcceptedOffline` ruling, when the
+    // process died between the ruling's transaction and that second one: the start leaves a
     // GOING_ONLINE register to this drain, so nothing else would repeat it. Only for a stop whose
-    // own document is ruled out; the next pass then completes the session.
+    // own document is ruled out, or a shift that never was; the next pass then completes the
+    // session. And, the one case that goes on below: the shift's own document was cancelled by the
+    // ruling with the rest of the session, so nothing of the session is left to send but its END —
+    // it is finished beside the shift, which stays in manual reconciliation for the senior
+    // cashier's Z (`FinalizeEntry::RuledOut`).
     if ns.shift_state == ShiftState::RequiresManualReconciliation
         || detached_in_manual_reconciliation(pool, fiscal_number).await?
     {
-        delivery_resume::resume_ruled_out_stop(pool, fiscal_number, clock)
+        let returned = delivery_resume::resume_ruled_out_stop(pool, fiscal_number, clock)
             .await
             .map_err(|source| BootError::ReconciliationFailed {
                 fiscal_number: fiscal_number.to_string(),
                 source,
             })?;
-        return Ok(DrainSummary::new(fiscal_number.to_string(), 0));
+        if returned.is_some() || !finished_beside_the_shift(pool, fiscal_number).await? {
+            return Ok(DrainSummary::new(fiscal_number.to_string(), 0));
+        }
     }
 
     // ─── Step 2: read active offline session (OPEN|DRAINING) ─────────
@@ -3398,6 +3404,22 @@ async fn detached_in_manual_reconciliation(
         .any(|row| row.state == ShiftState::RequiresManualReconciliation))
 }
 
+/// Whether the register's live session is finished although its current shift is in manual
+/// reconciliation (`delivery_resume::session_to_finish_beside_the_shift`, the one definition). A
+/// pool read.
+async fn finished_beside_the_shift(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> Result<bool, BootError> {
+    let mut conn = pool.acquire().await.map_err(BootError::Database)?;
+    Ok(
+        delivery_resume::session_to_finish_beside_the_shift(&mut conn, fiscal_number)
+            .await
+            .map_err(BootError::Database)?
+            .is_some(),
+    )
+}
+
 /// Edge 14 for each of `detached` (oldest first) inside the caller's envelope, each applied move
 /// with its own Critical `event_name` row (entity = that shift; the current shift's payload, its
 /// own state, `detached: true`). A row the CAS finds no longer `CLOSING_LOCAL_PENDING_DRAIN` is
@@ -4335,6 +4357,10 @@ async fn drain_session_end_doc(
                 usize::MAX,
             )
             .await?;
+            if ns.shift_state == ShiftState::RequiresManualReconciliation {
+                record_session_end_stop_beside_the_shift(pool, fiscal_number, &ns, doc.document_id)
+                    .await?;
+            }
             tracing::warn!(
                 fiscal_number,
                 outcome = ?other,
@@ -4343,6 +4369,45 @@ async fn drain_session_end_doc(
             Ok(false)
         }
     }
+}
+
+/// The drain stopped over the END of a session finished beside a shift ALREADY in manual
+/// reconciliation ([`finished_beside_the_shift`]): the escalation moves nothing and so writes
+/// nothing, and the refused END would be recorded nowhere a person looks. The stop's own Critical
+/// row, its state the one the shift is in, with `already_in_manual_reconciliation`. Once per END:
+/// after it the session is no longer finished beside the shift
+/// (`delivery_resume::session_to_finish_beside_the_shift` reads the row).
+async fn record_session_end_stop_beside_the_shift(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    ns: &node_state::NodeStateRow,
+    end: DocumentId,
+) -> Result<(), BootError> {
+    let Some(shift_id) = ns.current_shift_id else {
+        return Ok(());
+    };
+    let shift_hex = hex_lower(shift_id.as_bytes());
+    let payload = serde_json::json!({
+        "fiscal_number": fiscal_number,
+        "shift_id": shift_hex,
+        "document_id": hex_lower(end.as_bytes()),
+        "failure_class": "session_end_not_sent",
+        "current_shift_state": ns.shift_state.as_str(),
+        "halt_position": usize::MAX,
+        "already_in_manual_reconciliation": true,
+    });
+    audit_log::append(
+        pool,
+        "shift",
+        &shift_hex,
+        DRAIN_STOP_EVENT,
+        Severity::Critical,
+        None,
+        Some(&payload.to_string()),
+    )
+    .await
+    .map_err(BootError::Database)?;
+    Ok(())
 }
 
 /// W9b C6 finalization branch (spec §2.4 + amendment 2026-05-21).
@@ -4441,7 +4506,9 @@ enum FinalizeEntry {
     /// ruling has already moved the shift when the ruled-out document was the
     /// shift's own: a Z → back to `OpenedLocalPendingDrain` (finalized to
     /// `Opened`: a shift without a Z), a `SHIFT_OPEN` → `Closed` (nothing left
-    /// to move).
+    /// to move). When the shift's own document was CANCELLED behind the
+    /// ruled-out one, the shift is in manual reconciliation and stays there:
+    /// the session is finished beside it ([`finished_beside_the_shift`]).
     RuledOut,
     /// An offline session with NO documents at all (operator ruling
     /// 2026-12-12). Nothing of it was minted — not even its BEGIN, which
@@ -4611,6 +4678,9 @@ where
 ///     service took ([`SessionEndStatus::issued`]) — the completion row then
 ///     carries `shift_to_confirm: "none"`. Without such an END →
 ///     `BootError::Internal`, nothing written.
+///   - `RequiresManualReconciliation` → no shift transition, for
+///     [`FinalizeEntry::RuledOut`] over a shift whose own document the ruling
+///     cancelled ([`finished_beside_the_shift`]): the shift stays a person's.
 ///   - Other states → BootError::Internal (structural drift; finalize
 ///     should not run on them).
 ///   - [`FinalizeEntry::EmptySession`]: no shift transition, whatever
@@ -4688,6 +4758,14 @@ async fn commit_finalize_envelope_at(
         _ if empty_session => None,
         // The ruling on the shift's own `SHIFT_OPEN` closed the shift itself.
         ShiftState::Closed if matches!(entry, FinalizeEntry::RuledOut) => None,
+        // A ruling cancelled the shift's own document: the session is finished beside the shift,
+        // which is not moved — it stays a person's.
+        ShiftState::RequiresManualReconciliation
+            if matches!(entry, FinalizeEntry::RuledOut)
+                && finished_beside_the_shift(pool, fiscal_number).await? =>
+        {
+            None
+        }
         // The session's BEGIN was issued between two shifts and the document it was issued for
         // never was (a `SHIFT_OPEN` refused after it, or the process died there): no shift of
         // this session to confirm. Only over an END the tax service took: it takes one right

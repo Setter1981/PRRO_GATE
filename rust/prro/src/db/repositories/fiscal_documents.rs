@@ -946,9 +946,11 @@ pub async fn list_shift_pending_receipts_for_z_quiescence(
 /// was issued ONLINE, its send was answered with a number, and it rests between that answer and
 /// `ACK`? It is in the turnover ([`counted_in_turnover`]), so a Z over it sums it in.
 ///
-/// The document's part of the gate's one exemption (operator's decision 2026-12-25: closing the
+/// The document's part of the Z gate's one exemption (operator's decision 2026-12-25: closing the
 /// shift in time matters more than waiting for the confirmation); the shift's and the register's
-/// part, and the only caller, are `z_builder::z_gate`. Not here, so it blocks as ever: a document
+/// part are `z_builder::z_gate`. In SQL ([`AWAITS_ONLY_CONFIRMATION_SQL`]) it is also what the
+/// release of a shift after a ruling counts as accepted (`shift_release`, P4 and P6: the tax service
+/// answered with a number, so it took the document). Not here, so it blocks as ever: a document
 /// before its answer (`PREPARED` … `SENDING`, `ERROR_RETRYABLE`), one issued offline, one in manual
 /// reconciliation, one without a number.
 pub fn awaits_only_confirmation(
@@ -960,6 +962,12 @@ pub fn awaits_only_confirmation(
         && offline_fiscal_no.is_none()
         && server_fiscal_no.is_some_and(|n| !n.is_empty())
 }
+
+/// [`awaits_only_confirmation`] over the bare columns of `fiscal_documents`; the test
+/// `awaiting_confirmation_in_sql_is_the_predicate` pins it for every state.
+pub(crate) const AWAITS_ONLY_CONFIRMATION_SQL: &str =
+    "(state IN ('SENT','KVT1','KVT2') AND offline_fiscal_no IS NULL \
+      AND COALESCE(server_fiscal_no, '') != '')";
 
 /// What the Z gate needs to know of one blocking document besides its state: `(lnd,
 /// offline_fiscal_no, server_fiscal_no)`. `None` — no such row. A pool read.
@@ -2715,7 +2723,9 @@ pub enum DrainCompletable {
 }
 
 /// The one answer to "is there nothing left of this offline session to deliver?" for a session
-/// whose backlog is empty (the drain's empty-backlog branch, MED-W12C3-01, its only caller).
+/// whose backlog is empty (the drain's empty-backlog branch, MED-W12C3-01, and
+/// `delivery_resume::session_to_finish_beside_the_shift`, which lets the drain get there while the
+/// shift is in manual reconciliation).
 ///
 /// `Some` iff EVERY document of the session (`offline_session_id = ?`, `fs_mode = 'OFFLINE'`) is
 /// one of these, and at least one is of the first two:
@@ -2733,7 +2743,7 @@ pub enum DrainCompletable {
 /// reconciliation nobody ruled on. So does a session none of whose documents was ever owed (or
 /// with none at all): that is the drain's empty-session close.
 pub async fn session_drain_completable(
-    pool: &SqlitePool,
+    conn: impl sqlx::Executor<'_, Database = sqlx::Sqlite>,
     session_id: OfflineSessionId,
 ) -> sqlx::Result<Option<DrainCompletable>> {
     let (total, acknowledged, ruled_out, never_owed): (i64, i64, i64, i64) = sqlx::query_as(
@@ -2746,7 +2756,7 @@ pub async fn session_drain_completable(
          WHERE offline_session_id = ? AND fs_mode = 'OFFLINE'",
     )
     .bind(DbOfflineSessionId(session_id))
-    .fetch_one(pool)
+    .fetch_one(conn)
     .await?;
     Ok(
         if acknowledged + ruled_out == 0 || acknowledged + ruled_out + never_owed != total {
@@ -3628,7 +3638,36 @@ pub async fn reset_consecutive_holds_tx(
 
 #[cfg(test)]
 mod issued_sql_tests {
-    use super::{is_issued, DocState};
+    use super::{awaits_only_confirmation, is_issued, DocState, AWAITS_ONLY_CONFIRMATION_SQL};
+
+    /// [`AWAITS_ONLY_CONFIRMATION_SQL`] says of a row what [`awaits_only_confirmation`] says of it:
+    /// every state, online and offline origin, without a number, with a blank one and with one.
+    #[tokio::test]
+    async fn awaiting_confirmation_in_sql_is_the_predicate() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let sql = format!(
+            "SELECT {AWAITS_ONLY_CONFIRMATION_SQL} \
+             FROM (SELECT ? AS state, ? AS offline_fiscal_no, ? AS server_fiscal_no)"
+        );
+        for state in DocState::ALL {
+            for offline_no in [None, Some(7_i64)] {
+                for number in [None, Some(""), Some("70000001")] {
+                    let said: bool = sqlx::query_scalar(&sql)
+                        .bind(state.as_str())
+                        .bind(offline_no)
+                        .bind(number)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        said,
+                        awaits_only_confirmation(*state, offline_no, number),
+                        "{state:?}, offline {offline_no:?}, number {number:?}"
+                    );
+                }
+            }
+        }
+    }
 
     /// [`issued_sql!`] says of a row what [`is_issued`] says of it: every state, online and offline
     /// origin, without a number, with a blank one and with one; by an alias and bare.

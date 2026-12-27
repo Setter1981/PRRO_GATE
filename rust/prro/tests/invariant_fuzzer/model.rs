@@ -1778,6 +1778,7 @@ impl RefModel {
             }
             // wcq: the cancelled cohort can contain the shift's own anchor document.
             self.escalate_orphaned_pending_drain_shift();
+            self.close_a_shift_never_opened();
             // The same post-step as after `Accepted` (`admin::resolve_operator_pending_by` (4)).
             self.resume_delivery_after_ruling();
             return ExpectedOutcome::Release(Some(witness));
@@ -3228,8 +3229,9 @@ impl RefModel {
         // manual-recon FN is a NO-OP — the model encodes the guard so the
         // differential CATCHES a reverted re-drive (the teeth-test mechanism).
         // MUST precede the eligibility check (RMR is NOT drain-eligible).
+        // One case goes on: the session finished beside the shift.
         if self.shift_state == ShiftState::RequiresManualReconciliation {
-            return ExpectedOutcome::NoMutation;
+            return self.drain_beside_the_shift(script);
         }
         // A drain on a NON-eligible shift (e.g. a force-closed shift) FAILS LOUD
         // in the real seam on a reject — outside the clean predictive scope.
@@ -3259,9 +3261,10 @@ impl RefModel {
         // modeled, RMR+GoingOnline is reachable (a drain reject escalates to
         // RMR and leaves the node GoingOnline) — a GoOnline re-tick on a
         // manual-recon FN must predict NO ledger mutation, because the real
-        // drain's RMR re-entry guard (backlog_drain.rs:725) makes it a no-op.
+        // drain's RMR re-entry guard (backlog_drain.rs:725) makes it a no-op — but for the
+        // session finished beside the shift.
         if self.shift_state == ShiftState::RequiresManualReconciliation {
-            return ExpectedOutcome::NoMutation;
+            return self.drain_beside_the_shift(script);
         }
         self.mode = NodeMode::GoingOnline;
         // Same eligibility deferral as `apply_drain` — a drain over a
@@ -3270,6 +3273,75 @@ impl RefModel {
             return ExpectedOutcome::Fault;
         }
         self.drain_backlog(script)
+    }
+
+    /// A drain over a shift in manual reconciliation: a no-op, but for the session the drain
+    /// finishes beside the shift (`delivery_resume::session_to_finish_beside_the_shift`, in the
+    /// model's own terms): a ruling cancelled the shift's own document of the live session, and
+    /// every document of it is `ACK`, never owed or ruled out. Then the END (or none) and `ONLINE`,
+    /// the shift not moved. An END already there is deferred (Fault): whose it is — on its way, or
+    /// refused — the model does not hold.
+    fn drain_beside_the_shift(&mut self, script: &DpsScript) -> ExpectedOutcome {
+        let opened_at = self.shift_open_lnds.iter().next_back().copied();
+        let of_the_session = |lnd: &&i64| self.of_the_session(**lnd);
+        let own_cancelled = self
+            .shift_lifecycle_lnds
+            .iter()
+            .filter(|lnd| opened_at.is_none_or(|open| **lnd >= open))
+            .filter(of_the_session)
+            .any(|lnd| self.docs.get(lnd) == Some(&DocState::Cancelled));
+        let done = self
+            .docs
+            .iter()
+            .filter(|(lnd, _)| of_the_session(lnd))
+            .all(|(lnd, state)| {
+                self.ruled_out_lnds.contains(lnd)
+                    || matches!(
+                        state,
+                        DocState::Ack | DocState::Cancelled | DocState::Aborted
+                    )
+            });
+        let live = matches!(
+            self.session,
+            Some(OfflineSessionState::Open | OfflineSessionState::Draining)
+        );
+        if !(live
+            && own_cancelled
+            && done
+            && self.ruled_out_lnds.iter().any(|l| self.of_the_session(*l)))
+        {
+            return ExpectedOutcome::NoMutation;
+        }
+        if self.session_has_end {
+            return ExpectedOutcome::Fault;
+        }
+        self.mode = NodeMode::GoingOnline;
+        self.drain_backlog(script)
+    }
+
+    /// The post-step of a ruling over a shift the tax service never opened
+    /// (`delivery_resume::close_unopened_shift`): its offline opening `CANCELLED` and nothing of the
+    /// shift alive — closed, the cash it was opened with handed on.
+    fn close_a_shift_never_opened(&mut self) {
+        let Some(open) = self.shift_open_lnds.iter().next_back().copied() else {
+            return;
+        };
+        let never = self.offline_origin_lnds.contains(&open)
+            && self.docs.get(&open) == Some(&DocState::Cancelled)
+            && self.docs.range(open..).all(|(lnd, state)| {
+                self.ruled_out_lnds.contains(lnd)
+                    || matches!(
+                        state,
+                        DocState::Aborted | DocState::Rejected | DocState::Cancelled
+                    )
+            });
+        if never
+            && self.shift_state == ShiftState::RequiresManualReconciliation
+            && self.mode == NodeMode::GoingOnline
+        {
+            self.shift_state = ShiftState::Closed;
+            self.drain_stop_from = None;
+        }
     }
 
     /// Predict the drain of the OFFLINE_LOCAL_ACK backlog (ordered by lnd) per
