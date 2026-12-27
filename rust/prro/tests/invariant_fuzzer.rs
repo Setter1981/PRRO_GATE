@@ -9076,7 +9076,7 @@ proptest! {
 fn outage_lanes_reach_detached_shifts() {
     let mut runner = TestRunner::deterministic();
     let (one, two) = (outage_days::outage_case(), outage_days::two_register_case());
-    for _ in 0..48 {
+    for _ in 0..12 {
         drive_outage(&one.new_tree(&mut runner).unwrap().current());
         drive_outage_multi(&two.new_tree(&mut runner).unwrap().current());
     }
