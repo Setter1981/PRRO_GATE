@@ -702,13 +702,14 @@ async fn t1_a_ruled_register_is_closed_by_a_senior_cashiers_z() {
     let pool = app.db();
     set_role(pool, CASHIER, true).await;
 
-    // The drain, the online convergence and the start all leave it where it is.
+    // The drain finishes the offline session beside the shift (the tax service never learned of it,
+    // so no END); neither it, nor the online convergence, nor the start moves the shift.
     let stub = tax_service("SFN-1");
     drain(&app, &stub).await;
     converge(&app, &stub).await;
     start(&app, &stub).await;
     assert_eq!(stub.send_calls(), 0, "nothing is sent for a stuck register");
-    assert_eq!(node_mode(pool).await, "GOING_ONLINE");
+    assert_eq!(node_mode(pool).await, "ONLINE");
     assert_eq!(
         node_shift_state(pool).await,
         "REQUIRES_MANUAL_RECONCILIATION"
@@ -717,7 +718,7 @@ async fn t1_a_ruled_register_is_closed_by_a_senior_cashiers_z() {
         shift_row_state(pool).await,
         "REQUIRES_MANUAL_RECONCILIATION"
     );
-    assert_eq!(session_states(pool).await.last().unwrap(), "DRAINING");
+    assert_eq!(session_states(pool).await.last().unwrap(), "CLOSED");
     let before = snapshot(pool).await;
     let sale = submit(
         &app,
@@ -748,7 +749,7 @@ async fn t1_a_ruled_register_is_closed_by_a_senior_cashiers_z() {
     );
     assert_eq!(node_shift_state(pool).await, "CLOSED");
     assert_eq!(node_mode(pool).await, "ONLINE");
-    assert_eq!(session_states(pool).await.last().unwrap(), "ABORTED");
+    assert_eq!(session_states(pool).await.last().unwrap(), "CLOSED");
     assert_eq!(
         audit_count(pool, "SHIFT_RELEASED_FROM_MANUAL_RECONCILIATION").await,
         1

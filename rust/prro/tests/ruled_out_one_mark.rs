@@ -358,7 +358,8 @@ async fn pins_a_dead_online_z_lets_the_drain_close_a_shift_without_a_z() {
     let pool = g.app.db();
     let _ = drain_tick(&g).await;
     assert_eq!(projection(pool).await.0, RMR);
-    assert_eq!(node_mode(pool).await, "GOING_ONLINE");
+    // The offline session is finished beside the shift, which no drain closes.
+    assert_eq!(node_mode(pool).await, "ONLINE");
     assert_eq!(closed_without_a_z(pool).await, 0);
     clean(pool).await;
     the_senior_z_closes_the_shift(&g).await;
