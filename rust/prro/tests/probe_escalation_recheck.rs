@@ -665,6 +665,15 @@ async fn an_answer_that_is_behind_leaves_it_to_the_tick() {
     prro::db::invariant_scan::assert_clean(pool).await;
 }
 
+/// "Not yet" says in words what the tax service answered, not only the stable word.
+#[tokio::test]
+async fn not_yet_says_in_words_what_was_answered() {
+    let g = an_unconfirmed("SELL", Says::Empty).await;
+    let told = "reason=ANSWER_BEHIND — the tax service named no document of this register; \
+                the gateway asks again by itself";
+    assert_said(&recheck(&g).await, 0, "NOT_YET", told);
+}
+
 /// No answer: the document rests `SENT` — the ledger a crash between the move and the question
 /// leaves too. The service starts again on the same database, asks, and the document is confirmed.
 #[tokio::test]
