@@ -19,6 +19,7 @@ pub mod reconciliation;
 pub mod register_header;
 pub mod register_health;
 pub mod shift;
+pub mod stopped_register;
 pub mod time_budget;
 pub mod vat_number_check;
 pub mod write_path;

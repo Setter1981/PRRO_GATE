@@ -89,6 +89,10 @@ pub fn attention(code: &str) -> Option<&'static str> {
         "NODE_STOP_MODE" => {
             "Каса зупинена (стоп): продаж неможливий, доки людина не розбереться з причиною."
         }
+        "WAITS_TAX_SERVICE" => {
+            "ДПС ще не відповіла, чи прийняла останній документ каси: щойно відповість, каса \
+             запрацює сама. Нічого робити не треба."
+        }
         "NODE_BLOCKED" => "Каса заблокована: продаж неможливий.",
         "NODE_CRYPTO_DEGRADED" => "Не вдається підписувати документи — перевірте ключ касира.",
         "DELIVERY_HELD_SELLING_OFFLINE" => {
@@ -312,6 +316,7 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         // Node / offline.
         "NODE_GOING_ONLINE" => "каса повертається онлайн",
         "NODE_STOP_MODE" => "касу зупинено (стоп)",
+        "NODE_WAITS_TAX_SERVICE" => "каса чекає відповіді ДПС про попередній документ",
         "NODE_BLOCKED" => "касу заблоковано",
         "NODE_CRYPTO_DEGRADED" => "проблема з ключем підпису",
         "ADMIN_GO_OFFLINE" => "оператор перевів касу в офлайн",
@@ -618,6 +623,7 @@ mod tests {
         }
         for a in [
             "NODE_STOP_MODE",
+            "WAITS_TAX_SERVICE",
             "NODE_BLOCKED",
             "NODE_CRYPTO_DEGRADED",
             "SHIFT_REQUIRES_MANUAL_RECONCILIATION",

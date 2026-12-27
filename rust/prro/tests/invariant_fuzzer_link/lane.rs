@@ -439,8 +439,8 @@ pub const KNOWN_GAPS: &[Gap] = &[
                    document is built after the pilot",
         condition: "the register holds an unresolved reservation of an ONLINE-origin document \
                     (not a shift open, a Z or a session END) whose send got no answer",
-        admitted: "P4: the refusal NODE_STOP_MODE while it rests and the link is not Up (and the \
-                   unanswered request itself)",
+        admitted: "P4: the refusal NODE_WAITS_TAX_SERVICE / NODE_STOP_MODE while it rests and the \
+                   link is not Up (and the unanswered request itself)",
         still_demanded: "P5 whole; P6",
     },
     Gap {
@@ -1915,7 +1915,8 @@ impl Case {
         if self.the_lane_killed_it(&idem, ans) {
             return;
         }
-        // G1: NODE_STOP_MODE while the online hold rests and the link is not up; and the
+        // G1: NODE_WAITS_TAX_SERVICE (a person's hold: NODE_STOP_MODE) while the online hold rests
+        // and the link is not up; and the
         // unanswered request whose own send made the hold — only where G1's cause can be: a
         // half-open link (its reachability check says yes). Asked over a `Refused` / `Silent`
         // link the automatic entry must have taken the request offline before any send.
@@ -1936,7 +1937,10 @@ impl Case {
         };
         let g1 = (before.g1 || now.g1)
             && !link_up
-            && (refused_code == Some("NODE_STOP_MODE") || own_hold);
+            && (matches!(
+                refused_code,
+                Some("NODE_STOP_MODE" | "NODE_WAITS_TAX_SERVICE")
+            ) || own_hold);
         let g2 = before.g2 && refused_code.is_some();
         let g4 = before.g4 && refused_code.is_some();
         let g4_own = now.g4 && own_hold;

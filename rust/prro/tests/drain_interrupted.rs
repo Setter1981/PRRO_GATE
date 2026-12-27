@@ -608,9 +608,12 @@ async fn b1_a_lost_send_with_the_tax_service_unreachable_sells_offline_then_heal
     let g = gateway(Seam::Closed).await;
     let pool = g.app.db();
     held_second_sale(&g, 10, sale_lost_on_its_way).await;
-    assert!(attention(pool)
-        .await
-        .contains(&"NODE_STOP_MODE".to_string()));
+    let stopped = attention(pool).await;
+    assert!(
+        stopped.contains(&"WAITS_TAX_SERVICE".to_string())
+            && !stopped.contains(&"NODE_STOP_MODE".to_string()),
+        "the service settles the hold by itself: {stopped:?}"
+    );
     interrupted_over_the_hold(&g, "offline-sell-2").await;
     let status = attention(pool).await;
     assert!(
@@ -620,6 +623,10 @@ async fn b1_a_lost_send_with_the_tax_service_unreachable_sells_offline_then_heal
     assert!(
         !status.contains(&"NODE_STOP_MODE".to_string()),
         "{status:?}"
+    );
+    assert!(
+        !status.contains(&"WAITS_TAX_SERVICE".to_string()),
+        "the register sells: it is not the register that waits, {status:?}"
     );
 
     for i in 4..=6 {

@@ -271,6 +271,9 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         | "SHIFT_RELEASE_TAX_SERVICE_UNAVAILABLE"
         | "NODE_BLOCKED"
         | "NODE_STOP_MODE"
+        // The register is stopped only until the tax service answers about a held document: the
+        // gateway settles it by itself (`services::stopped_register`).
+        | "NODE_WAITS_TAX_SERVICE"
         | "NODE_CRYPTO_DEGRADED"
         | "NODE_GOING_ONLINE"
         // A.3 PR-C (D5 gate) — an older non-issued sibling rests on the FN;
@@ -2597,6 +2600,7 @@ mod tests {
         for code in [
             "NODE_BLOCKED",
             "NODE_STOP_MODE",
+            "NODE_WAITS_TAX_SERVICE",
             "NODE_CRYPTO_DEGRADED",
             "NODE_GOING_ONLINE",
         ] {

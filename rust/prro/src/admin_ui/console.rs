@@ -2003,6 +2003,10 @@ fn refusal_text(op: ConsoleOp, code: &str) -> String {
             "замало офлайн-кодів, щоб закрити зміну без зв'язку — повторіть, коли зв'язок повернеться"
         }
         "NODE_STOP_MODE" => "касу зупинено — див. сторінку «Обслуговування»",
+        "NODE_WAITS_TAX_SERVICE" => {
+            "каса чекає відповіді податкової про попередній документ і запрацює сама — повторіть \
+             за хвилину"
+        }
         "NODE_BLOCKED" => "касу заблоковано",
         "NODE_GOING_ONLINE" => "каса повертається онлайн — повторіть за хвилину",
         "FISCAL_REJECTED" => "податкова відхилила документ",
@@ -2544,6 +2548,7 @@ mod tests {
             "OFFLINE_CODES_TOO_FEW_FOR_SHIFT",
             "OFFLINE_CODES_TOO_FEW_TO_CLOSE",
             "NODE_STOP_MODE",
+            "NODE_WAITS_TAX_SERVICE",
             "NODE_BLOCKED",
             "NODE_GOING_ONLINE",
             "FISCAL_REJECTED",

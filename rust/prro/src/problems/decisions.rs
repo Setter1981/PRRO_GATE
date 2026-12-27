@@ -300,6 +300,12 @@ pub const AUDIT: &[AuditKind] = &[
         "Під час запуску податкова не назвала жодного документа цієї каси, хоча раніше їх \
          приймала. Касу не заблоковано; нічого робити не треба.",
     ),
+    // The register is stopped only until the tax service says what became of a held document.
+    tax_service(
+        "STAGE_ACQUIRE_WAITS_TAX_SERVICE_REFUSED",
+        "Запит відхилено: податкова ще не відповіла про попередній документ каси. Щойно відповість, \
+         каса запрацює сама; нічого робити не треба.",
+    ),
     // Its check has one document's id and another's content.
     tax_service(
         tax_answer_rows::DISAGREEMENT_EVENT,
@@ -1079,6 +1085,7 @@ pub const REFUSALS: &[(&str, Decision)] = &[
     ("NODE_CRYPTO_DEGRADED", Decision::Environment),
     // The tax service has not said what became of a receipt.
     ("Z_QUIESCENCE_PENDING", Decision::TaxService),
+    ("NODE_WAITS_TAX_SERVICE", Decision::TaxService),
     ("FISCAL_REJECTED", Decision::TaxService),
     // The calling program's request does not meet the contract.
     ("ARTICLE_CODE_INVALID", Decision::KnownDifference),

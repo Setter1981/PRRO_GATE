@@ -178,6 +178,9 @@ pub enum RejectionReason {
     NodeBlocked,
     /// Mode = `StopMode` — legal hold / regulatory pause.  Rare.
     NodeStopMode,
+    /// Mode = `StopMode` over a hold the held resolver may still settle by itself: the register
+    /// waits for the tax service, not for a person (`services::stopped_register`). Transient.
+    NodeWaitsTaxService,
     /// Mode = `CryptoDegraded` — crypto subsystem degraded
     /// (key expiry imminent, sidecar down).  Operator MUST intervene
     /// before next op succeeds.

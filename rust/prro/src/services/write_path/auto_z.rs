@@ -45,6 +45,7 @@ use crate::db::repositories::node_state;
 use crate::db::types::DbShiftId;
 use crate::runtime::ingress::seam::FiscalError;
 use crate::runtime::ingress::z_builder::{z_gate, ZGate};
+use crate::services::stopped_register;
 use crate::services::time_budget::{self, Clock, EnforcementToggles, TimeBudgetGate};
 use crate::services::write_path::inline;
 use crate::services::write_path::inline_map::codes;
@@ -318,7 +319,10 @@ pub async fn run_auto_z_if_over_limit(
         entity_id: shift_hex.clone(),
         exhausted_event: ATTEMPTS_EXHAUSTED_EVENT,
     };
-    let refused = refused_by_the_mode(ns.mode);
+    let refused = match refused_by_the_mode(ns.mode) {
+        Some(code) => Some(stopped_register::refusal_code(pool, fiscal_number, code).await),
+        None => None,
+    };
     let (row, new) = match internal_attempts::claim(pool, purpose, entry, refused).await? {
         Claim::New(row) => {
             // The schedule, not the 24h limit, is what closes this shift: said once per shift.
@@ -439,7 +443,8 @@ pub async fn run_auto_z_if_over_limit(
 pub(crate) const ATTEMPTS_EXHAUSTED_EVENT: &str = "AUTO_Z_ATTEMPTS_EXHAUSTED";
 
 /// The code of the refusal a new document meets in this mode (`stage_acquire`'s mode guard, which
-/// stays the one that decides), `None` where it is admitted.
+/// stays the one that decides), `None` where it is admitted. A stop that only waits for the tax
+/// service is named afterwards (`stopped_register::refusal_code`).
 fn refused_by_the_mode(mode: NodeMode) -> Option<&'static str> {
     match mode {
         NodeMode::Online | NodeMode::GoingOffline | NodeMode::Offline => None,
