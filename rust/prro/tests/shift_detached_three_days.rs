@@ -128,8 +128,7 @@ async fn refused(g: &Gateway, cashier: &str, command: &str, idem: &str) -> (u16,
 
 /// The register's detached shifts, oldest first, by the repository's one definition.
 async fn detached(pool: &SqlitePool) -> Vec<ShiftId> {
-    let mut conn = pool.acquire().await.unwrap();
-    prro::db::repositories::shifts::detached_for_fn(&mut conn, FN)
+    prro::db::repositories::shifts::detached_for_fn(pool, FN)
         .await
         .unwrap()
         .into_iter()
