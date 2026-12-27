@@ -1403,6 +1403,23 @@ async fn a_go_offline_refused_by_its_own_checks_is_said_by_its_code() {
     }
 }
 
+/// A register taken off the registration is not sent offline either, and the report says so by that
+/// name: nothing changed, the register as it was.
+#[tokio::test]
+async fn a_deregistered_register_refuses_the_wish_by_its_name() {
+    let mut r = Reporting::new("").await;
+    r.sql("UPDATE node_state SET mode = 'DEREGISTERED'").await;
+    r.collector.wishes(vec![(FN, H, "w1")], vec![]);
+    r.answered().await;
+    r.report_soon().await;
+    assert_eq!(r.outcome(), said("w1", "REGISTER_DEREGISTERED"));
+    assert_eq!(r.refusals().await, ["REGISTER_DEREGISTERED"]);
+    assert_eq!(r.mode().await, "DEREGISTERED");
+    assert_eq!(r.hold().await, None);
+    let sessions = "SELECT CAST(COUNT(*) AS TEXT) FROM offline_sessions";
+    assert_eq!(r.text(sessions).await, "0");
+}
+
 /// A wish that cannot be read — no such number, no id, a term already over — is passed over
 /// without a word, and does not stand in the way of a good one for the same register.
 #[tokio::test]
