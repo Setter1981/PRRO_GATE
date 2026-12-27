@@ -9101,22 +9101,21 @@ async fn sent_documents(ctx: &interp::FuzzCtx) -> Vec<(i64, String)> {
 }
 
 /// The 1024-case run's AUD-K8-1 (`harness_refused_end_outage`, seed 20261224), shortest form: the
-/// delivery stops at a refused Z, "not accepted" cancels the next shift's opening behind it, and
-/// "go online" over that shift in manual reconciliation sends one document — the END the drain has
-/// just made to finish the session beside the shift
+/// delivery stops at a refused sale, "not accepted" cancels the shift's own Z behind it, and "go
+/// online" over that shift in manual reconciliation sends one document — the END the drain has just
+/// made to finish the session beside the shift
 /// (`delivery_resume::session_to_finish_beside_the_shift`) — and nothing of the backlog.
 #[test]
-fn go_online_over_an_opening_cancelled_by_a_ruling_sends_the_end_and_nothing_else() {
+fn go_online_over_a_z_cancelled_by_a_ruling_sends_the_end_and_nothing_else() {
     s3_rt().block_on(async {
         let lifted = time_model::Lifted::default();
         let (mut ctx, mut model, mut s3) = outage_fixture(20, false, lifted).await;
         let mut st = CrashState::default();
-        let refused_z = DpsScript::aimed(2, op::Aim::SignerNotRegistered);
+        let refused_sale = DpsScript::aimed(2, op::Aim::SignerNotRegistered);
         for step in [
             S3Op::Core(Op::OfflineSell),
             S3Op::Core(Op::OfflineZReport),
-            S3Op::OfflineShiftOpenBy(0),
-            S3Op::Core(Op::GoOnline(refused_z)),
+            S3Op::Core(Op::GoOnline(refused_sale)),
             S3Op::Core(Op::OperatorComplete(
                 OperatorResolutionKind::NotAcceptedOffline,
             )),
@@ -9128,14 +9127,17 @@ fn go_online_over_an_opening_cancelled_by_a_ruling_sends_the_end_and_nothing_els
             ShiftState::RequiresManualReconciliation
         );
         let (sent, next) = (sent_documents(&ctx).await, ctx.read_next_lnd().await);
+        let ledger = ctx.read_doc_states_by_lnd().await;
+        let predicted = model.session_is_finished_beside_the_shift();
 
-        let _ = interp::run_op(&mut ctx, &Op::GoOnline(DpsScript::ack_path())).await;
+        let answer = interp::run_op(&mut ctx, &Op::GoOnline(DpsScript::ack_path())).await;
 
         assert_eq!(
             sent_documents(&ctx).await[sent.len()..],
             [(next, "OFFLINE_SESSION_END".to_string())],
-            "sent before it: {sent:?}"
+            "{answer:?}; sent before it {sent:?}, the ledger then {ledger:?}"
         );
+        assert!(predicted, "the model's condition of that send: {ledger:?}");
         assert_eq!(
             ctx.read_shift_state().await,
             ShiftState::RequiresManualReconciliation,
