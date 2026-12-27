@@ -2568,7 +2568,7 @@ async fn crash_after_sign(ctx: &mut FuzzCtx) -> RealOutcome {
         // the BOOT resume of this crashed doc runs the stage_send signer guard
         // on the Online lane, and a NULL signer is a structural refusal
         // (`SignerIdMissing`) that would false-strand the doc at SIGNED.
-        signed_by_cashier_id: Some(CashierId::new(CASHIER).expect("fixture cashier id")),
+        signed_by_cashier_id: Some(CashierId::new(&ctx.cashier).expect("the acting cashier's id")),
         driver_id: None,
     };
     let driver_id = row
@@ -2637,7 +2637,7 @@ async fn crash_after_offline_ack(ctx: &mut FuzzCtx) -> RealOutcome {
         payload_sha256_canonical: row.payload_sha256_canonical,
         source_sha256: row.payload_sha256_canonical,
         // Signer attributed like the real inline path (see crash_after_sign).
-        signed_by_cashier_id: Some(CashierId::new(CASHIER).expect("fixture cashier id")),
+        signed_by_cashier_id: Some(CashierId::new(&ctx.cashier).expect("the acting cashier's id")),
         driver_id: None,
     };
     let driver_id = row
