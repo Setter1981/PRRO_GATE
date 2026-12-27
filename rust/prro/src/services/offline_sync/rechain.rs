@@ -60,8 +60,8 @@ use crate::db::repositories::{
 use crate::db::tx::with_immediate;
 use crate::db::types::{DbDocState, DbDocType, DbDocumentId, DbOfflineSessionId};
 use crate::runtime::bindings::{OperatorBindings, SignerSelectError};
-use crate::services::offline_sync::backlog_drain::session_end_request_id;
 use crate::services::offline_sync::offline_code_replenish::{self, Ambiguity};
+use crate::services::offline_sync::session_end;
 use crate::services::write_path::stage_sign::{
     self, NoTxBuildSignInputs, SignError, SigningContext,
 };
@@ -328,17 +328,11 @@ pub async fn rechain_tail(
     if rows.is_empty() {
         return refused(RechainRefusal::NoTail);
     }
-    // Any row of the END's request id counts, as for the interrupt of a drain (`drain_interrupt`).
-    let end_minted: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM fiscal_documents WHERE request_id = ?)")
-            .bind(
-                session_end_request_id(fiscal_number, session_id)
-                    .as_bytes()
-                    .as_slice(),
-            )
-            .fetch_one(pool)
-            .await?;
-    if end_minted {
+    // An END in any state counts, as for the interrupt of a drain (`drain_interrupt`).
+    let mut conn = pool.acquire().await?;
+    let end = session_end::of_session(&mut conn, fiscal_number, session_id).await?;
+    drop(conn);
+    if end.is_some() {
         return refused(RechainRefusal::SessionEndMinted);
     }
     let mut tail: Vec<&Row> = Vec::with_capacity(rows.len());

@@ -94,7 +94,7 @@ const OLPD: &str = "OPENED_LOCAL_PENDING_DRAIN";
 struct TaxService {
     sends: AtomicUsize,
     last_id: Mutex<Option<String>>,
-    reject_send: Mutex<Option<usize>>,
+    reject_send: Mutex<Option<(usize, i32)>>,
     lose_answer: Mutex<Option<usize>>,
     offline_sent: Mutex<Vec<String>>,
     refused: Mutex<Vec<String>>,
@@ -116,7 +116,11 @@ impl TaxService {
     }
     /// Refuse (`-5`) the send `ahead` sends from now (0 = the next one).
     fn reject_send_in(&self, ahead: usize) {
-        *self.reject_send.lock().unwrap() = Some(self.sends() + ahead);
+        self.reject_send_with(ahead, -5);
+    }
+    /// The same with `code`.
+    fn reject_send_with(&self, ahead: usize, code: i32) {
+        *self.reject_send.lock().unwrap() = Some((self.sends() + ahead, code));
     }
     /// Take the send `ahead` sends from now, and lose its answer.
     fn lose_answer_in(&self, ahead: usize) {
@@ -160,10 +164,11 @@ impl DpsChannel for TaxService {
                 .push(envelope.id_offline.clone());
             envelope.id_offline.clone()
         };
-        if *self.reject_send.lock().unwrap() == Some(n) {
+        let rejected = *self.reject_send.lock().unwrap();
+        if let Some((_, code)) = rejected.filter(|(at, _)| *at == n) {
             self.refused.lock().unwrap().push(id);
             return Err(DpsError::Server {
-                code: -5,
+                code,
                 message: "stub: refused".into(),
             });
         }
@@ -1444,12 +1449,13 @@ async fn d5_an_aborted_document_of_the_session_does_not_stop_the_resume() {
 }
 
 /// D5 for the session's END: every content document delivered, then the END — an online
-/// issuance, its row bound to no session — refused by the tax service; the drain escalates the
-/// register over it (`session_end_not_sent`). A resume would let the next tick's crash-recovery
-/// finalize close the session without its END: refused `DOCUMENT_NOT_DELIVERABLE`, naming it;
-/// nothing changed but the Warning row.
+/// issuance, its row bound to no session — answered with a refusal the register cannot act on
+/// (`-6`); the drain escalates the register over it (`session_end_not_sent`), and a person rules it
+/// not accepted. No resume over it, the ruling's own nor an explicit one: refused
+/// `DOCUMENT_NOT_DELIVERABLE`, naming it; nothing changed but the Warning row. (An END refused
+/// before it had a number stops no shift: `session_end_refused.rs`.)
 #[tokio::test]
-async fn d5_a_session_end_the_tax_service_refused_is_not_resumed_over() {
+async fn d5_a_session_end_ruled_not_accepted_is_not_resumed_over() {
     let g = gateway(Seam::Closed).await;
     let pool = g.app.db();
     issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
@@ -1458,8 +1464,13 @@ async fn d5_a_session_end_the_tax_service_refused_is_not_resumed_over() {
     issue(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
     issue(&g, CASHIER_A, "SELL", "offline-sell-2", CASH_SALE).await;
     link_back(&g).await;
-    g.tax.reject_send_in(3); // the BEGIN, the two sales, the END ← refused
+    g.tax.reject_send_with(3, -6); // the BEGIN, the two sales, the END ← answered -6
     let ran = drain_tick(&g).await;
+    assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture: a person's");
+    let rid = pending_reservation(pool).await;
+    prro::admin::resolve_operator_pending(pool, FN, rid, OperatorResolution::NotAccepted)
+        .await
+        .expect("the NotAccepted ruling");
     let end_state: String = sqlx::query_scalar(
         "SELECT state FROM fiscal_documents \
          WHERE fiscal_number = ? AND doc_type = 'OFFLINE_SESSION_END'",
@@ -1469,7 +1480,7 @@ async fn d5_a_session_end_the_tax_service_refused_is_not_resumed_over() {
     .await
     .unwrap();
     eprintln!(
-        "TRACE after the END's refusal: tick {ran:?}, END {end_state}, mode {}",
+        "TRACE after the END's ruling: tick {ran:?}, END {end_state}, mode {}",
         node_mode(pool).await
     );
     assert_eq!(
@@ -1481,7 +1492,7 @@ async fn d5_a_session_end_the_tax_service_refused_is_not_resumed_over() {
     assert_eq!(
         node_mode(pool).await,
         "GOING_ONLINE",
-        "fixture: no hold for an online END"
+        "fixture: the ruling lifts the stop"
     );
     assert_eq!(session_states(pool).await, vec!["DRAINING".to_string()]);
     let before = ledger(pool).await;

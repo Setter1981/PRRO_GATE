@@ -1433,6 +1433,40 @@ impl ActionRunner {
         }
     }
 
+    /// «Передати ще раз» over the refused END of the session being delivered
+    /// (`delivery_retry::make_the_end_again`); `None` — no END of the register is refused. It is a
+    /// drain, so it runs under the App's reconcile mutex, taken before the register's lease as
+    /// everywhere.
+    async fn make_the_end_again(
+        &self,
+        fiscal_number: &str,
+        view: &crate::services::reconciliation::RuntimeView<'_>,
+        actor: Option<&str>,
+    ) -> Result<Option<crate::services::reconciliation::delivery_retry::Retried>, AdminError> {
+        let pool = self.app.db();
+        let refused =
+            crate::services::register_health::offline_session_end_refused(pool, fiscal_number)
+                .await
+                .map_err(|e| AdminError::Infrastructure(format!("read the session's END: {e}")))?;
+        if refused.is_none() {
+            return Ok(None);
+        }
+        let (recon_guard, _lease) = self.app.deregistration_gates(fiscal_number).await;
+        self.refuse_deregistered(fiscal_number).await?;
+        self.refuse_unconfirmed_registration(fiscal_number).await?;
+        let watched = self.app.watch_registration(fiscal_number, view.dps);
+        crate::services::reconciliation::delivery_retry::make_the_end_again(
+            &recon_guard,
+            pool,
+            &view.through(&watched),
+            fiscal_number,
+            actor,
+            self.clock.as_ref(),
+        )
+        .await
+        .map_err(|e| admin::delivery_retry_error(fiscal_number, e))
+    }
+
     /// The one request for offline codes after an adoption, inside the running service
     /// (`auto_replenish::ask_once_after_adoption`). The caller has given the register's lease back.
     async fn ask_codes_after_adoption(
@@ -1708,6 +1742,15 @@ impl ActionRunner {
                 let binding = registry
                     .get(fiscal_number)
                     .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
+                let view = crate::services::reconciliation::RuntimeView {
+                    dps: binding.dps.as_ref(),
+                    signing_ctx: &binding.sign_ctx,
+                    fn_sign: &fn_sign,
+                };
+                let ended = Box::pin(self.make_the_end_again(fiscal_number, &view, actor)).await?;
+                if let Some(ended) = ended {
+                    return Ok(ActionOutcome::DeliveryRetried(ended));
+                }
                 let _lease = self.lease_to_rule(fiscal_number).await?;
                 restore_stop_for_operator(pool, fiscal_number).await?;
                 let mut retried = admin::retry_delivery_by(

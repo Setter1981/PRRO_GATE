@@ -841,6 +841,18 @@ pub const AUDIT: &[AuditKind] = &[
         "Офлайн-сесію не вдалося почати після кількох спроб: офлайн-продажі неможливі. Подивіться \
          «Обслуговування» каси.",
     ),
+    // The tax service refused the offline session's END (`-14`: the key is not registered, …): the
+    // register stays `GOING_ONLINE` until the cause is removed.
+    operator(
+        "OFFLINE_SESSION_END_REFUSED",
+        "Податкова відмовила завершити офлайн-сесію: каса не повернеться онлайн, доки причину не \
+         усунуто. Перевірте ключ касира і натисніть «Передати ще раз» в «Обслуговуванні» каси.",
+    ),
+    operator(
+        "OFFLINE_END_ATTEMPTS_EXHAUSTED",
+        "Офлайн-сесію не вдалося завершити після кількох спроб, більше шлюз сам не пробує. Усуньте \
+         причину і натисніть «Передати ще раз» в «Обслуговуванні» каси.",
+    ),
     // The excise warnings of a receipt that was issued (`runtime::ingress::convert::
     // ExciseWarningKind`): the operator checks the goods' code, group or stamps. Their sentences
     // name the goods code (`super::excise_warning_explanation`).

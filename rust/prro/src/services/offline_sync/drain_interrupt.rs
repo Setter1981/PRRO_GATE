@@ -24,12 +24,11 @@
 //! ([`NotInterrupted::code`]):
 //!
 //! * I1 `NO_LIVE_SESSION` — the register has a live offline session (`OPEN` or `DRAINING`);
-//! * I2 `SESSION_END_MINTED` — the session's END does not exist: no row carries the END's
-//!   per-session request id (`backlog_drain::session_end_request_id`), in ANY state. An END minted
-//!   and not issued is still the session's END (the drain's END step adopts it, the crash-recovery
-//!   finalize runs that step first — bd `PRRO_GATE-y84`, #608 — and never mints a second), and a
-//!   terminal one can never be replaced (the request id is unique): after any END row nothing may
-//!   follow it in the session. A KNOWN LIMIT: a register over a HELD END (its answer lost,
+//! * I2 `SESSION_END_MINTED` — the session's END does not exist, in ANY state
+//!   (`session_end::of_session`). An END minted and not issued is still the session's END (the
+//!   drain's END step adopts it, the crash-recovery finalize runs that step first — bd
+//!   `PRRO_GATE-y84`, #608), and after a refused one only another END is made: after any END row
+//!   no other document may follow it in the session. A KNOWN LIMIT: a register over a HELD END (its answer lost,
 //!   `held_resolution::is_held_session_end`) stays stopped while the link is down — it does not
 //!   sell offline meanwhile — and heals when the tax service answers: the held resolver settles the
 //!   END and the drain finishes;
@@ -142,7 +141,7 @@ use crate::services::offline_session::open_session_tx;
 use crate::services::offline_sync::auto_entry::{
     may_work_offline, NotEntered, AUTO_GO_OFFLINE_EVENT, NOT_ENTERED_EVENT,
 };
-use crate::services::offline_sync::backlog_drain::session_end_request_id;
+use crate::services::offline_sync::session_end;
 use crate::services::reconciliation::delivery_resume::manual_reconciliation;
 use crate::services::reconciliation::held_resolution::{
     hold_needs_a_person, hold_waits_for_the_tax_service, is_drain_hold, is_restored_hold,
@@ -354,14 +353,8 @@ pub async fn interrupt(
             };
             let (session_id, session_from) = (session.0, session_state.0);
             // I2 — no END row of the session, in any state.
-            let end_request_id = session_end_request_id(fiscal_number, session_id);
-            let end_minted: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM fiscal_documents WHERE request_id = ?)",
-            )
-            .bind(end_request_id.as_bytes().as_slice())
-            .fetch_one(&mut **tx)
-            .await?;
-            if end_minted {
+            let end = session_end::of_session(tx, fiscal_number, session_id).await?;
+            if end.is_some() {
                 return Ok(Err(NotInterrupted::SessionEndMinted));
             }
             // I3 — no shift in manual reconciliation.

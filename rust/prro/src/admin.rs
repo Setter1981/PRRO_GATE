@@ -1619,17 +1619,32 @@ pub async fn retry_delivery_by(
     actor: Option<&str>,
     clock: &dyn crate::services::time_budget::Clock,
 ) -> Result<crate::services::reconciliation::delivery_retry::Retried, AdminError> {
-    use crate::services::reconciliation::delivery_retry::{retry_delivery, RetryError};
     read_mode(pool, fiscal_number).await?;
-    retry_delivery(pool, dps, fn_sign, fiscal_number, actor, clock)
-        .await
-        .map_err(|e| match e {
-            RetryError::Refused(refusal) => AdminError::DeliveryRetryRefused {
-                fiscal_number: fiscal_number.to_string(),
-                refusal: Box::new(refusal),
-            },
-            RetryError::Internal(e) => AdminError::Infrastructure(format!("retry-delivery: {e:#}")),
-        })
+    crate::services::reconciliation::delivery_retry::retry_delivery(
+        pool,
+        dps,
+        fn_sign,
+        fiscal_number,
+        actor,
+        clock,
+    )
+    .await
+    .map_err(|e| delivery_retry_error(fiscal_number, e))
+}
+
+/// Why a delivery was not made again, as the action's error.
+pub(crate) fn delivery_retry_error(
+    fiscal_number: &str,
+    e: crate::services::reconciliation::delivery_retry::RetryError,
+) -> AdminError {
+    use crate::services::reconciliation::delivery_retry::RetryError;
+    match e {
+        RetryError::Refused(refusal) => AdminError::DeliveryRetryRefused {
+            fiscal_number: fiscal_number.to_string(),
+            refusal: Box::new(refusal),
+        },
+        RetryError::Internal(e) => AdminError::Infrastructure(format!("retry-delivery: {e:#}")),
+    }
 }
 
 /// `prro admin recheck-document --fn <FN> --document <ID>` (and the maintenance page's «Перевірити в

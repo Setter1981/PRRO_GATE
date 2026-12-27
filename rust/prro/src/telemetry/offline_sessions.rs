@@ -28,8 +28,7 @@ use sqlx::SqlitePool;
 use super::rfc3339;
 use crate::db::models::ids::{DocumentId, OfflineSessionId};
 use crate::problems::{safe_code, store};
-use crate::services::offline_sync::backlog_drain::session_end_request_id;
-use crate::services::offline_sync::offline_hold;
+use crate::services::offline_sync::{offline_hold, session_end};
 
 const WENT_OFFLINE_AUTO: &str = "AUTO_GO_OFFLINE";
 const WENT_OFFLINE_OPERATOR: &str = "ADMIN_GO_OFFLINE";
@@ -48,8 +47,8 @@ const DRAIN_FINALIZED: [&str; 3] = [
 const DRAIN_INTERRUPTED: &str = "OFFLINE_DRAIN_INTERRUPTED";
 const DRAIN_PARTIAL: &str = "OFFLINE_DRAIN_PARTIAL";
 
-/// The session's documents: those bound to it, and its END (bound to no session; found by the
-/// request id the drain derives for it). `?1` — the register, `?2` — the session, `?3` — the
+/// The session's documents: those bound to it, and its END (bound to no session;
+/// `session_end::of_session`, the last attempt). `?1` — the register, `?2` — the session, `?3` — the
 /// END's request id.
 const SESSION_DOCS: &str =
     "fd.fiscal_number = ?1 AND (fd.offline_session_id = ?2 OR fd.request_id = ?3)";
@@ -138,7 +137,11 @@ async fn one(
     hold: Option<&offline_hold::Hold>,
 ) -> sqlx::Result<c::OfflineSessionTiming> {
     let hex: String = id.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
-    let end_request = session_end_request_id(fiscal_number, id);
+    let end = {
+        let mut conn = pool.acquire().await?;
+        session_end::of_session(&mut conn, fiscal_number, id).await?
+    };
+    let end_request = end.as_ref().map(|end| end.request_id.as_bytes().to_vec());
     let ended = matches!(state, "CLOSED" | "ABORTED");
 
     // The span of the session in the audit log.
@@ -216,7 +219,7 @@ async fn one(
     ))
     .bind(fiscal_number)
     .bind(&id.as_bytes()[..])
-    .bind(&end_request.as_bytes()[..])
+    .bind(&end_request)
     .fetch_all(pool)
     .await?;
     let drain_started: Option<String> = sqlx::query_scalar(
@@ -233,7 +236,7 @@ async fn one(
         pool,
         fiscal_number,
         id,
-        &end_request.as_bytes()[..],
+        end.map(|end| end.document_id),
         state == "CLOSED",
     )
     .await?;
@@ -288,7 +291,7 @@ async fn one(
     ))
     .bind(fiscal_number)
     .bind(&id.as_bytes()[..])
-    .bind(&end_request.as_bytes()[..])
+    .bind(&end_request)
     .fetch_one(pool)
     .await?;
 
@@ -364,18 +367,11 @@ async fn drain_finished(
     pool: &SqlitePool,
     fiscal_number: &str,
     id: OfflineSessionId,
-    end_request: &[u8],
+    end: Option<DocumentId>,
     closed: bool,
 ) -> sqlx::Result<Option<String>> {
-    let end: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT document_id FROM fiscal_documents WHERE request_id = ? AND fiscal_number = ?",
-    )
-    .bind(end_request)
-    .bind(fiscal_number)
-    .fetch_optional(pool)
-    .await?;
     let docs: Vec<Vec<u8>> = match end {
-        Some(end) => vec![end],
+        Some(end) => vec![end.as_bytes().to_vec()],
         None if closed => {
             sqlx::query_scalar(
                 "SELECT document_id FROM fiscal_documents \

@@ -134,6 +134,10 @@ pub fn attention(code: &str) -> Option<&'static str> {
         }
         "TAX_ANSWER_BEHIND" => "ДПС відповідає із запізненням: документ чекає підтвердження.",
         "DOCUMENT_NOT_CONFIRMED" => "ДПС не підтвердила документ: потрібна перевірка.",
+        "OFFLINE_SESSION_END_REFUSED" => {
+            "ДПС відмовила завершити офлайн-сесію: каса не повернеться онлайн, доки причину не \
+             усунуто. Дія — «Передати ще раз» в обслуговуванні каси."
+        }
         "HEADER_INCOMPLETE" => {
             "У шапці чеків і звітів каси бракує обов'язкового реквізиту: назви підприємства, \
              назви точки, адреси або податкового номера. Каса працює, але документи друкуються \
@@ -318,6 +322,10 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         }
         "OFFLINE_BEGIN_ATTEMPTS_EXHAUSTED" => {
             "офлайн-сесію не вдалося почати після кількох спроб — офлайн-продажі неможливі"
+        }
+        "OFFLINE_SESSION_END_REFUSED" => "ДПС відмовила завершити офлайн-сесію",
+        "OFFLINE_END_ATTEMPTS_EXHAUSTED" => {
+            "офлайн-сесію не вдалося завершити після кількох спроб — потрібна людина"
         }
         "INTERNAL_REQUEST_LEFT_OPEN_CLOSED" => {
             "закрито незавершений запит самого шлюзу (службу було перервано)"
@@ -664,6 +672,7 @@ mod tests {
             "CODES_REQUEST_PENDING_CHECK",
             "TAX_ANSWER_BEHIND",
             "DOCUMENT_NOT_CONFIRMED",
+            "OFFLINE_SESSION_END_REFUSED",
             "HEADER_INCOMPLETE",
         ] {
             assert!(attention(a).is_some(), "{a}");
