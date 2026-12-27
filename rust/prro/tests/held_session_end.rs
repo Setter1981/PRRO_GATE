@@ -1048,13 +1048,15 @@ const NO_WAY_OUT: &[(&str, i32, &str)] = &[
         "DELIVERY_RESUME_DOCUMENT_NOT_DELIVERABLE",
     ),
     ("retry-delivery", 64, "DELIVERY_RETRY_NOT_A_DRAIN_HOLD"),
-    ("recheck-document", 64, ""),
+    ("recheck-document", 64, "RECHECK_NOT_A_PROBE_ESCALATION"),
+    // Exit 0: nothing is held.
     ("check-held", 0, ""),
-    ("recheck-tip", 64, ""),
-    ("reset-stop-mode", 64, ""),
-    ("go-online", 64, ""),
-    ("go-offline", 64, ""),
-    ("the senior's Z", 503, ""),
+    // These four: the mode is not one they work in.
+    ("recheck-tip", 64, "GOING_ONLINE"),
+    ("reset-stop-mode", 64, "GOING_ONLINE"),
+    ("go-online", 64, "GOING_ONLINE"),
+    ("go-offline", 64, "GOING_ONLINE"),
+    ("the senior's Z", 422, "SHIFT_RELEASE_NO_RULING"),
 ];
 
 /// What a person can press over an END that rests `SENT` with the shifts in manual
@@ -1113,7 +1115,7 @@ async fn pressed_over_a_dead_end(
         let said = report.stderr.join(" ");
         let named = said
             .split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
-            .find(|word| word.contains('_'))
+            .find(|word| word.trim_matches('_').contains('_'))
             .unwrap_or("")
             .to_string();
         answers.push((command.to_string(), report.exit_code, named));
