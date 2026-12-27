@@ -1182,6 +1182,34 @@ async fn the_slower_loops_leave_a_deregistered_register_alone_too() {
     assert_eq!(ledger(pool).await, before);
 }
 
+/// The probe itself passes a deregistered register by, whoever runs it: the loop looks at the mode
+/// first, but a register may be deregistered between that look and the probe's own reading.
+#[tokio::test]
+async fn the_probe_itself_asks_nothing_about_a_deregistered_register() {
+    use prro::services::offline_sync::return_online_probe::{
+        run_tick_for_fn, SkipReason, TickOutcome,
+    };
+    let (g, struck) = register().await;
+    struck.strike(-13);
+    deregister(&g).await;
+    let pool = g.app.db();
+    let (before, mark, calls) = (ledger(pool).await, audit_mark(pool).await, struck.all());
+    let sign = CheckSignBlob(vec![0xAB, 0xCD]);
+    let outcome = run_tick_for_fn(pool, struck.as_ref(), FN, &sign)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        TickOutcome::Skipped {
+            fiscal_number: FN.to_string(),
+            reason: SkipReason::RegisterDeregistered,
+        }
+    );
+    assert_eq!(struck.all(), calls);
+    assert_eq!(rows_since(&g, mark).await, Vec::<String>::new());
+    assert_eq!(ledger(pool).await, before);
+}
+
 // ─── 7: the automatic offline entry ───────────────────────────────────────────
 
 /// The connection opens: the tax service is there, and it answers.
