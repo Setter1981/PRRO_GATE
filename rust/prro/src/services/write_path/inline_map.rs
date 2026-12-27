@@ -820,6 +820,19 @@ mod tests {
         ));
     }
 
+    /// The entrance refuses a deregistered register before these two guards; a register deregistered
+    /// between the entrance's look and theirs gets the same answer, never a "try again" 503.
+    #[test]
+    fn both_later_guards_refuse_a_deregistered_register_for_good() {
+        for fe in [
+            map_rejection(&RejectionReason::RegisterDeregistered, RID),
+            map_dispatcher_refusal(&DispatcherRefusalReason::RegisterDeregistered, RID),
+        ] {
+            assert_eq!(code_of(&fe), codes::REGISTER_DEREGISTERED);
+            assert_eq!(http(code_of(&fe)), 422);
+        }
+    }
+
     /// CORRECTION 4: offline-ack refusal must NOT collapse into a generic 503 —
     /// node-mode refusals keep precise NODE_* 503 codes; every other reason is a
     /// structural breach → 500 with a distinct fenced code.
