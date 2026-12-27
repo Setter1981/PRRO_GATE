@@ -987,7 +987,6 @@ async fn an_end_taken_behind_an_unusable_answer_and_ruled_accepted_rests_for_eve
                 vec![RMR; shape.undelivered().len()],
                 "{shape:?}"
             );
-        };
             prro::db::invariant_scan::assert_clean(pool).await;
         };
         rests().await;
@@ -998,12 +997,12 @@ async fn an_end_taken_behind_an_unusable_answer_and_ruled_accepted_rests_for_eve
         rests().await;
 
         // Everything a person has for it, then a restart and the loops once more.
-        let answers = pressed_over_a_dead_end(&g, shape.cashier()).await;
+        let answers = pressed_over_a_dead_end(&g, shape.cashier(), "z-of-the-senior").await;
         eprintln!("TRACE {shape:?}: {answers:?}");
         rests().await;
         let g = g.restart().await;
         minutes(&g, 10).await;
-        let again = pressed_over_a_dead_end(&g, shape.cashier()).await;
+        let again = pressed_over_a_dead_end(&g, shape.cashier(), "z-after-a-restart").await;
         assert_eq!(again, answers, "{shape:?}: the same after a restart");
         let pool = g.app.db();
         assert_eq!(end_state(pool).await, "SENT", "{shape:?}");
@@ -1040,7 +1039,11 @@ async fn minutes(g: &Gateway, n: usize) {
 
 /// What a person can press over an END that rests `SENT` with the shifts in manual
 /// reconciliation, and the senior cashier's Z: each one's exit code and the code it named.
-async fn pressed_over_a_dead_end(g: &Gateway, cashier: &str) -> Vec<(String, i32, String)> {
+async fn pressed_over_a_dead_end(
+    g: &Gateway,
+    cashier: &str,
+    z_key: &str,
+) -> Vec<(String, i32, String)> {
     use prro::db::repositories::cashier_roles::{replace_for_register, CashierRole};
     let pool = g.app.db();
     let fiscal_number = || FN.to_string();
@@ -1088,6 +1091,7 @@ async fn pressed_over_a_dead_end(g: &Gateway, cashier: &str) -> Vec<(String, i32
         let command = request.command();
         let report = run(g, request, command).await;
         let said = report.stderr.join(" ");
+        eprintln!("TRACE   {command}: exit {}: {said}", report.exit_code);
         let named = said
             .split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
             .find(|word| word.contains('_'))
@@ -1104,7 +1108,7 @@ async fn pressed_over_a_dead_end(g: &Gateway, cashier: &str) -> Vec<(String, i32
         refreshed_at: "2026-12-09T20:00:00Z".into(),
     };
     replace_for_register(pool, FN, &[senior]).await.unwrap();
-    let z = drive(g, cashier, "Z_REPORT", "z-of-the-senior", NO_GOODS).await;
+    let z = drive(g, cashier, "Z_REPORT", z_key, NO_GOODS).await;
     answers.push(("the senior's Z".into(), i32::from(z.status), z.code));
     answers
 }

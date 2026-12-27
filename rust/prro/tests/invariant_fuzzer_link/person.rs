@@ -27,7 +27,9 @@
 //! the same before and after. One exception, the product's own text (admin-runbook §3.5: an action
 //! that is refused or gets no answer leaves the register stopped): a refused `retry-delivery` or
 //! ruling over a hold moves the mode `OFFLINE` → `STOP_MODE`, and only that — not a ruling refused
-//! by its question ([`REFUSED_BY_THE_QUESTION`]), which is asked before the stop is put back.
+//! by its question ([`REFUSED_BY_THE_QUESTION`]), which is asked before the stop is put back. And
+//! `retry-delivery` over a refused END, which makes and sends the next one: refused again, or not
+//! answered, that attempt's own rows are there and nothing else ([`without_the_next_end`]).
 //!
 //! **P8** — `check-before-deregistration` always, `check-held` with nothing held: the same
 //! fingerprint whatever the answer. `check-held` over a hold is NOT read-only: it runs the held
@@ -545,6 +547,57 @@ fn without_the_stop_put_back(changes: Vec<String>) -> Vec<String> {
     changes
         .into_iter()
         .filter(|c| !put_back(c) && !its_stamp(c))
+        .collect()
+}
+
+/// «Передати ще раз» over a refused END makes the next END, and its answer may be a refusal again,
+/// or none: that attempt's own rows — one document, one request, one reservation, the previous
+/// request closed, the register's counters (and its stop over an END with no answer) — are taken
+/// out of `changes`; with no such document in them nothing is.
+fn without_the_next_end(changes: Vec<String>, answered: bool) -> Vec<String> {
+    let state = if answered {
+        "\"state='REJECTED'\""
+    } else {
+        "\"state='SENDING'\""
+    };
+    let new_in = |c: &str, table: &str| c.starts_with(table) && c.contains("]: new [");
+    let its_document = |c: &str| {
+        new_in(c, "fiscal_documents[")
+            && c.contains("\"doc_type='OFFLINE_SESSION_END'\"")
+            && c.contains(state)
+    };
+    if changes.iter().filter(|c| its_document(c)).count() != 1 {
+        return changes;
+    }
+    let its_request = |c: &str| {
+        new_in(c, "ingress_inbox[") && c.contains("\"operation_type='OFFLINE_SESSION_END'\"")
+    };
+    let closed = |c: &str| {
+        c.starts_with("ingress_inbox[")
+            && (c.ends_with("]: status='PROCESSING' -> status='REJECTED'")
+                || c.contains("]: processed_at=NULL -> "))
+    };
+    let counters = |c: &str| {
+        c.starts_with("node_state[")
+            && (["next_lnd", "updated_at", "delivery_generation"]
+                .iter()
+                .any(|column| c.contains(&format!("]: {column}=")))
+                || (!answered && c.ends_with("]: mode='GOING_ONLINE' -> mode='STOP_MODE'")))
+    };
+    let mut once = [true, true, true];
+    changes
+        .into_iter()
+        .filter(|c| {
+            let single = [
+                its_document(c),
+                its_request(c),
+                new_in(c, "delivery_reservation["),
+            ];
+            match single.iter().position(|is| *is) {
+                Some(i) => !std::mem::take(&mut once[i]),
+                None => !closed(c) && !counters(c),
+            }
+        })
         .collect()
 }
 
@@ -1461,6 +1514,14 @@ impl Case {
         let mut changes = differences(before, after);
         if stop_first {
             changes = without_the_stop_put_back(changes);
+        }
+        if action.name == "retry-delivery" && !held {
+            let report = &self.person.last_report;
+            if report.contains("DELIVERY_RETRY_END_REFUSED_AGAIN") {
+                changes = without_the_next_end(changes, true);
+            } else if report.contains("DELIVERY_RETRY_NO_ANSWER") {
+                changes = without_the_next_end(changes, false);
+            }
         }
         if !changes.is_empty() {
             self.fail(
