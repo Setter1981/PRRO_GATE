@@ -52,9 +52,9 @@
 //! a question the link did not carry is not answered at all and does not use the fault up.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
@@ -63,10 +63,10 @@ use sqlx::SqlitePool;
 use prro::services::offline_sync::auto_entry::DpsReachability;
 use prro::transports::dps::channel::DpsChannel;
 use prro::transports::dps::dto::{
-    scripted_observation, CheckAck, CheckEnvelope, CheckSignBlob, OfflineCodesResponse, RroInfo,
-    StatusSnapshot,
+    scripted_observation, scripted_raw_observation, CheckAck, CheckEnvelope, CheckSignBlob,
+    OfflineCodesResponse, RroInfo, StatusSnapshot,
 };
-use prro::transports::dps::error::DpsError;
+use prro::transports::dps::error::{AuthorizationKind, DpsError};
 use prro::transports::dps::raw_reply::RawSendObservation;
 
 use super::read_fault::{self, FaultKind, ReadEvent, ReadFault};
@@ -92,7 +92,41 @@ pub enum CallKind {
     LastChk,
     Status,
     Codes,
+    /// The registration question (`infoRro`), in a case of the registration part.
+    Info,
     Other,
+}
+
+/// What the tax service's books say of one register (the registration part's cases).
+#[derive(Debug, Clone, Copy, Default)]
+struct Book {
+    /// Taken off for good: every call is answered `-13`.
+    struck: bool,
+    /// A glitch: so many answers more are `-13`, then normal again.
+    glitch: usize,
+    /// The glitch is the registration question's alone.
+    questions_only: bool,
+}
+
+/// One answer to the registration question, and the register when it was asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reading {
+    pub fn_id: String,
+    pub registered: bool,
+    /// The lane's clock at the answer: the rounds' time and the case's own.
+    pub at_secs: u64,
+    pub phase: &'static str,
+    pub before: BeforeReading,
+}
+
+/// The register as the production's rules look at it, read from the ledger by the lane's own words.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct BeforeReading {
+    pub mode: String,
+    /// A delivery nobody has resolved rests.
+    pub unresolved: bool,
+    /// An offline session is alive.
+    pub session: bool,
 }
 
 /// What the link does with one call.
@@ -258,6 +292,16 @@ pub struct LinkChannel {
     codes_calls: Mutex<Vec<CodesCall>>,
     /// The offline codes whose answer came back to the register (and the ones it began with).
     codes_arrived: Mutex<HashMap<String, Vec<String>>>,
+    /// The tax service's books of the registers; `None` — the case has no registration part, and
+    /// `infoRro` is not answered.
+    books: Mutex<Option<HashMap<String, Book>>>,
+    /// The answers to the registration question since the lane last took them.
+    readings: Mutex<Vec<Reading>>,
+    /// The sends refused `-13` since the lane last took them: the register and the document.
+    refused_sends: Mutex<Vec<(String, Option<[u8; 32]>)>>,
+    /// How far the rounds have moved the clock, and when the case began.
+    passed_secs: AtomicU64,
+    began: Instant,
 }
 
 /// `sha256` of a signed document's content (the document's `unsigned_xml_sha256`).
@@ -317,7 +361,67 @@ impl LinkChannel {
             reads: Mutex::new(Vec::new()),
             codes_calls: Mutex::new(Vec::new()),
             codes_arrived: Mutex::new(HashMap::new()),
+            books: Mutex::new(None),
+            readings: Mutex::new(Vec::new()),
+            refused_sends: Mutex::new(Vec::new()),
+            passed_secs: AtomicU64::new(0),
+            began: Instant::now(),
         })
+    }
+
+    // ── the registration (see `lane::registration`) ───────────────────────────────
+
+    /// From now on the tax service answers the registration question.
+    pub fn answer_about_registration(&self) {
+        *self.books.lock().unwrap() = Some(HashMap::new());
+    }
+
+    /// The tax service takes the register off its books: every call of it is answered `-13`.
+    pub fn strike_off(&self, fn_id: &str) {
+        let mut books = self.books.lock().unwrap();
+        let books = books.as_mut().expect("a case of the registration part");
+        books.entry(fn_id.to_string()).or_default().struck = true;
+    }
+
+    /// The next `answers` of the register's calls (`questions_only`: of the registration question)
+    /// are `-13`, then normal; 0 — the glitch is over.
+    pub fn glitch(&self, fn_id: &str, answers: usize, questions_only: bool) {
+        let mut books = self.books.lock().unwrap();
+        let books = books.as_mut().expect("a case of the registration part");
+        let book = books.entry(fn_id.to_string()).or_default();
+        book.glitch = answers;
+        book.questions_only = questions_only;
+    }
+
+    /// Is this call, which reached the tax service, answered `-13`? A glitch's answer is used up.
+    fn not_registered(&self, fn_id: &str, kind: CallKind) -> bool {
+        let mut books = self.books.lock().unwrap();
+        let Some(book) = books.as_mut().and_then(|b| b.get_mut(fn_id)) else {
+            return false;
+        };
+        if book.struck {
+            return true;
+        }
+        if book.glitch == 0 || (book.questions_only && kind != CallKind::Info) {
+            return false;
+        }
+        book.glitch -= 1;
+        true
+    }
+
+    /// `secs` have passed for the lane.
+    pub fn time_passes(&self, secs: u64) {
+        self.passed_secs.fetch_add(secs, Ordering::SeqCst);
+    }
+
+    /// The answers to the registration question since the last call of this.
+    pub fn take_readings(&self) -> Vec<Reading> {
+        std::mem::take(&mut *self.readings.lock().unwrap())
+    }
+
+    /// The sends refused `-13` since the last call of this.
+    pub fn take_refused_sends(&self) -> Vec<(String, Option<[u8; 32]>)> {
+        std::mem::take(&mut *self.refused_sends.lock().unwrap())
     }
 
     // ── the offline codes ──────────────────────────────────────────────────────────
@@ -702,8 +806,20 @@ impl LinkChannel {
     }
 
     /// Hand the document to its register's server: an accepting reply, turned by the server's
-    /// rules into their refusal when it breaks one.
-    async fn deliver(&self, envelope: CheckEnvelope) -> Result<CheckAck, DpsError> {
+    /// rules into their refusal when it breaks one. A register it does not know is refused first.
+    async fn deliver(
+        &self,
+        envelope: CheckEnvelope,
+    ) -> (Result<CheckAck, DpsError>, RawSendObservation) {
+        if self.not_registered(&envelope.rro_fn, CallKind::Send) {
+            let refused = (envelope.rro_fn, content_hash(&envelope.check_sign));
+            self.refused_sends.lock().unwrap().push(refused);
+            return not_registered_reply();
+        }
+        scripted_observation(self.accept(envelope).await)
+    }
+
+    async fn accept(&self, envelope: CheckEnvelope) -> Result<CheckAck, DpsError> {
         let server = self.server_of(&envelope.rro_fn)?;
         let id = if envelope.id_offline.is_empty() {
             let mut next = server.next_online.lock().unwrap();
@@ -739,7 +855,7 @@ impl LinkChannel {
         match verdict {
             Verdict::Serve => {
                 self.count_served(CallKind::Send);
-                scripted_observation(self.deliver(envelope).await)
+                self.deliver(envelope).await
             }
             Verdict::NoAnswer { reaches } => {
                 if reaches {
@@ -782,6 +898,26 @@ impl LinkChannel {
     }
 }
 
+/// `-13` to a call whose answer is a check, read by production's own decoder.
+fn not_registered_reply() -> (Result<CheckAck, DpsError>, RawSendObservation) {
+    scripted_raw_observation(prro::transports::dps::gen::CheckResponse {
+        id: String::new(),
+        status: -13,
+        id_sign: vec![],
+        data_sign: vec![],
+        error_message: "stub: no such register".into(),
+    })
+}
+
+/// `-13` to `statusRro` / `infoRro` (`dps::dto`).
+fn not_registered_error() -> DpsError {
+    DpsError::Authorization {
+        code: -13,
+        kind: AuthorizationKind::FiscalNumberNotRegistered,
+        message: "stub: no such register".into(),
+    }
+}
+
 /// Whether a request in link state `state` would get to the server at all (a kill or a drop at
 /// that call takes it only if the link let it through).
 fn passes(state: LinkState, kind: CallKind) -> bool {
@@ -811,6 +947,9 @@ impl DpsChannel for LinkChannel {
         self.question(CallKind::LastChk, fn_id.clone())?;
         let fn_id =
             fn_id.ok_or_else(|| DpsError::Decode("link: fn_sign names no register".into()))?;
+        if self.not_registered(&fn_id, CallKind::LastChk) {
+            return not_registered_reply().0;
+        }
         let server = self.server_of(&fn_id)?;
         let truth = match server.dps.last_chk(fn_sign).await {
             Err(DpsError::NotFound) if self.as_production.load(Ordering::SeqCst) => {
@@ -848,6 +987,9 @@ impl DpsChannel for LinkChannel {
         self.question(CallKind::Status, fn_id.clone())?;
         let fn_id =
             fn_id.ok_or_else(|| DpsError::Decode("link: fn_sign names no register".into()))?;
+        if self.not_registered(&fn_id, CallKind::Status) {
+            return Err(not_registered_error());
+        }
         let server = self.server_of(&fn_id)?;
         // The server answers from its own state (rule 4); the scripted leaf only says "answered".
         server.dps.push_status(Ok(StatusSnapshot {
@@ -867,8 +1009,59 @@ impl DpsChannel for LinkChannel {
     }
 
     async fn info_rro(&self, fn_sign: &CheckSignBlob) -> Result<RroInfo, DpsError> {
-        self.question(CallKind::Other, Self::register_of(fn_sign))?;
-        Err(DpsError::Transport("link: no operator list".into()))
+        let fn_id = Self::register_of(fn_sign);
+        if self.books.lock().unwrap().is_none() {
+            self.question(CallKind::Other, fn_id)?;
+            return Err(DpsError::Transport("link: no operator list".into()));
+        }
+        self.question(CallKind::Info, fn_id.clone())?;
+        let fn_id =
+            fn_id.ok_or_else(|| DpsError::Decode("link: fn_sign names no register".into()))?;
+        let before: BeforeReading = sqlx::query_as(
+            "SELECT mode, \
+                EXISTS (SELECT 1 FROM delivery_reservation r \
+                        WHERE r.fiscal_number = n.fiscal_number \
+                          AND (r.state IN ('RESERVED_NOT_STARTED', 'CALL_STARTED') \
+                               OR (r.state = 'OUTCOME_OBSERVED' \
+                                   AND r.apply_state = 'PENDING_APPLY'))) \
+                  AS unresolved, \
+                EXISTS (SELECT 1 FROM offline_sessions s WHERE s.fiscal_number = n.fiscal_number \
+                          AND s.state IN ('OPENING', 'OPEN', 'DRAINING')) AS session \
+             FROM node_state n WHERE fiscal_number = ?",
+        )
+        .bind(&fn_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| DpsError::Internal(format!("link: the register when it asked: {e}")))?;
+        let registered = !self.not_registered(&fn_id, CallKind::Info);
+        let at_secs = self.passed_secs.load(Ordering::SeqCst) + self.began.elapsed().as_secs();
+        self.readings.lock().unwrap().push(Reading {
+            fn_id,
+            registered,
+            at_secs,
+            phase: *self.phase.lock().unwrap(),
+            before,
+        });
+        if !registered {
+            return Err(not_registered_error());
+        }
+        Ok(RroInfo {
+            status_rro: 1,
+            open_shift: true,
+            online: true,
+            last_signer: "stub".into(),
+            name: "stub".into(),
+            name_to: "stub".into(),
+            addr: "stub".into(),
+            single_tax: false,
+            offline_allowed: true,
+            add_num: 0,
+            pn: String::new(),
+            operators: Vec::new(),
+            tins: String::new(),
+            lnum: 1,
+            name_pay: String::new(),
+        })
     }
 
     async fn ask_offline_codes(
@@ -918,8 +1111,12 @@ impl DpsChannel for LinkChannel {
         };
         let answered = if reached {
             self.count_served(CallKind::Codes);
-            let peer = self.server_of(&fn_id)?.peer.clone();
-            Some(peer.process_code_request(envelope.check_sign))
+            if self.not_registered(&fn_id, CallKind::Codes) {
+                Some(Err(not_registered_reply().0.expect_err("a refusal")))
+            } else {
+                let peer = self.server_of(&fn_id)?.peer.clone();
+                Some(peer.process_code_request(envelope.check_sign))
+            }
         } else {
             None
         };
@@ -928,7 +1125,9 @@ impl DpsChannel for LinkChannel {
             fate,
             reached,
             refused: match &answered {
-                Some(Err(DpsError::Server { code, .. })) => Some(*code),
+                Some(Err(
+                    DpsError::Server { code, .. } | DpsError::Authorization { code, .. },
+                )) => Some(*code),
                 Some(Err(e)) => panic!("LANE BUG: the server could not read a codes request: {e}"),
                 _ => None,
             },

@@ -140,6 +140,8 @@ pub enum Press {
     /// Not a button and never generated: the Z a SENIOR cashier sends from the POS, the way out
     /// the product names for a shift whose own Z a ruling cancelled (admin-runbook §3.3).
     SeniorCashiersZ,
+    /// `check-registration`: only the registration part's steps press it ([`super::registration`]).
+    CheckRegistration,
 }
 
 fn button() -> impl Strategy<Value = Press> {
@@ -506,7 +508,7 @@ pub async fn fingerprint(pool: &SqlitePool, fn_id: &str) -> Fingerprint {
 }
 
 /// What differs between two fingerprints: `table[row]: old → new`, one per column.
-fn differences(before: &Fingerprint, after: &Fingerprint) -> Vec<String> {
+pub fn differences(before: &Fingerprint, after: &Fingerprint) -> Vec<String> {
     let mut out = Vec::new();
     for (row, old) in before {
         match after.get(row) {
@@ -822,6 +824,12 @@ impl Person {
                 .any(|(after, upto)| audit_id > *after && audit_id <= *upto)
     }
 
+    /// Something of the register waits for a person though nobody pressed anything (a document
+    /// definitely refused in the drain): P9's table is its way out.
+    pub fn needs_a_person(&mut self, reg: usize) {
+        self.pressed.insert(reg);
+    }
+
     pub fn count_kills_in_a_start(&mut self, now: usize) {
         for _ in self.kills_in_a_start..now {
             self.count("kill inside a start");
@@ -1029,6 +1037,10 @@ impl Case {
                 "check-before-deregistration",
                 ActionRequest::CheckBeforeDeregistration { fiscal_number },
             ),
+            Press::CheckRegistration => plain(
+                "check-registration",
+                ActionRequest::CheckRegistration { fiscal_number },
+            ),
             Press::Rule { truthful } | Press::DeliverRest { truthful } => {
                 let rest = matches!(press, Press::DeliverRest { .. });
                 let Some(hold) = active_hold(self.lane.db(), &fiscal_number).await else {
@@ -1140,6 +1152,7 @@ impl Case {
             (Some((ruling, true)), Some(h)) => {
                 up && self.reads.is_none()
                     && matches!(press, Press::Rule { .. })
+                    && !self.may_be_refused_a_question(reg)
                     && self.nothing_stands_against(reg, *ruling, h).await
             }
             _ => false,
@@ -1147,7 +1160,9 @@ impl Case {
         let mode_before = gateway::node_mode(self.lane.db(), &fn_id).await;
         let before = fingerprint(self.lane.db(), &fn_id).await;
         let mark = self.audit_max().await;
-        self.person.pressed.insert(reg);
+        if press != Press::CheckRegistration {
+            self.person.pressed.insert(reg);
+        }
 
         let pressed = self.lane.press(action.request.clone()).await;
 
@@ -1192,6 +1207,7 @@ impl Case {
                 ));
                 let after = fingerprint(self.lane.db(), &fn_id).await;
                 self.p7_p8(reg, &action, said, hold.is_some(), &before, &after);
+                self.d2_d4_the_press(reg, action.name, said);
             }
         }
         // Did the action resolve the document held before it? (After a death: the ledger says.)
@@ -1462,6 +1478,10 @@ impl Case {
         rounds: usize,
         ruled: &mut HashSet<String>,
     ) {
+        // Refused while a suspicion stands, and for good after the verdict.
+        if self.off_the_books(reg) || self.suspected(reg) {
+            return;
+        }
         let gaps = self.gaps(reg).await;
         if gaps.g3 {
             self.early_remedy(reg, Cause::AttemptsSpent, rounds, &gaps, ruled)

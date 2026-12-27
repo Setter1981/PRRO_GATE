@@ -102,6 +102,8 @@ use super::reads::Reads;
 pub mod codes;
 #[path = "person.rs"]
 pub mod person;
+#[path = "registration.rs"]
+pub mod registration;
 #[path = "rounding.rs"]
 pub mod rounding;
 #[path = "terminal.rs"]
@@ -261,6 +263,9 @@ pub enum Op {
     OtherRounding {
         reg: usize,
     },
+    /// The tax service takes a register off its books, or says so by mistake ([`registration`]).
+    /// With one of these in it the case has the registration check running.
+    Registration(registration::Step),
 }
 
 impl Op {
@@ -864,6 +869,8 @@ pub struct Case {
     codes: Codes,
     /// The rounded receipts' part.
     rounding: rounding::Desk,
+    /// The registration part (`None`: the case has none).
+    books: Option<registration::Books>,
     /// The command of the step's last request (the fault counters').
     asked: &'static str,
     /// Every answer given, for P12 ([`terminal`]).
@@ -927,6 +934,7 @@ impl Case {
             person: Person::default(),
             codes: Codes::default(),
             rounding: rounding::Desk::default(),
+            books: None,
             asked: "",
             given: Vec::new(),
             key_was_free: false,
@@ -962,6 +970,10 @@ impl Case {
         }
         case.audit_mark = case.audit_max().await;
         case.codes_begin().await;
+        case.books = registration::Books::of(n, ops);
+        if case.books.is_some() {
+            case.lane.ask_about_registration();
+        }
         case
     }
 
@@ -1187,6 +1199,7 @@ impl Case {
     pub async fn run(&mut self) {
         self.steps().await;
         self.p5_comes_back().await;
+        self.d5_everybody_else_sells().await;
         self.final_replays().await;
         self.p15_cash_lines().await;
         self.p12_no_terminal_refusal_for_a_taken_document().await;
@@ -1266,6 +1279,7 @@ impl Case {
                     self.reach
                         .insert("a sale issued offline while an online hold rests");
                 }
+                self.d2_d4_the_request(reg, &ans);
                 let idx = self.w.reqs.len() - 1;
                 self.p3_answer_is_the_truth(idx, None).await;
                 if down && shift == Shift::Open {
@@ -1282,6 +1296,7 @@ impl Case {
                 };
                 let down = self.lane.link.state() != LinkState::Up;
                 let ans = self.request(reg, command, gateway::NO_GOODS).await;
+                self.d2_d4_the_request(reg, &ans);
                 let idx = self.w.reqs.len() - 1;
                 self.p3_answer_is_the_truth(idx, None).await;
                 if down {
@@ -1341,6 +1356,7 @@ impl Case {
                 self.lane.link.on_codes(*fault);
                 self.lane.link.down_after_a_codes_kill(*down);
             }
+            Op::Registration(step) => self.registration_step(*step).await,
             Op::OtherProgramBefore { .. } | Op::Codes(_) => {}
         }
     }
@@ -1360,6 +1376,8 @@ impl Case {
             let alive = self.lane.ticks(1).await;
             let events = self.lane.link.take_events();
             self.look_at_events(&events).await;
+            self.registration_look(&events).await;
+            self.the_glitches_pass();
             self.p11_printed_hashes(&events).await;
             for (reg, hold) in holds.iter().enumerate() {
                 let fn_id = self.lane.registers[reg].fn_id.clone();
@@ -1571,6 +1589,8 @@ impl Case {
     async fn after_step(&mut self, gaps_before: &[Gaps]) {
         let events = self.lane.link.take_events();
         self.look_at_events(&events).await;
+        self.registration_look(&events).await;
+        self.d3_d4_the_ledger().await;
         self.p11_printed_hashes(&events).await;
         let calls = self.lane.link.take_codes_calls();
         self.look_at_codes_calls(&calls);
@@ -1967,6 +1987,11 @@ impl Case {
         if self.the_lane_killed_it(&idem, ans) {
             return;
         }
+        // The registration part: blocked by a suspicion or deregistered (D2 and D4 judge the
+        // answer), or stopped over a document the tax service definitely refused.
+        if self.suspected(reg) || self.refused_in_the_drain(reg) {
+            return;
+        }
         // G1: the online hold rests and the link is not up, and the register refuses
         // NODE_WAITS_TAX_SERVICE (a person's hold: NODE_STOP_MODE) where it may not sell offline
         // over it ([`KNOWN_GAPS`]); and the
@@ -2088,7 +2113,14 @@ impl Case {
             // The gaps open as this round starts (the operator's action below is taken under them).
             let gaps_round = self.all_gaps().await;
             for (reg, why) in &not_working {
-                if rounds < B || self.p9_late_remedies(*reg, rounds, why).await {
+                if rounds < self.settle_rounds_of(*reg) {
+                    continue;
+                }
+                if self.off_the_books(*reg) {
+                    self.note_the_last_rows().await;
+                    self.d6_no_verdict(*reg, rounds, why);
+                }
+                if self.p9_late_remedies(*reg, rounds, why).await {
                     continue;
                 }
                 let gaps = self.gaps(*reg).await;
@@ -2148,8 +2180,17 @@ impl Case {
         .fetch_one(pool)
         .await
         .unwrap();
-        if mode != "ONLINE" {
+        // A register off the books has one place to come to.
+        let end = if self.off_the_books(reg) {
+            "DEREGISTERED"
+        } else {
+            "ONLINE"
+        };
+        if mode != end {
             return Err(format!("the node is {mode}"));
+        }
+        if end == "DEREGISTERED" {
+            return Ok(());
         }
         let pending: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM delivery_reservation WHERE fiscal_number = ? \
@@ -2249,7 +2290,9 @@ impl Case {
                 } else {
                     1
                 };
-                if n != want {
+                // Off the books, what was not delivered never is (the status names it).
+                let lost = n == 0 && self.off_the_books(reg);
+                if n != want && !lost {
                     self.fail(
                         "P2 (the server holds what was issued, once)",
                         format!(
@@ -2302,6 +2345,7 @@ impl Case {
                     && !self.reads_admits_row(r.0)
                     && !self.person.wrote(r.0, &r.1)
                     && !of_codes.contains(&r.0)
+                    && !self.registration_admits_row(&r.1)
             })
             .collect();
         if critical.is_empty() {

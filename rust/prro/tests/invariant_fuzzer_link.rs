@@ -122,6 +122,40 @@ fn harness_link_multi_fn() {
     );
 }
 
+/// The link lane with the tax service taking a register off its books, or saying so by mistake
+/// (`lane::registration`): one to three registers in one gateway, one link.
+#[test]
+fn harness_link_registration() {
+    let cases = link_cases(fuzz_cases());
+    let config = ProptestConfig {
+        cases,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer_link.registration.regressions"
+        )))),
+        max_shrink_iters: 48,
+        ..ProptestConfig::default()
+    };
+    let strategy = (1..=3usize).prop_flat_map(|regs| {
+        lane::registration::case(regs).prop_map(move |ops| (regs, ops))
+    });
+    let result = TestRunner::new(config).run(&strategy, |(regs, ops)| {
+        lane::run_case(regs, &ops);
+        Ok(())
+    });
+    // The lane's own counters are its own harnesses' to demand.
+    lane::print_stats("harness_link_registration", cases, fuzz_cases());
+    let not_reached = lane::registration::print_registration();
+    if let Err(e) = result {
+        panic!("harness_link_registration: {e}");
+    }
+    assert!(
+        not_reached.is_empty() || !reach_is_demanded(cases),
+        "\nTRACE harness_link_registration: REACH — not reached once in {cases} new cases (a \
+         generator defect): {not_reached:?}"
+    );
+}
+
 /// The witness: a Z with no answer (the process died at its `lastChk`), the next shift opened and
 /// answered, then the old Z replayed and answered done — the shift is the NEW one, open.
 #[test]
