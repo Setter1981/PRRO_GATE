@@ -116,4 +116,14 @@ exclude_re = [
     # that stay in scope (ZTotals, shift_totals, shift_cash, number_html, tax_amounts,
     # receipt_doc_type, period_totals, backup_is_late, known_register, unhex16).
     "admin_ui/ledger\\.rs:.* (in|replace) (shifts|shift|receipt|period|shift_row|opened_closed|who|opt_money|doc_state_badge|number_note|not_found|bad_request|backup_section)( |$)",
+
+    # ── a combinatorial repeat, not a gap (operator's decision 2026-12-27) ──
+    # Three functions of the cash ledger return five sums as one tuple. For such a return the
+    # tool tries every combination of 0 / 1 / -1 over the five places: 3^5 = 243 mutants a
+    # function, 729 of the 1735 in the diff of the pull request that first touched all three.
+    # Kept in scope, 11 a function: all zeros, and each place alone as 1 and as -1 — every sum is
+    # still judged by itself. Excluded: a replacement with two or more non-zero places (after
+    # " with " the name holds only the digits 0 and 1, so two 1s are two non-zero places). The
+    # other mutants of these functions (operators, conditions) are untouched.
+    "services/cash_ledger\\.rs:.* replace (sum_shift_cash|aggregate_shift_cash|aggregate_shift_cash_tx) -> .* with .*1.*1",
 ]
