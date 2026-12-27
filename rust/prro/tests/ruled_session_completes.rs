@@ -2079,50 +2079,76 @@ async fn s3_a_held_end_beside_the_shift_is_not_ruled_out() {
     assert_eq!(ledger(pool).await, before, "nothing changed");
 }
 
-/// S4. The END sent beside the shift is definitely refused (`-5`: `REJECTED`), or answered with a
-/// verdict that cannot be used (`-6`: it rests `SENDING`, the register stopped): a person's, as any
-/// such END. The Critical row says so — the shift was in manual reconciliation already and is not
-/// moved —, the resolver does not take it, and ruled out it stays: the register waits for support.
+/// S4. The END sent beside the shift is answered with a verdict that cannot be used (`-6`: it rests
+/// `SENDING`, the register stopped): a person's, as any such END. The Critical row says so — the
+/// shift was in manual reconciliation already and is not moved —, and the resolver does not take it.
 #[tokio::test]
-async fn s4_a_refused_end_beside_the_shift_is_said_and_stays_a_persons() {
-    for code in [-5, -6] {
+async fn s4_an_end_beside_the_shift_whose_answer_needs_a_person_is_said_and_waits_for_one() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    sale_and_z_the_sale_lost(&g).await;
+    rule_not_accepted(&g).await;
+    g.tax.reject_send_with(0, -6);
+    assert!(!drain_tick(&g).await.unwrap().finalized());
+    assert_eq!(ends(pool).await[0].0, "SENDING");
+    assert_eq!(node_mode(pool).await, "STOP_MODE");
+    let_the_window_pass(pool).await;
+    let sends = g.tax.sends();
+    HeldProbeLoopForTesting::default()
+        .tick(&g.app, &g.registry, &[FN.to_string()])
+        .await;
+    assert_eq!(node_mode(pool).await, "STOP_MODE", "not the resolver's");
+    ten_minutes(&g, false).await;
+    assert_eq!(g.tax.sends(), sends, "no second END");
+    let report = ruled_as(&g, "not-accepted").await;
+    assert_eq!(report.exit_code, 0, "{report:?}");
+    ten_minutes(&g, false).await;
+    assert_eq!(g.tax.sends(), sends, "no second END");
+    assert_eq!(node_mode(pool).await, "GOING_ONLINE");
+    assert_eq!(session_states(pool).await, vec!["DRAINING"]);
+    assert_eq!(projection(pool).await.0, RMR);
+    let stops = audit_rows(pool, DRAIN_STOP).await;
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    let (entity, said) = &stops[0];
+    assert_eq!(entity, &hex(current(pool).await));
+    assert_eq!(said["already_in_manual_reconciliation"], true, "{said}");
+    assert_eq!(said["current_shift_state"], RMR, "{said}");
+    assert_eq!(said["failure_class"], "session_end_not_sent", "{said}");
+    senior_z_refused(&g, "SHIFT_RELEASE_").await;
+}
+
+/// S4. …or definitely refused before it had a number (`-5`: `REJECTED`): no stop is said of the
+/// shift, and the next END — a person's press, or the drain's an hour later — closes the session;
+/// the shift goes on waiting for its senior cashier, whose Z closes it.
+#[tokio::test]
+async fn s4_a_refused_end_beside_the_shift_is_made_again_and_the_session_closes() {
+    for pressed in [true, false] {
         let g = gateway(Seam::Closed).await;
         let pool = g.app.db();
         sale_and_z_the_sale_lost(&g).await;
         rule_not_accepted(&g).await;
-        g.tax.reject_send_with(0, code);
+        let number = given_back(&g, "offline-z").await;
+        g.tax.reject_send_with(0, -5);
         assert!(!drain_tick(&g).await.unwrap().finalized());
-        let (end, mode) = match code {
-            -5 => ("REJECTED", "GOING_ONLINE"),
-            _ => ("SENDING", "STOP_MODE"),
-        };
-        assert_eq!(ends(pool).await[0].0, end, "{code}");
-        assert_eq!(node_mode(pool).await, mode, "{code}");
-        let_the_window_pass(pool).await;
+        assert_eq!(ends(pool).await[0].0, "REJECTED");
         let sends = g.tax.sends();
-        HeldProbeLoopForTesting::default()
-            .tick(&g.app, &g.registry, &[FN.to_string()])
-            .await;
-        assert_eq!(node_mode(pool).await, mode, "{code}: not the resolver's");
-        if code == -6 {
-            let report = ruled_as(&g, "not-accepted").await;
-            assert_eq!(report.exit_code, 0, "{report:?}");
-        }
         ten_minutes(&g, false).await;
-        assert_eq!(g.tax.sends(), sends, "{code}: no second END");
-        assert_eq!(node_mode(pool).await, "GOING_ONLINE", "{code}");
-        assert_eq!(session_states(pool).await, vec!["DRAINING"]);
+        assert_eq!(g.tax.sends(), sends, "not yet");
+        assert_eq!(node_mode(pool).await, "GOING_ONLINE");
+        assert!(audit_rows(pool, DRAIN_STOP).await.is_empty());
+        if pressed {
+            let fiscal_number = FN.to_string();
+            let report = press(&g, ActionRequest::RetryDelivery { fiscal_number }).await;
+            assert_eq!(report.exit_code, 0, "{report:?}");
+        } else {
+            end_refused_ago(pool, 3600).await;
+            ten_minutes(&g, false).await;
+        }
+        assert_eq!(g.tax.sends(), sends + 1, "pressed: {pressed}");
+        assert_eq!(node_mode(pool).await, "ONLINE", "pressed: {pressed}");
+        assert_eq!(session_states(pool).await, vec!["CLOSED"]);
         assert_eq!(projection(pool).await.0, RMR);
-        let stops = audit_rows(pool, DRAIN_STOP).await;
-        assert_eq!(stops.len(), 1, "{code}: {stops:?}");
-        let (entity, said) = &stops[0];
-        assert_eq!(entity, &hex(current(pool).await));
-        assert_eq!(said["already_in_manual_reconciliation"], true, "{said}");
-        assert_eq!(said["current_shift_state"], RMR, "{said}");
-        assert_eq!(said["failure_class"], "session_end_not_sent", "{said}");
-        let shown = page(&g).await;
-        assert!(shown.contains("Зверніться до підтримки"), "{shown}");
-        senior_z_refused(&g, "SHIFT_RELEASE_").await;
+        a_senior_z_closes_the_shift(&g, number, "offline-z").await;
     }
 }
 

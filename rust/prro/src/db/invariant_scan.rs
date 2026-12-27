@@ -272,6 +272,14 @@ pub enum Violation {
         stored: i64,
         handed_on: i64,
     },
+    /// An offline session with more than one END that is, or may still become, the real one (bd
+    /// `PRRO_GATE-ljsc`): the next attempt is made only when every earlier one is dead.
+    /// `first_key` — the idempotency key of the session's first END.
+    SeveralStandingSessionEnds {
+        fiscal_number: String,
+        first_key: String,
+        count: usize,
+    },
 }
 
 /// What the journal says about the documents' own hashes ([`signed_hashes`]).
@@ -1104,6 +1112,8 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
         });
     }
 
+    several_standing_ends(pool, &mut out).await?;
+
     // 16. L0 cash-anchor drift — re-derive the open shift's opening anchor from the journal
     // (every closed shift's counted cash, walked from 0, each shift opening under the cash mode
     // it recorded — `cash_ledger::reconcile_opening_anchor`) and compare it to the stored
@@ -1199,6 +1209,34 @@ pub async fn documents_without_header_snapshot(pool: &SqlitePool) -> sqlx::Resul
         .into_iter()
         .map(|(document_id_hex,)| Violation::DocumentWithoutHeaderSnapshot { document_id_hex })
         .collect())
+}
+
+/// Check 17 (bd `PRRO_GATE-ljsc`): at most ONE standing END per offline session. It carries no
+/// session id, so its attempts are told by their requests' keys: the first one's, then `<key>#2`,
+/// `<key>#3`, … "Dead" is written out here, not called from production.
+async fn several_standing_ends(pool: &SqlitePool, out: &mut Vec<Violation>) -> sqlx::Result<()> {
+    let doubled: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT d.fiscal_number, \
+                substr(i.idempotency_key, 1, instr(i.idempotency_key || '#', '#') - 1) AS first_key, \
+                COUNT(*) \
+         FROM fiscal_documents d JOIN ingress_inbox i ON i.request_id = d.request_id \
+         WHERE d.doc_type = 'OFFLINE_SESSION_END' \
+           AND d.state NOT IN ('ABORTED', 'CANCELLED') \
+           AND NOT (d.state = 'REJECTED' AND TRIM(COALESCE(d.server_fiscal_no, '')) = '') \
+           AND NOT (d.state = 'REQUIRES_MANUAL_RECONCILIATION' \
+                    AND d.chain_superseded_at IS NOT NULL) \
+         GROUP BY d.fiscal_number, first_key HAVING COUNT(*) > 1",
+    )
+    .fetch_all(pool)
+    .await?;
+    for (fiscal_number, first_key, count) in doubled {
+        out.push(Violation::SeveralStandingSessionEnds {
+            fiscal_number,
+            first_key,
+            count: usize::try_from(count).unwrap_or(usize::MAX),
+        });
+    }
+    Ok(())
 }
 
 /// O1–O4 — a register's shifts that stand beside each other during a long outage (design "a new

@@ -18,6 +18,7 @@
 | The drain stopped on an offline document the tax service does NOT hold (a refusal whose cause support removed; a lost answer or a dropped link it never got, after the service's own three attempts) | «Передати ще раз» / `prro admin retry-delivery --config <path> --fn <FN>` — the same document sent once more after the tax service's latest document is checked (§3.5) |
 | An ONLINE sale, return, service cash, cash advance, shift open or Z report is held after a lost answer and the service's own three attempts are spent (the register `STOP_MODE`, no offline session) | «Передати ще раз» / `prro admin retry-delivery --config <path> --fn <FN>` — the same document sent once more after the tax service's latest document is checked; accepted, the register works on (§3.5). An online `SHIFT_CLOSE` is not sent again — its ruling |
 | The offline session's END is held after a lost answer (the register `STOP_MODE`, the whole backlog delivered, no shift in manual reconciliation) | nothing at first — the service heals it by itself once the tax service answers, and the session closes; its own three attempts spent: «Передати ще раз» (§3.5). It is never ruled `not-accepted` (exit 65, `SESSION_END_ONLY_DELIVERED`) |
+| The status says `OFFLINE_SESSION_END_REFUSED` (the tax service's code in `offline_session.end_refused_code`), the maintenance page «ДПС відмовила завершити офлайн-сесію…»: the register stays `GOING_ONLINE` and sells nothing, every offline document delivered | remove the cause (`-14` — register the cashier's key with the tax service), then «Передати ще раз» / `prro admin retry-delivery --config <path> --fn <FN>`: a NEW END is made and sent, the session closes, the register is `ONLINE`. Without the press the service makes a new one by itself an hour after each refusal, five in all; after them — `OFFLINE_END_ATTEMPTS_EXHAUSTED` — only the press does (§3.5) |
 | A request for offline codes got no answer (`OFFLINE_CODES_REQUEST_AMBIGUOUS`; status `CODES_REQUEST_PENDING_CHECK`) | nothing — the service asks the tax service at once and before every next request whether it processed the lost one, and moves the chain accordingly (`OFFLINE_CODES_REQUEST_CLEARED`); a request made before that is settled is refused `CODES_REQUEST_PENDING_CLEAR` with nothing sent (§6e, "A code request whose answer was lost") |
 | The status says `TAX_ANSWER_BEHIND`, the maintenance page «ДПС відповідає із запізненням: документ № … чекає підтвердження з …» | nothing at first — sales go on and the service asks again every minute; a Z report is refused until a waiting receipt is confirmed; longer than an hour — support (§3.6) |
 | The status says `DOCUMENT_NOT_CONFIRMED`, the maintenance page «Документ № … шлюз не зміг підтвердити в ДПС …» | «Перевірити в ДПС ще раз» / `prro admin recheck-document --config <path> --fn <FN> --document <document id>` — the same question put to the tax service once more, nothing is sent; still not confirmed — support (§3.7) |
@@ -433,6 +434,13 @@ acceptance is a CRITICAL `DELIVERY_RETRY_ACCEPTED` row. A press inside the resen
 previous attempt answers «wait N s» (exit 75); a "not accepted" ruling (either of the two) in that
 window is refused too.
 
+**The refused END of the offline session.** Nothing is held then (the register is `GOING_ONLINE`), and
+the refused document is never sent again: the press makes a new END with the next local number, sends
+it, and the session closes. No shift is sent to manual reconciliation over it. The CRITICAL
+`OPERATOR_DELIVERY_RETRY` row (entity `offline_session`) names the refused END and who pressed. An
+END that got a number and only then was refused, or whose answer cannot be used, is still a person's
+ruling.
+
 Exit 0 — accepted; 64 — not a document this sends again (nothing changed but one WARNING
 `DELIVERY_RETRY_REFUSED` row); 65 — the tax service's answer does not allow it; 75 — try again later.
 
@@ -444,6 +452,8 @@ Exit 0 — accepted; 64 — not a document this sends again (nothing changed but
 | `DELIVERY_RETRY_RESTORED_HOLD` | the register's state was rebuilt at the start around this hold | escalate (support) |
 | `DELIVERY_RETRY_CHAIN_POSITION_UNKNOWN` | the tax service's latest document is neither this one nor the one before it | check the register in the cabinet; escalate (support) |
 | `DELIVERY_RETRY_REFUSED_AGAIN` | the tax service refused the document again (its code and text) | remove the cause, press again |
+| `DELIVERY_RETRY_END_REFUSED_AGAIN` | the tax service refused the new END of the offline session too (its code) | remove the cause, press again |
+| `DELIVERY_RETRY_END_NOT_NOW` | the session's END was refused, but the register is stopped (not `GOING_ONLINE`) | lift the stop first |
 | `DELIVERY_RETRY_NOT_PERMITTED` | the stored document differs from what was sent (a CRITICAL `HELD_RESEND_BYTES_DIFFER` row), or it is missing | escalate (support) |
 | `DELIVERY_RETRY_TOO_SOON` / `_NO_ANSWER` / `_TAX_SERVICE_UNAVAILABLE` / `_ANSWER_BEHIND` / `_COPY_NOT_SHOWN` / `_NOT_STORED` | wait, no answer, no link, the tax service names something older than it took from this register, the tax service's answers disagree, the acceptance not stored | press again later |
 

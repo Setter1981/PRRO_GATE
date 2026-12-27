@@ -246,7 +246,7 @@ use crate::db::repositories::delivery_reservation::{
 };
 use crate::db::tx::with_immediate;
 use crate::db::types::DbOfflineSessionId;
-use crate::services::offline_sync::backlog_drain::session_end_request_id;
+use crate::services::offline_sync::session_end;
 use crate::services::write_path::stage_send::{self, ResendVerdict};
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::CheckSignBlob;
@@ -407,8 +407,8 @@ pub(crate) async fn is_drain_hold(
 
 /// "THE HELD END OF THE LIVE SESSION", the one definition, beside [`is_drain_hold`] and never
 /// overlapping it: `reservation_id` is a resting TRANSIENT hold ([`HELD_TRANSIENT_HOLD_FROM_WHERE`])
-/// whose document is the END of the register's session being delivered — the row
-/// `backlog_drain::session_end_request_id` names for its `DRAINING` session (an ONLINE issuance, so
+/// whose document is the END of the register's session being delivered — the one
+/// `session_end::of_session` names for its `DRAINING` session (an ONLINE issuance, so
 /// no session on its row; an interrupt never leaves an END under an `OPEN` one) — AND the stop over
 /// it sent no shift to manual reconciliation (as for a drain hold: a drain that escalated judged the
 /// outcome one for a person), or the shift was there BEFORE the END was sent: the session is finished
@@ -434,7 +434,8 @@ pub(crate) async fn is_held_session_end(
     let Some((fiscal_number, request_id, Some(session))) = row else {
         return Ok(false);
     };
-    if session_end_request_id(&fiscal_number, session.0).as_bytes()[..] != request_id[..] {
+    let end = session_end::of_session(conn, &fiscal_number, session.0).await?;
+    if end.is_none_or(|end| end.request_id.as_bytes()[..] != request_id[..]) {
         return Ok(false);
     }
     Ok(manual_reconciliation(conn, &fiscal_number).await?.none()

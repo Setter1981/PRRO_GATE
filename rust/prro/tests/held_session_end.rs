@@ -804,15 +804,39 @@ async fn a_held_end_rests_through_every_answer_that_says_nothing() {
 
 // ─── 7. what still stops the register for a person ────────────────────────────
 
-/// Case 7. A definite refusal of the END, an answer whose verdict cannot be read, and an answer
-/// with another document's id (our own defect suspected; recorded as a lost answer): every shift
-/// of the register goes to manual reconciliation in that tick, one CRITICAL row each, as before;
-/// neither the resolver nor «Передати ще раз» sends anything there.
+/// A definite refusal of the END before it had a number (`-5`; `session_end_refused.rs` is about
+/// it): no shift moves, whatever shifts the session holds, and one press on the command line makes
+/// the next END, which delivers them all.
 #[tokio::test]
-async fn a_refused_end_still_escalates_every_shift() {
+async fn a_refused_end_moves_no_shift_and_the_next_one_delivers_them() {
+    for shape in SHAPES {
+        let (g, before_the_end) = ready(shape).await;
+        let pool = g.app.db();
+        g.tax.reject_send_with(before_the_end, -5);
+        assert!(!drain_tick(&g).await.unwrap().finalized());
+        assert_eq!(end_state(pool).await, "REJECTED");
+        assert_eq!(shift_states(pool).await, shape.undelivered(), "{shape:?}");
+        assert_eq!(node_mode(pool).await, "GOING_ONLINE");
+        assert!(audit_rows(pool, HALTED).await.is_empty());
+
+        let report = press(&g).await;
+        assert_eq!(report.exit_code, 0, "{shape:?}: {report:?}");
+        assert_eq!(shift_states(pool).await, shape.delivered(), "{shape:?}");
+        assert_eq!(session_states(pool).await, vec!["CLOSED".to_string()]);
+        assert_eq!(node_mode(pool).await, "ONLINE");
+        prro::db::invariant_scan::assert_clean(pool).await;
+    }
+}
+
+/// Case 7. An answer to the END that needs a person — a refusal the register cannot act on, one
+/// whose verdict cannot be read, or another document's id (our own defect suspected; recorded as a
+/// lost answer): every shift of the register goes to manual reconciliation in that tick, one
+/// CRITICAL row each, as before; neither the resolver nor «Передати ще раз» sends anything there.
+#[tokio::test]
+async fn an_end_whose_answer_needs_a_person_escalates_every_shift() {
     const ANOTHER_ID: i32 = 0;
     for shape in SHAPES {
-        for code in [-5, -6, -12, -4, ANOTHER_ID] {
+        for code in [-6, -12, -4, ANOTHER_ID] {
             let (g, before_the_end) = ready(shape).await;
             let pool = g.app.db();
             match code {
@@ -833,14 +857,7 @@ async fn a_refused_end_still_escalates_every_shift() {
                 assert_eq!(row["failure_class"], "session_end_not_sent", "{row}");
             }
             assert_eq!(session_states(pool).await, vec!["DRAINING".to_string()]);
-            assert_eq!(
-                end_state(pool).await,
-                match code {
-                    -5 => "REJECTED",
-                    _ => "SENDING",
-                },
-                "{shape:?} {code}"
-            );
+            assert_eq!(end_state(pool).await, "SENDING", "{shape:?} {code}");
 
             let_the_window_pass(pool).await;
             let (sends, before) = (g.tax.sends(), ledger(pool).await);

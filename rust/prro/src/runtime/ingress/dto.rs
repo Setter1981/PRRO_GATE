@@ -448,6 +448,11 @@ pub struct OfflineSessionInfo {
     pub id: String,
     /// `offline_sessions.state` (`OPEN` / `DRAINING`).
     pub state: String,
+    /// The tax service's code of its refusal to close the session — beside the attention reason
+    /// `OFFLINE_SESSION_END_REFUSED`. Additive, and an exception to the null policy as
+    /// [`StatusResponse::detached_shifts`]: OMITTED when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_refused_code: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
