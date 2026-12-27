@@ -15,7 +15,7 @@
 //!     `next_shift_during_an_outage.rs`, where the second day's shift opens too.
 //!
 //! TEETH (per O3 contract): revert `FULL_OFFLINE_SURFACE_READY = false` → the
-//! live door REDs (GO_OFFLINE refuses) and the drill REDs at its first
+//! live door REDs (GO_OFFLINE refuses) and BOTH drills RED at their first
 //! offline leg, while the online-half suites stay green.
 
 mod common;
