@@ -930,6 +930,36 @@ async fn a_block_on_a_ruled_out_document_is_rechecked_like_a_mismatch() {
     assert_eq!(node_mode(app.db()).await, "ONLINE");
 }
 
+/// No document waits for the answer when the tip is asked about: a ruled-out document it names is in
+/// the rows of the guard and of the recheck, not in the row of a document that waits.
+#[tokio::test]
+async fn a_ruled_out_document_named_to_the_tip_has_no_row_of_a_waiting_document() {
+    let (_dir, app) = boot_app().await;
+    put_the_second_document_aside(&app, true).await;
+    tip_guard_blocks(&app, Ok(ack("SFN-2", vec![]))).await;
+    let stub = TaxServiceStub::new();
+    stub.push_last(Ok(ack("SFN-2", vec![])));
+    recheck(&app, &stub).await.expect("recheck-tip runs");
+
+    let kept = audits(app.db(), "ADMIN_TIP_BLOCK_KEPT").await;
+    assert_eq!(kept[0].1["answer"], "own_ruled_out", "{kept:?}");
+    let waiting = audits(app.db(), "TAX_SERVICE_NAMES_RULED_OUT_DOCUMENT").await;
+    assert!(waiting.is_empty(), "{waiting:?}");
+}
+
+/// The same for a document of ours that waits for a person.
+#[tokio::test]
+async fn an_undecided_document_named_to_the_tip_has_no_row_of_a_waiting_document() {
+    use prro::services::reconciliation::tip_block::REASON_UNDECIDED_DOCUMENT;
+    let (_dir, app) = boot_app().await;
+    put_the_second_document_aside(&app, false).await;
+    tip_guard_blocks(&app, foreign_check()).await;
+    assert_settles_nothing(&app, Ok(ack("SFN-2", vec![])), REASON_UNDECIDED_DOCUMENT).await;
+
+    let waiting = audits(app.db(), "TAX_SERVICE_NAMES_UNDECIDED_DOCUMENT").await;
+    assert!(waiting.is_empty(), "{waiting:?}");
+}
+
 #[tokio::test]
 async fn a_second_run_after_a_lift_is_refused() {
     let (_dir, app) = blocked_by_tip_mismatch(false).await;

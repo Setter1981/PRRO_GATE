@@ -271,6 +271,59 @@ async fn held_for(ruling: &str, taken: bool) -> (Gateway, &'static str) {
     (g, held)
 }
 
+/// `resolution`, given to the service's action runner as it is (the command line stops an empty
+/// number itself), on a held online sale the tax service took: refused in the ruling's own words
+/// `words`, the tax service asked nothing, nothing changed.
+async fn refused_without_a_question(
+    resolution: prro::db::repositories::delivery_reservation::OperatorResolution,
+    words: &str,
+) {
+    use prro::operator_actions::{report, OperatorAction};
+    let (g, held) = held_for(ACCEPTED, true).await;
+    let pool = g.app.db();
+    let reservation_id: Vec<u8> = sqlx::query_scalar(
+        "SELECT reservation_id FROM delivery_reservation \
+         WHERE fiscal_number = ? AND apply_state = 'PENDING_APPLY'",
+    )
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let action = OperatorAction::ResolveOperatorPending {
+        fiscal_number: FN.into(),
+        reservation_id: reservation_id.try_into().expect("16 bytes"),
+        resolution,
+    };
+    let (before, asked) = (ledger(pool).await, g.tax.last_chks());
+    let result = runner(&g).execute(&action, None).await;
+    assert_eq!(g.tax.last_chks(), asked, "the tax service asked nothing");
+    let refused = report("resolve-operator-pending", &result);
+    assert_ne!(refused.exit_code, 0, "{refused:?}");
+    assert!(refused.stderr.join("\n").contains(words), "{refused:?}");
+    assert_eq!(ledger(pool).await, before, "nothing changed");
+    assert_eq!(doc_state(pool, held).await, "SENDING");
+    assert_eq!(node_mode(pool).await, "STOP_MODE");
+    assert!(audit_rows(pool, NOT_CONFIRMED).await.is_empty());
+}
+
+/// "Accepted" with an empty number: there is nothing to compare an answer with.
+#[tokio::test]
+async fn an_empty_accepted_number_is_refused_without_a_question() {
+    use prro::db::repositories::delivery_reservation::OperatorResolution;
+    let empty = OperatorResolution::Accepted {
+        fiscal_number: String::new(),
+    };
+    refused_without_a_question(empty, "Accepted requires a non-empty fiscal number").await;
+}
+
+/// The operator's reseed says nothing about whether the document was taken.
+#[tokio::test]
+async fn a_reseed_ruling_asks_the_tax_service_nothing() {
+    use prro::db::repositories::delivery_reservation::OperatorResolution;
+    let reseed = OperatorResolution::MacReseed { seed: [0x5A; 32] };
+    refused_without_a_question(reseed, "MacReseed is only valid for a MacReseedPending").await;
+}
+
 /// One ruling on the resting hold; an "accepted" one with `number`. `(exit code, what a person
 /// reads)`; the page's exit code is 0 for "done" and its HTTP status otherwise.
 async fn rule_by(g: &Gateway, by: By, ruling: &str, number: &str) -> (i32, String) {
@@ -684,6 +737,40 @@ async fn a_foreign_check_under_the_typed_number_does_not_confirm_an_accepted_rul
         assert_eq!(row["dps_last_chk_id"], TYPED, "{row}");
         assert_eq!(row["reading"], "foreign", "{row}");
     }
+}
+
+/// The same, and the check under the typed number is a code request of OURS: the row says so, not
+/// that the content is nothing we know.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn our_code_request_under_the_typed_number_is_named_as_one() {
+    use sha2::{Digest, Sha256};
+    const TYPED: &str = "DPS-OUR-REQUEST";
+    const REQUEST: &[u8] = b"<RQ V=\"1\"><C T=\"112\"/></RQ>";
+    let (g, held) = held_for(ACCEPTED, false).await;
+    let pool = g.app.db();
+    // Granted before the register's first document.
+    sqlx::query(
+        "INSERT INTO chain_seed_transitions (fiscal_number, lnd_at_write, new_seed, source) \
+         VALUES (?, 1, ?, 'T112')",
+    )
+    .bind(FN)
+    .bind(&Sha256::digest(REQUEST)[..])
+    .execute(pool)
+    .await
+    .unwrap();
+    g.tax.show_content_as_latest(TYPED, &attached_cms(REQUEST));
+
+    let (exit, said) = rule_by(&g, By::CommandLine, ACCEPTED, TYPED).await;
+    assert_eq!(exit, 65, "{said}");
+    assert!(said.contains("ACCEPTED_NOT_CONFIRMED"), "{said}");
+    assert_eq!(doc_state(pool, held).await, "SENDING");
+
+    let rows = audit_rows(pool, "TAX_ANSWER_ID_CONTENT_DISAGREE").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0].1;
+    assert_eq!(row["reading"], "own_request", "{row}");
+    assert_eq!(row["content_is"], "code_request", "{row}");
+    assert_eq!(row["kind"], "ID_OURS_CONTENT_OTHER", "{row}");
 }
 
 /// What the ledger refuses by itself is refused before the question: a "not accepted" ruling while

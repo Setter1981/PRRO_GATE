@@ -245,6 +245,26 @@ async fn pressed_over_another_pool_the_next_tick_drains_too() {
     clean(g.app.db()).await;
 }
 
+/// 6a. A person's press also moves a register that is only on its way offline (`GOING_OFFLINE`, put by
+/// hand: nothing in production sets it), and its row says from where.
+#[tokio::test]
+async fn pressed_on_the_way_offline_the_register_goes_online() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+    go_offline(&g, 10).await;
+    issue(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
+    sqlx::query("UPDATE node_state SET mode = 'GOING_OFFLINE' WHERE fiscal_number = ?")
+        .bind(FN)
+        .execute(pool)
+        .await
+        .unwrap();
+    press_go_online(&g).await;
+    let rows = audit_rows(pool, "ADMIN_GO_ONLINE").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1["mode_before"], "GOING_OFFLINE", "{rows:?}");
+}
+
 /// 7. One drain per interrupt. After the press the tax service answers, but without the
 /// confirmation yet: the one drain ends in a classic hold (no interrupt), and from then on the
 /// register is paced by the back-off — no second drain inside the window.

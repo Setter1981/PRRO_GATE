@@ -1578,6 +1578,89 @@ async fn no_check_at_all_and_nothing_before_the_tail_drains_as_it_is() {
     }
 }
 
+/// The Warning row of a drain that might send nothing says WHICH answer it met: "no document of the
+/// register" (in both its shapes) from a tax service that took one, or a question that failed, with
+/// the failure's own words.
+#[tokio::test]
+async fn the_row_of_an_unread_tip_says_which_answer_it_was() {
+    for (reply, words) in [
+        (
+            LastChkReply::NoDocument,
+            "it holds no document of the register, and it took one before",
+        ),
+        (
+            LastChkReply::NotFound,
+            "it holds no document of the register, and it took one before",
+        ),
+        (
+            LastChkReply::CarrierStatus,
+            "latest check could not be read: ",
+        ),
+        (LastChkReply::CarrierStatus, "PermissionDenied"),
+    ] {
+        let (g, _, _, before) = ready_to_drain(Tip::WhatTheTailChainsFrom).await;
+        let sends = g.tax.sends();
+        g.tax.answer_last_chk_in(0, reply);
+        supervisor_drain(&g).await;
+        assert_eq!(g.tax.sends(), sends, "{reply:?}: nothing sent");
+        assert_sells_offline(&g, TIP_NOT_READ, &before, 1).await;
+        let row = audit_rows(g.app.db(), TIP_NOT_READ).await.remove(0).1;
+        let reason = row["reason"].as_str().expect("a reason");
+        assert!(reason.contains(words), "{reply:?}: {reason}");
+    }
+}
+
+/// The lost code request is what the tail ALREADY chains from: the register, new here, was adopted
+/// from the tax service when its latest check was that request (what the adoption leaves is written
+/// by hand: the seed and its witness), and nothing has settled the request since. The tail goes as
+/// it was printed: nothing is re-chained or signed again.
+#[tokio::test]
+async fn a_tail_that_chains_from_the_lost_request_already_is_sent_as_it_is() {
+    let (g, _) = recorded_gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    g.tax.check_the_chain();
+    g.tax.say_no_document();
+    let ambiguity = lose_a_code_request(&g).await;
+    g.tax.process_code_request();
+    sqlx::query(
+        "INSERT INTO chain_seed_transitions (fiscal_number, lnd_at_write, new_seed, source) \
+         SELECT fiscal_number, next_lnd, ?, 'ADOPTED' FROM node_state WHERE fiscal_number = ?",
+    )
+    .bind(&ambiguity.request_sha256[..])
+    .bind(FN)
+    .execute(pool)
+    .await
+    .unwrap();
+    prro::db::repositories::node_state::seed_prevhash(pool, FN, &ambiguity.request_sha256)
+        .await
+        .unwrap();
+    go_offline(&g, 20).await;
+    issue(&g, CASHIER_B, "SHIFT_OPEN", "off-open", NO_GOODS).await;
+    issue(&g, CASHIER_B, "SELL", "off-a", CASH_SALE).await;
+    link_back(&g).await;
+    let before = tail(pool).await;
+    assert_eq!(
+        before[0].previous,
+        Some(hex_of(&ambiguity.request_sha256)),
+        "fixture: chained from the request"
+    );
+    assert!(
+        outstanding_ambiguity(pool, FN).await.unwrap().is_some(),
+        "fixture: not settled"
+    );
+
+    supervisor_drain(&g).await;
+
+    assert_eq!(audit_rows(pool, EVENT_TAIL_RECHAINED).await, []);
+    assert_eq!(audit_rows(pool, SKIPPED).await, []);
+    assert_delivered(&g).await;
+    let after = docs(pool).await;
+    for old in &before {
+        let new = after.iter().find(|d| d.id == old.id).unwrap();
+        assert_eq!((&new.own, &new.signed), (&old.own, &old.signed));
+    }
+}
+
 /// Everything is delivered: the register online, its session closed, every document accepted once.
 async fn assert_delivered(g: &Gateway) {
     let pool = g.app.db();
@@ -1660,6 +1743,18 @@ async fn a_restart_before_the_drain_leaves_our_own_request_to_it() {
     link_back(&g).await;
     supervisor_drain(&g).await;
     assert_healed(&g, &before, &onto).await;
+}
+
+/// The start's row of our own request says what became of the request: its answer was lost and
+/// nothing has settled it.
+#[tokio::test]
+async fn the_starts_row_of_our_own_request_names_its_state() {
+    let (g, ..) = ready_to_drain(Tip::TheLostRequest).await;
+    let pool = g.app.db();
+    restart(&g).await;
+    let deferred = audit_rows(pool, DEFERRED).await;
+    assert_eq!(deferred.len(), 1, "{deferred:?}");
+    assert_eq!(deferred[0].1["request_state"], "OUTSTANDING");
 }
 
 /// A register the tip guard BLOCKED on a MISMATCH while a lost request is outstanding (blocked by

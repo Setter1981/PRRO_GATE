@@ -224,3 +224,9 @@ prro/src/runtime/ingress/convert.rs:2408:33: replace > with >= in convert_to_sig
 prro/src/db/repositories/fiscal_documents.rs:1031:20: replace match guard o.state == DocState::Aborted with true in terminal_outcome_by_request_id_on
 prro/src/runtime/ingress/replay.rs:154:9: delete field server_fiscal_no from struct TerminalOutcome expression in as_issued_offline
 prro/src/runtime/ingress/replay.rs:155:9: delete field first_kvt1_at from struct TerminalOutcome expression in as_issued_offline
+prro/src/services/reconciliation/tax_answer.rs:965:59: replace + with * in before
+prro/src/services/reconciliation/delivery_retry.rs:766:42: replace == with != in shown
+prro/src/xml/cp1251.rs:61:27: replace match guard s.contains(WHITE) with true in document_text
+prro/src/services/reconciliation/tax_answer.rs:821:46: replace + with * in above_from
+prro/src/services/reconciliation/tax_answer.rs:905:82: replace + with * in gather
+prro/src/services/reconciliation/boot_phase.rs:3678:64: replace += with *= in dispatch_sent_via_probe

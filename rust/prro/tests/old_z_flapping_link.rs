@@ -259,6 +259,53 @@ async fn t2c_an_older_document_in_the_answer_is_not_a_tick() {
     prro::db::invariant_scan::assert_clean(pool).await;
 }
 
+/// The proof's question answered with a code request of ours whose answer was lost, and which does not
+/// prove the document (our delivered tip has moved past what it was built on): the request is settled
+/// by its own rule, so this is not a tick either. Constructed by hand: what moved the tip, the trace
+/// of a granted code request (its witness and the seed).
+#[tokio::test]
+async fn t2d_a_code_request_of_ours_in_the_answer_is_not_a_tick() {
+    use prro::services::offline_sync::offline_code_replenish as codes;
+    let g = own_document_held(OPEN).await;
+    let pool = g.app.db();
+    let newest = server_number(pool, "sell-2").await.expect("its number");
+    g.tax.last_chk_down(true);
+    let asked = codes::OfflineCodeReplenishService::replenish_signed_by(
+        &g.app,
+        g.tax.as_ref(),
+        &signing_ctx_for(CASHIER_A),
+        FN,
+        "12345678",
+        1,
+        10,
+        codes::RequestedBy::Operator,
+    )
+    .await;
+    assert!(asked.is_err(), "fixture: the answer is lost: {asked:?}");
+    g.tax.last_chk_down(false);
+    let granted = [0x5A_u8; 32];
+    sqlx::query(
+        "INSERT INTO chain_seed_transitions (fiscal_number, lnd_at_write, new_seed, source) \
+         SELECT fiscal_number, next_lnd, ?, 'T112' FROM node_state WHERE fiscal_number = ?",
+    )
+    .bind(&granted[..])
+    .bind(FN)
+    .execute(pool)
+    .await
+    .unwrap();
+    prro::db::repositories::node_state::seed_prevhash(pool, FN, &granted)
+        .await
+        .unwrap();
+    let lost = codes::outstanding_ambiguity(pool, FN).await.unwrap();
+    assert!(lost.is_some(), "fixture: not settled");
+    ticks_change_nothing(&g, "the code request", |tax| {
+        tax.show_as_latest(&newest);
+        tax.answer_last_chk_in(1, LastChkReply::TheCodeRequest);
+    })
+    .await;
+    prro::db::invariant_scan::assert_clean(pool).await;
+}
+
 /// Constructed by hand: the `Z_REPORT` passes only — the driven shift open re-typed. Control: an
 /// answer that can be read and is not the proof (a `lastChk` lagging at an earlier newer sale; a
 /// refusal that speaks about the request) still counts — the fifth tick sends the current shift to
