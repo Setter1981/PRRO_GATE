@@ -70,6 +70,7 @@ use prro::transports::dps::error::{AuthorizationKind, DpsError};
 use prro::transports::dps::raw_reply::RawSendObservation;
 
 use super::read_fault::{self, FaultKind, ReadEvent, ReadFault};
+use crate::lane::session_end::EndSend;
 use crate::common::scripted_dps::{KeyShiftRegistry, PeerLedger, ScriptedDps, ServerRules};
 
 /// The panic payload of a killed process (see [`LinkChannel::kill_at`]).
@@ -302,6 +303,10 @@ pub struct LinkChannel {
     readings: Mutex<Vec<Reading>>,
     /// The sends refused `-13` since the lane last took them: the register and the document.
     refused_sends: Mutex<Vec<(String, Option<[u8; 32]>)>>,
+    /// How many of a register's next ENDs are refused, and with what code.
+    refuse_ends: Mutex<HashMap<String, (usize, i32)>>,
+    /// The ENDs that reached the tax service since the lane last took them.
+    ends: Mutex<Vec<EndSend>>,
     /// How far the rounds have moved the clock, and when the case began.
     passed_secs: AtomicU64,
     began: Instant,
@@ -367,6 +372,8 @@ impl LinkChannel {
             books: Mutex::new(None),
             readings: Mutex::new(Vec::new()),
             refused_sends: Mutex::new(Vec::new()),
+            refuse_ends: Mutex::new(HashMap::new()),
+            ends: Mutex::new(Vec::new()),
             passed_secs: AtomicU64::new(0),
             began: Instant::now(),
         })
@@ -423,6 +430,50 @@ impl LinkChannel {
     /// The sends refused `-13` since the last call of this.
     pub fn take_refused_sends(&self) -> Vec<(String, Option<[u8; 32]>)> {
         std::mem::take(&mut *self.refused_sends.lock().unwrap())
+    }
+
+    // ── the session's END (see `lane::session_end`) ─────────────────────────────────
+
+    /// The register's next `answers` ENDs sent for the first time are refused `code`; 0 — no more.
+    pub fn refuse_ends(&self, fn_id: &str, answers: usize, code: i32) {
+        let mut ends = self.refuse_ends.lock().unwrap();
+        ends.insert(fn_id.to_string(), (answers, code));
+    }
+
+    /// The ENDs that reached the tax service since the last call of this.
+    pub fn take_ends(&self) -> Vec<EndSend> {
+        std::mem::take(&mut *self.ends.lock().unwrap())
+    }
+
+    /// The refusal of this document, if it is an END to be refused; every END is noted.
+    async fn end_refused(&self, fn_id: &str, hash: Option<[u8; 32]>) -> Option<i32> {
+        let hash = hash?;
+        let doc_type: Option<String> = sqlx::query_scalar(
+            "SELECT doc_type FROM fiscal_documents \
+             WHERE fiscal_number = ? AND unsigned_xml_sha256 = ?",
+        )
+        .bind(fn_id)
+        .bind(hash.to_vec())
+        .fetch_optional(&self.pool)
+        .await
+        .unwrap();
+        doc_type.filter(|t| t == "OFFLINE_SESSION_END")?;
+        let first = self.attempts(&hash).wire == 1;
+        let refused = match self.refuse_ends.lock().unwrap().get_mut(fn_id) {
+            Some((left, code)) if first && *left > 0 => {
+                *left -= 1;
+                Some(*code)
+            }
+            _ => None,
+        };
+        self.ends.lock().unwrap().push(EndSend {
+            fn_id: fn_id.to_string(),
+            hash,
+            at_secs: self.passed_secs.load(Ordering::SeqCst) + self.began.elapsed().as_secs(),
+            phase: *self.phase.lock().unwrap(),
+            refused,
+        });
+        refused
     }
 
     // ── the offline codes ──────────────────────────────────────────────────────────
@@ -857,7 +908,10 @@ impl LinkChannel {
         match verdict {
             Verdict::Serve => {
                 self.count_served(CallKind::Send);
-                self.deliver(envelope).await
+                match self.end_refused(&envelope.rro_fn, hash).await {
+                    Some(code) => refused_reply(code, "stub: the END is refused"),
+                    None => self.deliver(envelope).await,
+                }
             }
             Verdict::NoAnswer { reaches } => {
                 if reaches {
@@ -902,12 +956,17 @@ impl LinkChannel {
 
 /// `-13` to a call whose answer is a check, read by production's own decoder.
 fn not_registered_reply() -> (Result<CheckAck, DpsError>, RawSendObservation) {
+    refused_reply(-13, "stub: no such register")
+}
+
+/// A refusal with `code`, read by production's own decoder.
+fn refused_reply(code: i32, why: &str) -> (Result<CheckAck, DpsError>, RawSendObservation) {
     scripted_raw_observation(prro::transports::dps::gen::CheckResponse {
         id: String::new(),
-        status: -13,
+        status: code,
         id_sign: vec![],
         data_sign: vec![],
-        error_message: "stub: no such register".into(),
+        error_message: why.into(),
     })
 }
 

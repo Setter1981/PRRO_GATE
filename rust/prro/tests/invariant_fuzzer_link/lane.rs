@@ -87,7 +87,7 @@
 //! | an offline session closed in the ledger and open at the server, at the very end of a case | WORKING reads the ledger only; the server refuses the next online document, but only if the case still sends one | a rule for P5 / P2's end (the planner's) |
 //! | the first passes of the return-online probe, the drain and the convergence at a start | production fires them at once too (`tokio::time::interval`: the first tick is immediate); the lane's start runs only the held loop's, and the others come with the next round, a minute of the clock later. Unseen: a defect of the first minute after a start — a request asked right after it that meets what those passes have just done (the register already `GOING_ONLINE`, its session `DRAINING`), a death at a wire call of one of them, a wrong result of the four first passes meeting each other | a start as production runs it (all the loops' first passes), with concurrency |
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 
 use proptest::prelude::*;
@@ -106,6 +106,8 @@ pub mod person;
 pub mod registration;
 #[path = "rounding.rs"]
 pub mod rounding;
+#[path = "session_end.rs"]
+pub mod session_end;
 #[path = "terminal.rs"]
 pub mod terminal;
 
@@ -266,6 +268,12 @@ pub enum Op {
     /// The tax service takes a register off its books, or says so by mistake ([`registration`]).
     /// With one of these in it the case has the registration check running.
     Registration(registration::Step),
+    /// The register's next `answers` ENDs are refused `code` ([`session_end`]).
+    EndRefused {
+        reg: usize,
+        answers: usize,
+        code: i32,
+    },
 }
 
 impl Op {
@@ -872,6 +880,10 @@ pub struct Case {
     rounding: rounding::Desk,
     /// The registration part (`None`: the case has none).
     books: Option<registration::Books>,
+    /// A register's last END, when it was refused: its hash and when ([`session_end`]).
+    refused_ends: HashMap<String, ([u8; 32], u64)>,
+    /// The registers an END of which was refused.
+    had_a_refused_end: HashSet<String>,
     /// The command of the step's last request (the fault counters').
     asked: &'static str,
     /// Every answer given, for P12 ([`terminal`]).
@@ -936,6 +948,8 @@ impl Case {
             codes: Codes::default(),
             rounding: rounding::Desk::default(),
             books: None,
+            refused_ends: HashMap::new(),
+            had_a_refused_end: HashSet::new(),
             asked: "",
             given: Vec::new(),
             key_was_free: false,
@@ -1358,6 +1372,10 @@ impl Case {
                 self.lane.link.down_after_a_codes_kill(*down);
             }
             Op::Registration(step) => self.registration_step(*step).await,
+            Op::EndRefused { reg, answers, code } => {
+                let fn_id = self.lane.registers[*reg].fn_id.clone();
+                self.lane.link.refuse_ends(&fn_id, *answers, *code);
+            }
             Op::OtherProgramBefore { .. } | Op::Codes(_) => {}
         }
     }
@@ -1378,6 +1396,7 @@ impl Case {
             let events = self.lane.link.take_events();
             self.look_at_events(&events).await;
             self.registration_look(&events).await;
+            self.e1_the_next_end().await;
             self.the_glitches_pass();
             self.p11_printed_hashes(&events).await;
             for (reg, hold) in holds.iter().enumerate() {
@@ -1591,6 +1610,7 @@ impl Case {
         let events = self.lane.link.take_events();
         self.look_at_events(&events).await;
         self.registration_look(&events).await;
+        self.e1_the_next_end().await;
         self.d3_d4_the_ledger().await;
         self.p11_printed_hashes(&events).await;
         let calls = self.lane.link.take_codes_calls();
@@ -2041,8 +2061,11 @@ impl Case {
         if refused_code.is_some() && self.shift_cancelled_by_a_ruling(reg).await {
             return;
         }
+        // The next END of its session waits for its hour (bd `PRRO_GATE-ljsc`).
+        let waits = refused_code.is_some() && self.waits_for_the_next_end(reg).await;
         let r = &self.w.regs[reg];
-        let demanded = (self.w.rounds_since_change >= K || !r.in_delivery_at_change)
+        let demanded = !waits
+            && (self.w.rounds_since_change >= K || !r.in_delivery_at_change)
             && r.rounds_since_press.is_none_or(|n| n >= K);
         if demanded {
             // What production recorded about the register's holds, newest first.
@@ -2086,6 +2109,9 @@ impl Case {
         }
         self.note("the settle: LinkUp".into());
         self.reads_all_clear();
+        for r in &self.lane.registers {
+            self.lane.link.refuse_ends(&r.fn_id, 0, 0);
+        }
         let mut ruled: HashSet<String> = HashSet::new();
         let mut rounds = 0;
         loop {

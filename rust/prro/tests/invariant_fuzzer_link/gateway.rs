@@ -703,6 +703,7 @@ impl Lane {
         .execute(gw.app.db())
         .await
         .expect("the lost codes answer's clock moves");
+        crate::lane::session_end::time_passes(gw.app.db(), ROUND_SECS).await;
         self.link.set_phase("probe");
         probe_tick_for_testing(&gw.app, &gw.registry, fns).await;
         self.link.close_reads().await;

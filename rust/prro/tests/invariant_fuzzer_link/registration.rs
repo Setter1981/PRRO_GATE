@@ -311,6 +311,8 @@ impl Case {
     pub(super) fn settle_rounds_of(&self, reg: usize) -> usize {
         if self.off_the_books(reg) {
             VERDICT_ROUNDS
+        } else if self.had_a_refused_end.contains(&self.fn_of(reg)) {
+            super::B + super::session_end::HOUR_ROUNDS
         } else {
             super::B
         }
