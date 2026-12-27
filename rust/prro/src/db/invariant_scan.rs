@@ -375,15 +375,20 @@ async fn kept_by_a_ruling(pool: &SqlitePool) -> sqlx::Result<std::collections::H
 /// `(previous_hash, own hash)` of an accepted online document.
 type AcceptedLink = (Option<Vec<u8>>, Vec<u8>);
 
-/// The documents (lower hex) an ONLINE document's acceptance left to be delivered — the register
-/// sold offline over it while its answer was lost (bd `PRRO_GATE-hdgz`): named in the `kept_tail` of
-/// its `OPERATOR_COMPLETION` row, each with the accepted document's own link. Only while that
-/// document is issued and not ruled out.
+/// The first (lower hex) of the documents an ONLINE document's acceptance left to be delivered — the
+/// register sold offline over it while its answer was lost (bd `PRRO_GATE-hdgz`), and the `kept_tail`
+/// of its `OPERATOR_COMPLETION` row names them — with the accepted document's own link. Only while
+/// that document is issued and not ruled out, and only while the WHOLE list holds: what is
+/// undelivered after the accepted document, up to the last one named, is exactly the documents
+/// named, in their order. (Documents after the last one named were sold after the acceptance; that
+/// they and the named ones chain one from another is the walk's own check.)
 async fn kept_by_an_acceptance(
     pool: &SqlitePool,
 ) -> sqlx::Result<std::collections::HashMap<String, AcceptedLink>> {
     type Accepted = (
         String,
+        String,
+        i64,
         Option<Vec<u8>>,
         Vec<u8>,
         String,
@@ -391,8 +396,8 @@ async fn kept_by_an_acceptance(
         Option<String>,
     );
     let rows: Vec<Accepted> = sqlx::query_as(
-        "SELECT a.event_payload_json, fd.previous_hash, fd.unsigned_xml_sha256, fd.state, \
-                fd.offline_fiscal_no, fd.server_fiscal_no \
+        "SELECT a.event_payload_json, fd.fiscal_number, fd.lnd, fd.previous_hash, \
+                fd.unsigned_xml_sha256, fd.state, fd.offline_fiscal_no, fd.server_fiscal_no \
          FROM audit_log a \
          JOIN delivery_reservation r ON lower(hex(r.reservation_id)) = a.entity_id \
          JOIN fiscal_documents fd ON fd.document_id = r.document_id \
@@ -405,7 +410,8 @@ async fn kept_by_an_acceptance(
     .fetch_all(pool)
     .await?;
     let mut kept = std::collections::HashMap::new();
-    for (payload, previous_hash, own_hash, state, offline_no, server_no) in rows {
+    for (payload, fiscal_number, lnd, previous_hash, own_hash, state, offline_no, server_no) in rows
+    {
         if !crate::db::repositories::fiscal_documents::is_issued(
             &state,
             offline_no,
@@ -414,10 +420,27 @@ async fn kept_by_an_acceptance(
             continue;
         }
         let payload: serde_json::Value = serde_json::from_str(&payload).unwrap_or_default();
-        for d in payload["kept_tail"].as_array().into_iter().flatten() {
-            if let Some(doc) = d["doc"].as_str() {
-                kept.insert(doc.to_string(), (previous_hash.clone(), own_hash.clone()));
-            }
+        let named: Vec<(String, i64)> = payload["kept_tail"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| Some((d["doc"].as_str()?.to_string(), d["lnd"].as_i64()?)))
+            .collect();
+        let Some((_, last)) = named.last() else {
+            continue;
+        };
+        let undelivered: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT lower(hex(document_id)), lnd FROM fiscal_documents \
+             WHERE fiscal_number = ? AND lnd > ? AND lnd <= ? AND state = 'OFFLINE_LOCAL_ACK' \
+             ORDER BY lnd ASC",
+        )
+        .bind(&fiscal_number)
+        .bind(lnd)
+        .bind(last)
+        .fetch_all(pool)
+        .await?;
+        if undelivered == named {
+            kept.insert(named[0].0.clone(), (previous_hash, own_hash));
         }
     }
     Ok(kept)
@@ -764,8 +787,8 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
                 && pass_back_over_superseded(previous_hash.clone(), &superseded).hash == expected;
             // The first of the offline documents sold over an ONLINE one that is accepted now chains
             // from what stood before THAT one until the drain re-chains the tail onto it.  No break
-            // when ALL hold: the acceptance's row names the document, its bytes never left
-            // (`OFFLINE_LOCAL_ACK`), it chains from the accepted document's own `previous_hash`, and
+            // when ALL hold: the acceptance's row names it first and names every undelivered document
+            // up to its last one, its bytes never left (`OFFLINE_LOCAL_ACK`), it chains from the accepted document's own `previous_hash`, and
             // the accepted document is the live tip right before it (`expected`).
             let sold_over_and_not_rechained_yet = state == "OFFLINE_LOCAL_ACK"
                 && kept_by_acceptance

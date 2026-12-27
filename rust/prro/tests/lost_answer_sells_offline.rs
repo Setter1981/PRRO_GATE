@@ -985,8 +985,10 @@ async fn s2_a_tail_that_has_left_refuses_the_resend() {
     assert_eq!(node_mode(pool).await, "STOP_MODE");
 }
 
-/// The oracle's exemption is exact: the tail the acceptance named is clean until it is re-chained;
-/// the first document taken out of the row's list, or put on another hash, is a break again.
+/// The oracle's exemption is exact and bound to the WHOLE list: the tail the acceptance named is
+/// clean until it is re-chained; any document of it left out of the row — the first, one in the
+/// middle — or the list in another order, is a break again; so is a named document that does not
+/// chain from the one before it, or the first one on another hash.
 #[tokio::test]
 async fn s2_the_oracle_exempts_only_the_tail_the_acceptance_named() {
     use prro::db::invariant_scan::{scan, Violation};
@@ -1004,16 +1006,25 @@ async fn s2_the_oracle_exempts_only_the_tail_the_acceptance_named() {
     accepted_under_the_tail(&g).await;
     assert!(!broken(pool).await);
 
-    // The BEGIN is not in the list.
+    // A document of the session is not in the list (the BEGIN; the first sale), or the list is not
+    // in the ledger's order.
     let row: String = sqlx::query_scalar(
         "SELECT event_payload_json FROM audit_log WHERE event_type = 'OPERATOR_COMPLETION'",
     )
     .fetch_one(pool)
     .await
     .unwrap();
-    let mut shorter: serde_json::Value = serde_json::from_str(&row).unwrap();
-    shorter["kept_tail"].as_array_mut().unwrap().remove(0);
-    for (payload, expected) in [(shorter.to_string(), true), (row, false)] {
+    let changed = |how: fn(&mut Vec<serde_json::Value>)| {
+        let mut row: serde_json::Value = serde_json::from_str(&row).unwrap();
+        how(row["kept_tail"].as_array_mut().unwrap());
+        row.to_string()
+    };
+    for (payload, expected) in [
+        (changed(|list| drop(list.remove(0))), true),
+        (changed(|list| drop(list.remove(1))), true),
+        (changed(|list| list.swap(0, 1)), true),
+        (row.clone(), false),
+    ] {
         sqlx::query(
             "UPDATE audit_log SET event_payload_json = ? WHERE event_type = 'OPERATOR_COMPLETION'",
         )
