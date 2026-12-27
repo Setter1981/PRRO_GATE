@@ -1263,7 +1263,7 @@ impl UpdateController {
             severity,
             &serde_json::json!({
                 "version": release.version, "manifest_sha256": manifest_sha256,
-                "result": result.kind(), "keys": keys, "needed": needed,
+                "result": result.kind(), "code": result.code(), "keys": keys, "needed": needed,
                 "detail": result.in_words(), "required": true,
             }),
         )

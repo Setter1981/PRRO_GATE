@@ -14,6 +14,7 @@ use super::{ProblemClass, KIND_RELEASE_WAITED_FOR_CLOSED_SHIFT};
 use crate::services::offline_sync::offline_code_replenish::EVENT_CODES_REQUEST_NOT_SENT;
 use crate::services::reconciliation::boot_phase::SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT;
 use crate::services::reconciliation::tax_answer_rows;
+use crate::update::second_signature;
 
 /// What was decided about a kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,9 +54,9 @@ impl Decision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
     Always(Decision),
-    /// The row's code tells one case apart.
+    /// The row's code tells one case apart: any of `codes`.
     ForCode {
-        code: &'static str,
+        codes: &'static [&'static str],
         then: Decision,
         otherwise: Decision,
     },
@@ -108,9 +109,7 @@ const fn undecided(name: &'static str) -> AuditKind {
 pub fn audit(kind: &str, code: &str) -> Option<Decision> {
     AUDIT.iter().find(|k| k.kind == kind).map(|k| match k.rule {
         Rule::Always(decision) => decision,
-        Rule::ForCode {
-            code: told, then, ..
-        } if told == code => then,
+        Rule::ForCode { codes, then, .. } if codes.contains(&code) => then,
         Rule::ForCode { otherwise, .. } => otherwise,
         Rule::AsTheRefusal => refusal(code).unwrap_or(Decision::Undecided),
     })
@@ -119,7 +118,7 @@ pub fn audit(kind: &str, code: &str) -> Option<Decision> {
 /// The sentence of an audit row of `kind` with `code`, when it has one of its own.
 pub fn sentence(kind: &str, code: &str) -> Option<&'static str> {
     let k = AUDIT.iter().find(|k| k.kind == kind)?;
-    let of_another_case = matches!(k.rule, Rule::ForCode { code: told, .. } if told != code);
+    let of_another_case = matches!(k.rule, Rule::ForCode { codes, .. } if !codes.contains(&code));
     (!of_another_case && !k.says.is_empty()).then_some(k.says)
 }
 
@@ -250,12 +249,29 @@ pub const AUDIT: &[AuditKind] = &[
     AuditKind {
         kind: "INLINE_SEND_NEVER_LEFT_REFUSED",
         rule: Rule::ForCode {
-            code: "DPS_UNREACHABLE",
+            codes: &["DPS_UNREACHABLE"],
             then: Decision::Environment,
             otherwise: Decision::Undecided,
         },
         says: "Чек не видано: зв'язку з податковою немає, а перейти в офлайн каса зараз не може. \
                Перевірте інтернет, а також чи дозволено офлайн і чи є офлайн-коди.",
+    },
+    // A release whose second signature is not published yet, or could not be fetched, waits, and
+    // the next check asks again. A second signature that IS there and is not good (not a signature
+    // file; no second key of the trust root) can only be made by whoever publishes the releases:
+    // ours.
+    AuditKind {
+        kind: "UPDATE_SECOND_SIGNATURE",
+        rule: Rule::ForCode {
+            codes: &[
+                second_signature::CODE_MISSING,
+                second_signature::CODE_UNFETCHABLE,
+            ],
+            then: Decision::Environment,
+            otherwise: Decision::Ours,
+        },
+        says: "Оновлення шлюзу чекає на другий підпис випуску: його ще не опубліковано або не \
+               вдалося завантажити. Шлюз перевірить ще раз сам; нічого робити не треба.",
     },
     // ── the tax service ──────────────────────────────────────────────────────────────────────
     tax_service(
@@ -919,10 +935,6 @@ pub const AUDIT: &[AuditKind] = &[
     // ── undecided: several causes, one of them ours ──────────────────────────────────────────
     undecided("UPDATE_ABORTED"),
     undecided("UPDATE_REFUSED"),
-    // A release that waits for its second signature (the surroundings) and one whose second
-    // signature is bad (ours) write the same row: which of the two says its `result`, and the
-    // journal reads only a code.
-    undecided("UPDATE_SECOND_SIGNATURE"),
     undecided("AUTO_REPLENISH_LOCAL_FAILURE"),
     undecided("BOOT_DISPATCH_DEFERRED"),
     undecided("WRITE_PATH_DISPATCH_REFUSED"),
