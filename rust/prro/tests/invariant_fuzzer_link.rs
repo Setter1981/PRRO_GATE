@@ -281,8 +281,9 @@ async fn back_without_a_refill(lane: &mut Lane, fn_id: &str, unused: i64) {
 }
 
 /// PRRO_GATE-03el, the reserve: an outage sold down to the reserve, the link back without a Z and
-/// without a refill, a second outage. Its sale is refused with nothing minted; its Z closes the
-/// shift, the session's BEGIN and itself on the two codes kept.
+/// without a refill, a second outage. Its sale is refused with nothing minted, and the register does
+/// not go offline for it (PRRO_GATE-66oy); its Z does, and closes the shift, the session's BEGIN and
+/// itself on the two codes kept.
 #[tokio::test]
 async fn a_second_outage_after_selling_to_the_reserve_still_closes_the_shift() {
     let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
@@ -296,11 +297,11 @@ async fn a_second_outage_after_selling_to_the_reserve_still_closes_the_shift() {
         .pos(0, "SELL", "second-outage", CASH_SALE)
         .await
         .expect("no kill");
-    assert_eq!(sale.code, "OFFLINE_CODE_RESERVE_HELD", "{sale:?}");
+    assert_eq!(sale.code, "DPS_UNREACHABLE", "{sale:?}");
     assert_eq!(
         describe(&lane, &fn_id).await,
-        before.replace("ONLINE", "OFFLINE"),
-        "no BEGIN minted for it"
+        before,
+        "no BEGIN minted for it, not offline for it"
     );
     assert_eq!(codes_of(&lane, &fn_id).await.1, 2, "no code taken");
 
@@ -322,8 +323,9 @@ async fn a_second_outage_after_selling_to_the_reserve_still_closes_the_shift() {
 /// PRRO_GATE-03el, the count before the BEGIN (1024 cases on 06087626, seed 4729d7bc). One free
 /// offline code — an outage sold down to the reserve and closed by its Z — and no refill; the next
 /// shift opened online, the link goes down, the cashier closes the shift. The code is not enough for
-/// the session's BEGIN and the Z: refused by name, nothing minted, nothing to deliver. The link
-/// back, the same request closes the shift.
+/// the session's BEGIN and the Z: refused by name, the register not moved offline for it
+/// (PRRO_GATE-66oy), nothing minted, nothing to deliver. The link back, the same request closes the
+/// shift.
 #[tokio::test]
 async fn a_z_over_one_code_is_refused_by_name_and_leaves_nothing_to_deliver() {
     let mut lane = Lane::with_pool(1, gateway::Pool::Few).await;
@@ -343,12 +345,12 @@ async fn a_z_over_one_code_is_refused_by_name_and_leaves_nothing_to_deliver() {
         .expect("no kill");
     assert_eq!(
         (z.status, z.code.as_str()),
-        (503, "OFFLINE_CODES_TOO_FEW_TO_CLOSE"),
+        (503, "DPS_UNREACHABLE"),
         "{z:?}"
     );
     assert_eq!(
         describe(&lane, &fn_id).await,
-        before.replace("ONLINE", "OFFLINE"),
+        before,
         "nothing minted, nothing to deliver"
     );
     assert_eq!(codes_of(&lane, &fn_id).await.1, 1, "no code taken");
