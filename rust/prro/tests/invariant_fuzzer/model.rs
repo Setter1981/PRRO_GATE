@@ -27,6 +27,16 @@ use prro::db::models::enums::{DocState, DocType, NodeMode, OfflineSessionState, 
 use prro::services::write_path::stage_acquire::shift_guard_admits;
 use prro::services::write_path::types::Channel;
 
+/// The refused END of the session a register (`?1`) is delivering, when it is that session's last
+/// one (bd `PRRO_GATE-ljsc`): its local number. The harness's own words, not production's.
+pub const REFUSED_END: &str = "SELECT d.lnd FROM fiscal_documents d \
+     WHERE d.fiscal_number = ?1 AND d.doc_type = 'OFFLINE_SESSION_END' AND d.state = 'REJECTED' \
+       AND NOT EXISTS (SELECT 1 FROM fiscal_documents l \
+                       WHERE l.fiscal_number = ?1 AND l.lnd > d.lnd \
+                         AND l.doc_type IN ('OFFLINE_SESSION_BEGIN', 'OFFLINE_SESSION_END')) \
+       AND EXISTS (SELECT 1 FROM offline_sessions s \
+                   WHERE s.fiscal_number = ?1 AND s.state = 'DRAINING')";
+
 /// U1 D3 — model-local FORK of the offline-origin "issued" set.  Deliberately a
 /// SEPARATE literal from the prod SSOT const
 /// `fiscal_documents::OFFLINE_ISSUED_STATES`; equality is enforced by
@@ -4029,8 +4039,11 @@ impl RefModel {
         self.session_has_end = issued_boundaries
             .iter()
             .any(|(dt,)| dt == "OFFLINE_SESSION_END");
-        self.end_refused = crate::refused_end::resting(pool, &self.fn_id)
+        self.end_refused = sqlx::query_scalar::<_, i64>(REFUSED_END)
+            .bind(&self.fn_id)
+            .fetch_optional(pool)
             .await
+            .unwrap()
             .is_some();
 
         // L6 — the drawer ← the real ledger.  A crash-completed offline sell /

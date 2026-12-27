@@ -24,20 +24,11 @@ const HOUR: i64 = 3_600;
 
 /// The local number of the refused END of the session being delivered, if that is its last one.
 pub async fn resting(pool: &SqlitePool, fiscal_number: &str) -> Option<i64> {
-    sqlx::query_scalar(
-        "SELECT d.lnd FROM fiscal_documents d \
-         WHERE d.fiscal_number = ?1 AND d.doc_type = 'OFFLINE_SESSION_END' \
-           AND d.state = 'REJECTED' \
-           AND NOT EXISTS (SELECT 1 FROM fiscal_documents l \
-                           WHERE l.fiscal_number = ?1 AND l.lnd > d.lnd \
-                             AND l.doc_type IN ('OFFLINE_SESSION_BEGIN', 'OFFLINE_SESSION_END')) \
-           AND EXISTS (SELECT 1 FROM offline_sessions s \
-                       WHERE s.fiscal_number = ?1 AND s.state = 'DRAINING')",
-    )
-    .bind(fiscal_number)
-    .fetch_optional(pool)
-    .await
-    .expect("the refused END")
+    sqlx::query_scalar(crate::model::REFUSED_END)
+        .bind(fiscal_number)
+        .fetch_optional(pool)
+        .await
+        .expect("the refused END")
 }
 
 /// The register's newest END: its local number and state.
