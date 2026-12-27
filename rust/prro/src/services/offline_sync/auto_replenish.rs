@@ -163,6 +163,9 @@ pub enum Why {
     /// Only for a register just added: the tax service did not say that it holds no document of it —
     /// it named one, or gave no answer that says so.
     NotSaidToBeNew,
+    /// The tax service's "not registered" stands (`registration_check::suspicion_stands`): the
+    /// request's own refusal, seen before an attempt is put on record.
+    RegistrationNotConfirmed,
 }
 
 impl Why {
@@ -182,6 +185,7 @@ impl Why {
             Why::PendingClear => "pending_clear",
             Why::LedgerHasDocuments => "ledger_has_documents",
             Why::NotSaidToBeNew => "not_said_to_be_new",
+            Why::RegistrationNotConfirmed => "registration_not_confirmed",
         }
     }
 }
@@ -364,7 +368,8 @@ pub fn classify(error: &ReplenishError) -> Failure {
         ReplenishError::UndrainedOfflineBacklog { .. }
         | ReplenishError::FenceActive { .. }
         | ReplenishError::RegisterDeregistered { .. }
-        | ReplenishError::PendingClear { .. } => Failure::Skipped,
+        | ReplenishError::RegistrationNotConfirmed { .. }
+        |ReplenishError::PendingClear { .. } => Failure::Skipped,
         ReplenishError::T112Build(_)
         | ReplenishError::Sign(_)
         | ReplenishError::IntentNotRecorded(_)
@@ -843,6 +848,14 @@ async fn may_ask(look: &Look<'_>, memory: &mut Memory) -> Result<Ready, Outcome>
             return Err(Outcome::NotAsked(why));
         }
     };
+
+    // The request's own refusal (`replenish_signed_by`), before an attempt is on record: no row on
+    // every pass while the suspicion stands.
+    match crate::services::registration_check::suspicion_stands(pool, fiscal_number).await {
+        Ok(false) => {}
+        Ok(true) => return Err(Outcome::NotAsked(Why::RegistrationNotConfirmed)),
+        Err(_) => return Err(Outcome::NotReady),
+    }
 
     // A service that is plainly not there is not asked: a refused connection must not
     // become an "outcome unknown".

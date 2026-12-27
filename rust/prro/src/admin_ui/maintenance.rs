@@ -2881,6 +2881,11 @@ mod tests {
                 "чим закінчився попередній запит, ще не відомо.",
             ),
             (
+                Outcome::NotAsked(Why::RegistrationNotConfirmed),
+                "the register is not registered",
+                "касу не зареєстровано",
+            ),
+            (
                 Outcome::NotAsked(Why::DocumentInFlight),
                 "the register was busy",
                 "каса була зайнята",

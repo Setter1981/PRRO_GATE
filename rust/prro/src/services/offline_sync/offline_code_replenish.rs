@@ -297,6 +297,9 @@ pub enum ReplenishError {
     /// The tax service no longer holds the register (`services::deregistered`): refused BEFORE the
     /// request is built.
     RegisterDeregistered { fiscal_number: String },
+    /// The tax service's "not registered" stands (`registration_check::suspicion_stands`): refused
+    /// BEFORE the request is built, whoever asks — it takes the request as a link of the chain.
+    RegistrationNotConfirmed { fiscal_number: String },
     /// An earlier code request's answer was lost and whether the tax service processed it is not
     /// settled yet (its latest check could not be asked, or does not tell — `reason`): a new
     /// request would be built on a seed that may be stale, so it is refused BEFORE it is built —
@@ -365,6 +368,12 @@ impl std::fmt::Display for ReplenishError {
                 f,
                 "replenish refused: FN {fiscal_number}: {}. Nothing was sent.",
                 crate::services::deregistered::REFUSAL
+            ),
+            ReplenishError::RegistrationNotConfirmed { fiscal_number } => write!(
+                f,
+                "{}: replenish refused: FN {fiscal_number}: the tax service says the register is \
+                 not registered, and that is not confirmed yet. Nothing was sent.",
+                crate::services::deregistered::REGISTRATION_NOT_CONFIRMED
             ),
             ReplenishError::PendingClear {
                 fiscal_number,
@@ -1263,6 +1272,16 @@ impl OfflineCodeReplenishService {
             .ok_or(ReplenishError::NodeStateMissing)?;
         if ns.mode == NodeMode::Deregistered {
             return Err(ReplenishError::RegisterDeregistered {
+                fiscal_number: fiscal_number.to_string(),
+            });
+        }
+        // The door of every code request. Readings are recorded under the lease of Step 1, so the
+        // answer holds until the wire.
+        if crate::services::registration_check::suspicion_stands(pool, fiscal_number)
+            .await
+            .map_err(ReplenishError::Db)?
+        {
+            return Err(ReplenishError::RegistrationNotConfirmed {
                 fiscal_number: fiscal_number.to_string(),
             });
         }
