@@ -1984,12 +1984,12 @@ impl Case {
             .last()
             .map(|r| r.idem.clone())
             .unwrap_or_default();
-        if self.the_lane_killed_it(&idem, ans) {
-            return;
-        }
-        // The registration part: blocked by a suspicion or deregistered (D2 and D4 judge the
-        // answer), or stopped over a document the tax service definitely refused.
-        if self.suspected(reg) || self.refused_in_the_drain(reg) {
+        // Neither the registration part's: blocked by a suspicion or deregistered (D2 and D4 judge
+        // the answer), or stopped over a document the tax service definitely refused.
+        if self.the_lane_killed_it(&idem, ans)
+            || self.suspected(reg)
+            || self.refused_in_the_drain(reg)
+        {
             return;
         }
         // G1: the online hold rests and the link is not up, and the register refuses
@@ -2087,7 +2087,7 @@ impl Case {
         loop {
             let mut not_working = self.ask_refused_z_again().await;
             for reg in 0..self.lane.registers.len() {
-                if let Err(why) = self.working(reg).await {
+                if let Err(why) = self.working_or_over(reg).await {
                     not_working.push((reg, why));
                 }
             }
@@ -2138,7 +2138,10 @@ impl Case {
                 );
             }
             for reg in 0..self.lane.registers.len() {
-                self.early_remedies(reg, rounds, &mut ruled).await;
+                // Refused while a suspicion stands, and for good after the verdict.
+                if !self.off_the_books(reg) && !self.suspected(reg) {
+                    self.early_remedies(reg, rounds, &mut ruled).await;
+                }
             }
             self.rounds(1).await;
             self.after_step(&gaps_round).await;
@@ -2180,17 +2183,8 @@ impl Case {
         .fetch_one(pool)
         .await
         .unwrap();
-        // A register off the books has one place to come to.
-        let end = if self.off_the_books(reg) {
-            "DEREGISTERED"
-        } else {
-            "ONLINE"
-        };
-        if mode != end {
+        if mode != "ONLINE" {
             return Err(format!("the node is {mode}"));
-        }
-        if end == "DEREGISTERED" {
-            return Ok(());
         }
         let pending: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM delivery_reservation WHERE fiscal_number = ? \

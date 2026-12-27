@@ -1478,10 +1478,6 @@ impl Case {
         rounds: usize,
         ruled: &mut HashSet<String>,
     ) {
-        // Refused while a suspicion stands, and for good after the verdict.
-        if self.off_the_books(reg) || self.suspected(reg) {
-            return;
-        }
         let gaps = self.gaps(reg).await;
         if gaps.g3 {
             self.early_remedy(reg, Cause::AttemptsSpent, rounds, &gaps, ruled)

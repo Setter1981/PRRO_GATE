@@ -46,8 +46,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use proptest::prelude::*;
 
 use super::super::link::{CallKind, LinkEvent, Reading};
-use super::person::{self, Fingerprint, Press, Said};
+use super::person::{self, Fingerprint, Press};
 use super::{gateway, Ans, Case, Down, Kind, Op, Shift};
+use crate::gateway::Said;
 
 /// The gap before the verdict (`registration_check::DEREGISTRATION_CONFIRM_GAP_SECS`).
 const HOUR: u64 = 3_600;
@@ -108,7 +109,7 @@ fn press(reg: usize, press: Press) -> Op {
 /// What the register is in when the event comes: as the case has it, or one of the modes a flat
 /// stream of steps meets too rarely with the link up.
 fn before_the_event(reg: usize) -> BoxedStrategy<Vec<Op>> {
-    let offline = |more: Vec<Op>| {
+    let offline = move |more: Vec<Op>| {
         let mut ops = vec![Op::LinkDown(Down::Refused), sale(reg), sale(reg)];
         ops.extend(more);
         ops
@@ -213,6 +214,13 @@ struct Book {
     refused_in_the_drain: bool,
 }
 
+impl Book {
+    /// The mode the last event found the register in.
+    fn found(&self) -> String {
+        (self.events.last()).map_or(String::new(), |(_, mode)| mode.clone())
+    }
+}
+
 /// The registration part's state of a case.
 pub struct Books {
     regs: Vec<Book>,
@@ -224,7 +232,7 @@ impl Books {
     pub fn of(regs: usize, ops: &[Op]) -> Option<Books> {
         ops.iter()
             .any(|op| matches!(op, Op::Registration(_)))
-            .then(|| Books {
+            .then_some(Books {
                 regs: (0..regs).map(|_| Book::default()).collect(),
                 kills: 0,
             })
@@ -241,21 +249,21 @@ fn after_the_answer(r: &Reading, book: &Book) -> Option<&'static str> {
         .unwrap_or("DEREGISTERED");
     if !r.registered {
         let gap = book.suspected_since.map_or(0, |since| r.at_secs - since);
-        return match gap {
+        match gap {
             g if g >= HOUR + SLACK => Some("DEREGISTERED"),
             g if g + SLACK > HOUR => None,
             _ if SELLING.contains(&as_it_was) => Some("BLOCKED"),
             _ => Some(as_it_was),
-        };
+        }
+    } else if as_it_was == "BLOCKED" && book.blocked {
+        Some(match (r.before.unresolved, r.before.session) {
+            (true, _) => "STOP_MODE",
+            (false, true) => "GOING_ONLINE",
+            (false, false) => "ONLINE",
+        })
+    } else {
+        Some(as_it_was)
     }
-    if as_it_was != "BLOCKED" || !book.blocked {
-        return Some(as_it_was);
-    }
-    Some(match (r.before.unresolved, r.before.session) {
-        (true, _) => "STOP_MODE",
-        (false, true) => "GOING_ONLINE",
-        (false, false) => "ONLINE",
-    })
 }
 
 impl Case {
@@ -297,27 +305,38 @@ impl Case {
         }
     }
 
+    /// WORKING, or — a register off the books — over.
+    pub(super) async fn working_or_over(&self, reg: usize) -> Result<(), String> {
+        if self.off_the_books(reg) {
+            let mode = gateway::node_mode(self.lane.db(), &self.fn_of(reg)).await;
+            match mode.as_str() {
+                "DEREGISTERED" => Ok(()),
+                _ => Err(format!("the node is {mode}")),
+            }
+        } else {
+            self.working(reg).await
+        }
+    }
+
     pub(super) async fn registration_step(&mut self, step: Step) {
         match step {
             Step::OffTheBooks { reg } => {
-                if self.off_the_books(reg) {
-                    return;
+                if !self.off_the_books(reg) {
+                    self.event(reg, "off the books").await;
+                    self.book_mut(reg).struck = true;
+                    self.lane.link.strike_off(&self.fn_of(reg));
                 }
-                self.event(reg, "off the books").await;
-                self.book_mut(reg).struck = true;
-                self.lane.link.strike_off(&self.fn_of(reg));
             }
             Step::Glitch {
                 reg,
                 answers,
                 questions,
             } => {
-                if self.off_the_books(reg) || self.suspected(reg) {
-                    return;
+                if !self.off_the_books(reg) && !self.suspected(reg) {
+                    self.event(reg, "a glitch").await;
+                    self.book_mut(reg).glitch_rounds = GLITCH_ROUNDS;
+                    self.lane.link.glitch(&self.fn_of(reg), answers, questions);
                 }
-                self.event(reg, "a glitch").await;
-                self.book_mut(reg).glitch_rounds = GLITCH_ROUNDS;
-                self.lane.link.glitch(&self.fn_of(reg), answers, questions);
             }
             Step::Ask { reg } => {
                 self.person_presses(reg, Press::CheckRegistration).await;
@@ -338,10 +357,8 @@ impl Case {
 
     /// A round has passed: a glitch nobody met wears off.
     pub(super) fn the_glitches_pass(&mut self) {
-        let Some(books) = &mut self.books else {
-            return;
-        };
-        for (reg, book) in books.regs.iter_mut().enumerate() {
+        let books = self.books.iter_mut().flat_map(|b| b.regs.iter_mut());
+        for (reg, book) in books.enumerate() {
             if book.glitch_rounds > 0 && !book.struck {
                 book.glitch_rounds -= 1;
                 if book.glitch_rounds == 0 {
@@ -356,10 +373,13 @@ impl Case {
     /// D4.
     pub(super) async fn registration_look(&mut self, events: &[LinkEvent]) {
         let kills = self.lane.kills;
-        let Some(books) = &mut self.books else {
-            return;
-        };
-        let alive = std::mem::replace(&mut books.kills, kills) == kills;
+        if let Some(books) = &mut self.books {
+            let alive = std::mem::replace(&mut books.kills, kills) == kills;
+            self.the_look(events, alive).await;
+        }
+    }
+
+    async fn the_look(&mut self, events: &[LinkEvent], alive: bool) {
         for (fn_id, hash) in self.lane.link.take_refused_sends() {
             self.a_refused_send(&fn_id, hash).await;
         }
@@ -403,9 +423,8 @@ impl Case {
         .fetch_optional(self.lane.db())
         .await
         .unwrap();
-        let Some((of_a_session, doc_type)) = offline else {
-            return;
-        };
+        // No row: the signed document of a request that died with its transaction.
+        let (of_a_session, doc_type) = offline.unwrap_or((false, "an unknown document".into()));
         self.person.count(format!(
             "registration: a send of {doc_type} refused, of {}",
             if of_a_session { "a drain" } else { "a request" }
@@ -467,11 +486,10 @@ impl Case {
         if over && !struck {
             self.fail(D5, format!("r{reg}: a glitch ended in the verdict: {r:?}"));
         }
-        let found = |b: &Book| b.events.last().map(|(_, m)| m.clone()).unwrap_or_default();
         if r.registered {
             let was_blocked = std::mem::take(&mut self.book_mut(reg).blocked);
             let was_suspected = self.book_mut(reg).suspected_since.take().is_some();
-            let found = found(self.book(reg).expect("the registration part"));
+            let found = self.book_mut(reg).found();
             if was_suspected {
                 self.person.count(format!(
                     "registration: a glitch over, the register found in {found}"
@@ -482,8 +500,15 @@ impl Case {
                 self.person
                     .count(format!("registration: the block lifted to {to}"));
             }
-            return;
+        } else {
+            self.a_refused_question(reg, r, struck, over).await;
         }
+    }
+
+    /// The model after a `-13` (`over` — it was the verdict's).
+    async fn a_refused_question(&mut self, reg: usize, r: &Reading, struck: bool, over: bool) {
+        let fn_id = self.fn_of(reg);
+        let mode_before = r.before.mode.clone();
         let first = self.book(reg).is_some_and(|b| b.suspected_since.is_none());
         if first {
             self.person.count(format!(
@@ -505,7 +530,7 @@ impl Case {
         }
         if over {
             let ledger = self.frozen_part(&fn_id).await;
-            let found = found(self.book(reg).expect("the registration part"));
+            let found = self.book_mut(reg).found();
             self.book_mut(reg).frozen = Some(ledger);
             self.person.count(format!(
                 "registration: the verdict, the register found in {found}"
@@ -540,10 +565,7 @@ impl Case {
 
     /// D3 and D4 on the ledger, after a step.
     pub(super) async fn d3_d4_the_ledger(&mut self) {
-        if self.books.is_none() {
-            return;
-        }
-        for reg in 0..self.lane.registers.len() {
+        for reg in 0..self.books.as_ref().map_or(0, |b| b.regs.len()) {
             let fn_id = self.fn_of(reg);
             let book = self.book(reg).expect("the registration part");
             if let Some(before) = &book.issued {
@@ -570,20 +592,18 @@ impl Case {
 
     /// D2, D4 — a new, well-formed request of a register that may not sell.
     pub(super) fn d2_d4_the_request(&mut self, reg: usize, ans: &Ans) {
-        let Some(book) = self.book(reg) else {
-            return;
-        };
-        let (property, code) = match (&book.frozen, book.blocked) {
-            (Some(_), _) => (D4, "REGISTER_DEREGISTERED"),
-            (None, true) => (D2, "NODE_BLOCKED"),
-            (None, false) => return,
-        };
-        match ans {
-            Ans::Refused(said) if said == code => {
+        let must = self.book(reg).and_then(|b| match (&b.frozen, b.blocked) {
+            (Some(_), _) => Some((D4, "REGISTER_DEREGISTERED")),
+            (None, true) => Some((D2, "NODE_BLOCKED")),
+            (None, false) => None,
+        });
+        match (must, ans) {
+            (None, _) => {}
+            (Some((_, code)), Ans::Refused(said)) if said == code => {
                 self.person
                     .count(format!("registration: a request refused {said}"));
             }
-            other => self.fail(
+            (Some((property, code)), other) => self.fail(
                 property,
                 format!("r{reg}: a request answered {other:?}, not refused {code}"),
             ),
@@ -592,34 +612,33 @@ impl Case {
 
     /// D2, D4 — what an action may do to a register that is suspected or deregistered.
     pub(super) fn d2_d4_the_press(&mut self, reg: usize, name: &str, said: Said) {
-        let Some(book) = self.book(reg) else {
-            return;
-        };
         let lets_go_on = name.starts_with("ruling ")
             || matches!(name, "retry-delivery" | "resume-delivery" | "reset-stop-mode");
         let read_only = matches!(name, "check-before-deregistration" | "check-registration");
-        let refused = (book.frozen.is_some() && !read_only)
-            || (book.suspected_since.is_some() && lets_go_on);
-        if !refused {
-            return;
+        let must_refuse = self.book(reg).and_then(|b| {
+            if b.frozen.is_some() {
+                (!read_only).then_some(D4)
+            } else {
+                (b.suspected_since.is_some() && lets_go_on).then_some(D2)
+            }
+        });
+        if let Some(property) = must_refuse {
+            if said != Said::Refused {
+                self.fail(
+                    property,
+                    format!("r{reg}: {name} answered {said:?} over an unconfirmed registration"),
+                );
+            }
+            self.person.count(format!("registration: {name} refused"));
         }
-        if said != Said::Refused {
-            self.fail(
-                if book.frozen.is_some() { D4 } else { D2 },
-                format!("r{reg}: {name} answered {said:?} over an unconfirmed registration"),
-            );
-        }
-        self.person.count(format!("registration: {name} refused"));
     }
 
     /// D5 and D4 at the end of a case, everything settled: every register not struck off sells one
     /// more receipt (its shift opened first, if it is closed); a deregistered one is refused.
     pub(super) async fn d5_everybody_else_sells(&mut self) {
-        if self.books.is_none() {
-            return;
-        }
-        let gone = (0..self.lane.registers.len()).any(|reg| self.off_the_books(reg));
-        for reg in 0..self.lane.registers.len() {
+        let regs = self.books.as_ref().map_or(0, |b| b.regs.len());
+        let gone = (0..regs).any(|reg| self.off_the_books(reg));
+        for reg in 0..regs {
             // A glitch nobody met is over by now.
             self.lane.link.glitch(&self.fn_of(reg), 0, false);
             let gaps = self.all_gaps().await;

@@ -396,17 +396,15 @@ impl LinkChannel {
     /// Is this call, which reached the tax service, answered `-13`? A glitch's answer is used up.
     fn not_registered(&self, fn_id: &str, kind: CallKind) -> bool {
         let mut books = self.books.lock().unwrap();
-        let Some(book) = books.as_mut().and_then(|b| b.get_mut(fn_id)) else {
-            return false;
-        };
-        if book.struck {
-            return true;
+        match books.as_mut().and_then(|b| b.get_mut(fn_id)) {
+            None => false,
+            Some(book) if book.struck => true,
+            Some(book) => {
+                let hit = book.glitch > 0 && (!book.questions_only || kind == CallKind::Info);
+                book.glitch -= usize::from(hit);
+                hit
+            }
         }
-        if book.glitch == 0 || (book.questions_only && kind != CallKind::Info) {
-            return false;
-        }
-        book.glitch -= 1;
-        true
     }
 
     /// `secs` have passed for the lane.
@@ -814,9 +812,10 @@ impl LinkChannel {
         if self.not_registered(&envelope.rro_fn, CallKind::Send) {
             let refused = (envelope.rro_fn, content_hash(&envelope.check_sign));
             self.refused_sends.lock().unwrap().push(refused);
-            return not_registered_reply();
+            not_registered_reply()
+        } else {
+            scripted_observation(self.accept(envelope).await)
         }
-        scripted_observation(self.accept(envelope).await)
     }
 
     async fn accept(&self, envelope: CheckEnvelope) -> Result<CheckAck, DpsError> {
@@ -948,7 +947,7 @@ impl DpsChannel for LinkChannel {
         let fn_id =
             fn_id.ok_or_else(|| DpsError::Decode("link: fn_sign names no register".into()))?;
         if self.not_registered(&fn_id, CallKind::LastChk) {
-            return not_registered_reply().0;
+            not_registered_reply().0?;
         }
         let server = self.server_of(&fn_id)?;
         let truth = match server.dps.last_chk(fn_sign).await {
@@ -988,7 +987,7 @@ impl DpsChannel for LinkChannel {
         let fn_id =
             fn_id.ok_or_else(|| DpsError::Decode("link: fn_sign names no register".into()))?;
         if self.not_registered(&fn_id, CallKind::Status) {
-            return Err(not_registered_error());
+            Err(not_registered_error())?;
         }
         let server = self.server_of(&fn_id)?;
         // The server answers from its own state (rule 4); the scripted leaf only says "answered".
@@ -1011,8 +1010,8 @@ impl DpsChannel for LinkChannel {
     async fn info_rro(&self, fn_sign: &CheckSignBlob) -> Result<RroInfo, DpsError> {
         let fn_id = Self::register_of(fn_sign);
         if self.books.lock().unwrap().is_none() {
-            self.question(CallKind::Other, fn_id)?;
-            return Err(DpsError::Transport("link: no operator list".into()));
+            self.question(CallKind::Other, fn_id.clone())?;
+            Err(DpsError::Transport("link: no operator list".into()))?;
         }
         self.question(CallKind::Info, fn_id.clone())?;
         let fn_id =
@@ -1043,7 +1042,7 @@ impl DpsChannel for LinkChannel {
             before,
         });
         if !registered {
-            return Err(not_registered_error());
+            Err(not_registered_error())?;
         }
         Ok(RroInfo {
             status_rro: 1,
