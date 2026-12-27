@@ -205,8 +205,9 @@ async fn the_link_is_back_for_good(g: &Gateway) {
     assert_eq!(
         node_mode(pool).await,
         "ONLINE",
-        "{:?}",
-        audit_rows(pool, "OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED").await
+        "{:?} {:?}",
+        audit_rows(pool, "OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED").await,
+        audit_rows(pool, "HELD_RESEND_BYTES_DIFFER").await
     );
 }
 
@@ -228,16 +229,17 @@ async fn everything_delivered_in_order(g: &Gateway) {
     g.tax.assert_nothing_registered_twice();
 }
 
-/// The hours go by: the shift's online documents and the offline session move `hours` back. Not the
-/// documents waiting for delivery: their time is in their signed XML, and the re-chain rebuilds it
-/// byte for byte (`INPUTS_DIFFER` when the row says another time).
+/// The hours go by: the documents the tax service has answered with a number and the offline session
+/// move `hours` back. Not the others: a document's time is in its signed XML and in its envelope,
+/// and the re-chain (`INPUTS_DIFFER`) and the resend (`HELD_RESEND_BYTES_DIFFER`) send nothing when
+/// the row says another time.
 async fn hours_pass(pool: &SqlitePool, hours: i64) {
     let back = format!("-{hours} hours");
     for (table, column, which) in [
         (
             "fiscal_documents",
             "business_ts",
-            "state <> 'OFFLINE_LOCAL_ACK'",
+            "server_fiscal_no IS NOT NULL",
         ),
         ("offline_sessions", "opened_at", "state = 'OPEN'"),
     ] {
