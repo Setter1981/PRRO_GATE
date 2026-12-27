@@ -1105,6 +1105,10 @@ pub async fn build_status_at(
     {
         attention.push(crate::services::register_health::HEADER_INCOMPLETE);
     }
+    // The mode is final: nothing else of the register can be put right, so nothing else is named.
+    if ns.mode == crate::db::models::enums::NodeMode::Deregistered {
+        attention.retain(|reason| *reason == crate::services::deregistered::REGISTER_DEREGISTERED);
+    }
 
     Ok(StatusResponse {
         schema_version: SCHEMA_VERSION.to_string(),

@@ -920,14 +920,26 @@ async fn the_return_probe_refused_13_brings_the_question_forward() {
     }
 }
 
-/// `-13` at the send of an online sale files the wish; `-14` does not.
+/// `-13` at the send of an online sale files the wish; `-14` does not. Either is a definite refusal
+/// of that document: `REJECTED`, the register at work until the check has asked.
 #[tokio::test]
 async fn an_online_send_refused_13_files_the_wish_and_14_does_not() {
     for (code, filed) in [(-13, true), (-14, false)] {
         let (g, book) = register().await;
+        let pool = g.app.db();
+        let mut asker = Asker::new();
+        asker.after(&g, 0).await;
         book.refuse("send", code);
-        answer(&g, "SELL", "sale").await;
+        assert_eq!(answer(&g, "SELL", "sale").await.0, 422, "{code}");
+        assert_eq!(doc_state(pool, "sale").await, "REJECTED", "{code}");
+        assert_eq!(node_mode(pool).await, "ONLINE", "{code}");
         assert_eq!(g.app.registration_wishes().is_filed(FN), filed, "{code}");
+        book.says(FN, Info::Code(code));
+        asker.after(&g, 30).await;
+        assert_eq!(book.asked_about(FN), if filed { 2 } else { 1 }, "{code}");
+        let mode = if filed { "BLOCKED" } else { "ONLINE" };
+        assert_eq!(node_mode(pool).await, mode, "{code}");
+        clean(&g).await;
     }
 }
 

@@ -1642,16 +1642,13 @@ pub async fn apply_outcome(
                     // seed NOT advanced, SFN NOT stamped — the row rests non-issued).
                     doc_from_sending(tx, doc_id, DocState::Rejected).await?;
                 }
-                Some("FnConfigError") => {
-                    // Round-2 #3: `-13`/`-14` (FN / signer not registered) retains the
-                    // incumbent `ErrorRetryable` target — NOT the blanket `Rejected`
-                    // projection. The R6 convergence policy then routes it to RMR/STOP
-                    // WITHOUT a wire; a `Rejected` doc would never be escalated.
-                    doc_from_sending(tx, doc_id, DocState::ErrorRetryable).await?;
-                }
                 _ => {
                     // A definitive pre-SENT reject leaves `Sending` for `Rejected` (D2:
                     // seed NOT advanced, SFN NOT stamped — the row rests non-issued).
+                    // `-13`/`-14` (`FnConfigError`) among them. Round-2 #3 sent those two to
+                    // `ErrorRetryable`; reversed 2026-12-27 (planner; bd `PRRO_GATE-6ax5`):
+                    // nothing was numbered, so `Rejected` cannot double-issue, and the old
+                    // route left the request open for ever over a document nobody could rule on.
                     doc_from_sending(tx, doc_id, DocState::Rejected).await?;
                 }
             }

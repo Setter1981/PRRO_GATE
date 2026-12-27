@@ -627,6 +627,9 @@ const AUDIT_DECIDED: &[(Decision, &str)] = &[
     (
         Decision::TaxService,
         "AUTO_Z_QUIESCENCE_PENDING BOOT_ER_PROBE_DEFERRED BOOT_KVT1_HOLD_DEFERRED \
+         BOOT_LEDGER_WITHOUT_NODE_STATE_DEREGISTERED REGISTER_DEREGISTERED \
+         REGISTER_DEREGISTERED_REFUSED REGISTRATION_NOT_CONFIRMED \
+         REGISTRATION_NOT_CONFIRMED_OVER_STOP \
          CONVERGE_ER_PROBE_DEFERRED CONVERGE_SUPERSEDED_SHIFT_HELD HELD_RESEND_INTENT \
          HELD_RESEND_RESULT HELD_TRANSIENT_PROBE INLINE_CONFIRM_EMPTY_ANSWER INLINE_SEND_REJECT \
          INLINE_SHIFT_OPEN_REFUSED_SHIFT_QUARANTINED INLINE_SHIFT_OPEN_REJECT \
@@ -683,6 +686,7 @@ const AUDIT_DECIDED: &[(Decision, &str)] = &[
          AUTO_REPLENISH_REFUSED DELIVERY_RESUMED_AFTER_STOP DELIVERY_RETRY_ACCEPTED \
          HELD_AUTO_RESOLVED INLINE_REFUSED_DOC_ABORTED KVT1_HELD_BY_NEWER_CHAIN_CHECK \
          REGISTER_ADOPTED_FROM_TAX_SERVICE REGISTER_ADOPT_Z_COUNTER_RAISED \
+         REGISTRATION_CHECK_NOT_REGISTERED \
          SEND_NEVER_LEFT_REISSUED SENT_HELD_BY_NEWER_CHAIN_CHECK TIP_GUARD_BLOCK_LIFTED_AT_BOOT \
          UPDATE_RESOLVED UPDATE_SWAPPED",
     ),
@@ -697,7 +701,7 @@ const REFUSALS_DECIDED: &[(Decision, &str)] = &[
     ),
     (
         Decision::TaxService,
-        "FISCAL_REJECTED NODE_WAITS_TAX_SERVICE Z_QUIESCENCE_PENDING",
+        "FISCAL_REJECTED NODE_WAITS_TAX_SERVICE REGISTER_DEREGISTERED Z_QUIESCENCE_PENDING",
     ),
     (
         Decision::OperatorAction,
@@ -924,9 +928,10 @@ async fn an_undecided_audit_kind_cannot_be_written() {
 
 // ── a tick ───────────────────────────────────────────────────────────────────────────────────
 
-/// A document waiting for the tax service's late answer, and a register the tax service no longer
-/// holds, reach the collector without the report's period: a NEW problem of either kind wakes the
-/// reporter — no other kind of the tax service's does, and its repeat does not.
+/// A document waiting for the tax service's late answer, a register the tax service no longer
+/// holds, and a document refused because the register or its signer is not registered reach the
+/// collector without the report's period: a NEW problem of these kinds wakes the reporter — no
+/// other kind of the tax service's does, and its repeat does not.
 #[tokio::test]
 async fn a_document_waiting_for_a_late_answer_wakes_the_reporter_and_no_other_tax_service_problem()
 {
@@ -939,6 +944,7 @@ async fn a_document_waiting_for_a_late_answer_wakes_the_reporter_and_no_other_ta
         ("TIP_GUARD_DEFERRED_ANSWER_BEHIND", false),
         ("SENT_DOCUMENT_WAITS_ANSWER_BEHIND", true),
         ("REGISTER_DEREGISTERED", true),
+        ("STAGE_SEND_FN_NOT_REGISTERED", true),
     ] {
         warn(&d.main, event).await;
         let summary = j.tick().await.unwrap();

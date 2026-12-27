@@ -32,12 +32,13 @@ use super::pages::{badge, internal_error, session, signed_in_page, to_login};
 use super::security::Session;
 use super::AdminUiState;
 use crate::admin::{AdminError, AdoptRegisterOutcome, CheckHeldOutcome, RecheckTipOutcome};
-use crate::db::models::enums::DocType;
+use crate::db::models::enums::{DocType, NodeMode};
 use crate::db::repositories::fiscal_documents::{
     self, AnswerBehindDocument, ProbeEscalatedDocument, ProbeEscalation, UndecidedDocument,
 };
 use crate::db::repositories::fiscal_number_config;
 use crate::operator_actions::{self, ActionOutcome, ActionRequest, Entry};
+use crate::services::deregistered;
 use crate::services::offline_sync::offline_hold;
 use crate::services::reconciliation::delivery_resume::{
     DeliveryResumeOutcome, ResumeRefused, WayOut,
@@ -454,10 +455,19 @@ pub(super) async fn summary(st: &AdminUiState, fiscal_number: &str) -> Result<St
             .map(mode_badge)
             .unwrap_or_else(|| badge("невідомо", Tone::Neutral)),
     );
-    if !held.is_empty() {
+    // On a register the tax service no longer holds nothing waits for a decision.
+    let (what, how_many) = if mode.as_deref() == Some(NodeMode::Deregistered.as_str()) {
+        let left = deregistered::undelivered(pool, fiscal_number)
+            .await
+            .map_err(|e| internal_error("undelivered", &e))?;
+        ("не передано документів", left.len())
+    } else {
+        ("утримано документів", held.len())
+    };
+    if how_many > 0 {
         out.push_str(&format!(
             " · {}",
-            badge(&format!("утримано документів: {}", held.len()), Tone::Bad)
+            badge(&format!("{what}: {how_many}"), Tone::Bad)
         ));
     }
     out.push_str(&format!(
@@ -604,6 +614,15 @@ async fn render(
             .unwrap_or_else(|| badge("невідомо — каса ще не працювала", Tone::Neutral)),
     );
     body.push_str("</p>");
+    // A register the tax service no longer holds: what is left undelivered, and nothing to press.
+    if mode_s == NodeMode::Deregistered.as_str() {
+        match deregistered::undelivered(pool, fiscal_number).await {
+            Ok(left) => body.push_str(&deregistered_lines(&left)),
+            Err(e) => return internal_error("undelivered", &e),
+        }
+        body.push_str("</div>");
+        return finish(st, sess, fiscal_number, status, &body).await;
+    }
     let suspected =
         match crate::services::registration_check::suspicion_stands(pool, fiscal_number).await {
             Ok(stands) => stands,
@@ -871,29 +890,67 @@ async fn render(
              про офлайн), і запитає в ДПС стан каси. Нічого не записується і не \
              відправляється.</p></details>"
         ));
-        // Does the tax service still hold the register? Not for a register that is finished.
-        if mode_s != "DEREGISTERED" {
-            body.push_str(&format!(
-                "<details class=\"card\"{}><summary><h2>Реєстрація каси в ДПС</h2></summary>\
-                 <form method=\"post\" action=\"{base}/check-registration\" class=\"row-form\">{csrf}\
-                 <div><button class=\"secondary\" type=\"submit\">{REGISTRATION_ACTION}…</button>\
-                 </div></form><p class=\"small\">Служба запитає в ДПС, чи зареєстровано касу. Те \
-                 саме вона робить сама — після запуску і далі за розкладом.</p></details>",
-                if suspected { " open" } else { "" }
-            ));
-        }
+        // Does the tax service still hold the register?
+        body.push_str(&format!(
+            "<details class=\"card\"{}><summary><h2>Реєстрація каси в ДПС</h2></summary>\
+             <form method=\"post\" action=\"{base}/check-registration\" class=\"row-form\">{csrf}\
+             <div><button class=\"secondary\" type=\"submit\">{REGISTRATION_ACTION}…</button>\
+             </div></form><p class=\"small\">Служба запитає в ДПС, чи зареєстровано касу. Те саме \
+             вона робить сама — після запуску і далі за розкладом.</p></details>",
+            if suspected { " open" } else { "" }
+        ));
     }
+    finish(st, sess, fiscal_number, status, &body).await
+}
 
+async fn finish(
+    st: &AdminUiState,
+    sess: &Session,
+    fiscal_number: &str,
+    status: StatusCode,
+    body: &str,
+) -> Response {
     let mut resp = signed_in_page(
         st,
         sess,
         &format!("Обслуговування каси {fiscal_number}"),
         false,
-        &body,
+        body,
     )
     .await;
     *resp.status_mut() = status;
     resp
+}
+
+/// A register the tax service no longer holds: what that means and the documents it left
+/// undelivered (`deregistered::undelivered`), each with a link to its page.
+fn deregistered_lines(left: &[deregistered::UndeliveredDocument]) -> String {
+    let mut out = String::from(
+        "<p>ДПС зняла касу з обліку: чеків на ній більше не буде, і жодна дія цього не змінить. \
+         Зареєструйте нову касу і працюйте на ній. Історія, друк копій і звіти цієї каси \
+         доступні.</p>",
+    );
+    if left.is_empty() {
+        out.push_str("<p>Усі її документи передано в ДПС.</p>");
+        return out;
+    }
+    out.push_str(&format!(
+        "<p>Не передано в ДПС документів: {}. Їх уже не передати — зверніться до підтримки і \
+         бухгалтера.</p><ul>",
+        left.len()
+    ));
+    for d in left {
+        out.push_str(&format!(
+            "<li>№ {} ({}) — не передано: касу знято з обліку \
+             <span class=\"small mono\">{} · {}</span></li>",
+            d.lnd,
+            esc(&doc_word(&d.doc_type)),
+            esc(&d.document_id),
+            esc(&d.state)
+        ));
+    }
+    out.push_str("</ul>");
+    out
 }
 
 /// The term of a go-offline, as the form asks it: two hours unless changed

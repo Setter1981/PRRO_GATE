@@ -1312,6 +1312,15 @@ impl RefModel {
         // minted (`inline::enforce_time_budgets`, in the pre-mint lane after the close reserve).
         self.time.refusal = None;
         self.settled_before_document = None;
+        // bd PRRO_GATE-6ax5 — a deregistered register: every request is refused before any other
+        // rule is asked, no loop, start or operator action touches it, nothing leaves the state.
+        // Only the clock goes on.
+        if self.mode == NodeMode::Deregistered {
+            if let Op::AdvanceClock(seconds) = op {
+                self.time.advance(*seconds);
+            }
+            return ExpectedOutcome::NoMutation;
+        }
         if let Some(doc) = self.time_judged_doc(op) {
             if self.judge_time(doc).is_some() {
                 return ExpectedOutcome::NoMutation;
@@ -1488,6 +1497,11 @@ impl RefModel {
             // Print oracle — a basket change touches no ledger state: what the later receipts
             // carry is their tax groups, and every basket totals `CASH_AMOUNT_KOP` in cash.
             Op::Basket(_) => ExpectedOutcome::NoMutation,
+            // The verdict, from any mode: the mode and nothing else.
+            Op::Deregister => {
+                self.mode = NodeMode::Deregistered;
+                ExpectedOutcome::NoMutation
+            }
         }
     }
 
@@ -3512,7 +3526,7 @@ impl RefModel {
                     shift_state_after: Some(self.shift_state),
                 })
             }
-            [WireResponse::Reject, ..] => {
+            [WireResponse::Reject | WireResponse::NotRegistered, ..] => {
                 let first = backlog[0];
                 // CS-3 S7-1: a drain reject of an OFFLINE_LOCAL_ACK backlog doc is a recorded HOLD
                 // — record_outcome commits PENDING_APPLY + STOP and the Sending→Rejected doc CAS is
@@ -4311,7 +4325,7 @@ enum PeerEffect {
 fn online_peer_effect(script: &DpsScript) -> PeerEffect {
     match script.0.as_slice() {
         [WireResponse::Ack, ..] => PeerEffect::Advance,
-        [WireResponse::Reject, ..] => PeerEffect::Hold,
+        [WireResponse::Reject | WireResponse::NotRegistered, ..] => PeerEffect::Hold,
         [WireResponse::BadHashPrev, ..] => PeerEffect::Declared,
         // PHASE C-2 — the held leaf that NAMES what the peer did. Same client-side outcome as
         // `Superseded` (a recorded hold), but the model no longer has to state ignorance: the
@@ -4343,7 +4357,7 @@ fn online_peer_effect(script: &DpsScript) -> PeerEffect {
 fn online_outcome_state(script: &DpsScript) -> DocState {
     match script.0.as_slice() {
         [WireResponse::Ack, WireResponse::Ack, ..] => DocState::Ack,
-        [WireResponse::Reject, ..] => DocState::Rejected,
+        [WireResponse::Reject | WireResponse::NotRegistered, ..] => DocState::Rejected,
         [WireResponse::Ack, WireResponse::NotFound, ..] => DocState::Sent,
         // CS-3 S7-1: every other (ambiguous / transient / Superseded / escalate) online outcome
         // after CALL_STARTED is a recorded HOLD — the doc rests SENDING under a PENDING_APPLY
@@ -4483,6 +4497,18 @@ pub fn offline_held_witness(script: &DpsScript) -> Option<HeldWitness> {
             response_provenance: "PARSED_DPS_ENVELOPE",
             routing_class: "TerminalReject",
             node_effect: "NoNodeEffect",
+            evidence_kind: "Rejected",
+            evidence_code: None,
+            apply_state: "PENDING_APPLY",
+            node_mode: "STOP_MODE",
+            fence_held: true,
+        }),
+        // "Not registered": the same hold under the class of its own.
+        [WireResponse::NotRegistered, ..] => Some(HeldWitness {
+            submission_certainty: "SUBMITTED",
+            response_provenance: "PARSED_DPS_ENVELOPE",
+            routing_class: "FnConfigError",
+            node_effect: "FnConfigError",
             evidence_kind: "Rejected",
             evidence_code: None,
             apply_state: "PENDING_APPLY",

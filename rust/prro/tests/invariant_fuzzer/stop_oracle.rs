@@ -134,7 +134,7 @@ impl From<WireResponse> for Leaf {
     fn from(w: WireResponse) -> Self {
         match w {
             WireResponse::Ack => Leaf::Ack,
-            WireResponse::Reject => Leaf::Reject,
+            WireResponse::Reject | WireResponse::NotRegistered => Leaf::Reject,
             WireResponse::Timeout => Leaf::Timeout,
             WireResponse::Superseded => Leaf::Superseded,
             WireResponse::BadHashPrev => Leaf::BadHashPrev,
@@ -755,7 +755,12 @@ fn consumed(script: &[WireResponse], layout: Layout, sends: usize, lasts: usize)
             vec![WireResponse::Ack; sends],
             vec![WireResponse::Ack; lasts],
         ),
-        Layout::Drain if matches!(script.first(), Some(WireResponse::Reject)) => {
+        Layout::Drain
+            if matches!(
+                script.first(),
+                Some(WireResponse::Reject | WireResponse::NotRegistered)
+            ) =>
+        {
             (vec![WireResponse::Reject], Vec::new())
         }
         Layout::HeldResolve => (script.first().copied().into_iter().collect(), Vec::new()),

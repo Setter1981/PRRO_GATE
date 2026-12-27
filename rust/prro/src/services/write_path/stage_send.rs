@@ -968,9 +968,10 @@ fn wire_decision_from(
                     Severity::Error,
                     None,
                 ),
-                // -13/-14 ERROR_NOT_REGISTERED_* — FN-config error.
+                // -13/-14 ERROR_NOT_REGISTERED_* — FN-config error: a definite refusal like any
+                // other (the document was never numbered), with its own class and audit row.
                 DpsReject::NotRegisteredRro | DpsReject::NotRegisteredSigner => (
-                    DocState::ErrorRetryable,
+                    DocState::Rejected,
                     RetryClass::FnConfigError,
                     AuditEvent::StageSendFnNotRegistered,
                     Severity::Error,

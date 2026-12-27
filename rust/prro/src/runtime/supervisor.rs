@@ -1628,7 +1628,7 @@ async fn drain_tick(
         if *shutdown.borrow() {
             return;
         }
-        let Some(b) = registry.get(fn_id) else {
+        let Some(b) = served(app, registry, fn_id).await else {
             continue;
         };
         drain_register(app, b, fn_id).await;
@@ -1777,6 +1777,14 @@ pub async fn convergence_tick_for_testing(
 ) {
     let (_keep, shutdown) = watch::channel(false);
     convergence_tick(app, registry, fn_ids, &shutdown).await;
+}
+
+/// The supervisor's automatic-Z pass ([`auto_z_tick`], the real one) over `fn_ids`, for
+/// integration tests: no shutdown pending.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn auto_z_tick_for_testing(app: &App, registry: &BindingsRegistry, fn_ids: &[String]) {
+    let (_keep, shutdown) = watch::channel(false);
+    auto_z_tick(app, registry, fn_ids, &shutdown).await;
 }
 
 /// The supervisor's held-probe loop's state across passes, for integration tests: the real
@@ -2052,7 +2060,7 @@ async fn held_probe_tick(
         if !due {
             continue;
         }
-        let Some(b) = registry.get(fn_id) else {
+        let Some(b) = served(app, registry, fn_id).await else {
             continue;
         };
         let fn_sign = match build_fn_sign(&b.sign_ctx.session, fn_id) {
@@ -2169,7 +2177,7 @@ async fn convergence_tick(
         if *shutdown.borrow() {
             return;
         }
-        let Some(b) = registry.get(fn_id) else {
+        let Some(b) = served(app, registry, fn_id).await else {
             continue;
         };
         let fn_sign = match build_fn_sign(&b.sign_ctx.session, fn_id) {
@@ -2268,7 +2276,7 @@ async fn auto_z_tick(
         if *shutdown.borrow() {
             return;
         }
-        let Some(b) = registry.get(fn_id) else {
+        let Some(b) = served(app, registry, fn_id).await else {
             continue;
         };
         let fn_sign = match build_fn_sign(&b.sign_ctx.session, fn_id) {
@@ -2645,7 +2653,7 @@ pub async fn auto_replenish_all(
         if *shutdown.borrow() {
             return;
         }
-        let Some(binding) = registry.get(fn_id) else {
+        let Some(binding) = served(app, registry, fn_id).await else {
             continue;
         };
         let own = registry
@@ -2675,6 +2683,22 @@ fn registered(registry: &BindingsRegistry) -> Vec<String> {
     registry.fns().map(str::to_string).collect()
 }
 
+/// The keys a loop works for the register with; `None` — the loop passes it by: no key is loaded,
+/// or the tax service no longer holds the register (`services::deregistered`) and no loop asks
+/// about it, sends for it or writes a row of it. A state that cannot be read is the loop's own
+/// next read to report.
+async fn served<'r>(
+    app: &App,
+    registry: &'r BindingsRegistry,
+    fn_id: &str,
+) -> Option<&'r OperatorBindings> {
+    let bindings = registry.get(fn_id)?;
+    match crate::services::deregistered::is_deregistered(app.db(), fn_id).await {
+        Ok(true) => None,
+        Ok(false) | Err(_) => Some(bindings),
+    }
+}
+
 /// One return-online probe pass over all FNs.  Rebuilds `fn_sign` FRESH per FN
 /// then delegates to [`offline_hold::probe_unless_held`] — a register held
 /// offline by a command is passed by, any other is probed (read-only over the wire — flips
@@ -2698,7 +2722,7 @@ async fn probe_tick(
         if *shutdown.borrow() {
             return;
         }
-        let Some(b) = registry.get(fn_id) else {
+        let Some(b) = served(app, registry, fn_id).await else {
             continue;
         };
         // bd `PRRO_GATE-e69` step 3, review round R3 — a register whose scheduled drain is not

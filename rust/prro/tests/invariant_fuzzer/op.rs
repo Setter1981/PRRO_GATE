@@ -99,6 +99,10 @@ pub enum WireResponse {
     /// `Took`: the server keeps the document (its tip, its latest check, its fiscal id);
     /// `NotTook`: the request never arrived.
     LostWithPeer(PeerTruth),
+    /// bd `PRRO_GATE-6ax5` — the register is not registered (`-13 ERROR_NOT_REGISTERED_RRO`): a
+    /// definite refusal, like [`WireResponse::Reject`] on both lanes but for the class the drain's
+    /// hold records.  **Appended LAST** (corpus-seed indices preserved).
+    NotRegistered,
 }
 
 /// An ORDERED queue of per-call wire responses for a wire-hitting op.  A real
@@ -171,6 +175,11 @@ impl DpsScript {
     /// a held send makes no `lastChk`).
     pub fn lost_with_peer(truth: PeerTruth) -> Self {
         Self(vec![WireResponse::LostWithPeer(truth)])
+    }
+
+    /// The send is refused: the register is not registered.
+    pub fn not_registered() -> Self {
+        Self(vec![WireResponse::NotRegistered])
     }
 }
 
@@ -384,6 +393,11 @@ pub enum Op {
     RoundedRepeat {
         other: bool,
     },
+    /// bd `PRRO_GATE-6ax5` — the verdict: the tax service does not know the register any more
+    /// (every later call of its is answered `-13`), and the one mover puts the register into
+    /// `DEREGISTERED`. From there on every op is refused or does nothing. No arm of
+    /// `strategy::op()`. **Appended LAST**.
+    Deregister,
 }
 
 /// The request of an [`Op::Rounded`] (shared with the link lanes). The model makes its legs

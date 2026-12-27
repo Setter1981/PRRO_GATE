@@ -6,34 +6,22 @@ mod common;
 mod drain_stop_common;
 mod operator_actions_common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use admin_ui_common::{get, send, visible_text};
 use drain_stop_common::*;
-use prro::db::models::enums::NodeMode;
+use operator_actions_common::sign_in;
+use prro::db::models::enums::{NodeMode, Protocol};
+use prro::db::models::ids::DriverId;
 use prro::db::tx::with_immediate;
+use prro::operator_actions::{self, ActionRequest, Entry};
+use prro::runtime::ingress::dto::CanonicalCommand;
+use prro::runtime::ingress::handler::{handle_command, IngressBody};
+use prro::runtime::ingress::server::{router, IngressState};
 use prro::services::deregistered::{self, Deregistration};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
-
-fn readings() -> Vec<Value> {
-    vec![
-        json!({ "at": "2026-12-27T08:00:00Z", "code": -13 }),
-        json!({ "at": "2026-12-27T09:00:01Z", "code": -13 }),
-    ]
-}
-
-/// The verdict's step: the gates, then the one transaction.
-async fn deregister(g: &Gateway) -> Deregistration {
-    let (_reconcile, gate) = g.app.deregistration_gates(FN).await;
-    with_immediate(g.app.db(), move |tx| {
-        Box::pin(async move {
-            deregistered::deregister_tx(tx, &gate, FN, &readings(), Some("test")).await
-        })
-    })
-    .await
-    .unwrap()
-}
 
 /// `(severity, actor, payload)` of the register's rows of `kind`.
 async fn rows_of_kind(pool: &SqlitePool, kind: &str) -> Vec<(String, Option<String>, Value)> {
@@ -123,7 +111,7 @@ async fn from_every_mode_once_with_one_row_naming_what_stays_undelivered() {
         assert_eq!(severity, "CRITICAL");
         assert_eq!(actor.as_deref(), Some("test"));
         assert_eq!(payload["mode_before"], mode.as_str());
-        assert_eq!(payload["readings"], Value::Array(readings()));
+        assert_eq!(payload["readings"], Value::Array(not_registered_twice()));
         assert_eq!(payload["undelivered_count"], 2);
         assert_eq!(
             payload["undelivered"],
@@ -166,7 +154,8 @@ async fn never_without_a_reading_and_nothing_for_a_register_without_a_state() {
     let gate = g.app.acquire_fn_gate("4999999999").await;
     let none = with_immediate(g.app.db(), move |tx| {
         Box::pin(async move {
-            deregistered::deregister_tx(tx, &gate, "4999999999", &readings(), None).await
+            deregistered::deregister_tx(tx, &gate, "4999999999", &not_registered_twice(), None)
+                .await
         })
     })
     .await
@@ -227,8 +216,14 @@ fn nothing_else_in_the_source_writes_the_mode() {
     assert_eq!(
         found,
         BTreeMap::from([
-            // `is_deregistered_on`, a read.
-            ("bound", vec![(mover.clone(), 1)]),
+            // The maintenance page compares what it read; `is_deregistered_on`, a read.
+            (
+                "bound",
+                vec![
+                    ("admin_ui/maintenance.rs".to_string(), 2),
+                    (mover.clone(), 1),
+                ],
+            ),
             // Its definition; `deregister_tx` and `reinstall_after_loss_tx`.
             ("setter", vec![(node_state.clone(), 1), (mover, 2)]),
             ("sql", vec![(node_state, 1)]),
@@ -246,6 +241,8 @@ const CASH_RETURN: &str = r#"{"direction":"RETURN","goods":[{"name":"Item","quan
 async fn every_document_request_is_refused_for_good() {
     let g = gateway(Seam::Closed).await;
     issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
+    // Cash for the return: a request wrong by itself is told so first, on any register.
+    issue_online(&g, CASHIER_A, "SELL", "cash", CASH_SALE).await;
     deregister(&g).await;
     let pool = g.app.db();
     let before = shift_and_documents(pool).await;
@@ -289,10 +286,9 @@ async fn every_document_request_is_refused_for_good() {
         "DEREGISTERED"
     );
     assert_eq!(
-        status.attention.first().map(|r| r.to_string()).as_deref(),
-        Some("REGISTER_DEREGISTERED"),
-        "{:?}",
-        status.attention
+        status.attention,
+        ["REGISTER_DEREGISTERED"],
+        "the one reason, the fixture's own (no codes, no header) not beside it"
     );
 }
 
@@ -304,6 +300,286 @@ async fn shift_and_documents(pool: &SqlitePool) -> (Vec<(String, String)>, Vec<S
     .await
     .unwrap();
     (shift_rows(pool).await, documents)
+}
+
+/// `GET <path>` of the register's own listener.
+async fn read(g: &Gateway, path: &str) -> (u16, Value) {
+    let listener = router(IngressState {
+        main_pool: g.app.db().clone(),
+        secure_pool: g.app.db_secure().clone(),
+        listener_fn: FN.to_string(),
+        driver_id: DriverId::new("drv-test").unwrap(),
+        protocol: Protocol::Rest,
+        write_path: g.wp.clone(),
+        key_valid_to: None,
+        registry: None,
+    });
+    let answer = send(&listener, get(path, None)).await;
+    let body = serde_json::from_str(&answer.body).expect("JSON");
+    (answer.status.as_u16(), body)
+}
+
+/// Reading goes on: the reprint (of a document never delivered too), the X report, the question
+/// about a request; the pages say what became of the documents and offer nothing to press.
+#[tokio::test]
+async fn reading_goes_on_and_the_pages_say_what_was_not_delivered() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    sqlx::query(
+        "UPDATE fiscal_number_config SET org_name = 'ТОВ Тест', point_name = 'Крамниця', \
+         org_address = 'м. Київ'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
+    issue_online(&g, CASHIER_A, "SELL", "taken", CASH_SALE).await;
+    go_offline(&g, 10).await;
+    issue(&g, CASHIER_A, "SELL", "left", CASH_SALE).await;
+    let left: String = sqlx::query_scalar(
+        "SELECT lower(hex(document_id)) FROM fiscal_documents \
+         WHERE doc_type = 'SELL' AND state = 'OFFLINE_LOCAL_ACK'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let router = admin_router(&g, runner(&g));
+    let (cookie, _) = sign_in(&router).await;
+    let page = |path: String| {
+        let (router, cookie) = (router.clone(), cookie.clone());
+        async move {
+            let r = send(&router, get(&path, Some(&cookie))).await;
+            assert_eq!(r.status.as_u16(), 200, "{path}");
+            r.body
+        }
+    };
+    const MARK: &str = "не передано — касу знято з обліку";
+    let receipt = format!("/kasa/{FN}/chek/{left}");
+    assert!(!visible_text(&page(receipt.clone()).await).contains(MARK));
+
+    deregister(&g).await;
+
+    for path in [
+        format!("/v1/print/{FN}?last=1"),
+        format!("/v1/print/{FN}?doc={left}"),
+        format!("/v1/request/{FN}?key=taken"),
+        format!("/v1/request/{FN}?key=left"),
+        format!("/v1/status/{FN}"),
+    ] {
+        let (status, body) = read(&g, &path).await;
+        assert_eq!(status, 200, "{path}: {body}");
+    }
+    let x: CanonicalCommand = serde_json::from_str(&format!(
+        r#"{{"schema_version":"1.0","fiscal_number":"{FN}","command_type":"X_REPORT","idempotency_key":"x","cashier_id":"{CASHIER_A}","department":null,"return_check_number":null,"payload":{NO_GOODS}}}"#
+    ))
+    .unwrap();
+    let x = handle_command(
+        &x,
+        FN,
+        DriverId::new("drv-test").unwrap(),
+        Protocol::Rest,
+        pool,
+        g.app.db_secure(),
+        &*g.wp,
+    )
+    .await;
+    assert_eq!(x.http_status, 200);
+    assert!(matches!(x.body, IngressBody::XReport(_)));
+
+    assert!(visible_text(&page(receipt).await).contains(MARK));
+    let taken: String = sqlx::query_scalar(
+        "SELECT lower(hex(document_id)) FROM fiscal_documents WHERE doc_type = 'SELL' \
+         AND state = 'ACK'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let taken = page(format!("/kasa/{FN}/chek/{taken}")).await;
+    assert!(!visible_text(&taken).contains(MARK), "it was delivered");
+
+    let maintenance = page(format!("/kasa/{FN}/obsluhovuvannia")).await;
+    let says = visible_text(&maintenance);
+    assert!(says.contains("ДПС зняла касу з обліку"), "{says}");
+    assert!(says.contains("Не передано в ДПС документів: 2"), "{says}");
+    assert!(maintenance.contains(&left), "each is named");
+    let action = format!("action=\"/kasa/{FN}/obsluhovuvannia/");
+    assert!(!maintenance.contains(&action), "no button");
+    page(format!("/kasa/{FN}/zvit")).await;
+}
+
+/// Every action that would send or change something: exit 65, named, nothing written; the two that
+/// only look are carried out.
+#[tokio::test]
+async fn every_action_but_the_two_that_only_look_is_refused_by_name() {
+    let g = gateway(Seam::Closed).await;
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
+    go_offline(&g, 10).await;
+    issue(&g, CASHIER_A, "SELL", "left", CASH_SALE).await;
+    deregister(&g).await;
+    let pool = g.app.db();
+    let register = || FN.to_string();
+    let reason = || "test".to_string();
+    let id = || "ab".repeat(16);
+    let adopt = |dry_run| ActionRequest::AdoptRegister {
+        fiscal_number: register(),
+        next_z_number: None,
+        dry_run,
+        resume_after_other_program: true,
+    };
+    let refused = [
+        ActionRequest::ResetStopMode {
+            fiscal_number: register(),
+            reason: reason(),
+        },
+        ActionRequest::RecheckTip {
+            fiscal_number: register(),
+        },
+        ActionRequest::RecheckDocument {
+            fiscal_number: register(),
+            document_id: id(),
+        },
+        ActionRequest::CheckHeld {
+            fiscal_number: register(),
+        },
+        ActionRequest::ResolveOperatorPending {
+            fiscal_number: register(),
+            reservation_id: id(),
+            resolution: "not-accepted".into(),
+            accepted_fiscal_number: None,
+            mac_seed: None,
+        },
+        ActionRequest::ResumeDelivery {
+            fiscal_number: register(),
+        },
+        ActionRequest::RetryDelivery {
+            fiscal_number: register(),
+        },
+        ActionRequest::GoOffline {
+            fiscal_number: register(),
+            reason: reason(),
+            for_s: 3600,
+        },
+        ActionRequest::GoOnline {
+            fiscal_number: register(),
+            reason: reason(),
+        },
+        ActionRequest::RequestOfflineCodes {
+            fiscal_number: register(),
+            size: Some(10),
+            di: 1,
+        },
+        adopt(false),
+    ];
+    let looks = [
+        adopt(true),
+        ActionRequest::CheckBeforeDeregistration {
+            fiscal_number: register(),
+        },
+    ];
+    let before = ledger(pool).await;
+    let sent = g.tax.sends();
+    for (action, is_refused) in refused
+        .into_iter()
+        .map(|a| (a, true))
+        .chain(looks.into_iter().map(|a| (a, false)))
+    {
+        let command = action.command();
+        let result = runner(&g)
+            .run_in_service(action.parse().unwrap(), Entry::AdminPage)
+            .await;
+        let report = operator_actions::report(command, &result);
+        let words = format!("{:?}{:?}", report.stdout, report.stderr);
+        assert_eq!(
+            words.contains("REGISTER_DEREGISTERED"),
+            is_refused,
+            "{command}: {words}"
+        );
+        if is_refused {
+            assert_eq!(report.exit_code, 65, "{command}: {words}");
+        }
+        assert_eq!(ledger(pool).await, before, "{command} changes nothing");
+    }
+    assert_eq!(g.tax.sends(), sent);
+    assert_eq!(node_mode(pool).await, "DEREGISTERED");
+}
+
+// ─── the ledger oracle ────────────────────────────────────────────────────────
+
+/// The kinds of violation the oracle finds, each once.
+async fn found(pool: &SqlitePool) -> BTreeSet<String> {
+    prro::db::invariant_scan::scan(pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|v| {
+            let text = format!("{v:?}");
+            text.split(' ').next().unwrap().to_string()
+        })
+        .collect()
+}
+
+/// What nobody will ever finish on a deregistered register is no violation there — and is one on
+/// the same ledger in every other mode, and on a register beside a deregistered one. Everything
+/// else the oracle asks of a deregistered register as of any.
+#[tokio::test]
+async fn the_oracle_excuses_only_what_rests_on_a_deregistered_register() {
+    for (kind, craft) in [
+        (
+            "StuckSending",
+            "UPDATE fiscal_documents SET state = 'SENDING' WHERE lnd = 3",
+        ),
+        (
+            "StuckNonTerminalDoc",
+            "UPDATE fiscal_documents SET state = 'SIGNED' WHERE lnd = 3",
+        ),
+        (
+            "OrphanedPendingDrainShift",
+            "UPDATE fiscal_documents SET state = 'CANCELLED' WHERE doc_type = 'SHIFT_OPEN'",
+        ),
+    ] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        go_offline(&g, 10).await;
+        issue(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
+        issue(&g, CASHIER_A, "SELL", "sale", CASH_SALE).await;
+        assert_eq!(found(pool).await, BTreeSet::new(), "fixture");
+        sqlx::query(craft).execute(pool).await.unwrap();
+        // Another register, deregistered: it excuses nothing of this one's.
+        for insert in [
+            "INSERT INTO fiscal_number_config(fiscal_number, tax_number, fiscal_mode) \
+             VALUES ('4999999999', '12345678', 'test')",
+            "INSERT INTO node_state(fiscal_number, mode, shift_state, next_lnd) \
+             VALUES ('4999999999', 'DEREGISTERED', 'CLOSED', 1)",
+        ] {
+            sqlx::query(insert).execute(pool).await.unwrap();
+        }
+        for mode in NodeMode::ALL {
+            if *mode != NodeMode::Deregistered {
+                sqlx::query("UPDATE node_state SET mode = ? WHERE fiscal_number = ?")
+                    .bind(mode.as_str())
+                    .bind(FN)
+                    .execute(pool)
+                    .await
+                    .unwrap();
+                assert!(found(pool).await.contains(kind), "{kind} in {mode:?}");
+            }
+        }
+        let before = found(pool).await;
+        deregister(&g).await;
+        let mut excused = before.clone();
+        excused.remove(kind);
+        assert_eq!(found(pool).await, excused, "{kind}: it and nothing else");
+
+        // Any other violation is one on this register too.
+        sqlx::query(
+            "UPDATE fiscal_documents SET state = 'ACK', server_fiscal_no = NULL WHERE lnd = 3",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let after = found(pool).await;
+        assert!(after.contains("AckWithoutServerFiscalNo"), "{after:?}");
+    }
 }
 
 // ─── the start ────────────────────────────────────────────────────────────────

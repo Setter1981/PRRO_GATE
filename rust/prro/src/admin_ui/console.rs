@@ -43,7 +43,7 @@ use sha2::{Digest, Sha256};
 
 use super::glossary::{self, Tone};
 use super::html::{self, esc, money, RegisterTab};
-use super::ledger::{rounding_line, ZTotals};
+use super::ledger::{doc_state_word, rounding_line, ZTotals};
 use super::pages::{badge, format_qty, internal_error, now, session, signed_in_page, to_login};
 use super::pin::{self, CheckOutcome, DEFAULT_PIN};
 use super::security::Session;
@@ -1779,8 +1779,7 @@ async fn result_html(
         return s;
     };
     let kind = glossary::doc_type(&d.doc_type).unwrap_or(&d.doc_type);
-    let (state_word, tone) = glossary::doc_state(&d.state, d.offline_origin, d.ruled_out)
-        .unwrap_or(("невідомий стан", Tone::Warn));
+    let (state_word, tone) = doc_state_word(&d);
     s.push_str(&format!("<h2>Видано: {} № {}</h2><dl>", esc(kind), d.lnd));
     match (&d.server_fiscal_no, d.offline_origin) {
         (Some(n), _) => s.push_str(&format!(
