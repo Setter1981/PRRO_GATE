@@ -205,19 +205,8 @@ async fn the_link_is_back_for_good(g: &Gateway) {
     assert_eq!(
         node_mode(pool).await,
         "ONLINE",
-        "{:?}\n{}",
-        audit_rows(pool, "OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED")
-            .await
-            .last()
-            .map(|(_, row)| (row["code"].clone(), row["reason"].clone())),
-        audit_since(pool, 0)
-            .await
-            .iter()
-            .rev()
-            .take(10)
-            .map(|(event, _)| event.as_str())
-            .collect::<Vec<_>>()
-            .join(" < ")
+        "{:?}",
+        audit_rows(pool, "OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED").await
     );
 }
 
@@ -239,16 +228,22 @@ async fn everything_delivered_in_order(g: &Gateway) {
     g.tax.assert_nothing_registered_twice();
 }
 
-/// The hours go by: every time the limits read moves `hours` back.
+/// The hours go by: the shift's online documents and the offline session move `hours` back. Not the
+/// documents waiting for delivery: their time is in their signed XML, and the re-chain rebuilds it
+/// byte for byte (`INPUTS_DIFFER` when the row says another time).
 async fn hours_pass(pool: &SqlitePool, hours: i64) {
     let back = format!("-{hours} hours");
-    for (table, column) in [
-        ("fiscal_documents", "business_ts"),
-        ("offline_sessions", "opened_at"),
+    for (table, column, which) in [
+        (
+            "fiscal_documents",
+            "business_ts",
+            "state <> 'OFFLINE_LOCAL_ACK'",
+        ),
+        ("offline_sessions", "opened_at", "state = 'OPEN'"),
     ] {
         sqlx::query(&format!(
             "UPDATE {table} SET {column} = strftime('%Y-%m-%dT%H:%M:%S+00:00', {column}, ?) \
-             WHERE {column} IS NOT NULL"
+             WHERE {which}"
         ))
         .bind(&back)
         .execute(pool)
