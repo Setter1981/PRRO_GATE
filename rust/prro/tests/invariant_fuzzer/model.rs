@@ -785,10 +785,13 @@ impl RefModel {
         use crate::time_model::{
             kyiv_month_key, verdict, Crossing, MONTH_LIMIT_SECONDS, SESSION_LIMIT_SECONDS,
         };
-        if !crate::time_model::refused_past_a_limit(doc) || self.close_reserve_refuses() {
+        if !crate::time_model::refused_past_a_limit(doc) || self.close_reserve_refuses(doc) {
             return None;
         }
-        let shift = self.time.shift_seconds();
+        let shift = self
+            .time
+            .shift_seconds()
+            .filter(|_| crate::time_model::judged_by_the_shift_clock(doc));
         let (session, month) = if self.mode == NodeMode::Online {
             (None, None)
         } else {
@@ -827,15 +830,26 @@ impl RefModel {
             .and_then(|doc| self.time_would_refuse(doc))
     }
 
-    /// The offline close reserve's refusal of an ordinary document (`inline::
-    /// enforce_offline_close_reserve`): an offline register, a shift that still owes its Z, an
-    /// OPEN session, and too few free codes ([`Self::offline_close_reserve_held`]).
-    fn close_reserve_refuses(&self) -> bool {
-        matches!(self.mode, NodeMode::Offline | NodeMode::GoingOffline)
-            && matches!(
+    /// The offline close reserve's refusal of a document (`inline::
+    /// enforce_offline_close_reserve`): an offline register, a shift that still owes its Z — for a
+    /// shift open, the shift it opens, where its guard lets it —, an OPEN session, and too few free
+    /// codes ([`Self::offline_close_reserve_held`]).
+    fn close_reserve_refuses(&self, doc: DocType) -> bool {
+        let owes_a_z = if doc == DocType::ShiftOpen {
+            shift_guard_admits(
+                doc,
+                self.shift_state,
+                Channel::Offline,
+                self.beside_closing,
+            )
+        } else {
+            matches!(
                 self.shift_state,
                 ShiftState::Opened | ShiftState::OpenedLocalPendingDrain
             )
+        };
+        matches!(self.mode, NodeMode::Offline | NodeMode::GoingOffline)
+            && owes_a_z
             && self.session == Some(OfflineSessionState::Open)
             && self.offline_close_reserve_held()
     }
@@ -860,6 +874,8 @@ impl RefModel {
             Op::OfflineServiceOut if self.mode == NodeMode::Offline => Some(DocType::ServiceOut),
             Op::OnlineEpz(_) if self.mode == NodeMode::Online => Some(DocType::CashAdvanceEpz),
             Op::OfflineEpz if self.mode == NodeMode::Offline => Some(DocType::CashAdvanceEpz),
+            Op::OnlineShiftOpen(_) if self.mode == NodeMode::Online => Some(DocType::ShiftOpen),
+            Op::OfflineShiftOpen if self.mode == NodeMode::Offline => Some(DocType::ShiftOpen),
             // The interpreter refuses the probe off-line, the conversion refuses the violations —
             // both before the write path.
             Op::L5Probe(L5Kind::Valid) if self.mode == NodeMode::Online => Some(DocType::Sell),

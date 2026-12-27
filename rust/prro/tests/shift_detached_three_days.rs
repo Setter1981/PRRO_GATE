@@ -326,11 +326,11 @@ async fn the_emergency_regime_does_not_lift_the_codes_a_new_shift_needs() {
 
 // ─── 2. the ordinary limits ──────────────────────────────────────────────────
 
-/// The same outage WITHOUT the emergency regime, as it is today: once the session is over 36 hours
-/// old its sales, returns and service cash are refused `OFFLINE_SESSION_LIMIT_EXCEEDED` — while a
-/// Z, and the OPEN of the next shift, are issued: on day 3 a shift opens that cannot sell. Closing it
-/// is possible too. (Whether such an open should be refused is the planner's question.) The link
-/// returns: everything is delivered, and the shift sells online.
+/// The same outage WITHOUT the emergency regime: once the session is over 36 hours old every
+/// document but the close is refused `OFFLINE_SESSION_LIMIT_EXCEEDED` — on day 3 the next shift is
+/// not opened, by its cashier or another (operator's decision 2026-12-27; before it the open passed,
+/// which the test's name still says: the test inventory counts tests by name). The link returns:
+/// everything is delivered, and the next shift opens and sells online.
 #[tokio::test]
 async fn past_36_hours_a_shift_still_opens_and_cannot_sell() {
     let g = gateway(Seam::Open).await;
@@ -351,23 +351,16 @@ async fn past_36_hours_a_shift_still_opens_and_cannot_sell() {
     issue_clean(&g, CASHIER_B, Z, "z-2", NO_GOODS).await;
 
     hours_pass(pool, 12).await;
-    issue_clean(&g, CASHIER_A, OPEN, "open-3", NO_GOODS).await;
-    let third = current(pool).await;
-    assert_eq!(projection(pool).await.0, OLPD);
-    assert_eq!(refused(&g, CASHIER_A, SELL, "sell-3").await, limit);
-    let service = drive(
-        &g,
-        CASHIER_A,
-        "SERVICE_IN",
-        "service-3",
-        r#"{"direction":"SALE","goods":[],"payments":[],"totals":{"sale_kopecks":5000,"return_kopecks":0}}"#,
-    )
-    .await;
-    assert_eq!((service.status, service.code), limit);
-    assert_clean(pool).await;
+    let was = ledger(pool).await;
+    for (cashier, idem) in [(CASHIER_A, "open-3-a"), (CASHIER_B, "open-3-b")] {
+        assert_eq!(refused(&g, cashier, OPEN, idem).await, limit);
+    }
+    assert_eq!(ledger(pool).await, was, "nothing issued");
+    assert_eq!(projection(pool).await.0, CLPD, "the second shift, closed");
 
     the_link_returns(&g).await;
-    assert_eq!(projection(pool).await, ("OPENED".to_string(), Some(third)));
+    assert_eq!(projection(pool).await.0, "CLOSED");
+    issue_online(&g, CASHIER_A, OPEN, "open-3-online", NO_GOODS).await;
     issue_online(&g, CASHIER_A, SELL, "sell-3-online", CASH_SALE).await;
     issue_online(&g, CASHIER_A, Z, "z-3", NO_GOODS).await;
     assert_eq!(z_numbers(pool).await, vec![Some(1), Some(2), Some(3)]);
@@ -647,10 +640,12 @@ async fn neither_not_accepted_ruling_over_the_z_beside_the_next_shift() {
 }
 
 /// The tax service names a check nobody here knows, the closing Z on its way and the next shift
-/// beside it: what each shift is then, and what brings them back.
+/// beside it. A held Z: the register stops for a person; an unconfirmed one: it waits, asking. In
+/// both the two shifts stay where they were, neither in manual reconciliation. The tax service
+/// names the right check again (and, for the held Z, a person sends it again): both come through.
 #[tokio::test]
 async fn a_foreign_check_over_the_z_beside_the_next_shift() {
-    for way in [SEND_LOST, UNCONFIRMED] {
+    for (way, mode) in [(SEND_LOST, "STOP_MODE"), (UNCONFIRMED, "GOING_ONLINE")] {
         let (g, first) = interrupted_over_the_z(way).await;
         let pool = g.app.db();
         let second = the_next_shift_beside(&g, first).await;
@@ -665,16 +660,26 @@ async fn a_foreign_check_over_the_z_beside_the_next_shift() {
             .advance_drain_backoff_for_testing(FN, std::time::Duration::from_secs(3600))
             .await;
         probe_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
-        eprintln!(
-            "TRACE {}: node {}, z {}, first {}, second {:?}",
-            way.0,
-            node_mode(pool).await,
-            doc_state(pool, "z-1").await,
-            row_state(pool, first).await,
-            projection(pool).await,
-        );
+        assert_eq!(node_mode(pool).await, mode);
+        assert_eq!(doc_state(pool, "z-1").await, way.0);
+        assert_eq!(row_state(pool, first).await, CLPD);
+        assert_eq!(projection(pool).await, (OLPD.to_string(), Some(second)));
         assert_clean(pool).await;
-        assert_eq!(projection(pool).await.1, Some(second));
+
+        let latest = g.tax.accepted().pop().expect("a document it took");
+        g.tax.show_as_latest(&latest);
+        if way.0 == "SENDING" {
+            let_the_window_pass(pool).await;
+            act(
+                &g,
+                ActionRequest::RetryDelivery {
+                    fiscal_number: FN.into(),
+                },
+            )
+            .await
+            .expect("sent again and accepted");
+        }
+        both_shifts_come_through(&g, first, second).await;
     }
 }
 

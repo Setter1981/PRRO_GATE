@@ -2783,13 +2783,13 @@ async fn close_reserve(
 /// shift (`ZReport`, `ShiftClose`) or carry the offline session the close is issued in
 /// (`OfflineSessionBegin`, `OfflineSessionEnd` — the offline Z's lazy BEGIN re-enters
 /// `run_staged` as `OfflineSessionBegin`; the END is minted and signed by the drain itself and
-/// does not pass this gate today, it is exempt so that no later path can stop it), and
-/// `ShiftOpen`, left out on purpose: it has its own
-/// rules, not loosened or tightened here, and the shift clock it would be judged by is the
-/// CLOSED shift's (`node_state.current_shift_id` stays on it until the next shift opens), so
-/// refusing it would keep the next shift from opening once the last one was opened 24 h ago.
-/// Refused, then: a sale, a return, service cash in / out, the cash advance to a card — and a
-/// doc type added later, by default (the safe side).
+/// does not pass this gate today, it is exempt so that no later path can stop it).
+/// Refused, then: a sale, a return, service cash in / out, the cash advance to a card, a shift
+/// open — and a doc type added later, by default (the safe side).
+///
+/// A `ShiftOpen` is judged by the two OFFLINE limits only (operator's decision 2026-12-27: past
+/// 36 h / 168 h the shift it opens could sell nothing), never by the 24 h one
+/// ([`judged_by_the_shift_clock`]).
 ///
 /// Past an OFFLINE limit (36 h / 168 h) the offline Z still passes here, deliberately: a shift
 /// that cannot be closed is worse for the client than a Z issued late. Whether the tax service
@@ -2801,8 +2801,7 @@ async fn close_reserve(
 ///
 /// Not merged with [`held_to_offline_close_reserve`], on purpose: that one says which documents
 /// may not spend the offline codes the close needs, this one which documents a passed time limit
-/// stops. The two answer different questions and have parted: since operator's decision 2 of
-/// 2026-12-20 an offline `ShiftOpen` is held to the reserve, while it still passes here.
+/// stops: two different questions.
 fn refused_past_a_time_limit(doc_type: DocType) -> bool {
     !matches!(
         doc_type,
@@ -2810,17 +2809,25 @@ fn refused_past_a_time_limit(doc_type: DocType) -> bool {
             | DocType::ShiftClose
             | DocType::OfflineSessionBegin
             | DocType::OfflineSessionEnd
-            | DocType::ShiftOpen
     )
+}
+
+/// Is a document of this type judged by the 24 h shift clock? Not a `ShiftOpen`: that clock is
+/// the PREVIOUS shift's (`node_state.current_shift_id` stays on it until the next shift opens), so
+/// it would keep the next shift from opening once the last one was opened 24 h ago (operator's
+/// decision 2026-12-20).
+fn judged_by_the_shift_clock(doc_type: DocType) -> bool {
+    doc_type != DocType::ShiftOpen
 }
 
 /// T3 (RULING 3.2/3.3) — the document-derived TIME-budget enforcement gate.
 ///
 /// Refuses a NEW op ([`refused_past_a_time_limit`]: every document but those that close the
-/// shift or carry the offline session, and SHIFT_OPEN) fail-closed PRE-MINT (row-less 503
+/// shift or carry the offline session) fail-closed PRE-MINT (row-less 503
 /// `FiscalError::OfflineRefused`, the same lane as the T2 close-reserve) when a
 /// budget is over its legal limit AND that budget's enforcement toggle is ON:
-///   - 24h shift duration (`now − SHIFT_OPEN.business_ts`) — the widest wedge;
+///   - 24h shift duration (`now − SHIFT_OPEN.business_ts`) — the widest wedge; not of a shift
+///     open ([`judged_by_the_shift_clock`]);
 ///   - 36h continuous offline session (`now − offline_sessions.opened_at`);
 ///   - 168h cumulative offline / calendar month (recomputed from sessions).
 ///
@@ -2844,9 +2851,8 @@ async fn enforce_time_budgets(
 ) -> Result<(), FiscalError> {
     // Doc-type filter: past a limit only the close passes (operator's decision 2026-12-20,
     // `refused_past_a_time_limit`). Close-path + boundary ops (Z / SHIFT_CLOSE / BEGIN / END)
-    // always pass — the legal close is never blocked (RULING 3.2); SHIFT_OPEN keeps its own
-    // rules. Everything else — a sale, a return, service cash, the cash advance to a card — is
-    // judged below.
+    // always pass — the legal close is never blocked (RULING 3.2). Everything else — a sale, a
+    // return, service cash, the cash advance to a card, a shift open — is judged below.
     if !refused_past_a_time_limit(doc_type) {
         return Ok(());
     }
@@ -2889,6 +2895,14 @@ async fn enforce_time_budgets(
         }
     } else {
         budgets
+    };
+    let budgets = if judged_by_the_shift_clock(doc_type) {
+        budgets
+    } else {
+        time_budget::Budgets {
+            shift_seconds: None,
+            ..budgets
+        }
     };
     if let Some(refusal) = budgets.admission_refusal(gate.toggles) {
         // Map to the canonical `codes::` registry constant (the round-trip fence

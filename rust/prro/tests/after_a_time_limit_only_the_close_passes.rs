@@ -17,8 +17,9 @@
 //!     sale's is;
 //!   - the Z is accepted past each limit — offline it is the session's first document, so its
 //!     lazy BEGIN passes the same gate; a SHIFT_CLOSE is accepted past 24 h;
-//!   - SHIFT_OPEN keeps its own rules: after the Z of a shift opened 24 h ago (the clock the gate
-//!     reads is still the closed shift's) the next shift opens and sells;
+//!   - SHIFT_OPEN is not judged by the 24 h limit: after the Z of a shift opened 24 h ago (the
+//!     clock the gate reads is still the closed shift's) the next shift opens and sells; past
+//!     36 h and past 168 h it is refused as a sale is (operator's decision 2026-12-27);
 //!   - the X report is served past 24 h, as before (the ingress answers it read-only);
 //!   - a LIFTED offline limit (the emergency regime) refuses nothing — service cash and the cash
 //!     advance to a card are issued past 36 h and past 168 h, and the crossing is recorded once;
@@ -531,7 +532,7 @@ async fn after_24_hours_a_shift_close_is_accepted_online() {
     assert_eq!(doc_count_by_type(rig.app.db(), "SHIFT_CLOSE").await, 1);
 }
 
-/// SHIFT_OPEN keeps its own rules. After the Z the gate's shift clock is still the CLOSED
+/// SHIFT_OPEN is not judged by the shift clock. After the Z that clock is still the CLOSED
 /// shift's (opened 24 h 30 min ago): the next shift opens all the same, and sells.
 #[tokio::test]
 async fn after_the_z_of_a_shift_opened_24_hours_ago_the_next_shift_opens_and_sells() {
@@ -729,6 +730,114 @@ async fn past_168_hours_offline_every_document_but_the_close_is_refused_and_the_
     let rig = offline_past_168_hours("").await;
     every_document_but_the_close_is_refused(&rig, MONTH_168H, "168").await;
     the_offline_z_is_accepted_with_its_begin(&rig, 6, "168").await;
+}
+
+// ─── a shift open past the offline limits (operator's decision 2026-12-27) ───
+
+/// The register offline with its last shift — opened at `OPEN_TS`, more than 24 h before either
+/// clock used here — closed online; the live session opened at `session_opened_at`; six codes.
+async fn offline_with_the_shift_closed(extra: &str, clock: &str, session_opened_at: &str) -> Rig {
+    let rig = opened_shift(extra, clock, &["DPS-OPEN", "DPS-Z"]).await;
+    the_z_is_accepted(&rig, DocState::Ack, "closed").await;
+    go_offline(&rig.app).await;
+    set_session_opened_at(rig.app.db(), session_opened_at).await;
+    seed_codes(rig.app.db(), 6).await;
+    rig
+}
+
+/// The session 36 h 01 s old, the month far from its limit.
+async fn closed_past_36_hours(extra: &str) -> Rig {
+    offline_with_the_shift_closed(extra, CLOCK_PAST_24H, "2026-07-07T00:29:59Z").await
+}
+
+/// The month past 168 h (as in [`offline_past_168_hours`]), the session 30 minutes old.
+async fn closed_past_168_hours(extra: &str) -> Rig {
+    let rig = offline_with_the_shift_closed(extra, CLOCK_MONTH, "2026-07-20T12:00:00Z").await;
+    seed_closed_session(rig.app.db(), "2026-07-13T12:00:00Z", "2026-07-20T12:00:00Z").await;
+    rig
+}
+
+async fn open_the_next_shift(rig: &Rig) -> (Result<FiscalOutcome, FiscalError>, [u8; 16]) {
+    let e = entry("SHIFT_OPEN", SHIFT_OPEN_PAYLOAD, "idem-oz-OPEN-2", None);
+    let request_id = e.request_id;
+    (drive(&*rig.wp, rig.app.db(), e).await, request_id)
+}
+
+/// The next shift is refused with `code` as a sale is: nothing minted, the key free again.
+async fn the_next_shift_is_refused(rig: &Rig, code: &str) {
+    let before = ledger(rig.app.db(), &rig.dps).await;
+    let (res, request_id) = open_the_next_shift(rig).await;
+    assert_eq!(refusal_code(&res), Some(code), "{res:?}");
+    assert_eq!(ledger(rig.app.db(), &rig.dps).await, before);
+    assert_eq!(
+        (
+            inbox_rows(rig.app.db(), &request_id).await,
+            releases_of(rig.app.db(), &request_id, code).await
+        ),
+        (0, 1)
+    );
+}
+
+async fn the_next_shift_opens_offline(rig: &Rig) {
+    let (open, _) = open_the_next_shift(rig).await;
+    assert_eq!(state_of(&open), Some(DocState::OfflineLocalAck), "{open:?}");
+}
+
+#[tokio::test]
+async fn past_36_hours_offline_the_next_shift_is_not_opened() {
+    let rig = closed_past_36_hours("").await;
+    the_next_shift_is_refused(&rig, SESSION_36H).await;
+}
+
+#[tokio::test]
+async fn past_168_hours_offline_the_next_shift_is_not_opened() {
+    let rig = closed_past_168_hours("").await;
+    the_next_shift_is_refused(&rig, MONTH_168H).await;
+}
+
+/// Day 2 inside both offline limits: the last shift was opened 24 h 30 min ago, and that clock is
+/// not the next shift's.
+#[tokio::test]
+async fn on_day_2_inside_the_offline_limits_the_next_shift_opens_offline() {
+    let rig = offline_with_the_shift_closed("", CLOCK_PAST_24H, "2026-07-07T00:30:01Z").await;
+    the_next_shift_opens_offline(&rig).await;
+}
+
+#[tokio::test]
+async fn with_the_offline_limits_lifted_the_next_shift_opens_past_36_hours() {
+    let rig = closed_past_36_hours(REGIME).await;
+    the_next_shift_opens_offline(&rig).await;
+    let crossed = offline_regime::EVENT_SESSION_36H_PASSED;
+    assert_eq!(audit_rows(rig.app.db(), crossed).await, 1);
+}
+
+#[tokio::test]
+async fn with_the_offline_limits_lifted_the_next_shift_opens_past_168_hours() {
+    let rig = closed_past_168_hours(REGIME).await;
+    the_next_shift_opens_offline(&rig).await;
+    let crossed = offline_regime::EVENT_MONTH_168H_PASSED;
+    assert_eq!(audit_rows(rig.app.db(), crossed).await, 1);
+}
+
+/// SHIFT_CLOSE closes the shift past each offline limit, as the Z does.
+#[tokio::test]
+async fn past_the_offline_limits_a_shift_close_is_accepted() {
+    for (rig, tag) in [
+        (offline_past_36_hours("").await, "36"),
+        (offline_past_168_hours("").await, "168"),
+    ] {
+        let close = drive(
+            &*rig.wp,
+            rig.app.db(),
+            entry("SHIFT_CLOSE", "{}", &format!("idem-oz-{tag}-CLOSE"), None),
+        )
+        .await;
+        assert_eq!(
+            state_of(&close),
+            Some(DocState::OfflineLocalAck),
+            "past {tag} h: {close:?}"
+        );
+    }
 }
 
 // ─── lifted limits / online ──────────────────────────────────────────────────

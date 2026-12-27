@@ -14383,6 +14383,31 @@ fn time_axis_a_gap_between_sessions_counts_unless_a_receipt_was_registered_onlin
     lane(true);
 }
 
+/// The next shift opened offline: 25 hours into the session it opens (the last shift's 24 h clock
+/// is not its own); 37 hours in it is refused for the session; in a fresh session after a week that
+/// counts as offline, for the month (operator's decision 2026-12-27).
+#[test]
+fn time_axis_a_shift_open_is_refused_past_the_offline_limits() {
+    let closed = |rest: Vec<S3Op>| {
+        let mut steps = vec![
+            S3Op::Core(Op::OnlineZReport(DpsScript::ack_path())),
+            S3Op::Core(Op::OnlineShiftOpen(DpsScript::ack_path())),
+            S3Op::Core(Op::OnlineZReport(DpsScript::ack_path())),
+            S3Op::GoOffline,
+        ];
+        steps.extend(rest);
+        steps.push(S3Op::Core(Op::OfflineShiftOpen));
+        drive_s3(slice3::Scenario::OnlinePlain, &steps);
+    };
+    closed(vec![S3Op::Core(Op::AdvanceClock(25 * HOUR))]);
+    closed(vec![S3Op::Core(Op::AdvanceClock(37 * HOUR))]);
+    closed(vec![
+        S3Op::Core(Op::GoOnline(DpsScript::ack_path())),
+        S3Op::Core(Op::AdvanceClock(7 * DAY)),
+        S3Op::GoOffline,
+    ]);
+}
+
 /// The Kyiv month boundary (30 June 21:00 UTC): an offline session open across it counts in July
 /// only from 00:00 Kyiv — the case the UTC month would count from June.
 #[test]

@@ -137,7 +137,8 @@ pub(crate) mod codes {
     /// enforcement toggle is ON. Since 2026-12-20 (operator's decision) every document
     /// is refused past a limit — a sale, a return, service cash in / out, the cash
     /// advance to a card — except those that close the shift or carry the offline
-    /// session, and SHIFT_OPEN (`inline::refused_past_a_time_limit`):
+    /// session (`inline::refused_past_a_time_limit`); a SHIFT_OPEN by the two offline
+    /// limits only (since 2026-12-27; `inline::judged_by_the_shift_clock`):
     ///   - `SHIFT_DURATION_LIMIT_EXCEEDED` — the open shift has run ≥ 24h
     ///     (`now − SHIFT_OPEN.business_ts`).  Note the UNCONDITIONAL auto-Z
     ///     ticker also acts at this boundary regardless of the toggle
