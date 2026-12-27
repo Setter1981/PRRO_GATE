@@ -26,9 +26,9 @@ use prro::db::repositories::fiscal_number_config::{self as fn_repo, NewFnConfig}
 use prro::db::repositories::node_state;
 use prro::services::offline_sync::auto_entry::DpsReachability;
 use prro::services::offline_sync::auto_replenish::{
-    classify, decide, is_stopped, threshold, tick_for_register, Decision, Facts, Failure, Memory,
-    Outcome, Schedule, Settings, Why, AUDIT_ENTITY, BATCH_CAP, EVENT_AMBIGUOUS, EVENT_ATTEMPT,
-    EVENT_FORK_SUSPECTED, EVENT_GRANTED, EVENT_REFUSED, EVENT_RESUMED,
+    classify, codes_in_force, decide, is_stopped, threshold, tick_for_register, Decision, Facts,
+    Failure, Memory, Outcome, Schedule, Settings, Why, AUDIT_ENTITY, BATCH_CAP, EVENT_AMBIGUOUS,
+    EVENT_ATTEMPT, EVENT_FORK_SUSPECTED, EVENT_GRANTED, EVENT_REFUSED, EVENT_RESUMED,
 };
 use prro::services::offline_sync::offline_code_replenish::ReplenishError;
 use prro::services::register_health;
@@ -246,6 +246,23 @@ fn a_registers_own_minimum_and_batch_win_and_zero_means_the_general_ones() {
     );
     assert_eq!(threshold(&settings(), 0), 50);
     assert_eq!(threshold(&settings(), 7), 7);
+}
+
+/// The one rule everybody who asks "how many codes" reads: the pages, the request of a person
+/// without a size, the check where the numbers are saved, and the decision itself.
+#[test]
+fn the_numbers_in_force_are_the_registers_own_or_the_gateways() {
+    let in_force = |min, max| {
+        let codes = codes_in_force(&settings(), min, max);
+        (codes.min, codes.batch, codes.batch_above_min())
+    };
+    assert_eq!(in_force(0, 0), (50, 500, true));
+    assert_eq!(in_force(7, 0), (7, 500, true));
+    assert_eq!(in_force(0, 51), (50, 51, true));
+    assert_eq!(in_force(0, 50), (50, 50, false));
+    assert_eq!(in_force(60, 90), (60, 90, true));
+    assert_eq!(in_force(1999, 9000), (1999, BATCH_CAP, true));
+    assert_eq!(in_force(BATCH_CAP, 9000), (BATCH_CAP, BATCH_CAP, false));
 }
 
 #[test]
@@ -1000,7 +1017,10 @@ async fn the_status_says_when_the_automation_is_stopped() {
 fn the_feature_is_off_unless_the_config_turns_it_on_and_its_numbers_are_bounded() {
     let base = "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"a.db\"\nsecure_db_path = \"b.db\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:8443\"\n";
     let default = AppConfig::from_toml(base).unwrap().offline.auto_replenish();
-    assert!(!default.enabled);
+    // On since 2026-12-27, when the file does not name it; `false` turns it off.
+    assert!(default.enabled);
+    let off = AppConfig::from_toml(&format!("{base}\n[offline]\nauto_replenish_codes = false\n"));
+    assert!(!off.unwrap().offline.auto_replenish().enabled);
     assert_eq!((default.min_free, default.batch), (50, 500));
     assert_eq!(default.check_every, Duration::from_secs(300));
     assert_eq!(default.backoff, Duration::from_secs(3600));

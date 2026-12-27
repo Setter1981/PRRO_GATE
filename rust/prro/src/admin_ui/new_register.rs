@@ -72,7 +72,7 @@ use super::pin::constant_time_eq;
 use super::security::{random_token, Session};
 use super::settings::{
     begin_change, cfg_error_text, codes_hint, listener_not_made, listener_note, listener_port,
-    notice, post_guard, register_form, shown_codes, stored_codes, Prefill, LISTENER_PORT_LABEL,
+    notice, post_guard, register_form, stored_codes, Prefill, LISTENER_PORT_LABEL,
 };
 use super::{AdminSettings, AdminUiState, AUDIT_ACTOR, MAX_KEY_BYTES};
 use crate::admin::{
@@ -2402,8 +2402,8 @@ fn review_screen(
     let (min, max) = typed
         .map(|t| (t.min.clone(), t.max.clone()))
         .unwrap_or_else(|| {
-            let (min, max) = shown_codes(codes, 0, 0);
-            (min.to_string(), max.to_string())
+            let shown = auto_replenish::codes_in_force(codes, 0, 0);
+            (shown.min.to_string(), shown.batch.to_string())
         });
     out.push_str(&format!(
         "<form method=\"post\" action=\"/nova-kasa/perevirka\" class=\"card flow-form\">{hidden}\

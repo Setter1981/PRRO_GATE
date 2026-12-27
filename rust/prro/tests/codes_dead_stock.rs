@@ -445,6 +445,38 @@ async fn the_operators_action_asks_for_the_dead_codes_on_top() {
     assert_eq!(numbers(pool, RECEIVED).await, [told(10, 13, 3)]);
 }
 
+/// Without a size (the maintenance page's button, the bare command) the operator's action asks for
+/// the number in force: the gateway's for a register that has none of its own — the number its
+/// settings page shows and the automatic request asks for —, its own when it has one.
+#[tokio::test]
+async fn the_operators_action_without_a_size_asks_for_the_number_in_force() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    let stock = Stock::new(Answers::Stock, Vec::new());
+    let dps: Arc<dyn DpsChannel> = stock.clone();
+    let registry = BindingsRegistry::build_from_db(g.app.db_secure(), pool, dps, &Keys)
+        .await
+        .expect("the bindings");
+    let runner = ActionRunner::in_service(g.app.clone(), RegistryHandle::fixed(Arc::new(registry)));
+    let action = OperatorAction::RequestOfflineCodes {
+        fiscal_number: FN.into(),
+        size: None,
+        di: 1,
+    };
+    let general = g.app.config().offline.auto_replenish();
+    assert_eq!(general.batch, 500);
+    for (own, asked) in [(0, 500), (30, 30)] {
+        sqlx::query("UPDATE fiscal_number_config SET max_offline_codes = ?")
+            .bind(own)
+            .execute(pool)
+            .await
+            .unwrap();
+        runner.execute(&action, None).await.expect("granted");
+        assert_eq!(stock.sizes().last(), Some(&asked), "own number {own}");
+    }
+    assert_eq!(stock.sizes().len(), 2);
+}
+
 // ─── the automation ─────────────────────────────────────────────────────────────────────────────
 
 /// The tick wants its batch and gets that many usable codes: it does not come back for more.

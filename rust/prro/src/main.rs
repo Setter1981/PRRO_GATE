@@ -484,8 +484,8 @@ enum AdminCmd {
         /// Fiscal number (e.g. 4000162280).
         #[arg(long = "fn")]
         fiscal_number: String,
-        /// Number of codes to request (default: FN's max_offline_codes from
-        /// fiscal_number_config, fall-back to 1 if unset/0).
+        /// Number of codes to request (default: as many as the gateway asks for by itself — the
+        /// register's own number, or `[offline] auto_replenish_batch` when it has none).
         #[arg(long)]
         size: Option<u32>,
         /// DPS endpoint URL — with the service STOPPED only (default
@@ -877,8 +877,8 @@ enum AdminCmd {
         port: Option<u16>,
     },
     /// Change a register's offline settings: may it work offline, and its own minimum /
-    /// batch of offline codes (0 — the gateway's `[offline]` numbers). Only the values given
-    /// change. Runs beside a serving gateway, which reads them at its next look.
+    /// batch of offline codes (0 — the gateway's `[offline]` numbers); the batch in force must be
+    /// above the minimum in force. Only the values given change. Runs beside a serving gateway, which reads them at its next look.
     SetOffline {
         #[arg(long)]
         config: PathBuf,

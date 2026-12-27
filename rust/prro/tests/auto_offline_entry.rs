@@ -813,13 +813,15 @@ async fn production_rig(offline_section: &str, acks: &[&str]) -> (App, Arc<dyn W
 
 #[tokio::test]
 async fn off_by_default_an_unreachable_endpoint_changes_nothing_before_the_wire() {
-    // The config names an endpoint nothing listens on, but does not turn the entry on:
-    // no probe, the register stays ONLINE and the documents go to the (stub) wire as before.
-    let (app, wp) = production_rig("", &["DPS-SFN-OPEN", "DPS-SFN-SELL"]).await;
-    assert!(
-        !app.config().offline.auto_enter_on_unreachable,
-        "off by default"
-    );
+    // The config names an endpoint nothing listens on and turns the entry off (off was the
+    // default until 2026-12-27): no probe, the register stays ONLINE and the documents go to the
+    // (stub) wire.
+    let (app, wp) = production_rig(
+        "auto_enter_on_unreachable = false",
+        &["DPS-SFN-OPEN", "DPS-SFN-SELL"],
+    )
+    .await;
+    assert!(!app.config().offline.auto_enter_on_unreachable);
     drive(
         &*wp,
         app.db(),
@@ -836,6 +838,52 @@ async fn off_by_default_an_unreachable_endpoint_changes_nothing_before_the_wire(
     assert_eq!(outcome.document_state, DocState::Ack);
     assert_eq!(mode(app.db()).await, "ONLINE");
     assert!(audit(app.db(), "AUTO_GO_OFFLINE").await.is_empty());
+}
+
+/// The two automatic settings of `[offline]` are on when the file does not name them — with the
+/// section, without it, and in the `Default` a config is built from in code; an explicit `false`
+/// stays off, each for itself.
+#[test]
+fn both_automatic_settings_are_on_when_absent_and_an_explicit_false_stays_off() {
+    let parse = |offline: &str| {
+        let o = AppConfig::from_toml(&format!("{}\n{offline}\n", cfg_toml("/tmp/x.db")))
+            .expect("config")
+            .offline;
+        assert_eq!(o.auto_replenish().enabled, o.auto_replenish_codes);
+        (o.auto_enter_on_unreachable, o.auto_replenish_codes)
+    };
+    assert_eq!(parse(""), (true, true), "no [offline] at all");
+    assert_eq!(parse("[offline]\nemergency_regime = false"), (true, true));
+    let in_code = prro::config::OfflineCfg::default();
+    assert!(in_code.auto_enter_on_unreachable && in_code.auto_replenish_codes);
+    assert_eq!(
+        parse("[offline]\nauto_enter_on_unreachable = false"),
+        (false, true)
+    );
+    assert_eq!(
+        parse("[offline]\nauto_replenish_codes = false"),
+        (true, false)
+    );
+}
+
+#[tokio::test]
+async fn by_default_the_production_binding_probes_the_configured_endpoint() {
+    // Nothing of the entry in the config: the real probe finds the outage before the wire.
+    let (app, wp) = production_rig("", &[]).await;
+    seed_codes(app.db(), 5).await;
+    let open = inbox_row(
+        app.db(),
+        entry("SHIFT_OPEN", SHIFT_OPEN_PAYLOAD, "idem-ae-15o", None),
+    )
+    .await;
+    assert_eq!(refused_code(wp.fiscalize(&open).await), "DPS_UNREACHABLE");
+    let noted = audit(app.db(), "AUTO_GO_OFFLINE_NOT_ENTERED").await;
+    assert_eq!(noted.len(), 1);
+    assert!(
+        noted[0].1.contains("\"probe_attempts\":3"),
+        "{}",
+        noted[0].1
+    );
 }
 
 #[tokio::test]
@@ -917,7 +965,7 @@ fn the_probe_settings_are_kept_within_bounds() {
         .offline
     };
     let defaults = parse("");
-    assert!(!defaults.auto_enter_on_unreachable);
+    assert!(defaults.auto_enter_on_unreachable, "on by default");
     assert_eq!(
         defaults.auto_enter_probe(),
         (3, Duration::from_millis(1500), Duration::from_millis(300))

@@ -812,20 +812,18 @@ pub struct ReplenishOutcome {
 
 /// T=112 C5 — resolve the effective replenish size.
 ///
-/// Priority: `explicit_size` if `Some`; else `max_offline_codes` from config
-/// if > 0; else sane default (1).  The C3 builder clamps 0 to error and
+/// Priority: `explicit_size` if `Some`; else the number in force for the register — what the
+/// automatic request asks for and the settings page shows (`auto_replenish::codes_in_force`;
+/// `general` — the gateway's numbers).  The C3 builder clamps an explicit 0 to error and
 /// >2000 to 2000 — we do NOT duplicate that logic here.
-pub fn resolve_replenish_size(max_offline_codes: i64, explicit_size: Option<u32>) -> u32 {
-    match explicit_size {
-        Some(s) => s,
-        None => {
-            if max_offline_codes > 0 {
-                max_offline_codes.min(u32::MAX as i64) as u32
-            } else {
-                1
-            }
-        }
-    }
+pub fn resolve_replenish_size(
+    general: &crate::services::offline_sync::auto_replenish::Settings,
+    max_offline_codes: i64,
+    explicit_size: Option<u32>,
+) -> u32 {
+    use crate::services::offline_sync::auto_replenish::codes_in_force;
+    // `min` does not take part in "how many"; the batch is within 1..=BATCH_CAP.
+    explicit_size.unwrap_or_else(|| codes_in_force(general, 0, max_offline_codes).batch as u32)
 }
 
 /// T=112 C5 — look up the request header's `TN` (the VAT payer number when set, else the
@@ -4320,7 +4318,8 @@ pub async fn run_request_offline_codes(
     // ── 2. Resolve tax_number + effective size from fiscal_number_config ─────
     let (tax_number, max_offline_codes) =
         lookup_fn_config_for_replenish(app.db(), fiscal_number).await?;
-    let size = resolve_replenish_size(max_offline_codes, explicit_size);
+    let general = app.config().offline.auto_replenish();
+    let size = resolve_replenish_size(&general, max_offline_codes, explicit_size);
 
     // ── 3. Load JKS key (mirrors doctor::live::run_live_from_env) ────────────
     let jks_path = std::env::var("PRRO_LIVE_DPS_JKS_PATH").map_err(|_| {
@@ -5134,20 +5133,26 @@ mod tests {
     /// back to `max_offline_codes`; explicit `--size` passes through unchanged.
     #[test]
     fn resolve_replenish_size_from_config_when_not_specified() {
+        let general = crate::config::OfflineCfg::default().auto_replenish();
         // None → falls back to max_offline_codes (100).
-        assert_eq!(resolve_replenish_size(100, None), 100);
+        assert_eq!(resolve_replenish_size(&general, 100, None), 100);
     }
 
     #[test]
     fn resolve_replenish_size_explicit_overrides_config() {
+        let general = crate::config::OfflineCfg::default().auto_replenish();
         // Some(42) → 42, regardless of config value.
-        assert_eq!(resolve_replenish_size(100, Some(42)), 42);
+        assert_eq!(resolve_replenish_size(&general, 100, Some(42)), 42);
     }
 
     #[test]
     fn resolve_replenish_size_zero_config_falls_back_to_default() {
-        // Config 0 → sane default (1).
-        assert_eq!(resolve_replenish_size(0, None), 1);
+        // Config 0 → the gateway's own number, as the settings page shows it.
+        let mut general = crate::config::OfflineCfg::default().auto_replenish();
+        assert_eq!(resolve_replenish_size(&general, 0, None), 500);
+        general.batch = 900;
+        assert_eq!(resolve_replenish_size(&general, 0, None), 900);
+        assert_eq!(resolve_replenish_size(&general, 0, Some(1)), 1);
     }
 
     /// C5 pin (b): missing FN in `fiscal_number_config` → typed error, not panic.

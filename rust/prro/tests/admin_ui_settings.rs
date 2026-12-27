@@ -431,6 +431,7 @@ async fn every_settings_change_matches_the_command_line() {
                     min_offline_codes: Some(3),
                     max_offline_codes: Some(10),
                 },
+                &prro::config::OfflineCfg::default().auto_replenish(),
                 None,
             )
             .await
@@ -596,6 +597,104 @@ async fn a_registers_settings_show_the_code_numbers_in_force() {
     let r = send(&ui.router, post(&offline, Some(&cookie), &form)).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
     assert_eq!(stored_codes(&ui, FN_A).await, (0, 0));
+}
+
+/// A batch not above the minimum — the numbers judged as they are in force — is refused where it is
+/// saved, at each entrance: with it the gateway would never ask for codes by itself. The numbers
+/// that pass are the ones the automatic request and a request without a size ask by.
+#[tokio::test]
+async fn a_batch_not_above_the_minimum_is_refused_at_every_entrance() {
+    const WHY: &str = "має бути більшою за мінімум вільних";
+    let ui = wui_with(chrono::Utc::now(), |cfg| cfg.offline = Default::default()).await;
+    let (cookie, csrf) = sign_in(&ui.router).await;
+
+    // «Нова каса», the flat form: nothing is added.
+    let mut form = register_form(&csrf, FN_A, "test");
+    for (name, value) in form.iter_mut() {
+        match *name {
+            "min_offline_codes" => *value = "50",
+            "max_offline_codes" => *value = "30",
+            _ => {}
+        }
+    }
+    let r = send(&ui.router, post("/nova-kasa", Some(&cookie), &form)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(visible_text(&r.body).contains(WHY), "{}", r.body);
+    assert!(fn_repo::get(&ui.main, FN_A).await.unwrap().is_none());
+
+    // The register's settings page: its numbers stay.
+    cli_add_register(&ui, FN_A).await;
+    let offline = format!("/kasa/{FN_A}/nalashtuvannia/oflain");
+    for (min, max) in [("50", "30"), ("50", "50"), ("60", "60"), ("2000", "9000")] {
+        let form = [
+            ("csrf", csrf.as_str()),
+            ("offline_enabled", "1"),
+            ("min_offline_codes", min),
+            ("max_offline_codes", max),
+        ];
+        let r = send(&ui.router, post(&offline, Some(&cookie), &form)).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{min}/{max}: {}", r.body);
+        assert!(visible_text(&r.body).contains(WHY), "{min}/{max}");
+        assert_eq!(stored_codes(&ui, FN_A).await, (2, 40), "{min}/{max}");
+    }
+
+    // The command line, on the gateway's numbers of its config file.
+    let cfg_path = ui.dir.path().join("prro.toml");
+    let cfg_text = config_toml(ui.dir.path());
+    std::fs::write(&cfg_path, &cfg_text).unwrap();
+    let general = prro::config::AppConfig::from_toml(&cfg_text)
+        .unwrap()
+        .offline
+        .auto_replenish();
+    let change = |min, max| OfflineSettings {
+        min_offline_codes: Some(min),
+        max_offline_codes: Some(max),
+        ..OfflineSettings::default()
+    };
+    for (min, max, in_force) in [
+        (0, general.min_free, (general.min_free, general.min_free)),
+        (40, 40, (40, 40)),
+    ] {
+        let err = cfg::run_set_offline_settings(&cfg_path, FN_A.into(), change(min, max))
+            .await
+            .expect_err("never above the minimum");
+        assert!(
+            matches!(
+                err,
+                cfg::CfgAdminError::OfflineBatchNotAboveMinimum { min, batch }
+                    if (min, batch) == in_force
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.exit_code(), 64);
+        assert!(err
+            .to_string()
+            .contains("OFFLINE_CODES_BATCH_NOT_ABOVE_MINIMUM"));
+        assert_eq!(stored_codes(&ui, FN_A).await, (2, 40));
+    }
+    let one_more = general.min_free + 1;
+    cfg::run_set_offline_settings(&cfg_path, FN_A.into(), change(0, one_more))
+        .await
+        .expect("one above the gateway's minimum");
+    assert_eq!(stored_codes(&ui, FN_A).await, (0, one_more));
+
+    // Numbers stored before this check existed do not stand in the way of the permission alone.
+    sqlx::query("UPDATE fiscal_number_config SET min_offline_codes = 7, max_offline_codes = 7")
+        .execute(&ui.main)
+        .await
+        .unwrap();
+    let only_the_permission = OfflineSettings {
+        offline_enabled: Some(false),
+        ..OfflineSettings::default()
+    };
+    cfg::run_set_offline_settings(&cfg_path, FN_A.into(), only_the_permission)
+        .await
+        .expect("no number is changed");
+    let a = fn_repo::get(&ui.main, FN_A).await.unwrap().unwrap();
+    assert_eq!(
+        (a.offline_enabled, a.min_offline_codes, a.max_offline_codes),
+        (false, 7, 7)
+    );
 }
 
 /// The command line's own entry for the offline settings (the config file, the settings

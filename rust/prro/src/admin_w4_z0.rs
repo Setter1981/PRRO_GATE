@@ -50,6 +50,7 @@ use crate::db::repositories::tax_groups::{
     self as tg_repo, NewTaxGroup, TaxGroup, TaxGroupsRepoError,
 };
 use crate::runtime::page_listeners::{self, NoPort, PageListeners, Reserved};
+use crate::services::offline_sync::auto_replenish::{codes_in_force, Settings as CodeSettings};
 use crate::services::write_path::tax_summary::{ResolvedTaxGroupBps, SnapshotBuildError};
 use crate::xml::cp1251::{document_text, TextFault, TextKind};
 
@@ -194,6 +195,15 @@ pub enum CfgAdminError {
 
     #[error("admin: offline code range min={0} max={1} is invalid (need 0 <= min <= max)")]
     InvalidOfflineCodeRange(i64, i64),
+
+    /// With such numbers the gateway would never ask for codes by itself. The numbers are the
+    /// ones in force: a number the register leaves to the gateway (`0`) is the gateway's.
+    #[error(
+        "admin: OFFLINE_CODES_BATCH_NOT_ABOVE_MINIMUM: one request brings {batch} offline codes, \
+         not more than the minimum of free ones ({min}) — the gateway would never ask for codes \
+         by itself. Nothing was changed"
+    )]
+    OfflineBatchNotAboveMinimum { min: i64, batch: i64 },
 
     #[error("admin: --fiscal-mode must be `test` or `prod`, got {0:?}")]
     InvalidFiscalMode(String),
@@ -1635,7 +1645,7 @@ pub async fn add_fn_with_listener_by(
             tried => Some(tried),
         }
     };
-    add_fn_by(pool_main, pool_secure, new, actor, &cfg.supervisor).await?;
+    add_fn_by(pool_main, pool_secure, new, actor, cfg).await?;
     let reserved = match reserved {
         None => return Ok(AddedListener::OfConfigFile),
         Some(Err(e)) => return Ok(AddedListener::NotMade(e.into())),
@@ -1817,18 +1827,20 @@ pub async fn add_fn(
 }
 
 /// [`add_fn`], audited as made by `actor` — and refused, before anything is written, when the
-/// register's mode and the DPS address `supervisor` gives that mode are not of one kind: the
+/// register's mode and the DPS address `[supervisor]` gives that mode are not of one kind: the
 /// check `supervisor::run` makes at start ([`crate::runtime::environment_guard::route`]),
 /// over this register. Added anyway, such a register would stop the gateway's next start
 /// (and with it the admin page, which the service serves). A header that lacks a requisite is
-/// refused the same way ([`check_register_header`]).
+/// refused the same way ([`check_register_header`]), and so are offline-code numbers with which
+/// the gateway would never ask for codes ([`check_offline_codes`]).
 pub async fn add_fn_by(
     pool_main: &SqlitePool,
     pool_secure: &SqlitePool,
     new: &crate::db::repositories::fiscal_number_config::NewFnConfig,
     actor: Option<&str>,
-    supervisor: &crate::config::SupervisorCfg,
+    cfg: &crate::config::AppConfig,
 ) -> Result<(), CfgAdminError> {
+    let supervisor = &cfg.supervisor;
     // The start's own inputs. No main address (or the supervisor off): the service does not
     // judge its registers by an address, and nothing is refused here either.
     if let Ok(Some(endpoint)) = supervisor.require_dps_endpoint() {
@@ -1840,6 +1852,11 @@ pub async fn add_fn_by(
         .map_err(|e| CfgAdminError::AddressOfOtherKind(new.fiscal_number.clone(), e))?;
     }
     let texts = check_register_header(&new.into())?;
+    check_offline_codes(
+        &cfg.offline.auto_replenish(),
+        new.min_offline_codes,
+        new.max_offline_codes,
+    )?;
     let new = crate::db::repositories::fiscal_number_config::NewFnConfig {
         org_name: Some(texts.org_name),
         point_name: Some(texts.point_name),
@@ -2130,6 +2147,22 @@ fn check_offline_code_range(min: i64, max: i64) -> Result<(), CfgAdminError> {
     Ok(())
 }
 
+/// THE check of a register's own offline-code numbers where they are saved — when it is added
+/// ([`add_fn_by`]) and when they are changed ([`set_offline_settings_by`]): the table's rule, then,
+/// judged as the numbers are in force, that a request brings more than the minimum. A register that
+/// leaves both numbers to the gateway has none of its own to judge.
+fn check_offline_codes(general: &CodeSettings, min: i64, max: i64) -> Result<(), CfgAdminError> {
+    check_offline_code_range(min, max)?;
+    let codes = codes_in_force(general, min, max);
+    if (min, max) != (0, 0) && !codes.batch_above_min() {
+        return Err(CfgAdminError::OfflineBatchNotAboveMinimum {
+            min: codes.min,
+            batch: codes.batch,
+        });
+    }
+    Ok(())
+}
+
 /// What [`set_offline_settings_by`] changes: only the fields that are `Some`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OfflineSettings {
@@ -2143,14 +2176,16 @@ pub struct OfflineSettings {
 }
 
 /// Change a register's offline settings (`prro admin set-offline`, the admin page's
-/// "Офлайн" form). Fields left `None` keep their value; the result must satisfy the same
-/// rule `add-fn` sets (0 ≤ min ≤ max). One `ADMIN_FN_OFFLINE_SETTINGS_SET` audit row with
+/// "Офлайн" form). Fields left `None` keep their value. Numbers being changed must satisfy the
+/// rule `add-fn` sets ([`check_offline_codes`]; `general` — the gateway's numbers); a change of
+/// the permission alone judges no number. One `ADMIN_FN_OFFLINE_SETTINGS_SET` audit row with
 /// the values before and after. Read by the service at its next look (auto-entry before a
 /// request, auto-replenish every check interval) — no restart.
 pub async fn set_offline_settings_by(
     pool_main: &SqlitePool,
     fn_id: &str,
     change: OfflineSettings,
+    general: &CodeSettings,
     actor: Option<&str>,
 ) -> Result<(), CfgAdminError> {
     use crate::db::repositories::fiscal_number_config as fn_repo;
@@ -2174,7 +2209,9 @@ pub async fn set_offline_settings_by(
     let max = change
         .max_offline_codes
         .unwrap_or(current.max_offline_codes);
-    check_offline_code_range(min, max)?;
+    if change.min_offline_codes.is_some() || change.max_offline_codes.is_some() {
+        check_offline_codes(general, min, max)?;
+    }
     let changed = fn_repo::update_offline_settings(pool_main, fn_id, enabled, min, max)
         .await
         .map_err(|e| CfgAdminError::Infrastructure(format!("offline settings update: {e}")))?;
@@ -2218,7 +2255,8 @@ pub async fn run_set_offline_settings(
     let pools = crate::admin::open_for_settings(&cfg)
         .await
         .map_err(|e| CfgAdminError::Infrastructure(e.to_string()))?;
-    let result = set_offline_settings_by(&pools.main, &fn_id, change, None).await;
+    let general = cfg.offline.auto_replenish();
+    let result = set_offline_settings_by(&pools.main, &fn_id, change, &general, None).await;
     pools.secure.close().await;
     pools.main.close().await;
     drop(pools);
