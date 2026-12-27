@@ -994,7 +994,7 @@ async fn an_end_taken_behind_an_unusable_answer_and_ruled_accepted_rests_for_eve
             fiscal_number: FN.into(),
         };
         let report = run(&g, resume, "resume-delivery").await;
-        assert_eq!(report.exit_code, 65, "{shape:?}: {report:?}");
+        assert_eq!(report.exit_code, 64, "{shape:?}: {report:?}");
         assert!(
             report
                 .stderr

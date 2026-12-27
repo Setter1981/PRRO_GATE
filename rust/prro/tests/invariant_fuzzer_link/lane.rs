@@ -884,6 +884,8 @@ pub struct Case {
     refused_ends: HashMap<String, ([u8; 32], u64)>,
     /// The registers an END of which was refused.
     had_a_refused_end: HashSet<String>,
+    /// The ENDs refused `-5` in this step: the send stage writes one Critical row for each.
+    refused_in_this_step: usize,
     /// The command of the step's last request (the fault counters').
     asked: &'static str,
     /// Every answer given, for P12 ([`terminal`]).
@@ -950,6 +952,7 @@ impl Case {
             books: None,
             refused_ends: HashMap::new(),
             had_a_refused_end: HashSet::new(),
+            refused_in_this_step: 0,
             asked: "",
             given: Vec::new(),
             key_was_free: false,
@@ -1692,7 +1695,8 @@ impl Case {
         self.p15_cash_lines().await;
         self.reads_state().await;
         self.p10_codes(&rows, &calls).await;
-        let admitted = self.codes_rows_admitted(&rows, &calls).await;
+        let mut admitted = self.codes_rows_admitted(&rows, &calls).await;
+        admitted.extend(self.rows_of_a_refused_end(&rows));
         self.p6_no_critical_row(&rows, gaps_before, &gaps_after, &admitted);
         if let Some((last, ..)) = rows.last() {
             self.audit_mark = *last;
@@ -2370,13 +2374,14 @@ impl Case {
     }
 
     /// P6 — no Critical row outside an open gap (G2, G3, G4), a READ finding's window, a person's
-    /// own action, or a codes finding (`of_codes`, by `audit_id`: [`codes::CODES_FINDINGS`]).
+    /// own action, a codes finding ([`codes::CODES_FINDINGS`]) or the tax service's refusal of an
+    /// END ([`session_end`]) — the last two in `admitted`, by `audit_id`.
     fn p6_no_critical_row(
         &self,
         rows: &[AuditRow],
         before: &[Gaps],
         after: &[Gaps],
-        of_codes: &HashSet<i64>,
+        admitted: &HashSet<i64>,
     ) {
         let critical: Vec<&AuditRow> = rows
             .iter()
@@ -2384,15 +2389,15 @@ impl Case {
                 r.2 == "CRITICAL"
                     && !self.reads_admits_row(r.0)
                     && !self.person.wrote(r.0, &r.1)
-                    && !of_codes.contains(&r.0)
+                    && !admitted.contains(&r.0)
                     && !self.registration_admits_row(&r.1)
             })
             .collect();
         if critical.is_empty() {
             return;
         }
-        let admitted = before.iter().chain(after).any(Gaps::admits_critical);
-        if !admitted {
+        let in_a_gap = before.iter().chain(after).any(Gaps::admits_critical);
+        if !in_a_gap {
             self.fail(
                 "P6 (a link fault alone never writes a Critical row)",
                 format!("{critical:?}"),

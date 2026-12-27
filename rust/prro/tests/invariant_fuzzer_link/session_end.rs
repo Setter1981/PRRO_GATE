@@ -10,7 +10,8 @@
 //! * P5 — the register is WORKING by itself: the settle has an hour more for it, no person's
 //!   remedy taken ([`Case::settle_rounds_of`]);
 //! * P4 — while the next END waits for its hour the register refuses sales, with the link down too:
-//!   named, counted.
+//!   named, counted;
+//! * P6 — an END refused `-5` writes the send stage's one Critical row, and no other; `-14` none.
 //!
 //! An END answered with a code that cannot be used calls a person; it is the main fuzzer's
 //! (`invariant_fuzzer/refused_end.rs`).
@@ -159,11 +160,24 @@ impl Case {
             }
             if let Some(code) = sent.refused {
                 self.person.count(format!("session end: refused {code}"));
+                self.refused_in_this_step += usize::from(code == -5);
                 self.had_a_refused_end.insert(sent.fn_id.clone());
                 self.refused_ends
                     .insert(sent.fn_id, (sent.hash, sent.at_secs));
             }
         }
+    }
+
+    /// The Critical rows P6 admits: the send stage's own, one for each END refused `-5` in this
+    /// step (the answer is the tax service's, not the link's); of a `-14` it writes an Error.
+    pub(super) fn rows_of_a_refused_end(&mut self, rows: &[super::AuditRow]) -> Vec<i64> {
+        rows.iter()
+            .filter(|(_, event, severity, ..)| {
+                severity == "CRITICAL" && event == "STAGE_SEND_REJECTED"
+            })
+            .take(std::mem::take(&mut self.refused_in_this_step))
+            .map(|row| row.0)
+            .collect()
     }
 
     /// The register refuses sales because the next END waits for its hour (P4's admission).
