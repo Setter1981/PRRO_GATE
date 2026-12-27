@@ -365,8 +365,25 @@ fn held(books: &Books, mode: NodeMode, step: &S3Op, st: &CrashState) -> Held {
     }
 }
 
+/// What runs in the place of the lanes' step: the registration's own events, and a step of a
+/// register a suspicion holds. `None` — the lanes' own (the clock and a register that is over too).
+pub async fn instead_of_the_step(
+    ctx: &mut FuzzCtx,
+    model: &mut RefModel,
+    s3: &mut S3Model,
+    step: &S3Op,
+    st: &mut CrashState,
+) -> Option<Option<OpClass>> {
+    match step {
+        S3Op::Core(Op::AdvanceClock(_)) => None,
+        S3Op::Registration(asked) => Some(event(ctx, model, s3, *asked, st).await),
+        _ if model.mode == NodeMode::Deregistered => None,
+        _ => held_step(ctx, model, s3, step, st).await,
+    }
+}
+
 /// A step of a register whose suspicion stands ([`held`]); `None` — the lanes' ordinary step runs.
-pub async fn held_step(
+async fn held_step(
     ctx: &mut FuzzCtx,
     model: &mut RefModel,
     s3: &mut S3Model,

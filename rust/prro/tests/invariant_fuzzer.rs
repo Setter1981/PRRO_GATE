@@ -6425,6 +6425,20 @@ async fn s3_step(
     step: &S3Op,
     st: &mut CrashState,
 ) -> Option<oracle::OpClass> {
+    match registration::instead_of_the_step(ctx, model, s3, step, st).await {
+        Some(class) => class,
+        None => Box::pin(s3_step_not_held(ctx, model, s3, step, st)).await,
+    }
+}
+
+/// [`s3_step`] of a register no suspicion holds.
+async fn s3_step_not_held(
+    ctx: &mut interp::FuzzCtx,
+    model: &mut RefModel,
+    s3: &mut slice3::S3Model,
+    step: &S3Op,
+    st: &mut CrashState,
+) -> Option<oracle::OpClass> {
     if let S3Op::Core(Op::AdvanceClock(seconds)) = step {
         ctx.advance_clock(*seconds);
         model.time.advance(*seconds);
@@ -6432,14 +6446,8 @@ async fn s3_step(
         time_checks(ctx, model, &format!("{step:?}")).await;
         return Some(oracle::OpClass::ExpectedNoMutation);
     }
-    if let S3Op::Registration(asked) = step {
-        return registration::event(ctx, model, s3, *asked, st).await;
-    }
     if model.mode == NodeMode::Deregistered {
         return deregistered::frozen_step(ctx, model, s3, step, st).await;
-    }
-    if let Some(class) = registration::held_step(ctx, model, s3, step, st).await {
-        return class;
     }
     let calls_before = registration::before_a_step(ctx, s3);
     if let S3Op::Core(Op::Crash(Stage::Sign | Stage::OfflineAck)) = step {
