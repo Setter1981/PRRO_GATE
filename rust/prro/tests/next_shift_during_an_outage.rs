@@ -12,10 +12,16 @@ mod common;
 mod drain_stop_common;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use drain_stop_common::*;
 use prro::db::invariant_scan::assert_clean;
+use prro::db::models::ids::ShiftId;
 use prro::runtime::ingress::inline_binding::production_write_path;
+use prro::runtime::supervisor::{
+    convergence_tick_for_testing, drain_tick_for_testing, probe_tick_for_testing,
+    HeldProbeLoopForTesting,
+};
 use sqlx::SqlitePool;
 
 const OPEN: &str = "SHIFT_OPEN";
@@ -115,6 +121,284 @@ async fn two_full_offline_days_the_second_shift_opens_and_both_drain() {
     assert_eq!(node_mode(pool).await, "ONLINE");
     g.tax.assert_nothing_registered_twice();
     assert_clean(pool).await;
+}
+
+// ─── the outage began with a lost answer (portion 5) ─────────────────────────
+
+/// What became of the document whose answer never came.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fate {
+    Taken,
+    NotTaken,
+}
+
+const FATES: [Fate; 2] = [Fate::Taken, Fate::NotTaken];
+
+/// One request by `cashier`: the HTTP status and the code (an issued document: its state).
+async fn ask(g: &Gateway, cashier: &str, command: &str, idem: &str) -> (u16, String) {
+    let payload = if command == SELL { CASH_SALE } else { NO_GOODS };
+    let answer = drive(g, cashier, command, idem, payload).await;
+    assert_clean(g.app.db()).await;
+    (answer.status, answer.code)
+}
+
+fn answer(status: u16, code: &str) -> (u16, String) {
+    (status, code.to_string())
+}
+
+/// A shift opened online by A with one sale; `command`'s answer is lost and the link gone with it:
+/// the document rests `SENDING`, the register is stopped.
+async fn cut_off_over(command: &str, fate: Fate) -> Gateway {
+    let g = gateway(Seam::Open).await;
+    g.tax.check_the_chain();
+    g.tax.refuse_copies();
+    issue_online(&g, CASHIER_A, OPEN, "open-1", NO_GOODS).await;
+    issue_online(&g, CASHIER_A, SELL, "sell-1", CASH_SALE).await;
+    let codes: Vec<String> = (0..15).map(|i| format!("NSO-{i}")).collect();
+    prro::admin::seed_dps_offline_codes(g.app.db(), FN, &codes)
+        .await
+        .expect("seed codes");
+    match fate {
+        Fate::Taken => g.tax.lose_answer_in(0),
+        Fate::NotTaken => g.tax.drop_send_in(0),
+    }
+    assert_eq!(ask(&g, CASHIER_A, command, "disputed").await.0, 202);
+    g.tax.last_chk_down(true);
+    let pool = g.app.db();
+    assert_eq!(doc_state(pool, "disputed").await, "SENDING");
+    assert_eq!(node_mode(pool).await, "STOP_MODE");
+    g
+}
+
+/// One pass of the supervisor's held-probe loop, from a fresh loop state.
+async fn held_pass(g: &Gateway) {
+    let mut held_loop = HeldProbeLoopForTesting::default();
+    held_loop.tick(&g.app, &g.registry, &[FN.to_string()]).await;
+    assert_clean(g.app.db()).await;
+}
+
+/// The supervisor's drain, its back-off passed.
+async fn supervisor_drain(g: &Gateway) {
+    g.app
+        .advance_drain_backoff_for_testing(FN, Duration::from_secs(3600))
+        .await;
+    drain_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
+    assert_clean(g.app.db()).await;
+}
+
+/// The link is back (asking and sending): the minutes go by until the register is `ONLINE` and
+/// everything is confirmed.
+async fn the_link_is_back_for_good(g: &Gateway) {
+    let pool = g.app.db();
+    g.tax.last_chk_down(false);
+    let_the_window_pass(pool).await;
+    for _ in 0..4 {
+        held_pass(g).await;
+        g.app
+            .advance_drain_backoff_for_testing(FN, Duration::from_secs(3600))
+            .await;
+        probe_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
+        supervisor_drain(g).await;
+        convergence_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
+        assert_clean(pool).await;
+    }
+    assert_eq!(node_mode(pool).await, "ONLINE");
+}
+
+/// Every document of the register is accepted, taken by the tax service in the order of the local
+/// numbers, each once.
+async fn everything_delivered_in_order(g: &Gateway) {
+    let pool = g.app.db();
+    for (doc_type, state) in documents(pool).await {
+        assert_eq!(state, "ACK", "{doc_type}");
+    }
+    let numbers: Vec<String> = sqlx::query_scalar(
+        "SELECT server_fiscal_no FROM fiscal_documents WHERE fiscal_number = ? ORDER BY lnd",
+    )
+    .bind(FN)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(numbers, g.tax.accepted(), "in order");
+    g.tax.assert_nothing_registered_twice();
+}
+
+/// The hours go by: every time the limits read moves `hours` back.
+async fn hours_pass(pool: &SqlitePool, hours: i64) {
+    let back = format!("-{hours} hours");
+    for (table, column) in [
+        ("fiscal_documents", "business_ts"),
+        ("offline_sessions", "opened_at"),
+    ] {
+        sqlx::query(&format!(
+            "UPDATE {table} SET {column} = strftime('%Y-%m-%dT%H:%M:%S+00:00', {column}, ?) \
+             WHERE {column} IS NOT NULL"
+        ))
+        .bind(&back)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    assert_clean(pool).await;
+}
+
+/// A sale's answer is lost and the link gone: the register sells offline over it — and that shift
+/// cannot be closed offline. The Z waits for the sale (`Z_QUIESCENCE_PENDING`), also over 24 h: the
+/// gate's exemption is for a receipt that has its number, and this one has none. So no next shift
+/// either, and past 24 h nothing is sold until the link is back. Then everything settles by itself,
+/// the shift closes and the next one opens.
+#[tokio::test]
+async fn over_a_sale_with_no_answer_the_shift_waits_for_the_link_to_close() {
+    for fate in FATES {
+        let g = cut_off_over(SELL, fate).await;
+        let pool = g.app.db();
+        held_pass(&g).await;
+        assert_eq!(node_mode(pool).await, "OFFLINE", "{fate:?}");
+        issue(&g, CASHIER_A, SELL, "off-1", CASH_SALE).await;
+
+        for z in ["z-early", "z-late"] {
+            assert_eq!(
+                ask(&g, CASHIER_A, Z, z).await,
+                answer(503, "Z_QUIESCENCE_PENDING"),
+                "{fate:?} {z}"
+            );
+            assert_eq!(
+                ask(&g, CASHIER_B, OPEN, "open-2").await,
+                answer(422, "SHIFT_ALREADY_OPEN"),
+                "{fate:?} {z}"
+            );
+            if z == "z-early" {
+                hours_pass(pool, 25).await;
+            }
+        }
+        assert_eq!(
+            ask(&g, CASHIER_A, SELL, "off-2").await,
+            answer(503, "SHIFT_DURATION_LIMIT_EXCEEDED"),
+            "{fate:?}"
+        );
+        assert_eq!(projection(pool).await.0, "OPENED");
+        assert_eq!(doc_state(pool, "disputed").await, "SENDING");
+
+        the_link_is_back_for_good(&g).await;
+        issue_online(&g, CASHIER_A, Z, "z-late", NO_GOODS).await;
+        issue_online(&g, CASHIER_B, OPEN, "open-3", NO_GOODS).await;
+        everything_delivered_in_order(&g).await;
+        assert_clean(pool).await;
+    }
+}
+
+/// The same outage, the link back for a minute: the lost sale is accepted (it has its number now)
+/// and the link drops again before anything of the offline tail has left.
+async fn accepted_and_cut_off_again(fate: Fate) -> (Gateway, ShiftId) {
+    let g = cut_off_over(SELL, fate).await;
+    let pool = g.app.db();
+    held_pass(&g).await;
+    issue(&g, CASHIER_A, SELL, "off-1", CASH_SALE).await;
+    g.tax.last_chk_down(false);
+    let_the_window_pass(pool).await;
+    held_pass(&g).await;
+    assert_eq!(node_mode(pool).await, "GOING_ONLINE", "{fate:?}");
+    g.tax.last_chk_down(true);
+    let sends = g.tax.sends();
+    supervisor_drain(&g).await;
+    assert_eq!(g.tax.sends(), sends, "{fate:?}: nothing has left");
+    assert_eq!(node_mode(pool).await, "OFFLINE", "{fate:?}");
+    assert_eq!(doc_state(pool, "disputed").await, "SENT", "{fate:?}");
+    let first = current(pool).await;
+    (g, first)
+}
+
+/// Over 24 h the shift closes offline over that sale, and the next shift opens beside it, sells and
+/// closes. The link is back: the tail is chained anew behind the sale, everything is delivered in
+/// order, each document once, and both shifts end `CLOSED`.
+#[tokio::test]
+async fn over_a_sale_accepted_meanwhile_the_shift_closes_and_the_next_one_opens() {
+    for fate in FATES {
+        let (g, first) = accepted_and_cut_off_again(fate).await;
+        let pool = g.app.db();
+        assert_eq!(
+            ask(&g, CASHIER_A, Z, "z-1").await,
+            answer(503, "Z_QUIESCENCE_PENDING"),
+            "{fate:?}: a shift under 24 h waits for the confirmation"
+        );
+        hours_pass(pool, 25).await;
+        issue(&g, CASHIER_A, Z, "z-1", NO_GOODS).await;
+        assert_eq!(z_totals(pool, "z-1").await, (3, 4500), "{fate:?}");
+        assert_clean(pool).await;
+
+        issue(&g, CASHIER_B, OPEN, "open-2", NO_GOODS).await;
+        let second = current(pool).await;
+        assert_ne!(first, second);
+        assert_eq!(row_state(pool, first).await, CLPD);
+        issue(&g, CASHIER_B, SELL, "off-2", CASH_SALE).await;
+        issue(&g, CASHIER_B, Z, "z-2", NO_GOODS).await;
+        assert_eq!(z_totals(pool, "z-2").await, (1, 1500), "{fate:?}");
+        assert_clean(pool).await;
+
+        the_link_is_back_for_good(&g).await;
+        assert_eq!(row_state(pool, first).await, "CLOSED", "{fate:?}");
+        assert_eq!(row_state(pool, second).await, "CLOSED", "{fate:?}");
+        everything_delivered_in_order(&g).await;
+        issue_online(&g, CASHIER_A, OPEN, "open-3", NO_GOODS).await;
+        assert_clean(pool).await;
+    }
+}
+
+/// The same past the 36 h of the offline session: a sale is refused, the Z passes, and the next
+/// shift is refused by the session's limit — until the link is back.
+#[tokio::test]
+async fn over_a_sale_accepted_meanwhile_past_36_hours_the_z_passes_and_no_shift_opens() {
+    for fate in FATES {
+        let (g, first) = accepted_and_cut_off_again(fate).await;
+        let pool = g.app.db();
+        hours_pass(pool, 37).await;
+        assert_eq!(ask(&g, CASHIER_A, SELL, "off-2").await.0, 503, "{fate:?}");
+        issue(&g, CASHIER_A, Z, "z-1", NO_GOODS).await;
+        let before = documents(pool).await;
+        assert_eq!(
+            ask(&g, CASHIER_B, OPEN, "open-2").await,
+            answer(503, "OFFLINE_SESSION_LIMIT_EXCEEDED"),
+            "{fate:?}"
+        );
+        assert_eq!(documents(pool).await, before, "nothing minted");
+        assert_eq!(current(pool).await, first);
+
+        the_link_is_back_for_good(&g).await;
+        assert_eq!(row_state(pool, first).await, "CLOSED", "{fate:?}");
+        everything_delivered_in_order(&g).await;
+        issue_online(&g, CASHIER_B, OPEN, "open-2", NO_GOODS).await;
+        assert_clean(pool).await;
+    }
+}
+
+/// The lost answer is the online Z's own: the stop stays with the link down too, and a shift open
+/// is told that the register waits for the tax service (`NODE_WAITS_TAX_SERVICE`, what the contract
+/// page says), its key left free. The link is back: the Z settles by itself, the shift is closed,
+/// and the same request opens the next one.
+#[tokio::test]
+async fn over_an_online_z_with_no_answer_a_shift_open_is_told_to_wait() {
+    for fate in FATES {
+        let g = cut_off_over(Z, fate).await;
+        let pool = g.app.db();
+        let first = current(pool).await;
+        for _ in 0..2 {
+            assert_eq!(
+                ask(&g, CASHIER_B, OPEN, "open-2").await,
+                answer(503, "NODE_WAITS_TAX_SERVICE"),
+                "{fate:?}"
+            );
+            held_pass(&g).await;
+            assert_eq!(node_mode(pool).await, "STOP_MODE", "{fate:?}");
+        }
+        assert_eq!(row_state(pool, first).await, "CLOSING");
+        assert!(session_states(pool).await.is_empty(), "never offline");
+
+        the_link_is_back_for_good(&g).await;
+        assert_eq!(row_state(pool, first).await, "CLOSED", "{fate:?}");
+        issue_online(&g, CASHIER_B, OPEN, "open-2", NO_GOODS).await;
+        everything_delivered_in_order(&g).await;
+        assert_clean(pool).await;
+    }
 }
 
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
