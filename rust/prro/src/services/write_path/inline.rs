@@ -2400,7 +2400,7 @@ fn begin_idempotency_key(fiscal_number: &str, session_id: OfflineSessionId) -> S
 
 /// B10 — the state of the active offline session's BEGIN (`None` = it has none):
 /// the attempt that stands or, with none, the last dead one's
-/// ([`internal_attempts::last_attempt_tx`]).
+/// ([`internal_attempts::last_attempt`]).
 ///
 /// Keyed on the per-session [`begin_idempotency_key`].  Upgrade bridge, read-only: a
 /// BEGIN minted before per-session ids carries the former per-register id
@@ -2415,7 +2415,7 @@ pub(crate) async fn session_begin_state_tx(
     session_id: OfflineSessionId,
 ) -> sqlx::Result<Option<DocState>> {
     let first_key = begin_idempotency_key(fiscal_number, session_id);
-    match internal_attempts::last_attempt_tx(tx, &first_key).await? {
+    match internal_attempts::last_attempt(tx, &first_key).await? {
         LastAttempt::Stands { state, .. }
         | LastAttempt::Free {
             last_state: Some(state),

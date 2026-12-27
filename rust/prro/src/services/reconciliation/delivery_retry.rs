@@ -84,6 +84,12 @@
 //! our document in `lastChk`. After the acceptance, before the resume: the ruling stands;
 //! `prro admin resume-delivery` (or the page's «Продовжити передачу») resumes; an online document
 //! rests `SENT` and the service's convergence tick takes it on, as after the resolver's acceptance.
+//!
+//! **The refused END of the session being delivered** (bd `PRRO_GATE-ljsc`) is this action's too,
+//! and nothing above is about it: there is no hold, and the refused bytes are never sent again. The
+//! press makes the session's NEXT END — a new document on the current chain tip
+//! ([`make_the_end_again`]) — and the drain delivers it and closes the session. While an END of the
+//! session stands there is no such case, and the checks above judge the press.
 
 use sqlx::{SqliteConnection, SqlitePool};
 
@@ -93,12 +99,14 @@ use super::held_resolution::{
     AUTO_RESOLVABLE_DOC_TYPES, NC03_RESTORED_EVENT, PROOF_LAST_CHK,
 };
 use super::tax_answer::{self, Reading, Subject, Why};
-use crate::db::models::enums::Severity;
+use super::{ReconcileGuard, RuntimeView};
+use crate::db::models::enums::{DocState, DocType, NodeMode, Severity};
 use crate::db::models::ids::DocumentId;
 use crate::db::repositories::audit_log;
 use crate::db::repositories::delivery_reservation::{
     ResendAuthority, ReservationId, RESTING_HOLD_FROM_WHERE,
 };
+use crate::services::offline_sync::{backlog_drain, session_end};
 use crate::services::time_budget::Clock;
 use crate::services::write_path::types::hex_encode_lower as hex_lower;
 use crate::transports::dps::channel::DpsChannel;
@@ -113,6 +121,9 @@ pub const OPERATOR_DELIVERY_RETRY_EVENT: &str = "OPERATOR_DELIVERY_RETRY";
 pub const RETRY_ACCEPTED_EVENT: &str = "DELIVERY_RETRY_ACCEPTED";
 /// The WARNING row of a refusal (entity `node_state`, the register).
 pub const RETRY_REFUSED_EVENT: &str = "DELIVERY_RETRY_REFUSED";
+
+/// [`Retried::proof`] of a new END of the offline session: the tax service's answer to its send.
+const PROOF_NEW_END: &str = "new_end_answer";
 
 /// The routing classes of a drain hold this action sends again (T3) — one definition, read through
 /// [`class_sent_again`]. A drain hold can carry (`prro_domain::delivery::classify`, and
@@ -202,6 +213,11 @@ pub enum RetryRefused {
     CopyNotShown { after: String },
     /// The tax service accepted, but the acceptance could not be stored now.
     NotStored { why: String },
+    /// The session's END was refused, but the register is not `GOING_ONLINE`: nothing is delivered
+    /// now, so no new END is made.
+    EndNotNow { mode: String },
+    /// The new END of the session was refused too.
+    EndRefusedAgain { code: Option<i64> },
 }
 
 impl RetryRefused {
@@ -221,6 +237,8 @@ impl RetryRefused {
             Self::NoAnswer { .. } => "DELIVERY_RETRY_NO_ANSWER",
             Self::CopyNotShown { .. } => "DELIVERY_RETRY_COPY_NOT_SHOWN",
             Self::NotStored { .. } => "DELIVERY_RETRY_NOT_STORED",
+            Self::EndNotNow { .. } => "DELIVERY_RETRY_END_NOT_NOW",
+            Self::EndRefusedAgain { .. } => "DELIVERY_RETRY_END_REFUSED_AGAIN",
         }
     }
 
@@ -284,6 +302,16 @@ impl RetryRefused {
                 "the tax service accepted the document, but the acceptance could not be stored now \
                  ({why}) — press again: the tax service will be asked first"
             ),
+            Self::EndNotNow { mode } => format!(
+                "the register is {mode}, not GOING_ONLINE — the END of its offline session is made \
+                 again once the register is no longer stopped; nothing was sent"
+            ),
+            Self::EndRefusedAgain { code } => format!(
+                "the tax service refused the new END of the offline session too ({}) — the register \
+                 stays GOING_ONLINE; remove the cause and press again",
+                code.map(|c| c.to_string())
+                    .unwrap_or_else(|| "no code".to_string())
+            ),
         }
     }
 
@@ -294,9 +322,11 @@ impl RetryRefused {
             Self::NotADrainHold { .. }
             | Self::NodeMode { .. }
             | Self::ClassNotRetried { .. }
+            | Self::EndNotNow { .. }
             | Self::RestoredHold => 64,
             Self::ChainPositionUnknown { .. }
             | Self::RefusedAgain { .. }
+            | Self::EndRefusedAgain { .. }
             | Self::NotPermitted { .. } => 65,
             Self::TaxServiceUnavailable { .. }
             | Self::AnswerBehind { .. }
@@ -316,6 +346,7 @@ impl RetryRefused {
                 | Self::NodeMode { .. }
                 | Self::ClassNotRetried { .. }
                 | Self::RestoredHold
+                | Self::EndNotNow { .. }
                 | Self::ChainPositionUnknown { .. }
                 | Self::NotPermitted { .. }
         )
@@ -356,7 +387,7 @@ pub struct Retried {
     /// tax service already had the document.
     pub sent: Option<i64>,
     /// Where the id came from: `last_chk`, `resend_answer`, `resend_duplicate_refusal`,
-    /// `resend_shift_state_refusal`.
+    /// `resend_shift_state_refusal`, `new_end_answer`.
     pub proof: &'static str,
     /// Part 1's resume after the acceptance (`None`: nothing to resume, e.g. after a lost answer or
     /// for an online document).
@@ -640,6 +671,115 @@ pub async fn retry_delivery(
     Err(refuse(pool, fiscal_number, actor, refusal).await)
 }
 
+/// «Передати ще раз» over the refused END of the session being delivered (module docs): one drain
+/// that makes the session's next END now, however soon after the refusal and however many were made
+/// before. `None` — no END of the register is refused: the press is judged by [`check`].
+///
+/// The caller holds the App's reconcile mutex (`recon_guard`: it is a drain) and the register's
+/// write lease, and has refused a deregistered register and an unconfirmed registration under them.
+pub(crate) async fn make_the_end_again(
+    recon_guard: &ReconcileGuard<'_>,
+    pool: &SqlitePool,
+    view: &RuntimeView<'_>,
+    fiscal_number: &str,
+    actor: Option<&str>,
+    clock: &dyn Clock,
+) -> Result<Option<Retried>, RetryError> {
+    let refused = {
+        let mut conn = pool.acquire().await?;
+        session_end::refused_end(&mut conn, fiscal_number).await?
+    };
+    let Some(refused) = refused else {
+        return Ok(None);
+    };
+    let mode: String = sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")
+        .bind(fiscal_number)
+        .fetch_one(pool)
+        .await?;
+    if mode != NodeMode::GoingOnline.as_str() {
+        let refusal = RetryRefused::EndNotNow { mode };
+        return Err(refuse(pool, fiscal_number, actor, refusal).await);
+    }
+    // Who ordered the attempt: before it is made, so that no crash leaves an END without its row.
+    let payload = serde_json::json!({
+        "fiscal_number": fiscal_number,
+        "doc_type": DocType::OfflineSessionEnd.as_str(),
+        "refused_document_id": hex_lower(refused.end.document_id.as_bytes()),
+        "refused_lnd": refused.end.lnd,
+        "refused_attempt": refused.end.attempt,
+        "wire_status_code": refused.code,
+    });
+    audit_log::append(
+        pool,
+        "offline_session",
+        &hex_lower(refused.session.as_bytes()),
+        OPERATOR_DELIVERY_RETRY_EVENT,
+        Severity::Critical,
+        actor,
+        Some(&payload.to_string()),
+    )
+    .await
+    .map_err(anyhow::Error::from)?;
+
+    backlog_drain::drain_making_the_end_again(recon_guard, pool, view, fiscal_number, clock)
+        .await
+        .map_err(|e| anyhow::anyhow!("the drain: {e}"))?;
+
+    // What became of it is the ledger's to say.
+    let mut conn = pool.acquire().await?;
+    let made = session_end::of_session(&mut conn, fiscal_number, refused.session)
+        .await?
+        .filter(|end| end.attempt > refused.end.attempt);
+    let refusal = match made {
+        None => RetryRefused::NotPermitted {
+            why: "no new END of the offline session could be made".to_string(),
+        },
+        Some(end) if end.issued => {
+            let (reservation, server_fiscal_no): (Vec<u8>, String) = sqlx::query_as(
+                "SELECT r.reservation_id, d.server_fiscal_no FROM fiscal_documents d \
+                 JOIN delivery_reservation r ON r.document_id = d.document_id \
+                 WHERE d.document_id = ?",
+            )
+            .bind(&end.document_id.as_bytes()[..])
+            .fetch_one(&mut *conn)
+            .await?;
+            let reservation_id = reservation
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("reservation_id: not 16 bytes"))?;
+            return Ok(Some(Retried {
+                fiscal_number: fiscal_number.to_string(),
+                reservation_id,
+                lnd: end.lnd,
+                doc_type: DocType::OfflineSessionEnd.as_str().to_string(),
+                online: true,
+                document_state_after: Some(end.state.as_str().to_string()),
+                server_fiscal_no,
+                sent: Some(1),
+                proof: PROOF_NEW_END,
+                delivery_resume: None,
+            }));
+        }
+        Some(end) if end.dead && end.state == DocState::Rejected => {
+            let code = session_end::refused_end(&mut conn, fiscal_number)
+                .await?
+                .and_then(|refused| refused.code);
+            RetryRefused::EndRefusedAgain { code }
+        }
+        Some(end) if end.state == DocState::Sending => RetryRefused::NoAnswer {
+            detail: format!("the new END of the offline session, local number {}", end.lnd),
+        },
+        Some(end) => RetryRefused::NotPermitted {
+            why: format!(
+                "the new END of the offline session, local number {}, rests {}",
+                end.lnd,
+                end.state.as_str()
+            ),
+        },
+    };
+    drop(conn);
+    Err(refuse(pool, fiscal_number, actor, refusal).await)
+}
+
 /// The acceptance with the tax service's own id (the resolver's completion, the operator as the
 /// actor), then, for a document of the drain, part 1's resume. An online document has no delivery
 /// to resume: as after the resolver's own acceptance, it is driven on to `ACK` — by the caller,
@@ -873,6 +1013,18 @@ mod tests {
                 RetryRefused::NotStored { why: "x".into() },
                 "DELIVERY_RETRY_NOT_STORED",
                 75,
+            ),
+            (
+                RetryRefused::EndNotNow {
+                    mode: "BLOCKED".into(),
+                },
+                "DELIVERY_RETRY_END_NOT_NOW",
+                64,
+            ),
+            (
+                RetryRefused::EndRefusedAgain { code: Some(-14) },
+                "DELIVERY_RETRY_END_REFUSED_AGAIN",
+                65,
             ),
         ];
         for (refusal, code, exit) in cases {

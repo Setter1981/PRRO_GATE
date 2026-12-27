@@ -72,6 +72,9 @@ const RETRY_EXPLAINED: &str = "Податкова не має цього док�
 /// …and for an online one held after a lost answer (no delivery to go on).
 const RETRY_ONLINE_EXPLAINED: &str = "Податкова не має цього документа. Каса надішле той самий \
      документ ще раз; якщо податкова прийме — каса знову прийматиме чеки.";
+/// …and for the refused END of the offline session: a new document.
+const RETRY_END_EXPLAINED: &str = "Податкова відмовила завершити офлайн-сесію. Каса надішле нове \
+     завершення сесії; якщо податкова прийме — каса повернеться онлайн.";
 
 fn retry_explained(online: bool) -> &'static str {
     if online {
@@ -668,6 +671,25 @@ async fn render(
         Ok(waiting) => body.push_str(&answer_behind_lines(&waiting)),
         Err(e) => return internal_error("waiting_answer_behind", &e),
     }
+    let end_refused =
+        match crate::services::register_health::offline_session_end_refused(pool, fiscal_number)
+            .await
+        {
+            Ok(refused) => refused,
+            Err(e) => return internal_error("offline_session_end_refused", &e),
+        };
+    if let Some(refused) = &end_refused {
+        body.push_str(&format!(
+            "<p>ДПС відмовила завершити офлайн-сесію{}: усі офлайн-документи передано, але каса не \
+             повернеться онлайн, доки ДПС не прийме завершення. Усуньте причину (наприклад, \
+             зареєструйте ключ касира) і натисніть «{RETRY_ACTION}»; служба пробує й сама, не \
+             частіше ніж раз на годину.</p>",
+            refused
+                .code
+                .map(|c| format!(" (код {c})"))
+                .unwrap_or_default()
+        ));
+    }
     let key_loaded = (st.inner.actions.as_ref()).map(|runner| runner.key_loaded(fiscal_number));
     match not_confirmed_lines(pool, fiscal_number, &base, &csrf, key_loaded).await {
         Ok(lines) => body.push_str(&lines),
@@ -872,6 +894,16 @@ async fn render(
                 hold.lnd,
                 esc(&doc_word(&hold.doc_type)),
                 retry_explained(hold.online),
+            ));
+        }
+        // The same button over the refused END of the session being delivered — a new END.
+        if end_refused.is_some() && mode_s == "GOING_ONLINE" && !suspected {
+            any = true;
+            body.push_str(&format!(
+                "<div class=\"card\"><h3>{RETRY_ACTION}</h3><form method=\"post\" \
+                 action=\"{base}/retry-delivery\" class=\"row-form\">{csrf}\
+                 <div><button type=\"submit\">{RETRY_ACTION}…</button></div></form>\
+                 <p class=\"small\">{RETRY_END_EXPLAINED}</p></div>"
             ));
         }
         if !any && held.is_empty() {
@@ -1230,6 +1262,13 @@ async fn confirm_page(
         Ok(h) => h,
         Err(e) => return internal_error("delivery_reservation", &e),
     };
+    let end_refused =
+        match crate::services::register_health::offline_session_end_refused(pool, fiscal_number)
+            .await
+        {
+            Ok(refused) => refused.is_some(),
+            Err(e) => return internal_error("offline_session_end_refused", &e),
+        };
     let first_held = held
         .first()
         .map(describe)
@@ -1324,6 +1363,9 @@ async fn confirm_page(
         }
         ActionRequest::ResumeDelivery { .. } => {
             (RESUME_ACTION, RESUME_EXPLAINED.to_string(), Vec::new())
+        }
+        ActionRequest::RetryDelivery { .. } if end_refused => {
+            (RETRY_ACTION, RETRY_END_EXPLAINED.to_string(), Vec::new())
         }
         ActionRequest::RetryDelivery { .. } => (
             RETRY_ACTION,
@@ -2309,6 +2351,14 @@ fn retry_refusal_text(
         R::NotStored { .. } => "Податкова прийняла документ, але записати це зараз не вдалося. \
              Натисніть ще раз — служба спершу запитає податкову."
             .to_string(),
+        R::EndNotNow { .. } => "Касу зупинено, тож завершення офлайн-сесії зараз не передають. \
+             Спершу зніміть зупинку. Нічого не надіслано."
+            .to_string(),
+        R::EndRefusedAgain { code } => format!(
+            "Податкова знову відмовила завершити офлайн-сесію{}. Усуньте причину і натисніть ще \
+             раз.",
+            code.map(|c| format!(" (код {c})")).unwrap_or_default()
+        ),
     }
 }
 

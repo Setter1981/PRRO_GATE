@@ -1038,6 +1038,10 @@ pub async fn build_status_at(
         .await
         .map_err(read("last_server_fiscal_no"))?;
 
+    let end_refused =
+        crate::services::register_health::offline_session_end_refused(main_pool, fiscal_number)
+            .await
+            .map_err(read("offline_session_end_refused"))?;
     let offline_session =
         offline_sessions::current_open_or_draining_session(main_pool, fiscal_number)
             .await
@@ -1045,6 +1049,7 @@ pub async fn build_status_at(
             .map(|(id, st)| OfflineSessionInfo {
                 id: request_id_to_string(id.as_bytes()),
                 state: st.as_str().to_string(),
+                end_refused_code: end_refused.as_ref().and_then(|refused| refused.code),
             });
 
     let counters = crate::services::register_health::counters(main_pool, clock, fiscal_number)
@@ -1098,6 +1103,10 @@ pub async fn build_status_at(
     let mut attention = crate::services::register_health::attention_naming_the_suspicion(
         attention,
         suspicion_stands,
+    );
+    attention = crate::services::register_health::attention_naming_the_refused_end(
+        attention,
+        end_refused.is_some(),
     );
     if config
         .as_ref()

@@ -92,13 +92,14 @@ use std::collections::HashSet;
 use sqlx::{SqliteConnection, SqlitePool};
 
 use super::shift_release;
-use crate::db::models::enums::{Severity, ShiftState};
+use crate::db::models::enums::{DocState, DocType, Severity, ShiftState};
 use crate::db::models::ids::{OfflineSessionId, ShiftId};
 use crate::db::repositories::shifts::{self, TransitionOutcome};
 use crate::db::repositories::{audit_log, fiscal_documents};
 use crate::db::tx::{with_immediate, WriteTxConn};
 use crate::db::types::{DbOfflineSessionId, DbShiftId};
-use crate::services::offline_sync::backlog_drain::{self, DRAIN_STOP_EVENT};
+use crate::services::offline_sync::backlog_drain::DRAIN_STOP_EVENT;
+use crate::services::offline_sync::session_end;
 use crate::services::shift::transition;
 use crate::services::time_budget::Clock;
 use crate::services::write_path::types::hex_encode_lower as hex_lower;
@@ -557,20 +558,14 @@ pub async fn check(
         }
     }
     // …and the session's END, which its row does not bind to the session (an online issuance,
-    // `offline_session_id` NULL): found as the drain finds it, by its per-session request id. It
-    // is never in the cohort, so by the same rule only `ACK` passes — a refused or held END must
-    // not be resumed over (the crash-recovery finalize would close the session without it).
-    let end_request_id = backlog_drain::session_end_request_id(fiscal_number, session_id);
-    let end: Option<(i64, String, String)> =
-        sqlx::query_as("SELECT lnd, doc_type, state FROM fiscal_documents WHERE request_id = ?")
-            .bind(end_request_id.as_bytes().as_slice())
-            .fetch_optional(&mut *conn)
-            .await?;
-    if let Some((lnd, doc_type, state)) = end.filter(|(_, _, state)| state != "ACK") {
+    // `offline_session_id` NULL): `session_end::of_session`. It is never in the cohort, so by the
+    // same rule only `ACK` passes — a refused or held END must not be resumed over.
+    let end = session_end::of_session(&mut *conn, fiscal_number, session_id).await?;
+    if let Some(end) = end.filter(|end| end.state != DocState::Ack) {
         return Ok(Err(ResumeRefused::DocumentNotDeliverable {
-            lnd,
-            doc_type,
-            state,
+            lnd: end.lnd,
+            doc_type: DocType::OfflineSessionEnd.as_str().to_string(),
+            state: end.state.as_str().to_string(),
             ruled_out: false,
         }));
     }
@@ -821,33 +816,37 @@ pub(crate) async fn session_to_finish_beside_the_shift(
     Ok(Some(session_id))
 }
 
-/// Whether the END of `session_id` exists and is a person's: dead (refused, or ruled out — a session
-/// has one END, never minted twice), or not issued and one the drain stopped over (its Critical row
-/// about the shift names it: a refusal, or an answer that cannot be used). The shift was in manual
-/// reconciliation before that stop, so the shift's state cannot tell it from a hold; the row does.
+/// Whether the END of `session_id` exists and is a person's: standing, not issued, and one the drain
+/// stopped over (its Critical row about the shift names it: an answer that cannot be used), or in
+/// manual reconciliation. The shift was in manual reconciliation before that stop, so the shift's
+/// state cannot tell it from a hold; the row does. A refused END is not one: another is made in its
+/// place (`session_end`).
 async fn end_is_for_a_person(
     conn: &mut SqliteConnection,
     fiscal_number: &str,
     shift_id: ShiftId,
     session_id: OfflineSessionId,
 ) -> sqlx::Result<bool> {
-    let request_id = backlog_drain::session_end_request_id(fiscal_number, session_id);
-    let person: Option<bool> = sqlx::query_scalar(&format!(
-        "SELECT fd.state IN ('REJECTED','ABORTED','CANCELLED','REQUIRES_MANUAL_RECONCILIATION') \
-                OR (NOT {} AND EXISTS ( \
-                      SELECT 1 FROM audit_log a \
-                       WHERE a.entity_type = 'shift' AND a.entity_id = ?2 AND a.event_type = ?3 \
-                         AND json_extract(a.event_payload_json, '$.document_id') = \
-                             lower(hex(fd.document_id)))) \
-         FROM fiscal_documents fd WHERE fd.request_id = ?1",
-        fiscal_documents::issued_sql!("fd.")
-    ))
-    .bind(request_id.as_bytes().as_slice())
+    let end = match session_end::of_session(&mut *conn, fiscal_number, session_id).await? {
+        Some(end) if !end.dead => end,
+        _ => return Ok(false),
+    };
+    if end.state == DocState::RequiresManualReconciliation {
+        return Ok(true);
+    }
+    if end.issued {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM audit_log \
+                       WHERE entity_type = 'shift' AND entity_id = ? AND event_type = ? \
+                         AND json_extract(event_payload_json, '$.document_id') = ?)",
+    )
     .bind(hex_lower(shift_id.as_bytes()))
     .bind(DRAIN_STOP_EVENT)
-    .fetch_optional(&mut *conn)
-    .await?;
-    Ok(person.unwrap_or(false))
+    .bind(hex_lower(end.document_id.as_bytes()))
+    .fetch_one(&mut *conn)
+    .await
 }
 
 /// A shift the tax service never opened, left in manual reconciliation by a ruling on a document

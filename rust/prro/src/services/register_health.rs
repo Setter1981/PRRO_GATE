@@ -366,6 +366,32 @@ pub fn attention_naming_the_suspicion(
     reasons
 }
 
+/// The refused END of the offline session being delivered, nothing standing in its place
+/// (`session_end::refused_end`, the one read): the register cannot get back to `ONLINE` until
+/// another END is taken. In every mode, with a shift or without one. Reads only.
+pub(crate) async fn offline_session_end_refused(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<Option<super::offline_sync::session_end::RefusedEnd>> {
+    let mut conn = pool.acquire().await?;
+    super::offline_sync::session_end::refused_end(&mut conn, fiscal_number).await
+}
+
+/// `attention` of a register whose offline session's END was refused
+/// ([`offline_session_end_refused`]): `OFFLINE_SESSION_END_REFUSED`, last. The drain makes another
+/// END by itself, but the cause (`-14`: the key is not registered) is usually a person's to remove.
+/// Otherwise `attention` as it is.
+pub fn attention_naming_the_refused_end(
+    attention: Vec<&'static str>,
+    end_refused: bool,
+) -> Vec<&'static str> {
+    let mut reasons = attention;
+    if end_refused {
+        reasons.push("OFFLINE_SESSION_END_REFUSED");
+    }
+    reasons
+}
+
 /// [`attention_with_detached`] for a register that may sell offline with a document held for
 /// its delivery (`held_selling_offline`, [`delivery_held_selling_offline`]): the register sells,
 /// but the held document waits for the tax service, and if it does not heal by itself it needs
