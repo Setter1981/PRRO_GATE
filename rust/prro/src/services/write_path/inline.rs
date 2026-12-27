@@ -1462,7 +1462,8 @@ async fn run_staged(
         )
         .await
         {
-            Ok(Outcome::NotNeeded | Outcome::Entered { .. }) => {}
+            // `StaysStopped`: the acquire refuses the request as on any stopped register.
+            Ok(Outcome::NotNeeded | Outcome::Entered { .. } | Outcome::StaysStopped) => {}
             Ok(Outcome::NotEntered(_)) => {
                 return Err(FiscalError::OfflineRefused {
                     request_id,
@@ -2721,6 +2722,24 @@ pub(crate) async fn next_offline_sale_lacks_codes(
     Ok(close_reserve(pool, fiscal_number)
         .await?
         .is_some_and(|reserve| reserve.short()))
+}
+
+/// The free offline codes the next offline sale of `fiscal_number` needs ([`CloseReserve::need`]):
+/// in its live offline session, or — with none — as the first document of a new one, whose BEGIN is
+/// still to be issued. For a register about to sell offline over a resting online document
+/// (`offline_sync::drain_interrupt::sell_over_online_hold`): it does not go where its first sale
+/// would be refused.
+pub(crate) async fn codes_the_next_offline_sale_needs(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> anyhow::Result<i64> {
+    Ok(close_reserve(pool, fiscal_number)
+        .await?
+        .unwrap_or(CloseReserve {
+            free_codes: 0,
+            begin_present: false,
+        })
+        .need())
 }
 
 /// The register's close reserve, read atomically; `None` — no active OPEN offline session.

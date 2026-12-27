@@ -1392,10 +1392,25 @@ impl App {
             Cause::LastChkUnreachable | Cause::AnswerBehind | Cause::NothingMayBeSent => {
                 Some(self.inner.reconcile_mutex.lock().await)
             }
-            Cause::HeldLastChkUnreachable => None,
+            Cause::HeldLastChkUnreachable | Cause::HeldConnectionDown => None,
         };
         let _gate = self.acquire_fn_gate(fiscal_number).await;
-        let outcome = drain_interrupt::interrupt(self.db(), fiscal_number, cause).await?;
+        // Over a resting ONLINE document the register is moved by its own entry (bd
+        // `PRRO_GATE-hdgz`): there may be no offline session yet, and it must be allowed offline.
+        let over_an_online_document = cause == Cause::HeldLastChkUnreachable
+            && drain_interrupt::online_hold_rests(self.db(), fiscal_number).await?;
+        let outcome = if over_an_online_document {
+            drain_interrupt::sell_over_online_hold(
+                self.db(),
+                &crate::services::time_budget::SystemClock,
+                self.config().offline.enforcement_toggles(),
+                fiscal_number,
+                cause,
+            )
+            .await?
+        } else {
+            drain_interrupt::interrupt(self.db(), fiscal_number, cause).await?
+        };
         if outcome.is_ok() {
             self.inner
                 .interrupted_offline

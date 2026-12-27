@@ -435,6 +435,88 @@ pub(crate) async fn is_held_session_end(
     Ok(manual_reconciliation(conn, &fiscal_number).await?.none())
 }
 
+/// The types of an ONLINE document over whose resting hold the register sells offline while the tax
+/// service cannot be asked (bd `PRRO_GATE-hdgz`): a sale, a return, service cash in and out, the
+/// cash advance to a card. A shift's opening or closing document is not here: the shift itself
+/// waits for it.
+const SOLD_OVER_DOC_TYPES: &[&str] = &[
+    "SELL",
+    "RETURN",
+    "SERVICE_IN",
+    "SERVICE_OUT",
+    "CASH_ADVANCE_EPZ",
+];
+
+/// Did boot rebuild the register's `node_state` around this reservation (NC-03)? Reads only.
+pub(crate) async fn is_restored_hold(
+    conn: &mut SqliteConnection,
+    fiscal_number: &str,
+    reservation_id: ReservationId,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM audit_log WHERE event_type = ? AND entity_id = ? \
+           AND json_extract(event_payload_json, '$.restored_reservation_id') = ?)",
+    )
+    .bind(NC03_RESTORED_EVENT)
+    .bind(fiscal_number)
+    .bind(hex_lower(&reservation_id))
+    .fetch_one(&mut *conn)
+    .await
+}
+
+/// A resting hold that waits for the TAX SERVICE, not for a person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WaitingHold {
+    pub(crate) reservation_id: ReservationId,
+    /// Its document's id (`fiscal_documents.document_id`).
+    pub(crate) document: Vec<u8>,
+    /// An online document the register may sell offline over ([`SOLD_OVER_DOC_TYPES`]).
+    pub(crate) sold_over: bool,
+}
+
+/// THE hold of `fiscal_number` the held resolver may still settle by itself, whatever the node's
+/// mode: the resting TRANSIENT hold ([`HELD_TRANSIENT_HOLD_FROM_WHERE`]) of a document it resolves
+/// (a drain hold, the session's held END, an online one of [`AUTO_RESOLVABLE_DOC_TYPES`]), no shift
+/// of the register in manual reconciliation, not restored by boot ([`is_restored_hold`]) and with
+/// no verdict for a person ([`hold_needs_a_person`]). `None` — no hold, or a person's. Reads only,
+/// on the caller's connection.
+pub(crate) async fn hold_waits_for_the_tax_service(
+    conn: &mut SqliteConnection,
+    fiscal_number: &str,
+) -> sqlx::Result<Option<WaitingHold>> {
+    let row: Option<(Vec<u8>, Vec<u8>, String, bool)> = sqlx::query_as(&format!(
+        "SELECT dr.reservation_id, fd.document_id, fd.doc_type, fd.offline_fiscal_no IS NULL \
+         {HELD_TRANSIENT_HOLD_FROM_WHERE} AND dr.fiscal_number = ? LIMIT 1"
+    ))
+    .bind(fiscal_number)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((reservation, document, doc_type, online)) = row else {
+        return Ok(None);
+    };
+    let Ok(reservation_id) = ReservationId::try_from(reservation.as_slice()) else {
+        return Ok(None);
+    };
+    let resolved_here = match online && AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
+        true => manual_reconciliation(conn, fiscal_number).await?.none(),
+        false => {
+            is_drain_hold(conn, reservation_id).await?
+                || is_held_session_end(conn, reservation_id).await?
+        }
+    };
+    if !resolved_here
+        || is_restored_hold(conn, fiscal_number, reservation_id).await?
+        || hold_needs_a_person(conn, reservation_id).await?
+    {
+        return Ok(None);
+    }
+    Ok(Some(WaitingHold {
+        reservation_id,
+        document,
+        sold_over: online && SOLD_OVER_DOC_TYPES.contains(&doc_type.as_str()),
+    }))
+}
+
 /// What is done with the held document on the tax service's answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
@@ -756,17 +838,12 @@ async fn resolve_observed(
                   shift is in manual reconciliation)",
         });
     }
-    // A hold of the delivery: a verdict for a person over it is marked.
+    // Which verdicts over it are a person's (`marks_a_person`).
     let of_the_delivery = drain_hold || held_end;
-    let nc03: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM audit_log WHERE event_type = ? AND entity_id = ? \
-           AND json_extract(event_payload_json, '$.restored_reservation_id') = ?)",
-    )
-    .bind(NC03_RESTORED_EVENT)
-    .bind(fiscal_number)
-    .bind(&evidence.reservation_id_hex)
-    .fetch_one(pool)
-    .await?;
+    let nc03 = {
+        let mut conn = pool.acquire().await?;
+        is_restored_hold(&mut conn, fiscal_number, reservation_id).await?
+    };
     if nc03 {
         return Ok(HeldOutcome::NotEligible {
             why: "node_state was rebuilt at boot around this hold (NC-03) — operator-only",
@@ -836,12 +913,15 @@ async fn resolve_observed(
 }
 
 /// The audit `event_type` (WARNING, entity `delivery_reservation`, once per reservation) of a pass
-/// over a hold of the delivery (a drain hold, the session's held END) that ended in a verdict for a
+/// over a hold of the delivery (a drain hold, the session's held END) or of an online document that
+/// ended in a verdict for a
 /// person: the tax service's latest check is neither the held document nor its predecessor — a
 /// foreign tip, or another document or code request of ours (the row's `reason` names it) (bd
 /// `PRRO_GATE-e69` step 3, review round R1). An answer that cannot be read, and one that is behind
 /// ("no document" of a register with history among them), is no verdict and marks
-/// nothing; a mark written before that rule stays. A definite refusal of a resend is already recorded
+/// nothing; a mark written before that rule stays. Over an ONLINE document (bd `PRRO_GATE-hdgz`) the
+/// resolver's attempts being spent is one too ([`marks_a_person`]): the tax service shows what stood
+/// before it after every attempt, and the resolver sends nothing more. A definite refusal of a resend is already recorded
 /// by the resend's own `HELD_RESEND_RESULT` row (verdict `Refused`) and gets no second row. Read
 /// by [`hold_needs_a_person`].
 pub const HELD_NEEDS_A_PERSON_EVENT: &str = "HELD_NEEDS_A_PERSON";
@@ -859,17 +939,26 @@ fn needs_a_person(reason: &KeepReason) -> bool {
     }
 }
 
-/// The hold stays for `reason`; over a hold of the delivery (a drain hold, the session's held END)
-/// a reason for a person is marked, once per reservation ([`HELD_NEEDS_A_PERSON_EVENT`]), in one
-/// short transaction — the mark that ends the interrupts for a drain hold
-/// (`offline_sync::drain_interrupt`, I6; under an END there are none).
+/// Is `reason` marked for a person? [`needs_a_person`], and over an online document (not
+/// `of_the_delivery`) also "the attempts are spent": the resolver will not send it again, and the
+/// register must not go on selling offline over it. Over a hold of the delivery that stays no
+/// verdict (review round R1).
+fn marks_a_person(of_the_delivery: bool, reason: &KeepReason) -> bool {
+    needs_a_person(reason)
+        || (!of_the_delivery && matches!(reason, KeepReason::ResendAttemptsSpent { .. }))
+}
+
+/// The hold stays for `reason`; a reason for a person ([`marks_a_person`]) is marked, once per
+/// reservation ([`HELD_NEEDS_A_PERSON_EVENT`]), in one short transaction — the mark after which the
+/// register no longer sells offline over the hold (`offline_sync::drain_interrupt`; under an END it
+/// never does).
 async fn kept(
     pool: &SqlitePool,
     reservation_id: ReservationId,
     of_the_delivery: bool,
     reason: KeepReason,
 ) -> anyhow::Result<HeldOutcome> {
-    if of_the_delivery && needs_a_person(&reason) {
+    if marks_a_person(of_the_delivery, &reason) {
         let entity = hex_lower(&reservation_id);
         let payload = serde_json::json!({
             "reservation_id": entity,

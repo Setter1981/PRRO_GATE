@@ -410,6 +410,10 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
     // register in manual reconciliation (the projection, any shift row); no NC-03 restored mark
     // for the reservation; no verdict for a person over it (the resolver's `HELD_NEEDS_A_PERSON`
     // mark, a resend's `HELD_RESEND_RESULT` with verdict `Refused`). Nothing else loosens.
+    //
+    // bd `PRRO_GATE-hdgz` — and, with the same exclusions, a document sent ONLINE whose answer was
+    // lost, of the types a register sells offline over, while the register's own `OPEN` session
+    // stands.
     let sending: Vec<(String,)> = sqlx::query_as(
         "SELECT lower(hex(fd.document_id)) FROM fiscal_documents fd \
          WHERE fd.state = 'SENDING' \
@@ -425,11 +429,17 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
                AND (ns.mode IN ('STOP_MODE', 'BLOCKED') \
                     OR (ns.mode = 'OFFLINE' \
                         AND r.routing_class = 'TransientRetry' \
-                        AND fd.offline_fiscal_no IS NOT NULL \
-                        AND EXISTS (SELECT 1 FROM offline_sessions os \
-                                     WHERE os.offline_session_id = fd.offline_session_id \
-                                       AND os.fiscal_number = fd.fiscal_number \
-                                       AND os.state = 'OPEN') \
+                        AND ((fd.offline_fiscal_no IS NOT NULL \
+                              AND EXISTS (SELECT 1 FROM offline_sessions os \
+                                           WHERE os.offline_session_id = fd.offline_session_id \
+                                             AND os.fiscal_number = fd.fiscal_number \
+                                             AND os.state = 'OPEN')) \
+                             OR (fd.offline_fiscal_no IS NULL \
+                                 AND fd.doc_type IN ('SELL', 'RETURN', 'SERVICE_IN', \
+                                                     'SERVICE_OUT', 'CASH_ADVANCE_EPZ') \
+                                 AND EXISTS (SELECT 1 FROM offline_sessions os \
+                                              WHERE os.fiscal_number = fd.fiscal_number \
+                                                AND os.state = 'OPEN'))) \
                         AND ns.shift_state <> 'REQUIRES_MANUAL_RECONCILIATION' \
                         AND NOT EXISTS (SELECT 1 FROM shifts sh \
                                          WHERE sh.fiscal_number = fd.fiscal_number \
