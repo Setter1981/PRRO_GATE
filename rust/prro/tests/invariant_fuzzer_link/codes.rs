@@ -601,9 +601,7 @@ impl Case {
         let short = match code {
             // The receipt's own code, the BEGIN's if this session has none, the Z's, and the BEGIN's
             // of a next session. The automatic entry counts the same (PRRO_GATE-66oy).
-            "OFFLINE_CODE_RESERVE_HELD" | "DPS_UNREACHABLE" => {
-                free < 1 + i64::from(!begin) + 1 + 1
-            }
+            "OFFLINE_CODE_RESERVE_HELD" | "DPS_UNREACHABLE" => free < 1 + i64::from(!begin) + 1 + 1,
             "OFFLINE_SESSION_BEGIN_PENDING" => free == 0 && !begin,
             _ => false,
         };
