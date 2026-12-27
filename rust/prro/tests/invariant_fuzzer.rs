@@ -9186,7 +9186,7 @@ fn harness_registration() {
             "registration: a glitch over, found in StopMode",
             "registration: the block lifted to Online",
             "registration: the block lifted to GoingOnline",
-            "registration: a step of a blocked register",
+            "registration: a step under a suspicion in Blocked",
         ],
     );
 }
