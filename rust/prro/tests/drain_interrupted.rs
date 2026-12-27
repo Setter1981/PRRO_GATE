@@ -1587,6 +1587,80 @@ async fn u1d_an_answer_behind_does_not_stop_a_register_selling_offline() {
     }
 }
 
+/// U1e (bd `PRRO_GATE-xpr3`, the recorded case's steps). The session's first sale is held, the
+/// register sells offline over it; the service starts again and, its first question unanswered,
+/// interrupts the drain anew. The link is back, but the tax service's answers are two documents
+/// behind: "no document" (in either shape), then the shift's opening, twice. The link goes half-open
+/// for an hour (its probe of the register gets no answer either, so it is not run here), and a sale
+/// asked then is issued offline: none of those answers ended the interrupt or marked the hold for a
+/// person. A true answer heals it all.
+#[tokio::test]
+async fn u1e_no_document_after_a_restart_then_no_link_the_register_still_sells() {
+    for shape in ["not-found", "empty"] {
+        let g = gateway(Seam::Closed).await;
+        issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+        let opening = g.tax.accepted()[0].clone();
+        go_offline(&g, 10).await;
+        issue(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
+        link_back(&g).await;
+        g.tax.drop_send_in(1); // the BEGIN, the sale <- lost on its way
+        stop(&g).await;
+        assert_eq!(doc_state(g.app.db(), "offline-sell-1").await, "SENDING");
+        interrupted_over_the_hold(&g, "offline-sell-1").await;
+        issue(&g, CASHIER_A, "SELL", "offline-sell-2", CASH_SALE).await;
+
+        link_is_back(&g).await;
+        let g = g.restart().await;
+        let pool = g.app.db();
+        assert_eq!(node_mode(pool).await, "STOP_MODE", "{shape}: the start");
+        g.tax.answer_last_chk_in(0, LastChkReply::CarrierStatus);
+        held_pass(&g).await;
+        assert_eq!(node_mode(pool).await, "OFFLINE", "{shape}: anew");
+        issue(&g, CASHIER_A, "SELL", "offline-sell-3", CASH_SALE).await;
+        let ended = audit_rows(pool, ENDED).await.len();
+        assert_eq!(ended, 1, "{shape}: the start's own");
+
+        let begin = begin(pool).await.1;
+        let (sends, asked) = (g.tax.sends(), g.tax.last_chks());
+        answer_behind(&g, shape, &begin);
+        held_pass(&g).await;
+        g.tax.last_chk_holds_none_no_more();
+        g.tax.show_as_latest(&opening);
+        held_pass(&g).await;
+        held_pass(&g).await;
+        assert_eq!(
+            (g.tax.sends(), g.tax.last_chks()),
+            (sends, asked + 3),
+            "{shape}: asked three times, nothing sent"
+        );
+
+        g.tax.last_chk_down(true);
+        for _ in 0..60 {
+            g.app.advance_drain_backoff_for_testing(FN, MINUTE).await;
+            held_pass(&g).await;
+            supervisor_drain(&g).await;
+        }
+        issue(&g, CASHIER_A, "SELL", "offline-sell-4", CASH_SALE).await;
+        assert_eq!(node_mode(pool).await, "OFFLINE", "{shape}");
+        assert_eq!(audit_rows(pool, ENDED).await.len(), ended, "{shape}");
+        assert!(
+            audit_rows(pool, NEEDS_A_PERSON).await.is_empty(),
+            "{shape}: not marked for a person"
+        );
+        clean(pool).await;
+
+        link_is_back(&g).await;
+        g.tax.show_as_latest(&begin);
+        held_pass(&g).await;
+        assert_eq!(node_mode(pool).await, "GOING_ONLINE", "{shape}: healed");
+        the_drain_finishes(&g).await;
+        for i in 1..=4 {
+            let idem = format!("offline-sell-{i}");
+            assert_eq!(doc_state(pool, &idem).await, "ACK", "{shape}: {idem}");
+        }
+    }
+}
+
 /// U1c. An answer that speaks about the register or the request (its key, the request's type, the
 /// register not registered) IS an answer: the classic stop comes back, as before; no mark.
 #[tokio::test]
