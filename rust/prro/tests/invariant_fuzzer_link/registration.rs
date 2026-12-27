@@ -28,8 +28,9 @@
 //! - D1 — the mode is the table's;
 //! - D2 — a register blocked by a suspicion stays `BLOCKED` until the tax service answers about it;
 //!   a request of it is refused `NODE_BLOCKED`; no wire call but the registration question is made
-//!   for it (a person's own press may ask, never send); the rulings and the actions that let it go
-//!   on are refused while the suspicion stands;
+//!   for it (a person's own press and the held resolver may ask); while a suspicion stands nothing
+//!   is sent for the register in any mode, and the rulings and the actions that let it go on are
+//!   refused;
 //! - D3 — while a suspicion stands no document of the register is minted, in any mode
 //!   (`stage_acquire`, Step 3a′; the entries before it and the drain), and from the first `-13`
 //!   about a register off the books on, none of it is issued;
@@ -445,9 +446,9 @@ impl Case {
     }
 
     /// D2, D4 — the wire calls made for a register blocked by a suspicion or deregistered when the
-    /// look began, or after the last answer of the look made it so. A person's action may ask over a
-    /// suspicion, never send; after the verdict only a person's read-only action asks
-    /// ([`READ_ONLY_ACTION`]): the gateway itself calls nobody, and nobody sends.
+    /// look began, or after the last answer of the look made it so. Over a suspicion, in any mode,
+    /// nobody sends; a person's action and the held resolver may ask. After the verdict only a
+    /// person's read-only action asks ([`READ_ONLY_ACTION`]): the gateway itself calls nobody.
     fn d2_d4_wire_calls(&mut self, reg: usize, its: &[&LinkEvent], mine: &[&Reading]) {
         let asks = |e: &LinkEvent| {
             matches!(
@@ -457,10 +458,12 @@ impl Case {
         };
         let only_reads = |e: &LinkEvent| e.phase == READ_ONLY_ACTION && asks(e);
         let by_a_person = |e: &LinkEvent| e.phase == "operator" && asks(e);
+        let about_the_held = |e: &LinkEvent| e.phase == "held" && e.kind == CallKind::LastChk;
         let others = |e: &&&LinkEvent| {
-            e.kind != CallKind::Info && !only_reads(e) && !by_a_person(e)
+            e.kind != CallKind::Info && !only_reads(e) && !by_a_person(e) && !about_the_held(e)
         };
         let book = self.book(reg).expect("the registration part");
+        let blocked = book.blocked;
         if book.frozen.is_some() {
             if let Some(e) = its.iter().find(|e| !only_reads(e)) {
                 self.fail(D4, format!("r{reg}: a wire call after the verdict: {e:?}"));
@@ -469,12 +472,22 @@ impl Case {
                 self.person
                     .count("registration: a register that is over, looked at by a person");
             }
-        } else if book.blocked && mine.iter().all(|r| !r.registered) {
-            if let Some(e) = its.iter().find(others) {
+        } else if book.suspected_since.is_some() && mine.iter().all(|r| !r.registered) {
+            if let Some(e) = its.iter().find(|e| !asks(e)) {
+                self.fail(
+                    D2,
+                    format!("r{reg}: a send while a suspicion stands: {e:?}"),
+                );
+            }
+            if let Some(e) = its.iter().find(others).filter(|_| blocked) {
                 self.fail(
                     D2,
                     format!("r{reg}: a wire call for a register blocked by a suspicion: {e:?}"),
                 );
+            }
+            if its.iter().any(|e| about_the_held(e)) {
+                self.person
+                    .count("registration: a held document asked about over a suspicion");
             }
         }
     }
