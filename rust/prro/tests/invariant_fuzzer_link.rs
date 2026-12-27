@@ -136,9 +136,8 @@ fn harness_link_registration() {
         max_shrink_iters: 48,
         ..ProptestConfig::default()
     };
-    let strategy = (1..=3usize).prop_flat_map(|regs| {
-        lane::registration::case(regs).prop_map(move |ops| (regs, ops))
-    });
+    let strategy = (1..=3usize)
+        .prop_flat_map(|regs| lane::registration::case(regs).prop_map(move |ops| (regs, ops)));
     let result = TestRunner::new(config).run(&strategy, |(regs, ops)| {
         lane::run_case(regs, &ops);
         Ok(())

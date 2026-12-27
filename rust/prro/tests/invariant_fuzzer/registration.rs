@@ -98,10 +98,7 @@ impl Books {
 /// hour.
 fn predict(books: &Books, not_registered: bool, model: &RefModel) -> Option<NodeMode> {
     use OfflineSessionState as S;
-    let session = matches!(
-        model.session,
-        Some(S::Opening | S::Open | S::Draining)
-    );
+    let session = matches!(model.session, Some(S::Opening | S::Open | S::Draining));
     if not_registered {
         after_a_refusal(books.age.unwrap_or(0), model.mode)
     } else if model.mode == NodeMode::Blocked && books.blocked {
@@ -254,13 +251,7 @@ async fn asked(
 }
 
 /// The books after a `-13` that found the register in `before`.
-async fn refused(
-    ctx: &FuzzCtx,
-    model: &RefModel,
-    s3: &mut S3Model,
-    before: NodeMode,
-    said: &str,
-) {
+async fn refused(ctx: &FuzzCtx, model: &RefModel, s3: &mut S3Model, before: NodeMode, said: &str) {
     if s3.books.struck && s3.books.issued.is_none() {
         s3.books.issued = Some(issued(ctx).await);
     }
@@ -396,7 +387,9 @@ async fn held_step(
         Held::Silent => {
             let mode = model.mode;
             deregistered::silent_step(ctx, model, s3, step, mode).await;
-            cover(format!("registration: a step under a suspicion in {mode:?}"));
+            cover(format!(
+                "registration: a step under a suspicion in {mode:?}"
+            ));
             Some(Some(OpClass::ExpectedNoMutation))
         }
         Held::HeldDocument => {
@@ -421,7 +414,11 @@ pub fn before_a_step(ctx: &FuzzCtx, s3: &S3Model) -> Option<usize> {
 pub async fn after_a_step(ctx: &FuzzCtx, s3: &S3Model, calls: Option<usize>, step: &S3Op) {
     if let Some(calls) = calls {
         assert_eq!(ctx.read_node_mode().await, NodeMode::Blocked, "{step:?}");
-        assert_eq!(deregistered::calls(ctx), calls, "suspected, {step:?} called");
+        assert_eq!(
+            deregistered::calls(ctx),
+            calls,
+            "suspected, {step:?} called"
+        );
     }
     if let Some(before) = s3.books.minted {
         let now = ctx.observed_doc_count().await;

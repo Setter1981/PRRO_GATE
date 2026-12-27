@@ -70,8 +70,8 @@ use prro::transports::dps::error::{AuthorizationKind, DpsError};
 use prro::transports::dps::raw_reply::RawSendObservation;
 
 use super::read_fault::{self, FaultKind, ReadEvent, ReadFault};
-use crate::lane::session_end::EndSend;
 use crate::common::scripted_dps::{KeyShiftRegistry, PeerLedger, ScriptedDps, ServerRules};
+use crate::lane::session_end::EndSend;
 
 /// The panic payload of a killed process (see [`LinkChannel::kill_at`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1186,9 +1186,9 @@ impl DpsChannel for LinkChannel {
             fate,
             reached,
             refused: match &answered {
-                Some(Err(
-                    DpsError::Server { code, .. } | DpsError::Authorization { code, .. },
-                )) => Some(*code),
+                Some(Err(DpsError::Server { code, .. } | DpsError::Authorization { code, .. })) => {
+                    Some(*code)
+                }
                 Some(Err(e)) => panic!("LANE BUG: the server could not read a codes request: {e}"),
                 _ => None,
             },

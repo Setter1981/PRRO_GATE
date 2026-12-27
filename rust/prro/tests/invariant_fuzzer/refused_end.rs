@@ -10,8 +10,8 @@
 
 use sqlx::SqlitePool;
 
-use prro::db::models::enums::{NodeMode, ShiftState};
 use proptest::prelude::*;
+use prro::db::models::enums::{NodeMode, ShiftState};
 
 use crate::interp::{cover, FuzzCtx};
 use crate::op::{Aim, DpsScript, Op, OperatorResolutionKind, WireResponse};
@@ -145,7 +145,9 @@ pub async fn after_a_step(ctx: &FuzzCtx, s3: &S3Model, before: &Before, step: &S
                 cover("refused end: an answer that cannot be used".into());
             }
             _ if mode == NodeMode::StopMode && before.mode != mode && from_end > 0 => {
-                cover(format!("refused end: a document before it answered {how:?}"));
+                cover(format!(
+                    "refused end: a document before it answered {how:?}"
+                ));
             }
             _ => {}
         }

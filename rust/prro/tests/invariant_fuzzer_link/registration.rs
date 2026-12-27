@@ -652,7 +652,10 @@ impl Case {
                 if !changes.is_empty() {
                     self.fail(
                         D4,
-                        format!("r{reg}'s ledger moved:\nTRACE   {}", changes.join("\nTRACE   ")),
+                        format!(
+                            "r{reg}'s ledger moved:\nTRACE   {}",
+                            changes.join("\nTRACE   ")
+                        ),
                     );
                 }
             }
@@ -697,7 +700,10 @@ impl Case {
     /// `reads` — the action writes nothing; «check-registration» may itself bring the verdict.
     pub(super) fn d2_d4_the_press(&mut self, reg: usize, name: &str, reads: bool, said: Said) {
         let lets_go_on = name.starts_with("ruling ")
-            || matches!(name, "retry-delivery" | "resume-delivery" | "reset-stop-mode");
+            || matches!(
+                name,
+                "retry-delivery" | "resume-delivery" | "reset-stop-mode"
+            );
         let read_only = reads || name == "check-registration";
         let must_refuse = self.book(reg).and_then(|b| {
             if b.frozen.is_some() {
@@ -766,7 +772,8 @@ impl Case {
     /// The Critical rows P6 admits: the verdict's, once there is one, and the drain's stop at a
     /// document refused `-13`.
     pub(super) fn registration_admits_row(&self, event: &str) -> bool {
-        let any = |of: fn(&Book) -> bool| self.books.as_ref().is_some_and(|b| b.regs.iter().any(of));
+        let any =
+            |of: fn(&Book) -> bool| self.books.as_ref().is_some_and(|b| b.regs.iter().any(of));
         match event {
             "REGISTER_DEREGISTERED" => any(|b| b.frozen.is_some()),
             "OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL" => any(|b| b.refused_in_the_drain),

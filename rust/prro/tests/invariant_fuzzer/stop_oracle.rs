@@ -779,7 +779,9 @@ fn consumed(
         Layout::HeldResolve => (script.first().copied().into_iter().collect(), Vec::new()),
         _ if matches!(script, [WireResponse::Aimed { .. }, ..]) => {
             let taken = match script {
-                [WireResponse::Aimed { from_end, .. }, ..] => crate::op::aimed_at(*from_end, cohort),
+                [WireResponse::Aimed { from_end, .. }, ..] => {
+                    crate::op::aimed_at(*from_end, cohort)
+                }
                 _ => 0,
             };
             let mut send_q = vec![WireResponse::Ack; taken];
