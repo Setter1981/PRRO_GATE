@@ -520,6 +520,7 @@ impl S3Model {
         model.session = Some(OfflineSessionState::Open);
         model.session_has_begin = false;
         model.session_has_end = false;
+        model.end_refused = false;
         model.session_from_lnd = None;
         self.session_hex = Some(session_hex);
     }

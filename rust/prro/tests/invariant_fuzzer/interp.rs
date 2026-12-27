@@ -4722,6 +4722,13 @@ fn load_drain_script(dps: &ScriptedDps, script: &DpsScript, backlog: usize) {
         [refusal @ (WireResponse::Reject | WireResponse::NotRegistered), ..] => {
             dps.push_send(wire_to_result(*refusal));
         }
+        [aimed @ WireResponse::Aimed { from_end, .. }, ..] => {
+            for _ in 0..crate::op::aimed_at(*from_end, backlog) {
+                dps.push_send(wire_to_result(WireResponse::Ack));
+                dps.push_last(wire_to_result(WireResponse::Ack));
+            }
+            dps.push_send(wire_to_result(*aimed));
+        }
         _ => load_script(dps, script),
     }
 }
@@ -4810,6 +4817,19 @@ fn wire_to_result(wr: WireResponse) -> Result<CheckAck, DpsError> {
         WireResponse::LostWithPeer(_) => Err(DpsError::Transport(
             "fuzz: the answer was lost (the service is alive)".to_string(),
         )),
+        // bd `PRRO_GATE-ljsc` — as production's decode gives them (`try_decode_check_response`).
+        WireResponse::Aimed { how, .. } => match how {
+            crate::op::Aim::SignerNotRegistered => Err(DpsError::Authorization {
+                code: -14,
+                kind: AuthorizationKind::FiscalNumberNotRegistered,
+                message: "ERROR_NOT_REGISTERED_SIGNER".to_string(),
+            }),
+            crate::op::Aim::SessionRefused => Err(DpsError::Server {
+                code: -5,
+                message: "fuzz: the session's document refused".to_string(),
+            }),
+            crate::op::Aim::Unreadable => wire_to_result(WireResponse::Superseded),
+        },
     }
 }
 

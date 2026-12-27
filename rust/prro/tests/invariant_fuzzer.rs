@@ -77,6 +77,9 @@ mod outage_days;
 mod deregistered;
 #[path = "invariant_fuzzer/registration.rs"]
 mod registration;
+// The END of an offline session (or a document before it) answered with a refusal.
+#[path = "invariant_fuzzer/refused_end.rs"]
+mod refused_end;
 
 use slice3::S3Op;
 
@@ -5888,12 +5891,13 @@ enum TerminalVerdict {
     /// Settled (`{Online, Offline}` or RMR) → run the quiescent scan + mirrors.
     Scan,
     /// Still un-settled with a REAL settle path that a drain should have taken
-    /// (GoingOnline + active session + non-empty cohort + drain-eligible shift)
+    /// (GoingOnline + active session + non-empty cohort + drain-eligible shift;
+    /// or + the session's END refused, an hour ago — bd `PRRO_GATE-ljsc`)
     /// → a genuine liveness failure.
     Liveness,
     /// A forced-mode GoingOnline artifact a real drain cannot progress (no
     /// session — an impossible real GoingOnline; OR empty cohort — nothing to
-    /// drain; OR ineligible shift — force-closed).  Do NOT scan (a deferred
+    /// drain, no refused END; OR ineligible shift — force-closed).  Do NOT scan (a deferred
     /// online-origin SENDING would false-flag) and do NOT liveness-panic
     /// (no real settle path exists) — assert bounded no-resend instead.
     ArtifactNoResend,
@@ -5910,12 +5914,13 @@ fn terminal_verdict(
     has_active_session: bool,
     cohort_nonempty: bool,
     shift_eligible: bool,
+    end_refused: bool,
 ) -> TerminalVerdict {
     if is_settled(mode, shift) {
         return TerminalVerdict::Scan;
     }
     if mode == NodeMode::GoingOnline {
-        if has_active_session && cohort_nonempty && shift_eligible {
+        if has_active_session && ((cohort_nonempty && shift_eligible) || end_refused) {
             TerminalVerdict::Liveness
         } else {
             TerminalVerdict::ArtifactNoResend
@@ -5983,11 +5988,21 @@ async fn settle_phase(ctx: &mut interp::FuzzCtx, pending_crash: bool) -> SettleO
             // session / empty cohort) or send pointlessly then fail at finalize
             // (ineligible / force-closed shift) — so we skip it, leaving those
             // forced-mode artifacts for the no-resend branch below.
+            //
+            // Over a refused END (bd `PRRO_GATE-ljsc`) an hour passes, and the drain makes the
+            // next one by itself.
+            let refused = refused_end::resting(&ctx.pool, ctx.fn_id()).await.is_some();
+            if refused {
+                refused_end::an_hour_passes(ctx).await;
+            }
             if let Some(sid) = ctx.active_offline_session().await {
-                if shift_drain_eligible(shift) && ctx.drain_cohort_len(sid).await > 0 {
+                if refused || (shift_drain_eligible(shift) && ctx.drain_cohort_len(sid).await > 0) {
                     let _ = interp::settle_drain_tick(ctx).await;
                     settle_drain_ran = true;
                 }
+            }
+            if refused && ctx.read_node_mode().await == NodeMode::Online {
+                interp::cover("refused end: made again an hour later".into());
             }
         }
         // Reboot resolves a committed crash transient (a crash inside the wire call →
@@ -6048,6 +6063,7 @@ async fn terminal_local_checks(
             session.is_some(),
             cohort_nonempty,
             shift_drain_eligible(shift),
+            refused_end::resting(&ctx.pool, ctx.fn_id()).await.is_some(),
         )
     };
     match verdict {
@@ -6056,7 +6072,8 @@ async fn terminal_local_checks(
             panic!(
                 "LIVENESS: node did not settle to {{Online, Offline, RMR}} within \
                  {SETTLE_BUDGET} real recovery ops despite a real settle path (active \
-                 session + non-empty drain cohort + drain-eligible shift) — \
+                 session + non-empty drain cohort + drain-eligible shift, or an END refused more \
+                 than an hour ago) — \
                  mode={mode:?} shift={shift:?}"
             );
         }
@@ -6450,6 +6467,7 @@ async fn s3_step_not_held(
         return deregistered::frozen_step(ctx, model, s3, step, st).await;
     }
     let calls_before = registration::before_a_step(ctx, s3);
+    let end_before = refused_end::before_a_step(ctx, s3).await;
     if let S3Op::Core(Op::Crash(Stage::Sign | Stage::OfflineAck)) = step {
         if model
             .time_would_refuse(prro::db::models::enums::DocType::Sell)
@@ -6467,6 +6485,9 @@ async fn s3_step_not_held(
     }
     stop_oracle::watch_end(watch, ctx, stop_oracle::Step::S3(step)).await;
     registration::after_a_step(ctx, s3, calls_before, step).await;
+    if class.is_some() {
+        refused_end::after_a_step(ctx, s3, &end_before, step).await;
+    }
     class
 }
 
@@ -9219,6 +9240,133 @@ fn harness_registration_outage() {
     );
 }
 
+// ── The END of an offline session refused (bd PRRO_GATE-ljsc), or a document before it ──
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.refused_end.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    fn refused_end_cases(case in refused_end::s3_case(), lifted in strategy::lifted()) {
+        let _case = stop_oracle::case("harness_refused_end");
+        _case.input(format!("case = {case:?}, lifted = {lifted:?}"));
+        drive_s3_in_regime(case.0, &case.1, lifted);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.refused_end.multi.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    fn refused_end_multi_cases(
+        ops in refused_end::s3_multi_case(),
+        lifted in strategy::lifted(),
+    ) {
+        let _case = stop_oracle::case("harness_refused_end_multi_fn");
+        _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
+        drive_s3_multi_in_regime(&ops, lifted);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.refused_end.outage.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    fn refused_end_outage_cases(case in refused_end::outage_case()) {
+        let _case = stop_oracle::case("harness_refused_end_outage");
+        _case.input(format!("case = {case:?}"));
+        drive_outage(&case);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.refused_end.reality.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    fn refused_end_reality_cases(
+        case in refused_end::reality_case(),
+        lifted in strategy::lifted(),
+    ) {
+        let _case = stop_oracle::case("harness_refused_end_reality");
+        _case.input(format!("case = {case:?}, lifted = {lifted:?}"));
+        let _ = drive_reality_in_regime(&case, reality_registers(), lifted);
+    }
+}
+
+/// What every lane below must meet: each answer at the END, and the register back by itself.
+const REFUSED_END_REACH: [&str; 4] = [
+    "refused end: SignerNotRegistered",
+    "refused end: SessionRefused",
+    "refused end: an answer that cannot be used",
+    "refused end: made again an hour later",
+];
+
+/// One register, a slice-3 story, one or two deliveries refused at one place of the backlog.
+#[test]
+fn harness_refused_end() {
+    refused_end_cases();
+    registration_reach("harness_refused_end", &REFUSED_END_REACH);
+    registration_reach(
+        "harness_refused_end",
+        &[
+            "refused end: over a shift Opened",
+            "refused end: a drain before the hour makes none",
+            "refused end: a document before it answered SignerNotRegistered",
+            "refused end: a document before it answered SessionRefused",
+            "refused end: a document before it answered Unreadable",
+        ],
+    );
+}
+
+/// The same on one of two registers of a gateway, or on both.
+#[test]
+fn harness_refused_end_multi_fn() {
+    refused_end_multi_cases();
+    registration_reach("harness_refused_end_multi_fn", &REFUSED_END_REACH);
+}
+
+/// The same at the end of an outage of several days: a pending or a detached shift is closed only
+/// with the session.
+#[test]
+fn harness_refused_end_outage() {
+    refused_end_outage_cases();
+    registration_reach("harness_refused_end_outage", &REFUSED_END_REACH);
+    registration_reach(
+        "harness_refused_end_outage",
+        &["refused end: over a shift OpenedLocalPendingDrain"],
+    );
+}
+
+/// The same over the realistic tax server, on three registers.
+#[test]
+fn harness_refused_end_reality() {
+    refused_end_reality_cases();
+    registration_reach("harness_refused_end_reality", &REFUSED_END_REACH);
+}
+
 /// The lanes above reach what they are for — counted over deterministic cases, so a generator
 /// that stops making detached shifts (every oracle over them then passes on nothing) is RED.
 #[test]
@@ -11694,11 +11842,25 @@ fn a4_terminal_verdict_decision_table() {
 
     // Settled → Scan.
     assert_eq!(
-        terminal_verdict(NodeMode::Online, ShiftState::Opened, false, false, true),
+        terminal_verdict(
+            NodeMode::Online,
+            ShiftState::Opened,
+            false,
+            false,
+            true,
+            false
+        ),
         Scan
     );
     assert_eq!(
-        terminal_verdict(NodeMode::Offline, ShiftState::Opened, true, true, true),
+        terminal_verdict(
+            NodeMode::Offline,
+            ShiftState::Opened,
+            true,
+            true,
+            true,
+            false
+        ),
         Scan
     );
     // RMR is SETTLED even at mode GoingOnline (reject-halt durable terminal).
@@ -11708,6 +11870,7 @@ fn a4_terminal_verdict_decision_table() {
             ShiftState::RequiresManualReconciliation,
             true,
             true,
+            false,
             false
         ),
         Scan
@@ -11715,7 +11878,14 @@ fn a4_terminal_verdict_decision_table() {
     // GoingOnline with a REAL settle path (active session + non-empty cohort +
     // drain-eligible shift) that did not settle → LIVENESS (a genuine failure).
     assert_eq!(
-        terminal_verdict(NodeMode::GoingOnline, ShiftState::Opened, true, true, true),
+        terminal_verdict(
+            NodeMode::GoingOnline,
+            ShiftState::Opened,
+            true,
+            true,
+            true,
+            false
+        ),
         Liveness
     );
     // Artifacts → ArtifactNoResend (no liveness false positive):
@@ -11725,21 +11895,49 @@ fn a4_terminal_verdict_decision_table() {
             ShiftState::Opened,
             false,
             false,
-            true
+            true,
+            false
         ),
         ArtifactNoResend,
         "no active session — impossible real GoingOnline"
     );
     assert_eq!(
-        terminal_verdict(NodeMode::GoingOnline, ShiftState::Opened, true, false, true),
+        terminal_verdict(
+            NodeMode::GoingOnline,
+            ShiftState::Opened,
+            true,
+            false,
+            true,
+            false
+        ),
         ArtifactNoResend,
         "empty cohort — nothing to drain"
     );
     assert_eq!(
-        terminal_verdict(NodeMode::GoingOnline, ShiftState::Closed, true, true, false),
+        terminal_verdict(
+            NodeMode::GoingOnline,
+            ShiftState::Closed,
+            true,
+            true,
+            false,
+            false
+        ),
         ArtifactNoResend,
         "ineligible (force-closed) shift — a drain cannot finalize"
     );
+    // bd `PRRO_GATE-ljsc` — everything of the session delivered but its END, which was refused: the
+    // drain owes the next one, whatever the shift (a session may have none).
+    for (shift, eligible) in [
+        (ShiftState::Opened, true),
+        (ShiftState::ClosingLocalPendingDrain, true),
+        (ShiftState::Closed, false),
+    ] {
+        assert_eq!(
+            terminal_verdict(NodeMode::GoingOnline, shift, true, false, eligible, true),
+            Liveness,
+            "a refused END over a shift {shift:?}"
+        );
+    }
 }
 
 /// A3 — the resend predicate (the bounded crash-recovery postcond wired into
@@ -12966,17 +13164,21 @@ async fn reality_step(
             cohort,
             end_signer,
             halt,
+            end_refused,
         } => {
             reg.ctx
                 .set_sign_ctx(reality::signing_ctx(book, reg.real.primary));
             match halt {
                 None => {
-                    let step = S3Op::Core(Op::GoOnline(DpsScript::ack_path()));
+                    let script = end_refused.map_or_else(DpsScript::ack_path, |how| {
+                        DpsScript::aimed(0, how) // the END
+                    });
+                    let step = S3Op::Core(Op::GoOnline(script));
                     let _ = s3_step(&mut reg.ctx, &mut reg.model, &mut reg.s3, &step, st).await;
                     for (_, kind, signer) in cohort {
                         world.take(r, *kind, signer);
                     }
-                    if let Some(signer) = end_signer {
+                    if let Some(signer) = end_signer.as_ref().filter(|_| end_refused.is_none()) {
                         world.take(r, reality::DocKind::End, signer);
                     }
                     Vec::new()
@@ -13010,11 +13212,14 @@ async fn reality_step(
             drain_halt: false,
             label: plan.label(),
         },
-        reality::Plan::Drain { halt, .. } => stop_oracle::Step::Reality {
+        reality::Plan::Drain {
+            halt, end_refused, ..
+        } => stop_oracle::Step::Reality {
             op: None,
             refused: false,
             drain: true,
-            drain_halt: halt.is_some(),
+            // An END refused before it has a number stops nothing.
+            drain_halt: halt.is_some() || *end_refused == Some(op::Aim::Unreadable),
             label: plan.label(),
         },
         _ => stop_oracle::Step::Reality {
@@ -13239,6 +13444,7 @@ fn reality_generator_emits_every_step_and_start() {
                 }
                 reality::ROp::GoOffline { .. } => "go offline",
                 reality::ROp::GoOnline { .. } => "go online",
+                reality::ROp::EndRefused { .. } => "not this generator's",
                 // PRRO_GATE-91b — the time steps.
                 reality::ROp::AdvanceClock(_) => "advance the clock",
                 reality::ROp::AutoZTick { .. } => "automatic Z",

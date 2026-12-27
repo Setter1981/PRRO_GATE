@@ -103,6 +103,31 @@ pub enum WireResponse {
     /// definite refusal, like [`WireResponse::Reject`] on both lanes but for the class the drain's
     /// hold records.  **Appended LAST** (corpus-seed indices preserved).
     NotRegistered,
+    /// bd `PRRO_GATE-ljsc` — a drain's documents are taken up to one, and that one is answered
+    /// `how`. `from_end` counts back from the END of the offline session (0 — the END itself, 1 —
+    /// the last document of the backlog); past the first document it is the first ([`aimed_at`]).
+    /// Only a drain is laid out by it.  **Appended LAST** (corpus-seed indices preserved).
+    Aimed {
+        from_end: u8,
+        how: Aim,
+    },
+}
+
+/// The answer an [`WireResponse::Aimed`] document gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Aim {
+    /// `-14 ERROR_NOT_REGISTERED_SIGNER`, before the document has a number.
+    SignerNotRegistered,
+    /// `-5`, before the document has a number.
+    SessionRefused,
+    /// An answer that cannot be used: [`WireResponse::Superseded`]'s, byte for byte.
+    Unreadable,
+}
+
+/// How many documents of a drain over a `backlog` are taken before the aimed one; `backlog` — the
+/// END is the aimed one.
+pub fn aimed_at(from_end: u8, backlog: usize) -> usize {
+    backlog.saturating_sub(from_end.into())
 }
 
 /// An ORDERED queue of per-call wire responses for a wire-hitting op.  A real
@@ -180,6 +205,11 @@ impl DpsScript {
     /// The send is refused: the register is not registered.
     pub fn not_registered() -> Self {
         Self(vec![WireResponse::NotRegistered])
+    }
+
+    /// A drain whose document `from_end` back from the END is answered `how`.
+    pub fn aimed(from_end: u8, how: Aim) -> Self {
+        Self(vec![WireResponse::Aimed { from_end, how }])
     }
 }
 

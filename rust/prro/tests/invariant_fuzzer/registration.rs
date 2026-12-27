@@ -540,7 +540,8 @@ pub fn outage_case() -> impl Strategy<Value = OutageCase> {
 /// The run's counters; what of `demanded` was not reached.
 pub fn print_reach(lane: &str, demanded: &[&'static str]) -> Vec<&'static str> {
     let met = interp::coverage();
-    for (label, n) in met.iter().filter(|(l, _)| l.starts_with("registration")) {
+    let of_the_lane = |l: &str| l.starts_with("registration") || l.starts_with("refused end");
+    for (label, n) in met.iter().filter(|(l, _)| of_the_lane(l)) {
         eprintln!("TRACE {lane} {n:>5}  {label}");
     }
     let missing = demanded.iter().filter(|label| !met.contains_key(**label));

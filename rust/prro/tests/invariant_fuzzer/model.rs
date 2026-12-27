@@ -212,6 +212,10 @@ pub struct RefModel {
     /// B10 — whether this session has already minted its DocType=10
     /// OFFLINE_SESSION_END (at drain finalize).  Once-only, like the BEGIN.
     pub session_has_end: bool,
+    /// bd `PRRO_GATE-ljsc` — the session's last END was refused before it had a number: the next
+    /// one is a new document, the drain's an hour later. No hour passes for it inside a story, so
+    /// until the settle a drain makes none.
+    pub end_refused: bool,
 
     // ── L0 cash-on-hand (INV-21) — DERIVED, never accumulated ─────────────
     //
@@ -925,6 +929,7 @@ impl RefModel {
             offline_origin_lnds: BTreeSet::new(),
             session_has_begin: false,
             session_has_end: false,
+            end_refused: false,
             opening_cash_kop: 0,
             cash_by_lnd: BTreeMap::new(), // L0: opening = 0 (first shift; carry is L3/L4)
             carry_cash_kop: 0,            // L0: no prior CLOSED shift → carry 0
@@ -971,6 +976,7 @@ impl RefModel {
             offline_origin_lnds: BTreeSet::new(),
             session_has_begin: false,
             session_has_end: false,
+            end_refused: false,
             opening_cash_kop: 0,
             cash_by_lnd: BTreeMap::new(), // L0: no open shift → no cash-on-hand
             carry_cash_kop: 0,            // L0: no prior CLOSED shift → carry 0
@@ -1019,6 +1025,7 @@ impl RefModel {
             offline_origin_lnds: BTreeSet::new(),
             session_has_begin: false,
             session_has_end: false,
+            end_refused: false,
             opening_cash_kop: 0,
             cash_by_lnd: BTreeMap::new(), // L0: opening = 0 (first shift)
             carry_cash_kop: 0,            // L0: no prior CLOSED shift → carry 0
@@ -1065,6 +1072,7 @@ impl RefModel {
             offline_origin_lnds: BTreeSet::new(),
             session_has_begin: false,
             session_has_end: false,
+            end_refused: false,
             opening_cash_kop: 0,
             cash_by_lnd: BTreeMap::new(), // L0: no open shift
             carry_cash_kop: 0,            // L0: no prior CLOSED shift → carry 0
@@ -3334,7 +3342,7 @@ impl RefModel {
         {
             return ExpectedOutcome::NoMutation;
         }
-        if self.session_has_end {
+        if self.session_has_end || self.end_refused {
             return ExpectedOutcome::Fault;
         }
         self.mode = NodeMode::GoingOnline;
@@ -3378,7 +3386,51 @@ impl RefModel {
     ///   - other leading responses (timeout / superseded / bad-hash / not-found)
     ///     → Fault (deferred; the full per-response drain semantics are an agreed
     ///     follow-up — see plan §4 / Task 4 scope note).
+    ///
+    /// bd `PRRO_GATE-ljsc` — over a refused END the next one is not due (`session_end::due`): the
+    /// session stays as it is. A backlog made by hand meanwhile is delivered, which is deferred.
     fn drain_backlog(&mut self, script: &DpsScript) -> ExpectedOutcome {
+        let owed = self.docs.values().any(|state| {
+            matches!(
+                state,
+                DocState::OfflineLocalAck
+                    | DocState::Sent
+                    | DocState::Kvt1
+                    | DocState::Kvt2
+                    | DocState::ErrorRetryable
+            )
+        });
+        match (self.end_refused, owed) {
+            (false, _) => self.drain_to_the_end(script),
+            (true, false) => ExpectedOutcome::NoMutation,
+            (true, true) => ExpectedOutcome::Fault,
+        }
+    }
+
+    /// The END of the session refused before it had a number: a row never issued.
+    fn refuse_the_end(&mut self, backlog: &[i64]) -> ExpectedOutcome {
+        for lnd in backlog {
+            self.docs.insert(*lnd, DocState::Ack);
+        }
+        if let Some(last) = backlog.last() {
+            self.peer_accepts(synth_unsigned_hash(*last));
+        }
+        let end_lnd = self.next_lnd;
+        self.next_lnd += 1;
+        self.mint_doc(end_lnd, DocState::Rejected, self.seed);
+        self.end_refused = true;
+        ExpectedOutcome::Mutated(Mutation {
+            lnd: end_lnd,
+            doc_state: DocState::Rejected,
+            seed_after: self.seed,
+            previous_hash: self.seed,
+            code_consumed: None,
+            shift_state_after: Some(self.shift_state),
+        })
+    }
+
+    /// [`Self::drain_backlog`] of a session whose END was not refused.
+    fn drain_to_the_end(&mut self, script: &DpsScript) -> ExpectedOutcome {
         // The REAL drain re-drives the WHOLE cohort — offline-origin docs in
         // OFFLINE_LOCAL_ACK / SENT / KVT1 / ERROR_RETRYABLE / KVT2 (see
         // `list_drain_candidates_for_fn_ordered_by_lnd`).  The pure model
@@ -3424,13 +3476,26 @@ impl RefModel {
             }
             if !matches!(
                 script.0.as_slice(),
-                [WireResponse::Ack, WireResponse::Ack, ..]
+                [WireResponse::Ack, WireResponse::Ack, ..] | [WireResponse::Aimed { .. }, ..]
             ) {
                 return ExpectedOutcome::Fault; // the END is not accepted at once: deferred
             }
         }
         let previous_hash = self.seed; // unchanged by drain (offline already advanced)
         match script.0.as_slice() {
+            // bd `PRRO_GATE-ljsc` — the END refused before it had a number: every document before
+            // it is taken, the END is a row never issued (D2: its local number consumed, the seed
+            // not advanced), and nothing else is touched — the finalize that would move the shift
+            // comes after the END. A document of the backlog refused, or an END whose answer
+            // cannot be used, is deferred.
+            [WireResponse::Aimed { from_end, how }, ..] => {
+                let the_end = crate::op::aimed_at(*from_end, backlog.len()) == backlog.len();
+                if the_end && *how != crate::op::Aim::Unreadable && !self.session_has_end {
+                    self.refuse_the_end(&backlog)
+                } else {
+                    ExpectedOutcome::Fault
+                }
+            }
             // Pure AckPath ([Ack, Ack]) only — [Ack, NotFound] is NOT an
             // all-ACK drain (it holds at SENT), so it falls through to Fault.
             [WireResponse::Ack, WireResponse::Ack, ..] => {
@@ -3964,6 +4029,9 @@ impl RefModel {
         self.session_has_end = issued_boundaries
             .iter()
             .any(|(dt,)| dt == "OFFLINE_SESSION_END");
+        self.end_refused = crate::refused_end::resting(pool, &self.fn_id)
+            .await
+            .is_some();
 
         // L6 — the drawer ← the real ledger.  A crash-completed offline sell /
         // return / service-io issues a real cash-moving doc the model does NOT

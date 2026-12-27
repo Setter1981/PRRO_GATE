@@ -142,6 +142,10 @@ impl From<WireResponse> for Leaf {
             WireResponse::UnknownStatus(_) => Leaf::Unknown,
             WireResponse::HeldWithPeer(_) => Leaf::Held,
             WireResponse::LostWithPeer(t) => Leaf::Lost(t),
+            WireResponse::Aimed { how, .. } => match how {
+                crate::op::Aim::Unreadable => Leaf::Superseded,
+                _ => Leaf::Reject,
+            },
         }
     }
 }
@@ -636,6 +640,8 @@ pub struct Watch {
     sends: usize,
     lasts: usize,
     docs: i64,
+    /// The documents a drain finds: what an aimed answer is counted over (`op::aimed_at`).
+    cohort: usize,
     /// The document of the hold resting before the step (what an operator's ruling is about).
     held: Option<String>,
     /// The register's documents in manual reconciliation before the step.
@@ -660,6 +666,7 @@ pub async fn watch_begin(ctx: &FuzzCtx) -> Option<Watch> {
         sends: ctx.send_calls(),
         lasts: ctx.last_calls(),
         docs: ctx.observed_doc_count().await,
+        cohort: ctx.full_drain_cohort_count().await,
         held: held_document(ctx).await,
         manual: manual_documents(ctx).await,
     })
@@ -747,8 +754,14 @@ enum Layout {
 }
 
 /// The leaves a step's `sends` / `lasts` wire calls consumed from `script` laid out as `layout`
-/// (a call past the laid queue consumed the stub's `Internal`).
-fn consumed(script: &[WireResponse], layout: Layout, sends: usize, lasts: usize) -> Vec<Leaf> {
+/// (a call past the laid queue consumed the stub's `Internal`); `cohort` — what the drain found.
+fn consumed(
+    script: &[WireResponse],
+    layout: Layout,
+    cohort: usize,
+    sends: usize,
+    lasts: usize,
+) -> Vec<Leaf> {
     let ack_pairs = matches!(script, [WireResponse::Ack, WireResponse::Ack, ..]);
     let (send_q, last_q): (Vec<WireResponse>, Vec<WireResponse>) = match layout {
         Layout::Drain if ack_pairs => (
@@ -764,6 +777,15 @@ fn consumed(script: &[WireResponse], layout: Layout, sends: usize, lasts: usize)
             (vec![WireResponse::Reject], Vec::new())
         }
         Layout::HeldResolve => (script.first().copied().into_iter().collect(), Vec::new()),
+        _ if matches!(script, [WireResponse::Aimed { .. }, ..]) => {
+            let taken = match script {
+                [WireResponse::Aimed { from_end, .. }, ..] => crate::op::aimed_at(*from_end, cohort),
+                _ => 0,
+            };
+            let mut send_q = vec![WireResponse::Ack; taken];
+            send_q.extend(script.first().copied());
+            (send_q, vec![WireResponse::Ack; taken])
+        }
         _ => (
             script.first().copied().into_iter().collect(),
             script.iter().skip(1).copied().collect(),
@@ -839,7 +861,7 @@ pub async fn watch_end(w: Option<Watch>, ctx: &FuzzCtx, step: Step<'_>) {
             let (kind, script, layout) = kind_of_op(op, w.online_before);
             (
                 kind,
-                consumed(&script, layout, sends, lasts),
+                consumed(&script, layout, w.cohort, sends, lasts),
                 format!("{op:?}"),
                 Some(op),
             )
@@ -870,7 +892,7 @@ pub async fn watch_end(w: Option<Watch>, ctx: &FuzzCtx, step: Step<'_>) {
                         let leaves = if *refused {
                             vec![Leaf::Reject]
                         } else {
-                            consumed(&script, layout, sends, lasts)
+                            consumed(&script, layout, w.cohort, sends, lasts)
                         };
                         (kind, leaves)
                     }
@@ -2226,6 +2248,7 @@ mod directed {
             consumed(
                 &[WireResponse::Ack, WireResponse::NotFound],
                 Layout::Drain,
+                2,
                 2,
                 2
             ),
