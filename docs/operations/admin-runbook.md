@@ -21,6 +21,7 @@
 | A request for offline codes got no answer (`OFFLINE_CODES_REQUEST_AMBIGUOUS`; status `CODES_REQUEST_PENDING_CHECK`) | nothing — the service asks the tax service at once and before every next request whether it processed the lost one, and moves the chain accordingly (`OFFLINE_CODES_REQUEST_CLEARED`); a request made before that is settled is refused `CODES_REQUEST_PENDING_CLEAR` with nothing sent (§6e, "A code request whose answer was lost") |
 | The status says `TAX_ANSWER_BEHIND`, the maintenance page «ДПС відповідає із запізненням: документ № … чекає підтвердження з …» | nothing at first — sales go on and the service asks again every minute; a Z report is refused until a waiting receipt is confirmed; longer than an hour — support (§3.6) |
 | The status says `DOCUMENT_NOT_CONFIRMED`, the maintenance page «Документ № … шлюз не зміг підтвердити в ДПС …» | «Перевірити в ДПС ще раз» / `prro admin recheck-document --config <path> --fn <FN> --document <document id>` — the same question put to the tax service once more, nothing is sent; still not confirmed — support (§3.7) |
+| The status says `REGISTRATION_NOT_CONFIRMED`, the maintenance page «ДПС відповіла, що касу не зареєстровано, і це ще не підтверджено» | look the register up in the taxpayer's cabinet; the service asks again by itself every 10 minutes — registered: the block is lifted by itself; the same answer an hour or more later: the register is finished, `DEREGISTERED` (§3.8) |
 | FN seeing repeated Tier 1 warnings (>= 10 holds) | Investigate DPS / cert / network; intervene preventively if pattern persists |
 | `TRANSPORT_TRACE_ORPHAN_CLOSED` audit spike | Investigate host stability (OOM / SIGKILL / power events) |
 | Pre-pilot deployment | Run `prro doctor --config <path>` preflight checks |
@@ -549,6 +550,43 @@ Refused, exit 64, nothing changed (the page shows the reason in the button's pla
 Every press that is not refused leaves an Info row `OPERATOR_DOCUMENT_RECHECK_REQUESTED` against the
 document, before the question is put; `request_reopened` says whether its request had been closed, and
 `request_id` names it then.
+
+### 3.8 Is the register still registered? (`REGISTRATION_NOT_CONFIRMED`, `check-registration`)
+
+The service asks the tax service whether it still holds each register (`infoRro`): at the start, then
+every `[registration] check_every_secs` (default 21600 — 6 h; 600..86400), and at once — within half a
+minute — after ANY call of the register was answered `-13` "not registered". Every answer is a row of
+the audit log:
+
+| Row | The tax service said | What follows |
+|---|---|---|
+| `REGISTRATION_CHECK_REGISTERED` (Info) | the register is registered | a suspicion ends; the block it caused is lifted (`REGISTRATION_CONFIRMED_BLOCK_LIFTED`) |
+| `REGISTRATION_CHECK_NOT_REGISTERED` (Warning) | `-13`, not registered | the first: a **suspicion** — a register that may sell is `BLOCKED` (`REGISTRATION_NOT_CONFIRMED`); one that was stopped or blocked already stays as it is (`REGISTRATION_NOT_CONFIRMED_OVER_STOP`). The same answer an hour or more after the first, with no "registered" between: the register is `DEREGISTERED`, for good |
+| `REGISTRATION_CHECK_SAYS_NOTHING` (Info) | no answer, or any other code (`-14` "not this signer's" included) | nothing |
+
+**While the suspicion stands** the status carries `REGISTRATION_NOT_CONFIRMED` in every node mode, the
+service asks every 10 minutes, and `reset-stop-mode`, `resolve-operator-pending`, `resume-delivery` and
+`retry-delivery` (the same buttons of the page too) are refused `REGISTRATION_NOT_CONFIRMED`, exit 75,
+with nothing changed: repeat after the suspicion has ended.
+
+**What to do**: look the register up in the taxpayer's cabinet. Registered there — wait, the next answer
+lifts the block. To ask now: «Перевірити реєстрацію каси» on the maintenance page, or
+
+```bash
+prro admin check-registration --config <path> --fn <FN>
+```
+
+| Command prints | Exit | Meaning |
+|---|---|---|
+| `REGISTERED … mode_after=…` | 0 | registered; `mode_after` — the mode after the block was lifted, `unchanged` when there was none |
+| `NOT_CONFIRMED … confirm_in_secs=…` | 65 | not registered; another such answer finishes the register no earlier than after this time. Asking more often does not shorten it |
+| `DEREGISTERED … undelivered_documents=…` | 65 | confirmed: the register is finished; register a new one |
+| `NO_ANSWER …` | 75 | nothing was concluded; ask later |
+
+**After the block is lifted** a register that was blocked over a document whose delivery is not settled
+goes to `STOP_MODE`, not back to selling: the service settles the document as usual (§3.5), and only
+then the register works. Any other register returns to `ONLINE` (to `GOING_ONLINE` with an offline
+session still to deliver), its latest document compared with the tax service's first, as at a start.
 
 ---
 

@@ -1,0 +1,1226 @@
+//! Does the tax service still hold this register (`services::registration_check`, bd
+//! `PRRO_GATE-6ax5`): one `-13` blocks, `registered` lifts, a second `-13` an hour later finishes the
+//! register; the loop, a wish filed by any refused call, and a person's button ask the same
+//! question. And the automatic offline entry's number of codes (`PRRO_GATE-66oy`).
+//!
+//! The tax service is the drain tests' stub behind [`Book`], which answers `infoRro` and refuses
+//! chosen calls with a code. Time: [`Asker::after`] moves the loop's clock and the rows of the
+//! readings together.
+
+mod admin_ui_common;
+mod common;
+mod drain_stop_common;
+mod operator_actions_common;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use drain_stop_common::*;
+use prro::config::AppConfig;
+use prro::db::models::enums::{FiscalMode, Protocol};
+use prro::db::models::ids::DriverId;
+use prro::db::repositories::{fiscal_number_config as fn_cfg, operators as ops_repo};
+use prro::operator_actions::{self, ActionReport, ActionRequest, Entry};
+use prro::runtime::bindings::{BindingsRegistry, KeyLoadFailure, OperatorKeyLoader};
+use prro::runtime::coding::Coding;
+use prro::runtime::ingress::handler::{handle_command, IngressBody};
+use prro::runtime::ingress::inline_binding::InlineWritePath;
+use prro::runtime::registration_loop::{pass, Memory};
+use prro::runtime::supervisor::{
+    convergence_tick_for_testing, drain_tick_for_testing, probe_tick_for_testing,
+    HeldProbeLoopForTesting,
+};
+use prro::services::offline_sync::auto_entry::DpsReachability;
+use prro::services::write_path::stage_sign::SigningContext;
+use prro::transports::dps::channel::DpsChannel;
+use prro::transports::dps::dto::{
+    scripted_raw_observation, CheckAck, CheckEnvelope, CheckSignBlob, OfflineCodesResponse,
+    RroInfo, StatusSnapshot,
+};
+use prro::transports::dps::error::{AuthorizationKind, DpsError};
+use prro::transports::dps::raw_reply::RawSendObservation;
+use sqlx::SqlitePool;
+use tokio::sync::watch;
+
+/// The second register of the gateway with several.
+const OTHER: &str = "4000005552";
+/// The schedule by default.
+const EVERY: Duration = Duration::from_secs(21_600);
+const MINUTE: Duration = Duration::from_secs(60);
+
+// ─── the tax service's book of registers ──────────────────────────────────────
+
+#[derive(Clone, Copy)]
+enum Info {
+    Holds,
+    Code(i32),
+    NoLink,
+    /// The answer never comes.
+    Hangs,
+}
+
+struct Book {
+    tax: Arc<TaxService>,
+    /// What `infoRro` answers about each register; not listed — it holds it.
+    info: Mutex<HashMap<String, Info>>,
+    /// The other calls refused, with the code.
+    refused: Mutex<HashMap<&'static str, i32>>,
+    /// The registers `infoRro` was asked about, in order.
+    asked: Mutex<Vec<String>>,
+}
+
+impl Book {
+    fn says(&self, fiscal_number: &str, info: Info) {
+        self.info
+            .lock()
+            .unwrap()
+            .insert(fiscal_number.to_string(), info);
+    }
+    fn refuse(&self, call: &'static str, code: i32) {
+        self.refused.lock().unwrap().insert(call, code);
+    }
+    fn refuse_nothing(&self) {
+        self.refused.lock().unwrap().clear();
+    }
+    fn code_for(&self, call: &str) -> Option<i32> {
+        self.refused.lock().unwrap().get(call).copied()
+    }
+    fn asked_about(&self, fiscal_number: &str) -> usize {
+        let asked = self.asked.lock().unwrap();
+        asked.iter().filter(|f| *f == fiscal_number).count()
+    }
+}
+
+/// A `CheckResponse` with this status, read by production's own decoder.
+fn wire(code: i32) -> (Result<CheckAck, DpsError>, RawSendObservation) {
+    scripted_raw_observation(prro::transports::dps::gen::CheckResponse {
+        id: String::new(),
+        status: code,
+        id_sign: Vec::new(),
+        data_sign: Vec::new(),
+        error_message: "stub".into(),
+    })
+}
+
+fn refusal(code: i32) -> DpsError {
+    match code {
+        -13 | -14 => DpsError::Authorization {
+            code,
+            kind: AuthorizationKind::FiscalNumberNotRegistered,
+            message: "stub".into(),
+        },
+        code => DpsError::Server {
+            code,
+            message: "stub".into(),
+        },
+    }
+}
+
+#[async_trait]
+impl DpsChannel for Book {
+    async fn send_chk(&self, envelope: CheckEnvelope) -> Result<CheckAck, DpsError> {
+        self.send_chk_observed(envelope).await.0
+    }
+    async fn send_chk_observed(
+        &self,
+        envelope: CheckEnvelope,
+    ) -> (Result<CheckAck, DpsError>, RawSendObservation) {
+        match self.code_for("send") {
+            Some(code) => wire(code),
+            None => self.tax.send_chk_observed(envelope).await,
+        }
+    }
+    async fn last_chk(&self, sign: &CheckSignBlob) -> Result<CheckAck, DpsError> {
+        match self.code_for("lastChk") {
+            Some(code) => wire(code).0,
+            None => self.tax.last_chk(sign).await,
+        }
+    }
+    async fn ping(&self, envelope: CheckEnvelope) -> Result<CheckAck, DpsError> {
+        self.tax.ping(envelope).await
+    }
+    async fn status_rro(&self, sign: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
+        match self.code_for("statusRro") {
+            Some(code) => Err(refusal(code)),
+            None => self.tax.status_rro(sign).await,
+        }
+    }
+    async fn info_rro(&self, sign: &CheckSignBlob) -> Result<RroInfo, DpsError> {
+        // The question names its register in its signed content.
+        let content = prro_crypto::cms::signed_data::extract_econtent(&sign.0).expect("a CMS");
+        let fiscal_number = String::from_utf8(content).unwrap();
+        let says = self.info.lock().unwrap().get(&fiscal_number).copied();
+        self.asked.lock().unwrap().push(fiscal_number);
+        match says.unwrap_or(Info::Holds) {
+            Info::Holds => Ok(RroInfo {
+                status_rro: 1,
+                open_shift: true,
+                online: true,
+                last_signer: "stub".into(),
+                name: "stub".into(),
+                name_to: "stub".into(),
+                addr: "stub".into(),
+                single_tax: false,
+                offline_allowed: true,
+                add_num: 0,
+                pn: String::new(),
+                operators: Vec::new(),
+                tins: String::new(),
+                lnum: 1,
+                name_pay: String::new(),
+            }),
+            Info::Code(code) => Err(refusal(code)),
+            Info::NoLink => Err(DpsError::Transport("stub: no link".into())),
+            Info::Hangs => std::future::pending().await,
+        }
+    }
+    async fn ask_offline_codes(
+        &self,
+        envelope: CheckEnvelope,
+    ) -> Result<OfflineCodesResponse, DpsError> {
+        match self.code_for("codes") {
+            Some(code) => Err(wire(code).0.expect_err("a refusal")),
+            None => self.tax.ask_offline_codes(envelope).await,
+        }
+    }
+}
+
+struct Loader;
+#[async_trait]
+impl OperatorKeyLoader for Loader {
+    async fn load(
+        &self,
+        operator_id: &str,
+        _: &Path,
+        _: &[u8],
+    ) -> Result<SigningContext, KeyLoadFailure> {
+        Ok(signing_ctx_for(operator_id))
+    }
+}
+
+// ─── the gateway over it ──────────────────────────────────────────────────────
+
+async fn behind(g: &mut Gateway, book: &Arc<Book>) {
+    let dps: Arc<dyn DpsChannel> = book.clone();
+    let registry = BindingsRegistry::build_from_db(g.app.db_secure(), g.app.db(), dps, &Loader)
+        .await
+        .expect("build_from_db");
+    g.registry = Arc::new(registry);
+    g.wp = Arc::new(InlineWritePath::new(g.app.clone(), g.registry.clone()));
+}
+
+/// A register with its shift opened online.
+async fn register() -> (Gateway, Arc<Book>) {
+    let mut g = gateway(Seam::Closed).await;
+    let book = Arc::new(Book {
+        tax: g.tax.clone(),
+        info: Mutex::default(),
+        refused: Mutex::default(),
+        asked: Mutex::default(),
+    });
+    behind(&mut g, &book).await;
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
+    (g, book)
+}
+
+/// The registration loop: its memory and its clock.
+struct Asker {
+    memory: Memory,
+    now: Instant,
+}
+
+impl Asker {
+    fn new() -> Self {
+        Self {
+            memory: Memory::default(),
+            now: Instant::now(),
+        }
+    }
+
+    /// `secs` pass, on the loop's clock and in the rows of the readings; then one look of the loop
+    /// over every register of the gateway.
+    async fn after(&mut self, g: &Gateway, secs: u64) {
+        readings_age(g.app.db(), secs).await;
+        self.now += Duration::from_secs(secs);
+        let mut fns: Vec<String> = g.registry.fns().map(str::to_string).collect();
+        fns.sort();
+        let (_keep, mut shutdown) = watch::channel(false);
+        pass(
+            &g.app,
+            &g.registry,
+            &fns,
+            EVERY,
+            &mut self.memory,
+            self.now,
+            &mut shutdown,
+        )
+        .await;
+    }
+}
+
+/// Every reading recorded so far was `secs` seconds earlier.
+async fn readings_age(pool: &SqlitePool, secs: u64) {
+    sqlx::query(
+        "UPDATE audit_log SET created_at = datetime(created_at, ?) \
+         WHERE event_type LIKE 'REGISTRATION_CHECK_%'",
+    )
+    .bind(format!("-{secs} seconds"))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// `n` minutes of every supervisor loop that delivers.
+async fn minutes(g: &Gateway, n: usize) {
+    let fns = [FN.to_string()];
+    let mut held = HeldProbeLoopForTesting::default();
+    for _ in 0..n {
+        g.app.advance_drain_backoff_for_testing(FN, MINUTE).await;
+        held.advance(MINUTE);
+        let_the_window_pass(g.app.db()).await;
+        probe_tick_for_testing(&g.app, &g.registry, &fns).await;
+        drain_tick_for_testing(&g.app, &g.registry, &fns).await;
+        held.tick(&g.app, &g.registry, &fns).await;
+        convergence_tick_for_testing(&g.app, &g.registry, &fns).await;
+    }
+}
+
+async fn mode_of(g: &Gateway, fiscal_number: &str) -> String {
+    sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")
+        .bind(fiscal_number)
+        .fetch_one(g.app.db())
+        .await
+        .unwrap()
+}
+
+/// The status's reasons for attention, without the two the fixture always has.
+async fn attention(g: &Gateway) -> Vec<String> {
+    let status = prro::runtime::ingress::server::build_status(g.app.db(), FN, None)
+        .await
+        .unwrap();
+    let fixture = ["NO_SIGNING_KEY", "NO_OFFLINE_CODES", "HEADER_INCOMPLETE"];
+    let reasons = status.attention.into_iter().map(|r| r.to_string());
+    reasons.filter(|r| !fixture.contains(&r.as_str())).collect()
+}
+
+/// The audit rows written after `mark`, oldest first.
+async fn rows_since(g: &Gateway, mark: i64) -> Vec<String> {
+    let rows = audit_since(g.app.db(), mark).await;
+    rows.into_iter().map(|(e, s)| format!("{e}/{s}")).collect()
+}
+
+async fn clean(g: &Gateway) {
+    prro::db::invariant_scan::assert_clean(g.app.db()).await;
+}
+
+async fn answer(g: &Gateway, command: &str, idem: &str) -> (u16, String) {
+    let payload = if command == "SELL" {
+        CASH_SALE
+    } else {
+        NO_GOODS
+    };
+    let answer = drive(g, CASHIER_A, command, idem, payload).await;
+    (answer.status, answer.code)
+}
+
+fn told(status: u16, code: &str) -> (u16, String) {
+    (status, code.to_string())
+}
+
+async fn press(g: &Gateway, action: ActionRequest) -> ActionReport {
+    let command = action.command();
+    let result = runner(g)
+        .run_in_service(action.parse().unwrap(), Entry::AdminPage)
+        .await;
+    let report = operator_actions::report(command, &result);
+    eprintln!(
+        "TRACE {command} EXIT {} {:?} {:?}",
+        report.exit_code, report.stdout, report.stderr
+    );
+    report
+}
+
+fn check_registration() -> ActionRequest {
+    ActionRequest::CheckRegistration {
+        fiscal_number: FN.into(),
+    }
+}
+
+fn words(report: &ActionReport) -> String {
+    format!("{:?}{:?}", report.stdout, report.stderr)
+}
+
+const FIRST: [&str; 2] = [
+    "REGISTRATION_CHECK_NOT_REGISTERED/WARNING",
+    "REGISTRATION_NOT_CONFIRMED/ERROR",
+];
+const AGAIN: [&str; 1] = ["REGISTRATION_CHECK_NOT_REGISTERED/WARNING"];
+
+// ─── the verdict ──────────────────────────────────────────────────────────────
+
+/// One wrong "not registered": the register is blocked, the next answer lifts the block, the tip is
+/// compared with the tax service's before it sells, and it sells.
+#[tokio::test]
+async fn a_glitch_blocks_and_the_next_answer_lets_the_register_sell_again() {
+    let (g, book) = register().await;
+    let pool = g.app.db();
+    let mut asker = Asker::new();
+    asker.after(&g, 0).await;
+    assert_eq!(node_mode(pool).await, "ONLINE", "asked at the start");
+    assert_eq!(book.asked_about(FN), 1);
+    asker.after(&g, 21_599).await;
+    assert_eq!(book.asked_about(FN), 1, "not before the schedule");
+
+    book.says(FN, Info::Code(-13));
+    let mark = audit_mark(pool).await;
+    asker.after(&g, 1).await;
+    assert_eq!(rows_since(&g, mark).await, FIRST);
+    assert_eq!(node_mode(pool).await, "BLOCKED");
+    let shown = ["REGISTRATION_NOT_CONFIRMED", "NODE_BLOCKED"];
+    assert_eq!(attention(&g).await, shown);
+    assert_eq!(answer(&g, "SELL", "a").await, told(503, "NODE_BLOCKED"));
+
+    book.says(FN, Info::Holds);
+    let (mark, looked) = (audit_mark(pool).await, g.tax.last_chks());
+    asker.after(&g, 599).await;
+    assert_eq!(book.asked_about(FN), 2, "every ten minutes while suspected");
+    asker.after(&g, 1).await;
+    let rows = rows_since(&g, mark).await;
+    let lifted = [
+        "REGISTRATION_CHECK_REGISTERED/INFO",
+        "REGISTRATION_CONFIRMED_BLOCK_LIFTED/INFO",
+    ];
+    assert_eq!(rows[..2], lifted, "{rows:?}");
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(g.tax.last_chks(), looked + 1, "the tip guard looked");
+    assert!(attention(&g).await.is_empty());
+    issue_online(&g, CASHIER_A, "SELL", "b", CASH_SALE).await;
+    asker.after(&g, 600).await;
+    assert_eq!(book.asked_about(FN), 3, "the schedule again");
+    clean(&g).await;
+}
+
+/// The gap is an hour between the first answer and another one, counted on the ledger's rows:
+/// 59 minutes do not finish the register, 61 do. Nobody shortens it, a person included.
+#[tokio::test]
+async fn fifty_nine_minutes_do_not_finish_the_register_and_sixty_one_do() {
+    let (g, book) = register().await;
+    let pool = g.app.db();
+    book.says(FN, Info::Code(-13));
+    let mark = audit_mark(pool).await;
+    for _ in 0..5 {
+        let report = press(&g, check_registration()).await;
+        assert_eq!(report.exit_code, 65);
+        assert!(words(&report).contains("ADMIN_CHECK_REGISTRATION NOT_CONFIRMED"));
+    }
+    let blocks = rows_since(&g, mark).await;
+    let blocks = blocks.iter().filter(|r| **r == FIRST[1]).count();
+    assert_eq!(blocks, 1, "blocked once");
+    readings_age(pool, 59 * 60).await;
+    let report = press(&g, check_registration()).await;
+    assert!(words(&report).contains("NOT_CONFIRMED"), "{report:?}");
+    assert_eq!(node_mode(pool).await, "BLOCKED", "59 minutes");
+    readings_age(pool, 2 * 60).await;
+    let report = press(&g, check_registration()).await;
+    assert_eq!(report.exit_code, 65);
+    assert!(words(&report).contains("ADMIN_CHECK_REGISTRATION DEREGISTERED"));
+    assert_eq!(node_mode(pool).await, "DEREGISTERED", "61 minutes");
+    let rows = audit_rows(pool, "REGISTER_DEREGISTERED").await;
+    assert_eq!(rows.len(), 1);
+    let grounds = rows[0].1["readings"].as_array().unwrap();
+    assert_eq!(grounds.len(), 7, "every standing answer: {rows:?}");
+    assert!(grounds.iter().all(|r| r["code"] == -13));
+
+    // Finished: the action is refused, the tax service is not asked, the status says the end only.
+    let asked = book.asked_about(FN);
+    let report = press(&g, check_registration()).await;
+    assert_eq!(report.exit_code, 65);
+    assert!(words(&report).contains("REGISTER_DEREGISTERED"));
+    assert_eq!(book.asked_about(FN), asked);
+    assert_eq!(attention(&g).await, ["REGISTER_DEREGISTERED"]);
+    clean(&g).await;
+}
+
+/// The loop by itself: "not registered" every ten minutes for an hour.
+#[tokio::test]
+async fn the_loop_finishes_a_register_after_an_hour_of_the_same_answer() {
+    let (g, book) = register().await;
+    book.says(FN, Info::Code(-13));
+    let mut asker = Asker::new();
+    asker.after(&g, 0).await;
+    for tenth in 1..=5 {
+        asker.after(&g, 600).await;
+        assert_eq!(node_mode(g.app.db()).await, "BLOCKED", "{tenth}0 minutes");
+    }
+    asker.after(&g, 600).await;
+    assert_eq!(node_mode(g.app.db()).await, "DEREGISTERED");
+    assert_eq!(book.asked_about(FN), 7);
+    clean(&g).await;
+}
+
+/// No answer, another code, `-14` included: nothing is concluded — neither a suspicion begun nor one
+/// ended nor one confirmed. "Registered" between two "not registered" starts the hour anew.
+#[tokio::test]
+async fn an_answer_that_says_nothing_changes_nothing() {
+    let nothing = [
+        Info::NoLink,
+        Info::Code(-14),
+        Info::Code(-3),
+        Info::Code(-12),
+    ];
+    let (g, book) = register().await;
+    let pool = g.app.db();
+    let mut asker = Asker::new();
+    let mark = audit_mark(pool).await;
+    for info in nothing {
+        book.says(FN, info);
+        asker.after(&g, 21_600).await;
+        assert_eq!(node_mode(pool).await, "ONLINE", "no suspicion begun");
+    }
+    let silent = "REGISTRATION_CHECK_SAYS_NOTHING/INFO";
+    assert_eq!(rows_since(&g, mark).await, [silent; 4]);
+    assert!(attention(&g).await.is_empty());
+
+    book.says(FN, Info::Code(-13));
+    asker.after(&g, 21_600).await;
+    assert_eq!(node_mode(pool).await, "BLOCKED");
+    for info in nothing {
+        book.says(FN, info);
+        asker.after(&g, 1_200).await;
+        assert_eq!(node_mode(pool).await, "BLOCKED", "80 minutes of nothing");
+    }
+    let report = press(&g, check_registration()).await;
+    assert_eq!(report.exit_code, 75, "{report:?}");
+    assert!(words(&report).contains("NO_ANSWER"));
+
+    // The hour starts anew after "registered".
+    book.says(FN, Info::Holds);
+    asker.after(&g, 600).await;
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    book.says(FN, Info::Code(-13));
+    asker.after(&g, 21_600).await;
+    assert_eq!(node_mode(pool).await, "BLOCKED", "a first answer again");
+    // Nothing between the two does not take the first one back.
+    book.says(FN, Info::NoLink);
+    asker.after(&g, 1_800).await;
+    book.says(FN, Info::Code(-13));
+    asker.after(&g, 1_860).await;
+    assert_eq!(node_mode(pool).await, "DEREGISTERED", "61 minutes");
+    clean(&g).await;
+}
+
+/// The first answer is on the ledger: a restart between the two loses nothing, and the start asks.
+#[tokio::test]
+async fn a_restart_between_the_two_answers_forgets_nothing() {
+    let (g, book) = register().await;
+    book.says(FN, Info::Code(-13));
+    Asker::new().after(&g, 0).await;
+    let mut g = g.restart().await;
+    behind(&mut g, &book).await;
+    assert_eq!(node_mode(g.app.db()).await, "BLOCKED", "blocked over it");
+    assert_eq!(attention(&g).await[0], "REGISTRATION_NOT_CONFIRMED");
+    let mut asker = Asker::new();
+    asker.after(&g, 3_660).await;
+    assert_eq!(book.asked_about(FN), 2, "the start asks at once");
+    assert_eq!(node_mode(g.app.db()).await, "DEREGISTERED");
+    clean(&g).await;
+}
+
+// ─── several registers ────────────────────────────────────────────────────────
+
+/// A second register on the same gateway, online, its shift closed.
+async fn add_another(g: &Gateway) {
+    fn_cfg::insert(
+        g.app.db(),
+        &fn_cfg::NewFnConfig {
+            fiscal_number: OTHER.into(),
+            tax_number: "12345678".into(),
+            vat_payer_inn: None,
+            fiscal_mode: FiscalMode::Test,
+            org_name: None,
+            point_name: None,
+            org_address: None,
+            tsp_enabled: false,
+            offline_enabled: true,
+            national_check_enabled: false,
+            min_offline_codes: 0,
+            max_offline_codes: 0,
+        },
+    )
+    .await
+    .unwrap();
+    ops_repo::insert(
+        g.app.db_secure(),
+        &ops_repo::NewOperator {
+            operator_id: "cashier-other".into(),
+            fiscal_number: OTHER.into(),
+            name: "Cashier".into(),
+            key_path: "/tmp/k-other.dat".into(),
+            key_pass_enc: Coding::encode(b"secret1").unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    prro::runtime::bootstrap::bootstrap_fn_defaults(g.app.db_secure(), OTHER)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO node_state (fiscal_number, mode, shift_state, current_shift_id, next_lnd, \
+         backend_profile_id, transport_profile_id) VALUES (?, 'ONLINE', 'CLOSED', NULL, 1, 'b', 't')",
+    )
+    .bind(OTHER)
+    .execute(g.app.db())
+    .await
+    .unwrap();
+}
+
+async fn open_the_other(g: &Gateway) -> (u16, String) {
+    let body = format!(
+        r#"{{"schema_version":"1.0","fiscal_number":"{OTHER}","command_type":"SHIFT_OPEN","idempotency_key":"o","cashier_id":"cashier-other","department":null,"return_check_number":null,"payload":{NO_GOODS}}}"#
+    );
+    let answer = handle_command(
+        &serde_json::from_str(&body).unwrap(),
+        OTHER,
+        DriverId::new("drv-test").unwrap(),
+        Protocol::Rest,
+        g.app.db(),
+        g.app.db_secure(),
+        &*g.wp,
+    )
+    .await;
+    match answer.body {
+        IngressBody::Success(done) => (answer.http_status, done.document_state),
+        IngressBody::Error(refused) => (answer.http_status, refused.error_code),
+        IngressBody::XReport(_) => unreachable!("no X report"),
+    }
+}
+
+/// One of the gateway's registers is finished; the other works and is asked about as before, the
+/// finished one never again.
+#[tokio::test]
+async fn one_finished_register_leaves_the_others_working_and_checked() {
+    let (mut g, book) = register().await;
+    add_another(&g).await;
+    behind(&mut g, &book).await;
+    book.says(FN, Info::Code(-13));
+    let mut asker = Asker::new();
+    asker.after(&g, 0).await;
+    let modes = (mode_of(&g, FN).await, mode_of(&g, OTHER).await);
+    assert_eq!(modes, ("BLOCKED".into(), "ONLINE".into()));
+    asker.after(&g, 3_660).await;
+    let modes = (mode_of(&g, FN).await, mode_of(&g, OTHER).await);
+    assert_eq!(modes, ("DEREGISTERED".into(), "ONLINE".into()));
+    assert_eq!((book.asked_about(FN), book.asked_about(OTHER)), (2, 1));
+    assert_eq!(open_the_other(&g).await, told(200, "ACK"));
+
+    g.app.registration_wishes().ask_out_of_turn(FN);
+    asker.after(&g, 21_600).await;
+    asker.after(&g, 21_600).await;
+    assert_eq!(
+        (book.asked_about(FN), book.asked_about(OTHER)),
+        (2, 3),
+        "the finished one never, the other on schedule"
+    );
+    assert_eq!(mode_of(&g, OTHER).await, "ONLINE");
+    clean(&g).await;
+}
+
+/// A shutdown ends a pass whose question hangs, with nothing written; a raised one asks nothing.
+#[tokio::test]
+async fn a_shutdown_ends_the_question_and_writes_nothing() {
+    let (g, book) = register().await;
+    book.says(FN, Info::Hangs);
+    let (stop, mut shutdown) = watch::channel(false);
+    let mark = audit_mark(g.app.db()).await;
+    let fns = [FN.to_string()];
+    let mut memory = Memory::default();
+    let raise = async {
+        while book.asked_about(FN) == 0 {
+            tokio::task::yield_now().await;
+        }
+        stop.send(true).unwrap();
+    };
+    let now = Instant::now();
+    let looking = pass(
+        &g.app,
+        &g.registry,
+        &fns,
+        EVERY,
+        &mut memory,
+        now,
+        &mut shutdown,
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(looking, raise);
+    })
+    .await
+    .expect("the pass ends with the shutdown");
+    let mut memory = Memory::default();
+    pass(
+        &g.app,
+        &g.registry,
+        &fns,
+        EVERY,
+        &mut memory,
+        now,
+        &mut shutdown,
+    )
+    .await;
+    assert_eq!(book.asked_about(FN), 1, "nothing asked after it");
+    assert!(rows_since(&g, mark).await.is_empty());
+}
+
+// ─── a suspicion over a stop; the refusals; the lift ──────────────────────────
+
+fn ruling(reservation_id: &str, resolution: &str) -> ActionRequest {
+    ActionRequest::ResolveOperatorPending {
+        fiscal_number: FN.into(),
+        reservation_id: reservation_id.into(),
+        resolution: resolution.into(),
+        accepted_fiscal_number: (resolution == "accepted").then(|| "12345".to_string()),
+        mac_seed: None,
+    }
+}
+
+/// The four actions that rule on a document or let a stopped register go on.
+fn actions_that_wait(reservation_id: &str) -> Vec<ActionRequest> {
+    let mut actions: Vec<ActionRequest> = [
+        "accepted",
+        "not-accepted",
+        "not-accepted-offline",
+        "not-accepted-offline-deliver-rest",
+    ]
+    .iter()
+    .map(|resolution| ruling(reservation_id, resolution))
+    .collect();
+    actions.push(ActionRequest::ResetStopMode {
+        fiscal_number: FN.into(),
+        reason: "test".into(),
+    });
+    actions.push(ActionRequest::ResumeDelivery {
+        fiscal_number: FN.into(),
+    });
+    actions.push(ActionRequest::RetryDelivery {
+        fiscal_number: FN.into(),
+    });
+    actions
+}
+
+async fn they_wait(g: &Gateway, reservation_id: &str) {
+    let before = ledger(g.app.db()).await;
+    let wire = (g.tax.sends(), g.tax.last_chks());
+    for action in actions_that_wait(reservation_id) {
+        let command = action.command();
+        let report = press(g, action).await;
+        assert_eq!(report.exit_code, 75, "{command}");
+        assert!(
+            words(&report).contains("REGISTRATION_NOT_CONFIRMED"),
+            "{command}: {report:?}"
+        );
+    }
+    assert_eq!(ledger(g.app.db()).await, before, "nothing is changed");
+    assert_eq!((g.tax.sends(), g.tax.last_chks()), wire, "nothing is asked");
+}
+
+/// A register stopped over a lost answer: the suspicion writes its row once, moves nothing, and holds
+/// every ruling; "registered" ends it, the stop stays, and the held document is settled as ever.
+#[tokio::test]
+async fn a_suspicion_over_a_stop_moves_nothing_and_holds_the_rulings() {
+    let (g, book) = register().await;
+    let pool = g.app.db();
+    g.tax.lose_answer_in(0);
+    g.tax.last_chk_down(true);
+    let sale = answer(&g, "SELL", "sale").await;
+    assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture: {sale:?}");
+    let reservation: String = sqlx::query_scalar(
+        "SELECT lower(hex(reservation_id)) FROM delivery_reservation WHERE fiscal_number = ? \
+         AND apply_state != 'APPLIED'",
+    )
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+
+    book.says(FN, Info::Code(-13));
+    let mark = audit_mark(pool).await;
+    let mut asker = Asker::new();
+    asker.after(&g, 0).await;
+    asker.after(&g, 600).await;
+    assert_eq!(
+        rows_since(&g, mark).await,
+        [
+            AGAIN[0],
+            "REGISTRATION_NOT_CONFIRMED_OVER_STOP/ERROR",
+            AGAIN[0]
+        ]
+    );
+    assert_eq!(node_mode(pool).await, "STOP_MODE");
+    let shown = attention(&g).await;
+    assert_eq!(shown[0], "REGISTRATION_NOT_CONFIRMED", "{shown:?}");
+    assert!(shown.len() > 1, "beside the stop's own reason: {shown:?}");
+    they_wait(&g, &reservation).await;
+
+    book.says(FN, Info::Holds);
+    let mark = audit_mark(pool).await;
+    asker.after(&g, 600).await;
+    assert_eq!(
+        rows_since(&g, mark).await,
+        ["REGISTRATION_CHECK_REGISTERED/INFO"],
+        "there was no block to lift"
+    );
+    assert_eq!(node_mode(pool).await, "STOP_MODE");
+    let shown = attention(&g).await;
+    assert!(
+        !shown.contains(&"REGISTRATION_NOT_CONFIRMED".into()),
+        "{shown:?}"
+    );
+    g.tax.last_chk_down(false);
+    minutes(&g, 1).await;
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(doc_state(pool, "sale").await, "ACK");
+    clean(&g).await;
+}
+
+/// The verdict rules from a stop as well.
+#[tokio::test]
+async fn a_stopped_register_is_finished_by_the_second_answer() {
+    let (g, book) = register().await;
+    g.tax.lose_answer_in(0);
+    g.tax.last_chk_down(true);
+    answer(&g, "SELL", "sale").await;
+    assert_eq!(node_mode(g.app.db()).await, "STOP_MODE", "fixture");
+    book.says(FN, Info::Code(-13));
+    let mut asker = Asker::new();
+    asker.after(&g, 0).await;
+    asker.after(&g, 3_660).await;
+    assert_eq!(node_mode(g.app.db()).await, "DEREGISTERED");
+    clean(&g).await;
+}
+
+/// The register sells offline over a document whose delivery is not settled (an interrupted drain);
+/// a suspicion, then "registered": it goes to the stop that document belongs to, never back to
+/// selling, and the service settles it from there.
+#[tokio::test]
+async fn a_block_lifted_over_an_unsettled_delivery_goes_to_the_stop() {
+    let (g, book) = register().await;
+    let pool = g.app.db();
+    go_offline(&g, 20).await;
+    issue(&g, CASHIER_A, "SELL", "off-1", CASH_SALE).await;
+    issue(&g, CASHIER_A, "SELL", "off-2", CASH_SALE).await;
+    link_back(&g).await;
+    // The BEGIN is taken and confirmed; the first sale is taken, its answer lost, the link gone.
+    g.tax.lose_answer_in(1);
+    g.tax.last_chk_down_after(Some(1));
+    drain_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
+    minutes(&g, 1).await;
+    assert_eq!(node_mode(pool).await, "OFFLINE", "fixture: interrupted");
+    issue(&g, CASHIER_A, "SELL", "off-3", CASH_SALE).await;
+    assert_eq!(doc_state(pool, "off-1").await, "SENDING", "fixture: held");
+
+    book.says(FN, Info::Code(-13));
+    let mut asker = Asker::new();
+    asker.after(&g, 0).await;
+    assert_eq!(node_mode(pool).await, "BLOCKED");
+    assert_eq!(answer(&g, "SELL", "off-4").await, told(503, "NODE_BLOCKED"));
+    they_wait(&g, &pending_reservation_hex(pool).await).await;
+
+    book.says(FN, Info::Holds);
+    asker.after(&g, 600).await;
+    assert_eq!(node_mode(pool).await, "STOP_MODE", "not back to selling");
+    let lifted = audit_rows(pool, "REGISTRATION_CONFIRMED_BLOCK_LIFTED").await;
+    assert_eq!(lifted.len(), 1);
+    assert_eq!(lifted[0].1["mode_after"], "STOP_MODE");
+
+    g.tax.last_chk_down_after(None);
+    minutes(&g, 3).await;
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    for idem in ["off-1", "off-2", "off-3"] {
+        assert_eq!(doc_state(pool, idem).await, "ACK", "{idem}");
+    }
+    assert_eq!(session_states(pool).await, ["CLOSED"]);
+    g.tax.assert_nothing_registered_twice();
+    clean(&g).await;
+}
+
+/// The block is lifted, and the tax service's latest check is not ours: the tip guard, which a start
+/// passes by for a blocked register, blocks it at once under its own cause.
+#[tokio::test]
+async fn the_tip_guard_runs_at_the_lift() {
+    let (g, book) = register().await;
+    book.says(FN, Info::Code(-13));
+    Asker::new().after(&g, 0).await;
+    g.tax.show_a_foreign_check();
+    let mut g = g.restart().await;
+    behind(&mut g, &book).await;
+    let pool = g.app.db();
+    assert!(
+        audit_rows(pool, "TIP_GUARD_STALE_LEDGER").await.is_empty(),
+        "the start passes a blocked register by"
+    );
+    book.says(FN, Info::Holds);
+    let report = press(&g, check_registration()).await;
+    assert_eq!(report.exit_code, 0);
+    assert!(
+        words(&report).contains("mode_after=BLOCKED"),
+        "the mode as it is: {report:?}"
+    );
+    assert_eq!(node_mode(pool).await, "BLOCKED");
+    assert_eq!(audit_rows(pool, "TIP_GUARD_STALE_LEDGER").await.len(), 1);
+    // The next "registered" has no block of its own to lift.
+    let report = press(&g, check_registration()).await;
+    assert!(
+        words(&report).contains("mode_after=unchanged"),
+        "{report:?}"
+    );
+    assert_eq!(node_mode(pool).await, "BLOCKED", "the guard's block stays");
+}
+
+// ─── the wish: any call answered -13 ──────────────────────────────────────────
+
+/// The return probe meets `-13`: it fails as ever and the register sells offline until the loop's
+/// next look, which asks and blocks. `-14` changes nothing.
+#[tokio::test]
+async fn the_return_probe_refused_13_brings_the_question_forward() {
+    for (code, asked, mode) in [(-13, 2, "BLOCKED"), (-14, 1, "OFFLINE")] {
+        let (g, book) = register().await;
+        let pool = g.app.db();
+        let mut asker = Asker::new();
+        asker.after(&g, 0).await;
+        go_offline(&g, 20).await;
+        issue(&g, CASHIER_A, "SELL", "off-1", CASH_SALE).await;
+        book.refuse("statusRro", code);
+        book.says(FN, Info::Code(code));
+        probe_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
+        assert_eq!(node_mode(pool).await, "OFFLINE");
+        issue(&g, CASHIER_A, "SELL", "off-2", CASH_SALE).await;
+        asker.after(&g, 30).await;
+        assert_eq!(book.asked_about(FN), asked, "{code}: asked in half a minute");
+        assert_eq!(node_mode(pool).await, mode, "{code}");
+        if code == -13 {
+            let reading = audit_rows(pool, "REGISTRATION_CHECK_NOT_REGISTERED").await;
+            assert_eq!(reading[0].1["asked_by"], "out_of_turn");
+            assert!(!g.app.registration_wishes().is_filed(FN), "used up");
+            assert_eq!(
+                answer(&g, "SELL", "off-3").await,
+                told(503, "NODE_BLOCKED")
+            );
+            book.refuse_nothing();
+            book.says(FN, Info::Holds);
+            asker.after(&g, 600).await;
+            assert_eq!(node_mode(pool).await, "GOING_ONLINE", "a session to give");
+            minutes(&g, 1).await;
+            assert_eq!(node_mode(pool).await, "ONLINE");
+        }
+        clean(&g).await;
+    }
+}
+
+/// `-13` at the send of an online sale files the wish; `-14` does not.
+#[tokio::test]
+async fn an_online_send_refused_13_files_the_wish_and_14_does_not() {
+    for (code, filed) in [(-13, true), (-14, false)] {
+        let (g, book) = register().await;
+        book.refuse("send", code);
+        answer(&g, "SELL", "sale").await;
+        assert_eq!(g.app.registration_wishes().is_filed(FN), filed, "{code}");
+    }
+}
+
+/// The same at the drain.
+#[tokio::test]
+async fn a_drains_send_refused_13_files_the_wish_and_14_does_not() {
+    for (code, filed) in [(-13, true), (-14, false)] {
+        let (g, book) = register().await;
+        go_offline(&g, 10).await;
+        issue(&g, CASHIER_A, "SELL", "off-1", CASH_SALE).await;
+        link_back(&g).await;
+        book.refuse("send", code);
+        drain_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
+        assert_eq!(g.app.registration_wishes().is_filed(FN), filed, "{code}");
+    }
+}
+
+/// Every other loop and action that asks the tax service for a register at work: a `-13` files the
+/// wish, the answer it gets is the same as without the watch.
+#[tokio::test]
+async fn every_watched_entry_files_the_wish() {
+    let fns = [FN.to_string()];
+    // The convergence of a document that waits `SENT`.
+    let (g, book) = register().await;
+    let wishes = g.app.registration_wishes();
+    g.tax.last_chk_down(true);
+    answer(&g, "SELL", "sale").await;
+    assert_eq!(doc_state(g.app.db(), "sale").await, "SENT", "fixture");
+    book.refuse("lastChk", -13);
+    assert!(!wishes.is_filed(FN));
+    convergence_tick_for_testing(&g.app, &g.registry, &fns).await;
+    assert!(wishes.take(FN), "the convergence");
+
+    // A code request; the refresh of the cashiers' roles.
+    book.refuse("codes", -13);
+    let request = ActionRequest::RequestOfflineCodes {
+        fiscal_number: FN.into(),
+        size: Some(10),
+        di: 1,
+    };
+    assert_eq!(press(&g, request).await.exit_code, 75);
+    assert!(wishes.take(FN), "the code request");
+    book.says(FN, Info::Code(-13));
+    let (_keep, stop) = watch::channel(false);
+    prro::runtime::cashier_roles_refresh::refresh_all(&g.app, &g.registry, &fns, &stop).await;
+    assert!(wishes.take(FN), "the roles");
+
+    // The held resolver.
+    let (g, book) = register().await;
+    let wishes = g.app.registration_wishes();
+    g.tax.lose_answer_in(0);
+    g.tax.last_chk_down(true);
+    answer(&g, "SELL", "sale").await;
+    assert_eq!(node_mode(g.app.db()).await, "STOP_MODE", "fixture");
+    book.refuse("lastChk", -13);
+    let mut held = HeldProbeLoopForTesting::default();
+    held.advance(MINUTE);
+    held.tick(&g.app, &g.registry, &fns).await;
+    assert!(wishes.take(FN), "the held resolver");
+
+    // The operator's retry.
+    let_the_window_pass(g.app.db()).await;
+    let fiscal_number = FN.to_string();
+    let report = press(&g, ActionRequest::RetryDelivery { fiscal_number }).await;
+    assert_ne!(report.exit_code, 0);
+    assert!(wishes.take(FN), "the retry");
+}
+
+fn sources() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
+}
+
+fn source(path: &str) -> String {
+    std::fs::read_to_string(sources().join(path))
+        .unwrap()
+        .replace("\r\n", "\n")
+}
+
+/// The names of the methods between the line `from` and the next line `}`.
+fn methods(text: &str, from: &str) -> BTreeMap<String, String> {
+    let body = &text[text.find(from).expect(from)..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    body.split("\n    async fn ")
+        .skip(1)
+        .map(|method| {
+            let name = method.split(['(', '<']).next().unwrap();
+            (name.to_string(), method.to_string())
+        })
+        .collect()
+}
+
+/// The watch wraps EVERY call of the channel: a method added to the trait and not to the watch is red
+/// here (a trait method with a default body compiles without it).
+#[test]
+fn every_call_of_the_channel_is_watched() {
+    let channel = methods(
+        &source("transports/dps/channel.rs"),
+        "pub trait DpsChannel",
+    );
+    let watch = methods(
+        &source("services/registration_watch.rs"),
+        "impl DpsChannel for RegistrationWatch",
+    );
+    let names = |m: &BTreeMap<String, String>| m.keys().cloned().collect::<BTreeSet<_>>();
+    assert!(channel.len() >= 8, "{:?}", names(&channel));
+    assert_eq!(names(&watch), names(&channel));
+    for (name, body) in &watch {
+        assert!(body.contains("self.seen("), "{name}");
+        let calls = body.matches(&format!("self.inner.{name}(")).count();
+        assert_eq!(calls, 1, "{name} goes to the channel once");
+        assert_eq!(body.matches("self.inner.").count(), 1, "{name}");
+    }
+}
+
+fn count_in_sources(needle: &str) -> BTreeMap<String, usize> {
+    let mut found = BTreeMap::new();
+    let mut folders = vec![sources()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let count = std::fs::read_to_string(&path)
+                    .unwrap()
+                    .matches(needle)
+                    .count();
+                if count > 0 {
+                    let name = path.strip_prefix(sources()).unwrap();
+                    found.insert(name.display().to_string().replace('\\', "/"), count);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The watch is built in ONE place and put on at every entry that talks to the tax service for a
+/// register at work.
+#[test]
+fn the_watch_is_put_on_at_every_entry() {
+    assert_eq!(
+        count_in_sources("RegistrationWatch::new("),
+        BTreeMap::from([("app.rs".to_string(), 1)])
+    );
+    let entries = [
+        // The drain, the convergence, the held resolver, the automatic Z.
+        ("app.rs", 4),
+        // The retry of a held document.
+        ("operator_actions.rs", 1),
+        ("runtime/cashier_roles_refresh.rs", 1),
+        // A document of the cash program.
+        ("runtime/ingress/inline_binding.rs", 1),
+        ("services/offline_sync/offline_code_replenish.rs", 1),
+        // The return probe.
+        ("services/offline_sync/offline_hold.rs", 1),
+    ];
+    let entries = entries.map(|(file, count)| (file.to_string(), count));
+    assert_eq!(
+        count_in_sources(".watch_registration("),
+        BTreeMap::from(entries)
+    );
+}
+
+// ─── the page, the config ─────────────────────────────────────────────────────
+
+/// The button asks and says what came of it; the page names the suspicion; a finished register has no
+/// button.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_page_asks_and_says_what_the_tax_service_answered() {
+    use admin_ui_common::{get, post, send};
+    let (g, book) = register().await;
+    let router = admin_router(&g, runner(&g));
+    let (cookie, csrf) = operator_actions_common::sign_in(&router).await;
+    let path = format!("/kasa/{FN}/obsluhovuvannia");
+    let action = format!("{path}/check-registration");
+    let suspected = "касу не зареєстровано, і це ще не підтверджено";
+    let ask = || async {
+        let form = [("csrf", csrf.as_str()), ("confirm", "1")];
+        let done = send(&router, post(&action, Some(&cookie), &form)).await;
+        assert_eq!(done.status.as_u16(), 200, "{}", done.body);
+        done.body
+    };
+
+    let page = send(&router, get(&path, Some(&cookie))).await.body;
+    assert!(page.contains("/check-registration\""), "{page}");
+    assert!(!page.contains(suspected), "{page}");
+    let form = [("csrf", csrf.as_str())];
+    let confirm = send(&router, post(&action, Some(&cookie), &form)).await;
+    assert!(
+        confirm
+            .body
+            .contains("Частіші запити цю годину не скорочують"),
+        "{}",
+        confirm.body
+    );
+    assert_eq!(book.asked_about(FN), 0, "the confirmation asks nothing");
+
+    let page = ask().await;
+    assert!(
+        page.contains("ДПС підтвердила: касу зареєстровано."),
+        "{page}"
+    );
+    book.says(FN, Info::Code(-13));
+    let page = ask().await;
+    assert!(
+        page.contains("остаточний висновок можливий не раніше ніж через 60 хв"),
+        "{page}"
+    );
+    assert_eq!(node_mode(g.app.db()).await, "BLOCKED");
+    let page = send(&router, get(&path, Some(&cookie))).await.body;
+    assert!(page.contains(suspected), "{page}");
+    readings_age(g.app.db(), 3_660).await;
+    let page = ask().await;
+    assert!(page.contains("касу знято з обліку, і це остаточно"), "{page}");
+    let page = send(&router, get(&path, Some(&cookie))).await.body;
+    assert!(!page.contains("/check-registration\""), "{page}");
+}
+
+#[test]
+fn the_schedule_is_six_hours_by_default_and_stays_in_bounds() {
+    let every = |toml: &str| {
+        let text = format!(
+            "app_name = \"prro\"\nversion = \"0.1.0\"\n[database]\ndb_path = \"x\"\n\
+             secure_db_path = \"y\"\n{toml}"
+        );
+        AppConfig::from_toml(&text)
+            .unwrap()
+            .registration
+            .clamped_check_every_secs()
+    };
+    assert_eq!(every(""), (21_600, false));
+    assert_eq!(every("[registration]\n"), (21_600, false));
+    let set = |secs: u64| every(&format!("[registration]\ncheck_every_secs = {secs}\n"));
+    assert_eq!(set(600), (600, false));
+    assert_eq!(set(599), (600, true));
+    assert_eq!(set(86_400), (86_400, false));
+    assert_eq!(set(86_401), (86_400, true));
+}
+
+// ─── D4: the automatic offline entry counts what the document needs ───────────
+
+struct NoLink(AtomicUsize);
+#[async_trait]
+impl DpsReachability for NoLink {
+    async fn reachable(&self, _: Duration) -> bool {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        false
+    }
+}
+
+/// A register online with `codes` offline codes, the link gone.
+async fn no_link_and(codes: usize) -> Gateway {
+    let (mut g, _book) = register().await;
+    let binding = InlineWritePath::new(g.app.clone(), g.registry.clone());
+    g.wp = Arc::new(binding.with_reachability(Arc::new(NoLink(AtomicUsize::new(0)))));
+    let codes: Vec<String> = (0..codes).map(|i| format!("AUTO-{i}")).collect();
+    prro::admin::seed_dps_offline_codes(g.app.db(), FN, &codes)
+        .await
+        .unwrap();
+    g
+}
+
+/// The register goes offline by itself only when the document that asks can be issued there: a sale
+/// needs its own code, the session's two and the shift's Z after it (4), a Z the BEGIN's and its own
+/// (2). Short of that nothing moves and the request can be sent again.
+#[tokio::test]
+async fn the_automatic_entry_needs_the_codes_of_the_document_that_asks() {
+    let served = told(200, "OFFLINE_LOCAL_ACK");
+    let refused = told(503, "DPS_UNREACHABLE");
+    for (command, codes, expected) in [
+        ("SELL", 1, &refused),
+        ("SELL", 3, &refused),
+        ("SELL", 4, &served),
+        ("Z_REPORT", 1, &refused),
+        ("Z_REPORT", 2, &served),
+    ] {
+        let g = no_link_and(codes).await;
+        let pool = g.app.db();
+        let got = answer(&g, command, "key").await;
+        assert_eq!(&got, expected, "{command} with {codes}");
+        let (mode, sessions) = (node_mode(pool).await, session_states(pool).await);
+        if expected == &served {
+            assert_eq!((mode.as_str(), sessions.len()), ("OFFLINE", 1), "{command}");
+        } else {
+            assert_eq!((mode.as_str(), sessions.len()), ("ONLINE", 0), "{command}");
+            let docs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fiscal_documents")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            assert_eq!(docs, 1, "{command} with {codes}: only the shift's opening");
+            // The key is free: the same request again is the same question, not a replay.
+            assert_eq!(&answer(&g, command, "key").await, expected);
+        }
+        clean(&g).await;
+    }
+}

@@ -103,7 +103,8 @@ request_timeout_seconds = 30
 # cannot be opened `auto_enter_probe_attempts` times in a row AND the register may work offline
 # (its shift is open, offline work is enabled for it, it has offline codes enough for the document
 # and for the shift's closing documents, its monthly offline limit is not used up), it goes
-# OFFLINE and the request is served offline. Otherwise the request is refused (503 DPS_UNREACHABLE) with nothing minted, and can be retried.
+# OFFLINE and the request is served offline. Otherwise the request is refused
+# (503 DPS_UNREACHABLE) with nothing minted, and can be retried.
 # The way back to ONLINE is automatic regardless of this setting.
 # Default: on. `false` — an outage holds the document that met it.
 # auto_enter_on_unreachable = false
