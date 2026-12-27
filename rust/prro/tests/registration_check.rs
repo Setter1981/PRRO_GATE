@@ -1181,6 +1181,80 @@ fn the_schedule_is_six_hours_by_default_and_stays_in_bounds() {
     assert_eq!(set(86_401), (86_400, true));
 }
 
+// ─── a suspicion over a stop does not hold the stop (found by the link fuzzer) ─
+
+/// A register stopped over a sale whose answer was lost, with offline codes, and the tax service's
+/// first "not registered" recorded.
+async fn stopped_and_suspected() -> (Gateway, Arc<Book>, Asker) {
+    let (g, book) = register().await;
+    let pool = g.app.db();
+    let codes: Vec<String> = (0..10).map(|i| format!("SUSP-{i}")).collect();
+    prro::admin::seed_dps_offline_codes(pool, FN, &codes)
+        .await
+        .unwrap();
+    g.tax.lose_answer_in(0);
+    g.tax.last_chk_down(true);
+    answer(&g, "SELL", "held").await;
+    assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture");
+    book.says(FN, Info::Code(-13));
+    let mut asker = Asker::new();
+    asker.after(&g, 0).await;
+    assert_eq!(node_mode(pool).await, "STOP_MODE");
+    assert_eq!(attention(&g).await[0], "REGISTRATION_NOT_CONFIRMED");
+    (g, book, asker)
+}
+
+/// PINS WHAT HAPPENS, not what is wanted (the link fuzzer's D3, seed 20261224): the stop a suspicion
+/// leaves in place is left by the entry over a held document, which does not ask about the suspicion.
+/// Through either door — the held loop's pass or the next request — the register sells offline
+/// between the two "not registered" answers, and the second one leaves the receipt undelivered.
+#[tokio::test]
+async fn a_suspected_stopped_register_sells_offline_when_the_link_drops() {
+    for by_the_loop in [true, false] {
+        let (mut g, _book, mut asker) = stopped_and_suspected().await;
+        if by_the_loop {
+            let mut held = HeldProbeLoopForTesting::default();
+            held.tick(&g.app, &g.registry, &[FN.to_string()]).await;
+            assert_eq!(node_mode(g.app.db()).await, "OFFLINE");
+        } else {
+            let binding = InlineWritePath::new(g.app.clone(), g.registry.clone());
+            g.wp = Arc::new(binding.with_reachability(Arc::new(NoLink(AtomicUsize::new(0)))));
+        }
+        assert_eq!(
+            answer(&g, "SELL", "off").await,
+            told(200, "OFFLINE_LOCAL_ACK"),
+            "by the loop: {by_the_loop}"
+        );
+        assert_eq!(attention(&g).await[0], "REGISTRATION_NOT_CONFIRMED");
+        clean(&g).await;
+
+        asker.after(&g, 3_660).await;
+        assert_eq!(node_mode(g.app.db()).await, "DEREGISTERED");
+        assert_eq!(doc_state(g.app.db(), "off").await, "OFFLINE_LOCAL_ACK");
+        clean(&g).await;
+    }
+}
+
+/// PINS WHAT HAPPENS: the held document is settled by `lastChk` while the suspicion stands, and the
+/// register sells online under it until the next question.
+#[tokio::test]
+async fn a_suspected_stopped_register_sells_online_once_its_held_document_is_settled() {
+    let (g, _book, mut asker) = stopped_and_suspected().await;
+    let pool = g.app.db();
+    g.tax.last_chk_down(false);
+    minutes(&g, 1).await;
+    assert_eq!(doc_state(pool, "held").await, "ACK");
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(attention(&g).await[0], "REGISTRATION_NOT_CONFIRMED");
+    let (status, code) = answer(&g, "SELL", "next").await;
+    assert_eq!(status, 200, "{code}");
+    clean(&g).await;
+
+    asker.after(&g, 600).await;
+    assert_eq!(node_mode(pool).await, "BLOCKED", "the next answer blocks it");
+    clean(&g).await;
+}
+
 // ─── D4: the automatic offline entry counts what the document needs ───────────
 
 struct NoLink(AtomicUsize);
