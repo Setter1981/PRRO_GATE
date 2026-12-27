@@ -100,13 +100,14 @@ pub async fn silent_step(
     let answer = match step {
         S3Op::Core(op) => {
             // The model reads the mode. It calls a crash, and a due automatic Z the mode refuses, a
-            // fault ("adopt what happened"); and in a selling mode it does not know the suspicion.
-            // What happened is nothing in all of them, held below.
+            // fault ("adopt what happened"); and in a selling mode, and for a code request, it does
+            // not know the suspicion. What happened is nothing in all of them, held below.
             let adopts = match mode {
                 NodeMode::Deregistered => false,
-                NodeMode::Blocked => {
-                    matches!(op, Op::Crash(_) | Op::CrashSend(_) | Op::AutoZTick)
-                }
+                NodeMode::Blocked => matches!(
+                    op,
+                    Op::Crash(_) | Op::CrashSend(_) | Op::AutoZTick | Op::Replenish(_)
+                ),
                 _ => true,
             };
             assert!(

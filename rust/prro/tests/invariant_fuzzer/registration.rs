@@ -312,19 +312,22 @@ enum Held {
     /// Run through its seam, which must do nothing.
     Silent,
     /// The held document of a register struck off is asked about, and the question is refused.
-    HeldDocument,
+    Document,
 }
 
 /// Not run: what production refuses before the seam the interpreter calls — a ruling (its one door
 /// is `operator_actions`; the link lane goes through it), the drain and the way online
-/// (`App::drain_under_reconcile_mutex` does not run it), the code request on a register that is held
-/// (its callers look at the mode) — and the steps in which the interpreter sets a state by hand.
+/// (`App::drain_under_reconcile_mutex` does not run it) — a code request that first asks about the
+/// lost answer of an earlier one, and the steps in which the interpreter sets a state by hand.
+///
+/// A code request does nothing in any mode (`offline_code_replenish`, its door).
 ///
 /// A register the suspicion did not block (it was stopped) and whose stop has ended since is in a
 /// selling mode, and still mints nothing (`stage_acquire`, Step 3a′): its steps are silent too, but
 /// for the questions about a held document and going offline, which are not a document.
-fn held(books: &Books, mode: NodeMode, step: &S3Op, st: &CrashState) -> Held {
+fn held(books: &Books, model: &RefModel, step: &S3Op, st: &CrashState) -> Held {
     use S3Op::Core;
+    let mode = model.mode;
     let start = matches!(step, Core(Op::Reboot | Op::RepeatReboot));
     let ruling = matches!(step, Core(Op::OperatorComplete(_)));
     let by_hand = matches!(
@@ -337,7 +340,8 @@ fn held(books: &Books, mode: NodeMode, step: &S3Op, st: &CrashState) -> Held {
     );
     let codes = matches!(step, Core(Op::Replenish(_)));
     let question = matches!(step, Core(Op::HeldResolve(_)));
-    let no_document = question || codes || matches!(step, S3Op::GoOffline | Core(Op::XReport));
+    let asks_first = codes && model.pending_t112.is_some();
+    let no_document = question || matches!(step, S3Op::GoOffline | Core(Op::XReport));
     let dead = st.dead_until_reboot || st.pending_crash;
     let selling = matches!(
         mode,
@@ -345,12 +349,12 @@ fn held(books: &Books, mode: NodeMode, step: &S3Op, st: &CrashState) -> Held {
     );
     if books.age.is_none() || start {
         Held::Ordinary
-    } else if ruling || by_hand || dead || (codes && books.is_held()) || (drain && selling) {
+    } else if ruling || by_hand || dead || asks_first || (drain && selling) {
         Held::NotRun
-    } else if books.blocked || (selling && !no_document) {
+    } else if books.blocked || codes || (selling && !no_document) {
         Held::Silent
     } else if books.struck && question {
-        Held::HeldDocument
+        Held::Document
     } else {
         Held::Ordinary
     }
@@ -381,7 +385,7 @@ async fn held_step(
     step: &S3Op,
     st: &mut CrashState,
 ) -> Option<Option<OpClass>> {
-    match held(&s3.books, model.mode, step, st) {
+    match held(&s3.books, model, step, st) {
         Held::Ordinary => None,
         Held::NotRun => Some(None),
         Held::Silent => {
@@ -392,7 +396,7 @@ async fn held_step(
             ));
             Some(Some(OpClass::ExpectedNoMutation))
         }
-        Held::HeldDocument => {
+        Held::Document => {
             let refused = Op::HeldResolve(DpsScript::not_registered());
             let (docs, mode) = (issued(ctx).await, ctx.read_node_mode().await);
             let answer = Box::pin(interp::run_op(ctx, &refused)).await;
@@ -404,15 +408,28 @@ async fn held_step(
     }
 }
 
-/// The calls made for a register blocked by a suspicion, before a start of it.
-pub fn before_a_step(ctx: &FuzzCtx, s3: &S3Model) -> Option<usize> {
-    s3.books.blocked.then(|| deregistered::calls(ctx))
+/// The calls made for a register a suspicion stands over, before a step of it.
+pub struct Calls {
+    /// All of them, for a register it blocked: only a start is run then.
+    blocked: Option<usize>,
+    sends: Option<usize>,
+}
+
+pub fn before_a_step(ctx: &FuzzCtx, s3: &S3Model) -> Calls {
+    Calls {
+        blocked: s3.books.blocked.then(|| deregistered::calls(ctx)),
+        sends: s3.books.age.map(|_| ctx.send_calls()),
+    }
 }
 
 /// After every step the lanes ran: a register struck off has issued nothing since its first `-13`;
-/// a start leaves a suspicion's block where it was and asks the tax service nothing.
-pub async fn after_a_step(ctx: &FuzzCtx, s3: &S3Model, calls: Option<usize>, step: &S3Op) {
-    if let Some(calls) = calls {
+/// while a suspicion stands nothing is sent, in any mode; a start leaves a suspicion's block where
+/// it was and asks the tax service nothing.
+pub async fn after_a_step(ctx: &FuzzCtx, s3: &S3Model, calls: Calls, step: &S3Op) {
+    if let Some(sends) = calls.sends {
+        assert_eq!(ctx.send_calls(), sends, "sent under a suspicion, {step:?}");
+    }
+    if let Some(calls) = calls.blocked {
         assert_eq!(ctx.read_node_mode().await, NodeMode::Blocked, "{step:?}");
         assert_eq!(
             deregistered::calls(ctx),
