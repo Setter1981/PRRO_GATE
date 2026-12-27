@@ -495,7 +495,7 @@ async fn no_new_end_of_a_session_is_made_under_a_suspicion() {
 async fn a_start_does_not_send_a_signed_document_under_a_suspicion() {
     let mut s = register().await;
     let cut = "CREATE TRIGGER susp_dies_before_the_send BEFORE UPDATE ON fiscal_documents \
-               WHEN NEW.state = 'SENDING' BEGIN SELECT RAISE(ABORT, 'the process died'); END";
+               WHEN NEW.state IN ('SENDING', 'ABORTED') BEGIN SELECT RAISE(ABORT, 'the process died'); END";
     sqlx::query(cut).execute(s.pool()).await.unwrap();
     drive(&s.g, CASHIER_A, "SELL", "signed", CASH_SALE).await;
     sqlx::query("DROP TRIGGER susp_dies_before_the_send")
