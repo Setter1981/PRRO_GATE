@@ -9070,6 +9070,64 @@ fn drive_outage(case: &outage_days::OutageCase) {
     });
 }
 
+/// Every document of the register whose bytes were handed to the wire, in the order of the calls.
+async fn sent_documents(ctx: &interp::FuzzCtx) -> Vec<(i64, String)> {
+    sqlx::query_as(
+        "SELECT fd.lnd, fd.doc_type FROM delivery_reservation dr \
+         JOIN fiscal_documents fd ON fd.document_id = dr.document_id \
+         WHERE dr.fiscal_number = ? AND dr.call_started_at IS NOT NULL ORDER BY dr.rowid",
+    )
+    .bind(ctx.fn_id())
+    .fetch_all(&ctx.pool)
+    .await
+    .expect("the documents sent")
+}
+
+/// The 1024-case run's AUD-K8-1 (`harness_refused_end_outage`, seed 20261224), shortest form: the
+/// delivery stops at a refused Z, "not accepted" cancels the next shift's opening behind it, and
+/// "go online" over that shift in manual reconciliation sends one document — the END the drain has
+/// just made to finish the session beside the shift
+/// (`delivery_resume::session_to_finish_beside_the_shift`) — and nothing of the backlog.
+#[test]
+fn go_online_over_an_opening_cancelled_by_a_ruling_sends_the_end_and_nothing_else() {
+    s3_rt().block_on(async {
+        let lifted = time_model::Lifted::default();
+        let (mut ctx, mut model, mut s3) = outage_fixture(20, false, lifted).await;
+        let mut st = CrashState::default();
+        let refused_z = DpsScript::aimed(2, op::Aim::SignerNotRegistered);
+        for step in [
+            S3Op::Core(Op::OfflineSell),
+            S3Op::Core(Op::OfflineZReport),
+            S3Op::OfflineShiftOpenBy(0),
+            S3Op::Core(Op::GoOnline(refused_z)),
+            S3Op::Core(Op::OperatorComplete(
+                OperatorResolutionKind::NotAcceptedOffline,
+            )),
+        ] {
+            let _ = s3_step_by(&mut ctx, &mut model, &mut s3, &step, &mut st).await;
+        }
+        assert_eq!(
+            ctx.read_shift_state().await,
+            ShiftState::RequiresManualReconciliation
+        );
+        let (sent, next) = (sent_documents(&ctx).await, ctx.read_next_lnd().await);
+
+        let _ = interp::run_op(&mut ctx, &Op::GoOnline(DpsScript::ack_path())).await;
+
+        assert_eq!(
+            sent_documents(&ctx).await[sent.len()..],
+            [(next, "OFFLINE_SESSION_END".to_string())],
+            "sent before it: {sent:?}"
+        );
+        assert_eq!(
+            ctx.read_shift_state().await,
+            ShiftState::RequiresManualReconciliation,
+            "the shift stays a person's"
+        );
+        assert_eq!(ctx.read_node_mode().await, NodeMode::Online);
+    });
+}
+
 /// Register 0 is [`outage_fixture`]'s; register 1 starts online with an open shift and codes.
 fn drive_outage_multi(case: &outage_days::TwoRegisterCase) {
     s3_rt().block_on(async {
