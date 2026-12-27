@@ -1339,8 +1339,8 @@ needs the shift OPENED, nothing undelivered and no document in flight;
 `services/offline_sync/auto_replenish.rs`). When the link drops the register has roughly its
 minimum — it asks again when its free codes fall to it — so size the MINIMUM to the outage.
 
-A register just taken into work does not wait for its first shift: with `[offline]
-auto_replenish_codes = true` the running service asks for codes ONCE, with the shift still closed,
+A register just taken into work does not wait for its first shift: with the automatic request on
+(the default; `[offline] auto_replenish_codes = false` turns it off) the running service asks for codes ONCE, with the shift still closed,
 right after a register is added to it (`add-fn` + `add-operator`, or the settings page) for which the
 tax service, asked for its latest check, holds no document — and right after `adopt-register` has
 adopted one («Прийняти касу з ДПС» / «Прийняти касу заново»; the answer of the action says how many
@@ -1360,7 +1360,10 @@ The numbers:
   offline. Were the post-Z lockout above lifted one day, this would become
   (documents a day + 2) × days without a link;
 - batch (`max_offline_codes` per register, else `auto_replenish_batch`, default 500) must be ABOVE
-  the minimum (otherwise nothing is asked); one request asks for at most 2000 codes — the
+  the minimum (otherwise nothing is asked by the service itself): a register's own numbers that are
+  not, judged as they are in force, are refused where they are saved
+  (`OFFLINE_CODES_BATCH_NOT_ABOVE_MINIMUM`; the settings pages, `add-fn`, `set-offline`). A request a
+  person makes without a size asks for the same batch; one request asks for at most 2000 codes — the
   gateway's own clamp (`config::OfflineCfg::auto_replenish` clamps both settings to 1..=2000,
   `auto_replenish::BATCH_CAP = 2000`, and the request builder `transports/dps/t112.rs` clamps
   `SIZE` to 2000, noted there as WebCheck's cap). The tax service's own maximum is not stated in

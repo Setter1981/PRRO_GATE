@@ -896,10 +896,16 @@ async fn the_command_line_with_the_service_stopped_adopts_a_fresh_database() {
     // running service makes it.
     let (tax, endpoint, server) = local_tax().await;
     let config = std::fs::read_to_string(&stand.config_path).unwrap();
+    let (off, on) = (
+        "auto_replenish_codes = false",
+        "auto_replenish_codes = true",
+    );
+    assert!(config.contains(off));
     std::fs::write(
         &stand.config_path,
-        config.replace("http://127.0.0.1:9", &endpoint)
-            + "\n[offline]\nauto_replenish_codes = true\n",
+        config
+            .replace("http://127.0.0.1:9", &endpoint)
+            .replace(off, on),
     )
     .unwrap();
     let latest_z = || CheckResponse {

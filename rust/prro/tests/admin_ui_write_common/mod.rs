@@ -131,6 +131,7 @@ endpoint = "https://operator:{secret}@dps.example.invalid:9443"
 test_endpoint = "https://cabinet.tax.gov.ua:9443"
 
 [offline]
+auto_enter_on_unreachable = false
 auto_replenish_codes = true
 auto_replenish_min_free = 77
 

@@ -80,9 +80,12 @@ pub struct Stand {
     pub pool: SqlitePool,
 }
 
+/// The two automatic settings are off here: what they do is not these tests' subject (a test of
+/// theirs turns them on).
 pub async fn stand(control_enabled: bool) -> Stand {
     let dir = tempfile::tempdir().expect("tempdir");
-    let text = config_toml(dir.path(), control_enabled);
+    let text = config_toml(dir.path(), control_enabled)
+        + "\n[offline]\nauto_enter_on_unreachable = false\nauto_replenish_codes = false\n";
     let config_path = dir.path().join("prro.toml");
     std::fs::write(&config_path, &text).unwrap();
     let cfg = AppConfig::from_toml(&text).expect("config");

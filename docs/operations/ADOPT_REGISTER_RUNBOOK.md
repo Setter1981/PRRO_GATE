@@ -208,8 +208,8 @@ cash this gateway counted last) and the offline time it used this month.
 
 ## 10. Offline codes right after
 
-With `[offline] auto_replenish_codes = true` (off by default) the **running** service asks the tax
-service for offline codes once, with the shift still closed:
+Unless the config says `[offline] auto_replenish_codes = false` (on by default) the **running**
+service asks the tax service for offline codes once, with the shift still closed:
 
 - right after an adoption that moved the chain (section 4 or 9; not after `ALREADY_IN_STEP` or
   `GENESIS`);

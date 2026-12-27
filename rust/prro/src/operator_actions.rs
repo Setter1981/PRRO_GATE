@@ -1571,7 +1571,8 @@ impl ActionRunner {
                 };
                 let (tax_number, max_offline_codes) =
                     admin::lookup_fn_config_for_replenish(pool, fiscal_number).await?;
-                let size = admin::resolve_replenish_size(max_offline_codes, *size);
+                let general = self.app.config().offline.auto_replenish();
+                let size = admin::resolve_replenish_size(&general, max_offline_codes, *size);
                 let (registry, _fn_sign) = self.register(fiscal_number).await?;
                 let binding = registry
                     .get(fiscal_number)
@@ -1870,8 +1871,9 @@ impl ActionRunner {
                 )))
             }
         }
+        let codes = self.app.config().offline.auto_replenish();
         ProbeOutcome::Done(Box::new(
-            dps_probe::run(self.app.db(), binding, &fn_sign, fiscal_number, now).await,
+            dps_probe::run(self.app.db(), &codes, binding, &fn_sign, fiscal_number, now).await,
         ))
     }
 }

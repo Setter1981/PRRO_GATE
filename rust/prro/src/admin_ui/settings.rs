@@ -150,6 +150,10 @@ pub(super) fn cfg_error_text(e: &CfgAdminError) -> String {
         E::InvalidOfflineCodeRange(min, max) => {
             format!("Офлайн-коди: потрібно 0 ≤ мінімум ≤ максимум (зараз {min} і {max}).")
         }
+        E::OfflineBatchNotAboveMinimum { min, batch } => format!(
+            "Офлайн-коди: кількість «скільки просити» ({batch}) має бути більшою за мінімум вільних \
+             ({min}), інакше шлюз не проситиме коди сам. Нічого не збережено."
+        ),
         E::InvalidFiscalMode(_) => "Оберіть режим каси: тестова або фіскальна.".to_string(),
         E::Listener(e) => no_port_text(e),
         E::ListenerSlots(e) => format!(
@@ -369,7 +373,7 @@ async fn render(
     body.push_str(&listener_section(&base, &csrf, listener));
     // Offline.
     let codes = s.config.offline.auto_replenish();
-    let (min, max) = shown_codes(
+    let shown = auto_replenish::codes_in_force(
         &codes,
         register.min_offline_codes,
         register.max_offline_codes,
@@ -393,6 +397,8 @@ async fn render(
         } else {
             ""
         },
+        min = shown.min,
+        max = shown.batch,
         hint = codes_hint(&codes),
     ));
 
@@ -639,18 +645,9 @@ fn actor() -> Option<&'static str> {
     Some(AUDIT_ACTOR)
 }
 
-/// A register's two offline-code numbers (the least free ones, how many to ask for) as a form
-/// shows them: the numbers in force — its own, or the gateway's `[offline]` ones where it has
-/// none (`0`). `general` is `OfflineCfg::auto_replenish`, what the automatic request reads.
-pub(super) fn shown_codes(general: &auto_replenish::Settings, min: i64, max: i64) -> (i64, i64) {
-    (
-        auto_replenish::threshold(general, min),
-        if max > 0 { max } else { general.batch },
-    )
-}
-
-/// The two numbers of a form as they are stored: one equal to the gateway's is `0` (the
-/// register follows the gateway), any other is itself.
+/// The two offline-code numbers of a form — which shows the ones in force
+/// ([`auto_replenish::codes_in_force`]) — as they are stored: one equal to the gateway's is `0`
+/// (the register follows the gateway), any other is itself.
 ///
 /// The table holds only `0 ≤ min ≤ max`, so beside a minimum of the register's own the second
 /// number cannot be `0`: it is stored as the number itself.
@@ -698,8 +695,9 @@ pub(super) async fn offline_post(
                 .ok_or_else(|| {
                     cfg_error_text(&CfgAdminError::FiscalNumberNotInConfig(f.clone()))
                 })?;
+            let general = s.config.offline.auto_replenish();
             let (min, max) = stored_codes(
-                &s.config.offline.auto_replenish(),
+                &general,
                 min.unwrap_or(now.min_offline_codes),
                 max.unwrap_or(now.max_offline_codes),
             );
@@ -711,6 +709,7 @@ pub(super) async fn offline_post(
                     min_offline_codes: Some(min),
                     max_offline_codes: Some(max),
                 },
+                &general,
                 actor(),
             )
             .await
@@ -1614,7 +1613,7 @@ pub(super) struct Prefill {
 pub(super) const LISTENER_PORT_LABEL: &str =
     "Порт для касової програми (порожньо — шлюз сам візьме вільний)";
 
-/// `codes` — the gateway's offline-code numbers ([`shown_codes`]).
+/// `codes` — the gateway's offline-code numbers, the ones in force for a new register.
 pub(super) fn register_form(
     sess: &Session,
     p: &Prefill,
@@ -1642,7 +1641,8 @@ pub(super) fn register_form(
         }
     };
     let (test_checked, prod_checked) = (checked(FiscalMode::Test), checked(FiscalMode::Prod));
-    let (min, max) = shown_codes(codes, 0, 0);
+    let auto_replenish::CodesInForce { min, batch: max } =
+        auto_replenish::codes_in_force(codes, 0, 0);
     let hint = codes_hint(codes);
     format!(
         "<div class=\"card\"><form method=\"post\" action=\"/nova-kasa\" class=\"stack\">{}{from_dps}\

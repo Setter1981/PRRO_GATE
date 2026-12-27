@@ -655,9 +655,9 @@ pub struct OfflineCfg {
     /// (`services::offline_sync::auto_entry`): before a request is served, a connection
     /// to `[supervisor.dps].endpoint` is tried; if it cannot be opened
     /// `auto_enter_probe_attempts` times in a row and the register may work offline, it
-    /// goes offline and the request is served offline. Default OFF: an outage then holds
-    /// the document that met it, as before.
-    #[serde(default)]
+    /// goes offline and the request is served offline. Default ON (the operator, 2026-12-27);
+    /// `false`: an outage holds the document that met it.
+    #[serde(default = "default_true")]
     pub auto_enter_on_unreachable: bool,
     /// How many failed connection attempts in a row make an outage (1..=10).
     #[serde(default = "default_auto_enter_probe_attempts")]
@@ -668,9 +668,10 @@ pub struct OfflineCfg {
 
     /// Ask the tax service for offline codes by itself when a register is running low
     /// (`services::offline_sync::auto_replenish`): ONLINE, shift OPENED, nothing of an
-    /// offline session still to send, free codes at or below the minimum. Default OFF:
-    /// codes then come only from `prro admin request-offline-codes`.
-    #[serde(default)]
+    /// offline session still to send, free codes at or below the minimum; and once right after a
+    /// register was added or adopted. Default ON (the operator, 2026-12-27); `false`: codes come
+    /// only from `prro admin request-offline-codes` and the maintenance page.
+    #[serde(default = "default_true")]
     pub auto_replenish_codes: bool,
     /// Ask when a register's free codes are at or below this (1..=2000) — unless the
     /// register has its own `min_offline_codes`.
@@ -705,10 +706,10 @@ impl Default for OfflineCfg {
             enforce_offline_month_168h: None,
             emergency_regime: false,
             collector_may_force: true,
-            auto_enter_on_unreachable: false,
+            auto_enter_on_unreachable: true,
             auto_enter_probe_attempts: default_auto_enter_probe_attempts(),
             auto_enter_probe_timeout_ms: default_auto_enter_probe_timeout_ms(),
-            auto_replenish_codes: false,
+            auto_replenish_codes: true,
             auto_replenish_min_free: default_auto_replenish_min_free(),
             auto_replenish_batch: default_auto_replenish_batch(),
             auto_replenish_check_interval_seconds: default_auto_replenish_check_interval_seconds(),
@@ -742,7 +743,7 @@ fn default_auto_replenish_backoff_seconds() -> u64 {
     3600
 }
 
-/// Shared serde default for the T3 enforcement bools (default ON, RULING 3.3).
+/// Shared serde default of every `[offline]` bool that is ON when the file does not name it.
 fn default_true() -> bool {
     true
 }

@@ -400,7 +400,7 @@ async fn the_gateway_page_says_which_register_is_missing_and_where_each_one_send
     }
     assert!(!r.body.contains(ADDRESS_SECRET));
 
-    // Yes / no, as configured (`auto_replenish_codes = true`, auto-entry off by default).
+    // Yes / no, as configured (`auto_replenish_codes = true`, `auto_enter_on_unreachable = false`).
     for shown in [
         "Сам просити офлайн-коди так",
         "Сам переходити в офлайн, коли ДПС недоступна ні",

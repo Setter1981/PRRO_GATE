@@ -8,7 +8,8 @@
 //! a minimum, ask for a batch — but only while the register is ONLINE with an OPENED shift,
 //! nothing of an offline session is still waiting to be sent, and no document is in flight.
 //! Checked on the first tick after start and then periodically, which also covers "right
-//! after returning from offline". OFF by default (`[offline] auto_replenish_codes`).
+//! after returning from offline". ON by default (`[offline] auto_replenish_codes = false` turns
+//! it off).
 //!
 //! ## What is delicate
 //!
@@ -227,6 +228,39 @@ pub fn threshold(settings: &Settings, register_min: i64) -> i64 {
     }
 }
 
+/// How many codes: a register's two numbers as they are in force ([`codes_in_force`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodesInForce {
+    /// Ask at or below this many free ([`threshold`]).
+    pub min: i64,
+    /// Ask for this many.
+    pub batch: i64,
+}
+
+impl CodesInForce {
+    /// Does one request bring the free codes above the minimum? One that does not would be made
+    /// again on every pass, so none is made — and such numbers are refused where they are saved.
+    pub fn batch_above_min(self) -> bool {
+        self.batch > self.min
+    }
+}
+
+/// THE rule for "how many codes": the register's own number where it has one (above zero), the
+/// gateway's otherwise, and never more than one request may ask for. The automatic request, the
+/// request a person makes without a size, the pages that show the two numbers and the check where
+/// they are saved all read it here.
+pub fn codes_in_force(general: &Settings, register_min: i64, register_max: i64) -> CodesInForce {
+    CodesInForce {
+        min: threshold(general, register_min),
+        batch: if register_max > 0 {
+            register_max
+        } else {
+            general.batch
+        }
+        .min(BATCH_CAP),
+    }
+}
+
 /// Ask for codes now? `size` is the stock of usable codes wanted; the replenish service adds the
 /// dead ones to it.
 pub fn decide(settings: &Settings, facts: &Facts) -> Decision {
@@ -265,23 +299,19 @@ fn decide_with(settings: &Settings, facts: &Facts, shift: Shift) -> Decision {
     if facts.fence_active {
         return Decision::No(Why::DocumentInFlight);
     }
-    let threshold = threshold(settings, facts.register_min);
-    if facts.free_codes > threshold {
+    let codes = codes_in_force(settings, facts.register_min, facts.register_max);
+    if facts.free_codes > codes.min {
         return Decision::No(Why::EnoughCodes);
     }
-    let batch = if facts.register_max > 0 {
-        facts.register_max
-    } else {
-        settings.batch
-    }
-    .min(BATCH_CAP);
-    if batch <= threshold {
+    if !codes.batch_above_min() {
         return Decision::No(Why::BatchNotAboveThreshold);
     }
-    if BATCH_CAP - facts.dead_codes <= threshold {
+    if BATCH_CAP - facts.dead_codes <= codes.min {
         return Decision::No(Why::DeadCodesFillTheRequest);
     }
-    Decision::Request { size: batch as u32 }
+    Decision::Request {
+        size: codes.batch as u32,
+    }
 }
 
 /// May the tick try to settle an outstanding ambiguity now? `Some(why)` when not: the feature or

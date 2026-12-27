@@ -201,7 +201,8 @@ async fn a_registers_settings_are_sent_as_the_product_reads_them() {
         .await
         .unwrap();
         let (registers, _) = s.report().await;
-        let default = settings(Some((false, false)), Some("RESET"), false, false);
+        // The automatic code request: on by default.
+        let default = settings(Some((false, false)), Some("RESET"), false, true);
         assert_eq!(registers[0].settings, default);
         assert_eq!(
             registers[1].settings,
@@ -209,13 +210,14 @@ async fn a_registers_settings_are_sent_as_the_product_reads_them() {
                 Some((allowed, whole_units_only)),
                 Some("CARRY"),
                 false,
-                false
+                true
             )
         );
         assert_eq!(registers[2].settings, default);
     }
     for (offline, lifted, codes) in [
-        ("emergency_regime = true", true, false),
+        ("emergency_regime = true", true, true),
+        ("auto_replenish_codes = false", false, false),
         ("auto_replenish_codes = true", false, true),
     ] {
         let (registers, _) = stand(offline).await.report().await;
@@ -241,7 +243,7 @@ async fn a_setting_that_cannot_be_read_is_left_out_and_the_report_goes() {
     let (registers, text) = s.report().await;
     assert_eq!(
         registers[0].settings,
-        settings(None, Some("RESET"), false, false)
+        settings(None, Some("RESET"), false, true)
     );
     assert!(!text.contains("excise_"), "{text}");
     sqlx::query("DROP TABLE cash_carry_settings")
@@ -249,7 +251,7 @@ async fn a_setting_that_cannot_be_read_is_left_out_and_the_report_goes() {
         .await
         .unwrap();
     let (registers, _) = s.report().await;
-    assert_eq!(registers[0].settings, settings(None, None, false, false));
+    assert_eq!(registers[0].settings, settings(None, None, false, true));
 }
 
 /// How many cashiers can sign on the register: the number alone; 0 when there is none or his key

@@ -4865,6 +4865,10 @@ secure_db_path = "{db_path}_secure"
 [admin_ui]
 enabled = false
 listen  = "127.0.0.1:8443"
+
+[offline]
+auto_enter_on_unreachable = false
+auto_replenish_codes = false
 "#
     );
     let cfg = prro::config::AppConfig::from_toml(&toml_text).unwrap();

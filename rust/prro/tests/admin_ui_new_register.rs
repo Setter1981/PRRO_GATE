@@ -1636,6 +1636,30 @@ async fn the_review_marks_what_is_missing_and_keeps_the_draft() {
     assert!(visible_text(&r.body).contains("Офлайн-коди"), "{}", r.body);
     assert_eq!(s.state.new_register_drafts(), 1);
 
+    // A request that would not bring more than the minimum (the gateway's own 77, left as shown).
+    let r = s
+        .form(
+            "/nova-kasa/perevirka",
+            &d,
+            &[
+                ("fiscal_mode", "prod"),
+                ("cashier_name", HOLDER),
+                ("cashier_inn", TIN),
+                ("min_offline_codes", "77"),
+                ("max_offline_codes", "30"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(
+        visible_text(&r.body).contains("(30) має бути більшою за мінімум вільних (77)"),
+        "{}",
+        r.body
+    );
+    assert!(!s.registers().await.iter().any(|(f, _)| f == "4000000041"));
+    assert_eq!(s.state.new_register_drafts(), 1, "the draft is kept");
+    assert!(!s.keys_dir.join("bez-nomera.jks").exists());
+
     let mut fields = vec![
         ("fiscal_mode", "prod"),
         ("cashier_name", HOLDER),
