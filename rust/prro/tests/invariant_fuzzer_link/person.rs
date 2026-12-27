@@ -19,8 +19,9 @@
 //! `PRRO_GATE-dv7n`), so no ruling is stored that was pressed with the link not up, and none that
 //! the server disproves; the other way round, a truthful one pressed with the link up, and up after
 //! it, is stored — but the product's own refusals of a true "not accepted": the session's END, and a
-//! document a resend of which may be on its way. What the gateway did with each untruthful one is
-//! counted.
+//! document a resend of which may be on its way. One limit is admitted by name
+//! ([`A_SHIFT_BOUNDARY`]), and only while «Передати ще раз» still moves that register. What the
+//! gateway did with each untruthful one is counted.
 //!
 //! **P7** — an action that answers a refusal changes nothing: the register's [`fingerprint`] is
 //! the same before and after. One exception, the product's own text (admin-runbook §3.5: an action
@@ -710,7 +711,24 @@ pub const PERSON_REACH: &[&str] = &[
     "remedy: attempts spent (G3)",
     "remedy: sent offline by the person",
     "remedy: a shift in manual reconciliation",
+    A_SHIFT_BOUNDARY,
 ];
+
+/// P16's named admission (bd `PRRO_GATE-dary`: "a ruling does not cross a shift boundary — a limit
+/// of 0.2.5, to be lifted"): a truthful "not accepted" over a drain's hold is refused while a shift
+/// closed offline is not delivered and the next one was opened. Counted when refused for it, and
+/// demanded: at zero in a long run the admission is dead (production lets such a ruling through) —
+/// take it out.
+const A_SHIFT_BOUNDARY: &str = "admitted: a ruling refused at a shift boundary (PRRO_GATE-dary)";
+
+/// What the product has against a truthful ruling ([`Case::nothing_stands_against`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stands {
+    Nothing,
+    /// The limit [`A_SHIFT_BOUNDARY`], and nothing else.
+    AShiftBoundary,
+    Something,
+}
 
 /// What the lane cannot bring about, and what is missing; printed with its count, not demanded.
 pub const PERSON_NOT_DEMANDED: &[(&str, &str)] = &[
@@ -1136,14 +1154,15 @@ impl Case {
             }
             _ => Vec::new(),
         };
-        let must_go_through = match (&action.ruled, &hold) {
-            (Some((ruling, true)), Some(h)) => {
-                up && self.reads.is_none()
-                    && matches!(press, Press::Rule { .. })
-                    && self.nothing_stands_against(reg, *ruling, h).await
+        let against = match (&action.ruled, &hold) {
+            (Some((ruling, true)), Some(h))
+                if up && self.reads.is_none() && matches!(press, Press::Rule { .. }) =>
+            {
+                self.nothing_stands_against(reg, *ruling, h).await
             }
-            _ => false,
+            _ => Stands::Something,
         };
+        let must_go_through = against == Stands::Nothing;
         let mode_before = gateway::node_mode(self.lane.db(), &fn_id).await;
         let before = fingerprint(self.lane.db(), &fn_id).await;
         let mark = self.audit_max().await;
@@ -1231,19 +1250,46 @@ impl Case {
         if mode_before != mode_after && !matches!(mode_after.as_str(), "ONLINE" | "OFFLINE") {
             self.w.regs[reg].rounds_since_press = Some(0);
         }
+        if against == Stands::AShiftBoundary
+            && said == Some(Said::Refused)
+            && self.lane.link.state() == LinkState::Up
+        {
+            self.the_way_out_at_a_shift_boundary(reg).await;
+        }
         said
     }
 
     /// Is there nothing the product refuses the truthful `ruling` over `hold` for, the link up?
     /// "Accepted": the server's latest check is the document. "Not accepted": not the session's END,
     /// not the opening of a shift that was closed offline as well (`HeldShiftRefused::NotAtTheEdge`),
-    /// and no resend that may be on its way.
-    async fn nothing_stands_against(&self, reg: usize, ruling: Ruling, hold: &Hold) -> bool {
-        if ruling == Ruling::Accepted {
-            let peer = self.lane.link.peer(&self.lane.registers[reg].fn_id);
-            let latest = peer.latest_check().map(|c| c.id);
-            return latest.is_some() && latest == self.number_at_the_server(reg, &hold.document_id);
-        }
+    /// and no resend that may be on its way. [`A_SHIFT_BOUNDARY`] — nothing but that limit.
+    async fn nothing_stands_against(&self, reg: usize, ruling: Ruling, hold: &Hold) -> Stands {
+        let nothing_else = |nothing: bool| {
+            if nothing {
+                Stands::Nothing
+            } else {
+                Stands::Something
+            }
+        };
+        let peer = self.lane.link.peer(&self.lane.registers[reg].fn_id);
+        let latest = peer.latest_check().map(|c| c.id);
+        let is_the_latest =
+            latest.is_some() && latest == self.number_at_the_server(reg, &hold.document_id);
+        // The admission [`A_SHIFT_BOUNDARY`]: a shift whose own Z is issued offline and not
+        // delivered, and the opening of another shift after it.
+        let a_shift_boundary: bool = !hold.online
+            && sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM fiscal_documents z \
+                                JOIN fiscal_documents o ON o.fiscal_number = z.fiscal_number \
+                                WHERE z.fiscal_number = ? AND z.doc_type = 'Z_REPORT' \
+                                  AND z.state = 'OFFLINE_LOCAL_ACK' \
+                                  AND o.doc_type = 'SHIFT_OPEN' AND o.shift_id <> z.shift_id \
+                                  AND o.lnd > z.lnd)",
+            )
+            .bind(&self.lane.registers[reg].fn_id)
+            .fetch_one(self.lane.db())
+            .await
+            .unwrap();
         let closed_offline: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM fiscal_documents o \
                             JOIN fiscal_documents z ON z.shift_id = o.shift_id \
@@ -1254,9 +1300,34 @@ impl Case {
         .fetch_one(self.lane.db())
         .await
         .unwrap();
-        hold.doc_type != "OFFLINE_SESSION_END"
+        let nothing = hold.doc_type != "OFFLINE_SESSION_END"
             && !closed_offline
-            && !self.a_resend_may_be_on_its_way(&hold.document_id).await
+            && !self.a_resend_may_be_on_its_way(&hold.document_id).await;
+        match ruling {
+            Ruling::Accepted => nothing_else(is_the_latest),
+            _ if nothing && a_shift_boundary => Stands::AShiftBoundary,
+            _ => nothing_else(nothing),
+        }
+    }
+
+    /// The other half of [`A_SHIFT_BOUNDARY`]: the ruling just pressed on `reg` was refused for that
+    /// limit alone. Counted, and «Передати ще раз» must move the register now: refused too while
+    /// the link is up before and after it, the person has no way out, and P16 fails.
+    async fn the_way_out_at_a_shift_boundary(&mut self, reg: usize) {
+        self.person.count(A_SHIFT_BOUNDARY);
+        let ruled = self.person.last_report.clone();
+        let retried = Box::pin(self.person_presses(reg, Press::RetryDelivery)).await;
+        let up_after = self.lane.link.state() == LinkState::Up;
+        if up_after && !matches!(retried, None | Some(Said::Done)) {
+            self.fail(
+                P16,
+                format!(
+                    "neither the ruling nor «Передати ще раз» on r{reg} at a shift boundary: \
+                     {ruled}; {}",
+                    self.person.last_report
+                ),
+            );
+        }
     }
 
     /// P16 (see the module docs) on a ruling over the document held. `up`: the link at the press;
