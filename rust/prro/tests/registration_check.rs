@@ -1086,8 +1086,8 @@ fn the_watch_is_put_on_at_every_entry() {
     let entries = [
         // The drain, the convergence, the held resolver, the automatic Z.
         ("app.rs", 4),
-        // The retry of a held document.
-        ("operator_actions.rs", 1),
+        // The retry of a held document, and of a session's refused END.
+        ("operator_actions.rs", 2),
         ("runtime/cashier_roles_refresh.rs", 1),
         // A document of the cash program.
         ("runtime/ingress/inline_binding.rs", 1),
