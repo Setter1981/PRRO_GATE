@@ -1001,7 +1001,13 @@ async fn an_end_taken_behind_an_unusable_answer_and_ruled_accepted_rests_for_eve
         let said: Vec<(&str, i32, &str)> = (answers.iter())
             .map(|(action, exit, named)| (action.as_str(), *exit, named.as_str()))
             .collect();
-        assert_eq!(said, NO_WAY_OUT, "\nTRACE {shape:?}: {answers:?}");
+        let (z, pressed) = said.split_last().unwrap();
+        assert_eq!(pressed, NO_WAY_OUT, "\nTRACE {shape:?}: {answers:?}");
+        // The shift is not released: no ruling on a document of its own, or its own Z is there.
+        assert!(
+            z.1 == 422 && z.2.starts_with("SHIFT_RELEASE_"),
+            "\nTRACE {shape:?}: {z:?}"
+        );
         rests().await;
         let g = g.restart().await;
         minutes(&g, 10).await;
@@ -1040,7 +1046,7 @@ async fn minutes(g: &Gateway, n: usize) {
     }
 }
 
-/// What each of them answers: an exit code (an HTTP status for the Z) and the first code named.
+/// What each action answers: its exit code and the first code it names.
 const NO_WAY_OUT: &[(&str, i32, &str)] = &[
     (
         "resume-delivery",
@@ -1056,7 +1062,6 @@ const NO_WAY_OUT: &[(&str, i32, &str)] = &[
     ("reset-stop-mode", 64, "GOING_ONLINE"),
     ("go-online", 64, "GOING_ONLINE"),
     ("go-offline", 64, "GOING_ONLINE"),
-    ("the senior's Z", 422, "SHIFT_RELEASE_NO_RULING"),
 ];
 
 /// What a person can press over an END that rests `SENT` with the shifts in manual
