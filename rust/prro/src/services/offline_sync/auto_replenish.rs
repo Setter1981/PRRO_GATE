@@ -369,7 +369,7 @@ pub fn classify(error: &ReplenishError) -> Failure {
         | ReplenishError::FenceActive { .. }
         | ReplenishError::RegisterDeregistered { .. }
         | ReplenishError::RegistrationNotConfirmed { .. }
-        |ReplenishError::PendingClear { .. } => Failure::Skipped,
+        | ReplenishError::PendingClear { .. } => Failure::Skipped,
         ReplenishError::T112Build(_)
         | ReplenishError::Sign(_)
         | ReplenishError::IntentNotRecorded(_)

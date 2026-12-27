@@ -512,7 +512,9 @@ async fn a_start_does_not_send_a_signed_document_under_a_suspicion() {
     assert_eq!(node_mode(s.pool()).await, "ONLINE");
     let errors = audit_rows(s.pool(), "BOOT_DISPATCH_ERROR").await;
     assert!(
-        errors.iter().any(|(_, row)| row.to_string().contains(REASON)),
+        errors
+            .iter()
+            .any(|(_, row)| row.to_string().contains(REASON)),
         "{errors:?}"
     );
 
@@ -607,7 +609,8 @@ async fn a_lost_code_request_is_settled_by_the_question_and_none_follows() {
     s.suspected_in("ONLINE").await;
 
     s.looks_at_the_codes().await;
-    let settled = "SELECT COUNT(*) FROM chain_seed_transitions WHERE source = 'T112_CONFIRMED_LATE'";
+    let settled =
+        "SELECT COUNT(*) FROM chain_seed_transitions WHERE source = 'T112_CONFIRMED_LATE'";
     let settled: i64 = sqlx::query_scalar(settled)
         .fetch_one(s.pool())
         .await
@@ -669,8 +672,8 @@ fn every_way_to_the_wire_goes_through_a_door_that_asks() {
                 let code = code_of(&path);
                 for way in ways {
                     // A call, not the definition of a function of that name.
-                    let calls = code.lines().filter(|l| l.contains(way) && !l.contains("fn "));
-                    let calls = calls.count();
+                    let is_call = |l: &&str| l.contains(way) && !l.contains("fn ");
+                    let calls = code.lines().filter(is_call).count();
                     if calls > 0 {
                         found.insert((name.clone(), way), calls);
                     }
@@ -682,6 +685,11 @@ fn every_way_to_the_wire_goes_through_a_door_that_asks() {
     let stage_send = "services/write_path/stage_send.rs";
     let submit = "services/write_path/submit.rs";
     let codes = "services/offline_sync/offline_code_replenish.rs";
+    let the_look = "services/offline_sync/auto_replenish.rs";
+    let the_start = "services/reconciliation/boot_phase.rs";
+    let drain = "services/offline_sync/backlog_drain.rs";
+    let resolver = "services/reconciliation/held_resolution.rs";
+    let permit = "db/repositories/delivery_reservation.rs";
     let expected = [
         // The watch passes each call on to the channel.
         (watch, "send_chk(", 1),
@@ -695,28 +703,25 @@ fn every_way_to_the_wire_goes_through_a_door_that_asks() {
         (stage_send, "resubmit_held(", 1),
         // Door 1, a first send: the write path, the start (two), the drain (a document, the END).
         ("services/write_path/inline.rs", "stage_send::run(", 1),
-        ("services/reconciliation/boot_phase.rs", "stage_send::run(", 2),
-        ("services/offline_sync/backlog_drain.rs", "stage_send::run(", 2),
+        (the_start, "stage_send::run(", 2),
+        (drain, "stage_send::run(", 2),
         // Door 2, a resend: the held resolver's and a person's; the other two are the tests'.
-        ("services/reconciliation/held_resolution.rs", "resend_held(", 1),
+        (resolver, "resend_held(", 1),
         (stage_send, "authorize_resend(", 1),
-        ("db/repositories/delivery_reservation.rs", "authorize_resend(", 2),
+        (permit, "authorize_resend(", 2),
         // Door 3, a code request: a person's, the service's (periodic, after an adoption or an
         // addition), the command line's.
         (codes, "ask_offline_codes(", 1),
         (codes, "replenish_signed_by(", 1),
         ("operator_actions.rs", "replenish_signed_by(", 1),
-        ("services/offline_sync/auto_replenish.rs", "replenish_signed_by(", 1),
+        (the_look, "replenish_signed_by(", 1),
     ];
     let expected = expected.map(|(file, way, count)| ((file.to_string(), way), count));
     assert_eq!(found, BTreeMap::from(expected));
 
     for (file, door) in [
         (stage_send, "async fn run_one_attempt("),
-        (
-            "db/repositories/delivery_reservation.rs",
-            "async fn authorize_resend(",
-        ),
+        (permit, "async fn authorize_resend("),
         (codes, "async fn replenish_signed_by("),
     ] {
         let code = code_of(&sources().join(file));

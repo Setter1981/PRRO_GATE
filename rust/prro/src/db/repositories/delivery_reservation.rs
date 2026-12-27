@@ -925,12 +925,13 @@ pub(crate) async fn authorize_resend(
         is_drain_hold, is_held_session_end, AUTO_RESOLVABLE_DOC_TYPES, NC03_RESTORED_EVENT,
     };
     use crate::services::registration_check;
-    let register: Option<String> =
-        sqlx::query_scalar("SELECT fiscal_number FROM delivery_reservation WHERE reservation_id = ?")
-            .bind(&reservation_id[..])
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(ResendRefused::Db)?;
+    let register: Option<String> = sqlx::query_scalar(
+        "SELECT fiscal_number FROM delivery_reservation WHERE reservation_id = ?",
+    )
+    .bind(&reservation_id[..])
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ResendRefused::Db)?;
     let register = register.ok_or(ResendRefused::NotHeld)?;
     if registration_check::suspicion_stands_on(&mut *tx, &register)
         .await
