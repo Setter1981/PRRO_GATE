@@ -25,7 +25,7 @@ use prro::transports::dps::error::{AuthorizationKind, DpsError};
 
 use proptest::prelude::*;
 
-use crate::common::scripted_dps::{PeerLedger, ScriptedDps};
+use crate::common::scripted_dps::PeerLedger;
 use crate::deregistered;
 use crate::interp::{self, cover, FuzzCtx};
 use crate::model::RefModel;
@@ -140,7 +140,7 @@ async fn issued(ctx: &FuzzCtx) -> BTreeSet<i64> {
 /// Production asks the tax service: a register struck off is refused by the service itself, a
 /// mistake is scripted, anything else is answered with the register's card.
 async fn ask(ctx: &FuzzCtx, mistake: bool) -> Verdict {
-    let (dps, _) = ScriptedDps::twin_for(&ctx.pool, ctx.fn_id()).expect("the tax service");
+    let dps = ctx.new_dps();
     // The tip guard after a lift asks for the latest check.
     dps.answer_last_chk_from_peer();
     dps.push_info(if mistake {

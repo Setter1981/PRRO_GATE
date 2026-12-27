@@ -1037,7 +1037,7 @@ impl FuzzCtx {
     /// answer asks `lastChk` BEFORE an online document: that question is answered from the
     /// simulated service's own ledger, the document's own questions from the script. For an
     /// unmarked register the two are the same.
-    fn new_dps(&self) -> ScriptedDps {
+    pub fn new_dps(&self) -> ScriptedDps {
         let dps = self.script_only_dps();
         if self.unsettled_codes().is_set(&self.fn_id) {
             dps.answer_last_chk_before_send_from_peer();

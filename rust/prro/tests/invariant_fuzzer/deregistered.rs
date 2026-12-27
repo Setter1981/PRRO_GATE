@@ -99,8 +99,11 @@ pub async fn silent_step(
     let called = calls(ctx);
     let answer = match step {
         S3Op::Core(op) => {
+            // The model calls a crash a fault in every mode but `DEREGISTERED`; on a blocked
+            // register the request is refused before the stage it would die in.
+            let crash = matches!(op, Op::Crash(_) | Op::CrashSend(_));
             assert!(
-                matches!(model.apply(op), ExpectedOutcome::NoMutation),
+                crash || matches!(model.apply(op), ExpectedOutcome::NoMutation),
                 "{mode:?}, {op:?}: the model moves"
             );
             format!("{:?}", Box::pin(interp::run_op(ctx, op)).await)
