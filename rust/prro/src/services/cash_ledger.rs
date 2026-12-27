@@ -55,21 +55,9 @@
 
 use crate::db::models::ids::ShiftId;
 use crate::db::repositories::cash_carry_settings::{self, CashCarryMode};
-use crate::db::repositories::fiscal_documents::counted_in_turnover;
+use crate::db::repositories::fiscal_documents::{counted_shift_receipts, CountedReceipt};
 use crate::db::tx::WriteTxConn;
-use crate::db::types::DbShiftId;
 use sqlx::SqlitePool;
-
-/// bd `PRRO_GATE-a6n` — row shape of a turnover query that needs the doc type:
-/// `(doc_type, payload_json, state, offline_fiscal_no, server_fiscal_no)`.
-/// The last three are the columns [`counted_in_turnover`] discriminates on;
-/// they are fetched so the ONE predicate is applied in Rust (reusing the
-/// `is_issued` SSOT verbatim) instead of being re-spelled as a SQL literal.
-type TurnoverTypedRow = (String, String, String, Option<i64>, Option<String>);
-
-/// The same without the doc type, for single-`doc_type` queries:
-/// `(payload_json, state, offline_fiscal_no, server_fiscal_no)`.
-type TurnoverPayloadRow = (String, String, Option<i64>, Option<String>);
 
 /// Derive cash-on-hand from the opening anchor and per-shift cash totals.
 ///
@@ -86,7 +74,7 @@ type TurnoverPayloadRow = (String, String, Option<i64>, Option<String>);
 /// `epz_out_kop`      = Σ sum for EPZ (cash-advance) docs (turnover-counted).
 ///
 /// "turnover-counted" is
-/// [`counted_in_turnover`](crate::db::repositories::fiscal_documents::counted_in_turnover)
+/// [`counted_in_shift_sums`](crate::db::repositories::fiscal_documents::counted_in_shift_sums)
 /// — bd `PRRO_GATE-a6n`.  It replaced the literal `state IN ('ACK','OFFLINE_LOCAL_ACK')`,
 /// which read DELIVERY state as FISCAL validity and dropped an issued offline
 /// receipt from the drawer for the whole drain walk.
@@ -198,52 +186,59 @@ pub async fn aggregate_shift_cash(
     fiscal_number: &str,
     shift_id: ShiftId,
 ) -> sqlx::Result<(i64, i64, i64, i64, i64)> {
-    use crate::db::models::enums::DocType;
-
-    let receipts = crate::db::repositories::fiscal_documents::list_shift_issued_receipts(
-        pool,
-        fiscal_number,
-        shift_id,
-    )
-    .await?;
-
-    let mut cash_sell: i64 = 0;
-    let mut cash_return: i64 = 0;
-
-    for (doc_type, payload_json, _snap_id) in &receipts {
-        let Ok(parsed) = serde_json::from_str::<StoredCheckPayments>(payload_json) else {
-            continue; // malformed payload: skip; invariant_scan will catch it
-        };
-        for p in parsed.payments {
-            // type_code "0" = a cash-class payment form (form 1, and any further form marked
-            // cash), counted net of the change given from it.
-            let settled = p.settled_kop();
-            if p.type_code == "0" && settled > 0 {
-                match doc_type {
-                    DocType::Sell => cash_sell = cash_sell.saturating_add(settled),
-                    DocType::Return => cash_return = cash_return.saturating_add(settled),
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    // SERVICE_IN / SERVICE_OUT: read amount_kop from service docs.
-    let (service_in, service_out) =
-        aggregate_shift_service_io(pool, fiscal_number, shift_id).await?;
-
-    // EPZ: read sum_kop from EPZ docs (drives cash OUT of the drawer).
-    let epz_out = aggregate_shift_epz(pool, fiscal_number, shift_id).await?;
-
-    Ok((cash_sell, cash_return, service_in, service_out, epz_out))
+    let mut conn = pool.acquire().await?;
+    let receipts = counted_shift_receipts(&mut conn, fiscal_number, shift_id, None).await?;
+    Ok(sum_shift_cash(&receipts))
 }
 
-/// Aggregate EPZ (видача готівки за ЕПЗ) docs for a shift into `epz_out_kop`.
-///
-/// Reads `fiscal_documents` with `doc_type = 'CASH_ADVANCE_EPZ'` filtered by
-/// [`counted_in_turnover`] (same turnover-set as SELL/RETURN / service-io).
-/// `sum_kop` from the stored EPZ payload.  Mirrors
-/// [`aggregate_shift_service_io`].
+/// The five sums of [`aggregate_shift_cash`] over the shift's counted receipts. A payload that does
+/// not parse adds nothing (`invariant_scan` catches it), nor does an amount that is not above zero.
+pub(crate) fn sum_shift_cash(receipts: &[CountedReceipt]) -> (i64, i64, i64, i64, i64) {
+    use crate::db::models::enums::DocType;
+
+    let (mut cash_sell, mut cash_return) = (0i64, 0i64);
+    let (mut service_in, mut service_out, mut epz_out) = (0i64, 0i64, 0i64);
+    for receipt in receipts {
+        let payload = receipt.payload_json.as_str();
+        let (sum, kop) = match receipt.doc_type {
+            // type_code "0" = a cash-class payment form (form 1, and any further form marked
+            // cash), counted net of the change given from it.
+            DocType::Sell | DocType::Return => {
+                let Ok(parsed) = serde_json::from_str::<StoredCheckPayments>(payload) else {
+                    continue;
+                };
+                let cash = (parsed.payments.iter())
+                    .filter(|p| p.type_code == "0")
+                    .map(|p| p.settled_kop().max(0))
+                    .fold(0i64, i64::saturating_add);
+                match receipt.doc_type {
+                    DocType::Sell => (&mut cash_sell, cash),
+                    _ => (&mut cash_return, cash),
+                }
+            }
+            DocType::ServiceIn | DocType::ServiceOut => {
+                let Ok(parsed) = serde_json::from_str::<StoredServiceIoPayload>(payload) else {
+                    continue;
+                };
+                match receipt.doc_type {
+                    DocType::ServiceIn => (&mut service_in, parsed.amount_kop),
+                    _ => (&mut service_out, parsed.amount_kop),
+                }
+            }
+            DocType::CashAdvanceEpz => {
+                let Ok(parsed) = serde_json::from_str::<StoredEpzPayload>(payload) else {
+                    continue;
+                };
+                (&mut epz_out, parsed.sum_kop)
+            }
+            _ => continue,
+        };
+        *sum = sum.saturating_add(kop.max(0));
+    }
+    (cash_sell, cash_return, service_in, service_out, epz_out)
+}
+
+/// The EPZ (видача готівки за ЕПЗ) sum of [`aggregate_shift_cash`] alone: `epz_out_kop`.
 ///
 /// Pure main-pool SELECT; no network/crypto (invariant #1).
 pub async fn aggregate_shift_epz(
@@ -251,79 +246,8 @@ pub async fn aggregate_shift_epz(
     fiscal_number: &str,
     shift_id: ShiftId,
 ) -> sqlx::Result<i64> {
-    let rows: Vec<TurnoverPayloadRow> = sqlx::query_as(
-        "SELECT payload_json, state, offline_fiscal_no, server_fiscal_no \
-         FROM fiscal_documents \
-         WHERE fiscal_number = ? AND shift_id = ? \
-           AND doc_type = 'CASH_ADVANCE_EPZ' \
-         ORDER BY lnd",
-    )
-    .bind(fiscal_number)
-    .bind(DbShiftId(shift_id))
-    .fetch_all(pool)
-    .await?;
-
-    let mut epz_out: i64 = 0;
-    for (payload_json, state, ofn, sfn) in &rows {
-        if !counted_in_turnover(state, *ofn, sfn.as_deref()) {
-            continue;
-        }
-        let Ok(parsed) = serde_json::from_str::<StoredEpzPayload>(payload_json) else {
-            continue; // malformed: skip
-        };
-        if parsed.sum_kop <= 0 {
-            continue;
-        }
-        epz_out = epz_out.saturating_add(parsed.sum_kop);
-    }
+    let (.., epz_out) = aggregate_shift_cash(pool, fiscal_number, shift_id).await?;
     Ok(epz_out)
-}
-
-/// Aggregate SERVICE_IN and SERVICE_OUT docs for a shift.
-///
-/// Returns `(service_in_kop, service_out_kop)`.
-/// Reads from `fiscal_documents` with `doc_type IN ('SERVICE_IN','SERVICE_OUT')`
-/// filtered by [`counted_in_turnover`] (same turnover-set as SELL/RETURN).
-///
-/// Pure main-pool SELECT; no network/crypto (invariant #1).
-pub async fn aggregate_shift_service_io(
-    pool: &SqlitePool,
-    fiscal_number: &str,
-    shift_id: ShiftId,
-) -> sqlx::Result<(i64, i64)> {
-    let rows: Vec<TurnoverTypedRow> = sqlx::query_as(
-        "SELECT doc_type, payload_json, state, offline_fiscal_no, server_fiscal_no \
-         FROM fiscal_documents \
-         WHERE fiscal_number = ? AND shift_id = ? \
-           AND doc_type IN ('SERVICE_IN','SERVICE_OUT') \
-         ORDER BY lnd",
-    )
-    .bind(fiscal_number)
-    .bind(DbShiftId(shift_id))
-    .fetch_all(pool)
-    .await?;
-
-    let mut service_in: i64 = 0;
-    let mut service_out: i64 = 0;
-
-    for (doc_type_str, payload_json, state, ofn, sfn) in &rows {
-        if !counted_in_turnover(state, *ofn, sfn.as_deref()) {
-            continue;
-        }
-        let Ok(parsed) = serde_json::from_str::<StoredServiceIoPayload>(payload_json) else {
-            continue; // malformed: skip
-        };
-        if parsed.amount_kop <= 0 {
-            continue;
-        }
-        match doc_type_str.as_str() {
-            "SERVICE_IN" => service_in = service_in.saturating_add(parsed.amount_kop),
-            "SERVICE_OUT" => service_out = service_out.saturating_add(parsed.amount_kop),
-            _ => {}
-        }
-    }
-
-    Ok((service_in, service_out))
 }
 
 /// Tx-based variant of [`aggregate_shift_cash`] — runs INSIDE a `with_immediate`
@@ -342,108 +266,8 @@ pub async fn aggregate_shift_cash_tx(
     fiscal_number: &str,
     shift_id: ShiftId,
 ) -> sqlx::Result<(i64, i64, i64, i64, i64)> {
-    use crate::db::models::enums::DocType;
-
-    // SELL / RETURN cash legs.
-    let rows: Vec<TurnoverTypedRow> = sqlx::query_as(
-        "SELECT doc_type, payload_json, state, offline_fiscal_no, server_fiscal_no \
-         FROM fiscal_documents \
-         WHERE fiscal_number = ? AND shift_id = ? \
-           AND doc_type IN ('SELL','RETURN') \
-         ORDER BY lnd",
-    )
-    .bind(fiscal_number)
-    .bind(DbShiftId(shift_id))
-    .fetch_all(&mut **tx)
-    .await?;
-
-    let mut cash_sell: i64 = 0;
-    let mut cash_return: i64 = 0;
-
-    for (doc_type_str, payload_json, state, ofn, sfn) in &rows {
-        if !counted_in_turnover(state, *ofn, sfn.as_deref()) {
-            continue;
-        }
-        let Ok(parsed) = serde_json::from_str::<StoredCheckPayments>(payload_json) else {
-            continue;
-        };
-        let doc_type: DocType = match doc_type_str.as_str() {
-            "SELL" => DocType::Sell,
-            "RETURN" => DocType::Return,
-            _ => continue,
-        };
-        for p in parsed.payments {
-            // Net of the change given from the leg — the same as `aggregate_shift_cash`.
-            let settled = p.settled_kop();
-            if p.type_code == "0" && settled > 0 {
-                match doc_type {
-                    DocType::Sell => cash_sell = cash_sell.saturating_add(settled),
-                    DocType::Return => cash_return = cash_return.saturating_add(settled),
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    // SERVICE_IN / SERVICE_OUT — in the same tx snapshot.
-    let svc_rows: Vec<TurnoverTypedRow> = sqlx::query_as(
-        "SELECT doc_type, payload_json, state, offline_fiscal_no, server_fiscal_no \
-         FROM fiscal_documents \
-         WHERE fiscal_number = ? AND shift_id = ? \
-           AND doc_type IN ('SERVICE_IN','SERVICE_OUT') \
-         ORDER BY lnd",
-    )
-    .bind(fiscal_number)
-    .bind(DbShiftId(shift_id))
-    .fetch_all(&mut **tx)
-    .await?;
-
-    let mut service_in: i64 = 0;
-    let mut service_out: i64 = 0;
-    for (doc_type_str, payload_json, state, ofn, sfn) in &svc_rows {
-        if !counted_in_turnover(state, *ofn, sfn.as_deref()) {
-            continue;
-        }
-        let Ok(parsed) = serde_json::from_str::<StoredServiceIoPayload>(payload_json) else {
-            continue;
-        };
-        if parsed.amount_kop <= 0 {
-            continue;
-        }
-        match doc_type_str.as_str() {
-            "SERVICE_IN" => service_in = service_in.saturating_add(parsed.amount_kop),
-            "SERVICE_OUT" => service_out = service_out.saturating_add(parsed.amount_kop),
-            _ => {}
-        }
-    }
-
-    // EPZ (CASH_ADVANCE_EPZ) — in the same tx snapshot.  Drives cash OUT.
-    let epz_rows: Vec<TurnoverPayloadRow> = sqlx::query_as(
-        "SELECT payload_json, state, offline_fiscal_no, server_fiscal_no \
-         FROM fiscal_documents \
-         WHERE fiscal_number = ? AND shift_id = ? \
-           AND doc_type = 'CASH_ADVANCE_EPZ' \
-         ORDER BY lnd",
-    )
-    .bind(fiscal_number)
-    .bind(DbShiftId(shift_id))
-    .fetch_all(&mut **tx)
-    .await?;
-    let mut epz_out: i64 = 0;
-    for (payload_json, state, ofn, sfn) in &epz_rows {
-        if !counted_in_turnover(state, *ofn, sfn.as_deref()) {
-            continue;
-        }
-        let Ok(parsed) = serde_json::from_str::<StoredEpzPayload>(payload_json) else {
-            continue;
-        };
-        if parsed.sum_kop <= 0 {
-            continue;
-        }
-        epz_out = epz_out.saturating_add(parsed.sum_kop);
-    }
-
-    Ok((cash_sell, cash_return, service_in, service_out, epz_out))
+    let receipts = counted_shift_receipts(tx, fiscal_number, shift_id, None).await?;
+    Ok(sum_shift_cash(&receipts))
 }
 
 /// Derive the closing cash-on-hand for a shift from its DB receipts.

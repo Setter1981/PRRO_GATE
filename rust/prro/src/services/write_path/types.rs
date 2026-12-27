@@ -92,16 +92,40 @@ pub struct WorkerContext {
     pub tax_resolution_snapshot_id: Option<i64>,
 }
 
-/// A receipt a Z is issued over although the tax service has not confirmed it yet: the Z gate's one
-/// exemption (`z_builder::z_gate`). Stage 1 records them in the transaction that mints the Z.
+/// What a receipt a Z is issued over waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnconfirmedKind {
+    /// Issued online and numbered by the tax service: its confirmation.
+    Numbered,
+    /// The resting hold the register sells offline over, issued ONLINE: the answer to its send was
+    /// lost.
+    HeldOnline,
+    /// The same hold, issued OFFLINE: its delivery was interrupted with no answer.
+    HeldOffline,
+}
+
+impl UnconfirmedKind {
+    /// The Warning row's `kind`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Numbered => "NUMBERED",
+            Self::HeldOnline => "HELD_ONLINE",
+            Self::HeldOffline => "HELD_OFFLINE",
+        }
+    }
+}
+
+/// A receipt a Z is issued over although the tax service has not confirmed it yet: the Z gate's
+/// exemptions (`z_builder::z_gate`). Stage 1 records them in the transaction that mints the Z.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnconfirmedReceipt {
     pub document_id: DocumentId,
     pub state: DocState,
     /// The register's local number of the receipt.
     pub lnd: i64,
-    /// The number the tax service answered its send with.
-    pub server_fiscal_no: String,
+    /// The number the tax service answered its send with; `None` for a held one.
+    pub server_fiscal_no: Option<String>,
+    pub kind: UnconfirmedKind,
 }
 
 /// Reason for a stage-2 guard rejection.  Carried by

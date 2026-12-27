@@ -345,7 +345,8 @@ none do, and only «решту скасувати» for the session's BEGIN or a
 - **A Z-report among the kept documents** is delivered exactly as it was printed: its sums still count
   the document given up. The same CRITICAL row names the difference (`z_carries_ruled_out`: the Z and its
   number, the document given up, its local number, type and total in kopecks) — give it to the
-  accountant.
+  accountant. An online receipt ruled `not-accepted` after a Z was issued over it (§6d.2) is named the
+  same way.
 - **Refused, nothing changed, exit 65**: `DELIVER_REST_OVER_SESSION_BEGIN`,
   `DELIVER_REST_OVER_SHIFT_OPEN` (rule `not-accepted-offline`), `DELIVER_REST_NOT_AN_OFFLINE_DOCUMENT`
   (rule `not-accepted`); and, as `not-accepted-offline` is, while a shift closed offline stands before
@@ -469,7 +470,7 @@ time it shows is that moment, NOT the time the document was sent.
 
 **What goes on meanwhile**: the register sells. The Z report is refused until the document is
 confirmed when the document is a receipt (a sale, a return, service cash, a cash advance); the page
-says so for such a document only. (One exception: a shift over 24 h, §6d.2.)
+says so for such a document only. (Exceptions: an offline register, a shift over 24 h, §6d.2.)
 
 **On the return from offline** the same happens to a document the register is delivering: it stays
 where it is, no error is written, and the register goes back to selling offline in the same session (a
@@ -969,23 +970,42 @@ automatic Z waits and spends no attempt: the first tick after the register is ba
 attempt is made only when the last one can no longer produce a Z (no document, or one refused,
 aborted, cancelled or ruled out); a Z that is held or waits for a person's ruling gets none.
 
-**A shift over 24 h with a sale not confirmed yet** (operator decision 2026-12-25). As a rule the Z
-waits for every receipt of its shift (`Z_QUIESCENCE_PENDING`). One case does not wait: the register is
-`OFFLINE` or `ONLINE`, the shift is over 24 h (whatever `enforce_shift_24h` says), and all it waits
-for are receipts issued ONLINE which the tax service answered with a number and has not confirmed.
-Offline they cannot be confirmed until the link is back; online the tax service's answer about them
-stays behind or does not come; and closing the shift in time matters more. The Z — automatic, or asked
-for by the till, the console or 1C — is issued offline or sent, as the register works now, its totals
-include those receipts, the caller gets the ordinary answer, and the journal gets one row:
+**A Z over a receipt whose outcome is not known yet** (operator decisions 2026-12-25 and 2026-12-27).
+As a rule the Z waits for every receipt of its shift (`Z_QUIESCENCE_PENDING`). It does not wait when
+all it would wait for is:
+
+- on an `OFFLINE` register, at any age of the shift: receipts issued ONLINE which the tax service
+  answered with a number and has not confirmed, and THE receipt the register sells offline over —
+  one whose answer was lost, or an offline one whose delivery was interrupted
+  (`DELIVERY_HELD_SELLING_OFFLINE` in the status);
+- on an `ONLINE` register, only once the shift is over 24 h (whatever `enforce_shift_24h` says): the
+  numbered ones alone.
+
+Offline their outcome cannot be known until the link is back, and closing the shift in time matters
+more. The Z — automatic, or asked for by the till, the console or 1C — is issued offline or sent, as
+the register works now, its totals include those receipts, the caller gets the ordinary answer, and
+the journal gets one row:
 
 | Event | Severity | Meaning |
 |-------|----------|---------|
-| `Z_OVER_UNCONFIRMED_DOCUMENT` | Warning | The Z was issued over receipts not confirmed yet: `z_document_id` and per receipt `document_id`, `state`, `lnd`, `server_fiscal_no`. |
+| `Z_OVER_UNCONFIRMED_DOCUMENT` | Warning | The Z was issued over receipts not confirmed yet: `z_document_id` and per receipt `document_id`, `state`, `lnd`, `server_fiscal_no` (`null` for one with no answer) and `kind`: `NUMBERED`, `HELD_ONLINE`, `HELD_OFFLINE`. |
 
-Nothing to do: once the tax service answers again the service confirms the receipts by itself.
-Anything else the shift waits for holds the Z as always — a receipt with no answer, one issued offline
-that is on its way, one in manual reconciliation (§3.7) — and so does a shift under 24 h or a register
-on its way between the two modes or stopped (`GOING_OFFLINE`, `GOING_ONLINE`, `STOP_MODE`).
+Nothing to do: once the tax service answers again the service settles the receipts by itself, a held
+one before the Z is delivered. Anything else the shift waits for holds the Z as always — a receipt on
+its way, a held one that waits for a person, one in manual reconciliation (§3.7) — and so does a
+register on its way between the two modes or stopped (`GOING_OFFLINE`, `GOING_ONLINE`, `STOP_MODE`).
+
+*If a held receipt is then ruled "not accepted"*, the Z and the next shift's opening cash stay as they
+were: both count it. The ruling's CRITICAL `OPERATOR_COMPLETION` row names the Z and the sum
+(`z_carries_ruled_out`, §3.5) — give it to the accountant. On a register whose cash is carried
+(`carry`): if that sale is rung again after the next shift was opened, its cash is counted twice —
+take it out of the register's figure by a service withdrawal of the same sum; if the ruling came
+before the Z was delivered and no next shift was open, the next shift opens without that cash, and
+ringing the sale again puts it right.
+
+*A held OFFLINE receipt refused by the tax service after the next shift was opened* cannot be ruled
+"not accepted": both rulings are refused while a shift closed offline stands before the current one
+(§3.5). Remove the cause and press «Передати ще раз»; if the tax service will not take it, support.
 
 *If the tax service then does not confirm such a receipt* (it goes to manual reconciliation, §3.7), the
 Z stays as it was signed and delivered, with the receipt in it. What a person sees until it is settled:

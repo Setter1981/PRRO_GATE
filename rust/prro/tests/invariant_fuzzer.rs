@@ -9907,14 +9907,13 @@ fn slice3_f2_no_begin_is_minted_under_the_fence() {
     });
 }
 
-/// S3-F3 (adjudicated 2026-12-11: production right, the model had the gap) — an online sale
-/// whose confirmation is pending (`[Ack, NotFound]`: SENT), then the register goes offline, then an
-/// offline Z: production's Z gate refuses it `Z_QUIESCENCE_PENDING` — an offline Z waits while an
-/// online receipt's fate is unknown — and mints NOTHING (the gate runs before the BEGIN hoist).
-/// Shrunk by the fuzzer in the multi-register lane: `[OnlineSell([Ack, NotFound]), GoOffline,
-/// OfflineZReport]`; the model now mirrors the gate (`S3Model::offline_z_quiescence`).
+/// S3-F3 (shrunk by the fuzzer in the multi-register lane: `[OnlineSell([Ack, NotFound]),
+/// GoOffline, OfflineZReport]`) — an online sale whose confirmation is pending (SENT), then the
+/// register goes offline, then an offline Z: production's Z gate lets it through at any age of the
+/// shift (operator's decision 2026-12-27; it refused it `Z_QUIESCENCE_PENDING` before), and the
+/// sale waits on; the model mirrors the gate (`S3Model::offline_z_quiescence`).
 #[test]
-fn slice3_offline_z_waits_for_an_unconfirmed_online_receipt() {
+fn slice3_offline_z_goes_over_an_unconfirmed_online_receipt_at_any_age() {
     s3_rt().block_on(async {
         let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
         slice3::seed_codes(&ctx, slice3::S3_CODES).await;
@@ -9924,24 +9923,23 @@ fn slice3_offline_z_waits_for_an_unconfirmed_online_receipt() {
         )
         .await;
         slice3::go_offline(&ctx).await.expect("go offline");
-        let before = s3_ledger_lines(&ctx).await;
         let z = interp::run_op(&mut ctx, &Op::OfflineZReport).await;
         let after = s3_ledger_lines(&ctx).await;
         assert!(
-            matches!(&z, interp::RealOutcome::Refused(r) if r.contains("Z_QUIESCENCE_PENDING")),
+            !matches!(&z, interp::RealOutcome::Refused(_)),
             "the offline Z over an unconfirmed online receipt: {z:?}; ledger {after:#?}"
         );
+        assert_eq!(ctx.count_doc_type("Z_REPORT").await, 1, "{after:#?}");
         assert_eq!(
-            after, before,
-            "the refused Z minted nothing (no BEGIN either)"
+            ctx.read_shift_state().await,
+            ShiftState::ClosingLocalPendingDrain
         );
-        assert_eq!(ctx.read_shift_state().await, ShiftState::Opened);
     });
 }
 
 /// The same over 24 h (bd `PRRO_GATE-tqmr`): the offline Z does not wait — asked for and automatic
 /// —, its row names the sale (`slice3::check_z_over_rows`), and the drain then closes the shift, the
-/// next one opens and sells. Under 24 h it waits.
+/// next one opens and sells. Under 24 h only the one asked for is due.
 #[test]
 fn slice3_offline_z_over_24h_goes_over_an_unconfirmed_online_receipt() {
     let lane = |hours: i64, z: Op| {
@@ -9972,10 +9970,10 @@ fn slice3_offline_z_over_24h_goes_over_an_unconfirmed_online_receipt() {
             .copied()
             .unwrap_or(0)
     };
-    assert_eq!(lane(23, Op::OfflineZReport), 0);
-    assert_eq!(lane(23, Op::AutoZTick), 0);
-    assert_eq!(lane(25, Op::OfflineZReport), 1);
-    assert_eq!(lane(25, Op::AutoZTick), 2);
+    assert_eq!(lane(23, Op::OfflineZReport), 1);
+    assert_eq!(lane(23, Op::AutoZTick), 1);
+    assert_eq!(lane(25, Op::OfflineZReport), 2);
+    assert_eq!(lane(25, Op::AutoZTick), 3);
 }
 
 /// The same on a register that stays ONLINE (operator's decision 2026-12-25, item 7): over 24 h the

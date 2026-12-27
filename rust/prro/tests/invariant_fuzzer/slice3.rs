@@ -440,17 +440,20 @@ impl S3Model {
     }
 
     /// Production's `z_builder::z_gate` over what is still pending after its strict pass (bd
-    /// `PRRO_GATE-tqmr`), every clause mirrored: the node OFFLINE or ONLINE; the shift over 24 h
-    /// (`Budgets::shift_over_24h`, whatever the lifted limits — `None`: a shift without a
+    /// `PRRO_GATE-tqmr`), every clause mirrored: the node OFFLINE, or ONLINE with the shift over
+    /// 24 h (`Budgets::shift_over_24h`, whatever the lifted limits — `None`: a shift without a
     /// SHIFT_OPEN has no age); and EVERY document pending of the kind
     /// `fiscal_documents::awaits_only_confirmation` names — born online, numbered by the tax
-    /// service, `SENT` / `KVT1` / `KVT2`.
+    /// service, `SENT` / `KVT1` / `KVT2`. The gate's other kind, the resting hold an OFFLINE register
+    /// sells over, has no clause: no lane of this model leaves a hold on an OFFLINE register
+    /// (`RefModel`'s fence); the link lane reaches it (`lane::REACH`, "a Z over a held receipt").
     fn z_goes_over(&self, model: &RefModel, rest: &[(i64, DocState)]) -> bool {
-        matches!(model.mode, NodeMode::Offline | NodeMode::Online)
-            && model
-                .time
-                .shift_seconds()
-                .is_some_and(|s| s >= crate::time_model::SHIFT_LIMIT_SECONDS)
+        (model.mode == NodeMode::Offline
+            || model.mode == NodeMode::Online
+                && model
+                    .time
+                    .shift_seconds()
+                    .is_some_and(|s| s >= crate::time_model::SHIFT_LIMIT_SECONDS))
             && rest.iter().all(|(lnd, st)| {
                 matches!(st, DocState::Sent | DocState::Kvt1 | DocState::Kvt2)
                     && !model.offline_origin_lnds.contains(lnd)

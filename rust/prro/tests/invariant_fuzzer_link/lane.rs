@@ -701,6 +701,7 @@ pub const REACH: &[&str] = &[
     "the link answered the resolver about a hold, then dropped",
     "HalfOpen for >= 60 rounds over a backlog",
     "an automatic offline entry",
+    "a Z over a held receipt",
     "a never-left online sale re-issued offline",
     "... and its Replay",
     "G1 entered",
@@ -1641,6 +1642,9 @@ impl Case {
                 }
                 "AUTO_GO_OFFLINE" => {
                     self.reach.insert("an automatic offline entry");
+                }
+                "Z_OVER_UNCONFIRMED_DOCUMENT" if p["documents"].to_string().contains("HELD_") => {
+                    self.reach.insert("a Z over a held receipt");
                 }
                 "OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED" => {
                     let code = p["code"].as_str().unwrap_or("?");
