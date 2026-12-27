@@ -530,7 +530,7 @@ pub async fn opening_for_new_shift(
 /// anchor plus the counted cash of the documents bound to it ([`derive_closing_cash`] —
 /// keyed on that shift's id, the pool twin of the computation the shift transition service
 /// stores as its closing drawer when the drain closes it, edge 13). Only a shift open beside it
-/// (the detaching open, behind the slice-2 seam) reads it; for any other open the projection is
+/// (the detaching open) reads it; for any other open the projection is
 /// not closing and nothing changes.
 ///
 /// Pure main-pool reads, called BEFORE the write-tx (invariant #1).

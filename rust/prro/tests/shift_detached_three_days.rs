@@ -1,8 +1,7 @@
 //! An outage of several days with a new shift opened every day beside the ones closed offline
 //! (design "a new shift during a long outage", slice 5): the whole way through the REAL ingress
 //! core, write path, automatic Z, the supervisor's own probe and drain, the operator's actions —
-//! over a stub tax service that checks the chain. The detaching open is behind the TEST-ONLY seam
-//! (`write_path::shift_beside_closing`): a production build still refuses it.
+//! over a stub tax service that checks the chain.
 //!
 //! * three days under the emergency regime (the 36 h / 168 h limits lifted; the offline codes stay
 //!   mandatory): the ledger oracle clean after every step;

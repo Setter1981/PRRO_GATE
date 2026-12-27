@@ -5,7 +5,7 @@
 //! * One shift — opened online, opened offline, closed offline: back to `OPENED`,
 //!   `OPENED_LOCAL_PENDING_DRAIN`, `CLOSING_LOCAL_PENDING_DRAIN`; the drain delivers the rest and
 //!   finalizes; nothing is sent twice; the oracle is clean.
-//! * Two shifts (the test-only seam open: one detached), the refused document in either: every
+//! * Two shifts (one detached), the refused document in either: every
 //!   shift back, the drain finishes (this replaces the slice-3 characterisation that such a
 //!   register stays stopped after the ruling).
 //! * (An `Accepted` number the tax service does not confirm is refused at the ruling since part 2
@@ -243,6 +243,7 @@ impl OperatorKeyLoader for FixtureLoader {
     }
 }
 
+/// HISTORY, without effect (`drain_stop_common::Seam`): one write path, the production one.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Seam {
     Closed,
@@ -259,7 +260,7 @@ struct Gateway {
     _dir: tempfile::TempDir,
 }
 
-async fn gateway(seam: Seam) -> Gateway {
+async fn gateway(_: Seam) -> Gateway {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir
         .path()
@@ -331,11 +332,8 @@ async fn gateway(seam: Seam) -> Gateway {
             .await
             .expect("build_from_db"),
     );
-    let binding = InlineWritePath::new(app.clone(), registry.clone());
-    let wp: Arc<dyn WritePathEntry> = match seam {
-        Seam::Closed => Arc::new(binding),
-        Seam::Open => Arc::new(binding.with_shift_open_beside_closing()),
-    };
+    let wp: Arc<dyn WritePathEntry> =
+        Arc::new(InlineWritePath::new(app.clone(), registry.clone()));
     Gateway {
         app,
         wp,
@@ -1088,7 +1086,7 @@ async fn one_shift_closed_offline_returns_to_closing_and_the_finalize_closes_it(
 
 // ─── 4. two shifts: every shift back, whichever held the refused document ────
 
-/// Case 4. Two shifts in one session (the seam open: shift 1 detached, shift 2 current), the refused
+/// Case 4. Two shifts in one session (shift 1 detached, shift 2 current), the refused
 /// document in shift 1 (`reject_at` 2) or in shift 2 (5). After `Accepted` every shift is back —
 /// shift 2 (current) `OPENED_LOCAL_PENDING_DRAIN`, shift 1 (detached) `CLOSING_LOCAL_PENDING_
 /// DRAIN`, in that order, both named in the one Critical row — and the drain finishes: shift 1

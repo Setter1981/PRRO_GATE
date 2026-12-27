@@ -8,14 +8,14 @@
 //! it opens an offline session on a BEGIN, closes it on an END, refuses an offline document sent
 //! outside one):
 //!   day 1 — shift opened online, an online sale, the link is lost, offline sales;
-//!   day 2 — the 24 h auto-Z closes the shift OFFLINE; the cashier tries to open a shift and sell;
-//!   day 3 — the link returns: probe, drain, convergence; then a shift opens online.
+//!   day 2 — the 24 h auto-Z closes the shift OFFLINE; the cashier opens the next shift and sells;
+//!   day 3 — the link returns: probe, drain, convergence; the shift closes and one opens online.
 //!
-//! What it pins (today's behaviour, named for what it shows): after the offline Z the register
-//! cannot open a new shift (`SHIFT_CLOSING_IN_FLIGHT`) nor sell until the link returns — the
-//! offline shift open exists only from a CLOSED shift, and the shift stays
-//! `CLOSING_LOCAL_PENDING_DRAIN` until its Z reaches the tax service. Nothing goes to manual
-//! reconciliation; on day 3 everything drains in order and the register works again.
+//! What it pins: after the offline Z the register opens a new shift beside the closing one and
+//! sells on (until slice 6 of "a new shift during a long outage" it was refused
+//! `SHIFT_CLOSING_IN_FLIGHT` until the link returned — the test's name still says so: the test
+//! inventory counts tests by name). Nothing goes to manual reconciliation; on day 3 everything
+//! drains in order, the first shift closed, the second open.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -502,17 +502,10 @@ async fn a_three_day_outage_with_the_limits_lifted_stops_selling_at_the_offline_
     );
     let open2 = describe(at(&app, &registry, "2026-07-07T09:00:00Z", open2).await);
     eprintln!("TRACE day 2 09:00 shift open: {open2}");
-    assert_eq!(
-        open2,
-        "422 SHIFT_CLOSING_IN_FLIGHT: shift guard refused (SHIFT_CLOSING_IN_FLIGHT)"
-    );
+    assert_eq!(open2, "OfflineLocalAck");
     let sale2 = sell(&app, &registry, "2026-07-07T09:05:00Z", "md-sell-day2").await;
     eprintln!("TRACE day 2 09:05 sale: {sale2}");
-    assert_eq!(
-        sale2,
-        "503 SHIFT_DURATION_LIMIT_EXCEEDED: node refused fiscalization \
-         (SHIFT_DURATION_LIMIT_EXCEEDED)"
-    );
+    assert_eq!(sale2, "OfflineLocalAck");
     let day2_docs = documents(app.db()).await;
     eprintln!("TRACE day 2 documents: {day2_docs:?}");
     assert_eq!(
@@ -524,8 +517,10 @@ async fn a_three_day_outage_with_the_limits_lifted_stops_selling_at_the_offline_
             "SELL OFFLINE_LOCAL_ACK",
             "SELL OFFLINE_LOCAL_ACK",
             "Z_REPORT OFFLINE_LOCAL_ACK",
+            "SHIFT_OPEN OFFLINE_LOCAL_ACK",
+            "SELL OFFLINE_LOCAL_ACK",
         ],
-        "day 2 added nothing: no shift open, no sale"
+        "day 2: the next shift and its sale, behind the Z"
     );
     assert_eq!(sessions(app.db()).await, vec!["OPEN"]);
     let sent_before = tax.received().len();
@@ -554,10 +549,11 @@ async fn a_three_day_outage_with_the_limits_lifted_stops_selling_at_the_offline_
     );
     assert_eq!(
         wire,
-        vec!["Bo", "Do", "Do", "Do", "En"],
-        "BEGIN, the two offline sales and the offline Z, then the END — nothing refused"
+        vec!["Bo", "Do", "Do", "Do", "Do", "Do", "En"],
+        "BEGIN, both shifts' documents in order, then the END — nothing refused"
     );
-    assert_eq!(after, ("ONLINE".to_string(), "CLOSED".to_string()));
+    assert_eq!(after, ("ONLINE".to_string(), "OPENED".to_string()));
+    assert_eq!(shift_states(app.db()).await, vec!["CLOSED", "OPENED"]);
     assert!(
         !docs
             .iter()
@@ -566,7 +562,12 @@ async fn a_three_day_outage_with_the_limits_lifted_stops_selling_at_the_offline_
     );
     assert_eq!(sessions(app.db()).await, vec!["CLOSED"]);
 
-    // The register works again: a shift opens online on day 3.
+    // The register works online: day 2's shift closes and day 3's opens.
+    let z2 = entry("Z_REPORT", "{}", "md-z-2", "2026-07-08T08:30:00Z", None);
+    assert_eq!(
+        describe(at(&app, &registry, "2026-07-08T08:30:00Z", z2).await),
+        "Ack"
+    );
     let open3 = entry(
         "SHIFT_OPEN",
         SHIFT_OPEN_PAYLOAD,

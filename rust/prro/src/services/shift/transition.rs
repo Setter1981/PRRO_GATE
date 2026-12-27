@@ -636,9 +636,7 @@ pub async fn create_shift_in_mode_tx(
 // ([`shifts::detached_for_fn_tx`] lists them). Migration 053 lets such a row stand beside the
 // register's working shift. The three functions below are a detached shift's only moves; of
 // them only the detaching open writes `node_state` (it moves the projection to the new shift).
-// The detaching open is called by `stage_acquire` (slice 2), reachable only through the
-// test-only seam `write_path::shift_beside_closing` — a production build still refuses a shift
-// open on a closing register. Slice 3: the drain's finalize closes every detached shift (edge 13,
+// The detaching open is called by `stage_acquire` (Step 5′ decides, Step 8′ opens). The drain's finalize closes every detached shift (edge 13,
 // `backlog_drain::close_detached_shifts_tx`) and a stop moves every one still closing (edge 14,
 // `backlog_drain::escalate_fn_to_manual_recon`); the release back is called by "resume delivery"
 // (`reconciliation::delivery_resume`, operator decision 2026-12-21): after the operator's

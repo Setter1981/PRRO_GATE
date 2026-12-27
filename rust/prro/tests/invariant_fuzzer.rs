@@ -8979,9 +8979,9 @@ proptest! {
     }
 }
 
-// ── An outage of several days: a new shift beside the closing one (the seam open) ──
+// ── An outage of several days: a new shift beside the closing one ──
 
-/// An offline register with an open shift, `codes` offline codes, the seam open and — by the
+/// An offline register with an open shift, `codes` offline codes and — by the
 /// case — the CARRY cash mode, ready for an [`outage_days`] story.
 async fn outage_fixture(
     codes: i64,
@@ -8990,10 +8990,7 @@ async fn outage_fixture(
 ) -> (interp::FuzzCtx, RefModel, slice3::S3Model) {
     let mut ctx = interp::FuzzCtx::new_offline_open_shift(codes).await;
     ctx.set_lifted(lifted);
-    ctx.open_shift_beside_closing();
-    let mut model = RefModel::new_offline_open_shift(codes)
-        .with_lifted(lifted)
-        .with_shift_beside_closing();
+    let mut model = RefModel::new_offline_open_shift(codes).with_lifted(lifted);
     if carry {
         ctx.set_cash_carry().await;
         model = model.with_cash_carry();
@@ -9019,8 +9016,7 @@ fn drive_outage_multi(case: &outage_days::TwoRegisterCase) {
         slice3::seed_codes(&b, case.codes).await;
         let mut mb = RefModel::new_online_open_shift()
             .for_fn("4000000002")
-            .with_lifted(case.lifted)
-            .with_shift_beside_closing();
+            .with_lifted(case.lifted);
         mb.codes_issued = case.codes;
         if case.carry {
             b.set_cash_carry().await;

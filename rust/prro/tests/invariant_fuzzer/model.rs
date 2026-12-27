@@ -408,11 +408,6 @@ pub struct RefModel {
     /// (`time_model`). The write path's time gate is predicted from it (`judge_time`).
     pub time: crate::time_model::TimeModel,
 
-    /// A new shift during a long outage — is an offline SHIFT_OPEN beside the register's closing
-    /// shift admitted (production's test-only seam, the twin of
-    /// `FuzzCtx::open_shift_beside_closing`)? `false` in every lane but the outage ones.
-    pub beside_closing: bool,
-
     /// The register's DETACHED shifts, oldest first: closed offline, not yet delivered, and left
     /// behind by a shift opened beside them. Every field above that speaks of "the shift" is the
     /// CURRENT one's; a detached shift moves only with the drain ([`Self::drain_backlog`]), the
@@ -713,13 +708,6 @@ impl RefModel {
         self
     }
 
-    /// A register that may open a shift beside its closing one (the twin of
-    /// `FuzzCtx::open_shift_beside_closing`).
-    pub fn with_shift_beside_closing(mut self) -> Self {
-        self.beside_closing = true;
-        self
-    }
-
     /// The one closing document of the current shift, issued offline in the register's OPEN session
     /// and not delivered yet — what a shift opened beside it needs (the write path's Step 5′,
     /// `closing_issued_in_open_session_tx`, every clause: the current shift, its session OPEN,
@@ -836,12 +824,7 @@ impl RefModel {
     /// codes ([`Self::offline_close_reserve_held`]).
     fn close_reserve_refuses(&self, doc: DocType) -> bool {
         let owes_a_z = if doc == DocType::ShiftOpen {
-            shift_guard_admits(
-                doc,
-                self.shift_state,
-                Channel::Offline,
-                self.beside_closing,
-            )
+            shift_guard_admits(doc, self.shift_state, Channel::Offline)
         } else {
             matches!(
                 self.shift_state,
@@ -961,7 +944,6 @@ impl RefModel {
             z_forms_predicted: BTreeMap::new(),
             rounding_by_lnd: BTreeMap::new(),
             z_rounding_predicted: BTreeMap::new(),
-            beside_closing: false,
             detached: Vec::new(),
             cashier: FIXTURE_CASHIER.to_string(),
             opener: FIXTURE_CASHIER.to_string(),
@@ -1008,7 +990,6 @@ impl RefModel {
             z_forms_predicted: BTreeMap::new(),
             rounding_by_lnd: BTreeMap::new(),
             z_rounding_predicted: BTreeMap::new(),
-            beside_closing: false,
             detached: Vec::new(),
             cashier: FIXTURE_CASHIER.to_string(),
             opener: FIXTURE_CASHIER.to_string(),
@@ -1057,7 +1038,6 @@ impl RefModel {
             z_forms_predicted: BTreeMap::new(),
             rounding_by_lnd: BTreeMap::new(),
             z_rounding_predicted: BTreeMap::new(),
-            beside_closing: false,
             detached: Vec::new(),
             cashier: FIXTURE_CASHIER.to_string(),
             opener: FIXTURE_CASHIER.to_string(),
@@ -1104,7 +1084,6 @@ impl RefModel {
             z_forms_predicted: BTreeMap::new(),
             rounding_by_lnd: BTreeMap::new(),
             z_rounding_predicted: BTreeMap::new(),
-            beside_closing: false,
             detached: Vec::new(),
             cashier: FIXTURE_CASHIER.to_string(),
             opener: FIXTURE_CASHIER.to_string(),
@@ -2754,15 +2733,10 @@ impl RefModel {
         // guard's own function: a SHIFT_OPEN over an open shift is refused
         // `SHIFT_ALREADY_OPEN` with no BEGIN, no code and no seed move.
         // Directed pin: `offline_shift_open_refused_after_lazy_begin_mints_begin_row`.
-        if !shift_guard_admits(
-            DocType::ShiftOpen,
-            self.shift_state,
-            Channel::Offline,
-            self.beside_closing,
-        ) {
+        if !shift_guard_admits(DocType::ShiftOpen, self.shift_state, Channel::Offline) {
             return ExpectedOutcome::NoMutation;
         }
-        // A shift opened beside the closing one: the guard admitted it over CLPD (the seam only).
+        // A shift opened beside the closing one: the guard admitted it over CLPD.
         let beside = self.shift_state == ShiftState::ClosingLocalPendingDrain;
         // Operator's decision 2 of 2026-12-20 (PRRO_GATE-eww): an offline open of a CLOSED shift
         // is held to the close reserve of the shift it opens — prod's `enforce_offline_close_reserve`,
@@ -2778,8 +2752,8 @@ impl RefModel {
         if self.cashier_busy_elsewhere {
             return ExpectedOutcome::NoMutation;
         }
-        // Beside a closing shift no BEGIN is minted (`begin_may_be_minted_for` asks the guard with
-        // the seam closed): the session's own precedes the closing document it needs.
+        // Beside a closing shift no BEGIN is minted (`begin_may_be_minted_for` leaves that open
+        // out): the session's own precedes the closing document it needs.
         let closing_lnd = self.undelivered_close_in_open_session().filter(|_| beside);
         if !beside && !self.session_has_begin {
             if self.codes_too_few_for_a_begin() {
