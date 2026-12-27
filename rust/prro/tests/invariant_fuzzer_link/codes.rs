@@ -1,6 +1,6 @@
 //! The offline codes in the link lane (bd `PRRO_GATE-1v1`, step 5): the small pools and the
 //! automatic request for more ([`Op::Codes`], [`gateway::Pool`]), the faults on that request
-//! ([`Op::OnCodes`]), the re-chain of the undelivered offline tail by each of its two causes, and
+//! ([`Op::OnCodes`]), the re-chain of the undelivered offline tail by each of its three causes, and
 //! the properties P10 and P11.
 //!
 //! **P10 — codes** ([`Case::p10_codes`], after every step): a code is in at most one issued
@@ -225,6 +225,9 @@ pub const CODES_REACH: &[&str] = &[
     HELD_AGAIN,
     SPENT_AGAIN,
     DIED_AT_A_TAKEN_REQUEST,
+    "re-chain after an online document taken under the tail: a document or more",
+    "re-chain after an online document taken under the tail: 3 documents or more",
+    "re-chain after an online document taken under the tail: the tail accepted",
 ];
 
 /// The counters of one cause: `(any, three or more, the tail accepted)`.
@@ -232,6 +235,7 @@ fn reach_of(cause: &str) -> Option<(&'static str, &'static str, &'static str)> {
     match cause {
         "codes_request_confirmed_late" => Some((CODES_REACH[3], CODES_REACH[4], CODES_REACH[7])),
         "ruling_not_accepted" => Some((CODES_REACH[5], CODES_REACH[6], CODES_REACH[8])),
+        "held_online_accepted" => Some((CODES_REACH[17], CODES_REACH[18], CODES_REACH[19])),
         _ => None,
     }
 }

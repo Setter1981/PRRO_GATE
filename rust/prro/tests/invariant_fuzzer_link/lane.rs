@@ -435,12 +435,14 @@ pub struct Gap {
 pub const KNOWN_GAPS: &[Gap] = &[
     Gap {
         id: "G1",
-        decision: "the operator's ruling of 2026-12-14: re-issue after a lost answer on an online \
-                   document is built after the pilot",
+        decision: "closed 2026-12-27 (PRRO_GATE-hdgz): the register sells offline over the \
+                   document; what is left is where it may not",
         condition: "the register holds an unresolved reservation of an ONLINE-origin document \
                     (not a shift open, a Z or a session END) whose send got no answer",
-        admitted: "P4: the refusal NODE_STOP_MODE while it rests and the link is not Up (and the \
-                   unanswered request itself)",
+        admitted: "P4, the link not Up: the unanswered request itself; the refusal NODE_STOP_MODE \
+                   for K rounds after the hold is first seen, with too few free codes for the \
+                   first offline sale, with the month's offline hours spent, or with the \
+                   resolver's attempts spent (G3)",
         still_demanded: "P5 whole; P6",
     },
     Gap {
@@ -643,6 +645,8 @@ pub struct RegW {
     /// (`GOING_ONLINE`, the classic stop put back): P4 gives it [`K`] of them, as after the link
     /// changed.
     rounds_since_press: Option<usize>,
+    /// The unresolved reservation at the end of the last round, and the whole rounds it rested.
+    hold_rested: Option<(String, usize)>,
 }
 
 /// The lane's witness (see the module docs).
@@ -680,6 +684,7 @@ pub const REACH: &[&str] = &[
     "interrupt: held_lastchk_unreachable",
     "restore_stop",
     "a sale issued while a drain hold rests",
+    "a sale issued offline while an online hold rests",
     "the resolver's resend of a drain hold accepted",
     "the resolver found the held document at the server",
     "a kill inside a drain tick",
@@ -899,6 +904,7 @@ impl Case {
                         halfopen_rounds: 0,
                         halfopen_backlog: false,
                         rounds_since_press: None,
+                        hold_rested: None,
                     };
                     n
                 ],
@@ -1252,6 +1258,13 @@ impl Case {
                 {
                     self.reach.insert("a sale issued while a drain hold rests");
                 }
+                if command == "SELL"
+                    && matches!(ans, Ans::Done { offline: true, .. })
+                    && gaps_before[reg].g1
+                {
+                    self.reach
+                        .insert("a sale issued offline while an online hold rests");
+                }
                 let idx = self.w.reqs.len() - 1;
                 self.p3_answer_is_the_truth(idx, None).await;
                 if down && shift == Shift::Open {
@@ -1380,8 +1393,15 @@ impl Case {
                 return;
             }
             self.w.rounds_since_change += 1;
-            for r in &mut self.w.regs {
+            for reg in 0..self.lane.registers.len() {
+                let fn_id = self.lane.registers[reg].fn_id.clone();
+                let hold = active_hold(self.lane.db(), &fn_id).await;
+                let r = &mut self.w.regs[reg];
                 r.rounds_since_press = r.rounds_since_press.map(|n| n + 1);
+                r.hold_rested = hold.map(|h| match r.hold_rested.take() {
+                    Some((known, rounds)) if known == h.reservation_hex => (known, rounds + 1),
+                    _ => (h.reservation_hex, 1),
+                });
             }
         }
     }
@@ -1893,6 +1913,37 @@ impl Case {
         .unwrap()
     }
 
+    /// G1's exact condition: the register stopped over an online document may still refuse. The free
+    /// codes are counted here; the month's hours are the one thing taken from production's own row
+    /// about this very document.
+    async fn may_not_sell_over_the_hold(&mut self, reg: usize, now: &Gaps) -> bool {
+        let Some(hold) = &now.hold else {
+            return false;
+        };
+        let rested = match &self.w.regs[reg].hold_rested {
+            Some((known, rounds)) if known == &hold.reservation_hex => *rounds,
+            _ => 0,
+        };
+        if now.g3 || rested < K {
+            return true;
+        }
+        let said: Option<String> = sqlx::query_scalar(
+            "SELECT json_extract(event_payload_json, '$.why') FROM audit_log \
+             WHERE event_type = 'AUTO_GO_OFFLINE_NOT_ENTERED' \
+               AND json_extract(event_payload_json, '$.held_document_id') = ? \
+             ORDER BY audit_id DESC LIMIT 1",
+        )
+        .bind(&hold.document_id)
+        .fetch_optional(self.lane.db())
+        .await
+        .unwrap()
+        .flatten();
+        said.as_deref() == Some("MONTH_LIMIT_REACHED")
+            || self
+                .the_pool_is_short(reg, "OFFLINE_CODE_RESERVE_HELD")
+                .await
+    }
+
     /// P4 — with the link down the register sells (see the design's §4 and [`KNOWN_GAPS`]).
     async fn p4_sells_while_down(
         &mut self,
@@ -1915,8 +1966,9 @@ impl Case {
         if self.the_lane_killed_it(&idem, ans) {
             return;
         }
-        // G1: NODE_STOP_MODE while the online hold rests and the link is not up; and the
-        // unanswered request whose own send made the hold — only where G1's cause can be: a
+        // G1: the online hold rests and the link is not up, and the register refuses
+        // NODE_STOP_MODE where it may not sell offline over it ([`KNOWN_GAPS`]); and the
+        // unanswered request whose own send made the hold — only where that can be: a
         // half-open link (its reachability check says yes). Asked over a `Refused` / `Silent`
         // link the automatic entry must have taken the request offline before any send.
         let own_hold = match (&now.hold, ans) {
@@ -1936,7 +1988,9 @@ impl Case {
         };
         let g1 = (before.g1 || now.g1)
             && !link_up
-            && (refused_code == Some("NODE_STOP_MODE") || own_hold);
+            && (own_hold
+                || (refused_code == Some("NODE_STOP_MODE")
+                    && self.may_not_sell_over_the_hold(reg, &now).await));
         let g2 = before.g2 && refused_code.is_some();
         let g4 = before.g4 && refused_code.is_some();
         let g4_own = now.g4 && own_hold;

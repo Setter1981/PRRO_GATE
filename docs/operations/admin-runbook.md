@@ -280,6 +280,31 @@ state first issues offline a sale the process died in the middle of, then puts t
 (nothing is sent; the register sells offline again after the first question that gets no answer). An
 operator's own drain and `check-held` never interrupt.
 
+**A document sent ONLINE whose answer was lost, and then no link** (bd `PRRO_GATE-hdgz`). A sale, a
+return, a service cash document or a cash advance waits `SENDING` and the register stops. When the
+service's question about it gets no answer either, or the next request finds no connection, the
+register SELLS OFFLINE over it: a WARNING `AUTO_GO_OFFLINE` row, `cause` `held_lastchk_unreachable` or
+`held_connection_down`, naming the document. The status shows `DELIVERY_HELD_SELLING_OFFLINE`. The
+conditions are those of any offline work; if they are not met (too few codes for the first offline
+sale, the month's hours spent, offline not enabled, no open shift) the stop stays, said once per
+document in `AUTO_GO_OFFLINE_NOT_ENTERED`. When the tax service answers, that document is settled
+FIRST, as above. If the tax service holds it (or took the same bytes sent again), the offline
+documents are put after it and signed again before they are sent (`OFFLINE_TAIL_RECHAINED`, cause
+`held_online_accepted`; the acceptance's `OPERATOR_COMPLETION` row lists them in `kept_tail`). If a
+person rules it "not accepted", they are delivered as they were printed. An operator's own drain is
+given no keys and sends nothing between the two: WARNING `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED`, code
+`NO_KEYS` — wait for the service's own drain. Limits:
+
+- **No Z-report while the document waits.** The Z needs its outcome; the shift is closed after the
+  tax service has answered.
+- **A shift opening or a Z-report** whose answer was lost still stops the register.
+- **After a verdict for a person** (`HELD_NEEDS_A_PERSON`: a latest check that is not ours, the
+  service's three attempts spent) the register stays stopped over this document.
+- **A late copy after "not accepted".** A copy of the document still on its way when a person rules
+  can be taken by the tax service afterwards; the offline documents then no longer follow its latest
+  check. The ruling is refused while a sending is within its window, and nothing more guards against
+  it: rule only after the cabinet shows that the tax service does not hold the document.
+
 **When support is still needed**: a REFUSAL (the tax service answered with a code) is never handled by
 itself; nor is a stop that put a shift in manual reconciliation (e.g. an answer the service could
 not use — another number than the document's): the service sends nothing on such a register; after
