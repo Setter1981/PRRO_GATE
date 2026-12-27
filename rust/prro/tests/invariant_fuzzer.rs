@@ -72,6 +72,9 @@ mod rounded_request;
 // An outage of several days: a new shift opened offline beside the closing one, every day.
 #[path = "invariant_fuzzer/outage_days.rs"]
 mod outage_days;
+// A register the tax service does not know any more: nothing of it changes, nothing is sent.
+#[path = "invariant_fuzzer/deregistered.rs"]
+mod deregistered;
 
 use slice3::S3Op;
 
@@ -5843,7 +5846,7 @@ async fn mirrors_catch_seeded_mirror2_desync() {
 fn is_settled(mode: NodeMode, shift: ShiftState) -> bool {
     matches!(
         mode,
-        NodeMode::Online | NodeMode::Offline | NodeMode::StopMode
+        NodeMode::Online | NodeMode::Offline | NodeMode::StopMode | NodeMode::Deregistered
     ) || shift == ShiftState::RequiresManualReconciliation
 }
 
@@ -6297,6 +6300,8 @@ async fn run_harness_multi_s3(
         };
         let busy_elsewhere = pairs.iter().enumerate().any(|(j, (_, m))| {
             j != idx
+                // A deregistered register's shift stays open for ever and is nobody's work.
+                && m.mode != NodeMode::Deregistered
                 && ((m.opener == opening
                     && !matches!(
                         m.shift_state,
@@ -6428,6 +6433,9 @@ async fn s3_step(
         model.time.advance(*seconds);
         time_checks(ctx, model, &format!("{step:?}")).await;
         return Some(oracle::OpClass::ExpectedNoMutation);
+    }
+    if model.mode == NodeMode::Deregistered {
+        return deregistered::frozen_step(ctx, model, s3, step, st).await;
     }
     if let S3Op::Core(Op::Crash(Stage::Sign | Stage::OfflineAck)) = step {
         if model

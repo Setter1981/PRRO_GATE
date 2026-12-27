@@ -25,9 +25,10 @@ use prro::db::repositories::transport_trace;
 use prro::operator_actions::{self, ActionReport, ActionRequest, Entry};
 use prro::runtime::bindings::{BindingsRegistry, KeyLoadFailure, OperatorKeyLoader};
 use prro::runtime::ingress::inline_binding::InlineWritePath;
+use prro::runtime::cashier_roles_refresh::refresh_all;
 use prro::runtime::supervisor::{
-    convergence_tick_for_testing, drain_tick_for_testing, probe_tick_for_testing,
-    HeldProbeLoopForTesting,
+    auto_replenish_all, auto_z_tick_for_testing, convergence_tick_for_testing,
+    drain_tick_for_testing, probe_tick_for_testing, HeldProbeLoopForTesting,
 };
 use prro::services::offline_sync::auto_entry::DpsReachability;
 use prro::services::write_path::error_routing::RetryClass;
@@ -992,7 +993,8 @@ async fn an_online_refusal_ends_with_documents_nobody_can_rule_on() {
 // ─── 5: the session's END, a code request ─────────────────────────────────────
 
 /// The BEGIN was taken, the tail ruled out: the drain sends the END, which is refused too. It is
-/// left `ERROR_RETRYABLE`, never sent again, the register `GOING_ONLINE`, and no action moves it.
+/// `REJECTED` like an END refused with any other code (it is an online document), never sent again,
+/// the register `GOING_ONLINE`, and no action moves it.
 #[tokio::test]
 async fn a_refused_end_leaves_the_register_going_online_for_ever() {
     let (g, struck) = drained(-13, Taken::TheBegin).await;
@@ -1001,7 +1003,7 @@ async fn a_refused_end_leaves_the_register_going_online_for_ever() {
     minutes(&g, 10).await;
     let rests = "GOING_ONLINE | DRAINING | RMR/RMR | 1:SHIFT_OPEN:ACK \
                  2:OFFLINE_SESSION_BEGIN:ACK 3:SELL:RMR:out 4:SELL:CANCELLED \
-                 5:OFFLINE_SESSION_END:ERROR_RETRYABLE";
+                 5:OFFLINE_SESSION_END:REJECTED";
     assert_eq!(state(&g).await, rests);
     let rows = rows_since(&g, mark).await;
     assert!(rows.contains(&"OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL/CRITICAL".to_string()));
@@ -1124,6 +1126,56 @@ async fn the_probe_reads_not_registered_as_a_failure_and_the_register_sells_on_o
             the_verdict_ends_it(g, &struck).await;
         }
     }
+}
+
+/// The loops [`minutes`] does not run — the automatic Z of a shift over 24 h, the automatic request
+/// for codes, the refresh of the cashiers' roles — ask or send on a register the tax service refuses,
+/// and pass a deregistered one by: no call, no row, no document.
+#[tokio::test]
+async fn the_slower_loops_leave_a_deregistered_register_alone_too() {
+    use prro::services::offline_sync::auto_replenish;
+    let (g, struck) = register().await;
+    let pool = g.app.db();
+    let opened_at = (chrono::Utc::now() - chrono::Duration::hours(25)).to_rfc3339();
+    sqlx::query("UPDATE fiscal_documents SET business_ts = ? WHERE doc_type = 'SHIFT_OPEN'")
+        .bind(opened_at)
+        .execute(pool)
+        .await
+        .unwrap();
+    struck.strike(-13);
+    let fns = [FN.to_string()];
+    let (_keep, shutdown) = tokio::sync::watch::channel(false);
+    let settings = auto_replenish::Settings {
+        enabled: true,
+        min_free: 5,
+        batch: 10,
+        ..g.cfg.offline.auto_replenish()
+    };
+    let asked = |kind: &str| struck.count(kind);
+    let run_them = || async {
+        auto_z_tick_for_testing(&g.app, &g.registry, &fns).await;
+        auto_replenish_all(
+            &g.app,
+            &g.registry,
+            &fns,
+            &shutdown,
+            Some(&Reachable(AtomicUsize::new(0))),
+            &settings,
+            &mut auto_replenish::Memory::default(),
+        )
+        .await;
+        refresh_all(pool, &g.registry, &fns, &shutdown).await
+    };
+
+    assert!(!run_them().await, "the roles were not answered");
+    assert_eq!((asked("send"), asked("codes"), asked("infoRro")), (1, 1, 1));
+
+    deregister(&g).await;
+    let (before, mark, calls) = (ledger(pool).await, audit_mark(pool).await, struck.all());
+    assert!(run_them().await, "it does not keep the pass from being whole");
+    assert_eq!(struck.all(), calls, "nobody asks and nobody sends");
+    assert_eq!(rows_since(&g, mark).await, Vec::<String>::new());
+    assert_eq!(ledger(pool).await, before);
 }
 
 // ─── 7: the automatic offline entry ───────────────────────────────────────────

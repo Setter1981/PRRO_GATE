@@ -48,7 +48,7 @@ use prro::transports::dps::channel::DpsChannel;
 use prro::transports::dps::dto::{
     CheckAck, CheckEnvelope, CheckSignBlob, OfflineCodesResponse, RroInfo, StatusSnapshot,
 };
-use prro::transports::dps::error::DpsError;
+use prro::transports::dps::error::{AuthorizationKind, DpsError};
 
 /// One recorded wire call — the "envelope spy" entry.  Carries the call kind
 /// plus a clone of the argument so a test can assert the exact wire sequence
@@ -526,6 +526,9 @@ struct PeerInner {
     issued_codes: Vec<String>,
     /// Fuzzer link lane — the counter behind the codes this server mints (never one twice).
     next_code: u64,
+    /// bd `PRRO_GATE-6ax5` — the server does not know the register any more
+    /// ([`PeerLedger::strike_off`]): the calls made since, each answered `-13`.
+    struck_off: Option<usize>,
 }
 
 /// Fuzzer reality lane — canonical XML SHA-256 → the operator id whose key signed it.
@@ -684,6 +687,29 @@ impl PeerLedger {
     /// but the service records nothing of the document — "counted delivered, not held".
     pub fn forget_next_acceptance(&self) {
         self.inner.lock().unwrap().forget_acceptances += 1;
+    }
+
+    /// The registration is cancelled: every call from now on, of any kind, is answered
+    /// `-13 ERROR_NOT_REGISTERED_RRO`, whatever the script says. A second time changes nothing.
+    pub fn strike_off(&self) {
+        self.inner.lock().unwrap().struck_off.get_or_insert(0);
+    }
+
+    /// How many calls were made since [`PeerLedger::strike_off`]; `None` before it.
+    pub fn calls_since_struck_off(&self) -> Option<usize> {
+        self.inner.lock().unwrap().struck_off
+    }
+
+    /// The answer of a server that does not know the register, counted; `None` while it does.
+    fn struck_off_refusal(&self) -> Option<DpsError> {
+        let mut inner = self.inner.lock().unwrap();
+        let calls = inner.struck_off.as_mut()?;
+        *calls += 1;
+        Some(DpsError::Authorization {
+            code: -13,
+            kind: AuthorizationKind::FiscalNumberNotRegistered,
+            message: "ERROR_NOT_REGISTERED_RRO".to_string(),
+        })
     }
 
     /// Fuzzer slice 3 — is an offline session open on the tax service's side?
@@ -1712,6 +1738,16 @@ impl ScriptedDps {
         *self.last_block.lock().unwrap() = Some(block);
     }
 
+    /// This server's [`PeerLedger::struck_off_refusal`].
+    fn struck_off_refusal(&self) -> Option<DpsError> {
+        self.peer.as_ref().and_then(|p| p.struck_off_refusal())
+    }
+
+    fn is_struck_off(&self) -> bool {
+        let calls = self.peer.as_ref().and_then(|p| p.calls_since_struck_off());
+        calls.is_some()
+    }
+
     /// A snapshot of the ordered call log (the envelope spy).
     pub fn calls(&self) -> Vec<DpsCall> {
         self.calls.lock().unwrap().clone()
@@ -1765,6 +1801,9 @@ impl DpsChannel for ScriptedDps {
                 None,
             )
         });
+        // A server that does not know the register takes nothing, whatever the script says.
+        let struck_off = self.struck_off_refusal();
+        let peer_truth = peer_truth.filter(|_| struck_off.is_none());
         // Peer-tip axis phase B: the peer may refuse a document that does not
         // chain onto its tip, whatever the script said. The leaf is popped ABOVE
         // either way, so one wire call still consumes one leaf — a real DPS would
@@ -1775,8 +1814,8 @@ impl DpsChannel for ScriptedDps {
             // Fuzzer slice 3: and an offline document outside an offline session the peer
             // opened is refused `-5`. Disjoint from the derived `-12` (that one fires only once
             // the run has diverged, this one only before), so their order is immaterial.
-            Some(peer) => match peer
-                .derived_reject(&resolved)
+            Some(peer) => match struck_off
+                .or_else(|| peer.derived_reject(&resolved))
                 .or_else(|| peer.session_reject(&resolved))
             {
                 Some(refusal) => (Err(refusal), peer_truth),
@@ -1807,7 +1846,9 @@ impl DpsChannel for ScriptedDps {
         // `legacy` is the production decode's OWN legacy (pushed in lockstep), so the pair is
         // consistent — the wire is still counted, only the OBSERVATION is the real-decode one.
         if let Some(obs) = self.send_obs_override_q.lock().unwrap().pop_front() {
-            return (legacy, obs);
+            if !self.is_struck_off() {
+                return (legacy, obs);
+            }
         }
         prro::transports::dps::dto::scripted_observation(legacy)
     }
@@ -1818,6 +1859,9 @@ impl DpsChannel for ScriptedDps {
             .lock()
             .unwrap()
             .push(DpsCall::LastChk(fn_sign.clone()));
+        if let Some(refusal) = self.struck_off_refusal() {
+            return Err(refusal);
+        }
         if self.last_before_send_from_peer.load(Ordering::SeqCst) {
             let sent = self
                 .calls
@@ -1856,6 +1900,9 @@ impl DpsChannel for ScriptedDps {
 
     async fn status_rro(&self, _: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
         self.status_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(refusal) = self.struck_off_refusal() {
+            return Err(refusal);
+        }
         let popped = self.status_q.lock().unwrap().pop_front();
         // Fuzzer-reality slice 2, rule 4: the answer comes from the server's state — unless the
         // script says the answer never arrived (a scripted error). The scripted leaf, if any, is
@@ -1875,6 +1922,9 @@ impl DpsChannel for ScriptedDps {
     }
 
     async fn info_rro(&self, _: &CheckSignBlob) -> Result<RroInfo, DpsError> {
+        if let Some(refusal) = self.struck_off_refusal() {
+            return Err(refusal);
+        }
         // The registry's watch loop asks for a new register's operators (cashier roles). No list to
         // give: "no answer", as `StubDpsChannel` does, rather than a panic inside the loop.
         Err(DpsError::Transport(
@@ -1886,6 +1936,10 @@ impl DpsChannel for ScriptedDps {
         &self,
         envelope: CheckEnvelope,
     ) -> Result<OfflineCodesResponse, DpsError> {
+        if let Some(refusal) = self.struck_off_refusal() {
+            self.calls.lock().unwrap().push(DpsCall::AskCodes(envelope));
+            return Err(refusal);
+        }
         if let Some(peer) = &self.peer {
             peer.observe_code_request(envelope.check_sign.clone());
         }

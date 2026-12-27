@@ -2191,7 +2191,28 @@ pub async fn run_op(ctx: &mut FuzzCtx, op: &Op) -> RealOutcome {
         Op::AutoZTick => auto_z_tick(ctx).await,
         Op::Rounded(receipt, script) => Box::pin(rounded_receipt(ctx, receipt, script)).await,
         Op::RoundedRepeat { other } => Box::pin(rounded_repeat(ctx, *other)).await,
+        Op::Deregister => deregister(ctx).await,
     }
+}
+
+/// bd `PRRO_GATE-6ax5` — the tax service strikes the register off and the verdict is recorded by
+/// production's one mover, under the locks production takes for it. Reported as a refusal: no
+/// document is minted.
+async fn deregister(ctx: &mut FuzzCtx) -> RealOutcome {
+    use prro::services::deregistered::{deregister_tx, Deregistration};
+    ctx.peer.strike_off();
+    let (_drains, gate) = ctx.app.deregistration_gates(ctx.fn_id()).await;
+    let fiscal_number = ctx.fn_id().to_string();
+    let readings = [serde_json::json!({"answered": -13}), serde_json::json!({"answered": -13})];
+    let verdict = prro::db::tx::with_immediate(&ctx.pool, move |tx| {
+        Box::pin(
+            async move { deregister_tx(tx, &gate, &fiscal_number, &readings, None).await },
+        )
+    })
+    .await
+    .expect("the verdict is recorded");
+    assert_ne!(verdict, Deregistration::NoNodeState);
+    RealOutcome::Refused(format!("deregistered: {verdict:?}"))
 }
 
 /// PRRO_GATE-91b — the automatic Z's tick for the register: production's own entry
@@ -4512,7 +4533,10 @@ pub async fn convergence_tick_holds(
 /// — the dispatcher refuses (ShiftNotOpen / ShiftGuardRefused).  No assertion of
 /// no-mutation here (that is Task 4); the bar is a typed refusal, no panic.
 async fn sell_with_closed_shift(ctx: &mut FuzzCtx) -> RealOutcome {
-    ctx.force_shift_closed().await;
+    // The fixture's hand does not touch a deregistered register either.
+    if ctx.read_node_mode().await != NodeMode::Deregistered {
+        ctx.force_shift_closed().await;
+    }
     let row = ctx.seed_inbox_sell().await;
     let dps = ctx.new_dps();
     let guard = ctx.gate.clone().lock_owned().await;
@@ -4548,7 +4572,7 @@ async fn offline_sell_during_going_online(ctx: &mut FuzzCtx) -> RealOutcome {
         .fetch_one(&ctx.pool)
         .await
         .unwrap();
-    if !matches!(mode.as_str(), "STOP_MODE" | "BLOCKED") {
+    if !matches!(mode.as_str(), "STOP_MODE" | "BLOCKED" | "DEREGISTERED") {
         ctx.force_node_mode(NodeMode::GoingOnline).await;
     }
     let row = ctx.seed_inbox_sell().await;
@@ -4694,8 +4718,8 @@ fn load_drain_script(dps: &ScriptedDps, script: &DpsScript, backlog: usize) {
                 dps.push_last(wire_to_result(WireResponse::Ack));
             }
         }
-        [WireResponse::Reject, ..] => {
-            dps.push_send(wire_to_result(WireResponse::Reject));
+        [refusal @ (WireResponse::Reject | WireResponse::NotRegistered), ..] => {
+            dps.push_send(wire_to_result(*refusal));
         }
         _ => load_script(dps, script),
     }
@@ -4724,6 +4748,11 @@ fn wire_to_result(wr: WireResponse) -> Result<CheckAck, DpsError> {
             code: -1,
             kind: AuthorizationKind::DocumentReject,
             message: "fuzz: document reject".to_string(),
+        }),
+        WireResponse::NotRegistered => Err(DpsError::Authorization {
+            code: -13,
+            kind: AuthorizationKind::FiscalNumberNotRegistered,
+            message: "ERROR_NOT_REGISTERED_RRO".to_string(),
         }),
         // Server tip superseded → ServerFiscalIdMismatch → ErrorRetryable.
         WireResponse::Superseded => Err(DpsError::ServerFiscalIdMismatch {

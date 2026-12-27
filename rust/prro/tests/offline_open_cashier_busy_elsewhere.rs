@@ -373,6 +373,50 @@ async fn offline_open_is_allowed_after_the_other_shift_is_closed_with_z() {
     );
 }
 
+/// bd `PRRO_GATE-6ax5` — the shift of a register the tax service no longer holds stays open for
+/// ever: it is not "open elsewhere". Its cashier opens on the next register offline and closes
+/// there; the deregistered one changes in nothing and refuses for good.
+#[tokio::test]
+async fn a_shift_left_open_on_a_deregistered_register_is_not_open_elsewhere() {
+    let g = gateway(CASHIER).await;
+    let pool = g.app.db();
+    assert_eq!(
+        drive(&g, FN_B, CASHIER, "SHIFT_OPEN", "b-open").await.code,
+        "ACK"
+    );
+    {
+        use prro::services::deregistered::{deregister_tx, Deregistration};
+        let (_reconcile, gate) = g.app.deregistration_gates(FN_B).await;
+        let done = prro::db::tx::with_immediate(pool, move |tx| {
+            Box::pin(async move {
+                let readings = [serde_json::json!({ "code": -13 })];
+                deregister_tx(tx, &gate, FN_B, &readings, None).await
+            })
+        })
+        .await
+        .unwrap();
+        assert!(matches!(done, Deregistration::Moved { .. }));
+    }
+    let b_before = footprint(pool, FN_B).await;
+
+    a_offline(&g).await;
+    let opened = drive(&g, FN_A, CASHIER, "SHIFT_OPEN", "a-open").await;
+    assert_eq!(
+        (opened.status, opened.code.as_str()),
+        (200, "OFFLINE_LOCAL_ACK")
+    );
+    let closed = drive(&g, FN_A, CASHIER, "Z_REPORT", "a-z").await;
+    assert_eq!(closed.code, "OFFLINE_LOCAL_ACK");
+
+    let dead = drive(&g, FN_B, CASHIER, "Z_REPORT", "b-z").await;
+    assert_eq!(
+        (dead.status, dead.code.as_str()),
+        (422, "REGISTER_DEREGISTERED")
+    );
+    assert_eq!(footprint(pool, FN_B).await, b_before);
+    assert_eq!(shift_state(pool, FN_B).await, "OPENED");
+}
+
 /// Another cashier's shift open on B does not stop this cashier opening offline on A.
 #[tokio::test]
 async fn offline_open_is_allowed_when_another_cashiers_shift_is_open_elsewhere() {
