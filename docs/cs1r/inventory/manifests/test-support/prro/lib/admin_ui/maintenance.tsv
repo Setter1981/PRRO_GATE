@@ -1,3 +1,4 @@
+test-support	prro	prro	admin_ui::maintenance::tests::a_document_held_behind_our_own_lost_request_names_the_ruling	false
 test-support	prro	prro	admin_ui::maintenance::tests::a_held_check_reports_acceptance_only_when_accepted	false
 test-support	prro	prro	admin_ui::maintenance::tests::a_not_accepted_offline_ruling_refused_across_shifts_says_so_in_plain_words	false
 test-support	prro	prro	admin_ui::maintenance::tests::a_not_accepted_ruling_on_a_held_session_end_says_so_in_plain_words	false

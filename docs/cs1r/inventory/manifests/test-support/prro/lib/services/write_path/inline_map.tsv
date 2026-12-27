@@ -1,3 +1,4 @@
+test-support	prro	prro	services::write_path::inline_map::tests::both_later_guards_refuse_a_deregistered_register_for_good	false
 test-support	prro	prro	services::write_path::inline_map::tests::build_reject_codes_round_trip_to_500	false
 test-support	prro	prro	services::write_path::inline_map::tests::code_consts_round_trip_to_expected_http_class	false
 test-support	prro	prro	services::write_path::inline_map::tests::fixed_variant_literals_round_trip_to_expected_http_class	false
