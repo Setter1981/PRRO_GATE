@@ -787,11 +787,19 @@ pub async fn list_pending_for_fn(pool: &SqlitePool, fn_id: &str) -> sqlx::Result
         .collect()
 }
 
-/// Raw row for [`list_shift_issued_receipts`] — `(doc_type, payload_json,
-/// signing_config_snapshot_id)`.  The snapshot FK (nullable; NULL only for
-/// pre-W4-Z2a docs) lets the Z TXS aggregation resolve each receipt's tax
-/// groups with the SAME config it was signed under.
+/// One receipt of a shift's sums ([`counted_shift_receipts`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CountedReceipt {
+    pub doc_type: DocType,
+    /// The converted signer-ready body.
+    pub payload_json: String,
+    /// The tax config the receipt was signed under; `None` only for pre-W4-Z2a documents.
+    pub signing_config_snapshot_id: Option<i64>,
+}
+
+/// Raw row for [`counted_shift_receipts`]: a [`CountedReceipt`] and what decides whether it is one.
 struct ShiftReceiptRow {
+    document_id: Vec<u8>,
     doc_type: DocType,
     payload_json: String,
     signing_config_snapshot_id: Option<i64>,
@@ -801,6 +809,8 @@ struct ShiftReceiptRow {
     state: String,
     offline_fiscal_no: Option<i64>,
     server_fiscal_no: Option<String>,
+    // [`NAMED_BY_A_STANDING_Z_SQL`].
+    named_by_a_standing_z: bool,
 }
 
 // Manual `FromRow` (CS-1b): `doc_type` is the pure `prro_domain::DocType`,
@@ -810,20 +820,27 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for ShiftReceiptRow {
     fn from_row(row: &'r sqlx::sqlite::SqliteRow) -> sqlx::Result<Self> {
         use sqlx::Row;
         Ok(Self {
+            document_id: row.try_get("document_id")?,
             doc_type: row.try_get::<DbDocType, _>("doc_type")?.0,
             payload_json: row.try_get("payload_json")?,
             signing_config_snapshot_id: row.try_get("signing_config_snapshot_id")?,
             state: row.try_get("state")?,
             offline_fiscal_no: row.try_get("offline_fiscal_no")?,
             server_fiscal_no: row.try_get("server_fiscal_no")?,
+            named_by_a_standing_z: row.try_get("named_by_a_standing_z")?,
         })
     }
 }
 
-/// RS-2 piece-2b — the TURNOVER-counted `SELL` / `RETURN` receipts of a shift,
-/// for Z-report aggregation.  Returns `(doc_type, payload_json,
-/// signing_config_snapshot_id)` for docs in the given `shift_id` that satisfy
-/// [`counted_in_turnover`].
+/// THE receipts of a shift's sums, in the order they were issued — the one read behind every sum
+/// of a shift: its Z, X and the admin page's totals (`convert::aggregate_z_payload_for_shift`), its
+/// drawer — the cash guards, the opening of the next shift, the stored closing cash, the oracle's
+/// re-derivation (`cash_ledger`). Sales, returns, service cash and cash advances of `shift_id` that
+/// [`counted_in_shift_sums`] counts.
+///
+/// `minted_over` — the held receipt the Z being made now is let through over (`z_builder::z_gate`):
+/// its Warning, the row that names the receipt from then on, is written with the Z itself. `None`
+/// for every other reader.
 ///
 /// **bd `PRRO_GATE-a6n`**: this used to be the literal
 /// `state IN ('ACK','OFFLINE_LOCAL_ACK')`, which read DELIVERY state as FISCAL
@@ -832,9 +849,8 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for ShiftReceiptRow {
 /// `ACK`, with no fiscal event in between.  The predicate now derives from the
 /// [`is_issued`] SSOT; `REJECTED` stays excluded (it is subtracted inside
 /// [`counted_in_turnover`], preserving the W4-Z1 `<NC>` intent), and the set is
-/// unchanged at a Z boundary because Z-quiescence blocks on every added state — but for the one
-/// exemption of the gate ([`awaits_only_confirmation`]): a Z let through over such documents counts
-/// them, as the drawer does.
+/// unchanged at a Z boundary because Z-quiescence blocks on every added state — but for the
+/// receipts the gate lets a Z through over: it counts them, as the drawer does.
 /// `payload_json`
 /// is the **converted** signer-ready `CheckJson` (RS-2 §0.4 H5), so callers
 /// aggregate its `payments[]` + `items[]` directly; the nullable snapshot FK
@@ -842,29 +858,59 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for ShiftReceiptRow {
 /// receipt's tax groups with the config it was signed under.
 ///
 /// Runtime-bound `query_as` (NOT the `query!` macro) so it needs no
-/// `.sqlx` offline-cache entry — mirrors the secure-pool repos.
+/// `.sqlx` offline-cache entry — mirrors the secure-pool repos. A pure read: on a pool connection
+/// or in the caller's write transaction.
+pub async fn counted_shift_receipts(
+    conn: &mut sqlx::SqliteConnection,
+    fn_id: &str,
+    shift_id: ShiftId,
+    minted_over: Option<DocumentId>,
+) -> sqlx::Result<Vec<CountedReceipt>> {
+    let rows = sqlx::query_as::<_, ShiftReceiptRow>(&format!(
+        "SELECT document_id, doc_type, payload_json, signing_config_snapshot_id, \
+                state, offline_fiscal_no, server_fiscal_no, \
+                {NAMED_BY_A_STANDING_Z_SQL} AS named_by_a_standing_z \
+         FROM fiscal_documents \
+         WHERE fiscal_number = ? AND shift_id = ? \
+           AND doc_type IN ('SELL','RETURN','SERVICE_IN','SERVICE_OUT','CASH_ADVANCE_EPZ') \
+         ORDER BY lnd"
+    ))
+    .bind(fn_id)
+    .bind(DbShiftId(shift_id))
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|r| {
+            let named = r.named_by_a_standing_z
+                || minted_over.is_some_and(|held| held.as_bytes()[..] == r.document_id[..]);
+            counted_in_shift_sums(
+                &r.state,
+                r.offline_fiscal_no,
+                r.server_fiscal_no.as_deref(),
+                named,
+            )
+        })
+        .map(|r| CountedReceipt {
+            doc_type: r.doc_type,
+            payload_json: r.payload_json,
+            signing_config_snapshot_id: r.signing_config_snapshot_id,
+        })
+        .collect())
+}
+
+/// The sales and returns of [`counted_shift_receipts`]: `(doc_type, payload_json,
+/// signing_config_snapshot_id)`.
 pub async fn list_shift_issued_receipts(
     pool: &SqlitePool,
     fn_id: &str,
     shift_id: ShiftId,
 ) -> sqlx::Result<Vec<(DocType, String, Option<i64>)>> {
-    let rows = sqlx::query_as::<_, ShiftReceiptRow>(
-        "SELECT doc_type, payload_json, signing_config_snapshot_id, \
-                state, offline_fiscal_no, server_fiscal_no \
-         FROM fiscal_documents \
-         WHERE fiscal_number = ? AND shift_id = ? \
-           AND doc_type IN ('SELL','RETURN') \
-         ORDER BY lnd",
-    )
-    .bind(fn_id)
-    .bind(DbShiftId(shift_id))
-    .fetch_all(pool)
-    .await?;
-    Ok(rows
+    let mut conn = pool.acquire().await?;
+    Ok(counted_shift_receipts(&mut conn, fn_id, shift_id, None)
+        .await?
         .into_iter()
-        .filter(|r| {
-            counted_in_turnover(&r.state, r.offline_fiscal_no, r.server_fiscal_no.as_deref())
-        })
+        .filter(|r| matches!(r.doc_type, DocType::Sell | DocType::Return))
         .map(|r| (r.doc_type, r.payload_json, r.signing_config_snapshot_id))
         .collect())
 }
@@ -894,9 +940,9 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for ShiftPendingRow {
 /// They BLOCK the Z in every state between `PREPARED` and `ACK`, plus `ERROR_RETRYABLE`:
 ///   PREPARED, SIGNED, ENCRYPTED, SENDING, SENT, KVT1, KVT2, ERROR_RETRYABLE.
 /// Blocking says nothing of counting: an issued one of them (`SENT` … `KVT2`, and any offline-born
-/// one) IS in the turnover ([`counted_in_turnover`]), so a Z that passes over it sums it in — the
-/// one case is a shift over 24 h on a register that is offline (`z_builder::z_gate`,
-/// [`awaits_only_confirmation`]).
+/// one) IS in the turnover ([`counted_in_turnover`]), so a Z that passes over it sums it in; so is,
+/// from that Z on, the held online one it passes over ([`counted_in_shift_sums`]). What a Z passes
+/// over is `z_builder::z_gate`'s.
 /// Settled ones do not block: `ACK` / `OFFLINE_LOCAL_ACK` are counted, `REJECTED` / `CANCELLED` /
 /// `ABORTED` are not.
 ///
@@ -946,13 +992,15 @@ pub async fn list_shift_pending_receipts_for_z_quiescence(
 /// was issued ONLINE, its send was answered with a number, and it rests between that answer and
 /// `ACK`? It is in the turnover ([`counted_in_turnover`]), so a Z over it sums it in.
 ///
-/// The document's part of the Z gate's one exemption (operator's decision 2026-12-25: closing the
-/// shift in time matters more than waiting for the confirmation); the shift's and the register's
-/// part are `z_builder::z_gate`. In SQL ([`AWAITS_ONLY_CONFIRMATION_SQL`]) it is also what the
-/// release of a shift after a ruling counts as accepted (`shift_release`, P4 and P6: the tax service
-/// answered with a number, so it took the document). Not here, so it blocks as ever: a document
-/// before its answer (`PREPARED` … `SENDING`, `ERROR_RETRYABLE`), one issued offline, one in manual
-/// reconciliation, one without a number.
+/// The document's part of the Z gate's exemption for a NUMBERED receipt (operator's decision
+/// 2026-12-25: closing the shift in time matters more than waiting for the confirmation); the
+/// shift's and the register's part are `z_builder::z_gate`. In SQL
+/// ([`AWAITS_ONLY_CONFIRMATION_SQL`]) it is also what the release of a shift after a ruling counts
+/// as accepted (`shift_release`, P4 and P6: the tax service answered with a number, so it took the
+/// document). Not here: a document before its answer (`PREPARED` … `SENDING`, `ERROR_RETRYABLE`),
+/// one issued offline, one in manual reconciliation, one without a number. Of those the gate lets a
+/// Z through over ONE, the resting hold the register sells over
+/// (`drain_interrupt::document_sold_over_now`); the rest block as ever.
 pub fn awaits_only_confirmation(
     state: DocState,
     offline_fiscal_no: Option<i64>,
@@ -2026,8 +2074,10 @@ pub fn holds(state: DocState, offline_origin: bool, ruled_not_accepted: bool) ->
 /// Z-quiescence blocking set ([`list_shift_pending_receipts_for_z_quiescence`]), so an ordinary Z
 /// aggregates exactly the rows the literal did, and the change lands on the X-report and the INV-21
 /// guards. The one exception is wanted: a Z the gate lets through over documents that wait only for
-/// a confirmation ([`awaits_only_confirmation`]: the register offline, the shift over 24 h) finds
-/// them `SENT` … `KVT2` and must sum them in — the old literal would have left them out.
+/// a confirmation ([`awaits_only_confirmation`]) finds them `SENT` … `KVT2` and must sum them in —
+/// the old literal would have left them out.
+///
+/// The sums of a SHIFT ask [`counted_in_shift_sums`], this and one case more.
 pub fn counted_in_turnover(
     state: &str,
     offline_fiscal_no: Option<i64>,
@@ -2037,6 +2087,61 @@ pub fn counted_in_turnover(
         || (is_issued(state, offline_fiscal_no, server_fiscal_no)
             && !matches!(state, "REJECTED" | "REQUIRES_MANUAL_RECONCILIATION"))
 }
+
+/// Is this receipt in its shift's sums — THE definition behind every sum of a shift
+/// ([`counted_shift_receipts`]; the source test `one_reading_of_a_shifts_sums` keeps it the only
+/// one): the turnover ([`counted_in_turnover`]), and one receipt more — an online one whose answer
+/// was lost, resting `SENDING` with no number, once a Z that still stands was issued over it and
+/// summed it in (operator's decision 2026-12-27; `z_builder::z_gate`). Without it the shift would
+/// hand on a drawer its own Z contradicts.
+///
+/// `named_by_a_standing_z` — [`NAMED_BY_A_STANDING_Z_SQL`]. The case ends by itself with the state:
+/// taken, the receipt is counted by its number, once; ruled "not accepted", by nothing.
+pub fn counted_in_shift_sums(
+    state: &str,
+    offline_fiscal_no: Option<i64>,
+    server_fiscal_no: Option<&str>,
+    named_by_a_standing_z: bool,
+) -> bool {
+    counted_in_turnover(state, offline_fiscal_no, server_fiscal_no)
+        || (named_by_a_standing_z && state == DocState::Sending.as_str())
+}
+
+/// "This closing document still stands", over a `fiscal_documents` row named by the alias prefix
+/// given: neither ruled out nor never owed (the table at [`is_ruled_out`]).
+macro_rules! stands_sql {
+    ($alias:literal) => {
+        concat!(
+            "(NOT ",
+            crate::db::repositories::fiscal_documents::ruled_out_sql!($alias),
+            " AND NOT ",
+            crate::db::repositories::fiscal_documents::never_owed_sql!($alias),
+            ")"
+        )
+    };
+}
+pub(crate) use stands_sql;
+
+/// "A Z of its own shift that still stands ([`stands_sql!`]) names this `SENDING` receipt in its
+/// `Z_OVER_UNCONFIRMED_DOCUMENT` row", over the bare columns of `fiscal_documents` — the fact
+/// [`counted_in_shift_sums`] takes; `0` for any other state, before anything is looked up. The test
+/// `the_sums_of_a_shift_count_a_held_receipt_only_under_a_standing_z` pins the two together for
+/// every state of the receipt and of the Z.
+pub(crate) const NAMED_BY_A_STANDING_Z_SQL: &str = concat!(
+    "(CASE WHEN state = 'SENDING' THEN EXISTS ( \
+        SELECT 1 FROM audit_log a \
+        JOIN json_each(a.event_payload_json, '$.documents') n \
+        JOIN fiscal_documents z \
+          ON z.fiscal_number = fiscal_documents.fiscal_number \
+         AND z.shift_id = fiscal_documents.shift_id \
+         AND lower(hex(z.document_id)) = json_extract(a.event_payload_json, '$.z_document_id') \
+        WHERE a.entity_type = 'shift' AND a.entity_id = lower(hex(fiscal_documents.shift_id)) \
+          AND a.event_type = 'Z_OVER_UNCONFIRMED_DOCUMENT' \
+          AND json_extract(n.value, '$.document_id') = lower(hex(fiscal_documents.document_id)) \
+          AND ",
+    stands_sql!("z."),
+    ") ELSE 0 END)"
+);
 
 /// bd `PRRO_GATE-knk` — how many offline-origin documents rest in a state that put OUR chain tip
 /// ahead of the peer's and that a drain would still pick up.

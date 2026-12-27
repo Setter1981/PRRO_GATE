@@ -1447,7 +1447,7 @@ pub async fn run_with(
             .await?;
 
             // [Step 9′] A Z the gate let through over unconfirmed receipts names them, once, in
-            //           the transaction that mints it (operator's decision 2026-12-25).
+            //           the transaction that mints it (operator's decisions 2026-12-25 and -27).
             if !over_unconfirmed.is_empty() {
                 record_z_over_unconfirmed(
                     tx,
@@ -1507,8 +1507,10 @@ pub async fn run_with(
 pub const Z_OVER_UNCONFIRMED_DOCUMENT_EVENT: &str = "Z_OVER_UNCONFIRMED_DOCUMENT";
 
 /// The one Warning row of a Z let through over unconfirmed receipts, on the shift it closes: the Z
-/// and, per receipt, its id, state, local number and the tax service's number — the shift and its
-/// documents, no money and no cashier.
+/// and, per receipt, its id, state, local number, the tax service's number (`null` for a held one)
+/// and what it waits for (`UnconfirmedKind`) — the shift and its documents, no money and no cashier.
+/// From here on the shift's sums count the held receipt this row names
+/// (`fiscal_documents::counted_in_shift_sums`).
 async fn record_z_over_unconfirmed(
     tx: &mut crate::db::tx::WriteTxConn<'_>,
     shift_id: Option<ShiftId>,
@@ -1526,6 +1528,7 @@ async fn record_z_over_unconfirmed(
                 "state": d.state.as_str(),
                 "lnd": d.lnd,
                 "server_fiscal_no": d.server_fiscal_no,
+                "kind": d.kind.as_str(),
             })
         })
         .collect();

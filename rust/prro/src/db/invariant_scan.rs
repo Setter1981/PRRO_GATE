@@ -39,7 +39,8 @@
 use sqlx::SqlitePool;
 
 use crate::db::repositories::fiscal_documents::{
-    pass_back_over_superseded, ruled_out_sql, superseded_documents,
+    pass_back_over_superseded, ruled_out_sql, stands_sql,
+    superseded_documents,
 };
 use crate::services::write_path::types::hex_encode_lower;
 
@@ -1453,12 +1454,13 @@ async fn closed_by_seam_with_cash(pool: &SqlitePool, fiscal_number: &str) -> sql
 
 /// Check 16's one tolerance: by how much (`stored − re-derived`, kopecks) the checked shift's
 /// stored opening MUST differ from the re-derived one because of receipts an earlier shift's Z was
-/// let through over (`z_builder::z_gate`, operator's decision 2026-12-25). `0` — by nothing.
+/// let through over (`z_builder::z_gate`, operator's decisions 2026-12-25 and -27). `0` — by
+/// nothing.
 ///
 /// Such a receipt may be settled after the Z, and a shift's drawer is handed on once — at the open
 /// of the shift beside it, or stored when the offline drain closes it (edge 13) — so the drawer may
-/// have counted it the other way than the journal does now (`counted_in_turnover`): counted, then
-/// escalated to manual reconciliation; or escalated first, then confirmed. The walk is
+/// have counted it the other way than the journal does now (`counted_in_shift_sums`): counted, then
+/// ruled "not accepted" or escalated to manual reconciliation; or escalated first, then confirmed. The walk is
 /// `cash_ledger::reconcile_opening_anchor`'s, carrying differences instead of drawers: a CLOSED
 /// shift adds its own ([`recounted_in_shift_kop`]) to what it carried in, a RESET shift carries
 /// nothing in, a detached one starts from its stored opening — what it carried in is in it — and
@@ -1522,8 +1524,8 @@ async fn recounted_receipts_under_a_z_kop(
 /// recorded right before that transaction under the same lease; a start applies a recorded answer
 /// before it asks about anything), or, for a held Z settled later, by the `OPERATOR_COMPLETION` row
 /// `Accepted` written in it. Without any of these rows there is no tolerance. How a receipt stood
-/// THEN: it was issued when the Z was minted, and leaves the
-/// turnover only by a move to manual reconciliation and comes back only by the recheck, each with an
+/// THEN: it was counted by the Z when that was minted, and leaves the
+/// sums only by a move to manual reconciliation and comes back only by the recheck, each with an
 /// audit row in its own transaction (the events of `fiscal_documents::probe_escalated_documents`) —
 /// the last of them before the drawer decides.
 async fn recounted_in_shift_kop(pool: &SqlitePool, shift_id_hex: &str) -> sqlx::Result<i64> {
@@ -1565,9 +1567,8 @@ async fn recounted_in_shift_kop(pool: &SqlitePool, shift_id_hex: &str) -> sqlx::
          WHERE a.entity_type = 'shift' AND a.entity_id = ?1 \
            AND a.event_type = 'Z_OVER_UNCONFIRMED_DOCUMENT' \
            AND ((z.state = 'ACK' AND c.audit_id IS NOT NULL) \
-                OR (COALESCE(o.audit_id, t.audit_id) IS NOT NULL \
-                    AND z.state NOT IN ('ABORTED', 'REJECTED', 'CANCELLED') AND NOT ",
-        ruled_out_sql!("z."),
+                OR (COALESCE(o.audit_id, t.audit_id) IS NOT NULL AND ",
+        stands_sql!("z."),
         ")) ORDER BY d.lnd"
     ))
     .bind(shift_id_hex)
@@ -1601,10 +1602,12 @@ async fn recounted_in_shift_kop(pool: &SqlitePool, shift_id_hex: &str) -> sqlx::
         let counted_then = last_move
             .as_deref()
             .is_none_or(|e| e == "OPERATOR_DOCUMENT_RECHECK_REQUESTED");
-        let counted_now = crate::db::repositories::fiscal_documents::counted_in_turnover(
+        // Named by the Z that closed this shift, or that it waits for (the join): it stands.
+        let counted_now = crate::db::repositories::fiscal_documents::counted_in_shift_sums(
             &state,
             ofn,
             sfn.as_deref(),
+            true,
         );
         difference += signed_cash_kop(doc_type.0, &payload)
             * (i64::from(counted_then) - i64::from(counted_now));

@@ -296,8 +296,8 @@ pub(crate) async fn resting_online_hold(
 
 /// THE state of a register selling offline over a hold — the one predicate read by
 /// [`restore_stop`], by the fence exemption ([`offline_issuance_fenced_tx`]), by the session BEGIN's
-/// check, by boot and by the status page: the node is `OFFLINE` and the register's unresolved
-/// reservation is a resting drain hold (an interrupted drain) or a resting online document
+/// check, by boot, by the status page and by the Z gate ([`document_sold_over_now`]): the node is
+/// `OFFLINE` and the register's unresolved reservation is a resting drain hold (an interrupted drain) or a resting online document
 /// ([`resting_online_hold`]). Returns that hold (its reservation and its document's id). Reads only.
 pub(crate) async fn hold_rests_offline(
     conn: &mut SqliteConnection,
@@ -693,4 +693,23 @@ pub async fn hold_rests_offline_now(pool: &SqlitePool, fiscal_number: &str) -> s
     Ok(hold_rests_offline(&mut conn, fiscal_number)
         .await?
         .is_some())
+}
+
+/// The id of the document the register sells offline over now ([`hold_rests_offline`], either
+/// hold), on a pool connection: what the Z gate lets a Z through over (`z_builder::z_gate`). Never a
+/// hold the tax service already answered for a person (`hold_needs_a_person`): that receipt's fate
+/// is a person's, and the Z waits for it.
+pub(crate) async fn document_sold_over_now(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<Option<Vec<u8>>> {
+    let mut conn = pool.acquire().await?;
+    let Some((reservation_id, document)) = hold_rests_offline(&mut conn, fiscal_number).await?
+    else {
+        return Ok(None);
+    };
+    if hold_needs_a_person(&mut conn, reservation_id).await? {
+        return Ok(None);
+    }
+    Ok(Some(document))
 }
