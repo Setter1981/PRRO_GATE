@@ -238,6 +238,40 @@ pub enum Violation {
         journal_hex: String,
         found_hex: String,
     },
+    /// O1 (design "a new shift during a long outage") — a detached shift (closed offline, not the
+    /// register's current one) waits for exactly ONE closing document, issued offline in the
+    /// register's live offline session: that is what the drain delivers and closes it by. `live` —
+    /// its closing documents that are not dead ([`Self::OrphanedPendingDrainShift`]'s question);
+    /// `in_live_session` — how many of them are offline documents of a session of the register that
+    /// is not finished. Any detached shift, one in manual reconciliation after a stop included.
+    DetachedShiftWithoutItsZ {
+        fiscal_number: String,
+        shift_id_hex: String,
+        state: String,
+        live: i64,
+        in_live_session: i64,
+    },
+    /// O2 — more than one WORKING shift of a register: being opened, open, or closing online (the
+    /// states migration 053's `ux_shifts_one_working_per_fn` counts; a drift-guard for it).
+    SeveralWorkingShifts { fiscal_number: String, count: i64 },
+    /// O3 — the register's current shift (`node_state.current_shift_id`) is not its newest one: a
+    /// working shift that is not current, or a detached shift newer than the current one.
+    ShiftNewerThanTheCurrent {
+        fiscal_number: String,
+        shift_id_hex: String,
+        state: String,
+    },
+    /// O4 — a shift opened beside a detached one did not take its drawer (operator's decision 1 of
+    /// 2026-12-20: the opening is the drawer of the shift not yet delivered; from nothing under
+    /// `RESET`). Judged pair by pair, by the drawer as it was when the next shift opened — for the
+    /// pairs check 16 does not reach: it compares the register's current open shift only.
+    DetachedDrawerNotHandedOn {
+        fiscal_number: String,
+        /// The shift opened beside the detached one.
+        shift_id_hex: String,
+        stored: i64,
+        handed_on: i64,
+    },
 }
 
 /// What the journal says about the documents' own hashes ([`signed_hashes`]).
@@ -996,6 +1030,8 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
         }
     }
 
+    detached_shifts(pool, &mut out).await?;
+
     excise_stamp_ledger(pool, &mut out).await?;
 
     // HS-2 (migration 056). A document's header snapshot is one of its own register's.
@@ -1040,6 +1076,126 @@ pub async fn documents_without_header_snapshot(pool: &SqlitePool) -> sqlx::Resul
         .into_iter()
         .map(|(document_id_hex,)| Violation::DocumentWithoutHeaderSnapshot { document_id_hex })
         .collect())
+}
+
+/// O1–O4 — a register's shifts that stand beside each other during a long outage (design "a new
+/// shift during a long outage"). A register without a current shift (no `node_state` row, or a NULL
+/// pointer) is not judged: which of its shifts are detached cannot be told. "Detached" is written
+/// out here, not called from production.
+async fn detached_shifts(pool: &SqlitePool, out: &mut Vec<Violation>) -> sqlx::Result<()> {
+    // O1. A detached shift and its one closing document.
+    let without_z: Vec<(String, Vec<u8>, String, i64, i64)> = sqlx::query_as(concat!(
+        "SELECT s.fiscal_number, s.shift_id, s.state, \
+                COUNT(z.document_id) AS live, \
+                COUNT(CASE WHEN z.offline_fiscal_no IS NOT NULL AND EXISTS ( \
+                        SELECT 1 FROM offline_sessions os \
+                        WHERE os.offline_session_id = z.offline_session_id \
+                          AND os.fiscal_number = s.fiscal_number \
+                          AND os.state IN ('OPENING', 'OPEN', 'DRAINING')) THEN 1 END) AS at_home \
+         FROM shifts s \
+         JOIN node_state ns ON ns.fiscal_number = s.fiscal_number \
+         LEFT JOIN fiscal_documents z ON z.shift_id = s.shift_id \
+                AND z.doc_type IN ('Z_REPORT', 'SHIFT_CLOSE') \
+                AND z.state NOT IN ('ABORTED', 'REJECTED', 'CANCELLED') AND NOT ",
+        ruled_out_sql!("z."),
+        " WHERE ns.current_shift_id IS NOT NULL AND s.shift_id <> ns.current_shift_id \
+           AND s.state IN ('CLOSING_LOCAL_PENDING_DRAIN', 'REQUIRES_MANUAL_RECONCILIATION') \
+         GROUP BY s.shift_id HAVING live <> 1 OR at_home <> 1 ORDER BY s.rowid"
+    ))
+    .fetch_all(pool)
+    .await?;
+    for (fiscal_number, shift_id, state, live, in_live_session) in without_z {
+        out.push(Violation::DetachedShiftWithoutItsZ {
+            fiscal_number,
+            shift_id_hex: hex_encode_lower(&shift_id),
+            state,
+            live,
+            in_live_session,
+        });
+    }
+
+    // O2. One working shift.
+    let several: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT fiscal_number, COUNT(*) FROM shifts \
+         WHERE state IN ('CREATED', 'OPENING', 'OPENED_LOCAL_PENDING_DRAIN', 'OPENED', 'CLOSING') \
+         GROUP BY fiscal_number HAVING COUNT(*) > 1",
+    )
+    .fetch_all(pool)
+    .await?;
+    for (fiscal_number, count) in several {
+        out.push(Violation::SeveralWorkingShifts {
+            fiscal_number,
+            count,
+        });
+    }
+
+    // O3. The current shift is the newest.
+    let newer: Vec<(String, Vec<u8>, String)> = sqlx::query_as(
+        "SELECT s.fiscal_number, s.shift_id, s.state FROM shifts s \
+         JOIN node_state ns ON ns.fiscal_number = s.fiscal_number \
+         JOIN shifts c ON c.shift_id = ns.current_shift_id \
+         WHERE s.shift_id <> c.shift_id \
+           AND (s.state IN ('CREATED', 'OPENING', 'OPENED_LOCAL_PENDING_DRAIN', 'OPENED', \
+                            'CLOSING') \
+                OR (s.state IN ('CLOSING_LOCAL_PENDING_DRAIN', 'REQUIRES_MANUAL_RECONCILIATION') \
+                    AND s.rowid > c.rowid)) \
+         ORDER BY s.rowid",
+    )
+    .fetch_all(pool)
+    .await?;
+    for (fiscal_number, shift_id, state) in newer {
+        out.push(Violation::ShiftNewerThanTheCurrent {
+            fiscal_number,
+            shift_id_hex: hex_encode_lower(&shift_id),
+            state,
+        });
+    }
+
+    // O4. The drawer handed on: a detached shift and the one opened beside it — the next row — for
+    // as long as that one's row still holds its opening, and check 16 does not judge it.
+    type Pair = (String, Vec<u8>, i64, Vec<u8>, i64, String);
+    let pairs: Vec<Pair> = sqlx::query_as(
+        "SELECT d.fiscal_number, d.shift_id, d.cash_balance_kop, \
+                n.shift_id, n.cash_balance_kop, n.opening_cash_mode \
+         FROM shifts d \
+         JOIN node_state ns ON ns.fiscal_number = d.fiscal_number \
+         JOIN shifts n ON n.rowid = (SELECT MIN(x.rowid) FROM shifts x \
+                                     WHERE x.fiscal_number = d.fiscal_number \
+                                       AND x.rowid > d.rowid) \
+         WHERE ns.current_shift_id IS NOT NULL AND d.shift_id <> ns.current_shift_id \
+           AND d.state IN ('CLOSING_LOCAL_PENDING_DRAIN', 'REQUIRES_MANUAL_RECONCILIATION') \
+           AND (n.state = 'REQUIRES_MANUAL_RECONCILIATION' \
+                OR (n.state = 'CLOSING_LOCAL_PENDING_DRAIN' \
+                    AND n.shift_id <> ns.current_shift_id)) \
+         ORDER BY d.rowid",
+    )
+    .fetch_all(pool)
+    .await?;
+    for (fiscal_number, detached, opening_kop, next, stored, mode) in pairs {
+        let detached_hex = hex_encode_lower(&detached);
+        let detached = <[u8; 16]>::try_from(detached)
+            .map_err(|_| sqlx::Error::Decode("shift_id not 16 bytes".into()))?;
+        let today = crate::services::cash_ledger::derive_closing_cash(
+            pool,
+            &fiscal_number,
+            crate::db::models::ids::ShiftId::from_bytes(detached),
+            opening_kop,
+        )
+        .await?;
+        let handed_on = match mode.as_str() {
+            "CARRY" => today + recounted_in_shift_kop(pool, &detached_hex).await?,
+            _ => 0,
+        };
+        if stored != handed_on {
+            out.push(Violation::DetachedDrawerNotHandedOn {
+                fiscal_number,
+                shift_id_hex: hex_encode_lower(&next),
+                stored,
+                handed_on,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// ES-1 / ES-2 — the excise stamp ledger (`excise_stamp_marks`, migration 055) against the
@@ -1176,12 +1332,14 @@ async fn closed_by_seam_with_cash(pool: &SqlitePool, fiscal_number: &str) -> sql
 /// stored opening MUST differ from the re-derived one because of receipts an earlier shift's Z was
 /// let through over (`z_builder::z_gate`, operator's decision 2026-12-25). `0` — by nothing.
 ///
-/// Such a receipt may be settled after the Z, and a shift's drawer is stored once, when the offline
-/// drain closes it (edge 13) — so the drawer may have counted it the other way than the journal
-/// does now (`counted_in_turnover`): counted, then escalated to manual reconciliation; or escalated
-/// first, then confirmed. The walk is `cash_ledger::reconcile_opening_anchor`'s, carrying
-/// differences instead of drawers: a CLOSED shift adds its own ([`recounted_in_shift_kop`]) to what
-/// it carried in, a RESET shift carries nothing in, a detached one hands on its stored opening.
+/// Such a receipt may be settled after the Z, and a shift's drawer is handed on once — at the open
+/// of the shift beside it, or stored when the offline drain closes it (edge 13) — so the drawer may
+/// have counted it the other way than the journal does now (`counted_in_turnover`): counted, then
+/// escalated to manual reconciliation; or escalated first, then confirmed. The walk is
+/// `cash_ledger::reconcile_opening_anchor`'s, carrying differences instead of drawers: a CLOSED
+/// shift adds its own ([`recounted_in_shift_kop`]) to what it carried in, a RESET shift carries
+/// nothing in, a detached one starts from its stored opening — what it carried in is in it — and
+/// hands on its own.
 async fn recounted_receipts_under_a_z_kop(
     pool: &SqlitePool,
     fiscal_number: &str,
@@ -1215,23 +1373,28 @@ async fn recounted_receipts_under_a_z_kop(
     let carried = |mode: &str, kop: i64| if mode == "CARRY" { kop } else { 0 };
     let mut difference = 0;
     for (shift_id, state, mode) in older {
-        difference = if state == "CLOSED" {
+        let carried_in = if state == "CLOSED" {
             carried(&mode, difference)
-                + recounted_in_shift_kop(pool, &hex_encode_lower(&shift_id)).await?
         } else {
             0
         };
+        difference =
+            carried_in + recounted_in_shift_kop(pool, &hex_encode_lower(&shift_id)).await?;
     }
     Ok(carried(&checked_mode, difference))
 }
 
-/// One CLOSED shift's part of [`recounted_receipts_under_a_z_kop`]: the signed cash of the receipts
-/// its `Z_OVER_UNCONFIRMED_DOCUMENT` row names, each times (counted when the drawer was stored −
-/// counted now). Only of the Z that closed the shift (delivered, `ACK`).
+/// One shift's part of [`recounted_receipts_under_a_z_kop`]: the signed cash of the receipts its
+/// `Z_OVER_UNCONFIRMED_DOCUMENT` row names, each times (counted when the drawer was handed on −
+/// counted now). Only of the Z that closed the shift (delivered, `ACK`), or, of a shift the next one
+/// was opened beside, the Z it waits for (not dead).
 ///
-/// Everything it asks is on record already. WHEN the drawer was stored: the `OFFLINE_SESSION_CLOSED`
-/// row of the Z's offline session, written in the transaction that stores it (without the row there
-/// is no tolerance). How a receipt stood THEN: it was issued when the Z was minted, and leaves the
+/// Everything it asks is on record already. WHEN the drawer was handed on: at the open of the next
+/// shift beside this one, its `SHIFT_DETACHED_PENDING_DRAIN` row — that shift's opening was fixed
+/// there and is never rewritten, whatever drawer the drain stores for this one later; with no such
+/// row, when the drawer was stored: the `OFFLINE_SESSION_CLOSED` row of the Z's offline session,
+/// written in the transaction that stores it (without either row there is no tolerance). How a
+/// receipt stood THEN: it was issued when the Z was minted, and leaves the
 /// turnover only by a move to manual reconciliation and comes back only by the recheck, each with an
 /// audit row in its own transaction (the events of `fiscal_documents::probe_escalated_documents`) —
 /// the last of them before the drawer decides.
@@ -1245,27 +1408,33 @@ async fn recounted_in_shift_kop(pool: &SqlitePool, shift_id_hex: &str) -> sqlx::
         Option<String>,
         i64,
     );
-    let named: Vec<Named> = sqlx::query_as(
+    let named: Vec<Named> = sqlx::query_as(concat!(
         "SELECT lower(hex(d.document_id)), d.doc_type, d.payload_json, d.state, \
-                d.offline_fiscal_no, d.server_fiscal_no, c.audit_id \
+                d.offline_fiscal_no, d.server_fiscal_no, COALESCE(o.audit_id, c.audit_id) \
          FROM audit_log a \
          JOIN fiscal_documents z \
            ON lower(hex(z.document_id)) = json_extract(a.event_payload_json, '$.z_document_id') \
-         JOIN audit_log c ON c.entity_type = 'offline_session' \
+         LEFT JOIN audit_log o ON o.entity_type = 'shift' AND o.entity_id = a.entity_id \
+                         AND o.event_type = 'SHIFT_DETACHED_PENDING_DRAIN' \
+         LEFT JOIN audit_log c ON c.entity_type = 'offline_session' \
                          AND c.entity_id = lower(hex(z.offline_session_id)) \
                          AND c.event_type = 'OFFLINE_SESSION_CLOSED' \
          JOIN json_each(a.event_payload_json, '$.documents') n \
          JOIN fiscal_documents d \
            ON lower(hex(d.document_id)) = json_extract(n.value, '$.document_id') \
          WHERE a.entity_type = 'shift' AND a.entity_id = ?1 \
-           AND a.event_type = 'Z_OVER_UNCONFIRMED_DOCUMENT' AND z.state = 'ACK' \
-         ORDER BY d.lnd",
-    )
+           AND a.event_type = 'Z_OVER_UNCONFIRMED_DOCUMENT' \
+           AND ((z.state = 'ACK' AND c.audit_id IS NOT NULL) \
+                OR (o.audit_id IS NOT NULL \
+                    AND z.state NOT IN ('ABORTED', 'REJECTED', 'CANCELLED') AND NOT ",
+        ruled_out_sql!("z."),
+        ")) ORDER BY d.lnd"
+    ))
     .bind(shift_id_hex)
     .fetch_all(pool)
     .await?;
     let mut difference = 0;
-    for (document_id_hex, doc_type, payload, state, ofn, sfn, drawer_stored_at) in named {
+    for (document_id_hex, doc_type, payload, state, ofn, sfn, drawer_handed_on_at) in named {
         let last_move: Option<String> = sqlx::query_scalar(
             // ordering-justified: `audit_id` is the primary key.
             "SELECT event_type FROM audit_log \
@@ -1285,7 +1454,7 @@ async fn recounted_in_shift_kop(pool: &SqlitePool, shift_id_hex: &str) -> sqlx::
                         AND json_extract(event_payload_json, '$.resolution') IS NOT 'Accepted')) \
              ORDER BY audit_id DESC LIMIT 1",
         )
-        .bind(drawer_stored_at)
+        .bind(drawer_handed_on_at)
         .bind(&document_id_hex)
         .fetch_optional(pool)
         .await?;
