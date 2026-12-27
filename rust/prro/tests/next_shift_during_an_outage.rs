@@ -64,7 +64,7 @@ async fn z_totals(pool: &SqlitePool, idem: &str) -> (i64, i64) {
 }
 
 /// Two full days without the link: a shift opened offline, its sales, its offline Z; the next shift
-/// opened beside it, its sale, its Z. (The first day is `drill_b…`'s of
+/// opened beside it, its sale, its Z. (The first day is Drill B, once of
 /// `pilot_offline_shift_lifecycle_e2e.rs`, where the second open was refused.) The link returns:
 /// everything is delivered in order — the BEGIN first, the END last — and both shifts are closed.
 #[tokio::test]
