@@ -954,6 +954,63 @@ async fn a_not_accepted_ruling_on_a_held_end_is_refused_and_changes_nothing() {
     }
 }
 
+/// Case 9a, a LIMIT PINNED AS IT IS (the fuzzer, `harness_refused_end_outage`; the twin of
+/// `session_end_refused`'s END a person ruled out). The tax service took the END and answered with a
+/// verdict that cannot be used: the shifts are in manual reconciliation. A person rules it
+/// accepted, the tax service confirming: the END rests `SENT`. Nothing moves the register from
+/// there: "resume delivery" passes over an END in `ACK` only, the drain does nothing over a shift
+/// in manual reconciliation, and the online convergence, which would confirm the END, works on a
+/// register that is `ONLINE`.
+#[tokio::test]
+async fn an_end_taken_behind_an_unusable_answer_and_ruled_accepted_rests_for_ever() {
+    for shape in SHAPES {
+        let (g, before_the_end) = ready(shape).await;
+        let pool = g.app.db();
+        g.tax.reject_send_with(before_the_end, -6);
+        let ran = drain_tick(&g).await.expect("the drain tick");
+        assert!(!ran.finalized());
+        let id = "DPS-SFN-OF-THE-END";
+        let sent = {
+            let all = g.tax.envelopes.lock().unwrap();
+            all.last().unwrap().check_sign.clone()
+        };
+        g.tax.hold(id, &sent);
+        let report = rule(&g, "accepted", Some(id.into())).await;
+        assert_eq!(report.exit_code, 0, "{shape:?}: {report:?}");
+
+        let rests = || async {
+            assert_eq!(end_state(pool).await, "SENT", "{shape:?}");
+            assert_eq!(node_mode(pool).await, "GOING_ONLINE", "{shape:?}");
+            assert_eq!(session_states(pool).await, vec!["DRAINING".to_string()]);
+            assert_eq!(
+                shift_states(pool).await,
+                vec![RMR; shape.undelivered().len()],
+                "{shape:?}"
+            );
+        };
+        rests().await;
+        let sends = g.tax.sends();
+        let resume = ActionRequest::ResumeDelivery {
+            fiscal_number: FN.into(),
+        };
+        let report = run(&g, resume, "resume-delivery").await;
+        assert_eq!(report.exit_code, 65, "{shape:?}: {report:?}");
+        assert!(
+            report
+                .stderr
+                .join("\n")
+                .contains("DELIVERY_RESUME_DOCUMENT_NOT_DELIVERABLE"),
+            "{report:?}"
+        );
+        assert_ne!(press(&g).await.exit_code, 0, "{shape:?}: nothing is held");
+        converge(&g).await;
+        assert_eq!(tick(&g).await, (0, 0, false), "{shape:?}");
+        rests().await;
+        assert_eq!(g.tax.sends(), sends, "{shape:?}: nothing sent");
+        prro::db::invariant_scan::assert_clean(pool).await;
+    }
+}
+
 // ─── 10. «Передати ще раз» ─────────────────────────────────────────────────────
 
 /// Case 10. «Передати ще раз» on a held END: one the tax service took is accepted, nothing sent;

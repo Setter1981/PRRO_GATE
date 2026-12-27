@@ -1857,8 +1857,12 @@ impl RefModel {
         // wcq: prod runs the orphan check after EVERY completed ruling, not only the rollback.
         self.escalate_orphaned_pending_drain_shift();
         // frt: after an `Accepted` ruling prod's post-step resumes delivery (the shift back to its
-        // state before a drain's stop); with nothing to resume it is a quiet no-op.
-        if matches!(kind, OperatorResolutionKind::Accepted) {
+        // state before a drain's stop); with nothing to resume it is a quiet no-op. The session's
+        // END ruled accepted rests `SENT`, and D5 passes over an END in `ACK` only: refused, the
+        // shift stays (`held_session_end`'s test of the END a person confirmed).
+        if matches!(kind, OperatorResolutionKind::Accepted)
+            && held_doc_type != DocType::OfflineSessionEnd
+        {
             self.resume_delivery_after_ruling();
         }
         // Seed advance mirrors prod completion: Accepted advances ONLY for an ONLINE-origin doc
@@ -4113,12 +4117,16 @@ impl RefModel {
         // reality's 0 — which is what that read returns.  On every trajectory the current
         // alphabet can produce this is a NO-OP (Crash / Reboot open no shift, and there is no
         // auto-Z symbol), so it hardens a case rather than changing a reachable one.
+        //
+        // A shift in manual reconciliation keeps its legs: a ruling may return it, its drawer
+        // whole (a drain stopped inside a window — bd `PRRO_GATE-ljsc`, an answer that cannot be
+        // used). Until then `drawer_as_read` says 0, as production does.
         let in_scope: Vec<(i64, prro::db::types::DbDocType)> = sqlx::query_as(
             "SELECT fd.lnd, fd.doc_type FROM fiscal_documents fd \
              JOIN shifts s ON s.shift_id = fd.shift_id \
              JOIN node_state ns ON ns.current_shift_id = s.shift_id \
              WHERE ns.fiscal_number = ? \
-               AND s.state NOT IN ('CLOSED','REQUIRES_MANUAL_RECONCILIATION','ERROR','CREATED')",
+               AND s.state NOT IN ('CLOSED','ERROR','CREATED')",
         )
         .bind(&fiscal_number)
         .fetch_all(pool)
@@ -4165,10 +4173,23 @@ impl RefModel {
                 .entry(*lnd)
                 .or_insert_with(|| ReceiptMoney::fixture(is_return).forms);
         }
-        let real_cash = prro::services::cash_ledger::cash_on_hand_for_fn(pool, &fiscal_number)
+        if shift_state == ShiftState::RequiresManualReconciliation {
+            // No drawer to read: the anchor is the opening its row keeps.
+            self.opening_cash_kop = sqlx::query_scalar(
+                "SELECT COALESCE((SELECT s.cash_balance_kop FROM shifts s \
+                   JOIN node_state ns ON ns.current_shift_id = s.shift_id \
+                   WHERE ns.fiscal_number = ?), 0)",
+            )
+            .bind(&fiscal_number)
+            .fetch_one(pool)
             .await
             .unwrap();
-        self.adopt_cash(real_cash);
+        } else {
+            let real_cash = prro::services::cash_ledger::cash_on_hand_for_fn(pool, &fiscal_number)
+                .await
+                .unwrap();
+            self.adopt_cash(real_cash);
+        }
         // held_reservation is synced by the harness after every op (`sync_held_reservation`), so it
         // is NOT re-derived here — adopt covers docs/mode/session/seed/cash only.
     }

@@ -672,9 +672,12 @@ impl Case {
             }
             // The drawer is looked at before the node. The lane has let the floor's refusal through
             // only over a shift that is not open (`Case::send`): nothing is issued either way.
-            (Some((D2, _)), Ans::Refused(said)) if said.starts_with("CASH_INSUFFICIENT") => self
-                .person
-                .count("registration: a request refused by the cash floor before the block"),
+            (Some((property, _)), Ans::Refused(said)) if said.starts_with("CASH_INSUFFICIENT") => {
+                self.person.count(format!(
+                    "registration: a request refused by the cash floor before the node ({})",
+                    &property[..2]
+                ))
+            }
             (Some((property, code)), other) => self.fail(
                 property,
                 format!("r{reg}: a request answered {other:?}, not refused {code}"),

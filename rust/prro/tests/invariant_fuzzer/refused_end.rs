@@ -128,11 +128,12 @@ pub async fn after_a_step(ctx: &FuzzCtx, s3: &S3Model, before: &Before, step: &S
             Some((_, state)) if state == "SENDING" => {
                 assert_eq!(how, Aim::Unreadable, "{step:?}: a definite refusal is held");
                 assert_eq!(mode, NodeMode::StopMode, "{step:?}: the END unreadable");
-                assert_eq!(
-                    shift,
-                    ShiftState::RequiresManualReconciliation,
-                    "{step:?}: the END unreadable"
-                );
+                // A closed shift has nothing to reconcile and stays closed.
+                let called = match before.shift {
+                    ShiftState::Closed => ShiftState::Closed,
+                    _ => ShiftState::RequiresManualReconciliation,
+                };
+                assert_eq!(shift, called, "{step:?}: the END unreadable");
                 cover("refused end: an answer that cannot be used".into());
             }
             _ if mode == NodeMode::StopMode && before.mode != mode && from_end > 0 => {
