@@ -117,7 +117,8 @@ pub async fn after_a_step(ctx: &FuzzCtx, s3: &S3Model, before: &Before, step: &S
     let made = now != before.newest;
     let mode = ctx.read_node_mode().await;
     let shift = ctx.read_shift_state().await;
-    // A known limit, admitted (a shift in manual reconciliation is a person's, `is_settled`):
+    // A known limit (bd `PRRO_GATE-m76n`), admitted (a shift in manual reconciliation is a
+    // person's, `is_settled`):
     // `held_session_end::an_end_taken_behind_an_unusable_answer_and_ruled_accepted_rests_for_ever`.
     let accepted = OperatorResolutionKind::Accepted;
     if matches!(step, S3Op::Core(Op::OperatorComplete(kind)) if *kind == accepted)
@@ -125,7 +126,7 @@ pub async fn after_a_step(ctx: &FuzzCtx, s3: &S3Model, before: &Before, step: &S
         && before.newest.as_ref().is_some_and(|end| end.1 == "SENDING")
         && now.as_ref().is_some_and(|end| end.1 == "SENT")
     {
-        cover("refused end: KNOWN LIMIT, ruled accepted and at rest for ever".into());
+        cover("refused end: KNOWN LIMIT m76n, ruled accepted and at rest for ever".into());
     }
     if let Some((from_end, how)) = aim_of(step) {
         match now.filter(|_| made) {

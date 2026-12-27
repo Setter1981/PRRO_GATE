@@ -954,8 +954,8 @@ async fn a_not_accepted_ruling_on_a_held_end_is_refused_and_changes_nothing() {
     }
 }
 
-/// Case 9a, a KNOWN LIMIT, pinned as it is today and to be turned when it is fixed (the fuzzer,
-/// `harness_refused_end_outage`; the twin of `session_end_refused`'s END a person ruled out). The
+/// Case 9a, a KNOWN LIMIT (bd `PRRO_GATE-m76n`), pinned as it is today and to be turned when it is
+/// fixed (the fuzzer, `harness_refused_end_outage`; the twin of `session_end_refused`'s END a person ruled out). The
 /// tax service took the END and answered with a verdict that cannot be used: the shifts are in
 /// manual reconciliation. A person rules it accepted, the tax service confirming: the END rests
 /// `SENT`. Nothing moves the register from there: "resume delivery" passes over an END in `ACK`
