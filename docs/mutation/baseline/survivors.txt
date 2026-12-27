@@ -229,3 +229,4 @@ prro/src/services/reconciliation/delivery_retry.rs:766:42: replace == with != in
 prro/src/xml/cp1251.rs:61:27: replace match guard s.contains(WHITE) with true in document_text
 prro/src/services/reconciliation/tax_answer.rs:821:46: replace + with * in above_from
 prro/src/services/reconciliation/tax_answer.rs:905:82: replace + with * in gather
+prro/src/services/reconciliation/boot_phase.rs:3678:64: replace += with *= in dispatch_sent_via_probe
