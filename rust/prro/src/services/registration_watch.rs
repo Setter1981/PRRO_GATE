@@ -89,6 +89,10 @@ impl DpsChannel for RegistrationWatch<'_> {
         fn_id: &str,
         local_number: i32,
     ) -> Result<CheckAck, DpsError> {
-        self.seen(self.inner.query_by_local_identity(fn_id, local_number).await)
+        self.seen(
+            self.inner
+                .query_by_local_identity(fn_id, local_number)
+                .await,
+        )
     }
 }

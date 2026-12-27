@@ -604,12 +604,11 @@ async fn render(
             .unwrap_or_else(|| badge("невідомо — каса ще не працювала", Tone::Neutral)),
     );
     body.push_str("</p>");
-    let suspected = match crate::services::registration_check::suspicion_stands(pool, fiscal_number)
-        .await
-    {
-        Ok(stands) => stands,
-        Err(e) => return internal_error("suspicion_stands", &e),
-    };
+    let suspected =
+        match crate::services::registration_check::suspicion_stands(pool, fiscal_number).await {
+            Ok(stands) => stands,
+            Err(e) => return internal_error("suspicion_stands", &e),
+        };
     if suspected {
         body.push_str(&format!("<p>{}</p>", esc(REGISTRATION_SUSPECTED)));
     }

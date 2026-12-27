@@ -315,8 +315,7 @@ async fn conclude_tx(
                     },
                 );
             }
-            let mode =
-                suspect_tx(tx, fiscal_number, node.mode, readings.len() == 1, actor).await?;
+            let mode = suspect_tx(tx, fiscal_number, node.mode, readings.len() == 1, actor).await?;
             Ok(Verdict::Suspected {
                 mode,
                 confirm_in_secs: DEREGISTRATION_CONFIRM_GAP_SECS - since_first,
@@ -492,10 +491,7 @@ mod tests {
     /// `-14` has the kind of `-13` and is not it.
     #[test]
     fn only_the_code_minus_13_is_not_registered() {
-        assert!(matches!(
-            read(Err(refused(-13))),
-            Reading::NotRegistered(_)
-        ));
+        assert!(matches!(read(Err(refused(-13))), Reading::NotRegistered(_)));
         assert!(matches!(
             read(Err(DpsError::Server {
                 code: -13,

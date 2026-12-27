@@ -898,16 +898,17 @@ async fn the_return_probe_refused_13_brings_the_question_forward() {
         assert_eq!(node_mode(pool).await, "OFFLINE");
         issue(&g, CASHIER_A, "SELL", "off-2", CASH_SALE).await;
         asker.after(&g, 30).await;
-        assert_eq!(book.asked_about(FN), asked, "{code}: asked in half a minute");
+        assert_eq!(
+            book.asked_about(FN),
+            asked,
+            "{code}: asked in half a minute"
+        );
         assert_eq!(node_mode(pool).await, mode, "{code}");
         if code == -13 {
             let reading = audit_rows(pool, "REGISTRATION_CHECK_NOT_REGISTERED").await;
             assert_eq!(reading[0].1["asked_by"], "out_of_turn");
             assert!(!g.app.registration_wishes().is_filed(FN), "used up");
-            assert_eq!(
-                answer(&g, "SELL", "off-3").await,
-                told(503, "NODE_BLOCKED")
-            );
+            assert_eq!(answer(&g, "SELL", "off-3").await, told(503, "NODE_BLOCKED"));
             book.refuse_nothing();
             book.says(FN, Info::Holds);
             asker.after(&g, 600).await;
@@ -1022,10 +1023,7 @@ fn methods(text: &str, from: &str) -> BTreeMap<String, String> {
 /// here (a trait method with a default body compiles without it).
 #[test]
 fn every_call_of_the_channel_is_watched() {
-    let channel = methods(
-        &source("transports/dps/channel.rs"),
-        "pub trait DpsChannel",
-    );
+    let channel = methods(&source("transports/dps/channel.rs"), "pub trait DpsChannel");
     let watch = methods(
         &source("services/registration_watch.rs"),
         "impl DpsChannel for RegistrationWatch",
@@ -1034,6 +1032,7 @@ fn every_call_of_the_channel_is_watched() {
     assert!(channel.len() >= 8, "{:?}", names(&channel));
     assert_eq!(names(&watch), names(&channel));
     for (name, body) in &watch {
+        let body: String = body.split_whitespace().collect();
         assert!(body.contains("self.seen("), "{name}");
         let calls = body.matches(&format!("self.inner.{name}(")).count();
         assert_eq!(calls, 1, "{name} goes to the channel once");
@@ -1141,7 +1140,10 @@ async fn the_page_asks_and_says_what_the_tax_service_answered() {
     assert!(page.contains(suspected), "{page}");
     readings_age(g.app.db(), 3_660).await;
     let page = ask().await;
-    assert!(page.contains("касу знято з обліку, і це остаточно"), "{page}");
+    assert!(
+        page.contains("касу знято з обліку, і це остаточно"),
+        "{page}"
+    );
     let page = send(&router, get(&path, Some(&cookie))).await.body;
     assert!(!page.contains("/check-registration\""), "{page}");
 }

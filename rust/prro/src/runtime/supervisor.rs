@@ -642,11 +642,8 @@ where
     // bd 6bj step 1 — held-evidence probe loop (per-FN, fixed interval, no config knob).
     let held_probe_handle = spawn_held_probe_loop(app.clone(), live.clone(), shutdown_rx.clone());
     // Does the tax service still hold each register (`[registration]`; bd `PRRO_GATE-6ax5`).
-    let registration_handle = crate::runtime::registration_loop::spawn(
-        app.clone(),
-        live.clone(),
-        shutdown_rx.clone(),
-    );
+    let registration_handle =
+        crate::runtime::registration_loop::spawn(app.clone(), live.clone(), shutdown_rx.clone());
     // RS-3 inbox-reaper loop — not per-FN (inbox-global), unconditional, fixed
     // interval (no config knob, D6).  Complements the boot sweep above.
     let reaper_handle = spawn_reaper_loop(

@@ -74,10 +74,9 @@ impl Memory {
     fn asked(&mut self, fiscal_number: &str, by: AskedBy, now: Instant) {
         let out_of_turn_at = match by {
             AskedBy::OutOfTurn => Some(now),
-            AskedBy::Schedule | AskedBy::Operator => self
-                .asked
-                .get(fiscal_number)
-                .and_then(|a| a.out_of_turn_at),
+            AskedBy::Schedule | AskedBy::Operator => {
+                self.asked.get(fiscal_number).and_then(|a| a.out_of_turn_at)
+            }
         };
         self.asked.insert(
             fiscal_number.to_string(),
