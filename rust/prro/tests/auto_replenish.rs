@@ -1019,7 +1019,9 @@ fn the_feature_is_off_unless_the_config_turns_it_on_and_its_numbers_are_bounded(
     let default = AppConfig::from_toml(base).unwrap().offline.auto_replenish();
     // On since 2026-12-27, when the file does not name it; `false` turns it off.
     assert!(default.enabled);
-    let off = AppConfig::from_toml(&format!("{base}\n[offline]\nauto_replenish_codes = false\n"));
+    let off = AppConfig::from_toml(&format!(
+        "{base}\n[offline]\nauto_replenish_codes = false\n"
+    ));
     assert!(!off.unwrap().offline.auto_replenish().enabled);
     assert_eq!((default.min_free, default.batch), (50, 500));
     assert_eq!(default.check_every, Duration::from_secs(300));
