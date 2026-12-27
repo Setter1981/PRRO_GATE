@@ -38,7 +38,9 @@ use crate::db::repositories::fiscal_documents::{
 use crate::db::repositories::fiscal_number_config;
 use crate::operator_actions::{self, ActionOutcome, ActionRequest, Entry};
 use crate::services::offline_sync::offline_hold;
-use crate::services::reconciliation::delivery_resume::{DeliveryResumeOutcome, ResumeRefused};
+use crate::services::reconciliation::delivery_resume::{
+    DeliveryResumeOutcome, ResumeRefused, WayOut,
+};
 use crate::services::reconciliation::document_recheck::{
     self, NotYet, RecheckRefused, RecheckVerdict,
 };
@@ -1365,7 +1367,9 @@ async fn confirm_page(
 
 /// A successful action in plain words.
 fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
-    use crate::services::reconciliation::held_resolution::HeldOutcome;
+    use crate::services::reconciliation::held_resolution::{
+        own_request_stands_before, HeldOutcome,
+    };
     match outcome {
         ActionOutcome::StopModeReset(o) => (
             Tone::Ok,
@@ -1448,11 +1452,17 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
                     format!(
                         "Підтвердження, що ДПС прийняла документ № {}, немає — документ лишається \
                          утриманим, рішення за вами. Спроб відправки: {} з {}; остання повторна \
-                         відправка: {}.",
+                         відправка: {}.{}",
                         resolution.evidence.lnd,
                         resolution.wire_attempts,
                         crate::services::reconciliation::held_resolution::HELD_RESEND_MAX_WIRE_ATTEMPTS,
-                        resolution.last_resend_verdict.as_deref().unwrap_or("не було")
+                        resolution.last_resend_verdict.as_deref().unwrap_or("не було"),
+                        match &resolution.outcome {
+                            HeldOutcome::Kept(reason) => own_request_stands_before(reason),
+                            _ => None,
+                        }
+                        .map(|said| format!(" {}", said.uk))
+                        .unwrap_or_default()
                     ),
                 ),
             }
@@ -2018,6 +2028,12 @@ fn refusal_text(e: &AdminError) -> String {
 
 /// A resume carried out, in plain words.
 fn resumed_text(r: &crate::services::reconciliation::delivery_resume::Resumed) -> String {
+    // The one shift that is not returned but closed: the tax service never opened it.
+    if r.shifts.iter().any(|shift| shift.to == "CLOSED") {
+        return "Зміну закрито: її відкриття скасовано рішенням, і ДПС такої зміни не має. \
+                Відкрийте зміну заново, коли каса повернеться онлайн."
+            .to_string();
+    }
     format!(
         "Передачу продовжено: зміни повернуто до стану перед зупинкою ({}); офлайн-документів \
          до передачі: {}.",
@@ -2052,16 +2068,25 @@ fn resume_refusal_text(refusal: &ResumeRefused) -> String {
         ResumeRefused::ShiftsDocumentCancelled {
             lnd,
             doc_type,
-            senior_z_closes,
+            way_out,
             ..
         } => format!(
-            "Рішенням «не прийнято» скасовано і власний документ зміни — № {lnd} ({}): сама каса \
+            "Рішенням «не прийнято» скасовано і власний документ зміни — № {lnd} ({}): сама зміна \
              не повернеться. {}",
             doc_word(doc_type),
-            if *senior_z_closes {
-                "Зміну закриє Z-звіт, проведений старшим касиром."
-            } else {
-                "Зверніться до підтримки: Z-звіт старшого касира тут теж не пройде."
+            match (way_out, doc_type.as_str()) {
+                (WayOut::SeniorZ, _) => "Зміну закриє Z-звіт, проведений старшим касиром.",
+                (WayOut::GatewayFirst, "SHIFT_OPEN") => {
+                    "ДПС цієї зміни не відкривала: служба закриє її сама найближчим часом — тоді \
+                     відкрийте зміну заново."
+                }
+                (WayOut::GatewayFirst, _) => {
+                    "Служба ще завершує передачу цієї офлайн-сесії до ДПС. Коли каса повернеться \
+                     онлайн, зміну закриє Z-звіт, проведений старшим касиром."
+                }
+                (WayOut::Support, _) => {
+                    "Зверніться до підтримки: Z-звіт старшого касира тут зараз теж не пройде."
+                }
             }
         ),
         ResumeRefused::StopEvidenceMismatch { .. } => "Запис журналу про зупинку не збігається \
@@ -2335,6 +2360,38 @@ mod tests {
         );
     }
 
+    /// CODES-4 (a): the document is held behind this register's own code request, its answer lost —
+    /// the page and the command say what it is and what to do; over a granted request, or any other
+    /// answer, neither does.
+    #[test]
+    fn a_document_held_behind_our_own_lost_request_names_the_ruling() {
+        use crate::services::reconciliation::held_resolution::KeepReason;
+        use crate::services::reconciliation::tax_answer::{Reading, RequestState};
+        let said = |state| {
+            let outcome = held_checked(HeldOutcome::Kept(KeepReason::AnotherOfOurs {
+                actual_id: "77".into(),
+                reading: Reading::OwnRequest { state },
+            }));
+            let page = outcome_text(&outcome).1;
+            let command = operator_actions::report("check-held", &Ok(outcome)).stdout;
+            (page, command.join("\n"))
+        };
+        let (page, command) = said(RequestState::Outstanding);
+        assert!(
+            page.contains("запит офлайн-кодів цієї каси, відповідь на який загубилась")
+                && page.contains("Ухваліть рішення «не прийнято»"),
+            "{page}"
+        );
+        assert!(
+            command.contains("this register's own request for offline codes")
+                && command.contains("rule it \"not accepted\""),
+            "{command}"
+        );
+        let (page, command) = said(RequestState::Granted);
+        assert!(!page.contains("Ухваліть рішення «не прийнято»"), "{page}");
+        assert!(!command.contains("rule it \"not accepted\""), "{command}");
+    }
+
     fn resolved(cancelled_cohort_count: usize) -> ActionOutcome {
         ActionOutcome::PendingResolved(ResolveOutcome {
             fiscal_number: "4000000001".into(),
@@ -2431,21 +2488,31 @@ mod tests {
     /// shift's document and the way out, or that there is none.
     #[test]
     fn a_shift_whose_own_document_was_cancelled_reads_in_plain_words() {
-        let text = |doc_type: &str, senior_z_closes| {
+        let text = |doc_type: &str, way_out| {
             resume_refusal_text(&ResumeRefused::ShiftsDocumentCancelled {
                 shift_id: "ef".into(),
                 lnd: 9,
                 doc_type: doc_type.into(),
-                senior_z_closes,
+                way_out,
             })
         };
-        let exit = text("Z_REPORT", true);
+        let exit = text("Z_REPORT", WayOut::SeniorZ);
         assert!(exit.contains("№ 9"), "{exit}");
         assert!(
             exit.ends_with("Зміну закриє Z-звіт, проведений старшим касиром."),
             "{exit}"
         );
-        for no_exit in [text("Z_REPORT", false), text("SHIFT_OPEN", false)] {
+        let first = text("Z_REPORT", WayOut::GatewayFirst);
+        assert!(
+            first.contains("ще завершує передачу") && first.contains("старшим касиром"),
+            "{first}"
+        );
+        let first = text("SHIFT_OPEN", WayOut::GatewayFirst);
+        assert!(first.contains("служба закриє її сама"), "{first}");
+        for no_exit in [
+            text("Z_REPORT", WayOut::Support),
+            text("SHIFT_OPEN", WayOut::Support),
+        ] {
             assert!(no_exit.contains("Зверніться до підтримки"), "{no_exit}");
         }
         let refused = AdminError::ResolutionRefusedByItsShift {

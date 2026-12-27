@@ -667,55 +667,9 @@ pub const REMEDIES: &[Remedy] = &[
     },
 ];
 
-/// A finding of the person's steps, known and not fixed: its exact condition, what is admitted
-/// under it, its reproduction (an `#[ignore]`d test of `tests/invariant_fuzzer_link.rs`).
-pub struct PersonFinding {
-    pub id: &'static str,
-    pub condition: &'static str,
-    pub admitted: &'static str,
-    pub reproduction: &'static str,
-}
-
-/// The findings of this lane (their conditions: [`Case::dead_end`], [`Case::apply`]). The first
-/// two the runbook knows and says of them "none: escalate" (§3.5; bd `PRRO_GATE-1m91`). PERSON-5
-/// and PERSON-6 are fixed ("ruled out" is one mark, online and offline: bd `PRRO_GATE-4j3w`,
-/// `PRRO_GATE-p08e`); a shift in PERSON-5's case ends in PERSON-1.
-pub const PERSON_FINDINGS: &[PersonFinding] = &[
-    PersonFinding {
-        id: "PERSON-1",
-        condition: "the current shift is in manual reconciliation, its own Z was CANCELLED by a \
-                    truthful not-accepted-offline on an earlier document, and the tax service \
-                    accepted a document of that offline session",
-        admitted: "P4: refusals; P9: the settle ends for the register. P1-P3, P6-P8 go on",
-        reproduction: "person_1_a_shift_whose_z_a_ruling_cancelled_has_no_way_out",
-    },
-    PersonFinding {
-        id: "PERSON-2",
-        condition: "the current shift is in manual reconciliation and its own offline opening was \
-                    CANCELLED by a truthful not-accepted-offline on an earlier document",
-        admitted: "as PERSON-1",
-        reproduction: "person_2_a_shift_whose_opening_a_ruling_cancelled_has_no_way_out",
-    },
-    PersonFinding {
-        id: "PERSON-3",
-        condition: "the way out is the senior cashier's Z, but the ruling was given while the \
-                    drain was interrupted (the offline session OPEN, not DRAINING): the product \
-                    says DELIVERY_RESUME_NOT_A_DRAIN_STOP, \"contact support\"",
-        admitted: "P9: the remedy is pressed though the product does not name it",
-        reproduction: "person_3_after_an_interrupted_drain_the_way_out_is_not_named",
-    },
-    PersonFinding {
-        id: "PERSON-4",
-        condition: "the current shift is in manual reconciliation, its own Z was CANCELLED by a \
-                    truthful not-accepted-offline, the tax service accepted nothing of that \
-                    session, and an earlier document of the shift (its opening, a receipt, the \
-                    END of the session before) rests in SENT / KVT1 / KVT2 with the tax \
-                    service's number",
-        admitted: "as PERSON-1; P2's end: that document, whose request is answered 202 for good \
-                   (in PERSON-1 too)",
-        reproduction: "person_4_an_unconfirmed_opening_shuts_the_senior_cashiers_way_out",
-    },
-];
+// The findings of the person's steps, PERSON-1 … PERSON-8, are fixed and nothing is admitted for
+// them: every register comes back with the table above. Their reproductions are tests of
+// `tests/invariant_fuzzer_link.rs`.
 
 fn remedy(cause: Cause) -> Option<&'static Remedy> {
     REMEDIES
@@ -1363,15 +1317,11 @@ impl Case {
         }
     }
 
-    /// The current shift is in manual reconciliation because a truthful ruling cancelled its own
-    /// `SHIFT_OPEN` / `Z_REPORT`: that document's type, and whether the tax service accepted a
-    /// document of its offline session. Until the person's next act the register sells nothing.
-    pub(super) async fn shift_cancelled_by_a_ruling(&self, reg: usize) -> Option<(String, bool)> {
-        let rows: Vec<(String, String, bool)> = sqlx::query_as(
-            "SELECT lower(hex(fd.document_id)), fd.doc_type, \
-                    EXISTS (SELECT 1 FROM fiscal_documents o \
-                            WHERE o.offline_session_id = fd.offline_session_id \
-                              AND o.server_fiscal_no IS NOT NULL) \
+    /// Is the current shift in manual reconciliation because a truthful ruling cancelled its own
+    /// `SHIFT_OPEN` / `Z_REPORT`? Until the person's next act the register sells nothing.
+    pub(super) async fn shift_cancelled_by_a_ruling(&self, reg: usize) -> bool {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT lower(hex(fd.document_id)) \
              FROM node_state ns \
              JOIN shifts s ON s.shift_id = ns.current_shift_id \
              JOIN fiscal_documents fd ON fd.shift_id = s.shift_id \
@@ -1384,46 +1334,7 @@ impl Case {
         .fetch_all(self.lane.db())
         .await
         .unwrap();
-        rows.into_iter()
-            .find(|(id, ..)| self.person.given_up.contains(id))
-            .map(|(_, doc_type, accepted)| (doc_type, accepted))
-    }
-
-    /// Does the register stand in PERSON-1, -2 or -4 (see [`PERSON_FINDINGS`])?
-    pub(super) async fn dead_end(&self, reg: usize) -> Option<&'static str> {
-        match self.shift_cancelled_by_a_ruling(reg).await? {
-            (doc_type, _) if doc_type == "SHIFT_OPEN" => Some("PERSON-2"),
-            (_, true) => Some("PERSON-1"),
-            (_, false) => (self.unconfirmed_document(reg).await).then_some("PERSON-4"),
-        }
-    }
-
-    /// Is the document the current shift's?
-    pub(super) async fn of_the_current_shift(&self, reg: usize, document_id: &str) -> bool {
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM node_state ns \
-                            JOIN fiscal_documents fd ON fd.shift_id = ns.current_shift_id \
-                            WHERE ns.fiscal_number = ? AND lower(hex(fd.document_id)) = ?)",
-        )
-        .bind(&self.lane.registers[reg].fn_id)
-        .bind(document_id)
-        .fetch_one(self.lane.db())
-        .await
-        .unwrap()
-    }
-
-    /// A document of the current shift with the tax service's number, not confirmed.
-    async fn unconfirmed_document(&self, reg: usize) -> bool {
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM node_state ns \
-                            JOIN fiscal_documents fd ON fd.shift_id = ns.current_shift_id \
-                            WHERE ns.fiscal_number = ? AND fd.server_fiscal_no IS NOT NULL \
-                              AND fd.state IN ('SENT', 'KVT1', 'KVT2'))",
-        )
-        .bind(&self.lane.registers[reg].fn_id)
-        .fetch_one(self.lane.db())
-        .await
-        .unwrap()
+        rows.iter().any(|id| self.person.given_up.contains(id))
     }
 
     /// Was the last press a ruling refused by its question?
@@ -1656,18 +1567,7 @@ impl Case {
             // The senior cashier's Z only where the product names it: the refusal before it says so.
             if *press == Press::SeniorCashiersZ {
                 let refusal = self.person.last_report.clone();
-                let fn_id = self.lane.registers[reg].fn_id.clone();
-                let open: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM offline_sessions \
-                                    WHERE fiscal_number = ? AND state = 'OPEN')",
-                )
-                .bind(&fn_id)
-                .fetch_one(self.lane.db())
-                .await
-                .unwrap();
-                if refusal.contains("DELIVERY_RESUME_NOT_A_DRAIN_STOP") && open {
-                    self.findings.insert("PERSON-3");
-                } else if !refusal.contains("a Z-report by a senior cashier releases the shift") {
+                if !refusal.contains("a Z-report by a senior cashier releases the shift") {
                     self.fail(
                         P9,
                         format!(

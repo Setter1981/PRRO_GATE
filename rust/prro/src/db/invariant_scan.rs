@@ -929,14 +929,19 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
     }
 
     // 15b. bd `PRRO_GATE-4j3w` — a shift CLOSED over closing documents that are all dead, by the
-    // same question.
+    // same question. Except the shift that never was: its opening dead AND nothing of it live — the
+    // tax service never heard of it, and it is closed for good (`delivery_resume::unopened_shift`).
+    // One live document of any type, and it is a shift like any other.
     let closed_over_dead: Vec<(String, Vec<u8>)> = sqlx::query_as(&format!(
         "SELECT s.fiscal_number, s.shift_id FROM shifts s \
          WHERE s.state = 'CLOSED' \
            AND EXISTS (SELECT 1 FROM fiscal_documents d WHERE d.shift_id = s.shift_id \
                          AND d.doc_type IN ('SHIFT_CLOSE', 'Z_REPORT')) \
            AND NOT EXISTS (SELECT 1 FROM fiscal_documents d WHERE {live} \
-                             AND d.doc_type IN ('SHIFT_CLOSE', 'Z_REPORT'))",
+                             AND d.doc_type IN ('SHIFT_CLOSE', 'Z_REPORT')) \
+           AND NOT (EXISTS (SELECT 1 FROM fiscal_documents d WHERE d.shift_id = s.shift_id \
+                              AND d.doc_type = 'SHIFT_OPEN') \
+                    AND NOT EXISTS (SELECT 1 FROM fiscal_documents d WHERE {live}))",
     ))
     .fetch_all(pool)
     .await?;

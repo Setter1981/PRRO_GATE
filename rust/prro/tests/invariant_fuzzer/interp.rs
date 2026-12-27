@@ -3702,8 +3702,9 @@ impl prro::transports::dps::channel::DpsChannel for ServerWithContent<'_> {
 }
 
 /// Does the register's resting TRANSIENT hold hold the END of its offline session being delivered
-/// (`DRAINING`), no shift of the register in manual reconciliation? Such an END is the held
-/// resolver's, and a person's "not accepted" of it is refused. Production's one definition,
+/// (`DRAINING`), no shift of the register in manual reconciliation — or the current shift there
+/// because a ruling cancelled its own document of that session, and the drain did not stop over the
+/// END? Such an END is the held resolver's, and a person's "not accepted" of it is refused. Production's one definition,
 /// `held_resolution::is_held_session_end`, written out here; the END is named by its own request id
 /// (`sha256("b10-end-<fn>-<session hex>")[..16]`, `slice3::end_request_id`, which the other
 /// binaries sharing this file do not carry).
@@ -3712,9 +3713,18 @@ pub async fn held_session_end(pool: &SqlitePool, fiscal_number: &str) -> bool {
         "SELECT fd.request_id, (SELECT lower(hex(s.offline_session_id)) FROM offline_sessions s \
                 WHERE s.fiscal_number = dr.fiscal_number AND s.state = 'DRAINING') \
          {} AND dr.fiscal_number = ? \
-           AND ns.shift_state <> 'REQUIRES_MANUAL_RECONCILIATION' \
-           AND NOT EXISTS(SELECT 1 FROM shifts sh WHERE sh.fiscal_number = dr.fiscal_number \
-                            AND sh.state = 'REQUIRES_MANUAL_RECONCILIATION')",
+           AND ((ns.shift_state <> 'REQUIRES_MANUAL_RECONCILIATION' \
+                 AND NOT EXISTS(SELECT 1 FROM shifts sh WHERE sh.fiscal_number = dr.fiscal_number \
+                                  AND sh.state = 'REQUIRES_MANUAL_RECONCILIATION')) \
+             OR (EXISTS(SELECT 1 FROM fiscal_documents own \
+                         JOIN offline_sessions s ON s.offline_session_id = own.offline_session_id \
+                        WHERE own.shift_id = ns.current_shift_id AND own.state = 'CANCELLED' \
+                          AND own.doc_type IN ('SHIFT_OPEN', 'Z_REPORT', 'SHIFT_CLOSE') \
+                          AND s.state = 'DRAINING') \
+                 AND NOT EXISTS(SELECT 1 FROM audit_log a \
+                                 WHERE a.event_type = 'OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL' \
+                                   AND json_extract(a.event_payload_json, '$.document_id') = \
+                                       lower(hex(fd.document_id)))))",
         prro::db::repositories::delivery_reservation::HELD_TRANSIENT_HOLD_FROM_WHERE
     ))
     .bind(fiscal_number)

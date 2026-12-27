@@ -933,11 +933,39 @@ async fn p3_a_pending_delivery_reservation_is_not_released_over() {
 async fn p4_a_shift_open_not_accepted_is_not_released() {
     assert_refused(
         false,
-        "UPDATE fiscal_documents SET state = 'KVT2' WHERE doc_type = 'SHIFT_OPEN'",
+        "UPDATE fiscal_documents SET state = 'KVT2', server_fiscal_no = NULL \
+         WHERE doc_type = 'SHIFT_OPEN'",
         tax_service("SFN-1"),
         "SHIFT_RELEASE_SHIFT_OPEN_NOT_ACCEPTED",
     )
     .await;
+}
+
+/// With the tax service's number the opening IS accepted, whatever confirmation it waits for: such a
+/// wait does not end while the shift is in manual reconciliation (PERSON-4).
+#[tokio::test]
+async fn p4_a_numbered_opening_waiting_for_its_confirmation_is_accepted() {
+    for state in ["SENT", "KVT1", "KVT2"] {
+        let (_dir, app) = ruled_register(false).await;
+        let pool = app.db();
+        set_role(pool, CASHIER, true).await;
+        let changed = sqlx::query(
+            "UPDATE fiscal_documents SET state = ? \
+             WHERE doc_type = 'SHIFT_OPEN' AND server_fiscal_no IS NOT NULL",
+        )
+        .bind(state)
+        .execute(pool)
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1, "fixture");
+        let z = z_by(&app, CASHIER, "idem-z", &z_accepting_tax_service()).await;
+        assert_eq!(
+            audit_count(pool, "SHIFT_RELEASED_FROM_MANUAL_RECONCILIATION").await,
+            1,
+            "{state}: {z:?}"
+        );
+        assert_eq!(audit_count(pool, "SHIFT_RELEASE_REFUSED").await, 0);
+    }
 }
 
 #[tokio::test]
@@ -1220,7 +1248,7 @@ async fn p9_an_answer_that_is_behind_is_not_a_divergence() {
 }
 
 /// The drain had the session's opening document accepted before the sale was rejected: the
-/// tax service knows the session — not released in this slice.
+/// tax service knows the session — not released before the drain has finished it.
 #[tokio::test]
 async fn p10_a_session_the_tax_service_knows_is_not_aborted() {
     assert_refused(

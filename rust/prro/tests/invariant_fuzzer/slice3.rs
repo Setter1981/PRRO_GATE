@@ -555,8 +555,15 @@ impl S3Model {
         let Some(&open_lnd) = model.shift_open_lnds.iter().next_back() else {
             return ZByVerdict::Refused("SHIFT_RELEASE_SHIFT_OPEN_NOT_ACCEPTED");
         };
-        // P4 — the shift's SHIFT_OPEN accepted (ACK carries its server number).
-        if model.docs.get(&open_lnd) != Some(&DocState::Ack) {
+        // P4 — the shift's SHIFT_OPEN accepted (`shift_release.rs` `accepted_sql`): ACK (it carries
+        // its server number), or issued online with that number and waiting for its confirmation.
+        let accepted = |lnd: i64, st: DocState| {
+            st == DocState::Ack
+                || (matches!(st, DocState::Sent | DocState::Kvt1 | DocState::Kvt2)
+                    && !model.offline_origin_lnds.contains(&lnd)
+                    && self.sfn_lnds.contains(&lnd))
+        };
+        if !(model.docs.get(&open_lnd)).is_some_and(|st| accepted(open_lnd, *st)) {
             return ZByVerdict::Refused("SHIFT_RELEASE_SHIFT_OPEN_NOT_ACCEPTED");
         }
         let shift_docs: Vec<(i64, DocState)> = model
@@ -574,7 +581,7 @@ impl S3Model {
         }
         // P6 — every document of the shift accepted or dead.
         for (lnd, st) in &shift_docs {
-            if *st != DocState::Ack && !self.dead(*lnd, *st) {
+            if !accepted(*lnd, *st) && !self.dead(*lnd, *st) {
                 return ZByVerdict::Refused("SHIFT_RELEASE_DOCUMENT_NOT_RULED_OUT");
             }
         }

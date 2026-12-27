@@ -1950,8 +1950,8 @@ impl Case {
             }
         }
         // A truthful ruling cancelled the shift's own Z or opening: the product stops the shift
-        // for the person's next act (admin-runbook §3.5) — or for good (PERSON-1, -2, -4).
-        if refused_code.is_some() && self.shift_cancelled_by_a_ruling(reg).await.is_some() {
+        // for the person's next act (admin-runbook §3.5).
+        if refused_code.is_some() && self.shift_cancelled_by_a_ruling(reg).await {
             return;
         }
         let r = &self.w.regs[reg];
@@ -2005,10 +2005,6 @@ impl Case {
             let mut not_working = self.ask_refused_z_again().await;
             for reg in 0..self.lane.registers.len() {
                 if let Err(why) = self.working(reg).await {
-                    if let Some(finding) = self.dead_end(reg).await {
-                        self.findings.insert(finding);
-                        continue;
-                    }
                     not_working.push((reg, why));
                 }
             }
@@ -2168,7 +2164,6 @@ impl Case {
     /// P2 (the end) — every `Done` answer's document is at the server exactly once; every
     /// document at the server is a `Done` answer's, or a session BEGIN / END.
     async fn p2_final(&mut self) {
-        let mut unconfirmed: Vec<String> = Vec::new();
         for (reg, r) in self.lane.registers.iter().enumerate() {
             if self.masked_regs.contains(&reg) {
                 continue;
@@ -2216,31 +2211,6 @@ impl Case {
                 if matches!(doc_type, "OFFLINE_SESSION_BEGIN" | "OFFLINE_SESSION_END") {
                     continue;
                 }
-                // PERSON-4 (and PERSON-1): a document of the current shift never confirmed, its
-                // request answered 202 for good. Any other document so, in a register a finding
-                // left dead, is admitted too and counted apart: narrowed to the text above, the
-                // 2400 run on a564db06 was red (seed 0b9a0f75).
-                if let Some(d) =
-                    row.filter(|d| matches!(d.state.as_str(), "SENT" | "KVT1" | "KVT2"))
-                {
-                    if let Some(finding) = self.dead_end(reg).await {
-                        let current = self.of_the_current_shift(reg, &id).await;
-                        unconfirmed.push(
-                            if current && matches!(finding, "PERSON-1" | "PERSON-4") {
-                                "P2's end: an unconfirmed document of a dead shift admitted".into()
-                            } else {
-                                format!(
-                                    "P2's end, beyond the entry's text: {finding}, a {} in {} of \
-                                     {} shift",
-                                    d.doc_type,
-                                    d.state,
-                                    if current { "the current" } else { "an earlier" }
-                                )
-                            },
-                        );
-                        continue;
-                    }
-                }
                 if self.reads_admits_at_server(&id) {
                     continue;
                 }
@@ -2255,9 +2225,6 @@ impl Case {
                     );
                 }
             }
-        }
-        for admitted in unconfirmed {
-            self.person.count(admitted);
         }
     }
 

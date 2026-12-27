@@ -509,7 +509,9 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
     use crate::services::reconciliation::document_recheck::{
         RecheckVerdict, SECOND_RECEIPT_WARNING,
     };
-    use crate::services::reconciliation::held_resolution::HeldOutcome;
+    use crate::services::reconciliation::held_resolution::{
+        own_request_stands_before, HeldOutcome,
+    };
     let ok = |lines: Vec<String>| ActionReport {
         exit_code: 0,
         stdout: lines,
@@ -630,12 +632,18 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
                 stdout: vec![format!(
                     "ADMIN_CHECK_HELD KEPT fiscal_number={fiscal_number} lnd={} \
                      probe={:?} outcome={other:?} wire_attempts={}/{} last_resend={} — the \
-                     hold stays for the operator",
+                     hold stays for the operator{}",
                     resolution.evidence.lnd,
                     resolution.evidence.verdict,
                     resolution.wire_attempts,
                     crate::services::reconciliation::held_resolution::HELD_RESEND_MAX_WIRE_ATTEMPTS,
-                    resolution.last_resend_verdict.as_deref().unwrap_or("none")
+                    resolution.last_resend_verdict.as_deref().unwrap_or("none"),
+                    match other {
+                        HeldOutcome::Kept(reason) => own_request_stands_before(reason),
+                        _ => None,
+                    }
+                    .map(|said| format!(": {}", said.en))
+                    .unwrap_or_default()
                 )],
                 stderr: Vec::new(),
             },

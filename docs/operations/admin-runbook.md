@@ -117,8 +117,12 @@ sale is refused and nothing (drain, convergence, restart) takes it further.
 Most registers do NOT come here: the ruling returns the shift by itself and the register goes `ONLINE`
 (§3.5, "After `not-accepted-offline`"). This section is for the one the ruling could not return
 because the shift's own Z was among the cancelled documents (`DELIVERY_RESUME_SHIFTS_DOCUMENT_CANCELLED`,
-"a Z-report by a senior cashier releases the shift") — and only while nothing of the offline session
-reached the tax service (else `SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE`: escalate).
+"a Z-report by a senior cashier releases the shift"). If the tax service has a document of the offline
+session, the message says that the gateway is finishing the delivery: its next drain ticks send the
+session's END and close the session by themselves, the shift staying where it is. Until then the Z is
+refused `SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE`; when the register is `ONLINE`, send it again. (A
+CRITICAL `OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL` row with `already_in_manual_reconciliation: true` — the
+tax service refused that END: escalate.)
 
 **Steps** (operator decisions 2026-12-09):
 1. The ruling, as today: `prro admin resolve-operator-pending ... --resolution not-accepted-offline`
@@ -126,7 +130,9 @@ reached the tax service (else `SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE`: escal
 2. A **senior cashier** (the role the tax service holds — `cashier_roles`, refreshed by the service)
    sends the shift close — a `Z_REPORT` — from the POS (or the console). The gateway first releases
    the shift (`REQUIRES_MANUAL_RECONCILIATION → OPENED`, node `ONLINE`, the never-delivered offline
-   session `ABORTED`), then the normal Z closes it on the tax service.
+   session — if it is still open — `ABORTED`), then the normal Z closes it on the tax service. If the
+   Z is then refused because an earlier receipt still waits for its confirmation, the shift is already
+   open: send the Z again a minute later.
 3. **Re-issue online** the receipts the tax service did not accept: they are listed in the CRITICAL
    `SHIFT_RELEASED_FROM_MANUAL_RECONCILIATION` audit row (`ruled_out_receipts`: lnd, offline number,
    time, total, items) and in the service log (INFO, "Receipts the tax service did not accept —
@@ -143,14 +149,14 @@ code; HTTP 422 unless noted):
 | `SHIFT_RELEASE_NEEDS_SENIOR_CASHIER` | the Z's cashier is not a senior cashier (or the role is unknown) | send the Z as a senior cashier |
 | `SHIFT_RELEASE_NODE_MODE` | the register is not `GOING_ONLINE`/`ONLINE` | resolve the stop / block first |
 | `SHIFT_RELEASE_DELIVERY_PENDING` | a delivery reservation is open or awaits a ruling | `resolve-operator-pending` |
-| `SHIFT_RELEASE_SHIFT_OPEN_NOT_ACCEPTED` | the shift was not opened online with the tax service | escalate (not covered) |
+| `SHIFT_RELEASE_SHIFT_OPEN_NOT_ACCEPTED` | the tax service did not accept the shift's opening (one with its number that only waits for the confirmation counts as accepted) | escalate (not covered) |
 | `SHIFT_RELEASE_CLOSE_DOCUMENT_PRESENT` | the shift already has a closing document (one ruled "not accepted" does not count) | escalate |
 | `SHIFT_RELEASE_DOCUMENT_NOT_RULED_OUT` | a document of the shift is in flight / undelivered / not ruled on | let the drain finish or rule first |
 | `SHIFT_RELEASE_NO_RULING` | no "not accepted" ruling on an offline document of the shift | `resolve-operator-pending` first |
 | `SHIFT_RELEASE_SEED_NOT_CHAIN_TIP` | the ledger's chain seed is not its tip | escalate (ledger repair) |
 | `SHIFT_RELEASE_TIP_DIVERGED` | the tax service's latest check is not our tip | escalate (divergence) |
 | `SHIFT_RELEASE_TAX_SERVICE_UNAVAILABLE` (503) | the tax service could not be asked, or its answer is behind (it named an older document of ours) | retry later |
-| `SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE` | a document of the offline session was accepted — not supported yet | escalate |
+| `SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE` | a document of the offline session was accepted, and the session is not over at the tax service yet | wait until the register is `ONLINE` (the gateway ends the session itself), then send the Z again; it stays `GOING_ONLINE` — escalate |
 | `SHIFT_RELEASE_SESSION_UNDELIVERED` | the offline session still has a document to deliver | let the drain finish |
 | `SHIFT_RELEASE_DETACHED_SHIFT_PRESENT` | the register has a shift closed offline before the current one and not closed yet (a detached shift) — the current shift is not released while it stays | escalate (support) |
 
@@ -205,7 +211,7 @@ ruling's post-step `NOTHING_TO_RESUME` writes nothing):
 | `DELIVERY_RESUME_NODE_MODE` | the register is not `GOING_ONLINE` (still `STOP_MODE`: the held document is not ruled; or `BLOCKED`) | rule first (`resolve-operator-pending`) / lift the block (a block by the tax service's `-11`, "not registered", has no command that lifts it: escalate) |
 | `DELIVERY_RESUME_DELIVERY_PENDING` | a delivery reservation is open or awaits a ruling | `resolve-operator-pending` |
 | `DELIVERY_RESUME_DOCUMENT_NOT_DELIVERABLE` | a document of the session is in a state the drain cannot carry on from (in manual reconciliation without a ruling, or the session's END not accepted) | escalate (support) |
-| `DELIVERY_RESUME_SHIFTS_DOCUMENT_CANCELLED` | the shift's own Z or offline opening was cancelled by a `not-accepted-offline` ruling on a document before it | as the message says: the senior cashier's Z (§3.3), or — the opening, or a document of the session accepted — escalate (support) |
+| `DELIVERY_RESUME_SHIFTS_DOCUMENT_CANCELLED` | the shift's own Z or offline opening was cancelled by a `not-accepted-offline` ruling on a document before it | as the message says: the senior cashier's Z (§3.3); or the gateway's own step first, then that Z; or escalate (support) |
 | `DELIVERY_RESUME_SHIFT_NOT_RESTORABLE` | a shift's state before the stop cannot be derived from its documents | escalate (support) |
 | `DELIVERY_RESUME_STOP_EVIDENCE_MISMATCH` | the journal's record of the stop disagrees with the derived state, or the shift was escalated by something other than the drain | escalate (support) |
 | `DELIVERY_RESUME_STOP_ALREADY_RESUMED` | the shift was already returned from the stop the journal shows (by a resume, or by the ruling on its own Z or opening); it is in manual reconciliation for another reason | escalate (support) |
@@ -324,7 +330,10 @@ manual reconciliation: the ruling returns it to its state before the stop (the s
 `accepted`, §3.4: a CRITICAL `DELIVERY_RESUMED_AFTER_STOP` row, the line `ADMIN_RESUME_DELIVERY OK …`);
 if the service died between the two, its next drain pass does it (the row's actor
 `system:offline-drain`). The document given up was the shift's own Z — the shift is open again and the
-cashier makes a new Z; its own offline opening — the shift is closed. The next
+cashier makes a new Z; its own offline opening — the shift is closed. The same when the opening was
+CANCELLED behind the document given up: the tax service never opened that shift and nothing of it is
+left, so it is closed (the `DELIVERY_RESUMED_AFTER_STOP` row says `never_opened: true`) — open the
+shift anew when the register is `ONLINE`. The next
 drain ticks then send the session's END (none when the session's own BEGIN was the document given up: the
 tax service never learned of the session), close the session, and the register is `ONLINE` by itself
 (an `OFFLINE_DRAIN_RECOVERED_FINALIZE` row, `entry_reason: ruled_out_document`). The document given up
@@ -342,8 +351,7 @@ row names the number that stays a gap.
 | Case | What is said | Way out |
 |---|---|---|
 | The shift's own Z was among the cancelled documents, nothing of the session accepted (the document given up is the session's BEGIN) | `DELIVERY_RESUME_SHIFTS_DOCUMENT_CANCELLED` | the senior cashier's Z (§3.3) |
-| The same, but a document of the session was accepted before | the same code | none: escalate (the senior's Z is refused `SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE`) |
-| The shift's own offline opening was among them | the same code | none: escalate (`SHIFT_RELEASE_SHIFT_OPEN_NOT_ACCEPTED`) |
+| The same, but a document of the session was accepted before | the same code: the gateway is finishing the delivery | wait until the register is `ONLINE`, then the senior cashier's Z (§3.3) |
 | The document given up is the opening of a shift that was also CLOSED offline | the ruling itself is refused (exit 65), nothing changed | none: escalate |
 | The register is `BLOCKED` by the refusal `-11` | the ruling is stored; `DELIVERY_RESUME_NODE_MODE` | none: escalate |
 | A shift closed offline stands before the current one | the ruling itself is refused (exit 65), nothing changed | none: escalate |
