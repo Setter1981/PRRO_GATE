@@ -75,6 +75,8 @@ pub enum S3Op {
     /// (`outage_days::CASHIERS`): opened, the shift is theirs and so are the requests after it;
     /// refused, the register's cashier is who they were.
     OfflineShiftOpenBy(u8),
+    /// The tax service is asked whether it still holds the register (see `registration`).
+    Registration(crate::registration::Step),
 }
 
 /// The register a slice-3 case starts from, and the fixed prefix (run through the FULL harness,
@@ -224,6 +226,8 @@ pub struct S3Model {
     boundary_lnds: BTreeSet<i64>,
     known: BTreeSet<i64>,
     z_seq: u64,
+    /// What the tax service's answers about the registration leave of the register.
+    pub books: crate::registration::Books,
 }
 
 /// Switch the register's tax service to the real offline-session rule (`-5` for an offline

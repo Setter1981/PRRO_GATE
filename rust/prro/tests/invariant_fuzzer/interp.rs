@@ -918,7 +918,7 @@ impl FuzzCtx {
         .unwrap();
     }
 
-    fn view<'a>(&'a self, dps: &'a dyn DpsChannel) -> RuntimeView<'a> {
+    pub fn view<'a>(&'a self, dps: &'a dyn DpsChannel) -> RuntimeView<'a> {
         RuntimeView {
             dps,
             signing_ctx: &self.sign_ctx,

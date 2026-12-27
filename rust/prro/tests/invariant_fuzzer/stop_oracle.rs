@@ -1625,11 +1625,20 @@ pub async fn end_of_case(regs: &[(&FuzzCtx, bool)], book: Option<&SignatureBook>
     let Some(lane) = with_case(|c| c.lane) else {
         return;
     };
-    let diverged_regs: BTreeSet<String> = regs
+    let mut diverged_regs: BTreeSet<String> = regs
         .iter()
         .filter(|(c, _)| diverged(c))
         .map(|(c, _)| c.fn_id().to_string())
         .collect();
+    // A register the tax service does not know any more owes nothing: it is over. The loops below
+    // run over it all the same, and must not ask the tax service about it.
+    let mut over = Vec::new();
+    for (ctx, _) in regs {
+        if ctx.read_node_mode().await == prro::db::models::enums::NodeMode::Deregistered {
+            diverged_regs.insert(ctx.fn_id().to_string());
+            over.push((*ctx, crate::deregistered::calls(ctx)));
+        }
+    }
     let diverged_why: Vec<String> = regs.iter().filter_map(|(c, _)| c.peer_diverged()).collect();
     let records: HashMap<String, RegRecord> = regs
         .iter()
@@ -1644,6 +1653,14 @@ pub async fn end_of_case(regs: &[(&FuzzCtx, bool)], book: Option<&SignatureBook>
     let forced = records.values().any(|r| r.forced);
     let unscripted = records.values().any(|r| r.unscripted);
     let settle = Box::pin(all_clear_settle(regs, book, &owes)).await;
+    for (ctx, calls) in over {
+        assert_eq!(
+            crate::deregistered::calls(ctx),
+            calls,
+            "the gateway's loops called the tax service for {}, which is deregistered",
+            ctx.fn_id()
+        );
+    }
     // Row 11 (row 25: "a refusal the reality lane's server model PREDICTS for a drained document")
     // — the simulated service's OWN enabled rules refused a document the settle delivered (the
     // reality lane's realistic server): the service's verdict, not production's state.

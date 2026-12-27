@@ -53,11 +53,13 @@ async fn whole_ledger(pool: &SqlitePool) -> Vec<(String, Vec<String>)> {
     all
 }
 
-/// The calls of any kind the tax service got from the register since it struck it off.
-fn calls(ctx: &FuzzCtx) -> usize {
-    PeerLedger::lookup(&ctx.pool, ctx.fn_id())
+/// The calls the tax service got from the register: every send and `lastChk`, and since it struck
+/// the register off, of any kind.
+pub fn calls(ctx: &FuzzCtx) -> usize {
+    let refused = PeerLedger::lookup(&ctx.pool, ctx.fn_id())
         .and_then(|peer| peer.calls_since_struck_off())
-        .expect("the tax service struck the register off")
+        .unwrap_or(0);
+    refused + ctx.send_calls() + ctx.last_calls()
 }
 
 /// One step on a deregistered register: run through its real seam, whatever it answers — the ledger
@@ -74,44 +76,7 @@ pub async fn frozen_step(
     if st.dead_until_reboot && !is_start {
         return None;
     }
-    let before = whole_ledger(&ctx.pool).await;
-    let called = calls(ctx);
-    let answer = match step {
-        S3Op::Core(op) => {
-            assert!(
-                matches!(model.apply(op), ExpectedOutcome::NoMutation),
-                "deregistered, {op:?}: the model moves"
-            );
-            format!("{:?}", Box::pin(interp::run_op(ctx, op)).await)
-        }
-        S3Op::GoOffline => {
-            let answer = slice3::go_offline(ctx).await;
-            assert!(answer.is_err(), "deregistered: went offline, {answer:?}");
-            format!("{answer:?}")
-        }
-        S3Op::ZBy { senior, script } => {
-            let answer = Box::pin(slice3::z_by(ctx, s3, *senior, script)).await;
-            assert!(
-                matches!(answer, interp::RealOutcome::Refused(_)),
-                "deregistered: a Z was made, {answer:?}"
-            );
-            format!("{answer:?}")
-        }
-        S3Op::OfflineShiftOpenBy(_) => unreachable!("s3_step_by runs it as an OfflineShiftOpen"),
-    };
-    for (was, is) in before.iter().zip(whole_ledger(&ctx.pool).await.iter()) {
-        assert_eq!(
-            was, is,
-            "deregistered, {step:?} changed the ledger ({answer})"
-        );
-    }
-    assert_eq!(
-        calls(ctx),
-        called,
-        "deregistered, {step:?} called the tax service ({answer})"
-    );
-    assert_eq!(ctx.read_node_mode().await, NodeMode::Deregistered);
-    time_checks(ctx, model, &format!("{step:?}")).await;
+    silent_step(ctx, model, s3, step, NodeMode::Deregistered).await;
     if is_start {
         *st = CrashState::default();
     }
@@ -119,6 +84,53 @@ pub async fn frozen_step(
         oracle::assert_clean(&ctx.pool).await;
     }
     Some(OpClass::ExpectedNoMutation)
+}
+
+/// One step on a register whose `mode` lets nothing through (`DEREGISTERED`, or `BLOCKED` by a
+/// suspicion — see `registration`), run through its real seam, whatever it answers.
+pub async fn silent_step(
+    ctx: &mut FuzzCtx,
+    model: &mut RefModel,
+    s3: &mut S3Model,
+    step: &S3Op,
+    mode: NodeMode,
+) {
+    let before = whole_ledger(&ctx.pool).await;
+    let called = calls(ctx);
+    let answer = match step {
+        S3Op::Core(op) => {
+            assert!(
+                matches!(model.apply(op), ExpectedOutcome::NoMutation),
+                "{mode:?}, {op:?}: the model moves"
+            );
+            format!("{:?}", Box::pin(interp::run_op(ctx, op)).await)
+        }
+        S3Op::GoOffline => {
+            let answer = slice3::go_offline(ctx).await;
+            assert!(answer.is_err(), "{mode:?}: went offline, {answer:?}");
+            format!("{answer:?}")
+        }
+        S3Op::ZBy { senior, script } => {
+            let answer = Box::pin(slice3::z_by(ctx, s3, *senior, script)).await;
+            assert!(
+                matches!(answer, interp::RealOutcome::Refused(_)),
+                "{mode:?}: a Z was made, {answer:?}"
+            );
+            format!("{answer:?}")
+        }
+        S3Op::OfflineShiftOpenBy(_) => unreachable!("s3_step_by runs it as an OfflineShiftOpen"),
+        S3Op::Registration(_) => unreachable!("s3_step runs it before this"),
+    };
+    for (was, is) in before.iter().zip(whole_ledger(&ctx.pool).await.iter()) {
+        assert_eq!(was, is, "{mode:?}, {step:?} changed the ledger ({answer})");
+    }
+    assert_eq!(
+        calls(ctx),
+        called,
+        "{mode:?}, {step:?} called the tax service ({answer})"
+    );
+    assert_eq!(ctx.read_node_mode().await, mode);
+    time_checks(ctx, model, &format!("{step:?}")).await;
 }
 
 /// Every op of the core alphabet, each of its scripts one the tax service would never give now.

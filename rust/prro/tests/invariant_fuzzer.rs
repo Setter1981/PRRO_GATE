@@ -75,6 +75,8 @@ mod outage_days;
 // A register the tax service does not know any more: nothing of it changes, nothing is sent.
 #[path = "invariant_fuzzer/deregistered.rs"]
 mod deregistered;
+#[path = "invariant_fuzzer/registration.rs"]
+mod registration;
 
 use slice3::S3Op;
 
@@ -6253,8 +6255,9 @@ async fn run_harness_multi_s3(
         if let S3Op::Core(Op::AdvanceClock(seconds)) = op {
             // PRRO_GATE-91b — the clock is the case's (one gateway): every register's time moves.
             pairs[0].0.advance_clock(*seconds);
-            for (ctx_j, model_j) in pairs.iter_mut() {
+            for ((ctx_j, model_j), s3_j) in pairs.iter_mut().zip(&mut s3s) {
                 model_j.time.advance(*seconds);
+                s3_j.books.time_passes(ctx_j, *seconds).await;
                 time_checks(ctx_j, model_j, &format!("{op:?}")).await;
             }
             continue;
@@ -6310,10 +6313,15 @@ async fn run_harness_multi_s3(
                     || m.detached.iter().any(|shift| shift.opener == opening))
         });
         pairs[idx].1.cashier_busy_elsewhere = busy_elsewhere;
+        let docs_before = pairs[idx].0.observed_doc_count().await;
         let class = {
             let (ctx, model) = &mut pairs[idx];
             s3_step_by(ctx, model, &mut s3s[idx], op, &mut st).await
         };
+        let neighbour_held = (0..s3s.len()).any(|j| j != idx && s3s[j].books.is_held());
+        if neighbour_held && pairs[idx].0.observed_doc_count().await > docs_before {
+            interp::cover("registration: issued beside a register that is held".into());
+        }
         for (j, before) in bystander_docs {
             let (ctx_j, _) = &mut pairs[j];
             let after = ctx_j.observed_doc_count().await;
@@ -6332,18 +6340,7 @@ async fn run_harness_multi_s3(
                 // bystander's database — but ground the bystander models anyway: adoption is
                 // cheap, and the driver's contract stays simple (any fault ⇒ every model
                 // grounded in reality before its next op).
-                let held_drawer = slice3::HeldShiftDrawer::before(ctx_j, model_j).await;
-                model_j.adopt_fault_deferred(&ctx_j.pool).await;
-                // The boundary flags per SESSION, as the acting register's re-sync reads them
-                // (seed `cc 95a1a950…4565`: the frozen read took a previous session's BEGIN).
-                slice3::resync_session_boundaries(ctx_j, model_j, &s3s[j]).await;
-                slice3::HeldShiftDrawer::keep(held_drawer, ctx_j, model_j).await;
-                let peer_now = as_model_tip(ctx_j.peer_tip_class().await);
-                let peer_saw = ctx_j.peer_has_seen(ctx_j.read_seed().await.as_deref());
-                model_j.sync_peer_tip(peer_now, peer_saw);
-                s3_hand_over_peer_identity(ctx_j, model_j).await;
-                model_j.sync_held_reservation(&ctx_j.pool).await;
-                model_j.sync_fence_active(&ctx_j.pool).await;
+                ground_the_model(ctx_j, model_j, &s3s[j]).await;
             }
         }
     }
@@ -6431,12 +6428,20 @@ async fn s3_step(
     if let S3Op::Core(Op::AdvanceClock(seconds)) = step {
         ctx.advance_clock(*seconds);
         model.time.advance(*seconds);
+        s3.books.time_passes(ctx, *seconds).await;
         time_checks(ctx, model, &format!("{step:?}")).await;
         return Some(oracle::OpClass::ExpectedNoMutation);
+    }
+    if let S3Op::Registration(asked) = step {
+        return registration::event(ctx, model, s3, *asked, st).await;
     }
     if model.mode == NodeMode::Deregistered {
         return deregistered::frozen_step(ctx, model, s3, step, st).await;
     }
+    if let Some(class) = registration::held_step(ctx, model, s3, step, st).await {
+        return class;
+    }
+    let calls_before = registration::before_a_step(ctx, s3);
     if let S3Op::Core(Op::Crash(Stage::Sign | Stage::OfflineAck)) = step {
         if model
             .time_would_refuse(prro::db::models::enums::DocType::Sell)
@@ -6453,7 +6458,25 @@ async fn s3_step(
         outage_days::check_detached(ctx, model, &format!("{step:?}")).await;
     }
     stop_oracle::watch_end(watch, ctx, stop_oracle::Step::S3(step)).await;
+    registration::after_a_step(ctx, s3, calls_before, step).await;
     class
+}
+
+/// A register's model grounded in its ledger after something outside its own step moved it: a fault
+/// of another register of the gateway, or a block lifted.
+async fn ground_the_model(ctx: &interp::FuzzCtx, model: &mut RefModel, s3: &slice3::S3Model) {
+    let held_drawer = slice3::HeldShiftDrawer::before(ctx, model).await;
+    model.adopt_fault_deferred(&ctx.pool).await;
+    // The boundary flags per SESSION, as the acting register's re-sync reads them
+    // (seed `cc 95a1a950…4565`: the frozen read took a previous session's BEGIN).
+    slice3::resync_session_boundaries(ctx, model, s3).await;
+    slice3::HeldShiftDrawer::keep(held_drawer, ctx, model).await;
+    let peer_now = as_model_tip(ctx.peer_tip_class().await);
+    let peer_saw = ctx.peer_has_seen(ctx.read_seed().await.as_deref());
+    model.sync_peer_tip(peer_now, peer_saw);
+    s3_hand_over_peer_identity(ctx, model).await;
+    model.sync_held_reservation(&ctx.pool).await;
+    model.sync_fence_active(&ctx.pool).await;
 }
 
 // ── PRRO_GATE-91b — the time axis around every step ──
@@ -7255,6 +7278,7 @@ async fn ext_step(
             oracle::OpClass::ExpectedNoMutation
         }
         S3Op::OfflineShiftOpenBy(_) => unreachable!("`s3_step_by` runs it as an OfflineShiftOpen"),
+        S3Op::Registration(_) => unreachable!("`s3_step` runs it before this"),
     };
     match class {
         oracle::OpClass::ExpectedNoMutation => {
@@ -9078,6 +9102,115 @@ proptest! {
     }
 }
 
+// ── The registration question (bd PRRO_GATE-6ax5): off the books, or a mistake (`registration`) ──
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.registration.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    fn registration_cases(case in registration::s3_case(), lifted in strategy::lifted()) {
+        let _case = stop_oracle::case("harness_registration");
+        _case.input(format!("case = {case:?}, lifted = {lifted:?}"));
+        drive_s3_in_regime(case.0, &case.1, lifted);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.registration.multi.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    fn registration_multi_cases(
+        ops in registration::s3_multi_case(),
+        lifted in strategy::lifted(),
+    ) {
+        let _case = stop_oracle::case("harness_registration_multi_fn");
+        _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
+        drive_s3_multi_in_regime(&ops, lifted);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.registration.outage.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    fn registration_outage_cases(case in registration::outage_case()) {
+        let _case = stop_oracle::case("harness_registration_outage");
+        _case.input(format!("case = {case:?}"));
+        drive_outage(&case);
+    }
+}
+
+/// The run's counters are printed; what `demanded` names must be met in a run of the default size.
+fn registration_reach(lane: &str, demanded: &[&'static str]) {
+    let missing = registration::print_reach(lane, demanded);
+    assert!(
+        missing.is_empty() || fuzz_cases() < 256,
+        "{lane}: never met in {} cases: {missing:?}",
+        fuzz_cases()
+    );
+}
+
+/// One register the tax service takes off its books, or says so of by mistake, at any step of a
+/// slice-3 story.
+#[test]
+fn harness_registration() {
+    registration_cases();
+    registration_reach(
+        "harness_registration",
+        &[
+            "registration: the verdict, found in Online",
+            "registration: the verdict, found in Offline",
+            "registration: the verdict, found in GoingOnline",
+            "registration: the verdict, found in StopMode",
+            "registration: a glitch over, found in Online",
+            "registration: a glitch over, found in Offline",
+            "registration: a glitch over, found in GoingOnline",
+            "registration: a glitch over, found in StopMode",
+            "registration: the block lifted to Online",
+            "registration: the block lifted to GoingOnline",
+            "registration: a step of a blocked register",
+        ],
+    );
+}
+
+/// The same on one of two registers of a gateway, or on both: the other one is not touched.
+#[test]
+fn harness_registration_multi_fn() {
+    registration_multi_cases();
+    registration_reach(
+        "harness_registration_multi_fn",
+        &["registration: issued beside a register that is held"],
+    );
+}
+
+/// The same in the days of an outage, a detached shift beside the current one.
+#[test]
+fn harness_registration_outage() {
+    registration_outage_cases();
+    registration_reach(
+        "harness_registration_outage",
+        &["registration: the verdict beside a detached shift"],
+    );
+}
+
 /// The lanes above reach what they are for — counted over deterministic cases, so a generator
 /// that stops making detached shifts (every oracle over them then passes on nothing) is RED.
 #[test]
@@ -9114,7 +9247,7 @@ fn slice3_generator_emits_every_new_intent_and_scenario() {
                 S3Op::GoOffline => go_offline = true,
                 S3Op::ZBy { senior: true, .. } => senior = true,
                 S3Op::ZBy { senior: false, .. } => plain = true,
-                S3Op::Core(_) | S3Op::OfflineShiftOpenBy(_) => {}
+                S3Op::Core(_) | S3Op::OfflineShiftOpenBy(_) | S3Op::Registration(_) => {}
             }
         }
     }

@@ -1563,6 +1563,8 @@ pub struct ScriptedDps {
     /// How many `status_rro` calls were made (read by [`ScriptedDps::status_calls`]). Counted
     /// apart from the call log so the log stays exactly what it was for every older consumer.
     status_calls: AtomicUsize,
+    /// `info_rro` response queue (the registration question).  Empty → "no answer", as before.
+    info_q: Mutex<VecDeque<Result<RroInfo, DpsError>>>,
     /// T=112 ASK_OFFLINE_CODES response queue.  Empty → `DpsError::Internal`
     /// (same over-call discipline as the other queues).
     ask_codes_q: Mutex<VecDeque<Result<OfflineCodesResponse, DpsError>>>,
@@ -1604,6 +1606,7 @@ impl ScriptedDps {
             last_block: Mutex::new(None),
             status_q: Mutex::new(VecDeque::new()),
             status_calls: AtomicUsize::new(0),
+            info_q: Mutex::new(VecDeque::new()),
             ask_codes_q: Mutex::new(VecDeque::new()),
             calls: Mutex::new(Vec::new()),
             send_obs_override_q: Mutex::new(VecDeque::new()),
@@ -1716,6 +1719,11 @@ impl ScriptedDps {
     /// Enqueue a `status_rro` response (the return-online probe).
     pub fn push_status(&self, r: Result<StatusSnapshot, DpsError>) {
         self.status_q.lock().unwrap().push_back(r);
+    }
+
+    /// Enqueue an `info_rro` response (the registration question).
+    pub fn push_info(&self, r: Result<RroInfo, DpsError>) {
+        self.info_q.lock().unwrap().push_back(r);
     }
 
     /// Enqueue an `ask_offline_codes` response (T=112 ASK_OFFLINE_CODES).
@@ -1927,9 +1935,12 @@ impl DpsChannel for ScriptedDps {
         }
         // The registry's watch loop asks for a new register's operators (cashier roles). No list to
         // give: "no answer", as `StubDpsChannel` does, rather than a panic inside the loop.
-        Err(DpsError::Transport(
-            "stub: no operator list (info_rro)".into(),
-        ))
+        let popped = self.info_q.lock().unwrap().pop_front();
+        popped.unwrap_or_else(|| {
+            Err(DpsError::Transport(
+                "stub: no operator list (info_rro)".into(),
+            ))
+        })
     }
 
     async fn ask_offline_codes(
