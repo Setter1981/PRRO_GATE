@@ -3,3 +3,4 @@ live-dps	prro	prro::doctor_live_facts	an_empty_server_and_an_unknown_register	fa
 live-dps	prro	prro::doctor_live_facts	diverged_tips_fail	false
 live-dps	prro	prro::doctor_live_facts	in_sync_with_a_genesis_tip_and_a_short_pool	false
 live-dps	prro	prro::doctor_live_facts	run_live_passes_in_sync_and_fails_on_a_divergence	false
+live-dps	prro	prro::doctor_live_facts	the_pool_is_compared_with_the_minimum_in_force	false

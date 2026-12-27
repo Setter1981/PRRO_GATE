@@ -1,3 +1,4 @@
+test-support	prro	prro::admin_ui_settings	a_batch_not_above_the_minimum_is_refused_at_every_entrance	false
 test-support	prro	prro::admin_ui_settings	a_new_register_shows_the_gateways_code_numbers_and_follows_them	false
 test-support	prro	prro::admin_ui_settings	a_production_register_is_production_and_a_missing_listener_is_said	false
 test-support	prro	prro::admin_ui_settings	a_register_is_added_as_add_fn_adds_it_and_shows_in_the_overview	false

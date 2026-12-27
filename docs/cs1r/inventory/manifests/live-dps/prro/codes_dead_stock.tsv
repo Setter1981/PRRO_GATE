@@ -5,5 +5,6 @@ live-dps	prro	prro::codes_dead_stock	only_the_codes_on_documents_that_will_never
 live-dps	prro	prro::codes_dead_stock	the_automatic_request_fills_the_pool_over_the_dead_codes	false
 live-dps	prro	prro::codes_dead_stock	the_dead_codes_are_asked_for_on_top_and_the_pool_holds_what_was_wanted	false
 live-dps	prro	prro::codes_dead_stock	the_operators_action_asks_for_the_dead_codes_on_top	false
+live-dps	prro	prro::codes_dead_stock	the_operators_action_without_a_size_asks_for_the_number_in_force	false
 live-dps	prro	prro::codes_dead_stock	the_sum_is_capped	false
 live-dps	prro	prro::codes_dead_stock	the_warning_is_never_written_over_a_stop	false

@@ -1,0 +1,8 @@
+test-support	prro	prro::invariant_scan_detached	o1_a_detached_shift_with_no_closing_document	false
+test-support	prro	prro::invariant_scan_detached	o1_a_detached_shift_with_two_closing_documents	false
+test-support	prro	prro::invariant_scan_detached	o1_a_detached_shifts_z_of_a_finished_session	false
+test-support	prro	prro::invariant_scan_detached	o2_two_working_shifts	false
+test-support	prro	prro::invariant_scan_detached	o3_a_detached_shift_newer_than_the_current_one	false
+test-support	prro	prro::invariant_scan_detached	o3_the_open_shift_is_not_the_current_one	false
+test-support	prro	prro::invariant_scan_detached	o4_the_drawer_of_a_stopped_current_shift	false
+test-support	prro	prro::invariant_scan_detached	o4_the_middle_shift_did_not_take_the_drawer	false
