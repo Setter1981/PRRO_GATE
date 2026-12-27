@@ -28,7 +28,9 @@ use prro::db::models::ids::ShiftId;
 use prro::db::repositories::cash_carry_settings::CashCarryMode;
 use prro::db::repositories::cashier_roles::{self, CashierRole};
 use prro::operator_actions::{ActionOutcome, ActionRequest};
-use prro::runtime::supervisor::{probe_tick_for_testing, HeldProbeLoopForTesting};
+use prro::runtime::supervisor::{
+    drain_tick_for_testing, probe_tick_for_testing, HeldProbeLoopForTesting,
+};
 use prro::services::reconciliation::delivery_resume;
 use prro::services::reconciliation::RuntimeView;
 use prro::services::time_budget::{compute_budgets_for_fn, SystemClock};
@@ -441,11 +443,12 @@ async fn the_open_is_refused_over_a_z_on_its_way(rests: &str, how: fn(&TaxServic
     issue_clean(&g, CASHIER_A, Z, "z-1", NO_GOODS).await;
     link_back(&g).await;
     how(&g.tax);
-    prro::runtime::supervisor::drain_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
+    drain_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
     assert_eq!(doc_state(pool, "z-1").await, rests);
     g.tax.last_chk_down(true);
-    let mut held = HeldProbeLoopForTesting::default();
-    held.tick(&g.app, &g.registry, &[FN.to_string()]).await;
+    HeldProbeLoopForTesting::default()
+        .tick(&g.app, &g.registry, &[FN.to_string()])
+        .await;
     assert_eq!(node_mode(pool).await, "OFFLINE", "interrupted");
     assert_eq!(session_states(pool).await, vec!["OPEN"]);
     assert_eq!(doc_state(pool, "z-1").await, rests, "it still rests there");
@@ -466,15 +469,18 @@ async fn the_open_is_refused_over_a_z_on_its_way(rests: &str, how: fn(&TaxServic
 
     // The link back: the Z is delivered, the shift closed, the next one opens.
     g.tax.last_chk_down(false);
+    g.tax.last_chk_down_after(None);
     let_the_window_pass(pool).await;
-    held.tick(&g.app, &g.registry, &[FN.to_string()]).await;
-    g.app
-        .advance_drain_backoff_for_testing(FN, std::time::Duration::from_secs(3600))
-        .await;
-    if node_mode(pool).await != "ONLINE" {
-        probe_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
-        prro::runtime::supervisor::drain_tick_for_testing(&g.app, &g.registry, &[FN.to_string()])
+    for _ in 0..3 {
+        HeldProbeLoopForTesting::default()
+            .tick(&g.app, &g.registry, &[FN.to_string()])
             .await;
+        g.app
+            .advance_drain_backoff_for_testing(FN, std::time::Duration::from_secs(3600))
+            .await;
+        probe_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
+        drain_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
+        assert_clean(pool).await;
     }
     assert_eq!(node_mode(pool).await, "ONLINE");
     assert_eq!(row_state(pool, first).await, "CLOSED");
