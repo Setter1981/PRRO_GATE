@@ -1165,7 +1165,7 @@ async fn the_slower_loops_leave_a_deregistered_register_alone_too() {
             &mut auto_replenish::Memory::default(),
         )
         .await;
-        refresh_all(pool, &g.registry, &fns, &shutdown).await
+        refresh_all(&g.app, &g.registry, &fns, &shutdown).await
     };
 
     assert!(!run_them().await, "the roles were not answered");
