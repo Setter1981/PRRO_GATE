@@ -381,12 +381,11 @@ async fn s1_offline_not_allowed_the_stop_stays() {
     assert_eq!(node_mode(g.app.db()).await, "STOP_MODE");
 }
 
-/// The name is history: one unused code used to be enough for the automatic entry of an `ONLINE`
-/// register, and the first sale then met the close reserve OFFLINE. The entry counts what the
-/// document that asks needs now (`PRRO_GATE-66oy`; the numbers: `registration_check.rs`): with one
-/// code a sale moves nothing.
+/// The automatic entry of an `ONLINE` register counts the codes the document that asks needs
+/// (`PRRO_GATE-66oy`; the numbers: `registration_check.rs`): a sale cut off with one code is
+/// answered `DPS_UNREACHABLE` and moves nothing.
 #[tokio::test]
-async fn s1_the_entry_of_an_online_register_still_asks_for_one_code() {
+async fn s1_an_online_register_with_too_few_codes_for_the_sale_stays_online() {
     let g = shift_with_codes(1).await;
     let (g, _) = with_probe(g, false, None);
     let refused = drive(&g, CASHIER_A, "SELL", "off-1", CASH_SALE).await;
