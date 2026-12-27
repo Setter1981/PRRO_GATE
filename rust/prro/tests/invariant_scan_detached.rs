@@ -182,7 +182,7 @@ async fn o3_the_open_shift_is_not_the_current_one() {
         pool,
         &shifts,
         "UPDATE node_state SET current_shift_id = $2, \
-                current_shift_state = 'CLOSING_LOCAL_PENDING_DRAIN'",
+                shift_state = 'CLOSING_LOCAL_PENDING_DRAIN'",
     )
     .await;
     assert_eq!(scan(pool).await.unwrap(), vec![newer(shifts[2], OLPD)]);
@@ -244,7 +244,7 @@ async fn o4_the_drawer_of_a_stopped_current_shift() {
             &shifts,
             "UPDATE shifts SET state = 'REQUIRES_MANUAL_RECONCILIATION', \
                     cash_balance_kop = cash_balance_kop - 1 WHERE shift_id = $3; \
-             UPDATE node_state SET current_shift_state = 'REQUIRES_MANUAL_RECONCILIATION'",
+             UPDATE node_state SET shift_state = 'REQUIRES_MANUAL_RECONCILIATION'",
         )
         .await;
         assert_eq!(

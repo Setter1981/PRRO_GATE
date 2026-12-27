@@ -122,6 +122,21 @@ pub struct PendingT112 {
     pub peer_latest_is_request: bool,
 }
 
+/// The cashier every fixture shift is opened by (the interpreter's own constant).
+pub const FIXTURE_CASHIER: &str = "test-cashier";
+
+/// A detached shift as the model holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetachedShift {
+    /// Its closing document.
+    pub closing_lnd: i64,
+    /// `ClosingLocalPendingDrain`, or `RequiresManualReconciliation` after a drain's stop.
+    pub state: ShiftState,
+    /// The cashier who opened it: busy on this register, for every OTHER register, until it is
+    /// delivered.
+    pub opener: String,
+}
+
 /// Deterministic in-memory ledger predictor for one `fiscal_number`.
 #[derive(Debug, Clone)]
 pub struct RefModel {
@@ -392,6 +407,24 @@ pub struct RefModel {
     /// limits are computed from, the emergency regime and the crossings it recorded
     /// (`time_model`). The write path's time gate is predicted from it (`judge_time`).
     pub time: crate::time_model::TimeModel,
+
+    /// A new shift during a long outage — is an offline SHIFT_OPEN beside the register's closing
+    /// shift admitted (production's test-only seam, the twin of
+    /// `FuzzCtx::open_shift_beside_closing`)? `false` in every lane but the outage ones.
+    pub beside_closing: bool,
+
+    /// The register's DETACHED shifts, oldest first: closed offline, not yet delivered, and left
+    /// behind by a shift opened beside them. Every field above that speaks of "the shift" is the
+    /// CURRENT one's; a detached shift moves only with the drain ([`Self::drain_backlog`]), the
+    /// return after a ruling ([`Self::resume_delivery_after_ruling`]) and the interpreter's
+    /// force-close. Held to the ledger after every step (`outage_days::check_detached`).
+    pub detached: Vec<DetachedShift>,
+
+    /// The cashier the next request names (`FuzzCtx::set_cashier`), and the one who opened the
+    /// current shift. The two differ only inside an `S3Op::OfflineShiftOpenBy` step: the outage
+    /// lanes' next shift may be another cashier's (operator's decision 4).
+    pub cashier: String,
+    pub opener: String,
 
     /// W6 slice 2 — the fiscal number this model predicts for.  Every reality-adopting /
     /// reality-syncing read (`adopt_fault_deferred`, `adopt_precondition`, `sync_held_reservation`,
@@ -680,6 +713,34 @@ impl RefModel {
         self
     }
 
+    /// A register that may open a shift beside its closing one (the twin of
+    /// `FuzzCtx::open_shift_beside_closing`).
+    pub fn with_shift_beside_closing(mut self) -> Self {
+        self.beside_closing = true;
+        self
+    }
+
+    /// The one live closing document of the current shift, issued offline in the register's OPEN
+    /// session and still undelivered — what a shift opened beside it needs (the write path's
+    /// Step 5′, `closing_issued_in_open_session_tx`, every clause: the current shift, the document
+    /// `OFFLINE_LOCAL_ACK`, its session OPEN, exactly one).
+    fn undelivered_close_in_open_session(&self) -> Option<i64> {
+        let session_open = self.session == Some(OfflineSessionState::Open);
+        let opened_at = self.shift_open_lnds.iter().next_back().copied();
+        let mut closing = self
+            .shift_lifecycle_lnds
+            .iter()
+            .copied()
+            .filter(|lnd| !self.shift_open_lnds.contains(lnd))
+            .filter(|lnd| opened_at.is_none_or(|open| *lnd > open))
+            .filter(|lnd| self.docs.get(lnd) == Some(&DocState::OfflineLocalAck))
+            .filter(|lnd| session_open && self.of_the_session(*lnd));
+        match (closing.next(), closing.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
+        }
+    }
+
     /// PRRO_GATE-91b — the case's emergency regime (the twin of `FuzzCtx::set_lifted`).
     pub fn with_lifted(mut self, lifted: crate::time_model::Lifted) -> Self {
         self.time.lifted = lifted;
@@ -866,6 +927,10 @@ impl RefModel {
             z_forms_predicted: BTreeMap::new(),
             rounding_by_lnd: BTreeMap::new(),
             z_rounding_predicted: BTreeMap::new(),
+            beside_closing: false,
+            detached: Vec::new(),
+            cashier: FIXTURE_CASHIER.to_string(),
+            opener: FIXTURE_CASHIER.to_string(),
             fn_id: DEFAULT_FN.to_string(),
         }
     }
@@ -909,6 +974,10 @@ impl RefModel {
             z_forms_predicted: BTreeMap::new(),
             rounding_by_lnd: BTreeMap::new(),
             z_rounding_predicted: BTreeMap::new(),
+            beside_closing: false,
+            detached: Vec::new(),
+            cashier: FIXTURE_CASHIER.to_string(),
+            opener: FIXTURE_CASHIER.to_string(),
             fn_id: DEFAULT_FN.to_string(),
         }
     }
@@ -954,6 +1023,10 @@ impl RefModel {
             z_forms_predicted: BTreeMap::new(),
             rounding_by_lnd: BTreeMap::new(),
             z_rounding_predicted: BTreeMap::new(),
+            beside_closing: false,
+            detached: Vec::new(),
+            cashier: FIXTURE_CASHIER.to_string(),
+            opener: FIXTURE_CASHIER.to_string(),
             fn_id: DEFAULT_FN.to_string(),
         }
     }
@@ -997,6 +1070,10 @@ impl RefModel {
             z_forms_predicted: BTreeMap::new(),
             rounding_by_lnd: BTreeMap::new(),
             z_rounding_predicted: BTreeMap::new(),
+            beside_closing: false,
+            detached: Vec::new(),
+            cashier: FIXTURE_CASHIER.to_string(),
+            opener: FIXTURE_CASHIER.to_string(),
             fn_id: DEFAULT_FN.to_string(),
         }
     }
@@ -1377,6 +1454,8 @@ impl RefModel {
             }
             Op::SellWithClosedShift => {
                 self.shift_state = ShiftState::Closed;
+                self.detached.clear(); // the interpreter force-closes every shift row
+
                 // The time gate runs before the shift guard: judged on the closed shift (its
                 // SHIFT_OPEN still anchors `node_state.current_shift_id`).
                 if self.judge_time(DocType::Sell).is_none() {
@@ -1578,9 +1657,15 @@ impl RefModel {
         else {
             return ExpectedOutcome::Release(None);
         };
+        // Across a shift boundary there is no offline "not accepted" (operator's decision 3):
+        // refused before any mutation while the register has a detached shift.
+        let across_shifts = matches!(kind, OperatorResolutionKind::NotAcceptedOffline)
+            && !self.detached.is_empty();
         // The held END of the session being delivered is settled only by its delivery: prod refuses
         // "not accepted" before any mutation (`NotAcceptedOverSessionEnd`) — hold intact.
-        if held_session_end && matches!(kind, OperatorResolutionKind::NotAccepted) {
+        if across_shifts
+            || (held_session_end && matches!(kind, OperatorResolutionKind::NotAccepted))
+        {
             return ExpectedOutcome::Release(None);
         }
         // Active offline session — the FULL prod predicate (`complete_operator_pending` selects
@@ -2369,8 +2454,7 @@ impl RefModel {
 
     /// bd `PRRO_GATE-frt` — "resume delivery", the post-step of an `Accepted` /
     /// `NotAcceptedOffline` ruling (`admin::resolve_operator_pending_by` →
-    /// `services::reconciliation::delivery_resume`), its rule written out in the model's own terms
-    /// (the model is one shift at a time — no detached shift):
+    /// `services::reconciliation::delivery_resume`), its rule written out in the model's own terms:
     /// D1 the shift in manual reconciliation; D2, D6, D7 [`Self::state_before_the_stop`];
     /// D3 the node `GOING_ONLINE` after the ruling; D4 nothing pending (the ruling just
     /// discharged the one hold the fence allows); D5 every document of the session `ACK`, in the
@@ -2404,9 +2488,30 @@ impl RefModel {
         if !deliverable {
             return;
         }
-        if let Some(before) = self.state_before_the_stop() {
+        // Every detached shift returns with it, or nothing does: each must have its own live
+        // closing document of the session (what makes it detached, so it was closing before the
+        // stop).
+        let detached_return = self.detached.iter().all(|shift| {
+            self.of_the_session(shift.closing_lnd)
+                && !self.ruled_out_lnds.contains(&shift.closing_lnd)
+                && !matches!(
+                    self.docs.get(&shift.closing_lnd),
+                    None | Some(DocState::Aborted | DocState::Rejected | DocState::Cancelled)
+                )
+        });
+        if let (Some(before), true) = (self.state_before_the_stop(), detached_return) {
             self.shift_state = before;
             self.drain_stop_from = None;
+            for shift in &mut self.detached {
+                shift.state = ShiftState::ClosingLocalPendingDrain;
+            }
+        }
+    }
+
+    /// The drain's stop over a document of ANY shift of the session stops them all.
+    fn stop_the_detached_shifts(&mut self) {
+        for shift in &mut self.detached {
+            shift.state = ShiftState::RequiresManualReconciliation;
         }
     }
 
@@ -2588,10 +2693,12 @@ impl RefModel {
             DocType::ShiftOpen,
             self.shift_state,
             Channel::Offline,
-            false,
+            self.beside_closing,
         ) {
             return ExpectedOutcome::NoMutation;
         }
+        // A shift opened beside the closing one: the guard admitted it over CLPD (the seam only).
+        let beside = self.shift_state == ShiftState::ClosingLocalPendingDrain;
         // Operator's decision 2 of 2026-12-20 (PRRO_GATE-eww): an offline open of a CLOSED shift
         // is held to the close reserve of the shift it opens — prod's `enforce_offline_close_reserve`,
         // the same predicate as a sale's (`offline_close_reserve_held`: its own code + the BEGIN
@@ -2606,7 +2713,12 @@ impl RefModel {
         if self.cashier_busy_elsewhere {
             return ExpectedOutcome::NoMutation;
         }
-        if !self.session_has_begin {
+        // Beside a closing shift no BEGIN is minted (`begin_may_be_minted_for` asks the guard with
+        // the seam closed): the session's own precedes the closing document it needs.
+        let closing_lnd = self
+            .undelivered_close_in_open_session()
+            .filter(|_| beside);
+        if !beside && !self.session_has_begin {
             if self.codes_too_few_for_a_begin() {
                 return ExpectedOutcome::NoMutation;
             }
@@ -2620,14 +2732,27 @@ impl RefModel {
             self.codes_consumed += 1;
             self.seed = Some(begin_unsigned);
         }
-        if self.codes_consumed >= self.codes_issued {
+        if self.codes_consumed >= self.codes_issued || (beside && closing_lnd.is_none()) {
             // Shift-class offline docs are refused ROW-LESS on pool
             // exhaustion (the lane guard refuses pre-dispatch — unlike the
             // SELL/RETURN lane, whose exhausted business doc aborts WITH a
             // row at offline-ack).  Never behind a BEGIN minted just now: that
             // one is minted only with this doc's code beside its own.
+            // Beside a closing shift whose close is not the session's own undelivered document:
+            // `SHIFT_CLOSING_IN_FLIGHT`, row-less too.
             return ExpectedOutcome::NoMutation;
         }
+        if let Some(closing_lnd) = closing_lnd {
+            // The closing shift becomes detached; what it hands on is its drawer NOW (operator's
+            // decision 1), before the drain has closed it.
+            self.detached.push(DetachedShift {
+                closing_lnd,
+                state: ShiftState::ClosingLocalPendingDrain,
+                opener: self.opener.clone(),
+            });
+            self.carry_cash_kop = self.cash_on_hand();
+        }
+        self.opener = self.cashier.clone();
 
         let lnd = self.next_lnd;
         let previous_hash = self.seed;
@@ -3214,6 +3339,9 @@ impl RefModel {
                     }
                     _ => {}
                 }
+                // The same finalize closes every detached shift; the open shift's drawer already
+                // holds what they handed on, so the carry is not theirs to move.
+                self.detached.clear();
                 // B10 END-online fix — at drain finalize the DocType=10 END is
                 // minted + sent LAST as an ONLINE ISSUANCE (predicted
                 // INDEPENDENTLY).  The impl (`ensure_and_drain_session_end`) mints
@@ -3284,6 +3412,7 @@ impl RefModel {
                 // frt: the stop records the state it moved the shift from.
                 self.drain_stop_from = Some(self.shift_state);
                 self.shift_state = ShiftState::RequiresManualReconciliation;
+                self.stop_the_detached_shifts();
                 // CS-3 S7-1: the offline-origin reject-hold flips the node to STOP_MODE
                 // (record_outcome's `offline_reject_hold` early halt); seed unchanged; no 2nd wire
                 // (S7-2 fence). The STOP is cleared only by operator completion.
@@ -3323,6 +3452,7 @@ impl RefModel {
                 // frt: the stop records the state it moved the shift from.
                 self.drain_stop_from = Some(self.shift_state);
                 self.shift_state = ShiftState::RequiresManualReconciliation;
+                self.stop_the_detached_shifts();
                 // CS-3 S7-1: the WrapperBug HOLD flips the node to STOP_MODE (record_outcome halt).
                 self.mode = NodeMode::StopMode;
                 ExpectedOutcome::Mutated(Mutation {
@@ -3492,6 +3622,34 @@ impl RefModel {
                 }
             }
         }
+        // The register's detached shifts, oldest first (`shifts::detached_for_fn`'s two states and
+        // "not the current one"), each with its closing document: a drain inside the window closed
+        // them all, or stopped them all.
+        let detached: Vec<(i64, prro::db::types::DbShiftState, String)> = sqlx::query_as(
+            "SELECT COALESCE((SELECT MAX(fd.lnd) FROM fiscal_documents fd \
+                               WHERE fd.shift_id = s.shift_id \
+                                 AND fd.doc_type IN ('Z_REPORT', 'SHIFT_CLOSE') \
+                                 AND fd.state NOT IN ('ABORTED', 'REJECTED', 'CANCELLED')), 0), \
+                    s.state, COALESCE(s.opened_by_cashier_id, '') \
+             FROM shifts s \
+             WHERE s.fiscal_number = ?1 \
+               AND s.state IN ('CLOSING_LOCAL_PENDING_DRAIN', 'REQUIRES_MANUAL_RECONCILIATION') \
+               AND s.shift_id IS NOT \
+                   (SELECT current_shift_id FROM node_state WHERE fiscal_number = ?1) \
+             ORDER BY s.rowid",
+        )
+        .bind(&self.fn_id)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        self.detached = detached
+            .into_iter()
+            .map(|(closing_lnd, state, opener)| DetachedShift {
+                closing_lnd,
+                state: state.0,
+                opener,
+            })
+            .collect();
         // STRUCTURAL seed: Some iff real Some (synthetic placeholder bytes) — read
         // through the tagged `read_seed_fixture` wrapper.  The synthetic per-lnd
         // placeholder must track the ACTUAL chain tip — the doc whose

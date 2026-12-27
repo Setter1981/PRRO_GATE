@@ -69,6 +69,9 @@ mod stop_oracle;
 mod cash_line;
 #[path = "invariant_fuzzer/rounded_request.rs"]
 mod rounded_request;
+// An outage of several days: a new shift opened offline beside the closing one, every day.
+#[path = "invariant_fuzzer/outage_days.rs"]
+mod outage_days;
 
 use slice3::S3Op;
 
@@ -6165,7 +6168,7 @@ async fn run_harness_s3(
 ) -> interp::FuzzCtx {
     let mut st = CrashState::default();
     for step in steps {
-        let _ = s3_step(&mut ctx, &mut model, &mut s3, step, &mut st).await;
+        let _ = s3_step_by(&mut ctx, &mut model, &mut s3, step, &mut st).await;
     }
     // A2/A4: terminal liveness + scan.  The per-op scan is suppressed mid-crash
     // and mid-transition; without a terminal pass an unpaired crash or a
@@ -6284,19 +6287,26 @@ async fn run_harness_multi_s3(
                 bystander_docs.push((j, ctx_j.observed_doc_count().await));
             }
         }
-        // Item 5b — every register here is driven by the ONE fixture cashier, so an offline
-        // shift open is refused while another register's predicted shift is active.
+        // Item 5b — an offline shift open is refused while its cashier has a shift on another
+        // register: that register's predicted current shift, active and opened by them, or a
+        // detached one of theirs (one fixture cashier everywhere but in the outage lanes).
+        let opening = match op {
+            S3Op::OfflineShiftOpenBy(cashier) => outage_days::cashier(*cashier).to_string(),
+            _ => pairs[idx].1.cashier.clone(),
+        };
         let busy_elsewhere = pairs.iter().enumerate().any(|(j, (_, m))| {
             j != idx
-                && !matches!(
-                    m.shift_state,
-                    ShiftState::Created | ShiftState::Closed | ShiftState::Error
-                )
+                && ((m.opener == opening
+                    && !matches!(
+                        m.shift_state,
+                        ShiftState::Created | ShiftState::Closed | ShiftState::Error
+                    ))
+                    || m.detached.iter().any(|shift| shift.opener == opening))
         });
         pairs[idx].1.cashier_busy_elsewhere = busy_elsewhere;
         let class = {
             let (ctx, model) = &mut pairs[idx];
-            s3_step(ctx, model, &mut s3s[idx], op, &mut st).await
+            s3_step_by(ctx, model, &mut s3s[idx], op, &mut st).await
         };
         for (j, before) in bystander_docs {
             let (ctx_j, _) = &mut pairs[j];
@@ -6364,6 +6374,31 @@ async fn run_harness_multi_s3(
     pairs.into_iter().map(|(ctx, _)| ctx).collect()
 }
 
+/// [`s3_step`] by the cashier the step names: an [`S3Op::OfflineShiftOpenBy`] is an
+/// `OfflineShiftOpen` asked by that cashier, every other step the register's own cashier's.
+async fn s3_step_by(
+    ctx: &mut interp::FuzzCtx,
+    model: &mut RefModel,
+    s3: &mut slice3::S3Model,
+    step: &S3Op,
+    st: &mut CrashState,
+) -> Option<oracle::OpClass> {
+    match step {
+        S3Op::OfflineShiftOpenBy(cashier) => {
+            let cashier = outage_days::cashier(*cashier);
+            ctx.set_cashier(cashier);
+            model.cashier = cashier.to_string();
+            let open = S3Op::Core(Op::OfflineShiftOpen);
+            let class = s3_step(ctx, model, s3, &open, st).await;
+            // Opened: `opener` is the cashier just named. Refused: back to the shift's own.
+            ctx.set_cashier(&model.opener);
+            model.cashier = model.opener.clone();
+            class
+        }
+        _ => s3_step(ctx, model, s3, step, st).await,
+    }
+}
+
 /// Fuzzer slice 3 — ONE step of the slice-3 alphabet. A `Core` op runs through [`harness_step`]
 /// unchanged, then the slice-3 checks that ride on every op:
 /// - the identity oracle: every BEGIN / END row the op minted carries the request_id the model
@@ -6406,6 +6441,7 @@ async fn s3_step(
     let class = Box::pin(s3_step_inner(ctx, model, s3, step, st)).await;
     if class.is_some() {
         time_after_step(ctx, model, s3, &before, &format!("{step:?}")).await;
+        outage_days::check_detached(ctx, model, &format!("{step:?}")).await;
     }
     stop_oracle::watch_end(watch, ctx, stop_oracle::Step::S3(step)).await;
     class
@@ -7206,6 +7242,7 @@ async fn ext_step(
             );
             oracle::OpClass::ExpectedNoMutation
         }
+        S3Op::OfflineShiftOpenBy(_) => unreachable!("`s3_step_by` runs it as an OfflineShiftOpen"),
     };
     match class {
         oracle::OpClass::ExpectedNoMutation => {
@@ -8939,6 +8976,116 @@ proptest! {
     }
 }
 
+// ── An outage of several days: a new shift beside the closing one (the seam open) ──
+
+/// An offline register with an open shift, `codes` offline codes, the seam open and — by the
+/// case — the CARRY cash mode, ready for an [`outage_days`] story.
+async fn outage_fixture(
+    codes: i64,
+    carry: bool,
+    lifted: time_model::Lifted,
+) -> (interp::FuzzCtx, RefModel, slice3::S3Model) {
+    let mut ctx = interp::FuzzCtx::new_offline_open_shift(codes).await;
+    ctx.set_lifted(lifted);
+    ctx.open_shift_beside_closing();
+    let mut model = RefModel::new_offline_open_shift(codes)
+        .with_lifted(lifted)
+        .with_shift_beside_closing();
+    if carry {
+        ctx.set_cash_carry().await;
+        model = model.with_cash_carry();
+    }
+    let mut s3 = s3_model_for(&ctx).await;
+    s3.roles = slice3::seed_roles(&ctx).await;
+    slice3::enable_tax_service_session_rule(&ctx, &mut s3);
+    (ctx, model, s3)
+}
+
+fn drive_outage(case: &outage_days::OutageCase) {
+    s3_rt().block_on(async {
+        let (ctx, model, s3) = outage_fixture(case.codes, case.carry, case.lifted).await;
+        let _ = run_harness_s3(&case.steps, ctx, model, s3).await;
+    });
+}
+
+/// Register 0 is [`outage_fixture`]'s; register 1 starts online with an open shift and codes.
+fn drive_outage_multi(case: &outage_days::TwoRegisterCase) {
+    s3_rt().block_on(async {
+        let (a, ma, sa) = outage_fixture(case.codes, case.carry, case.lifted).await;
+        let b = a.sibling_online_open_shift("4000000002").await;
+        slice3::seed_codes(&b, case.codes).await;
+        let mut mb = RefModel::new_online_open_shift()
+            .for_fn("4000000002")
+            .with_lifted(case.lifted)
+            .with_shift_beside_closing();
+        mb.codes_issued = case.codes;
+        if case.carry {
+            b.set_cash_carry().await;
+            mb = mb.with_cash_carry();
+        }
+        let mut sb = s3_model_for(&b).await;
+        sb.roles = slice3::seed_roles(&b).await;
+        slice3::enable_tax_service_session_rule(&b, &mut sb);
+        let _ = run_harness_multi_s3(&case.steps, vec![(a, ma, sa), (b, mb, sb)]).await;
+    });
+}
+
+proptest! {
+    // Its OWN regression file: the seeds decode through `outage_case`.
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.outage.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    /// Days offline, a shift a day, each opened beside the last one's undelivered Z.
+    #[test]
+    fn harness_outage_days(case in outage_days::outage_case()) {
+        let _case = stop_oracle::case("harness_outage_days");
+        _case.input(format!("case = {case:?}"));
+        drive_outage(&case);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.outage.multi.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    /// The same beside a second register, with three cashiers between the two: one with a shift —
+    /// a detached one included — on a register opens none offline on the other.
+    #[test]
+    fn harness_outage_days_multi_fn(case in outage_days::two_register_case()) {
+        let _case = stop_oracle::case("harness_outage_days_multi_fn");
+        _case.input(format!("case = {case:?}"));
+        drive_outage_multi(&case);
+    }
+}
+
+/// The lanes above reach what they are for — counted over deterministic cases, so a generator
+/// that stops making detached shifts (every oracle over them then passes on nothing) is RED.
+#[test]
+fn outage_lanes_reach_detached_shifts() {
+    let mut runner = TestRunner::deterministic();
+    let (one, two) = (outage_days::outage_case(), outage_days::two_register_case());
+    for _ in 0..48 {
+        drive_outage(&one.new_tree(&mut runner).unwrap().current());
+        drive_outage_multi(&two.new_tree(&mut runner).unwrap().current());
+    }
+    let met = interp::coverage();
+    for label in ["outage: 1 detached", "outage: 2 detached", "outage: 3 detached"] {
+        assert!(met.contains_key(label), "never met: {label} — met {met:?}");
+    }
+}
+
 /// The generator reaches every slice-3 intent and scenario (a generator that never emits an op
 /// gives its oracle no teeth).
 #[test]
@@ -8955,7 +9102,7 @@ fn slice3_generator_emits_every_new_intent_and_scenario() {
                 S3Op::GoOffline => go_offline = true,
                 S3Op::ZBy { senior: true, .. } => senior = true,
                 S3Op::ZBy { senior: false, .. } => plain = true,
-                S3Op::Core(_) => {}
+                S3Op::Core(_) | S3Op::OfflineShiftOpenBy(_) => {}
             }
         }
     }
