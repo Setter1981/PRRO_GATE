@@ -151,6 +151,17 @@ async fn objects(pool: &SqlitePool) -> Vec<(String, String)> {
         .collect()
 }
 
+type Whole = (
+    Vec<(String, String, i64, Option<String>, i64)>,
+    Vec<String>,
+    Vec<(String, String)>,
+);
+
+/// The table whole: columns, rows, triggers.
+async fn whole(pool: &SqlitePool) -> Whole {
+    (columns(pool).await, rows(pool).await, objects(pool).await)
+}
+
 async fn foreign_keys_are_clean(pool: &SqlitePool) {
     let broken: Vec<(String,)> = sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_check")
         .fetch_all(pool)
@@ -172,8 +183,7 @@ fn the_program_without_060() -> std::collections::BTreeSet<i64> {
 async fn a_register_in_every_mode_survives_the_rebuild_column_for_column() {
     let dir = tempfile::tempdir().unwrap();
     let (_path, pool) = filled(&dir).await;
-    let (columns_before, rows_before, objects_before) =
-        (columns(&pool).await, rows(&pool).await, objects(&pool).await);
+    let (columns_before, rows_before, objects_before) = whole(&pool).await;
     assert_eq!(rows_before.len(), MODES_BEFORE.len());
     for (i, column) in columns_before.iter().enumerate() {
         let default = column.3.as_deref().unwrap_or("NULL");
@@ -223,10 +233,7 @@ async fn a_register_in_every_mode_survives_the_rebuild_column_for_column() {
             "UPDATE node_state SET last_known_unsigned_xml_sha256 = x'00'",
             "CHECK constraint failed",
         ),
-        (
-            "UPDATE node_state SET delivery_generation = 1",
-            "monotonic",
-        ),
+        ("UPDATE node_state SET delivery_generation = 1", "monotonic"),
         (
             "UPDATE node_state SET active_delivery_reservation_id = x'00'",
             "must be NULL or 16 bytes",
@@ -243,14 +250,15 @@ async fn a_register_in_every_mode_survives_the_rebuild_column_for_column() {
         let err = sqlx::query(sql).execute(&pool).await.expect_err(sql);
         assert!(err.to_string().contains(says), "{sql}: {err}");
     }
-    pretty_assertions::assert_eq!(rows(&pool).await, rows_before, "every refusal left the rows");
+    // Every refusal left the rows.
+    pretty_assertions::assert_eq!(rows(&pool).await, rows_before);
 }
 
 #[tokio::test]
 async fn the_way_back_gives_the_table_back() {
     let dir = tempfile::tempdir().unwrap();
     let (path, pool) = filled(&dir).await;
-    let before = (columns(&pool).await, rows(&pool).await, objects(&pool).await);
+    let before = whole(&pool).await;
     migrator_up_to(60).await.run(&pool).await.unwrap();
 
     let outcome = undo_for_target(&path, &the_program_without_060(), &UndoSet::embedded())
@@ -260,10 +268,7 @@ async fn the_way_back_gives_the_table_back() {
         matches!(&outcome, UndoOutcome::Reversed { versions, .. } if *versions == [60]),
         "{outcome:?}"
     );
-    pretty_assertions::assert_eq!(
-        (columns(&pool).await, rows(&pool).await, objects(&pool).await),
-        before
-    );
+    pretty_assertions::assert_eq!(whole(&pool).await, before);
     foreign_keys_are_clean(&pool).await;
     sqlx::query("UPDATE node_state SET mode = 'DEREGISTERED'")
         .execute(&pool)
@@ -282,7 +287,7 @@ async fn the_way_back_is_refused_while_a_register_is_deregistered() {
         .execute(&pool)
         .await
         .unwrap();
-    let before = (columns(&pool).await, rows(&pool).await, objects(&pool).await);
+    let before = whole(&pool).await;
 
     let err = undo_for_target(&path, &the_program_without_060(), &UndoSet::embedded())
         .await
@@ -296,11 +301,7 @@ async fn the_way_back_is_refused_while_a_register_is_deregistered() {
         err.to_string().contains(GUARD),
         "the guard speaks first, before the old CHECK could: {err}"
     );
-    pretty_assertions::assert_eq!(
-        (columns(&pool).await, rows(&pool).await, objects(&pool).await),
-        before,
-        "nothing was changed"
-    );
+    pretty_assertions::assert_eq!(whole(&pool).await, before, "nothing was changed");
     let guard_table: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE name = 'undo_060_guard'")
             .fetch_one(&pool)

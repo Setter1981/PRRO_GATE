@@ -1889,8 +1889,11 @@ pub(crate) const NEVER_OWED_SQL: &str = never_owed_sql!("");
 /// `fiscal_documents` — the ONE definition, derived, never stored: a document that is not final, of
 /// a register whose mode is `DEREGISTERED`. Final: `ACK`, `REJECTED`, `CANCELLED`, `ABORTED`, and a
 /// document a person ruled out ([`is_ruled_out`]). Nothing will ever send, confirm or rule on it.
+/// Not here: a document the tax service answered with a number (`SENT` / `KVT1` / `KVT2`) — it was
+/// delivered, only its confirmation will not come.
 pub(crate) const UNDELIVERED_OF_DEREGISTERED_SQL: &str = concat!(
-    "(state NOT IN ('ACK','REJECTED','CANCELLED','ABORTED') AND NOT ",
+    "(state NOT IN ('ACK','REJECTED','CANCELLED','ABORTED') \
+      AND NOT (state IN ('SENT','KVT1','KVT2') AND COALESCE(server_fiscal_no, '') <> '') AND NOT ",
     ruled_out_sql!(""),
     " AND EXISTS (SELECT 1 FROM node_state n \
                   WHERE n.fiscal_number = fiscal_documents.fiscal_number \

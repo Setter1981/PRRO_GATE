@@ -120,7 +120,8 @@ async fn from_every_mode_once_with_one_row_naming_what_stays_undelivered() {
         let written = rows_of_kind(pool, "REGISTER_DEREGISTERED").await;
         assert_eq!(written.len(), 1);
         let (severity, actor, payload) = &written[0];
-        assert_eq!((severity.as_str(), actor.as_deref()), ("CRITICAL", Some("test")));
+        assert_eq!(severity, "CRITICAL");
+        assert_eq!(actor.as_deref(), Some("test"));
         assert_eq!(payload["mode_before"], mode.as_str());
         assert_eq!(payload["readings"], Value::Array(readings()));
         assert_eq!(payload["undelivered_count"], 2);
@@ -158,7 +159,8 @@ async fn never_without_a_reading_and_nothing_for_a_register_without_a_state() {
     })
     .await
     .expect_err("no reading");
-    assert!(format!("{err:#}").contains("no reading was given"), "{err:#}");
+    let err = format!("{err:#}");
+    assert!(err.contains("no reading was given"), "{err}");
     assert_eq!(node_mode(g.app.db()).await, "ONLINE");
 
     let gate = g.app.acquire_fn_gate("4999999999").await;
@@ -273,7 +275,8 @@ async fn every_document_request_is_refused_for_good() {
             "{command}: the refusal stays with the key"
         );
     }
-    assert_eq!(shift_and_documents(pool).await, before, "nothing was minted");
+    let after = shift_and_documents(pool).await;
+    assert_eq!(after, before, "nothing was minted");
     assert_eq!((g.tax.sends(), g.tax.last_chks()), (sent, asked));
 
     let status = prro::runtime::ingress::server::build_status(pool, FN, None)

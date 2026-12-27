@@ -39,7 +39,8 @@ pub const REFUSED_EVENT: &str = "REGISTER_DEREGISTERED_REFUSED";
 pub const REINSTALLED_EVENT: &str = "BOOT_LEDGER_WITHOUT_NODE_STATE_DEREGISTERED";
 
 /// What an operator action that would send or change something is told on such a register.
-pub const REFUSAL: &str = "the tax service no longer holds this register (DEREGISTERED) — the mode \
+pub const REFUSAL: &str =
+    "the tax service no longer holds this register (DEREGISTERED) — the mode \
      is final: nothing can be sent or changed on it; register a new cash register and work under \
      its number";
 

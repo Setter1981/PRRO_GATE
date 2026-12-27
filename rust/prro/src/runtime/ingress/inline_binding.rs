@@ -286,9 +286,7 @@ impl InlineWritePath {
     ) -> Result<FiscalOutcome, FiscalError> {
         let fn_id = row.fiscal_number.as_str();
         // A register the tax service no longer holds may have neither a key nor a channel.
-        if let Some(refused) =
-            inline::refuse_on_a_deregistered_register(self.app.db(), row).await
-        {
+        if let Some(refused) = inline::refuse_on_a_deregistered_register(self.app.db(), row).await {
             return refused;
         }
         // Resolve the per-FN binding (DPS channel + signing context) from the
