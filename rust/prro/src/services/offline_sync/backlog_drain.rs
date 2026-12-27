@@ -167,7 +167,10 @@
 //! ([`look_before_the_first_send`]). The same after a person ruled a held document "not accepted —
 //! deliver the rest" (`OperatorResolution::NotAcceptedOfflineDeliverRest`): the first undelivered
 //! document chains from one the tax service never took, so the drain asks, and when the tip is what
-//! stands before the ruled-out document the tail is put onto it.
+//! stands before the ruled-out document the tail is put onto it. And after the register sold offline
+//! over an ONLINE document whose answer was lost and the tax service had taken it (bd
+//! `PRRO_GATE-hdgz`): the tail chains from what stood before that document and is put onto it. A
+//! drain handed no keys sends nothing then (`OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED`, `NO_KEYS`).
 //! It re-chains only onto a tip it can explain: every other
 //! answer leaves the drain as it was; a `-12` in the middle of a run stays what it is. If the tail
 //! must be re-chained and may not be (a cashier's key is not loaded, …), nothing is sent: one
@@ -1062,8 +1065,9 @@ enum Look {
 /// answer of the register is outstanding (`offline_code_replenish::outstanding_ambiguity`), i.e. the
 /// tax service's tip may be OUR request, or the document chains from one that a person ruled out
 /// with the rest kept (`fiscal_documents::last_taken_before`), i.e. the tax service's tip should be
-/// what stands BEFORE it; every other tip leaves the drain as it is, so an ordinary drain asks
-/// nothing more than before.
+/// what stands BEFORE it, or the register sold offline over an online document the tax service took,
+/// i.e. its tip should be that document; every other tip leaves the drain as it is, so an ordinary
+/// drain asks nothing more than before.
 ///
 /// The question and a re-chain run under the register's write lease (taken here, under the App
 /// reconcile mutex the drain holds — the one lock order, `App::interrupt_drain`); the question is
@@ -1079,6 +1083,12 @@ enum Look {
 ///   one before the first document (its answer is late) → NOTHING is sent in this tick: whether the
 ///   tail must be re-chained is not known, and once the first document's bytes have left it never can
 ///   be. One Warning `OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ`; the next drain asks again;
+/// - the first document chains from what an ONLINE document of ours chains from, one the tax service
+///   took while the register sold offline over it (bd `PRRO_GATE-hdgz`,
+///   `fiscal_documents::taken_online_under_the_tail`): that document → the tail is re-chained onto it
+///   (`RechainCause::HeldOnlineAccepted`), and the drain goes on; an older check of ours — what the
+///   first document chains from included — is an answer that is BEHIND: nothing is sent, the
+///   answer-behind rows about that document (no count, no escalation);
 /// - "no document of the register" when nothing stands before the first one → as it is;
 /// - anything else — a tip we cannot explain → as it is, the kind of a check of ours in its own row
 ///   (`tax_answer_rows`).
@@ -1092,6 +1102,7 @@ async fn look_before_the_first_send(
 ) -> Result<Look, BootError> {
     use crate::services::offline_sync::offline_code_replenish::outstanding_ambiguity;
     use crate::services::offline_sync::rechain::{rechain_tail, RechainCause, RechainError};
+    use crate::services::reconciliation::boot_phase::AnswerBehindRows;
     use crate::services::reconciliation::tax_answer::{self, Content, Raw, Reading};
     use crate::services::reconciliation::tax_answer_rows::read_about_document;
 
@@ -1111,7 +1122,9 @@ async fn look_before_the_first_send(
     .await
     .map_err(BootError::Database)?;
     let ruled_out = &before_the_first.passed;
+    let taken_online = taken_online_under(pool, fiscal_number, first).await?;
     if ruled_out.is_empty()
+        && taken_online.is_none()
         && outstanding_ambiguity(pool, fiscal_number)
             .await
             .map_err(BootError::Database)?
@@ -1124,14 +1137,14 @@ async fn look_before_the_first_send(
     let ambiguity = outstanding_ambiguity(pool, fiscal_number)
         .await
         .map_err(BootError::Database)?;
-    if ruled_out.is_empty() && ambiguity.is_none() {
+    if ruled_out.is_empty() && taken_online.is_none() && ambiguity.is_none() {
         return Ok(Look::SendAsIs);
     }
     let asked = tax_answer::ask_whole(deps.dps, deps.fn_sign).await;
-    let reading = read_about_document(pool, fiscal_number, first.document_id, &asked, "drain_look")
+    let told = read_about_document(pool, fiscal_number, first.document_id, &asked, "drain_look")
         .await
-        .map_err(BootError::Database)?
-        .reading;
+        .map_err(BootError::Database)?;
+    let reading = told.reading;
     let last_chk_id = asked.check_id();
     let read = match (&asked.raw, &asked.reply, reading) {
         (
@@ -1197,13 +1210,50 @@ async fn look_before_the_first_send(
             return Ok(Look::NothingMayBeSent);
         }
     };
+    // An online document was taken under the tail, and the tax service names what it took BEFORE
+    // that one: its answer is behind. Sent as it is, the first document would be refused and could
+    // never be re-chained.
+    if let Some(taken) = taken_online.as_ref().filter(|taken| {
+        taken.own_hash != tip && (Some(tip) == first.previous_hash || reading.is_behind())
+    }) {
+        kvt2_confirm::commit_answer_behind_envelope(
+            pool,
+            AnswerBehindRows {
+                fiscal_number: fiscal_number.to_string(),
+                document_id: taken.document_id,
+                held_in: taken.state,
+                attempt_no: None,
+                actual_id: last_chk_id.to_string(),
+                doc_lnd: taken.lnd,
+                returned_lnd: told.returned_lnd,
+                answer: reading.name(),
+                asked_by: "drain_look",
+            },
+            None,
+            true,
+        )
+        .await?;
+        tracing::info!(
+            fiscal_number,
+            accepted_lnd = taken.lnd,
+            "drain: the tax service's answer is behind the online document it took; the offline \
+             documents issued while that one waited go after it; nothing was sent"
+        );
+        return Ok(Look::NothingMayBeSent);
+    }
     // The bytes to be sent chain from the check itself — a ruled-out document's included: the tax
     // service holds it after all, and what chains from it is taken.
     if Some(tip) == first.previous_hash || reading == Reading::This {
         return Ok(Look::SendAsIs);
     }
-    let cause = match &ambiguity {
-        Some(ambiguity) if tip == ambiguity.request_sha256 => {
+    let cause = match (&ambiguity, &taken_online) {
+        (_, Some(taken)) if tip == taken.own_hash => RechainCause::HeldOnlineAccepted {
+            document_id: taken.document_id,
+            lnd: taken.lnd,
+            own_hash: taken.own_hash,
+            last_chk_id,
+        },
+        (Some(ambiguity), _) if tip == ambiguity.request_sha256 => {
             RechainCause::CodesRequestConfirmedLate {
                 ambiguity,
                 last_chk_id,
@@ -1248,31 +1298,75 @@ async fn look_before_the_first_send(
             source,
         }),
         Err(error) => {
-            let payload = serde_json::json!({
-                "fiscal_number": fiscal_number,
-                "cause": cause.as_str(),
-                "code": error.code(),
-                "reason": error.to_string(),
-                "dps_last_chk_id": last_chk_id,
-            });
-            tracing::info!(
-                fiscal_number,
-                %error,
-                "drain: the undelivered offline documents must be re-chained and could not be; \
-                 nothing was sent"
-            );
-            append_skip_row_as(
+            append_rechain_refused_row(
                 pool,
                 fiscal_number,
-                "OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED",
-                Severity::Warning,
-                &payload,
+                cause.as_str(),
+                error.code(),
+                &error.to_string(),
+                Some(last_chk_id),
                 skip_rows,
             )
             .await?;
             Ok(Look::NothingMayBeSent)
         }
     }
+}
+
+/// `RechainCause::HeldOnlineAccepted::as_str`, for the rows written without a re-chain tried.
+const HELD_ONLINE_ACCEPTED: &str = "held_online_accepted";
+
+/// The undelivered offline documents must be re-chained (`cause`) and are not: nothing is sent, one
+/// Warning `OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED` with the named reason.
+async fn append_rechain_refused_row(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    cause: &str,
+    code: &str,
+    reason: &str,
+    last_chk_id: Option<&str>,
+    skip_rows: SkipRows,
+) -> Result<(), BootError> {
+    tracing::info!(
+        fiscal_number,
+        cause,
+        code,
+        reason,
+        "drain: the undelivered offline documents must be re-chained and could not be; nothing was \
+         sent"
+    );
+    let payload = serde_json::json!({
+        "fiscal_number": fiscal_number,
+        "cause": cause,
+        "code": code,
+        "reason": reason,
+        "dps_last_chk_id": last_chk_id,
+    });
+    append_skip_row_as(
+        pool,
+        fiscal_number,
+        "OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED",
+        Severity::Warning,
+        &payload,
+        skip_rows,
+    )
+    .await
+}
+
+/// `fiscal_documents::taken_online_under_the_tail` for the first undelivered document.
+async fn taken_online_under(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    first: &fiscal_documents::DocumentRow,
+) -> Result<Option<fiscal_documents::TakenUnderTheTail>, BootError> {
+    fiscal_documents::taken_online_under_the_tail(
+        pool,
+        fiscal_number,
+        first.lnd,
+        first.previous_hash.as_ref().map(|h| &h[..]),
+    )
+    .await
+    .map_err(BootError::Database)
 }
 
 /// The one drain body behind [`drain`] and [`drain_on_schedule`];
@@ -1584,7 +1678,35 @@ async fn drain_recording<'a>(
 
     // ─── Step 3c: the drain looks before it sends (design "the chain heals at delivery", B) ──
     let backlog = match signers {
-        None => backlog,
+        None => {
+            // No keys, no look — except where sending as is cannot be right: an online document was
+            // taken under the tail, which must be put onto it first (bd `PRRO_GATE-hdgz`).
+            if let Some(first) = backlog
+                .first()
+                .filter(|doc| doc.state == DocState::OfflineLocalAck)
+            {
+                if taken_online_under(pool, fiscal_number, first)
+                    .await?
+                    .is_some()
+                {
+                    append_rechain_refused_row(
+                        pool,
+                        fiscal_number,
+                        HELD_ONLINE_ACCEPTED,
+                        "NO_KEYS",
+                        "this drain was given no keys to sign the offline documents again; the \
+                         service's own drain re-chains them",
+                        None,
+                        skip_rows,
+                    )
+                    .await?;
+                    return Ok(DrainSummary::of_nothing_may_be_sent(
+                        fiscal_number.to_string(),
+                    ));
+                }
+            }
+            backlog
+        }
         Some(signers) => {
             match look_before_the_first_send(
                 pool,

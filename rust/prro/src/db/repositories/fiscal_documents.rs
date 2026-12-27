@@ -2289,6 +2289,63 @@ where
     Ok(pass_back_over_superseded(previous_hash, &superseded))
 }
 
+/// An ONLINE document of ours the tax service took while the register went on selling offline over
+/// it ([`taken_online_under_the_tail`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakenUnderTheTail {
+    pub document_id: DocumentId,
+    pub lnd: i64,
+    pub state: DocState,
+    pub own_hash: [u8; 32],
+}
+
+/// The ONLINE document the register sold offline over, the tax service having taken it (bd
+/// `PRRO_GATE-hdgz`): issued, not ruled out, below the document of `tail_lnd` and chained from the
+/// SAME hash as it (`tail_previous_hash`). Two living documents chain from one hash only there: a
+/// document whose answer was lost, and the first of the offline ones issued while it waited. Read
+/// from the ledger, never stored; `None` once the drain has re-chained them, and for every other
+/// tail. Not where the tax service's own word put the chain back onto that hash after the online
+/// document (a later `chain_seed_transitions` witness naming it: `MAC_RESEED` / `ADOPTED`).
+pub async fn taken_online_under_the_tail<'e, E>(
+    executor: E,
+    fiscal_number: &str,
+    tail_lnd: i64,
+    tail_previous_hash: Option<&[u8]>,
+) -> sqlx::Result<Option<TakenUnderTheTail>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let row: Option<(DbDocumentId, i64, DbDocState, Vec<u8>)> = sqlx::query_as(concat!(
+        "SELECT document_id, lnd, state, unsigned_xml_sha256 FROM fiscal_documents \
+         WHERE fiscal_number = ? AND lnd < ? AND previous_hash IS ? \
+           AND offline_fiscal_no IS NULL AND chain_superseded_at IS NULL \
+           AND unsigned_xml_sha256 IS NOT NULL \
+           AND NOT EXISTS (SELECT 1 FROM chain_seed_transitions w \
+                            WHERE w.fiscal_number = fiscal_documents.fiscal_number \
+                              AND w.new_seed = fiscal_documents.previous_hash \
+                              AND w.lnd_at_write > fiscal_documents.lnd) \
+           AND ",
+        issued_sql!(""),
+        " ORDER BY lnd DESC LIMIT 1"
+    ))
+    .bind(fiscal_number)
+    .bind(tail_lnd)
+    .bind(tail_previous_hash)
+    .fetch_optional(executor)
+    .await?;
+    row.map(|(document_id, lnd, state, own_hash)| {
+        Ok(TakenUnderTheTail {
+            document_id: document_id.0,
+            lnd,
+            state: state.0,
+            own_hash: own_hash.as_slice().try_into().map_err(|_| {
+                sqlx::Error::Decode("fiscal_documents.unsigned_xml_sha256 != 32 bytes".into())
+            })?,
+        })
+    })
+    .transpose()
+}
+
 /// [`last_taken_before`] over rows already read.
 ///
 /// Bounded: a chain passes each superseded document once, so more steps than there are of them is a

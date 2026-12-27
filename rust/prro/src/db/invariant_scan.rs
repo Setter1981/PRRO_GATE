@@ -372,6 +372,57 @@ async fn kept_by_a_ruling(pool: &SqlitePool) -> sqlx::Result<std::collections::H
     Ok(kept)
 }
 
+/// `(previous_hash, own hash)` of an accepted online document.
+type AcceptedLink = (Option<Vec<u8>>, Vec<u8>);
+
+/// The documents (lower hex) an ONLINE document's acceptance left to be delivered — the register
+/// sold offline over it while its answer was lost (bd `PRRO_GATE-hdgz`): named in the `kept_tail` of
+/// its `OPERATOR_COMPLETION` row, each with the accepted document's own link. Only while that
+/// document is issued and not ruled out.
+async fn kept_by_an_acceptance(
+    pool: &SqlitePool,
+) -> sqlx::Result<std::collections::HashMap<String, AcceptedLink>> {
+    type Accepted = (
+        String,
+        Option<Vec<u8>>,
+        Vec<u8>,
+        String,
+        Option<i64>,
+        Option<String>,
+    );
+    let rows: Vec<Accepted> = sqlx::query_as(
+        "SELECT a.event_payload_json, fd.previous_hash, fd.unsigned_xml_sha256, fd.state, \
+                fd.offline_fiscal_no, fd.server_fiscal_no \
+         FROM audit_log a \
+         JOIN delivery_reservation r ON lower(hex(r.reservation_id)) = a.entity_id \
+         JOIN fiscal_documents fd ON fd.document_id = r.document_id \
+         WHERE a.event_type = 'OPERATOR_COMPLETION' AND a.entity_type = 'delivery_reservation' \
+           AND json_extract(a.event_payload_json, '$.resolution') = 'Accepted' \
+           AND json_extract(a.event_payload_json, '$.kept_tail') IS NOT NULL \
+           AND fd.offline_fiscal_no IS NULL AND fd.chain_superseded_at IS NULL \
+           AND fd.unsigned_xml_sha256 IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut kept = std::collections::HashMap::new();
+    for (payload, previous_hash, own_hash, state, offline_no, server_no) in rows {
+        if !crate::db::repositories::fiscal_documents::is_issued(
+            &state,
+            offline_no,
+            server_no.as_deref(),
+        ) {
+            continue;
+        }
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap_or_default();
+        for d in payload["kept_tail"].as_array().into_iter().flatten() {
+            if let Some(doc) = d["doc"].as_str() {
+                kept.insert(doc.to_string(), (previous_hash.clone(), own_hash.clone()));
+            }
+        }
+    }
+    Ok(kept)
+}
+
 /// Run every check; return ALL violations found (empty = clean).
 pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
     let mut out = Vec::new();
@@ -580,6 +631,7 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
             .fetch_all(pool)
             .await?;
     let kept = kept_by_a_ruling(pool).await?;
+    let kept_by_acceptance = kept_by_an_acceptance(pool).await?;
     for (fiscal_number, node_seed) in fns {
         let superseded = superseded_documents(pool, &fiscal_number).await?;
         let docs: Vec<ChainRow> = sqlx::query_as(
@@ -710,10 +762,22 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
                 && state == "OFFLINE_LOCAL_ACK"
                 && previous_hash != expected
                 && pass_back_over_superseded(previous_hash.clone(), &superseded).hash == expected;
+            // The first of the offline documents sold over an ONLINE one that is accepted now chains
+            // from what stood before THAT one until the drain re-chains the tail onto it.  No break
+            // when ALL hold: the acceptance's row names the document, its bytes never left
+            // (`OFFLINE_LOCAL_ACK`), it chains from the accepted document's own `previous_hash`, and
+            // the accepted document is the live tip right before it (`expected`).
+            let sold_over_and_not_rechained_yet = state == "OFFLINE_LOCAL_ACK"
+                && kept_by_acceptance
+                    .get(&document_id_hex)
+                    .is_some_and(|(root, accepted)| {
+                        *root == previous_hash && expected.as_ref() == Some(accepted)
+                    });
             if previous_hash != expected
                 && !aborted_before_the_rewind
                 && !aborted_before_a_rechain
                 && !kept_and_not_rechained_yet
+                && !sold_over_and_not_rechained_yet
             {
                 out.push(Violation::ChainBreak {
                     fiscal_number: fiscal_number.clone(),

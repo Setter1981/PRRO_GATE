@@ -402,8 +402,17 @@ pub async fn complete_operator_resolution_as(
         kept_tail_fields(tx, doc_id, doc_type, shift_id, &result.kept_tail)
             .await
             .map_err(|e| OperatorCompletionError::Db(e.to_string()))?
-    } else {
+    } else if result.kept_tail.is_empty() {
         String::new()
+    } else {
+        // An online document accepted with offline ones sold over it (bd `PRRO_GATE-hdgz`): they
+        // chain from what stood before it until the drain re-chains them.
+        let kept: Vec<serde_json::Value> = result
+            .kept_tail
+            .iter()
+            .map(|(id, lnd)| serde_json::json!({ "doc": hex_lower(id.as_bytes()), "lnd": lnd }))
+            .collect();
+        format!(",\"kept_tail\":{}", serde_json::Value::Array(kept))
     };
     let payload = format!(
         "{{\"resolution\":\"{}\",\"applied\":{},\"seed_advanced\":{},\"mode_target\":\"{:?}\",\

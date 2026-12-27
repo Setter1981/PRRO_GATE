@@ -99,6 +99,19 @@ pub enum RechainCause<'a> {
         /// The id of the tax service's latest check that proved it.
         last_chk_id: &'a str,
     },
+    /// The register sold offline over an ONLINE document whose answer was lost, and the tax service
+    /// took it (bd `PRRO_GATE-hdgz`, `fiscal_documents::taken_online_under_the_tail`): the tail
+    /// chains from what stood before that document, and its latest check IS that document. The
+    /// document is named in the audit row; nothing else is recorded (it is an element of the
+    /// ledger's chain).
+    HeldOnlineAccepted {
+        document_id: DocumentId,
+        lnd: i64,
+        /// Its own hash.
+        own_hash: [u8; 32],
+        /// The id of the tax service's latest check that proved it.
+        last_chk_id: &'a str,
+    },
 }
 
 impl RechainCause<'_> {
@@ -107,6 +120,7 @@ impl RechainCause<'_> {
         match self {
             RechainCause::CodesRequestConfirmedLate { .. } => "codes_request_confirmed_late",
             RechainCause::RulingNotAccepted { .. } => "ruling_not_accepted",
+            RechainCause::HeldOnlineAccepted { .. } => "held_online_accepted",
         }
     }
 
@@ -115,6 +129,7 @@ impl RechainCause<'_> {
         match self {
             RechainCause::CodesRequestConfirmedLate { ambiguity, .. } => ambiguity.request_sha256,
             RechainCause::RulingNotAccepted { last_taken, .. } => *last_taken,
+            RechainCause::HeldOnlineAccepted { own_hash, .. } => *own_hash,
         }
     }
 }
@@ -433,7 +448,7 @@ pub async fn rechain_tail(
             }))
             .collect::<Vec<_>>(),
     });
-    // What the cause records: the settled code request, or the ruled-out documents by name.
+    // What the cause records: the settled code request, or the documents before the tail by name.
     let cleared_row = match cause {
         RechainCause::CodesRequestConfirmedLate {
             ambiguity,
@@ -461,6 +476,19 @@ pub async fn rechain_tail(
                     })
                 })
                 .collect();
+            None
+        }
+        RechainCause::HeldOnlineAccepted {
+            document_id,
+            lnd,
+            last_chk_id,
+            ..
+        } => {
+            audit_row["dps_last_chk_id"] = serde_json::json!(last_chk_id);
+            audit_row["accepted_document"] = serde_json::json!({
+                "document_id": hex_encode_lower(document_id.as_bytes()),
+                "lnd": lnd,
+            });
             None
         }
     };

@@ -13,12 +13,14 @@ mod admin_ui_common;
 mod common;
 mod drain_stop_common;
 
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use drain_stop_common::*;
+use futures::FutureExt;
 use prro::operator_actions::{self, ActionReport, ActionRequest, Entry};
 use prro::runtime::ingress::inline_binding::InlineWritePath;
 use prro::runtime::supervisor::{
@@ -516,4 +518,536 @@ async fn s1_a_restart_restores_the_stop_and_the_next_pass_sells_again() {
         chain_of(pool, "off-2").await.1,
         chain_of(pool, "off-1").await.0
     );
+}
+
+// ─── S2, S3: the link is back ────────────────────────────────────────────────
+
+const COMPLETED: &str = "OPERATOR_COMPLETION";
+const RECHAINED: &str = "OFFLINE_TAIL_RECHAINED";
+const REFUSED: &str = "OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED";
+const BEHIND: &str = "SENT_PROBE_LAST_CHK_BEHIND";
+
+/// The disputed document of `command` rests, the register sells offline: the BEGIN and two sales.
+async fn sold_over(command: &str, payload: &str, fate: Fate) -> Gateway {
+    let g = shift_with_codes(12).await;
+    lose(&g, command, payload, fate).await;
+    moved_offline(&g).await;
+    sales_offline(&g, 1, 2).await;
+    g
+}
+
+async fn seed(pool: &SqlitePool) -> Option<Vec<u8>> {
+    sqlx::query_scalar(
+        "SELECT last_known_unsigned_xml_sha256 FROM node_state WHERE fiscal_number = ?",
+    )
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The offline documents not delivered yet, `(id, lnd)` in order.
+async fn undelivered(pool: &SqlitePool) -> Vec<(String, i64)> {
+    sqlx::query_as(
+        "SELECT lower(hex(document_id)), lnd FROM fiscal_documents \
+         WHERE fiscal_number = ? AND state = 'OFFLINE_LOCAL_ACK' ORDER BY lnd",
+    )
+    .bind(FN)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// The disputed document is accepted, the offline ones are not delivered yet: the seed stays at the
+/// last of them, the acceptance's own row names every one, the oracle is clean.
+async fn accepted_under_the_tail(g: &Gateway) {
+    let pool = g.app.db();
+    assert!(server_number(pool, "disputed").await.is_some(), "accepted");
+    assert_eq!(node_mode(pool).await, "GOING_ONLINE");
+    let tail = undelivered(pool).await;
+    let last: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT unsigned_xml_sha256 FROM fiscal_documents WHERE fiscal_number = ? \
+         ORDER BY lnd DESC LIMIT 1",
+    )
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(seed(pool).await, last, "the seed is left at the tail");
+    let rows = audit_rows(pool, COMPLETED).await;
+    let kept: Vec<(String, i64)> = rows.last().expect("the acceptance's row").1["kept_tail"]
+        .as_array()
+        .expect("the tail is named")
+        .iter()
+        .map(|d| {
+            (
+                d["doc"].as_str().unwrap().to_string(),
+                d["lnd"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(kept, tail);
+    assert!(!kept.is_empty());
+    clean(pool).await;
+}
+
+/// The supervisor's drain, its back-off passed.
+async fn supervisor_drain(g: &Gateway) {
+    g.app
+        .advance_drain_backoff_for_testing(FN, Duration::from_secs(3600))
+        .await;
+    drain_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
+}
+
+async fn supervisor_probe(g: &Gateway) {
+    g.app
+        .advance_drain_backoff_for_testing(FN, Duration::from_secs(3600))
+        .await;
+    probe_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
+}
+
+/// The minutes go by until the register is `ONLINE` again: the session closed, everything of `idems`
+/// delivered.
+async fn the_drain_finishes(g: &Gateway, idems: &[&str]) {
+    let pool = g.app.db();
+    for _ in 0..3 {
+        supervisor_probe(g).await;
+        supervisor_drain(g).await;
+        clean(pool).await;
+        if node_mode(pool).await == "ONLINE" {
+            break;
+        }
+    }
+    assert_eq!(node_mode(pool).await, "ONLINE", "the drain finished");
+    assert_eq!(session_states(pool).await.last().unwrap(), "CLOSED");
+    for idem in idems {
+        assert_eq!(doc_state(pool, idem).await, "ACK", "{idem}");
+    }
+    g.tax.assert_nothing_registered_twice();
+}
+
+/// The offline documents went after the disputed one, chained onto it anew: one re-chain, its cause
+/// and the document named; the tax service took everything once, in order.
+async fn delivered_after_it(g: &Gateway, idems: &[&str]) {
+    let pool = g.app.db();
+    let (own, _) = chain_of(pool, "disputed").await;
+    let (begin, root) = chain_of_begin(pool).await;
+    assert_eq!(root, own, "the BEGIN chains from the disputed document");
+    assert_eq!(chain_of(pool, idems[0]).await.1, begin);
+    let rows = audit_rows(pool, RECHAINED).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1["cause"], "held_online_accepted");
+    assert_eq!(
+        rows[0].1["accepted_document"]["document_id"].as_str(),
+        Some(doc_hex(pool, "disputed").await.as_str())
+    );
+    let accepted = g.tax.accepted();
+    assert_eq!(accepted.len(), idems.len() + 5, "{accepted:?}");
+    assert_eq!(
+        Some(&accepted[2]),
+        server_number(pool, "disputed").await.as_ref()
+    );
+    for (i, idem) in idems.iter().enumerate() {
+        assert_eq!(accepted[4 + i], offline_number(pool, idem).await, "{idem}");
+    }
+    assert_eq!(documents_of(pool, "disputed").await, 1);
+}
+
+/// The register works online after it all: the next sale chains from the session's END.
+async fn sells_online_again(g: &Gateway) {
+    issue_online(g, CASHIER_A, "SELL", "online-again", CASH_SALE).await;
+    clean(g.app.db()).await;
+}
+
+/// Scenarios 2 and 3, every type: the link is back. The disputed document first — its number from
+/// the latest check, or the same bytes sent again when it was not taken; then the offline ones,
+/// chained onto it anew.
+#[tokio::test]
+async fn s3_the_link_is_back_the_disputed_document_first_then_the_offline_ones_after_it() {
+    for (command, payload) in DISPUTED {
+        for fate in [Fate::Taken, Fate::NotTaken] {
+            let g = sold_over(command, payload, fate).await;
+            let pool = g.app.db();
+            let printed = chain_of(pool, "off-1").await.0;
+            let sends = g.tax.sends();
+            link_is_back(&g).await;
+            held_pass(&g).await;
+            let resent = usize::from(fate == Fate::NotTaken);
+            assert_eq!(g.tax.sends(), sends + resent, "{command} {fate:?}");
+            accepted_under_the_tail(&g).await;
+
+            the_drain_finishes(&g, &["disputed", "off-1", "off-2"]).await;
+            delivered_after_it(&g, &["off-1", "off-2"]).await;
+            assert_ne!(chain_of(pool, "off-1").await.0, printed, "signed anew");
+            assert!(audit_rows(pool, NEEDS_A_PERSON).await.is_empty());
+            let again = drive(&g, CASHIER_A, command, "disputed", payload).await;
+            assert_eq!(again.status, 200, "{command}: {again:?}");
+            sells_online_again(&g).await;
+        }
+    }
+}
+
+/// The link was gone but nothing was sold meanwhile: the acceptance is today's — the seed moves
+/// onto the document, no tail is named, the empty session closes without an END.
+#[tokio::test]
+async fn s2_nothing_sold_meanwhile_the_acceptance_is_as_before() {
+    for fate in [Fate::Taken, Fate::NotTaken] {
+        let g = shift_with_codes(10).await;
+        lose(&g, "SELL", CASH_SALE, fate).await;
+        moved_offline(&g).await;
+        link_is_back(&g).await;
+        held_pass(&g).await;
+        let pool = g.app.db();
+        assert_eq!(seed(pool).await, chain_of(pool, "disputed").await.0);
+        let rows = audit_rows(pool, COMPLETED).await;
+        assert!(rows.last().unwrap().1["kept_tail"].is_null(), "{rows:?}");
+        the_drain_finishes(&g, &["disputed"]).await;
+        assert!(audit_rows(pool, RECHAINED).await.is_empty());
+        assert_eq!(g.tax.accepted().len(), 3, "no BEGIN, no END");
+        sells_online_again(&g).await;
+    }
+}
+
+/// Where the service goes down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Killed {
+    WhileItWaits,
+    InsideTheResend,
+    BeforeTheRechain,
+}
+
+/// Scenario 4: a kill in every resting state, then the link is back. A start sends nothing and blocks
+/// nothing; the end is the same as without the kill.
+#[tokio::test]
+async fn s3_a_kill_in_every_resting_state_ends_the_same() {
+    for fate in [Fate::Taken, Fate::NotTaken] {
+        for killed in [
+            Killed::WhileItWaits,
+            Killed::InsideTheResend,
+            Killed::BeforeTheRechain,
+        ] {
+            if killed == Killed::InsideTheResend && fate == Fate::Taken {
+                continue; // it is not sent again
+            }
+            let mut g = sold_over("SELL", CASH_SALE, fate).await;
+            if killed == Killed::WhileItWaits {
+                g = g.restart().await;
+                assert_eq!(node_mode(g.app.db()).await, "STOP_MODE");
+                clean(g.app.db()).await;
+            }
+            link_is_back(&g).await;
+            if killed == Killed::InsideTheResend {
+                g.tax.die_in_send(0, true);
+                let died = AssertUnwindSafe(held_pass(&g)).catch_unwind().await;
+                assert!(died.is_err(), "the service went down inside the resend");
+                g = g.restart().await;
+                clean(g.app.db()).await;
+            }
+            held_pass(&g).await;
+            accepted_under_the_tail(&g).await;
+            if killed == Killed::BeforeTheRechain {
+                let sends = g.tax.sends();
+                g = g.restart().await;
+                assert_eq!(g.tax.sends(), sends, "a start sends nothing");
+                assert_ne!(node_mode(g.app.db()).await, "BLOCKED");
+                clean(g.app.db()).await;
+            }
+            the_drain_finishes(&g, &["disputed", "off-1", "off-2"]).await;
+            delivered_after_it(&g, &["off-1", "off-2"]).await;
+            sells_online_again(&g).await;
+        }
+    }
+}
+
+/// Scenario 5: the link flaps during the settle. It answers once and is gone again — before the
+/// resend is through, and once more after the acceptance: each time the register goes back to
+/// selling offline in the same session, and what it sold meanwhile goes with the rest.
+#[tokio::test]
+async fn s3_the_link_flaps_during_the_settle() {
+    let g = sold_over("SELL", CASH_SALE, Fate::NotTaken).await;
+    let pool = g.app.db();
+    // It answers, the resend is lost, and it is gone.
+    link_is_back(&g).await;
+    g.tax.drop_send_in(0);
+    held_pass(&g).await;
+    assert_eq!(node_mode(pool).await, "STOP_MODE", "it answered: the stop");
+    clean(pool).await;
+    g.tax.last_chk_down(true);
+    moved_offline(&g).await;
+    sales_offline(&g, 3, 1).await;
+
+    // It answers, the disputed document is accepted, and it is gone before the drain asks.
+    link_is_back(&g).await;
+    held_pass(&g).await;
+    accepted_under_the_tail(&g).await;
+    g.tax.last_chk_down(true);
+    let sends = g.tax.sends();
+    supervisor_drain(&g).await;
+    assert_eq!(g.tax.sends(), sends, "nothing sent on an unknown tip");
+    assert_eq!(node_mode(pool).await, "OFFLINE");
+    assert_eq!(session_states(pool).await, vec!["OPEN"]);
+    sales_offline(&g, 4, 1).await;
+
+    g.tax.last_chk_down(false);
+    let idems = ["off-1", "off-2", "off-3", "off-4"];
+    the_drain_finishes(&g, &idems).await;
+    delivered_after_it(&g, &idems).await;
+    assert_eq!(audit_rows(pool, ENTERED).await.len(), 1, "one session");
+}
+
+/// The tax service's answer is behind the document it took (it names what stood before): nothing is
+/// sent, the document is named as waiting for a late answer, nothing is counted; the register sells
+/// offline until the answer is there.
+#[tokio::test]
+async fn s3_an_answer_behind_the_accepted_document_sends_nothing() {
+    let g = sold_over("SELL", CASH_SALE, Fate::Taken).await;
+    let pool = g.app.db();
+    link_is_back(&g).await;
+    held_pass(&g).await;
+    accepted_under_the_tail(&g).await;
+    let sends = g.tax.sends();
+    g.tax.lag_in(0);
+    supervisor_drain(&g).await;
+    assert_eq!(g.tax.sends(), sends, "nothing sent");
+    let rows = audit_rows(pool, BEHIND).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, doc_hex(pool, "disputed").await);
+    assert!(audit_rows(pool, RECHAINED).await.is_empty());
+    assert!(audit_rows(pool, HALTED).await.is_empty());
+    assert_eq!(node_mode(pool).await, "OFFLINE");
+    let holds: i64 = sqlx::query_scalar(
+        "SELECT SUM(consecutive_holds) FROM fiscal_documents WHERE fiscal_number = ?",
+    )
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(holds, 0, "not counted");
+    sales_offline(&g, 3, 1).await;
+
+    let idems = ["off-1", "off-2", "off-3"];
+    the_drain_finishes(&g, &idems).await;
+    delivered_after_it(&g, &idems).await;
+}
+
+/// A drain that was given no keys (an explicit one) cannot chain the offline documents anew: it
+/// sends nothing and says so.
+#[tokio::test]
+async fn s3_a_drain_without_keys_sends_nothing() {
+    let g = sold_over("SELL", CASH_SALE, Fate::Taken).await;
+    let pool = g.app.db();
+    link_is_back(&g).await;
+    held_pass(&g).await;
+    let sends = g.tax.sends();
+    let summary = drain_tick(&g).await.expect("the explicit drain");
+    assert!(!summary.finalized());
+    assert_eq!(g.tax.sends(), sends, "nothing sent");
+    let rows = audit_rows(pool, REFUSED).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1["cause"], "held_online_accepted");
+    assert_eq!(rows[0].1["code"], "NO_KEYS");
+    clean(pool).await;
+    the_drain_finishes(&g, &["disputed", "off-1", "off-2"]).await;
+    delivered_after_it(&g, &["off-1", "off-2"]).await;
+}
+
+async fn press(g: &Gateway) -> ActionReport {
+    let action = ActionRequest::RetryDelivery {
+        fiscal_number: FN.into(),
+    }
+    .parse()
+    .unwrap();
+    let result = runner(g)
+        .run_in_service(action, Entry::ControlChannel)
+        .await;
+    operator_actions::report("retry-delivery", &result)
+}
+
+async fn rule(g: &Gateway, resolution: &str, number: Option<String>) -> ActionReport {
+    let action = ActionRequest::ResolveOperatorPending {
+        fiscal_number: FN.into(),
+        reservation_id: pending_reservation_hex(g.app.db()).await,
+        resolution: resolution.into(),
+        accepted_fiscal_number: number,
+        mac_seed: None,
+    }
+    .parse()
+    .unwrap();
+    let result = runner(g)
+        .run_in_service(action, Entry::ControlChannel)
+        .await;
+    operator_actions::report("resolve-operator-pending", &result)
+}
+
+/// The document not taken, sent again twice in vain: the resolver's attempts are spent, the
+/// offline documents stand over it.
+async fn attempts_spent() -> Gateway {
+    let g = sold_over("SELL", CASH_SALE, Fate::NotTaken).await;
+    for _ in 0..2 {
+        link_is_back(&g).await;
+        g.tax.drop_send_in(0);
+        held_pass(&g).await;
+        clean(g.app.db()).await;
+    }
+    link_is_back(&g).await;
+    let sends = g.tax.sends();
+    held_pass(&g).await;
+    assert_eq!(g.tax.sends(), sends, "no more by itself");
+    assert_eq!(node_mode(g.app.db()).await, "STOP_MODE");
+    assert_eq!(audit_rows(g.app.db(), NEEDS_A_PERSON).await.len(), 1);
+    clean(g.app.db()).await;
+    g
+}
+
+/// A resend exhausted with a tail: a person's. «Передати ще раз» sends the same bytes once more over
+/// the undelivered tail; or the ruling "not accepted" — then the offline documents are delivered
+/// as they were printed (they chain from what the tax service holds).
+#[tokio::test]
+async fn s2_the_attempts_spent_a_person_sends_again_or_rules_not_accepted() {
+    let g = attempts_spent().await;
+    let report = press(&g).await;
+    assert_eq!(report.exit_code, 0, "{report:?}");
+    accepted_under_the_tail(&g).await;
+    the_drain_finishes(&g, &["disputed", "off-1", "off-2"]).await;
+    delivered_after_it(&g, &["off-1", "off-2"]).await;
+
+    let g = attempts_spent().await;
+    let pool = g.app.db();
+    let printed = (chain_of(pool, "off-1").await, chain_of(pool, "off-2").await);
+    let before = seed(pool).await;
+    let report = rule(&g, "not-accepted", None).await;
+    assert_eq!(report.exit_code, 0, "{report:?}");
+    assert_eq!(doc_state(pool, "disputed").await, RMR);
+    assert_eq!(seed(pool).await, before, "the chain does not move");
+    clean(pool).await;
+    the_drain_finishes(&g, &["off-1", "off-2"]).await;
+    assert_eq!(
+        (chain_of(pool, "off-1").await, chain_of(pool, "off-2").await),
+        printed,
+        "delivered as printed"
+    );
+    assert!(audit_rows(pool, RECHAINED).await.is_empty());
+    assert_eq!(g.tax.accepted().len(), 6, "all but the disputed one");
+    sells_online_again(&g).await;
+}
+
+/// A person's `Accepted` over a tail is the resolver's own: the tail named, the seed left.
+#[tokio::test]
+async fn s2_an_accepted_ruling_over_a_tail_leaves_the_seed() {
+    let g = sold_over("RETURN", CASH_RETURN, Fate::Taken).await;
+    let number = g.tax.accepted().last().unwrap().clone();
+    link_is_back(&g).await;
+    let report = rule(&g, "accepted", Some(number)).await;
+    assert_eq!(report.exit_code, 0, "{report:?}");
+    accepted_under_the_tail(&g).await;
+    the_drain_finishes(&g, &["disputed", "off-1", "off-2"]).await;
+    delivered_after_it(&g, &["off-1", "off-2"]).await;
+}
+
+/// The bytes of an offline document standing over it have ever left (a state nothing drives a
+/// register into; put there by hand): the disputed document is not sent again, by the resolver or
+/// by a person — what the tax service holds is no longer known to be what stood before it.
+#[tokio::test]
+async fn s2_a_tail_that_has_left_refuses_the_resend() {
+    let g = sold_over("SELL", CASH_SALE, Fate::NotTaken).await;
+    let pool = g.app.db();
+    let off = doc_hex(pool, "off-1").await;
+    let of = format!("lower(hex(document_id)) = '{off}'");
+    for statement in [
+        format!(
+            "INSERT INTO delivery_reservation(reservation_id, document_id, fiscal_number, \
+                attempt_no, dps_protocol_id, protocol_contract_version, envelope_hash) \
+             SELECT randomblob(16), document_id, fiscal_number, 1, 'FSCO_ZZD', 1, randomblob(32) \
+             FROM fiscal_documents WHERE {of}"
+        ),
+        format!(
+            "UPDATE delivery_reservation SET state = 'CALL_STARTED', \
+                call_started_at = '2026-12-22T00:00:00Z', authorized_generation = 1 WHERE {of}"
+        ),
+        format!(
+            "UPDATE delivery_reservation SET state = 'OUTCOME_OBSERVED', \
+                submission_certainty = 'SUBMITTED_UNKNOWN', response_provenance = 'NO_RESPONSE', \
+                routing_class = 'TransientRetry', node_effect = 'NoNodeEffect', \
+                evidence_kind = 'NoResponse', evidence_text = 'Timeout', \
+                apply_state = 'PENDING_APPLY' WHERE {of}"
+        ),
+        format!("UPDATE delivery_reservation SET apply_state = 'APPLIED' WHERE {of}"),
+    ] {
+        sqlx::query(&statement).execute(pool).await.unwrap();
+    }
+    let sends = g.tax.sends();
+    link_is_back(&g).await;
+    held_pass(&g).await;
+    let report = press(&g).await;
+    assert_ne!(report.exit_code, 0, "{report:?}");
+    assert_eq!(g.tax.sends(), sends, "nothing sent");
+    assert_eq!(doc_state(pool, "disputed").await, "SENDING");
+    assert_eq!(node_mode(pool).await, "STOP_MODE");
+}
+
+/// The oracle's exemption is exact: the tail the acceptance named is clean until it is re-chained;
+/// the first document taken out of the row's list, or put on another hash, is a break again.
+#[tokio::test]
+async fn s2_the_oracle_exempts_only_the_tail_the_acceptance_named() {
+    use prro::db::invariant_scan::{scan, Violation};
+    async fn broken(pool: &SqlitePool) -> bool {
+        scan(pool)
+            .await
+            .unwrap()
+            .iter()
+            .any(|v| matches!(v, Violation::ChainBreak { .. }))
+    }
+    let g = sold_over("SELL", CASH_SALE, Fate::Taken).await;
+    let pool = g.app.db();
+    link_is_back(&g).await;
+    held_pass(&g).await;
+    accepted_under_the_tail(&g).await;
+    assert!(!broken(pool).await);
+
+    // The BEGIN is not in the list.
+    let row: String = sqlx::query_scalar(
+        "SELECT event_payload_json FROM audit_log WHERE event_type = 'OPERATOR_COMPLETION'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let mut shorter: serde_json::Value = serde_json::from_str(&row).unwrap();
+    shorter["kept_tail"].as_array_mut().unwrap().remove(0);
+    for (payload, expected) in [(shorter.to_string(), true), (row, false)] {
+        sqlx::query(
+            "UPDATE audit_log SET event_payload_json = ? WHERE event_type = 'OPERATOR_COMPLETION'",
+        )
+        .bind(payload)
+        .execute(pool)
+        .await
+        .unwrap();
+        assert_eq!(broken(pool).await, expected);
+    }
+
+    // A named document that is not rooted where the disputed one is; and a break further in.
+    for idem in ["off-1", "off-2"] {
+        let (_, before) = chain_of(pool, idem).await;
+        for (hash, expected) in [(Some(vec![7u8; 32]), true), (before, false)] {
+            sqlx::query(
+                "UPDATE fiscal_documents SET previous_hash = ? WHERE lower(hex(document_id)) = ?",
+            )
+            .bind(hash)
+            .bind(doc_hex(pool, idem).await)
+            .execute(pool)
+            .await
+            .unwrap();
+            assert_eq!(broken(pool).await, expected, "{idem}");
+        }
+    }
+
+    // One of the list that chains from what stood before the disputed document, but is not the
+    // first over it: no place for it.
+    let (_, root) = chain_of(pool, "disputed").await;
+    sqlx::query("UPDATE fiscal_documents SET previous_hash = ? WHERE lower(hex(document_id)) = ?")
+        .bind(root)
+        .bind(doc_hex(pool, "off-2").await)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(broken(pool).await);
 }
