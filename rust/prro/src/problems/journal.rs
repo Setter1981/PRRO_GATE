@@ -24,6 +24,7 @@ use super::{
 use crate::runtime::clock_check::ClockCheck;
 use crate::services::reconciliation::boot_phase::SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT;
 use crate::services::time_budget::Clock;
+use crate::services::write_path::error_routing::AuditEvent;
 
 /// `gateway_meta` key: the last audit row the journal has read.
 pub const META_AUDIT_POSITION: &str = "problems.audit_position";
@@ -62,10 +63,13 @@ pub const WATCHED_MODES: [&str; 5] = [
     "GOING_ONLINE",
 ];
 
-/// The kinds of the tax service's class whose NEW problem wakes the reporter, like a new defect
-/// of ours: nobody at the register can do anything about them, and they do not pass by themselves.
-const WAKING_KINDS: [&str; 2] = [
+/// The kinds whose NEW problem wakes the reporter though it is no defect of ours: they do not pass
+/// by themselves, and support has to know of them before the client calls.
+const WAKING_KINDS: [&str; 3] = [
     SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT,
+    // A document refused `-13` (the register) or `-14` (the cashier's key) — a problem each, by the
+    // code.
+    AuditEvent::StageSendFnNotRegistered.as_str(),
     crate::services::deregistered::REGISTER_DEREGISTERED,
 ];
 
@@ -241,8 +245,7 @@ pub struct Journal {
     clock_check: Option<ClockCheck>,
     ledger_check: Option<Arc<dyn LedgerCheck>>,
     /// Woken when a NEW problem of class "our defect suspected" is recorded, or a new one of a
-    /// kind of [`WAKING_KINDS`] — no other kind of the tax service's (the telemetry loop reports
-    /// soon after one).
+    /// kind of [`WAKING_KINDS`] — no other kind (the telemetry loop reports soon after one).
     wake: Option<Arc<Notify>>,
     /// Crash records, log call sites, companions, resources (`telemetry`).
     extra: Option<Extra>,

@@ -198,6 +198,12 @@ policy then moves it to RMR/STOP without a wire. It must not fall through to the
 online `Rejected` projection. Boot replay calls this same apply orchestration; it does not maintain a second
 projection table.
 
+**Reversed 2026-12-27 (planner; bd `PRRO_GATE-6ax5`):** an ONLINE document refused `-13` / `-14` before it was
+numbered goes to `Rejected` through that same online projection. Nothing was numbered, so `Rejected` cannot
+double-issue; the old route left its request open for ever, over a document in manual reconciliation nobody
+could rule on. The class (`FnConfigError`), the audit row and the hold of an OFFLINE document are unchanged;
+an `ErrorRetryable` document of this class written before keeps the R6 convergence policy.
+
 ---
 
 ## 5. Complete blind-resend retirement list (amended)

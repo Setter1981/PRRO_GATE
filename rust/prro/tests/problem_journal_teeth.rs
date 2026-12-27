@@ -926,9 +926,10 @@ async fn an_undecided_audit_kind_cannot_be_written() {
 
 // ── a tick ───────────────────────────────────────────────────────────────────────────────────
 
-/// A document waiting for the tax service's late answer, and a register the tax service no longer
-/// holds, reach the collector without the report's period: a NEW problem of either kind wakes the
-/// reporter — no other kind of the tax service's does, and its repeat does not.
+/// A document waiting for the tax service's late answer, a register the tax service no longer
+/// holds, and a document refused because the register or its signer is not registered reach the
+/// collector without the report's period: a NEW problem of these kinds wakes the reporter — no
+/// other kind of the tax service's does, and its repeat does not.
 #[tokio::test]
 async fn a_document_waiting_for_a_late_answer_wakes_the_reporter_and_no_other_tax_service_problem()
 {
@@ -941,6 +942,7 @@ async fn a_document_waiting_for_a_late_answer_wakes_the_reporter_and_no_other_ta
         ("TIP_GUARD_DEFERRED_ANSWER_BEHIND", false),
         ("SENT_DOCUMENT_WAITS_ANSWER_BEHIND", true),
         ("REGISTER_DEREGISTERED", true),
+        ("STAGE_SEND_FN_NOT_REGISTERED", true),
     ] {
         warn(&d.main, event).await;
         let summary = j.tick().await.unwrap();

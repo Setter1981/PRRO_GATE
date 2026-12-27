@@ -1853,10 +1853,8 @@ async fn run_staged(
                     // CS-3 S7-1: report the ACTUAL persisted state, NOT the routing target.  Post
                     // cutover the composed apply HOLDS a transient (`SubmittedUnknown`) in `SENDING`
                     // (`PENDING_APPLY` + STOP) — there is NO auto-redrive (R1/R2 retired the ER edge;
-                    // resolution is probe/operator, see `project_backlog_classify_send_outcome`).  The
-                    // FnConfigError (`-13`/`-14`) path instead persists `ErrorRetryable`.  Both
-                    // classify to `InProgress` (the client sees the SAME `202 IN_PROGRESS`), but the
-                    // reported `document_state` string MUST be truthful — first-pass ↔ replay parity
+                    // resolution is probe/operator, see `project_backlog_classify_send_outcome`).
+                    // The reported `document_state` string MUST be truthful — first-pass ↔ replay parity
                     // (`replay.rs` reads `fd.state`).  A read miss/error defaults to the held
                     // `SENDING` (the near-certain in-flight state) rather than downgrading a
                     // successful 202 to a 500.

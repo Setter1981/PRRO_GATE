@@ -61,7 +61,7 @@ anyway (it is dropped inside `submit_authorized`), so no sole-wire plumbing was 
 | 4 | `Rejected(Offline168)` | Y | TerminalReject | Rejected | TerminalReject | STAGE_SEND_NODE_BLOCKED | Critical | — | disc+cls (flip=Blocked) |
 | 5 | `Rejected(BadHashPrev)` | Y | MacRecovery | ErrorRetryable | MacRecovery | STAGE_SEND_MAC_HASH_MISMATCH | Warning | — | disc(verdict)+cls |
 | 6 | `Rejected(NotPrevZReport)` | Y | OperatorEscalation | ErrorRetryable | OperatorEscalation | STAGE_SEND_OPERATOR_ESCALATION | Error | — | disc+cls |
-| 7 | `Rejected(NotRegisteredRro/Signer)` | Y | FnConfigError | ErrorRetryable | FnConfigError | STAGE_SEND_FN_NOT_REGISTERED | Error | — | disc+cls |
+| 7 | `Rejected(NotRegisteredRro/Signer)` | Y | FnConfigError | Rejected (2026-12-27; was ErrorRetryable) | FnConfigError | STAGE_SEND_FN_NOT_REGISTERED | Error | — | disc+cls |
 | 8 | `UnknownStatus(code)` — cls=TransientRetry (today) | Y | TransientRetry | ErrorRetryable | TransientRetry | STAGE_SEND_TRANSIENT_RETRY | Warning | — | cls |
 | 8′| `UnknownStatus(code)` — cls=ProbeRequired (**dormant; Pin 3**) | Y | ProbeRequired | ErrorRetryable | ProbeRequired | STAGE_SEND_PROBE_REQUIRED | Warning | **SubmittedUnknown** | cls |
 | 9 | `SaveError` (`-3`) | Y | TransientRetry | ErrorRetryable | TransientRetry | STAGE_SEND_TRANSIENT_RETRY | Warning | — | cls |
