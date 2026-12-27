@@ -748,6 +748,9 @@ impl OperatorKeyLoader for FixtureLoader {
     }
 }
 
+/// HISTORY, without effect: until slice 6 of the design "a new shift during a long outage" the open
+/// of the next shift beside a closing one was behind a test-only seam, and each test said how it
+/// ran. There is one write path now, the production one; either value names it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Seam {
     Closed,
@@ -769,7 +772,7 @@ pub async fn gateway(seam: Seam) -> Gateway {
 }
 
 /// [`gateway`] with more lines at the end of its config file (`extra`: whole TOML tables).
-pub async fn gateway_with(seam: Seam, extra: &str) -> Gateway {
+pub async fn gateway_with(_: Seam, extra: &str) -> Gateway {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir
         .path()
@@ -836,11 +839,7 @@ pub async fn gateway_with(seam: Seam, extra: &str) -> Gateway {
     .unwrap();
     let tax = TaxService::new();
     let registry = bindings(&app, &tax).await;
-    let binding = InlineWritePath::new(app.clone(), registry.clone());
-    let wp: Arc<dyn WritePathEntry> = match seam {
-        Seam::Closed => Arc::new(binding),
-        Seam::Open => Arc::new(binding.with_shift_open_beside_closing()),
-    };
+    let wp: Arc<dyn WritePathEntry> = Arc::new(InlineWritePath::new(app.clone(), registry.clone()));
     Gateway {
         app,
         wp,

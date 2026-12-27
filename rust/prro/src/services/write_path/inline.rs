@@ -1435,13 +1435,6 @@ async fn run_staged(
         .driver_id
         .as_deref()
         .expect("build_canonical/build_z_canonical guarantees driver_id present");
-    // The slice-2 seam of the design "a new shift during a long outage" (TEMPORARY, slice 6
-    // removes it): may an offline SHIFT_OPEN be admitted beside the register's shift closing in
-    // the offline drain? `false` in every production build. Read ONCE here and handed down: the
-    // close reserve (judges such an open), the cashier-busy check (runs for it), stage_acquire's
-    // guard matrix and its detaching open (Step 5′ / Step 8′).
-    let beside_closing =
-        super::shift_beside_closing::shift_open_beside_closing_allowed(budget_gate.beside_closing);
 
     // Automatic entry into OFFLINE on an outage (`offline_sync::auto_entry`).  FIRST in
     // the pre-mint lane: it may change the register's mode, and every gate below reads
@@ -1496,7 +1489,7 @@ async fn run_staged(
     // the eventual BEGIN+Z close.  Invariant: «a shift is NEVER wedged
     // un-closable for lack of a code».  An offline SHIFT_OPEN is held to it too (operator's
     // decision 2 of 2026-12-20): it must leave the codes of its own shift's close.
-    enforce_offline_close_reserve(pool, row, doc_type, beside_closing).await?;
+    enforce_offline_close_reserve(pool, row, doc_type).await?;
 
     // T3 (RULING 3.2/3.3) — the document-derived TIME-budget enforcement gate.
     // Placed in the SAME pre-mint lane as the T2 close-reserve: a NEW ordinary
@@ -1510,9 +1503,9 @@ async fn run_staged(
     // Item 5b — an OFFLINE SHIFT_OPEN by a cashier whose shift is open on another
     // register of this gateway: refused here, row-less, BEFORE the lazy BEGIN / any
     // code / lnd (the tax service would refuse it only at the drain, taking the
-    // session's receipts with it).  The detaching open (behind the slice-2 seam) is judged
+    // session's receipts with it).  The detaching open is judged
     // too: another cashier may open the next shift (E50), not one busy on another register.
-    if let Some(other) = cashier_shift_open_elsewhere(pool, row, &command, beside_closing).await? {
+    if let Some(other) = cashier_shift_open_elsewhere(pool, row, &command).await? {
         let fe = FiscalError::CashierShiftOpenElsewhere {
             request_id,
             other_fiscal_number: other.clone(),
@@ -1585,7 +1578,6 @@ async fn run_staged(
         driver_id,
         request_id,
         command,
-        beside_closing,
         budget_gate.try_again_key,
         over_unconfirmed,
     )
@@ -2434,7 +2426,7 @@ pub(crate) async fn session_begin_state_tx(
 /// was opened by this cashier — or a DETACHED shift of that register (closed offline, not yet
 /// delivered, not its current one) was.  Only for a `SHIFT_OPEN` on an `OFFLINE` / `GOING_OFFLINE`
 /// register with no active shift of its own (its own re-open keeps `SHIFT_ALREADY_OPEN`) —
-/// or, `beside_closing` (the slice-2 seam), whose own shift is closing in the offline drain:
+/// or whose own shift is closing in the offline drain:
 /// the detaching open, which another cashier may make (E50) but not one busy elsewhere.
 /// Online the tax service decides (its `-2` "this key opens a shift on another device fn
 /// <N>" is the refused-open path).  A plain read of the other registers' rows: no write
@@ -2444,7 +2436,6 @@ async fn cashier_shift_open_elsewhere(
     pool: &SqlitePool,
     row: &InboxRow,
     command: &CanonicalFiscalCommand,
-    beside_closing: bool,
 ) -> Result<Option<String>, FiscalError> {
     if command.doc_type != DocType::ShiftOpen {
         return Ok(None);
@@ -2467,9 +2458,11 @@ async fn cashier_shift_open_elsewhere(
     };
     let own_shift_lets_it_open = matches!(
         ns.shift_state,
-        ShiftState::Created | ShiftState::Closed | ShiftState::Error
-    ) || (beside_closing
-        && ns.shift_state == ShiftState::ClosingLocalPendingDrain);
+        ShiftState::Created
+            | ShiftState::Closed
+            | ShiftState::Error
+            | ShiftState::ClosingLocalPendingDrain
+    );
     if !matches!(ns.mode, NodeMode::Offline | NodeMode::GoingOffline) || !own_shift_lets_it_open {
         return Ok(None);
     }
@@ -2542,15 +2535,16 @@ fn held_to_offline_close_reserve(doc_type: DocType) -> bool {
 /// ([`stage_acquire::shift_guard_admits`]): a refused document mints nothing, a repeated
 /// SHIFT_OPEN over an open shift included (bd `PRRO_GATE-12fx`).
 ///
-/// The slice-2 seam is passed closed ON PURPOSE: the detaching open (a SHIFT_OPEN on
-/// `ClosingLocalPendingDrain`) finds its session's BEGIN issued already — the closing shift's Z,
-/// issued in that OPEN session, follows it (stage_acquire Step 5′ refuses the open otherwise) —
-/// so nothing is minted for it.
+/// The detaching open (a SHIFT_OPEN on `ClosingLocalPendingDrain`) is excluded though the guard
+/// admits it: it finds its session's BEGIN issued already — the closing shift's Z, issued in that
+/// OPEN session, follows it (stage_acquire Step 5′ refuses the open otherwise) — so nothing is
+/// minted for it.
 fn begin_may_be_minted_for(doc_type: DocType, shift_state: ShiftState) -> bool {
     !matches!(
-        doc_type,
-        DocType::OfflineSessionBegin | DocType::OfflineSessionEnd
-    ) && stage_acquire::shift_guard_admits(doc_type, shift_state, Channel::Offline, false)
+        (doc_type, shift_state),
+        (DocType::OfflineSessionBegin | DocType::OfflineSessionEnd, _)
+            | (DocType::ShiftOpen, ShiftState::ClosingLocalPendingDrain)
+    ) && stage_acquire::shift_guard_admits(doc_type, shift_state, Channel::Offline)
 }
 
 /// T2 (RULING 3.5) — the offline code CLOSE-RESERVE gate.
@@ -2590,8 +2584,8 @@ fn begin_may_be_minted_for(doc_type: DocType, shift_state: ShiftState) -> bool {
 ///     (INV-5 is an OFFLINE budget; the reserve protects the offline pool only).
 ///   - shift: where the document's own guard admits it ([`stage_acquire::shift_guard_admits`]) —
 ///     `Opened` / `OpenedLocalPendingDrain` for an ordinary document (the open shift still owes
-///     an offline Z); for a `ShiftOpen` the shift it opens (`Closed`; a closing one only behind
-///     the slice-2 seam, `beside_closing`).  Other shift states → nothing to protect → bypass.
+///     an offline Z); for a `ShiftOpen` the shift it opens (`Closed`, or beside one closing in
+///     the offline drain).  Other shift states → nothing to protect → bypass.
 ///   - an active OPEN offline session MUST exist (residual-hole #2): with no
 ///     session there is no offline shift to protect and no BEGIN to reserve for;
 ///     the op proceeds online-shaped (deferred at offline-ack) — bypass.
@@ -2613,7 +2607,6 @@ async fn enforce_offline_close_reserve(
     pool: &SqlitePool,
     row: &InboxRow,
     doc_type: DocType,
-    beside_closing: bool,
 ) -> Result<(), FiscalError> {
     // Doc-type filter: every document that takes an offline code, but those that close the shift
     // or carry the session.  Everything else bypasses.
@@ -2646,12 +2639,7 @@ async fn enforce_offline_close_reserve(
     // document that is the guard's own question: an ordinary one is admitted over the open shift,
     // which owes it; a SHIFT_OPEN where it may open one, which will. Anywhere else the document is
     // refused by its guard, and the reserve does not pre-empt that answer.
-    if !stage_acquire::shift_guard_admits(
-        doc_type,
-        ns.shift_state,
-        Channel::Offline,
-        beside_closing,
-    ) {
+    if !stage_acquire::shift_guard_admits(doc_type, ns.shift_state, Channel::Offline) {
         return Ok(());
     }
 
@@ -2806,13 +2794,13 @@ async fn close_reserve(
 /// shift (`ZReport`, `ShiftClose`) or carry the offline session the close is issued in
 /// (`OfflineSessionBegin`, `OfflineSessionEnd` — the offline Z's lazy BEGIN re-enters
 /// `run_staged` as `OfflineSessionBegin`; the END is minted and signed by the drain itself and
-/// does not pass this gate today, it is exempt so that no later path can stop it), and
-/// `ShiftOpen`, left out on purpose: it has its own
-/// rules, not loosened or tightened here, and the shift clock it would be judged by is the
-/// CLOSED shift's (`node_state.current_shift_id` stays on it until the next shift opens), so
-/// refusing it would keep the next shift from opening once the last one was opened 24 h ago.
-/// Refused, then: a sale, a return, service cash in / out, the cash advance to a card — and a
-/// doc type added later, by default (the safe side).
+/// does not pass this gate today, it is exempt so that no later path can stop it).
+/// Refused, then: a sale, a return, service cash in / out, the cash advance to a card, a shift
+/// open — and a doc type added later, by default (the safe side).
+///
+/// A `ShiftOpen` is judged by the two OFFLINE limits only (operator's decision 2026-12-27: past
+/// 36 h / 168 h the shift it opens could sell nothing), never by the 24 h one
+/// ([`judged_by_the_shift_clock`]).
 ///
 /// Past an OFFLINE limit (36 h / 168 h) the offline Z still passes here, deliberately: a shift
 /// that cannot be closed is worse for the client than a Z issued late. Whether the tax service
@@ -2824,8 +2812,7 @@ async fn close_reserve(
 ///
 /// Not merged with [`held_to_offline_close_reserve`], on purpose: that one says which documents
 /// may not spend the offline codes the close needs, this one which documents a passed time limit
-/// stops. The two answer different questions and have parted: since operator's decision 2 of
-/// 2026-12-20 an offline `ShiftOpen` is held to the reserve, while it still passes here.
+/// stops: two different questions.
 fn refused_past_a_time_limit(doc_type: DocType) -> bool {
     !matches!(
         doc_type,
@@ -2833,17 +2820,25 @@ fn refused_past_a_time_limit(doc_type: DocType) -> bool {
             | DocType::ShiftClose
             | DocType::OfflineSessionBegin
             | DocType::OfflineSessionEnd
-            | DocType::ShiftOpen
     )
+}
+
+/// Is a document of this type judged by the 24 h shift clock? Not a `ShiftOpen`: that clock is
+/// the PREVIOUS shift's (`node_state.current_shift_id` stays on it until the next shift opens), so
+/// it would keep the next shift from opening once the last one was opened 24 h ago (operator's
+/// decision 2026-12-20).
+fn judged_by_the_shift_clock(doc_type: DocType) -> bool {
+    doc_type != DocType::ShiftOpen
 }
 
 /// T3 (RULING 3.2/3.3) — the document-derived TIME-budget enforcement gate.
 ///
 /// Refuses a NEW op ([`refused_past_a_time_limit`]: every document but those that close the
-/// shift or carry the offline session, and SHIFT_OPEN) fail-closed PRE-MINT (row-less 503
+/// shift or carry the offline session) fail-closed PRE-MINT (row-less 503
 /// `FiscalError::OfflineRefused`, the same lane as the T2 close-reserve) when a
 /// budget is over its legal limit AND that budget's enforcement toggle is ON:
-///   - 24h shift duration (`now − SHIFT_OPEN.business_ts`) — the widest wedge;
+///   - 24h shift duration (`now − SHIFT_OPEN.business_ts`) — the widest wedge; not of a shift
+///     open ([`judged_by_the_shift_clock`]);
 ///   - 36h continuous offline session (`now − offline_sessions.opened_at`);
 ///   - 168h cumulative offline / calendar month (recomputed from sessions).
 ///
@@ -2867,9 +2862,8 @@ async fn enforce_time_budgets(
 ) -> Result<(), FiscalError> {
     // Doc-type filter: past a limit only the close passes (operator's decision 2026-12-20,
     // `refused_past_a_time_limit`). Close-path + boundary ops (Z / SHIFT_CLOSE / BEGIN / END)
-    // always pass — the legal close is never blocked (RULING 3.2); SHIFT_OPEN keeps its own
-    // rules. Everything else — a sale, a return, service cash, the cash advance to a card — is
-    // judged below.
+    // always pass — the legal close is never blocked (RULING 3.2). Everything else — a sale, a
+    // return, service cash, the cash advance to a card, a shift open — is judged below.
     if !refused_past_a_time_limit(doc_type) {
         return Ok(());
     }
@@ -2912,6 +2906,14 @@ async fn enforce_time_budgets(
         }
     } else {
         budgets
+    };
+    let budgets = if judged_by_the_shift_clock(doc_type) {
+        budgets
+    } else {
+        time_budget::Budgets {
+            shift_seconds: None,
+            ..budgets
+        }
     };
     if let Some(refusal) = budgets.admission_refusal(gate.toggles) {
         // Map to the canonical `codes::` registry constant (the round-trip fence
@@ -3558,7 +3560,8 @@ mod tests {
     /// The gate (bd `PRRO_GATE-12fx`): over every document type and every shift state the session's
     /// BEGIN is admitted for exactly the documents the shift guard would admit offline — the
     /// guard's own answer ([`stage_acquire::shift_guard_admits`]) and the table written out here
-    /// agree with it, so neither may move alone. The boundary documents never bring a BEGIN.
+    /// agree with it, so neither may move alone — but one: the detaching open, which the guard
+    /// admits, finds its session's BEGIN issued. The boundary documents never bring a BEGIN.
     #[test]
     fn a_begin_is_minted_only_for_a_document_its_own_shift_guard_admits() {
         use DocType::*;
@@ -3597,9 +3600,10 @@ mod tests {
                 };
                 assert_eq!(admitted, expected, "{doc_type:?} over {state:?}");
                 if !matches!(doc_type, OfflineSessionBegin | OfflineSessionEnd) {
+                    let detaching = (doc_type, state) == (ShiftOpen, ClosingLocalPendingDrain);
                     assert_eq!(
-                        admitted,
-                        stage_acquire::shift_guard_admits(doc_type, state, Channel::Offline, false),
+                        admitted || detaching,
+                        stage_acquire::shift_guard_admits(doc_type, state, Channel::Offline),
                         "the guard and the BEGIN's admission: {doc_type:?} over {state:?}"
                     );
                 }

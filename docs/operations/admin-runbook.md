@@ -1363,9 +1363,17 @@ emergency_regime = true      # default false: the 36 h and 168 h limits refuse n
   - an outage with no code: the register stays ONLINE, the request gets `DPS_UNREACHABLE`, the
     journal `AUTO_GO_OFFLINE_NOT_ENTERED` with `"why": "NO_OFFLINE_CODES"`.
 - What the regime does not change: a shift still closes at 24 h (the unconditional automatic Z
-  runs offline too), and after an offline Z no new shift opens until the link is back and the
-  offline documents are delivered (`SHIFT_CLOSING_IN_FLIGHT`). So today one outage covers at most
-  the rest of the shift that was open when it began.
+  runs offline too). After an offline Z the next shift opens beside the closed one without waiting
+  for the link, so an outage may last several shifts; each new shift takes codes (its open, its
+  receipts, its Z). The closed shifts stay "closing" until the link is back: the drain delivers
+  everything in the order of the numbers and closes them, the oldest first.
+- `SHIFT_CLOSING_IN_FLIGHT` on a shift open is still the answer when the register is ONLINE (its
+  offline documents are not all delivered), or when the closing Z is not one issued offline in
+  this outage — sent online and waiting, or waiting for a person's ruling. While the documents
+  are being delivered the register is `GOING_ONLINE` and refuses everything `NODE_GOING_ONLINE`.
+- Past 36 h / 168 h with the limits enforced a new shift is refused like a receipt, by the same
+  codes (operator's decision 2026-12-27); a Z and a shift close pass. The 24 h limit of the shift
+  that closed does not refuse the next one.
 
 **Sizing the code pool.** With the time limits lifted, the code pool is the only limit of an
 outage, and codes are requested only while the register is ONLINE (the automatic request also

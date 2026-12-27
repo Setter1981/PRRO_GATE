@@ -1,5 +1,5 @@
-//! An outage of several days — the lanes in which production's test-only seam is open: a shift may
-//! be opened offline beside the register's closing one, which becomes DETACHED.
+//! An outage of several days: a shift is opened offline beside the register's closing one, which
+//! becomes DETACHED.
 //!
 //! A case is a STORY, not a flat stream: days of receipts, a Z at the evening (or the automatic one
 //! past 24 h), a night, the next day's open by a cashier drawn per day — with any op of the slice-3

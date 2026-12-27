@@ -2,8 +2,8 @@
 //! (`invariant_scan` O1–O4; design "a new shift during a long outage", slice 5): each on a ledger
 //! that breaks exactly it.
 //!
-//! The ledger is made by the REAL write path (three shifts of one offline session, the test-only
-//! seam open), the oracle finds it clean, and one fact is then changed by hand. The WHOLE list the
+//! The ledger is made by the REAL write path (three shifts of one offline
+//! session), the oracle finds it clean, and one fact is then changed by hand. The WHOLE list the
 //! scan gives back is asserted, so a neighbouring check that also speaks is named in the test.
 
 mod admin_ui_common;

@@ -184,12 +184,12 @@ impl OperatorKeyLoader for RecordedLoader {
 async fn recorded_gateway(seam: Seam) -> (Gateway, Arc<Keys>) {
     let mut g = gateway(seam).await;
     let keys = Arc::new(Keys::default());
-    load_keys(&mut g, &keys, seam).await;
+    load_keys(&mut g, &keys).await;
     (g, keys)
 }
 
 /// The register's keys (re)loaded: the registry and the write path over it.
-async fn load_keys(g: &mut Gateway, keys: &Arc<Keys>, seam: Seam) {
+async fn load_keys(g: &mut Gateway, keys: &Arc<Keys>) {
     let dps: Arc<dyn DpsChannel> = g.tax.clone();
     g.registry = Arc::new(
         BindingsRegistry::build_from_db(
@@ -201,11 +201,7 @@ async fn load_keys(g: &mut Gateway, keys: &Arc<Keys>, seam: Seam) {
         .await
         .expect("the registry builds"),
     );
-    let binding = InlineWritePath::new(g.app.clone(), g.registry.clone());
-    g.wp = match seam {
-        Seam::Closed => Arc::new(binding),
-        Seam::Open => Arc::new(binding.with_shift_open_beside_closing()),
-    };
+    g.wp = Arc::new(InlineWritePath::new(g.app.clone(), g.registry.clone()));
 }
 
 // ─── fixtures ───────────────────────────────────────────────────────────────────────────────────
@@ -903,7 +899,7 @@ async fn refused_a_signer_that_is_not_available() {
     let ambiguity = tail_of_four(&g).await;
     let of_b = tail(g.app.db()).await[0].lnd;
     *keys.missing.lock().unwrap() = Some(CASHIER_B.to_string());
-    load_keys(&mut g, &keys, Seam::Closed).await;
+    load_keys(&mut g, &keys).await;
     let signatures = keys.signed.lock().unwrap().len();
     let refusal = refused_unchanged(&g, &ambiguity).await;
     assert!(
@@ -1368,7 +1364,7 @@ async fn an_hour_with_the_rechain_refused_never_stops_the_sales() {
         let after = an_hour_that_may_send_nothing(&g, probe_first, CASHIER_A, SKIPPED).await;
         assert_eq!(after.len(), before.len() + 8, "every sale joined the tail");
         *keys.missing.lock().unwrap() = None;
-        load_keys(&mut g, &keys, Seam::Open).await;
+        load_keys(&mut g, &keys).await;
         probe_after(&g, 1).await;
         assert_healed(&g, &after, &hex_of(&ambiguity.request_sha256)).await;
     }
@@ -1888,7 +1884,7 @@ async fn without_the_key_of_a_closed_shift() -> (Gateway, Arc<Keys>, Ambiguity) 
     link_back(&g).await;
     g.tax.process_code_request();
     *keys.missing.lock().unwrap() = Some(CASHIER_B.to_string());
-    load_keys(&mut g, &keys, Seam::Open).await;
+    load_keys(&mut g, &keys).await;
     (g, keys, ambiguity)
 }
 
@@ -1917,7 +1913,7 @@ async fn a_refused_rechain_sends_nothing_and_heals_when_the_key_is_back() {
     assert_eq!(rows[0].1["cause"], "codes_request_confirmed_late");
 
     *keys.missing.lock().unwrap() = None;
-    load_keys(&mut g, &keys, Seam::Open).await;
+    load_keys(&mut g, &keys).await;
     assert_eq!(g.tax.sends(), sends, "nothing sent all along");
     probe_after(&g, 1).await;
     assert_healed(&g, &before, &hex_of(&ambiguity.request_sha256)).await;

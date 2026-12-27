@@ -408,11 +408,6 @@ pub struct RefModel {
     /// (`time_model`). The write path's time gate is predicted from it (`judge_time`).
     pub time: crate::time_model::TimeModel,
 
-    /// A new shift during a long outage — is an offline SHIFT_OPEN beside the register's closing
-    /// shift admitted (production's test-only seam, the twin of
-    /// `FuzzCtx::open_shift_beside_closing`)? `false` in every lane but the outage ones.
-    pub beside_closing: bool,
-
     /// The register's DETACHED shifts, oldest first: closed offline, not yet delivered, and left
     /// behind by a shift opened beside them. Every field above that speaks of "the shift" is the
     /// CURRENT one's; a detached shift moves only with the drain ([`Self::drain_backlog`]), the
@@ -713,17 +708,16 @@ impl RefModel {
         self
     }
 
-    /// A register that may open a shift beside its closing one (the twin of
-    /// `FuzzCtx::open_shift_beside_closing`).
-    pub fn with_shift_beside_closing(mut self) -> Self {
-        self.beside_closing = true;
-        self
-    }
-
-    /// The one live closing document of the current shift, issued offline in the register's OPEN
-    /// session and still undelivered — what a shift opened beside it needs (the write path's
-    /// Step 5′, `closing_issued_in_open_session_tx`, every clause: the current shift, the document
-    /// `OFFLINE_LOCAL_ACK`, its session OPEN, exactly one).
+    /// The one closing document of the current shift, issued offline in the register's OPEN session
+    /// and not delivered yet — what a shift opened beside it needs (the write path's Step 5′,
+    /// `closing_issued_in_open_session_tx`, every clause: the current shift, its session OPEN,
+    /// exactly one; the document waiting for the drain, taken and not confirmed yet, or `SENDING`
+    /// as the hold the register may sell offline beside).
+    ///
+    /// Of that hold the model knows everything but one clause, "no verdict for a person over it":
+    /// no lane of this model interrupts a drain, so no hold rests here under an `OPEN` session of an
+    /// `OFFLINE` register; the link lane (`invariant_fuzzer_link`) and `shift_detached_three_days`
+    /// drive that.
     fn undelivered_close_in_open_session(&self) -> Option<i64> {
         let session_open = self.session == Some(OfflineSessionState::Open);
         let opened_at = self.shift_open_lnds.iter().next_back().copied();
@@ -733,12 +727,24 @@ impl RefModel {
             .copied()
             .filter(|lnd| !self.shift_open_lnds.contains(lnd))
             .filter(|lnd| opened_at.is_none_or(|open| *lnd > open))
-            .filter(|lnd| self.docs.get(lnd) == Some(&DocState::OfflineLocalAck))
+            .filter(|lnd| {
+                matches!(
+                    self.docs.get(lnd),
+                    Some(
+                        DocState::OfflineLocalAck
+                            | DocState::Sending
+                            | DocState::Sent
+                            | DocState::Kvt1
+                            | DocState::Kvt2
+                    )
+                )
+            })
             .filter(|lnd| session_open && self.of_the_session(*lnd));
-        match (closing.next(), closing.next()) {
-            (Some(only), None) => Some(only),
-            _ => None,
-        }
+        let (Some(only), None) = (closing.next(), closing.next()) else {
+            return None;
+        };
+        let held_offline = matches!(self.held_reservation, Some((lnd, false, _, _)) if lnd == only);
+        (self.docs.get(&only) != Some(&DocState::Sending) || held_offline).then_some(only)
     }
 
     /// PRRO_GATE-91b — the case's emergency regime (the twin of `FuzzCtx::set_lifted`).
@@ -767,10 +773,13 @@ impl RefModel {
         use crate::time_model::{
             kyiv_month_key, verdict, Crossing, MONTH_LIMIT_SECONDS, SESSION_LIMIT_SECONDS,
         };
-        if !crate::time_model::refused_past_a_limit(doc) || self.close_reserve_refuses() {
+        if !crate::time_model::refused_past_a_limit(doc) || self.close_reserve_refuses(doc) {
             return None;
         }
-        let shift = self.time.shift_seconds();
+        let shift = self
+            .time
+            .shift_seconds()
+            .filter(|_| crate::time_model::judged_by_the_shift_clock(doc));
         let (session, month) = if self.mode == NodeMode::Online {
             (None, None)
         } else {
@@ -809,15 +818,21 @@ impl RefModel {
             .and_then(|doc| self.time_would_refuse(doc))
     }
 
-    /// The offline close reserve's refusal of an ordinary document (`inline::
-    /// enforce_offline_close_reserve`): an offline register, a shift that still owes its Z, an
-    /// OPEN session, and too few free codes ([`Self::offline_close_reserve_held`]).
-    fn close_reserve_refuses(&self) -> bool {
-        matches!(self.mode, NodeMode::Offline | NodeMode::GoingOffline)
-            && matches!(
+    /// The offline close reserve's refusal of a document (`inline::
+    /// enforce_offline_close_reserve`): an offline register, a shift that still owes its Z — for a
+    /// shift open, the shift it opens, where its guard lets it —, an OPEN session, and too few free
+    /// codes ([`Self::offline_close_reserve_held`]).
+    pub fn close_reserve_refuses(&self, doc: DocType) -> bool {
+        let owes_a_z = if doc == DocType::ShiftOpen {
+            shift_guard_admits(doc, self.shift_state, Channel::Offline)
+        } else {
+            matches!(
                 self.shift_state,
                 ShiftState::Opened | ShiftState::OpenedLocalPendingDrain
             )
+        };
+        matches!(self.mode, NodeMode::Offline | NodeMode::GoingOffline)
+            && owes_a_z
             && self.session == Some(OfflineSessionState::Open)
             && self.offline_close_reserve_held()
     }
@@ -842,6 +857,8 @@ impl RefModel {
             Op::OfflineServiceOut if self.mode == NodeMode::Offline => Some(DocType::ServiceOut),
             Op::OnlineEpz(_) if self.mode == NodeMode::Online => Some(DocType::CashAdvanceEpz),
             Op::OfflineEpz if self.mode == NodeMode::Offline => Some(DocType::CashAdvanceEpz),
+            Op::OnlineShiftOpen(_) if self.mode == NodeMode::Online => Some(DocType::ShiftOpen),
+            Op::OfflineShiftOpen if self.mode == NodeMode::Offline => Some(DocType::ShiftOpen),
             // The interpreter refuses the probe off-line, the conversion refuses the violations —
             // both before the write path.
             Op::L5Probe(L5Kind::Valid) if self.mode == NodeMode::Online => Some(DocType::Sell),
@@ -927,7 +944,6 @@ impl RefModel {
             z_forms_predicted: BTreeMap::new(),
             rounding_by_lnd: BTreeMap::new(),
             z_rounding_predicted: BTreeMap::new(),
-            beside_closing: false,
             detached: Vec::new(),
             cashier: FIXTURE_CASHIER.to_string(),
             opener: FIXTURE_CASHIER.to_string(),
@@ -974,7 +990,6 @@ impl RefModel {
             z_forms_predicted: BTreeMap::new(),
             rounding_by_lnd: BTreeMap::new(),
             z_rounding_predicted: BTreeMap::new(),
-            beside_closing: false,
             detached: Vec::new(),
             cashier: FIXTURE_CASHIER.to_string(),
             opener: FIXTURE_CASHIER.to_string(),
@@ -1023,7 +1038,6 @@ impl RefModel {
             z_forms_predicted: BTreeMap::new(),
             rounding_by_lnd: BTreeMap::new(),
             z_rounding_predicted: BTreeMap::new(),
-            beside_closing: false,
             detached: Vec::new(),
             cashier: FIXTURE_CASHIER.to_string(),
             opener: FIXTURE_CASHIER.to_string(),
@@ -1070,7 +1084,6 @@ impl RefModel {
             z_forms_predicted: BTreeMap::new(),
             rounding_by_lnd: BTreeMap::new(),
             z_rounding_predicted: BTreeMap::new(),
-            beside_closing: false,
             detached: Vec::new(),
             cashier: FIXTURE_CASHIER.to_string(),
             opener: FIXTURE_CASHIER.to_string(),
@@ -2721,15 +2734,10 @@ impl RefModel {
         // guard's own function: a SHIFT_OPEN over an open shift is refused
         // `SHIFT_ALREADY_OPEN` with no BEGIN, no code and no seed move.
         // Directed pin: `offline_shift_open_refused_after_lazy_begin_mints_begin_row`.
-        if !shift_guard_admits(
-            DocType::ShiftOpen,
-            self.shift_state,
-            Channel::Offline,
-            self.beside_closing,
-        ) {
+        if !shift_guard_admits(DocType::ShiftOpen, self.shift_state, Channel::Offline) {
             return ExpectedOutcome::NoMutation;
         }
-        // A shift opened beside the closing one: the guard admitted it over CLPD (the seam only).
+        // A shift opened beside the closing one: the guard admitted it over CLPD.
         let beside = self.shift_state == ShiftState::ClosingLocalPendingDrain;
         // Operator's decision 2 of 2026-12-20 (PRRO_GATE-eww): an offline open of a CLOSED shift
         // is held to the close reserve of the shift it opens — prod's `enforce_offline_close_reserve`,
@@ -2745,8 +2753,8 @@ impl RefModel {
         if self.cashier_busy_elsewhere {
             return ExpectedOutcome::NoMutation;
         }
-        // Beside a closing shift no BEGIN is minted (`begin_may_be_minted_for` asks the guard with
-        // the seam closed): the session's own precedes the closing document it needs.
+        // Beside a closing shift no BEGIN is minted (`begin_may_be_minted_for` leaves that open
+        // out): the session's own precedes the closing document it needs.
         let closing_lnd = self.undelivered_close_in_open_session().filter(|_| beside);
         if !beside && !self.session_has_begin {
             if self.codes_too_few_for_a_begin() {
@@ -2905,7 +2913,7 @@ impl RefModel {
         // session (the `run_staged` hoist), the offline Z included — but only
         // where the Z's own shift guard would admit it (see
         // `apply_offline_shift_open`): refused, it brings no BEGIN.
-        if !shift_guard_admits(DocType::ZReport, self.shift_state, Channel::Offline, false) {
+        if !shift_guard_admits(DocType::ZReport, self.shift_state, Channel::Offline) {
             return ExpectedOutcome::NoMutation;
         }
         if !self.session_has_begin {

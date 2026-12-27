@@ -1,11 +1,10 @@
 //! A new shift during a long outage ("variant A", design 2026-12-20), slice 2: the admission of
 //! an offline shift open beside the register's shift closing in the offline drain — the
-//! DETACHING open — behind the TEST-ONLY seam `write_path::shift_beside_closing` (a production
-//! build cannot open it; `shift_open_beside_closing_seam_pin.rs` pins that).
+//! DETACHING open. (Until slice 6 it was behind a test-only seam; the tests' names still say so —
+//! the test inventory counts tests by name.)
 //!
 //! The register is OFFLINE, its shift closed by an offline Z (`CLOSING_LOCAL_PENDING_DRAIN`,
-//! waiting for the drain). With the seam closed the next shift is refused exactly as before
-//! (`SHIFT_CLOSING_IN_FLIGHT`). With it open the next shift is opened beside the closing one —
+//! waiting for the drain). The next shift is opened beside the closing one —
 //! by another cashier too (E50) — and becomes the register's current shift; the old one is
 //! DETACHED (derived: CLPD and not current). Each condition of the open is a refusal that mints
 //! nothing: online, the drain running, GOING_OFFLINE, the opener's shift open on another
@@ -152,6 +151,7 @@ impl OperatorKeyLoader for FixtureLoader {
     }
 }
 
+/// HISTORY, without effect (`drain_stop_common::Seam`): one write path, the production one.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Seam {
     Closed,
@@ -163,7 +163,7 @@ struct Gateway {
     wp: Arc<dyn WritePathEntry>,
 }
 
-async fn gateway(seam: Seam, carry: bool) -> Gateway {
+async fn gateway(_: Seam, carry: bool) -> Gateway {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("beside_closing.db");
     std::mem::forget(dir);
@@ -247,11 +247,8 @@ async fn gateway(seam: Seam, carry: bool) -> Gateway {
     let registry = BindingsRegistry::build_from_db(app.db_secure(), app.db(), dps, &FixtureLoader)
         .await
         .expect("build_from_db");
-    let binding = InlineWritePath::new(app.clone(), Arc::new(registry));
-    let wp: Arc<dyn WritePathEntry> = match seam {
-        Seam::Closed => Arc::new(binding),
-        Seam::Open => Arc::new(binding.with_shift_open_beside_closing()),
-    };
+    let wp: Arc<dyn WritePathEntry> =
+        Arc::new(InlineWritePath::new(app.clone(), Arc::new(registry)));
     Gateway { app, wp }
 }
 
@@ -493,12 +490,12 @@ async fn shift_closing_in_the_drain(g: &Gateway, codes: usize, sale: bool) -> Sh
     current.expect("fixture: the closing shift is current")
 }
 
-// ─── the seam closed: today's refusal ────────────────────────────────────────
+// ─── refused ─────────────────────────────────────────────────────────────────
 
-/// The seam closed (every production build): a shift open on a register whose shift is closing
-/// in the drain is refused `SHIFT_CLOSING_IN_FLIGHT` offline and online — nothing minted, no code
-/// drawn, the projection as it was. One code left (too few for a new shift): still today's
-/// refusal, not the code rule's — the reserve judges a closing register only with the seam open.
+/// A register whose shift is closing in the drain, one code left: offline the next shift's open is
+/// judged by the code rule (`OFFLINE_CODES_TOO_FEW_FOR_SHIFT` — it was `SHIFT_CLOSING_IN_FLIGHT`
+/// while the seam was closed); online it is refused `SHIFT_CLOSING_IN_FLIGHT`, as ever. Nothing
+/// minted, no code drawn, the projection as it was.
 #[tokio::test]
 async fn with_the_seam_closed_a_shift_open_beside_a_closing_shift_is_refused_as_today() {
     let g = gateway(Seam::Closed, false).await;
@@ -509,7 +506,7 @@ async fn with_the_seam_closed_a_shift_open_beside_a_closing_shift_is_refused_as_
     let offline = drive(&g, CASHIER_B, "SHIFT_OPEN", "b-open", NO_GOODS).await;
     assert_eq!(
         offline.status_and_code(),
-        (422, CLOSING_IN_FLIGHT),
+        (503, TOO_FEW_FOR_SHIFT),
         "{offline:?}"
     );
     assert_eq!(footprint(pool).await, before, "nothing minted offline");
@@ -532,7 +529,7 @@ async fn with_the_seam_closed_a_shift_open_beside_a_closing_shift_is_refused_as_
         .is_empty());
 }
 
-// ─── the seam open: the detaching open ───────────────────────────────────────
+// ─── the detaching open ──────────────────────────────────────────────────────
 
 /// Shift 1 (cashier A): open, a sale, an offline Z — closing in the drain. Cashier B opens the
 /// next shift: issued offline, the new shift `OPENED_LOCAL_PENDING_DRAIN` and current, shift 1
@@ -599,7 +596,7 @@ async fn with_the_seam_open_another_cashier_opens_the_next_shift_beside_the_clos
     assert_eq!(begins, 1, "no BEGIN minted by a detaching open");
 }
 
-/// The seam open does not open the online channel: a register ONLINE with its shift closing in
+/// The detaching open is offline only: a register ONLINE with its shift closing in
 /// the drain refuses the open `SHIFT_CLOSING_IN_FLIGHT`, nothing minted.
 #[tokio::test]
 async fn with_the_seam_open_the_detaching_open_is_refused_online() {
@@ -708,16 +705,16 @@ async fn b_busy_on_the_other_register(g: &Gateway) {
     );
 }
 
-/// The cashier-busy check runs for a closing register only with the seam open. With it closed,
-/// B — busy on FN_OTHER — asking for a shift on FN, whose shift is closing in the drain, hears
-/// FN's own refusal (`SHIFT_CLOSING_IN_FLIGHT`, the acquire stage), not the busy one; nothing
-/// minted.
+/// The cashier-busy check is the offline open's. ONLINE, B — busy on FN_OTHER — asking for a shift
+/// on FN, whose shift is closing in the drain, hears FN's own refusal (`SHIFT_CLOSING_IN_FLIGHT`,
+/// the acquire stage), not the busy one; nothing minted.
 #[tokio::test]
 async fn with_the_seam_closed_a_busy_cashier_hears_the_closing_registers_own_refusal() {
     let g = gateway(Seam::Closed, false).await;
     let pool = g.app.db();
     b_busy_on_the_other_register(&g).await;
     shift_closing_in_the_drain(&g, 12, false).await;
+    set_mode(pool, NodeMode::Online).await;
     let before = footprint(pool).await;
 
     let refused = drive(&g, CASHIER_B, "SHIFT_OPEN", "b-open", NO_GOODS).await;
@@ -730,7 +727,7 @@ async fn with_the_seam_closed_a_busy_cashier_hears_the_closing_registers_own_ref
     assert_eq!(footprint(pool).await, before, "nothing minted");
 }
 
-/// The seam open lets the busy check run beside a CLOSING shift only — not beside a shift that is
+/// The busy check runs beside a CLOSING shift only — not beside a shift that is
 /// open: B, busy on FN_OTHER, asking for a shift on FN whose shift A opened offline
 /// (`OPENED_LOCAL_PENDING_DRAIN`) hears FN's own answer, `SHIFT_ALREADY_OPEN`; nothing minted.
 #[tokio::test]
