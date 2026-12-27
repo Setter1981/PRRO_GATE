@@ -572,6 +572,19 @@ async fn two_stopped_shifts(reject_at: usize) {
     assert_clean(pool).await;
     let was = ledger(pool).await;
 
+    // What the cash program is told: come again with the same key, nothing was issued.
+    let stopped = (503, "NODE_STOP_MODE".to_string());
+    for cashier in [CASHIER_A, CASHIER_B] {
+        for (command, idem) in [(SELL, "sell-stopped"), (OPEN, "open-stopped")] {
+            let idem = format!("{idem}-{cashier}");
+            assert_eq!(
+                refused(&g, cashier, command, &idem).await,
+                stopped,
+                "{command} by {cashier}"
+            );
+        }
+    }
+
     let resumed = act(
         &g,
         ActionRequest::ResumeDelivery {
