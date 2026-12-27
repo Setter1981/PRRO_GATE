@@ -24,11 +24,13 @@ const Z: &str = "Z_REPORT";
 
 /// Every document of the register in order: its type and state.
 async fn documents(pool: &SqlitePool) -> Vec<(String, String)> {
-    sqlx::query_as("SELECT doc_type, state FROM fiscal_documents WHERE fiscal_number = ? ORDER BY lnd")
-        .bind(FN)
-        .fetch_all(pool)
-        .await
-        .unwrap()
+    sqlx::query_as(
+        "SELECT doc_type, state FROM fiscal_documents WHERE fiscal_number = ? ORDER BY lnd",
+    )
+    .bind(FN)
+    .fetch_all(pool)
+    .await
+    .unwrap()
 }
 
 async fn codes_consumed(pool: &SqlitePool) -> i64 {

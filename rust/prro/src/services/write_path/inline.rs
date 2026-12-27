@@ -2537,10 +2537,8 @@ fn held_to_offline_close_reserve(doc_type: DocType) -> bool {
 fn begin_may_be_minted_for(doc_type: DocType, shift_state: ShiftState) -> bool {
     !matches!(
         (doc_type, shift_state),
-        (
-            DocType::OfflineSessionBegin | DocType::OfflineSessionEnd,
-            _
-        ) | (DocType::ShiftOpen, ShiftState::ClosingLocalPendingDrain)
+        (DocType::OfflineSessionBegin | DocType::OfflineSessionEnd, _)
+            | (DocType::ShiftOpen, ShiftState::ClosingLocalPendingDrain)
     ) && stage_acquire::shift_guard_admits(doc_type, shift_state, Channel::Offline)
 }
 

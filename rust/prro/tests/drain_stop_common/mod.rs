@@ -839,8 +839,7 @@ pub async fn gateway_with(_: Seam, extra: &str) -> Gateway {
     .unwrap();
     let tax = TaxService::new();
     let registry = bindings(&app, &tax).await;
-    let wp: Arc<dyn WritePathEntry> =
-        Arc::new(InlineWritePath::new(app.clone(), registry.clone()));
+    let wp: Arc<dyn WritePathEntry> = Arc::new(InlineWritePath::new(app.clone(), registry.clone()));
     Gateway {
         app,
         wp,

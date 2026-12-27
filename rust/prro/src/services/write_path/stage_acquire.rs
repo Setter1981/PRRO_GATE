@@ -1705,11 +1705,7 @@ async fn reject(
 /// own rule ([`check_shift_guard`], the one table), for whoever must know it before the document is
 /// at the guard: the BEGIN of an offline session is minted only for a document its own guard would
 /// admit, and the close reserve is judged only for one (`inline`). Pure.
-pub fn shift_guard_admits(
-    doc_type: DocType,
-    shift_state: ShiftState,
-    channel: Channel,
-) -> bool {
+pub fn shift_guard_admits(doc_type: DocType, shift_state: ShiftState, channel: Channel) -> bool {
     check_shift_guard(doc_type, shift_state, channel).is_none()
 }
 
@@ -2266,11 +2262,7 @@ mod channel_aware_matrix_tests {
     /// Independent re-implementation of the spec §3.4 matrix used as
     /// the test oracle.  Authoritative `check_shift_guard` MUST agree
     /// with this verdict per cell.
-    fn expected_outcome(
-        doc: DocType,
-        state: ShiftState,
-        ch: Channel,
-    ) -> Option<RejectionReason> {
+    fn expected_outcome(doc: DocType, state: ShiftState, ch: Channel) -> Option<RejectionReason> {
         use Channel::*;
         use DocType::*;
         use ShiftState::*;

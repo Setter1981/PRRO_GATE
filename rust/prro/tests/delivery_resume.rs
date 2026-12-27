@@ -332,8 +332,7 @@ async fn gateway(_: Seam) -> Gateway {
             .await
             .expect("build_from_db"),
     );
-    let wp: Arc<dyn WritePathEntry> =
-        Arc::new(InlineWritePath::new(app.clone(), registry.clone()));
+    let wp: Arc<dyn WritePathEntry> = Arc::new(InlineWritePath::new(app.clone(), registry.clone()));
     Gateway {
         app,
         wp,
