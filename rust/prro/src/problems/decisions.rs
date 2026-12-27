@@ -11,6 +11,7 @@
 //! that adds it.
 
 use super::{ProblemClass, KIND_RELEASE_WAITED_FOR_CLOSED_SHIFT};
+use crate::services::deregistered;
 use crate::services::offline_sync::offline_code_replenish::EVENT_CODES_REQUEST_NOT_SENT;
 use crate::services::reconciliation::boot_phase::SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT;
 use crate::services::reconciliation::tax_answer_rows;
@@ -305,6 +306,28 @@ pub const AUDIT: &[AuditKind] = &[
         "STAGE_ACQUIRE_WAITS_TAX_SERVICE_REFUSED",
         "Запит відхилено: податкова ще не відповіла про попередній документ каси. Щойно відповість, \
          каса запрацює сама; нічого робити не треба.",
+    ),
+    // It said once that it does not hold the register: blocked until it says so again, or not.
+    tax_service(
+        deregistered::REGISTRATION_NOT_CONFIRMED,
+        "Податкова відповіла, що касу не зареєстровано. Касу заблоковано до повторної перевірки; \
+         перевірте реєстрацію каси в Електронному кабінеті.",
+    ),
+    // The tax service no longer holds the register; the mode is final.
+    tax_service(
+        deregistered::REGISTER_DEREGISTERED,
+        "Касу знято з обліку в податковій (підтверджено двічі): жодного документа на ній більше не \
+         буде. Зареєструйте нову касу; непередані документи цієї каси позначені на її сторінці.",
+    ),
+    tax_service(
+        deregistered::REFUSED_EVENT,
+        "Запит відхилено: касу знято з обліку в податковій. Касова програма має працювати на \
+         новій касі.",
+    ),
+    tax_service(
+        deregistered::REINSTALLED_EVENT,
+        "Запис стану каси було втрачено; за журналом її знято з обліку в податковій, тож вона \
+         лишається закритою. Повідомте підтримку: базу, схоже, пошкоджено.",
     ),
     // Its check has one document's id and another's content.
     tax_service(
@@ -1086,6 +1109,7 @@ pub const REFUSALS: &[(&str, Decision)] = &[
     // The tax service has not said what became of a receipt.
     ("Z_QUIESCENCE_PENDING", Decision::TaxService),
     ("NODE_WAITS_TAX_SERVICE", Decision::TaxService),
+    ("REGISTER_DEREGISTERED", Decision::TaxService),
     ("FISCAL_REJECTED", Decision::TaxService),
     // The calling program's request does not meet the contract.
     ("ARTICLE_CODE_INVALID", Decision::KnownDifference),

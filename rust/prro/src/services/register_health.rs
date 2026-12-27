@@ -370,6 +370,7 @@ pub fn attention_with_held(
         NodeMode::StopMode => reasons.push("NODE_STOP_MODE"),
         NodeMode::Blocked => reasons.push("NODE_BLOCKED"),
         NodeMode::CryptoDegraded => reasons.push("NODE_CRYPTO_DEGRADED"),
+        NodeMode::Deregistered => reasons.push("REGISTER_DEREGISTERED"),
         NodeMode::Online | NodeMode::GoingOffline | NodeMode::Offline | NodeMode::GoingOnline => {}
     }
     if held_selling_offline {

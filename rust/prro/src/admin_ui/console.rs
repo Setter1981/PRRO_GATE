@@ -2008,6 +2008,9 @@ fn refusal_text(op: ConsoleOp, code: &str) -> String {
              за хвилину"
         }
         "NODE_BLOCKED" => "касу заблоковано",
+        "REGISTER_DEREGISTERED" => {
+            "касу знято з обліку в податковій; працюйте на новій зареєстрованій касі"
+        }
         "NODE_GOING_ONLINE" => "каса повертається онлайн — повторіть за хвилину",
         "FISCAL_REJECTED" => "податкова відхилила документ",
         "CASHIER_SHIFT_OPEN_ELSEWHERE" => "у касира вже відкрита зміна на іншій касі",
@@ -2550,6 +2553,7 @@ mod tests {
             "NODE_STOP_MODE",
             "NODE_WAITS_TAX_SERVICE",
             "NODE_BLOCKED",
+            "REGISTER_DEREGISTERED",
             "NODE_GOING_ONLINE",
             "FISCAL_REJECTED",
             "SHIFT_DURATION_LIMIT_EXCEEDED",

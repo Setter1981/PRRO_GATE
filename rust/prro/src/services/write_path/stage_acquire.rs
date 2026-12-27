@@ -381,6 +381,7 @@ pub async fn run_with(
             //   Blocked                     → reject (operator manual recovery)
             //   StopMode                    → reject (legal hold)
             //   CryptoDegraded              → reject (crypto subsystem degraded)
+            //   Deregistered                → reject for good (no such register any more)
             let channel = match node_state.mode {
                 NodeMode::Online => Channel::Online,
                 NodeMode::Offline | NodeMode::GoingOffline => Channel::Offline,
@@ -456,6 +457,23 @@ pub async fn run_with(
                         RejectionReason::NodeCryptoDegraded,
                         "node_crypto_degraded",
                         Severity::Critical,
+                        Some(mode_refusal_context(
+                            &fn_id,
+                            command.doc_type,
+                            node_state.mode,
+                            None,
+                        )),
+                    )
+                    .await;
+                }
+                NodeMode::Deregistered => {
+                    return reject(
+                        tx,
+                        try_again_key,
+                        &request_id,
+                        RejectionReason::RegisterDeregistered,
+                        "register_deregistered",
+                        Severity::Warning,
                         Some(mode_refusal_context(
                             &fn_id,
                             command.doc_type,
@@ -1601,6 +1619,7 @@ fn spec_event_for(reason: &RejectionReason) -> Option<&'static str> {
         NodeStopMode => Some("STAGE_ACQUIRE_STOP_MODE_REFUSED"),
         NodeWaitsTaxService => Some("STAGE_ACQUIRE_WAITS_TAX_SERVICE_REFUSED"),
         NodeCryptoDegraded => Some("STAGE_ACQUIRE_CRYPTO_DEGRADED_REFUSED"),
+        RegisterDeregistered => Some(crate::services::deregistered::REFUSED_EVENT),
         ShiftOpenMissingCashier => Some("SHIFT_OPEN_MISSING_CASHIER"),
         ShiftCloseByOtherCashier => Some("SHIFT_CLOSE_BY_OTHER_CASHIER"),
         ShiftOpenPendingDrainOpRefused => Some("SHIFT_OPEN_PENDING_DRAIN_OP_REFUSED"),

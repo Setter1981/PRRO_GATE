@@ -934,6 +934,39 @@ pub(crate) async fn refuse_pre_acquire(
     refuse_pre_acquire_with(pool, row, event_type, code, TryAgainKey::Recorded).await
 }
 
+/// Refuse `row` for good when its register is `DEREGISTERED` (`services::deregistered`): `422
+/// REGISTER_DEREGISTERED`, the inbox row `REJECTED` with one audit row, nothing minted. `None` —
+/// the register is not deregistered. Asked by the binding before the register's channel and key
+/// are looked up (a finished register may have neither) and by [`run`] for every other caller;
+/// `stage_acquire`'s mode guard stays the backstop.
+pub(crate) async fn refuse_on_a_deregistered_register(
+    pool: &SqlitePool,
+    row: &InboxRow,
+) -> Option<Result<FiscalOutcome, FiscalError>> {
+    use crate::services::deregistered;
+    match deregistered::is_deregistered(pool, &row.fiscal_number).await {
+        Ok(false) => None,
+        Ok(true) => Some(
+            refuse_pre_acquire(
+                pool,
+                row,
+                deregistered::REFUSED_EVENT,
+                codes::REGISTER_DEREGISTERED,
+            )
+            .await,
+        ),
+        // Not read: the acquire's mode guard reads it again and decides.
+        Err(error) => {
+            tracing::warn!(
+                fiscal_number = %row.fiscal_number,
+                %error,
+                "the register's mode could not be read before the request"
+            );
+            None
+        }
+    }
+}
+
 /// [`refuse_pre_acquire`] whose code may be a "try again later" one: `try_again_key` says what
 /// becomes of the row then ([`refused_key`]).
 async fn refuse_pre_acquire_with(
@@ -1208,6 +1241,11 @@ pub async fn run(
     budget_gate: TimeBudgetGate<'_>,
 ) -> Result<FiscalOutcome, FiscalError> {
     let request_id = row.request_id;
+
+    // A deregistered register issues nothing, whatever is asked: before every other gate.
+    if let Some(refused) = refuse_on_a_deregistered_register(pool, row).await {
+        return refused;
+    }
 
     // PR-Z2 (online-half): SELL/RETURN **and** SHIFT_OPEN route live through the
     // happy-path stages below (SHIFT_OPEN reuses the same acquire→sign→send→

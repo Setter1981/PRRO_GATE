@@ -185,6 +185,9 @@ pub enum RejectionReason {
     /// (key expiry imminent, sidecar down).  Operator MUST intervene
     /// before next op succeeds.
     NodeCryptoDegraded,
+    /// Mode = `Deregistered` — the tax service no longer holds this register. Final: no document
+    /// will ever be issued on it again.
+    RegisterDeregistered,
 
     // ─── Channel-aware shift-guard refusals ──────────────────────────
     /// Online op attempted while shift is in `OpenedLocalPendingDrain`
@@ -267,7 +270,7 @@ pub enum RejectionReason {
 /// - `NodeMode::Online` → `Channel::Online`
 /// - `NodeMode::Offline` / `NodeMode::GoingOffline` → `Channel::Offline`
 /// - `NodeMode::GoingOnline` / `NodeMode::Blocked` / `NodeMode::StopMode`
-///   / `NodeMode::CryptoDegraded` → REJECTED at mode guard (BEFORE
+///   / `NodeMode::CryptoDegraded` / `NodeMode::Deregistered` → REJECTED at mode guard (BEFORE
 ///   `check_shift_guard` is invoked); no `Channel` value produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Channel {

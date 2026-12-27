@@ -243,7 +243,9 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         // The request's document was made and ended never issued. Not a 503: the same key is
         // answered the recorded refusal for ever, a NEW key is needed.
         | "DOC_ABORTED"
-        | "OFFLINE_CODE_POOL_EXHAUSTED" => 422,
+        | "OFFLINE_CODE_POOL_EXHAUSTED"
+        // The tax service no longer holds this register: no key will ever be served on it.
+        | "REGISTER_DEREGISTERED" => 422,
         "INVALID_CASHIER_ID" | "MALFORMED_JSON" | "BAD_REQUEST_KEY" => 400,
         // Adapter-shell codes (server.rs `adapter_error`) carry their own
         // hard-coded status; listed here so the map stays TOTAL over the

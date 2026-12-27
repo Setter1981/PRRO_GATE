@@ -38,6 +38,7 @@ pub fn node_mode(mode: &str) -> Option<(&'static str, Tone)> {
         "BLOCKED" => ("заблоковано", Tone::Bad),
         "STOP_MODE" => ("стоп — потрібна людина", Tone::Bad),
         "CRYPTO_DEGRADED" => ("проблема з ключем підпису", Tone::Bad),
+        "DEREGISTERED" => ("знято з обліку в ДПС", Tone::Bad),
         _ => return None,
     })
 }
@@ -94,6 +95,10 @@ pub fn attention(code: &str) -> Option<&'static str> {
              запрацює сама. Нічого робити не треба."
         }
         "NODE_BLOCKED" => "Каса заблокована: продаж неможливий.",
+        "REGISTER_DEREGISTERED" => {
+            "Касу знято з обліку в ДПС: жодного документа на ній більше не буде. Зареєструйте нову \
+             касу й працюйте на її номері; непередані документи залишаються тут позначеними."
+        }
         "NODE_CRYPTO_DEGRADED" => "Не вдається підписувати документи — перевірте ключ касира.",
         "DELIVERY_HELD_SELLING_OFFLINE" => {
             "Зв'язку з ДПС немає посеред передачі офлайн-документів: каса продає офлайн, а один \
@@ -318,6 +323,12 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "NODE_STOP_MODE" => "касу зупинено (стоп)",
         "NODE_WAITS_TAX_SERVICE" => "каса чекає відповіді ДПС про попередній документ",
         "NODE_BLOCKED" => "касу заблоковано",
+        "REGISTRATION_NOT_CONFIRMED" => "ДПС відповіла, що касу не зареєстровано: заблоковано до повторної перевірки",
+        "BOOT_LEDGER_WITHOUT_NODE_STATE_DEREGISTERED" => {
+            "запис стану каси втрачено; за журналом її знято з обліку в ДПС"
+        }
+        "REGISTER_DEREGISTERED" => "касу знято з обліку в ДПС",
+        "REGISTER_DEREGISTERED_REFUSED" => "відхилено запит: касу знято з обліку в ДПС",
         "NODE_CRYPTO_DEGRADED" => "проблема з ключем підпису",
         "ADMIN_GO_OFFLINE" => "оператор перевів касу в офлайн",
         "OFFLINE_HOLD_REPLACED" => "змінено термін офлайну за командою",
@@ -606,6 +617,7 @@ mod tests {
             "BLOCKED",
             "STOP_MODE",
             "CRYPTO_DEGRADED",
+            "DEREGISTERED",
         ] {
             assert!(node_mode(m).is_some(), "{m}");
         }
@@ -627,6 +639,7 @@ mod tests {
             "WAITS_TAX_SERVICE",
             "NODE_BLOCKED",
             "NODE_CRYPTO_DEGRADED",
+            "REGISTER_DEREGISTERED",
             "SHIFT_REQUIRES_MANUAL_RECONCILIATION",
             "SHIFT_ERROR",
             "SHIFT_DURATION_LIMIT_NEAR",

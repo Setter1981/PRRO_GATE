@@ -122,6 +122,9 @@ str_enum!(NodeMode {
     Blocked        => "BLOCKED",
     StopMode       => "STOP_MODE",
     CryptoDegraded => "CRYPTO_DEGRADED",
+    // The tax service no longer holds this register (`-13`, confirmed). FINAL: entered only by
+    // `prro::services::deregistered::deregister_tx`, left by nothing (migration 060's trigger).
+    Deregistered   => "DEREGISTERED",
 });
 
 str_enum!(Protocol {

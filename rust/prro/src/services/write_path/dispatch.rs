@@ -88,7 +88,7 @@ pub enum PostSignRoute {
 
 /// Typed reasons the dispatcher may refuse to route a doc.
 ///
-/// All 4 variants correspond to node modes that the operator W7b
+/// All 5 variants correspond to node modes that the operator W7b
 /// pin explicitly named as non-routable: docs in `Signed` state
 /// cannot proceed in these modes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +104,8 @@ pub enum DispatcherRefusalReason {
     /// signing newly emitted docs would not be safe even though
     /// THIS doc already passed stage_sign — preserves I10).
     NodeCryptoDegraded,
+    /// Node is `Deregistered`: the tax service no longer holds the register. Final.
+    RegisterDeregistered,
     /// Node is in `GoingOnline` (W9 backlog-drain in progress).
     /// Emitting a new offline_local_ack would extend the drain
     /// set, which is W7-out-of-scope per criterion 6 of
@@ -186,6 +188,16 @@ pub async fn dispatch_post_sign(
                 fiscal_number,
                 "CRYPTO_DEGRADED",
                 DispatcherRefusalReason::NodeCryptoDegraded,
+            )
+            .await
+        }
+        NodeMode::Deregistered => {
+            audit_and_return_refused(
+                pool,
+                doc_id,
+                fiscal_number,
+                "DEREGISTERED",
+                DispatcherRefusalReason::RegisterDeregistered,
             )
             .await
         }

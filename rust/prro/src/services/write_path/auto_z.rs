@@ -452,6 +452,7 @@ fn refused_by_the_mode(mode: NodeMode) -> Option<&'static str> {
         NodeMode::StopMode => Some(codes::NODE_STOP_MODE),
         NodeMode::Blocked => Some(codes::NODE_BLOCKED),
         NodeMode::CryptoDegraded => Some(codes::NODE_CRYPTO_DEGRADED),
+        NodeMode::Deregistered => Some(codes::REGISTER_DEREGISTERED),
     }
 }
 

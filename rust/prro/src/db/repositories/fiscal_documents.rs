@@ -1885,6 +1885,44 @@ pub(crate) use never_owed_sql;
 /// "Never owed" of the table at [`is_ruled_out`], over the bare columns of `fiscal_documents`.
 pub(crate) const NEVER_OWED_SQL: &str = never_owed_sql!("");
 
+/// "Undelivered because the register was deregistered", over the bare columns of
+/// `fiscal_documents` — the ONE definition, derived, never stored: a document that is not final, of
+/// a register whose mode is `DEREGISTERED`. Final: `ACK`, `REJECTED`, `CANCELLED`, `ABORTED`, and a
+/// document a person ruled out ([`is_ruled_out`]). Nothing will ever send, confirm or rule on it.
+pub(crate) const UNDELIVERED_OF_DEREGISTERED_SQL: &str = concat!(
+    "(state NOT IN ('ACK','REJECTED','CANCELLED','ABORTED') AND NOT ",
+    ruled_out_sql!(""),
+    " AND EXISTS (SELECT 1 FROM node_state n \
+                  WHERE n.fiscal_number = fiscal_documents.fiscal_number \
+                    AND n.mode = 'DEREGISTERED'))"
+);
+
+/// A document of [`UNDELIVERED_OF_DEREGISTERED_SQL`].
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct UndeliveredDocument {
+    /// Lower-case hex.
+    pub document_id: String,
+    pub lnd: i64,
+    pub doc_type: String,
+    pub state: String,
+}
+
+/// The register's documents of [`UNDELIVERED_OF_DEREGISTERED_SQL`], in the order they were issued;
+/// empty on a register that is not deregistered.
+pub async fn undelivered_of_deregistered(
+    conn: &mut sqlx::SqliteConnection,
+    fiscal_number: &str,
+) -> sqlx::Result<Vec<UndeliveredDocument>> {
+    sqlx::query_as(&format!(
+        "SELECT lower(hex(document_id)) AS document_id, lnd, doc_type, state \
+         FROM fiscal_documents WHERE fiscal_number = ? AND {UNDELIVERED_OF_DEREGISTERED_SQL} \
+         ORDER BY lnd, document_id"
+    ))
+    .bind(fiscal_number)
+    .fetch_all(conn)
+    .await
+}
+
 /// Operator decisions 2026-12-16 (the excise stamp ledger, migration 055) — does a SALE in this
 /// state still HOLD the excise stamps it carries (a later sale of one of them is a resale)? A
 /// RETURN gives its stamps back only once it is ISSUED ([`is_issued`], see

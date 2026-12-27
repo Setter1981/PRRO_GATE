@@ -1129,6 +1129,7 @@ mod response_tests {
             NodeMode::Blocked => "BLOCKED",
             NodeMode::StopMode => "STOP_MODE",
             NodeMode::CryptoDegraded => "CRYPTO_DEGRADED",
+            NodeMode::Deregistered => "DEREGISTERED",
         };
         for m in [
             NodeMode::Online,
@@ -1138,6 +1139,7 @@ mod response_tests {
             NodeMode::Blocked,
             NodeMode::StopMode,
             NodeMode::CryptoDegraded,
+            NodeMode::Deregistered,
         ] {
             assert_eq!(m.as_str(), node_wire(m), "node_mode wire-string drift");
         }
