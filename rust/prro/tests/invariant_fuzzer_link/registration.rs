@@ -717,6 +717,8 @@ impl Case {
     pub(super) async fn d5_everybody_else_sells(&mut self) {
         let regs = self.books.as_ref().map_or(0, |b| b.regs.len());
         let gone = (0..regs).any(|reg| self.off_the_books(reg));
+        // A kill whose call the case never reached is over with the case.
+        self.lane.link.disarm_kill();
         for reg in 0..regs {
             // A glitch nobody met is over by now.
             self.lane.link.glitch(&self.fn_of(reg), 0, false);
