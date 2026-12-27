@@ -124,6 +124,7 @@ first) → shift Opened → online Z_REPORT (close)`. Pinned by
 `pilot_offline_shift_lifecycle_e2e::drill_a_*`.
 
 **O3 Drill B («полный offline-день»):** `boot → GO_OFFLINE → offline SHIFT_OPEN
-→ offline SELLs → offline Z_REPORT (local-Z → ClosingLocalPendingDrain; a new
-shift is refused until drained) → GO_ONLINE → drain of everything (Z doc last)
-→ shift Closed`. Pinned by `pilot_offline_shift_lifecycle_e2e::drill_b_*`.
+→ offline SELLs → offline Z_REPORT (local-Z → ClosingLocalPendingDrain) →
+GO_ONLINE → drain of everything (Z doc last) → shift Closed`. Since 0.2.5 the
+next shift may be opened offline beside the closing one, and both drain. Pinned
+by `next_shift_during_an_outage::two_full_offline_days_the_second_shift_opens_and_both_drain`.
