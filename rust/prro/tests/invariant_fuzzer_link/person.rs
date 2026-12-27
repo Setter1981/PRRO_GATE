@@ -1207,7 +1207,8 @@ impl Case {
                 ));
                 let after = fingerprint(self.lane.db(), &fn_id).await;
                 self.p7_p8(reg, &action, said, hold.is_some(), &before, &after);
-                self.d2_d4_the_press(reg, action.name, said);
+                let reads = pressed.as_ref().is_some_and(|p| p.reads);
+                self.d2_d4_the_press(reg, action.name, reads, said);
             }
         }
         // Did the action resolve the document held before it? (After a death: the ledger says.)

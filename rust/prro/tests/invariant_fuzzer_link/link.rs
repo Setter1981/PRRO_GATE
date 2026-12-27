@@ -85,8 +85,8 @@ pub enum LinkState {
     HalfOpen,
 }
 
-/// The phase of the calls `check-before-deregistration` makes.
-pub const READ_ONLY_CHECK: &str = "check-before-deregistration";
+/// The phase of the calls a person's read-only action makes (`OperatorAction::writes_nothing`).
+pub const READ_ONLY_ACTION: &str = "operator, read-only";
 
 /// The kind of a wire call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -295,6 +295,8 @@ pub enum Said {
 /// What a press answered.
 #[derive(Debug, Clone)]
 pub struct Pressed {
+    /// The action changes nothing (`OperatorAction::writes_nothing`).
+    pub reads: bool,
     pub said: Said,
     pub exit_code: i32,
     /// The report, as printed.
@@ -626,12 +628,12 @@ impl Lane {
         &mut self,
         action: prro::operator_actions::ActionRequest,
     ) -> Option<Pressed> {
-        // The read-only check has a phase of its own: it works on a register that is over too.
-        self.link.set_phase(match &action {
-            prro::operator_actions::ActionRequest::CheckBeforeDeregistration { .. } => {
-                crate::link::READ_ONLY_CHECK
-            }
-            _ => "operator",
+        // A read-only action has a phase of its own: it works on a register that is over too.
+        let reads = action.parse().is_ok_and(|a| a.writes_nothing());
+        self.link.set_phase(if reads {
+            crate::link::READ_ONLY_ACTION
+        } else {
+            "operator"
         });
         let killable = self.link.kill_armed();
         self.run(move |lane| {
@@ -654,6 +656,7 @@ impl Lane {
                 }
                 let report = prro::operator_actions::report(name, &result);
                 Pressed {
+                    reads,
                     said: said(&result, report.exit_code),
                     exit_code: report.exit_code,
                     report: format!(
