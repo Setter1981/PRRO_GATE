@@ -484,10 +484,11 @@ pub(crate) struct WaitingHold {
 
 /// THE hold of `fiscal_number` the held resolver may still settle by itself, whatever the node's
 /// mode: the resting TRANSIENT hold ([`HELD_TRANSIENT_HOLD_FROM_WHERE`]) of a document it resolves
-/// (a drain hold, the session's held END, an online one of [`AUTO_RESOLVABLE_DOC_TYPES`]), no shift
-/// of the register in manual reconciliation, not restored by boot ([`is_restored_hold`]) and with
-/// no verdict for a person ([`hold_needs_a_person`]). `None` — no hold, or a person's. Reads only,
-/// on the caller's connection.
+/// (a drain hold — [`is_drain_hold`]; the session's held END — [`is_held_session_end`]; an online one
+/// of [`AUTO_RESOLVABLE_DOC_TYPES`] with no shift of the register in manual reconciliation), not
+/// restored by boot ([`is_restored_hold`]) and with no verdict for a person
+/// ([`hold_needs_a_person`]). `None` — no hold, or a person's. Reads only, on the caller's
+/// connection.
 pub(crate) async fn hold_waits_for_the_tax_service(
     conn: &mut SqliteConnection,
     fiscal_number: &str,

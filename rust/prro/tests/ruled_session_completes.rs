@@ -2126,6 +2126,52 @@ async fn s4_a_refused_end_beside_the_shift_is_said_and_stays_a_persons() {
     }
 }
 
+/// S7. What the register answers while the END sent beside the shift is held: the STOP waits for the
+/// tax service (the resolver settles it), the SHIFT waits for a person, and the status says both. The
+/// same stop over an END that is a person's says so in the code and in the status.
+#[tokio::test]
+async fn s7_the_stop_over_a_held_end_beside_the_shift_waits_for_the_tax_service() {
+    for persons in [false, true] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        sale_and_z_the_sale_lost(&g).await;
+        rule_not_accepted(&g).await;
+        if persons {
+            g.tax.reject_send_with(0, -6);
+            assert!(!drain_tick(&g).await.unwrap().finalized());
+        } else {
+            g.tax.drop_send_in(0);
+            the_end_is_held(&g).await;
+        }
+        assert_eq!(node_mode(pool).await, "STOP_MODE");
+        assert_eq!(ends(pool).await[0].0, "SENDING");
+        let (code, reason) = match persons {
+            false => ("NODE_WAITS_TAX_SERVICE", "WAITS_TAX_SERVICE"),
+            true => ("NODE_STOP_MODE", "NODE_STOP_MODE"),
+        };
+        let sale = drive(&g, CASHIER_A, "SELL", "over-the-end", CASH_SALE).await;
+        assert_eq!((sale.status, sale.code.as_str()), (503, code), "{sale:?}");
+        senior_z_refused(&g, code).await;
+        let status = prro::runtime::ingress::server::build_status(pool, FN, None)
+            .await
+            .expect("the status");
+        let said: Vec<&str> = status
+            .attention
+            .iter()
+            .map(String::as_str)
+            .filter(|r| {
+                [
+                    "WAITS_TAX_SERVICE",
+                    "NODE_STOP_MODE",
+                    "SHIFT_REQUIRES_MANUAL_RECONCILIATION",
+                ]
+                .contains(r)
+            })
+            .collect();
+        assert_eq!(said, [reason, "SHIFT_REQUIRES_MANUAL_RECONCILIATION"]);
+    }
+}
+
 /// A shift opened AND, with `closed`, closed offline; the link back.
 async fn opened_offline(g: &Gateway, closed: bool) {
     g.tax.check_the_chain();
