@@ -1331,6 +1331,59 @@ async fn a_suspected_register_sells_nothing_once_its_held_document_is_settled() 
     clean(&g).await;
 }
 
+/// What happens today (found by the link fuzzer): the held resolver does not look at the suspicion.
+/// A document lost on its way is SENT again by the service itself, over a stop the suspicion found.
+#[tokio::test]
+async fn the_held_resolver_sends_again_over_a_suspected_stop() {
+    let (g, book) = register().await;
+    let pool = g.app.db();
+    g.tax.drop_send_in(0);
+    g.tax.last_chk_down(true);
+    answer(&g, "SELL", "held").await;
+    assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture");
+    book.says(FN, Info::Code(-13));
+    Asker::new().after(&g, 0).await;
+    assert_eq!(attention(&g).await[0], "REGISTRATION_NOT_CONFIRMED");
+
+    let sent = g.tax.sends();
+    g.tax.last_chk_down(false);
+    minutes(&g, 1).await;
+    assert_eq!(g.tax.sends(), sent + 1, "sent while the suspicion stands");
+    assert_eq!(doc_state(pool, "held").await, "ACK");
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    nothing_is_issued(&g).await;
+}
+
+/// The same over the suspicion's own block: the register sold offline over the held document.
+#[tokio::test]
+async fn the_held_resolver_sends_again_over_a_suspicions_block() {
+    let (g, book) = register().await;
+    let pool = g.app.db();
+    go_offline(&g, 20).await;
+    issue(&g, CASHIER_A, "SELL", "off-1", CASH_SALE).await;
+    issue(&g, CASHIER_A, "SELL", "off-2", CASH_SALE).await;
+    link_back(&g).await;
+    // The BEGIN is taken and confirmed; the first sale is lost on its way, the link gone.
+    g.tax.drop_send_in(1);
+    g.tax.last_chk_down_after(Some(1));
+    drain_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
+    minutes(&g, 1).await;
+    assert_eq!(node_mode(pool).await, "OFFLINE", "fixture: interrupted");
+    assert_eq!(doc_state(pool, "off-1").await, "SENDING", "fixture: held");
+    book.says(FN, Info::Code(-13));
+    Asker::new().after(&g, 0).await;
+    assert_eq!(node_mode(pool).await, "BLOCKED");
+
+    let sent = g.tax.sends();
+    g.tax.last_chk_down_after(None);
+    minutes(&g, 1).await;
+    assert_eq!(g.tax.sends(), sent + 1, "sent while the suspicion stands");
+    assert_eq!(doc_state(pool, "off-1").await, "ACK");
+    assert_eq!(doc_state(pool, "off-2").await, "OFFLINE_LOCAL_ACK");
+    assert_eq!(node_mode(pool).await, "BLOCKED");
+    clean(&g).await;
+}
+
 /// The same for a register that leaves another stop under a suspicion: `CRYPTO_DEGRADED` has ended,
 /// into `ONLINE` or into an offline session with nothing issued in it yet — no BEGIN either.
 #[tokio::test]
