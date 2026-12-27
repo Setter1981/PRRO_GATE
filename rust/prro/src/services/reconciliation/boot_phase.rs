@@ -2985,7 +2985,10 @@ pub async fn run_boot_tip_guard(
     if let Some(row) = node_state::get(pool, fiscal_number).await? {
         if matches!(
             row.mode,
-            NodeMode::Blocked | NodeMode::StopMode | NodeMode::CryptoDegraded
+            NodeMode::Blocked
+                | NodeMode::StopMode
+                | NodeMode::CryptoDegraded
+                | NodeMode::Deregistered
         ) {
             tracing::info!(
                 fiscal_number = %fiscal_number,

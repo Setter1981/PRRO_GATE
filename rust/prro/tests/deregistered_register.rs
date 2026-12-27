@@ -246,6 +246,8 @@ const CASH_RETURN: &str = r#"{"direction":"RETURN","goods":[{"name":"Item","quan
 async fn every_document_request_is_refused_for_good() {
     let g = gateway(Seam::Closed).await;
     issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
+    // Cash for the return: a request wrong by itself is told so first, on any register.
+    issue_online(&g, CASHIER_A, "SELL", "cash", CASH_SALE).await;
     deregister(&g).await;
     let pool = g.app.db();
     let before = shift_and_documents(pool).await;
@@ -289,10 +291,9 @@ async fn every_document_request_is_refused_for_good() {
         "DEREGISTERED"
     );
     assert_eq!(
-        status.attention.first().map(|r| r.to_string()).as_deref(),
-        Some("REGISTER_DEREGISTERED"),
-        "{:?}",
-        status.attention
+        status.attention,
+        ["REGISTER_DEREGISTERED"],
+        "the one reason, the fixture's own (no codes, no header) not beside it"
     );
 }
 

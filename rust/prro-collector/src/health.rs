@@ -115,6 +115,11 @@ const SHIFT_STATES: [&str; 9] = [
 pub fn register_health(r: &Register) -> (Health, Vec<String>) {
     let mut h = Roll::new();
     let mode = r.node_mode.to_ascii_uppercase();
+    // Final: nothing else of the register can be put right, so nothing else is judged.
+    if mode == "DEREGISTERED" {
+        h.add(Health::Red, "касу знято з обліку в ДПС".into());
+        return (h.level, h.reasons);
+    }
     match mode.as_str() {
         "STOP_MODE" | "BLOCKED" => h.add(Health::Red, format!("каса зупинена ({mode})")),
         "CRYPTO_DEGRADED" => h.add(Health::Yellow, "підпис недоступний".into()),
@@ -440,6 +445,11 @@ mod tests {
                 yellow(&["немає даних: стан вузла —", "немає даних: стан зміни —"])
             );
         }
+        // The tax service no longer holds it: red, and the one reason — no other can be put right.
+        assert_eq!(
+            register_health(&reg("DEREGISTERED", "UNKNOWN", None, Some(true))),
+            (Health::Red, vec!["касу знято з обліку в ДПС".to_string()])
+        );
         assert!(register_used(&reg("ONLINE", "CLOSED", None, None)));
         assert!(!register_used(&reg("ONLINE", "CLOSED", None, Some(false))));
         assert_eq!(
