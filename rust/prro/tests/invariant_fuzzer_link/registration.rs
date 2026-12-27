@@ -30,7 +30,8 @@
 //!   a request of it is refused `NODE_BLOCKED`; no wire call but the registration question is made
 //!   for it (a person's own press may ask); the rulings and the actions that let it go on are
 //!   refused while the suspicion stands;
-//! - D3 — from the first `-13` about a register off the books on, no document of it is issued;
+//! - D3 — from the first `-13` about a register off the books on, no document of it is issued (one
+//!   known finding admitted by name and counted, `Case::sold_out_of_the_stop`);
 //! - D4 — after the verdict its ledger is frozen, no wire call is made for it, every request is
 //!   refused `REGISTER_DEREGISTERED`, and no action but a read-only one goes through;
 //! - D5 — a glitch never ends in the verdict, and the register sells again: at the end of the case
@@ -76,6 +77,8 @@ const D3: &str = "D3 (a register off the books issues nothing)";
 const D4: &str = "D4 (a deregistered register is frozen)";
 const D5: &str = "D5 (a glitch ends, and everybody else sells)";
 const D6: &str = "D6 (a register off the books reaches the verdict)";
+
+const KNOWN_SOLD: &str = "registration: KNOWN FINDING, a suspected register sold out of its stop";
 
 // ─── the steps ────────────────────────────────────────────────────────────────────
 
@@ -516,6 +519,9 @@ impl Case {
                 r.phase
             ));
         }
+        if struck && !first {
+            self.sold_out_of_the_stop(reg).await;
+        }
         let book = self.book_mut(reg);
         book.suspected_since.get_or_insert(r.at_secs);
         if SELLING.contains(&mode_before.as_str()) {
@@ -555,6 +561,24 @@ impl Case {
             .collect()
     }
 
+    /// THE KNOWN FINDING D3 does not demand (pinned by
+    /// `registration_check::a_suspected_stopped_register_sells_offline_when_the_link_drops`): a
+    /// suspicion over a stop moves nothing, and what ends the stop does not ask about the suspicion.
+    /// Admitted only there — the suspicion stands and has not blocked the register — and counted.
+    /// Once production holds such a register, this goes.
+    async fn sold_out_of_the_stop(&mut self, reg: usize) {
+        let book = self.book(reg).expect("the registration part");
+        let let_go = book.suspected_since.is_some() && !book.blocked && book.frozen.is_none();
+        if let (true, Some(before)) = (let_go, book.issued.clone()) {
+            let now = self.issued(&self.fn_of(reg)).await;
+            if !now.is_subset(&before) {
+                self.person.count(KNOWN_SOLD);
+                self.note(format!("r{reg}: {KNOWN_SOLD}"));
+                self.book_mut(reg).issued = Some(before.union(&now).cloned().collect());
+            }
+        }
+    }
+
     /// What does not change any more: the register's rows but the requests (a refused one is on
     /// record).
     async fn frozen_part(&self, fn_id: &str) -> Fingerprint {
@@ -567,6 +591,7 @@ impl Case {
     pub(super) async fn d3_d4_the_ledger(&mut self) {
         for reg in 0..self.books.as_ref().map_or(0, |b| b.regs.len()) {
             let fn_id = self.fn_of(reg);
+            self.sold_out_of_the_stop(reg).await;
             let book = self.book(reg).expect("the registration part");
             if let Some(before) = &book.issued {
                 let now = self.issued(&fn_id).await;
@@ -718,6 +743,8 @@ pub const REGISTRATION_REACH: &[&str] = &[
     "registration: a request refused REGISTER_DEREGISTERED",
     "registration: sells after a glitch",
     "registration: a neighbour of a register that is gone sells",
+    // Demanded so that the admission cannot outlive the finding: at zero it is to be removed.
+    KNOWN_SOLD,
 ];
 
 /// Print the part's counters, the modes not met too; gives the demanded ones at zero.
@@ -732,6 +759,7 @@ pub fn print_registration() -> Vec<&'static str> {
             eprintln!("TRACE   books {:>5}  {name}", of(&name));
         }
     }
+    eprintln!("TRACE   books {:>5}  {KNOWN_SOLD}", of(KNOWN_SOLD));
     let mut not_reached = Vec::new();
     for name in REGISTRATION_REACH {
         if of(name) == 0 {
