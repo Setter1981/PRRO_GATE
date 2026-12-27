@@ -920,9 +920,10 @@ async fn the_drawer_keeps_the_cash_of_a_sale_escalated_after_an_online_z() {
     assert_a_real_drift(pool, KOP, 2 * KOP).await;
 }
 
-/// The ONLINE Z's answer is lost and the Z held; the start asks about the sale and hears of a check
-/// that is not ours; only then the Z is found accepted and the drawer stored, WITHOUT the sale. The
-/// sale confirmed later: the scan accepts exactly its cash, with the other sign.
+/// The ONLINE Z's answer is lost and the Z held; the resolver finds it accepted, and the drawer is
+/// stored THEN, with the sale — no taken answer of a send tells the time. The sale escalated
+/// later: the scan accepts exactly its cash. (No sale is escalated while the Z is held: the
+/// register is stopped, and neither the start nor the convergence asks about it.)
 #[tokio::test]
 async fn the_drawer_of_a_held_online_z_is_dated_by_its_acceptance() {
     let g = online_shift(CashCarryMode::Carry, 25).await;
@@ -931,25 +932,7 @@ async fn the_drawer_of_a_held_online_z_is_dated_by_its_acceptance() {
     assert_ne!(answer.status, 200, "fixture: {answer:?}");
     assert_eq!(doc_state(g.app.db(), "z").await, "SENDING", "fixture");
     g.tax.last_chk_down(false);
-    g.tax
-        .answer_last_chk_in(1, LastChkReply::Foreign("DPS-SOMEBODY-ELSE"));
-    let asked = g.tax.last_chks();
-    let g = g.restart().await;
     let pool = g.app.db();
-    eprintln!(
-        "TRACE the start asked {} times, mode {}, block {:?}",
-        g.tax.last_chks() - asked,
-        node_mode(pool).await,
-        sqlx::query_as::<_, (String, String)>(
-            "SELECT event_type, COALESCE(event_payload_json, '') FROM audit_log \
-             ORDER BY audit_id DESC LIMIT 12"
-        )
-        .fetch_all(pool)
-        .await
-    );
-    assert_eq!(doc_state(pool, "waits").await, RMR, "fixture");
-    assert_eq!(doc_state(pool, "z").await, "SENDING", "fixture");
-
     let_the_window_pass(pool).await;
     let ctx = signing_ctx_for(CASHIER_A);
     let sign = fn_sign();
@@ -964,15 +947,14 @@ async fn the_drawer_of_a_held_online_z_is_dated_by_its_acceptance() {
         .expect("a pass of the held resolver");
     assert_eq!(node_mode(pool).await, "ONLINE");
     issue_online(&g, CASHIER_A, "SHIFT_OPEN", "next-open", NO_GOODS).await;
-    assert_eq!(previous_shift(pool).await, ("CLOSED".into(), KOP));
-    assert_eq!(drawer(pool).await, ((KOP, KOP), vec![]));
+    assert_eq!(previous_shift(pool).await, ("CLOSED".into(), 2 * KOP));
 
-    let own = document(pool, "waits").await.2.unwrap();
-    g.tax.show_as_latest(&own);
-    recheck(&g, "waits").await;
-    assert_eq!(doc_state(pool, "waits").await, "ACK");
-    assert_eq!(drawer(pool).await, ((2 * KOP, KOP), vec![]));
-    assert_a_real_drift(pool, 3 * KOP, 2 * KOP).await;
+    g.tax
+        .answer_last_chk_in(0, LastChkReply::Foreign("DPS-SOMEBODY-ELSE"));
+    tick_online(&g).await;
+    assert_eq!(doc_state(pool, "waits").await, RMR);
+    assert_eq!(drawer(pool).await, ((KOP, 2 * KOP), vec![]));
+    assert_a_real_drift(pool, 3 * KOP, KOP).await;
 }
 
 /// The scan's tolerance is that sale's cash and nothing more: a foreign difference on the same shift

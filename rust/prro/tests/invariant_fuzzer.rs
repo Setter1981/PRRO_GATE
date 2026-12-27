@@ -12777,6 +12777,14 @@ async fn reality_step(
         reality::Plan::Skip(_) => return plan.label(),
         reality::Plan::Refused { op, code } => {
             reality_refused(reg, op, *code, st, &label).await;
+            // The busy cashier is refused past the time gate, which has judged the open by then:
+            // the crossing of a lifted limit is recorded.
+            if *code == Some("CashierShiftOpenElsewhere") {
+                let judged = reg
+                    .model
+                    .judge_time(prro::db::models::enums::DocType::ShiftOpen);
+                assert_eq!(judged, None, "{label}: the time gate refuses first");
+            }
             Vec::new()
         }
         reality::Plan::Core {
