@@ -932,9 +932,21 @@ async fn the_drawer_of_a_held_online_z_is_dated_by_its_acceptance() {
     assert_eq!(doc_state(g.app.db(), "z").await, "SENDING", "fixture");
     g.tax.last_chk_down(false);
     g.tax
-        .answer_last_chk_in(0, LastChkReply::Foreign("DPS-SOMEBODY-ELSE"));
+        .answer_last_chk_in(1, LastChkReply::Foreign("DPS-SOMEBODY-ELSE"));
+    let asked = g.tax.last_chks();
     let g = g.restart().await;
     let pool = g.app.db();
+    eprintln!(
+        "TRACE the start asked {} times, mode {}, block {:?}",
+        g.tax.last_chks() - asked,
+        node_mode(pool).await,
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT event_type, COALESCE(event_payload_json, '') FROM audit_log \
+             ORDER BY audit_id DESC LIMIT 12"
+        )
+        .fetch_all(pool)
+        .await
+    );
     assert_eq!(doc_state(pool, "waits").await, RMR, "fixture");
     assert_eq!(doc_state(pool, "z").await, "SENDING", "fixture");
 

@@ -51,7 +51,7 @@ use prro::crypto::provider::{
     CertDer, CryptoProvider, DstuVerifyResult, SignCmsRequest, SignedCmsBytes,
 };
 use prro::crypto::session::SigningSession;
-use prro::db::models::enums::{DocState, NodeMode, ShiftState};
+use prro::db::models::enums::{DocState, DocType, NodeMode, ShiftState};
 use prro::db::repositories::cashier_roles::{self, CashierRole};
 use prro::db::repositories::operators as ops_repo;
 use prro::runtime::bindings::{BindingsRegistry, KeyLoadFailure, OperatorKeyLoader};
@@ -731,15 +731,21 @@ fn plan_doc(
         }
         RKind::Open => {
             // Item 5b — production's offline open guard (`inline::cashier_shift_open_elsewhere`):
-            // an offline register with no active shift of its own refuses, before anything is
-            // minted, a cashier who is the opener of a shift active on another register
-            // (`model.cashier_busy_elsewhere`, set by the lane from the other registers).
+            // an offline register with no active shift of its own, or with one closing in the
+            // drain, refuses, before anything is minted, a cashier who is the opener of a shift
+            // active on another register (`model.cashier_busy_elsewhere`, set by the lane from
+            // the other registers). The code reserve and the time limits are asked before it.
             if offline
                 && model.cashier_busy_elsewhere
                 && matches!(
                     model.shift_state,
-                    ShiftState::Created | ShiftState::Closed | ShiftState::Error
+                    ShiftState::Created
+                        | ShiftState::Closed
+                        | ShiftState::Error
+                        | ShiftState::ClosingLocalPendingDrain
                 )
+                && !model.close_reserve_refuses(DocType::ShiftOpen)
+                && model.time_would_refuse(DocType::ShiftOpen).is_none()
             {
                 // The interpreter reports the refusal as the `FiscalError`'s Debug, which names
                 // this variant (its HTTP code, CASHIER_SHIFT_OPEN_ELSEWHERE, is pinned by

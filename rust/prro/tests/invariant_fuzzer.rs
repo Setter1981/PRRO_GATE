@@ -12647,18 +12647,24 @@ async fn run_reality_in_regime(
             }
         }
         // Item 5b — the openers of the shifts active on the other registers: a register whose
-        // shift state is not CREATED / CLOSED / ERROR, opened by `opener`.
+        // shift state is not CREATED / CLOSED / ERROR, opened by `opener`, and its detached
+        // shifts, each by its own.
         regs[r].busy_elsewhere = regs
             .iter()
             .enumerate()
-            .filter(|(j, g)| {
-                *j != r
-                    && !matches!(
-                        g.model.shift_state,
-                        ShiftState::Created | ShiftState::Closed | ShiftState::Error
-                    )
+            .filter(|(j, _)| *j != r)
+            .flat_map(|(_, g)| {
+                let active = !matches!(
+                    g.model.shift_state,
+                    ShiftState::Created | ShiftState::Closed | ShiftState::Error
+                );
+                g.real
+                    .opener
+                    .clone()
+                    .filter(|_| active)
+                    .into_iter()
+                    .chain(g.model.detached.iter().map(|shift| shift.opener.clone()))
             })
-            .filter_map(|(_, g)| g.real.opener.clone())
             .collect();
         // Boxed, like the settle below: a reality step nests the whole per-op stack (s3_step →
         // harness_step → the write path, the held resolver, the oracles), and with the paid-receipt
@@ -12748,6 +12754,11 @@ async fn reality_step(
     // drain with the primary's (production's drain signing context — the END's key).
     reg.ctx.set_sign_ctx(reality::signing_ctx(book, &who));
     reg.model.cashier_busy_elsewhere = reg.busy_elsewhere.contains(&who);
+    // Who asks, and who opened the current shift: what a shift opened beside it leaves behind.
+    reg.model.cashier = who.clone();
+    if let Some(opener) = &reg.real.opener {
+        reg.model.opener = opener.clone();
+    }
     let plan = reality::plan(world, r, &reg.real, &reg.model, &reg.s3, op, &who);
     let label = format!("reality {op:?} on register {r} by {who} (plan {plan:?})");
     let peer = common::scripted_dps::PeerLedger::lookup(&reg.ctx.pool, reg.ctx.fn_id())

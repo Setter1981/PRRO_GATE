@@ -822,7 +822,7 @@ impl RefModel {
     /// enforce_offline_close_reserve`): an offline register, a shift that still owes its Z — for a
     /// shift open, the shift it opens, where its guard lets it —, an OPEN session, and too few free
     /// codes ([`Self::offline_close_reserve_held`]).
-    fn close_reserve_refuses(&self, doc: DocType) -> bool {
+    pub fn close_reserve_refuses(&self, doc: DocType) -> bool {
         let owes_a_z = if doc == DocType::ShiftOpen {
             shift_guard_admits(doc, self.shift_state, Channel::Offline)
         } else {
