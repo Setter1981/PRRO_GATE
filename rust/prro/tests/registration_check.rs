@@ -1378,7 +1378,8 @@ async fn the_held_resolver_sends_again_over_a_suspicions_block() {
     g.tax.last_chk_down_after(None);
     minutes(&g, 1).await;
     assert_eq!(g.tax.sends(), sent + 1, "sent while the suspicion stands");
-    assert_eq!(doc_state(pool, "off-1").await, "ACK");
+    // Issued; its confirmation is the drain's, which waits for the end of the suspicion.
+    assert_eq!(doc_state(pool, "off-1").await, "SENT");
     assert_eq!(doc_state(pool, "off-2").await, "OFFLINE_LOCAL_ACK");
     assert_eq!(node_mode(pool).await, "BLOCKED");
     clean(&g).await;
