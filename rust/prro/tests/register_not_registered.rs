@@ -1038,7 +1038,14 @@ async fn an_end_refused_13_waits_for_the_registrations_verdict() {
     ];
     assert_eq!(attention(&g).await, shown);
     assert_eq!(struck.count("send"), 2, "the sale and the END, once each");
-    the_verdict_ends_it(g, &struck).await;
+    let g = the_verdict_ends_it(g, &struck).await;
+    let fiscal_number = FN.to_string();
+    let report = press(&g, ActionRequest::RetryDelivery { fiscal_number }).await;
+    assert_ne!(report.exit_code, 0);
+    let said = report.stderr.join("\n");
+    assert!(said.contains("REGISTER_DEREGISTERED"), "{said}");
+    assert_eq!(state(&g).await, format!("DEREGISTERED | {rests}"));
+    assert_eq!(struck.count("send"), 2);
 }
 
 /// The other ruling keeps the second sale. Before sending it the drain looks at `lastChk`, reads the
