@@ -1287,6 +1287,26 @@ impl ActionRunner {
         }
     }
 
+    /// The lease of an action that changes something: under it the register is not deregistered.
+    async fn lease_to_change(
+        &self,
+        fiscal_number: &str,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, AdminError> {
+        let lease = self.lease(fiscal_number).await?;
+        self.refuse_deregistered(fiscal_number).await?;
+        Ok(lease)
+    }
+
+    /// [`AdminError::RegisterDeregistered`] for a register the tax service no longer holds.
+    async fn refuse_deregistered(&self, fiscal_number: &str) -> Result<(), AdminError> {
+        let gone =
+            crate::services::deregistered::is_deregistered(self.app.db(), fiscal_number).await;
+        match gone.map_err(|e| AdminError::Infrastructure(format!("read node_state: {e}")))? {
+            true => Err(AdminError::RegisterDeregistered(fiscal_number.to_string())),
+            false => Ok(()),
+        }
+    }
+
     /// The one request for offline codes after an adoption, inside the running service
     /// (`auto_replenish::ask_once_after_adoption`). The caller has given the register's lease back.
     async fn ask_codes_after_adoption(
@@ -1319,12 +1339,17 @@ impl ActionRunner {
         actor: Option<&str>,
     ) -> Result<ActionOutcome, AdminError> {
         let pool = self.app.db();
+        // Asked first, so that such a register is refused by this name whatever else is missing
+        // (its key, its channel), and once more under the lease (`lease_to_change`).
+        if !action.writes_nothing() {
+            self.refuse_deregistered(action.fiscal_number()).await?;
+        }
         match action {
             OperatorAction::ResetStopMode {
                 fiscal_number,
                 reason,
             } => {
-                let _lease = self.lease(fiscal_number).await?;
+                let _lease = self.lease_to_change(fiscal_number).await?;
                 admin::reset_stop_mode_by(pool, fiscal_number, reason, actor)
                     .await
                     .map(ActionOutcome::StopModeReset)
@@ -1334,7 +1359,7 @@ impl ActionRunner {
                 reason,
                 for_s,
             } => {
-                let _lease = self.lease(fiscal_number).await?;
+                let _lease = self.lease_to_change(fiscal_number).await?;
                 // No offline entry the register could issue nothing in: an empty pool is refused
                 // here, for both entrances, before anything is written.
                 admin::refuse_go_offline_without_codes(pool, fiscal_number, reason).await?;
@@ -1374,7 +1399,7 @@ impl ActionRunner {
                 fiscal_number,
                 reason,
             } => {
-                let _lease = self.lease(fiscal_number).await?;
+                let _lease = self.lease_to_change(fiscal_number).await?;
                 admin::go_online_by(pool, fiscal_number, reason, actor)
                     .await
                     .map(ActionOutcome::WentOnline)
@@ -1384,7 +1409,7 @@ impl ActionRunner {
                 let binding = registry
                     .get(fiscal_number)
                     .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
-                let _lease = self.lease(fiscal_number).await?;
+                let _lease = self.lease_to_change(fiscal_number).await?;
                 // A code request that left without an outcome on record becomes a lost answer first
                 // (bd PRRO_GATE-ch3j): the recheck's answer may settle it, and the mark below follows
                 // the ledger, where the intent alone is not an ambiguity. Not written → refused here,
@@ -1427,7 +1452,7 @@ impl ActionRunner {
                     fn_sign: &fn_sign,
                 };
                 // Its `lastChk` runs under the lease, outside every write transaction.
-                let _lease = self.lease(fiscal_number).await?;
+                let _lease = self.lease_to_change(fiscal_number).await?;
                 admin::recheck_document_by(pool, &view, fiscal_number, *document_id, actor)
                     .await
                     .map(ActionOutcome::DocumentRechecked)
@@ -1453,7 +1478,11 @@ impl ActionRunner {
                 };
                 // Both tax-service calls run under the lease, outside every write transaction
                 // (the dry run too: what it reports is not moved by a sale meanwhile).
-                let lease = self.lease(fiscal_number).await?;
+                let lease = if *dry_run {
+                    self.lease(fiscal_number).await?
+                } else {
+                    self.lease_to_change(fiscal_number).await?
+                };
                 let mut done = if *dry_run {
                     admin::dry_run_adopt_register_with(pool, fiscal_number, tax, opts).await
                 } else {
@@ -1501,7 +1530,7 @@ impl ActionRunner {
                 reservation_id,
                 resolution,
             } => {
-                let _lease = self.lease(fiscal_number).await?;
+                let _lease = self.lease_to_change(fiscal_number).await?;
                 let accepted = matches!(resolution, OperatorResolution::Accepted { .. });
                 // bd `PRRO_GATE-frt` part 2, `PRRO_GATE-dv7n` — a ruling is checked with the tax
                 // service BEFORE it is stored, under the lease, outside any write transaction;
@@ -1535,7 +1564,7 @@ impl ActionRunner {
                 Ok(ActionOutcome::PendingResolved(outcome))
             }
             OperatorAction::ResumeDelivery { fiscal_number } => {
-                let _lease = self.lease(fiscal_number).await?;
+                let _lease = self.lease_to_change(fiscal_number).await?;
                 admin::resume_delivery_by(pool, fiscal_number, actor, self.clock.as_ref())
                     .await
                     .map(ActionOutcome::DeliveryResumed)
@@ -1548,7 +1577,7 @@ impl ActionRunner {
                 let binding = registry
                     .get(fiscal_number)
                     .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
-                let _lease = self.lease(fiscal_number).await?;
+                let _lease = self.lease_to_change(fiscal_number).await?;
                 restore_stop_for_operator(pool, fiscal_number).await?;
                 let mut retried = admin::retry_delivery_by(
                     pool,

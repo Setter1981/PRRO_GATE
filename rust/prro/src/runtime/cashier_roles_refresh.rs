@@ -64,6 +64,22 @@ pub async fn refresh_all(
         let Some(binding) = registry.get(fn_id) else {
             continue;
         };
+        // A register the tax service no longer holds is not asked about; it does not keep the
+        // others' pass from being complete.
+        match crate::services::deregistered::is_deregistered(pool, fn_id).await {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(
+                    target: "prro::runtime::cashier_roles",
+                    fiscal_number = fn_id,
+                    error = %e,
+                    "cashier roles: the register's mode could not be read; register skipped"
+                );
+                all_answered = false;
+                continue;
+            }
+        }
         let fn_sign = match build_fn_sign(&binding.sign_ctx.session, fn_id) {
             Ok(blob) => blob,
             Err(e) => {

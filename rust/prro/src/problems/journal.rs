@@ -62,6 +62,18 @@ pub const WATCHED_MODES: [&str; 5] = [
     "GOING_ONLINE",
 ];
 
+/// The kinds of the tax service's class whose NEW problem wakes the reporter, like a new defect
+/// of ours: nobody at the register can do anything about them, and they do not pass by themselves.
+const WAKING_KINDS: [&str; 2] = [
+    SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT,
+    crate::services::deregistered::REGISTER_DEREGISTERED,
+];
+
+/// The watchdog says nothing about the documents of a register the tax service no longer holds:
+/// they rest for good, and its own Critical row says so once.
+const NOT_DEREGISTERED_SQL: &str =
+    "fiscal_number NOT IN (SELECT n.fiscal_number FROM node_state n WHERE n.mode = 'DEREGISTERED')";
+
 // ── the ledger oracle seam ───────────────────────────────────────────────────────────────────
 
 /// One breach a ledger check found: its kind (a token, e.g. `StuckSending`) and the register.
@@ -228,9 +240,9 @@ pub struct Journal {
     clock: Arc<dyn Clock>,
     clock_check: Option<ClockCheck>,
     ledger_check: Option<Arc<dyn LedgerCheck>>,
-    /// Woken when a NEW problem of class "our defect suspected" is recorded, or a new one of the
-    /// kind [`SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT`] — that one kind of the tax service's, no
-    /// other (the telemetry loop reports soon after one).
+    /// Woken when a NEW problem of class "our defect suspected" is recorded, or a new one of a
+    /// kind of [`WAKING_KINDS`] — no other kind of the tax service's (the telemetry loop reports
+    /// soon after one).
     wake: Option<Arc<Notify>>,
     /// Crash records, log call sites, companions, resources (`telemetry`).
     extra: Option<Extra>,
@@ -313,7 +325,7 @@ impl Journal {
         self.watch(now, &mut found).await?;
         self.read_extra(now, &mut found).await?;
         let mut summary = TickSummary::default();
-        let mut answer_behind_is_new = false;
+        let mut a_waking_kind_is_new = false;
         for occ in merge(found) {
             let new = store::record(&self.pool, &occ, &self.version).await?;
             summary.recorded += 1;
@@ -322,10 +334,10 @@ impl Journal {
                 if occ.class() == ProblemClass::OurDefect {
                     summary.new_our_defects += 1;
                 }
-                answer_behind_is_new |= occ.kind == SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT;
+                a_waking_kind_is_new |= WAKING_KINDS.contains(&occ.kind.as_str());
             }
         }
-        if summary.new_our_defects > 0 || answer_behind_is_new {
+        if summary.new_our_defects > 0 || a_waking_kind_is_new {
             if let Some(wake) = &self.wake {
                 wake.notify_one();
             }
@@ -521,6 +533,7 @@ impl Journal {
                         WHERE a.entity_type = 'fiscal_document' \
                           AND a.entity_id = lower(hex(fiscal_documents.document_id)) \
                           AND a.event_type = ?)) \
+               AND {NOT_DEREGISTERED_SQL} \
              ORDER BY updated_at ASC, document_id ASC LIMIT 500"
         ))
         .bind(&cutoff)
@@ -561,11 +574,12 @@ impl Journal {
 
         // Documents held for the operator's decision.
         let held_cutoff = ts(now - chrono::Duration::from_std(self.thresholds.held)?);
-        let held: Vec<(String, Vec<u8>)> = sqlx::query_as(
+        let held: Vec<(String, Vec<u8>)> = sqlx::query_as(&format!(
             "SELECT fiscal_number, document_id FROM delivery_reservation \
              WHERE state = 'OUTCOME_OBSERVED' AND apply_state = 'PENDING_APPLY' \
-               AND updated_at <= ? ORDER BY updated_at ASC, reservation_id ASC LIMIT 500",
-        )
+               AND updated_at <= ? AND {NOT_DEREGISTERED_SQL} \
+             ORDER BY updated_at ASC, reservation_id ASC LIMIT 500"
+        ))
         .bind(&held_cutoff)
         .fetch_all(&self.pool)
         .await?;

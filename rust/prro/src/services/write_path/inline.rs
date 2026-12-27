@@ -2462,7 +2462,9 @@ pub(crate) async fn session_begin_state_tx(
 /// `CLOSED` / `ERROR` (opening, opened, the pending-drain states, closing, manual
 /// reconciliation — the tax service most likely still has it open), and its current shift
 /// was opened by this cashier — or a DETACHED shift of that register (closed offline, not yet
-/// delivered, not its current one) was.  Only for a `SHIFT_OPEN` on an `OFFLINE` / `GOING_OFFLINE`
+/// delivered, not its current one) was.  A register the tax service no longer holds
+/// (`DEREGISTERED`) keeps nobody busy: its shift will never be closed.
+/// Only for a `SHIFT_OPEN` on an `OFFLINE` / `GOING_OFFLINE`
 /// register with no active shift of its own (its own re-open keeps `SHIFT_ALREADY_OPEN`) —
 /// or whose own shift is closing in the offline drain:
 /// the detaching open, which another cashier may make (E50) but not one busy elsewhere.
@@ -2510,6 +2512,7 @@ async fn cashier_shift_open_elsewhere(
          JOIN shifts s ON s.shift_id = ns.current_shift_id \
          WHERE ns.fiscal_number != ? AND s.opened_by_cashier_id = ? \
            AND ns.shift_state NOT IN ('CREATED', 'CLOSED', 'ERROR') \
+           AND ns.mode <> 'DEREGISTERED' \
          ORDER BY ns.fiscal_number LIMIT 1",
     )
     .bind(&row.fiscal_number)
@@ -2535,6 +2538,8 @@ async fn cashier_shift_open_elsewhere(
            AND s.state IN ('CLOSING_LOCAL_PENDING_DRAIN', 'REQUIRES_MANUAL_RECONCILIATION') \
            AND s.shift_id IS NOT (SELECT n.current_shift_id FROM node_state n \
                                   WHERE n.fiscal_number = s.fiscal_number) \
+           AND NOT EXISTS (SELECT 1 FROM node_state n \
+                           WHERE n.fiscal_number = s.fiscal_number AND n.mode = 'DEREGISTERED') \
          ORDER BY s.fiscal_number LIMIT 1",
     )
     .bind(&row.fiscal_number)

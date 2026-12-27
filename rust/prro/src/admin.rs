@@ -513,6 +513,15 @@ pub enum AdminError {
         later: Option<i64>,
     },
 
+    /// Any action that would send, ask or change something of a register the tax service no longer
+    /// holds (`services::deregistered`): refused before anything is read or asked.
+    #[error(
+        "admin: fiscal_number {0:?}: {}: {} (nothing was changed)",
+        crate::services::deregistered::REGISTER_DEREGISTERED,
+        crate::services::deregistered::REFUSAL
+    )]
+    RegisterDeregistered(String),
+
     /// `resume-delivery`: a precondition failed
     /// (`services::reconciliation::delivery_resume::ResumeRefused`, its stable code and
     /// sentence). Nothing was changed but the `DELIVERY_RESUME_REFUSED` journal row.
@@ -699,7 +708,8 @@ impl AdminError {
             | AdminError::ResolutionRefusedOverSessionEnd { .. }
             | AdminError::DeliverRestRefused { .. }
             | AdminError::NotAcceptedButHeld { .. }
-            | AdminError::AcceptedNotConfirmed { .. } => 65,
+            | AdminError::AcceptedNotConfirmed { .. }
+            | AdminError::RegisterDeregistered(_) => 65,
             // EX_UNAVAILABLE (69): the gated offline surface is not enabled yet.
             AdminError::OfflineSurfaceNotReady => 69,
             // EX_IOERR (74): input device failure.
@@ -4381,10 +4391,14 @@ pub(crate) fn replenish_error(
     use crate::services::offline_sync::offline_code_replenish::ReplenishError;
     // bd PRRO_GATE-knk — split the pre-wire "drain first" refusal out of the EX_TEMPFAIL
     // bucket. It is a precondition the operator must clear, not something to retry.
-    if matches!(e, ReplenishError::UndrainedOfflineBacklog { .. }) {
-        AdminError::ReplenishRefusedDrainFirst(e.to_string())
-    } else {
-        AdminError::ReplenishFailed(e.to_string())
+    match e {
+        ReplenishError::UndrainedOfflineBacklog { .. } => {
+            AdminError::ReplenishRefusedDrainFirst(e.to_string())
+        }
+        ReplenishError::RegisterDeregistered { fiscal_number } => {
+            AdminError::RegisterDeregistered(fiscal_number)
+        }
+        _ => AdminError::ReplenishFailed(e.to_string()),
     }
 }
 

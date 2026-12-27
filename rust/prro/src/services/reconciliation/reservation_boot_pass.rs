@@ -39,9 +39,11 @@ use std::collections::BTreeMap;
 use sqlx::SqlitePool;
 
 use super::boot_phase;
+use crate::db::models::enums::NodeMode;
 use crate::db::repositories::delivery_reservation::{self, ApplyError, ApplyResult, ReservationId};
 use crate::db::repositories::{audit_log, node_state};
 use crate::db::tx::{with_immediate, WriteTxConn};
+use crate::services::deregistered;
 use crate::services::write_path::apply_orchestration;
 use crate::services::write_path::types::hex_encode_lower as hex_lower;
 
@@ -216,8 +218,13 @@ pub async fn run(
         // Defer NC-03 FNs: `resume` sets STOP unconditionally but does not fail on a missing
         // `node_state` row (it would convert the reservation without a mode flip).  Under the recon
         // mutex there is no concurrent writer, so this pool read is stable through the resume below.
-        if node_state::get(pool, &fscl).await?.is_none() {
+        let Some(node) = node_state::get(pool, &fscl).await? else {
             deferred.insert(fscl, reservation_id);
+            continue;
+        };
+        // The register is gone from the tax service: its reservations rest as they are for good
+        // (here and in the steps below), and a stop written over its mode would fail the start.
+        if node.mode == NodeMode::Deregistered {
             continue;
         }
         if normalize_one(pool, reservation_id, &fscl).await? {
@@ -229,6 +236,9 @@ pub async fn run(
     for (reservation_id, fscl) in
         delivery_reservation::list_outcome_observed_pending_apply(pool).await?
     {
+        if deregistered::is_deregistered(pool, &fscl).await? {
+            continue;
+        }
         match apply_one(pool, reservation_id).await {
             ApplyClass::Resolved(res) => {
                 if res.applied {
@@ -271,7 +281,8 @@ pub async fn run(
         for (reservation_id, fscl) in
             delivery_reservation::list_call_started_without_outcome(pool).await?
         {
-            if !deferred.contains_key(&fscl) {
+            // One rebuilt `DEREGISTERED` in step 3 too.
+            if !deferred.contains_key(&fscl) || deregistered::is_deregistered(pool, &fscl).await? {
                 continue;
             }
             if normalize_one(pool, reservation_id, &fscl).await? {

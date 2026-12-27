@@ -23,9 +23,9 @@ fn readings() -> Vec<Value> {
     ]
 }
 
-/// The verdict's step: the lease, then the one transaction.
+/// The verdict's step: the gates, then the one transaction.
 async fn deregister(g: &Gateway) -> Deregistration {
-    let gate = g.app.acquire_fn_gate(FN).await;
+    let (_reconcile, gate) = g.app.deregistration_gates(FN).await;
     with_immediate(g.app.db(), move |tx| {
         Box::pin(async move {
             deregistered::deregister_tx(tx, &gate, FN, &readings(), Some("test")).await
@@ -38,7 +38,7 @@ async fn deregister(g: &Gateway) -> Deregistration {
 /// `(severity, actor, payload)` of the register's rows of `kind`.
 async fn rows_of_kind(pool: &SqlitePool, kind: &str) -> Vec<(String, Option<String>, Value)> {
     let raw: Vec<(String, Option<String>, String)> = sqlx::query_as(
-        "SELECT severity, actor, payload_json FROM audit_log \
+        "SELECT severity, actor, event_payload_json FROM audit_log \
          WHERE entity_type = 'node_state' AND entity_id = ? AND event_type = ? ORDER BY audit_id",
     )
     .bind(FN)
@@ -236,6 +236,8 @@ fn nothing_else_in_the_source_writes_the_mode() {
     );
 }
 
+const CASH_RETURN: &str = r#"{"direction":"RETURN","goods":[{"name":"Item","quantity_milli":1000,"price_kopecks":1500,"tax_group_1":1,"tax_group_2":0,"article_code":1}],"payments":[{"type":"CASH","amount_kopecks":1500}],"totals":{"sale_kopecks":0,"return_kopecks":1500}}"#;
+
 // ─── what the register answers ────────────────────────────────────────────────
 
 /// Every document request: `422 REGISTER_DEREGISTERED`, the same for ever under the same key, a new
@@ -251,7 +253,7 @@ async fn every_document_request_is_refused_for_good() {
 
     for (command, payload) in [
         ("SELL", CASH_SALE),
-        ("RETURN", CASH_SALE),
+        ("RETURN", CASH_RETURN),
         ("SHIFT_OPEN", NO_GOODS),
         ("Z_REPORT", NO_GOODS),
         ("SHIFT_CLOSE", NO_GOODS),

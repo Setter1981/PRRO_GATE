@@ -2036,7 +2036,8 @@ pub async fn close_orphan_transport_traces(
 ///   `Blocked`/`StopMode`/`CryptoDegraded` are operator-recoverable
 ///   short-circuits (branch f) — resting docs there are TRANSIENT, and
 ///   flagging them would be a false alarm (the same SETTLED gate the fuzzer's
-///   scan uses).
+///   scan uses). A `Deregistered` register's documents rest for good: its own
+///   Critical row has named them.
 /// - **Detector, not repairer**: no state transition, no abort (that is
 ///   #192/P1 fix territory), no boot failure (Frozen #9 — one stuck doc must
 ///   not take the node down).  Surfaces each stuck doc as a CRITICAL

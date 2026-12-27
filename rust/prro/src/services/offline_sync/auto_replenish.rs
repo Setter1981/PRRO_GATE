@@ -363,6 +363,7 @@ pub fn classify(error: &ReplenishError) -> Failure {
     match error {
         ReplenishError::UndrainedOfflineBacklog { .. }
         | ReplenishError::FenceActive { .. }
+        | ReplenishError::RegisterDeregistered { .. }
         | ReplenishError::PendingClear { .. } => Failure::Skipped,
         ReplenishError::T112Build(_)
         | ReplenishError::Sign(_)

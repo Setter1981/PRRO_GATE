@@ -495,6 +495,24 @@ impl App {
         self.inner.fn_write_gate.acquire(fiscal_number).await
     }
 
+    /// Everything that keeps a document of the register from being on its way while it is moved to
+    /// the final mode (`services::deregistered::deregister_tx`): the reconcile mutex (the drain and
+    /// the start), then the register's write lease (everything else) — in that order, the order
+    /// every holder of both takes them in. Hold BOTH until the transaction has committed; the
+    /// lease goes into it.
+    pub async fn deregistration_gates(
+        &self,
+        fiscal_number: &str,
+    ) -> (
+        crate::services::reconciliation::ReconcileGuard<'_>,
+        tokio::sync::OwnedMutexGuard<()>,
+    ) {
+        let reconcile = crate::services::reconciliation::ReconcileGuard::from_app_mutex(
+            self.inner.reconcile_mutex.lock().await,
+        );
+        (reconcile, self.acquire_fn_gate(fiscal_number).await)
+    }
+
     /// The in-memory marks of the registers whose lost code-request answer is worth asking the tax
     /// service about before the next online document (a hint; the ledger is the truth — see
     /// [`UnsettledCodesMarks`](crate::runtime::fn_gate::UnsettledCodesMarks)). Set by the request
@@ -812,6 +830,16 @@ impl App {
 
         let pool = self.db();
 
+        // A register the tax service no longer holds: the start does nothing with it — no repair,
+        // no question. (One whose state row was lost is found out below, by the rebuild.)
+        if crate::services::deregistered::is_deregistered(pool, &fn_cfg.fiscal_number)
+            .await
+            .map_err(BootError::Database)?
+        {
+            summary.record(&BranchOutcome::PreservedDeregistered);
+            return Ok(());
+        }
+
         // M3a hardening pass 1: resolve per-FN RuntimeView BEFORE
         // dispatching.  `ReconciliationRuntime::resolve` returns
         // `Some(view)` only when the caller's resolver acknowledges
@@ -930,6 +958,9 @@ impl App {
             );
         }
         summary.record(&outcome);
+        if outcome == BranchOutcome::PreservedDeregistered {
+            return Ok(());
+        }
 
         // PR-B (RS-4, spec §B) — boot stale-tip guard.  Runs per FN AFTER
         // `run_boot_reconciliation` (the arm-ups have driven the tail to
@@ -1360,6 +1391,10 @@ impl App {
     ) -> anyhow::Result<Option<crate::services::reconciliation::held_resolution::HeldResolution>>
     {
         let _gate = self.acquire_fn_gate(fiscal_number).await;
+        // The hold of a register the tax service no longer holds is for ever: nothing resolves it.
+        if crate::services::deregistered::is_deregistered(self.db(), fiscal_number).await? {
+            return Ok(None);
+        }
         crate::services::reconciliation::held_resolution::resolve_held_for_fn(
             self.db(),
             view,

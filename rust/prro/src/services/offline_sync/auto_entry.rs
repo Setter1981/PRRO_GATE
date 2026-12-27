@@ -197,7 +197,14 @@ pub async fn ensure(
         NodeMode::StopMode if drain_interrupt::online_hold_rests(pool, fiscal_number).await? => {
             true
         }
-        _ => return Ok(Outcome::NotNeeded),
+        NodeMode::StopMode
+        | NodeMode::Offline
+        | NodeMode::GoingOffline
+        | NodeMode::GoingOnline
+        | NodeMode::Blocked
+        | NodeMode::CryptoDegraded
+        // The tax service no longer holds the register: it sells nowhere, offline included.
+        | NodeMode::Deregistered => return Ok(Outcome::NotNeeded),
     };
 
     // A pause before every attempt but the first.

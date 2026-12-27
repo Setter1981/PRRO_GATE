@@ -480,6 +480,19 @@ async fn kept_by_an_acceptance(
     Ok(kept)
 }
 
+/// THE exemption of a register the tax service no longer holds (`node_state.mode` =
+/// `DEREGISTERED`), over the row `owner` with a `fiscal_number`: its ledger is frozen as it was, so
+/// the checks that a delivery comes to an end — a `SENDING` document (2), one not sent yet (2b), a
+/// shift whose document died before it was delivered (15) — do not judge it. Every other check
+/// does: freezing a register breaks no chain, code, mirror or drawer.
+fn not_deregistered(owner: &str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM node_state gone \
+                     WHERE gone.fiscal_number = {owner}.fiscal_number \
+                       AND gone.mode = 'DEREGISTERED')"
+    )
+}
+
 /// Run every check; return ALL violations found (empty = clean).
 pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
     let mut out = Vec::new();
@@ -522,9 +535,11 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
     // bd `PRRO_GATE-hdgz` — and, with the same exclusions, a document sent ONLINE whose answer was
     // lost, of the types a register sells offline over, while the register's own `OPEN` session
     // stands.
-    let sending: Vec<(String,)> = sqlx::query_as(
+    //
+    // And a register the tax service no longer holds is frozen ([`not_deregistered`]).
+    let sending: Vec<(String,)> = sqlx::query_as(&format!(
         "SELECT lower(hex(fd.document_id)) FROM fiscal_documents fd \
-         WHERE fd.state = 'SENDING' \
+         WHERE fd.state = 'SENDING' AND {} \
            AND NOT EXISTS ( \
              SELECT 1 FROM delivery_reservation r \
              JOIN node_state ns ON ns.fiscal_number = r.fiscal_number \
@@ -566,7 +581,8 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
                                     OR (a.event_type = 'HELD_RESEND_RESULT' \
                                         AND json_extract(a.event_payload_json, '$.verdict') \
                                             = 'Refused'))))) )",
-    )
+        not_deregistered("fd")
+    ))
     .fetch_all(pool)
     .await?;
     for (document_id_hex,) in sending {
@@ -601,11 +617,13 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
     // write-path is mid-pass; at this quiescent boundary a resting one is a
     // leaked write-path artifact (the Aborted terminal closes the refusal path).
     // ERROR_RETRYABLE / SENT / KVT1 / KVT2 / OFFLINE_LOCAL_ACK legitimately rest
-    // (retry-parked / awaiting DPS / offline-issued) and are EXCLUDED.
-    let pre_send: Vec<(String, String)> = sqlx::query_as(
-        "SELECT lower(hex(document_id)), state FROM fiscal_documents \
-         WHERE state IN ('PREPARED','SIGNED','ENCRYPTED')",
-    )
+    // (retry-parked / awaiting DPS / offline-issued) and are EXCLUDED; so is every document of a
+    // register the tax service no longer holds ([`not_deregistered`]).
+    let pre_send: Vec<(String, String)> = sqlx::query_as(&format!(
+        "SELECT lower(hex(fd.document_id)), fd.state FROM fiscal_documents fd \
+         WHERE fd.state IN ('PREPARED','SIGNED','ENCRYPTED') AND {}",
+        not_deregistered("fd")
+    ))
     .fetch_all(pool)
     .await?;
     for (document_id_hex, state) in pre_send {
@@ -1030,7 +1048,8 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
     // a shift can never fire edge 5 / 13; fix (b) / boot SW-2 escalate it to RMR,
     // so at a quiescent boundary this fires ONLY in the pre-escalation window
     // (a best-effort runtime failure before the boot re-run).  Detector only.
-    // What is live is the drain's own question (`backlog_drain::dead_anchor_of`).
+    // What is live is the drain's own question (`backlog_drain::dead_anchor_of`). Nobody escalates
+    // a shift of a register the tax service no longer holds ([`not_deregistered`]).
     let live = format!(
         "d.shift_id = s.shift_id AND d.state NOT IN ('ABORTED', 'REJECTED', 'CANCELLED') \
          AND NOT {}",
@@ -1048,7 +1067,8 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
                   OR (s.state = 'CLOSING_LOCAL_PENDING_DRAIN' \
                       AND d.doc_type IN ('SHIFT_CLOSE', 'Z_REPORT')) \
                ) \
-           )",
+           ) AND {}",
+        not_deregistered("s")
     ))
     .fetch_all(pool)
     .await?;

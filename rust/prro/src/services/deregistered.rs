@@ -64,8 +64,9 @@ pub enum Deregistration {
 /// names every document left undelivered and the readings it rests on.
 ///
 /// In the caller's write transaction, so that the readings are judged and the register moved as
-/// one step; `_fn_gate` is the register's write lease (`App::acquire_fn_gate`), taken by the caller
-/// BEFORE the transaction. `readings` — the tax service's answers the verdict rests on, oldest
+/// one step; `_fn_gate` is the register's write lease. The caller takes it BEFORE the transaction
+/// with `App::deregistration_gates` — the lease alone does not keep the drain out — and holds both
+/// guards until the commit. `readings` —the tax service's answers the verdict rests on, oldest
 /// first, as the caller recorded them; never empty (an `Err`, nothing written).
 ///
 /// Only the mode changes. The shift, the offline session, the documents, the reservations, the
