@@ -1020,6 +1020,100 @@ async fn a_refused_end_leaves_the_register_going_online_for_ever() {
     the_verdict_ends_it(g, &struck).await;
 }
 
+async fn next_lnd(g: &Gateway) -> i64 {
+    sqlx::query_scalar("SELECT next_lnd FROM node_state WHERE fiscal_number = ?")
+        .bind(FN)
+        .fetch_one(g.app.db())
+        .await
+        .unwrap()
+}
+
+/// The whole tail taken, the session's END alone refused `-14` — its signer is not registered, a
+/// matter of the key. Half an hour of every loop under the code; then the key is put in order, a
+/// person presses what there is, the loops run on, the service starts again. What each stage left.
+async fn the_end_refused_14_then_the_key_put_in_order(
+    g: Gateway,
+    struck: &Arc<Struck>,
+) -> Vec<String> {
+    let mut stages = Vec::new();
+    drain_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
+    let mut note = |what: &str, state: String, lnd: i64, refused: usize, sends: usize| {
+        let stage = format!("{what}: {state} | next {lnd} | sends {refused}+{sends}");
+        eprintln!("TRACE STAGE {stage}");
+        stages.push(stage);
+    };
+    let sends = |g: &Gateway| (struck.count("send"), g.tax.sends());
+    let (r, s) = sends(&g);
+    note("refused", state(&g).await, next_lnd(&g).await, r, s);
+    minutes(&g, 30).await;
+    let (r, s) = sends(&g);
+    note("half an hour", state(&g).await, next_lnd(&g).await, r, s);
+
+    struck.forgive();
+    minutes(&g, 30).await;
+    let (r, s) = sends(&g);
+    note("the key in order", state(&g).await, next_lnd(&g).await, r, s);
+
+    a_senior(&g).await;
+    press(&g, reset_stop_mode()).await;
+    let fiscal_number = FN.to_string();
+    press(&g, ActionRequest::ResumeDelivery { fiscal_number }).await;
+    press(&g, go_online_action()).await;
+    let z = answer(&g, "Z_REPORT", "z-after").await;
+    eprintln!("TRACE the senior's Z {z:?}, attention {:?}", attention(&g).await);
+    minutes(&g, 30).await;
+    let (r, s) = sends(&g);
+    note("pressed", state(&g).await, next_lnd(&g).await, r, s);
+
+    let mut g = g.restart().await;
+    behind(&mut g, struck).await;
+    minutes(&g, 30).await;
+    let (r, s) = sends(&g);
+    note("started again", state(&g).await, next_lnd(&g).await, r, s);
+    eprintln!("TRACE ROWS {:?}", rows_since(&g, 0).await);
+    stages
+}
+
+#[tokio::test]
+async fn an_end_refused_14_and_the_key_put_in_order() {
+    let (g, struck) = register().await;
+    go_offline(&g, 10).await;
+    issue(&g, CASHIER_A, "SELL", "off-1", CASH_SALE).await;
+    link_back(&g).await;
+    struck.strike_at_send(-14, 2);
+    let stages = the_end_refused_14_then_the_key_put_in_order(g, &struck).await;
+    assert_eq!(stages, Vec::<String>::new());
+}
+
+/// The same between two shifts: the session is a BEGIN alone, there is no shift to stop.
+#[tokio::test]
+async fn an_end_refused_14_with_no_shift_and_the_key_put_in_order() {
+    use prro::db::models::enums::Protocol;
+    use prro::db::models::ids::DriverId;
+    use prro::runtime::ingress::handler::handle_command;
+    let (g, struck) = register().await;
+    issue_online(&g, CASHIER_A, "Z_REPORT", "z-first", NO_GOODS).await;
+    go_offline(&g, 10).await;
+    let body = format!(
+        r#"{{"schema_version":"1.0","fiscal_number":"{FN}","command_type":"SHIFT_OPEN","idempotency_key":"open-no-cashier","cashier_id":null,"department":null,"return_check_number":null,"payload":{NO_GOODS}}}"#
+    );
+    let refused = handle_command(
+        &serde_json::from_str(&body).unwrap(),
+        FN,
+        DriverId::new("drv-test").unwrap(),
+        Protocol::Rest,
+        g.app.db(),
+        g.app.db_secure(),
+        &*g.wp,
+    )
+    .await;
+    assert_ne!(refused.http_status, 200, "fixture: the BEGIN alone");
+    link_back(&g).await;
+    struck.strike_at_send(-14, 1);
+    let stages = the_end_refused_14_then_the_key_put_in_order(g, &struck).await;
+    assert_eq!(stages, Vec::<String>::new());
+}
+
 /// The other ruling keeps the second sale. Before sending it the drain looks at `lastChk`, reads the
 /// refusal as "the tax service cannot be asked" and is interrupted: the register goes back `OFFLINE`
 /// and SELLS, the status silent, the probe failing every tick.
