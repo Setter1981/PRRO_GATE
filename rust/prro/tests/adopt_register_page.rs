@@ -239,7 +239,8 @@ async fn the_page_offers_adoption_only_where_it_applies() {
         vec![
             "go-offline",
             "request-offline-codes",
-            "check-before-deregistration"
+            "check-before-deregistration",
+            "check-registration"
         ],
         "{body}"
     );
@@ -257,7 +258,8 @@ async fn the_page_offers_adoption_only_where_it_applies() {
             "go-offline",
             "request-offline-codes",
             "adopt-register",
-            "check-before-deregistration"
+            "check-before-deregistration",
+            "check-registration"
         ],
         "{body}"
     );
@@ -310,7 +312,8 @@ async fn the_page_offers_adoption_only_where_it_applies() {
         vec![
             "go-offline",
             "request-offline-codes",
-            "check-before-deregistration"
+            "check-before-deregistration",
+            "check-registration"
         ],
         "{body}"
     );

@@ -19,6 +19,8 @@ pub mod printable;
 pub mod reconciliation;
 pub mod register_header;
 pub mod register_health;
+pub mod registration_check;
+pub mod registration_watch;
 pub mod shift;
 pub mod stopped_register;
 pub mod time_budget;

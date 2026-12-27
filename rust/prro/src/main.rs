@@ -190,7 +190,7 @@ enum UpdateCmd {
 
 /// The commands that change the ledger — `reset-stop-mode`, `recheck-tip`, `recheck-document`, `check-held`,
 /// `resolve-operator-pending`, `go-offline`, `go-online`, `request-offline-codes`,
-/// `adopt-register` (and the read-only `check-before-deregistration`) — work with
+/// `adopt-register`, `check-registration` (and the read-only `check-before-deregistration`) — work with
 /// the service running: the request goes to the service's control channel (`[control]`) and the
 /// SERVICE runs it, under the register's lock; with the service stopped the command runs by
 /// itself. With the service running but its channel unreachable they refuse (exit 69) and change
@@ -345,6 +345,21 @@ enum AdminCmd {
     /// does it) or with it stopped. Exit 0 — can be deregistered; 65 — not yet; 75 / 77 — the
     /// tax service could not be asked.
     CheckBeforeDeregistration {
+        #[arg(long)]
+        config: PathBuf,
+        /// The register's fiscal number.
+        #[arg(long = "fn")]
+        fiscal_number: String,
+    },
+
+    /// Ask the tax service now whether it still holds the register (the maintenance page:
+    /// "Перевірити реєстрацію каси"). The service asks by itself at its start and every
+    /// `[registration] check_every_secs`; this puts the same question out of turn. Exit 0 —
+    /// registered (a block REGISTRATION_NOT_CONFIRMED is lifted); 65 — not registered: the first
+    /// such answer blocks the register, the same answer an hour or more later ends it for good
+    /// (DEREGISTERED) — asking more often does not shorten the hour; 75 — no answer that says.
+    /// Runs while the service runs (the service does it) or with it stopped.
+    CheckRegistration {
         #[arg(long)]
         config: PathBuf,
         /// The register's fiscal number.
@@ -1575,6 +1590,17 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 ledger_action(
                     &config,
                     ActionRequest::CheckBeforeDeregistration { fiscal_number },
+                    None,
+                )
+                .await
+            }
+            AdminCmd::CheckRegistration {
+                config,
+                fiscal_number,
+            } => {
+                ledger_action(
+                    &config,
+                    ActionRequest::CheckRegistration { fiscal_number },
                     None,
                 )
                 .await

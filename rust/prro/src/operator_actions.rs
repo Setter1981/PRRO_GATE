@@ -1,7 +1,8 @@
 //! Operator actions that change the LEDGER — one implementation, every entry.
 //!
 //! The actions: `reset-stop-mode`, `recheck-tip`, `recheck-document`, `check-held`, `resolve-operator-pending`,
-//! `resume-delivery`, `retry-delivery`, `go-offline`, `go-online`, `request-offline-codes`, `adopt-register`, and the READ-ONLY
+//! `resume-delivery`, `retry-delivery`, `go-offline`, `go-online`, `request-offline-codes`, `adopt-register`,
+//! `check-registration`, and the READ-ONLY
 //! `check-before-deregistration` (writes nothing, sends no document). Each is run by
 //! [`ActionRunner::execute`] and by nothing else:
 //!
@@ -26,8 +27,9 @@
 //! so it never interleaves with a write of the same register. The lease is a
 //! `tokio::sync::Mutex`, not a database transaction: the actions' wire calls (`lastChk`, the
 //! offline-code request) run under it but outside every write transaction (invariant #1), as
-//! they always did. `check-held` and `request-offline-codes` take the lease inside their own
-//! cores (`App::resolve_held_for_fn`, `OfflineCodeReplenishService`). The lease is taken only
+//! they always did. `check-held`, `request-offline-codes` and `check-registration` take the lease
+//! inside their own cores (`App::resolve_held_for_fn`, `OfflineCodeReplenishService`,
+//! `services::registration_check`). The lease is taken only
 //! for a register the database knows (the lease map is never pruned — a name from a request
 //! must not grow it); an unknown register is refused by the action's own first check, before
 //! anything is written.
@@ -146,6 +148,12 @@ pub enum ActionRequest {
     CheckBeforeDeregistration {
         fiscal_number: String,
     },
+    /// «Перевірити реєстрацію каси»: does the tax service still hold the register? The question the
+    /// service asks on its own schedule, put now (`services::registration_check`); it does not
+    /// bring the end of a register any nearer than the schedule would.
+    CheckRegistration {
+        fiscal_number: String,
+    },
 }
 
 /// A go-offline that names no term (a command line older than the term).
@@ -169,6 +177,7 @@ impl ActionRequest {
             Self::RequestOfflineCodes { .. } => "request-offline-codes",
             Self::AdoptRegister { .. } => "adopt-register",
             Self::CheckBeforeDeregistration { .. } => "check-before-deregistration",
+            Self::CheckRegistration { .. } => "check-registration",
         }
     }
 
@@ -185,7 +194,8 @@ impl ActionRequest {
             | Self::GoOnline { fiscal_number, .. }
             | Self::RequestOfflineCodes { fiscal_number, .. }
             | Self::AdoptRegister { fiscal_number, .. }
-            | Self::CheckBeforeDeregistration { fiscal_number } => fiscal_number,
+            | Self::CheckBeforeDeregistration { fiscal_number }
+            | Self::CheckRegistration { fiscal_number } => fiscal_number,
         }
     }
 
@@ -271,6 +281,9 @@ impl ActionRequest {
             },
             Self::CheckBeforeDeregistration { fiscal_number } => {
                 OperatorAction::CheckBeforeDeregistration { fiscal_number }
+            }
+            Self::CheckRegistration { fiscal_number } => {
+                OperatorAction::CheckRegistration { fiscal_number }
             }
         })
     }
@@ -398,9 +411,33 @@ pub enum OperatorAction {
     CheckBeforeDeregistration {
         fiscal_number: String,
     },
+    CheckRegistration {
+        fiscal_number: String,
+    },
 }
 
 impl OperatorAction {
+    /// An action that rules on what the register sent, or lets it go on after a stop: refused while
+    /// the tax service's "not registered" waits for its confirmation
+    /// ([`AdminError::RegistrationNotConfirmed`]).
+    fn needs_confirmed_registration(&self) -> bool {
+        match self {
+            Self::ResetStopMode { .. }
+            | Self::ResolveOperatorPending { .. }
+            | Self::ResumeDelivery { .. }
+            | Self::RetryDelivery { .. } => true,
+            Self::RecheckTip { .. }
+            | Self::RecheckDocument { .. }
+            | Self::CheckHeld { .. }
+            | Self::GoOffline { .. }
+            | Self::GoOnline { .. }
+            | Self::RequestOfflineCodes { .. }
+            | Self::AdoptRegister { .. }
+            | Self::CheckBeforeDeregistration { .. }
+            | Self::CheckRegistration { .. } => false,
+        }
+    }
+
     /// An action that writes nothing at all (`adopt-register --dry-run`,
     /// `check-before-deregistration`): run without the `OPERATOR_ACTION` row an action run inside
     /// the service otherwise leaves.
@@ -425,6 +462,7 @@ impl OperatorAction {
             Self::RequestOfflineCodes { .. } => "request-offline-codes",
             Self::AdoptRegister { .. } => "adopt-register",
             Self::CheckBeforeDeregistration { .. } => "check-before-deregistration",
+            Self::CheckRegistration { .. } => "check-registration",
         }
     }
 
@@ -441,7 +479,8 @@ impl OperatorAction {
             | Self::GoOnline { fiscal_number, .. }
             | Self::RequestOfflineCodes { fiscal_number, .. }
             | Self::AdoptRegister { fiscal_number, .. }
-            | Self::CheckBeforeDeregistration { fiscal_number } => fiscal_number,
+            | Self::CheckBeforeDeregistration { fiscal_number }
+            | Self::CheckRegistration { fiscal_number } => fiscal_number,
         }
     }
 }
@@ -470,6 +509,11 @@ pub enum ActionOutcome {
     RegisterAdopted(AdoptRegisterOutcome),
     /// `check-before-deregistration`: every line and the verdict; nothing was written.
     DeregistrationChecked(crate::services::reconciliation::deregistration_check::Checked),
+    /// `check-registration`: what the tax service said of the register, and what followed.
+    RegistrationChecked {
+        fiscal_number: String,
+        verdict: crate::services::registration_check::Verdict,
+    },
 }
 
 /// What the command line prints for an action, and its exit code — the control channel's
@@ -823,6 +867,65 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
             report,
         }) => dry_run_report(fiscal_number, endpoint.as_deref(), report),
         ActionOutcome::DeregistrationChecked(checked) => deregistration_report(checked),
+        ActionOutcome::RegistrationChecked {
+            fiscal_number,
+            verdict,
+        } => registration_report(fiscal_number, verdict),
+    }
+}
+
+/// `check-registration`: exit 0 — registered; 65 — the tax service does not hold the register
+/// (confirmed or not yet); 75 — it gave no answer that says.
+fn registration_report(
+    fiscal_number: &str,
+    verdict: &crate::services::registration_check::Verdict,
+) -> ActionReport {
+    use crate::services::registration_check::Verdict;
+    let (exit_code, line) = match verdict {
+        Verdict::Registered { lifted_to } => (
+            0,
+            format!(
+                "REGISTERED fiscal_number={fiscal_number} mode_after={}",
+                lifted_to.map_or("unchanged", |mode| mode.as_str())
+            ),
+        ),
+        Verdict::Suspected {
+            mode,
+            confirm_in_secs,
+        } => (
+            65,
+            format!(
+                "NOT_CONFIRMED fiscal_number={fiscal_number} mode={} confirm_in_secs={} — the tax \
+                 service answered that the register is not registered; the service asks again by \
+                 itself and ends the register only if the answer is the same after that time",
+                mode.as_str(),
+                confirm_in_secs
+            ),
+        ),
+        Verdict::Deregistered { undelivered } => (
+            65,
+            format!(
+                "DEREGISTERED fiscal_number={fiscal_number} undelivered_documents={undelivered} — \
+                 {}",
+                crate::services::deregistered::REFUSAL
+            ),
+        ),
+        Verdict::SaysNothing { why } => (
+            75,
+            format!(
+                "NO_ANSWER fiscal_number={fiscal_number} — nothing is concluded and nothing was \
+                 changed: {why}"
+            ),
+        ),
+        // `ActionRunner::execute` answers these two with a refusal.
+        Verdict::AlreadyDeregistered | Verdict::NoNodeState => {
+            (65, format!("REFUSED fiscal_number={fiscal_number}"))
+        }
+    };
+    ActionReport {
+        exit_code,
+        stdout: vec![format!("ADMIN_CHECK_REGISTRATION {line}")],
+        stderr: Vec::new(),
     }
 }
 
@@ -1307,6 +1410,29 @@ impl ActionRunner {
         }
     }
 
+    /// The lease of an action of [`OperatorAction::needs_confirmed_registration`].
+    async fn lease_to_rule(
+        &self,
+        fiscal_number: &str,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, AdminError> {
+        let lease = self.lease_to_change(fiscal_number).await?;
+        self.refuse_unconfirmed_registration(fiscal_number).await?;
+        Ok(lease)
+    }
+
+    /// [`AdminError::RegistrationNotConfirmed`] while a suspicion stands, in any mode.
+    async fn refuse_unconfirmed_registration(&self, fiscal_number: &str) -> Result<(), AdminError> {
+        let stands =
+            crate::services::registration_check::suspicion_stands(self.app.db(), fiscal_number)
+                .await;
+        match stands.map_err(|e| AdminError::Infrastructure(format!("read audit_log: {e}")))? {
+            true => Err(AdminError::RegistrationNotConfirmed(
+                fiscal_number.to_string(),
+            )),
+            false => Ok(()),
+        }
+    }
+
     /// The one request for offline codes after an adoption, inside the running service
     /// (`auto_replenish::ask_once_after_adoption`). The caller has given the register's lease back.
     async fn ask_codes_after_adoption(
@@ -1344,12 +1470,17 @@ impl ActionRunner {
         if !action.writes_nothing() {
             self.refuse_deregistered(action.fiscal_number()).await?;
         }
+        // The same, and once more under the lease (`lease_to_rule`).
+        if action.needs_confirmed_registration() {
+            self.refuse_unconfirmed_registration(action.fiscal_number())
+                .await?;
+        }
         match action {
             OperatorAction::ResetStopMode {
                 fiscal_number,
                 reason,
             } => {
-                let _lease = self.lease_to_change(fiscal_number).await?;
+                let _lease = self.lease_to_rule(fiscal_number).await?;
                 admin::reset_stop_mode_by(pool, fiscal_number, reason, actor)
                     .await
                     .map(ActionOutcome::StopModeReset)
@@ -1530,7 +1661,7 @@ impl ActionRunner {
                 reservation_id,
                 resolution,
             } => {
-                let _lease = self.lease_to_change(fiscal_number).await?;
+                let _lease = self.lease_to_rule(fiscal_number).await?;
                 let accepted = matches!(resolution, OperatorResolution::Accepted { .. });
                 // bd `PRRO_GATE-frt` part 2, `PRRO_GATE-dv7n` — a ruling is checked with the tax
                 // service BEFORE it is stored, under the lease, outside any write transaction;
@@ -1564,7 +1695,7 @@ impl ActionRunner {
                 Ok(ActionOutcome::PendingResolved(outcome))
             }
             OperatorAction::ResumeDelivery { fiscal_number } => {
-                let _lease = self.lease_to_change(fiscal_number).await?;
+                let _lease = self.lease_to_rule(fiscal_number).await?;
                 admin::resume_delivery_by(pool, fiscal_number, actor, self.clock.as_ref())
                     .await
                     .map(ActionOutcome::DeliveryResumed)
@@ -1577,11 +1708,13 @@ impl ActionRunner {
                 let binding = registry
                     .get(fiscal_number)
                     .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
-                let _lease = self.lease_to_change(fiscal_number).await?;
+                let _lease = self.lease_to_rule(fiscal_number).await?;
                 restore_stop_for_operator(pool, fiscal_number).await?;
                 let mut retried = admin::retry_delivery_by(
                     pool,
-                    binding.dps.as_ref(),
+                    &self
+                        .app
+                        .watch_registration(fiscal_number, binding.dps.as_ref()),
                     &fn_sign,
                     fiscal_number,
                     actor,
@@ -1663,6 +1796,36 @@ impl ActionRunner {
                     endpoint: tax.and_then(|t| t.endpoint).map(str::to_string),
                     report,
                 }))
+            }
+            OperatorAction::CheckRegistration { fiscal_number } => {
+                use crate::services::registration_check::{check, AskedBy, Verdict};
+                let (registry, fn_sign) = self.register(fiscal_number).await?;
+                let binding = registry
+                    .get(fiscal_number)
+                    .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
+                let view = crate::services::reconciliation::RuntimeView {
+                    dps: binding.dps.as_ref(),
+                    signing_ctx: &binding.sign_ctx,
+                    fn_sign: &fn_sign,
+                };
+                // Takes both gates itself, after the question.
+                let verdict = check(&self.app, &view, fiscal_number, AskedBy::Operator, actor)
+                    .await
+                    .map_err(|e| {
+                        AdminError::Infrastructure(format!("check-registration: {e:#}"))
+                    })?;
+                match verdict {
+                    Verdict::AlreadyDeregistered => {
+                        Err(AdminError::RegisterDeregistered(fiscal_number.to_string()))
+                    }
+                    Verdict::NoNodeState => {
+                        Err(AdminError::FiscalNumberNotFound(fiscal_number.to_string()))
+                    }
+                    verdict => Ok(ActionOutcome::RegistrationChecked {
+                        fiscal_number: fiscal_number.clone(),
+                        verdict,
+                    }),
+                }
             }
         }
     }

@@ -95,6 +95,10 @@ pub fn attention(code: &str) -> Option<&'static str> {
              запрацює сама. Нічого робити не треба."
         }
         "NODE_BLOCKED" => "Каса заблокована: продаж неможливий.",
+        "REGISTRATION_NOT_CONFIRMED" => {
+            "ДПС відповіла, що касу не зареєстровано, і це ще не підтверджено. Служба перепитає \
+             сама; перевірте реєстрацію каси в Електронному кабінеті."
+        }
         "REGISTER_DEREGISTERED" => {
             "Касу знято з обліку в ДПС: жодного документа на ній більше не буде. Зареєструйте нову \
              касу й працюйте на її номері; непередані документи залишаються тут позначеними."
@@ -324,6 +328,13 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "NODE_WAITS_TAX_SERVICE" => "каса чекає відповіді ДПС про попередній документ",
         "NODE_BLOCKED" => "касу заблоковано",
         "REGISTRATION_NOT_CONFIRMED" => "ДПС відповіла, що касу не зареєстровано: заблоковано до повторної перевірки",
+        "REGISTRATION_NOT_CONFIRMED_OVER_STOP" => {
+            "ДПС відповіла, що касу не зареєстровано (каса вже була зупинена)"
+        }
+        "REGISTRATION_CONFIRMED_BLOCK_LIFTED" => "ДПС підтвердила реєстрацію каси: блокування знято",
+        "REGISTRATION_CHECK_REGISTERED" => "перевірка реєстрації: касу зареєстровано",
+        "REGISTRATION_CHECK_NOT_REGISTERED" => "перевірка реєстрації: ДПС каси не знає",
+        "REGISTRATION_CHECK_SAYS_NOTHING" => "перевірка реєстрації: ДПС не відповіла",
         "BOOT_LEDGER_WITHOUT_NODE_STATE_DEREGISTERED" => {
             "запис стану каси втрачено; за журналом її знято з обліку в ДПС"
         }
@@ -639,6 +650,7 @@ mod tests {
             "WAITS_TAX_SERVICE",
             "NODE_BLOCKED",
             "NODE_CRYPTO_DEGRADED",
+            "REGISTRATION_NOT_CONFIRMED",
             "REGISTER_DEREGISTERED",
             "SHIFT_REQUIRES_MANUAL_RECONCILIATION",
             "SHIFT_ERROR",

@@ -1053,6 +1053,8 @@ fn every_writer_of_blocked_has_its_cause_listed() {
             ("services/reconciliation/boot_phase.rs".to_string(), 2),
             // `-11`: record_outcome + apply_outcome (STAGE_SEND_NODE_BLOCKED).
             ("db/repositories/delivery_reservation.rs".to_string(), 2),
+            // The tax service said "not registered" (REGISTRATION_NOT_CONFIRMED).
+            ("services/registration_check.rs".to_string(), 1),
         ]
         .into_iter()
         .collect::<std::collections::BTreeSet<_>>()
@@ -1073,6 +1075,7 @@ fn every_writer_of_blocked_has_its_cause_listed() {
             "TIP_GUARD_STALE_LEDGER",
             "BOOT_LEDGER_WITHOUT_NODE_STATE_BLOCKED",
             "STAGE_SEND_NODE_BLOCKED",
+            "REGISTRATION_NOT_CONFIRMED",
         ]
     );
 }

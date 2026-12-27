@@ -351,6 +351,21 @@ pub fn attention_naming_the_stop(
     reasons
 }
 
+/// `attention` of a register the tax service said it does not hold, not confirmed yet
+/// (`registration_check::suspicion_stands`): `REGISTRATION_NOT_CONFIRMED`, first, in every mode and
+/// beside the mode's own reason. Otherwise `attention` as it is.
+pub fn attention_naming_the_suspicion(
+    attention: Vec<&'static str>,
+    suspicion_stands: bool,
+) -> Vec<&'static str> {
+    let mut reasons = Vec::with_capacity(attention.len() + 1);
+    if suspicion_stands {
+        reasons.push("REGISTRATION_NOT_CONFIRMED");
+    }
+    reasons.extend(attention);
+    reasons
+}
+
 /// [`attention_with_detached`] for a register that may sell offline with a document held for
 /// its delivery (`held_selling_offline`, [`delivery_held_selling_offline`]): the register sells,
 /// but the held document waits for the tax service, and if it does not heal by itself it needs

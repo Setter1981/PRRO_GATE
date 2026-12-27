@@ -7,7 +7,8 @@
 //! не має), офлайн / онлайн, запросити
 //! офлайн-коди, прийняти касу
 //! з ДПС, прийняти касу заново (`adopt-register --resume-after-other-program`); and the
-//! READ-ONLY «Перевірити перед зняттям з обліку» (`check-before-deregistration`, in every mode).
+//! READ-ONLY «Перевірити перед зняттям з обліку» (`check-before-deregistration`, in every mode),
+//! «Перевірити реєстрацію каси» (`check-registration`, in every mode but the final one).
 //!
 //! Every action is run by the SERVICE, through the same [`ActionRunner`] the command line's
 //! control channel uses ([`crate::operator_actions`]) — the same checks, refusals and audit
@@ -603,6 +604,15 @@ async fn render(
             .unwrap_or_else(|| badge("невідомо — каса ще не працювала", Tone::Neutral)),
     );
     body.push_str("</p>");
+    let suspected = match crate::services::registration_check::suspicion_stands(pool, fiscal_number)
+        .await
+    {
+        Ok(stands) => stands,
+        Err(e) => return internal_error("suspicion_stands", &e),
+    };
+    if suspected {
+        body.push_str(&format!("<p>{}</p>", esc(REGISTRATION_SUSPECTED)));
+    }
     if matches!(mode_s.as_str(), "STOP_MODE" | "BLOCKED") {
         if let Some(r) = &readopt {
             body.push_str(&format!(
@@ -862,6 +872,17 @@ async fn render(
              про офлайн), і запитає в ДПС стан каси. Нічого не записується і не \
              відправляється.</p></details>"
         ));
+        // Does the tax service still hold the register? Not for a register that is finished.
+        if mode_s != "DEREGISTERED" {
+            body.push_str(&format!(
+                "<details class=\"card\"{}><summary><h2>Реєстрація каси в ДПС</h2></summary>\
+                 <form method=\"post\" action=\"{base}/check-registration\" class=\"row-form\">{csrf}\
+                 <div><button class=\"secondary\" type=\"submit\">{REGISTRATION_ACTION}…</button>\
+                 </div></form><p class=\"small\">Служба запитає в ДПС, чи зареєстровано касу. Те \
+                 саме вона робить сама — після запуску і далі за розкладом.</p></details>",
+                if suspected { " open" } else { "" }
+            ));
+        }
     }
 
     let mut resp = signed_in_page(
@@ -1025,6 +1046,7 @@ fn request_from_form(
                 == Some("1"),
         },
         "check-before-deregistration" => ActionRequest::CheckBeforeDeregistration { fiscal_number },
+        "check-registration" => ActionRequest::CheckRegistration { fiscal_number },
         _ => return None,
     })
 }
@@ -1345,6 +1367,16 @@ async fn confirm_page(
                 .to_string(),
             Vec::new(),
         ),
+        ActionRequest::CheckRegistration { .. } => (
+            REGISTRATION_ACTION,
+            "Служба запитає в ДПС, чи зареєстровано касу. Якщо так — блокування через сумнів у \
+             реєстрації буде знято. Якщо ДПС відповість, що касу не зареєстровано, — касу буде \
+             заблоковано; така сама відповідь через годину або пізніше означатиме, що касу знято з \
+             обліку остаточно. Частіші запити цю годину не скорочують. У ДПС нічого не \
+             відправляється — лише запит."
+                .to_string(),
+            Vec::new(),
+        ),
     };
     fields.push(("confirm", "1".to_string()));
     let hidden_fields: String = fields.iter().map(|(n, v)| hidden(n, v)).collect();
@@ -1659,6 +1691,62 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
             (Tone::Info, "Перевірку виконано без запису.".to_string())
         }
         ActionOutcome::DeregistrationChecked(checked) => deregistration_text(checked),
+        ActionOutcome::RegistrationChecked { verdict, .. } => registration_text(verdict),
+    }
+}
+
+/// The button of the registration check and its confirmation's title.
+const REGISTRATION_ACTION: &str = "Перевірити реєстрацію каси";
+
+/// The register's state while the tax service's "not registered" waits for its confirmation.
+const REGISTRATION_SUSPECTED: &str = "ДПС відповіла, що касу не зареєстровано, і це ще не \
+     підтверджено. Служба питає ДПС кожні 10 хвилин: якщо каса зареєстрована — робота відновиться \
+     сама; якщо через годину або пізніше відповідь та сама — касу буде знято з обліку остаточно. \
+     Перевірте реєстрацію каси в Електронному кабінеті. До того часу рішення щодо документів і \
+     зняття стопу недоступні.";
+
+/// «Перевірити реєстрацію каси» in plain words.
+fn registration_text(verdict: &crate::services::registration_check::Verdict) -> (Tone, String) {
+    use crate::services::registration_check::Verdict;
+    match verdict {
+        Verdict::Registered { lifted_to: None } => {
+            (Tone::Ok, "ДПС підтвердила: касу зареєстровано.".to_string())
+        }
+        Verdict::Registered {
+            lifted_to: Some(mode),
+        } => (
+            Tone::Ok,
+            format!(
+                "ДПС підтвердила: касу зареєстровано. Блокування знято, каса тепер: {}.",
+                mode_word(mode.as_str())
+            ),
+        ),
+        Verdict::Suspected {
+            mode,
+            confirm_in_secs,
+        } => (
+            Tone::Bad,
+            format!(
+                "ДПС відповіла, що касу не зареєстровано. Каса зараз: {}. Служба перепитає сама; \
+                 остаточний висновок можливий не раніше ніж через {} хв. Перевірте реєстрацію каси \
+                 в Електронному кабінеті.",
+                mode_word(mode.as_str()),
+                (confirm_in_secs + 59) / 60
+            ),
+        ),
+        Verdict::Deregistered { undelivered } => (
+            Tone::Bad,
+            format!(
+                "ДПС підтвердила: касу знято з обліку, і це остаточно. Непереданих документів: \
+                 {undelivered}. Зареєструйте нову касу і працюйте на ній."
+            ),
+        ),
+        // The last two are the action's refusals, never its outcome.
+        Verdict::SaysNothing { .. } | Verdict::AlreadyDeregistered | Verdict::NoNodeState => (
+            Tone::Warn,
+            "ДПС не відповіла на запит про реєстрацію каси. Нічого не змінено — спробуйте пізніше."
+                .to_string(),
+        ),
     }
 }
 
@@ -1878,6 +1966,10 @@ fn refusal_text(e: &AdminError) -> String {
         AdminError::RegisterDeregistered(_) => "Касу знято з обліку в ДПС, і це остаточно: з нею \
              більше нічого не можна зробити. Зареєструйте нову касу і працюйте на ній. Нічого не \
              змінено."
+            .to_string(),
+        AdminError::RegistrationNotConfirmed(_) => "ДПС відповіла, що касу не зареєстровано, і це \
+             ще не підтверджено: до підтвердження ця дія недоступна. Служба перепитає ДПС сама; \
+             повторіть дію після того. Нічого не змінено."
             .to_string(),
         AdminError::MonthLimitReached { .. } => "Місячний ліміт роботи офлайн (168 год) \
              вичерпано, і він діє: онлайн каса працює, а перейти в офлайн можна буде з \

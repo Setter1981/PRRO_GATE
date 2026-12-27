@@ -522,6 +522,18 @@ pub enum AdminError {
     )]
     RegisterDeregistered(String),
 
+    /// A ruling, `retry-delivery`, `resume-delivery` or `reset-stop-mode` while the tax service's
+    /// "not registered" waits for its confirmation (`services::registration_check`), whatever the
+    /// mode. Refused before anything is read or asked; again later (exit 75).
+    #[error(
+        "admin: fiscal_number {0:?}: {}: the tax service answered that this register is not \
+         registered; until that is confirmed or taken back nothing is ruled or sent on it — the \
+         service asks again by itself (`prro admin check-registration` asks now); repeat this \
+         command afterwards (nothing was changed)",
+        crate::services::deregistered::REGISTRATION_NOT_CONFIRMED
+    )]
+    RegistrationNotConfirmed(String),
+
     /// `resume-delivery`: a precondition failed
     /// (`services::reconciliation::delivery_resume::ResumeRefused`, its stable code and
     /// sentence). Nothing was changed but the `DELIVERY_RESUME_REFUSED` journal row.
@@ -692,8 +704,10 @@ impl AdminError {
             | AdminError::AdoptRefused { .. }
             | AdminError::DocumentRecheckRefused { .. }
             | AdminError::DeliveryResumeRefused { .. } => 64,
-            // EX_TEMPFAIL (75): the tax service could not be asked; retry later.
+            // EX_TEMPFAIL (75): the tax service could not be asked, or its last word waits to be
+            // confirmed; retry later.
             AdminError::TipRecheckUnavailable { .. }
+            | AdminError::RegistrationNotConfirmed(_)
             | AdminError::AcceptedCheckUnavailable { .. }
             | AdminError::RulingCheckUnavailable { .. }
             | AdminError::RulingAnswerBehind { .. } => 75,
@@ -1827,8 +1841,9 @@ pub async fn go_offline_by(
 /// The operator's go-offline (`operator_actions`, both entrances — the command line and the
 /// admin page) needs an offline code: the new session's first document, its BEGIN, takes one,
 /// and with none the register would be OFFLINE and unable to issue anything. Refused with
-/// [`AdminError::NoOfflineCodes`] by the count the automatic entry asks
-/// (`offline_sessions::usable_codes`). Reads only, before anything is written, under the
+/// [`AdminError::NoOfflineCodes`] by the one count of codes a document can take
+/// (`offline_sessions::usable_codes`) — one is enough for a person's order; the automatic entry asks
+/// for what its document needs. Reads only, before anything is written, under the
 /// caller's register lease. [`go_offline_by`]'s own refusals keep their place: a missing reason
 /// and a register that is unknown or not `ONLINE` pass here and are refused there. The library
 /// door [`go_offline`] does not ask.

@@ -1089,8 +1089,16 @@ pub async fn build_status_at(
         tax_answer_behind,
         document_not_confirmed,
     );
-    let mut attention =
+    let attention =
         crate::services::register_health::attention_naming_the_stop(attention, waits_tax_service);
+    let suspicion_stands =
+        crate::services::registration_check::suspicion_stands(main_pool, fiscal_number)
+            .await
+            .map_err(read("suspicion_stands"))?;
+    let mut attention = crate::services::register_health::attention_naming_the_suspicion(
+        attention,
+        suspicion_stands,
+    );
     if config
         .as_ref()
         .is_some_and(crate::services::register_health::header_incomplete)

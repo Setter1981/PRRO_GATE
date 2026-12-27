@@ -32,7 +32,7 @@ use super::boot_phase::{
 use super::tax_answer::{self, RequestState};
 use crate::db::models::enums::Severity;
 use crate::db::repositories::{audit_log, fiscal_documents};
-use crate::db::tx::with_immediate;
+use crate::db::tx::{with_immediate, WriteTxConn};
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::CheckSignBlob;
 
@@ -48,13 +48,17 @@ use crate::transports::dps::dto::CheckSignBlob;
 ///   `delivery_reservation::record_outcome` blocks, `apply_outcome` re-applies the same
 ///   block; the audit is written by `stage_send` in the record transaction, entity
 ///   `fiscal_document` / `format!("{doc:?}")` of the document (its payload has no register).
+/// - `REGISTRATION_NOT_CONFIRMED` — the tax service said the register is not registered, and it is
+///   not confirmed yet (`services::registration_check`, which also lifts it); entity
+///   `node_state` / the register.
 ///
 /// `tests/admin_recheck_tip.rs` counts the writers in the source: a new writer of
 /// `BLOCKED` fails it until its event is added here.
-pub const BLOCK_CAUSE_EVENTS: [&str; 3] = [
+pub const BLOCK_CAUSE_EVENTS: [&str; 4] = [
     "TIP_GUARD_STALE_LEDGER",
     "BOOT_LEDGER_WITHOUT_NODE_STATE_BLOCKED",
     "STAGE_SEND_NODE_BLOCKED",
+    crate::services::deregistered::REGISTRATION_NOT_CONFIRMED,
 ];
 
 /// `matched_by` of a lift whose reason is not our tip but our own outstanding code request
@@ -222,11 +226,12 @@ async fn newest_block_cause(
     // this register is the block event written last. Never a clock column.
     let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
         "SELECT event_type, entity_type, entity_id, event_payload_json FROM audit_log \
-         WHERE event_type IN (?, ?, ?) ORDER BY audit_id DESC",
+         WHERE event_type IN (?, ?, ?, ?) ORDER BY audit_id DESC",
     )
     .bind(BLOCK_CAUSE_EVENTS[0])
     .bind(BLOCK_CAUSE_EVENTS[1])
     .bind(BLOCK_CAUSE_EVENTS[2])
+    .bind(BLOCK_CAUSE_EVENTS[3])
     .fetch_all(&mut *conn)
     .await?;
     Ok(rows
@@ -253,9 +258,8 @@ async fn newest_block_cause(
 /// 3. No `OUTCOME_OBSERVED + PENDING_APPLY` delivery reservation.
 /// 4. A submitted tip exists (`last_submitted_server_fiscal_no`).
 /// 5. ONE `lastChk`, outside any transaction (invariant #1).
-/// 6. Our tip, or our own outstanding code request → ONE `with_immediate`: CAS `BLOCKED → GOING_ONLINE` when the register has an
-///    offline session to drain (`OPENING`/`OPEN`/`DRAINING`), else `BLOCKED → ONLINE`
-///    (operator completion's rule — the drain never promotes a session-less
+/// 6. Our tip, or our own outstanding code request → ONE `with_immediate`: CAS `BLOCKED →
+///    GOING_ONLINE` / `ONLINE` ([`lift_block_tx`] — the drain never promotes a session-less
 ///    `GOING_ONLINE` register); exactly one row or the envelope rolls back (`Err`); plus a
 ///    CRITICAL lifted event. Not our tip → a WARNING kept event, mode untouched. An answer that
 ///    settles nothing → `Unavailable`, nothing written.
@@ -401,31 +405,7 @@ pub async fn recheck_as(
     let actor_owned = actor.map(str::to_string);
     let mode_after: &'static str = with_immediate(pool, move |tx| {
         Box::pin(async move {
-            let active_session: Option<String> = sqlx::query_scalar(
-                "SELECT state FROM offline_sessions \
-                 WHERE fiscal_number = ? AND state IN ('OPENING','OPEN','DRAINING') LIMIT 1",
-            )
-            .bind(&fn_owned)
-            .fetch_optional(&mut **tx)
-            .await?;
-            let mode_after = if active_session.is_some() {
-                "GOING_ONLINE"
-            } else {
-                "ONLINE"
-            };
-            let moved = sqlx::query(
-                "UPDATE node_state SET mode = ? WHERE fiscal_number = ? AND mode = 'BLOCKED'",
-            )
-            .bind(mode_after)
-            .bind(&fn_owned)
-            .execute(&mut **tx)
-            .await?
-            .rows_affected();
-            anyhow::ensure!(
-                moved == 1,
-                "the register left BLOCKED while its tip was rechecked (rows moved: \
-                 {moved}) — nothing was changed"
-            );
+            let mode_after = lift_block_tx(tx, &fn_owned).await?;
             let payload = serde_json::json!({
                 "fiscal_number": fn_owned,
                 "expected_server_fiscal_no": expected_owned,
@@ -454,6 +434,44 @@ pub async fn recheck_as(
         matched_by,
         mode_after,
     })
+}
+
+/// THE rule of a lifted block, in the caller's transaction: `BLOCKED → GOING_ONLINE` when the
+/// register has an offline session to drain (`OPENING`/`OPEN`/`DRAINING`), else `BLOCKED → ONLINE`
+/// (operator completion's rule). The mode after; `Err` — the register is no longer `BLOCKED`,
+/// nothing is changed. The caller writes the row.
+///
+/// Called over no unresolved delivery reservation: a resting hold is not what a lifted block may
+/// let go of ([`recheck`]'s step 3; `registration_check` stops the register over it instead).
+pub(crate) async fn lift_block_tx(
+    tx: &mut WriteTxConn<'_>,
+    fiscal_number: &str,
+) -> anyhow::Result<&'static str> {
+    let active_session: Option<String> = sqlx::query_scalar(
+        "SELECT state FROM offline_sessions \
+         WHERE fiscal_number = ? AND state IN ('OPENING','OPEN','DRAINING') LIMIT 1",
+    )
+    .bind(fiscal_number)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let mode_after = if active_session.is_some() {
+        "GOING_ONLINE"
+    } else {
+        "ONLINE"
+    };
+    let moved =
+        sqlx::query("UPDATE node_state SET mode = ? WHERE fiscal_number = ? AND mode = 'BLOCKED'")
+            .bind(mode_after)
+            .bind(fiscal_number)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+    anyhow::ensure!(
+        moved == 1,
+        "the register left BLOCKED while it was rechecked (rows moved: {moved}) — nothing was \
+         changed"
+    );
+    Ok(mode_after)
 }
 
 /// The start's recheck of ONE register, run by `App::reconcile_one_fn` BEFORE the register's

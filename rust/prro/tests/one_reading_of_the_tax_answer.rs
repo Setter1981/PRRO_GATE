@@ -21,6 +21,9 @@ const ASK_BY_THEMSELVES: &[(&str, usize)] = &[
     ("services/reconciliation/deregistration_check.rs", 1),
     // THE door.
     ("services/reconciliation/tax_answer.rs", 1),
+    // The channel itself, watched for "not registered": passes the call on and hands the answer back
+    // as it came.
+    ("services/registration_watch.rs", 1),
     // The channel's own implementation: the generated client's call.
     ("transports/dps/grpc.rs", 1),
 ];

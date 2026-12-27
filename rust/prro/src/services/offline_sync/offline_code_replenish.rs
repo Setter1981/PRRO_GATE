@@ -1252,6 +1252,8 @@ impl OfflineCodeReplenishService {
         // The gate is an in-process `tokio::sync::Mutex` held OUTSIDE every
         // `with_immediate` envelope (invariant #1 / fn_gate module contract).
         let _gate = app.acquire_fn_gate(fiscal_number).await;
+        let watched = app.watch_registration(fiscal_number, dps);
+        let dps: &dyn DpsChannel = &watched;
 
         // ── Step 2: read chain tip ────────────────────────────────────────
         let pool = app.db();

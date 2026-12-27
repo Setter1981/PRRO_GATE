@@ -217,6 +217,8 @@ struct Inner {
     /// The registers whose lost code-request answer is worth asking about before the next online
     /// document ([`App::unsettled_codes`]).
     unsettled_codes: crate::runtime::fn_gate::UnsettledCodesMarks,
+    /// The registers to ask the tax service about out of turn ([`App::registration_wishes`]).
+    registration_wishes: crate::runtime::fn_gate::RegistrationWishes,
     /// The write paths running detached from the request that started them
     /// ([`App::write_path_tasks`]).
     write_path_tasks: tokio_util::task::TaskTracker,
@@ -427,6 +429,7 @@ impl App {
                 offline_holds: Default::default(),
                 fn_write_gate: crate::runtime::fn_gate::FnWriteGate::new(),
                 unsettled_codes: Default::default(),
+                registration_wishes: Default::default(),
                 write_path_tasks: tokio_util::task::TaskTracker::new(),
                 updates: std::sync::OnceLock::new(),
                 listener_fronts: std::sync::OnceLock::new(),
@@ -519,6 +522,29 @@ impl App {
     /// that lost its answer and by the start; read by the write path.
     pub fn unsettled_codes(&self) -> &crate::runtime::fn_gate::UnsettledCodesMarks {
         &self.inner.unsettled_codes
+    }
+
+    /// The registers some call was answered "not registered" about: the registration check asks
+    /// about them at its next pass
+    /// ([`RegistrationWishes`](crate::runtime::fn_gate::RegistrationWishes)).
+    pub fn registration_wishes(&self) -> &crate::runtime::fn_gate::RegistrationWishes {
+        &self.inner.registration_wishes
+    }
+
+    /// `dps` as every call this App makes for `fiscal_number` goes through it: the same channel,
+    /// answer for answer, filing the wish above on a `-13`
+    /// ([`RegistrationWatch`](crate::services::registration_watch::RegistrationWatch)). The ONE
+    /// place it is put on; its callers are listed in `tests/registration_check.rs`.
+    pub fn watch_registration<'a>(
+        &'a self,
+        fiscal_number: &'a str,
+        dps: &'a dyn crate::transports::dps::channel::DpsChannel,
+    ) -> crate::services::registration_watch::RegistrationWatch<'a> {
+        crate::services::registration_watch::RegistrationWatch::new(
+            dps,
+            self.registration_wishes(),
+            fiscal_number,
+        )
     }
 
     /// Per-FN decision tree (W0-3 §4.3, 6 branches).
@@ -1161,6 +1187,8 @@ impl App {
         skip_rows: crate::services::offline_sync::backlog_drain::SkipRows,
     ) -> Result<crate::services::offline_sync::backlog_drain::DrainSummary, BootError> {
         use crate::services::offline_sync::backlog_drain::{self, SkipRows};
+        let watched = self.watch_registration(fiscal_number, deps.dps);
+        let deps = &deps.through(&watched);
         // NIT-C7-R1 hardening (2026-05-21): mint the W2 lock-token from
         // the App reconcile mutex.  Token lifetime ties to the
         // MutexGuard — dropping the token releases the mutex.  Drain
@@ -1370,9 +1398,10 @@ impl App {
         view: &crate::services::reconciliation::RuntimeView<'a>,
     ) -> anyhow::Result<crate::services::reconciliation::online_convergence::TickSummary> {
         let _gate = self.acquire_fn_gate(fiscal_number).await;
+        let watched = self.watch_registration(fiscal_number, view.dps);
         crate::services::reconciliation::online_convergence::run_tick_for_fn(
             self.db(),
-            view,
+            &view.through(&watched),
             fiscal_number,
         )
         .await
@@ -1395,9 +1424,10 @@ impl App {
         if crate::services::deregistered::is_deregistered(self.db(), fiscal_number).await? {
             return Ok(None);
         }
+        let watched = self.watch_registration(fiscal_number, view.dps);
         crate::services::reconciliation::held_resolution::resolve_held_for_fn(
             self.db(),
-            view,
+            &view.through(&watched),
             fiscal_number,
         )
         .await
@@ -1516,7 +1546,7 @@ impl App {
         crate::services::write_path::run_auto_z_if_over_limit(
             self.db(),
             self.db_secure(),
-            view.dps,
+            &self.watch_registration(fiscal_number, view.dps),
             view.signing_ctx,
             view.fn_sign,
             &gate,

@@ -79,6 +79,21 @@ impl<'a> Clone for RuntimeView<'a> {
 }
 impl<'a> Copy for RuntimeView<'a> {}
 
+impl<'a> RuntimeView<'a> {
+    /// The same register's view with its calls going through `dps` (a watch put over its channel,
+    /// `App::watch_registration`).
+    pub(crate) fn through<'b>(&self, dps: &'b dyn DpsChannel) -> RuntimeView<'b>
+    where
+        'a: 'b,
+    {
+        RuntimeView {
+            dps,
+            signing_ctx: self.signing_ctx,
+            fn_sign: self.fn_sign,
+        }
+    }
+}
+
 /// Boxed `Fn(fn_id) -> Option<RuntimeView>` resolver.  Type alias
 /// keeps the [`ReconciliationRuntime::PerFn`] variant readable
 /// (clippy::type_complexity threshold).  `Send + Sync` so a reconciliation

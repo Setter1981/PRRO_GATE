@@ -155,7 +155,11 @@ async fn a_stopped_register_shows_its_last_critical_entry_and_the_reset() {
     assert!(!page.body.contains("Дії недоступні"), "{}", page.body);
     assert_eq!(
         offered(&page.body),
-        vec!["reset-stop-mode", "check-before-deregistration"],
+        vec![
+            "reset-stop-mode",
+            "check-before-deregistration",
+            "check-registration"
+        ],
         "{}",
         page.body
     );
@@ -172,7 +176,8 @@ async fn each_mode_offers_its_buttons_and_every_form_carries_the_token() {
     let service = Service::start(&stand, false).await;
     let router = service.admin_router();
     let (cookie, csrf) = sign_in(&router).await;
-    // The read-only check before deregistration is offered in every mode, last.
+    // The read-only check before deregistration and the registration check are offered in every
+    // mode, last.
     for (mode_now, want) in [
         (
             "ONLINE",
@@ -180,12 +185,24 @@ async fn each_mode_offers_its_buttons_and_every_form_carries_the_token() {
                 "go-offline",
                 "request-offline-codes",
                 "check-before-deregistration",
+                "check-registration",
             ],
         ),
-        ("OFFLINE", vec!["go-online", "check-before-deregistration"]),
+        (
+            "OFFLINE",
+            vec![
+                "go-online",
+                "check-before-deregistration",
+                "check-registration",
+            ],
+        ),
         (
             "BLOCKED",
-            vec!["recheck-tip", "check-before-deregistration"],
+            vec![
+                "recheck-tip",
+                "check-before-deregistration",
+                "check-registration",
+            ],
         ),
     ] {
         set_mode(&stand.pool, mode_now).await;
@@ -198,12 +215,12 @@ async fn each_mode_offers_its_buttons_and_every_form_carries_the_token() {
         );
     }
     // A mode with no button of its own and no held document: the page says so in words (only
-    // the read-only check before deregistration is offered).
+    // the two checks of the registration are offered).
     set_mode(&stand.pool, "GOING_ONLINE").await;
     let page = maintenance(&router, &cookie).await;
     assert_eq!(
         offered(&page.body),
-        vec!["check-before-deregistration"],
+        vec!["check-before-deregistration", "check-registration"],
         "{}",
         page.body
     );
@@ -217,7 +234,8 @@ async fn each_mode_offers_its_buttons_and_every_form_carries_the_token() {
             "resolve-operator-pending",
             "resolve-operator-pending",
             "retry-delivery",
-            "check-before-deregistration"
+            "check-before-deregistration",
+            "check-registration"
         ],
         "{}",
         page.body

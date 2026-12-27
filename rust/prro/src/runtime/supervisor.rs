@@ -641,6 +641,12 @@ where
     );
     // bd 6bj step 1 — held-evidence probe loop (per-FN, fixed interval, no config knob).
     let held_probe_handle = spawn_held_probe_loop(app.clone(), live.clone(), shutdown_rx.clone());
+    // Does the tax service still hold each register (`[registration]`; bd `PRRO_GATE-6ax5`).
+    let registration_handle = crate::runtime::registration_loop::spawn(
+        app.clone(),
+        live.clone(),
+        shutdown_rx.clone(),
+    );
     // RS-3 inbox-reaper loop — not per-FN (inbox-global), unconditional, fixed
     // interval (no config knob, D6).  Complements the boot sweep above.
     let reaper_handle = spawn_reaper_loop(
@@ -676,6 +682,7 @@ where
         SupervisedTask::runs_until_shutdown("auto-z", auto_z_handle),
         SupervisedTask::runs_until_shutdown("inbox-reaper", reaper_handle),
         SupervisedTask::runs_until_shutdown("held-evidence-probe", held_probe_handle),
+        SupervisedTask::runs_until_shutdown("registration-check", registration_handle),
     ];
     if let Some(handle) = backup_handle {
         tasks.push(SupervisedTask::runs_until_shutdown("backup", handle));
@@ -2591,7 +2598,7 @@ fn spawn_probe_loop(
                     // delay the start), then on `RefreshSchedule`'s terms.
                     if roles.is_due(std::time::Instant::now()) {
                         let all_answered = super::cashier_roles_refresh::refresh_all(
-                            app.db(),
+                            &app,
                             &registry,
                             &fn_ids,
                             &tick_shutdown,

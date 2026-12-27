@@ -59,6 +59,11 @@ pub struct AppConfig {
     #[serde(default)]
     pub clock_check: ClockCheckCfg,
 
+    /// Does the tax service still hold each register (`services::registration_check`). Optional;
+    /// it cannot be turned off, only asked less often.
+    #[serde(default)]
+    pub registration: RegistrationCfg,
+
     /// The problem journal (`problems`): what went wrong on this gateway. Optional; on by
     /// default — it only reads the ledger and writes its own table.
     #[serde(default)]
@@ -1339,6 +1344,43 @@ impl ClockCheckCfg {
     pub fn clamped_max_skew_seconds(&self) -> (u64, bool) {
         let raw = self.max_skew_seconds;
         let clamped = raw.clamp(CLOCK_MAX_SKEW_MIN_SECONDS, CLOCK_MAX_SKEW_MAX_SECONDS);
+        (clamped, clamped != raw)
+    }
+}
+
+/// `[registration]` — how often the tax service is asked whether it still holds each register
+/// (`services::registration_check`). One signed question per register: at the start, then every
+/// `check_every_secs`; more often by itself while an answer "not registered" is being confirmed.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct RegistrationCfg {
+    /// **Raw value** — read it through [`RegistrationCfg::clamped_check_every_secs`].
+    pub check_every_secs: u64,
+}
+
+/// Six hours: a register taken off the books is found on the same working day even if it issues
+/// nothing; one that issues is found at its first refused document.
+pub const DEFAULT_REGISTRATION_CHECK_EVERY_SECS: u64 = 21_600;
+pub const REGISTRATION_CHECK_EVERY_MIN_SECS: u64 = 600;
+pub const REGISTRATION_CHECK_EVERY_MAX_SECS: u64 = 86_400;
+
+impl Default for RegistrationCfg {
+    fn default() -> Self {
+        Self {
+            check_every_secs: DEFAULT_REGISTRATION_CHECK_EVERY_SECS,
+        }
+    }
+}
+
+impl RegistrationCfg {
+    /// `check_every_secs` within `[REGISTRATION_CHECK_EVERY_MIN_SECS,
+    /// REGISTRATION_CHECK_EVERY_MAX_SECS]`; `(value, was_clamped)`.
+    pub fn clamped_check_every_secs(&self) -> (u64, bool) {
+        let raw = self.check_every_secs;
+        let clamped = raw.clamp(
+            REGISTRATION_CHECK_EVERY_MIN_SECS,
+            REGISTRATION_CHECK_EVERY_MAX_SECS,
+        );
         (clamped, clamped != raw)
     }
 }

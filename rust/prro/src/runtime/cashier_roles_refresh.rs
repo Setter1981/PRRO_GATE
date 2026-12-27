@@ -7,12 +7,12 @@
 
 use std::time::{Duration, Instant};
 
-use sqlx::SqlitePool;
 use tokio::sync::watch;
 
 use crate::runtime::bindings::BindingsRegistry;
 use crate::runtime::key_loader::build_fn_sign;
 use crate::services::cashier_roles::refresh_for_register;
+use crate::App;
 
 /// How often the roles are re-read when the tax service answers.
 pub const REFRESH_EVERY: Duration = Duration::from_secs(30 * 60);
@@ -51,11 +51,12 @@ impl RefreshSchedule {
 /// roles it had. Returns whether every register was answered; stops early (returning
 /// `false`) once `stop` is raised.
 pub async fn refresh_all(
-    pool: &SqlitePool,
+    app: &App,
     registry: &BindingsRegistry,
     fn_ids: &[String],
     stop: &watch::Receiver<bool>,
 ) -> bool {
+    let pool = app.db();
     let mut all_answered = true;
     for fn_id in fn_ids {
         if *stop.borrow() {
@@ -95,7 +96,7 @@ pub async fn refresh_all(
         };
         match refresh_for_register(
             pool,
-            binding.dps.as_ref(),
+            &app.watch_registration(fn_id, binding.dps.as_ref()),
             &fn_sign,
             fn_id,
             &binding.loaded_operator_certs(),

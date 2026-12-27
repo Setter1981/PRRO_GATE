@@ -869,7 +869,7 @@ fn watch_loop(
                                 done.taken.iter().chain(&done.brought_up).cloned().collect();
                             if !refresh.is_empty() {
                                 super::cashier_roles_refresh::refresh_all(
-                                    app.db(),
+                                    &app,
                                     &live.current(),
                                     &refresh,
                                     &shutdown_rx,

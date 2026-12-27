@@ -89,13 +89,21 @@ request_timeout_seconds = 30
 # interval_seconds = 3600     # 300..86400
 # max_skew_seconds = 60       # 10..3600
 
+# [registration]
+# How often the tax service is asked whether it still holds each register: at start and every
+# `check_every_secs`. "Not registered" blocks the register at once (REGISTRATION_NOT_CONFIRMED);
+# it is then asked every 10 minutes, and "not registered" again an hour or more after the first
+# answer ends the register for good (DEREGISTERED). "Registered" lifts the block. No answer, or
+# any other answer, changes nothing.
+# check_every_secs = 21600    # 600..86400
+
 # [offline]
 # Move a register to OFFLINE by itself when the tax service cannot be reached. Before a
 # request of an ONLINE register is served, a connection to the endpoint above is tried; if it
 # cannot be opened `auto_enter_probe_attempts` times in a row AND the register may work offline
-# (its shift is open, offline work is enabled for it, it has an unused offline code, its monthly
-# offline limit is not used up), it goes OFFLINE and the request is served offline. Otherwise
-# the request is refused (503 DPS_UNREACHABLE) with nothing minted, and can be retried.
+# (its shift is open, offline work is enabled for it, it has offline codes enough for the document
+# and for the shift's closing documents, its monthly offline limit is not used up), it goes
+# OFFLINE and the request is served offline. Otherwise the request is refused (503 DPS_UNREACHABLE) with nothing minted, and can be retried.
 # The way back to ONLINE is automatic regardless of this setting.
 # Default: on. `false` — an outage holds the document that met it.
 # auto_enter_on_unreachable = false

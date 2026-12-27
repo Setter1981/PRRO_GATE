@@ -386,7 +386,7 @@ impl InlineWritePath {
         inline::run(
             self.app.db(),
             self.app.db_secure(),
-            binding.dps.as_ref(),
+            &self.app.watch_registration(fn_id, binding.dps.as_ref()),
             sign_ctx,
             &fn_sign,
             gate,

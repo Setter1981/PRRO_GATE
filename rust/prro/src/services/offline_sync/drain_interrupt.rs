@@ -637,46 +637,52 @@ pub async fn restore_stop(
 ) -> anyhow::Result<bool> {
     let fn_owned = fiscal_number.to_string();
     with_immediate(pool, move |tx| {
-        Box::pin(async move {
-            let fiscal_number = fn_owned.as_str();
-            let Some((reservation_id, document)) = hold_rests_offline(tx, fiscal_number).await?
-            else {
-                return Ok::<bool, anyhow::Error>(false);
-            };
-            let moved = sqlx::query(
-                "UPDATE node_state SET mode = 'STOP_MODE' \
-                 WHERE fiscal_number = ? AND mode = 'OFFLINE'",
-            )
-            .bind(fiscal_number)
-            .execute(&mut **tx)
-            .await?
-            .rows_affected();
-            anyhow::ensure!(
-                moved == 1,
-                "restore stop: the mode CAS OFFLINE -> STOP_MODE moved {moved} rows"
-            );
-            let payload = serde_json::json!({
-                "fiscal_number": fiscal_number,
-                "by": by,
-                "mode_from": NodeMode::Offline.as_str(),
-                "mode_to": NodeMode::StopMode.as_str(),
-                "held_reservation_id": hex_lower(&reservation_id),
-                "held_document_id": hex_lower(&document),
-            });
-            audit_log::append_tx(
-                tx,
-                "node_state",
-                fiscal_number,
-                INTERRUPT_ENDED_EVENT,
-                Severity::Info,
-                None,
-                Some(&payload.to_string()),
-            )
-            .await?;
-            Ok(true)
-        })
+        Box::pin(async move { restore_stop_tx(tx, &fn_owned, by).await })
     })
     .await
+}
+
+/// [`restore_stop`] in the caller's write transaction (`services::registration_check`: a register
+/// blocked while it sold offline over a hold).
+pub(crate) async fn restore_stop_tx(
+    tx: &mut WriteTxConn<'_>,
+    fiscal_number: &str,
+    by: &'static str,
+) -> anyhow::Result<bool> {
+    let Some((reservation_id, document)) = hold_rests_offline(tx, fiscal_number).await? else {
+        return Ok(false);
+    };
+    let moved = sqlx::query(
+        "UPDATE node_state SET mode = 'STOP_MODE' \
+         WHERE fiscal_number = ? AND mode = 'OFFLINE'",
+    )
+    .bind(fiscal_number)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    anyhow::ensure!(
+        moved == 1,
+        "restore stop: the mode CAS OFFLINE -> STOP_MODE moved {moved} rows"
+    );
+    let payload = serde_json::json!({
+        "fiscal_number": fiscal_number,
+        "by": by,
+        "mode_from": NodeMode::Offline.as_str(),
+        "mode_to": NodeMode::StopMode.as_str(),
+        "held_reservation_id": hex_lower(&reservation_id),
+        "held_document_id": hex_lower(&document),
+    });
+    audit_log::append_tx(
+        tx,
+        "node_state",
+        fiscal_number,
+        INTERRUPT_ENDED_EVENT,
+        Severity::Info,
+        None,
+        Some(&payload.to_string()),
+    )
+    .await?;
+    Ok(true)
 }
 
 /// [`hold_rests_offline`] on a pool connection, for readers outside a transaction (the status

@@ -15,6 +15,7 @@ use crate::services::deregistered;
 use crate::services::offline_sync::offline_code_replenish::EVENT_CODES_REQUEST_NOT_SENT;
 use crate::services::reconciliation::boot_phase::SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT;
 use crate::services::reconciliation::tax_answer_rows;
+use crate::services::registration_check;
 use crate::update::second_signature;
 
 /// What was decided about a kind.
@@ -313,6 +314,14 @@ pub const AUDIT: &[AuditKind] = &[
         "Податкова відповіла, що касу не зареєстровано. Касу заблоковано до повторної перевірки; \
          перевірте реєстрацію каси в Електронному кабінеті.",
     ),
+    // The same answer about a register that was not selling anyway.
+    tax_service(
+        registration_check::SUSPECTED_OVER_STOP_EVENT,
+        "Податкова відповіла, що касу не зареєстровано; каса вже була зупинена. Служба перепитає \
+         сама; перевірте реєстрацію каси в Електронному кабінеті.",
+    ),
+    // The reading itself: the block, the row above or the end of the register carries the event.
+    not_a_problem(registration_check::READ_NOT_REGISTERED_EVENT),
     // The tax service no longer holds the register; the mode is final.
     tax_service(
         deregistered::REGISTER_DEREGISTERED,

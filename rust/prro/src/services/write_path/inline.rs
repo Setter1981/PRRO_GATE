@@ -1484,13 +1484,14 @@ async fn run_staged(
     // refused row-less (503, the SAME op retries: the production binding frees the
     // still-NEW row's key, `release_refused_request`), exactly like the two gates below.
     if let Some(auto) = budget_gate.auto_entry {
-        use crate::services::offline_sync::auto_entry::{ensure, Outcome};
-        match ensure(
+        use crate::services::offline_sync::auto_entry::{ensure_for, Outcome};
+        match ensure_for(
             pool,
             &auto,
             budget_gate.clock,
             budget_gate.toggles,
             &row.fiscal_number,
+            doc_type,
         )
         .await
         {
@@ -1882,6 +1883,7 @@ async fn run_staged(
                         sign_ctx,
                         fn_sign,
                         row,
+                        doc_type,
                         doc_id,
                         budget_gate,
                     )
@@ -2110,6 +2112,7 @@ async fn reissue_never_left(
     sign_ctx: &SigningContext,
     fn_sign: &CheckSignBlob,
     row: &InboxRow,
+    doc_type: DocType,
     aborted: DocumentId,
     budget_gate: TimeBudgetGate<'_>,
 ) -> Result<FiscalOutcome, FiscalError> {
@@ -2131,6 +2134,7 @@ async fn reissue_never_left(
             budget_gate.toggles,
             &row.fiscal_number,
             Trigger::SendNeverLeft,
+            doc_type,
         )
         .await
         {
@@ -2741,6 +2745,17 @@ impl CloseReserve {
         1 + reserve // this op's own code + the close-reserve
     }
 
+    /// The codes a document of `doc_type` needs: [`Self::need`] of one held to the reserve; of one
+    /// that draws it (a Z, a shift close) its own and the BEGIN's while it is missing — what the
+    /// session's BEGIN is minted by ([`ensure_offline_session_begin`]).
+    fn need_of(&self, doc_type: DocType) -> i64 {
+        if held_to_offline_close_reserve(doc_type) {
+            self.need()
+        } else {
+            1 + i64::from(!self.begin_present)
+        }
+    }
+
     fn short(&self) -> bool {
         self.free_codes < self.need()
     }
@@ -2768,13 +2783,24 @@ pub(crate) async fn codes_the_next_offline_sale_needs(
     pool: &SqlitePool,
     fiscal_number: &str,
 ) -> anyhow::Result<i64> {
+    codes_the_next_offline_document_needs(pool, fiscal_number, DocType::Sell).await
+}
+
+/// [`codes_the_next_offline_sale_needs`] for a document of `doc_type` ([`CloseReserve::need_of`]):
+/// a register cut off with codes for its Z alone may still close its shift. For the automatic entry
+/// (`offline_sync::auto_entry::enter`, bd `PRRO_GATE-66oy`), which judges by the document that asks.
+pub(crate) async fn codes_the_next_offline_document_needs(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    doc_type: DocType,
+) -> anyhow::Result<i64> {
     Ok(close_reserve(pool, fiscal_number)
         .await?
         .unwrap_or(CloseReserve {
             free_codes: 0,
             begin_present: false,
         })
-        .need())
+        .need_of(doc_type))
 }
 
 /// The register's close reserve, read atomically; `None` — no active OPEN offline session.
