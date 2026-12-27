@@ -3638,9 +3638,7 @@ pub async fn reset_consecutive_holds_tx(
 
 #[cfg(test)]
 mod issued_sql_tests {
-    use super::{
-        awaits_only_confirmation, is_issued, DocState, AWAITS_ONLY_CONFIRMATION_SQL,
-    };
+    use super::{awaits_only_confirmation, is_issued, DocState, AWAITS_ONLY_CONFIRMATION_SQL};
 
     /// [`AWAITS_ONLY_CONFIRMATION_SQL`] says of a row what [`awaits_only_confirmation`] says of it:
     /// every state, online and offline origin, without a number, with a blank one and with one.

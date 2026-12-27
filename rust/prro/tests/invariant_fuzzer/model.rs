@@ -3151,7 +3151,10 @@ impl RefModel {
             self.session,
             Some(OfflineSessionState::Open | OfflineSessionState::Draining)
         );
-        if !(live && own_cancelled && done && self.ruled_out_lnds.iter().any(|l| self.of_the_session(*l)))
+        if !(live
+            && own_cancelled
+            && done
+            && self.ruled_out_lnds.iter().any(|l| self.of_the_session(*l)))
         {
             return ExpectedOutcome::NoMutation;
         }
