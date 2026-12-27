@@ -788,8 +788,9 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
             // The first of the offline documents sold over an ONLINE one that is accepted now chains
             // from what stood before THAT one until the drain re-chains the tail onto it.  No break
             // when ALL hold: the acceptance's row names it first and names every undelivered document
-            // up to its last one, its bytes never left (`OFFLINE_LOCAL_ACK`), it chains from the accepted document's own `previous_hash`, and
-            // the accepted document is the live tip right before it (`expected`).
+            // up to its last one, its bytes never left (`OFFLINE_LOCAL_ACK`), it chains from the
+            // accepted document's own `previous_hash`, and the accepted document is the live tip
+            // right before it (`expected`).
             let sold_over_and_not_rechained_yet = state == "OFFLINE_LOCAL_ACK"
                 && kept_by_acceptance
                     .get(&document_id_hex)
