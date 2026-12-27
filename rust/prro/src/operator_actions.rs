@@ -999,6 +999,11 @@ pub(crate) fn codes_after_adoption_words(
                 .to_string(),
             "нових не запитано: чим закінчився попередній запит, ще не відомо".to_string(),
         ),
+        Some(Outcome::NotAsked(Why::RegistrationNotConfirmed)) => (
+            "no new ones were asked for: the tax service says the register is not registered"
+                .to_string(),
+            "нових не запитано: ДПС відповіла, що касу не зареєстровано".to_string(),
+        ),
         Some(Outcome::NotAsked(
             Why::NotOnline
             | Why::ShiftNotOpened

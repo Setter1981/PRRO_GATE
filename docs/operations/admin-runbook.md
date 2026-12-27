@@ -578,7 +578,10 @@ the audit log:
 **While the suspicion stands** no document of the register is issued, whatever its node mode: a register
 that has left its stop meanwhile (the held document settled, a tip block lifted) answers `503
 NODE_BLOCKED` as a blocked one, the automatic Z waits, a stopped register does not start selling
-offline, and the offline backlog is not delivered. The status carries `REGISTRATION_NOT_CONFIRMED` in
+offline, and the offline backlog is not delivered. The gateway still asks the tax service about the
+register (its latest check settles a held document that was taken) and sends nothing for it: a held
+document is not sent again, and offline codes are not requested, by the service or by a person
+(`request-offline-codes` is refused `REGISTRATION_NOT_CONFIRMED`, exit 75). The status carries `REGISTRATION_NOT_CONFIRMED` in
 every node mode, the service asks every 10 minutes, and `reset-stop-mode`, `resolve-operator-pending`, `resume-delivery` and
 `retry-delivery` (the same buttons of the page too) are refused `REGISTRATION_NOT_CONFIRMED`, exit 75,
 with nothing changed: repeat after the suspicion has ended.

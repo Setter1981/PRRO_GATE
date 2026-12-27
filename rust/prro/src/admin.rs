@@ -4428,6 +4428,9 @@ pub(crate) fn replenish_error(
         ReplenishError::RegisterDeregistered { fiscal_number } => {
             AdminError::RegisterDeregistered(fiscal_number)
         }
+        ReplenishError::RegistrationNotConfirmed { fiscal_number } => {
+            AdminError::RegistrationNotConfirmed(fiscal_number)
+        }
         _ => AdminError::ReplenishFailed(e.to_string()),
     }
 }

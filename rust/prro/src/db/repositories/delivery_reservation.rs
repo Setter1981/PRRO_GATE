@@ -854,6 +854,10 @@ pub enum ResendRefused {
     /// than the minimum gap. Nothing is recorded; ask again after `wait_secs`.
     #[error("the previous attempt may still be in flight: wait {wait_secs} s")]
     TooSoon { wait_secs: i64 },
+    /// The tax service's "not registered" stands (`registration_check::suspicion_stands`): nothing
+    /// is sent for the register, under either authority. The hold rests as it is.
+    #[error("REGISTRATION_NOT_CONFIRMED: the tax service says the register is not registered")]
+    RegistrationNotConfirmed,
     /// A lower-level SQLite error.
     #[error(transparent)]
     Db(sqlx::Error),
@@ -863,6 +867,10 @@ pub enum ResendRefused {
 /// `BEGIN IMMEDIATE` — the only constructor of [`ResendPermit`].
 ///
 /// Refuses unless ALL hold, in this order:
+///   0. the tax service's "not registered" does not stand over the register
+///      (`registration_check::suspicion_stands`, under either authority) — while it does, the
+///      gateway may ask about the register and sends nothing for it
+///      ([`ResendRefused::RegistrationNotConfirmed`]);
 ///   1. the reservation is a resting transient hold ([`HELD_TRANSIENT_HOLD_FROM_WHERE`]) —
 ///      `OUTCOME_OBSERVED` + `PENDING_APPLY` + `TransientRetry`, the node's active reservation at the
 ///      current generation, its document `SENDING` ([`ResendRefused::NotHeld`]);
@@ -916,6 +924,21 @@ pub(crate) async fn authorize_resend(
     use crate::services::reconciliation::held_resolution::{
         is_drain_hold, is_held_session_end, AUTO_RESOLVABLE_DOC_TYPES, NC03_RESTORED_EVENT,
     };
+    use crate::services::registration_check;
+    let register: Option<String> = sqlx::query_scalar(
+        "SELECT fiscal_number FROM delivery_reservation WHERE reservation_id = ?",
+    )
+    .bind(&reservation_id[..])
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ResendRefused::Db)?;
+    let register = register.ok_or(ResendRefused::NotHeld)?;
+    if registration_check::suspicion_stands_on(&mut *tx, &register)
+        .await
+        .map_err(ResendRefused::Db)?
+    {
+        return Err(ResendRefused::RegistrationNotConfirmed);
+    }
     let hold = match authority {
         ResendAuthority::HeldResolver { .. } => HELD_TRANSIENT_HOLD_FROM_WHERE,
         ResendAuthority::Operator { .. } => RESTING_HOLD_FROM_WHERE,
