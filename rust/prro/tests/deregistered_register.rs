@@ -16,25 +16,6 @@ use prro::services::deregistered::{self, Deregistration};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
-fn readings() -> Vec<Value> {
-    vec![
-        json!({ "at": "2026-12-27T08:00:00Z", "code": -13 }),
-        json!({ "at": "2026-12-27T09:00:01Z", "code": -13 }),
-    ]
-}
-
-/// The verdict's step: the gates, then the one transaction.
-async fn deregister(g: &Gateway) -> Deregistration {
-    let (_reconcile, gate) = g.app.deregistration_gates(FN).await;
-    with_immediate(g.app.db(), move |tx| {
-        Box::pin(async move {
-            deregistered::deregister_tx(tx, &gate, FN, &readings(), Some("test")).await
-        })
-    })
-    .await
-    .unwrap()
-}
-
 /// `(severity, actor, payload)` of the register's rows of `kind`.
 async fn rows_of_kind(pool: &SqlitePool, kind: &str) -> Vec<(String, Option<String>, Value)> {
     let raw: Vec<(String, Option<String>, String)> = sqlx::query_as(
@@ -123,7 +104,7 @@ async fn from_every_mode_once_with_one_row_naming_what_stays_undelivered() {
         assert_eq!(severity, "CRITICAL");
         assert_eq!(actor.as_deref(), Some("test"));
         assert_eq!(payload["mode_before"], mode.as_str());
-        assert_eq!(payload["readings"], Value::Array(readings()));
+        assert_eq!(payload["readings"], Value::Array(not_registered_twice()));
         assert_eq!(payload["undelivered_count"], 2);
         assert_eq!(
             payload["undelivered"],
@@ -166,7 +147,8 @@ async fn never_without_a_reading_and_nothing_for_a_register_without_a_state() {
     let gate = g.app.acquire_fn_gate("4999999999").await;
     let none = with_immediate(g.app.db(), move |tx| {
         Box::pin(async move {
-            deregistered::deregister_tx(tx, &gate, "4999999999", &readings(), None).await
+            deregistered::deregister_tx(tx, &gate, "4999999999", &not_registered_twice(), None)
+                .await
         })
     })
     .await

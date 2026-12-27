@@ -983,6 +983,28 @@ pub async fn go_offline(g: &Gateway, codes: usize) {
         .expect("seed codes");
 }
 
+/// The grounds the verdict of [`deregister`] rests on: "not registered", twice.
+pub fn not_registered_twice() -> Vec<Value> {
+    vec![
+        serde_json::json!({ "at": "2026-12-27T08:00:00Z", "code": -13 }),
+        serde_json::json!({ "at": "2026-12-27T09:00:01Z", "code": -13 }),
+    ]
+}
+
+/// The verdict's step on the register: both gates, then the mover's one transaction.
+pub async fn deregister(g: &Gateway) -> prro::services::deregistered::Deregistration {
+    let (_reconcile, gate) = g.app.deregistration_gates(FN).await;
+    prro::db::tx::with_immediate(g.app.db(), move |tx| {
+        Box::pin(async move {
+            let readings = not_registered_twice();
+            prro::services::deregistered::deregister_tx(tx, &gate, FN, &readings, Some("test"))
+                .await
+        })
+    })
+    .await
+    .unwrap()
+}
+
 pub fn fn_sign() -> CheckSignBlob {
     CheckSignBlob(vec![0xAB, 0xCD])
 }
