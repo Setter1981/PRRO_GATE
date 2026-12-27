@@ -31,8 +31,8 @@ use prro::runtime::ingress::handler::{handle_command, IngressBody};
 use prro::runtime::ingress::inline_binding::InlineWritePath;
 use prro::runtime::registration_loop::{pass, Memory};
 use prro::runtime::supervisor::{
-    auto_z_tick_for_testing, convergence_tick_for_testing, drain_tick_for_testing, probe_tick_for_testing,
-    HeldProbeLoopForTesting,
+    auto_z_tick_for_testing, convergence_tick_for_testing, drain_tick_for_testing,
+    probe_tick_for_testing, HeldProbeLoopForTesting,
 };
 use prro::services::offline_sync::auto_entry::DpsReachability;
 use prro::services::write_path::stage_sign::SigningContext;
@@ -1254,7 +1254,9 @@ async fn suspected_in(g: &Gateway, book: &Book, asker: &mut Asker, mode: &str) {
 async fn nothing_is_issued(g: &Gateway) {
     let pool = g.app.db();
     let (before, mode) = (minted(g).await, node_mode(pool).await);
-    let refusals = audit_rows(pool, "STAGE_ACQUIRE_BLOCKED_REFUSED").await.len();
+    let refusals = audit_rows(pool, "STAGE_ACQUIRE_BLOCKED_REFUSED")
+        .await
+        .len();
     for command in ["SELL", "Z_REPORT"] {
         let refused = answer(g, command, &format!("{mode}-{command}")).await;
         assert_eq!(refused, told(503, "NODE_BLOCKED"), "{mode} {command}");
@@ -1412,7 +1414,8 @@ async fn the_automatic_z_waits_for_the_end_of_a_suspicion() {
     book.says(FN, Info::Holds);
     asker.after(&g, 600).await;
     auto_z_tick_for_testing(&g.app, &g.registry, &fns).await;
-    let issued = "SELECT COUNT(*) FROM fiscal_documents WHERE doc_type = 'Z_REPORT' AND state = 'ACK'";
+    let issued =
+        "SELECT COUNT(*) FROM fiscal_documents WHERE doc_type = 'Z_REPORT' AND state = 'ACK'";
     assert_eq!(count(pool, issued).await, 1);
     clean(&g).await;
 }
@@ -1549,19 +1552,20 @@ fn every_mint_stands_behind_the_guard_or_is_named() {
             }
         }
     }
-    let ledger = "db/repositories/fiscal_documents.rs".to_string();
-    let expected = BTreeMap::from([
+    let ledger = "db/repositories/fiscal_documents.rs";
+    let expected = [
         // The two mints of production.
-        (("services/write_path/stage_acquire.rs".to_string(), ways[0]), 1),
-        (("services/offline_sync/backlog_drain.rs".to_string(), ways[0]), 1),
+        ("services/write_path/stage_acquire.rs", ways[0], 1),
+        ("services/offline_sync/backlog_drain.rs", ways[0], 1),
         // Their definition, its body (called by the mint and by a fixture's), the fixtures' two.
-        ((ledger.clone(), ways[0]), 1),
-        ((ledger.clone(), ways[1]), 3),
-        ((ledger.clone(), ways[2]), 1),
-        ((ledger.clone(), ways[3]), 1),
-        ((ledger, ways[4]), 2),
-    ]);
-    assert_eq!(found, expected);
+        (ledger, ways[0], 1),
+        (ledger, ways[1], 3),
+        (ledger, ways[2], 1),
+        (ledger, ways[3], 1),
+        (ledger, ways[4], 2),
+    ];
+    let expected = expected.map(|(file, way, count)| ((file.to_string(), way), count));
+    assert_eq!(found, BTreeMap::from(expected));
 
     // Who asks: the write path's guard and what stands before it, the entry over a held document,
     // the automatic Z, the drain.
