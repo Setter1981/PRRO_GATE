@@ -330,12 +330,13 @@ pub async fn signed_xml(pool: &SqlitePool, document_id_hex: &str) -> Option<Vec<
 /// `(document id, lnd, type, state, shift, signed XML, made offline)`.
 type Row = (String, i64, String, String, Option<Vec<u8>>, Vec<u8>, bool);
 
-async fn signed_rows(pool: &SqlitePool, fiscal_number: &str, z: bool) -> Vec<Row> {
-    let types = if z {
-        "'Z_REPORT','SHIFT_CLOSE'"
-    } else {
-        "'SELL','RETURN'"
-    };
+/// The receipts a Z's payments add up.
+const RECEIPTS: &str = "'SELL','RETURN'";
+const CLOSING: &str = "'Z_REPORT','SHIFT_CLOSE'";
+/// What a Z may be made over beside them: it waits for these too.
+const CASH_DOCUMENTS: &str = "'SERVICE_IN','SERVICE_OUT','CASH_ADVANCE_EPZ'";
+
+async fn signed_rows(pool: &SqlitePool, fiscal_number: &str, types: &str) -> Vec<Row> {
     sqlx::query_as(&format!(
         "SELECT lower(hex(d.document_id)), d.lnd, d.doc_type, d.state, d.shift_id, f.content, \
                 d.offline_fiscal_no IS NOT NULL \
@@ -418,7 +419,8 @@ impl Memory {
     pub async fn check(&mut self, pool: &SqlitePool, fiscal_number: &str) -> Result<Seen, String> {
         let mut seen = Seen::default();
         let mut receipts: Vec<(Row, Receipt)> = Vec::new();
-        for row in signed_rows(pool, fiscal_number, false).await {
+        let cash_documents = signed_rows(pool, fiscal_number, CASH_DOCUMENTS).await;
+        for row in signed_rows(pool, fiscal_number, RECEIPTS).await {
             let label = format!(
                 "P15: fn {fiscal_number} {} lnd {} [{}]",
                 row.2, row.1, row.3
@@ -433,7 +435,7 @@ impl Memory {
             }
             receipts.push((row, r));
         }
-        for z in signed_rows(pool, fiscal_number, true).await {
+        for z in signed_rows(pool, fiscal_number, CLOSING).await {
             let label = format!("P15: fn {fiscal_number} {} lnd {} [{}]", z.2, z.1, z.3);
             let (forms, rows) = z_rows(&z.5).map_err(|e| format!("{label}: {e}"))?;
             let look = self
@@ -444,7 +446,7 @@ impl Memory {
             }
             // What this Z says it was made over (`Z_OVER_UNCONFIRMED_DOCUMENT`: receipts whose
             // outcome is not known). Its word is not enough: each must be, by the rows read here,
-            // a receipt of the Z's shift, before it, on its way or issued.
+            // a receipt or a cash document of the Z's shift, before it, on its way or issued.
             let over: Vec<String> = sqlx::query_scalar(
                 "SELECT event_payload_json FROM audit_log \
                  WHERE event_type = 'Z_OVER_UNCONFIRMED_DOCUMENT' \
@@ -468,7 +470,11 @@ impl Memory {
             };
             named
                 .iter()
-                .find(|id| !receipts.iter().any(|(d, _)| d.0 == **id && counted(d)))
+                .find(|id| {
+                    !(receipts.iter().map(|(d, _)| d))
+                        .chain(&cash_documents)
+                        .any(|d| d.0 == **id && counted(d))
+                })
                 .map_or(Ok(()), |id| {
                     Err(format!(
                         "{label}: made over {id}, which is no unconfirmed receipt of its shift \
@@ -517,7 +523,7 @@ pub async fn check_x(
             .await
             .expect("read the current shift");
     let mut receipts = Vec::new();
-    for row in signed_rows(pool, fiscal_number, false).await {
+    for row in signed_rows(pool, fiscal_number, RECEIPTS).await {
         if row.4 == shift && counts(&row.3, row.6) {
             let r = receipt(&row.5).map_err(|e| format!("P15: X, lnd {}: {e}", row.1))?;
             receipts.push((row.2, r));
