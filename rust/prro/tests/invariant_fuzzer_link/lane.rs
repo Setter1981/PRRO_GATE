@@ -442,7 +442,8 @@ pub const KNOWN_GAPS: &[Gap] = &[
         admitted: "P4, the link not Up: the unanswered request itself; the refusal \
                    NODE_WAITS_TAX_SERVICE (a person's hold: NODE_STOP_MODE) for K rounds after \
                    the hold is first seen, with too few free codes for the first offline sale, \
-                   with the month's offline hours spent, or with the resolver's attempts spent (G3)",
+                   with the month's offline hours spent, or with the resolver's attempts spent \
+                   (G3)",
         still_demanded: "P5 whole; P6",
     },
     Gap {
