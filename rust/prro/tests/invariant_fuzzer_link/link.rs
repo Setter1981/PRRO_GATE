@@ -85,6 +85,9 @@ pub enum LinkState {
     HalfOpen,
 }
 
+/// The phase of the calls `check-before-deregistration` makes.
+pub const READ_ONLY_CHECK: &str = "check-before-deregistration";
+
 /// The kind of a wire call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CallKind {

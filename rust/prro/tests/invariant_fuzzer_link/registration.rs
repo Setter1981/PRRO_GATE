@@ -28,13 +28,14 @@
 //! - D1 — the mode is the table's;
 //! - D2 — a register blocked by a suspicion stays `BLOCKED` until the tax service answers about it;
 //!   a request of it is refused `NODE_BLOCKED`; no wire call but the registration question is made
-//!   for it (a person's own press may ask); the rulings and the actions that let it go on are
+//!   for it (a person's own press may ask, never send); the rulings and the actions that let it go on are
 //!   refused while the suspicion stands;
 //! - D3 — while a suspicion stands no document of the register is minted, in any mode
 //!   (`stage_acquire`, Step 3a′; the entries before it and the drain), and from the first `-13`
 //!   about a register off the books on, none of it is issued;
-//! - D4 — after the verdict its ledger is frozen, no wire call is made for it, every request is
-//!   refused `REGISTER_DEREGISTERED`, and no action but a read-only one goes through;
+//! - D4 — after the verdict its ledger is frozen, no wire call is made for it (but the questions of
+//!   a person's read-only check), every request is refused `REGISTER_DEREGISTERED`, and no action
+//!   but a read-only one goes through;
 //! - D5 — a glitch never ends in the verdict, and the register sells again: at the end of the case
 //!   every register not struck off sells one more receipt, whoever of its neighbours is gone;
 //! - D6 — a register struck off reaches the verdict within [`VERDICT_ROUNDS`] rounds of the link up,
@@ -47,7 +48,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
 
-use super::super::link::{CallKind, LinkEvent, Reading};
+use super::super::link::{CallKind, LinkEvent, Reading, READ_ONLY_CHECK};
 use super::person::{self, Fingerprint, Press};
 use super::{gateway, Ans, Case, Down, Kind, Op};
 use crate::gateway::Said;
@@ -444,13 +445,22 @@ impl Case {
     }
 
     /// D2, D4 — the wire calls made for a register blocked by a suspicion or deregistered when the
-    /// look began, or after the last answer of the look made it so.
-    fn d2_d4_wire_calls(&self, reg: usize, its: &[&LinkEvent], mine: &[&Reading]) {
+    /// look began, or after the last answer of the look made it so. A person's action may ask over a
+    /// suspicion, never send; after the verdict only [`READ_ONLY_CHECK`] asks (the read-only actions
+    /// work on such a register).
+    fn d2_d4_wire_calls(&mut self, reg: usize, its: &[&LinkEvent], mine: &[&Reading]) {
+        let question = |e: &LinkEvent| matches!(e.kind, CallKind::Status | CallKind::LastChk);
+        let checks = |e: &LinkEvent| e.phase == READ_ONLY_CHECK && question(e);
+        let by_a_person = |e: &LinkEvent| e.phase == "operator" && question(e);
+        let others = |e: &&&LinkEvent| e.kind != CallKind::Info && !checks(e) && !by_a_person(e);
         let book = self.book(reg).expect("the registration part");
-        let others = |e: &&&LinkEvent| e.kind != CallKind::Info && e.phase != "operator";
         if book.frozen.is_some() {
-            if let Some(e) = its.first() {
+            if let Some(e) = its.iter().find(|e| !checks(e)) {
                 self.fail(D4, format!("r{reg}: a wire call after the verdict: {e:?}"));
+            }
+            if !its.is_empty() {
+                self.person
+                    .count("registration: a register that is over, looked at by a person");
             }
         } else if book.blocked && mine.iter().all(|r| !r.registered) {
             if let Some(e) = its.iter().find(others) {

@@ -626,7 +626,13 @@ impl Lane {
         &mut self,
         action: prro::operator_actions::ActionRequest,
     ) -> Option<Pressed> {
-        self.link.set_phase("operator");
+        // The read-only check has a phase of its own: it works on a register that is over too.
+        self.link.set_phase(match &action {
+            prro::operator_actions::ActionRequest::CheckBeforeDeregistration { .. } => {
+                crate::link::READ_ONLY_CHECK
+            }
+            _ => "operator",
+        });
         let killable = self.link.kill_armed();
         self.run(move |lane| {
             async move {
