@@ -862,6 +862,107 @@ async fn the_drawer_lacks_the_cash_of_a_sale_escalated_before_it_was_stored() {
     assert_eq!(drawer(pool).await, ((3 * KOP, 2 * KOP), vec![]));
 }
 
+/// The shift's drawer stored as `stored`; the scan's verdict must be the drift from `re_derived`.
+async fn assert_a_real_drift(pool: &SqlitePool, stored: i64, re_derived: i64) {
+    store_the_drawer(pool, stored).await;
+    assert_eq!(
+        drawer(pool).await.1,
+        vec![Violation::CashAnchorDrift {
+            fiscal_number: FN.into(),
+            stored,
+            re_derived,
+        }]
+    );
+}
+
+async fn store_the_drawer(pool: &SqlitePool, stored: i64) {
+    sqlx::query("UPDATE shifts SET cash_balance_kop = ? WHERE shift_id = ?")
+        .bind(stored)
+        .bind(current(pool).await.as_bytes().to_vec())
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// The same after an ONLINE Z: it closes its shift and stores the drawer at once, with no offline
+/// session. The sale escalated later: the scan accepts exactly its cash; any other difference, and
+/// the sale's own without the row that says when the drawer was stored, is still a drift. Confirmed
+/// by the recheck, the two agree again.
+#[tokio::test]
+async fn the_drawer_keeps_the_cash_of_a_sale_escalated_after_an_online_z() {
+    let g = online_shift(CashCarryMode::Carry, 25).await;
+    let pool = g.app.db();
+    g.tax.last_chk_down(false);
+    issue_online(&g, CASHIER_A, Z, "z", NO_GOODS).await;
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "next-open", NO_GOODS).await;
+    assert_eq!(previous_shift(pool).await, ("CLOSED".into(), 2 * KOP));
+    assert_eq!(drawer(pool).await, ((2 * KOP, 2 * KOP), vec![]));
+
+    g.tax
+        .answer_last_chk_in(0, LastChkReply::Foreign("DPS-SOMEBODY-ELSE"));
+    tick_online(&g).await;
+    assert_eq!(doc_state(pool, "waits").await, RMR);
+    assert_eq!(drawer(pool).await, ((KOP, 2 * KOP), vec![]));
+
+    for stored in [2 * KOP + 700, 0, KOP + 700] {
+        assert_a_real_drift(pool, stored, KOP).await;
+    }
+    store_the_drawer(pool, 2 * KOP).await;
+    assert_eq!(drawer(pool).await.1, vec![], "the sale's own is accepted");
+
+    let own = document(pool, "waits").await.2.unwrap();
+    g.tax.show_as_latest(&own);
+    recheck(&g, "waits").await;
+    assert_eq!(doc_state(pool, "waits").await, "ACK");
+    assert_eq!(drawer(pool).await, ((2 * KOP, 2 * KOP), vec![]));
+
+    // Both agree, the sale's cash gone from the drawer: a drift.
+    assert_a_real_drift(pool, KOP, 2 * KOP).await;
+}
+
+/// The ONLINE Z's answer is lost and the Z held; the start asks about the sale and hears of a check
+/// that is not ours; only then the Z is found accepted and the drawer stored, WITHOUT the sale. The
+/// sale confirmed later: the scan accepts exactly its cash, with the other sign.
+#[tokio::test]
+async fn the_drawer_of_a_held_online_z_is_dated_by_its_acceptance() {
+    let g = online_shift(CashCarryMode::Carry, 25).await;
+    g.tax.lose_answer_in(0);
+    let answer = drive(&g, CASHIER_A, Z, "z", NO_GOODS).await;
+    assert_ne!(answer.status, 200, "fixture: {answer:?}");
+    assert_eq!(doc_state(g.app.db(), "z").await, "SENDING", "fixture");
+    g.tax.last_chk_down(false);
+    g.tax
+        .answer_last_chk_in(0, LastChkReply::Foreign("DPS-SOMEBODY-ELSE"));
+    let g = g.restart().await;
+    let pool = g.app.db();
+    assert_eq!(doc_state(pool, "waits").await, RMR, "fixture");
+    assert_eq!(doc_state(pool, "z").await, "SENDING", "fixture");
+
+    let_the_window_pass(pool).await;
+    let ctx = signing_ctx_for(CASHIER_A);
+    let sign = fn_sign();
+    let view = RuntimeView {
+        dps: &*g.tax,
+        signing_ctx: &ctx,
+        fn_sign: &sign,
+    };
+    g.app
+        .resolve_held_for_fn(FN, &view)
+        .await
+        .expect("a pass of the held resolver");
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "next-open", NO_GOODS).await;
+    assert_eq!(previous_shift(pool).await, ("CLOSED".into(), KOP));
+    assert_eq!(drawer(pool).await, ((KOP, KOP), vec![]));
+
+    let own = document(pool, "waits").await.2.unwrap();
+    g.tax.show_as_latest(&own);
+    recheck(&g, "waits").await;
+    assert_eq!(doc_state(pool, "waits").await, "ACK");
+    assert_eq!(drawer(pool).await, ((2 * KOP, KOP), vec![]));
+    assert_a_real_drift(pool, 3 * KOP, 2 * KOP).await;
+}
+
 /// The scan's tolerance is that sale's cash and nothing more: a foreign difference on the same shift
 /// — beside the sale's, or in its place — is drift, and so is the sale's own without the Z's row.
 #[tokio::test]

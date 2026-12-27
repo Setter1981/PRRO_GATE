@@ -1386,15 +1386,20 @@ async fn recounted_receipts_under_a_z_kop(
 
 /// One shift's part of [`recounted_receipts_under_a_z_kop`]: the signed cash of the receipts its
 /// `Z_OVER_UNCONFIRMED_DOCUMENT` row names, each times (counted when the drawer was handed on −
-/// counted now). Only of the Z that closed the shift (delivered, `ACK`), or, of a shift the next one
-/// was opened beside, the Z it waits for (not dead).
+/// counted now). Only of the Z that closed the shift (issued offline: delivered, `ACK`; issued
+/// online: taken by the tax service, not dead), or, of a shift the next one was opened beside, the Z
+/// it waits for (not dead).
 ///
 /// Everything it asks is on record already. WHEN the drawer was handed on: at the open of the next
 /// shift beside this one, its `SHIFT_DETACHED_PENDING_DRAIN` row — that shift's opening was fixed
 /// there and is never rewritten, whatever drawer the drain stores for this one later; with no such
-/// row, when the drawer was stored: the `OFFLINE_SESSION_CLOSED` row of the Z's offline session,
-/// written in the transaction that stores it (without either row there is no tolerance). How a
-/// receipt stood THEN: it was issued when the Z was minted, and leaves the
+/// row, when the drawer was stored. After an offline Z: the `OFFLINE_SESSION_CLOSED` row of its
+/// offline session, written in the transaction that stores it. After an ONLINE Z the drawer is
+/// stored with its `Sending → Sent` CAS: dated by the Z's `STAGE_SEND_RESULT` row (the taken answer,
+/// recorded right before that transaction under the same lease; a start applies a recorded answer
+/// before it asks about anything), or, for a held Z settled later, by the `OPERATOR_COMPLETION` row
+/// `Accepted` written in it. Without any of these rows there is no tolerance. How a receipt stood
+/// THEN: it was issued when the Z was minted, and leaves the
 /// turnover only by a move to manual reconciliation and comes back only by the recheck, each with an
 /// audit row in its own transaction (the events of `fiscal_documents::probe_escalated_documents`) —
 /// the last of them before the drawer decides.
@@ -1410,7 +1415,8 @@ async fn recounted_in_shift_kop(pool: &SqlitePool, shift_id_hex: &str) -> sqlx::
     );
     let named: Vec<Named> = sqlx::query_as(concat!(
         "SELECT lower(hex(d.document_id)), d.doc_type, d.payload_json, d.state, \
-                d.offline_fiscal_no, d.server_fiscal_no, COALESCE(o.audit_id, c.audit_id) \
+                d.offline_fiscal_no, d.server_fiscal_no, \
+                COALESCE(o.audit_id, c.audit_id, t.audit_id) \
          FROM audit_log a \
          JOIN fiscal_documents z \
            ON lower(hex(z.document_id)) = json_extract(a.event_payload_json, '$.z_document_id') \
@@ -1419,13 +1425,24 @@ async fn recounted_in_shift_kop(pool: &SqlitePool, shift_id_hex: &str) -> sqlx::
          LEFT JOIN audit_log c ON c.entity_type = 'offline_session' \
                          AND c.entity_id = lower(hex(z.offline_session_id)) \
                          AND c.event_type = 'OFFLINE_SESSION_CLOSED' \
+         LEFT JOIN audit_log t ON z.offline_fiscal_no IS NULL AND t.audit_id = ( \
+             SELECT MAX(x.audit_id) FROM audit_log x \
+             WHERE (x.entity_type = 'fiscal_document' AND x.event_type = 'STAGE_SEND_RESULT' \
+                    AND replace(x.entity_id, '-', '') \
+                        = 'DocumentId(' || lower(hex(z.document_id)) || ')') \
+                OR (x.entity_type = 'delivery_reservation' \
+                    AND x.entity_id IN (SELECT lower(hex(reservation_id)) \
+                                        FROM delivery_reservation \
+                                        WHERE document_id = z.document_id) \
+                    AND x.event_type = 'OPERATOR_COMPLETION' \
+                    AND json_extract(x.event_payload_json, '$.resolution') = 'Accepted')) \
          JOIN json_each(a.event_payload_json, '$.documents') n \
          JOIN fiscal_documents d \
            ON lower(hex(d.document_id)) = json_extract(n.value, '$.document_id') \
          WHERE a.entity_type = 'shift' AND a.entity_id = ?1 \
            AND a.event_type = 'Z_OVER_UNCONFIRMED_DOCUMENT' \
            AND ((z.state = 'ACK' AND c.audit_id IS NOT NULL) \
-                OR (o.audit_id IS NOT NULL \
+                OR (COALESCE(o.audit_id, t.audit_id) IS NOT NULL \
                     AND z.state NOT IN ('ABORTED', 'REJECTED', 'CANCELLED') AND NOT ",
         ruled_out_sql!("z."),
         ")) ORDER BY d.lnd"
