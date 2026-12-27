@@ -1073,7 +1073,11 @@ pub async fn build_status_at(
         crate::services::register_health::document_not_confirmed(main_pool, fiscal_number)
             .await
             .map_err(read("document_not_confirmed"))?;
-    let mut attention = crate::services::register_health::attention_with_document_not_confirmed(
+    let waits_tax_service =
+        crate::services::register_health::waits_tax_service(main_pool, fiscal_number)
+            .await
+            .map_err(read("waits_tax_service"))?;
+    let attention = crate::services::register_health::attention_with_document_not_confirmed(
         ns.mode,
         ns.shift_state,
         key_valid_to.is_some(),
@@ -1085,6 +1089,8 @@ pub async fn build_status_at(
         tax_answer_behind,
         document_not_confirmed,
     );
+    let mut attention =
+        crate::services::register_health::attention_naming_the_stop(attention, waits_tax_service);
     if config
         .as_ref()
         .is_some_and(crate::services::register_health::header_incomplete)

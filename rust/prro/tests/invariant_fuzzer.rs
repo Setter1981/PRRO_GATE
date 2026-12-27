@@ -2673,7 +2673,8 @@ async fn phase_c2_e_crash_send_names_the_peer_instead_of_going_blind() {
 
     // And what production does about it, in BOTH branches: nothing automatic. The start's boot
     // reservation pass holds the crashed wire call (`PENDING_APPLY`, the doc resting SENDING) and
-    // STOPs the register, so the next issuance is refused outright (`NODE_STOP_MODE`) and mints
+    // STOPs the register, so the next issuance is refused outright (`NODE_WAITS_TAX_SERVICE`: the
+    // held resolver, which this lane does not run, may still settle the hold) and mints
     // nothing. Asserted here because it is the honest answer to "and then what": a `Crash(Send)`
     // does not resolve into either a resend or a fresh document — the FN stops until the operator
     // deals with the doc. The peer's truth changes WHAT the operator must decide, never whether
@@ -2681,7 +2682,7 @@ async fn phase_c2_e_crash_send_names_the_peer_instead_of_going_blind() {
     let docs_before = ctx.read_doc_states_by_lnd().await;
     let next = interp::run_op(&mut ctx, &Op::OnlineSell(DpsScript::ack_path())).await;
     assert!(
-        matches!(&next, interp::RealOutcome::Refused(r) if r.contains("NODE_STOP_MODE")),
+        matches!(&next, interp::RealOutcome::Refused(r) if r.contains("NODE_WAITS_TAX_SERVICE")),
         "the held crashed doc STOPs the register — the next issuance must be refused pre-mint, \
          not chained onto a contested tip. got {next:?} docs={:?}",
         ctx.read_doc_states_by_lnd().await

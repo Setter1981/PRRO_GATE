@@ -548,6 +548,7 @@ function Get-PrintSessionCommand {
 function Get-AttentionText([string]$code) {
     switch ($code) {
         'NODE_STOP_MODE' { return 'касса остановлена: есть документ, о судьбе которого шлюз не знает (нужен оператор)' }
+        'WAITS_TAX_SERVICE' { return 'касса ждёт ответа налоговой о документе и продолжит сама (оператор не нужен)' }
         'NODE_BLOCKED' { return 'касса заблокирована налоговой' }
         'NODE_CRYPTO_DEGRADED' { return 'неисправность подписи (ключ, сертификат)' }
         'SHIFT_REQUIRES_MANUAL_RECONCILIATION' { return 'смена ждёт ручной сверки' }

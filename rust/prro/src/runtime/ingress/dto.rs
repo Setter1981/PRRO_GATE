@@ -399,7 +399,8 @@ pub struct StatusResponse {
     pub offline_month_seconds_limit: i64,
     /// Why the register needs a person — stable codes
     /// (`services::register_health::attention`); EMPTY when it does not. Working offline
-    /// is not a reason. A monitoring script needs only `attention != []`. Additive.
+    /// is not a reason. `WAITS_TAX_SERVICE` alone needs no person: the register is stopped until
+    /// the tax service answers. A monitoring script needs only `attention != []`. Additive.
     pub attention: Vec<String>,
     /// A restart of the gateway that is waiting for its moment (a new version of the program
     /// downloaded and waiting to be installed), as the serving process publishes it through the

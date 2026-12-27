@@ -439,10 +439,10 @@ pub const KNOWN_GAPS: &[Gap] = &[
                    document; what is left is where it may not",
         condition: "the register holds an unresolved reservation of an ONLINE-origin document \
                     (not a shift open, a Z or a session END) whose send got no answer",
-        admitted: "P4, the link not Up: the unanswered request itself; the refusal NODE_STOP_MODE \
-                   for K rounds after the hold is first seen, with too few free codes for the \
-                   first offline sale, with the month's offline hours spent, or with the \
-                   resolver's attempts spent (G3)",
+        admitted: "P4, the link not Up: the unanswered request itself; the refusal \
+                   NODE_WAITS_TAX_SERVICE (a person's hold: NODE_STOP_MODE) for K rounds after \
+                   the hold is first seen, with too few free codes for the first offline sale, \
+                   with the month's offline hours spent, or with the resolver's attempts spent (G3)",
         still_demanded: "P5 whole; P6",
     },
     Gap {
@@ -1967,7 +1967,8 @@ impl Case {
             return;
         }
         // G1: the online hold rests and the link is not up, and the register refuses
-        // NODE_STOP_MODE where it may not sell offline over it ([`KNOWN_GAPS`]); and the
+        // NODE_WAITS_TAX_SERVICE (a person's hold: NODE_STOP_MODE) where it may not sell offline
+        // over it ([`KNOWN_GAPS`]); and the
         // unanswered request whose own send made the hold — only where that can be: a
         // half-open link (its reachability check says yes). Asked over a `Refused` / `Silent`
         // link the automatic entry must have taken the request offline before any send.
@@ -1989,8 +1990,10 @@ impl Case {
         let g1 = (before.g1 || now.g1)
             && !link_up
             && (own_hold
-                || (refused_code == Some("NODE_STOP_MODE")
-                    && self.may_not_sell_over_the_hold(reg, &now).await));
+                || (matches!(
+                    refused_code,
+                    Some("NODE_STOP_MODE" | "NODE_WAITS_TAX_SERVICE")
+                ) && self.may_not_sell_over_the_hold(reg, &now).await));
         let g2 = before.g2 && refused_code.is_some();
         let g4 = before.g4 && refused_code.is_some();
         let g4_own = now.g4 && own_hold;

@@ -21,6 +21,7 @@ use crate::db::repositories::{
 };
 use crate::db::tx::with_immediate;
 use crate::services::shift::transition;
+use crate::services::stopped_register;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
@@ -424,11 +425,18 @@ pub async fn run_with(
                     .await;
                 }
                 NodeMode::StopMode => {
+                    let waits_tax_service =
+                        stopped_register::waits_for_the_tax_service(&mut *tx, &fn_id).await?;
+                    let reason = if waits_tax_service {
+                        RejectionReason::NodeWaitsTaxService
+                    } else {
+                        RejectionReason::NodeStopMode
+                    };
                     return reject(
                         tx,
                         try_again_key,
                         &request_id,
-                        RejectionReason::NodeStopMode,
+                        reason,
                         "node_stop_mode",
                         Severity::Warning,
                         Some(mode_refusal_context(
@@ -1591,6 +1599,7 @@ fn spec_event_for(reason: &RejectionReason) -> Option<&'static str> {
         NodeGoingOnlineDrainInFlight => Some("STAGE_ACQUIRE_GOING_ONLINE_REFUSED"),
         NodeBlocked => Some("STAGE_ACQUIRE_BLOCKED_REFUSED"),
         NodeStopMode => Some("STAGE_ACQUIRE_STOP_MODE_REFUSED"),
+        NodeWaitsTaxService => Some("STAGE_ACQUIRE_WAITS_TAX_SERVICE_REFUSED"),
         NodeCryptoDegraded => Some("STAGE_ACQUIRE_CRYPTO_DEGRADED_REFUSED"),
         ShiftOpenMissingCashier => Some("SHIFT_OPEN_MISSING_CASHIER"),
         ShiftCloseByOtherCashier => Some("SHIFT_CLOSE_BY_OTHER_CASHIER"),

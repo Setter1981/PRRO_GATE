@@ -47,6 +47,7 @@ use crate::services::reconciliation::boot_phase::AnswerBehindRows;
 use crate::services::reconciliation::tax_answer::{self, Reading, RequestState};
 use crate::services::reconciliation::tax_answer_rows::{self, read_about_document};
 use crate::services::shift::transition as shift_transition;
+use crate::services::stopped_register;
 use crate::services::time_budget::{self, TimeBudgetGate};
 use crate::services::write_path::dispatch::{dispatch_post_sign, PostSignRoute};
 use crate::services::write_path::inline_map::{
@@ -1673,6 +1674,7 @@ async fn run_staged(
     match route {
         PostSignRoute::Refused(reason) => {
             let fe = map_dispatcher_refusal(&reason, request_id);
+            let fe = stopped_register::name_the_stop(pool, &fiscal_number, fe).await;
             terminalise_inbox(pool, row, "INLINE_DISPATCH_REFUSED", code_of(&fe)).await?;
             Err(fe)
         }
@@ -1693,6 +1695,8 @@ async fn run_staged(
                     // CORRECTION 4: granular — node-mode → OfflineRefused/503
                     // with precise code; race/structural → Internal/500 (NOT a
                     // blanket 503).
+                    // A stop here is never "waits for the tax service": over a hold the fence refuses
+                    // first (`stage_offline_ack`, before the mode; its one exemption needs `OFFLINE`).
                     let fe = map_offline_refusal(&reason, request_id);
                     terminalise_inbox(pool, row, "INLINE_OFFLINE_REFUSED", code_of(&fe)).await?;
                     Err(fe)

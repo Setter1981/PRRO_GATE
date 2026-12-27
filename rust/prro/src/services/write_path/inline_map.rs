@@ -87,6 +87,10 @@ pub(crate) mod codes {
     // ── OfflineRefused → 503 (node-mode refusals; GOING_ONLINE is retryable) ──
     pub const NODE_BLOCKED: &str = "NODE_BLOCKED";
     pub const NODE_STOP_MODE: &str = "NODE_STOP_MODE";
+    /// The register is stopped only until the tax service answers about a held document: the held
+    /// resolver settles it, no person is needed. Given instead of [`NODE_STOP_MODE`] by the one
+    /// question `services::stopped_register::waits_for_the_tax_service`. RETRYABLE, same key.
+    pub const NODE_WAITS_TAX_SERVICE: &str = "NODE_WAITS_TAX_SERVICE";
     pub const NODE_CRYPTO_DEGRADED: &str = "NODE_CRYPTO_DEGRADED";
     pub const NODE_GOING_ONLINE: &str = "NODE_GOING_ONLINE";
     /// A.3 PR-C (D5 gate) — an older non-issued sibling rests on the FN, so
@@ -333,6 +337,7 @@ pub(crate) fn map_rejection(reason: &RejectionReason, request_id: [u8; 16]) -> F
         // M1 — precise node-mode codes (503).
         R::NodeBlocked => node_refused(request_id, codes::NODE_BLOCKED),
         R::NodeStopMode => node_refused(request_id, codes::NODE_STOP_MODE),
+        R::NodeWaitsTaxService => node_refused(request_id, codes::NODE_WAITS_TAX_SERVICE),
         R::NodeCryptoDegraded => node_refused(request_id, codes::NODE_CRYPTO_DEGRADED),
         R::NodeGoingOnlineDrainInFlight => node_refused(request_id, codes::NODE_GOING_ONLINE),
     }
@@ -557,6 +562,7 @@ mod tests {
         for c in [
             codes::NODE_BLOCKED,
             codes::NODE_STOP_MODE,
+            codes::NODE_WAITS_TAX_SERVICE,
             codes::NODE_CRYPTO_DEGRADED,
             codes::NODE_GOING_ONLINE,
             codes::WRITE_GATE_SIBLING_PENDING,

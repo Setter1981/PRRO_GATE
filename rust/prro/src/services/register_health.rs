@@ -324,6 +324,33 @@ pub fn attention_with_document_not_confirmed(
     reasons
 }
 
+/// Whether the register is stopped only until the tax service answers about a held document
+/// (`stopped_register::waits_for_the_tax_service` — the question the refusal code asks too). Reads
+/// only.
+pub async fn waits_tax_service(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<bool> {
+    let mut conn = pool.acquire().await?;
+    super::stopped_register::waits_for_the_tax_service(&mut conn, fiscal_number).await
+}
+
+/// `attention` of a register that may be stopped only until the tax service answers
+/// ([`waits_tax_service`]): `WAITS_TAX_SERVICE`, first, in place of `NODE_STOP_MODE` — the gateway
+/// settles the stop by itself and no person is needed for it. Otherwise `attention` as it is.
+pub fn attention_naming_the_stop(
+    attention: Vec<&'static str>,
+    waits_tax_service: bool,
+) -> Vec<&'static str> {
+    let mut reasons = Vec::with_capacity(attention.len() + 1);
+    if waits_tax_service {
+        reasons.push("WAITS_TAX_SERVICE");
+    }
+    reasons.extend(
+        attention
+            .into_iter()
+            .filter(|reason| !(waits_tax_service && *reason == "NODE_STOP_MODE")),
+    );
+    reasons
+}
+
 /// [`attention_with_detached`] for a register that may sell offline with a document held for
 /// its delivery (`held_selling_offline`, [`delivery_held_selling_offline`]): the register sells,
 /// but the held document waits for the tax service, and if it does not heal by itself it needs
