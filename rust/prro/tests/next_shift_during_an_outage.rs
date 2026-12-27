@@ -255,47 +255,74 @@ async fn hours_pass(pool: &SqlitePool, hours: i64) {
     assert_clean(pool).await;
 }
 
-/// A sale's answer is lost and the link gone: the register sells offline over it — and that shift
-/// cannot be closed offline. The Z waits for the sale (`Z_QUIESCENCE_PENDING`), also over 24 h: the
-/// gate's exemption is for a receipt that has its number, and this one has none. So no next shift
-/// either, and past 24 h nothing is sold until the link is back. Then everything settles by itself,
-/// the shift closes and the next one opens.
+/// A sale's answer is lost and the link gone: the register sells offline over it, and in the evening
+/// its Z passes over it too and counts it (`z_builder::z_gate`, operator's decision 2026-12-27; the
+/// shift's age does not matter). The next shift opens beside the closed one, sells and closes. The
+/// link is back: the sale is settled first — accepted from the tax service's latest check, or the
+/// same bytes sent once more — then everything is delivered in order, each document once, and both
+/// shifts end `CLOSED`.
 #[tokio::test]
-async fn over_a_sale_with_no_answer_the_shift_waits_for_the_link_to_close() {
+async fn over_a_sale_with_no_answer_the_evening_z_passes_and_the_next_shift_opens() {
     for fate in FATES {
         let g = cut_off_over(SELL, fate).await;
         let pool = g.app.db();
         held_pass(&g).await;
         assert_eq!(node_mode(pool).await, "OFFLINE", "{fate:?}");
         issue(&g, CASHIER_A, SELL, "off-1", CASH_SALE).await;
+        let first = current(pool).await;
 
-        for (z, open) in [("z-early", "open-2"), ("z-late", "open-3")] {
-            assert_eq!(
-                ask(&g, CASHIER_A, Z, z).await,
-                answer(503, "Z_QUIESCENCE_PENDING"),
-                "{fate:?} {z}"
-            );
-            assert_eq!(
-                ask(&g, CASHIER_B, OPEN, open).await,
-                answer(422, "SHIFT_ALREADY_OPEN"),
-                "{fate:?} {z}"
-            );
-            if z == "z-early" {
-                hours_pass(pool, 25).await;
-            }
-        }
+        issue(&g, CASHIER_A, Z, "z-1", NO_GOODS).await;
+        assert_eq!(z_totals(pool, "z-1").await, (3, 4500), "{fate:?}");
+        assert_eq!(doc_state(pool, "disputed").await, "SENDING");
+        assert_clean(pool).await;
+
+        issue(&g, CASHIER_B, OPEN, "open-2", NO_GOODS).await;
+        let second = current(pool).await;
+        assert_ne!(first, second);
+        assert_eq!(row_state(pool, first).await, CLPD);
+        issue(&g, CASHIER_B, SELL, "off-2", CASH_SALE).await;
+        issue(&g, CASHIER_B, Z, "z-2", NO_GOODS).await;
+        assert_eq!(z_totals(pool, "z-2").await, (1, 1500), "{fate:?}");
+        assert_clean(pool).await;
+
+        let bytes = stored_signed(pool, "disputed").await;
+        the_link_is_back_for_good(&g).await;
+        assert_eq!(stored_signed(pool, "disputed").await, bytes, "{fate:?}");
+        let sent = if fate == Fate::Taken { 1 } else { 2 };
+        assert_eq!(wire_attempts(pool, "disputed").await, sent, "{fate:?}");
+        assert_eq!(row_state(pool, first).await, "CLOSED", "{fate:?}");
+        assert_eq!(row_state(pool, second).await, "CLOSED", "{fate:?}");
+        everything_delivered_in_order(&g).await;
+        issue_online(&g, CASHIER_A, OPEN, "open-3", NO_GOODS).await;
+        assert_clean(pool).await;
+    }
+}
+
+/// The same past the 36 h of the offline session: a sale is refused, the Z passes, and the next
+/// shift is refused by the session's limit — until the link is back.
+#[tokio::test]
+async fn over_a_sale_with_no_answer_past_36_hours_the_z_passes_and_no_shift_opens() {
+    for fate in FATES {
+        let g = cut_off_over(SELL, fate).await;
+        let pool = g.app.db();
+        held_pass(&g).await;
+        issue(&g, CASHIER_A, SELL, "off-1", CASH_SALE).await;
+        let first = current(pool).await;
+        hours_pass(pool, 37).await;
+        assert_eq!(ask(&g, CASHIER_A, SELL, "off-2").await.0, 503, "{fate:?}");
+        issue(&g, CASHIER_A, Z, "z-1", NO_GOODS).await;
+        let before = documents(pool).await;
         assert_eq!(
-            ask(&g, CASHIER_A, SELL, "off-2").await,
-            answer(503, "SHIFT_DURATION_LIMIT_EXCEEDED"),
+            ask(&g, CASHIER_B, OPEN, "open-2").await,
+            answer(503, "OFFLINE_SESSION_LIMIT_EXCEEDED"),
             "{fate:?}"
         );
-        assert_eq!(projection(pool).await.0, "OPENED");
-        assert_eq!(doc_state(pool, "disputed").await, "SENDING");
+        assert_eq!(documents(pool).await, before, "nothing minted");
 
         the_link_is_back_for_good(&g).await;
-        issue_online(&g, CASHIER_A, Z, "z-late", NO_GOODS).await;
-        issue_online(&g, CASHIER_B, OPEN, "open-4", NO_GOODS).await;
+        assert_eq!(row_state(pool, first).await, "CLOSED", "{fate:?}");
         everything_delivered_in_order(&g).await;
+        issue_online(&g, CASHIER_B, OPEN, "open-2", NO_GOODS).await;
         assert_clean(pool).await;
     }
 }
@@ -321,7 +348,7 @@ async fn accepted_and_cut_off_again(fate: Fate) -> (Gateway, ShiftId) {
     (g, first)
 }
 
-/// Over 24 h the shift closes offline over that sale, and the next shift opens beside it, sells and
+/// The shift closes offline over that sale at any age, and the next shift opens beside it, sells and
 /// closes. The link is back: the tail is chained anew behind the sale, everything is delivered in
 /// order, each document once, and both shifts end `CLOSED`.
 #[tokio::test]
@@ -329,12 +356,6 @@ async fn over_a_sale_accepted_meanwhile_the_shift_closes_and_the_next_one_opens(
     for fate in FATES {
         let (g, first) = accepted_and_cut_off_again(fate).await;
         let pool = g.app.db();
-        assert_eq!(
-            ask(&g, CASHIER_A, Z, "z-1").await,
-            answer(503, "Z_QUIESCENCE_PENDING"),
-            "{fate:?}: a shift under 24 h waits for the confirmation"
-        );
-        hours_pass(pool, 25).await;
         issue(&g, CASHIER_A, Z, "z-1", NO_GOODS).await;
         assert_eq!(z_totals(pool, "z-1").await, (3, 4500), "{fate:?}");
         assert_clean(pool).await;

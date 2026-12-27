@@ -1460,8 +1460,8 @@ async fn closed_by_seam_with_cash(pool: &SqlitePool, fiscal_number: &str) -> sql
 /// Such a receipt may be settled after the Z, and a shift's drawer is handed on once — at the open
 /// of the shift beside it, or stored when the offline drain closes it (edge 13) — so the drawer may
 /// have counted it the other way than the journal does now (`counted_in_shift_sums`): counted, then
-/// ruled "not accepted" or escalated to manual reconciliation; or escalated first, then confirmed. The walk is
-/// `cash_ledger::reconcile_opening_anchor`'s, carrying differences instead of drawers: a CLOSED
+/// ruled "not accepted" or escalated to manual reconciliation; or escalated first, then confirmed.
+/// The walk is `cash_ledger::reconcile_opening_anchor`'s, carrying differences instead of drawers: a CLOSED
 /// shift adds its own ([`recounted_in_shift_kop`]) to what it carried in, a RESET shift carries
 /// nothing in, a detached one starts from its stored opening — what it carried in is in it — and
 /// hands on its own.
@@ -1524,10 +1524,10 @@ async fn recounted_receipts_under_a_z_kop(
 /// recorded right before that transaction under the same lease; a start applies a recorded answer
 /// before it asks about anything), or, for a held Z settled later, by the `OPERATOR_COMPLETION` row
 /// `Accepted` written in it. Without any of these rows there is no tolerance. How a receipt stood
-/// THEN: it was counted by the Z when that was minted, and leaves the
-/// sums only by a move to manual reconciliation and comes back only by the recheck, each with an
-/// audit row in its own transaction (the events of `fiscal_documents::probe_escalated_documents`) —
-/// the last of them before the drawer decides.
+/// THEN: it was counted by the Z when that was minted, and leaves the sums only by a move to manual
+/// reconciliation and comes back only by the recheck, each with an audit row in its own transaction
+/// (the events of `fiscal_documents::probe_escalated_documents`) — the last of them before the
+/// drawer decides.
 async fn recounted_in_shift_kop(pool: &SqlitePool, shift_id_hex: &str) -> sqlx::Result<i64> {
     type Named = (
         String,

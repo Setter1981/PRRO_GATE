@@ -297,8 +297,9 @@ pub(crate) async fn resting_online_hold(
 /// THE state of a register selling offline over a hold — the one predicate read by
 /// [`restore_stop`], by the fence exemption ([`offline_issuance_fenced_tx`]), by the session BEGIN's
 /// check, by boot, by the status page and by the Z gate ([`document_sold_over_now`]): the node is
-/// `OFFLINE` and the register's unresolved reservation is a resting drain hold (an interrupted drain) or a resting online document
-/// ([`resting_online_hold`]). Returns that hold (its reservation and its document's id). Reads only.
+/// `OFFLINE` and the register's unresolved reservation is a resting drain hold (an interrupted
+/// drain) or a resting online document ([`resting_online_hold`]). Returns that hold (its reservation
+/// and its document's id). Reads only.
 pub(crate) async fn hold_rests_offline(
     conn: &mut SqliteConnection,
     fiscal_number: &str,
