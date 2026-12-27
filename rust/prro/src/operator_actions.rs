@@ -1871,8 +1871,17 @@ impl ActionRunner {
                 )))
             }
         }
+        let codes = self.app.config().offline.auto_replenish();
         ProbeOutcome::Done(Box::new(
-            dps_probe::run(self.app.db(), binding, &fn_sign, fiscal_number, now).await,
+            dps_probe::run(
+                self.app.db(),
+                &codes,
+                binding,
+                &fn_sign,
+                fiscal_number,
+                now,
+            )
+            .await,
         ))
     }
 }

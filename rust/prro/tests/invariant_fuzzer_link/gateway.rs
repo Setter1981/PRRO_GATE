@@ -348,11 +348,13 @@ impl Lane {
             .to_string()
             .replace('\\', "/");
         // The automatic entry probes once (production's default: three attempts 300 ms apart on
-        // the wall clock; the lane's link answers at once and the same every time).
+        // the wall clock; the lane's link answers at once and the same every time). The entry
+        // itself is the injected check's (`with_reachability`), whatever the key says.
         let toml_text = format!(
             "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{db_path}\"\n\
              secure_db_path = \"{db_path}_secure\"\n\n[admin_ui]\nenabled = false\n\
-             listen = \"127.0.0.1:8447\"\n\n[offline]\nauto_enter_probe_attempts = 1\n\
+             listen = \"127.0.0.1:8447\"\n\n[offline]\n\
+             auto_enter_on_unreachable = false\nauto_enter_probe_attempts = 1\n\
              auto_enter_probe_timeout_ms = 100\nauto_replenish_codes = {}\n\
              auto_replenish_min_free = {ASK_AT}\nauto_replenish_batch = {ASK_FOR}\n\
              auto_replenish_check_interval_seconds = {ROUND_SECS}\n",

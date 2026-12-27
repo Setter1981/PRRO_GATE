@@ -695,6 +695,19 @@ async fn a_batch_not_above_the_minimum_is_refused_at_every_entrance() {
         (a.offline_enabled, a.min_offline_codes, a.max_offline_codes),
         (false, 7, 7)
     );
+    // The page's form carries all three: with the pair corrected they are saved in one submit.
+    let form = [
+        ("csrf", csrf.as_str()),
+        ("offline_enabled", "1"),
+        ("min_offline_codes", "7"),
+        ("max_offline_codes", "90"),
+    ];
+    ok_page(&send(&ui.router, post(&offline, Some(&cookie), &form)).await);
+    let a = fn_repo::get(&ui.main, FN_A).await.unwrap().unwrap();
+    assert_eq!(
+        (a.offline_enabled, a.min_offline_codes, a.max_offline_codes),
+        (true, 7, 90)
+    );
 }
 
 /// The command line's own entry for the offline settings (the config file, the settings

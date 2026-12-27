@@ -811,11 +811,11 @@ async fn production_rig(offline_section: &str, acks: &[&str]) -> (App, Arc<dyn W
     (app, wp)
 }
 
+// Pins the entry turned OFF by an explicit `false` (off was the default until 2026-12-27).
 #[tokio::test]
 async fn off_by_default_an_unreachable_endpoint_changes_nothing_before_the_wire() {
-    // The config names an endpoint nothing listens on and turns the entry off (off was the
-    // default until 2026-12-27): no probe, the register stays ONLINE and the documents go to the
-    // (stub) wire.
+    // The config names an endpoint nothing listens on and turns the entry off: no probe, the
+    // register stays ONLINE and the documents go to the (stub) wire.
     let (app, wp) = production_rig(
         "auto_enter_on_unreachable = false",
         &["DPS-SFN-OPEN", "DPS-SFN-SELL"],

@@ -328,10 +328,11 @@ async fn any_pool() -> (tempfile::TempDir, sqlx::SqlitePool) {
 #[tokio::test]
 async fn the_live_section_refuses_to_run_without_a_key() {
     let (_dir, pool) = any_pool().await;
+    let codes = prro::config::OfflineCfg::default().auto_replenish();
 
     std::env::remove_var("PRRO_LIVE_DPS_JKS_PATH");
     std::env::remove_var("PRRO_LIVE_DPS_JKS_PASS");
-    let err = run_live_from_env(&pool, &live_args())
+    let err = run_live_from_env(&pool, &codes, &live_args())
         .await
         .expect_err("no key path: the live section cannot run");
     assert!(
@@ -340,7 +341,7 @@ async fn the_live_section_refuses_to_run_without_a_key() {
     );
 
     std::env::set_var("PRRO_LIVE_DPS_JKS_PATH", "/no/such/key.jks");
-    let err = run_live_from_env(&pool, &live_args())
+    let err = run_live_from_env(&pool, &codes, &live_args())
         .await
         .expect_err("no password: the live section cannot run");
     assert!(
@@ -349,7 +350,7 @@ async fn the_live_section_refuses_to_run_without_a_key() {
     );
 
     std::env::set_var("PRRO_LIVE_DPS_JKS_PASS", "irrelevant");
-    let err = run_live_from_env(&pool, &live_args())
+    let err = run_live_from_env(&pool, &codes, &live_args())
         .await
         .expect_err("a key file that does not exist");
     assert!(
@@ -363,7 +364,7 @@ async fn the_live_section_refuses_to_run_without_a_key() {
     let garbage = dir.path().join("garbage.jks");
     std::fs::write(&garbage, b"this is not a key container").expect("write");
     std::env::set_var("PRRO_LIVE_DPS_JKS_PATH", &garbage);
-    let err = run_live_from_env(&pool, &live_args())
+    let err = run_live_from_env(&pool, &codes, &live_args())
         .await
         .expect_err("not a key container");
     assert!(

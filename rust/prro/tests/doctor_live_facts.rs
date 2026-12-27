@@ -119,8 +119,13 @@ async fn ledger(with_register: bool, local_tip: Option<&str>) -> (tempfile::Temp
     (dir, pool)
 }
 
+/// The gateway's own offline-code numbers: 50 and 500.
+fn general() -> prro::services::offline_sync::auto_replenish::Settings {
+    prro::config::OfflineCfg::default().auto_replenish()
+}
+
 async fn lines(stub: &Stub, pool: &SqlitePool) -> (Vec<String>, bool) {
-    let facts = collect_live(pool, stub, &CheckSignBlob(vec![1, 2]), FN).await;
+    let facts = collect_live(pool, &general(), stub, &CheckSignBlob(vec![1, 2]), FN).await;
     assert_eq!(*stub.calls.lock().unwrap(), vec!["status_rro", "last_chk"]);
     live_fact_lines(&facts, FN)
 }
@@ -136,6 +141,7 @@ async fn run_live_passes_in_sync_and_fails_on_a_divergence() {
     assert!(
         run_live(
             &pool,
+            &general(),
             &in_sync,
             &CheckSignBlob(vec![1]),
             FN,
@@ -149,6 +155,7 @@ async fn run_live_passes_in_sync_and_fails_on_a_divergence() {
     assert!(
         !run_live(
             &pool,
+            &general(),
             &diverged,
             &CheckSignBlob(vec![1]),
             FN,
@@ -164,6 +171,7 @@ async fn run_live_passes_in_sync_and_fails_on_a_divergence() {
     assert!(
         !run_live(
             &pool,
+            &general(),
             &in_sync_again,
             &CheckSignBlob(vec![1]),
             FN,
@@ -195,6 +203,25 @@ async fn in_sync_with_a_genesis_tip_and_a_short_pool() {
         ]
     );
     assert!(ok);
+}
+
+/// A register that has no minimum of its own is judged by the gateway's: an empty pool is short,
+/// not "0 available (min=0)".
+#[tokio::test]
+async fn the_pool_is_compared_with_the_minimum_in_force() {
+    let (_d, pool) = ledger(true, Some("7001")).await;
+    sqlx::query("UPDATE fiscal_number_config SET min_offline_codes = 0, max_offline_codes = 0")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let stub = Stub::new(Ok(online()), Ok(ack("7001", vec![])));
+    let (got, ok) = lines(&stub, &pool).await;
+    assert_eq!(
+        got[3],
+        "[WARN] pool:    0 available < min=50 — request more codes \
+         (`prro admin request-offline-codes`)"
+    );
+    assert!(ok, "a warning only");
 }
 
 #[tokio::test]
