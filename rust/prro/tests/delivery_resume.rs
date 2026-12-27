@@ -94,7 +94,7 @@ const OLPD: &str = "OPENED_LOCAL_PENDING_DRAIN";
 struct TaxService {
     sends: AtomicUsize,
     last_id: Mutex<Option<String>>,
-    reject_send: Mutex<Option<usize>>,
+    reject_send: Mutex<Option<(usize, i32)>>,
     lose_answer: Mutex<Option<usize>>,
     offline_sent: Mutex<Vec<String>>,
     refused: Mutex<Vec<String>>,
@@ -116,7 +116,11 @@ impl TaxService {
     }
     /// Refuse (`-5`) the send `ahead` sends from now (0 = the next one).
     fn reject_send_in(&self, ahead: usize) {
-        *self.reject_send.lock().unwrap() = Some(self.sends() + ahead);
+        self.reject_send_with(ahead, -5);
+    }
+    /// The same with `code`.
+    fn reject_send_with(&self, ahead: usize, code: i32) {
+        *self.reject_send.lock().unwrap() = Some((self.sends() + ahead, code));
     }
     /// Take the send `ahead` sends from now, and lose its answer.
     fn lose_answer_in(&self, ahead: usize) {
@@ -160,10 +164,11 @@ impl DpsChannel for TaxService {
                 .push(envelope.id_offline.clone());
             envelope.id_offline.clone()
         };
-        if *self.reject_send.lock().unwrap() == Some(n) {
+        let rejected = *self.reject_send.lock().unwrap();
+        if let Some((_, code)) = rejected.filter(|(at, _)| *at == n) {
             self.refused.lock().unwrap().push(id);
             return Err(DpsError::Server {
-                code: -5,
+                code,
                 message: "stub: refused".into(),
             });
         }
@@ -1462,7 +1467,6 @@ async fn d5_a_session_end_ruled_not_accepted_is_not_resumed_over() {
     g.tax.reject_send_with(3, -6); // the BEGIN, the two sales, the END ← answered -6
     let ran = drain_tick(&g).await;
     assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture: a person's");
-    let_the_window_pass(pool).await;
     let rid = pending_reservation(pool).await;
     prro::admin::resolve_operator_pending(pool, FN, rid, OperatorResolution::NotAccepted)
         .await
