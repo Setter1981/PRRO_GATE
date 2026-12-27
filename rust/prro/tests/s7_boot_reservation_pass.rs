@@ -342,7 +342,11 @@ async fn what_was_in_flight_on_a_deregistered_register_rests_as_it_is() {
             (FN_HOLD, 0xC1, 0xC0, Some("PENDING_APPLY")),
             (FN_LOST, 0xE1, 0xE0, None),
         ] {
-            assert_eq!(node_mode(&pool, fscl).await, "DEREGISTERED", "start {start}");
+            assert_eq!(
+                node_mode(&pool, fscl).await,
+                "DEREGISTERED",
+                "start {start}"
+            );
             assert_eq!(doc_state(&pool, doc).await, "SENDING", "{fscl}");
             let rests = reservation_apply_state(&pool, res).await;
             assert_eq!(rests.as_deref(), apply_state, "{fscl}");

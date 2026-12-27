@@ -100,7 +100,10 @@ pub async fn frozen_step(
         S3Op::OfflineShiftOpenBy(_) => unreachable!("s3_step_by runs it as an OfflineShiftOpen"),
     };
     for (was, is) in before.iter().zip(whole_ledger(&ctx.pool).await.iter()) {
-        assert_eq!(was, is, "deregistered, {step:?} changed the ledger ({answer})");
+        assert_eq!(
+            was, is,
+            "deregistered, {step:?} changed the ledger ({answer})"
+        );
     }
     assert_eq!(
         calls(ctx),
@@ -186,7 +189,12 @@ fn everything() -> Vec<Op> {
 async fn a_register_deregistered_online_is_frozen() {
     let refused = Op::OnlineSell(DpsScript::not_registered());
     let lost = Op::OnlineSell(DpsScript::lost_with_peer(PeerTruth::NotTook));
-    for before in [vec![], vec![refused], vec![lost], vec![Op::Crash(Stage::Send)]] {
+    for before in [
+        vec![],
+        vec![refused],
+        vec![lost],
+        vec![Op::Crash(Stage::Send)],
+    ] {
         let mut ops = vec![Op::OnlineSell(DpsScript::ack_path())];
         ops.extend(before);
         ops.push(Op::Deregister);

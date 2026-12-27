@@ -2203,11 +2203,12 @@ async fn deregister(ctx: &mut FuzzCtx) -> RealOutcome {
     ctx.peer.strike_off();
     let (_drains, gate) = ctx.app.deregistration_gates(ctx.fn_id()).await;
     let fiscal_number = ctx.fn_id().to_string();
-    let readings = [serde_json::json!({"answered": -13}), serde_json::json!({"answered": -13})];
+    let readings = [
+        serde_json::json!({"answered": -13}),
+        serde_json::json!({"answered": -13}),
+    ];
     let verdict = prro::db::tx::with_immediate(&ctx.pool, move |tx| {
-        Box::pin(
-            async move { deregister_tx(tx, &gate, &fiscal_number, &readings, None).await },
-        )
+        Box::pin(async move { deregister_tx(tx, &gate, &fiscal_number, &readings, None).await })
     })
     .await
     .expect("the verdict is recorded");

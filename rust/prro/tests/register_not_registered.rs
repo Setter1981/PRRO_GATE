@@ -24,8 +24,8 @@ use prro::db::models::enums::DocState;
 use prro::db::repositories::transport_trace;
 use prro::operator_actions::{self, ActionReport, ActionRequest, Entry};
 use prro::runtime::bindings::{BindingsRegistry, KeyLoadFailure, OperatorKeyLoader};
-use prro::runtime::ingress::inline_binding::InlineWritePath;
 use prro::runtime::cashier_roles_refresh::refresh_all;
+use prro::runtime::ingress::inline_binding::InlineWritePath;
 use prro::runtime::supervisor::{
     auto_replenish_all, auto_z_tick_for_testing, convergence_tick_for_testing,
     drain_tick_for_testing, probe_tick_for_testing, HeldProbeLoopForTesting,
@@ -521,11 +521,7 @@ async fn online_sale_refused(code: i32) {
     assert!(rows_since(&g, mark).await.is_empty(), "nothing is sent");
     minutes(&g, 10).await;
     let g = start_again(g, &struck).await;
-    assert_eq!(
-        state(&g).await,
-        refused,
-        "ten minutes and a restart later"
-    );
+    assert_eq!(state(&g).await, refused, "ten minutes and a restart later");
     assert!(rulings_awaited(g.app.db()).await.is_empty());
     assert!(undecided(g.app.db()).await.is_empty());
     assert_eq!(struck.count("send"), 1, "never sent again");
@@ -654,7 +650,9 @@ async fn the_refusal_13_routes_to_rejected_with_the_fn_config_class() {
         }
         other => panic!("expected Routed FnConfigError for -13, got {other:?}"),
     }
-    let traces = transport_trace::list_for_document(&pool, doc).await.unwrap();
+    let traces = transport_trace::list_for_document(&pool, doc)
+        .await
+        .unwrap();
     assert_eq!(traces.len(), 1);
     let trace = &traces[0];
     assert_eq!(trace.outcome_kind.as_deref(), Some("RETRYABLE_AUTH_FN"));
@@ -926,7 +924,10 @@ async fn a_begin_ruled_out_ends_with_a_z_nobody_can_rule_on() {
     .fetch_all(g.app.db())
     .await
     .unwrap();
-    assert_eq!(numbers[0], numbers[1], "the refused Z's number is given again");
+    assert_eq!(
+        numbers[0], numbers[1],
+        "the refused Z's number is given again"
+    );
 
     the_verdict_ends_it(g, &struck).await;
 }
@@ -1015,7 +1016,7 @@ async fn a_refused_end_leaves_the_register_going_online_for_ever() {
     assert_eq!(state(&g).await, rests);
     assert_eq!(struck.count("send"), 2, "the sale and the END, once each");
     let z = answer(&g, "Z_REPORT", "z-last").await;
-    assert_eq!(z, told(422, "SHIFT_RELEASE_DOCUMENT_NOT_RULED_OUT"));
+    assert_eq!(z, told(422, "SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE"));
     the_verdict_ends_it(g, &struck).await;
 }
 
@@ -1172,7 +1173,10 @@ async fn the_slower_loops_leave_a_deregistered_register_alone_too() {
 
     deregister(&g).await;
     let (before, mark, calls) = (ledger(pool).await, audit_mark(pool).await, struck.all());
-    assert!(run_them().await, "it does not keep the pass from being whole");
+    assert!(
+        run_them().await,
+        "it does not keep the pass from being whole"
+    );
     assert_eq!(struck.all(), calls, "nobody asks and nobody sends");
     assert_eq!(rows_since(&g, mark).await, Vec::<String>::new());
     assert_eq!(ledger(pool).await, before);

@@ -545,13 +545,14 @@ async fn the_oracle_excuses_only_what_rests_on_a_deregistered_register() {
         assert_eq!(found(pool).await, BTreeSet::new(), "fixture");
         sqlx::query(craft).execute(pool).await.unwrap();
         // Another register, deregistered: it excuses nothing of this one's.
-        sqlx::query(
+        for insert in [
+            "INSERT INTO fiscal_number_config(fiscal_number, tax_number, fiscal_mode) \
+             VALUES ('4999999999', '12345678', 'test')",
             "INSERT INTO node_state(fiscal_number, mode, shift_state, next_lnd) \
              VALUES ('4999999999', 'DEREGISTERED', 'CLOSED', 1)",
-        )
-        .execute(pool)
-        .await
-        .unwrap();
+        ] {
+            sqlx::query(insert).execute(pool).await.unwrap();
+        }
         for mode in NodeMode::ALL {
             if *mode != NodeMode::Deregistered {
                 sqlx::query("UPDATE node_state SET mode = ? WHERE fiscal_number = ?")
@@ -570,10 +571,12 @@ async fn the_oracle_excuses_only_what_rests_on_a_deregistered_register() {
         assert_eq!(found(pool).await, excused, "{kind}: it and nothing else");
 
         // Any other violation is one on this register too.
-        sqlx::query("UPDATE fiscal_documents SET state = 'ACK', server_fiscal_no = NULL WHERE lnd = 3")
-            .execute(pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE fiscal_documents SET state = 'ACK', server_fiscal_no = NULL WHERE lnd = 3",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
         let after = found(pool).await;
         assert!(after.contains("AckWithoutServerFiscalNo"), "{after:?}");
     }
