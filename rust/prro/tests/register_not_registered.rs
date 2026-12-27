@@ -1029,65 +1029,68 @@ async fn next_lnd(g: &Gateway) -> i64 {
 }
 
 /// The whole tail taken, the session's END alone refused `-14` — its signer is not registered, a
-/// matter of the key. Half an hour of every loop under the code; then the key is put in order, a
-/// person presses what there is, the loops run on, the service starts again. What each stage left.
-async fn the_end_refused_14_then_the_key_put_in_order(
+/// matter of the key, with no verdict to follow. TODAY'S BEHAVIOUR, a dead end: the register rests
+/// in `rests` for ever — half an hour of every loop under the code, the key put in order and half
+/// an hour more, everything a person can press (the senior's Z told `z`), a restart. The END is
+/// minted once per session and sent once: no number is spent and nothing is sent in a loop. The
+/// status shows `shown`; the loops write only the rows of the `kinds`.
+async fn an_end_refused_14_strands_it(
     g: Gateway,
     struck: &Arc<Struck>,
-) -> Vec<String> {
-    let mut stages = Vec::new();
+    rests: &str,
+    z: (u16, &str),
+    shown: &[&str],
+    kinds: &[&str],
+) {
     drain_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
-    let mut note = |what: &str, state: String, lnd: i64, refused: usize, sends: usize| {
-        let stage = format!("{what}: {state} | next {lnd} | sends {refused}+{sends}");
-        eprintln!("TRACE STAGE {stage}");
-        stages.push(stage);
-    };
-    let sends = |g: &Gateway| (struck.count("send"), g.tax.sends());
-    let (r, s) = sends(&g);
-    note("refused", state(&g).await, next_lnd(&g).await, r, s);
+    let mark = audit_mark(g.app.db()).await;
+    let (lnd, sent) = (next_lnd(&g).await, g.tax.sends());
+    assert_eq!(state(&g).await, rests, "refused");
     minutes(&g, 30).await;
-    let (r, s) = sends(&g);
-    note("half an hour", state(&g).await, next_lnd(&g).await, r, s);
-
     struck.forgive();
     minutes(&g, 30).await;
-    let (r, s) = sends(&g);
-    note("the key in order", state(&g).await, next_lnd(&g).await, r, s);
+    assert_eq!(state(&g).await, rests, "the key put in order");
+    assert_eq!(rows_since(&g, mark).await, kinds);
+    assert_eq!(attention(&g).await, shown);
 
     a_senior(&g).await;
-    press(&g, reset_stop_mode()).await;
     let fiscal_number = FN.to_string();
-    press(&g, ActionRequest::ResumeDelivery { fiscal_number }).await;
-    press(&g, go_online_action()).await;
-    let z = answer(&g, "Z_REPORT", "z-after").await;
-    eprintln!("TRACE the senior's Z {z:?}, attention {:?}", attention(&g).await);
+    for action in [
+        reset_stop_mode(),
+        ActionRequest::ResumeDelivery { fiscal_number },
+        go_online_action(),
+    ] {
+        assert_eq!(press(&g, action).await.exit_code, 64);
+    }
+    assert_eq!(answer(&g, "Z_REPORT", "z-after").await, told(z.0, z.1));
     minutes(&g, 30).await;
-    let (r, s) = sends(&g);
-    note("pressed", state(&g).await, next_lnd(&g).await, r, s);
-
     let mut g = g.restart().await;
     behind(&mut g, struck).await;
     minutes(&g, 30).await;
-    let (r, s) = sends(&g);
-    note("started again", state(&g).await, next_lnd(&g).await, r, s);
-    eprintln!("TRACE ROWS {:?}", rows_since(&g, 0).await);
-    stages
+    assert_eq!(state(&g).await, rests, "everything pressed, started again");
+    assert_eq!(attention(&g).await, shown);
+    assert_eq!((next_lnd(&g).await, g.tax.sends()), (lnd, sent));
+    assert_eq!(struck.count("send"), 1, "the END, once");
 }
 
 #[tokio::test]
-async fn an_end_refused_14_and_the_key_put_in_order() {
+async fn an_end_refused_14_strands_the_register_with_the_key_in_order() {
     let (g, struck) = register().await;
     go_offline(&g, 10).await;
     issue(&g, CASHIER_A, "SELL", "off-1", CASH_SALE).await;
     link_back(&g).await;
     struck.strike_at_send(-14, 2);
-    let stages = the_end_refused_14_then_the_key_put_in_order(g, &struck).await;
-    assert_eq!(stages, Vec::<String>::new());
+    let rests = "GOING_ONLINE | DRAINING | RMR/RMR | 1:SHIFT_OPEN:ACK \
+                 2:OFFLINE_SESSION_BEGIN:ACK 3:SELL:ACK 4:OFFLINE_SESSION_END:REJECTED";
+    let z = (422, "SHIFT_RELEASE_NO_RULING");
+    let shown = ["SHIFT_REQUIRES_MANUAL_RECONCILIATION"];
+    an_end_refused_14_strands_it(g, &struck, rests, z, &shown, &[]).await;
 }
 
-/// The same between two shifts: the session is a BEGIN alone, there is no shift to stop.
+/// The same between two shifts: the session is a BEGIN alone, there is no shift to stop — and the
+/// status shows nothing at all.
 #[tokio::test]
-async fn an_end_refused_14_with_no_shift_and_the_key_put_in_order() {
+async fn an_end_refused_14_with_no_shift_strands_the_register_in_silence() {
     use prro::db::models::enums::Protocol;
     use prro::db::models::ids::DriverId;
     use prro::runtime::ingress::handler::handle_command;
@@ -1110,8 +1113,10 @@ async fn an_end_refused_14_with_no_shift_and_the_key_put_in_order() {
     assert_ne!(refused.http_status, 200, "fixture: the BEGIN alone");
     link_back(&g).await;
     struck.strike_at_send(-14, 1);
-    let stages = the_end_refused_14_then_the_key_put_in_order(g, &struck).await;
-    assert_eq!(stages, Vec::<String>::new());
+    let rests = "GOING_ONLINE | DRAINING | CLOSED/CLOSED | 1:SHIFT_OPEN:ACK 2:Z_REPORT:ACK \
+                 3:OFFLINE_SESSION_BEGIN:ACK 4:OFFLINE_SESSION_END:REJECTED";
+    let z = (503, "NODE_GOING_ONLINE");
+    an_end_refused_14_strands_it(g, &struck, rests, z, &[], &[]).await;
 }
 
 /// The other ruling keeps the second sale. Before sending it the drain looks at `lastChk`, reads the
