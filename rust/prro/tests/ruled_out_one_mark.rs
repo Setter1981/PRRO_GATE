@@ -215,12 +215,17 @@ async fn the_rest_of_the_shift_offline(g: &Gateway, refused: bool) {
 /// The senior cashier's Z closed the shift: the register ONLINE, the dead session aborted, the next
 /// shift opens and nothing was registered twice.
 async fn the_senior_z_closes_the_shift(g: &Gateway) {
+    the_senior_z_closes_the_shift_over(g, "ABORTED").await;
+}
+
+/// …the dead session left `session`: `CLOSED` when the drain finished it before the Z.
+async fn the_senior_z_closes_the_shift_over(g: &Gateway, session: &str) {
     let pool = g.app.db();
     a_is_senior(g).await;
     issue_online(g, CASHIER_A, "Z_REPORT", "senior-z", NO_GOODS).await;
     assert_eq!(projection(pool).await.0, "CLOSED");
     assert_eq!(node_mode(pool).await, "ONLINE");
-    assert_eq!(session_states(pool).await, vec!["ABORTED"]);
+    assert_eq!(session_states(pool).await, vec![session]);
     clean(pool).await;
     issue_online(g, CASHIER_A, "SHIFT_OPEN", "next-open", NO_GOODS).await;
     issue_online(g, CASHIER_A, "SELL", "next-sell", CASH_SALE).await;
@@ -362,7 +367,7 @@ async fn pins_a_dead_online_z_lets_the_drain_close_a_shift_without_a_z() {
     assert_eq!(node_mode(pool).await, "ONLINE");
     assert_eq!(closed_without_a_z(pool).await, 0);
     clean(pool).await;
-    the_senior_z_closes_the_shift(&g).await;
+    the_senior_z_closes_the_shift_over(&g, "CLOSED").await;
     assert_eq!(closed_without_a_z(pool).await, 0);
 }
 
