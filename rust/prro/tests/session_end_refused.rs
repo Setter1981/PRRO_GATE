@@ -371,7 +371,7 @@ async fn a_new_end_whose_answer_was_lost_is_held_and_no_other_is_made() {
         assert_eq!(state(&g).await, held, "taken: {taken}");
         assert_eq!(shown(&g).await.0, ["WAITS_TAX_SERVICE"], "it stands");
         g.tax.last_chk_down(true);
-        end_refused_ago(g.app.db(),2 * HOUR).await;
+        end_refused_ago(g.app.db(), 2 * HOUR).await;
         for _ in 0..3 {
             one_drain(&g).await;
         }
@@ -414,7 +414,7 @@ async fn a_refused_end_leaves_the_shift_alone_and_the_drain_does_not_spin() {
 async fn the_drain_makes_the_next_end_an_hour_later_and_not_before() {
     for over in BOTH {
         let g = end_refused(over, -14).await;
-        end_refused_ago(g.app.db(),HOUR - 60).await;
+        end_refused_ago(g.app.db(), HOUR - 60).await;
         let dead = dead_ends(g.app.db()).await;
         let sends = g.tax.sends();
         one_drain(&g).await;
@@ -425,7 +425,7 @@ async fn the_drain_makes_the_next_end_an_hour_later_and_not_before() {
         assert_eq!(g.tax.sends(), sends, "{over:?}");
         assert_eq!(shown(&g).await.0, [REASON], "{over:?}: after the restart");
 
-        end_refused_ago(g.app.db(),HOUR).await;
+        end_refused_ago(g.app.db(), HOUR).await;
         one_drain(&g).await;
         assert_eq!(state(&g).await, finished(over, 2), "{over:?}");
         it_works(&g, over).await;
@@ -440,7 +440,7 @@ async fn the_drain_makes_five_ends_and_leaves_the_rest_to_a_person() {
     let g = end_refused(over, -14).await;
     let pool = g.app.db();
     for ends in 2..=5 {
-        end_refused_ago(g.app.db(),HOUR).await;
+        end_refused_ago(g.app.db(), HOUR).await;
         g.tax.reject_send_with(0, -14);
         one_drain(&g).await;
         assert_eq!(state(&g).await, refused(over, ends));
@@ -457,7 +457,7 @@ async fn the_drain_makes_five_ends_and_leaves_the_rest_to_a_person() {
 
     let sends = g.tax.sends();
     for _ in 0..3 {
-        end_refused_ago(g.app.db(),25 * HOUR).await;
+        end_refused_ago(g.app.db(), 25 * HOUR).await;
         minutes(&g, 2).await;
     }
     assert_eq!(state(&g).await, refused(over, 5));
@@ -481,7 +481,7 @@ async fn a_death_inside_an_attempt_meets_the_same_attempt_again() {
          BEGIN SELECT RAISE(ABORT, 'test: the process dies here'); END";
     for died_in in ["signing", "send", "answer"] {
         let g = end_refused(Over::AShift, -14).await;
-        end_refused_ago(g.app.db(),HOUR).await;
+        end_refused_ago(g.app.db(), HOUR).await;
         if died_in == "signing" {
             let pool = g.app.db();
             sqlx::query(NOT_SIGNED).execute(pool).await.unwrap();
@@ -538,7 +538,7 @@ async fn a_later_sessions_end_is_not_confused_with_the_firsts_attempts() {
     assert_eq!(rows[1].1["attempt"], 1, "{rows:?}");
     assert_ne!(rows[0].0, rows[1].0, "each its own session's");
 
-    end_refused_ago(g.app.db(),HOUR).await;
+    end_refused_ago(g.app.db(), HOUR).await;
     one_drain(&g).await;
     let ended = "8:OFFLINE_SESSION_END:REJECTED 9:OFFLINE_SESSION_END:ACK";
     assert_eq!(
