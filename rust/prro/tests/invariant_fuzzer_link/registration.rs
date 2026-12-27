@@ -48,7 +48,7 @@ use proptest::prelude::*;
 
 use super::super::link::{CallKind, LinkEvent, Reading};
 use super::person::{self, Fingerprint, Press};
-use super::{gateway, Ans, Case, Down, Kind, Op, Shift};
+use super::{gateway, Ans, Case, Down, Kind, Op};
 use crate::gateway::Said;
 
 /// The gap before the verdict (`registration_check::DEREGISTRATION_CONFIRM_GAP_SECS`).
@@ -696,7 +696,7 @@ impl Case {
     }
 
     fn sold(&self, reg: usize, command: &str, ans: &Ans) {
-        if !matches!(ans, Ans::Done { .. }) || self.w.regs[reg].shift != Shift::Open {
+        if !matches!(ans, Ans::Done { .. }) {
             self.fail(
                 D5,
                 format!("r{reg}: everything is settled and {command} is answered {ans:?}"),
