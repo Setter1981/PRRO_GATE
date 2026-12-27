@@ -60,8 +60,8 @@ use crate::db::repositories::{
 use crate::db::tx::with_immediate;
 use crate::db::types::{DbDocState, DbDocType, DbDocumentId, DbOfflineSessionId};
 use crate::runtime::bindings::{OperatorBindings, SignerSelectError};
-use crate::services::offline_sync::session_end;
 use crate::services::offline_sync::offline_code_replenish::{self, Ambiguity};
+use crate::services::offline_sync::session_end;
 use crate::services::write_path::stage_sign::{
     self, NoTxBuildSignInputs, SignError, SigningContext,
 };

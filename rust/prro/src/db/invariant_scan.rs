@@ -1229,13 +1229,13 @@ async fn several_standing_ends(pool: &SqlitePool, out: &mut Vec<Violation>) -> s
     )
     .fetch_all(pool)
     .await?;
-    out.extend(doubled.into_iter().map(|(fiscal_number, first_key, count)| {
-        Violation::SeveralStandingSessionEnds {
+    for (fiscal_number, first_key, count) in doubled {
+        out.push(Violation::SeveralStandingSessionEnds {
             fiscal_number,
             first_key,
             count: usize::try_from(count).unwrap_or(usize::MAX),
-        }
-    }));
+        });
+    }
     Ok(())
 }
 

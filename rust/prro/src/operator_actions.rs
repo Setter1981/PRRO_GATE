@@ -1444,12 +1444,10 @@ impl ActionRunner {
         actor: Option<&str>,
     ) -> Result<Option<crate::services::reconciliation::delivery_retry::Retried>, AdminError> {
         let pool = self.app.db();
-        let refused = crate::services::register_health::offline_session_end_refused(
-            pool,
-            fiscal_number,
-        )
-        .await
-        .map_err(|e| AdminError::Infrastructure(format!("read the session's END: {e}")))?;
+        let refused =
+            crate::services::register_health::offline_session_end_refused(pool, fiscal_number)
+                .await
+                .map_err(|e| AdminError::Infrastructure(format!("read the session's END: {e}")))?;
         if refused.is_none() {
             return Ok(None);
         }

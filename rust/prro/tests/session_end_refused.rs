@@ -174,9 +174,7 @@ async fn shown(g: &Gateway) -> (Vec<String>, Option<i64>) {
     let fixture = ["NO_SIGNING_KEY", "NO_OFFLINE_CODES", "HEADER_INCOMPLETE"];
     let reasons = status.attention.into_iter();
     (
-        reasons
-            .filter(|r| !fixture.contains(&r.as_str()))
-            .collect(),
+        reasons.filter(|r| !fixture.contains(&r.as_str())).collect(),
         status.offline_session.and_then(|s| s.end_refused_code),
     )
 }
@@ -381,11 +379,7 @@ async fn a_new_end_whose_answer_was_lost_is_held_and_no_other_is_made() {
         g.tax.last_chk_down(false);
 
         minutes(&g, 3).await;
-        assert_eq!(
-            state(&g).await,
-            finished(Over::AShift, 2),
-            "taken: {taken}"
-        );
+        assert_eq!(state(&g).await, finished(Over::AShift, 2), "taken: {taken}");
         g.tax.assert_nothing_registered_twice();
     }
 }

@@ -93,17 +93,15 @@ pub(crate) async fn of_session(
     .bind(&request_id[..])
     .fetch_optional(&mut *conn)
     .await?;
-    Ok(
-        row.map(|(document_id, lnd, state, server_no)| SessionEnd {
-            request_id: RequestId::from_bytes(request_id),
-            document_id: document_id.0,
-            lnd,
-            state: state.0,
-            attempt,
-            issued: fiscal_documents::is_issued(state.0.as_str(), None, server_no.as_deref()),
-            dead,
-        }),
-    )
+    Ok(row.map(|(document_id, lnd, state, server_no)| SessionEnd {
+        request_id: RequestId::from_bytes(request_id),
+        document_id: document_id.0,
+        lnd,
+        state: state.0,
+        attempt,
+        issued: fiscal_documents::is_issued(state.0.as_str(), None, server_no.as_deref()),
+        dead,
+    }))
 }
 
 /// The attempt to go on with, judged in the caller's transaction.

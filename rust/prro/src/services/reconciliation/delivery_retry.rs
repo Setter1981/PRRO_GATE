@@ -766,7 +766,10 @@ pub(crate) async fn make_the_end_again(
             RetryRefused::EndRefusedAgain { code }
         }
         Some(end) if end.state == DocState::Sending => RetryRefused::NoAnswer {
-            detail: format!("the new END of the offline session, local number {}", end.lnd),
+            detail: format!(
+                "the new END of the offline session, local number {}",
+                end.lnd
+            ),
         },
         Some(end) => RetryRefused::NotPermitted {
             why: format!(
