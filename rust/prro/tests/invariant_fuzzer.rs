@@ -12582,14 +12582,15 @@ async fn peer_axis_records_a_mismatch_when_the_peer_is_off_chain() {
     );
 }
 
-/// `bd PRRO_GATE-knk` (P1) — RED PIN, `#[ignore]`d: a granted T=112 while an
-/// UNDRAINED offline backlog rests strands that backlog on the pre-T112 chain.
+/// `bd PRRO_GATE-knk` — REGRESSION PIN (a red pin until the fix): a T=112 granted
+/// while an UNDRAINED offline backlog rests would strand that backlog on the
+/// pre-T112 chain. Production refuses such a request before the wire, so the peer
+/// and our chain still agree when the drain runs.
 ///
 /// Found generatively by the peer-tip axis (phase A); proptest shrank it to the
-/// three ops below. What it pins is the FUTURE contract — that the peer and our
-/// chain still agree when the drain runs — so it is RED today by construction.
+/// three ops below.
 ///
-/// Why the finding survives the obvious refutations (each checked, not assumed):
+/// Why it was a finding (each checked, not assumed):
 ///   - offline documents ARE chained on the wire: `emit_mac` puts the hash
 ///     INSIDE `<MAC ID='code'>previous_hash</MAC>` (`xml/mod.rs:1673-1684`);
 ///   - DPS demonstrably rejects a drained offline doc whose MAC is not its tip —
@@ -12604,16 +12605,11 @@ async fn peer_axis_records_a_mismatch_when_the_peer_is_off_chain() {
 ///     `lastChk` at SEND time (`SendingOfflineChecks.cs:40,47-48`). It
 ///     RE-ANCHORS per document; we freeze `previous_hash` at sign time.
 ///
-/// The one open node is severity, not existence: whether DPS would ACCEPT this
-/// T=112 at all (its embedded `<MAC>` is a value DPS has never seen). Accept ⇒
-/// the whole legally-issued backlog is unsendable; reject ⇒ the operator simply
-/// cannot replenish while a backlog rests, with nothing telling them to drain
-/// first. The bd carries the five-step live probe that decides it.
-///
-/// UN-IGNORE when the probe has run and a fix landed (fence the replenish, or
-/// re-anchor at drain like the reference client).
+/// The live probe of 2026-08-01 (`live_probe_knk_t112_foreign_mac.rs`) decided the
+/// rest: DPS refuses such a T=112 `-12` (its `<MAC>` is a value DPS has never seen)
+/// and its tip does not move; the refusal before the wire tells the operator to
+/// drain first (`offline_code_replenish.rs`, step 2b).
 #[tokio::test]
-#[ignore = "bd PRRO_GATE-knk: RED pin for a P1 under adjudication — pins the FUTURE contract (drain still agrees with the peer after a mid-backlog T=112); needs a live probe + fix first"]
 async fn knk_t112_during_backlog_must_not_strand_the_drain() {
     let ctx = run_harness(
         &[

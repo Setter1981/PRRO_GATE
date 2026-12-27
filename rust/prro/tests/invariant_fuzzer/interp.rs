@@ -4024,38 +4024,19 @@ async fn replenish(ctx: &mut FuzzCtx, leaf: ReplenishLeaf) -> RealOutcome {
                     u8::from_str_radix(&summary.new_seed_hex[i * 2..i * 2 + 2], 16).unwrap_or(0)
                 })
                 .collect::<Vec<u8>>();
-            // Peer-tip axis phase A — CONVERGENCE, *conditionally*.
+            // Peer-tip axis phase A — CONVERGENCE. A granted T=112 advances the
+            // chain to `sha256(request_xml)` — a NON-document seed — on BOTH
+            // sides: the peer processed the very request whose hash we adopted.
+            // Without this mover the peer falls a replenish behind and the next
+            // ordinary send looks like a divergence, which is exactly how phase A
+            // caught the omission on its first run.
             //
-            // With an EMPTY backlog a granted T=112 advances the chain to
-            // `sha256(request_xml)` — a NON-document seed — on BOTH sides: the
-            // peer processed the very request whose hash we adopted.  Without
-            // this mover the peer falls a replenish behind and the next ordinary
-            // send looks like a divergence, which is exactly how phase A caught
-            // the omission on its first run.
-            //
-            // With a NON-EMPTY undrained backlog it is NOT a convergence — it is
-            // `bd PRRO_GATE-knk` (P1): the backlog is already minted and FROZEN
-            // on the pre-T112 chain, so moving the peer forward strands it.  Our
-            // own live smoke observed a drained offline doc being rejected for a
-            // mismatched MAC (`live_dps_extended_smoke.rs:2603-2612`) and works
-            // around it by polling — but that workaround only covers the
-            // T=112-then-offline order; this is the reverse, where no poll can
-            // help.  The reference client never hits it because it RE-ANCHORS at
-            // drain (`SendingOfflineChecks.cs:40,47-48` substitutes DPS's current
-            // tip into the `mmmaaaccc` placeholder); we freeze at sign time.
-            //
-            // Phase A records it and stops asserting rather than pretending to
-            // know which side is wrong — the open node is whether DPS would even
-            // ACCEPT this T=112 (its `<MAC>` is a value DPS has never seen).  The
-            // `#[ignore]`d pin `knk_t112_during_backlog_...` reproduces it.
-            if ctx.undrained_offline_backlog().await > 0 {
-                ctx.peer_mark_diverged(
-                    "bd PRRO_GATE-knk: T=112 advanced the chain while an undrained \
-                     offline backlog rests — the backlog is frozen on the pre-T112 chain",
-                );
-            } else {
-                ctx.peer_converge_to(Some(new_seed.clone()));
-            }
+            // Never over an undrained offline backlog: the tax service refuses
+            // such a request (`-12`, live probe of 2026-08-01) and production
+            // refuses it before the wire (bd `PRRO_GATE-knk`, fixed). Were one
+            // granted, the peer would move here and the frozen backlog would show
+            // as a mismatch at the drain (`knk_t112_during_backlog_...`).
+            ctx.peer_converge_to(Some(new_seed.clone()));
             RealOutcome::Replenished {
                 inserted: summary.inserted,
                 deduped: summary.deduped,
