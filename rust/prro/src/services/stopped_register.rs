@@ -5,7 +5,8 @@
 //! The till program and the cashier must do different things (call a person / just wait), so the two
 //! have a refusal code and an attention reason each. The question is answered here, once
 //! ([`waits_for_the_tax_service`]); every place that refuses a request because the register is
-//! stopped, and the status, ask it.
+//! stopped, and the status, ask it — but the offline ack's (`write_path::inline`), where the
+//! offline-issuance fence refuses first over any hold.
 //!
 //! Reads only: no write, no wire call, nothing decided about the document.
 

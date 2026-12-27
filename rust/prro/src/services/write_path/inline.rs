@@ -1695,8 +1695,9 @@ async fn run_staged(
                     // CORRECTION 4: granular — node-mode → OfflineRefused/503
                     // with precise code; race/structural → Internal/500 (NOT a
                     // blanket 503).
+                    // A stop here is never "waits for the tax service": over a hold the fence refuses
+                    // first (`stage_offline_ack`, before the mode; its one exemption needs `OFFLINE`).
                     let fe = map_offline_refusal(&reason, request_id);
-                    let fe = stopped_register::name_the_stop(pool, &fiscal_number, fe).await;
                     terminalise_inbox(pool, row, "INLINE_OFFLINE_REFUSED", code_of(&fe)).await?;
                     Err(fe)
                 }
