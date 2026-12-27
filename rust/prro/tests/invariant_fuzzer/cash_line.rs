@@ -52,8 +52,9 @@ pub struct Seen {
     pub rounded_signed_again: usize,
 }
 
-/// The oracle's own reading of which receipts a Z and an X count: issued and not taken back. (A
-/// Z is made only when every online one is settled.)
+/// The oracle's own reading of which receipts a Z and an X count: issued and not taken back. A Z
+/// made on an offline register may go over receipts whose outcome is not known yet: those that are
+/// not issued here (an online one held with no answer) [`Memory::check`] adds to that Z's sums.
 fn counts(state: &str, offline: bool) -> bool {
     match state {
         "ACK" | "OFFLINE_LOCAL_ACK" | "SENT" | "KVT1" | "KVT2" => true,
