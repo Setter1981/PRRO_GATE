@@ -33,7 +33,7 @@ use crate::db::repositories::offline_sessions;
 use crate::db::tx::with_immediate;
 use crate::db::types::{DbDocState, DbDocType};
 use crate::runtime::ingress::canonical_builder::build_canonical;
-use crate::runtime::ingress::convert::aggregate_z_payload_for_shift;
+use crate::runtime::ingress::convert::aggregate_z_payload_over;
 use crate::runtime::ingress::handler::convert_error_code;
 use crate::runtime::ingress::replay::{is_terminally_failed, told_of, Failure, Told};
 use crate::runtime::ingress::seam::{FiscalError, FiscalOutcome, OfflineIssue, ServerRefusal};
@@ -64,7 +64,8 @@ use crate::services::write_path::stage_offline_ack::OfflineAckOutcome;
 use crate::services::write_path::stage_send::{self, StageSendOutcome};
 use crate::services::write_path::stage_sign::{self, SigningContext};
 use crate::services::write_path::types::{
-    hex_encode_lower, CanonicalFiscalCommand, Channel, UnconfirmedReceipt, WorkerProcessResult,
+    hex_encode_lower, CanonicalFiscalCommand, Channel, UnconfirmedKind, UnconfirmedReceipt,
+    WorkerProcessResult,
 };
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::CheckSignBlob;
@@ -3500,9 +3501,9 @@ async fn run_z_dispatch(
     // C10 quiescence gate (INV #8 — Z closes only via the C10 gate).  quiesce +
     // aggregate are benign PRE-guard: quiesce only inline-finalizes the leading
     // contiguous KVT2 run (short tx, no IO/crypto), aggregate is read-only — the
-    // shift-state guard (Z@Opened) runs at stage_acquire below.  The gate's one
-    // exemption (a shift over 24 h of a register that trades, over receipts that
-    // wait only for a confirmation) is `z_gate`'s; what it lets the Z through over
+    // shift-state guard (Z@Opened) runs at stage_acquire below.  The gate's
+    // exemptions (receipts that wait only for a confirmation; the held receipt the
+    // register sells offline over) are `z_gate`'s; what it lets the Z through over
     // is recorded where the Z is minted.
     let over_unconfirmed = match z_gate(pool, budget_gate.clock, &fiscal_number, shift_id).await {
         Ok(ZGate::Passed { over_unconfirmed }) => over_unconfirmed,
@@ -3575,8 +3576,16 @@ async fn run_z_dispatch(
         }
     };
 
-    // Aggregate the quiesced shift's receipts into the signer-ready Z body.
-    let aggregated = match aggregate_z_payload_for_shift(pool, &fiscal_number, shift_id).await {
+    // Aggregate the quiesced shift's receipts into the signer-ready Z body. The one online receipt
+    // held without an answer is counted by the Z that is let through over it (an offline one is in
+    // the turnover already); no other `SENDING` is.
+    let minted_over = over_unconfirmed
+        .iter()
+        .find(|r| r.kind == UnconfirmedKind::HeldOnline)
+        .map(|r| r.document_id);
+    let aggregated = match aggregate_z_payload_over(pool, &fiscal_number, shift_id, minted_over)
+        .await
+    {
         Ok(a) => a,
         // The cause is told, as the X report tells it for the same sums: one mapping. What it says
         // (which tax group) is kept in the audit row.

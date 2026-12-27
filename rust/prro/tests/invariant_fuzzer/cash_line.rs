@@ -441,16 +441,49 @@ impl Memory {
             if look != Look::New {
                 continue;
             }
+            // What this Z says it was made over (`Z_OVER_UNCONFIRMED_DOCUMENT`: receipts whose
+            // outcome is not known). Its word is not enough: each must be, by the rows read here,
+            // a receipt of the Z's shift, before it, on its way or issued.
+            let over: Vec<String> = sqlx::query_scalar(
+                "SELECT event_payload_json FROM audit_log \
+                 WHERE event_type = 'Z_OVER_UNCONFIRMED_DOCUMENT' \
+                   AND json_extract(event_payload_json, '$.z_document_id') = ?",
+            )
+            .bind(&z.0)
+            .fetch_all(pool)
+            .await
+            .expect("read what the Z was made over");
+            let named: BTreeSet<String> = over
+                .iter()
+                .map(|row| serde_json::from_str::<serde_json::Value>(row).expect("the row's JSON"))
+                .flat_map(|row| row["documents"].as_array().cloned().unwrap_or_default())
+                .map(|d| d["document_id"].as_str().unwrap_or_default().to_string())
+                .collect();
+            let counted = |d: &Row| {
+                let unconfirmed = ["SENDING", "SENT", "KVT1", "KVT2"].contains(&d.3.as_str());
+                d.4 == z.4
+                    && d.1 < z.1
+                    && (counts(&d.3, d.6) || (unconfirmed && named.contains(&d.0)))
+            };
+            named
+                .iter()
+                .find(|id| !receipts.iter().any(|(d, _)| d.0 == **id && counted(d)))
+                .map_or(Ok(()), |id| {
+                    Err(format!(
+                        "{label}: made over {id}, which is no unconfirmed receipt of its shift \
+                         before it: {over:?}"
+                    ))
+                })?;
             let own = sums(
                 receipts
                     .iter()
-                    .filter(|(d, _)| d.4 == z.4 && d.1 < z.1 && counts(&d.3, d.6))
+                    .filter(|(d, _)| counted(d))
                     .map(|(d, r)| (d.2.as_str(), r)),
             );
             if forms != own {
                 return Err(format!(
                     "{label}: per form {SUM_NAMES:?} — signed {forms:?}, its shift's receipts add \
-                     up to {own:?}"
+                     up to {own:?}; made over {over:?}"
                 ));
             }
             seen.rounded_z += usize::from(own.values().any(|s| s[2..] != [0; 4]));

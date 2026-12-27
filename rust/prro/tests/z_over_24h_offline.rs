@@ -1,9 +1,10 @@
-//! A shift over 24 h closes over a sale the tax service has not confirmed, offline and online
-//! (operator's decision 2026-12-25; bd `PRRO_GATE-tqmr`).
+//! A shift closes over a sale the tax service has not confirmed: offline at any age, online over
+//! 24 h (operator's decisions 2026-12-25 and -27; bd `PRRO_GATE-tqmr`). A sale whose ANSWER was lost
+//! is `z_over_held_receipt.rs`.
 //!
-//! The rule is one function, `z_builder::z_gate`: the register `OFFLINE` or `ONLINE`, the shift over
-//! 24 h, and everything the Z would wait for issued online, numbered by the tax service and only not
-//! confirmed. Pinned here through the real ingress core, write path, automatic Z, drain, online
+//! The rule is one function, `z_builder::z_gate`: the register `OFFLINE`, or `ONLINE` with the shift
+//! over 24 h, and everything the Z would wait for issued online, numbered by the tax service and
+//! only not confirmed. Pinned here through the real ingress core, write path, automatic Z, drain, online
 //! pass and recheck over a stub tax service that keeps what it took (`drain_stop_common`):
 //! - the Z let through — asked for, or automatic — its totals, its one Warning row, the shift after
 //!   it, and what becomes of the sale afterwards (confirmed; escalated);
@@ -189,6 +190,7 @@ async fn named(pool: &SqlitePool, idem: &str, state: &str) -> Value {
         "state": state,
         "lnd": lnd,
         "server_fiscal_no": number.expect("its number"),
+        "kind": "NUMBERED",
     })
 }
 
@@ -588,11 +590,18 @@ async fn online_the_neighbours_of_the_rule_still_wait() {
 
 // ─── the Z that waits ────────────────────────────────────────────────────────
 
-/// 23 h: the shift may still wait.
+/// Offline the shift's age does not matter (operator's decision 2026-12-27): an evening Z over a
+/// numbered sale is issued as one of an old shift is. (Online it does: the first step of
+/// `online_the_neighbours_of_the_rule_still_wait`.)
 #[tokio::test]
-async fn under_24h_the_z_waits() {
-    let g = offline_shift(CashCarryMode::Reset, 23).await;
-    assert_the_z_waits(&g).await;
+async fn offline_an_evening_z_does_not_wait_either() {
+    let g = offline_shift(CashCarryMode::Reset, 9).await;
+    let pool = g.app.db();
+    issue(&g, CASHIER_A, Z, "z", NO_GOODS).await;
+    let over = vec![named(pool, "waits", "SENT").await];
+    assert_the_z_went_over(pool, over, 3 * KOP).await;
+    assert_eq!(projection(pool).await.0, CLPD);
+    assert_clean(pool).await;
 }
 
 /// 25 h, and the register does not trade: it is on its way between OFFLINE and ONLINE, or stopped.

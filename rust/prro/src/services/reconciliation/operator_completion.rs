@@ -49,6 +49,7 @@ use crate::db::models::ids::DocumentId;
 use crate::db::repositories::delivery_reservation::{
     complete_operator_pending, CompletionResult, OperatorResolution, ReservationId,
 };
+use crate::db::repositories::fiscal_documents::stands_sql;
 use crate::db::repositories::shifts::TransitionOutcome;
 use crate::db::repositories::{audit_log, delivery_reservation, node_state, shifts};
 use crate::db::tx::WriteTxConn;
@@ -414,9 +415,16 @@ pub async fn complete_operator_resolution_as(
             .collect();
         format!(",\"kept_tail\":{}", serde_json::Value::Array(kept))
     };
+    let z_carries_field = if matches!(resolution, OperatorResolution::NotAccepted) {
+        z_carries_field(tx, doc_id, doc_type)
+            .await
+            .map_err(|e| OperatorCompletionError::Db(e.to_string()))?
+    } else {
+        String::new()
+    };
     let payload = format!(
         "{{\"resolution\":\"{}\",\"applied\":{},\"seed_advanced\":{},\"mode_target\":\"{:?}\",\
-         \"cancelled_cohort\":[{}],\"rewound_seed\":{}{}{}{}}}",
+         \"cancelled_cohort\":[{}],\"rewound_seed\":{}{}{}{}{}}}",
         resolution_tag(&resolution),
         result.applied,
         result.seed_advanced,
@@ -447,6 +455,7 @@ pub async fn complete_operator_resolution_as(
             )
         },
         kept_tail_fields,
+        z_carries_field,
     );
     audit_log::append_tx(
         tx,
@@ -476,13 +485,8 @@ async fn kept_tail_fields(
     ruled_out_shift: Option<DbShiftId>,
     kept_tail: &[(DocumentId, i64)],
 ) -> sqlx::Result<String> {
-    let (ruled_out_lnd, payload_json): (i64, String) =
-        sqlx::query_as("SELECT lnd, payload_json FROM fiscal_documents WHERE document_id = ?")
-            .bind(DbDocumentId(ruled_out))
-            .fetch_one(&mut **tx)
-            .await?;
     let mut kept = Vec::with_capacity(kept_tail.len());
-    let mut z_carries = Vec::new();
+    let mut z_reports = Vec::new();
     for (id, lnd) in kept_tail {
         let (doc_type, shift_id, z_report_number): (DbDocType, Option<DbShiftId>, Option<i64>) =
             sqlx::query_as(
@@ -499,21 +503,73 @@ async fn kept_tail_fields(
             "doc_type": doc_type.0.as_str(),
         }));
         if doc_type.0 == DocType::ZReport && shift_id.is_some() && shift_id == ruled_out_shift {
-            z_carries.push(serde_json::json!({
-                "z_document_id": doc,
-                "z_report_number": z_report_number,
-                "ruled_out_document_id": hex_lower(ruled_out.as_bytes()),
-                "ruled_out_lnd": ruled_out_lnd,
-                "ruled_out_doc_type": ruled_out_type.as_str(),
-                "ruled_out_total_kop": cash_ledger::z_contribution_kop(ruled_out_type, &payload_json),
-            }));
+            z_reports.push((doc, z_report_number));
         }
     }
     Ok(format!(
         ",\"kept_tail\":{},\"z_carries_ruled_out\":{}",
         serde_json::Value::Array(kept),
-        serde_json::Value::Array(z_carries),
+        z_carries(tx, ruled_out, ruled_out_type, z_reports).await?,
     ))
+}
+
+/// The same `z_carries_ruled_out` of a `NotAccepted` ruling: the Z that was issued over the online
+/// document while its answer was lost, and counted it (`z_builder::z_gate`, operator's decision
+/// 2026-12-27) — it is named by that Z's `Z_OVER_UNCONFIRMED_DOCUMENT` row, and still stands. No
+/// such Z — no field.
+async fn z_carries_field(
+    tx: &mut WriteTxConn<'_>,
+    ruled_out: DocumentId,
+    ruled_out_type: DocType,
+) -> sqlx::Result<String> {
+    let z_reports: Vec<(String, Option<i64>)> = sqlx::query_as(concat!(
+        "SELECT DISTINCT lower(hex(z.document_id)), z.z_report_number \
+         FROM fiscal_documents d \
+         JOIN audit_log a ON a.entity_type = 'shift' AND a.entity_id = lower(hex(d.shift_id)) \
+                         AND a.event_type = 'Z_OVER_UNCONFIRMED_DOCUMENT' \
+         JOIN json_each(a.event_payload_json, '$.documents') n \
+           ON json_extract(n.value, '$.document_id') = lower(hex(d.document_id)) \
+         JOIN fiscal_documents z ON z.fiscal_number = d.fiscal_number AND z.shift_id = d.shift_id \
+           AND lower(hex(z.document_id)) = json_extract(a.event_payload_json, '$.z_document_id') \
+         WHERE d.document_id = ? AND ",
+        stands_sql!("z.")
+    ))
+    .bind(DbDocumentId(ruled_out))
+    .fetch_all(&mut **tx)
+    .await?;
+    if z_reports.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(format!(
+        ",\"z_carries_ruled_out\":{}",
+        z_carries(tx, ruled_out, ruled_out_type, z_reports).await?
+    ))
+}
+
+/// `z_carries_ruled_out`: every one of `z_reports` (its document and number) with what it counted of
+/// the ruled-out document.
+async fn z_carries(
+    tx: &mut WriteTxConn<'_>,
+    ruled_out: DocumentId,
+    ruled_out_type: DocType,
+    z_reports: Vec<(String, Option<i64>)>,
+) -> sqlx::Result<serde_json::Value> {
+    let (ruled_out_lnd, payload_json): (i64, String) =
+        sqlx::query_as("SELECT lnd, payload_json FROM fiscal_documents WHERE document_id = ?")
+            .bind(DbDocumentId(ruled_out))
+            .fetch_one(&mut **tx)
+            .await?;
+    let carried = z_reports.into_iter().map(|(z_document_id, z_report_number)| {
+        serde_json::json!({
+            "z_document_id": z_document_id,
+            "z_report_number": z_report_number,
+            "ruled_out_document_id": hex_lower(ruled_out.as_bytes()),
+            "ruled_out_lnd": ruled_out_lnd,
+            "ruled_out_doc_type": ruled_out_type.as_str(),
+            "ruled_out_total_kop": cash_ledger::z_contribution_kop(ruled_out_type, &payload_json),
+        })
+    });
+    Ok(carried.collect())
 }
 
 /// Give the Z numbers of the `ruled_out` documents back to the register's counter, so that the next

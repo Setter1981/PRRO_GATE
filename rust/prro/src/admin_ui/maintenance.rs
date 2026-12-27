@@ -234,8 +234,9 @@ async fn rechain_refused(
 fn answer_behind_lines(waiting: &[AnswerBehindDocument]) -> String {
     let mut out = String::new();
     for d in waiting.iter().filter(|d| d.is_shown()) {
+        // "While the register is online": an offline register's Z does not wait (`z_builder::z_gate`).
         let z_waits = if d.blocks_z_report() {
-            " Z-звіт каса не прийме, доки документ не підтверджено."
+            " Поки каса онлайн, Z-звіт вона не прийме, доки документ не підтверджено."
         } else {
             ""
         };
