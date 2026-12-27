@@ -998,7 +998,10 @@ async fn an_end_taken_behind_an_unusable_answer_and_ruled_accepted_rests_for_eve
 
         // Everything a person has for it, then a restart and the loops once more.
         let answers = pressed_over_a_dead_end(&g, shape.cashier(), "z-of-the-senior").await;
-        eprintln!("TRACE {shape:?}: {answers:?}");
+        let said: Vec<(&str, i32, &str)> = (answers.iter())
+            .map(|(action, exit, named)| (action.as_str(), *exit, named.as_str()))
+            .collect();
+        assert_eq!(said, NO_WAY_OUT, "\nTRACE {shape:?}: {answers:?}");
         rests().await;
         let g = g.restart().await;
         minutes(&g, 10).await;
@@ -1036,6 +1039,23 @@ async fn minutes(g: &Gateway, n: usize) {
         convergence_tick_for_testing(&g.app, &g.registry, &fns).await;
     }
 }
+
+/// What each of them answers: an exit code (an HTTP status for the Z) and the first code named.
+const NO_WAY_OUT: &[(&str, i32, &str)] = &[
+    (
+        "resume-delivery",
+        64,
+        "DELIVERY_RESUME_DOCUMENT_NOT_DELIVERABLE",
+    ),
+    ("retry-delivery", 64, "DELIVERY_RETRY_NOT_A_DRAIN_HOLD"),
+    ("recheck-document", 64, ""),
+    ("check-held", 0, ""),
+    ("recheck-tip", 64, ""),
+    ("reset-stop-mode", 64, ""),
+    ("go-online", 64, ""),
+    ("go-offline", 64, ""),
+    ("the senior's Z", 503, ""),
+];
 
 /// What a person can press over an END that rests `SENT` with the shifts in manual
 /// reconciliation, and the senior cashier's Z: each one's exit code and the code it named.
@@ -1091,7 +1111,6 @@ async fn pressed_over_a_dead_end(
         let command = request.command();
         let report = run(g, request, command).await;
         let said = report.stderr.join(" ");
-        eprintln!("TRACE   {command}: exit {}: {said}", report.exit_code);
         let named = said
             .split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
             .find(|word| word.contains('_'))
