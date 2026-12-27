@@ -6,7 +6,7 @@
 //! fiscalization") while the session counted against the offline time limits. Now both
 //! entrances — the command line (here through the running service's control channel) and the
 //! admin page — refuse it before anything is written, by the count the automatic entry asks
-//! (`auto_entry::unused_offline_codes`), and say to request codes first. With a code the
+//! (`offline_sessions::usable_codes`), and say to request codes first. With a code the
 //! register goes offline as before. The library door `admin::go_offline` is unchanged.
 
 mod admin_ui_common;

@@ -786,9 +786,9 @@ async fn b5_an_answer_that_does_not_heal_leaves_the_register_stopped() {
     held_second_sale(&g, 10, sale_lost_on_its_way).await;
     interrupted_over_the_hold(&g, "offline-sell-2").await;
 
-    // An unknown tip: the latest check is the BEGIN — neither the held sale nor its predecessor.
+    // An unknown tip: the latest check is nothing of this register's.
     link_is_back(&g).await;
-    g.tax.show_as_latest(&begin(pool).await.1);
+    g.tax.show_a_foreign_check();
     let sends = g.tax.sends();
     held_pass(&g).await;
     assert_eq!(g.tax.sends(), sends, "nothing sent");
@@ -1326,7 +1326,9 @@ async fn r1a_no_interrupt_over_a_hold_the_tax_service_answered_for_a_person() {
         interrupted_over_the_hold(&g, "offline-sell-2").await;
         link_is_back(&g).await;
         match case {
-            "foreign" => g.tax.show_as_latest(&begin(pool).await.1),
+            "foreign" => {
+                g.tax.show_a_foreign_check();
+            }
             "unreadable" => g.tax.last_chk_without_receipt(true),
             _ => g.tax.reject_send_in(0),
         }
@@ -1384,7 +1386,7 @@ async fn r1b_attempts_spent_is_not_a_persons_verdict() {
 /// R1c. The verdict for a person reached AFTER a resend: the tax service took the sale and its
 /// answer was lost; the link back, `lastChk` still lags (the predecessor), the resend of the same
 /// bytes is refused as a copy, and the `lastChk` asked right after shows a document that is
-/// neither the sale nor its predecessor. The refusal of a copy is not a definite refusal, so the
+/// nothing of this register's. The refusal of a copy is not a definite refusal, so the
 /// mark is the only record that a person must settle this hold: one Warning
 /// `HELD_NEEDS_A_PERSON` naming it. The link drops again: the register stays stopped and sells
 /// nothing (without the mark it would go back to selling offline over a chain nobody knows).
@@ -1399,7 +1401,7 @@ async fn r1c_a_copy_refused_then_a_foreign_latest_check_is_a_persons_verdict() {
     link_is_back(&g).await;
     g.tax.refuse_copies();
     g.tax.lag_once(); // the pass's first `lastChk`: the first sale, the held one's predecessor
-    g.tax.show_as_latest(&begin(pool).await.1); // the one after the resend: the BEGIN
+    g.tax.show_a_foreign_check(); // the one after the resend
     let (sends, asked) = (g.tax.sends(), g.tax.last_chks());
     held_pass(&g).await;
     assert_eq!(
@@ -1519,6 +1521,52 @@ async fn u1b_an_answer_that_says_nothing_interrupts_a_stopped_drain() {
     }
 }
 
+/// The answer is behind: the session's BEGIN while the sale after it was taken, or "no document"
+/// of a register with a history, in either of its shapes.
+fn answer_behind(g: &Gateway, how: &str, begin: &str) {
+    match how {
+        "older" => g.tax.show_as_latest(begin),
+        empty => g.tax.show_no_document(empty == "not-found"),
+    }
+}
+
+/// U1d. An answer that is behind is no answer to the interrupted drain (G4, G7): a register selling
+/// offline over its hold goes on selling — no classic stop, nothing sent, no mark; the next true
+/// answer settles the hold and the drain finishes.
+#[tokio::test]
+async fn u1d_an_answer_behind_does_not_stop_a_register_selling_offline() {
+    for case in ["older", "not-found", "empty"] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        held_second_sale(&g, 10, sale_lost_on_its_way).await;
+        interrupted_over_the_hold(&g, "offline-sell-2").await;
+        issue(&g, CASHIER_A, "SELL", "offline-sell-4", CASH_SALE).await;
+
+        link_is_back(&g).await;
+        answer_behind(&g, case, &begin(pool).await.1);
+        let (sends, asked) = (g.tax.sends(), g.tax.last_chks());
+        held_pass(&g).await;
+        assert_eq!(
+            (g.tax.sends(), g.tax.last_chks()),
+            (sends, asked + 1),
+            "{case}: asked once, nothing sent"
+        );
+        assert!(audit_rows(pool, ENDED).await.is_empty(), "{case}: no stop");
+        assert_eq!(audit_rows(pool, INTERRUPTED).await.len(), 1, "{case}");
+        sells_offline_over_the_hold(&g, "offline-sell-5", case).await;
+
+        g.tax.last_chk_holds_none_no_more();
+        g.tax
+            .show_as_latest(&offline_number(pool, "offline-sell-1").await);
+        held_pass(&g).await;
+        assert_eq!(node_mode(pool).await, "GOING_ONLINE", "{case}: healed");
+        the_drain_finishes(&g).await;
+        for idem in ["offline-sell-2", "offline-sell-4", "offline-sell-5"] {
+            assert_eq!(doc_state(pool, idem).await, "ACK", "{case}: {idem}");
+        }
+    }
+}
+
 /// U1c. An answer that speaks about the register or the request (its key, the request's type, the
 /// register not registered) IS an answer: the classic stop comes back, as before; no mark.
 #[tokio::test]
@@ -1602,7 +1650,7 @@ async fn u2b_a_copy_refused_then_an_unopenable_check_is_not_a_persons_verdict() 
     );
     clean(pool).await;
 
-    g.tax.show_as_latest(&begin(pool).await.1);
+    g.tax.show_a_foreign_check();
     held_pass(&g).await;
     assert_eq!(audit_rows(pool, NEEDS_A_PERSON).await.len(), 1, "marked");
     assert_eq!(node_mode(pool).await, "STOP_MODE");
@@ -1620,7 +1668,9 @@ async fn u5_a_persons_hold_stays_a_persons_whatever_says_nothing() {
         interrupted_over_the_hold(&g, "offline-sell-2").await;
         link_is_back(&g).await;
         match case {
-            "foreign" => g.tax.show_as_latest(&begin(pool).await.1),
+            "foreign" => {
+                g.tax.show_a_foreign_check();
+            }
             _ => g.tax.reject_send_in(0),
         }
         held_pass(&g).await;
@@ -1650,7 +1700,7 @@ async fn u5_a_readable_foreign_check_stops_and_marks_at_once() {
     held_second_sale(&g, 10, sale_lost_on_its_way).await;
     interrupted_over_the_hold(&g, "offline-sell-2").await;
     link_is_back(&g).await;
-    g.tax.show_as_latest(&begin(pool).await.1);
+    g.tax.show_a_foreign_check();
     let sends = g.tax.sends();
     held_pass(&g).await;
     assert_eq!(g.tax.sends(), sends, "nothing sent");
@@ -1876,6 +1926,7 @@ async fn an_interrupted_drain_does_not_shorten_the_term_of_an_ordered_offline() 
         Some(offline_hold::BY_CLI),
         &SystemClock,
         3600,
+        None,
     )
     .await
     .expect("GO_OFFLINE for an hour");
@@ -1884,19 +1935,22 @@ async fn an_interrupted_drain_does_not_shorten_the_term_of_an_ordered_offline() 
         .await
         .expect("seed codes");
     issue(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
-    link_back(&g).await;
+    // Under the term the probe moves nothing: the drain begins as after a hold's completion.
+    sqlx::query("UPDATE node_state SET mode = 'GOING_ONLINE' WHERE fiscal_number = ?")
+        .bind(FN)
+        .execute(pool)
+        .await
+        .unwrap();
     g.tax.last_chk_down(true);
     supervisor_drain(&g).await;
     assert_eq!(node_mode(pool).await, "OFFLINE", "fixture: interrupted");
     assert_eq!(session_states(pool).await, vec!["OPEN"], "fixture");
     assert_eq!(audit_rows(pool, INTERRUPTED).await.len(), 1, "fixture");
-    assert!(
-        offline_hold::shown(pool, FN, chrono::Utc::now())
-            .await
-            .unwrap()
-            .is_some(),
-        "fixture: the term still runs"
-    );
+    let toggles = g.app.config().offline.enforcement_toggles();
+    let hold = offline_hold::shown(pool, g.app.offline_holds(), &SystemClock, toggles, FN)
+        .await
+        .unwrap();
+    assert!(hold.is_some(), "fixture: the term still runs");
     clean(pool).await;
 
     // The tax service answers again and the drain is due: only the term keeps the register.
@@ -1914,7 +1968,7 @@ async fn an_interrupted_drain_does_not_shorten_the_term_of_an_ordered_offline() 
     assert_eq!(audit_since(pool, mark).await, vec![], "nothing written");
     assert_eq!(node_mode(pool).await, "OFFLINE");
     let outcome = offline_hold::probe_unless_held(
-        pool,
+        &g.app,
         &offline_hold::Deadlines::default(),
         &SystemClock,
         std::time::Instant::now(),

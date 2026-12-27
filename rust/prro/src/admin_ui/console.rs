@@ -1976,6 +1976,10 @@ fn refusal_text(op: ConsoleOp, code: &str) -> String {
         "ARTICLE_CODE_INVALID" => {
             "код товару порожній, довший за 64 знаки або має недозволені символи"
         }
+        "DOCUMENT_TEXT_INVALID" => {
+            "у назві товару, штрихкоді, коді УКТ ЗЕД, реквізиті термінала чи назві форми оплати \
+             є символ, якого не може бути в чеку"
+        }
         "TAX_GROUP_NOT_ALLOWED" => "ця податкова група на касі заборонена",
         "EXCISE_SALE_NOT_ALLOWED" => "на касі не дозволено продаж підакцизних товарів",
         "EXCISE_UKTZED_REQUIRED" => "для підакцизної групи потрібен код УКТ ЗЕД",
@@ -2524,6 +2528,7 @@ mod tests {
             "CASH_ROUNDING_NOT_TEN_KOPECKS",
             "CASH_ROUNDING_NOT_SUPPORTED",
             "ARTICLE_CODE_INVALID",
+            "DOCUMENT_TEXT_INVALID",
             "TAX_GROUP_NOT_ALLOWED",
             "EXCISE_SALE_NOT_ALLOWED",
             "EXCISE_UKTZED_REQUIRED",

@@ -715,7 +715,11 @@ async fn tip_guard_stale_restore_blocks_node_e2e() {
     // zero wire), then the tip-guard with a stub whose lastChk reports SFN-2
     // (DPS is ahead of our restored tip SFN-1).
     let stub = DpsStub::new();
-    stub.push_last(Ok(ack("SFN-2", vec![0xDE; 64])));
+    // Its content, as the tax service gives it back: nothing the restored ledger knows.
+    stub.push_last(Ok(ack(
+        "SFN-2",
+        common::attached_check::attached_check(b"<RQ V=\"1\">RECEIPT 2</RQ>"),
+    )));
     let sign_ctx = det_signing_ctx();
     let fn_sign = CheckSignBlob(vec![0xAB, 0xCD]);
     let view = RuntimeView {
@@ -1391,10 +1395,8 @@ async fn boot_branch_a_fresh_fn_empty_ledger_bootstraps_unchanged() {
 }
 
 // ─── Batch B (AUD-L4-1) — tip-guard NotFound on a non-ACK in-flight SENT tip ──
-//     must DEFER (not BLOCK the FN) to the drain, which — post CS-3 S7-1 R5
-//     (F2-kvt2) — escalates the issuance-ambiguous SENT doc to RMR + STOP
-//     (double-issue-safe, operator-recoverable) rather than the old auto
-//     safe-redrive Sent→ER.
+//     must DEFER (not BLOCK the FN) to the drain, which leaves the document
+//     waiting for an answer that is not behind (rule G4) and sends nothing.
 
 /// Seed an in-flight offline-origin doc (sfn set) at `state` — the AUD-L4-1
 /// scenario: the FN's newest SUBMITTED tip is a non-ACK in-flight doc.
@@ -1474,7 +1476,7 @@ async fn tip_guard_inflight_sent_notfound_defers_to_drain() {
     assert!(
         matches!(
             outcome,
-            boot_phase::TipGuardOutcome::DeferredInFlightSent { .. }
+            boot_phase::TipGuardOutcome::DeferredEmptyAnswer { .. }
         ),
         "NotFound on an in-flight SENT tip MUST defer, got {outcome:?}"
     );
@@ -1494,23 +1496,18 @@ async fn tip_guard_inflight_sent_notfound_defers_to_drain() {
     .unwrap();
     assert_eq!(stale, 0, "no stale-ledger BLOCK for an in-flight SENT tip");
     let deferred: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM audit_log WHERE event_type = 'TIP_GUARD_DEFERRED_INFLIGHT'",
+        "SELECT COUNT(*) FROM audit_log WHERE event_type = 'TIP_GUARD_DEFERRED_EMPTY_ANSWER'",
     )
     .fetch_one(&env.pool)
     .await
     .unwrap();
-    assert_eq!(deferred, 1, "one TIP_GUARD_DEFERRED_INFLIGHT audit");
+    assert_eq!(deferred, 1, "one TIP_GUARD_DEFERRED_EMPTY_ANSWER audit");
 
-    // ── Phase 2: the drain now OWNS the deferred SENT doc.  lastChk(SFN-2) →
-    //    NotFound → CS-3 S7-1 R5 (F2-kvt2): a Sent doc DPS reports NotFound is
-    //    issuance-AMBIGUOUS, so the drain does NOT blindly re-drive it (that
-    //    second wire is the double-issue hazard R6 retired).  It escalates
-    //    atomically to RMR + node STOP + a Critical operator-handoff audit — an
-    //    operator-recoverable halt (resolve-operator-pending), NOT the old auto
-    //    Sent→ER safe-redrive.  The defer still avoids the AUD-L4-1 *permanent
-    //    silent* wedge: the drain is NOT gated out and the SENT doc reaches a
-    //    surfaced, recoverable terminal (spec §B pin — recovery is now
-    //    operator-gated + double-issue-safe, per the deliberate P2>liveness pin). ──
+    // ── Phase 2: the drain now OWNS the deferred SENT doc, and is told the same.
+    //    The tax service numbered this document itself, so "no document of this
+    //    register" is an answer that is behind: nothing is sent again, nothing is
+    //    escalated, the document waits and the next drain asks again.  (Changed
+    //    2026-12-26, rule G4: until then it went to manual reconciliation + STOP.)
     let stub_drain = DpsStub::new();
     stub_drain.push_last(Err(DpsError::NotFound));
     let view_drain = RuntimeView {
@@ -1531,120 +1528,84 @@ async fn tip_guard_inflight_sent_notfound_defers_to_drain() {
     .await
     .unwrap();
     assert_eq!(skipped, 0, "drain must NOT be gated out after the defer");
-    // ... and escalated the deferred SENT doc to RequiresManualReconciliation +
-    // node STOP (issuance-ambiguous → no blind re-drive; CS-3 S7-1 R5 F2-kvt2).
-    // The SENT doc is no longer silently stranded — it rests at a surfaced,
-    // operator-recoverable terminal instead of the old double-issue-unsafe
-    // Sent→ER auto-redrive.
+    // ... and it is not silently stranded: it waits, with the row the
+    // 15-minute sign reads.
+    assert_eq!(read_doc_state(&env.pool, 2).await, "SENT");
+    assert_eq!(node_mode(&env.pool).await, "GOING_ONLINE");
     assert_eq!(
-        read_doc_state(&env.pool, 2).await,
-        "REQUIRES_MANUAL_RECONCILIATION",
-        "the deferred SENT doc escalates to RMR (issuance-ambiguous, no blind re-drive)"
+        count_audit_like(&env.pool, "SENT_NOT_FOUND_ESCALATED_MANUAL").await,
+        0
     );
     assert_eq!(
-        node_mode(&env.pool).await,
-        "STOP_MODE",
-        "the escalation halts the node to STOP_MODE atomically (fork-guard)"
-    );
-    let escalated: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM audit_log WHERE event_type = 'SENT_NOT_FOUND_ESCALATED_MANUAL'",
-    )
-    .fetch_one(&env.pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        escalated, 1,
-        "one Critical SENT_NOT_FOUND_ESCALATED_MANUAL operator-handoff audit"
+        count_audit_like(&env.pool, "SENT_PROBE_LAST_CHK_BEHIND").await,
+        1,
+        "the document waits for an answer that is not behind"
     );
 }
 
+/// Runs the guard over an EMPTY latest check (`answer`) and asserts that it settles nothing: no
+/// block, no stale-ledger row, one deferral row.
+async fn assert_empty_answer_defers(env: &GuardEnv, answer: Result<CheckAck, DpsError>) {
+    let mode_before = node_mode(&env.pool).await;
+    let what = format!("{answer:?}");
+    let stub = DpsStub::new();
+    stub.push_last(answer);
+    let sign_ctx = det_signing_ctx();
+    let fn_sign = CheckSignBlob(vec![0xAB, 0xCD]);
+    let view = RuntimeView {
+        dps: &stub,
+        signing_ctx: &sign_ctx,
+        fn_sign: &fn_sign,
+    };
+
+    let outcome = boot_phase::run_boot_tip_guard(&recon_guard(), &env.pool, FN, &view, true)
+        .await
+        .expect("tip-guard runs");
+
+    assert!(
+        matches!(
+            outcome,
+            boot_phase::TipGuardOutcome::DeferredEmptyAnswer { .. }
+        ),
+        "{what}: got {outcome:?}"
+    );
+    assert_eq!(node_mode(&env.pool).await, mode_before, "{what}");
+    assert_eq!(
+        count_audit_like(&env.pool, "TIP_GUARD_STALE_LEDGER").await,
+        0,
+        "{what}"
+    );
+    assert_eq!(
+        count_audit_like(&env.pool, "TIP_GUARD_DEFERRED_EMPTY_ANSWER").await,
+        1,
+        "{what}"
+    );
+}
+
+/// (The name is from when it blocked.) "No document of this register" against an ACK tail, in both
+/// shapes: the tax service itself confirmed that document, so its answer is behind — the guard asks
+/// again at the next start and the register trades. Until 2026-12-26 the guard blocked here.
 #[tokio::test]
 async fn tip_guard_ack_tail_notfound_still_blocks() {
-    // Preserve the real stale-ledger guard: an ACK tail (no in-flight SENT) +
-    // NotFound is a genuine divergence (DPS lost a doc we confirmed) → BLOCK.
-    let env = setup_online_fn("live.db").await;
-    issue_receipt_to_ack_sfn(&env.pool, &env.pool_secure, 1, "SFN-1").await;
-
-    let stub = DpsStub::new();
-    stub.push_last(Err(DpsError::NotFound));
-    let sign_ctx = det_signing_ctx();
-    let fn_sign = CheckSignBlob(vec![0xAB, 0xCD]);
-    let view = RuntimeView {
-        dps: &stub,
-        signing_ctx: &sign_ctx,
-        fn_sign: &fn_sign,
-    };
-
-    let outcome = boot_phase::run_boot_tip_guard(&recon_guard(), &env.pool, FN, &view, true)
-        .await
-        .expect("tip-guard runs");
-
-    assert!(
-        matches!(outcome, boot_phase::TipGuardOutcome::Blocked { .. }),
-        "NotFound on an ACK tail (no in-flight SENT) MUST still BLOCK, got {outcome:?}"
-    );
-    assert_eq!(node_mode(&env.pool).await, "BLOCKED");
-    let crit: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM audit_log \
-         WHERE event_type = 'TIP_GUARD_STALE_LEDGER' AND severity = 'CRITICAL'",
-    )
-    .fetch_one(&env.pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        crit, 1,
-        "genuine ACK-tail NotFound still raises the stale-ledger block"
-    );
+    for answer in [Err(DpsError::NotFound), Ok(ack("", vec![]))] {
+        let env = setup_online_fn("live.db").await;
+        issue_receipt_to_ack_sfn(&env.pool, &env.pool_secure, 1, "SFN-1").await;
+        assert_empty_answer_defers(&env, answer).await;
+    }
 }
 
+/// (The name is from when it blocked.) The same over a KVT1 tip in the middle of a drain: the guard
+/// does not tell a SENT tip from a confirmed one any more, and `GOING_ONLINE` stays, so the drain
+/// runs.
 #[tokio::test]
 async fn tip_guard_kvt1_tail_notfound_still_blocks() {
-    // The defer is SENT-only.  A KVT1 in-flight tip was ALREADY confirmed once by
-    // DPS, so a later lastChk NotFound is a genuine divergence — the drain's
-    // Kvt1Reentry path treats it as fatal StructuralDrift (NOT the safe-redrive),
-    // so the tip-guard must BLOCK, not defer.  Locks the no-over-defer boundary.
-    let env = setup_online_fn("live.db").await;
-    issue_receipt_to_ack_sfn(&env.pool, &env.pool_secure, 1, "SFN-1").await;
-    set_node_going_online(&env.pool).await;
-    let session = vec![0x5eu8; 16];
-    seed_open_offline_session(&env.pool, &session).await;
-    seed_inflight_offline_tip(&env.pool, 2, "SFN-2", &session, "KVT1").await;
-
-    let stub = DpsStub::new();
-    stub.push_last(Err(DpsError::NotFound));
-    let sign_ctx = det_signing_ctx();
-    let fn_sign = CheckSignBlob(vec![0xAB, 0xCD]);
-    let view = RuntimeView {
-        dps: &stub,
-        signing_ctx: &sign_ctx,
-        fn_sign: &fn_sign,
-    };
-
-    let outcome = boot_phase::run_boot_tip_guard(&recon_guard(), &env.pool, FN, &view, true)
-        .await
-        .expect("tip-guard runs");
-
-    assert!(
-        matches!(outcome, boot_phase::TipGuardOutcome::Blocked { .. }),
-        "NotFound on a KVT1 (confirmed-once) tip MUST still BLOCK, got {outcome:?}"
-    );
-    assert_eq!(node_mode(&env.pool).await, "BLOCKED");
-    let crit: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM audit_log \
-         WHERE event_type = 'TIP_GUARD_STALE_LEDGER' AND severity = 'CRITICAL'",
-    )
-    .fetch_one(&env.pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        crit, 1,
-        "a KVT1-tail NotFound still raises the stale-ledger block"
-    );
-    let deferred: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM audit_log WHERE event_type = 'TIP_GUARD_DEFERRED_INFLIGHT'",
-    )
-    .fetch_one(&env.pool)
-    .await
-    .unwrap();
-    assert_eq!(deferred, 0, "KVT1 is NOT deferred (defer is SENT-only)");
+    for answer in [Err(DpsError::NotFound), Ok(ack("", vec![]))] {
+        let env = setup_online_fn("live.db").await;
+        issue_receipt_to_ack_sfn(&env.pool, &env.pool_secure, 1, "SFN-1").await;
+        set_node_going_online(&env.pool).await;
+        let session = vec![0x5eu8; 16];
+        seed_open_offline_session(&env.pool, &session).await;
+        seed_inflight_offline_tip(&env.pool, 2, "SFN-2", &session, "KVT1").await;
+        assert_empty_answer_defers(&env, answer).await;
+    }
 }

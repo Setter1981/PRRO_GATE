@@ -7,9 +7,8 @@
 //!   (`resume_sending_to_error_retryable`, `advance_sent_to_kvt1_from_probe`,
 //!   `passive_hold_kvt1`).  W9.2 lands the helpers; W9.3 lands
 //!   `run_boot_reconciliation` decision tree.
-//! - [`last_chk_probe`] — SENT recovery probe (`DpsChannel::last_chk` +
-//!   3-way classification).  W9.2 lands outcome classification; W9.3
-//!   wires into branch (c)'s Sent dispatch.
+//! - [`tax_answer`] — the one question to the tax service (`lastChk`) and the
+//!   one reading of its answer; [`last_chk_probe`] is the older type of it.
 //!
 //! Active KVT2 polling (Kvt1 → Kvt2 advance) is **deferred to M3b**
 //! per freeze HIGH 6 (option A); W9 uses `boot_phase::passive_hold_kvt1`
@@ -58,8 +57,12 @@ pub mod online_convergence;
 pub mod operator_completion;
 pub mod reservation_boot_pass;
 pub mod runtime;
-pub mod sent_not_found;
 pub mod shift_release;
+/// ONE reading of the tax service's answer: the wire answer, what is asked about, what the ledger
+/// knows of the check that came back → what the answer says.
+pub mod tax_answer;
+/// The audit rows about an answer that every place writes the same way, one writer for each.
+pub mod tax_answer_rows;
 pub mod tip_block;
 
 pub use guard::ReconcileGuard;

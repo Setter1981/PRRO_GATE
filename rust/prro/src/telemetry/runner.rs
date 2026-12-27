@@ -136,7 +136,8 @@ pub struct Runner {
     monotonic: Arc<dyn Fn() -> Instant + Send + Sync>,
     /// The gateway's own updates: a report says their channel, an answer may name another.
     updates: Option<Arc<crate::update::controller::UpdateController>>,
-    /// The operator actions: an answer may send a register offline, or end that.
+    /// The operator actions: an answer may send a register offline, or end that; the report says
+    /// what holds stand.
     actions: Option<Arc<crate::operator_actions::ActionRunner>>,
 }
 
@@ -344,6 +345,7 @@ impl Runner {
                 },
                 Some(pace),
                 updates,
+                self.actions.as_deref(),
             )
             .await?;
             let dropped = queue::push(

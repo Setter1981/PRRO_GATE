@@ -93,7 +93,9 @@ fn named() -> Vec<(&'static str, BTreeSet<String>)> {
         (
             "replay.rs",
             codes_in(&own(&replay), |l| {
-                l.trim_start().starts_with('"') || l.contains("error_code: \"")
+                l.trim_start().starts_with('"')
+                    || l.contains("error_code: \"")
+                    || l.contains("=> \"")
             }),
         ),
     ]
@@ -138,6 +140,7 @@ fn every_code_a_command_is_answered_has_a_status_of_its_own() {
         "NO_OPEN_SHIFT",
         "INBOX_REJECTED",
         "INBOX_LEDGER_DRIFT",
+        "FISCAL_REJECTED",
         "MISSING_DRIVER_ID",
         "EMPTY_GOODS",
         "SCHEMA_VERSION_MISMATCH",

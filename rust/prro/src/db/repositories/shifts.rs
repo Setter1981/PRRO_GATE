@@ -136,9 +136,9 @@ pub fn allowed_transition(from: ShiftState, to: ShiftState) -> bool {
 ///   `services::reconciliation::shift_release`, which runs it only after every
 ///   precondition of the release (the ruling happened, nothing of the shift in flight or
 ///   undelivered, the seed is the chain tip, the tax service's latest check is our tip),
-///   and `boot_phase::recover_refused_close` (the shift's newest document a definitely
-///   refused online Z / close, the inline escalation's evidence, nothing in flight, no
-///   live offline session — operator decision 2026-12-13).
+///   and `services::shift::transition::undo_refused_shift_document` (the shift's newest
+///   document a definitely refused online Z / close, and its latest escalation the write
+///   path's over that refusal — operator decision 2026-12-13).
 ///
 /// Returns `Applied` (one row moved), `Conflict { observed }` (the row is in another
 /// state) or `NotFound`; never `Forbidden`.

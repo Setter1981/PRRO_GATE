@@ -27,8 +27,10 @@ use super::dto::{
 };
 use super::error::DpsError;
 use super::gen::chk_income_service_client::ChkIncomeServiceClient;
-use super::raw_reply::{RawSendObservation, RawSendReply, TransportAbsence, WireDiagnostics};
-use prro_domain::delivery::{BoundedText, GrpcStatusDigest};
+use super::raw_reply::{
+    RawSendObservation, RawSendReply, RawSendReplyKind, TransportAbsence, WireDiagnostics,
+};
+use prro_domain::delivery::{BoundedText, GrpcStatusDigest, NoResponseCause};
 
 /// Whether this channel proved TLS peer-authentication at connect time (R1).
 ///
@@ -266,6 +268,19 @@ fn observe_tonic_status(s: &Status, peer_auth: PeerAuth) -> (RawSendReply, WireD
     (evidence, diag)
 }
 
+/// The error of a code request's failed call. Its caller gets no evidence beside the error, so what
+/// the document's observer ([`observe_tonic_status`]) says of the same status — the request never
+/// left — is carried by the error itself.
+fn map_code_request_status(s: Status, peer_auth: PeerAuth) -> DpsError {
+    let (evidence, _) = observe_tonic_status(&s, peer_auth);
+    match evidence.kind() {
+        RawSendReplyKind::NoResponse {
+            cause: NoResponseCause::LocalHandshakeFailure,
+        } => DpsError::NeverLeft(format!("gRPC {:?}: {}", s.code(), s.message())),
+        _ => map_tonic_status(s, peer_auth),
+    }
+}
+
 /// Did the call fail while the connection to the server was being OPENED, so that the request was
 /// never handed to any connection (not one byte of it written)?
 ///
@@ -297,11 +312,24 @@ fn failed_before_request_written(s: &Status) -> bool {
 /// `NoResponse{LocalHandshakeFailure}` evidence, not a fabricated one.
 #[cfg(any(test, feature = "test-support"))]
 pub fn scripted_connect_failure_observation() -> (Result<CheckAck, DpsError>, RawSendObservation) {
-    let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "connection refused");
-    let status = Status::from_error(Box::new(tonic::ConnectError(Box::new(refused))));
+    let status = scripted_connect_failure();
     let (raw, diag) = observe_tonic_status(&status, PeerAuth::TlsProven);
     let legacy = Err(map_tonic_status(status, PeerAuth::TlsProven));
     (legacy, RawSendObservation::new(raw, diag))
+}
+
+/// Test-support: the error the production `ask_offline_codes` returns for the same refused
+/// connection ([`map_code_request_status`]).
+#[cfg(any(test, feature = "test-support"))]
+pub fn scripted_connect_failure_of_a_code_request() -> DpsError {
+    map_code_request_status(scripted_connect_failure(), PeerAuth::TlsProven)
+}
+
+/// The status tonic builds for a connection refused.
+#[cfg(any(test, feature = "test-support"))]
+fn scripted_connect_failure() -> Status {
+    let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "connection refused");
+    Status::from_error(Box::new(tonic::ConnectError(Box::new(refused))))
 }
 
 /// Can a connection to `endpoint` be opened exactly as the gRPC channel opens one — the TCP
@@ -414,7 +442,7 @@ impl DpsChannel for GrpcDpsChannel {
             .client()
             .send_chk_v2(req)
             .await
-            .map_err(|s| map_tonic_status(s, self.peer_auth))?;
+            .map_err(|s| map_code_request_status(s, self.peer_auth))?;
         let ack = try_decode_check_response(resp.into_inner())?;
         decode_offline_codes(&ack.data_sign)
     }
@@ -665,6 +693,63 @@ mod tests {
             cause(&Status::unavailable("u")),
             NoResponseCause::CallFailedWithoutTrustedDpsEnvelope
         );
+    }
+
+    /// One answer, two sends: what a document's send is classified as (its evidence through the
+    /// delivery table) is what a code request's error is classified as, on every status code the
+    /// protocol names and those it does not, and on every failure of the call.
+    #[test]
+    fn a_code_request_is_classified_as_a_documents_send() {
+        use crate::db::models::enums::DocType;
+        use crate::services::write_path::shadow_map::map_send_reply;
+        use crate::transports::dps::error::CodeRequestFailure;
+        use prro_domain::delivery::{SendOutcomeKind, SendResponseKind};
+
+        // 'N' never left, 'R' refused, '?' may have been taken.
+        let of_document = |raw: &RawSendReply| match map_send_reply(raw, DocType::Sell).kind() {
+            SendResponseKind::NoResponse(NoResponseCause::LocalHandshakeFailure) => 'N',
+            SendResponseKind::Parsed(outcome)
+                if matches!(outcome.kind(), SendOutcomeKind::Rejected { .. }) =>
+            {
+                'R'
+            }
+            _ => '?',
+        };
+        let of_request = |e: &DpsError| match e.code_request_failure() {
+            CodeRequestFailure::NeverLeft => 'N',
+            CodeRequestFailure::Refused { .. } => 'R',
+            CodeRequestFailure::MayHaveBeenTaken => '?',
+        };
+
+        let mut told = String::new();
+        for status in (-18..=0).rev() {
+            let reply = super::super::gen::CheckResponse {
+                id: String::new(),
+                status,
+                id_sign: Vec::new(),
+                data_sign: Vec::new(),
+                error_message: "why".into(),
+            };
+            let (result, raw, _) = observe_check_reply(reply);
+            let request = of_request(&result.expect_err("not OK"));
+            assert_eq!(request, of_document(&raw), "status {status}");
+            told.push(request);
+        }
+        assert_eq!(told, "?RR??RRRRRRRRRRRR??", "statuses 0, -1, … -18");
+
+        for (status, peer, expected) in [
+            (scripted_connect_failure(), PeerAuth::TlsProven, 'N'),
+            (scripted_connect_failure(), PeerAuth::Unproven, 'N'),
+            (Status::unavailable("u"), PeerAuth::TlsProven, '?'),
+            (Status::deadline_exceeded("t"), PeerAuth::TlsProven, '?'),
+            (Status::unauthenticated("a"), PeerAuth::TlsProven, '?'),
+            (Status::unauthenticated("a"), PeerAuth::Unproven, '?'),
+        ] {
+            let document = of_document(&observe_tonic_status(&status, peer).0);
+            let told = format!("{status:?}");
+            let request = of_request(&map_code_request_status(status, peer));
+            assert_eq!((request, document), (expected, expected), "{told}");
+        }
     }
 
     /// An error wrapping another (as tonic's transport error wraps the connector's).

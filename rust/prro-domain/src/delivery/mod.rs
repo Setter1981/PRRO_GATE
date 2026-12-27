@@ -592,24 +592,7 @@ impl SendOutcome {
         let is_close_shift = matches!(doc_type, DocType::ShiftClose | DocType::ZReport);
         // First resolve the verdict WITHOUT touching `digest` (Copy i32 only), so `digest` is
         // moved exactly once into whichever arm actually builds the outcome.
-        let verdict = match code.get() {
-            -1 => Some(DpsReject::Verify),
-            -5 => Some(DpsReject::Type),
-            -6 => Some(DpsReject::NotPrevZReport),
-            -7 => Some(DpsReject::Xml),
-            -8 => Some(DpsReject::XmlDate),
-            -9 => Some(DpsReject::XmlChk),
-            -10 => Some(DpsReject::XmlZReport),
-            -11 => Some(DpsReject::Offline168),
-            -12 => Some(DpsReject::BadHashPrev),
-            -13 => Some(DpsReject::NotRegisteredRro),
-            -14 => Some(DpsReject::NotRegisteredSigner),
-            -16 => Some(DpsReject::OfflineId),
-            // §12 R1 — the -2/-15 split is doc-type dependent; NON-close ⇒ `Close`.
-            -2 | -15 if !is_close_shift => Some(DpsReject::Close),
-            _ => None,
-        };
-        let inner = match verdict {
+        let inner = match DpsReject::of_code(code.get(), is_close_shift) {
             Some(verdict) => SendOutcomeInner::Rejected { verdict, digest },
             // Indeterminate residue: -2/-15 on a close/Z doc, -3, and -4/unknown.
             None => {
@@ -692,6 +675,32 @@ pub enum DpsReject {
     /// -2 ERROR_CHECK / -15 ERROR_NOT_OPEN_SHIFT for NON-close doc types (§12 R1).
     /// For close/Z-report doc types these become `SendIndeterminate::CloseAmbiguous`.
     Close,
+}
+
+impl DpsReject {
+    /// The definite refusal a status code names; `None` — the code does not say that what was sent
+    /// was refused (`-3`, `-4`, an unnamed code; `-2` / `-15` when it `closes_shift`). THE one table
+    /// of the refusals: a document's outcome ([`SendOutcome::from_server_code`]) and the request for
+    /// offline codes, which is not a document, both ask it.
+    pub fn of_code(code: i32, closes_shift: bool) -> Option<DpsReject> {
+        match code {
+            -1 => Some(DpsReject::Verify),
+            -5 => Some(DpsReject::Type),
+            -6 => Some(DpsReject::NotPrevZReport),
+            -7 => Some(DpsReject::Xml),
+            -8 => Some(DpsReject::XmlDate),
+            -9 => Some(DpsReject::XmlChk),
+            -10 => Some(DpsReject::XmlZReport),
+            -11 => Some(DpsReject::Offline168),
+            -12 => Some(DpsReject::BadHashPrev),
+            -13 => Some(DpsReject::NotRegisteredRro),
+            -14 => Some(DpsReject::NotRegisteredSigner),
+            -16 => Some(DpsReject::OfflineId),
+            // §12 R1 — the -2/-15 split is doc-type dependent; NON-close ⇒ `Close`.
+            -2 | -15 if !closes_shift => Some(DpsReject::Close),
+            _ => None,
+        }
+    }
 }
 
 /// Parsed but indeterminate outcomes — **opaque + sealed (Bridge-0.1)**.

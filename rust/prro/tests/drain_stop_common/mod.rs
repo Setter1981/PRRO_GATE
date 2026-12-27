@@ -87,7 +87,21 @@ pub enum LastChkReply {
     Unopenable,
     /// The check with this number (its signed data is not a signed envelope).
     Named(&'static str),
+    /// "No document of this register", as the service says it: an OK with neither an id nor a
+    /// content.
+    NoDocument,
+    /// The same as the channel's own error.
+    NotFound,
+    /// A check with this number that opens, its content of another program.
+    Foreign(&'static str),
+    /// The document it received with this number, with that document's own signed bytes.
+    Held(&'static str),
+    /// The last code request: processed now, the latest check from here on.
+    TheCodeRequest,
 }
+
+/// Both shapes of "no document of this register".
+pub const NO_DOCUMENT: [LastChkReply; 2] = [LastChkReply::NoDocument, LastChkReply::NotFound];
 
 /// The answers that tell nothing about what the tax service holds: `-3` and `-4` are the service
 /// saying that it could not answer the question.
@@ -117,7 +131,11 @@ fn last_chk_answer(status: i32, id: &str, data_sign: Vec<u8>) -> Result<CheckAck
 }
 
 impl LastChkReply {
-    fn answer(self, latest_id: &str) -> Result<CheckAck, DpsError> {
+    fn answer(self, tax: &TaxService) -> Result<CheckAck, DpsError> {
+        let latest_id = || {
+            let latest = tax.last_id.lock().unwrap().clone();
+            latest.expect("the tax service holds a document")
+        };
         match self {
             Self::CarrierStatus => Err(DpsError::RemoteStatus {
                 code: "PermissionDenied".into(),
@@ -126,8 +144,22 @@ impl LastChkReply {
             }),
             Self::Coded(code) => last_chk_answer(code, "", Vec::new()),
             Self::Undecodable => last_chk_answer(0, "", Vec::new()),
-            Self::Unopenable => last_chk_answer(1, latest_id, vec![0x5A; 96]),
+            Self::Unopenable => last_chk_answer(1, &latest_id(), vec![0x5A; 96]),
             Self::Named(id) => last_chk_answer(1, id, vec![0x5A; 96]),
+            Self::NoDocument => last_chk_answer(1, "", Vec::new()),
+            Self::NotFound => Err(DpsError::NotFound),
+            Self::Foreign(id) => {
+                last_chk_answer(1, id, attached_cms(b"<CHECK>of another program</CHECK>"))
+            }
+            Self::Held(id) => {
+                let signed = tax.signs.lock().unwrap().get(id).cloned();
+                last_chk_answer(1, id, signed.expect("a document it received"))
+            }
+            Self::TheCodeRequest => {
+                let id = tax.process_code_request();
+                let signed = tax.last_sign.lock().unwrap().clone();
+                last_chk_answer(1, &id, signed.expect("the request's bytes"))
+            }
         }
     }
 }
@@ -273,6 +305,23 @@ impl TaxService {
         *self.last_id.lock().unwrap() = Some(id.to_string());
         *self.last_sign.lock().unwrap() = Some(signed.to_vec());
     }
+    /// `lastChk` answers a check that is nothing of this register's ledger: neither its number nor
+    /// its content (which opens). Returns its number.
+    pub fn show_a_foreign_check(&self) -> &'static str {
+        const FOREIGN: &str = "DPS-SOMEBODY-ELSES";
+        self.show_content_as_latest(FOREIGN, &attached_cms(b"<RQ>somebody else's</RQ>"));
+        FOREIGN
+    }
+    /// `lastChk` answers "no document of this register" in one of its two shapes: the code, or an
+    /// OK with neither an id nor a content.
+    pub fn show_no_document(&self, coded: bool) {
+        if coded {
+            self.last_chk_holds_none();
+        } else {
+            *self.last_id.lock().unwrap() = None;
+            self.say_no_document();
+        }
+    }
     /// It holds the document `id` with the signed bytes `signed` already, as its latest check.
     pub fn hold(&self, id: &str, signed: &[u8]) {
         self.take(id, signed);
@@ -385,6 +434,10 @@ impl TaxService {
     /// `lastChk` answers that it holds no check of the register — until it takes a document.
     pub fn last_chk_holds_none(&self) {
         self.last_chk_none.store(true, Ordering::SeqCst);
+    }
+    /// It answers with its latest check again.
+    pub fn last_chk_holds_none_no_more(&self) {
+        self.last_chk_none.store(false, Ordering::SeqCst);
     }
     /// A document it holds, sent again, is refused `-12` naming its own hash.
     pub fn refuse_copies(&self) {
@@ -535,8 +588,7 @@ impl DpsChannel for TaxService {
         }
         let reply = *self.last_chk_reply.lock().unwrap();
         if let Some((_, how)) = reply.filter(|(at, _)| *at == asked) {
-            let latest = self.last_id.lock().unwrap().clone();
-            return how.answer(&latest.expect("the tax service holds a document"));
+            return how.answer(self);
         }
         if self.last_chk_none.load(Ordering::SeqCst) {
             return Err(DpsError::NotFound);
@@ -614,7 +666,7 @@ impl prro_crypto::cms::RawSigner for StubRawSigner {
 
 /// A real ATTACHED CMS around `content` (over the committed test certificate): what the tax
 /// service's `lastChk` gives back, its content the document's own XML.
-fn attached_cms(content: &[u8]) -> Vec<u8> {
+pub fn attached_cms(content: &[u8]) -> Vec<u8> {
     prro_crypto::cms::CmsSigner {
         cert_der: FIXTURE_CERT_DER,
         signer: &StubRawSigner,

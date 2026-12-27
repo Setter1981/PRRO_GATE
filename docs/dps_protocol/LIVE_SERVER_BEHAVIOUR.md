@@ -66,6 +66,7 @@ called "test register A / B / C".
 | E54 | An offline-session END with no BEGIN before it | `-5 to online in online mode`; the tip did not move | not checked | The server's idea of the register's mode differs from the gateway's: for the server the register is online already |
 | E55 | A second BEGIN carrying the code of an accepted BEGIN | `-16`, empty text | not checked | A reused code is refused with the same `-16` an online receipt gets while an offline session is open (E12): the cause cannot be told from the code alone |
 | E56 | A sale formed as an offline document (offline number and code) with no session open; then an online Z | The sale: `-5 offline id in online mode`; the Z, built on the shift open, accepted | not checked | An offline document passes only inside a session; the refused sale is not held by the server |
+| E61 | A codes request as the very first message of a register that has no document yet, the shift closed | Accepted: 5 asked, 5 returned; `lastChk` then shows the request | not checked | A register needs no document before it is given codes; the request becomes the chain's first link |
 
 Planned (records are added as they complete): E20 (revoked key), E22 (return of
 an offline receipt), E24 (a shift older than 24 hours), E25 (an offline session older than 36
@@ -434,6 +435,16 @@ offline document (offline number and code) with no session open: refused, `-5`, 
 `offline id in online mode`. 310 seconds later an online Z without sales, built on the shift
 open: accepted — the sale was not held. See "The `-5` family" below. Not verified: the production
 server.
+
+### E61 — a codes request as a register's first message (2026-12-26)
+A test register that had never sent a document (an adoption dry run before the experiment:
+"no document of this register"), the shift closed, the register online. One codes request for 5
+codes, built with an empty `<MAC>` (no previous hash), sent through the running service: accepted, 5 codes returned
+and stored; the chain seed moved to the request's hash (a `T112` witness row). An adoption dry run
+right after it: "already in step" — the server's latest check is that request. No audit row at
+Warning or above. So a register that a person has just added can be given codes before its first
+shift (bd `PRRO_GATE-ozrm`). Not verified: the first document on top of such a request (a shift
+open whose previous hash is the request's); the production server.
 
 ### The `-5` family (E12, E54, E56)
 `-5` means "the server's idea of the register's mode differs"; the text says how:

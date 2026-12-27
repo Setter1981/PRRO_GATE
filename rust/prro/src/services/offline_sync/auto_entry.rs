@@ -35,7 +35,7 @@ use async_trait::async_trait;
 use sqlx::SqlitePool;
 
 use crate::db::models::enums::{NodeMode, Severity, ShiftState};
-use crate::db::repositories::{audit_log, fiscal_number_config, node_state};
+use crate::db::repositories::{audit_log, fiscal_number_config, node_state, offline_sessions};
 use crate::services::time_budget::{self, Clock, EnforcementToggles};
 
 /// Can a connection to the tax service be opened?
@@ -249,7 +249,7 @@ pub async fn enter(
         .is_some_and(|register| register.offline_enabled)
     {
         Some(NotEntered::OfflineNotEnabled)
-    } else if unused_offline_codes(pool, fiscal_number).await? == 0 {
+    } else if offline_sessions::usable_codes(pool, fiscal_number).await? == 0 {
         Some(NotEntered::NoOfflineCodes)
     } else if time_budget::offline_month_used_up(pool, clock, toggles, fiscal_number).await? {
         Some(NotEntered::MonthLimitReached)
@@ -306,23 +306,4 @@ pub async fn enter(
             "automatic go-offline for {fiscal_number}: {e}"
         )),
     }
-}
-
-/// How many offline codes the register has that its offline documents can take — the ONE count
-/// of "may it go offline for want of codes", asked by this automatic entry and by the operator's
-/// go-offline (`admin::refuse_go_offline_without_codes`). The very codes the session's BEGIN
-/// takes: built from the selection's own condition (`offline_sessions::USABLE_CODE`), so an
-/// ordinal-only code `seed-codes` wrote (no `dps_code`, which the BEGIN cannot take) does not
-/// count.
-pub(crate) async fn unused_offline_codes(
-    pool: &SqlitePool,
-    fiscal_number: &str,
-) -> sqlx::Result<i64> {
-    sqlx::query_scalar(&format!(
-        "SELECT COUNT(*) FROM offline_codes WHERE fiscal_number = ? AND {}",
-        crate::db::repositories::offline_sessions::USABLE_CODE
-    ))
-    .bind(fiscal_number)
-    .fetch_one(pool)
-    .await
 }

@@ -67,8 +67,8 @@ fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// A line that MENTIONS a seam without CALLING it: a comment, or a doc-comment. Both are common
-/// here on purpose — `boot_phase.rs` and `sent_not_found.rs` each explain at length why they do
-/// NOT use these seams, and those explanations must not read as callers.
+/// here on purpose — `boot_phase.rs` explains at length why it does NOT use these seams, and that
+/// explanation must not read as a caller.
 fn is_prose(line: &str) -> bool {
     let t = line.trim_start();
     t.starts_with("//") || t.starts_with("/*") || t.starts_with('*')

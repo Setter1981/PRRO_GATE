@@ -1,3 +1,4 @@
+live-dps	prro	prro	transports::dps::grpc::tests::a_code_request_is_classified_as_a_documents_send	false
 live-dps	prro	prro	transports::dps::grpc::tests::a_connect_failure_is_local_handshake_failure_and_nothing_else_is	false
 live-dps	prro	prro	transports::dps::grpc::tests::pin3_observe_tonic_status_mirrors_r1_tls_gate	false
 live-dps	prro	prro	transports::dps::grpc::tests::pin_b3_observe_tonic_status_returned_status_is_never_genuine_absence	false

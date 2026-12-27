@@ -47,6 +47,7 @@ use crate::db::tx::with_immediate;
 use crate::services::reconciliation::operator_completion::{
     complete_operator_resolution_as, OperatorCompletionError,
 };
+use crate::services::reconciliation::tax_answer::Reading;
 use sqlx::SqlitePool;
 use std::path::Path;
 use thiserror::Error;
@@ -429,37 +430,87 @@ pub enum AdminError {
         refusal: crate::services::reconciliation::operator_completion::DeliverRestRefused,
     },
 
-    /// `resolve-operator-pending --resolution accepted` on the held document of an offline
-    /// drain's stop: the tax service, asked the drain replay's own question before the ruling is
-    /// stored (`services::reconciliation::accepted_check`), does NOT confirm the typed number.
+    /// `resolve-operator-pending --resolution accepted`: the tax service, asked before the ruling
+    /// is stored (`services::reconciliation::accepted_check`), does NOT confirm the typed number.
     /// Refused, nothing mutated but one Warning `ACCEPTED_RULING_NOT_CONFIRMED` row; carried in
     /// the family of the other refused rulings (exit 65).
     #[error(
         "admin: resolve-operator-pending for fiscal_number {fiscal_number:?} refused \
          (ACCEPTED_NOT_CONFIRMED): the tax service does not confirm {typed:?} for the held \
-         document — its latest document for the register is {} — check the number in the \
-         taxpayer's cabinet (nothing was mutated)",
-        .tax_service_last.as_deref().unwrap_or("none")
+         document — {} — check the number in the taxpayer's cabinet (nothing was mutated)",
+        .reading.said(.tax_service_last.as_deref())
     )]
     AcceptedNotConfirmed {
         fiscal_number: String,
         typed: String,
         tax_service_last: Option<String>,
+        reading: Reading,
     },
 
-    /// `resolve-operator-pending --resolution accepted` on the held document of an offline
-    /// drain's stop: the tax service could not be asked the check's question (no link, an error
-    /// answer). Not done, nothing written — ask later (exit 75, as `TipRecheckUnavailable`).
+    /// `resolve-operator-pending --resolution accepted`: the tax service could not be asked the
+    /// check's question, or its answer says nothing. Not done, nothing written — ask later (exit
+    /// 75, as `TipRecheckUnavailable`).
     #[error(
         "admin: resolve-operator-pending for fiscal_number {fiscal_number:?} not done \
-         (ACCEPTED_CHECK_UNAVAILABLE): an accepted ruling on a document the offline drain holds \
-         is checked with the tax service first, and it could not be asked ({reason}) — the \
-         drain could not go on without it either; rule again when the tax service answers \
-         (nothing was mutated)"
+         (ACCEPTED_CHECK_UNAVAILABLE): an accepted ruling is checked with the tax service first, \
+         and {} ({reason}); rule again when the tax service answers (nothing was mutated)",
+        .reading.said(None)
     )]
     AcceptedCheckUnavailable {
         fiscal_number: String,
         reason: String,
+        reading: Reading,
+    },
+
+    /// The same for a "not accepted" ruling, any of the three (bd `PRRO_GATE-dv7n`).
+    #[error(
+        "admin: resolve-operator-pending for fiscal_number {fiscal_number:?} not done \
+         (RULING_CHECK_UNAVAILABLE): a \"not accepted\" ruling is checked with the tax service \
+         first, and {} ({reason}); rule again when the tax service answers (nothing was mutated)",
+        .reading.said(None)
+    )]
+    RulingCheckUnavailable {
+        fiscal_number: String,
+        reason: String,
+        reading: Reading,
+    },
+
+    /// A "not accepted" ruling: the tax service's answer is behind what the ledger proves it has
+    /// taken before the held document — it says nothing of this one. Ask later (exit 75).
+    #[error(
+        "admin: resolve-operator-pending for fiscal_number {fiscal_number:?} not done \
+         (RULING_ANSWER_BEHIND): the answer is behind — {}, although the tax service has taken newer \
+         documents of the register; rule again later (nothing was mutated)",
+        .reading.said(.tax_service_last.as_deref())
+    )]
+    RulingAnswerBehind {
+        fiscal_number: String,
+        tax_service_last: Option<String>,
+        reading: Reading,
+    },
+
+    /// A "not accepted" ruling on a document the tax service holds. Refused, nothing mutated but
+    /// one Warning `NOT_ACCEPTED_BUT_TAX_SERVICE_HOLDS_IT` row (exit 65, as `AcceptedNotConfirmed`).
+    #[error(
+        "admin: resolve-operator-pending for fiscal_number {fiscal_number:?} refused \
+         (NOT_ACCEPTED_BUT_TAX_SERVICE_HOLDS_IT): the tax service holds this document{} \
+         (nothing was mutated)",
+        match .later {
+            Some(later) => format!(
+                ": its latest check is the register's later document {later}, signed on top of this \
+                 one; the answer does not show this document's own number — call support"
+            ),
+            None => format!(
+                ", its number is {} — rule it accepted with that number",
+                .number.as_deref().unwrap_or("not named")
+            ),
+        }
+    )]
+    NotAcceptedButHeld {
+        fiscal_number: String,
+        number: Option<String>,
+        /// The `lnd` of the register's later document the tax service named instead of this one.
+        later: Option<i64>,
     },
 
     /// `resume-delivery`: a precondition failed
@@ -634,7 +685,9 @@ impl AdminError {
             | AdminError::DeliveryResumeRefused { .. } => 64,
             // EX_TEMPFAIL (75): the tax service could not be asked; retry later.
             AdminError::TipRecheckUnavailable { .. }
-            | AdminError::AcceptedCheckUnavailable { .. } => 75,
+            | AdminError::AcceptedCheckUnavailable { .. }
+            | AdminError::RulingCheckUnavailable { .. }
+            | AdminError::RulingAnswerBehind { .. } => 75,
             // 75 (unreachable / unusable answer) or 77 EX_NOPERM (refused by the tax service).
             AdminError::AdoptNotAsked { not_asked, .. } => not_asked.exit_code(),
             // 64 a precondition, 65 the tax service's answer, 75 later (`RetryRefused`).
@@ -645,6 +698,7 @@ impl AdminError {
             | AdminError::ResolutionRefusedByItsShift { .. }
             | AdminError::ResolutionRefusedOverSessionEnd { .. }
             | AdminError::DeliverRestRefused { .. }
+            | AdminError::NotAcceptedButHeld { .. }
             | AdminError::AcceptedNotConfirmed { .. } => 65,
             // EX_UNAVAILABLE (69): the gated offline surface is not enabled yet.
             AdminError::OfflineSurfaceNotReady => 69,
@@ -1245,8 +1299,9 @@ pub async fn dry_run_adopt_register_with(
 ///
 /// The `fiscal_number` argument is a SAFETY cross-check: the named FN must own the reservation
 /// (a typo that names the wrong FN — but a real reservation id belonging to ANOTHER FN — is
-/// refused BEFORE the tx). No pre-tx DPS probe is performed: the operator's resolution IS the
-/// verified outcome (a probe is an optional future hardening, §4.1).
+/// refused BEFORE the tx). No pre-tx DPS probe is performed HERE: both entrances of a person's
+/// ruling (`operator_actions::ActionRunner`) ask the tax service first
+/// (`services::reconciliation::accepted_check`).
 pub async fn resolve_operator_pending(
     pool: &SqlitePool,
     fiscal_number: &str,
@@ -1254,6 +1309,73 @@ pub async fn resolve_operator_pending(
     resolution: OperatorResolution,
 ) -> Result<ResolveOutcome, AdminError> {
     resolve_operator_pending_by(pool, fiscal_number, reservation_id, resolution, None).await
+}
+
+/// Why a ruling's transaction did not go through.
+fn ruling_error(fiscal_number: &str, e: anyhow::Error) -> AdminError {
+    let fiscal_number = fiscal_number.to_string();
+    match e.downcast::<OperatorCompletionError>() {
+        // Infra DB error inside the envelope → EX_NOINPUT, not a stale-resolution refusal.
+        Ok(OperatorCompletionError::Db(dbe)) => {
+            AdminError::Infrastructure(format!("resolve envelope db: {dbe}"))
+        }
+        Ok(OperatorCompletionError::Completion(CompletionError::Db(dbe))) => {
+            AdminError::Infrastructure(format!("resolve envelope db: {dbe}"))
+        }
+        Ok(oce @ OperatorCompletionError::NotAcceptedOfflineAcrossShifts { .. }) => {
+            AdminError::ResolutionRefusedAcrossShifts {
+                fiscal_number,
+                reason: oce.to_string(),
+            }
+        }
+        Ok(oce @ OperatorCompletionError::HeldShift(_)) => {
+            AdminError::ResolutionRefusedByItsShift {
+                fiscal_number,
+                reason: oce.to_string(),
+            }
+        }
+        Ok(oce @ OperatorCompletionError::NotAcceptedOverSessionEnd) => {
+            AdminError::ResolutionRefusedOverSessionEnd {
+                fiscal_number,
+                reason: oce.to_string(),
+            }
+        }
+        Ok(OperatorCompletionError::DeliverRest(refusal)) => AdminError::DeliverRestRefused {
+            fiscal_number,
+            refusal,
+        },
+        Ok(oce) => AdminError::ResolutionRefused {
+            fiscal_number,
+            reason: oce.to_string(),
+        },
+        Err(other) => AdminError::Infrastructure(format!("resolve envelope: {other}")),
+    }
+}
+
+/// The refusals of a ruling the ledger alone decides
+/// (`operator_completion::refuse_by_the_ledger`), told BEFORE the tax service is asked about it.
+/// Nothing is written; the ruling's own transaction checks them again.
+pub(crate) async fn refuse_ruling_by_the_ledger(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    reservation_id: ReservationId,
+    resolution: &OperatorResolution,
+) -> Result<(), AdminError> {
+    let resolution = resolution.clone();
+    with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            crate::services::reconciliation::operator_completion::refuse_by_the_ledger(
+                tx,
+                reservation_id,
+                &resolution,
+            )
+            .await
+            .map(|_| ())
+            .map_err(anyhow::Error::from)
+        })
+    })
+    .await
+    .map_err(|e| ruling_error(fiscal_number, e))
 }
 
 /// [`resolve_operator_pending`] with `actor` in the actor column of its `OPERATOR_COMPLETION`
@@ -1306,7 +1428,6 @@ pub async fn resolve_operator_pending_by(
     //
     // Fails CLOSED (whole tx rolls back) on any stale-authority / origin / fork-guard / projection
     // breach — mapped to a typed AdminError below.
-    let fn_for_err = fiscal_number.to_string();
     let actor_owned = actor.map(str::to_string);
     let resumes =
         matches!(resolution, OperatorResolution::Accepted { .. }) || resolution.rules_out_offline();
@@ -1318,42 +1439,7 @@ pub async fn resolve_operator_pending_by(
         })
     })
     .await
-    .map_err(|e| match e.downcast::<OperatorCompletionError>() {
-        // Infra DB error inside the envelope → EX_NOINPUT, not a stale-resolution refusal.
-        Ok(OperatorCompletionError::Db(dbe)) => {
-            AdminError::Infrastructure(format!("resolve envelope db: {dbe}"))
-        }
-        Ok(OperatorCompletionError::Completion(CompletionError::Db(dbe))) => {
-            AdminError::Infrastructure(format!("resolve envelope db: {dbe}"))
-        }
-        Ok(oce @ OperatorCompletionError::NotAcceptedOfflineAcrossShifts { .. }) => {
-            AdminError::ResolutionRefusedAcrossShifts {
-                fiscal_number: fn_for_err.clone(),
-                reason: oce.to_string(),
-            }
-        }
-        Ok(oce @ OperatorCompletionError::HeldShift(_)) => {
-            AdminError::ResolutionRefusedByItsShift {
-                fiscal_number: fn_for_err.clone(),
-                reason: oce.to_string(),
-            }
-        }
-        Ok(oce @ OperatorCompletionError::NotAcceptedOverSessionEnd) => {
-            AdminError::ResolutionRefusedOverSessionEnd {
-                fiscal_number: fn_for_err.clone(),
-                reason: oce.to_string(),
-            }
-        }
-        Ok(OperatorCompletionError::DeliverRest(refusal)) => AdminError::DeliverRestRefused {
-            fiscal_number: fn_for_err.clone(),
-            refusal,
-        },
-        Ok(oce) => AdminError::ResolutionRefused {
-            fiscal_number: fn_for_err.clone(),
-            reason: oce.to_string(),
-        },
-        Err(other) => AdminError::Infrastructure(format!("resolve envelope: {other}")),
-    })?;
+    .map_err(|e| ruling_error(fiscal_number, e))?;
 
     // (3) bd PRRO_GATE-wcq — a `NotAcceptedOffline` ruling cancels every later offline document
     // of the session, and that cohort can contain the shift's own Z (or SHIFT_OPEN). The shift
@@ -1672,9 +1758,10 @@ pub(crate) async fn go_offline_as(
 /// the one their monthly-limit refusal reads), and the register HELD offline for `hold_s`
 /// seconds (`offline_sync::offline_hold`; `0` — not held).
 ///
-/// A register that is offline and held already gets the new term in place of the old one — a
-/// person's in place of anybody's, the collector's in place of its own only
-/// ([`AdminError::HeldByAPerson`]).
+/// `standing` — the hold that stands on the register, as the caller has it from the one answer
+/// (`ActionRunner::standing_hold`; under the same lease). A register that is offline and held gets
+/// the new term in place of the old one — a person's in place of anybody's, the collector's in
+/// place of its own only ([`AdminError::HeldByAPerson`]).
 pub async fn go_offline_by(
     pool: &SqlitePool,
     fiscal_number: &str,
@@ -1682,6 +1769,7 @@ pub async fn go_offline_by(
     actor: Option<&str>,
     clock: &dyn crate::services::time_budget::Clock,
     hold_s: u32,
+    standing: Option<crate::services::offline_sync::offline_hold::Hold>,
 ) -> Result<GoOfflineOutcome, AdminError> {
     use crate::services::offline_sync::offline_hold;
     crate::services::offline_sync::offline_surface::ensure_full_offline_surface_ready()
@@ -1689,10 +1777,6 @@ pub async fn go_offline_by(
     let by = actor.unwrap_or(offline_hold::BY_CLI);
     if hold_s > 0 && !reason.trim().is_empty() && read_mode(pool, fiscal_number).await? == "OFFLINE"
     {
-        let now = clock.now_utc();
-        let standing = offline_hold::shown(pool, fiscal_number, now)
-            .await
-            .map_err(|e| AdminError::Infrastructure(format!("read the offline hold: {e}")))?;
         if let Some(was) = standing {
             if by == offline_hold::BY_COLLECTOR && was.by_a_person() {
                 return Err(AdminError::HeldByAPerson {
@@ -1701,7 +1785,7 @@ pub async fn go_offline_by(
                     until: was.until,
                 });
             }
-            let hold = offline_hold::Hold::new(&was.session, by, hold_s, now);
+            let hold = offline_hold::Hold::new(&was.session, by, hold_s, clock.now_utc());
             offline_hold::replace(pool, fiscal_number, &was, hold.clone(), reason)
                 .await
                 .map_err(|e| {
@@ -1732,7 +1816,7 @@ pub async fn go_offline_by(
 /// admin page) needs an offline code: the new session's first document, its BEGIN, takes one,
 /// and with none the register would be OFFLINE and unable to issue anything. Refused with
 /// [`AdminError::NoOfflineCodes`] by the count the automatic entry asks
-/// (`auto_entry::unused_offline_codes`). Reads only, before anything is written, under the
+/// (`offline_sessions::usable_codes`). Reads only, before anything is written, under the
 /// caller's register lease. [`go_offline_by`]'s own refusals keep their place: a missing reason
 /// and a register that is unknown or not `ONLINE` pass here and are refused there. The library
 /// door [`go_offline`] does not ask.
@@ -1746,7 +1830,7 @@ pub(crate) async fn refuse_go_offline_without_codes(
     {
         return Ok(());
     }
-    let free = crate::services::offline_sync::auto_entry::unused_offline_codes(pool, fiscal_number)
+    let free = crate::db::repositories::offline_sessions::usable_codes(pool, fiscal_number)
         .await
         .map_err(|e| AdminError::Infrastructure(format!("read offline codes: {e}")))?;
     if free == 0 {
@@ -1773,19 +1857,6 @@ impl std::fmt::Display for DeliveryInFlightRefusal {
 }
 
 impl std::error::Error for DeliveryInFlightRefusal {}
-
-/// The in-envelope refusal of [`go_online_inner`] while a document is held for its delivery —
-/// mapped to [`AdminError::DeliveryHeld`].
-#[derive(Debug)]
-struct DeliveryHeldRefusal;
-
-impl std::fmt::Display for DeliveryHeldRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a document of the register is held for its delivery")
-    }
-}
-
-impl std::error::Error for DeliveryHeldRefusal {}
 
 /// The operator's go-offline (`operator_actions`, both entrances) past an ENFORCED monthly limit:
 /// refused with [`AdminError::MonthLimitReached`] by the automatic entry's own predicate
@@ -2025,7 +2096,8 @@ pub async fn go_online_by(
     go_online_inner(pool, fiscal_number, reason, actor).await
 }
 
-/// The GO_ONLINE machinery, gate-free.  CAS `node_state.mode`
+/// The GO_ONLINE machinery, gate-free: `offline_sync::going_online::go_online_tx`, shared with the
+/// return-online probe.  CAS `node_state.mode`
 /// `OFFLINE | GOING_OFFLINE → GOING_ONLINE` (MODE-ONLY) + `ADMIN_GO_ONLINE`
 /// Critical audit.  The subsequent `GOING_ONLINE → ONLINE` convergence is
 /// driven by the drain path — NOT here (inert until O2).  A hold of the offline
@@ -2036,6 +2108,7 @@ async fn go_online_inner(
     reason: &str,
     actor: Option<&str>,
 ) -> Result<GoOnlineOutcome, AdminError> {
+    use crate::services::offline_sync::going_online::{go_online_tx, Entrance, GoingOnline};
     if reason.trim().is_empty() {
         return Err(AdminError::EmptyReason);
     }
@@ -2050,68 +2123,33 @@ async fn go_online_inner(
 
     let fn_owned = fiscal_number.to_string();
     let reason_owned = reason.to_string();
-    let mode_before = observed.clone();
     let actor_owned = actor.map(str::to_string);
 
-    with_immediate(pool, move |tx| {
+    let moved = with_immediate(pool, move |tx| {
         Box::pin(async move {
-            // bd `PRRO_GATE-e69` step 3 — while a document is held for its delivery (a drain
-            // hold under an interrupted drain), nothing but that hold's completion takes the
-            // register to GOING_ONLINE: the S7-2 fence predicate, refused before anything is
-            // written.
-            if crate::db::repositories::delivery_reservation::fn_fence_active_tx(tx, &fn_owned)
-                .await?
-            {
-                return Err(anyhow::Error::new(DeliveryHeldRefusal));
-            }
-            let flipped =
-                crate::db::repositories::node_state::set_mode_going_online_tx(tx, &fn_owned)
-                    .await?;
-            if !flipped {
-                return Err(anyhow::anyhow!(
-                    "admin: race detected during go_online for fn={fn_owned} — mode CAS \
-                     rows_affected=0 (concurrent state change; re-run command)"
-                ));
-            }
-            let payload = serde_json::json!({
-                "fiscal_number": fn_owned,
-                "reason": reason_owned,
-                "mode_before": mode_before,
-                "mode_after": "GOING_ONLINE",
-            });
-            crate::db::repositories::audit_log::append_tx(
-                tx,
-                "fn",
-                &fn_owned,
-                "ADMIN_GO_ONLINE",
-                crate::db::models::enums::Severity::Critical,
-                actor_owned.as_deref(),
-                Some(&payload.to_string()),
-            )
-            .await?;
-            {
-                use crate::services::offline_sync::offline_hold;
-                let by = actor_owned.as_deref().unwrap_or(offline_hold::BY_CLI);
-                offline_hold::remove_tx(tx, &fn_owned, offline_hold::why::GO_ONLINE, Some(by))
-                    .await?;
-            }
-            Ok::<(), anyhow::Error>(())
+            let entrance = Entrance::Person {
+                reason: &reason_owned,
+                actor: actor_owned.as_deref(),
+            };
+            go_online_tx(tx, &fn_owned, entrance).await
         })
     })
     .await
-    .map_err(|e| {
-        if e.downcast_ref::<DeliveryHeldRefusal>().is_some() {
-            AdminError::DeliveryHeld {
-                fiscal_number: fiscal_number.to_string(),
-            }
-        } else {
-            AdminError::Infrastructure(format!("go_online envelope: {e}"))
-        }
-    })?;
+    .map_err(|e| AdminError::Infrastructure(format!("go_online envelope: {e}")))?;
 
-    Ok(GoOnlineOutcome {
-        fiscal_number: fiscal_number.to_string(),
-    })
+    match moved {
+        GoingOnline::Moved => Ok(GoOnlineOutcome {
+            fiscal_number: fiscal_number.to_string(),
+        }),
+        GoingOnline::DeliveryHeld => Err(AdminError::DeliveryHeld {
+            fiscal_number: fiscal_number.to_string(),
+        }),
+        GoingOnline::NotOffline => Err(AdminError::Infrastructure(format!(
+            "go_online envelope: admin: race detected during go_online for \
+             fn={fiscal_number} — mode CAS rows_affected=0 (concurrent state change; re-run \
+             command)"
+        ))),
+    }
 }
 
 /// A′.3 PR-O1 (STOP-O1 ruling (b)) — manual offline-code provisioning for the
@@ -3146,11 +3184,11 @@ pub async fn add_operator_by(
             .map_err(|e| AdminError::Infrastructure(format!("audit append REGISTERED: {e}")))?;
 
             // W4-Z0 piece 7 + audit Round-1 fix (2026-05-27): per-FN
-            // config bootstrap as **best-effort**.  Idempotent
-            // (INSERT OR IGNORE for every row) so rotation /
-            // additional-cashier add-operator calls remain no-ops on
-            // the config tables.  Operator pre-customisations
-            // (set-tax-rate, set-outgress-profile=EVPZ_DPS) survive.
+            // config bootstrap as **best-effort**.  It only creates the
+            // rows the FN does not have at all, so a rotation / an
+            // additional cashier changes no existing row: what the
+            // operator customised (update-tax-rate,
+            // set-outgress-profile=EVPZ_DPS) or removed stays so.
             //
             // Pre-fix behaviour: bootstrap failure returned
             // Infrastructure error.  Operator saw "add-operator

@@ -1,14 +1,16 @@
 //! Typed error surface for the DPS gRPC transport.
 //!
-//! Ten variants cover the failure modes a `DpsChannel` caller has
+//! Eleven variants cover the failure modes a `DpsChannel` caller has
 //! to make routing decisions on (retry now, fall back, mark FN
 //! broken, escalate to operator, classify by-id-lookup outcome,
 //! reject unsupported queries).  The categories are protocol-shape,
 //! not error-source: a `tonic::Status::with_code(GRPC_UNAVAILABLE)`
 //! and a TCP connect-refused both surface as `Transport`, because
-//! the caller's response is the same — back off + retry.
+//! the caller's response is the same — back off + retry. The one call
+//! where the two differ and whose caller sees the error only is the
+//! request for offline codes: [`DpsError::NeverLeft`].
 
-use prro_domain::delivery::{DecodedResponseDigest, GrpcStatusDigest};
+use prro_domain::delivery::{DecodedResponseDigest, DpsReject, GrpcStatusDigest};
 use thiserror::Error;
 
 /// Errors returned by every `DpsChannel` method.
@@ -30,6 +32,13 @@ pub enum DpsError {
     /// TLS-proven channel promotes those two codes to `RemoteStatus`.
     #[error("DPS transport: {0}")]
     Transport(String),
+
+    /// The connection could not be opened: not one byte of the request left. Made by
+    /// `ask_offline_codes` ALONE, from the transport evidence a document's send gives beside its
+    /// result (`NoResponse{LocalHandshakeFailure}`); every other call gives [`DpsError::Transport`]
+    /// for it.
+    #[error("DPS transport: {0}")]
+    NeverLeft(String),
 
     /// The DPS peer responded over an established TLS session, but NOT
     /// with a DPS application envelope — e.g. a gRPC `Unauthenticated`
@@ -129,17 +138,16 @@ pub enum DpsError {
     #[error("DPS server status {code}: {message}")]
     Server { code: i32, message: String },
 
-    /// `by_server_fiscal_no` absent path: server returned a
-    /// well-formed response but no record exists for the FN
-    /// (`response.id` empty / documented absent-shape).
+    /// "No record of the FN".  The gRPC channel never yields it (its
+    /// `lastChk` answers an OK with an empty id); test doubles do.
     #[error("DPS lookup not found for the requested fiscal id")]
     NotFound,
 
-    /// `by_server_fiscal_no` mismatch path (PRRO_GATE-5js): server's
-    /// `lastChk` returned a fiscal id that does NOT match what the
-    /// caller expected.  Distinct variant so callers can route this
-    /// to a reconciliation flow without pattern-matching on
-    /// `Server { code, .. }` substrings.
+    /// A check of another fiscal id than the expected one.  Nothing in
+    /// the gateway makes it any more (the lookup by number that did is
+    /// gone: `services::reconciliation::tax_answer` reads the check's
+    /// content and its number); the error routing keeps its arm, and
+    /// test doubles script it.
     #[error("DPS fiscal id mismatch: expected {expected_id}, server returned {actual_id}")]
     ServerFiscalIdMismatch {
         expected_id: String,
@@ -161,6 +169,38 @@ pub enum DpsError {
     /// loudly without panicking.
     #[error("DPS wrapper internal: {0}")]
     Internal(String),
+}
+
+/// What a failed request for offline codes proves about the request — the classification of a
+/// document's send (`prro_domain::delivery`: the evidence and `DpsReject::of_code`), read off the
+/// error, which is all this call gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeRequestFailure<'a> {
+    /// Not sent: the connection could not be opened.
+    NeverLeft,
+    /// Definitely refused, by this code.
+    Refused { code: i32, message: &'a str },
+    /// The tax service may have taken it: no answer after it was sent, or an answer that does not
+    /// tell.
+    MayHaveBeenTaken,
+}
+
+impl DpsError {
+    /// See [`CodeRequestFailure`]. A code request closes no shift.
+    pub fn code_request_failure(&self) -> CodeRequestFailure<'_> {
+        match self {
+            DpsError::NeverLeft(_) => CodeRequestFailure::NeverLeft,
+            DpsError::Server { code, message } | DpsError::Authorization { code, message, .. }
+                if DpsReject::of_code(*code, false).is_some() =>
+            {
+                CodeRequestFailure::Refused {
+                    code: *code,
+                    message,
+                }
+            }
+            _ => CodeRequestFailure::MayHaveBeenTaken,
+        }
+    }
 }
 
 /// Sub-classification of [`DpsError::Authorization`] for routing.

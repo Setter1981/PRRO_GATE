@@ -570,6 +570,174 @@ async fn an_offline_register_issues_from_the_console_with_its_offline_code() {
     prro::db::invariant_scan::assert_clean(s.db()).await;
 }
 
+/// A stand with a shift opened from the console, and the page's session: `(stand, cookie, csrf)`.
+async fn with_an_open_shift() -> (Stand, String, String) {
+    let s = stand().await;
+    let (cookie, csrf) = sign_in(&s.router).await;
+    let page = console_page(&s, &cookie, "").await;
+    let key = form_field(&page.body, &konsol("vidkryty-zminu"), "idem");
+    let op = "vidkryty-zminu";
+    let r = submit(&s, &cookie, &csrf, op, &key, OPENER, "2101", &[]).await;
+    assert_eq!(r.status.as_u16(), 200, "{}", visible_text(&r.body));
+    (s, cookie, csrf)
+}
+
+/// The register's one sale: `(state, the number printed on it)`; it is an issued document.
+async fn the_issued_sale(s: &Stand) -> (String, String) {
+    let (state, offline_no, server_no, code): (
+        String,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT state, offline_fiscal_no, server_fiscal_no, offline_dps_code \
+         FROM fiscal_documents WHERE fiscal_number = ? AND doc_type = 'SELL'",
+    )
+    .bind(FN)
+    .fetch_one(s.db())
+    .await
+    .unwrap();
+    assert!(
+        prro::db::repositories::fiscal_documents::is_issued(
+            &state,
+            offline_no,
+            server_no.as_deref()
+        ),
+        "fixture: {state}"
+    );
+    let printed = code.or(server_no).expect("the number on the paper");
+    (state, printed)
+}
+
+/// Is the sale `number` found by the console's "return by receipt number": its first line offered?
+async fn found_for_a_return(s: &Stand, cookie: &str, number: &str) -> bool {
+    let page = console_page(s, cookie, &format!("?chek={number}")).await;
+    let offered = page.body.contains("name=\"rqty_0\"");
+    let refused = visible_text(&page.body).contains("у цій касі не знайдено");
+    assert_ne!(offered, refused, "{}", visible_text(&page.body));
+    offered
+}
+
+/// A receipt the customer holds is returned by its number whatever its delivery is doing: a sale
+/// issued online that waits for its confirmation, and one issued offline that the drain sent before
+/// the link was lost again (the register sells offline meanwhile).
+#[tokio::test]
+async fn an_issued_sale_not_confirmed_yet_is_found_for_a_return_by_its_number() {
+    // Online: the send answered with a number, the confirmation not reached.
+    let (s, cookie, csrf) = with_an_open_shift().await;
+    s.dps.last_chk_down_after(Some(0));
+    let page = console_page(&s, &cookie, "").await;
+    let key = form_field(&page.body, &konsol("prodazh"), "idem");
+    submit(&s, &cookie, &csrf, "prodazh", &key, OPENER, "2101", SALE).await;
+    let (state, number) = the_issued_sale(&s).await;
+    assert_eq!(state, "SENT", "fixture");
+    let online = found_for_a_return(&s, &cookie, &number).await;
+
+    // Offline: the drain's confirmation of the session's BEGIN answered, of the sale not.
+    let (s, cookie, csrf) = with_an_open_shift().await;
+    prro::admin::go_offline(s.db(), FN, "console test: network down")
+        .await
+        .expect("GO_OFFLINE");
+    let codes: Vec<String> = (0..10).map(|j| format!("OFFCODE{j:03}")).collect();
+    prro::admin::seed_dps_offline_codes(s.db(), FN, &codes)
+        .await
+        .expect("codes");
+    let page = console_page(&s, &cookie, "").await;
+    let key = form_field(&page.body, &konsol("prodazh"), "idem");
+    submit(&s, &cookie, &csrf, "prodazh", &key, OPENER, "2101", SALE).await;
+    let (state, number) = the_issued_sale(&s).await;
+    assert_eq!(state, "OFFLINE_LOCAL_ACK", "fixture");
+    assert!(
+        found_for_a_return(&s, &cookie, &number).await,
+        "before the drain the same sale is found by the same number"
+    );
+    prro::admin::go_online(s.db(), FN, "console test: network back")
+        .await
+        .expect("GO_ONLINE");
+    s.dps.last_chk_down_after(Some(1));
+    prro::runtime::supervisor::drain_tick_for_testing(&s.app, &s.registry, &[FN.to_string()]).await;
+    let (state, number) = the_issued_sale(&s).await;
+    assert_eq!(state, "SENT", "fixture");
+    assert!(number.starts_with("OFFCODE"), "fixture: {number}");
+    let mode: String = sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")
+        .bind(FN)
+        .fetch_one(s.db())
+        .await
+        .unwrap();
+    assert_eq!(mode, "OFFLINE", "fixture: the drain interrupted");
+    let offline = found_for_a_return(&s, &cookie, &number).await;
+
+    assert_eq!(
+        (online, offline),
+        (true, true),
+        "(online awaiting confirmation, offline in the drain) found by number"
+    );
+}
+
+/// The return by number and the goods sold recently see the same sales, whatever the state (a
+/// fixture walks the one sale through all of them): issued by `is_issued`, not ruled out by a
+/// person, not never owed. One in manual reconciliation nobody ruled on is issued: found.
+#[tokio::test]
+async fn a_return_and_the_recent_goods_see_every_issued_sale_and_no_dead_one() {
+    use prro::db::models::enums::DocState;
+    use prro::db::repositories::{fiscal_documents as fd, register_views};
+
+    let (s, cookie, csrf) = with_an_open_shift().await;
+    let page = console_page(&s, &cookie, "").await;
+    let key = form_field(&page.body, &konsol("prodazh"), "idem");
+    submit(&s, &cookie, &csrf, "prodazh", &key, OPENER, "2101", SALE).await;
+    let mut seen = Vec::new();
+    for state in DocState::ALL.iter().copied() {
+        // (offline origin, the tax service's number, ruled "not accepted")
+        for (offline_no, number, ruled) in [
+            (None, None, false),
+            (None, Some("70000777"), false),
+            (None, Some("70000777"), true),
+            (Some(1_i64), None, false),
+            (Some(1), None, true),
+            (Some(1), Some("70000777"), false),
+        ] {
+            let written = sqlx::query(
+                "UPDATE fiscal_documents SET state = ?1, offline_fiscal_no = ?2, \
+                 offline_dps_code = CASE WHEN ?2 IS NULL THEN NULL ELSE 'OFFCODE777' END, \
+                 server_fiscal_no = ?3, chain_superseded_at = CASE WHEN ?4 THEN '2026-12-26' END \
+                 WHERE fiscal_number = ?5 AND doc_type = 'SELL'",
+            )
+            .bind(state.as_str())
+            .bind(offline_no)
+            .bind(number)
+            .bind(ruled)
+            .bind(FN)
+            .execute(s.db())
+            .await
+            .unwrap();
+            assert_eq!(written.rows_affected(), 1, "fixture");
+            let never_owed = matches!(state, DocState::Cancelled | DocState::Aborted)
+                || (state == DocState::Rejected && number.is_none());
+            let expected = fd::is_issued(state.as_str(), offline_no, number)
+                && !fd::is_ruled_out(state.as_str(), ruled)
+                && !never_owed;
+
+            let printed = offline_no.map_or("70000777", |_| "OFFCODE777");
+            let by_number = register_views::issued_sale_by_number(s.db(), FN, printed)
+                .await
+                .unwrap()
+                .is_some();
+            let recent = register_views::recent_sale_payloads(s.db(), FN, 10)
+                .await
+                .unwrap()
+                .len();
+            assert_eq!(
+                (by_number, recent),
+                (expected, usize::from(expected)),
+                "{state:?}, offline {offline_no:?}, number {number:?}, ruled out {ruled}"
+            );
+            seen.push(expected);
+        }
+    }
+    assert!(seen.contains(&true) && seen.contains(&false), "{seen:?}");
+}
+
 /// An admin page without the service's write path (not run by the service) says so.
 #[tokio::test]
 async fn without_the_service_write_path_the_console_is_unavailable() {

@@ -28,6 +28,7 @@
 //! reaffirms three-event-where-applicable.
 
 use sqlx::SqlitePool;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Path;
 use std::str::FromStr;
@@ -49,6 +50,8 @@ use crate::db::repositories::tax_groups::{
     self as tg_repo, NewTaxGroup, TaxGroup, TaxGroupsRepoError,
 };
 use crate::runtime::page_listeners::{self, NoPort, PageListeners, Reserved};
+use crate::services::write_path::tax_summary::{ResolvedTaxGroupBps, SnapshotBuildError};
+use crate::xml::cp1251::{document_text, TextFault, TextKind};
 
 /// Typed errors for the W4-Z0 admin command surface.  Distinct from
 /// `crate::admin::AdminError` (W2) so the CLI dispatch can map each
@@ -70,6 +73,15 @@ pub enum CfgAdminError {
 
     #[error("admin(w4-z0): tax_group not found: fn={0} tx_num={1}")]
     TaxGroupNotFound(String, i64),
+
+    /// The rates or the algorithm would make a tax group no document can carry
+    /// ([`ResolvedTaxGroupBps::of_table`]). Nothing written.
+    #[error("admin(w4-z0): no document can carry such a tax group: {0}. Nothing was changed")]
+    UnusableTaxGroup(#[from] SnapshotBuildError),
+
+    /// A payment form's name no receipt can carry ([`document_text`]). Nothing written.
+    #[error("admin(w4-z0): no receipt can carry this payment form name: {0}. Nothing was changed")]
+    PaymentNameNotWritable(TextFault),
 
     #[error("admin(w4-z0): payment_method already exists: fn={0} pay_index={1}")]
     DuplicatePaymentMethod(String, i64),
@@ -114,6 +126,22 @@ pub enum CfgAdminError {
          form cannot be changed or removed until that shift is closed with a Z report"
     )]
     PaymentFormChangeWithShiftNotClosed(String, String),
+
+    /// `bootstrap-defaults` switches removed tax groups and payment forms on again: a change of
+    /// existing ones, so not while the register has a shift that is not closed.
+    #[error(
+        "admin(w4-z0): fn {0} has a shift that is not closed (state {1}) — its default tax groups \
+         and payment forms cannot be put back until that shift is closed with a Z report"
+    )]
+    DefaultsWithShiftNotClosed(String, String),
+
+    /// A tax group or a payment form would change under a document that is not finished (the
+    /// shift is closed; the obstacle is always a `Document`). Nothing written.
+    #[error(
+        "admin(w4-z0): the tax rates and payment forms of fn {0} cannot change now: {1}. Nothing \
+         was changed"
+    )]
+    ChangeWithDocumentNotFinished(String, HeaderChangeObstacle),
 
     #[error(
         "admin(w4-z0): pay_index {1} is a protected D1 slot for RS-2-enabled fn {0:?} — \
@@ -197,7 +225,7 @@ pub enum CfgAdminError {
     Infrastructure(String),
 }
 
-/// What stands in the way of a change of a register's tax numbers.
+/// What stands in the way of a change of a register's tax numbers, tax groups or payment forms.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum HeaderChangeObstacle {
     #[error("it has a shift that is not closed (state {state}) — close it with a Z report first")]
@@ -225,45 +253,80 @@ impl CfgAdminError {
 
 // ─── Helpers ────────────────────────────────────────────────────────
 
-/// Operator 2026-12-11 ("запрещать, конечно"): a tax group's rates do not change, and a
-/// group is not removed, while the register has a shift that is not closed — the receipts
-/// of one shift and its Z report stay under one set of rates. Adding a new group is not a
-/// change of rates and stays allowed.
-async fn refuse_tax_change_with_shift_not_closed(
-    pool_main: &SqlitePool,
-    fn_id: &str,
-) -> Result<(), CfgAdminError> {
-    let state = crate::db::repositories::shifts::unclosed_shift_state_for_fn(pool_main, fn_id)
-        .await
-        .map_err(|e| CfgAdminError::Infrastructure(format!("shift state check: {e}")))?;
-    match state {
-        Some(state) => Err(CfgAdminError::TaxChangeWithShiftNotClosed(
-            fn_id.to_string(),
-            state,
-        )),
-        None => Ok(()),
+/// THE question "is the shift closed, so may this setting change?", inside the write transaction of
+/// the change: what of `fiscal_number` still uses the settings its documents are built from — a
+/// shift that is not closed, or a document not finished (one of
+/// `fiscal_documents::TAX_NUMBER_IN_USE_STATES`: the BEGIN of an offline session may wait with no
+/// shift at all). `None` — nothing does.
+///
+/// Asked for the register's tax numbers ([`set_register_header_by`]) and, through
+/// [`change_with_shift_closed`], for its tax groups and payment forms.
+async fn change_obstacle_tx(
+    tx: &mut crate::db::tx::WriteTxConn<'_>,
+    fiscal_number: &str,
+) -> sqlx::Result<Option<HeaderChangeObstacle>> {
+    use crate::db::repositories::{fiscal_documents, shifts};
+    if let Some(state) = shifts::unclosed_shift_state_for_fn(&mut **tx, fiscal_number).await? {
+        return Ok(Some(HeaderChangeObstacle::Shift { state }));
     }
+    Ok(
+        fiscal_documents::first_using_tax_number_tx(tx, fiscal_number)
+            .await?
+            .map(|(document_id, lnd, state)| HeaderChangeObstacle::Document {
+                document_id,
+                lnd,
+                state,
+            }),
+    )
 }
 
-/// Operator 2026-12-20: an EXISTING payment form is changed (its name or its kind — the two
-/// things `update_payment_method` can set; its number is the form's identity) or removed only
-/// while the register has no shift that is not closed — the same rule as the tax groups', for
-/// the same reason: the receipts of one shift and its Z report are under one set of forms.
-/// Adding a NEW form is not a change of an existing one and stays allowed.
-async fn refuse_payment_form_change_with_shift_not_closed(
+/// Make `write` — ONE change of a setting in the SECURE database — while no shift of the register
+/// is open and none can open.
+///
+/// * Operator 2026-12-11 ("запрещать, конечно"): a tax group's rates do not change, and a group is
+///   not removed, while the register has a shift that is not closed — the receipts of one shift and
+///   its Z report stay under one set of rates.
+/// * Operator 2026-12-20: the same for an EXISTING payment form (its name, its kind, its removal).
+///
+/// Adding a NEW group or form changes nothing existing and stays allowed: it does not come here.
+///
+/// The look ([`change_obstacle_tx`]) and `write` are inside one `BEGIN IMMEDIATE` on the MAIN
+/// database: a shift opens, and a document is minted, in a write transaction of that database, so
+/// neither happens between the two. `write` is local (no network, no crypto) and its last step is
+/// one statement of the secure database; the main transaction writes nothing itself. So a `write`
+/// that fails leaves both databases as they were. The lock order is main, then secure; nothing
+/// takes them the other way round.
+///
+/// `shift_open` names the refusal of a shift that is not closed.
+async fn change_with_shift_closed<T: Send + 'static>(
     pool_main: &SqlitePool,
     fn_id: &str,
-) -> Result<(), CfgAdminError> {
-    let state = crate::db::repositories::shifts::unclosed_shift_state_for_fn(pool_main, fn_id)
-        .await
-        .map_err(|e| CfgAdminError::Infrastructure(format!("shift state check: {e}")))?;
-    match state {
-        Some(state) => Err(CfgAdminError::PaymentFormChangeWithShiftNotClosed(
-            fn_id.to_string(),
-            state,
-        )),
-        None => Ok(()),
-    }
+    shift_open: fn(String, String) -> CfgAdminError,
+    write: impl std::future::Future<Output = Result<T, CfgAdminError>> + Send + 'static,
+) -> Result<T, CfgAdminError> {
+    let fiscal_number = fn_id.to_string();
+    crate::db::tx::with_immediate(pool_main, move |tx| {
+        Box::pin(async move {
+            match change_obstacle_tx(tx, &fiscal_number).await? {
+                Some(HeaderChangeObstacle::Shift { state }) => {
+                    Err(shift_open(fiscal_number, state).into())
+                }
+                Some(document) => Err(CfgAdminError::ChangeWithDocumentNotFinished(
+                    fiscal_number,
+                    document,
+                )
+                .into()),
+                None => Ok(write.await?),
+            }
+        })
+    })
+    .await
+    .map_err(|e| match e.downcast::<CfgAdminError>() {
+        Ok(refused) => refused,
+        Err(other) => {
+            CfgAdminError::Infrastructure(format!("change with the shift closed: {other}"))
+        }
+    })
 }
 
 async fn ensure_fn_in_config(pool_main: &SqlitePool, fn_id: &str) -> Result<(), CfgAdminError> {
@@ -423,6 +486,7 @@ pub async fn add_tax_group_by(
         return Err(CfgAdminError::EmptyArgument("letter"));
     }
     ensure_fn_in_config(pool_main, fn_id).await?;
+    ResolvedTaxGroupBps::of_table(tx_num, txpr, dtpr, txal, 0)?;
 
     match tg_repo::insert(
         pool_secure,
@@ -507,32 +571,43 @@ pub async fn update_tax_rate_by(
     txal: Option<i64>,
     actor: Option<&str>,
 ) -> Result<(), CfgAdminError> {
-    refuse_tax_change_with_shift_not_closed(pool_main, fn_id).await?;
-    let current = tg_repo::find(pool_secure, fn_id, tx_num)
+    let (secure, register) = (pool_secure.clone(), fn_id.to_string());
+    let write = async move {
+        let current = tg_repo::find(&secure, &register, tx_num)
+            .await
+            .map_err(|e| CfgAdminError::Infrastructure(format!("tax_groups::find: {e}")))?
+            .ok_or_else(|| CfgAdminError::TaxGroupNotFound(register.clone(), tx_num))?;
+
+        let new_dtpr = dtpr.unwrap_or(current.dtpr);
+        let new_txpr = txpr.unwrap_or(current.txpr);
+        let new_txal = txal.unwrap_or(current.txal);
+        ResolvedTaxGroupBps::of_table(tx_num, new_txpr, new_dtpr, new_txal, current.txty)?;
+
+        tg_repo::update_rates(
+            &secure,
+            &register,
+            tx_num,
+            new_dtpr,
+            new_txpr,
+            new_txal,
+            current.txty,
+        )
         .await
-        .map_err(|e| CfgAdminError::Infrastructure(format!("tax_groups::find: {e}")))?
-        .ok_or_else(|| CfgAdminError::TaxGroupNotFound(fn_id.to_string(), tx_num))?;
-
-    let new_dtpr = dtpr.unwrap_or(current.dtpr);
-    let new_txpr = txpr.unwrap_or(current.txpr);
-    let new_txal = txal.unwrap_or(current.txal);
-
-    tg_repo::update_rates(
-        pool_secure,
+        .map_err(|e| match e {
+            TaxGroupsRepoError::NotFound { fn_id, tx_num } => {
+                CfgAdminError::TaxGroupNotFound(fn_id, tx_num)
+            }
+            other => CfgAdminError::Infrastructure(format!("tax_groups::update_rates: {other}")),
+        })?;
+        Ok((current, new_dtpr, new_txpr, new_txal))
+    };
+    let (current, new_dtpr, new_txpr, new_txal) = change_with_shift_closed(
+        pool_main,
         fn_id,
-        tx_num,
-        new_dtpr,
-        new_txpr,
-        new_txal,
-        current.txty,
+        CfgAdminError::TaxChangeWithShiftNotClosed,
+        write,
     )
-    .await
-    .map_err(|e| match e {
-        TaxGroupsRepoError::NotFound { fn_id, tx_num } => {
-            CfgAdminError::TaxGroupNotFound(fn_id, tx_num)
-        }
-        other => CfgAdminError::Infrastructure(format!("tax_groups::update_rates: {other}")),
-    })?;
+    .await?;
 
     let payload = serde_json::json!({
         "fn": fn_id, "tx_num": tx_num,
@@ -569,15 +644,24 @@ pub async fn remove_tax_group_by(
     tx_num: i64,
     actor: Option<&str>,
 ) -> Result<(), CfgAdminError> {
-    refuse_tax_change_with_shift_not_closed(pool_main, fn_id).await?;
-    tg_repo::soft_delete(pool_secure, fn_id, tx_num)
-        .await
-        .map_err(|e| match e {
-            TaxGroupsRepoError::NotFound { fn_id, tx_num } => {
-                CfgAdminError::TaxGroupNotFound(fn_id, tx_num)
-            }
-            other => CfgAdminError::Infrastructure(format!("tax_groups::soft_delete: {other}")),
-        })?;
+    let (secure, register) = (pool_secure.clone(), fn_id.to_string());
+    let write = async move {
+        tg_repo::soft_delete(&secure, &register, tx_num)
+            .await
+            .map_err(|e| match e {
+                TaxGroupsRepoError::NotFound { fn_id, tx_num } => {
+                    CfgAdminError::TaxGroupNotFound(fn_id, tx_num)
+                }
+                other => CfgAdminError::Infrastructure(format!("tax_groups::soft_delete: {other}")),
+            })
+    };
+    change_with_shift_closed(
+        pool_main,
+        fn_id,
+        CfgAdminError::TaxChangeWithShiftNotClosed,
+        write,
+    )
+    .await?;
 
     let payload = serde_json::json!({ "fn": fn_id, "tx_num": tx_num }).to_string();
     audit_info(
@@ -643,6 +727,8 @@ pub async fn add_payment_method_by(
     if name.trim().is_empty() {
         return Err(CfgAdminError::EmptyArgument("name"));
     }
+    let name =
+        document_text(TextKind::Free, name).map_err(CfgAdminError::PaymentNameNotWritable)?;
     // Audit Round-1 (2026-05-27): pay_index=0 → XML T="-1" semantic error.
     // DB CHECK enforces it too; admin-layer rejection surfaces a typed
     // error instead of generic Infrastructure(CHECK violation).
@@ -726,32 +812,51 @@ pub async fn update_payment_method_by(
     iscash: Option<bool>,
     actor: Option<&str>,
 ) -> Result<(), CfgAdminError> {
-    refuse_payment_form_change_with_shift_not_closed(pool_main, fn_id).await?;
-    let current = pm_repo::find(pool_secure, fn_id, pay_index)
-        .await
-        .map_err(|e| CfgAdminError::Infrastructure(format!("payment_methods::find: {e}")))?
-        .ok_or_else(|| CfgAdminError::PaymentMethodNotFound(fn_id.to_string(), pay_index))?;
+    let name = name
+        .map(|name| document_text(TextKind::Free, name).map(Cow::into_owned))
+        .transpose()
+        .map_err(CfgAdminError::PaymentNameNotWritable)?;
+    let (secure, register, rs2_fns) = (pool_secure.clone(), fn_id.to_string(), rs2_fns.clone());
+    let write = async move {
+        let current = pm_repo::find(&secure, &register, pay_index)
+            .await
+            .map_err(|e| CfgAdminError::Infrastructure(format!("payment_methods::find: {e}")))?
+            .ok_or_else(|| CfgAdminError::PaymentMethodNotFound(register.clone(), pay_index))?;
 
-    let new_name = name.unwrap_or(&current.name).to_string();
-    let new_iscash = iscash.unwrap_or(current.iscash);
+        let new_name = name.unwrap_or_else(|| current.name.clone());
+        let new_iscash = iscash.unwrap_or(current.iscash);
 
-    // CF2 — on an RS-2-enabled FN, a protected slot's `iscash` kind is frozen;
-    // refuse a mutation whose RESULT would violate the D1 policy.  A name-only
-    // update on a correctly-kinded protected slot keeps `new_iscash` == the
-    // required kind and passes.
-    enforce_protected_slot(rs2_fns, fn_id, pay_index, SlotMutation::SetKind(new_iscash))?;
+        // CF2 — on an RS-2-enabled FN, a protected slot's `iscash` kind is frozen;
+        // refuse a mutation whose RESULT would violate the D1 policy.  A name-only
+        // update on a correctly-kinded protected slot keeps `new_iscash` == the
+        // required kind and passes.
+        enforce_protected_slot(
+            &rs2_fns,
+            &register,
+            pay_index,
+            SlotMutation::SetKind(new_iscash),
+        )?;
 
-    pm_repo::update(pool_secure, fn_id, pay_index, &new_name, new_iscash)
-        .await
-        .map_err(|e| match e {
-            PaymentMethodsRepoError::NotFound { fn_id, pay_index } => {
-                CfgAdminError::PaymentMethodNotFound(fn_id, pay_index)
-            }
-            PaymentMethodsRepoError::DuplicateActiveName { fn_id, name } => {
-                CfgAdminError::DuplicatePaymentName(fn_id, name)
-            }
-            other => CfgAdminError::Infrastructure(format!("payment_methods::update: {other}")),
-        })?;
+        pm_repo::update(&secure, &register, pay_index, &new_name, new_iscash)
+            .await
+            .map_err(|e| match e {
+                PaymentMethodsRepoError::NotFound { fn_id, pay_index } => {
+                    CfgAdminError::PaymentMethodNotFound(fn_id, pay_index)
+                }
+                PaymentMethodsRepoError::DuplicateActiveName { fn_id, name } => {
+                    CfgAdminError::DuplicatePaymentName(fn_id, name)
+                }
+                other => CfgAdminError::Infrastructure(format!("payment_methods::update: {other}")),
+            })?;
+        Ok((current, new_name, new_iscash))
+    };
+    let (current, new_name, new_iscash) = change_with_shift_closed(
+        pool_main,
+        fn_id,
+        CfgAdminError::PaymentFormChangeWithShiftNotClosed,
+        write,
+    )
+    .await?;
 
     let payload = serde_json::json!({
         "fn": fn_id, "pay_index": pay_index,
@@ -789,20 +894,29 @@ pub async fn remove_payment_method_by(
     pay_index: i64,
     actor: Option<&str>,
 ) -> Result<(), CfgAdminError> {
-    refuse_payment_form_change_with_shift_not_closed(pool_main, fn_id).await?;
-    // CF2 — a protected D1 slot (1..=4) cannot be removed/inactivated on an
-    // FN with a live RS-2 RestHttp listener (the listener depends on it).
-    enforce_protected_slot(rs2_fns, fn_id, pay_index, SlotMutation::Remove)?;
-    pm_repo::soft_delete(pool_secure, fn_id, pay_index)
-        .await
-        .map_err(|e| match e {
-            PaymentMethodsRepoError::NotFound { fn_id, pay_index } => {
-                CfgAdminError::PaymentMethodNotFound(fn_id, pay_index)
-            }
-            other => {
-                CfgAdminError::Infrastructure(format!("payment_methods::soft_delete: {other}"))
-            }
-        })?;
+    let (secure, register, rs2_fns) = (pool_secure.clone(), fn_id.to_string(), rs2_fns.clone());
+    let write = async move {
+        // CF2 — a protected D1 slot (1..=4) cannot be removed/inactivated on an
+        // FN with a live RS-2 RestHttp listener (the listener depends on it).
+        enforce_protected_slot(&rs2_fns, &register, pay_index, SlotMutation::Remove)?;
+        pm_repo::soft_delete(&secure, &register, pay_index)
+            .await
+            .map_err(|e| match e {
+                PaymentMethodsRepoError::NotFound { fn_id, pay_index } => {
+                    CfgAdminError::PaymentMethodNotFound(fn_id, pay_index)
+                }
+                other => {
+                    CfgAdminError::Infrastructure(format!("payment_methods::soft_delete: {other}"))
+                }
+            })
+    };
+    change_with_shift_closed(
+        pool_main,
+        fn_id,
+        CfgAdminError::PaymentFormChangeWithShiftNotClosed,
+        write,
+    )
+    .await?;
     let payload = serde_json::json!({ "fn": fn_id, "pay_index": pay_index }).to_string();
     audit_info(
         pool_main,
@@ -1725,8 +1839,14 @@ pub async fn add_fn_by(
         )
         .map_err(|e| CfgAdminError::AddressOfOtherKind(new.fiscal_number.clone(), e))?;
     }
-    check_register_header(&new.into())?;
-    insert_register(pool_main, pool_secure, new, actor).await
+    let texts = check_register_header(&new.into())?;
+    let new = crate::db::repositories::fiscal_number_config::NewFnConfig {
+        org_name: Some(texts.org_name),
+        point_name: Some(texts.point_name),
+        org_address: Some(texts.address),
+        ..new.clone()
+    };
+    insert_register(pool_main, pool_secure, &new, actor).await
 }
 
 async fn insert_register(
@@ -1820,10 +1940,11 @@ fn check_tax_numbers(tax_number: &str, vat_number: Option<&str>) -> Result<(), C
 /// THE check of a register's header (order No. 13, form rows 1-4), for every product entrance that
 /// adds a register ([`add_fn_by`]) and for its change ([`set_register_header_by`]): the two numbers
 /// by their rule, then the business's name, the point's name and the address — not empty, by the
-/// same predicate that puts `HEADER_INCOMPLETE` into the status, and encodable in windows-1251.
+/// same predicate that puts `HEADER_INCOMPLETE` into the status, and fit for a document. Returns the
+/// three texts as they are written.
 pub fn check_register_header(
     header: &crate::services::register_header::HeaderValues<'_>,
-) -> Result<(), CfgAdminError> {
+) -> Result<crate::services::register_header::HeaderTexts, CfgAdminError> {
     check_tax_numbers(header.tax_number, header.vat_number)?;
     Ok(header.check_texts()?)
 }
@@ -1895,9 +2016,7 @@ async fn write_register_header_tx(
     change: &HeaderChange,
     actor: Option<&str>,
 ) -> anyhow::Result<bool> {
-    use crate::db::repositories::{
-        audit_log, document_header_snapshots, fiscal_documents, fiscal_number_config, shifts,
-    };
+    use crate::db::repositories::{audit_log, document_header_snapshots, fiscal_number_config};
     use crate::services::register_header::HeaderValues;
 
     let was = document_header_snapshots::current_header_tx(tx, fiscal_number).await?;
@@ -1913,13 +2032,16 @@ async fn write_register_header_tx(
         None => was.tax_number.clone(),
     };
     let vat_number = new(&change.vat_number, &was.vat_number).filter(|v| !v.trim().is_empty());
-    check_register_header(&HeaderValues {
+    let texts = check_register_header(&HeaderValues {
         org_name: org_name.as_deref(),
         point_name: point_name.as_deref(),
         address: address.as_deref(),
         tax_number: &tax_number,
         vat_number: vat_number.as_deref(),
     })?;
+    let org_name = Some(texts.org_name);
+    let point_name = Some(texts.point_name);
+    let address = Some(texts.address);
 
     // A blank stored VAT number is none (`fiscal_number_config::header_tn`).
     let was_vat = was.vat_number.as_ref().filter(|v| !v.trim().is_empty());
@@ -1930,20 +2052,11 @@ async fn write_register_header_tx(
         return Ok(false);
     }
     if numbers_change {
-        let refused = |obstacle| {
-            CfgAdminError::HeaderChangeNeedsClosedShift(fiscal_number.to_string(), obstacle)
-        };
-        if let Some(state) = shifts::unclosed_shift_state_for_fn(&mut **tx, fiscal_number).await? {
-            return Err(refused(HeaderChangeObstacle::Shift { state }).into());
-        }
-        if let Some((document_id, lnd, state)) =
-            fiscal_documents::first_using_tax_number_tx(tx, fiscal_number).await?
-        {
-            return Err(refused(HeaderChangeObstacle::Document {
-                document_id,
-                lnd,
-                state,
-            })
+        if let Some(obstacle) = change_obstacle_tx(tx, fiscal_number).await? {
+            return Err(CfgAdminError::HeaderChangeNeedsClosedShift(
+                fiscal_number.to_string(),
+                obstacle,
+            )
             .into());
         }
     }
@@ -2514,9 +2627,10 @@ pub fn rs2_fns_of(cfg: &crate::config::AppConfig) -> HashSet<String> {
 /// methods + outgress_profile + useecheckmegovua flag.  Operator
 /// invokes this to seed the missing rows.
 ///
-/// Idempotency semantics inherit from `bootstrap_fn_defaults`:
-/// existing active rows are preserved; soft-deleted defaults are
-/// reactivated; no row data is overwritten.
+/// The ONE entrance that switches a removed default tax group or payment form on again
+/// (`bootstrap::restore_fn_defaults`): with the register's shift closed, like every change of an
+/// existing one ([`change_with_shift_closed`]), and the audit row names each it switched on.  An
+/// active row is not touched; no row's values are overwritten.
 pub async fn bootstrap_defaults(
     pool_main: &SqlitePool,
     pool_secure: &SqlitePool,
@@ -2527,11 +2641,28 @@ pub async fn bootstrap_defaults(
     }
     ensure_fn_in_config(pool_main, fn_id).await?;
 
-    crate::runtime::bootstrap::bootstrap_fn_defaults(pool_secure, fn_id)
-        .await
-        .map_err(|e| CfgAdminError::Infrastructure(format!("bootstrap_fn_defaults: {e}")))?;
+    let (secure, register) = (pool_secure.clone(), fn_id.to_string());
+    let restored = change_with_shift_closed(
+        pool_main,
+        fn_id,
+        CfgAdminError::DefaultsWithShiftNotClosed,
+        async move { Ok(crate::runtime::bootstrap::restore_fn_defaults(&secure, &register).await) },
+    )
+    .await?;
 
-    let payload = serde_json::json!({ "fn": fn_id }).to_string();
+    // A row that failed does not undo the ones switched on: they are named either way.
+    let failed = restored.outcome.as_ref().err().map(ToString::to_string);
+    let payload = serde_json::json!({
+        "fn": fn_id,
+        "tax_groups_switched_on": restored.tax_groups.iter()
+            .map(|(tx_num, letter)| serde_json::json!({ "tx_num": tx_num, "letter": letter }))
+            .collect::<Vec<_>>(),
+        "payment_forms_switched_on": restored.payment_forms.iter()
+            .map(|(pay_index, name)| serde_json::json!({ "pay_index": pay_index, "name": name }))
+            .collect::<Vec<_>>(),
+        "failed": failed,
+    })
+    .to_string();
     audit_info(
         pool_main,
         "operator",
@@ -2540,5 +2671,8 @@ pub async fn bootstrap_defaults(
         &payload,
         None,
     )
-    .await
+    .await?;
+    restored
+        .outcome
+        .map_err(|e| CfgAdminError::Infrastructure(format!("bootstrap_fn_defaults: {e}")))
 }

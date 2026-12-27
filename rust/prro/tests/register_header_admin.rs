@@ -495,7 +495,12 @@ async fn add_fn_demands_the_header_and_set_header_changes_it_through_the_config_
         assert!(refusal.to_string().contains(says), "{says}: {refusal}");
         assert_eq!(refusal.exit_code(), 64);
     }
-    run_add_fn(&cfg, add_args()).await.expect("added");
+    // A line break is no reason to refuse: in the header it is a space, added or changed.
+    let broken = AddFnArgs {
+        org_address: some("м. Умовне,\nвул. Вигадана, 1"),
+        ..add_args()
+    };
+    run_add_fn(&cfg, broken).await.expect("added");
 
     let point = |name: &str| HeaderChange {
         point_name: some(name),
@@ -507,7 +512,7 @@ async fn add_fn_demands_the_header_and_set_header_changes_it_through_the_config_
     assert!(refusal
         .to_string()
         .contains("HEADER_FIELD_EMPTY: the point's name"));
-    assert!(run_set_header(&cfg, FN.into(), point("Кіоск 2"))
+    assert!(run_set_header(&cfg, FN.into(), point("Кіоск\r\n2"))
         .await
         .unwrap());
     assert!(!run_set_header(&cfg, FN.into(), point("Кіоск 2"))

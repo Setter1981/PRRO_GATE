@@ -4,6 +4,8 @@
 //! Every function returns `None` for a name it does not know; the page then shows the raw
 //! name (escaped) — only audit event types are expected to hit that path.
 
+use crate::services::reconciliation::tax_answer::Reading;
+
 /// Tone of a status word — colour is never the only signal, the word is always shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
@@ -335,6 +337,12 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "ACCEPTED_RULING_NOT_CONFIRMED" => {
             "рішення «прийнято» не записано: податкова не підтверджує номер документа"
         }
+        "NOT_ACCEPTED_BUT_TAX_SERVICE_HOLDS_IT" => {
+            "рішення «не прийнято» не записано: податкова має цей документ"
+        }
+        "NOT_ACCEPTED_RULING_UNPROVEN" => {
+            "рішення «не прийнято» ухвалено, хоча відповідь податкової його не доводить"
+        }
         "OPERATOR_DELIVERY_RETRY" => "документ передано ще раз (рішення оператора)",
         "DELIVERY_RETRY_ACCEPTED" => {
             "податкова прийняла документ, переданий ще раз (або вже мала його)"
@@ -362,6 +370,23 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "TIP_GUARD_DEFERRED_ANSWER_BEHIND" => {
             "під час запуску ДПС назвала старіший документ цієї каси: її відповідь запізнюється, касу не заблоковано"
         }
+        "TIP_GUARD_DEFERRED_EMPTY_ANSWER" => {
+            "під час запуску ДПС не назвала жодного документа цієї каси, хоча раніше їх приймала: касу не заблоковано"
+        }
+        "TIP_GUARD_DEFERRED_UNDECIDED_DOCUMENT" => {
+            "під час запуску ДПС назвала документ, що чекає рішення людини: касу не заблоковано"
+        }
+        "TAX_SERVICE_NAMES_RULED_OUT_DOCUMENT" => {
+            "ДПС має документ, щодо якого записано рішення «не прийнято»"
+        }
+        "TAX_SERVICE_NAMES_UNDECIDED_DOCUMENT" => "ДПС має документ, що чекає рішення людини",
+        "TAX_SERVICE_NAMES_NEVER_OWED_DOCUMENT" => {
+            "ДПС має документ, який шлюз вважав не переданим"
+        }
+        "TAX_ANSWER_ID_CONTENT_DISAGREE" => {
+            "відповідь ДПС суперечлива: номер одного документа, а вміст — іншого"
+        }
+        "TAX_SERVICE_REFUSED_QUESTION" => "ДПС відмовила у відповіді про останній документ каси",
         "SENT_DOCUMENT_WAITS_ANSWER_BEHIND" => {
             "ДПС відповідає із запізненням: документ уже 15 хвилин чекає підтвердження"
         }
@@ -425,6 +450,11 @@ pub fn event_details(event: &str, payload: Option<&str>) -> Option<String> {
     Some(match v["divergence"].as_str()? {
         "MISMATCH" => format!(
             "у ДПС останній документ — {}, у шлюзі — {}",
+            id("dps_last_chk_id"),
+            id("expected_server_fiscal_no")
+        ),
+        "RULED_OUT_DOCUMENT_TAKEN" => format!(
+            "у ДПС останній документ — {}: щодо нього записано рішення «не прийнято», а ДПС його має; у шлюзі останній — {}",
             id("dps_last_chk_id"),
             id("expected_server_fiscal_no")
         ),
@@ -496,6 +526,40 @@ pub fn rechain_refusal(code: &str) -> String {
             "підписати не вдалося; служба спробує ще раз сама.".to_string()
         }
         other => format!("{other}. Зверніться до підтримки: документи збережено, їх не скасовано."),
+    }
+}
+
+/// What the tax service's answer said about a document, one sentence for each kind — what the command
+/// line says by `Reading::said`.
+pub fn tax_answer_said(reading: Reading) -> String {
+    match reading {
+        Reading::NoAnswer => "ДПС не відповіла.".to_string(),
+        Reading::SaysNothing(_) => {
+            "ДПС відповіла, але з відповіді не видно, які документи каси вона має.".to_string()
+        }
+        Reading::Refused { code } => format!(
+            "ДПС відмовила у відповіді про останній документ каси{}.",
+            code.map(|c| format!(" (код {c})")).unwrap_or_default()
+        ),
+        Reading::Empty { .. } => "ДПС не назвала жодного документа цієї каси.".to_string(),
+        Reading::This => "Останній документ каси в ДПС — саме цей.".to_string(),
+        Reading::Predecessor => "Останній у ДПС — той, що стоїть перед цим документом.".to_string(),
+        Reading::OwnBehind { lnd } => format!("Останній у ДПС — старіший документ каси, № {lnd}."),
+        Reading::OwnLater { lnd, .. } => {
+            format!("Останній у ДПС — пізніший документ каси, № {lnd}.")
+        }
+        Reading::OwnRequest { .. } => "Останній у ДПС — запит офлайн-кодів цієї каси.".to_string(),
+        Reading::OwnRuledOut { lnd } => format!(
+            "Останній у ДПС — документ каси № {lnd}, щодо якого ухвалено рішення «не прийнято»."
+        ),
+        Reading::OwnUndecided { lnd } => format!(
+            "Останній у ДПС — документ каси № {lnd}, що чекає рішення людини: спершу вирішіть щодо \
+             нього."
+        ),
+        Reading::OwnNeverOwed { lnd } => {
+            format!("Останній у ДПС — документ каси № {lnd}, який, за даними шлюзу, не надсилався.")
+        }
+        Reading::Foreign => "Останній у ДПС — документ, якого шлюз не знає.".to_string(),
     }
 }
 
@@ -627,6 +691,11 @@ mod tests {
         assert_eq!(
             event_details("TIP_GUARD_STALE_LEDGER", Some(not_found)).as_deref(),
             Some("у ДПС немає жодного документа каси, у шлюзі останній — OUR-7")
+        );
+        let ruled_out = r#"{"divergence":"RULED_OUT_DOCUMENT_TAKEN","expected_server_fiscal_no":"SFN-5","dps_last_chk_id":"SFN-4"}"#;
+        assert_eq!(
+            event_details("TIP_GUARD_STALE_LEDGER", Some(ruled_out)).as_deref(),
+            Some("у ДПС останній документ — SFN-4: щодо нього записано рішення «не прийнято», а ДПС його має; у шлюзі останній — SFN-5")
         );
         let malformed = r#"{"divergence":"MALFORMED_TAIL"}"#;
         assert_eq!(

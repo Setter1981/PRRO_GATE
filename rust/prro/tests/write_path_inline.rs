@@ -1528,11 +1528,8 @@ async fn lastchk_drift_terminalises_inbox_and_leaves_doc_sent() {
     seed_node_state_online(&pool, shift_id).await;
     let row = seed_inbox_sell(&pool).await;
 
-    // send OK; lastChk returns an EMPTY id → by_server_fiscal_no → NotFound → Drift.
-    let dps = DualStub::new(
-        Ok(ack(SERVER_FISCAL_NO, vec![])),
-        Ok(ack("", vec![0x01; 64])),
-    );
+    // send OK; lastChk returns an EMPTY id and nothing with it: "no document of this register".
+    let dps = DualStub::new(Ok(ack(SERVER_FISCAL_NO, vec![])), Ok(ack("", Vec::new())));
     let sign_ctx = det_signing_ctx();
     let fn_sign = CheckSignBlob(vec![0xAB, 0xCD]);
     let gate = Arc::new(tokio::sync::Mutex::new(()));

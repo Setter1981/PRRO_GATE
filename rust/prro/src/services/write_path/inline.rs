@@ -16,19 +16,15 @@
 //! `stage_send::run` reaches `Sent { server_fiscal_no, attempt_no }` but
 //! discards the DPS send-response `data_sign`; `kvt2_advance::advance_to_ack`
 //! REQUIRES `kvt1_raw_bytes` (the lastChk `data_sign`).  So after `Sent` the
-//! inline ladder performs an inline lastChk by `server_fiscal_no` via
-//! [`online_confirm`] to recover the evidence, then drives `advance_to_ack`.
-//!
-//! [`online_confirm`] is a thin runtime-neutral wrapper that REUSES the drain's
-//! pure classifier (`classify_check_result`) so the KVT1/hold/drift routing is
-//! NOT duplicated — but it yields a 3-shape [`InlineConfirmOutcome`] (NO
-//! `BootError`, NO drain source-routing leaking into the inline path).
+//! inline ladder asks lastChk once ([`online_confirm_on_ledger`]) to recover the
+//! evidence, then drives `advance_to_ack`.  The answer is read by the one rule
+//! every place shares (`reconciliation::tax_answer`).
 
 use sqlx::SqlitePool;
 use tokio::sync::OwnedMutexGuard;
 
 use crate::db::models::enums::{DocState, DocType, NodeMode, Severity, ShiftState};
-use crate::db::models::ids::{DocumentId, OfflineSessionId, ShiftId};
+use crate::db::models::ids::{DocumentId, OfflineSessionId};
 use crate::db::repositories::audit_log;
 use crate::db::repositories::fiscal_documents::{self, TerminalOutcome};
 use crate::db::repositories::ingress_inbox::{self, InboxRow};
@@ -38,16 +34,18 @@ use crate::db::tx::with_immediate;
 use crate::db::types::{DbDocState, DbDocType};
 use crate::runtime::ingress::canonical_builder::build_canonical;
 use crate::runtime::ingress::convert::aggregate_z_payload_for_shift;
-use crate::runtime::ingress::replay::is_terminally_failed;
+use crate::runtime::ingress::handler::convert_error_code;
+use crate::runtime::ingress::replay::{is_terminally_failed, told_of, Failure, Told};
 use crate::runtime::ingress::seam::{FiscalError, FiscalOutcome, OfflineIssue, ServerRefusal};
 use crate::runtime::ingress::z_builder::{
     build_z_canonical, ensure_full_z_surface_ready, z_gate, ZGate,
 };
 use crate::services::offline_sync::kvt2_confirm::{
-    classify_check_result, commit_answer_behind_envelope, Kvt2ConfirmOutcome, Kvt2ConfirmSource,
-    Kvt2ConfirmStructuralReason,
+    commit_answer_behind_envelope, is_usable_receipt,
 };
 use crate::services::reconciliation::boot_phase::AnswerBehindRows;
+use crate::services::reconciliation::tax_answer::{self, Reading, RequestState};
+use crate::services::reconciliation::tax_answer_rows::{self, read_about_document};
 use crate::services::shift::transition as shift_transition;
 use crate::services::time_budget::{self, TimeBudgetGate};
 use crate::services::write_path::dispatch::{dispatch_post_sign, PostSignRoute};
@@ -64,148 +62,128 @@ use crate::services::write_path::stage_offline_ack::OfflineAckOutcome;
 use crate::services::write_path::stage_send::{self, StageSendOutcome};
 use crate::services::write_path::stage_sign::{self, SigningContext};
 use crate::services::write_path::types::{
-    hex_encode_lower, CanonicalFiscalCommand, UnconfirmedReceipt, WorkerProcessResult,
+    hex_encode_lower, CanonicalFiscalCommand, Channel, UnconfirmedReceipt, WorkerProcessResult,
 };
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::CheckSignBlob;
 
-/// Outcome of the inline online `Sent → ACK` confirm step ([`online_confirm`]).
-/// Runtime-neutral 3-shape projection of the drain's `Kvt2ConfirmOutcome`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InlineConfirmOutcome {
-    /// lastChk matched with non-empty `data_sign` — the KVT1 evidence the
-    /// caller feeds into `advance_to_ack(kvt1_raw_bytes = .0)`.
-    Acked(Vec<u8>),
-    /// Transient / no-KVT1-evidence (DPS transport/server/auth/decode error,
-    /// or matched id with EMPTY `data_sign`).  The caller leaves the doc at
-    /// `Sent` → `Ok(FiscalOutcome{document_state: Sent})` → 202 IN_PROGRESS;
-    /// drain/B1 completes the ACK later.  NEVER a terminal failure.
-    Hold,
-    /// Structural drift — `NotFound` / `ServerFiscalIdMismatch` from a
-    /// Sent-fresh online send (the server does not recognise the id we just
-    /// got from it).  To the caller the same as `Hold` — the document is issued
-    /// — and recorded ([`online_confirm_on_ledger`]).
-    Drift,
-}
-
-/// Inline online confirm: lastChk by `server_fiscal_no` → recover the KVT1
-/// `data_sign` evidence.  Reuses [`classify_check_result`] (`SentFresh`
-/// context) so the KVT1/hold/drift classification is single-sourced.
-///
-/// **I1**: the only IO is `by_server_fiscal_no` (a `last_chk` wire call), which
-/// `assert_not_in_with_immediate`s — it MUST be called OUTSIDE every
-/// `with_immediate` envelope.  No DB writes here.
-///
-/// The answer alone, the ledger not asked: the write path calls [`online_confirm_on_ledger`].
-pub async fn online_confirm(
-    dps: &dyn DpsChannel,
-    fn_sign: &CheckSignBlob,
-    server_fiscal_no: &str,
-) -> InlineConfirmOutcome {
-    online_confirm_observed(dps, fn_sign, server_fiscal_no)
-        .await
-        .0
-}
-
-/// [`online_confirm`] of the just-sent document `doc_id`: its receipt, or `None` — not yet.
+/// Ask `lastChk` about the just-sent document `doc_id`: its receipt, or `None` — not yet.
 ///
 /// The `Sending → Sent` CAS has stamped the tax service's number, so the document IS issued and the
 /// question only tries to fetch the receipt early: no answer to it refuses the request (bd
 /// `PRRO_GATE-dhll`). With `None` the document stays `SENT`, its request open, and the online
-/// convergence settles it as any other `SENT` document. An answer that does not name the document
-/// is recorded ([`online_confirm_record`]); a database fault there is logged and changes nothing.
+/// convergence settles it as any other `SENT` document. The answer is read by the one shared rule
+/// (`reconciliation::tax_answer`); one that does not name the document is recorded
+/// ([`online_confirm_record`]); a database fault there is logged and changes nothing.
+///
+/// **I1**: the only network is `last_chk`, outside every write transaction.
 async fn online_confirm_on_ledger(
     pool: &SqlitePool,
     dps: &dyn DpsChannel,
     fn_sign: &CheckSignBlob,
     fiscal_number: &str,
     doc_id: DocumentId,
-    doc_lnd: i64,
     server_fiscal_no: &str,
 ) -> Option<Vec<u8>> {
-    let (confirm, drift) = online_confirm_observed(dps, fn_sign, server_fiscal_no).await;
-    if let Some(reason) = drift {
-        let recorded = online_confirm_record(
+    let asked = tax_answer::ask_whole(dps, fn_sign).await;
+    let read = async {
+        let about = read_about_document(pool, fiscal_number, doc_id, &asked, "sale").await?;
+        online_confirm_record(
             pool,
             fiscal_number,
             doc_id,
-            doc_lnd,
             server_fiscal_no,
-            reason,
+            asked.check_id(),
+            about,
         )
-        .await;
-        if let Err(error) = recorded {
+        .await?;
+        anyhow::Ok(about.reading)
+    };
+    // Boxed: the write path's future is near the stack's limit.
+    match Box::pin(read).await {
+        Ok(Reading::This) => (asked.reply.and_then(Result::ok))
+            .map(|ack| ack.data_sign)
+            .filter(|receipt| is_usable_receipt(receipt)),
+        Ok(_) => None,
+        Err(error) => {
             tracing::error!(
                 fiscal_number,
                 document_id = %hex_encode_lower(doc_id.as_bytes()),
                 error = format!("{error:#}"),
-                "a just-sent document's lastChk did not name it, and that could not be recorded; \
-                 the document waits SENT"
+                "the answer to a just-sent document's lastChk could not be read against the ledger \
+                 or recorded; the document waits SENT"
             );
+            None
         }
-    }
-    match confirm {
-        InlineConfirmOutcome::Acked(kvt1_raw_bytes) => Some(kvt1_raw_bytes),
-        InlineConfirmOutcome::Hold | InlineConfirmOutcome::Drift => None,
     }
 }
 
-/// What the answer that did not name the just-sent document was, on the document:
-/// - one of this register's own taken documents below `doc_lnd` — behind: the rule, the read and
-///   the rows of the SENT probe and of the drain (`kvt2_confirm::ask_lastchk_about`), `asked_by` =
-///   `sale` whatever the document's type;
+/// What the answer that did not name the just-sent document was, on the document (`asked_by` =
+/// `sale` whatever its type):
+/// - behind — a document of ours below it, what stood before it (a code request included), one a
+///   person ruled out: the rows of the SENT probe and of the drain;
 /// - no document at all (for a register's first document that IS "behind") — a Warning,
 ///   `INLINE_CONFIRM_EMPTY_ANSWER`;
-/// - any other number — an Error, `INLINE_CONFIRM_DRIFT`.
-///
-/// After the wire call; the read outside any transaction.
+/// - the question refused, or one of ours a person has yet to rule on: its own row, written with the
+///   reading;
+/// - anything else — an Error, `INLINE_CONFIRM_DRIFT`, `kind` = the reading;
+/// - nothing said — nothing recorded.
 async fn online_confirm_record(
     pool: &SqlitePool,
     fiscal_number: &str,
     doc_id: DocumentId,
-    doc_lnd: i64,
     server_fiscal_no: &str,
-    reason: Kvt2ConfirmStructuralReason,
+    check_id: &str,
+    about: tax_answer_rows::Told,
 ) -> anyhow::Result<()> {
-    let (event, severity, payload) = match reason {
-        Kvt2ConfirmStructuralReason::LastChkIdMismatch { observed, expected } => {
-            let below = fiscal_documents::submitted_below_lnd_with_number(
-                pool,
-                fiscal_number,
+    // A document is always asked about here.
+    let doc_lnd = about.asked_lnd.unwrap_or_default();
+    let (event, severity, payload) = match about.reading {
+        Reading::This
+        | Reading::NoAnswer
+        | Reading::SaysNothing(_)
+        | Reading::Refused { .. }
+        | Reading::OwnUndecided { .. } => return Ok(()),
+        Reading::Predecessor
+        | Reading::OwnBehind { .. }
+        | Reading::OwnRuledOut { .. }
+        | Reading::OwnRequest {
+            state: RequestState::Superseded,
+        } => {
+            let rows = AnswerBehindRows {
+                fiscal_number: fiscal_number.to_string(),
+                document_id: doc_id,
+                held_in: DocState::Sent,
+                attempt_no: None,
+                actual_id: check_id.to_string(),
                 doc_lnd,
-                &observed,
-            )
-            .await?;
-            if let Some(returned_lnd) = below {
-                let rows = AnswerBehindRows {
-                    fiscal_number: fiscal_number.to_string(),
-                    document_id: doc_id,
-                    held_in: DocState::Sent,
-                    attempt_no: None,
-                    actual_id: observed,
-                    doc_lnd,
-                    returned_lnd,
-                    asked_by: "sale",
-                };
-                commit_answer_behind_envelope(pool, rows, None).await?;
-                return Ok(());
-            }
-            let payload = serde_json::json!({
-                "fiscal_number": fiscal_number,
-                "doc_lnd": doc_lnd,
-                "expected": expected,
-                "observed": observed,
-            });
-            ("INLINE_CONFIRM_DRIFT", Severity::Error, payload)
+                returned_lnd: about.returned_lnd,
+                answer: about.reading.name(),
+                asked_by: "sale",
+            };
+            commit_answer_behind_envelope(pool, rows, None, true).await?;
+            return Ok(());
         }
-        // `NotFoundOutsideSentReplay`: the classifier gives no other reason after a fresh send.
-        _ => {
+        Reading::Empty { .. } => {
             let payload = serde_json::json!({
                 "fiscal_number": fiscal_number,
                 "doc_lnd": doc_lnd,
                 "server_fiscal_no": server_fiscal_no,
             });
             ("INLINE_CONFIRM_EMPTY_ANSWER", Severity::Warning, payload)
+        }
+        Reading::OwnLater { .. }
+        | Reading::OwnRequest { .. }
+        | Reading::OwnNeverOwed { .. }
+        | Reading::Foreign => {
+            let payload = serde_json::json!({
+                "fiscal_number": fiscal_number,
+                "doc_lnd": doc_lnd,
+                "expected": server_fiscal_no,
+                "observed": check_id,
+                "kind": about.reading.name(),
+            });
+            ("INLINE_CONFIRM_DRIFT", Severity::Error, payload)
         }
     };
     audit_log::append(
@@ -219,57 +197,6 @@ async fn online_confirm_record(
     )
     .await?;
     Ok(())
-}
-
-/// The question and its classification, with the reason of a [`InlineConfirmOutcome::Drift`].
-async fn online_confirm_observed(
-    dps: &dyn DpsChannel,
-    fn_sign: &CheckSignBlob,
-    server_fiscal_no: &str,
-) -> (InlineConfirmOutcome, Option<Kvt2ConfirmStructuralReason>) {
-    let result = dps.by_server_fiscal_no(fn_sign, server_fiscal_no).await;
-    // `superseded: false` — SEAM-B-3's superseded exception is
-    // SentReplay-exclusive; the inline online-confirm path is always
-    // SentFresh (the doc was just sent this call), so it can never be
-    // superseded by a newer submitted doc.
-    let outcome = classify_check_result(result, Kvt2ConfirmSource::SentFresh, None, false);
-    let mut drift = None;
-    let confirm = match outcome {
-        Kvt2ConfirmOutcome::Acked { kvt1_raw_bytes, .. } => {
-            InlineConfirmOutcome::Acked(kvt1_raw_bytes)
-        }
-        Kvt2ConfirmOutcome::Hold { .. } => InlineConfirmOutcome::Hold,
-        Kvt2ConfirmOutcome::StructuralDrift { reason, .. } => {
-            drift = Some(reason);
-            InlineConfirmOutcome::Drift
-        }
-        Kvt2ConfirmOutcome::SentNotFoundDowngrade { .. } => {
-            // Structurally unreachable: `classify_check_result` only emits
-            // `SentNotFoundDowngrade` for the `SentReplay` source (the
-            // safe-redrive path); we always pass `SentFresh`.  If this ever
-            // fires, the classifier routing regressed.
-            unreachable!(
-                "online_confirm: SentNotFoundDowngrade is SentReplay-exclusive; \
-                 SentFresh cannot produce it (classify_check_result routing breach)"
-            )
-        }
-        Kvt2ConfirmOutcome::SupersededHold { .. } => {
-            // Structurally unreachable: SEAM-B-3's `SupersededHold` only
-            // fires when the caller passes `superseded == true`, which is
-            // SentReplay-exclusive; this path always passes `false`
-            // (SentFresh).  If this fires, classifier routing regressed.
-            unreachable!(
-                "online_confirm: SupersededHold is SentReplay-exclusive; \
-                 SentFresh + superseded=false cannot produce it (routing breach)"
-            )
-        }
-        Kvt2ConfirmOutcome::AnswerBehind { .. } => {
-            // Structurally unreachable: only `kvt2_confirm::ask_lastchk_about` yields it (it reads
-            // the ledger); the pure classifier called here never does.
-            unreachable!("online_confirm: classify_check_result does not produce AnswerBehind")
-        }
-    };
-    (confirm, drift)
 }
 
 /// Decode a `lower(hex(document_id))` (32 lowercase hex chars — the shape
@@ -289,17 +216,11 @@ fn hex32_to_document_id(s: &str) -> Option<DocumentId> {
 /// Pure ledger-state → `FiscalOutcome`/`FiscalError` projection (no IO).
 ///
 /// Used by the replay-resolve arms (Noop / ResolveReplay / a post-`Sent`
-/// advance failure): the durable ledger row is the truth, mapped per the seam
-/// `document_state` contract —
-///   - `Ack` / `OfflineLocalAck` (terminal SUCCESS) → `FiscalOutcome` (200);
-///   - `Rejected` (terminal FAILURE) → `DpsRejected` (422);
-///   - `RequiresManualReconciliation` — by its standing (`fiscal_documents::is_ruled_out`): nobody
-///     ruled on it → `FiscalOutcome` (202 AWAITS_OPERATOR_RULING; never a refusal, the request
-///     stays open for the ruling), ruled out → `DpsRejected` (422);
-///   - `Cancelled` / a malformed `document_id` → `Internal`
-///     (`REPLAY_LEDGER_DRIFT`, 500);
-///   - anything else (in-flight: Prepared/Signed/…/Sent/Kvt1/Kvt2/
-///     ErrorRetryable) → `FiscalOutcome` (202 IN_PROGRESS).
+/// advance failure): the durable ledger row is the truth. What is told about the document is the
+/// ONE table's ([`told_of`]) — a failed one → `Err` (422: `DOC_ABORTED` for one aborted before it
+/// was issued, else `DpsRejected`), any other → `FiscalOutcome`, which the handler reads by the same
+/// table (200, 202 IN_PROGRESS, 202 AWAITS_OPERATOR_RULING). A malformed `document_id` →
+/// `Internal` (`REPLAY_LEDGER_DRIFT`, 500).
 fn terminal_to_outcome(
     o: TerminalOutcome,
     request_id: [u8; 16],
@@ -309,56 +230,29 @@ fn terminal_to_outcome(
         code: codes::REPLAY_LEDGER_DRIFT,
     })?;
     let offline = OfflineIssue::from_ledger(&o);
-    let ruled_out = o.is_ruled_out();
-    match o.state {
-        DocState::Ack | DocState::OfflineLocalAck => Ok(FiscalOutcome {
-            document_id,
-            fiscal_id: o.server_fiscal_no,
-            fiscal_ts: o.first_kvt1_at,
-            document_state: o.state,
-            report_xml: None,
-            offline,
-        }),
-        DocState::Rejected => Err(FiscalError::DpsRejected {
+    match told_of(&o) {
+        // Non-issued terminal: an operation refused before issuance.  The original reason is
+        // not stored on the row.
+        Told::Failed(how @ Failure::Aborted) => Err(FiscalError::OfflineRefused {
             request_id,
-            server_refusal: None,
+            code: how.code(),
         }),
-        DocState::RequiresManualReconciliation if ruled_out => Err(FiscalError::DpsRejected {
-            request_id,
-            server_refusal: None,
-        }),
-        DocState::Cancelled => Err(FiscalError::Internal {
-            request_id,
-            code: codes::REPLAY_LEDGER_DRIFT,
-        }),
-        // Non-issued terminal: an operation refused before issuance.  A re-submit
-        // resolving against this row gets a typed refusal (the original reason is
-        // not stored on the row) — never a false 202-in-flight or 200-success.
-        DocState::Aborted => Err(FiscalError::OfflineRefused {
-            request_id,
-            code: codes::DOC_ABORTED,
-        }),
-        // In-flight states → 202 IN_PROGRESS (deterministic replay/poll).
-        // EXPLICITLY enumerated (review OCF-4): a future DocState variant
-        // must be deliberately classified here — a new TERMINAL state
-        // silently mapping to 202-in-flight would be a fiscal-truth bug.
-        // `RequiresManualReconciliation` here is undecided (ruled out: above).
-        DocState::RequiresManualReconciliation
-        | DocState::Prepared
-        | DocState::Signed
-        | DocState::Encrypted
-        | DocState::Sending
-        | DocState::Sent
-        | DocState::Kvt1
-        | DocState::Kvt2
-        | DocState::ErrorRetryable => Ok(FiscalOutcome {
-            document_id,
-            fiscal_id: o.server_fiscal_no,
-            fiscal_ts: o.first_kvt1_at,
-            document_state: o.state,
-            report_xml: None,
-            offline,
-        }),
+        Told::Failed(Failure::Rejected | Failure::Cancelled | Failure::RuledOut) => {
+            Err(FiscalError::DpsRejected {
+                request_id,
+                server_refusal: None,
+            })
+        }
+        Told::Issued | Told::IssuedOffline | Told::InProgress | Told::AwaitsRuling => {
+            Ok(FiscalOutcome {
+                document_id,
+                fiscal_id: o.server_fiscal_no,
+                fiscal_ts: o.first_kvt1_at,
+                document_state: o.state,
+                report_xml: None,
+                offline,
+            })
+        }
     }
 }
 
@@ -411,7 +305,7 @@ async fn resolve_against_ledger(
 
 /// Is a ledger-resolve `Err` a TERMINAL VERDICT (the ledger POSITIVELY says
 /// the receipt terminally failed) — vs an UNKNOWN-truth drift (no doc row /
-/// DB read error / malformed id / Cancelled-lumped)?  A document waiting for a
+/// DB read error / malformed id)?  A document waiting for a
 /// person's ruling is neither: it resolves to an outcome, not an `Err`.
 ///
 /// Only a terminal verdict may terminalise our inbox lease: `stage_finalize`
@@ -567,10 +461,9 @@ pub(crate) async fn escalate_inline_chain_seed_mismatch(
 
 /// The shift-class doc types whose DPS reject escalates the FN shift to RMR
 /// (PR-Z2 step 3, edges 4/12), as opposed to a SELL/RETURN per-doc terminal —
-/// except a DEFINITE refusal of an online `SHIFT_OPEN`, which quarantines the
-/// never-opened shift instead ([`quarantine_refused_shift_open`], 2026-12-13), and a
-/// DEFINITE refusal of an online `Z_REPORT` / `SHIFT_CLOSE`, which takes the
-/// not-closed shift back to `OPENED` ([`reopen_refused_close`], 2026-12-13).
+/// except a DEFINITE refusal of an online one, which takes the shift back instead
+/// ([`undo_refused_shift_document`], 2026-12-13): a never-opened shift is quarantined, a
+/// not-closed one is `OPENED` again.
 fn is_shift_class(doc_type: DocType) -> bool {
     matches!(
         doc_type,
@@ -649,16 +542,14 @@ fn shift_open_elsewhere(text: &str) -> Option<Option<String>> {
     Some((!digits.is_empty()).then_some(digits))
 }
 
-/// P1 2026-12-13 — a DEFINITE tax-service refusal of an online `SHIFT_OPEN` (the
-/// document just went `Sending → Rejected`: pre-SENT, lnd consumed, seed not
-/// advanced — D2) means the shift was NOT opened.  Quarantine the dead shift row the
-/// way the boot orphan path (branch e2) does — `force_orphan_shift_to_error` +
-/// `clear_active_shift_projection` — so the register is back to "no active shift"
-/// and can open again at once; ONE `with_immediate`, with its audit row (no network,
-/// no crypto inside).  Applies only when the document is that refused `SHIFT_OPEN`
-/// and the projection still points at its shift in `OPENING`; otherwise returns
-/// `Ok(false)` and the caller keeps the manual-reconciliation escalation.
-async fn quarantine_refused_shift_open(
+/// P1 2026-12-13 (operator decisions) — a DEFINITE tax-service refusal of an online shift
+/// document (it just went `Sending → Rejected`: pre-SENT, lnd consumed, seed not advanced —
+/// D2): the shift was not opened / not closed there, so it goes back at once —
+/// [`shift_transition::undo_refused_shift_document`], the ONE definition the start uses too —
+/// and the register opens again, or the cashier sells on and retries the Z.  ONE
+/// `with_immediate`, with its audit row (no network, no crypto inside).  `Ok(false)` — the
+/// condition does not hold — and the caller keeps the manual-reconciliation escalation.
+async fn undo_refused_shift_document(
     pool: &SqlitePool,
     fiscal_number: &str,
     doc_id: DocumentId,
@@ -667,147 +558,56 @@ async fn quarantine_refused_shift_open(
     let fn_owned = fiscal_number.to_string();
     with_immediate(pool, move |tx| {
         Box::pin(async move {
-            let doc: Option<(Vec<u8>, i64)> = sqlx::query_as(
-                "SELECT shift_id, lnd FROM fiscal_documents \
-                 WHERE document_id = ? AND fiscal_number = ? AND doc_type = 'SHIFT_OPEN' \
-                   AND state = 'REJECTED' AND COALESCE(server_fiscal_no, '') = '' \
-                   AND shift_id IS NOT NULL",
-            )
-            .bind(&doc_id.as_bytes()[..])
-            .bind(&fn_owned)
-            .fetch_optional(&mut **tx)
-            .await?;
-            let Some((shift_bytes, lnd)) = doc else {
+            let Some(undone) = shift_transition::undo_refused_shift_document(tx, &fn_owned).await?
+            else {
                 return Ok(false);
             };
-            let opening: Option<i64> = sqlx::query_scalar(
-                "SELECT 1 FROM node_state ns JOIN shifts s ON s.shift_id = ns.current_shift_id \
-                 WHERE ns.fiscal_number = ? AND ns.current_shift_id = ? \
-                   AND ns.shift_state = 'OPENING' AND s.state = 'OPENING'",
-            )
-            .bind(&fn_owned)
-            .bind(&shift_bytes)
-            .fetch_optional(&mut **tx)
-            .await?;
-            if opening.is_none() {
-                return Ok(false);
-            }
-            let shift_id = <[u8; 16]>::try_from(shift_bytes.as_slice())
-                .map(ShiftId::from_bytes)
-                .map_err(|_| anyhow::anyhow!("quarantine: malformed shift_id"))?;
-            shift_transition::force_orphan_shift_to_error(tx, shift_id).await?;
-            shift_transition::clear_active_shift_projection(tx, &fn_owned).await?;
-            let payload = serde_json::json!({
-                "fiscal_number": fn_owned,
-                "shift_id": hex_encode_lower(shift_id.as_bytes()),
-                "document_id": hex_encode_lower(doc_id.as_bytes()),
-                "lnd": lnd,
-                "observed_shift_state_pre": "OPENING",
-                "node_shift_state_post": "CLOSED",
-                "server_refusal": server_refusal.as_ref().map(|r| r.detail.as_str()),
-                "cashier_shift_open_elsewhere": server_refusal.as_ref().is_some_and(|r| r.shift_open_elsewhere),
-                "other_fiscal_number": server_refusal.as_ref().and_then(|r| r.other_fiscal_number.as_deref()),
-            });
-            audit_log::append_tx(
-                tx,
-                "shift",
-                &hex_encode_lower(shift_id.as_bytes()),
-                "INLINE_SHIFT_OPEN_REFUSED_SHIFT_QUARANTINED",
-                Severity::Warning,
-                None,
-                Some(&payload.to_string()),
-            )
-            .await?;
-            Ok::<bool, anyhow::Error>(true)
-        })
-    })
-    .await
-}
-
-/// P1 2026-12-13 (operator decision) — a DEFINITE tax-service refusal of an online
-/// `Z_REPORT` / `SHIFT_CLOSE` (the document just went `Sending → Rejected`: pre-SENT,
-/// lnd consumed, seed not advanced — D2) means the shift was NOT closed.  Take it back
-/// `Closing → Opened` (whitelist edge 11) through the transition seam and its projection
-/// mirror, so the cashier sells on and retries the Z; ONE `with_immediate`, with its
-/// audit row (no network, no crypto inside).  Applies only when the document is that
-/// refused Z / close and the projection still points at its shift in `CLOSING`;
-/// otherwise returns `Ok(false)` and the caller keeps the manual-reconciliation
-/// escalation.  The refused document keeps its Z number N, and N is given back to the
-/// counter when it is exactly N+1 ([`node_state::give_back_z_report_number`]).
-async fn reopen_refused_close(
-    pool: &SqlitePool,
-    fiscal_number: &str,
-    doc_id: DocumentId,
-    server_refusal: Option<ServerRefusal>,
-) -> anyhow::Result<bool> {
-    let fn_owned = fiscal_number.to_string();
-    with_immediate(pool, move |tx| {
-        Box::pin(async move {
-            // (shift_id, lnd, doc_type, z_report_number)
-            type RefusedClose = (Vec<u8>, i64, String, Option<i64>);
-            let doc: Option<RefusedClose> = sqlx::query_as(
-                "SELECT shift_id, lnd, doc_type, z_report_number FROM fiscal_documents \
-                 WHERE document_id = ? AND fiscal_number = ? \
-                   AND doc_type IN ('Z_REPORT', 'SHIFT_CLOSE') AND state = 'REJECTED' \
-                   AND COALESCE(server_fiscal_no, '') = '' AND shift_id IS NOT NULL",
-            )
-            .bind(&doc_id.as_bytes()[..])
-            .bind(&fn_owned)
-            .fetch_optional(&mut **tx)
-            .await?;
-            let Some((shift_bytes, lnd, doc_type, z_report_number)) = doc else {
-                return Ok(false);
-            };
-            let closing: Option<i64> = sqlx::query_scalar(
-                "SELECT 1 FROM node_state ns JOIN shifts s ON s.shift_id = ns.current_shift_id \
-                 WHERE ns.fiscal_number = ? AND ns.current_shift_id = ? \
-                   AND ns.shift_state = 'CLOSING' AND s.state = 'CLOSING'",
-            )
-            .bind(&fn_owned)
-            .bind(&shift_bytes)
-            .fetch_optional(&mut **tx)
-            .await?;
-            if closing.is_none() {
-                return Ok(false);
-            }
-            let shift_id = <[u8; 16]>::try_from(shift_bytes.as_slice())
-                .map(ShiftId::from_bytes)
-                .map_err(|_| anyhow::anyhow!("reopen: malformed shift_id"))?;
-            let moved = shift_transition::apply_shift_transition(
-                tx,
-                &fn_owned,
-                shift_id,
-                ShiftState::Closing,
-                ShiftState::Opened,
-            )
-            .await?;
             anyhow::ensure!(
-                moved == crate::db::repositories::shifts::TransitionOutcome::Applied,
-                "reopen: Closing→Opened did not apply ({moved:?})"
+                undone.document_id == doc_id,
+                "the refused document of the shift is another one: {}",
+                hex_encode_lower(undone.document_id.as_bytes())
             );
-            // The refused number was never accepted: give it back so the retried Z carries
-            // it (no gap) — only when the counter is exactly N+1.
-            let z_number_given_back = match z_report_number {
-                Some(n) => node_state::give_back_z_report_number(tx, &fn_owned, n).await?,
-                None => false,
+            let shift_hex = hex_encode_lower(undone.shift_id.as_bytes());
+            let detail = server_refusal.as_ref().map(|r| r.detail.as_str());
+            let (event, payload) = if undone.doc_type == DocType::ShiftOpen {
+                (
+                    "INLINE_SHIFT_OPEN_REFUSED_SHIFT_QUARANTINED",
+                    serde_json::json!({
+                        "fiscal_number": fn_owned,
+                        "shift_id": shift_hex,
+                        "document_id": hex_encode_lower(doc_id.as_bytes()),
+                        "lnd": undone.lnd,
+                        "observed_shift_state_pre": undone.from.as_str(),
+                        "node_shift_state_post": undone.to.as_str(),
+                        "server_refusal": detail,
+                        "cashier_shift_open_elsewhere":
+                            server_refusal.as_ref().is_some_and(|r| r.shift_open_elsewhere),
+                        "other_fiscal_number":
+                            server_refusal.as_ref().and_then(|r| r.other_fiscal_number.as_deref()),
+                    }),
+                )
+            } else {
+                (
+                    "INLINE_Z_REFUSED_SHIFT_REOPENED",
+                    serde_json::json!({
+                        "fiscal_number": fn_owned,
+                        "shift_id": shift_hex,
+                        "document_id": hex_encode_lower(doc_id.as_bytes()),
+                        "doc_type": undone.doc_type.as_str(),
+                        "lnd": undone.lnd,
+                        "z_report_number": undone.z_report_number,
+                        "z_number_given_back": undone.z_number_given_back,
+                        "observed_shift_state_pre": undone.from.as_str(),
+                        "shift_state_post": undone.to.as_str(),
+                        "server_refusal": detail,
+                    }),
+                )
             };
-            let payload = serde_json::json!({
-                "fiscal_number": fn_owned,
-                "shift_id": hex_encode_lower(shift_id.as_bytes()),
-                "document_id": hex_encode_lower(doc_id.as_bytes()),
-                "doc_type": doc_type,
-                "lnd": lnd,
-                "z_report_number": z_report_number,
-                "z_number_given_back": z_number_given_back,
-                "observed_shift_state_pre": "CLOSING",
-                "shift_state_post": "OPENED",
-                "server_refusal": server_refusal.as_ref().map(|r| r.detail.as_str()),
-            });
             audit_log::append_tx(
                 tx,
                 "shift",
-                &hex_encode_lower(shift_id.as_bytes()),
-                "INLINE_Z_REFUSED_SHIFT_REOPENED",
+                &shift_hex,
+                event,
                 Severity::Warning,
                 None,
                 Some(&payload.to_string()),
@@ -1383,7 +1183,7 @@ async fn terminalise_inbox_pre_acquire_with(
 
 /// Inline `fiscalize` orchestrator (A2.1b-core, SELL/RETURN only) — chains
 /// `build_canonical → stage_acquire → stage_sign → dispatch → (Online) send →
-/// online_confirm → advance_to_ack → finalize` into a `FiscalOutcome`.
+/// online_confirm_on_ledger → advance_to_ack → finalize` into a `FiscalOutcome`.
 ///
 /// **LIVE** — the production ingress binding (`inline_binding.rs:124`) and auto-Z
 /// (`auto_z.rs:268`) call this holding `App::acquire_fn_gate(&row.fiscal_number)`
@@ -1847,7 +1647,6 @@ async fn run_staged(
         }
     };
     let doc_id = ctx.document.document_id;
-    let doc_lnd = ctx.document.lnd;
     let fiscal_number = ctx.document.fiscal_number.clone();
 
     match stage_sign::run(pool, sign_ctx, ctx).await {
@@ -1948,16 +1747,16 @@ async fn run_staged(
             };
             match classify_send_outcome(send, request_id) {
                 SendDisposition::Reject(fe) => {
-                    // P1 2026-12-13 — a DEFINITE refusal of an online SHIFT_OPEN (the
-                    // doc went Sending→Rejected; `DpsRejected` is produced only for a
-                    // routed `Rejected` target) did not open the shift: quarantine the
-                    // dead shift row (register back to "no active shift") and answer
-                    // the refusal the way a refused SELL is answered, carrying the
-                    // server's code and text.  If the quarantine precondition does not
-                    // hold, the manual-reconciliation escalation below stays.
-                    let quarantined = doc_type == DocType::ShiftOpen
+                    // P1 2026-12-13 (operator decisions) — a DEFINITE refusal of an online
+                    // shift document (the doc went Sending→Rejected; `DpsRejected` is
+                    // produced only for a routed `Rejected` target) did not open / close the
+                    // shift: take the shift back and answer the refusal the way a refused
+                    // SELL is answered, carrying the server's code and text.  If the undo's
+                    // condition does not hold, the manual-reconciliation escalation below
+                    // stays.
+                    let undone = is_shift_class(doc_type)
                         && matches!(fe, FiscalError::DpsRejected { .. })
-                        && match quarantine_refused_shift_open(
+                        && match undo_refused_shift_document(
                             pool,
                             &fiscal_number,
                             doc_id,
@@ -1968,54 +1767,26 @@ async fn run_staged(
                             Ok(applied) => applied,
                             // The envelope rolled back (no audit row): log, then escalate.
                             Err(e) => {
-                                tracing::error!(fiscal_number = %fiscal_number, document_id = %hex_encode_lower(doc_id.as_bytes()), error = %format!("{e:#}"), "quarantine of a refused SHIFT_OPEN failed; escalating to manual reconciliation");
+                                tracing::error!(fiscal_number = %fiscal_number, document_id = %hex_encode_lower(doc_id.as_bytes()), error = %format!("{e:#}"), "the undo of a refused shift document failed; escalating to manual reconciliation");
                                 false
                             }
                         };
-                    if quarantined {
+                    if undone {
                         let refused = FiscalError::DpsRejected {
                             request_id,
                             server_refusal,
                         };
-                        terminalise_inbox(pool, row, "INLINE_SHIFT_OPEN_REJECT", code_of(&refused))
-                            .await?;
-                        return Err(refused);
-                    }
-                    // P1 2026-12-13 (operator decision) — a DEFINITE refusal of an online
-                    // Z_REPORT / SHIFT_CLOSE did not close the shift: take it back to
-                    // OPENED (edge 11) so the cashier sells on and retries the Z, and
-                    // answer the refusal like a refused SELL, carrying the server's code
-                    // and text.  If the reopen precondition does not hold, the
-                    // manual-reconciliation escalation below stays.
-                    let reopened = matches!(doc_type, DocType::ZReport | DocType::ShiftClose)
-                        && matches!(fe, FiscalError::DpsRejected { .. })
-                        && match reopen_refused_close(
-                            pool,
-                            &fiscal_number,
-                            doc_id,
-                            server_refusal.clone(),
-                        )
-                        .await
-                        {
-                            Ok(applied) => applied,
-                            // The envelope rolled back (no audit row): log, then escalate.
-                            Err(e) => {
-                                tracing::error!(fiscal_number = %fiscal_number, document_id = %hex_encode_lower(doc_id.as_bytes()), error = %format!("{e:#}"), "reopen of a shift after a refused Z / close failed; escalating to manual reconciliation");
-                                false
-                            }
+                        let event = if doc_type == DocType::ShiftOpen {
+                            "INLINE_SHIFT_OPEN_REJECT"
+                        } else {
+                            "INLINE_Z_CLOSE_REJECT"
                         };
-                    if reopened {
-                        let refused = FiscalError::DpsRejected {
-                            request_id,
-                            server_refusal,
-                        };
-                        terminalise_inbox(pool, row, "INLINE_Z_CLOSE_REJECT", code_of(&refused))
-                            .await?;
+                        terminalise_inbox(pool, row, event, code_of(&refused)).await?;
                         return Err(refused);
                     }
                     // PR-Z2 step 3 (S5-A minimal-viable): any OTHER SHIFT-CLASS doc
-                    // reject (a SHIFT_OPEN / Z_REPORT / SHIFT_CLOSE whose quarantine /
-                    // reopen precondition missed) escalates the FN shift to RMR (edge 4
+                    // reject (a SHIFT_OPEN / Z_REPORT / SHIFT_CLOSE whose undo
+                    // condition missed) escalates the FN shift to RMR (edge 4
                     // Opening→RMR / edge 12 Closing→RMR).  The reject REASON (a pure DocumentReject vs a
                     // Server hard-reject) is INDISTINGUISHABLE at this layer —
                     // `RoutingDecision` collapses both to `(Rejected, TerminalReject)`
@@ -2130,7 +1901,6 @@ async fn run_staged(
                         fn_sign,
                         &fiscal_number,
                         doc_id,
-                        doc_lnd,
                         &server_fiscal_no,
                     )
                     .await
@@ -2466,13 +2236,11 @@ async fn reissue_never_left(
     }
 }
 
-/// Is the re-issue's document ISSUED: accepted (`OFFLINE_LOCAL_ACK` / `ACK`), on its way through the
-/// drain, or waiting for a person's ruling about its delivery — the same documents the replay
-/// answers as completed.
+/// Is the re-issue's document ISSUED: the documents the ONE table ([`told_of`]) answers as completed
+/// — accepted, and, a re-issue being an offline document, on its way through the drain or waiting
+/// for a person's ruling about its delivery.
 fn is_issued_reissue(o: &TerminalOutcome) -> bool {
-    crate::runtime::ingress::replay::is_accepted(o.state)
-        || crate::runtime::ingress::replay::is_offline_drain_state(o.state)
-        || o.is_undecided()
+    matches!(told_of(o), Told::Issued | Told::IssuedOffline)
 }
 
 /// Close the original request of a send that never left: its inbox row `DONE`, audited
@@ -2751,8 +2519,8 @@ async fn cashier_shift_open_elsewhere(
 /// `OfflineSessionBegin`, `OfflineSessionEnd` — the lazy BEGIN's own sub-drive re-enters
 /// `run_staged` as `OfflineSessionBegin`). `ShiftOpen` is held too (operator's decision 2 of
 /// 2026-12-20, PRRO_GATE-eww): an offline open must leave the codes of the close of the shift it
-/// opens — it is judged against THAT shift, see [`owes_an_offline_z`]. A doc type added later is
-/// held by default — the safe side.
+/// opens — it is judged where its guard admits it, see [`enforce_offline_close_reserve`]. A doc
+/// type added later is held by default — the safe side.
 fn held_to_offline_close_reserve(doc_type: DocType) -> bool {
     !matches!(
         doc_type,
@@ -2763,25 +2531,21 @@ fn held_to_offline_close_reserve(doc_type: DocType) -> bool {
     )
 }
 
-/// T2 — does the shift a held offline document of `doc_type` belongs to owe an offline Z on a
-/// register whose projection is `shift_state`? An ordinary document belongs to the open shift
-/// (`Opened` / `OpenedLocalPendingDrain`). A `ShiftOpen` belongs to the shift it opens, so it is
-/// judged where its own guard admits it: `Closed`, and — `beside_closing`, the slice-2 seam
-/// (`shift_beside_closing`) — a register whose current shift is closing in the offline drain
-/// (the detaching open). Anywhere else the document is refused by its own guard
-/// (`SHIFT_ALREADY_OPEN`, `SHIFT_CLOSING_IN_FLIGHT`, `NO_OPEN_SHIFT`, …), and the reserve does
-/// not pre-empt that answer.
-fn owes_an_offline_z(doc_type: DocType, shift_state: ShiftState, beside_closing: bool) -> bool {
-    match doc_type {
-        DocType::ShiftOpen => {
-            shift_state == ShiftState::Closed
-                || (beside_closing && shift_state == ShiftState::ClosingLocalPendingDrain)
-        }
-        _ => matches!(
-            shift_state,
-            ShiftState::Opened | ShiftState::OpenedLocalPendingDrain
-        ),
-    }
+/// Is a document of `doc_type` over a shift in `shift_state` one the session's BEGIN may be minted
+/// for? Every offline document but the boundary ones themselves — SHIFT_OPEN, SELL, RETURN,
+/// Z_REPORT, SHIFT_CLOSE … — and only where its OWN shift guard would admit it
+/// ([`stage_acquire::shift_guard_admits`]): a refused document mints nothing, a repeated
+/// SHIFT_OPEN over an open shift included (bd `PRRO_GATE-12fx`).
+///
+/// The slice-2 seam is passed closed ON PURPOSE: the detaching open (a SHIFT_OPEN on
+/// `ClosingLocalPendingDrain`) finds its session's BEGIN issued already — the closing shift's Z,
+/// issued in that OPEN session, follows it (stage_acquire Step 5′ refuses the open otherwise) —
+/// so nothing is minted for it.
+fn begin_may_be_minted_for(doc_type: DocType, shift_state: ShiftState) -> bool {
+    !matches!(
+        doc_type,
+        DocType::OfflineSessionBegin | DocType::OfflineSessionEnd
+    ) && stage_acquire::shift_guard_admits(doc_type, shift_state, Channel::Offline, false)
 }
 
 /// T2 (RULING 3.5) — the offline code CLOSE-RESERVE gate.
@@ -2819,10 +2583,10 @@ fn owes_an_offline_z(doc_type: DocType, shift_state: ShiftState, beside_closing:
 ///     `run_staged` with `doc_type == OfflineSessionBegin`, so it is excluded too.
 ///   - node mode: only `Offline` / `GoingOffline`.  Online ops are never gated
 ///     (INV-5 is an OFFLINE budget; the reserve protects the offline pool only).
-///   - shift: [`owes_an_offline_z`] — `Opened` / `OpenedLocalPendingDrain` for an ordinary
-///     document (the open shift still owes an offline Z); for a `ShiftOpen` the shift it opens,
-///     judged where its guard admits it (`Closed`; a closing one only behind the slice-2 seam,
-///     `beside_closing`).  Other shift states → nothing to protect → bypass.
+///   - shift: where the document's own guard admits it ([`stage_acquire::shift_guard_admits`]) —
+///     `Opened` / `OpenedLocalPendingDrain` for an ordinary document (the open shift still owes
+///     an offline Z); for a `ShiftOpen` the shift it opens (`Closed`; a closing one only behind
+///     the slice-2 seam, `beside_closing`).  Other shift states → nothing to protect → bypass.
 ///   - an active OPEN offline session MUST exist (residual-hole #2): with no
 ///     session there is no offline shift to protect and no BEGIN to reserve for;
 ///     the op proceeds online-shaped (deferred at offline-ack) — bypass.
@@ -2873,9 +2637,16 @@ async fn enforce_offline_close_reserve(
     if !matches!(ns.mode, NodeMode::Offline | NodeMode::GoingOffline) {
         return Ok(());
     }
-    // Shift gate: only a shift that still owes an offline Z has a close-reserve — for a
-    // SHIFT_OPEN, the shift it opens.
-    if !owes_an_offline_z(doc_type, ns.shift_state, beside_closing) {
+    // Shift gate: only a shift that still owes an offline Z has a close-reserve. For every held
+    // document that is the guard's own question: an ordinary one is admitted over the open shift,
+    // which owes it; a SHIFT_OPEN where it may open one, which will. Anywhere else the document is
+    // refused by its guard, and the reserve does not pre-empt that answer.
+    if !stage_acquire::shift_guard_admits(
+        doc_type,
+        ns.shift_state,
+        Channel::Offline,
+        beside_closing,
+    ) {
         return Ok(());
     }
 
@@ -2970,15 +2741,7 @@ async fn close_reserve(
             else {
                 return Ok::<Option<(i64, Option<DocState>)>, anyhow::Error>(None);
             };
-            // free_codes — identical predicate to `acquire_code_tx`'s WHERE and to
-            // the BEGIN seam's own count (kept in lockstep on purpose).
-            let free: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM offline_codes \
-                 WHERE fiscal_number = ? AND consumed_at IS NULL AND dps_code IS NOT NULL",
-            )
-            .bind(&fn_owned)
-            .fetch_one(&mut **tx)
-            .await?;
+            let free = offline_sessions::usable_codes(&mut **tx, &fn_owned).await?;
             let begin_state = session_begin_state_tx(tx, &fn_owned, session_id).await?;
             Ok(Some((free, begin_state)))
         })
@@ -3176,9 +2939,7 @@ async fn ensure_offline_session_begin(
     budget_gate: TimeBudgetGate<'_>,
 ) -> Result<(), FiscalError> {
     // (a) The boundary docs themselves never recurse here (the BEGIN's own
-    // `run_staged`, and the drain-time END, are excluded).  EVERY other offline
-    // doc type — SHIFT_OPEN, SELL, RETURN, Z_REPORT, SHIFT_CLOSE — triggers the
-    // lazy BEGIN when it is the session's first offline doc.
+    // `run_staged`, and the drain-time END, are excluded, before any read).
     if matches!(
         command.doc_type,
         DocType::OfflineSessionBegin | DocType::OfflineSessionEnd
@@ -3209,33 +2970,9 @@ async fn ensure_offline_session_begin(
     }
 
     // Shift-admissibility gate: only bracket a doc that its OWN shift guard would
-    // ADMIT — otherwise the doc is refused and no BEGIN should be minted for it.
-    //   - SHIFT_OPEN opens the shift → admissible while `Closed`; it is the ONLY
-    //     doc that legitimately mints while `Closed` (Pattern-C offline open).
-    //   - SELL / RETURN (and other business docs) require an OPEN-ish shift
-    //     (`Opened` / `OpenedLocalPendingDrain`); on a `Closed` shift they are
-    //     refused (`ShiftNotOpen`) — so do NOT interpose a BEGIN (the SellWith-
-    //     ClosedShift no-op must mint no row).
-    //   - A SHIFT_OPEN on `ClosingLocalPendingDrain` (the detaching open, behind the slice-2
-    //     seam) is left out ON PURPOSE: its session already has its BEGIN — the closing
-    //     shift's Z, issued in that OPEN session, follows it (stage_acquire Step 5′ refuses the
-    //     open otherwise) — so nothing is minted or refused here.
-    {
-        use crate::db::models::enums::ShiftState;
-        let admissible = match command.doc_type {
-            DocType::ShiftOpen => matches!(
-                ns.shift_state,
-                ShiftState::Closed | ShiftState::Opened | ShiftState::OpenedLocalPendingDrain
-            ),
-            _ => matches!(
-                ns.shift_state,
-                ShiftState::Opened | ShiftState::OpenedLocalPendingDrain
-            ),
-        };
-        if !admissible {
-            // The doc's own acquire guard will refuse it (no BEGIN, no row).
-            return Ok(());
-        }
+    // ADMIT — otherwise the doc is refused at acquire and no BEGIN is minted for it.
+    if !begin_may_be_minted_for(command.doc_type, ns.shift_state) {
+        return Ok(());
     }
 
     // Existence + state probe keyed on the BEGIN's DETERMINISTIC `request_id`
@@ -3278,15 +3015,7 @@ async fn ensure_offline_session_begin(
                 return Ok::<BeginProbe, anyhow::Error>(None);
             };
             let st = session_begin_state_tx(tx, &fn_owned, session_id).await?;
-            // A DPS-issued code is available iff a row has `consumed_at IS NULL AND
-            // dps_code IS NOT NULL` (mirrors `acquire_code_tx`'s WHERE).
-            let free_codes: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM offline_codes \
-                 WHERE fiscal_number = ? AND consumed_at IS NULL AND dps_code IS NOT NULL",
-            )
-            .bind(&fn_owned)
-            .fetch_one(&mut **tx)
-            .await?;
+            let free_codes = offline_sessions::usable_codes(&mut **tx, &fn_owned).await?;
             let fenced =
                 crate::services::offline_sync::drain_interrupt::offline_issuance_fenced_tx(
                     tx, &fn_owned,
@@ -3732,16 +3461,21 @@ async fn run_z_dispatch(
     // Aggregate the quiesced shift's receipts into the signer-ready Z body.
     let aggregated = match aggregate_z_payload_for_shift(pool, &fiscal_number, shift_id).await {
         Ok(a) => a,
-        Err(_e) => {
+        // The cause is told, as the X report tells it for the same sums: one mapping. What it says
+        // (which tax group) is kept in the audit row.
+        Err(e) => {
             let fe = FiscalError::Internal {
                 request_id,
-                code: codes::Z_DISPATCH_INTERNAL,
+                code: convert_error_code(&e),
             };
-            return match terminalise_inbox_pre_acquire(
+            let cause = serde_json::Map::from_iter([("cause".to_string(), e.to_string().into())]);
+            return match terminalise_inbox_pre_acquire_with(
                 pool,
                 row,
                 "INLINE_Z_AGGREGATE_ERROR",
                 code_of(&fe),
+                Some(cause),
+                TryAgainKey::Recorded,
             )
             .await?
             {
@@ -3798,9 +3532,60 @@ mod tests {
     const FN_SIGN: &[u8] = &[0xAB, 0xCD];
     const SERVER_FISCAL_NO: &str = "DPS-FN-ONLINE-1";
 
+    /// The gate (bd `PRRO_GATE-12fx`): over every document type and every shift state the session's
+    /// BEGIN is admitted for exactly the documents the shift guard would admit offline — the
+    /// guard's own answer ([`stage_acquire::shift_guard_admits`]) and the table written out here
+    /// agree with it, so neither may move alone. The boundary documents never bring a BEGIN.
+    #[test]
+    fn a_begin_is_minted_only_for_a_document_its_own_shift_guard_admits() {
+        use DocType::*;
+        use ShiftState::*;
+        let states = [
+            Created,
+            Opening,
+            OpenedLocalPendingDrain,
+            Opened,
+            ClosingLocalPendingDrain,
+            Closing,
+            Closed,
+            RequiresManualReconciliation,
+            Error,
+        ];
+        for doc_type in [
+            ShiftOpen,
+            ShiftClose,
+            Sell,
+            Return,
+            ServiceIn,
+            ServiceOut,
+            CashWithdrawal,
+            CashAdvanceEpz,
+            XReport,
+            ZReport,
+            OfflineSessionBegin,
+            OfflineSessionEnd,
+        ] {
+            for state in states {
+                let admitted = begin_may_be_minted_for(doc_type, state);
+                let expected = match doc_type {
+                    OfflineSessionBegin | OfflineSessionEnd => false,
+                    ShiftOpen => state == Closed,
+                    _ => matches!(state, Opened | OpenedLocalPendingDrain),
+                };
+                assert_eq!(admitted, expected, "{doc_type:?} over {state:?}");
+                if !matches!(doc_type, OfflineSessionBegin | OfflineSessionEnd) {
+                    assert_eq!(
+                        admitted,
+                        stage_acquire::shift_guard_admits(doc_type, state, Channel::Offline, false),
+                        "the guard and the BEGIN's admission: {doc_type:?} over {state:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Minimal `DpsChannel` stub: a single scripted `last_chk` reply (consumed
-    /// once).  `online_confirm` → `by_server_fiscal_no` (default trait method)
-    /// → `last_chk`.  Other RPCs are unreachable for this seam.
+    /// once).  Other RPCs are unreachable for this seam.
     struct StubLastChk(Mutex<Option<Result<CheckAck, DpsError>>>);
 
     impl StubLastChk {
@@ -3859,13 +3644,39 @@ mod tests {
         CheckSignBlob(FN_SIGN.to_vec())
     }
 
+    /// A register whose one document was just sent (`SENT`, numbered [`SERVER_FISCAL_NO`]) and the
+    /// question about it answered `reply`: the receipt, and the `INLINE_CONFIRM_*` rows.
+    async fn confirmed(reply: Result<CheckAck, DpsError>) -> (Option<Vec<u8>>, Vec<String>) {
+        let pool = sw4_pool().await;
+        let shift = seed_opened_shift_and_node(&pool).await;
+        seed_leased_inbox_with_signed_doc(&pool, [0x65; 16], "SELL", shift).await;
+        sqlx::query("UPDATE fiscal_documents SET state = 'SENT', server_fiscal_no = ?")
+            .bind(SERVER_FISCAL_NO)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let id: DbDocumentId = sqlx::query_scalar("SELECT document_id FROM fiscal_documents")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let dps = StubLastChk::new(reply);
+        let receipt =
+            online_confirm_on_ledger(&pool, &dps, &fn_sign(), SW4_FN, id.0, SERVER_FISCAL_NO).await;
+        let rows = sqlx::query_scalar(
+            "SELECT event_type FROM audit_log WHERE event_type LIKE 'INLINE_CONFIRM_%'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        (receipt, rows)
+    }
+
     /// Match + non-empty data_sign → Acked carrying the exact evidence bytes
     /// (which the caller feeds into advance_to_ack as kvt1_raw_bytes).
     #[tokio::test]
     async fn acked_returns_data_sign_evidence() {
-        let dps = StubLastChk::new(Ok(ack(SERVER_FISCAL_NO, vec![0xDE; 64])));
-        let outcome = online_confirm(&dps, &fn_sign(), SERVER_FISCAL_NO).await;
-        assert_eq!(outcome, InlineConfirmOutcome::Acked(vec![0xDE; 64]));
+        let said = confirmed(Ok(ack(SERVER_FISCAL_NO, vec![0xDE; 64]))).await;
+        assert_eq!(said, (Some(vec![0xDE; 64]), vec![]));
     }
 
     /// PRRO_GATE-91b part 1 — the BEGIN's `business_ts` without a session time is the gate
@@ -3884,34 +3695,34 @@ mod tests {
     /// Match but EMPTY data_sign → Hold (no KVT1 evidence → 202, NOT a fake ACK).
     #[tokio::test]
     async fn empty_data_sign_returns_hold() {
-        let dps = StubLastChk::new(Ok(ack(SERVER_FISCAL_NO, vec![])));
-        let outcome = online_confirm(&dps, &fn_sign(), SERVER_FISCAL_NO).await;
-        assert_eq!(outcome, InlineConfirmOutcome::Hold);
+        let said = confirmed(Ok(ack(SERVER_FISCAL_NO, vec![]))).await;
+        assert_eq!(said, (None, vec![]));
     }
 
     /// Transport error → Hold (transient → 202, NOT terminal 500).
     #[tokio::test]
     async fn transport_error_returns_hold() {
-        let dps = StubLastChk::new(Err(DpsError::Transport("conn reset".into())));
-        let outcome = online_confirm(&dps, &fn_sign(), SERVER_FISCAL_NO).await;
-        assert_eq!(outcome, InlineConfirmOutcome::Hold);
+        let said = confirmed(Err(DpsError::Transport("conn reset".into()))).await;
+        assert_eq!(said, (None, vec![]));
     }
 
-    /// Empty id → NotFound → Drift (server does not recognise the id it just
-    /// returned to us → structural breach → caller maps to Internal/500).
+    /// "No document of this register", in both shapes it comes in → no receipt, one Warning row; no
+    /// drift (the name is from before the empty answer had its own row).
     #[tokio::test]
     async fn not_found_returns_drift() {
-        let dps = StubLastChk::new(Ok(ack("", vec![0x01])));
-        let outcome = online_confirm(&dps, &fn_sign(), SERVER_FISCAL_NO).await;
-        assert_eq!(outcome, InlineConfirmOutcome::Drift);
+        for reply in [Ok(ack("", vec![])), Err(DpsError::NotFound)] {
+            let (receipt, rows) = confirmed(reply).await;
+            assert_eq!(receipt, None);
+            assert_eq!(rows, vec!["INLINE_CONFIRM_EMPTY_ANSWER"]);
+        }
     }
 
-    /// Mismatched id → ServerFiscalIdMismatch → Drift.
+    /// Another number → no receipt. Its signed data cannot be opened, so nothing says it is not
+    /// ours: no drift row (a check that opens and is not ours is in `tests/drain_answer_behind.rs`).
     #[tokio::test]
     async fn id_mismatch_returns_drift() {
-        let dps = StubLastChk::new(Ok(ack("DPS-FN-OTHER", vec![0x01])));
-        let outcome = online_confirm(&dps, &fn_sign(), SERVER_FISCAL_NO).await;
-        assert_eq!(outcome, InlineConfirmOutcome::Drift);
+        let said = confirmed(Ok(ack("DPS-FN-OTHER", vec![0x01]))).await;
+        assert_eq!(said, (None, vec![]));
     }
 
     // ─── terminal_to_outcome (replay-resolve ledger projection) ─────────
@@ -3994,11 +3805,17 @@ mod tests {
         assert_eq!(r.document_state, DocState::Sent);
     }
 
-    /// Terminal-failed Rejected → DpsRejected (422).
+    /// Terminal-failed Rejected, and Cancelled → DpsRejected (422), a verdict that closes the
+    /// request; Aborted → its own code (422).
     #[test]
     fn terminal_rejected_is_dps_rejected() {
-        let e = terminal_to_outcome(term(DocState::Rejected, None), RID).unwrap_err();
-        assert!(matches!(e, FiscalError::DpsRejected { .. }));
+        for state in [DocState::Rejected, DocState::Cancelled] {
+            let e = terminal_to_outcome(term(state, None), RID).unwrap_err();
+            assert!(matches!(e, FiscalError::DpsRejected { .. }), "{state:?}");
+            assert!(is_terminal_ledger_verdict(&e), "{state:?}");
+        }
+        let e = terminal_to_outcome(term(DocState::Aborted, None), RID).unwrap_err();
+        assert_eq!(code_of(&e), codes::DOC_ABORTED);
     }
 
     /// RequiresManualReconciliation by its standing: nobody ruled on it → an outcome carrying the

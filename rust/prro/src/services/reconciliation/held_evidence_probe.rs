@@ -35,18 +35,18 @@
 //!
 //! The obvious next step is "if DPS has the document, release the hold automatically". It cannot be
 //! built on this probe, and the reason is structural rather than a matter of effort:
-//! [`last_chk_probe::probe`] proves ownership by comparing `ack.id` against the **expected**
-//! server-assigned fiscal id — and a held transient outcome is precisely the case where no reply
-//! arrived, so there is no expected id to compare against. Establishing "that last check IS mine"
-//! would require reading the quittance's `econtent` and matching it to our document. That is a new
-//! contract, and it belongs to its own change.
+//! an id proves ownership only against the **expected** server-assigned fiscal id — and a held
+//! transient outcome is precisely the case where no reply arrived, so there is no expected id to
+//! compare against. Establishing "that last check IS mine" takes reading the quittance's `econtent`
+//! and matching it to our document: the resolver's reading ([`super::tax_answer`]), not this row's.
 //!
 //! So the verdicts here are stated in terms of what CAN be known without it:
-//!   * no document of this FN at all ([`ProbeOutcome::holds_no_document`]: `NotFound`, or an OK
-//!     with neither id nor content). Strong evidence our document never landed;
-//!   * `Mismatch { actual_id }` — DPS holds SOME check; the id is recorded so an operator can look
+//!   * no document of this FN at all ([`Raw::Empty`]: `NotFound`, or an OK with neither id nor
+//!     content);
+//!   * a check ([`Raw::Check`]) — DPS holds SOME check; the id is recorded so an operator can look
 //!     it up. It is NOT evidence either way about ours;
-//!   * transport / decode / unexpected — nothing learned; recorded as such and retried next tick.
+//!   * no answer, one that says nothing, a refused question — nothing learned; recorded as such and
+//!     retried next tick.
 //!
 //! Reading in `STOP_MODE` is deliberate and has precedent: the T=112 replenish reaches the wire with
 //! no node-mode gate at all, and the boot stale-tip guard probes before deciding to block. `STOP`
@@ -56,8 +56,8 @@ use std::time::Duration;
 
 use sqlx::SqlitePool;
 
-use super::last_chk_probe::{self, ProbeOutcome};
 use super::runtime::RuntimeView;
+use super::tax_answer::{self, Asked, Raw};
 use crate::db::models::enums::Severity;
 use crate::db::repositories::audit_log;
 
@@ -84,14 +84,13 @@ pub struct HeldEvidence {
     pub reservation_id_hex: String,
     /// The document's local number, so the audit row is readable without a join.
     pub lnd: i64,
-    /// The verdict, in the vocabulary of [`ProbeOutcome`].
+    /// The verdict.
     pub verdict: HeldVerdict,
 }
 
-/// The verdicts this probe can honestly reach. Deliberately NOT a re-export of [`ProbeOutcome`]:
-/// `Match` proves nothing here (there is no expected id to match against — see the module docs: it
-/// is only an answer without an id), and a type that can express it would invite a caller to read
-/// it as "ours".
+/// The verdicts this probe can honestly reach. Deliberately NOT a reading of the answer
+/// ([`super::tax_answer::Reading`]): a type that can express "ours" would invite a caller to take
+/// this row for the proof.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeldVerdict {
     /// DPS reports no last check for this FN. Strong evidence our document never landed.
@@ -126,15 +125,15 @@ pub async fn run_tick_for_fn(
         .map(|(evidence, _)| evidence))
 }
 
-/// [`run_tick_for_fn`], also handing back the raw [`ProbeOutcome`] it recorded — the input of bd
-/// `PRRO_GATE-6bj` step 2 ([`super::held_resolution`]), which reads the returned check's CONTENT
-/// (the step this module's docs call "a new contract"). Same SELECT, same single `last_chk`, same
-/// audit row; this function adds nothing to what the tick does.
+/// [`run_tick_for_fn`], also handing back the answer it recorded — the input of bd
+/// `PRRO_GATE-6bj` step 2 ([`super::held_resolution`]), which reads what it says about the held
+/// document (`tax_answer::read`; the step this module's docs call "a new contract"). Same SELECT,
+/// same single `last_chk`, same audit row; this function adds nothing to what the tick does.
 pub async fn run_tick_for_fn_observed(
     pool: &SqlitePool,
     view: &RuntimeView<'_>,
     fiscal_number: &str,
-) -> anyhow::Result<Option<(HeldEvidence, ProbeOutcome)>> {
+) -> anyhow::Result<Option<(HeldEvidence, Asked)>> {
     // The fence-authoritative held reservation, narrowed to the TRANSIENT class. The narrowing is
     // the scope of bd 6bj: a `-12` (`MacReseedPending`) or a `SubmittedUnknown` hold has its own
     // resolution story and is not what this probe can speak to.
@@ -161,27 +160,16 @@ pub async fn run_tick_for_fn_observed(
         return Ok(None);
     };
 
-    // The wire call, OUTSIDE any transaction (invariant #1). The expected id is empty on purpose:
-    // there is none — see the module docs. `Match` is therefore only an answer without an id: "no
-    // document of this register" when its content is empty too (`holds_no_document`), else some
-    // check the service gave no id for.
-    let outcome = last_chk_probe::probe(view.dps, view.fn_sign, "").await;
-    let verdict = match &outcome {
-        nothing if nothing.holds_no_document() => HeldVerdict::PeerHasNoChecks,
-        ProbeOutcome::NotFound => HeldVerdict::PeerHasNoChecks,
-        ProbeOutcome::Mismatch { actual_id, .. } => HeldVerdict::PeerHoldsOther {
-            actual_id: actual_id.clone(),
+    // The wire call, OUTSIDE any transaction (invariant #1). There is no id to expect — see the
+    // module docs; what the check IS, the resolver reads by its content.
+    let outcome = tax_answer::ask_whole(view.dps, view.fn_sign).await;
+    let verdict = match &outcome.raw {
+        Raw::Empty => HeldVerdict::PeerHasNoChecks,
+        Raw::Check { id, .. } => HeldVerdict::PeerHoldsOther {
+            actual_id: id.clone(),
         },
-        ProbeOutcome::Match { ack } => HeldVerdict::PeerHoldsOther {
-            actual_id: ack.id.clone(),
-        },
-        ProbeOutcome::TransportRetry { reason } | ProbeOutcome::DecodeEscalate { reason } => {
-            HeldVerdict::Indeterminate {
-                reason: reason.clone(),
-            }
-        }
-        ProbeOutcome::Unexpected { dps_error, .. } => HeldVerdict::Indeterminate {
-            reason: dps_error.clone(),
+        Raw::NoAnswer | Raw::SaysNothing(_) | Raw::Refused { .. } => HeldVerdict::Indeterminate {
+            reason: outcome.reason(),
         },
     };
 

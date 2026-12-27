@@ -29,8 +29,7 @@
 //! answered), every request with its answer (`Done{the document as answered}` / `Refused{code}` /
 //! `NoAnswer` — no answer: the process died, or the gateway answered "in flight", 202), the link's
 //! state and the whole rounds since it last changed; and whether the register had something in
-//! delivery when it changed (an offline receipt, an unanswered request, or a shift open refused
-//! `SHIFT_ALREADY_OPEN` with the link down — its session's BEGIN was issued — since its last fresh
+//! delivery when it changed (an offline receipt or an unanswered request since its last fresh
 //! online receipt — an online `ACK` proves the register `ONLINE` with nothing waiting).
 //!
 //! **The properties** — each its own function with its own failure text:
@@ -44,9 +43,11 @@
 //! - P7, P8 (a refused and a read-only action change nothing) and P9 (every stop that needs a
 //!   person has a remedy that works; the table [`person::REMEDIES`], G3 and G4 its first rows):
 //!   [`person`];
-//! - P10 (offline codes) and P11 (printed hashes), and the findings CODES-1, -3, -4, -5 and REST-1,
-//!   each under its exact condition ([`codes::CODES_FINDINGS`]): [`codes`] (CODES-2, a death at a
-//!   taken codes request, is fixed: bd `PRRO_GATE-ch3j`);
+//! - P10 (offline codes) and P11 (printed hashes), and the findings CODES-1, -4 and -5, each under
+//!   its exact condition ([`codes::CODES_FINDINGS`]): [`codes`] (CODES-2, a death at a taken codes
+//!   request, is fixed: bd `PRRO_GATE-ch3j`; so is REST-1: bd `PRRO_GATE-dv7n`; so is CODES-3, a
+//!   document in `KVT1` shut behind our own codes request: rule G9 of the one reading of the tax
+//!   service's answer);
 //! - P12 (no terminal refusal for a document the tax service took), at the end of every case, the
 //!   "read answers" lanes' too: [`terminal`];
 //! - P13 [`Case::p13_ask`] before every request sent: `GET /v1/request/:fn` about its key writes
@@ -57,16 +58,17 @@
 //! - P15 (the cash line), after every answer and every step, the "read answers" lanes' too: what a
 //!   receipt settled in cash states in its signed XML — the goods, the rounding and the money — is
 //!   one arithmetic with what was asked, answered, and counted in the shift's Z, and no later
-//!   signature changes it: [`rounding`], `cash_line`.
+//!   signature changes it: [`rounding`], `cash_line`;
+//! - P16 (a ruling is stored only when the tax service was asked and did not disprove it), after
+//!   every ruling pressed: [`person`].
 //!
 //! The numbers are the planner's: [`K`] = 8 rounds, [`B`] = 90 rounds, G4's wait 8 rounds, G3's
 //! count 3. P3's "issued" is production's one definition (`fiscal_documents::is_issued`); P2's is
 //! the design's ("not ABORTED, CANCELLED, REJECTED"). An answer `202` (in flight) is the witness's
 //! `NoAnswer`, as a death is.
 //!
-//! **The gaps** ([`KNOWN_GAPS`]) — G1–G4 the design's table, each under its exact condition, and
-//! `PRRO_GATE-12fx`, a production behaviour the witness mirrors until it is
-//! fixed. The lane's findings, FINDING-1 … FINDING-7, are fixed: none is masked. The end of each
+//! **The gaps** ([`KNOWN_GAPS`]) — G1–G4 the design's table, each under its exact condition. The
+//! lane's findings, FINDING-1 … FINDING-7, are fixed: none is masked. The end of each
 //! test prints the reach counters and the settle's distribution.
 //!
 //! **What this lane does not reach** — a green run says nothing about these (R1–R6: the points of
@@ -465,21 +467,7 @@ pub const KNOWN_GAPS: &[Gap] = &[
                    truthful ruling (took → accepted with the server's id; not → not accepted); P6",
         still_demanded: "WORKING after the truthful ruling, the shift as the truth implies",
     },
-    Gap {
-        id: "PRRO_GATE-12fx",
-        decision: "today's production behaviour, to be fixed: the BEGIN gate \
-                   (inline::ensure_offline_session_begin) counts a SHIFT_OPEN over an open shift as \
-                   admissible, so the session's BEGIN is issued before the request is refused; this \
-                   row and its rule in witness_after_answer are REMOVED with the fix",
-        condition: "a fresh SHIFT_OPEN answered SHIFT_ALREADY_OPEN with the link not Up",
-        admitted: "P4: K rounds to sell again, as for any register with something in delivery",
-        still_demanded: "P4 from K rounds on; P5; P6",
-    },
 ];
-
-/// The line [`print_stats`] counts the cases of `PRRO_GATE-12fx` under (see [`KNOWN_GAPS`]).
-const BEGIN_OF_A_REFUSED_OPEN: &str =
-    "PRRO_GATE-12fx: a shift open refused SHIFT_ALREADY_OPEN with the link down left a BEGIN";
 
 /// The register's unresolved reservation and its document.
 #[derive(Debug, Clone)]
@@ -865,7 +853,7 @@ pub struct Case {
     /// The "read answers" lane's part of the case (`None`: this lane's own case).
     pub reads: Option<Reads>,
     /// The support person's part.
-    person: Person,
+    pub person: Person,
     /// The offline codes' part.
     codes: Codes,
     /// The rounded receipts' part.
@@ -1163,21 +1151,8 @@ impl Case {
     }
 
     fn witness_after_answer(&mut self, reg: usize, command: &str, ans: &Ans, fresh: bool) {
-        let link_down = self.lane.link.state() != LinkState::Up;
         let r = &mut self.w.regs[reg];
         match ans {
-            // PRRO_GATE-12fx (see [`KNOWN_GAPS`]): mirrors today's production behaviour — the BEGIN
-            // gate counts this request as admissible, so the session's BEGIN is issued before the
-            // refusal and is in delivery — and is REMOVED with the fix.
-            Ans::Refused(code)
-                if fresh
-                    && link_down
-                    && command == "SHIFT_OPEN"
-                    && code == "SHIFT_ALREADY_OPEN" =>
-            {
-                r.in_delivery = true;
-                self.findings.insert(BEGIN_OF_A_REFUSED_OPEN);
-            }
             Ans::Done { offline, .. } => {
                 match command {
                     "SHIFT_OPEN" => r.shift = Shift::Open,
@@ -1664,7 +1639,6 @@ impl Case {
     /// P1 — the ledger oracle is clean.
     async fn p1_ledger(&mut self, at: &str) {
         let violations = gateway::scan(self.lane.db()).await;
-        let violations = self.less_the_overruled(violations).await;
         if !violations.is_empty() {
             self.fail(
                 "P1 (the ledger)",
@@ -1682,10 +1656,7 @@ impl Case {
     /// P2 (every step) — every document the server accepted is a row of the ledger in an issued
     /// state, once, in the ledger's `lnd` order per register.
     async fn p2_server_holds_what_was_issued(&self) {
-        for (reg, r) in self.lane.registers.iter().enumerate() {
-            if self.person.misled.contains(&reg) {
-                continue;
-            }
+        for r in &self.lane.registers {
             let docs = gateway::ledger(self.lane.db(), &r.fn_id).await;
             let mut seen = HashSet::new();
             let mut last = 0;
@@ -1785,9 +1756,6 @@ impl Case {
     /// its first answer, already recorded).
     async fn p3_answer_is_the_truth(&self, idx: usize, replayed: Option<&Ans>) {
         let req = &self.w.reqs[idx];
-        if self.person.misled.contains(&req.reg) {
-            return;
-        }
         let fn_id = self.lane.registers[req.reg].fn_id.as_str();
         let docs = documents_of(self.lane.db(), fn_id, &req.idem).await;
         let issued: Vec<&(String, String, bool)> = docs.iter().filter(|d| d.2).collect();
@@ -1933,7 +1901,7 @@ impl Case {
         before: &Gaps,
         asked_with: LinkState,
     ) {
-        if matches!(ans, Ans::Done { .. }) || self.person.misled.contains(&reg) {
+        if matches!(ans, Ans::Done { .. }) {
             return;
         }
         let now = self.gaps(reg).await;
@@ -1980,9 +1948,6 @@ impl Case {
             if self.the_pool_is_short(reg, code).await {
                 return;
             }
-        }
-        if self.reads_admits_refusal(reg, ans).await {
-            return;
         }
         // A truthful ruling cancelled the shift's own Z or opening: the product stops the shift
         // for the person's next act (admin-runbook §3.5) — or for good (PERSON-1, -2, -4).
@@ -2037,12 +2002,8 @@ impl Case {
         let mut ruled: HashSet<String> = HashSet::new();
         let mut rounds = 0;
         loop {
-            self.one_sale_behind_a_codes_request(rounds).await;
             let mut not_working = self.ask_refused_z_again().await;
             for reg in 0..self.lane.registers.len() {
-                if self.person.misled.contains(&reg) {
-                    continue;
-                }
                 if let Err(why) = self.working(reg).await {
                     if let Some(finding) = self.dead_end(reg).await {
                         self.findings.insert(finding);
@@ -2057,20 +2018,14 @@ impl Case {
             // A READ finding's state, which nothing in production leaves: the settle stops for it
             // (after G4_WAIT rounds of Up, so a register that heals by itself has).
             if rounds >= G4_WAIT {
-                let mut masked: Vec<(usize, &'static str)> = Vec::new();
-                for (reg, _) in &not_working {
-                    if let Some(finding) = self.reads_explains(*reg) {
-                        masked.push((*reg, finding));
-                    } else if let Some(finding) = self.reads_explains_rest(*reg).await {
-                        masked.push((*reg, finding));
-                    }
-                }
+                let masked: Vec<(usize, &'static str)> = (not_working.iter())
+                    .filter_map(|(reg, _)| Some((*reg, self.reads_explains(*reg)?)))
+                    .collect();
                 if masked.len() == not_working.len() {
                     for ((reg, finding), (_, why)) in masked.iter().zip(&not_working) {
                         // It admits P2's end for the register too.
                         self.masked_regs.insert(*reg);
                         self.findings.insert(finding);
-                        self.reads_settled_over(finding);
                         self.note(format!("{finding} on r{reg}: {why}"));
                     }
                     break;
@@ -2129,11 +2084,6 @@ impl Case {
 
     /// WORKING (the design's §4, P5) for register `reg`, or why not.
     async fn working(&self, reg: usize) -> Result<(), String> {
-        self.working_but_for(reg, &HashSet::new()).await
-    }
-
-    /// WORKING, were it not for the documents `admitted` (by id) that are not delivered.
-    async fn working_but_for(&self, reg: usize, admitted: &HashSet<String>) -> Result<(), String> {
         let pool = self.lane.db();
         let fn_id = self.lane.registers[reg].fn_id.as_str();
         let (mode, shift_state, active): (String, String, bool) = sqlx::query_as(
@@ -2161,8 +2111,8 @@ impl Case {
         if live_sessions(pool, fn_id).await > 0 {
             return Err("a live offline session".into());
         }
-        let resting: Vec<(String, String)> = sqlx::query_as(
-            "SELECT lower(hex(document_id)), lnd || ':' || doc_type || ':' || state \
+        let resting: Vec<String> = sqlx::query_scalar(
+            "SELECT lnd || ':' || doc_type || ':' || state \
              FROM fiscal_documents \
              WHERE fiscal_number = ? AND state IN ('PREPARED', 'SIGNED', 'ENCRYPTED', 'SENDING', \
                'SENT', 'KVT1', 'KVT2', 'ERROR_RETRYABLE', 'OFFLINE_LOCAL_ACK')",
@@ -2171,10 +2121,6 @@ impl Case {
         .fetch_all(pool)
         .await
         .unwrap();
-        let resting: Vec<String> = (resting.into_iter())
-            .filter(|(id, _)| !admitted.contains(id))
-            .map(|(_, what)| what)
-            .collect();
         if !resting.is_empty() {
             return Err(format!("documents not delivered: {resting:?}"));
         }
@@ -2214,11 +2160,6 @@ impl Case {
     /// The final replay of every request (P3), resolving the unanswered ones.
     async fn final_replays(&mut self) {
         for idx in 0..self.w.reqs.len() {
-            if self.person.misled.contains(&self.w.reqs[idx].reg) {
-                // For P12 alone: P3 has left the register.
-                self.p12_ask_again(idx).await;
-                continue;
-            }
             self.replay(idx).await;
         }
         self.p1_ledger("after the final replays").await;
@@ -2229,7 +2170,7 @@ impl Case {
     async fn p2_final(&mut self) {
         let mut unconfirmed: Vec<String> = Vec::new();
         for (reg, r) in self.lane.registers.iter().enumerate() {
-            if self.masked_regs.contains(&reg) || self.person.misled.contains(&reg) {
+            if self.masked_regs.contains(&reg) {
                 continue;
             }
             let issues = self.lane.link.peer(&r.fn_id).wire_issues();
@@ -2329,17 +2270,6 @@ impl Case {
         after: &[Gaps],
         of_codes: &HashSet<i64>,
     ) {
-        let fns: Vec<&str> = (self.lane.registers.iter())
-            .map(|r| r.fn_id.as_str())
-            .collect();
-        // A misled register's own rows (a row that names no other register, while one is misled).
-        let misled = |row: &AuditRow| {
-            !self.person.misled.is_empty()
-                && !fns
-                    .iter()
-                    .enumerate()
-                    .any(|(reg, f)| row.3.contains(f) && !self.person.misled.contains(&reg))
-        };
         let critical: Vec<&AuditRow> = rows
             .iter()
             .filter(|r| {
@@ -2347,7 +2277,6 @@ impl Case {
                     && !self.reads_admits_row(r.0)
                     && !self.person.wrote(r.0, &r.1)
                     && !of_codes.contains(&r.0)
-                    && !misled(r)
             })
             .collect();
         if critical.is_empty() {
@@ -2381,19 +2310,6 @@ impl Case {
         }
     }
 }
-
-/// The states a document still on its way rests in (as in [`Case::working`]).
-pub const RESTING: [&str; 9] = [
-    "PREPARED",
-    "SIGNED",
-    "ENCRYPTED",
-    "SENDING",
-    "SENT",
-    "KVT1",
-    "KVT2",
-    "ERROR_RETRYABLE",
-    "OFFLINE_LOCAL_ACK",
-];
 
 /// The document's type, origin and position in its offline session (1 = the first).
 async fn position_in_session(

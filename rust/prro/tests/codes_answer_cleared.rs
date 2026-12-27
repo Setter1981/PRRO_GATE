@@ -903,6 +903,142 @@ async fn when_the_seed_moved_since_the_request_nothing_is_written() {
     assert_eq!(tax.code_request_count(), 1, "nothing sent");
 }
 
+// ─── 4a: "no document of this register", in both its shapes, and an answer that is behind ───
+
+/// An answer to `lastChk`, made anew at every use.
+type Answered = fn() -> Result<CheckAck, DpsError>;
+
+/// The two shapes "no document of this register" comes in: the code `-2` and an empty check.
+fn empty_shapes() -> [(&'static str, Answered); 2] {
+    [
+        ("-2", || Err(DpsError::NotFound)),
+        ("an empty check", || Ok(ack("", vec![]))),
+    ]
+}
+
+/// The register's FIRST request — built on nothing — is lost, and the tax service holds no document
+/// of the register: what the request was built on. Inside the gap nothing is written; past it the
+/// request is settled `not_processed` and the next one goes out. Both shapes alike.
+#[tokio::test]
+async fn no_document_at_all_settles_the_request_built_on_nothing_in_both_shapes() {
+    for (shape, empty) in empty_shapes() {
+        let (_dir, app) = boot_app().await;
+        let pool = app.db();
+        seed_online_register(pool).await;
+        let tax = TaxService::new(pool);
+        tax.lost_answers_are_processed(false);
+        assert_eq!(seed(pool).await, None, "fixture: nothing issued");
+
+        tax.push_codes(lost());
+        tax.push_last(empty());
+        assert!(request_codes(&app, &tax, 1).await.is_err());
+        assert!(outstanding(pool).await, "{shape}: inside the gap: nothing");
+        assert!(rows(pool, CLEARED).await.is_empty(), "{shape}");
+
+        let_the_gap_pass(pool).await;
+        tax.push_last(empty());
+        tax.push_codes(granted(0, 10));
+        request_codes(&app, &tax, 2)
+            .await
+            .unwrap_or_else(|e| panic!("{shape}: settled, then granted: {e}"));
+        let cleared = rows(pool, CLEARED).await;
+        assert_eq!(cleared.len(), 1, "{shape}: {cleared:?}");
+        assert_eq!(cleared[0].1["outcome"], "not_processed", "{shape}");
+        let w = witnesses(pool).await;
+        assert_eq!(w.len(), 1, "{shape}: only the granted request's: {w:?}");
+        assert_eq!(w[0].1, "T112", "{shape}");
+    }
+}
+
+/// The request was built on the register's second receipt. An answer that is behind — the first
+/// receipt, or "no document" of a register it took receipts of — says nothing of the request, even
+/// past the gap: it stays outstanding, the next one is refused with nothing sent. The answer that
+/// shows the second receipt settles it.
+#[tokio::test]
+async fn an_answer_that_is_behind_leaves_the_request_outstanding() {
+    let mut behind = vec!["the receipt before"];
+    behind.extend(empty_shapes().map(|(shape, _)| shape));
+    for (i, shape) in behind.into_iter().enumerate() {
+        let (_dir, app) = boot_app().await;
+        let pool = app.db();
+        seed_online_register(pool).await;
+        let tax = TaxService::new(pool);
+        tax.lost_answers_are_processed(false);
+        assert_eq!(issue_receipt(&app, &tax, 1).await, DocState::Ack);
+        let first = tax.latest.lock().unwrap().clone().expect("taken");
+        assert_eq!(issue_receipt(&app, &tax, 2).await, DocState::Ack);
+        let h2 = seed(pool).await;
+        let answer = || match i {
+            0 => Ok(ack(&first.0, first.1.clone())),
+            i => empty_shapes()[i - 1].1(),
+        };
+
+        tax.push_codes(lost());
+        tax.push_last(answer());
+        assert!(request_codes(&app, &tax, 1).await.is_err());
+        let_the_gap_pass(pool).await;
+        tax.push_last(answer());
+        tax.push_codes(granted(0, 10)); // must not be reached by this attempt
+        let refused = request_codes(&app, &tax, 2).await;
+        let text = format!("{}", refused.expect_err("refused: the answer is behind"));
+        assert!(
+            text.contains("CODES_REQUEST_PENDING_CLEAR"),
+            "{shape}: {text}"
+        );
+        assert!(outstanding(pool).await, "{shape}");
+        assert!(rows(pool, CLEARED).await.is_empty(), "{shape}");
+        assert_eq!(seed(pool).await, h2, "{shape}: nothing moved");
+        assert_eq!(tax.code_request_count(), 1, "{shape}: nothing sent");
+
+        request_codes(&app, &tax, 3)
+            .await
+            .unwrap_or_else(|e| panic!("{shape}: settled by the true answer: {e}"));
+        assert_eq!(
+            rows(pool, CLEARED).await[0].1["outcome"],
+            "not_processed",
+            "{shape}"
+        );
+    }
+}
+
+/// The answer a caller already holds (the start's tip guard, the recheck of its block) is read by
+/// the same rule, whether it comes as the answer itself or as the probe's outcome: an answer that
+/// names nothing leaves the request outstanding, "no document" settles the first request past the
+/// gap.
+#[tokio::test]
+async fn an_answer_the_caller_already_holds_is_read_the_same_way() {
+    use prro::services::offline_sync::offline_code_replenish::{
+        settle_with_latest_answer, settle_with_latest_check,
+    };
+    use prro::services::reconciliation::last_chk_probe::ProbeOutcome;
+    use prro::services::reconciliation::tax_answer::Raw;
+    for as_outcome in [false, true] {
+        let (_dir, app) = boot_app().await;
+        let pool = app.db();
+        seed_online_register(pool).await;
+        let tax = TaxService::new(pool);
+        tax.lost_answers_are_processed(false);
+        tax.push_codes(lost());
+        tax.push_last(no_answer());
+        assert!(request_codes(&app, &tax, 1).await.is_err());
+        let_the_gap_pass(pool).await;
+
+        for nothing_named in [Raw::NoAnswer, Raw::Refused { code: Some(-13) }] {
+            settle_with_latest_answer(pool, FN, &nothing_named, "test").await;
+            assert!(outstanding(pool).await, "{nothing_named:?}");
+        }
+        if as_outcome {
+            settle_with_latest_check(pool, FN, &ProbeOutcome::NotFound, "test").await;
+        } else {
+            settle_with_latest_answer(pool, FN, &Raw::Empty, "test").await;
+        }
+        assert!(!outstanding(pool).await, "as_outcome={as_outcome}");
+        let cleared = rows(pool, CLEARED).await;
+        assert_eq!(cleared[0].1["outcome"], "not_processed");
+        assert_eq!(cleared[0].1["trigger"], "test");
+    }
+}
+
 // ─── 5: the seed moved while the question was on the wire ───
 
 /// The tax service processed the request, and while its latest check is being asked another

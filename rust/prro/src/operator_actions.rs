@@ -49,6 +49,7 @@ use crate::admin::{
 use crate::db::models::ids::DocumentId;
 use crate::db::repositories::delivery_reservation::{OperatorResolution, ReservationId};
 use crate::runtime::bindings::{BindingsRegistry, RegistryHandle};
+use crate::services::offline_sync::offline_hold;
 use crate::transports::dps::dto::CheckSignBlob;
 use crate::App;
 
@@ -505,7 +506,7 @@ impl ActionReport {
 pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> ActionReport {
     use crate::db::repositories::fiscal_documents::ProbeEscalation;
     use crate::services::reconciliation::document_recheck::{
-        NotYet, RecheckVerdict, SECOND_RECEIPT_WARNING,
+        RecheckVerdict, SECOND_RECEIPT_WARNING,
     };
     use crate::services::reconciliation::held_resolution::HeldOutcome;
     let ok = |lines: Vec<String>| ActionReport {
@@ -580,17 +581,7 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
                     format!(
                         "document_state=SENT reason={} — {}; the gateway asks again by itself",
                         why.as_str(),
-                        match why {
-                            NotYet::AnswerBehind =>
-                                "the tax service named an older document of ours, its answer is late",
-                            NotYet::Superseded =>
-                                "the tax service named a newer document of ours, which does not \
-                                 prove this one held",
-                            NotYet::NoAnswer => "the tax service gave no answer",
-                            NotYet::LeftToDelivery =>
-                                "a document of an offline session is asked about when the session \
-                                 is delivered",
-                        }
+                        why.message()
                     ),
                 )]),
                 RecheckVerdict::NotConfirmed(why) => ActionReport {
@@ -1076,9 +1067,36 @@ impl ActionRunner {
         &self.app
     }
 
-    /// Now by the clock the offline limits are judged by.
-    pub(crate) fn now_utc(&self) -> chrono::DateTime<chrono::Utc> {
-        self.clock.now_utc()
+    /// The hold of an ordered offline that stands on the register now, as the return probe finds
+    /// it (`offline_hold::shown`). Changes nothing.
+    pub(crate) async fn standing_hold(
+        &self,
+        fiscal_number: &str,
+    ) -> anyhow::Result<Option<offline_hold::Hold>> {
+        offline_hold::shown(
+            self.app.db(),
+            self.app.offline_holds(),
+            self.clock.as_ref(),
+            self.app.config().offline.enforcement_toggles(),
+            fiscal_number,
+        )
+        .await
+    }
+
+    /// The collector's "return online" (`offline_hold::end_for_collector`; the caller holds the
+    /// register's lease): a person's standing hold is returned and stays.
+    pub(crate) async fn end_hold_for_collector(
+        &self,
+        fiscal_number: &str,
+    ) -> anyhow::Result<Option<offline_hold::Hold>> {
+        offline_hold::end_for_collector(
+            self.app.db(),
+            self.app.offline_holds(),
+            self.clock.as_ref(),
+            self.app.config().offline.enforcement_toggles(),
+            fiscal_number,
+        )
+        .await
     }
 
     /// The count of actions running inside the service right now (through
@@ -1182,16 +1200,25 @@ impl ActionRunner {
                     reason,
                 )
                 .await?;
-                admin::go_offline_by(
+                let standing = self.standing_hold(fiscal_number).await.map_err(|e| {
+                    AdminError::Infrastructure(format!("read the offline hold: {e:#}"))
+                })?;
+                let went = admin::go_offline_by(
                     pool,
                     fiscal_number,
                     reason,
                     actor,
                     self.clock.as_ref(),
                     *for_s,
+                    standing,
                 )
-                .await
-                .map(ActionOutcome::WentOffline)
+                .await?;
+                // The term just given is counted from now, not from the probe's next look. Done
+                // already: a look that fails here is only a later start of the count.
+                if let Err(e) = self.standing_hold(fiscal_number).await {
+                    tracing::warn!(target: "prro::offline", fiscal_number, error = %e, "the hold just given could not be read");
+                }
+                Ok(ActionOutcome::WentOffline(went))
             }
             OperatorAction::GoOnline {
                 fiscal_number,
@@ -1316,19 +1343,14 @@ impl ActionRunner {
                 resolution,
             } => {
                 let _lease = self.lease(fiscal_number).await?;
-                restore_stop_for_operator(pool, fiscal_number).await?;
                 let accepted = matches!(resolution, OperatorResolution::Accepted { .. });
-                // bd `PRRO_GATE-frt` part 2 — an `Accepted` ruling on the held document of an
-                // offline drain's stop is checked with the tax service BEFORE it is stored, under
-                // the lease, outside any write transaction; a number it does not confirm is
-                // refused here and nothing is written but its Warning row.
-                if let OperatorResolution::Accepted {
-                    fiscal_number: typed,
-                } = resolution
-                {
-                    self.check_accepted(fiscal_number, *reservation_id, typed, actor)
-                        .await?;
-                }
+                // bd `PRRO_GATE-frt` part 2, `PRRO_GATE-dv7n` — a ruling is checked with the tax
+                // service BEFORE it is stored, under the lease, outside any write transaction;
+                // one that may not go through is refused here and nothing is changed: a register
+                // selling offline over the hold goes on selling.
+                self.check_ruling(fiscal_number, *reservation_id, resolution, actor)
+                    .await?;
+                restore_stop_for_operator(pool, fiscal_number).await?;
                 let mut outcome = admin::resolve_operator_pending_by(
                     pool,
                     fiscal_number,
@@ -1456,29 +1478,40 @@ impl ActionRunner {
         }
     }
 
-    /// The check of an `Accepted` ruling (`services::reconciliation::accepted_check`): for the
-    /// held document of an offline drain's stop, ask the tax service the drain replay's question
-    /// with the register's own key and address; `Ok(())` — confirmed, or not a drain-held
-    /// document (nothing asked). The caller holds the register's lease; no write transaction is
-    /// open.
-    async fn check_accepted(
+    /// The check of a person's ruling (`services::reconciliation::accepted_check`): ask the tax
+    /// service about the held document with the register's own key and address; `Ok(())` — the
+    /// ruling may go through, or there is nothing to ask about (no such hold, an empty typed
+    /// number: the ruling's own transaction refuses it). What the ledger alone refuses is refused
+    /// before the question. The caller holds the register's lease; no write transaction is open.
+    async fn check_ruling(
         &self,
         fiscal_number: &str,
         reservation_id: ReservationId,
-        typed: &str,
+        resolution: &OperatorResolution,
         actor: Option<&str>,
     ) -> Result<(), AdminError> {
         use crate::services::reconciliation::accepted_check::{self, Verdict};
+        let typed = match resolution {
+            OperatorResolution::MacReseed { .. } => return Ok(()),
+            OperatorResolution::Accepted {
+                fiscal_number: typed,
+            } if typed.is_empty() => return Ok(()),
+            OperatorResolution::Accepted {
+                fiscal_number: typed,
+            } => Some(typed),
+            _ => None,
+        };
         let pool = self.app.db();
         let infra = |what: &str, e: &dyn std::fmt::Display| {
-            AdminError::Infrastructure(format!("accepted-ruling check: {what}: {e}"))
+            AdminError::Infrastructure(format!("ruling check: {what}: {e}"))
         };
-        let Some(held) = accepted_check::drain_held(pool, fiscal_number, reservation_id)
+        let Some(held) = accepted_check::held_document(pool, fiscal_number, reservation_id)
             .await
             .map_err(|e| infra("read the held document", &e))?
         else {
             return Ok(());
         };
+        admin::refuse_ruling_by_the_ledger(pool, fiscal_number, reservation_id, resolution).await?;
         let (registry, fn_sign) = self.register(fiscal_number).await?;
         let binding = registry
             .get(fiscal_number)
@@ -1489,35 +1522,43 @@ impl ActionRunner {
             &fn_sign,
             fiscal_number,
             &held,
-            typed,
+            resolution,
+            actor,
         )
         .await
-        .map_err(|e| infra("ask the tax service", &format!("{e:?}")))?;
-        match verdict {
-            Verdict::Confirmed => Ok(()),
-            Verdict::NotConfirmed { shown } => {
-                accepted_check::record_not_confirmed(
-                    pool,
+        .map_err(|e| infra("ask the tax service", &e))?;
+        let fiscal_number = fiscal_number.to_string();
+        Err(match verdict {
+            Verdict::MayRule => return Ok(()),
+            Verdict::NotConfirmed { shown, reading } => AdminError::AcceptedNotConfirmed {
+                fiscal_number,
+                typed: typed.cloned().unwrap_or_default(),
+                tax_service_last: shown,
+                reading,
+            },
+            Verdict::TaxServiceHoldsIt { number, later } => AdminError::NotAcceptedButHeld {
+                fiscal_number,
+                number,
+                later,
+            },
+            Verdict::AnswerBehind { shown, reading } => AdminError::RulingAnswerBehind {
+                fiscal_number,
+                tax_service_last: shown,
+                reading,
+            },
+            Verdict::Unavailable { reason, reading } if typed.is_some() => {
+                AdminError::AcceptedCheckUnavailable {
                     fiscal_number,
-                    reservation_id,
-                    &held,
-                    typed,
-                    shown.as_deref(),
-                    actor,
-                )
-                .await
-                .map_err(|e| infra("record the refusal", &e))?;
-                Err(AdminError::AcceptedNotConfirmed {
-                    fiscal_number: fiscal_number.to_string(),
-                    typed: typed.to_string(),
-                    tax_service_last: shown,
-                })
+                    reason,
+                    reading,
+                }
             }
-            Verdict::Unavailable { reason } => Err(AdminError::AcceptedCheckUnavailable {
-                fiscal_number: fiscal_number.to_string(),
+            Verdict::Unavailable { reason, reading } => AdminError::RulingCheckUnavailable {
+                fiscal_number,
                 reason,
-            }),
-        }
+                reading,
+            },
+        })
     }
 
     /// After `command` accepted the held document of `reservation_id`: the convergence the automatic
@@ -1735,8 +1776,9 @@ async fn register_known(pool: &SqlitePool, fiscal_number: &str) -> Result<bool, 
 /// bd `PRRO_GATE-e69` step 3 — the operator's paths that need `STOP_MODE` («Передати ще раз»'s
 /// T2, the rulings' completion) begin with the classic stop when the register sells offline over
 /// a resting drain hold (`drain_interrupt::restore_stop`, under the caller's lease), then run
-/// unchanged. A refused or unanswered action leaves the classic stop; the resolver's next pass
-/// interrupts again if the tax service cannot be asked.
+/// unchanged. «Передати ще раз» refused or unanswered leaves the classic stop; the resolver's next
+/// pass interrupts again if the tax service cannot be asked. A ruling comes here only once the tax
+/// service's answer lets it through.
 async fn restore_stop_for_operator(
     pool: &SqlitePool,
     fiscal_number: &str,

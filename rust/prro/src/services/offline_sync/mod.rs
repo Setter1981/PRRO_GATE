@@ -7,6 +7,7 @@ pub mod backlog_drain;
 pub mod backoff;
 pub mod collector_wish;
 pub mod drain_interrupt;
+pub(crate) mod going_online;
 pub mod kvt2_confirm;
 pub mod offline_code_replenish;
 pub mod offline_hold;

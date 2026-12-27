@@ -19,6 +19,7 @@
 //! * The command line beside the service: the same functions, served at the next look.
 //! * The audit row of a moved listener names the register's own earlier address.
 //! * The fronts of the serving process keep a page-made listener across the core's rounds.
+//! * A page-made listener accepts the source names the configuration lists, as the config file's.
 //!
 //! The cashier is written as `prro admin add-operator` leaves him: opening a real key is not
 //! this file's subject.
@@ -834,6 +835,60 @@ async fn a_changed_port_answers_first_and_the_old_ones_request_finishes() {
             dps.open.send_replace(true);
             assert_issued(&held.await.unwrap());
             assert_issued(&document(new, "SELL", "sale-1").await);
+        })
+        .await;
+}
+
+/// `port` accepts the two source names of the test's configuration and no third one. The body is no
+/// JSON, so an accepted name is refused for that.
+async fn accepts_the_listed_sources(port: u16, when: &str) {
+    for (source, status, code) in [
+        ("webcheck", 400, "MALFORMED_JSON"),
+        ("pos-b", 400, "MALFORMED_JSON"),
+        ("pos-c", 404, "UNKNOWN_SOURCE"),
+    ] {
+        let head = format!("POST /v1/ingress/{source} HTTP/1.1\r\nContent-Type: application/json");
+        let answer = exchange(at(port), &head, "{not json").await.unwrap();
+        let body: serde_json::Value = serde_json::from_str(&answer.body).expect("json");
+        assert_eq!(
+            (answer.status, body["error_code"].as_str()),
+            (status, Some(code)),
+            "{when}, {source}"
+        );
+    }
+}
+
+/// The source names are the gateway's (`[ingress] sources`), not a listener's: a page-made one
+/// accepts what the configuration lists and nothing else — added beside the running service,
+/// moved to another port, and after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_made_listener_accepts_the_configured_sources() {
+    let mut stand = Stand::new(&[]);
+    let mut text = std::fs::read_to_string(stand.cfg_path()).unwrap();
+    text.push_str("\n[ingress]\nsources = [\"webcheck\", \"pos-b\"]\n");
+    std::fs::write(stand.cfg_path(), &text).unwrap();
+    stand.cfg = AppConfig::from_toml(&text).unwrap();
+
+    let (port, moved) = (free_port(), free_port());
+    let dir = stand.dir.path();
+    stand
+        .serving(OFTEN, None, |g| async move {
+            let page = g.sign_in().await;
+            let added = page.add_register(&port.to_string()).await;
+            assert_eq!(added.status, 200, "{}", added.body);
+            g.cashier(dir).await;
+            g.served_at(port).await;
+            accepts_the_listed_sources(port, "added").await;
+
+            let set = page.set_port(moved).await;
+            assert_eq!(set.status, 200, "{}", set.body);
+            accepts_the_listed_sources(moved, "moved").await;
+        })
+        .await;
+    stand
+        .serving(NEVER, None, |g| async move {
+            g.served_at(moved).await;
+            accepts_the_listed_sources(moved, "restarted").await;
         })
         .await;
 }

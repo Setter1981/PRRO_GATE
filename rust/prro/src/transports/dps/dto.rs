@@ -52,8 +52,7 @@ pub struct CheckEnvelope {
     pub id_cancel: String,
 }
 
-/// Caller-side input for `last_chk`, `status_rro`, `info_rro` — and the
-/// transport half of `by_server_fiscal_no`.  The wire field
+/// Caller-side input for `last_chk`, `status_rro`, `info_rro`.  The wire field
 /// `rro_fn_sign` is a CMS-signed blob containing the FN + caller
 /// metadata; we type it as opaque bytes here.
 #[derive(Debug, Clone)]
@@ -64,8 +63,7 @@ pub struct CheckSignBlob(pub Vec<u8>);
 /// not as a Variant of this struct.
 #[derive(Debug, Clone)]
 pub struct CheckAck {
-    /// Server-assigned fiscal id.  Used by `by_server_fiscal_no` to
-    /// match the response against the expected id (PRRO_GATE-5js).
+    /// Server-assigned fiscal id.
     pub id: String,
     pub id_sign: Vec<u8>,
     pub data_sign: Vec<u8>,

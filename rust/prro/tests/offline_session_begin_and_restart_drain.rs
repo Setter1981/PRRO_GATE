@@ -1060,7 +1060,10 @@ async fn offline_sale_reaped_to_done(app: &App, tax: &TaxService) {
     assert_eq!(inbox_status(app, "offline-1").await, "DONE", "fixture");
 }
 
-/// Cell: inbox PROCESSING + offline document SENDING → still IN_PROGRESS.
+/// Cell: inbox PROCESSING + offline document SENDING → the first answer again (the customer holds
+/// the receipt), no longer IN_PROGRESS. Nothing closes the request at `OFFLINE_LOCAL_ACK`: its row
+/// stays PROCESSING until the document's ACK or the reaper (a start, fifteen minutes), so a drain
+/// soon after the sale meets it. The name is the old answer's: the inventory counts tests by name.
 #[tokio::test]
 async fn replay_cell_processing_row_with_an_offline_document_sending_stays_in_progress() {
     let (_dir, app) = boot_app().await;
@@ -1074,11 +1077,15 @@ async fn replay_cell_processing_row_with_an_offline_document_sending_stays_in_pr
         "fixture"
     );
     set_doc(&app, "offline-1", "SENDING", None, None).await;
+    let (number, business_ts) = offline_identity(&app, "offline-1").await;
     match sell_replay_of(&app).await {
-        prro::runtime::ingress::replay::ReplayResolution::InProgress(e) => {
-            assert_eq!(e.error_code, "IN_PROGRESS");
+        prro::runtime::ingress::replay::ReplayResolution::Completed(r) => {
+            assert_eq!(r.document_state, "OFFLINE_LOCAL_ACK");
+            assert_eq!(r.fiscal_id.as_deref(), Some(number.as_str()));
+            assert_eq!(r.fiscal_ts.as_deref(), Some(business_ts.as_str()));
+            assert!(r.issued_offline);
         }
-        other => panic!("PROCESSING + SENDING must stay in progress: {other:?}"),
+        other => panic!("PROCESSING + offline SENDING must answer as issued: {other:?}"),
     }
 }
 

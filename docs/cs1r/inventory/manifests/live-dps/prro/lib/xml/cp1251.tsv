@@ -1,3 +1,4 @@
+live-dps	prro	prro	xml::cp1251::tests::a_text_of_a_document_is_judged_by_its_kind	false
 live-dps	prro	prro	xml::cp1251::tests::ascii_passthrough	false
 live-dps	prro	prro	xml::cp1251::tests::cjk_unmappable	false
 live-dps	prro	prro	xml::cp1251::tests::cyrillic_lowercase_maps_to_known_bytes	false

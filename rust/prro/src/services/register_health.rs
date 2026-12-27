@@ -13,7 +13,7 @@ use sqlx::SqlitePool;
 
 use crate::db::models::enums::{NodeMode, ShiftState};
 use crate::db::repositories::fiscal_documents::{RULED_OUT_SQL, UNDECIDED_SQL};
-use crate::db::repositories::fiscal_number_config;
+use crate::db::repositories::{fiscal_number_config, offline_sessions};
 use crate::services::time_budget::{
     self, Clock, OFFLINE_MONTH_MAX_SECONDS, SHIFT_DURATION_NEAR_SECONDS,
 };
@@ -29,7 +29,7 @@ pub struct Counters {
     /// Documents a person ruled "not accepted" (`fiscal_documents::is_ruled_out`): settled, they
     /// ask for nothing and raise no [`attention`].
     pub ruled_out: i64,
-    /// Unused offline codes.
+    /// Offline codes a document can still take (`offline_sessions::usable_codes`).
     pub offline_codes_free: i64,
     /// Seconds of offline work this calendar month.
     pub offline_month_seconds_used: i64,
@@ -69,12 +69,7 @@ pub async fn counters(
     .bind(fiscal_number)
     .fetch_one(pool)
     .await?;
-    let offline_codes_free: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM offline_codes WHERE fiscal_number = ? AND consumed_at IS NULL",
-    )
-    .bind(fiscal_number)
-    .fetch_one(pool)
-    .await?;
+    let offline_codes_free = offline_sessions::usable_codes(pool, fiscal_number).await?;
     let budgets = time_budget::compute_budgets_for_fn(pool, clock, fiscal_number).await?;
     let offline_month_seconds_used = budgets.month_seconds.unwrap_or(0);
     let shift_seconds = budgets.shift_seconds;

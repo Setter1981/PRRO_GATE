@@ -14,6 +14,7 @@ mod drain_stop_common;
 mod operator_actions_common;
 
 use admin_ui_common::{get, send, visible_text};
+use common::attached_check::attached_check;
 use drain_stop_common::*;
 use prro::db::models::enums::{DocState, Protocol, Severity};
 use prro::db::models::ids::{DocumentId, DriverId};
@@ -296,8 +297,10 @@ async fn an_undecided_sale() -> (Gateway, (u16, Value)) {
     let first = ask(&g, SELL, "waits").await;
     g.tax.last_chk_down(false);
     assert_eq!(doc_state(pool, "waits").await, "SENT", "fixture");
-    g.tax
-        .show_content_as_latest("DPS-SOMEBODY-ELSE", &[0x5A; 96]);
+    g.tax.show_content_as_latest(
+        "DPS-SOMEBODY-ELSE",
+        &attached_check(b"another program's check"),
+    );
     tick_online(&g).await;
     assert_eq!(doc_state(pool, "waits").await, RMR, "fixture");
     assert_eq!(audit_rows(pool, MISMATCH).await.len(), 1, "fixture");
@@ -508,9 +511,8 @@ async fn the_first_answer_over_an_undecided_offline_receipt_is_accepted() {
 
 /// An online sale, the link lost, the sale `waits` issued offline; the link back, the drain sends it
 /// and cannot ask for its confirmation: the drain is interrupted, the register sells offline again.
-/// Then — CONSTRUCTED, by the probe's own edge and audit row — a start's `SENT` probe is told of a
-/// check that is not ours. Returns the first answer.
-async fn an_undecided_offline_sale() -> (Gateway, (u16, Value)) {
+/// Returns the first answer.
+async fn an_offline_sale_sent_by_the_drain() -> (Gateway, (u16, Value)) {
     let g = gateway(Seam::Closed).await;
     let pool = g.app.db();
     issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
@@ -529,6 +531,24 @@ async fn an_undecided_offline_sale() -> (Gateway, (u16, Value)) {
     drain_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
     assert_eq!(doc_state(pool, "waits").await, "SENT", "fixture");
     assert_eq!(node_mode(pool).await, "OFFLINE", "fixture: interrupted");
+    (g, first)
+}
+
+/// The drain sends a receipt whose request is still open — nothing closes it when the receipt is
+/// issued offline, only its confirmation or the reaper — and the repeat is the first answer: the
+/// customer holds the receipt.
+#[tokio::test]
+async fn an_offline_receipt_the_drain_is_sending_is_answered_as_issued() {
+    let (g, first) = an_offline_sale_sent_by_the_drain().await;
+    assert_eq!(request_row(g.app.db(), "waits").await.0, "PROCESSING");
+    assert_eq!(ask(&g, SELL, "waits").await, first);
+}
+
+/// [`an_offline_sale_sent_by_the_drain`], and then — CONSTRUCTED, by the probe's own edge and audit
+/// row — a start's `SENT` probe is told of a check that is not ours. Returns the first answer.
+async fn an_undecided_offline_sale() -> (Gateway, (u16, Value)) {
+    let (g, first) = an_offline_sale_sent_by_the_drain().await;
+    let pool = g.app.db();
     // (The request of the BEGIN, confirmed by now, is closed with it.)
     sweep(pool).await;
     let id = id_of(pool, "waits").await;
@@ -674,8 +694,10 @@ async fn the_z_refusal_names_only_the_documents_that_hold_it() {
     g.tax.last_chk_down(true);
     ask(&g, SELL, "second").await;
     g.tax.last_chk_down(false);
-    g.tax
-        .show_content_as_latest("DPS-SOMEBODY-ELSE", &[0x5A; 96]);
+    g.tax.show_content_as_latest(
+        "DPS-SOMEBODY-ELSE",
+        &attached_check(b"another program's check"),
+    );
     tick_online(&g).await;
     assert_eq!(doc_state(pool, "second").await, RMR, "fixture");
     set_document(pool, "second", "server_fiscal_no", "NULL").await;
@@ -867,8 +889,8 @@ async fn an_error_before_the_send_closes_the_request_and_aborts_the_document() {
 
 /// A request closed as refused by an earlier version (or by the reaper before a person ruled
 /// "accepted") over a document the ledger holds: the document answers — accepted with its receipt, or
-/// in flight. Only a document that is terminal and was not issued, or no document, leaves the answer
-/// to the row.
+/// in flight, or cancelled behind a ruled-out one. Only a document that ended without being issued, or
+/// no document, leaves the answer to the row.
 #[tokio::test]
 async fn a_closed_request_over_a_live_document_is_answered_by_the_document() {
     let g = gateway(Seam::Closed).await;
@@ -887,12 +909,150 @@ async fn a_closed_request_over_a_live_document_is_answered_by_the_document() {
         ("KVT2", (202, Some("IN_PROGRESS"))),
         ("REJECTED", (422, Some("INBOX_REJECTED"))),
         ("ABORTED", (422, Some("INBOX_REJECTED"))),
-        ("CANCELLED", (422, Some("INBOX_REJECTED"))),
+        ("CANCELLED", (422, Some("FISCAL_REJECTED"))),
     ] {
         set_document(pool, "taken", "state", &format!("'{state}'")).await;
         let (status, body) = ask(&g, SELL, "taken").await;
         assert_eq!((status, body["error_code"].as_str()), answer, "{state}");
     }
+}
+
+// ─── one table for every answer ──────────────────────────────────────────────
+
+/// Constructed: the production write path, its sale issued and then found as the case says — so that
+/// the FIRST answer is read from the ledger, as after a race over the request.
+struct FoundAs {
+    write_path: std::sync::Arc<dyn WritePathEntry>,
+    pool: SqlitePool,
+    idem: String,
+    state: DocState,
+    offline: bool,
+    ruled_out: bool,
+}
+
+impl FoundAs {
+    async fn put(&self) {
+        let (pool, idem) = (&self.pool, self.idem.as_str());
+        set_document(pool, idem, "state", &format!("'{}'", self.state.as_str())).await;
+        if self.offline {
+            set_document(pool, idem, "offline_fiscal_no", "700001").await;
+        }
+        if self.ruled_out {
+            rule_out(pool, idem).await;
+        }
+        set_request_status(pool, idem, "PROCESSING").await;
+    }
+}
+
+#[async_trait::async_trait]
+impl WritePathEntry for FoundAs {
+    async fn fiscalize(&self, row: &InboxRow) -> Result<FiscalOutcome, FiscalError> {
+        let issued = self.write_path.fiscalize(row).await.expect("the sale");
+        assert_eq!(issued.document_state, DocState::Ack, "fixture");
+        self.put().await;
+        self.write_path.fiscalize(row).await
+    }
+}
+
+/// What the cash program is told about a document in EVERY state, by every road: the first answer,
+/// the repeat of the request and the question about its key (`ask` compares the two), over a request
+/// still open, closed as done and closed as refused.
+#[tokio::test]
+async fn every_state_of_a_document_is_told_alike_by_every_answer() {
+    type Told = (u16, Option<&'static str>);
+    const ISSUED: Told = (200, None);
+    const ON_ITS_WAY: Told = (202, Some("IN_PROGRESS"));
+    const PERSON: Told = (202, Some(WAITS));
+    const FAILED: Told = (422, Some("FISCAL_REJECTED"));
+    const ABORTED: Told = (422, Some("DOC_ABORTED"));
+    const BY_THE_ROW: Told = (422, Some("INBOX_REJECTED"));
+    const DRIFT: Told = (500, Some("INBOX_LEDGER_DRIFT"));
+    use DocState::*;
+    const OFFLINE: bool = true;
+    const RULED_OUT: bool = true;
+    let in_flight = [Prepared, Signed, Encrypted, Sending, Sent, Kvt1, Kvt2];
+    let drained = [Sending, Sent, Kvt1, Kvt2, ErrorRetryable];
+    let undecided = RequiresManualReconciliation;
+    // (states, issued offline, ruled out) — told over an open request, a DONE one, a refused one.
+    let table: [(&[DocState], bool, bool, [Told; 3]); 13] = [
+        (&in_flight, !OFFLINE, false, [ON_ITS_WAY, DRIFT, ON_ITS_WAY]),
+        (
+            &[ErrorRetryable],
+            !OFFLINE,
+            false,
+            [ON_ITS_WAY, DRIFT, ON_ITS_WAY],
+        ),
+        // Signed offline, not issued yet.
+        (
+            &[Prepared, Signed, Encrypted],
+            OFFLINE,
+            false,
+            [ON_ITS_WAY, DRIFT, ON_ITS_WAY],
+        ),
+        // Issued offline, on its way through the drain: the customer holds the receipt.
+        (&drained, OFFLINE, false, [ISSUED; 3]),
+        (&[Ack], !OFFLINE, false, [ISSUED; 3]),
+        (&[OfflineLocalAck, Ack], OFFLINE, false, [ISSUED; 3]),
+        (&[undecided], !OFFLINE, false, [PERSON; 3]),
+        (&[undecided], OFFLINE, false, [ISSUED; 3]),
+        (&[undecided, Cancelled], !OFFLINE, RULED_OUT, [FAILED; 3]),
+        (&[undecided, Cancelled], OFFLINE, RULED_OUT, [FAILED; 3]),
+        (&[Cancelled], OFFLINE, false, [FAILED; 3]),
+        (&[Rejected], !OFFLINE, false, [FAILED, FAILED, BY_THE_ROW]),
+        (&[Aborted], !OFFLINE, false, [ABORTED, ABORTED, BY_THE_ROW]),
+    ];
+    for state in DocState::ALL {
+        assert!(table.iter().any(|row| row.0.contains(state)), "{state:?}");
+    }
+    let cases = table.iter().flat_map(|(states, offline, ruled_out, told)| {
+        (states.iter()).map(move |state| (*state, *offline, *ruled_out, *told))
+    });
+
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
+    let mut wrong = Vec::new();
+    for (state, offline, ruled_out, [open, done, refused]) in cases {
+        let idem = format!("{}-{offline}-{ruled_out}", state.as_str());
+        let idem = idem.as_str();
+        let found = FoundAs {
+            write_path: g.wp.clone(),
+            pool: pool.clone(),
+            idem: idem.to_string(),
+            state,
+            offline,
+            ruled_out,
+        };
+        let first = ask_through(&g, &found, SELL, idem).await;
+        let mut check = |road: &str, answer: &(u16, Value), want: Told| {
+            let got = (answer.0, answer.1["error_code"].as_str());
+            if got != want {
+                wrong.push(format!("{idem}, {road}: {got:?}, not {want:?}"));
+            }
+        };
+        check("the first answer", &first, open);
+        for (status, want) in [
+            ("NEW", open),
+            ("PROCESSING", open),
+            ("DONE", done),
+            ("REJECTED", refused),
+            ("ERROR", refused),
+        ] {
+            set_request_status(pool, idem, status).await;
+            let again = ask(&g, SELL, idem).await;
+            check(status, &again, want);
+            // The same words too, not only the code — but for a refusal's, which says who refused.
+            if want == open && open.0 < 400 {
+                assert_eq!(again, first, "{idem} over {status}");
+            }
+        }
+        // The register sells on: the next case.
+        set_document(pool, idem, "state", "'ACK'").await;
+        set_document(pool, idem, "chain_superseded_at", "NULL").await;
+        set_document(pool, idem, "offline_fiscal_no", "NULL").await;
+        set_request_status(pool, idem, "DONE").await;
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 // ─── the reaper beside a live worker ─────────────────────────────────────────
@@ -944,6 +1104,160 @@ async fn the_reaper_writes_nothing_over_a_document_that_moved_under_it() {
     );
     assert_eq!(request_row(pool, "moves").await, was);
     assert_eq!(audit_since(pool, mark).await, vec![], "no reaper row");
+}
+
+// ─── a receipt cancelled behind a ruled-out one ──────────────────────────────
+
+/// Three offline sales; the drain delivers the first, the second is refused and ruled "not accepted,
+/// cancel the rest". The third, cancelled behind it, is told as failed exactly as the second is — by
+/// the repeat of its request and by the question about its key (`ask` compares the two).
+#[tokio::test]
+async fn a_receipt_cancelled_behind_a_ruled_out_one_is_told_as_failed() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    stopped_online_shift(&g, -5).await;
+    // The reaper's pass, as the service runs it: the requests of issued receipts are closed.
+    sweep(pool).await;
+    assert_eq!(
+        request_row(pool, "offline-sell-3").await.0,
+        "DONE",
+        "fixture"
+    );
+    let_the_window_pass(pool).await;
+    let ruling = ActionRequest::ResolveOperatorPending {
+        fiscal_number: FN.into(),
+        reservation_id: pending_reservation_hex(pool).await,
+        resolution: "not-accepted-offline".into(),
+        accepted_fiscal_number: None,
+        mac_seed: None,
+    };
+    let command = ruling.command();
+    let action = ruling.parse().expect("well formed");
+    let said = report(command, &runner(&g).execute(&action, None).await);
+    assert_eq!(said.exit_code, 0, "{said:?}");
+    assert_eq!(doc_state(pool, "offline-sell-2").await, RMR, "fixture");
+    assert_eq!(
+        doc_state(pool, "offline-sell-3").await,
+        "CANCELLED",
+        "fixture"
+    );
+    assert_eq!(
+        request_row(pool, "offline-sell-3").await.0,
+        "DONE",
+        "fixture"
+    );
+
+    assert_failed(&ask(&g, SELL, "offline-sell-2").await);
+    assert_failed(&ask(&g, SELL, "offline-sell-3").await);
+}
+
+// ─── a refused Z / shift open undone at the start, beside an undecided document ──
+
+/// Yesterday's Z is undecided: the `SENT` probe was told of a check that is not ours.
+async fn yesterdays_z_is_undecided(g: &Gateway) {
+    let pool = g.app.db();
+    issue_online(g, CASHIER_A, "SHIFT_OPEN", "open-1", NO_GOODS).await;
+    g.tax.last_chk_down(true);
+    ask(g, Z, "z-1").await;
+    g.tax.last_chk_down(false);
+    assert_eq!(doc_state(pool, "z-1").await, "SENT", "fixture");
+    g.tax.show_content_as_latest(
+        "DPS-SOMEBODY-ELSE",
+        &attached_check(b"another program's check"),
+    );
+    tick_online(g).await;
+    assert_eq!(doc_state(pool, "z-1").await, RMR, "fixture");
+    assert_eq!(audit_rows(pool, MISMATCH).await.len(), 1, "fixture");
+}
+
+/// The tax service refuses the request and the process dies: of all that follows the refusal's own
+/// commit nothing is written — neither the undo nor the escalation that stands in for a failed one.
+async fn refused_and_died(g: &Gateway, command: &str, key: &str) {
+    let pool = g.app.db();
+    sqlx::query(
+        "CREATE TRIGGER test_died BEFORE INSERT ON audit_log WHEN NEW.event_type IN \
+         ('INLINE_Z_REFUSED_SHIFT_REOPENED', 'INLINE_SHIFT_OPEN_REFUSED_SHIFT_QUARANTINED', \
+          'INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL') \
+         BEGIN SELECT RAISE(ABORT, 'test: the process died'); END",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    g.tax.reject_send_in(0);
+    drive(g, CASHIER_A, command, key, NO_GOODS).await;
+    sqlx::query("DROP TRIGGER test_died")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(doc_state(pool, key).await, "REJECTED", "fixture");
+}
+
+/// Yesterday's Z is undecided; today's shift open is refused by the tax service, and the process
+/// dies between that refusal and its undo. The start leaves the register as the write path would
+/// have left it: no shift, and the next open is issued. Yesterday's Z goes on waiting.
+#[tokio::test]
+async fn a_refused_shift_open_is_undone_at_the_start_beside_an_older_undecided_document() {
+    let g = gateway(Seam::Closed).await;
+    yesterdays_z_is_undecided(&g).await;
+    refused_and_died(&g, "SHIFT_OPEN", "open-2").await;
+    let pool = g.app.db();
+    let never_opened = current(pool).await;
+    assert_eq!(row_state(pool, never_opened).await, "OPENING", "fixture");
+    assert_eq!(node_mode(pool).await, "ONLINE", "fixture");
+    // The check that is not ours was one answer: at the start the tax service names the last
+    // document it took, yesterday's Z (otherwise the tip guard blocks the register).
+    let yesterdays = server_number(pool, "z-1").await.unwrap();
+    g.tax.show_as_latest(&yesterdays);
+
+    let g = g.restart().await;
+
+    let pool = g.app.db();
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(
+        (row_state(pool, never_opened).await, projection(pool).await),
+        ("ERROR".to_string(), ("CLOSED".to_string(), None)),
+        "the tax service never opened the shift"
+    );
+    assert_eq!(
+        audit_rows(pool, "SHIFT_BOOT_REFUSED_OPEN_RECOVERED")
+            .await
+            .len(),
+        1
+    );
+    assert_eq!(doc_state(pool, "z-1").await, RMR, "still a person's");
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open-3", NO_GOODS).await;
+}
+
+/// Yesterday's Z is undecided (the `SENT` probe was told of a check that is not ours); today's Z is
+/// refused by the tax service, and the process dies between that refusal and the reopening of the
+/// shift. The start leaves the shift as the write path would have left it: open.
+#[tokio::test]
+async fn a_refused_z_is_undone_at_the_start_beside_an_older_undecided_document() {
+    let g = gateway(Seam::Closed).await;
+    yesterdays_z_is_undecided(&g).await;
+
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open-2", NO_GOODS).await;
+    issue_online(&g, CASHIER_A, SELL, "sale-2", CASH_SALE).await;
+    let pool = g.app.db();
+    let today = current(pool).await;
+    refused_and_died(&g, Z, "z-2").await;
+    assert_eq!(
+        projection(pool).await,
+        ("CLOSING".to_string(), Some(today)),
+        "fixture"
+    );
+    assert_eq!(row_state(pool, today).await, "CLOSING", "fixture");
+    assert_eq!(node_mode(pool).await, "ONLINE", "fixture");
+
+    let g = g.restart().await;
+
+    let pool = g.app.db();
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(
+        (row_state(pool, today).await, projection(pool).await),
+        ("OPENED".to_string(), ("OPENED".to_string(), Some(today))),
+        "the tax service still holds the shift open"
+    );
 }
 
 // ─── the page over a document the recheck may settle ─────────────────────────

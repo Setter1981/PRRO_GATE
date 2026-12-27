@@ -273,7 +273,7 @@ pub async fn list_active_for_fn(
 
 /// List EVERY tax-group row of the given FN — active and deactivated ("removed") alike —
 /// ordered by `tx_num` ascending. The write path's one read of the table per document
-/// (`runtime::tax_snapshot::load_for_fn_driver_with_letters`): the tax snapshot takes the active
+/// (`runtime::tax_snapshot::load_for_document`): the tax snapshot takes the active
 /// rows, the document's recorded letters (migration 056) take them all.
 pub async fn list_for_fn(
     pool: &SqlitePool,

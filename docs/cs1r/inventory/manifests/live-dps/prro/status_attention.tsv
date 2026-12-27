@@ -2,6 +2,7 @@ live-dps	prro	prro::status_attention	a_healthy_register_reports_its_counters_and
 live-dps	prro	prro::status_attention	a_register_that_needs_somebody_says_why	false
 live-dps	prro	prro::status_attention	a_register_that_works_needs_nobody_online_or_offline	false
 live-dps	prro	prro::status_attention	an_incomplete_header_is_said_and_goes_with_the_header	false
+live-dps	prro	prro::status_attention	codes_no_document_can_take_are_not_shown_as_free	false
 live-dps	prro	prro::status_attention	each_condition_that_will_not_resolve_by_itself_is_a_reason	false
 live-dps	prro	prro::status_attention	several_reasons_come_in_a_fixed_order	false
 live-dps	prro	prro::status_attention	the_counters_count_this_registers_documents_codes_and_offline_time	false

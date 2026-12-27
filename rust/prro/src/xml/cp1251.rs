@@ -13,6 +13,7 @@
 //! Cp1251Unmappable(c, codepoint)` — fail-closed, no `?` replacement.
 
 use super::XmlBuildError;
+use std::borrow::Cow;
 
 /// Encode a `&str` as a cp1251 byte stream.  ASCII is identity; the
 /// Cyrillic + Ukrainian + cp1251-typography subset maps via the
@@ -28,10 +29,47 @@ pub(super) fn encode(s: &str) -> Result<Vec<u8>, XmlBuildError> {
     Ok(out)
 }
 
-/// The first character of `s` that windows-1251 does not have — what [`encode`] refuses —, by the
-/// one table below. `None`: the whole text can be written into a document.
-pub fn first_unmappable(s: &str) -> Option<char> {
-    s.chars().find(|c| encode_char(*c).is_none())
+/// Why a text may not go into a document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TextFault {
+    /// It would break the document's XML.
+    #[error("керівний символ U+{:04X}", u32::from(*.0))]
+    Control(char),
+    /// The document's encoding has no such character ([`encode`] refuses it).
+    #[error("символу {:?} (U+{:04X}) немає в windows-1251", .0, u32::from(*.0))]
+    NotInCp1251(char),
+}
+
+/// What a text of a document is for ([`document_text`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextKind {
+    /// A person reads it: a good's name, a payment form's name, the header's lines.
+    Free,
+    /// A program compares it: a product code, a barcode, a card slip's number.
+    Identifier,
+}
+
+/// What a text goes into a document as, or why it may not. THE answer for every text that does —
+/// the ingress (`runtime::ingress::convert`) and the setters of the texts kept for later documents.
+/// In a [`TextKind::Free`] one a tab and a line break (CR LF is one) are a space each: a sale is not
+/// refused over white space. Any other control character is refused, in an identifier these too; so
+/// is a character windows-1251 has not, by the one table below. A blank, a too long and an
+/// untrimmed text is each field's own matter.
+pub fn document_text(kind: TextKind, s: &str) -> Result<Cow<'_, str>, TextFault> {
+    const WHITE: [char; 3] = ['\t', '\r', '\n'];
+    let text = match kind {
+        TextKind::Free if s.contains(WHITE) => {
+            Cow::Owned(s.replace("\r\n", " ").replace(WHITE, " "))
+        }
+        TextKind::Free | TextKind::Identifier => Cow::Borrowed(s),
+    };
+    if let Some(c) = text.chars().find(|c| c.is_control()) {
+        return Err(TextFault::Control(c));
+    }
+    if let Some(c) = text.chars().find(|c| encode_char(*c).is_none()) {
+        return Err(TextFault::NotInCp1251(c));
+    }
+    Ok(text)
 }
 
 /// Decode a cp1251 byte stream (what [`encode`] produced) back to text — the exact inverse of
@@ -274,6 +312,34 @@ mod tests {
     fn cjk_unmappable() {
         let err = encode("中").unwrap_err();
         assert!(matches!(err, XmlBuildError::Cp1251Unmappable(_, 0x4E2D)));
+    }
+
+    /// THE table of [`document_text`]: each kind of field against each kind of text.
+    #[test]
+    fn a_text_of_a_document_is_judged_by_its_kind() {
+        use TextFault::{Control, NotInCp1251};
+        let ok = |s: &str| Ok(s.to_string());
+        // (the text, what a free one becomes, what an identifier becomes)
+        let table = [
+            ("Кава №1", ok("Кава №1"), ok("Кава №1")),
+            ("К\tА", ok("К А"), Err(Control('\t'))),
+            ("К\nА", ok("К А"), Err(Control('\n'))),
+            ("К\rА", ok("К А"), Err(Control('\r'))),
+            ("К\r\nА", ok("К А"), Err(Control('\r'))),
+            // One space each, and nothing trimmed.
+            ("\t\tК\n\r\n", ok("  К  "), Err(Control('\t'))),
+            ("К\u{7}", Err(Control('\u{7}')), Err(Control('\u{7}'))),
+            ("К\u{b}", Err(Control('\u{b}')), Err(Control('\u{b}'))),
+            ("К\u{7f}", Err(Control('\u{7f}')), Err(Control('\u{7f}'))),
+            ("К\u{85}", Err(Control('\u{85}')), Err(Control('\u{85}'))),
+            ("К🍺", Err(NotInCp1251('🍺')), Err(NotInCp1251('🍺'))),
+            ("К\t🍺", Err(NotInCp1251('🍺')), Err(Control('\t'))),
+        ];
+        for (text, free, identifier) in table {
+            let judged = |kind| document_text(kind, text).map(Cow::into_owned);
+            assert_eq!(judged(TextKind::Free), free, "{text:?}");
+            assert_eq!(judged(TextKind::Identifier), identifier, "{text:?}");
+        }
     }
 
     #[test]

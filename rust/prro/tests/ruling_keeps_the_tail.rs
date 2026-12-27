@@ -810,7 +810,9 @@ async fn c8_the_rest_kept_twice_is_rechained_over_both_ruled_out_documents() {
 // ─── the ruling was wrong: the tax service has the document ─────────────────────────────────────
 
 /// Every step driven. The BEGIN is taken by the tax service and its answer lost; the OLD ruling says
-/// "not accepted". The next online sale is refused `-12`, the tax service naming that BEGIN's hash
+/// "not accepted" — stored as before the ruling was checked with the tax service (bd
+/// `PRRO_GATE-dv7n`: today the entrance refuses it), as a register's ledger may still have it. The
+/// next online sale is refused `-12`, the tax service naming that BEGIN's hash
 /// as its tip; `mac-reseed` onto it; the link is lost again and the next session's BEGIN and a sale
 /// chain from it. Returns the document ruled out and the first one chained from it.
 async fn ruled_out_wrongly(g: &Gateway) -> (Doc, Doc) {
@@ -818,7 +820,19 @@ async fn ruled_out_wrongly(g: &Gateway) -> (Doc, Doc) {
     backlog(g, CASHIER_A, 1).await;
     g.tax.lose_answer_in(0);
     stop(g).await;
-    ruled(g, CANCEL_REST).await;
+    let_the_window_pass(pool).await;
+    let reservation: Vec<u8> = sqlx::query_scalar(
+        "SELECT reservation_id FROM delivery_reservation WHERE apply_state = 'PENDING_APPLY'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let reservation = <[u8; 16]>::try_from(reservation).unwrap();
+    let ruling = OperatorResolution::NotAcceptedOffline;
+    prro::admin::resolve_operator_pending(pool, FN, reservation, ruling)
+        .await
+        .expect("the ruling's own transaction asks nobody");
+    clean(pool).await;
     next_drain(g).await;
     assert_eq!(node_mode(pool).await, "ONLINE", "closed without an END");
     drive(g, CASHIER_A, "SELL", "refused-12", CASH_SALE).await;

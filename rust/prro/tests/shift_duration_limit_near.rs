@@ -213,7 +213,7 @@ async fn register_with_shift_opened_at(opened_at: &str) -> (tempfile::TempDir, S
     .await
     .expect("issue the SHIFT_OPEN");
     sqlx::query(
-        "INSERT INTO offline_codes(fiscal_number, code_lnd, consumed_at) VALUES (?, 1, NULL)",
+        "INSERT INTO offline_codes(fiscal_number, code_lnd, dps_code) VALUES (?, 1, 'CODE-1')",
     )
     .bind(FN)
     .execute(&main)

@@ -2017,6 +2017,31 @@ async fn the_offline_codes_received_and_spent_are_counted_per_register_and_perio
     );
 }
 
+/// On a register holding both kinds of code rows — the tax service's and those `seed-codes` writes,
+/// which no document can take — the report and the status say the same number of free codes: the
+/// first kind's.
+#[tokio::test]
+async fn the_report_counts_the_free_codes_the_status_counts() {
+    let g = gateway(None, "", at(0, 0, 0)).await;
+    register(&g, FN1, FiscalMode::Prod).await;
+    prro::admin::seed_offline_codes(&g.main, FN1, 1, 5, "drill")
+        .await
+        .expect("seed-codes");
+    let codes: Vec<String> = (0..3).map(|i| format!("CODE-{i}")).collect();
+    prro::admin::seed_dps_offline_codes(&g.main, FN1, &codes)
+        .await
+        .expect("codes");
+
+    let clock = prro::services::time_budget::SystemClock;
+    let status = prro::services::register_health::counters(&g.main, &clock, FN1)
+        .await
+        .unwrap();
+    let report = build_at(&g, 1, at(2, 0, 0)).await.report;
+    let reported = report.registers[0].free_offline_codes;
+
+    assert_eq!((status.offline_codes_free, reported), (3, 3));
+}
+
 /// A register has its line when ANY of the three counts is not zero — each alone is enough.
 /// Only codes given again (nothing stored, nothing spent) and only codes stored: both lines are
 /// there. (Only codes spent is the second report of the test above.)

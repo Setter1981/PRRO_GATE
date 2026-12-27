@@ -265,6 +265,7 @@ test-support	prro	prro::invariant_fuzzer	stop_oracle::directed::a_refused_shift_
 test-support	prro	prro::invariant_fuzzer	stop_oracle::directed::a_start_after_a_false_accepted_ruling_has_a_cause	false
 test-support	prro	prro::invariant_fuzzer	stop_oracle::directed::a_start_after_a_lost_codes_answer_blocks_nothing	false
 test-support	prro	prro::invariant_fuzzer	stop_oracle::directed::a_start_after_a_true_accepted_ruling_stops_nothing	false
+test-support	prro	prro::invariant_fuzzer	stop_oracle::directed::a_stop_over_a_falsely_accepted_document_has_a_cause	false
 test-support	prro	prro::invariant_fuzzer	stop_oracle::directed::a_stop_over_a_later_document_than_the_falsely_ruled_one_stays_with_row_17	false
 test-support	prro	prro::invariant_fuzzer	stop_oracle::directed::a_stop_over_a_truly_accepted_document_stays_with_row_17	false
 test-support	prro	prro::invariant_fuzzer	stop_oracle::directed::all_clear_convergence_confirms_a_resting_sent_document	false

@@ -174,6 +174,7 @@ fn each_known_code_gets_its_class() {
         (Source::Audit, "KVT2_CONFIRM_HOLD", "", Tax),
         (Source::Audit, "KVT2_CONFIRM_PROLONGED_HOLD", "", Tax),
         (Source::Audit, "INLINE_CONFIRM_EMPTY_ANSWER", "", Tax),
+        (Source::Audit, "OFFLINE_CODES_REQUEST_NOT_SENT", "", Env),
         (Source::Audit, "SUPERVISOR_ENVIRONMENT_MISMATCH", "", Op),
         (Source::Audit, "REGISTRY_RELOAD_KEPT_OLD_BINDING", "", Op),
         (Source::Audit, "ADMIN_UI_LOGIN_FAILED", "", Op),
@@ -322,6 +323,25 @@ fn a_late_answer_is_the_tax_services_problem() {
             ProblemClass::TaxService,
             "{kind}"
         );
+    }
+}
+
+/// The tax service's latest check is a document of ours a person ruled out, or has yet to rule on:
+/// the person's matter. The question refused with a definite code: the tax service's.
+#[test]
+fn a_ruled_out_an_undecided_and_a_refused_question_are_not_our_defects() {
+    for (kind, class) in [
+        (
+            "TIP_GUARD_DEFERRED_UNDECIDED_DOCUMENT",
+            ProblemClass::OperatorAction,
+        ),
+        (
+            "TAX_SERVICE_NAMES_RULED_OUT_DOCUMENT",
+            ProblemClass::OperatorAction,
+        ),
+        ("TAX_SERVICE_REFUSED_QUESTION", ProblemClass::TaxService),
+    ] {
+        assert_eq!(classify(Source::Audit, kind, ""), class, "{kind}");
     }
 }
 

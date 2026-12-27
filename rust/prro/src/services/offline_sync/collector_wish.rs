@@ -213,10 +213,10 @@ async fn go_offline(
 }
 
 async fn end_hold(runner: &ActionRunner, fiscal_number: &str) -> Result<(), AdminError> {
-    let pool = runner.app().db();
-    register(pool, fiscal_number).await?;
+    register(runner.app().db(), fiscal_number).await?;
     let _lease = runner.app().acquire_fn_gate(fiscal_number).await;
-    let persons = offline_hold::end_for_collector(pool, fiscal_number, runner.now_utc())
+    let persons = runner
+        .end_hold_for_collector(fiscal_number)
         .await
         .map_err(|e| AdminError::Infrastructure(format!("end the offline hold: {e:#}")))?;
     match persons {

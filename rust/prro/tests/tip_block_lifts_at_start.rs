@@ -211,12 +211,6 @@ fn ack(id: &str, data_sign: Vec<u8>) -> CheckAck {
     }
 }
 
-/// A latest check the guard cannot read as our tip — as the binary before the fix saw
-/// every code request.
-fn unreadable_check() -> Result<CheckAck, DpsError> {
-    Ok(ack(CODE_REQUEST_ID, b"not a CMS".to_vec()))
-}
-
 fn foreign_check() -> Result<CheckAck, DpsError> {
     Ok(ack(
         "FOREIGN-ID",
@@ -437,8 +431,9 @@ async fn a_register_blocked_over_a_code_request_trades_again_after_a_restart() {
     .expect("the code request is accepted");
     let request = stub.received_code_request.lock().unwrap().clone().unwrap();
 
-    // First start: the latest check cannot be read as our tip → blocked by the real guard.
-    start_answering(&app, vec![unreadable_check()]).await;
+    // First start: the latest check is not ours → blocked by the real guard, with the MISMATCH
+    // the binary before the fix wrote over every code request.
+    start_answering(&app, vec![foreign_check()]).await;
     assert_eq!(node_mode(app.db()).await, "BLOCKED");
 
     // Restart: the tax service answers with the code request (our chain tip by content) —
@@ -541,7 +536,7 @@ async fn a_register_seeded_blocked_without_a_cause_is_not_rechecked() {
 #[tokio::test]
 async fn an_unreachable_tax_service_leaves_the_block_and_the_start_succeeds() {
     let (_dir, app) = register_with_one_ack(true).await;
-    start_answering(&app, vec![unreadable_check()]).await;
+    start_answering(&app, vec![foreign_check()]).await;
     assert_eq!(node_mode(app.db()).await, "BLOCKED");
 
     // `start_answering` panics if the start fails.
@@ -570,7 +565,7 @@ async fn an_answer_that_is_behind_leaves_the_block_for_the_next_start() {
         sell(&app, 2, Ok(ack("SFN-2", vec![]))).await,
         Some(DocState::Ack)
     );
-    start_answering(&app, vec![unreadable_check()]).await;
+    start_answering(&app, vec![foreign_check()]).await;
     assert_eq!(node_mode(app.db()).await, "BLOCKED");
 
     let calls = start_answering(&app, vec![Ok(ack("SFN-1", vec![]))]).await;
@@ -592,12 +587,47 @@ async fn an_answer_that_is_behind_leaves_the_block_for_the_next_start() {
     assert_eq!(node_mode(app.db()).await, "ONLINE");
 }
 
+/// The start's recheck is told "no document of this register", in either shape, or something that
+/// cannot be opened: nothing is settled, the block stays without a "kept" row; the next start, told
+/// the truth, lifts it.
+#[tokio::test]
+async fn an_empty_or_unopenable_answer_leaves_the_block_for_the_next_start() {
+    for answer in [
+        Ok(ack("", vec![])),
+        Err(DpsError::NotFound),
+        Ok(ack(CODE_REQUEST_ID, b"not a CMS".to_vec())),
+    ] {
+        let what = format!("{answer:?}");
+        let (_dir, app) = register_with_one_ack(true).await;
+        start_answering(&app, vec![foreign_check()]).await;
+        assert_eq!(node_mode(app.db()).await, "BLOCKED");
+
+        let calls = start_answering(&app, vec![answer]).await;
+
+        assert_eq!(calls, 1, "{what}: the recheck only");
+        assert_eq!(node_mode(app.db()).await, "BLOCKED", "{what}");
+        for event in [
+            "TIP_GUARD_BLOCK_KEPT_AT_BOOT",
+            "TIP_GUARD_BLOCK_LIFTED_AT_BOOT",
+        ] {
+            assert!(audits(app.db(), event).await.is_empty(), "{what}: {event}");
+        }
+
+        start_answering(
+            &app,
+            vec![Ok(ack("SFN-1", vec![])), Ok(ack("SFN-1", vec![]))],
+        )
+        .await;
+        assert_eq!(node_mode(app.db()).await, "ONLINE", "{what}");
+    }
+}
+
 #[tokio::test]
 async fn with_the_guard_switched_off_nothing_is_rechecked() {
     let (_dir, app) = register_with_one_ack(false).await;
     // Blocked by the real guard (called with the switch on), then started with it off.
     let stub = TaxServiceStub::new();
-    stub.push_last(unreadable_check());
+    stub.push_last(foreign_check());
     let ctx = signing_ctx();
     let fn_sign = fn_sign();
     let view = RuntimeView {
@@ -628,7 +658,7 @@ async fn with_the_guard_switched_off_nothing_is_rechecked() {
 #[tokio::test]
 async fn with_an_open_offline_session_the_lift_goes_through_the_drain() {
     let (_dir, app) = register_with_one_ack(true).await;
-    start_answering(&app, vec![unreadable_check()]).await;
+    start_answering(&app, vec![foreign_check()]).await;
     assert_eq!(node_mode(app.db()).await, "BLOCKED");
     sqlx::query(
         "INSERT INTO offline_sessions (offline_session_id, fiscal_number, state, opened_at) \

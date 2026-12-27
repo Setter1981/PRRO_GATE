@@ -24,6 +24,8 @@ mod op;
 mod common;
 #[path = "invariant_fuzzer/interp.rs"]
 mod interp;
+#[path = "common/not_found_escalation.rs"]
+mod not_found_escalation;
 // Task 3: the shrink-first op-sequence generator.
 #[path = "invariant_fuzzer/strategy.rs"]
 mod strategy;
@@ -374,8 +376,8 @@ async fn teeth_d2_mid_transition_deferral_not_flagged() {
 // ── U1 D5 — promote deterministic exotic-drain scripts to predicted Mutated ──
 
 /// U1 D5 (POS tooth) — a `[Superseded]` drain is now DIFFERENTIAL-CHECKED, not
-/// Fault-adopted.  Empirically probe-derived (the `classify_check_result`
-/// Superseded arm applied by the strict-sequential drain): the HEAD backlog doc
+/// Fault-adopted.  Empirically probe-derived (the drain's `OwnLater`
+/// arm, `SupersededHold`, applied by the strict-sequential drain): the HEAD backlog doc
 /// → `ERROR_RETRYABLE` and the shift escalates to RMR (EscalateManual, M3b
 /// §16.7); successors held at OFFLINE_LOCAL_ACK.  With the CORRECT promotion this
 /// completes; a WRONG predicted terminal makes run_harness's ledger-delta PANIC
@@ -5402,16 +5404,18 @@ async fn differential_offline_shift_open_enters_opened_pending_drain() {
     );
 }
 
-/// B10 composite pin — a duplicate OfflineShiftOpen (shift already open) is
-/// REFUSED by the acquire shift-guard, but the `run_staged` lazy-BEGIN hoist
-/// has ALREADY minted the session BEGIN by then: the refusal leaves exactly
-/// one issued BEGIN row resting (OLA), one code consumed, and the seed
-/// advanced — with the shift untouched.  The pure model defers this composite
-/// to the fault-oracle re-sync; this pin keeps the impl semantics from
-/// drifting silently.
+/// A duplicate OfflineShiftOpen (shift already open) is refused by the shift guard, and the
+/// `run_staged` lazy-BEGIN hoist — which mints a BEGIN only for a document that guard would admit
+/// — mints nothing before it: no document, no code, the seed and the shift untouched
+/// (PRRO_GATE-12fx; the name states the behaviour before it).  The model predicts `NoMutation`.
 #[tokio::test]
 async fn offline_shift_open_refused_after_lazy_begin_mints_begin_row() {
     let mut ctx = interp::FuzzCtx::new_offline_open_shift(2).await;
+    let predicted = RefModel::new_offline_open_shift(2).apply(&Op::OfflineShiftOpen);
+    assert!(
+        matches!(predicted, crate::model::ExpectedOutcome::NoMutation),
+        "{predicted:?}"
+    );
 
     let doc_count_before = ctx.observed_doc_count().await;
     let codes_before = ctx.consumed_codes_count().await;
@@ -5425,19 +5429,15 @@ async fn offline_shift_open_refused_after_lazy_begin_mints_begin_row() {
     );
     assert_eq!(
         ctx.observed_doc_count().await,
-        doc_count_before + 1,
-        "the lazy BEGIN row must rest despite the refusal"
+        doc_count_before,
+        "nothing minted for the refused open"
     );
     assert_eq!(
         ctx.consumed_codes_count().await,
-        codes_before + 1,
-        "the BEGIN consumes one offline pool code"
+        codes_before,
+        "no code spent"
     );
-    assert_ne!(
-        ctx.read_seed().await,
-        seed_before,
-        "the BEGIN advances the offline seed"
-    );
+    assert_eq!(ctx.read_seed().await, seed_before, "the seed unmoved");
     assert_eq!(
         ctx.read_shift_state().await,
         ShiftState::Opened,
@@ -7099,7 +7099,7 @@ async fn ext_step(
         return None; // the process is dead — nothing reaches the gateway before the reboot
     }
     let label = format!("{step:?}");
-    let prior_tip = ctx.read_seed().await;
+    let mut prior_tip = ctx.read_seed().await;
     let doc_count_before = ctx.observed_doc_count().await;
     let next_lnd_before = ctx.read_next_lnd().await;
     let codes_before = ctx.consumed_codes_count().await;
@@ -7134,6 +7134,11 @@ async fn ext_step(
         S3Op::ZBy { senior, script } => {
             let (verdict, expected) = s3.apply_z_by(model, *senior, script);
             let real = slice3::z_by(ctx, s3, *senior, script).await;
+            // The release settles a lost code-request answer with its own question, before the Z:
+            // the tip the Z is held to is the one the settling left (as in `harness_step`).
+            if verdict == slice3::ZByVerdict::Released && model.settled_before_document.is_some() {
+                prior_tip = ctx.newest_confirmed_late_seed().await;
+            }
             oracle::check_differential(&real, &expected, prior_tip.as_deref()).unwrap_or_else(
                 |d| {
                     panic!(
@@ -8966,8 +8971,10 @@ fn slice3_generator_emits_every_new_intent_and_scenario() {
 /// model gap). Register 1 (online) goes offline, sells (the session's BEGIN + the sale), drains
 /// clean (+ the session's END) and goes offline AGAIN: a second session with no BEGIN yet.
 /// Register 0 (the offline fixture: its shift open, its session without a BEGIN) then tries an
-/// offline shift open — production mints register 0's BEGIN and refuses `SHIFT_ALREADY_OPEN`, a
-/// fault, so the multi driver re-grounds every bystander. Register 1's re-sync read its boundary
+/// offline shift open — production minted register 0's BEGIN and refused `SHIFT_ALREADY_OPEN`, a
+/// fault, so the multi driver re-grounded every bystander. (Since PRRO_GATE-12fx that open mints
+/// nothing and is no fault: the second drive reaches the re-grounding by a drain of register 0
+/// whose documents rest mid-wire.) Register 1's re-sync read its boundary
 /// flags through the frozen register-wide read alone (any BEGIN of the register: the FIRST
 /// session's, `ACK`), and the model predicted the next sale without a BEGIN; production's
 /// per-session probe (`inline.rs` `session_begin_state_tx`) finds none for the second session and
@@ -8982,6 +8989,19 @@ fn regression_s3_multi_bystander_resync_reads_the_begin_of_its_own_session() {
         (1, S3Op::Core(Op::GoOnline(DpsScript::ack_path()))),
         (1, S3Op::GoOffline),
         (0, S3Op::Core(Op::OfflineShiftOpen)),
+        (1, S3Op::Core(Op::OnlineSell(DpsScript::ack_path()))),
+    ]);
+    drive_s3_multi(&[
+        (1, S3Op::GoOffline),
+        (1, S3Op::Core(Op::OnlineSell(DpsScript::ack_path()))),
+        (1, S3Op::Core(Op::GoOnline(DpsScript::ack_path()))),
+        (1, S3Op::GoOffline),
+        (0, S3Op::Core(Op::OfflineSell)),
+        (
+            0,
+            S3Op::Core(Op::GoOnline(DpsScript::send_ack_then_last_not_found())),
+        ),
+        (0, S3Op::Core(Op::RepeatDrain)),
         (1, S3Op::Core(Op::OnlineSell(DpsScript::ack_path()))),
     ]);
 }
@@ -10297,13 +10317,15 @@ async fn assert_z_of_new_shift_leaves_the_earlier_sale_out(ctx: &interp::FuzzCtx
 
 /// A start whose OWN per-document pass stops the register must not strand a later, never-sent
 /// `SIGNED` document (the #192/P1 ledger pin: no document rests PREPARED/SIGNED/ENCRYPTED at a
-/// quiescent boundary).  Real flow, step by step:
+/// quiescent boundary).  Step by step:
 ///   1. an online sale whose send fails ambiguously rests `SENDING` under a hold (STOP_MODE);
 ///   2. the operator completes it `Accepted` → `SENT`, the chain seed advances onto it, ONLINE;
 ///   3. the next sale is signed and the process dies before its send (`Crash(Sign)`);
-///   4. the start (`App::reconcile_pending_for`) probes the `SENT` document first; the tax service
-///      has no latest check → `NotFound` → that document goes to manual reconciliation and the
-///      register to STOP_MODE (CS-3 S7-1 F2) — IN THE MIDDLE of the per-document pass;
+///   4. the start (`App::reconcile_pending_for`) meets the first document `ERROR_RETRYABLE` (put
+///      there by hand: until 2026-12-26 it was the probe of the `SENT` one that stopped the
+///      register here, on "no document" — an answer that settles nothing now) → that document goes
+///      to manual reconciliation and the register to STOP_MODE — IN THE MIDDLE of the per-document
+///      pass;
 ///   5. the dispatcher then refuses the `SIGNED` sale with `NodeStopMode`.
 ///
 /// Step 5 used to DEFER the sale (it rested `SIGNED`): the live write path aborts the same
@@ -10353,18 +10375,22 @@ async fn teeth_boot_aborts_signed_doc_stranded_by_mid_pass_stop() {
     );
 
     // 4–5. The start.
+    sqlx::query("UPDATE fiscal_documents SET state = 'ERROR_RETRYABLE' WHERE lnd = 1")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
     let _ = interp::run_op(&mut ctx, &Op::Reboot).await;
 
     assert_eq!(
         ctx.read_node_mode().await,
         NodeMode::StopMode,
-        "the NotFound probe of the SENT document stops the register"
+        "the retryable document's escalation stops the register"
     );
     let ledger = ctx.read_ledger().await;
     assert_eq!(
         ledger.get(&1),
         Some(&DocState::RequiresManualReconciliation),
-        "the SENT document the tax service does not know goes to manual reconciliation"
+        "a retryable document is not sent again by a start"
     );
     assert_eq!(
         ledger.get(&2),

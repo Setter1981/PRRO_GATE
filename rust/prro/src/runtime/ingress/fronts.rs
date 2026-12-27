@@ -41,7 +41,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 
-use crate::config::{ListenerCfg, ListenerKind};
+use crate::config::{IngressCfg, ListenerCfg, ListenerKind};
 
 use super::dto::PendingRestart;
 use super::server::{adapter_error, forward, not_provisioned, FrontActivator};
@@ -182,9 +182,11 @@ pub struct FrontPort {
 }
 
 impl FrontPort {
-    /// The side that puts a core's router in this listener's slot.
-    pub fn activator(&self) -> FrontActivator {
-        FrontActivator::of(Arc::clone(&self.slot))
+    /// The side that puts a core's router in this listener's slot. The `:source` names it accepts
+    /// are the gateway's (`[ingress] sources`), one list for a listener of the config file and a
+    /// page-made one: neither can be activated without saying it.
+    pub fn activator(&self, sources: &IngressCfg) -> FrontActivator {
+        FrontActivator::of(Arc::clone(&self.slot)).accepting(sources)
     }
 }
 

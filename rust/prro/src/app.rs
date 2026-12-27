@@ -201,6 +201,9 @@ struct Inner {
     /// ([`App::interrupt_drain`]) and no scheduled drain has run for since. In memory beside
     /// `backoff_state`: a restart clears both. Read by [`App::take_moved_since_interrupt`].
     interrupted_offline: tokio::sync::Mutex<std::collections::HashSet<String>>,
+    /// When the holds of ordered offlines end, by this run's monotonic clock
+    /// ([`App::offline_holds`]).
+    offline_holds: crate::services::offline_sync::offline_hold::Deadlines,
     /// **RS-3 A4 (2026-06-08)** — the per-`fiscal_number` runtime
     /// serialization gate.  The live write-path worker (A2) and the
     /// stale-`PROCESSING` reaper (B1) hold this across the WHOLE per-FN
@@ -421,6 +424,7 @@ impl App {
                 reconcile_mutex: tokio::sync::Mutex::new(()),
                 backoff_state: tokio::sync::Mutex::new(std::collections::HashMap::new()),
                 interrupted_offline: tokio::sync::Mutex::new(std::collections::HashSet::new()),
+                offline_holds: Default::default(),
                 fn_write_gate: crate::runtime::fn_gate::FnWriteGate::new(),
                 unsettled_codes: Default::default(),
                 write_path_tasks: tokio_util::task::TaskTracker::new(),
@@ -456,6 +460,12 @@ impl App {
     /// The attached listener fronts, if any.
     pub fn listener_fronts(&self) -> Option<Arc<crate::runtime::ingress::fronts::ListenerFronts>> {
         self.inner.listener_fronts.get().cloned()
+    }
+
+    /// The counted ends of the holds of ordered offlines — the one set of this run, for everybody
+    /// who asks whether a hold stands (`offline_sync::offline_hold`).
+    pub fn offline_holds(&self) -> &crate::services::offline_sync::offline_hold::Deadlines {
+        &self.inner.offline_holds
     }
 
     /// "The ledger became quiet": resolves each time a shift reached `CLOSED`, by any path,
@@ -1627,8 +1637,9 @@ impl App {
         //     (SqlitePool by value instead of Arc<SqlitePool>) is out
         //     of W8b scope; tracked as future cleanup.
         let interval = std::time::Duration::from_secs(clamped_seconds);
-        let handle = return_online_probe::spawn_probe_loop(
+        let handle = return_online_probe::spawn_loop(
             std::sync::Arc::new(pool.clone()),
+            Some(self.clone()),
             deps.dps,
             specs,
             interval,

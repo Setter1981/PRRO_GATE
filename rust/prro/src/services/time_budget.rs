@@ -60,6 +60,12 @@ pub const OFFLINE_MONTH_MAX_SECONDS: i64 = 168 * 3600;
 /// durable inputs; this only supplies "now".
 pub trait Clock: Send + Sync {
     fn now_utc(&self) -> DateTime<Utc>;
+
+    /// The monotonic clock beside it — what a running service counts a term by; setting the
+    /// computer's clock does not move it.
+    fn monotonic(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
 }
 
 /// Production clock — system UTC.

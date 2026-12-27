@@ -120,7 +120,7 @@ by **sqlx** with checksum enforcement (`db/mod.rs`): the live set is `001_baseli
   goes `SENDING → ABORTED` (register not stopped; the reservation stays `SUBMITTED_UNKNOWN`, the
   scan accepts it only with that evidence) and the same request is re-issued offline under a
   derived request id; replay of the original answers the re-issue.
-- Shift (M3b 9-state expansion per `docs/superpowers/specs/2026-05-17-m3b-shift-state-expansion.md`): `Created → Opening → OpenedLocalPendingDrain → Opened → ClosingLocalPendingDrain → Closing → Closed / RequiresManualReconciliation / Error`. Manual reconciliation is "ЧП из ЧП" (extremely rare per 4-year operator empirics); EscalateManual is reserved for truly unrecoverable cases. **Note (verified 2026-07-30):** the five recovery classes named in the M3b spec (AutoOfflineFallback / TechSupportEscalation / KeyRotationPending / MacReseedRecovery / TechSupportRepair) have **zero occurrences in the Rust source** — they are spec vocabulary, not shipped code. The implemented taxonomy is `RetryClass` in `services/write_path/error_routing.rs`, and an unrecognised DPS code fails **closed** (WrapperBug → `ErrorRetryable` + CRITICAL audit + node `STOP_MODE`); nothing auto-switches to offline. A shift document resting `KVT1` behind a newer document of ours (`online_convergence`) counts towards the five-tick bound that sends the shift to manual reconciliation only when (a) the chain proof did not hold on an answer that can be read, or cannot hold locally — an answer that says nothing (`held_resolution::says_nothing`) is not a tick — and (b) the document's shift is `node_state.current_shift_id`: an earlier shift's Z never moves the open shift. The count is a total per document, not consecutive. Online, `OPENING → OPENED` and `CLOSING → CLOSED` happen in the transaction of the `Sending → Sent` CAS, so such a document does not hold its shift in `OPENING` / `CLOSING` (the bound's original premise; whether the bound should remain is open, bd `PRRO_GATE-xzsz`).
+- Shift (M3b 9-state expansion per `docs/superpowers/specs/2026-05-17-m3b-shift-state-expansion.md`): `Created → Opening → OpenedLocalPendingDrain → Opened → ClosingLocalPendingDrain → Closing → Closed / RequiresManualReconciliation / Error`. Manual reconciliation is "ЧП из ЧП" (extremely rare per 4-year operator empirics); EscalateManual is reserved for truly unrecoverable cases. **Note (verified 2026-07-30):** the five recovery classes named in the M3b spec (AutoOfflineFallback / TechSupportEscalation / KeyRotationPending / MacReseedRecovery / TechSupportRepair) have **zero occurrences in the Rust source** — they are spec vocabulary, not shipped code. The implemented taxonomy is `RetryClass` in `services/write_path/error_routing.rs`, and an unrecognised DPS code fails **closed** (WrapperBug → `ErrorRetryable` + CRITICAL audit + node `STOP_MODE`); nothing auto-switches to offline. A shift document resting `KVT1` behind a newer document of ours (`online_convergence`) counts towards the five-tick bound that sends the shift to manual reconciliation only when (a) the chain proof did not hold on an answer that can be read, or cannot hold locally — an answer that says nothing (`tax_answer::Reading::NoAnswer` / `SaysNothing` / `Empty`) is not a tick — and (b) the document's shift is `node_state.current_shift_id`: an earlier shift's Z never moves the open shift. The count is a total per document, not consecutive. Online, `OPENING → OPENED` and `CLOSING → CLOSED` happen in the transaction of the `Sending → Sent` CAS, so such a document does not hold its shift in `OPENING` / `CLOSING` (the bound's original premise; whether the bound should remain is open, bd `PRRO_GATE-xzsz`).
 - Offline session: `OPENING → OPEN → DRAINING → CLOSED / ABORTED`, and `DRAINING → OPEN` (`DRAINING`
   replaces the earlier `CLOSING` naming; the CHECK now lives in `001_baseline.sql` after the 003–024
   squash). The interrupted drain (bd `PRRO_GATE-e69` step 3, `offline_sync/drain_interrupt.rs`): when
@@ -216,15 +216,85 @@ probe still leaves a register alone while its drain is not due.
 Not a move of its own: NC-03 boot reconstruction (a lost `node_state` row) re-installs the value
 the projection already holds.
 
+**One reading of the tax service's answer** (the rule "one question — one definition"). What
+`lastChk` says is asked and read in ONE place, `services/reconciliation/tax_answer.rs` (`ask` →
+`Raw`, `read_for` → `Reading`; the rows it leaves: `tax_answer_rows.rs`); a caller decides only
+what to do with the `Reading`. A check that opens is the element of ours whose content it carries,
+whatever its id; the id decides only when the content is nothing of ours or does not open. No
+answer, or one that says nothing (`NoAnswer`, `SaysNothing`), concludes nothing anywhere. A question
+refused with a code moves no document (`TAX_SERVICE_REFUSED_QUESTION`). "No document" (either empty
+shape) and an older check of ours are behind: the document waits with the sign below, the tip guard
+does not block (`TIP_GUARD_DEFERRED_EMPTY_ANSWER`), a held document with nothing before it is
+resent. A document of ours that was ruled out, is undecided, or was never owed is named in its own
+row and is never "foreign" (`TAX_SERVICE_NAMES_RULED_OUT_DOCUMENT` / `…_UNDECIDED_DOCUMENT` /
+`…_NEVER_OWED_DOCUMENT`); a ruled-out one blocks at the tip guard (`RULED_OUT_DOCUMENT_TAKEN`), an
+undecided one defers it (`TIP_GUARD_DEFERRED_UNDECIDED_DOCUMENT`). Every ruling of a person asks
+first: with no answer it is refused (`RULING_CHECK_UNAVAILABLE` / `ACCEPTED_CHECK_UNAVAILABLE`, exit
+75), "not accepted" over a document the tax service holds is refused
+(`NOT_ACCEPTED_BUT_TAX_SERVICE_HOLDS_IT` — also when the latest check is a later document of ours
+whose `previous_hash` chain reaches the held one), `Accepted` that the answer does not confirm is
+refused (`ACCEPTED_NOT_CONFIRMED`): it is confirmed only by a check that opens and whose content is
+the held document's own — never by the typed number alone, and a check that does not open says
+nothing (`ACCEPTED_CHECK_UNAVAILABLE`). "Not accepted" over an answer that proves nothing (a refused
+question included) goes through with the Warning `NOT_ACCEPTED_RULING_UNPROVEN`. Open: where the
+latest check is a later document of ours that chains through the held one, a person can rule
+neither way (a ledger behind the tax service — support; bd `PRRO_GATE-rwtj`). An id and a content
+that disagree are a Warning `TAX_ANSWER_ID_CONTENT_DISAGREE`. Adoption, the deregistration check and
+the doctor still ask by themselves; the source gate `one_reading_of_the_tax_answer` lists them with
+the reason, and the fuzzer's `every_caller_reads_the_same_kind…` drives the callers over the same
+answers.
+
+**One question — one definition** (the survey of 2026-12-26, bd `PRRO_GATE-w8e9` / `5bow` / `4gqm`;
+a new place that decides one of these calls the function, it does not restate the rule):
+- `OFFLINE → GOING_ONLINE`, by a person or by the return probe: `going_online::go_online_tx`. The
+  probe asks the tax service first, then takes the register's lease and looks at the hold
+  (`offline_hold::judge`) and the fence again — an offline sale or Z in progress is never aborted.
+- Whether an ordered offline still holds: `offline_hold::judge`, by the monotonic clock (the App's
+  deadlines); the stored end is only shown, and read once at a start.
+- A tax group or an existing payment form changes only with the shift closed, the look and the
+  secure write inside one main `BEGIN IMMEDIATE` (`change_with_shift_closed`); a rate or an algorithm
+  no document can carry is refused by the setter with the snapshot's own rule
+  (`ResolvedTaxGroupBps::of_table`), and a document's snapshot fails only for a group its lines use.
+- A line's tax group is `tax_summary::register_tax_group`'s answer (the driver mapping applied) in
+  every ingress check, the signer and the Z.
+- A payment form of a sale, a return and a cash advance: `payment_form_for`.
+- What a text becomes in a document, or why it is refused: `cp1251::document_text(kind, text)`. In
+  free text (an item's name, a payment form's name, the slip's free-text fields, the header's lines)
+  a tab or a line break becomes one space and the receipt is issued; in an identifier (product code,
+  barcode, УКТ ЗЕД, the slip's codes, a return's check number) nothing is normalised. Any other
+  control character, and a character outside windows-1251, is refused at the ingress
+  `422 DOCUMENT_TEXT_INVALID` naming the field, before a document or a number exists; the setters of
+  such text use the same function.
+- What the cash program is told about a document: the one table `replay::told`.
+- A receipt is offered for a return if it is issued (`issued_sql!`, pinned to `is_issued`), not ruled
+  out and not never owed.
+- A free offline code is one a document can take: `offline_sessions::usable_codes`, every count.
+- Removed default tax groups / payment forms come back only by the explicit `bootstrap-defaults`
+  (`restore_fn_defaults`, guarded, audited); adding a cashier or a register only creates missing rows.
+- The outcome of a send — never left, definitely refused (`DpsReject::of_code`), no answer — is
+  classified the same for a document and for a code request: a code request that never left
+  (`OFFLINE_CODES_REQUEST_NOT_SENT`) or was refused is not ambiguous; `-3` is.
+- A shift's opening / closing document that the tax service refused and never numbered is undone
+  by one function, `transition::undo_refused_shift_document`, in the write path and at the start
+  (before the start's orphan branch, in any node mode, the mode left alone); an older undecided
+  document does not stop it; a document of an offline session is not this case — its refusal is
+  the drain's.
+- Would the shift guard admit a document of this type over a shift in this state:
+  `stage_acquire::shift_guard_admits` — the guard, the offline session's BEGIN and the close
+  reserve; a repeated SHIFT_OPEN over an open shift issues no BEGIN and spends no code.
+
 **An answer that is behind** (bd `PRRO_GATE-l78f`): when `lastChk` names one of this register's
-own taken documents BELOW the one asked about (`fiscal_documents::submitted_below_lnd_with_number`),
+own taken documents BELOW the one asked about (`Reading::OwnBehind`), or names no document at all
+(`Reading::Empty`, operator's decision 2026-12-24),
 the tax service's answer is behind our own proof — not a foreign check. The SENT probe
 (`boot_phase::dispatch_sent_via_probe`) leaves the document `SENT`: no transition, Info
 `SENT_PROBE_LAST_CHK_BEHIND` once per document per run, asked again on the next pass, counted
 toward no limit. The boot tip guard and `admin recheck-tip` read the same answer as
 `TipConsistency::AnswerBehind` (`TIP_GUARD_DEFERRED_ANSWER_BEHIND`): no block, and a standing block
-is neither lifted nor confirmed by it. A check that is not ours still escalates / blocks as before,
-and an EMPTY answer against a `SENT` document still escalates on purpose (bd `PRRO_GATE-r2vs`).
+is neither lifted nor confirmed by it. At the tip, "behind" is said only of a document the tax
+service took; a live document of ours that was never delivered diverges and blocks (a ledger
+restored from a copy made in the middle of an offline session). A check that is not ours still escalates / blocks as before;
+an EMPTY answer against a `SENT` document no longer escalates — it waits with the same sign.
 Fifteen minutes after the document's first such row (`ANSWER_BEHIND_SHOWN_AFTER_SECS`, by SQLite's
 clock; the one read is `fiscal_documents::waiting_answer_behind`) a person is shown it, in every
 node mode: the status's `TAX_ANSWER_BEHIND`, a line on the maintenance page, and — written only by
@@ -232,9 +302,8 @@ the probe's arm — one Warning `SENT_DOCUMENT_WAITS_ANSWER_BEHIND` per document
 journal classes it and `TIP_GUARD_DEFERRED_ANSWER_BEHIND` as the tax service's; a new problem of the
 first kind wakes the reporter, and the watchdog's `DOC_STUCK` skips only a `SENT` document that
 already has that row. It is a sign only: no transition, no limit (operator's decision 2026-12-23).
-The drain's confirm knows this answer too (bd `PRRO_GATE-acif`): where the classifier found a
-mismatch, `kvt2_confirm::ask_lastchk_about` reads the ledger by the same rule →
-`Kvt2ConfirmOutcome::AnswerBehind` → `ConfirmDrainOutcome::AnswerBehindHeld`: the document waits
+The drain's confirm knows this answer too (bd `PRRO_GATE-acif`): it takes the same `Reading` →
+`ConfirmDrainOutcome::AnswerBehindHeld`: the document waits
 where it is, the same rows are written (`boot_phase::append_answer_behind_rows_tx`),
 `consecutive_holds` is NOT incremented (a late answer never walks a document to the prolonged-hold
 row or the stop), this tick's drain stops and the next one asks again. The online sale's own

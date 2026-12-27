@@ -42,6 +42,8 @@
 
 #![allow(dead_code)]
 
+// A `lastChk` answer whose signed data opens. See `attached_check.rs`.
+pub mod attached_check;
 // Reusable scripted `DpsChannel` stub (de-dups the two former `KpStub`
 // copies). See `scripted_dps.rs`.
 pub mod scripted_dps;

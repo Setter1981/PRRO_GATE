@@ -956,7 +956,8 @@ async fn boot(pool: &SqlitePool) {
 
 /// The shift had a sale ruled out; its Z is then refused by the tax service, and the process dies
 /// between the refusal and the shift's reopening (`tests/z_reject_reopens_shift.rs`): the start
-/// reopens the shift — the ruled-out sale is not in flight. An undecided one still is.
+/// reopens the shift — beside a ruled-out sale and beside an undecided one alike: another document
+/// does not change that the Z was refused.
 #[tokio::test]
 async fn the_start_reopens_a_shift_with_a_ruled_out_sale_after_a_refused_z() {
     for ruled_out in [true, false] {
@@ -982,8 +983,8 @@ async fn the_start_reopens_a_shift_with_a_ruled_out_sale_after_a_refused_z() {
         }
         boot(pool).await;
         let reopened = audit_rows(pool, "SHIFT_BOOT_REFUSED_CLOSE_REOPENED").await;
-        assert_eq!(reopened.len(), usize::from(ruled_out), "{reopened:?}");
-        assert_eq!(projection(pool).await.0 == "OPENED", ruled_out);
+        assert_eq!(reopened.len(), 1, "ruled out: {ruled_out}: {reopened:?}");
+        assert_eq!(projection(pool).await.0, "OPENED", "ruled out: {ruled_out}");
         if ruled_out {
             clean(pool).await;
             issue_online(&g, CASHIER_A, "SELL", "after", CASH_SALE).await;
@@ -995,7 +996,7 @@ async fn the_start_reopens_a_shift_with_a_ruled_out_sale_after_a_refused_z() {
 
 /// A register with a sale ruled out in an earlier shift whose shift open was refused by the tax
 /// service and escalated the way an older version did (`tests/shift_open_reject_dead_end.rs`): the
-/// start recovers it — the ruled-out sale is not in flight. With an undecided one it stays.
+/// start recovers it, over a ruled-out sale and over an undecided one alike.
 #[tokio::test]
 async fn the_start_recovers_a_refused_open_over_a_ruled_out_sale() {
     for ruled_out in [true, false] {
@@ -1036,15 +1037,12 @@ async fn the_start_recovers_a_refused_open_over_a_ruled_out_sale() {
         }
         boot(pool).await;
         let recovered = audit_rows(pool, "SHIFT_BOOT_REFUSED_OPEN_RECOVERED").await;
-        assert_eq!(recovered.len(), usize::from(ruled_out), "{recovered:?}");
-        let now = projection(pool).await.0;
+        assert_eq!(recovered.len(), 1, "ruled out: {ruled_out}: {recovered:?}");
+        assert_eq!(projection(pool).await.0, "CLOSED", "ruled out: {ruled_out}");
         if ruled_out {
-            assert_eq!(now, "CLOSED");
             clean(pool).await;
             issue_online(&g, CASHIER_A, "SHIFT_OPEN", "reopen", NO_GOODS).await;
             clean(pool).await;
-        } else {
-            assert_eq!(now, RMR);
         }
     }
 }

@@ -12,6 +12,7 @@ use axum::Router;
 use operator_actions_common::*;
 use prro::operator_actions::{run_command, ActionRequest};
 use prro::services::offline_sync::offline_hold::{self, Hold};
+use prro::services::time_budget::{EnforcementToggles, SystemClock};
 use sqlx::SqlitePool;
 
 async fn seed_codes(pool: &SqlitePool) {
@@ -22,9 +23,15 @@ async fn seed_codes(pool: &SqlitePool) {
 }
 
 async fn hold(pool: &SqlitePool) -> Option<Hold> {
-    offline_hold::shown(pool, FN, chrono::Utc::now())
-        .await
-        .unwrap()
+    offline_hold::shown(
+        pool,
+        &offline_hold::Deadlines::default(),
+        &SystemClock,
+        EnforcementToggles::default(),
+        FN,
+    )
+    .await
+    .unwrap()
 }
 
 /// Who holds the register, and for how long the term was.

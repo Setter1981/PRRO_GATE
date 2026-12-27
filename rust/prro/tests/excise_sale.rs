@@ -28,11 +28,15 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use console_stand::*;
-use prro::admin_w4_z0::{run_set_excise_sale, set_excise_sale_by, CfgAdminError};
+use prro::admin_w4_z0::{
+    add_driver_mapping, run_set_excise_sale, set_excise_sale_by, CfgAdminError,
+};
 use prro::db::models::enums::Protocol;
 use prro::db::models::ids::DriverId;
 use prro::db::repositories::excise_sale_settings;
+use prro::runtime::ingress::convert::{excise_warnings_of, ExciseWarningKind};
 use prro::runtime::ingress::server::{router, IngressState};
+use prro::services::write_path::tax_summary::Levy;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -439,6 +443,189 @@ async fn switched_off_again_a_new_sale_is_refused_but_the_retry_of_an_accepted_o
     assert_eq!(ledger(&s).await, before, "nothing new minted");
     assert_eq!(sales(&s).await, 1);
     assert_clean(&s).await;
+}
+
+// ── a listener whose cash program numbers its groups its own way ────────────
+
+/// The listener's cash program calls the register's group `group` `number`.
+async fn map(s: &Stand, number: i64, group: i64) {
+    add_driver_mapping(s.db(), s.app.db_secure(), DRIVER, number, group, None)
+        .await
+        .expect("the mapping");
+}
+
+/// The `<TX…>` tags of the signed XML of the document an answer names.
+async fn signed_tax_tags(s: &Stand, answer: &Value) -> Vec<String> {
+    let Some(id) = answer["document_id"].as_str() else {
+        return Vec::new();
+    };
+    let bytes: Vec<u8> = sqlx::query_scalar(
+        "SELECT content FROM document_files WHERE lower(hex(document_id)) = ? \
+         AND kind = 'PAYLOAD_XML'",
+    )
+    .bind(id)
+    .fetch_one(s.db())
+    .await
+    .expect("the document's XML");
+    let xml = prro::xml::cp1251::decode(&bytes).expect("cp1251 text");
+    xml.split('<')
+        .filter(|tag| tag.starts_with("TX"))
+        .map(|tag| tag.split('>').next().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// A sale of one line the cash program puts in its group `number`, on a register NOT allowed to
+/// sell excisable goods whose listener maps `number` to `group`: `(status, error code)`, and what
+/// the signed sale and the shift's signed Z say of the line's tax.
+async fn mapped_sale(number: u8, group: i64) -> ((u16, String), String) {
+    let s = stand_with(false).await;
+    let r = ingress(&s);
+    open_shift(&r).await;
+    map(&s, i64::from(number), group).await;
+    let (status, v) = post_raw(&r, &sale("sale-1", vec![line("Товар", number, 0, None)])).await;
+    let (z_status, z) = post_raw(&r, &command("Z_REPORT", "z-1", totals_only())).await;
+    let signed = format!(
+        "the sale's tax: {:?}; the Z ({z_status}): {:?}; the sale's answer: {v}",
+        signed_tax_tags(&s, &v).await,
+        signed_tax_tags(&s, &z).await,
+    );
+    let code = v["error_code"].as_str().unwrap_or("-").to_string();
+    ((status.as_u16(), code), signed)
+}
+
+/// The program's 1 is the register's `ГБ` (5): the line is signed and counted in an excise group,
+/// so on a register not allowed to sell excisable goods the sale is refused.
+#[tokio::test]
+async fn a_number_mapped_to_an_excise_group_is_judged_as_that_group() {
+    let (answer, signed) = mapped_sale(1, 5).await;
+    assert_eq!(answer, (422, "EXCISE_SALE_NOT_ALLOWED".into()), "{signed}");
+}
+
+/// The program's 5 is the register's ordinary `А` (1): nothing excisable is sold, so the sale is
+/// issued without a permission and without a code.
+#[tokio::test]
+async fn a_number_mapped_from_an_excise_number_to_an_ordinary_group_is_not_refused() {
+    let (answer, signed) = mapped_sale(5, 1).await;
+    assert_eq!(answer, (200, "-".into()), "{signed}");
+}
+
+/// The program's 1 is the register's forbidden `ДБ` (7): refused.
+#[tokio::test]
+async fn a_number_mapped_to_the_forbidden_group_is_refused() {
+    let (answer, signed) = mapped_sale(1, 7).await;
+    assert_eq!(answer, (422, "TAX_GROUP_NOT_ALLOWED".into()), "{signed}");
+}
+
+/// The program's 7 is the register's ordinary `А` (1): issued.
+#[tokio::test]
+async fn a_number_mapped_from_the_forbidden_number_to_an_ordinary_group_is_not_refused() {
+    let (answer, signed) = mapped_sale(7, 1).await;
+    assert_eq!(answer, (200, "-".into()), "{signed}");
+}
+
+/// The ingress and the signer agree on the group of a line, whatever the program's number and the
+/// listener's mapping: a register without the permission refuses a sale — and does not warn about
+/// it — exactly when the same sale, permitted, is signed with an excise.
+#[tokio::test]
+async fn the_ingress_and_the_signer_put_a_line_in_the_same_group() {
+    // `(the program's number, the register's group it is mapped to)`; `None` — nothing mapped.
+    const LINES: [(u8, Option<i64>); 8] = [
+        (1, None),
+        (4, None),
+        (5, None),
+        (6, None),
+        (1, Some(4)),
+        (5, Some(1)),
+        (4, Some(6)),
+        (9, Some(5)),
+    ];
+    let mut signed_with_excise = 0;
+    for (number, group) in LINES {
+        let s = stand_with(false).await;
+        let r = ingress(&s);
+        open_shift(&r).await;
+        if let Some(group) = group {
+            map(&s, number.into(), group).await;
+        }
+        let cmd = |idem| sale(idem, vec![line("Пиво", number, 0, Some(CODE))]);
+
+        let (_, v) = post_raw(&r, &cmd("not-allowed")).await;
+        let refused = v["error_code"] == "EXCISE_SALE_NOT_ALLOWED";
+        let warned = excise_warnings_of(
+            &serde_json::from_value(cmd("not-allowed")).unwrap(),
+            &DriverId::new(DRIVER).unwrap(),
+            FN,
+            s.app.db(),
+            s.app.db_secure(),
+        )
+        .await
+        .unwrap()
+        .iter()
+        .any(|w| w.kind == ExciseWarningKind::ExciseLookingInOrdinaryGroup);
+
+        allow(&s, true).await;
+        let answer = post_ok(&r, &cmd("allowed")).await;
+        let tags = signed_tax_tags(&s, &answer).await;
+        let levy = tags[0].split("DTPR=\"").nth(1).expect("the levy's rate");
+        let excise = Levy::of_rate(levy.split('"').next().unwrap()) == Some(Levy::Excise);
+
+        let what = format!("{number} -> {group:?}: {v}; signed {tags:?}");
+        assert_eq!((refused, warned), (excise, !excise), "{what}");
+        let register_group = group.unwrap_or(number.into());
+        assert!(
+            tags[0].contains(&format!(" TX=\"{register_group}\"")),
+            "{what}"
+        );
+        signed_with_excise += usize::from(excise);
+    }
+    assert_eq!(signed_with_excise, 4);
+}
+
+/// The console offers the program's numbers under the register's names, and a line rung from it is
+/// mapped once.
+#[tokio::test]
+async fn the_console_sends_the_programs_number_and_it_is_mapped_once() {
+    let s = stand().await;
+    open_shift(&ingress(&s)).await;
+    // Mapped twice, the program's 1 would be the register's 1.
+    map(&s, 1, 8).await;
+    map(&s, 8, 1).await;
+    let (cookie, csrf) = sign_in(&s.router).await;
+    let page = send(&s.router, get(&format!("/kasa/{FN}/konsol"), Some(&cookie))).await;
+    let letter: String =
+        sqlx::query_scalar("SELECT letter FROM tax_groups WHERE fn = ? AND tx_num = 8")
+            .bind(FN)
+            .fetch_one(s.app.db_secure())
+            .await
+            .unwrap();
+    assert!(
+        page.body
+            .contains(&format!("<option value=\"1\">{letter} — ")),
+        "the program's 1 is the register's {letter}"
+    );
+    let key = form_field(&page.body, &konsol("prodazh"), "idem");
+    let form: Vec<(&str, &str)> = vec![
+        ("csrf", csrf.as_str()),
+        ("idem", key.as_str()),
+        ("cashier", OPENER),
+        ("cashier_pin", "2101"),
+        ("name_0", "Хліб"),
+        ("code_0", "7"),
+        ("price_0", "100,00"),
+        ("qty_0", "1"),
+        ("group_0", "1"),
+        ("pay", "1"),
+    ];
+    let r = send(&s.router, post(&konsol("prodazh"), Some(&cookie), &form)).await;
+    assert_eq!(r.status.as_u16(), 200, "{}", visible_text(&r.body));
+    let id: String = sqlx::query_scalar(
+        "SELECT lower(hex(document_id)) FROM fiscal_documents WHERE doc_type = 'SELL'",
+    )
+    .fetch_one(s.db())
+    .await
+    .unwrap();
+    let tags = signed_tax_tags(&s, &json!({"document_id": id})).await;
+    assert!(tags[0].contains(" TX=\"8\""), "{tags:?}");
 }
 
 // ── the cash console ────────────────────────────────────────────────────────

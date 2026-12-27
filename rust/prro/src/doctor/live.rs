@@ -459,14 +459,9 @@ async fn offline_pool_level(
     else {
         return Ok(None);
     };
-    let available: i64 = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM offline_codes \
-         WHERE fiscal_number = ? AND consumed_at IS NULL",
-    )
-    .bind(fiscal_number)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| e.to_string())?;
+    let available = crate::db::repositories::offline_sessions::usable_codes(pool, fiscal_number)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(Some((available, cfg.min_offline_codes)))
 }
 
@@ -609,8 +604,8 @@ pub fn live_fact_lines(facts: &LiveFacts, fiscal_number: &str) -> (Vec<String>, 
                 }
                 OfflinePoolVerdict::Warn { available, min } => {
                     lines.push(format!(
-                        "[WARN] pool:    {available} available < min={min} — seed more codes \
-                         (`prro admin seed-codes`)"
+                        "[WARN] pool:    {available} available < min={min} — request more codes \
+                         (`prro admin request-offline-codes`)"
                     ));
                 }
             }

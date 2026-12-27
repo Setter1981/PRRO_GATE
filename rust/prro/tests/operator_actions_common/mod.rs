@@ -2,12 +2,17 @@
 //! databases, one register; an in-process "service" (the app booted — the singleton lock —, the
 //! service's mark, the ONE action runner, optionally its control channel on 127.0.0.1:0); the
 //! admin page's router with that runner. Nothing goes to the network: the registry's tax-service
-//! channel is a lazy one to a closed local port and is never used by these actions.
+//! channel is a lazy one to a closed local port. A person's ruling asks the tax service first (bd
+//! `PRRO_GATE-dv7n`): [`Stand::answered_by`] puts one on a local port, [`add_test_cashier`] gives the
+//! register the key the question is signed with.
 #![allow(dead_code)]
 
+use std::collections::VecDeque;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use prro::app::App;
@@ -19,6 +24,12 @@ use prro::operator_actions::ActionRunner;
 use prro::runtime::bindings::{BindingsRegistry, RegistryHandle};
 use prro::runtime::control::{self, ControlState};
 use prro::runtime::singleton::{self, PidLock};
+use prro::transports::dps::gen::chk_income_service_server::{
+    ChkIncomeService, ChkIncomeServiceServer,
+};
+use prro::transports::dps::gen::{
+    check_response, Check, CheckRequest, CheckResponse, RroInfoResponse, StatusResponse,
+};
 use sqlx::SqlitePool;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -100,6 +111,108 @@ pub async fn stand(control_enabled: bool) -> Stand {
         cfg,
         pool,
     }
+}
+
+impl Stand {
+    /// The register's tax service from here on: one on a local port, `lastChk` answered from
+    /// `answers` in turn, everything else with an error status. Before the service starts; it lives
+    /// as long as the test's runtime.
+    pub async fn answered_by(&mut self, answers: Vec<CheckResponse>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let service = LocalTax(Mutex::new(answers.into()));
+        tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(ChkIncomeServiceServer::new(service))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await;
+        });
+        let text = std::fs::read_to_string(&self.config_path)
+            .unwrap()
+            .replace(NO_TAX_SERVICE, &endpoint);
+        std::fs::write(&self.config_path, &text).unwrap();
+        self.cfg = AppConfig::from_toml(&text).expect("config");
+    }
+}
+
+/// The closed local port of [`config_toml`].
+const NO_TAX_SERVICE: &str = "http://127.0.0.1:9";
+
+/// `lastChk`: the register's latest check is `id` over `data_sign`; both empty — "no document of
+/// this register".
+pub fn latest_check(id: &str, data_sign: &[u8]) -> CheckResponse {
+    CheckResponse {
+        id: id.into(),
+        status: check_response::Status::Ok as i32,
+        id_sign: Vec::new(),
+        data_sign: data_sign.to_vec(),
+        error_message: String::new(),
+    }
+}
+
+struct LocalTax(Mutex<VecDeque<CheckResponse>>);
+
+type Served<T> = Result<tonic::Response<T>, tonic::Status>;
+
+#[async_trait::async_trait]
+impl ChkIncomeService for LocalTax {
+    async fn send_chk_v2(&self, _: tonic::Request<Check>) -> Served<CheckResponse> {
+        Err(tonic::Status::internal("not scripted"))
+    }
+    async fn last_chk(&self, _: tonic::Request<CheckRequest>) -> Served<CheckResponse> {
+        let next = self.0.lock().unwrap().pop_front();
+        next.map(tonic::Response::new)
+            .ok_or_else(|| tonic::Status::internal("not scripted"))
+    }
+    async fn ping(&self, _: tonic::Request<Check>) -> Served<CheckResponse> {
+        Err(tonic::Status::internal("not scripted"))
+    }
+    async fn status_rro(&self, _: tonic::Request<CheckRequest>) -> Served<StatusResponse> {
+        Err(tonic::Status::internal("not scripted"))
+    }
+    async fn info_rro(&self, _: tonic::Request<CheckRequest>) -> Served<RroInfoResponse> {
+        Err(tonic::Status::internal("not scripted"))
+    }
+}
+
+/// The register's cashier with the repository's loadable test key, through `prro admin
+/// add-operator` (the password on stdin), before the service starts — so its registry holds the
+/// register's binding.
+pub fn add_test_cashier(stand: &Stand) {
+    let keys = stand.dir.path().join("keys");
+    std::fs::create_dir_all(&keys).unwrap();
+    let key = keys.join("cashier.pfx");
+    let fixture = |ext: &str| {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../prro_crypto/tests/fixtures");
+        std::fs::read(format!("{dir}/test_key40a0.{ext}")).unwrap()
+    };
+    std::fs::write(&key, fixture("pfx")).unwrap();
+    std::fs::write(keys.join("cashier.cer"), fixture("cer")).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_prro"))
+        .args(["admin", "add-operator", "--config"])
+        .arg(&stand.config_path)
+        .args(["--inn", "1111111111", "--name", "Cashier", "--key-path"])
+        .arg(&key)
+        .args(["--fn", FN])
+        .env("RUST_LOG", "error")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"password\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "add-operator: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 pub async fn set_mode(pool: &SqlitePool, mode: &str) {
@@ -211,8 +324,9 @@ pub struct Channel {
 
 impl Service {
     pub async fn start(stand: &Stand, with_channel: bool) -> Self {
+        let endpoint = stand.cfg.supervisor.dps.endpoint.as_deref();
         let dps = prro::transports::dps::grpc::GrpcDpsChannel::connect_lazy(
-            "http://127.0.0.1:9",
+            endpoint.expect("config_toml's"),
             std::time::Duration::from_secs(2),
         )
         .expect("lazy channel");

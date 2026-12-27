@@ -9,7 +9,9 @@
 use sqlx::SqlitePool;
 
 use super::audit_log::{AuditEntry, MAX_LIST_LIMIT};
-use super::fiscal_documents::{ruled_out_sql, UNDECIDED_WITH_NUMBER_SQL};
+use super::fiscal_documents::{
+    issued_sql, never_owed_sql, ruled_out_sql, UNDECIDED_WITH_NUMBER_SQL,
+};
 use crate::db::models::enums::Severity;
 
 /// The register's current shift: who opened it and when.
@@ -554,7 +556,19 @@ pub async fn document_by_lnd(
     Ok(row.and_then(doc_from_row))
 }
 
-/// An ISSUED sale (`ACK` / `OFFLINE_LOCAL_ACK`) of `fiscal_number` by the number printed on
+/// The document `fd` is a receipt a customer may bring back: issued (`fiscal_documents::is_issued`,
+/// wherever its delivery stands) and not dead since — not ruled out by a person, not never owed
+/// (the table at `fiscal_documents::is_ruled_out`). One in manual reconciliation nobody ruled on
+/// yet is issued, so it counts.
+const ISSUED_AND_NOT_DEAD: &str = concat!(
+    issued_sql!("fd."),
+    " AND NOT ",
+    ruled_out_sql!("fd."),
+    " AND NOT ",
+    never_owed_sql!("fd.")
+);
+
+/// An issued sale ([`ISSUED_AND_NOT_DEAD`]) of `fiscal_number` by the number printed on
 /// it: the tax service's fiscal number, or — issued offline — its offline code. The cash
 /// console's "return by receipt number" looks the original up with it.
 pub async fn issued_sale_by_number(
@@ -567,7 +581,7 @@ pub async fn issued_sale_by_number(
     // should a number ever match two documents).
     let sql = format!(
         "{} WHERE fd.fiscal_number = ?1 AND fd.doc_type = 'SELL' \
-           AND fd.state IN ('ACK', 'OFFLINE_LOCAL_ACK') \
+           AND {ISSUED_AND_NOT_DEAD} \
            AND (NULLIF(fd.server_fiscal_no, '') = ?2 OR {OFFLINE_CODE_SQL} = ?2) \
          ORDER BY fd.lnd DESC LIMIT 1",
         doc_select()
@@ -606,18 +620,18 @@ pub async fn document_by_printed_number(
     Ok(row.and_then(doc_from_row))
 }
 
-/// The stored payloads of the latest issued sales of `fiscal_number`, newest first — the
-/// cash console suggests the goods sold recently from them.
+/// The stored payloads of the latest issued sales ([`ISSUED_AND_NOT_DEAD`]) of `fiscal_number`,
+/// newest first — the cash console suggests the goods sold recently from them.
 pub async fn recent_sale_payloads(
     pool: &SqlitePool,
     fiscal_number: &str,
     limit: i64,
 ) -> sqlx::Result<Vec<String>> {
-    sqlx::query_scalar(
-        "SELECT payload_json FROM fiscal_documents \
-         WHERE fiscal_number = ? AND doc_type = 'SELL' AND state IN ('ACK', 'OFFLINE_LOCAL_ACK') \
-         ORDER BY lnd DESC LIMIT ?",
-    )
+    sqlx::query_scalar(&format!(
+        "SELECT fd.payload_json FROM fiscal_documents fd \
+         WHERE fd.fiscal_number = ? AND fd.doc_type = 'SELL' AND {ISSUED_AND_NOT_DEAD} \
+         ORDER BY fd.lnd DESC LIMIT ?",
+    ))
     .bind(fiscal_number)
     .bind(limit)
     .fetch_all(pool)

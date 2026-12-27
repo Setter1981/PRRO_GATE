@@ -645,17 +645,43 @@ async fn exec(pool: &SqlitePool, sql: &str) {
     sqlx::query(sql).bind(FN).execute(pool).await.unwrap();
 }
 
-// Each test below breaks exactly ONE condition of the recovery predicate.
+/// `sql` (bound: FN) changes something of the register that is NOT part of the undo's condition
+/// (`transition::undo_refused_shift_document` — the ONE condition the write path is judged by
+/// too): the refused open of the stuck register is undone all the same.
+async fn undone_whatever(sql: &str) -> Stuck {
+    let s = stuck(true, -2).await;
+    let pool = s.app.db();
+    exec(pool, sql).await;
+    boot(pool).await;
+    let (node_shift, current, _, _) = node(pool).await;
+    assert_eq!((node_shift.as_str(), current), ("CLOSED", None));
+    assert_eq!(shift_row_state(pool, &s.shift_id).await, "ERROR");
+    assert_eq!(
+        audit(pool, "SHIFT_BOOT_REFUSED_OPEN_RECOVERED").await.len(),
+        1
+    );
+    s
+}
 
+// Each test below breaks exactly ONE condition of the recovery predicate — or, where its comment
+// says so, one of the start's own OLD conditions, which the one definition does not ask.
+
+/// The node's mode is not part of the condition (the name states the start's own old one): the
+/// refusal is undone in any mode, and the mode — a stop included — stays as it was.
 #[tokio::test]
 async fn boot_preserves_refused_open_when_node_not_online() {
-    let s = stuck(false, -2).await;
-    exec(
-        s.app.db(),
-        "UPDATE node_state SET mode = 'OFFLINE' WHERE fiscal_number = ?",
-    )
-    .await;
-    assert_preserved(&s).await;
+    for mode in ["OFFLINE", "STOP_MODE", "BLOCKED"] {
+        let s = undone_whatever(&format!(
+            "UPDATE node_state SET mode = '{mode}' WHERE fiscal_number = ?"
+        ))
+        .await;
+        let now: String = sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")
+            .bind(FN)
+            .fetch_one(s.app.db())
+            .await
+            .unwrap();
+        assert_eq!(now, mode, "the mode is not touched");
+    }
 }
 
 #[tokio::test]
@@ -764,33 +790,45 @@ async fn boot_preserves_refused_open_when_escalation_is_not_from_opening() {
     assert_preserved(&s).await;
 }
 
+/// Another document of the register, in flight or undecided, is another matter (the name states the
+/// start's own old condition): the refusal of the open is undone beside it.
 #[tokio::test]
 async fn boot_preserves_refused_open_when_a_document_is_in_flight() {
-    let s = stuck(true, -2).await;
-    exec(
-        s.app.db(),
-        "UPDATE fiscal_documents SET state = 'SENDING' WHERE fiscal_number = ? AND lnd = 1",
-    )
-    .await;
-    assert_preserved(&s).await;
+    for state in ["SENDING", "REQUIRES_MANUAL_RECONCILIATION"] {
+        undone_whatever(&format!(
+            "UPDATE fiscal_documents SET state = '{state}' WHERE fiscal_number = ? AND lnd = 1"
+        ))
+        .await;
+    }
 }
 
+const LIVE_SESSION: &str =
+    "INSERT INTO offline_sessions (offline_session_id, fiscal_number, state, opened_at) \
+     VALUES (x'0F0F0F0F0F0F0F0F0F0F0F0F0F0F0F0F', ?, 'OPEN', '2026-12-13T00:00:00Z')";
+
+/// What the start's old condition "no live offline session" protected, expressed for the
+/// document itself: an open that is a DOCUMENT OF an offline session was issued here before the
+/// tax service saw it — never undone here. A live session beside an online open is not that:
+/// undone.
 #[tokio::test]
 async fn boot_preserves_refused_open_when_an_offline_session_is_live() {
+    undone_whatever(LIVE_SESSION).await;
+
     let s = stuck(false, -2).await;
+    exec(s.app.db(), LIVE_SESSION).await;
     exec(
         s.app.db(),
-        "INSERT INTO offline_sessions (offline_session_id, fiscal_number, state, opened_at) \
-         VALUES (randomblob(16), ?, 'OPEN', '2026-12-13T00:00:00Z')",
+        "UPDATE fiscal_documents SET offline_session_id = x'0F0F0F0F0F0F0F0F0F0F0F0F0F0F0F0F' \
+         WHERE fiscal_number = ?",
     )
     .await;
     assert_preserved(&s).await;
 }
 
 /// Restart in the middle (today's inline path): a crash after the document's
-/// `Sending → Rejected` commit and BEFORE the escalation leaves the shift `OPENING`
-/// with nothing pending — the existing boot orphan path (e2) quarantines it the same
-/// way, and the register reopens.
+/// `Sending → Rejected` commit and BEFORE the undo leaves the shift `OPENING`. The start undoes
+/// the refusal by the write path's own definition (the name states the former route, the orphan
+/// branch e2, which ended in the same state), and the register reopens.
 #[tokio::test]
 async fn restart_between_refusal_and_escalation_is_quarantined_by_the_orphan_path() {
     let s = stuck(false, -2).await;
@@ -819,10 +857,11 @@ async fn restart_between_refusal_and_escalation_is_quarantined_by_the_orphan_pat
     ));
     assert_eq!(shift_row_state(pool, &s.shift_id).await, "ERROR");
     assert_eq!(node(pool).await.0, "CLOSED");
-    assert_eq!(audit(pool, "SHIFT_BOOT_ORPHAN_ERROR").await.len(), 1);
-    assert!(audit(pool, "SHIFT_BOOT_REFUSED_OPEN_RECOVERED")
-        .await
-        .is_empty());
+    assert!(audit(pool, "SHIFT_BOOT_ORPHAN_ERROR").await.is_empty());
+    assert_eq!(
+        audit(pool, "SHIFT_BOOT_REFUSED_OPEN_RECOVERED").await.len(),
+        1
+    );
     let reopened = drive(&s.app, &*s.wp, "SHIFT_OPEN", "reopen").await;
     assert_eq!((reopened.status, reopened.code.as_str()), (200, "ACK"));
 }
