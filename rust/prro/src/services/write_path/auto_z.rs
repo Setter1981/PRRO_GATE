@@ -186,8 +186,8 @@ pub async fn run_auto_z_if_over_limit(
     // inline-finalizes the leading contiguous KVT2 run then reports): only mint
     // when the gate passes.  On `Pending`, mint NOTHING (no inbox row → no
     // poison), emit a best-effort forensic audit, and report NotDue so the NEXT
-    // tick retries cleanly once the blocker is resolved.  The gate's exemption (an
-    // offline register's shift over 24 h) holds here as there: the same function, the
+    // tick retries cleanly once the blocker is resolved.  The gate's exemption (a
+    // shift over 24 h of a register that trades) holds here as there: the same function, the
     // same clock, the same lease — `inline::run` asks it again and records what the Z
     // was let through over.
     match z_gate(pool, clock, fiscal_number, shift_id).await {

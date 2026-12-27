@@ -2056,7 +2056,8 @@ impl RefModel {
     /// Z must not aggregate/close the shift while any receipt is still in-flight,
     /// including retryable or issued-but-not-final `ERROR_RETRYABLE`/`SENT`/
     /// `KVT1`/`KVT2` docs.  Shift-lifecycle docs are excluded; they advance the
-    /// shift at SEND and are not part of receipt aggregation.
+    /// shift at SEND and are not part of receipt aggregation.  One exemption:
+    /// [`Self::online_z_goes_over`].
     fn has_z_quiescence_blocker(&self) -> bool {
         self.docs.iter().any(|(lnd, st)| {
             !self.shift_lifecycle_lnds.contains(lnd)
@@ -2071,7 +2072,37 @@ impl RefModel {
                         | DocState::Kvt1
                         | DocState::Kvt2
                 )
-        })
+        }) && !self.online_z_goes_over()
+    }
+
+    /// Production's `z_builder::z_gate` exemption on an ONLINE register (operator's decision
+    /// 2026-12-25, item 7), every clause mirrored: the node ONLINE; the shift over 24 h (a shift
+    /// with no SHIFT_OPEN has no age); and every receipt the Z would wait for born online and
+    /// `SENT` / `KVT1` / `KVT2` — with the tax service's number, which such a document always has
+    /// here.  A document in manual reconciliation nobody ruled on is one the Z waits for too.  (The
+    /// offline half is `S3Model::offline_z_quiescence`.)
+    fn online_z_goes_over(&self) -> bool {
+        self.mode == NodeMode::Online
+            && self
+                .time
+                .shift_seconds()
+                .is_some_and(|s| s >= crate::time_model::SHIFT_LIMIT_SECONDS)
+            && self
+                .docs
+                .iter()
+                .filter(|(lnd, _)| !self.shift_lifecycle_lnds.contains(lnd))
+                .all(|(lnd, st)| match st {
+                    DocState::Sent | DocState::Kvt1 | DocState::Kvt2 => {
+                        !self.offline_origin_lnds.contains(lnd)
+                    }
+                    DocState::Prepared
+                    | DocState::Signed
+                    | DocState::Encrypted
+                    | DocState::Sending
+                    | DocState::ErrorRetryable => false,
+                    DocState::RequiresManualReconciliation => self.ruled_out_lnds.contains(lnd),
+                    _ => true,
+                })
     }
 
     /// A RETURN — chain-wise IDENTICAL to a SELL at the model level for lnd/seed/

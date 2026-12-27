@@ -6619,6 +6619,9 @@ async fn s3_step_inner(
             }
         }
     }
+    if matches!(z_equivalent, Some(Op::OnlineZReport(_))) && !st.dead_until_reboot {
+        goes_over = s3.online_z_goes_over(model);
+    }
     // S3-F2 fix 2 (#471) — the BEGIN step refuses up front under the S7-2 fence: the offline
     // register's first document mints nothing (`slice3::offline_begin_refused_under_fence`).
     // (Unless the time limits refuse it first: the time gate runs before the BEGIN step.)
@@ -9676,6 +9679,43 @@ fn slice3_offline_z_over_24h_goes_over_an_unconfirmed_online_receipt() {
     assert_eq!(lane(23, Op::AutoZTick), 0);
     assert_eq!(lane(25, Op::OfflineZReport), 1);
     assert_eq!(lane(25, Op::AutoZTick), 2);
+}
+
+/// The same on a register that stays ONLINE (operator's decision 2026-12-25, item 7): over 24 h the
+/// online Z does not wait for the unconfirmed sale — asked for and automatic —, names it, closes the
+/// shift, and the next one opens and sells. Under 24 h it waits.
+#[test]
+fn slice3_online_z_over_24h_goes_over_an_unconfirmed_receipt() {
+    let lane = |hours: i64, z: Op| {
+        let steps: Vec<S3Op> = [
+            Op::OnlineZReport(DpsScript::ack_path()),
+            Op::OnlineShiftOpen(DpsScript::ack_path()),
+            Op::OnlineSell(DpsScript::send_ack_then_last_not_found()),
+            Op::AdvanceClock(hours * HOUR),
+            z,
+            Op::OnlineShiftOpen(DpsScript::ack_path()),
+            Op::OnlineSell(DpsScript::ack_path()),
+        ]
+        .into_iter()
+        .map(S3Op::Core)
+        .collect();
+        let before = z_over_seen();
+        drive_s3(slice3::Scenario::OnlinePlain, &steps);
+        z_over_seen() - before
+    };
+    let asked = || Op::OnlineZReport(DpsScript::ack_path());
+    assert_eq!(lane(23, asked()), 0);
+    assert_eq!(lane(23, Op::AutoZTick), 0);
+    assert_eq!(lane(25, asked()), 1);
+    assert_eq!(lane(25, Op::AutoZTick), 1);
+}
+
+/// How many Zs went over an unconfirmed document so far in this test's process.
+fn z_over_seen() -> usize {
+    interp::coverage()
+        .get(slice3::Z_OVER_UNCONFIRMED)
+        .copied()
+        .unwrap_or(0)
 }
 
 /// Post-sign refusal MIRROR (deterministic pin for the seed-rare divergence the
