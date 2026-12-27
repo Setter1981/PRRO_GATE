@@ -459,8 +459,8 @@ fn witness_a_refused_shift_open_asked_again_is_the_newest() {
     );
 }
 
-/// P14, directed: a sale refused `503 NODE_STOP_MODE` over another sale held after a lost answer
-/// left no record — once the resolver has settled the hold, the same request is the sale. No
+/// P14, directed: a sale refused `503 NODE_WAITS_TAX_SERVICE` over another sale held after a lost
+/// answer left no record — once the resolver has settled the hold, the same request is the sale. No
 /// offline codes: with them the sale is issued offline over the hold.
 #[tokio::test]
 async fn p14_a_sale_refused_over_a_hold_goes_under_its_own_key_once_the_hold_is_settled() {
@@ -482,7 +482,7 @@ async fn p14_a_sale_refused_over_a_hold_goes_under_its_own_key_once_the_hold_is_
     assert_eq!(
         given,
         [
-            (Some(503), "NODE_STOP_MODE"),
+            (Some(503), "NODE_WAITS_TAX_SERVICE"),
             (Some(200), "ACK"),
             (Some(200), "ACK")
         ]

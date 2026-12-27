@@ -2128,7 +2128,8 @@ async fn s4_a_refused_end_beside_the_shift_is_said_and_stays_a_persons() {
 
 /// S7. What the register answers while the END sent beside the shift is held: the STOP waits for the
 /// tax service (the resolver settles it), the SHIFT waits for a person, and the status says both. The
-/// same stop over an END that is a person's says so in the code and in the status.
+/// same stop over an END that is a person's says so in the code and in the status. The senior
+/// cashier's Z — the release — keeps its own refusal over either stop.
 #[tokio::test]
 async fn s7_the_stop_over_a_held_end_beside_the_shift_waits_for_the_tax_service() {
     for persons in [false, true] {
@@ -2151,7 +2152,7 @@ async fn s7_the_stop_over_a_held_end_beside_the_shift_waits_for_the_tax_service(
         };
         let sale = drive(&g, CASHIER_A, "SELL", "over-the-end", CASH_SALE).await;
         assert_eq!((sale.status, sale.code.as_str()), (503, code), "{sale:?}");
-        senior_z_refused(&g, code).await;
+        senior_z_refused(&g, "SHIFT_RELEASE_NODE_MODE").await;
         let status = prro::runtime::ingress::server::build_status(pool, FN, None)
             .await
             .expect("the status");
