@@ -9036,7 +9036,7 @@ proptest! {
         cases: fuzz_cases(),
         failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/tests/invariant_fuzzer.outage.regressions"
+            "/tests/invariant_fuzzer.outage_days.regressions"
         )))),
         ..ProptestConfig::default()
     })]
@@ -9055,7 +9055,7 @@ proptest! {
         cases: fuzz_cases(),
         failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/tests/invariant_fuzzer.outage.multi.regressions"
+            "/tests/invariant_fuzzer.outage_days.multi.regressions"
         )))),
         ..ProptestConfig::default()
     })]
