@@ -8,7 +8,8 @@
 //!   mandatory): the ledger oracle clean after every step;
 //! * the same without it: what is refused once the session passes 36 h;
 //! * an outage of 30 hours inside the law;
-//! * the link lost again while a closing Z itself is being delivered (pinned as it is today);
+//! * the link lost again while a closing Z itself is being delivered: the next shift opens beside
+//!   it, and what becomes of both;
 //! * two stopped shifts: every way out but the resend refused by its code;
 //! * the drawer a detaching open hands on, and what becomes of it when a receipt is escalated
 //!   afterwards.
@@ -425,17 +426,23 @@ async fn an_outage_of_30_hours_the_second_shift_sells_until_the_sessions_36() {
 
 // ─── 3. the link lost while the closing Z is being delivered ─────────────────
 
-/// One shift closed offline (open, sale, Z), the link back, `how` spoils the drain at its Z, the
+/// How the drain is spoiled at the closing Z (the BEGIN, the open, the sale go before it), and where
+/// the Z rests after it.
+type OnItsWay = (&'static str, fn(&TaxService));
+
+/// The Z's send was lost on its way: it rests `SENDING`, held (`TransientRetry`).
+const SEND_LOST: OnItsWay = ("SENDING", |tax| tax.drop_send_in(3));
+/// The Z was taken, and the link went before `lastChk` confirmed it: it rests `SENT`, no hold.
+const UNCONFIRMED: OnItsWay = ("SENT", |tax| tax.last_chk_down_after(Some(3)));
+
+/// One shift closed offline (open, sale, Z), the link back, `way` spoils the drain at its Z, the
 /// drain's tick, then the link gone for good and the supervisor's own interruption: the register
-/// sells offline again — with the Z in `rests`. Cashier B's open is refused today.
-///
-/// PINNED AS IT IS TODAY, not as it should be: this is the acceptance test of a follow-up — once an
-/// open beside a Z on its way is admitted, the answer here becomes `200`. The refusal is
-/// `stage_acquire::closing_issued_in_open_session_tx`: the closing document must still be
-/// `OFFLINE_LOCAL_ACK`.
-async fn the_open_is_refused_over_a_z_on_its_way(rests: &str, how: fn(&TaxService)) {
+/// sells offline again — with the Z on its way.
+async fn interrupted_over_the_z(way: OnItsWay) -> (Gateway, ShiftId) {
+    let (rests, how) = way;
     let g = gateway(Seam::Open).await;
     let pool = g.app.db();
+    carry(pool, CashCarryMode::Carry).await;
     go_offline(&g, 20).await;
     issue_clean(&g, CASHIER_A, OPEN, "open-1", NO_GOODS).await;
     let first = current(pool).await;
@@ -459,15 +466,29 @@ async fn the_open_is_refused_over_a_z_on_its_way(rests: &str, how: fn(&TaxServic
         "not a hold for a person: the tax service has not answered for the Z"
     );
     assert_clean(pool).await;
+    (g, first)
+}
 
-    let was = ledger(pool).await;
-    assert_eq!(
-        refused(&g, CASHIER_B, OPEN, "open-2").await,
-        (422, "SHIFT_CLOSING_IN_FLIGHT".to_string())
-    );
-    assert_eq!(ledger(pool).await, was, "nothing issued");
+/// The next shift opened beside the Z on its way, and a sale in it: it opens with the drawer of the
+/// shift before it, which is detached and waits for its Z.
+async fn the_next_shift_beside(g: &Gateway, first: ShiftId) -> ShiftId {
+    let pool = g.app.db();
+    issue_clean(g, CASHIER_B, OPEN, "open-2", NO_GOODS).await;
+    let second = current(pool).await;
+    assert_ne!(second, first);
+    issue_clean(g, CASHIER_B, SELL, "sell-2", CASH_SALE).await;
+    assert_eq!(projection(pool).await, (OLPD.to_string(), Some(second)));
+    assert_eq!(detached(pool).await, vec![first]);
+    assert_eq!(row_state(pool, first).await, CLPD);
+    assert_eq!(cash(pool, second).await, KOP, "the first shift's drawer");
+    second
+}
 
-    // The link back: the Z is delivered, the shift closed, the next one opens.
+/// The link is back for good: the supervisor's loops, three rounds, the oracle clean after each —
+/// everything delivered once and in order, the first shift closed, the second working online; and
+/// it closes.
+async fn both_shifts_come_through(g: &Gateway, first: ShiftId, second: ShiftId) {
+    let pool = g.app.db();
     g.tax.last_chk_down(false);
     g.tax.last_chk_down_after(None);
     let_the_window_pass(pool).await;
@@ -484,22 +505,177 @@ async fn the_open_is_refused_over_a_z_on_its_way(rests: &str, how: fn(&TaxServic
     }
     assert_eq!(node_mode(pool).await, "ONLINE");
     assert_eq!(row_state(pool, first).await, "CLOSED");
-    issue_online(&g, CASHIER_B, OPEN, "open-2-online", NO_GOODS).await;
+    assert_eq!(projection(pool).await, ("OPENED".to_string(), Some(second)));
+    assert_eq!(detached(pool).await, vec![]);
     g.tax.assert_nothing_registered_twice();
+    assert_all_delivered_in_order(g).await;
+    issue_online(g, CASHIER_B, Z, "z-2-online", NO_GOODS).await;
+    assert_eq!(row_state(pool, second).await, "CLOSED");
+    assert_eq!(z_numbers(pool).await, vec![Some(1), Some(2)]);
     assert_clean(pool).await;
 }
 
-/// The Z's send was lost on its way: it rests `SENDING`, held (`TransientRetry`).
+/// The Z's send lost: the next shift opens beside the held Z and sells; the link back, the Z is
+/// sent again and accepted, and both shifts end as after any outage.
 #[tokio::test]
-async fn pinned_the_next_shift_is_refused_while_the_closing_z_is_a_resting_hold() {
-    // The BEGIN, the open, the sale, the Z ← lost on its way.
-    the_open_is_refused_over_a_z_on_its_way("SENDING", |tax| tax.drop_send_in(3)).await;
+async fn the_next_shift_opens_beside_a_closing_z_held_after_a_lost_send() {
+    let (g, first) = interrupted_over_the_z(SEND_LOST).await;
+    let second = the_next_shift_beside(&g, first).await;
+    both_shifts_come_through(&g, first, second).await;
 }
 
-/// The Z was taken, and the link went before `lastChk` confirmed it: it rests `SENT`, no hold.
+/// The same with the Z taken and not confirmed yet.
+#[tokio::test]
+async fn the_next_shift_opens_beside_a_closing_z_waiting_for_its_confirmation() {
+    let (g, first) = interrupted_over_the_z(UNCONFIRMED).await;
+    let second = the_next_shift_beside(&g, first).await;
+    both_shifts_come_through(&g, first, second).await;
+}
+
+/// The hold of the closing Z is a person's: the tax service has already answered about it with
+/// such a verdict (each of the two rows it leaves). No open beside it, though the register is
+/// `OFFLINE`. The state is made by hand — the oracle says it cannot rest: the answer that leaves
+/// such a row restores the stop first (`drain_interrupt::restore_stop`), and there the open is
+/// refused `NODE_STOP_MODE` ([`neither_not_accepted_ruling_over_the_z_beside_the_next_shift`]).
+#[tokio::test]
+async fn pinned_the_next_shift_is_refused_while_the_closing_z_is_a_resting_hold() {
+    for (event, verdict) in [
+        ("HELD_NEEDS_A_PERSON", None),
+        ("HELD_RESEND_RESULT", Some("Refused")),
+    ] {
+        let (g, _) = interrupted_over_the_z(SEND_LOST).await;
+        let pool = g.app.db();
+        let held = pending_reservation_hex(pool).await;
+        let payload = serde_json::json!({ "reservation_id": held, "verdict": verdict });
+        prro::db::repositories::audit_log::append(
+            pool,
+            "delivery_reservation",
+            &held,
+            event,
+            prro::db::models::enums::Severity::Warning,
+            None,
+            Some(&payload.to_string()),
+        )
+        .await
+        .unwrap();
+        let was = ledger(pool).await;
+        let answer = drive(&g, CASHIER_B, OPEN, "open-2", NO_GOODS).await;
+        assert_eq!(
+            (answer.status, answer.code.as_str()),
+            (422, "SHIFT_CLOSING_IN_FLIGHT"),
+            "{event}"
+        );
+        assert_eq!(ledger(pool).await, was, "nothing issued");
+    }
+}
+
+/// The drain still at it — the Z taken, its confirmation asked and not come, nobody has
+/// interrupted: the register is `GOING_ONLINE`, every document waits, the open too.
 #[tokio::test]
 async fn pinned_the_next_shift_is_refused_while_the_closing_z_waits_for_its_confirmation() {
-    the_open_is_refused_over_a_z_on_its_way("SENT", |tax| tax.last_chk_down_after(Some(3))).await;
+    let g = gateway(Seam::Open).await;
+    let pool = g.app.db();
+    go_offline(&g, 20).await;
+    issue_clean(&g, CASHIER_A, OPEN, "open-1", NO_GOODS).await;
+    issue_clean(&g, CASHIER_A, SELL, "sell-1", CASH_SALE).await;
+    issue_clean(&g, CASHIER_A, Z, "z-1", NO_GOODS).await;
+    link_back(&g).await;
+    (UNCONFIRMED.1)(&g.tax);
+    let ran = drain_tick(&g).await.expect("the drain tick");
+    assert!(!ran.finalized());
+    assert_eq!(doc_state(pool, "z-1").await, "SENT");
+    assert_eq!(node_mode(pool).await, "GOING_ONLINE");
+    let was = ledger(pool).await;
+    assert_eq!(
+        refused(&g, CASHIER_B, OPEN, "open-2").await,
+        (503, "NODE_GOING_ONLINE".to_string())
+    );
+    assert_eq!(ledger(pool).await, was, "nothing issued");
+}
+
+/// "Not accepted" over the held Z with the next shift beside it: both rulings are refused (the
+/// rollback is not built across a shift boundary) and change nothing — before the resend and after
+/// the tax service refused it, the register then stopped, both shifts where they were and neither
+/// in manual reconciliation. The way out is the delivery: «Передати ще раз», the cause removed.
+#[tokio::test]
+async fn neither_not_accepted_ruling_over_the_z_beside_the_next_shift() {
+    let (g, first) = interrupted_over_the_z(SEND_LOST).await;
+    let pool = g.app.db();
+    let second = the_next_shift_beside(&g, first).await;
+    let both_stand = || async {
+        assert_eq!(row_state(pool, first).await, CLPD);
+        assert_eq!(projection(pool).await, (OLPD.to_string(), Some(second)));
+        assert_eq!(doc_state(pool, "z-1").await, "SENDING");
+        assert_eq!(doc_state(pool, "sell-2").await, "OFFLINE_LOCAL_ACK");
+        assert_clean(pool).await;
+    };
+    let neither_ruling = || async {
+        for resolution in ["not-accepted-offline", "not-accepted-offline-deliver-rest"] {
+            let ruled = ruling(&g, resolution, None).await;
+            assert!(
+                matches!(ruled, Err(AdminError::ResolutionRefusedAcrossShifts { .. })),
+                "{resolution}: {ruled:?}"
+            );
+            both_stand().await;
+        }
+    };
+    g.tax.last_chk_down(false);
+    neither_ruling().await;
+
+    // The resend is refused: a person's hold now.
+    let_the_window_pass(pool).await;
+    g.tax.reject_send_in(0);
+    HeldProbeLoopForTesting::default()
+        .tick(&g.app, &g.registry, &[FN.to_string()])
+        .await;
+    assert_eq!(node_mode(pool).await, "STOP_MODE");
+    both_stand().await;
+    let stopped = (503, "NODE_STOP_MODE".to_string());
+    assert_eq!(refused(&g, CASHIER_B, SELL, "sell-3").await, stopped);
+    let_the_window_pass(pool).await;
+    neither_ruling().await;
+
+    act(
+        &g,
+        ActionRequest::RetryDelivery {
+            fiscal_number: FN.into(),
+        },
+    )
+    .await
+    .expect("sent again and accepted");
+    both_shifts_come_through(&g, first, second).await;
+}
+
+/// The tax service names a check nobody here knows, the closing Z on its way and the next shift
+/// beside it: what each shift is then, and what brings them back.
+#[tokio::test]
+async fn a_foreign_check_over_the_z_beside_the_next_shift() {
+    for way in [SEND_LOST, UNCONFIRMED] {
+        let (g, first) = interrupted_over_the_z(way).await;
+        let pool = g.app.db();
+        let second = the_next_shift_beside(&g, first).await;
+        g.tax.last_chk_down(false);
+        g.tax.last_chk_down_after(None);
+        g.tax.show_a_foreign_check();
+        let_the_window_pass(pool).await;
+        HeldProbeLoopForTesting::default()
+            .tick(&g.app, &g.registry, &[FN.to_string()])
+            .await;
+        g.app
+            .advance_drain_backoff_for_testing(FN, std::time::Duration::from_secs(3600))
+            .await;
+        probe_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
+        eprintln!(
+            "TRACE {}: node {}, z {}, first {}, second {:?}",
+            way.0,
+            node_mode(pool).await,
+            doc_state(pool, "z-1").await,
+            row_state(pool, first).await,
+            projection(pool).await,
+        );
+        assert_clean(pool).await;
+        assert_eq!(projection(pool).await.1, Some(second));
+    }
 }
 
 // ─── 4. two stopped shifts ───────────────────────────────────────────────────

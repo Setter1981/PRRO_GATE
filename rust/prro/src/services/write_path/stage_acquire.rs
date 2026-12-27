@@ -571,8 +571,9 @@ pub async fn run_with(
             //               confirmed);
             //             * the current shift row is of this register, CLOSING_LOCAL_PENDING_DRAIN,
             //               and is the projection's (`current_shift_id`);
-            //             * its closing document is issued offline (OFFLINE_LOCAL_ACK) in the
-            //               register's OPEN offline session — the session the new shift continues
+            //             * its closing document is issued offline in the register's OPEN offline
+            //               session, waiting for the drain or on its way and not held for a person
+            //               (`closing_issued_in_open_session_tx`) — the session the new shift continues
             //               (one session spans the shifts); its BEGIN precedes that document, so
             //               the new shift's documents are bracketed by it. (The OPEN session
             //               itself is also required by Step 6b‴.)
@@ -1607,26 +1608,47 @@ fn spec_event_for(reason: &RejectionReason) -> Option<&'static str> {
 }
 
 /// Step 5′ — is the closing document (Z_REPORT / SHIFT_CLOSE) of `closing_shift_id` issued
-/// offline (`OFFLINE_LOCAL_ACK`) in `fiscal_number`'s OPEN offline session? The session a shift
-/// opened beside it continues. Pure SQL in the caller's envelope (invariant #1).
+/// offline in `fiscal_number`'s OPEN offline session? The session a shift opened beside it
+/// continues. Exactly one, and:
+/// * waiting for the drain (`OFFLINE_LOCAL_ACK`); or
+/// * on its way, the drain interrupted (`drain_interrupt`): taken and not confirmed yet (`SENT` /
+///   `KVT1` / `KVT2`), or `SENDING` as the very hold the offline fence lets the register sell
+///   beside (`drain_interrupt::hold_rests_offline`, the fence's own predicate) — unless the tax
+///   service has already answered about it with a verdict for a person
+///   (`held_resolution::hold_needs_a_person`).
+///
+/// Pure SQL in the caller's envelope (invariant #1).
 async fn closing_issued_in_open_session_tx(
     tx: &mut crate::db::tx::WriteTxConn<'_>,
     fiscal_number: &str,
     closing_shift_id: ShiftId,
 ) -> anyhow::Result<bool> {
-    let n: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM fiscal_documents fd \
+    let closing: Vec<(Vec<u8>, String)> = sqlx::query_as(
+        "SELECT fd.document_id, fd.state FROM fiscal_documents fd \
          JOIN offline_sessions os ON os.offline_session_id = fd.offline_session_id \
          WHERE fd.fiscal_number = ? AND fd.shift_id = ? \
            AND fd.doc_type IN ('Z_REPORT', 'SHIFT_CLOSE') \
-           AND fd.state = 'OFFLINE_LOCAL_ACK' \
+           AND fd.state IN ('OFFLINE_LOCAL_ACK', 'SENDING', 'SENT', 'KVT1', 'KVT2') \
            AND os.fiscal_number = fd.fiscal_number AND os.state = 'OPEN'",
     )
     .bind(fiscal_number)
     .bind(crate::db::types::DbShiftId(closing_shift_id))
-    .fetch_one(&mut **tx)
+    .fetch_all(&mut **tx)
     .await?;
-    Ok(n == 1)
+    let [(document_id, state)] = closing.as_slice() else {
+        return Ok(false);
+    };
+    if state != "SENDING" {
+        return Ok(true);
+    }
+    use crate::services::offline_sync::drain_interrupt::hold_rests_offline;
+    use crate::services::reconciliation::held_resolution::hold_needs_a_person;
+    match hold_rests_offline(tx, fiscal_number).await? {
+        Some((reservation_id, held)) if held == *document_id => {
+            Ok(!hold_needs_a_person(tx, reservation_id).await?)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// A′.1 piece 3 — fail-closed check that a fresh-Proceed shift edge landed

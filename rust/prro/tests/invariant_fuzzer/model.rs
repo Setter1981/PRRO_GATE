@@ -720,10 +720,16 @@ impl RefModel {
         self
     }
 
-    /// The one live closing document of the current shift, issued offline in the register's OPEN
-    /// session and still undelivered — what a shift opened beside it needs (the write path's
-    /// Step 5′, `closing_issued_in_open_session_tx`, every clause: the current shift, the document
-    /// `OFFLINE_LOCAL_ACK`, its session OPEN, exactly one).
+    /// The one closing document of the current shift, issued offline in the register's OPEN session
+    /// and not delivered yet — what a shift opened beside it needs (the write path's Step 5′,
+    /// `closing_issued_in_open_session_tx`, every clause: the current shift, its session OPEN,
+    /// exactly one; the document waiting for the drain, taken and not confirmed yet, or `SENDING`
+    /// as the hold the register may sell offline beside).
+    ///
+    /// Of that hold the model knows everything but one clause, "no verdict for a person over it":
+    /// no lane of this model interrupts a drain, so no hold rests here under an `OPEN` session of an
+    /// `OFFLINE` register; the link lane (`invariant_fuzzer_link`) and `shift_detached_three_days`
+    /// drive that.
     fn undelivered_close_in_open_session(&self) -> Option<i64> {
         let session_open = self.session == Some(OfflineSessionState::Open);
         let opened_at = self.shift_open_lnds.iter().next_back().copied();
@@ -733,12 +739,24 @@ impl RefModel {
             .copied()
             .filter(|lnd| !self.shift_open_lnds.contains(lnd))
             .filter(|lnd| opened_at.is_none_or(|open| *lnd > open))
-            .filter(|lnd| self.docs.get(lnd) == Some(&DocState::OfflineLocalAck))
+            .filter(|lnd| {
+                matches!(
+                    self.docs.get(lnd),
+                    Some(
+                        DocState::OfflineLocalAck
+                            | DocState::Sending
+                            | DocState::Sent
+                            | DocState::Kvt1
+                            | DocState::Kvt2
+                    )
+                )
+            })
             .filter(|lnd| session_open && self.of_the_session(*lnd));
-        match (closing.next(), closing.next()) {
-            (Some(only), None) => Some(only),
-            _ => None,
-        }
+        let (Some(only), None) = (closing.next(), closing.next()) else {
+            return None;
+        };
+        let held_offline = matches!(self.held_reservation, Some((lnd, false, _, _)) if lnd == only);
+        (self.docs.get(&only) != Some(&DocState::Sending) || held_offline).then_some(only)
     }
 
     /// PRRO_GATE-91b — the case's emergency regime (the twin of `FuzzCtx::set_lifted`).
