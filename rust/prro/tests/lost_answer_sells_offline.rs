@@ -381,15 +381,18 @@ async fn s1_offline_not_allowed_the_stop_stays() {
     assert_eq!(node_mode(g.app.db()).await, "STOP_MODE");
 }
 
-/// The automatic entry of an `ONLINE` register keeps its own count: one unused code is enough to
-/// enter (the first sale then waits for the close reserve).
+/// The name is history: one unused code used to be enough for the automatic entry of an `ONLINE`
+/// register, and the first sale then met the close reserve OFFLINE. The entry counts what the
+/// document that asks needs now (`PRRO_GATE-66oy`; the numbers: `registration_check.rs`): with one
+/// code a sale moves nothing.
 #[tokio::test]
 async fn s1_the_entry_of_an_online_register_still_asks_for_one_code() {
     let g = shift_with_codes(1).await;
     let (g, _) = with_probe(g, false, None);
     let refused = drive(&g, CASHIER_A, "SELL", "off-1", CASH_SALE).await;
-    assert_eq!(refused.code, "OFFLINE_CODE_RESERVE_HELD", "{refused:?}");
-    assert_eq!(node_mode(g.app.db()).await, "OFFLINE");
+    assert_eq!(refused.code, "DPS_UNREACHABLE", "{refused:?}");
+    assert_eq!(node_mode(g.app.db()).await, "ONLINE");
+    assert!(session_states(g.app.db()).await.is_empty());
 }
 
 /// A shift's opening and closing document stop the register as before: the tick cannot ask, the

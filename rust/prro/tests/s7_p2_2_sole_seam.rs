@@ -33,6 +33,10 @@ use syn::visit::Visit;
 
 const SUBMIT_RS: &str = "src/services/write_path/submit.rs";
 const STAGE_SEND_RS: &str = "src/services/write_path/stage_send.rs";
+/// The channel itself, watched: `DpsChannel` implemented over another `DpsChannel`, every call passed
+/// on once and its answer given back as it came. Not a caller — the caller holds it as its channel
+/// (`registration_check::every_call_of_the_channel_is_watched` pins the passing on).
+const CHANNEL_DECORATOR_RS: &str = "src/services/registration_watch.rs";
 
 /// One production call site (method-call or free-fn call) to a scanned symbol.
 #[derive(Debug, Clone)]
@@ -210,6 +214,11 @@ fn scan_src_tree() -> (Vec<CallSite>, Vec<CallSite>, Vec<CallSite>) {
             .replace('\\', "/");
         let text = fs::read_to_string(path).expect("read .rs file");
         let (w, s, c) = scan_source(&text, &rel);
+        if rel == CHANNEL_DECORATOR_RS {
+            // Each submit-RPC passed on once, and no submit of its own.
+            assert_eq!((w.len(), s.len(), c.len()), (1, 0, 1), "{rel}");
+            continue;
+        }
         wire.extend(w);
         submit.extend(s);
         send_chk.extend(c);
