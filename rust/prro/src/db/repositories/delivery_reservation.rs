@@ -2560,8 +2560,10 @@ async fn only_an_undelivered_tail_stands_over(
         starts_from.get_or_insert(previous);
         ends_at = own;
     }
-    Ok(starts_from.is_some_and(|root| root.as_deref() == previous_hash)
-        && ends_at.as_deref() == node_seed)
+    Ok(
+        starts_from.is_some_and(|root| root.as_deref() == previous_hash)
+            && ends_at.as_deref() == node_seed,
+    )
 }
 
 /// CS-3 gap 4b — cancel every one of [`undelivered_successors`] (the sole

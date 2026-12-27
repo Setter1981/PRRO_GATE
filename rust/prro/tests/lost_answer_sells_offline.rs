@@ -100,9 +100,7 @@ async fn lose(g: &Gateway, command: &str, payload: &str, fate: Fate) {
 /// One pass of the supervisor's held-probe loop, from a fresh loop state.
 async fn held_pass(g: &Gateway) {
     let mut held_loop = HeldProbeLoopForTesting::default();
-    held_loop
-        .tick(&g.app, &g.registry, &[FN.to_string()])
-        .await;
+    held_loop.tick(&g.app, &g.registry, &[FN.to_string()]).await;
 }
 
 /// The held-probe pass cannot ask: the register sells offline, the disputed document waits, nothing
