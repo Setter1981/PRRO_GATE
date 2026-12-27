@@ -15,6 +15,7 @@
 mod admin_ui_common;
 mod common;
 mod drain_stop_common;
+mod operator_actions_common;
 
 use std::time::Duration;
 
@@ -316,6 +317,17 @@ async fn rule(g: &Gateway, resolution: &str) -> ActionReport {
         },
     )
     .await
+}
+
+/// What the register's maintenance page says.
+async fn maintenance_page(g: &Gateway) -> String {
+    use admin_ui_common::{get, send, visible_text};
+    let router = admin_router(g, runner(g));
+    let (cookie, _csrf) = operator_actions_common::sign_in(&router).await;
+    let path = format!("/kasa/{FN}/obsluhovuvannia");
+    let r = send(&router, get(&path, Some(&cookie))).await;
+    assert_eq!(r.status.as_u16(), 200);
+    visible_text(&r.body)
 }
 
 /// The newest `OPERATOR_COMPLETION` row's body.
@@ -694,12 +706,35 @@ async fn an_offline_sale_refused_with_the_next_shift_open_can_only_be_delivered(
     held_pass(&g).await;
     assert_eq!(node_mode(pool).await, "STOP_MODE");
     let_the_window_pass(pool).await;
+    // What a person sees meanwhile: the status and the maintenance page name the stop.
+    let attention = prro::runtime::ingress::server::build_status(pool, FN, None)
+        .await
+        .expect("the status")
+        .attention;
+    eprintln!("TRACE attention: {attention:?}");
+    assert!(
+        attention.contains(&"NODE_STOP_MODE".to_string()),
+        "{attention:?}"
+    );
+    let page = maintenance_page(&g).await;
+    eprintln!("TRACE page: {page}");
+    let (_, lnd) = document(pool, "disputed").await;
+    assert!(page.contains(&format!("№ {lnd}")), "{page}");
+
     let was = ledger(pool).await;
     for resolution in ["not-accepted-offline", "not-accepted-offline-deliver-rest"] {
         let said = rule(&g, resolution).await;
         assert_eq!(said.exit_code, 65, "{resolution}: {said:?}");
+        assert!(
+            said.stderr.join("\n").contains(
+                "a not-accepted-offline ruling is refused: the register has 1 shift(s) closed \
+                 offline and not yet delivered, after which the next shift was opened"
+            ),
+            "{resolution}: {said:?}"
+        );
         assert_eq!(ledger(pool).await, was, "{resolution}");
     }
+    // The cause removed.
     let said = action(
         &g,
         ActionRequest::RetryDelivery {
@@ -711,6 +746,10 @@ async fn an_offline_sale_refused_with_the_next_shift_open_can_only_be_delivered(
     all_is_delivered(&g).await;
     assert_eq!(row_state(pool, first).await, "CLOSED");
     assert_eq!(row_state(pool, second).await, "OPENED");
+    issue_online(&g, CASHIER_B, SELL, "sell-2", CASH_SALE).await;
+    issue_online(&g, CASHIER_B, Z, "z-2", NO_GOODS).await;
+    assert_eq!(row_state(pool, second).await, "CLOSED");
+    assert_clean(pool).await;
 }
 
 // ─── the Z that waits ────────────────────────────────────────────────────────
