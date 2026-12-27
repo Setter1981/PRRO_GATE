@@ -1211,7 +1211,7 @@ pub async fn documents_without_header_snapshot(pool: &SqlitePool) -> sqlx::Resul
         .collect())
 }
 
-/// 17. bd `PRRO_GATE-ljsc` — at most ONE standing END per offline session. The END carries no
+/// Check 17 (bd `PRRO_GATE-ljsc`): at most ONE standing END per offline session. It carries no
 /// session id, so its attempts are told by their requests' keys: the first one's, then `<key>#2`,
 /// `<key>#3`, … "Dead" is written out here, not called from production.
 async fn several_standing_ends(pool: &SqlitePool, out: &mut Vec<Violation>) -> sqlx::Result<()> {

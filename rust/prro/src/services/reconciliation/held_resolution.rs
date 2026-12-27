@@ -435,7 +435,7 @@ pub(crate) async fn is_held_session_end(
         return Ok(false);
     };
     let end = session_end::of_session(conn, &fiscal_number, session.0).await?;
-    if !end.is_some_and(|end| end.request_id.as_bytes()[..] == request_id[..]) {
+    if end.is_none_or(|end| end.request_id.as_bytes()[..] != request_id[..]) {
         return Ok(false);
     }
     Ok(manual_reconciliation(conn, &fiscal_number).await?.none()

@@ -85,28 +85,25 @@ pub(crate) async fn of_session(
     };
     let request_id =
         internal_attempts::request_id_of(&internal_attempts::attempt_key(&first, attempt));
-    let row: Option<(DbDocumentId, i64, DbDocState, Option<i64>, Option<String>)> = sqlx::query_as(
-        "SELECT document_id, lnd, state, offline_fiscal_no, server_fiscal_no \
+    // An online document: it has no offline number.
+    let row: Option<(DbDocumentId, i64, DbDocState, Option<String>)> = sqlx::query_as(
+        "SELECT document_id, lnd, state, server_fiscal_no \
          FROM fiscal_documents WHERE request_id = ?",
     )
     .bind(&request_id[..])
     .fetch_optional(&mut *conn)
     .await?;
-    Ok(row.map(
-        |(document_id, lnd, state, offline_no, server_no)| SessionEnd {
+    Ok(
+        row.map(|(document_id, lnd, state, server_no)| SessionEnd {
             request_id: RequestId::from_bytes(request_id),
             document_id: document_id.0,
             lnd,
             state: state.0,
             attempt,
-            issued: fiscal_documents::is_issued(
-                state.0.as_str(),
-                offline_no,
-                server_no.as_deref(),
-            ),
+            issued: fiscal_documents::is_issued(state.0.as_str(), None, server_no.as_deref()),
             dead,
-        },
-    ))
+        }),
+    )
 }
 
 /// The attempt to go on with, judged in the caller's transaction.
