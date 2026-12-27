@@ -1171,6 +1171,17 @@ impl App {
             crate::services::offline_sync::backlog_drain::SkipRows::Every,
         )
         .await
+        .map(|summary| summary.unwrap_or_else(|| Self::no_drain_ran(fiscal_number)))
+    }
+
+    /// The summary of a drain that did not run because of a suspicion about the registration.
+    fn no_drain_ran(
+        fiscal_number: &str,
+    ) -> crate::services::offline_sync::backlog_drain::DrainSummary {
+        crate::services::offline_sync::backlog_drain::DrainSummary::new(
+            fiscal_number.to_string(),
+            0,
+        )
     }
 
     /// The reconcile-mutex / guard minting shared by the explicit entry
@@ -1179,13 +1190,18 @@ impl App {
     /// ([`Self::drain_offline_backlog_scheduled`] →
     /// `backlog_drain::drain_on_schedule`, the same skip not recorded twice
     /// in a row for a register).
+    ///
+    /// `None` — no drain ran: the tax service said the register is not registered
+    /// (`registration_check::suspicion_stands`). The drain mints the session's END past the write
+    /// path's guard, so it asks here, as a register `BLOCKED` by the suspicion is passed by. Under
+    /// the reconcile mutex, without which no reading is recorded.
     async fn drain_under_reconcile_mutex<'a>(
         &self,
         fiscal_number: &str,
         deps: &crate::services::reconciliation::RuntimeView<'a>,
         keys: Option<&crate::runtime::bindings::OperatorBindings>,
         skip_rows: crate::services::offline_sync::backlog_drain::SkipRows,
-    ) -> Result<crate::services::offline_sync::backlog_drain::DrainSummary, BootError> {
+    ) -> Result<Option<crate::services::offline_sync::backlog_drain::DrainSummary>, BootError> {
         use crate::services::offline_sync::backlog_drain::{self, SkipRows};
         let watched = self.watch_registration(fiscal_number, deps.dps);
         let deps = &deps.through(&watched);
@@ -1208,7 +1224,13 @@ impl App {
         let mutex_guard = self.inner.reconcile_mutex.lock().await;
         let recon_guard =
             crate::services::reconciliation::ReconcileGuard::from_app_mutex(mutex_guard);
-        match skip_rows {
+        if crate::services::registration_check::suspicion_stands(self.db(), fiscal_number)
+            .await
+            .map_err(BootError::Database)?
+        {
+            return Ok(None);
+        }
+        let summary = match skip_rows {
             SkipRows::Every => {
                 backlog_drain::drain(&recon_guard, self.db(), deps, fiscal_number).await
             }
@@ -1223,7 +1245,8 @@ impl App {
                 )
                 .await
             }
-        }
+        };
+        summary.map(Some)
     }
 
     /// **M3b W12 Post-Closure Hardening Phase 4 / REC-2 (2026-05-24)** —
@@ -1316,14 +1339,20 @@ impl App {
 
         // Run drain (W2 mutex acquired inside drain_under_reconcile_mutex) — the
         // scheduled form: the same skip row is not recorded twice in a row.
-        let summary = self
+        let Some(summary) = self
             .drain_under_reconcile_mutex(
                 fiscal_number,
                 deps,
                 keys,
                 crate::services::offline_sync::backlog_drain::SkipRows::NotRepeated,
             )
-            .await?;
+            .await?
+        else {
+            // No drain ran: the back-off state is left as it is, like a tick the mode gate skipped.
+            return Ok(ScheduledDrainOutcome::Ran(Self::no_drain_ran(
+                fiscal_number,
+            )));
+        };
 
         // Post-call backoff state update based on summary shape. A tick the mode gate skipped ran no
         // drain: the state stays exactly as it is. (Reset by it, an OFFLINE register between two

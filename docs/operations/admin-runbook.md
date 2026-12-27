@@ -564,8 +564,11 @@ the audit log:
 | `REGISTRATION_CHECK_NOT_REGISTERED` (Warning) | `-13`, not registered | the first: a **suspicion** — a register that may sell is `BLOCKED` (`REGISTRATION_NOT_CONFIRMED`); one that was stopped or blocked already stays as it is (`REGISTRATION_NOT_CONFIRMED_OVER_STOP`). The same answer an hour or more after the first, with no "registered" between: the register is `DEREGISTERED`, for good |
 | `REGISTRATION_CHECK_SAYS_NOTHING` (Info) | no answer, or any other code (`-14` "not this signer's" included) | nothing |
 
-**While the suspicion stands** the status carries `REGISTRATION_NOT_CONFIRMED` in every node mode, the
-service asks every 10 minutes, and `reset-stop-mode`, `resolve-operator-pending`, `resume-delivery` and
+**While the suspicion stands** no document of the register is issued, whatever its node mode: a register
+that has left its stop meanwhile (the held document settled, a tip block lifted) answers `503
+NODE_BLOCKED` as a blocked one, the automatic Z waits, a stopped register does not start selling
+offline, and the offline backlog is not delivered. The status carries `REGISTRATION_NOT_CONFIRMED` in
+every node mode, the service asks every 10 minutes, and `reset-stop-mode`, `resolve-operator-pending`, `resume-delivery` and
 `retry-delivery` (the same buttons of the page too) are refused `REGISTRATION_NOT_CONFIRMED`, exit 75,
 with nothing changed: repeat after the suspicion has ended.
 

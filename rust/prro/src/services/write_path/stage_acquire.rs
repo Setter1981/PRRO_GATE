@@ -20,6 +20,7 @@ use crate::db::repositories::{
     ingress_inbox, node_state, offline_sessions, shifts,
 };
 use crate::db::tx::with_immediate;
+use crate::services::registration_check;
 use crate::services::shift::transition;
 use crate::services::stopped_register;
 use serde_json::{json, Value};
@@ -374,6 +375,8 @@ pub async fn run_with(
             //   StopMode                    → reject (legal hold)
             //   CryptoDegraded              → reject (crypto subsystem degraded)
             //   Deregistered                → reject for good (no such register any more)
+            // A register that would proceed is refused all the same while a suspicion about its
+            // registration stands (Step 3a′).
             let channel = match node_state.mode {
                 NodeMode::Online => Channel::Online,
                 NodeMode::Offline | NodeMode::GoingOffline => Channel::Offline,
@@ -476,6 +479,26 @@ pub async fn run_with(
                     .await;
                 }
             };
+
+            // [Step 3a′] The tax service said the register is not registered and has not taken it
+            // back: no document is minted, whatever let the register out of its stop or block —
+            // the answer of a register BLOCKED by that suspicion. The mode is not moved: the next
+            // reading blocks the register or ends the suspicion (`registration_check`).
+            if registration_check::suspicion_stands_on(&mut *tx, &fn_id).await? {
+                let mut context =
+                    mode_refusal_context(&fn_id, command.doc_type, node_state.mode, None);
+                context["why"] = crate::services::deregistered::REGISTRATION_NOT_CONFIRMED.into();
+                return reject(
+                    tx,
+                    try_again_key,
+                    &request_id,
+                    RejectionReason::NodeBlocked,
+                    "node_blocked",
+                    Severity::Warning,
+                    Some(context),
+                )
+                .await;
+            }
 
             // [Step 3b] Profile-binding guard — schema permits NULL,
             // submissions cannot proceed without resolved bindings.

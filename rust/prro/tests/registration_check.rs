@@ -31,8 +31,8 @@ use prro::runtime::ingress::handler::{handle_command, IngressBody};
 use prro::runtime::ingress::inline_binding::InlineWritePath;
 use prro::runtime::registration_loop::{pass, Memory};
 use prro::runtime::supervisor::{
-    convergence_tick_for_testing, drain_tick_for_testing, probe_tick_for_testing,
-    HeldProbeLoopForTesting,
+    auto_z_tick_for_testing, convergence_tick_for_testing, drain_tick_for_testing,
+    probe_tick_for_testing, HeldProbeLoopForTesting,
 };
 use prro::services::offline_sync::auto_entry::DpsReachability;
 use prro::services::write_path::stage_sign::SigningContext;
@@ -1204,55 +1204,383 @@ async fn stopped_and_suspected() -> (Gateway, Arc<Book>, Asker) {
     (g, book, asker)
 }
 
-/// PINS WHAT HAPPENS, not what is wanted (the link fuzzer's D3, seed 20261224): the stop a suspicion
-/// leaves in place is left by the entry over a held document, which does not ask about the suspicion.
-/// Through either door — the held loop's pass or the next request — the register sells offline
-/// between the two "not registered" answers, and the second one leaves the receipt undelivered.
+async fn count(pool: &SqlitePool, sql: &str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+}
+
+/// What a mint would leave: the documents, the next local number, the offline codes taken, the
+/// gateway's own requests (a session's BEGIN, an automatic Z).
+async fn minted(g: &Gateway) -> [i64; 4] {
+    let pool = g.app.db();
+    [
+        count(pool, "SELECT COUNT(*) FROM fiscal_documents").await,
+        count(pool, "SELECT SUM(next_lnd) FROM node_state").await,
+        count(
+            pool,
+            "SELECT COUNT(*) FROM offline_codes WHERE consumed_at IS NOT NULL",
+        )
+        .await,
+        count(
+            pool,
+            "SELECT COUNT(*) FROM ingress_inbox WHERE idempotency_key LIKE 'autoz-%' \
+             OR protocol = 'INTERNAL'",
+        )
+        .await,
+    ]
+}
+
+async fn put_in_mode(g: &Gateway, mode: &str) {
+    sqlx::query("UPDATE node_state SET mode = ? WHERE fiscal_number = ?")
+        .bind(mode)
+        .bind(FN)
+        .execute(g.app.db())
+        .await
+        .unwrap();
+}
+
+/// The first "not registered" met the register in `CRYPTO_DEGRADED`, which has ended since: in `mode`
+/// under a standing suspicion.
+async fn suspected_in(g: &Gateway, book: &Book, asker: &mut Asker, mode: &str) {
+    put_in_mode(g, "CRYPTO_DEGRADED").await;
+    book.says(FN, Info::Code(-13));
+    asker.after(g, 21_600).await;
+    assert_eq!(node_mode(g.app.db()).await, "CRYPTO_DEGRADED");
+    assert_eq!(attention(g).await[0], "REGISTRATION_NOT_CONFIRMED");
+    put_in_mode(g, mode).await;
+}
+
+/// Every document is refused as on a register blocked by the suspicion, nothing is minted, the mode is
+/// not moved, the reason is shown.
+async fn nothing_is_issued(g: &Gateway) {
+    let pool = g.app.db();
+    let (before, mode) = (minted(g).await, node_mode(pool).await);
+    let refusals = audit_rows(pool, "STAGE_ACQUIRE_BLOCKED_REFUSED")
+        .await
+        .len();
+    for command in ["SELL", "Z_REPORT"] {
+        let refused = answer(g, command, &format!("{mode}-{command}")).await;
+        assert_eq!(refused, told(503, "NODE_BLOCKED"), "{mode} {command}");
+    }
+    let rows = audit_rows(pool, "STAGE_ACQUIRE_BLOCKED_REFUSED").await;
+    assert_eq!(rows.len(), refusals + 2, "{rows:?}");
+    let row = rows[refusals].1.to_string();
+    assert!(row.contains("REGISTRATION_NOT_CONFIRMED"), "{row}");
+    assert_eq!(minted(g).await, before, "{mode}");
+    assert_eq!(node_mode(pool).await, mode, "the guard moves no mode");
+    assert_eq!(attention(g).await[0], "REGISTRATION_NOT_CONFIRMED");
+    clean(g).await;
+}
+
+/// The link drops on a register stopped over a lost answer and suspected: through neither door — the
+/// held loop's pass, the next request — does it start selling offline; it answers as it did. Once the
+/// tax service says "registered" either door lets it sell offline over the held document.
 #[tokio::test]
-async fn a_suspected_stopped_register_sells_offline_when_the_link_drops() {
+async fn a_suspected_stopped_register_does_not_sell_offline_when_the_link_drops() {
     for by_the_loop in [true, false] {
-        let (mut g, _book, mut asker) = stopped_and_suspected().await;
-        if by_the_loop {
-            let mut held = HeldProbeLoopForTesting::default();
-            held.tick(&g.app, &g.registry, &[FN.to_string()]).await;
-            assert_eq!(node_mode(g.app.db()).await, "OFFLINE");
-        } else {
+        let (mut g, book, mut asker) = stopped_and_suspected().await;
+        let stopped = answer(&g, "SELL", "before").await;
+        assert_eq!(stopped.0, 503, "{stopped:?}");
+        let before = minted(&g).await;
+        if !by_the_loop {
             let binding = InlineWritePath::new(g.app.clone(), g.registry.clone());
             g.wp = Arc::new(binding.with_reachability(Arc::new(NoLink(AtomicUsize::new(0)))));
         }
+        let held_pass = || async {
+            if by_the_loop {
+                let mut held = HeldProbeLoopForTesting::default();
+                held.tick(&g.app, &g.registry, &[FN.to_string()]).await;
+            }
+        };
+        held_pass().await;
+        assert_eq!(answer(&g, "SELL", "off").await, stopped, "{by_the_loop}");
+        assert_eq!(node_mode(g.app.db()).await, "STOP_MODE", "{by_the_loop}");
+        assert_eq!(minted(&g).await, before);
+        assert!(session_states(g.app.db()).await.is_empty());
+        assert_eq!(attention(&g).await[0], "REGISTRATION_NOT_CONFIRMED");
+        clean(&g).await;
+
+        book.says(FN, Info::Holds);
+        asker.after(&g, 600).await;
+        held_pass().await;
         assert_eq!(
             answer(&g, "SELL", "off").await,
             told(200, "OFFLINE_LOCAL_ACK"),
             "by the loop: {by_the_loop}"
         );
-        assert_eq!(attention(&g).await[0], "REGISTRATION_NOT_CONFIRMED");
-        clean(&g).await;
-
-        asker.after(&g, 3_660).await;
-        assert_eq!(node_mode(g.app.db()).await, "DEREGISTERED");
-        assert_eq!(doc_state(g.app.db(), "off").await, "OFFLINE_LOCAL_ACK");
+        assert_eq!(node_mode(g.app.db()).await, "OFFLINE");
         clean(&g).await;
     }
 }
 
-/// PINS WHAT HAPPENS: the held document is settled by `lastChk` while the suspicion stands, and the
-/// register sells online under it until the next question.
+/// The held document is settled by `lastChk` while the suspicion stands: the register is `ONLINE` and
+/// issues nothing until the tax service says "registered"; the refused request's key is free.
 #[tokio::test]
-async fn a_suspected_stopped_register_sells_online_once_its_held_document_is_settled() {
-    let (g, _book, mut asker) = stopped_and_suspected().await;
+async fn a_suspected_register_sells_nothing_once_its_held_document_is_settled() {
+    let (g, book, mut asker) = stopped_and_suspected().await;
     let pool = g.app.db();
     g.tax.last_chk_down(false);
     minutes(&g, 1).await;
     assert_eq!(doc_state(pool, "held").await, "ACK");
     assert_eq!(node_mode(pool).await, "ONLINE");
-    assert_eq!(attention(&g).await[0], "REGISTRATION_NOT_CONFIRMED");
-    let (status, code) = answer(&g, "SELL", "next").await;
-    assert_eq!(status, 200, "{code}");
+    nothing_is_issued(&g).await;
+
+    book.says(FN, Info::Holds);
+    asker.after(&g, 600).await;
+    issue_online(&g, CASHIER_A, "SELL", "ONLINE-SELL", CASH_SALE).await;
+    assert!(attention(&g).await.is_empty());
+    clean(&g).await;
+}
+
+/// The same for a register that leaves another stop under a suspicion: `CRYPTO_DEGRADED` has ended,
+/// into `ONLINE` or into an offline session with nothing issued in it yet — no BEGIN either.
+#[tokio::test]
+async fn a_suspected_register_sells_nothing_after_the_crypto_stop_ends() {
+    for offline in [false, true] {
+        let (g, book) = register().await;
+        let mut asker = Asker::new();
+        asker.after(&g, 0).await;
+        if offline {
+            go_offline(&g, 10).await;
+        }
+        let mode = if offline { "OFFLINE" } else { "ONLINE" };
+        suspected_in(&g, &book, &mut asker, mode).await;
+        nothing_is_issued(&g).await;
+
+        book.says(FN, Info::Holds);
+        asker.after(&g, 600).await;
+        let key = format!("{mode}-SELL");
+        if offline {
+            issue(&g, CASHIER_A, "SELL", &key, CASH_SALE).await;
+        } else {
+            issue_online(&g, CASHIER_A, "SELL", &key, CASH_SALE).await;
+        }
+        clean(&g).await;
+    }
+}
+
+/// The tip guard's block is lifted by a person (`recheck-tip`, not refused under a suspicion): the
+/// register is `ONLINE` and issues nothing until "registered".
+#[tokio::test]
+async fn a_suspected_register_sells_nothing_after_its_tip_block_is_lifted() {
+    let (g, book) = register().await;
+    let ours = g.tax.accepted().pop().unwrap();
+    g.tax.show_a_foreign_check();
+    let mut g = g.restart().await;
+    behind(&mut g, &book).await;
+    let pool = g.app.db();
+    assert_eq!(node_mode(pool).await, "BLOCKED", "fixture: the tip guard");
+    book.says(FN, Info::Code(-13));
+    let mut asker = Asker::new();
+    asker.after(&g, 0).await;
+    g.tax.show_as_latest(&ours);
+    let recheck = ActionRequest::RecheckTip {
+        fiscal_number: FN.into(),
+    };
+    assert_eq!(press(&g, recheck).await.exit_code, 0);
+    assert_eq!(node_mode(pool).await, "ONLINE", "fixture: lifted");
+    nothing_is_issued(&g).await;
+
+    book.says(FN, Info::Holds);
+    asker.after(&g, 600).await;
+    issue_online(&g, CASHIER_A, "SELL", "ONLINE-SELL", CASH_SALE).await;
+    clean(&g).await;
+}
+
+/// The automatic Z of a shift over 24 h waits for the end of the suspicion, whatever the number of
+/// its ticks, and spends no attempt of the shift's on it.
+#[tokio::test]
+async fn the_automatic_z_waits_for_the_end_of_a_suspicion() {
+    let (g, book) = register().await;
+    let pool = g.app.db();
+    let opened_at = (chrono::Utc::now() - chrono::Duration::hours(25)).to_rfc3339();
+    sqlx::query("UPDATE fiscal_documents SET business_ts = ? WHERE doc_type = 'SHIFT_OPEN'")
+        .bind(opened_at)
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut asker = Asker::new();
+    asker.after(&g, 0).await;
+    suspected_in(&g, &book, &mut asker, "ONLINE").await;
+    let before = minted(&g).await;
+    let fns = [FN.to_string()];
+    for _ in 0..7 {
+        auto_z_tick_for_testing(&g.app, &g.registry, &fns).await;
+    }
+    assert_eq!(minted(&g).await, before, "no document and no attempt");
+    assert!(audit_rows(pool, "AUTO_Z_ATTEMPTS_EXHAUSTED")
+        .await
+        .is_empty());
+
+    book.says(FN, Info::Holds);
+    asker.after(&g, 600).await;
+    auto_z_tick_for_testing(&g.app, &g.registry, &fns).await;
+    let issued =
+        "SELECT COUNT(*) FROM fiscal_documents WHERE doc_type = 'Z_REPORT' AND state = 'ACK'";
+    assert_eq!(count(pool, issued).await, 1);
+    clean(&g).await;
+}
+
+/// The link gone, codes enough: the automatic entry leaves a suspected register where it is, and lets
+/// it sell offline once the suspicion has ended.
+#[tokio::test]
+async fn the_automatic_entry_passes_a_suspected_register_by() {
+    let (mut g, book) = register().await;
+    let codes: Vec<String> = (0..10).map(|i| format!("SUSP-{i}")).collect();
+    prro::admin::seed_dps_offline_codes(g.app.db(), FN, &codes)
+        .await
+        .unwrap();
+    let probe = Arc::new(NoLink(AtomicUsize::new(0)));
+    let binding = InlineWritePath::new(g.app.clone(), g.registry.clone());
+    g.wp = Arc::new(binding.with_reachability(probe.clone()));
+    let mut asker = Asker::new();
+    asker.after(&g, 0).await;
+    suspected_in(&g, &book, &mut asker, "ONLINE").await;
+    nothing_is_issued(&g).await;
+    assert!(session_states(g.app.db()).await.is_empty());
+    assert_eq!(probe.0.load(Ordering::SeqCst), 0, "the link is not asked");
+
+    book.says(FN, Info::Holds);
+    asker.after(&g, 600).await;
+    let sold = answer(&g, "SELL", "ONLINE-SELL").await;
+    assert_eq!(sold, told(200, "OFFLINE_LOCAL_ACK"));
+    clean(&g).await;
+}
+
+/// The drain mints the session's END past the write path's guard, so it does not run under a
+/// suspicion: nothing is delivered and nothing minted until "registered"; then the session closes.
+#[tokio::test]
+async fn the_drain_waits_for_the_end_of_a_suspicion() {
+    let (g, book) = register().await;
+    let pool = g.app.db();
+    let mut asker = Asker::new();
+    asker.after(&g, 0).await;
+    go_offline(&g, 10).await;
+    issue(&g, CASHIER_A, "SELL", "off-1", CASH_SALE).await;
+    link_back(&g).await;
+    suspected_in(&g, &book, &mut asker, "GOING_ONLINE").await;
+    let (before, sent) = (minted(&g).await, g.tax.sends());
+    minutes(&g, 3).await;
+    let by_hand = drain_tick(&g).await.unwrap();
+    assert_eq!(by_hand.backlog_size_before(), 0, "the explicit entry too");
+    assert_eq!((minted(&g).await, g.tax.sends()), (before, sent));
+    assert_eq!(node_mode(pool).await, "GOING_ONLINE");
+    assert_eq!(doc_state(pool, "off-1").await, "OFFLINE_LOCAL_ACK");
     clean(&g).await;
 
+    book.says(FN, Info::Holds);
     asker.after(&g, 600).await;
-    assert_eq!(node_mode(pool).await, "BLOCKED", "the next answer blocks it");
+    minutes(&g, 2).await;
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(doc_state(pool, "off-1").await, "ACK");
+    assert_eq!(session_states(pool).await, ["CLOSED"]);
     clean(&g).await;
+}
+
+/// What the guard costs every document: one search of the audit log's own index, never a scan and
+/// never a sort; a register nobody has asked about sells, and the guard writes nothing.
+#[tokio::test]
+async fn the_guard_reads_by_the_index_and_leaves_a_healthy_register_alone() {
+    use prro::services::registration_check::{suspicion_stands, LAST_WORD_SQL};
+    let (g, book) = register().await;
+    let pool = g.app.db();
+    let explain = format!("EXPLAIN QUERY PLAN {LAST_WORD_SQL}");
+    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&explain)
+        .bind(FN)
+        .bind("REGISTRATION_CHECK_REGISTERED")
+        .bind("REGISTRATION_CHECK_NOT_REGISTERED")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    eprintln!("TRACE plan {plan:?}");
+    assert_eq!(plan.len(), 1, "{plan:?}");
+    assert_eq!(
+        plan[0].3,
+        "SEARCH audit_log USING INDEX ix_audit_entity (entity_type=? AND entity_id=?)"
+    );
+
+    assert_eq!(book.asked_about(FN), 0, "no reading at all");
+    let mark = audit_mark(pool).await;
+    issue_online(&g, CASHIER_A, "SELL", "healthy", CASH_SALE).await;
+    let rows = rows_since(&g, mark).await;
+    assert!(!rows.iter().any(|r| r.contains("REGISTRATION")), "{rows:?}");
+
+    // The worst case, for the record: the register's own rows with no reading among them.
+    for rows in [10_000, 90_000] {
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?) \
+             INSERT INTO audit_log (entity_type, entity_id, event_type, severity) \
+             SELECT 'node_state', ?, 'RETURN_ONLINE_PROBE_FAILED', 'INFO' FROM n",
+        )
+        .bind(rows)
+        .bind(FN)
+        .execute(pool)
+        .await
+        .unwrap();
+        let asked = Instant::now();
+        assert!(!suspicion_stands(pool, FN).await.unwrap());
+        eprintln!("TRACE {rows} more rows: {:?}", asked.elapsed());
+    }
+    Asker::new().after(&g, 0).await;
+    let asked = Instant::now();
+    assert!(!suspicion_stands(pool, FN).await.unwrap());
+    eprintln!("TRACE after a reading: {:?}", asked.elapsed());
+}
+
+/// Every mint of a document row stands behind the guard (`stage_acquire`) or is named here: the
+/// drain's END, which passes the guard by, and `App::drain_under_reconcile_mutex` asks for it. The
+/// other ways to insert a row are the fixtures' (unit tests begin at the file's first test module).
+#[test]
+fn every_mint_stands_behind_the_guard_or_is_named() {
+    let ways = [
+        "insert_prepared_with_header_tx(",
+        "insert_prepared_row_tx(",
+        "insert_prepared_tx(",
+        "insert_prepared(",
+        "INTO fiscal_documents",
+    ];
+    let mut found = BTreeMap::new();
+    for way in ways {
+        for file in count_in_sources(way).into_keys() {
+            let text = source(&file);
+            let tests_begin = text
+                .match_indices("\nmod ")
+                .find(|(at, _)| text[*at..].lines().nth(1).unwrap().contains("test"))
+                .map_or(text.len(), |(at, _)| at);
+            let count = text[..tests_begin].matches(way).count();
+            if count > 0 {
+                found.insert((file, way), count);
+            }
+        }
+    }
+    let ledger = "db/repositories/fiscal_documents.rs";
+    let expected = [
+        // The two mints of production.
+        ("services/write_path/stage_acquire.rs", ways[0], 1),
+        ("services/offline_sync/backlog_drain.rs", ways[0], 1),
+        // Their definition, its body (called by the mint and by a fixture's), the fixtures' two.
+        (ledger, ways[0], 1),
+        (ledger, ways[1], 3),
+        (ledger, ways[2], 1),
+        (ledger, ways[3], 1),
+        (ledger, ways[4], 2),
+    ];
+    let expected = expected.map(|(file, way, count)| ((file.to_string(), way), count));
+    assert_eq!(found, BTreeMap::from(expected));
+
+    // Who asks: the write path's guard and what stands before it, the entry over a held document,
+    // the automatic Z, the drain.
+    for (file, count) in [
+        ("services/write_path/stage_acquire.rs", 1),
+        ("services/write_path/inline.rs", 1),
+        ("services/write_path/auto_z.rs", 1),
+        ("services/offline_sync/drain_interrupt.rs", 1),
+        ("app.rs", 1),
+    ] {
+        let text = source(file);
+        let code = text.lines().filter(|l| !l.trim_start().starts_with("//"));
+        let asked = code.filter(|l| l.contains("registration_check::suspicion_stands"));
+        assert_eq!(asked.count(), count, "{file}");
+    }
 }
 
 // ─── D4: the automatic offline entry counts what the document needs ───────────
