@@ -8347,9 +8347,7 @@ async fn harness_step(
     // that document, once, and nothing of the backlog.
     if shift_before == ShiftState::RequiresManualReconciliation {
         let sent = sent_documents(ctx).await.split_off(sent_before);
-        let the_end = end_beside_the_shift
-            && matches!(sent.as_slice(), [(lnd, kind)]
-                if *lnd >= next_lnd_before && kind == "OFFLINE_SESSION_END");
+        let the_end = is_the_end_beside_the_shift(end_beside_the_shift, &sent, next_lnd_before);
         if the_end {
             interp::cover("aud-k8-1: the END beside a shift in manual reconciliation".into());
         }
@@ -9098,6 +9096,31 @@ async fn sent_documents(ctx: &interp::FuzzCtx) -> Vec<(i64, String)> {
     .fetch_all(&ctx.pool)
     .await
     .expect("the documents sent")
+}
+
+/// What AUD-K8-1 admits over a shift in manual reconciliation: where the session is finished beside
+/// the shift (`beside`, the model's), the step sent one document, and it is an END made by it.
+fn is_the_end_beside_the_shift(beside: bool, sent: &[(i64, String)], next_lnd: i64) -> bool {
+    beside
+        && matches!(sent, [(lnd, kind)] if *lnd >= next_lnd && kind == "OFFLINE_SESSION_END")
+}
+
+#[test]
+fn aud_k8_1_admits_one_new_end_beside_the_shift_and_nothing_else() {
+    let end = |lnd| (lnd, "OFFLINE_SESSION_END".to_string());
+    let sale = |lnd| (lnd, "SELL".to_string());
+    for (beside, sent, admitted, why) in [
+        (true, vec![end(5)], true, "the END it made"),
+        (false, vec![end(5)], false, "the session is not finished so"),
+        (true, vec![end(4)], false, "an END made earlier"),
+        (true, vec![sale(5)], false, "another document"),
+        (true, vec![sale(3), end(5)], false, "one of the backlog too"),
+        (true, vec![end(5), end(6)], false, "two of them"),
+        (true, vec![], false, "nothing sent"),
+    ] {
+        let judged = is_the_end_beside_the_shift(beside, &sent, 5);
+        assert_eq!(judged, admitted, "{why}: {sent:?}");
+    }
 }
 
 /// The 1024-case run's AUD-K8-1 (`harness_refused_end_outage`, seed 20261224), shortest form: the
