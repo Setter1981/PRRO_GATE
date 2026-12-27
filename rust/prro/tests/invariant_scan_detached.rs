@@ -195,12 +195,7 @@ async fn o3_a_detached_shift_newer_than_the_current_one() {
     let pool = g.app.db();
     issue(&g, CASHIER_A, "Z_REPORT", "z-3", NO_GOODS).await;
     assert_clean(pool).await;
-    craft_on(
-        pool,
-        &shifts,
-        "UPDATE node_state SET current_shift_id = $2",
-    )
-    .await;
+    craft_on(pool, &shifts, "UPDATE node_state SET current_shift_id = $2").await;
     assert_eq!(scan(pool).await.unwrap(), vec![newer(shifts[2], CLPD)]);
 }
 
@@ -233,10 +228,7 @@ async fn o4_the_middle_shift_did_not_take_the_drawer() {
 /// that state, O4 still does. Under `RESET` the opening is nothing.
 #[tokio::test]
 async fn o4_the_drawer_of_a_stopped_current_shift() {
-    for (mode, handed_on) in [
-        (CashCarryMode::Carry, 2 * KOP),
-        (CashCarryMode::Reset, 0),
-    ] {
+    for (mode, handed_on) in [(CashCarryMode::Carry, 2 * KOP), (CashCarryMode::Reset, 0)] {
         let (g, shifts) = three_shifts(mode).await;
         let pool = g.app.db();
         craft_on(

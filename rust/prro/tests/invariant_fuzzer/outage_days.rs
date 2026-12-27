@@ -260,9 +260,15 @@ pub fn two_register_case() -> impl Strategy<Value = TwoRegisterCase> {
             let mut steps = Vec::new();
             for second_next in second_goes.into_iter().chain(std::iter::repeat(false)) {
                 let next = if second_next {
-                    second.next().map(|op| (1, op)).or_else(|| first.next().map(|op| (0, op)))
+                    second
+                        .next()
+                        .map(|op| (1, op))
+                        .or_else(|| first.next().map(|op| (0, op)))
                 } else {
-                    first.next().map(|op| (0, op)).or_else(|| second.next().map(|op| (1, op)))
+                    first
+                        .next()
+                        .map(|op| (0, op))
+                        .or_else(|| second.next().map(|op| (1, op)))
                 };
                 match next {
                     Some(step) => steps.push(step),

@@ -588,10 +588,7 @@ async fn two_stopped_shifts(reject_at: usize) {
     for resolution in ["not-accepted-offline", "not-accepted-offline-deliver-rest"] {
         let ruled = ruling(&g, resolution, None).await;
         assert!(
-            matches!(
-                ruled,
-                Err(AdminError::ResolutionRefusedAcrossShifts { .. })
-            ),
+            matches!(ruled, Err(AdminError::ResolutionRefusedAcrossShifts { .. })),
             "{resolution}: {ruled:?}"
         );
     }

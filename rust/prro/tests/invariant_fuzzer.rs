@@ -9081,7 +9081,11 @@ fn outage_lanes_reach_detached_shifts() {
         drive_outage_multi(&two.new_tree(&mut runner).unwrap().current());
     }
     let met = interp::coverage();
-    for label in ["outage: 1 detached", "outage: 2 detached", "outage: 3 detached"] {
+    for label in [
+        "outage: 1 detached",
+        "outage: 2 detached",
+        "outage: 3 detached",
+    ] {
         assert!(met.contains_key(label), "never met: {label} — met {met:?}");
     }
 }

@@ -1659,8 +1659,8 @@ impl RefModel {
         };
         // Across a shift boundary there is no offline "not accepted" (operator's decision 3):
         // refused before any mutation while the register has a detached shift.
-        let across_shifts = matches!(kind, OperatorResolutionKind::NotAcceptedOffline)
-            && !self.detached.is_empty();
+        let across_shifts =
+            matches!(kind, OperatorResolutionKind::NotAcceptedOffline) && !self.detached.is_empty();
         // The held END of the session being delivered is settled only by its delivery: prod refuses
         // "not accepted" before any mutation (`NotAcceptedOverSessionEnd`) — hold intact.
         if across_shifts
@@ -2715,9 +2715,7 @@ impl RefModel {
         }
         // Beside a closing shift no BEGIN is minted (`begin_may_be_minted_for` asks the guard with
         // the seam closed): the session's own precedes the closing document it needs.
-        let closing_lnd = self
-            .undelivered_close_in_open_session()
-            .filter(|_| beside);
+        let closing_lnd = self.undelivered_close_in_open_session().filter(|_| beside);
         if !beside && !self.session_has_begin {
             if self.codes_too_few_for_a_begin() {
                 return ExpectedOutcome::NoMutation;
