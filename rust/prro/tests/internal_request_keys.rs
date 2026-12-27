@@ -283,7 +283,10 @@ async fn dies_over_the_begin(g: &mut Gateway, idem: &str, at: &[(&str, &str, Opt
 #[tokio::test]
 async fn an_automatic_z_first_due_while_the_register_is_not_serving() {
     for trigger in [Trigger::Limit, Trigger::Schedule] {
-        for (stopped, code) in [(false, "NODE_GOING_ONLINE"), (true, "NODE_WAITS_TAX_SERVICE")] {
+        for (stopped, code) in [
+            (false, "NODE_GOING_ONLINE"),
+            (true, "NODE_WAITS_TAX_SERVICE"),
+        ] {
             eprintln!("TRACE ─── {trigger:?}, {code}");
             let g = if stopped {
                 stopped_over_the_end().await

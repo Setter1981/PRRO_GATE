@@ -300,8 +300,11 @@ async fn a_lost_answer_of_an_opening_or_a_z_says_in_progress_to_its_own_request_
             issue_online(&g, CASHIER_A, Z, "z", NO_GOODS).await;
         }
         lose(&g, command).await;
-        let between = projection(pool).await.0;
-        assert_eq!(between, if command == OPEN { "OPENING" } else { "CLOSING" });
+        let between = match command {
+            OPEN => "OPENING",
+            _ => "CLOSING",
+        };
+        assert_eq!(projection(pool).await.0, between);
         assert_eq!(told(&ask(&g, command, "lost").await), IN_PROGRESS);
 
         refused_over_the_stop(&g, "sale", WAITS, WAITS_ROW).await;
