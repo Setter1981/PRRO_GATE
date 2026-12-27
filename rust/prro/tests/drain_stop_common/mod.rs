@@ -765,6 +765,11 @@ pub struct Gateway {
 }
 
 pub async fn gateway(seam: Seam) -> Gateway {
+    gateway_with(seam, "").await
+}
+
+/// [`gateway`] with more lines at the end of its config file (`extra`: whole TOML tables).
+pub async fn gateway_with(seam: Seam, extra: &str) -> Gateway {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir
         .path()
@@ -775,7 +780,7 @@ pub async fn gateway(seam: Seam) -> Gateway {
     let toml_text = format!(
         "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{db_path}\"\n\
          secure_db_path = \"{db_path}_secure\"\n\n[admin_ui]\nenabled = false\n\
-         listen = \"127.0.0.1:8447\"\n"
+         listen = \"127.0.0.1:8447\"\n{extra}"
     );
     let config_path = dir.path().join("prro.toml");
     std::fs::write(&config_path, &toml_text).unwrap();
