@@ -103,9 +103,12 @@ version. Once "enough", the answer stands for that manifest for the run of the s
   Шлюз встановлює випуск лише тоді, коли його маніфест підписали 2 різні ключі випуску. Нічого
   не змінено.» (and is audited as the command's).
 * The audit: one `UPDATE_SECOND_SIGNATURE` row per release and answer per run of the service
-  (WARNING unless enough; `"required": true`). The problem journal takes it from there — as it
-  takes `UPDATE_NOT_RETRIED` — so a release that keeps waiting is ONE problem the collector
-  shows, not one per check.
+  (WARNING unless enough; `"required": true`; the answer is its `result` and its `code`). The
+  problem journal takes it from there — as it takes `UPDATE_NOT_RETRIED` — so a release that keeps
+  waiting is ONE problem the collector shows, not one per check. Its class goes by the code: a
+  second signature not published yet or not fetched (`SECOND_SIGNATURE_MISSING`,
+  `SECOND_SIGNATURE_UNFETCHABLE`) is the surroundings; one that is there and is not good
+  (`SECOND_SIGNATURE_REFUSED`, `SECOND_SIGNATURE_NOT_ENOUGH`) is ours — the release has to be fixed.
 
 **The transition.** A gateway of an EARLIER build — one that only reports the second signature,
 or one that does not know `.sig2` at all — still installs on key A alone. A release published

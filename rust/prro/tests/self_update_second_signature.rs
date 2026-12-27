@@ -487,9 +487,9 @@ async fn a_release_that_keeps_waiting_is_one_problem_in_the_journal() {
         "one problem, not one per check: {rows:#?}"
     );
     assert_eq!(waiting[0].source, "AUDIT");
-    // Undecided in `problems::decisions`: the row has no code to tell a wait from a bad signature.
-    assert_eq!(waiting[0].code, "");
-    assert_eq!(waiting[0].class, "OUR_DEFECT");
+    // The row's code tells a wait from a bad signature (the next test).
+    assert_eq!(waiting[0].code, "SECOND_SIGNATURE_MISSING");
+    assert_eq!(waiting[0].class, "ENVIRONMENT");
     // Nothing was downloaded meanwhile.
     let asked: usize = server
         .received_requests()
@@ -499,4 +499,133 @@ async fn a_release_that_keeps_waiting_is_one_problem_in_the_journal() {
         .filter(|r| r.url.path() == "/rel/pkg")
         .count();
     assert_eq!(asked, 0);
+}
+
+/// What the journal says of a release whose second signature file the source answers with `second`
+/// (`None` — it has none): the audit row's `result`, and the journal's `code` and `class`.
+async fn journaled(
+    signer: &[u8],
+    root: Vec<[u8; 32]>,
+    second: Option<wiremock::ResponseTemplate>,
+) -> (String, String, String) {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let dir = tempfile::tempdir().unwrap();
+    let package = dir.path().join("pkg");
+    std::fs::write(&package, b"package two").unwrap();
+    let bytes = manifest_bytes(&package);
+    let sig = sign_manifest(signer, &bytes).unwrap().into_bytes();
+    let server = MockServer::start().await;
+    let ok = |body: Vec<u8>| Some(ResponseTemplate::new(200).set_body_bytes(body));
+    for (p, answer) in [
+        ("/rel/manifest.json", ok(bytes)),
+        ("/rel/manifest.json.sig", ok(sig)),
+        ("/rel/manifest.json.sig2", second),
+    ] {
+        if let Some(answer) = answer {
+            Mock::given(method("GET"))
+                .and(path(p))
+                .respond_with(answer)
+                .mount(&server)
+                .await;
+        }
+    }
+    let controller = UpdateController::new(
+        UpdatesCfg {
+            enabled: true,
+            manifest_url: Some(format!("{}/rel/manifest.json", server.uri())),
+            ..UpdatesCfg::default()
+        },
+        Layout {
+            exe: dir.path().join("prro"),
+            staging_dir: dir.path().join("staging"),
+            db_path: dir.path().join("m.db"),
+            secure_db_path: dir.path().join("s.db"),
+        },
+        Trust::for_test(vec![root[0]], "0.0.1".parse().unwrap(), "t")
+            .with_root(TrustRoot::rehearsal(root)),
+        dir.path().join("prro.toml"),
+    );
+    let pool = prro::db::open_pool(&dir.path().join("m.db")).await.unwrap();
+    controller.attach(Arc::new(Quiet), pool.clone());
+    controller.check().await.expect_err("the release waits");
+    let payload: String = sqlx::query_scalar(
+        "SELECT event_payload_json FROM audit_log WHERE event_type = 'UPDATE_SECOND_SIGNATURE'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    let mut journal = prro::problems::journal::Journal::new(
+        pool.clone(),
+        prro::problems::journal::Thresholds::from_cfg(&prro::config::ProblemsCfg::default()),
+        Arc::new(prro::services::time_budget::SystemClock),
+    );
+    journal.tick().await.unwrap();
+    let mut rows = prro::problems::store::list(&pool, None).await.unwrap();
+    rows.retain(|r| r.kind == "UPDATE_SECOND_SIGNATURE");
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    let row = rows.remove(0);
+    assert_eq!(payload["code"], row.code.as_str(), "the row's own code");
+    let result = payload["result"].as_str().unwrap().to_string();
+    (result, row.code, row.class)
+}
+
+fn manifest_bytes(package: &std::path::Path) -> Vec<u8> {
+    let manifest = manifest_for_package(
+        package,
+        &ReleaseFacts {
+            version: "0.2.0".parse().unwrap(),
+            urgency: Urgency::Urgent,
+            package_url: "pkg".into(),
+            target: "t".into(),
+            min_from_version: None,
+            notes: String::new(),
+            issued_at: "2026-12-11T00:00:00Z".into(),
+        },
+    )
+    .unwrap();
+    serde_json::to_vec_pretty(&manifest).unwrap()
+}
+
+/// Every answer of the second signature has a code of its own, and the journal's class goes by it:
+/// a signature not published yet or not fetched is a wait — not our defect; one that is there and is
+/// not good was made so by whoever publishes the releases — ours.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_for_the_second_signature_is_not_a_bad_one_in_the_journal() {
+    use wiremock::ResponseTemplate;
+
+    let (a, b) = (generate_key_pair().unwrap(), generate_key_pair().unwrap());
+    let root = vec![a.1, b.1];
+    let dir = tempfile::tempdir().unwrap();
+    let package = dir.path().join("pkg");
+    std::fs::write(&package, b"package two").unwrap();
+    let the_same_key_again = sign_manifest(&a.0, &manifest_bytes(&package)).unwrap();
+    for (second, result, code, class) in [
+        (None, "missing", "SECOND_SIGNATURE_MISSING", "ENVIRONMENT"),
+        (
+            Some(ResponseTemplate::new(500)),
+            "unfetchable",
+            "SECOND_SIGNATURE_UNFETCHABLE",
+            "ENVIRONMENT",
+        ),
+        (
+            Some(ResponseTemplate::new(200).set_body_string("ed25519 00\n")),
+            "refused",
+            "SECOND_SIGNATURE_REFUSED",
+            "OUR_DEFECT",
+        ),
+        (
+            Some(ResponseTemplate::new(200).set_body_string(the_same_key_again)),
+            "not_enough",
+            "SECOND_SIGNATURE_NOT_ENOUGH",
+            "OUR_DEFECT",
+        ),
+    ] {
+        assert_eq!(
+            journaled(&a.0, root.clone(), second).await,
+            (result.into(), code.into(), class.into())
+        );
+    }
 }

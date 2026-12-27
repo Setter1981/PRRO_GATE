@@ -562,10 +562,14 @@ fn every_decided_kind_gets_its_decisions_class_and_its_own_sentence() {
         let cases = match entry.rule {
             Rule::Always(decision) => vec![("", decision), ("ANY_CODE", decision)],
             Rule::ForCode {
-                code,
+                codes,
                 then,
                 otherwise,
-            } => vec![(code, then), ("", otherwise), ("ANY_CODE", otherwise)],
+            } => {
+                let mut cases: Vec<_> = codes.iter().map(|code| (*code, then)).collect();
+                cases.extend([("", otherwise), ("ANY_CODE", otherwise)]);
+                cases
+            }
             Rule::AsTheRefusal => vec![
                 ("NODE_STOP_MODE", Decision::OperatorAction),
                 ("FISCAL_REJECTED", Decision::TaxService),
@@ -752,7 +756,8 @@ fn what_is_not_ours_is_exactly_what_was_decided() {
         let differ: Vec<_> = table.symmetric_difference(&set(words)).copied().collect();
         assert_eq!(differ, Vec::<&str>::new(), "refusals, {decision:?}");
     }
-    // The three kinds decided by the row's code.
+    // The four kinds decided by the row's code (`UPDATE_SECOND_SIGNATURE`'s codes: the last test of
+    // `self_update_second_signature.rs`).
     let by_code: BTreeSet<&str> = AUDIT
         .iter()
         .filter(|k| !matches!(k.rule, Rule::Always(_)))
@@ -761,7 +766,7 @@ fn what_is_not_ours_is_exactly_what_was_decided() {
     assert_eq!(
         by_code,
         set("AUTO_Z_SCHEDULED_ESCALATED AUTO_Z_SHIFT_LIMIT_ESCALATED \
-             INLINE_SEND_NEVER_LEFT_REFUSED")
+             INLINE_SEND_NEVER_LEFT_REFUSED UPDATE_SECOND_SIGNATURE")
     );
     let never_left = "INLINE_SEND_NEVER_LEFT_REFUSED";
     assert_eq!(
@@ -807,7 +812,7 @@ fn the_number_of_undecided_entries_only_goes_down() {
             )
         })
         .count();
-    assert_eq!(kinds, 45, "undecided audit kinds");
+    assert_eq!(kinds, 44, "undecided audit kinds");
     let codes = REFUSALS
         .iter()
         .filter(|(_, d)| *d == Decision::Undecided)
