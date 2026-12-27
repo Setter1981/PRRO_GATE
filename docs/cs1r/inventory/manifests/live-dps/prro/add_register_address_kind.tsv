@@ -1,3 +1,4 @@
+live-dps	prro	prro::add_register_address_kind	a_new_registers_header_is_kept_as_a_document_carries_it	false
 live-dps	prro	prro::add_register_address_kind	admin_ui_write_common::sha1_known_answers	false
 live-dps	prro	prro::add_register_address_kind	the_command_line_adds_a_fiscal_register_on_a_production_address	false
 live-dps	prro	prro::add_register_address_kind	the_command_line_adds_a_test_register_on_a_test_address	false
