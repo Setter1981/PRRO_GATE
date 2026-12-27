@@ -162,12 +162,15 @@ impl Stand {
         write_exe(&exe, OLD_PROGRAM);
         let port = free_loopback_port();
         let config = dir.path().join("prro.toml");
+        // Nothing listens at the address, the documents go to the test's own tax service: the
+        // automatic offline entry and the automatic code request stay off.
         std::fs::write(
             &config,
             format!(
                 "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{}\"\n\
                  secure_db_path = \"{}\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:0\"\n\n\
                  [supervisor]\nenabled = true\n\n[supervisor.dps]\nendpoint = \"http://127.0.0.1:9\"\n\n\
+                 [offline]\nauto_enter_on_unreachable = false\nauto_replenish_codes = false\n\n\
                  [[listeners]]\ntype = \"rest_http\"\nport = {port}\ndriver_id = \"drv-moment\"\n\
                  fn = \"{FN}\"\nlisten_addr = \"127.0.0.1\"\n\n{updates}",
                 data.join("main.db").display(),
