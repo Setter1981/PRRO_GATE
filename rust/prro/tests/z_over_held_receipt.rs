@@ -717,9 +717,14 @@ async fn an_offline_sale_refused_with_the_next_shift_open_can_only_be_delivered(
         "{attention:?}"
     );
     let page = maintenance_page(&g).await;
-    eprintln!("TRACE page: {page}");
+    let page: String = page.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text: Vec<char> = page.chars().collect();
+    for part in text.chunks(160) {
+        eprintln!("TRACE page: {}", part.iter().collect::<String>());
+    }
     let (_, lnd) = document(pool, "disputed").await;
     assert!(page.contains(&format!("№ {lnd}")), "{page}");
+    assert!(page.contains("Передати ще раз"), "{page}");
 
     let was = ledger(pool).await;
     for resolution in ["not-accepted-offline", "not-accepted-offline-deliver-rest"] {
