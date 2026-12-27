@@ -2257,7 +2257,7 @@ impl Case {
     /// P2 (the end) — every `Done` answer's document is at the server exactly once; every
     /// document at the server is a `Done` answer's, or a session BEGIN / END.
     async fn p2_final(&mut self) {
-        let mut undecided_for_good = 0;
+        let mut undecided_for_good = Vec::new();
         for (reg, r) in self.lane.registers.iter().enumerate() {
             if self.masked_regs.contains(&reg) {
                 continue;
@@ -2310,29 +2310,32 @@ impl Case {
                 if self.reads_admits_at_server(&id) {
                     continue;
                 }
-                // Taken, its answer lost, and the register over before the question was asked: the
-                // verdict freezes it undecided, and its request is told "in progress".
-                let undecided =
-                    row.is_some_and(|d| matches!(d.state.as_str(), "SENDING" | "ERROR_RETRYABLE"));
+                // Taken, but its answer or its confirmation lost, and the register over before the
+                // question was asked: the verdict freezes it not final, and its request is told
+                // "in progress". A document with a final state is judged like any other.
+                let state = row.map_or("no row", |d| d.state.as_str());
+                let undecided = matches!(
+                    state,
+                    "SENDING" | "ERROR_RETRYABLE" | "SENT" | "KVT1" | "KVT2"
+                );
                 if undecided && self.off_the_books(reg) {
-                    undecided_for_good += 1;
+                    undecided_for_good.push(state.to_string());
                     continue;
                 }
-                {
-                    self.fail(
-                        "P2 (the server holds what was issued, once)",
-                        format!(
-                            "{}: the server holds {} ({id}, {doc_type}), no request was answered \
-                             done with it",
-                            r.fn_id, w.id
-                        ),
-                    );
-                }
+                self.fail(
+                    "P2 (the server holds what was issued, once)",
+                    format!(
+                        "{}: the server holds {} ({id}, {doc_type}, {state}), no request was \
+                         answered done with it",
+                        r.fn_id, w.id
+                    ),
+                );
             }
         }
-        for _ in 0..undecided_for_good {
-            self.person
-                .count("registration: a document taken and undecided when the register was over");
+        for state in undecided_for_good {
+            self.person.count(format!(
+                "registration: a document taken and still {state} when the register was over"
+            ));
         }
     }
 
