@@ -560,9 +560,8 @@ impl Stand {
     }
 }
 
-/// An `ONLINE` register short of codes, under a suspicion: the service, the request after an adoption
-/// and a person ask for none, and the service's looks leave no row. After "registered" the service
-/// asks.
+/// An `ONLINE` register short of codes, under a suspicion: the service, periodically and after an
+/// adoption, asks for none, and its periodic looks leave no row. After "registered" it asks.
 #[tokio::test]
 async fn no_code_request_is_sent_under_a_suspicion() {
     let mut s = register().await;
@@ -578,21 +577,32 @@ async fn no_code_request_is_sent_under_a_suspicion() {
     let dps = s.asked.as_ref();
     let after = ask_once_after_adoption(&s.g.app, dps, &key, None, &settings(), FN).await;
     assert_eq!(after, Outcome::NotAsked(Why::RegistrationNotConfirmed));
-
-    s.refuses(ActionRequest::RequestOfflineCodes {
-        fiscal_number: FN.into(),
-        size: Some(10),
-        di: 1,
-    })
-    .await;
     assert_eq!(s.code_requests(), 0);
-    assert!(audit_rows(s.pool(), "OFFLINE_CODES_REQUEST_INTENT")
-        .await
-        .is_empty());
     s.clean().await;
 
     s.lifted().await;
     s.looks_at_the_codes().await;
+    assert_eq!(s.code_requests(), 1);
+}
+
+/// A person's «Запросити офлайн-коди» on the same register is refused `REGISTRATION_NOT_CONFIRMED`,
+/// exit 75, before the request is built: no intent on record. After "registered" it is sent.
+#[tokio::test]
+async fn a_persons_code_request_is_refused_by_name_under_a_suspicion() {
+    let request = || ActionRequest::RequestOfflineCodes {
+        fiscal_number: FN.into(),
+        size: Some(10),
+        di: 1,
+    };
+    let mut s = register().await;
+    s.suspected_in("ONLINE").await;
+    s.refuses(request()).await;
+    let intents = audit_rows(s.pool(), "OFFLINE_CODES_REQUEST_INTENT").await;
+    assert!(intents.is_empty(), "{intents:?}");
+    s.clean().await;
+
+    s.lifted().await;
+    s.press(request()).await;
     assert_eq!(s.code_requests(), 1);
 }
 
