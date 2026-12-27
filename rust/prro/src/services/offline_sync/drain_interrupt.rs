@@ -477,6 +477,13 @@ pub async fn sell_over_online_hold(
     fiscal_number: &str,
     cause: Cause,
 ) -> anyhow::Result<Result<Interrupted, NotInterrupted>> {
+    // The tax service said the register is not registered: it sells nowhere, the stop stays. No row
+    // of its own — the suspicion has its own; none is recorded without the caller's lease.
+    if crate::services::registration_check::suspicion_stands(pool, fiscal_number).await? {
+        return Ok(Err(NotInterrupted::MayNotWorkOffline(
+            NotEntered::RegistrationNotConfirmed,
+        )));
+    }
     let codes_needed = codes_the_next_offline_sale_needs(pool, fiscal_number).await?;
     if let Some(why) = may_work_offline(pool, clock, toggles, fiscal_number, codes_needed).await? {
         say_the_stop_stays(pool, fiscal_number, why, cause).await?;

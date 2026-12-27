@@ -138,6 +138,10 @@ pub enum NotEntered {
     /// A document of the register is still on its way to the tax service (an in-flight
     /// delivery reservation, the S7-2 fence): the register does not go offline over it.
     DeliveryInFlight,
+    /// The tax service said the register is not registered and has not taken it back
+    /// (`registration_check::suspicion_stands`): a register stopped over a held document stays
+    /// stopped. An `ONLINE` one is not asked — the write path passes the entry by.
+    RegistrationNotConfirmed,
 }
 
 impl NotEntered {
@@ -148,6 +152,9 @@ impl NotEntered {
             NotEntered::NoOfflineCodes => "NO_OFFLINE_CODES",
             NotEntered::MonthLimitReached => "MONTH_LIMIT_REACHED",
             NotEntered::DeliveryInFlight => "DELIVERY_IN_FLIGHT",
+            NotEntered::RegistrationNotConfirmed => {
+                crate::services::deregistered::REGISTRATION_NOT_CONFIRMED
+            }
         }
     }
 }

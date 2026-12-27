@@ -45,6 +45,7 @@ use crate::db::repositories::node_state;
 use crate::db::types::DbShiftId;
 use crate::runtime::ingress::seam::FiscalError;
 use crate::runtime::ingress::z_builder::{z_gate, ZGate};
+use crate::services::registration_check;
 use crate::services::stopped_register;
 use crate::services::time_budget::{self, Clock, EnforcementToggles, TimeBudgetGate};
 use crate::services::write_path::inline;
@@ -321,7 +322,10 @@ pub async fn run_auto_z_if_over_limit(
     };
     let refused = match refused_by_the_mode(ns.mode) {
         Some(code) => Some(stopped_register::refusal_code(pool, fiscal_number, code).await),
-        None => None,
+        // The tax service said the register is not registered: the guard refuses the Z in every mode.
+        None => registration_check::suspicion_stands(pool, fiscal_number)
+            .await?
+            .then_some(codes::NODE_BLOCKED),
     };
     let (row, new) = match internal_attempts::claim(pool, purpose, entry, refused).await? {
         Claim::New(row) => {

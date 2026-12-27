@@ -134,9 +134,20 @@ pub enum Verdict {
     NoNodeState,
 }
 
+/// The register's newest reading that says something: the event type; binds — the fiscal number,
+/// [`READ_REGISTERED_EVENT`], [`READ_NOT_REGISTERED_EVENT`]. Asked for every document: a search of
+/// `ix_audit_entity`, the register's own rows newest first, up to that reading.
+// ordering-justified: `audit_id` is AUTOINCREMENT — unique and only growing, so the first row is the
+// last reading written.
+pub const LAST_WORD_SQL: &str = "SELECT event_type FROM audit_log \
+     WHERE entity_type = 'node_state' AND entity_id = ? AND event_type IN (?, ?) \
+     ORDER BY audit_id DESC LIMIT 1";
+
 /// Does a suspicion stand: the tax service's last word on the register's registration is "not
 /// registered", and the register is not finished yet. THE definition — the verdict's, the loop's
-/// pace, the operator actions' refusal, the status and the page.
+/// pace, the operator actions' refusal, the status and the page; and while it stands no document of
+/// the register is minted, whatever its mode (`stage_acquire`, Step 3a′; the drain, whose END passes
+/// that guard by, does not run: `App::drain_under_reconcile_mutex`).
 pub async fn suspicion_stands(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<bool> {
     let mut conn = pool.acquire().await?;
     suspicion_stands_on(&mut conn, fiscal_number).await
@@ -147,18 +158,12 @@ pub async fn suspicion_stands_on(
     conn: &mut SqliteConnection,
     fiscal_number: &str,
 ) -> sqlx::Result<bool> {
-    // ordering-justified: `audit_id` is AUTOINCREMENT — unique and only growing, so the first row
-    // is the last reading written. Served backwards by `ix_audit_entity`.
-    let last_word: Option<String> = sqlx::query_scalar(
-        "SELECT event_type FROM audit_log \
-         WHERE entity_type = 'node_state' AND entity_id = ? AND event_type IN (?, ?) \
-         ORDER BY audit_id DESC LIMIT 1",
-    )
-    .bind(fiscal_number)
-    .bind(READ_REGISTERED_EVENT)
-    .bind(READ_NOT_REGISTERED_EVENT)
-    .fetch_optional(&mut *conn)
-    .await?;
+    let last_word: Option<String> = sqlx::query_scalar(LAST_WORD_SQL)
+        .bind(fiscal_number)
+        .bind(READ_REGISTERED_EVENT)
+        .bind(READ_NOT_REGISTERED_EVENT)
+        .fetch_optional(&mut *conn)
+        .await?;
     Ok(last_word.as_deref() == Some(READ_NOT_REGISTERED_EVENT)
         && !deregistered::is_deregistered_on(conn, fiscal_number).await?)
 }

@@ -46,6 +46,7 @@ use crate::services::offline_sync::kvt2_confirm::{
 use crate::services::reconciliation::boot_phase::AnswerBehindRows;
 use crate::services::reconciliation::tax_answer::{self, Reading, RequestState};
 use crate::services::reconciliation::tax_answer_rows::{self, read_about_document};
+use crate::services::registration_check;
 use crate::services::shift::transition as shift_transition;
 use crate::services::stopped_register;
 use crate::services::time_budget::{self, TimeBudgetGate};
@@ -1474,6 +1475,21 @@ async fn run_staged(
         .as_deref()
         .expect("build_canonical/build_z_canonical guarantees driver_id present");
 
+    // While the tax service's "not registered" stands, the acquire's guard refuses every document
+    // (`stage_acquire`, Step 3a′). The request goes to it as a BLOCKED register's does: no move
+    // offline, no count of offline codes with an answer of its own, no session BEGIN (each would be
+    // a spent attempt). Nothing changes on the way: a reading is recorded only under the caller's
+    // per-FN lease.
+    let suspected = registration_check::suspicion_stands(pool, &row.fiscal_number)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "the register's registration readings could not be read");
+            FiscalError::Internal {
+                request_id,
+                code: codes::ACQUIRE_INTERNAL,
+            }
+        })?;
+
     // Automatic entry into OFFLINE on an outage (`offline_sync::auto_entry`).  FIRST in
     // the pre-mint lane: it may change the register's mode, and every gate below reads
     // that mode.  Runs only when the production binding turned it on; outside any write
@@ -1483,7 +1499,7 @@ async fn run_staged(
     // on as an offline one, or — when it may not work offline now — the request is
     // refused row-less (503, the SAME op retries: the production binding frees the
     // still-NEW row's key, `release_refused_request`), exactly like the two gates below.
-    if let Some(auto) = budget_gate.auto_entry {
+    if let Some(auto) = budget_gate.auto_entry.filter(|_| !suspected) {
         use crate::services::offline_sync::auto_entry::{ensure_for, Outcome};
         match ensure_for(
             pool,
@@ -1528,7 +1544,9 @@ async fn run_staged(
     // the eventual BEGIN+Z close.  Invariant: «a shift is NEVER wedged
     // un-closable for lack of a code».  An offline SHIFT_OPEN is held to it too (operator's
     // decision 2 of 2026-12-20): it must leave the codes of its own shift's close.
-    enforce_offline_close_reserve(pool, row, doc_type).await?;
+    if !suspected {
+        enforce_offline_close_reserve(pool, row, doc_type).await?;
+    }
 
     // T3 (RULING 3.2/3.3) — the document-derived TIME-budget enforcement gate.
     // Placed in the SAME pre-mint lane as the T2 close-reserve: a NEW ordinary
@@ -1544,7 +1562,12 @@ async fn run_staged(
     // code / lnd (the tax service would refuse it only at the drain, taking the
     // session's receipts with it).  The detaching open is judged
     // too: another cashier may open the next shift (E50), not one busy on another register.
-    if let Some(other) = cashier_shift_open_elsewhere(pool, row, &command).await? {
+    let open_elsewhere = if suspected {
+        None
+    } else {
+        cashier_shift_open_elsewhere(pool, row, &command).await?
+    };
+    if let Some(other) = open_elsewhere {
         let fe = FiscalError::CashierShiftOpenElsewhere {
             request_id,
             other_fiscal_number: other.clone(),
@@ -1575,17 +1598,19 @@ async fn run_staged(
     // caller's held FN gate (sequential sub-drive) and OUTSIDE every write tx
     // (INV-1: the BEGIN signs in its own `run_staged` sign stage).  The boundary
     // docs themselves are excluded inside the helper (no recursion).
-    ensure_offline_session_begin(
-        pool,
-        pool_secure,
-        dps,
-        sign_ctx,
-        fn_sign,
-        row,
-        &command,
-        budget_gate,
-    )
-    .await?;
+    if !suspected {
+        ensure_offline_session_begin(
+            pool,
+            pool_secure,
+            dps,
+            sign_ctx,
+            fn_sign,
+            row,
+            &command,
+            budget_gate,
+        )
+        .await?;
+    }
 
     // A code request (T=112) whose answer was lost is a link of the tax service's chain it may
     // have taken while our seed stayed behind: settle it BEFORE this document is signed on that
