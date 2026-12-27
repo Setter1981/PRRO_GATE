@@ -173,9 +173,11 @@ pub enum ZGate {
 /// waiting for the document). A Z that would wait is let through when ALL of these hold:
 /// - the shift is over 24 h, by the function the limit and the automatic Z use
 ///   ([`time_budget::Budgets::shift_over_24h`]), whatever the config's toggle says;
-/// - the register is `OFFLINE`, so the Z is issued offline: the document cannot be confirmed until
-///   the link is back, and the shift must not wait for that. In every other mode the gate is as
-///   strict as ever;
+/// - the register trades: `OFFLINE` — the Z is issued offline, the document cannot be confirmed
+///   until the link is back — or `ONLINE` — the Z is sent to the tax service, whose answer about the
+///   document stays behind or does not come (item 7 of the same decisions). Neither shift may wait
+///   for that. In every other mode, on the way between the two or stopped, the gate is as strict as
+///   ever;
 /// - EVERY blocking document waits only for the tax service's confirmation
 ///   ([`fiscal_documents::awaits_only_confirmation`]). Such a sale is in the turnover, so the Z
 ///   sums it in.
@@ -197,10 +199,10 @@ pub async fn z_gate(
         }
         QuiescenceOutcome::Pending { blocking } => blocking,
     };
-    let offline = node_state::get(pool, fiscal_number)
+    let trades = node_state::get(pool, fiscal_number)
         .await?
-        .is_some_and(|ns| ns.mode == NodeMode::Offline);
-    if !offline {
+        .is_some_and(|ns| matches!(ns.mode, NodeMode::Offline | NodeMode::Online));
+    if !trades {
         return Ok(ZGate::Pending { blocking });
     }
     if !time_budget::compute_budgets_for_fn(pool, clock, fiscal_number)

@@ -432,13 +432,13 @@ impl S3Model {
     }
 
     /// Production's `z_builder::z_gate` over what is still pending after its strict pass (bd
-    /// `PRRO_GATE-tqmr`), every clause mirrored: the node OFFLINE; the shift over 24 h
+    /// `PRRO_GATE-tqmr`), every clause mirrored: the node OFFLINE or ONLINE; the shift over 24 h
     /// (`Budgets::shift_over_24h`, whatever the lifted limits — `None`: a shift without a
     /// SHIFT_OPEN has no age); and EVERY document pending of the kind
     /// `fiscal_documents::awaits_only_confirmation` names — born online, numbered by the tax
     /// service, `SENT` / `KVT1` / `KVT2`.
     fn z_goes_over(&self, model: &RefModel, rest: &[(i64, DocState)]) -> bool {
-        model.mode == NodeMode::Offline
+        matches!(model.mode, NodeMode::Offline | NodeMode::Online)
             && model
                 .time
                 .shift_seconds()
@@ -460,6 +460,24 @@ impl S3Model {
                 .map(|(lnd, _)| *lnd)
                 .collect(),
             _ => Vec::new(),
+        }
+    }
+
+    /// The same of an ONLINE Z asked for NOW (whether it passes the gate at all is the reference
+    /// model's: `RefModel::has_z_quiescence_blocker`).
+    pub fn online_z_goes_over(&self, model: &RefModel) -> Vec<i64> {
+        let reaches = prro::runtime::ingress::z_builder::FULL_Z_SURFACE_READY
+            && model.mode == NodeMode::Online
+            && model.shift_state == ShiftState::Opened;
+        let rest: Vec<(i64, DocState)> = self
+            .z_quiescence_pending(model)
+            .into_iter()
+            .skip_while(|(_, st)| *st == DocState::Kvt2)
+            .collect();
+        if reaches && self.z_goes_over(model, &rest) {
+            rest.into_iter().map(|(lnd, _)| lnd).collect()
+        } else {
+            Vec::new()
         }
     }
 
@@ -1006,7 +1024,7 @@ pub async fn boundary_rows(ctx: &FuzzCtx) -> BoundaryRows {
     rows.into_iter().collect()
 }
 
-/// The coverage label of an offline Z issued over a document that waits only for its confirmation
+/// The coverage label of a Z issued over a document that waits only for its confirmation
 /// ([`check_z_over_rows`]).
 pub const Z_OVER_UNCONFIRMED: &str = "z: issued over an unconfirmed document";
 
@@ -1042,8 +1060,8 @@ pub async fn z_over_rows(ctx: &FuzzCtx) -> ZOverRows {
     (latest_z, rows)
 }
 
-/// A step that minted an offline Z the gate let through over `goes_over`
-/// ([`S3Model::offline_z_goes_over`]) wrote exactly one row, naming that Z and those documents;
+/// A step that minted a Z the gate let through over `goes_over` ([`S3Model::offline_z_goes_over`] /
+/// [`S3Model::online_z_goes_over`]) wrote exactly one row, naming that Z and those documents;
 /// any other step — a later guard may still refuse such a Z — wrote none.
 pub async fn check_z_over_rows(ctx: &FuzzCtx, goes_over: &[i64], before: &ZOverRows, label: &str) {
     let (latest_z, rows) = z_over_rows(ctx).await;

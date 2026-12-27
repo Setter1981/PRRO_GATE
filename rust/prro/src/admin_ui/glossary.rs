@@ -295,7 +295,7 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "SHIFT_DURATION_LIMIT_EXCEEDED" => "зміна триває понад 24 години",
         "AUTO_Z_QUIESCENCE_PENDING" => "автоматичний Z-звіт чекає завершення документів",
         "Z_OVER_UNCONFIRMED_DOCUMENT" => {
-            "Z-звіт видано, не чекаючи підтвердження ДПС для чеків зміни (офлайн, зміна понад 24 години)"
+            "Z-звіт видано, не чекаючи підтвердження ДПС для чеків зміни (зміна понад 24 години)"
         }
         "AUTO_Z_SCHEDULED_DUE" => "настав час Z-звіту за розкладом",
         "AUTO_Z_SCHEDULED_CLOSED" => "зміну закрито Z-звітом за розкладом",

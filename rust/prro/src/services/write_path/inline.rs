@@ -3384,9 +3384,9 @@ async fn run_z_dispatch(
     // aggregate are benign PRE-guard: quiesce only inline-finalizes the leading
     // contiguous KVT2 run (short tx, no IO/crypto), aggregate is read-only — the
     // shift-state guard (Z@Opened) runs at stage_acquire below.  The gate's one
-    // exemption (an offline register's shift over 24 h, over receipts that wait
-    // only for a confirmation) is `z_gate`'s; what it lets the Z through over is
-    // recorded where the Z is minted.
+    // exemption (a shift over 24 h of a register that trades, over receipts that
+    // wait only for a confirmation) is `z_gate`'s; what it lets the Z through over
+    // is recorded where the Z is minted.
     let over_unconfirmed = match z_gate(pool, budget_gate.clock, &fiscal_number, shift_id).await {
         Ok(ZGate::Passed { over_unconfirmed }) => over_unconfirmed,
         Ok(ZGate::Pending { blocking }) => {

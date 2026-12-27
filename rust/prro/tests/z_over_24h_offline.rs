@@ -1,8 +1,8 @@
-//! A shift over 24 h closes offline over a sale the tax service has not confirmed (operator's
-//! decision 2026-12-25; bd `PRRO_GATE-tqmr`).
+//! A shift over 24 h closes over a sale the tax service has not confirmed, offline and online
+//! (operator's decision 2026-12-25; bd `PRRO_GATE-tqmr`).
 //!
-//! The rule is one function, `z_builder::z_gate`: the register `OFFLINE`, the shift over 24 h, and
-//! everything the Z would wait for issued online, numbered by the tax service and only not
+//! The rule is one function, `z_builder::z_gate`: the register `OFFLINE` or `ONLINE`, the shift over
+//! 24 h, and everything the Z would wait for issued online, numbered by the tax service and only not
 //! confirmed. Pinned here through the real ingress core, write path, automatic Z, drain, online
 //! pass and recheck over a stub tax service that keeps what it took (`drain_stop_common`):
 //! - the Z let through — asked for, or automatic — its totals, its one Warning row, the shift after
@@ -210,8 +210,18 @@ async fn the_z(pool: &SqlitePool) -> (String, String, Vec<u8>) {
 /// The register's one Z was issued offline over exactly `over`, said so in ONE Warning row on the
 /// shift it closed, and its signed totals are `sales_kop` of cash sales.
 async fn assert_the_z_went_over(pool: &SqlitePool, over: Vec<Value>, sales_kop: i64) {
+    assert_the_z_went_over_in("OFFLINE_LOCAL_ACK", pool, over, sales_kop).await;
+}
+
+/// …and the same of a Z resting in `z_state`: an online one, `SENT` until it is confirmed.
+async fn assert_the_z_went_over_in(
+    z_state: &str,
+    pool: &SqlitePool,
+    over: Vec<Value>,
+    sales_kop: i64,
+) {
     let (z_id, state, signed) = the_z(pool).await;
-    assert_eq!(state, "OFFLINE_LOCAL_ACK");
+    assert_eq!(state, z_state);
     let rows: Vec<(String, String, String, Option<String>, String)> = sqlx::query_as(
         "SELECT entity_type, entity_id, severity, actor, event_payload_json FROM audit_log \
          WHERE event_type = ?",
@@ -438,6 +448,144 @@ async fn an_ordinary_z_of_an_old_shift_leaves_no_row() {
     assert_eq!(audit_rows(pool, OVER).await.len(), 0);
 }
 
+// ─── the register that stays ONLINE ──────────────────────────────────────────
+
+/// The register stayed `ONLINE` (item 7 of the same decisions): the tax service takes documents and
+/// does not confirm them; the shift `hours` old.
+async fn online_shift(mode: CashCarryMode, hours: i64) -> Gateway {
+    let g = a_shift_with_an_unconfirmed_sale(mode).await;
+    assert_eq!(node_mode(g.app.db()).await, "ONLINE");
+    shift_is_open_for(g.app.db(), hours).await;
+    g
+}
+
+/// The Z is SENT and the shift closed over the unconfirmed sale: the caller is answered
+/// `202 IN_PROGRESS` (the Z itself is not confirmed either), the shift `CLOSED` with the sale in the
+/// Z's totals and its one Warning row.
+async fn assert_the_shift_closed_online(g: &Gateway, sales_kop: i64) {
+    let pool = g.app.db();
+    let over = vec![named(pool, "waits", "SENT").await];
+    assert_the_z_went_over_in("SENT", pool, over, sales_kop).await;
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(projection(pool).await.0, "CLOSED");
+    assert_eq!(row_state(pool, current(pool).await).await, "CLOSED");
+    assert_clean(pool).await;
+}
+
+/// Online, the shift 25 h old, the sale numbered and not confirmed: the Z is sent, counts both
+/// sales, names the unconfirmed one, and the shift closes; the next one opens and sells while
+/// neither is confirmed. The tax service confirms again: the sale and the Z are settled by the
+/// ordinary online pass, and no shift moves.
+#[tokio::test]
+async fn over_24h_online_the_z_does_not_wait_and_the_sale_is_confirmed_later() {
+    let g = online_shift(CashCarryMode::Reset, 25).await;
+    let pool = g.app.db();
+
+    let answer = drive(&g, CASHIER_A, Z, "z", NO_GOODS).await;
+    assert_eq!(
+        (answer.status, answer.code.as_str()),
+        (202, "IN_PROGRESS"),
+        "{answer:?}"
+    );
+    assert_the_shift_closed_online(&g, 2 * KOP).await;
+
+    for (command, idem, payload) in [
+        ("SHIFT_OPEN", "next-open", NO_GOODS),
+        (SELL, "next-sale", CASH_SALE),
+    ] {
+        let answer = drive(&g, CASHIER_A, command, idem, payload).await;
+        assert_eq!(answer.status, 202, "{command}: {answer:?}");
+        assert_eq!(doc_state(pool, idem).await, "SENT");
+    }
+    assert_the_next_shift_works(&g).await;
+    let next = current(pool).await;
+    assert_clean(pool).await;
+
+    g.tax.last_chk_down(false);
+    tick_online(&g).await;
+    for idem in ["waits", "z", "next-open", "next-sale"] {
+        assert_eq!(doc_state(pool, idem).await, "ACK", "{idem}");
+        assert_eq!(request_status(pool, idem).await, "DONE", "{idem}");
+    }
+    assert_eq!(current(pool).await, next);
+    assert_the_next_shift_works(&g).await;
+    assert_eq!(audit_rows(pool, OVER).await.len(), 1);
+    g.tax.assert_nothing_registered_twice();
+    assert_clean(pool).await;
+}
+
+/// The other end of the sale: the Z confirmed, the next shift open, the tax service names a check
+/// that is not ours — the sale goes to manual reconciliation and no shift moves, as after an offline
+/// Z.
+#[tokio::test]
+async fn the_sale_escalated_after_an_online_z_moves_no_shift() {
+    let g = online_shift(CashCarryMode::Reset, 25).await;
+    let pool = g.app.db();
+    g.tax.last_chk_down(false);
+    issue_online(&g, CASHIER_A, Z, "z", NO_GOODS).await;
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "next-open", NO_GOODS).await;
+    assert_eq!(doc_state(pool, "waits").await, "SENT", "fixture");
+    let next = current(pool).await;
+
+    let latest = g.tax.last_id.lock().unwrap().clone().unwrap();
+    g.tax.show_a_foreign_check();
+    tick_online(&g).await;
+    assert_eq!(doc_state(pool, "waits").await, RMR);
+    assert_eq!(doc_state(pool, "z").await, "ACK");
+    assert_eq!(current(pool).await, next);
+    assert_the_next_shift_works(&g).await;
+
+    g.tax.show_as_latest(&latest);
+    issue_online(&g, CASHIER_A, SELL, "next-sale", CASH_SALE).await;
+    assert_clean(pool).await;
+}
+
+/// The automatic Z online, by the same rule: it does not say it waits.
+#[tokio::test]
+async fn the_automatic_z_does_not_wait_online_either() {
+    let g = online_shift(CashCarryMode::Reset, 25).await;
+    let pool = g.app.db();
+    auto_z(&g).await;
+    assert_the_shift_closed_online(&g, 2 * KOP).await;
+    assert_eq!(audit_rows(pool, AUTO_WAITS).await.len(), 0);
+}
+
+/// `SHIFT_CLOSE` online shares the gate and the rule.
+#[tokio::test]
+async fn a_shift_close_does_not_wait_online_either() {
+    let g = online_shift(CashCarryMode::Reset, 25).await;
+    let pool = g.app.db();
+    let answer = drive(&g, CASHIER_A, "SHIFT_CLOSE", "close", NO_GOODS).await;
+    assert_eq!(answer.status, 202, "{answer:?}");
+    assert_eq!(the_z(pool).await.1, "SENT");
+    assert_eq!(
+        audit_rows(pool, OVER).await[0].1["documents"],
+        json!([named(pool, "waits", "SENT").await])
+    );
+    assert_eq!(projection(pool).await.0, "CLOSED");
+}
+
+/// Online the neighbours of the rule wait as offline: a shift of 23 h; a sale on its way out; a sale
+/// in manual reconciliation nobody ruled on; a sale without the tax service's number. (Constructed
+/// states.)
+#[tokio::test]
+async fn online_the_neighbours_of_the_rule_still_wait() {
+    let g = online_shift(CashCarryMode::Reset, 23).await;
+    assert_the_z_waits(&g).await;
+
+    let pool = g.app.db();
+    shift_is_open_for(pool, 25).await;
+    for set in [
+        "state = 'SENDING'".to_string(),
+        "state = 'ERROR_RETRYABLE'".to_string(),
+        format!("state = '{RMR}'"),
+        "state = 'SENT', server_fiscal_no = ''".to_string(),
+    ] {
+        set_document(pool, "waits", &set).await;
+        assert_the_z_waits(&g).await;
+    }
+}
+
 // ─── the Z that waits ────────────────────────────────────────────────────────
 
 /// 23 h: the shift may still wait.
@@ -447,15 +595,13 @@ async fn under_24h_the_z_waits() {
     assert_the_z_waits(&g).await;
 }
 
-/// 25 h, and the register is not OFFLINE: the sale can be confirmed, or the register is on its way
-/// between the two, or stopped.
+/// 25 h, and the register does not trade: it is on its way between OFFLINE and ONLINE, or stopped.
+/// (Named when ONLINE waited too; the operator's item 7 of 2026-12-25 took it out — see "the register
+/// that stays ONLINE".)
 #[tokio::test]
 async fn in_any_mode_but_offline_the_z_waits() {
-    let g = a_shift_with_an_unconfirmed_sale(CashCarryMode::Reset).await;
+    let g = online_shift(CashCarryMode::Reset, 25).await;
     let pool = g.app.db();
-    shift_is_open_for(pool, 25).await;
-    assert_eq!(node_mode(pool).await, "ONLINE");
-    assert_the_z_waits(&g).await;
     for mode in ["GOING_OFFLINE", "GOING_ONLINE", "STOP_MODE"] {
         set_mode(pool, mode).await;
         assert_the_z_waits(&g).await;
