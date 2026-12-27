@@ -24,7 +24,8 @@ use futures::FutureExt;
 use prro::operator_actions::{self, ActionReport, ActionRequest, Entry};
 use prro::runtime::ingress::inline_binding::InlineWritePath;
 use prro::runtime::supervisor::{
-    drain_tick_for_testing, probe_tick_for_testing, HeldProbeLoopForTesting,
+    convergence_tick_for_testing, drain_tick_for_testing, probe_tick_for_testing,
+    HeldProbeLoopForTesting,
 };
 use prro::services::offline_sync::auto_entry::{DpsReachability, NotEntered};
 use prro::services::offline_sync::drain_interrupt::{Cause, NotInterrupted};
@@ -620,6 +621,12 @@ async fn the_drain_finishes(g: &Gateway, idems: &[&str]) {
     }
     assert_eq!(node_mode(pool).await, "ONLINE", "the drain finished");
     assert_eq!(session_states(pool).await.last().unwrap(), "CLOSED");
+    // The disputed document is an online one: the online convergence confirms it, behind whatever
+    // was delivered after it.
+    for _ in 0..3 {
+        convergence_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
+        clean(pool).await;
+    }
     for idem in idems {
         assert_eq!(doc_state(pool, idem).await, "ACK", "{idem}");
     }
@@ -945,8 +952,10 @@ async fn s2_an_accepted_ruling_over_a_tail_leaves_the_seed() {
 }
 
 /// The bytes of an offline document standing over it have ever left (a state nothing drives a
-/// register into; put there by hand): the disputed document is not sent again, by the resolver or
-/// by a person — what the tax service holds is no longer known to be what stood before it.
+/// register into — the schema allows no second reservation while the first is unresolved, so its
+/// trigger and index are taken away here — put there by hand): the disputed document is not sent
+/// again, by the resolver or by a person — what the tax service holds is no longer known to be what
+/// stood before it.
 #[tokio::test]
 async fn s2_a_tail_that_has_left_refuses_the_resend() {
     let g = sold_over("SELL", CASH_SALE, Fate::NotTaken).await;
@@ -954,6 +963,8 @@ async fn s2_a_tail_that_has_left_refuses_the_resend() {
     let off = doc_hex(pool, "off-1").await;
     let of = format!("lower(hex(document_id)) = '{off}'");
     for statement in [
+        "DROP TRIGGER delivery_reservation_no_replace".to_string(),
+        "DROP INDEX ux_reservation_active".to_string(),
         format!(
             "INSERT INTO delivery_reservation(reservation_id, document_id, fiscal_number, \
                 attempt_no, dps_protocol_id, protocol_contract_version, envelope_hash) \

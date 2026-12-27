@@ -1160,8 +1160,9 @@ async fn b11_the_detached_shifts_document_held_interrupted_and_healed() {
 }
 
 /// B13. The oracle's new arm is exact: the interrupted state is clean, and a deliberately wrong
-/// ledger next to it is reported (`StuckSending`) — the held document made online-origin; the
-/// held document's session no longer `OPEN` while the node is `OFFLINE`.
+/// ledger next to it is reported (`StuckSending`) — the held document made an online shift
+/// document (an online SALE is sold over: clean); the held document's session no longer `OPEN`
+/// while the node is `OFFLINE`.
 #[tokio::test]
 async fn b13_the_oracle_reports_a_held_send_outside_the_interrupted_state() {
     use prro::db::invariant_scan::{scan, Violation};
@@ -1195,11 +1196,23 @@ async fn b13_the_oracle_reports_a_held_send_outside_the_interrupted_state() {
     .await
     .unwrap();
     assert!(
-        stuck(pool).await,
-        "an online document under OFFLINE is stuck"
+        !stuck(pool).await,
+        "an online sale the register sells offline over is clean"
     );
     sqlx::query(
-        "UPDATE fiscal_documents SET offline_fiscal_no = ? WHERE lower(hex(document_id)) = ?",
+        "UPDATE fiscal_documents SET doc_type = 'SHIFT_CLOSE' WHERE lower(hex(document_id)) = ?",
+    )
+    .bind(&held)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(
+        stuck(pool).await,
+        "an online shift document under OFFLINE is stuck"
+    );
+    sqlx::query(
+        "UPDATE fiscal_documents SET offline_fiscal_no = ?, doc_type = 'SELL' \
+         WHERE lower(hex(document_id)) = ?",
     )
     .bind(number)
     .bind(&held)
@@ -2263,10 +2276,16 @@ async fn b12_nothing_else_passes_the_fence() {
     assert_eq!(
         node_mode(pool).await,
         "STOP_MODE",
-        "an online hold stays stopped"
+        "an online hold with no offline codes stays stopped"
     );
     assert!(audit_rows(pool, INTERRUPTED).await.is_empty());
-    // Forced: OFFLINE with a live session and codes — the online hold still fences issuance.
+    // The tax service answers with a check that is not ours: the hold is a person's from here.
+    g.tax.show_a_foreign_check();
+    link_is_back(&g).await;
+    held_pass(&g).await;
+    assert_eq!(audit_rows(pool, NEEDS_A_PERSON).await.len(), 1);
+    // Forced: OFFLINE with a live session and codes — the online hold of a person still fences
+    // issuance (one without the mark is sold over: `tests/lost_answer_sells_offline.rs`).
     sqlx::query("UPDATE node_state SET mode = 'OFFLINE' WHERE fiscal_number = ?")
         .bind(FN)
         .execute(pool)
