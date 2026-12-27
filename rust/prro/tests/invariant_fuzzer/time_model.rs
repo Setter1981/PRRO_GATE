@@ -56,10 +56,12 @@ pub const MONTH_CROSSING_EVENT: &str = "OFFLINE_MONTH_168H_PASSED_LIMIT_LIFTED";
 
 /// Which documents a passed limit refuses — the model's own table (production's
 /// `refused_past_a_time_limit`, written out): every document but the ones that close the shift
-/// (Z / SHIFT_CLOSE), carry the offline session (BEGIN / END) or open the next shift.
+/// (Z / SHIFT_CLOSE) or carry the offline session (BEGIN / END). A shift open is judged by the two
+/// offline limits, not by the 24 h one ([`judged_by_the_shift_clock`]).
 pub fn refused_past_a_limit(doc: DocType) -> bool {
     match doc {
-        DocType::Sell
+        DocType::ShiftOpen
+        | DocType::Sell
         | DocType::Return
         | DocType::ServiceIn
         | DocType::ServiceOut
@@ -69,9 +71,13 @@ pub fn refused_past_a_limit(doc: DocType) -> bool {
         DocType::ZReport
         | DocType::ShiftClose
         | DocType::OfflineSessionBegin
-        | DocType::OfflineSessionEnd
-        | DocType::ShiftOpen => false,
+        | DocType::OfflineSessionEnd => false,
     }
+}
+
+/// The 24 h clock is the current shift's — at a shift open the previous one's.
+pub fn judged_by_the_shift_clock(doc: DocType) -> bool {
+    !matches!(doc, DocType::ShiftOpen)
 }
 
 /// The receipts whose ONLINE registration interrupts the offline count between two sessions

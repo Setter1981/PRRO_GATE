@@ -8980,9 +8980,9 @@ proptest! {
     }
 }
 
-// ── An outage of several days: a new shift beside the closing one (the seam open) ──
+// ── An outage of several days: a new shift beside the closing one ──
 
-/// An offline register with an open shift, `codes` offline codes, the seam open and — by the
+/// An offline register with an open shift, `codes` offline codes and — by the
 /// case — the CARRY cash mode, ready for an [`outage_days`] story.
 async fn outage_fixture(
     codes: i64,
@@ -8991,10 +8991,7 @@ async fn outage_fixture(
 ) -> (interp::FuzzCtx, RefModel, slice3::S3Model) {
     let mut ctx = interp::FuzzCtx::new_offline_open_shift(codes).await;
     ctx.set_lifted(lifted);
-    ctx.open_shift_beside_closing();
-    let mut model = RefModel::new_offline_open_shift(codes)
-        .with_lifted(lifted)
-        .with_shift_beside_closing();
+    let mut model = RefModel::new_offline_open_shift(codes).with_lifted(lifted);
     if carry {
         ctx.set_cash_carry().await;
         model = model.with_cash_carry();
@@ -9020,8 +9017,7 @@ fn drive_outage_multi(case: &outage_days::TwoRegisterCase) {
         slice3::seed_codes(&b, case.codes).await;
         let mut mb = RefModel::new_online_open_shift()
             .for_fn("4000000002")
-            .with_lifted(case.lifted)
-            .with_shift_beside_closing();
+            .with_lifted(case.lifted);
         mb.codes_issued = case.codes;
         if case.carry {
             b.set_cash_carry().await;
@@ -12652,18 +12648,24 @@ async fn run_reality_in_regime(
             }
         }
         // Item 5b — the openers of the shifts active on the other registers: a register whose
-        // shift state is not CREATED / CLOSED / ERROR, opened by `opener`.
+        // shift state is not CREATED / CLOSED / ERROR, opened by `opener`, and its detached
+        // shifts, each by its own.
         regs[r].busy_elsewhere = regs
             .iter()
             .enumerate()
-            .filter(|(j, g)| {
-                *j != r
-                    && !matches!(
-                        g.model.shift_state,
-                        ShiftState::Created | ShiftState::Closed | ShiftState::Error
-                    )
+            .filter(|(j, _)| *j != r)
+            .flat_map(|(_, g)| {
+                let active = !matches!(
+                    g.model.shift_state,
+                    ShiftState::Created | ShiftState::Closed | ShiftState::Error
+                );
+                g.real
+                    .opener
+                    .clone()
+                    .filter(|_| active)
+                    .into_iter()
+                    .chain(g.model.detached.iter().map(|shift| shift.opener.clone()))
             })
-            .filter_map(|(_, g)| g.real.opener.clone())
             .collect();
         // Boxed, like the settle below: a reality step nests the whole per-op stack (s3_step →
         // harness_step → the write path, the held resolver, the oracles), and with the paid-receipt
@@ -12753,6 +12755,11 @@ async fn reality_step(
     // drain with the primary's (production's drain signing context — the END's key).
     reg.ctx.set_sign_ctx(reality::signing_ctx(book, &who));
     reg.model.cashier_busy_elsewhere = reg.busy_elsewhere.contains(&who);
+    // Who asks, and who opened the current shift: what a shift opened beside it leaves behind.
+    reg.model.cashier = who.clone();
+    if let Some(opener) = &reg.real.opener {
+        reg.model.opener = opener.clone();
+    }
     let plan = reality::plan(world, r, &reg.real, &reg.model, &reg.s3, op, &who);
     let label = format!("reality {op:?} on register {r} by {who} (plan {plan:?})");
     let peer = common::scripted_dps::PeerLedger::lookup(&reg.ctx.pool, reg.ctx.fn_id())
@@ -12771,6 +12778,14 @@ async fn reality_step(
         reality::Plan::Skip(_) => return plan.label(),
         reality::Plan::Refused { op, code } => {
             reality_refused(reg, op, *code, st, &label).await;
+            // The busy cashier is refused past the time gate, which has judged the open by then:
+            // the crossing of a lifted limit is recorded.
+            if *code == Some("CashierShiftOpenElsewhere") {
+                let judged = reg
+                    .model
+                    .judge_time(prro::db::models::enums::DocType::ShiftOpen);
+                assert_eq!(judged, None, "{label}: the time gate refuses first");
+            }
             Vec::new()
         }
         reality::Plan::Core {
@@ -14382,6 +14397,31 @@ fn time_axis_a_gap_between_sessions_counts_unless_a_receipt_was_registered_onlin
     };
     lane(false);
     lane(true);
+}
+
+/// The next shift opened offline: 25 hours into the session it opens (the last shift's 24 h clock
+/// is not its own); 37 hours in it is refused for the session; in a fresh session after a week that
+/// counts as offline, for the month (operator's decision 2026-12-27).
+#[test]
+fn time_axis_a_shift_open_is_refused_past_the_offline_limits() {
+    let closed = |rest: Vec<S3Op>| {
+        let mut steps = vec![
+            S3Op::Core(Op::OnlineZReport(DpsScript::ack_path())),
+            S3Op::Core(Op::OnlineShiftOpen(DpsScript::ack_path())),
+            S3Op::Core(Op::OnlineZReport(DpsScript::ack_path())),
+            S3Op::GoOffline,
+        ];
+        steps.extend(rest);
+        steps.push(S3Op::Core(Op::OfflineShiftOpen));
+        drive_s3(slice3::Scenario::OnlinePlain, &steps);
+    };
+    closed(vec![S3Op::Core(Op::AdvanceClock(25 * HOUR))]);
+    closed(vec![S3Op::Core(Op::AdvanceClock(37 * HOUR))]);
+    closed(vec![
+        S3Op::Core(Op::GoOnline(DpsScript::ack_path())),
+        S3Op::Core(Op::AdvanceClock(7 * DAY)),
+        S3Op::GoOffline,
+    ]);
 }
 
 /// The Kyiv month boundary (30 June 21:00 UTC): an offline session open across it counts in July

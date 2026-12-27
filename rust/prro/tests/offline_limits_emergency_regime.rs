@@ -407,7 +407,7 @@ async fn outage_rig(extra: &str, clock_ts: &str) -> (App, Arc<dyn WritePathEntry
 
 // ════════════════════════════════════════════════════════════════════════════
 // 36 h lifted: a session past 36 h still issues receipts; the time is still counted.
-// Edge: an offline Z closes the shift and no new shift opens until the link returns.
+// Edge: an offline Z closes the shift and the next one opens beside it, past 36 h too.
 // ════════════════════════════════════════════════════════════════════════════
 #[tokio::test]
 async fn with_the_limits_lifted_a_session_past_36h_still_issues_receipts_and_is_still_counted() {
@@ -415,7 +415,8 @@ async fn with_the_limits_lifted_a_session_past_36h_still_issues_receipts_and_is_
     prro::admin::go_offline(app.db(), FN, "net drop")
         .await
         .expect("GO_OFFLINE");
-    seed_codes(app.db(), 5).await;
+    // BEGIN, sale, Z, and the three the next shift's open is held to (its own, its Z, a BEGIN).
+    seed_codes(app.db(), 6).await;
     // 36 h 01 s before the clock (12:30) — the shift itself is 30 min old.
     set_session_opened_at(app.db(), "2026-07-06T00:29:59Z").await;
 
@@ -436,7 +437,7 @@ async fn with_the_limits_lifted_a_session_past_36h_still_issues_receipts_and_is_
     assert_eq!(later.session_seconds, Some(37 * H + 1));
 
     // Edge: the offline Z (what the unconditional auto-Z issues at 24 h) closes the shift
-    // locally; a new shift is then refused until the drain — the regime does not lift that.
+    // locally; the next shift opens beside it — the regime lifts the 36 h for the open too.
     let z = drive(
         &*wp,
         app.db(),
@@ -445,18 +446,14 @@ async fn with_the_limits_lifted_a_session_past_36h_still_issues_receipts_and_is_
     .await
     .expect("the offline Z");
     assert_eq!(z.document_state, DocState::OfflineLocalAck);
-    match drive(
+    let next = drive(
         &*wp,
         app.db(),
         entry("SHIFT_OPEN", SHIFT_OPEN_PAYLOAD, "idem-er-36-OPEN2", None),
     )
     .await
-    {
-        Err(FiscalError::ShiftGuardRefused { code, .. }) => {
-            assert_eq!(code, "SHIFT_CLOSING_IN_FLIGHT")
-        }
-        other => panic!("expected the post-close lockout, got {other:?}"),
-    }
+    .expect("the next shift opens beside the closing one");
+    assert_eq!(next.document_state, DocState::OfflineLocalAck);
 }
 
 // ════════════════════════════════════════════════════════════════════════════

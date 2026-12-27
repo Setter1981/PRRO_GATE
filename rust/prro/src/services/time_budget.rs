@@ -553,10 +553,6 @@ pub struct TimeBudgetGate<'a> {
     /// a policy (`system_gate`) records nothing even though it enforces nothing. Only the
     /// production binding sets it, from config.
     pub lifted: crate::services::offline_regime::LiftedLimits,
-    /// TEMPORARY (design "a new shift during a long outage", slice 2; slice 6 removes it) — the
-    /// switch of the test-only seam `write_path::shift_beside_closing`: closed by default, and
-    /// in a build without `test-support` it holds nothing and the seam answers `false`.
-    pub beside_closing: crate::services::write_path::shift_beside_closing::BesideClosingSwitch,
     /// What a refusal "try again later" (503) that minted no document does with the request's
     /// inbox row (`write_path::refused_key`). `Recorded` by default; only the ingress binding
     /// frees the key, and the write path's own sub-runs put `Recorded` back.
@@ -572,7 +568,6 @@ impl<'a> TimeBudgetGate<'a> {
             register_keys: None,
             unsettled_codes: None,
             lifted: Default::default(),
-            beside_closing: Default::default(),
             try_again_key: Default::default(),
         }
     }
@@ -588,16 +583,6 @@ impl<'a> TimeBudgetGate<'a> {
     /// BEGIN, the offline re-issue): every refusal keeps its row (see `try_again_key`).
     pub fn for_the_gateways_own_request(mut self) -> Self {
         self.try_again_key = crate::services::write_path::refused_key::TryAgainKey::Recorded;
-        self
-    }
-
-    /// The same gate with the slice-2 seam OPEN: an offline shift open beside a shift closing in
-    /// the offline drain is admitted (`write_path::shift_beside_closing`). `test-support` builds
-    /// only.
-    #[cfg(feature = "test-support")]
-    pub fn with_shift_open_beside_closing(mut self) -> Self {
-        self.beside_closing =
-            crate::services::write_path::shift_beside_closing::BesideClosingSwitch::opened();
         self
     }
 
