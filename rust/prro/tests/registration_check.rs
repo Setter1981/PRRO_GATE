@@ -1151,7 +1151,7 @@ fn the_schedule_is_six_hours_by_default_and_stays_in_bounds() {
     let every = |toml: &str| {
         let text = format!(
             "app_name = \"prro\"\nversion = \"0.1.0\"\n[database]\ndb_path = \"x\"\n\
-             secure_db_path = \"y\"\n{toml}"
+             secure_db_path = \"y\"\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:8447\"\n{toml}"
         );
         AppConfig::from_toml(&text)
             .unwrap()
