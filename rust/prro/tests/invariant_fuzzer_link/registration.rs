@@ -74,11 +74,6 @@ const MODES: [&str; 7] = [
     "CRYPTO_DEGRADED",
 ];
 
-/// A finding of this part, its fix ordered: the held resolver sends the held document again while a
-/// suspicion stands (`registration_check.rs`, `the_held_resolver_sends_again_over_a_*`).
-const RESENT_OVER_A_SUSPICION: &str =
-    "registration: FINDING, a held document sent again over a suspicion";
-
 const D1: &str = "D1 (the register's mode after an answer about its registration)";
 const D2: &str = "D2 (a register blocked by a suspicion waits for the tax service)";
 const D3: &str = "D3 (a register off the books issues nothing)";
@@ -466,14 +461,8 @@ impl Case {
         let only_reads = |e: &LinkEvent| e.phase == READ_ONLY_ACTION && asks(e);
         let by_a_person = |e: &LinkEvent| e.phase == "operator" && asks(e);
         let about_the_held = |e: &LinkEvent| e.phase == "held" && e.kind == CallKind::LastChk;
-        // The finding ([`RESENT_OVER_A_SUSPICION`]): admitted by name until its fix is merged.
-        let resent = |e: &LinkEvent| e.phase == "held" && e.kind == CallKind::Send;
         let others = |e: &&&LinkEvent| {
-            e.kind != CallKind::Info
-                && !only_reads(e)
-                && !by_a_person(e)
-                && !about_the_held(e)
-                && !resent(e)
+            e.kind != CallKind::Info && !only_reads(e) && !by_a_person(e) && !about_the_held(e)
         };
         let book = self.book(reg).expect("the registration part");
         let blocked = book.blocked;
@@ -486,7 +475,7 @@ impl Case {
                     .count("registration: a register that is over, looked at by a person");
             }
         } else if book.suspected_since.is_some() && mine.iter().all(|r| !r.registered) {
-            if let Some(e) = its.iter().find(|e| !asks(e) && !resent(e)) {
+            if let Some(e) = its.iter().find(|e| !asks(e)) {
                 self.fail(
                     D2,
                     format!("r{reg}: a send while a suspicion stands: {e:?}"),
@@ -501,9 +490,6 @@ impl Case {
             if its.iter().any(|e| about_the_held(e)) {
                 self.person
                     .count("registration: a held document asked about over a suspicion");
-            }
-            if its.iter().any(|e| resent(e)) {
-                self.person.count(RESENT_OVER_A_SUSPICION);
             }
         }
     }
@@ -811,7 +797,6 @@ pub const REGISTRATION_REACH: &[&str] = &[
     "registration: a neighbour of a register that is gone sells",
     "registration: a request refused over a stop the suspicion found",
     "registration: a held document asked about over a suspicion",
-    RESENT_OVER_A_SUSPICION,
 ];
 
 /// Print the part's counters, the modes not met too; gives the demanded ones at zero.
