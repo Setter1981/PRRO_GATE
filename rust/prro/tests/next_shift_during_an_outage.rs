@@ -202,7 +202,13 @@ async fn the_link_is_back_for_good(g: &Gateway) {
         convergence_tick_for_testing(&g.app, &g.registry, &[FN.to_string()]).await;
         assert_clean(pool).await;
     }
-    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(
+        node_mode(pool).await,
+        "ONLINE",
+        "{:?} {:?}",
+        audit_since(pool, 0).await,
+        audit_rows(pool, "OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED").await
+    );
 }
 
 /// Every document of the register is accepted, taken by the tax service in the order of the local
@@ -256,14 +262,14 @@ async fn over_a_sale_with_no_answer_the_shift_waits_for_the_link_to_close() {
         assert_eq!(node_mode(pool).await, "OFFLINE", "{fate:?}");
         issue(&g, CASHIER_A, SELL, "off-1", CASH_SALE).await;
 
-        for z in ["z-early", "z-late"] {
+        for (z, open) in [("z-early", "open-2"), ("z-late", "open-3")] {
             assert_eq!(
                 ask(&g, CASHIER_A, Z, z).await,
                 answer(503, "Z_QUIESCENCE_PENDING"),
                 "{fate:?} {z}"
             );
             assert_eq!(
-                ask(&g, CASHIER_B, OPEN, "open-2").await,
+                ask(&g, CASHIER_B, OPEN, open).await,
                 answer(422, "SHIFT_ALREADY_OPEN"),
                 "{fate:?} {z}"
             );
@@ -281,7 +287,7 @@ async fn over_a_sale_with_no_answer_the_shift_waits_for_the_link_to_close() {
 
         the_link_is_back_for_good(&g).await;
         issue_online(&g, CASHIER_A, Z, "z-late", NO_GOODS).await;
-        issue_online(&g, CASHIER_B, OPEN, "open-3", NO_GOODS).await;
+        issue_online(&g, CASHIER_B, OPEN, "open-4", NO_GOODS).await;
         everything_delivered_in_order(&g).await;
         assert_clean(pool).await;
     }
