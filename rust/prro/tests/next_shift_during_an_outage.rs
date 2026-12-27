@@ -205,9 +205,19 @@ async fn the_link_is_back_for_good(g: &Gateway) {
     assert_eq!(
         node_mode(pool).await,
         "ONLINE",
-        "{:?} {:?}",
-        audit_since(pool, 0).await,
-        audit_rows(pool, "OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED").await
+        "{:?}\n{}",
+        audit_rows(pool, "OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED")
+            .await
+            .last()
+            .map(|(_, row)| (row["code"].clone(), row["reason"].clone())),
+        audit_since(pool, 0)
+            .await
+            .iter()
+            .rev()
+            .take(10)
+            .map(|(event, _)| event.as_str())
+            .collect::<Vec<_>>()
+            .join(" < ")
     );
 }
 
