@@ -450,9 +450,9 @@ async fn the_drain_makes_five_ends_and_leaves_the_rest_to_a_person() {
         g.tax.reject_send_with(0, -14);
         one_drain(&g).await;
         assert_eq!(state(&g).await, refused(over, ends));
+        assert!(audit_rows(pool, EXHAUSTED).await.is_empty(), "{ends}");
         one_drain(&g).await;
         assert_eq!(state(&g).await, refused(over, ends), "the hour begins anew");
-        assert!(audit_rows(pool, EXHAUSTED).await.is_empty(), "{ends}");
     }
     let attempts: Vec<i64> = audit_rows(pool, REASON)
         .await
