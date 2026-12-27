@@ -2324,6 +2324,8 @@ where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
     let row: Option<(DbDocumentId, i64, DbDocState, Vec<u8>)> = sqlx::query_as(concat!(
+        // ordering-justified: `ux_fd_fn_lnd(fiscal_number, lnd)` is UNIQUE and this query is
+        // scoped to one `fiscal_number`, so `lnd` breaks every tie — a total order.
         "SELECT document_id, lnd, state, unsigned_xml_sha256 FROM fiscal_documents \
          WHERE fiscal_number = ? AND lnd < ? AND previous_hash IS ? \
            AND offline_fiscal_no IS NULL AND chain_superseded_at IS NULL \
