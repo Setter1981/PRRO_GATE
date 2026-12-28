@@ -25,7 +25,7 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use tokio::io::AsyncWrite;
 
-use crate::common::{cases, check, check_cases, ok, seeds, virtually, Seen, Verdict};
+use crate::common::{cases, check, check_cases, ok, seeds, virtually, Tally, Verdict};
 
 /// A job of `len` bytes; no two places in it look the same.
 fn bytes(len: usize) -> Vec<u8> {
@@ -446,8 +446,8 @@ async fn on_a_serial_port(windows: bool, jobs: &[Job]) -> Result<Gone, String> {
 
 #[test]
 fn a_serial_port_gets_the_job_once_and_in_order() {
-    let gone = Seen::of("a kept port took nothing");
-    let twice = Seen::of("nor did the one opened after it");
+    let gone = Tally::of("a kept port took nothing");
+    let twice = Tally::of("nor did the one opened after it");
     let ways = (any::<bool>(), vec(job(), 1..7));
     check(seeds!("serial"), ways, |(windows, jobs)| {
         let seen = virtually(on_a_serial_port(*windows, jobs))?;
@@ -473,10 +473,10 @@ fn the_loop_of_windows_gives_the_first_byte_alone_and_stops_in_time() {
     let time = prop_oneof![Just(50u64), Just(300), Just(5000)];
     let len = prop_oneof![1..60usize, 1000..9000usize];
     let ends = [
-        Seen::of("taken whole"),
-        Seen::of("timed out"),
-        Seen::of("nothing taken, and too early for that"),
-        Seen::of("failed"),
+        Tally::of("taken whole"),
+        Tally::of("timed out"),
+        Tally::of("nothing taken, and too early for that"),
+        Tally::of("failed"),
     ];
     let jobs = (len, calls, time);
     check(seeds!("pieces"), jobs, |(len, calls, time)| {

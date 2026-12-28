@@ -31,14 +31,14 @@ pub fn cases() -> u32 {
 
 /// How often the cases of a property had in them what the property is there for: a generator that
 /// almost never makes it proves nothing.
-pub struct Seen {
+pub struct Tally {
     what: &'static str,
     times: Cell<u32>,
 }
 
-impl Seen {
-    pub fn of(what: &'static str) -> Seen {
-        Seen {
+impl Tally {
+    pub fn of(what: &'static str) -> Tally {
+        Tally {
             what,
             times: Cell::new(0),
         }

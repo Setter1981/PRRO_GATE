@@ -17,7 +17,9 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::common::{ask, ask_whole, check, get, ok, post, seeds, virtually, word, Seen, Verdict};
+use crate::common::{
+    ask, ask_whole, check, get, ok, post, seeds, virtually, word, Tally, Verdict,
+};
 use crate::fake::World;
 use crate::jobs::{good_items, items, of_version_2, profile};
 
@@ -268,7 +270,7 @@ fn a_page_is_served_when_its_origin_is_listed_and_only_then() {
     // The page's own origin is often one of those listed.
     let listed = proptest::collection::vec(origin(), 0..5);
     let own = (origin(), any::<Option<Index>>(), spelling());
-    let misspelled = Seen::of("a listed origin spelled as it must not be");
+    let misspelled = Tally::of("a listed origin spelled as it must not be");
     let requests = (asked(), listed, own, 0..8u8);
     check(seeds!("pages"), requests, |case| {
         let (asked, listed, (other, own, how), any) = case;

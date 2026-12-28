@@ -17,7 +17,7 @@ use print_service::{api, fit, Settings};
 use proptest::prelude::*;
 use serde_json::json;
 
-use crate::common::{check, ok, post_json, seeds, virtually, Seen, Verdict};
+use crate::common::{check, ok, post_json, seeds, virtually, Tally, Verdict};
 use crate::fake::World;
 use crate::jobs::{has, items, of_version_2, profile, stand_in, Sheet};
 use crate::paper::{read, Token};
@@ -656,7 +656,7 @@ fn planned(items: &[Item], layout: &Layout, page: &PageInfo, grid: &Grid) -> Ver
 fn the_drivers_page_holds_every_line_of_the_job() {
     let margin = || prop_oneof![2 => Just(0u16), 1 => 0..=100u16];
     let jobs = (items(), profile(), page(), margin(), margin());
-    let with_replaced = Seen::of("a character replaced in a drawn job");
+    let with_replaced = Tally::of("a character replaced in a drawn job");
     check(seeds!("drawing"), jobs, |case| {
         let (items, profile, page, left, right) = case;
         let sheet = Sheet::from(profile);
