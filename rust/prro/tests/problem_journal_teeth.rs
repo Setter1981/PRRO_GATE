@@ -515,12 +515,13 @@ fn a_problem_of_a_send_says_what_its_answer_tells() {
     }
 }
 
-/// A kind without a sentence of its own, or in a case its sentence is not about, is explained by
-/// what was decided about it: nothing to do, or possibly our defect.
+/// An audit kind is explained by its own sentence; one without it, or in a case the sentence is not
+/// about, by what was decided about it: nothing to do, or possibly our defect.
 #[test]
-fn a_kind_without_its_own_sentence_is_explained_by_its_decision() {
+fn an_audit_kind_is_explained_by_its_own_sentence_or_else_by_its_decision() {
     for entry in AUDIT {
         let phrase = match entry.rule {
+            Rule::Always(_) if !entry.says.is_empty() => entry.says,
             Rule::Always(Decision::NotAProblem) => "це не проблема, нічого робити не треба",
             Rule::Always(Decision::Ours | Decision::Undecided)
             | Rule::ForCode {
