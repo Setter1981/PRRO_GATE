@@ -1333,17 +1333,39 @@ file): one of 80 mm with a tape of 58 mm in it, and a cheap one of 58 mm:
 - a QR code as `native`: on both;
 - double height;
 - the two sides of a `pair` stand where they should;
-- a cut is skipped by the profile of 58 mm.
+- a cut is skipped by the profile of 58 mm;
+- a receipt of the service on the narrow tape in the wide printer is whole, the line in the middle and the
+  line with the sum in their place (`GS W`);
+- the code pages on the test sheet show which page the printer has: on both;
+- a QR code printed by the cheap printer is read by a phone;
+- the cheap printer has a cutter, and it obeys `"cut": "partial"`;
+- `DLE EOT` by USB, one printer: ready `yes`; the cover open `no`, `offline` and `cover_open`; no paper `no`,
+  `offline`, `paper_out` and `paper_low`, each time as `printer_answer`;
+- `DLE EOT` by USB, the cheap printer: `no_answer`;
+- `check_before_print` with the cover open: `not_ready`, nothing sent; the same `job_id` was printed once
+  after the cover was closed;
+- without the check, with no paper: `printed`, and the printer printed the job when paper was put in;
+- the USB cable pulled out and put back between two jobs, `per_job` and `keep_open`: the next job was printed,
+  once;
+- the USB cable pulled out in the middle of a long raw job: `failed`, `device_write`, a part on paper; it was
+  not sent again, and the next receipt was clean;
+- the service installed as a Windows service under `LocalSystem` prints by USB without a driver, and through
+  the queue of a printer's driver.
 
 What came out otherwise is written where it belongs: **A narrow tape in a wide printer**, **A printer that
 does not know the command for a code page** (both above), and a printer whose USB port always says "no
 paper".
 
-What the tests cannot tell, because no printer has been asked yet. Each line is one thing to try with a
+What the tests cannot tell, and no printer has been asked yet. Each line is one thing to try with a
 real printer; write down the model and what came out.
 
 | what | how to try it | what to look at |
 |---|---|---|
+| a network printer by its address | `/v2/test` and a receipt by `tcp` | it prints |
+| a printer on a serial (COM) port | the same by `serial` | it prints |
+| a Bluetooth printer | the same by `serial`, its port made as **A Bluetooth printer** says | it prints |
+| a printer redirected into a session of a terminal server | the same in the session, with `"@default"` | it prints on the printer of this session |
+| the service under Linux | the same on a Linux computer | it prints |
 | a QR code as `raster` and as `bit_image` | `/v2/test` with each | it scans; no white line across it; in the middle; the text after a `bit_image` one has its usual line spacing |
 | the line spacing of `bit_image` (`ESC 3 24`) | the same | some printers count the 24 not in dots: gaps or overlapping in the picture |
 | a picture on a printer whose `dots_per_line` is not a multiple of 8 | a QR code as large as the paper | the picture's bytes pass the edge by up to 7 blank dots: nothing is wrapped or shifted |
@@ -1361,23 +1383,20 @@ real printer; write down the model and what came out.
 | a logo in the middle | the same | some printers do not move a stored logo by `ESC a` |
 | enlarged and inverse text by `windows_driver` | the same texts | white letters on black legible in the driver's font |
 | a kept serial port that fails at the first byte (Windows) | pull the adapter out and put it back between two jobs with `keep_open` | the printer may get `ESC ESC @`: is there a stray `@` in front of the receipt |
-| the answers to `DLE EOT` | a look with `"status": "dle_eot"`: all well; without paper; little paper; the cover open; switched off | `reasons` are the truth each time. The bits are from memory of Epson's table (the table is in `rust/print-service/src/status.rs`), nobody has seen a printer answer: not tried on 2026-12-28 either |
+| the other answers to `DLE EOT` | a look with `"status": "dle_eot"`: little paper; switched off | `reasons` are the truth each time. These bits are still from memory of Epson's table (the table is in `rust/print-service/src/status.rs`) |
 | how long a slow printer takes to answer `DLE EOT` | the same look, several times: at rest, right after a long receipt, and while it prints one that another program sent | the time each look takes. The service waits 500 ms for an answer: a printer that needs more is `no_answer`, and is then printed to without being known to be ready |
-| the width of the paper (`GS W`) | a receipt with lines in the middle and at the right edge, by a profile of 58 mm: a printer of 80 mm with a narrow tape, printers of 58 mm of several makes | the lines are whole and in their place, nothing is printed for the command. By hand it was seen on one printer of each kind, not yet as a receipt of the service |
-| the code pages on the test sheet | `/v2/test` | one line of the three is right, and it is the page the printer has; what follows them is in the profile's page |
-| a printer that does not know `DLE EOT` | the same look, then a receipt | `no_answer`, and nothing on paper for the question |
+| a printer that does not know `DLE EOT` | the same look, then a receipt | nothing on paper for the question |
 | the lines of a serial cable | a look with `rts_cts`, then with `dtr_dsr`: the printer on, off, the cover open | `offline` when it is off or takes no data |
 | a USB printer on Windows | `GET /v2/system/usb`, then a receipt, then a long one | listed and printed on 2026-12-28 (above); the rest of this line is open: it is listed with its serial number (of a printer that is a part of a larger device, too), its socket, maker and model; the socket stays the same after a restart; it prints. How Windows' driver behaves is from memory, and so are the lines below |
 | two programs and one USB printer (Windows) | another program prints to it by its Windows queue during a job of the service | `device_busy` or both print, but never a mixed receipt |
 | a USB printer that takes nothing (Windows, Linux) | a long receipt with the cover open; close it after the answer | `device_timeout` after `write_timeout_ms`, the service goes on; nothing of the old job comes out later but what the printer had |
-| a USB printer pulled out and put back (Windows, Linux): not tried yet | with `keep_open`: a receipt; pull the cable out, put it back into the same socket, a receipt; pull it out, put it into another socket, a receipt; pull it out, and a receipt with nothing connected. Then pull it out during a long receipt | each receipt is printed once and whole, at once (Windows: no stray `@` in front of it); with nothing connected `device_connect`, in a second and not after `write_timeout_ms`; pulled out during one: `failed` |
+| a USB printer pulled out: another socket, nothing connected | with `keep_open`: a receipt; pull the cable out, put it into another socket, a receipt; pull it out, and a receipt with nothing connected | each receipt is printed once and whole, at once (Windows: no stray `@` in front of it); with nothing connected `device_connect`, in a second and not after `write_timeout_ms` |
 | a kept USB printer that is only switched off | the same with the printer's switch instead of the cable | the same answers; a printer that stays connected when it is off: `device_timeout` |
 | a kept USB printer that cannot tell its port status (Windows) | three receipts with `keep_open`, the service's log beside them | the log does not say "opening it again" for each one: then the printer cannot tell, and is opened anew every time, which costs a moment and nothing else |
 | the last piece of a job (Linux) | a short receipt; pull the cable out in the moment it is sent, several times | `printed` with nothing on paper is possible and cannot be told by the service; how often it happens |
 | one USB printer in two descriptions | with `keep_open` a receipt by the serial number, then one by the two numbers alone; then the other way round | `usb_described_twice`, and the text names the first description |
 | a USB printer with an interface of the maker's own kind (Linux) | `lsusb -v` of an old EPSON (`04b8:0202`), `GET /v2/system/usb` | it is listed when `/dev/usb/lp*` is there, and prints |
 | the port status of a USB printer | a look: all well; without paper; the cover open | `reasons` are the truth, or it always says `yes`; the meaning of the bits is from memory of the USB printer class |
-| the answers to `DLE EOT` by USB | the same with `"status": "dle_eot"` | an answer comes at all: many cheap printers send nothing by USB |
 | the Linux driver `usblp` | the same on a Linux computer; `lsusb` beside it | the numbers of its calls (`LPGETSTATUS` is `0x060B`) and the files read in `/sys` are from memory |
 | a bar code with runs of digits, as `raster` | `A1234567`, `12345B`, `A12B` | it scans to the same data (which digit of an odd run stays outside the pairs is from memory of the standard's annex; the code is right either way) |
 | the length of a driver's page | a long receipt by `windows_driver` | one page or several; what is fed at the end |
