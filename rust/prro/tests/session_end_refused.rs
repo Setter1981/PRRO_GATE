@@ -370,7 +370,11 @@ async fn a_press_that_could_make_no_end_does_not_speak_of_a_new_refusal() {
     let (before, sends) = (ledger(pool).await, g.tax.sends());
     let report = press(&g).await;
     assert_refused(&report, 65, "DELIVERY_RETRY_NOT_PERMITTED");
-    assert_refused(&report, 65, "no new END of the offline session could be made");
+    assert_refused(
+        &report,
+        65,
+        "no new END of the offline session could be made",
+    );
     assert_eq!((ledger(pool).await, g.tax.sends()), (before, sends));
 }
 
