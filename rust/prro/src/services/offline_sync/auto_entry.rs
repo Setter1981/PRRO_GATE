@@ -286,23 +286,39 @@ pub enum Trigger {
 pub const NEVER_LEFT_ENTRY_REASON: &str =
     "a send to the tax service could not open the connection (nothing was sent)";
 
-/// May `fiscal_number` work offline now — its shift open, offline work enabled for it, at least
-/// `codes_needed` unused offline codes, the monthly limit not used up? `None` — it may; else the
-/// first reason not to. One question for the automatic entry ([`enter`]) and for a register going on
-/// offline over a resting online document (`drain_interrupt::sell_over_online_hold`), both by the
-/// write path's own count of codes. Reads only, outside any write transaction, under the caller's
-/// register lease.
+/// What a register goes offline into — whether its shift is judged ([`may_work_offline`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryInto {
+    /// A new offline session: the shift must be `OPENED`, a shift is not opened into an outage
+    /// automatically.
+    NewSession,
+    /// Its own offline session, still `OPEN` (a stop was put back over it): the shift is not
+    /// judged. It may have been opened or closed offline in that session; each document meets the
+    /// write path's own guards.
+    ItsOpenSession,
+}
+
+/// May `fiscal_number` work offline now — its shift open (for a new session, [`EntryInto`]), offline
+/// work enabled for it, at least `codes_needed` unused offline codes, the monthly limit not used up?
+/// `None` — it may; else the first reason not to. One question for the automatic entry ([`enter`])
+/// and for a register going on offline over a resting online document
+/// (`drain_interrupt::sell_over_online_hold`), both by the write path's own count of codes. Reads
+/// only, outside any write transaction, under the caller's register lease.
 pub(crate) async fn may_work_offline(
     pool: &SqlitePool,
     clock: &dyn Clock,
     toggles: EnforcementToggles,
     fiscal_number: &str,
+    entry: EntryInto,
     codes_needed: i64,
 ) -> anyhow::Result<Option<NotEntered>> {
-    let shift = node_state::get(pool, fiscal_number)
-        .await?
-        .map(|node| node.shift_state);
-    Ok(if shift != Some(ShiftState::Opened) {
+    let shift_fits = match entry {
+        EntryInto::ItsOpenSession => true,
+        EntryInto::NewSession => node_state::get(pool, fiscal_number)
+            .await?
+            .is_some_and(|node| node.shift_state == ShiftState::Opened),
+    };
+    Ok(if !shift_fits {
         Some(NotEntered::ShiftNotOpened)
     } else if !fiscal_number_config::get(pool, fiscal_number)
         .await?
@@ -346,8 +362,15 @@ pub async fn enter(
 
     // An outage. May this register work offline now?
     let codes_needed = codes_the_next_offline_document_needs(pool, fiscal_number, doc_type).await?;
-    let refusal = if let Some(why) =
-        may_work_offline(pool, clock, toggles, fiscal_number, codes_needed).await?
+    let refusal = if let Some(why) = may_work_offline(
+        pool,
+        clock,
+        toggles,
+        fiscal_number,
+        EntryInto::NewSession,
+        codes_needed,
+    )
+    .await?
     {
         Some(why)
     } else if crate::db::repositories::delivery_reservation::fn_fence_active_pool(

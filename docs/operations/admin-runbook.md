@@ -296,7 +296,9 @@ register SELLS OFFLINE over it: a WARNING `AUTO_GO_OFFLINE` row, `cause` `held_l
 `held_connection_down`, naming the document. The status shows `DELIVERY_HELD_SELLING_OFFLINE`. The
 conditions are those of any offline work; if they are not met (too few codes for the first offline
 sale, the month's hours spent, offline not enabled, no open shift) the stop stays, said once per
-document in `AUTO_GO_OFFLINE_NOT_ENTERED`. When the tax service answers, that document is settled
+document in `AUTO_GO_OFFLINE_NOT_ENTERED`. A register whose stop was put back over that document (a
+restart, or one answer and then no link again) goes back to its own open offline session, whatever
+its shift: a shift closed or opened offline there goes on. When the tax service answers, that document is settled
 FIRST, as above. If the tax service holds it (or took the same bytes sent again), the offline
 documents are put after it and signed again before they are sent (`OFFLINE_TAIL_RECHAINED`, cause
 `held_online_accepted`; the acceptance's `OPERATOR_COMPLETION` row lists them in `kept_tail`). If a

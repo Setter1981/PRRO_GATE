@@ -1550,18 +1550,16 @@ async fn a_restart_over_a_lost_answer_goes_on_selling_offline() {
     assert!(why.is_empty(), "{why:?}");
 }
 
-/// KNOWN GAP, today's behaviour and not the wanted one: the same with the next shift opened during
-/// the outage. The shift is then `OPENED_LOCAL_PENDING_DRAIN`, `auto_entry::may_work_offline` asks
-/// for `OPENED`, and the register that was selling before the restart stays stopped until the tax
-/// service answers.
+/// The same with the next shift opened during the outage: back in its own offline session the
+/// register's shift is not judged (bd `PRRO_GATE-9dvx`; found by `harness_link_registration`).
 #[tokio::test]
-async fn known_gap_a_restart_over_a_lost_answer_stops_a_shift_opened_offline() {
+async fn a_restart_over_a_lost_answer_goes_on_selling_in_a_shift_opened_offline() {
     let (mode, sale, why) = a_restart_over_a_lost_answer(true).await;
     assert_eq!(
         (mode.as_str(), sale.as_str()),
-        ("STOP_MODE", "NODE_WAITS_TAX_SERVICE")
+        ("OFFLINE", "OFFLINE_LOCAL_ACK")
     );
-    assert_eq!(why, ["SHIFT_NOT_OPENED"]);
+    assert!(why.is_empty(), "{why:?}");
 }
 
 /// A kill at the second wire call of a round: the round's process dies, the next start runs; the

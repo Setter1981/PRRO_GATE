@@ -521,6 +521,155 @@ async fn s1_a_restart_restores_the_stop_and_the_next_pass_sells_again() {
     );
 }
 
+/// The register sells offline over the disputed sale (`fate`) and closes its shift there: the BEGIN,
+/// a sale, the Z; with `next` also the opening of the next shift and a sale in it.
+async fn shift_closed_offline(fate: Fate, next: bool) -> Gateway {
+    let g = shift_with_codes(14).await;
+    lose(&g, "SELL", CASH_SALE, fate).await;
+    moved_offline(&g).await;
+    sales_offline(&g, 1, 1).await;
+    issue(&g, CASHIER_A, "Z_REPORT", "z", NO_GOODS).await;
+    if next {
+        issue(&g, CASHIER_A, "SHIFT_OPEN", "open-2", NO_GOODS).await;
+        sales_offline(&g, 2, 1).await;
+    }
+    clean(g.app.db()).await;
+    g
+}
+
+/// The register's shift as the node has it.
+async fn shift_state(pool: &SqlitePool) -> String {
+    sqlx::query_scalar("SELECT shift_state FROM node_state WHERE fiscal_number = ?")
+        .bind(FN)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// One session through it all, and nothing said about a register that went on selling.
+async fn one_session_nothing_said(pool: &SqlitePool) {
+    assert_eq!(audit_rows(pool, ENTERED).await.len(), 1, "one session");
+    let said = audit_rows(pool, NOT_ENTERED).await;
+    assert!(said.is_empty(), "{said:?}");
+}
+
+/// A restart with the link down, the shift opened offline over the disputed document: the register
+/// goes back to its own open session and sells (bd `PRRO_GATE-9dvx`); the link back, everything is
+/// delivered.
+#[tokio::test]
+async fn s1_a_restart_in_a_shift_opened_offline_sells_again() {
+    let g = shift_closed_offline(Fate::NotTaken, true).await.restart().await;
+    let pool = g.app.db();
+    assert_eq!(node_mode(pool).await, "STOP_MODE");
+    assert_eq!(shift_state(pool).await, "OPENED_LOCAL_PENDING_DRAIN");
+    moved_offline(&g).await;
+    sales_offline(&g, 3, 1).await;
+    one_session_nothing_said(pool).await;
+
+    link_is_back(&g).await;
+    held_pass(&g).await;
+    accepted_under_the_tail(&g).await;
+    let idems = ["disputed", "off-1", "z", "open-2", "off-2", "off-3"];
+    the_drain_finishes(&g, &idems).await;
+    sells_online_again(&g).await;
+}
+
+/// The same without a restart: the tax service answers once — the stop is put back — and the link is
+/// gone again. The pass that cannot ask moves the register, and so does a request that finds no
+/// connection.
+#[tokio::test]
+async fn s1_an_answer_then_no_link_in_a_shift_opened_offline_sells_again() {
+    for by_the_request in [false, true] {
+        let g = shift_closed_offline(Fate::NotTaken, true).await;
+        link_is_back(&g).await;
+        g.tax.drop_send_in(0);
+        held_pass(&g).await;
+        assert_eq!(node_mode(g.app.db()).await, "STOP_MODE", "it answered");
+        g.tax.last_chk_down(true);
+        let (g, _) = with_probe(g, false, None);
+        if !by_the_request {
+            moved_offline(&g).await;
+        }
+        sales_offline(&g, 3, 1).await;
+        assert_eq!(node_mode(g.app.db()).await, "OFFLINE");
+        one_session_nothing_said(g.app.db()).await;
+    }
+}
+
+/// A restart with the shift closed offline and the next one not opened yet: back in the session, the
+/// next shift is opened offline and sells.
+#[tokio::test]
+async fn s1_a_restart_after_an_offline_z_opens_the_next_shift_offline() {
+    let g = shift_closed_offline(Fate::NotTaken, false)
+        .await
+        .restart()
+        .await;
+    let pool = g.app.db();
+    assert_eq!(node_mode(pool).await, "STOP_MODE");
+    assert_eq!(shift_state(pool).await, "CLOSING_LOCAL_PENDING_DRAIN");
+    moved_offline(&g).await;
+    issue(&g, CASHIER_A, "SHIFT_OPEN", "open-2", NO_GOODS).await;
+    sales_offline(&g, 2, 1).await;
+    one_session_nothing_said(pool).await;
+}
+
+/// A first entry judges the shift as ever, whatever sessions the register had before: a closed one is
+/// no session to go back to. (The state is put there by hand, as above.)
+#[tokio::test]
+async fn s1_a_first_entry_with_the_shift_not_open_stays_stopped() {
+    let g = shift_with_codes(10).await;
+    lose(&g, "SELL", CASH_SALE, Fate::Taken).await;
+    let pool = g.app.db();
+    sqlx::query(
+        "INSERT INTO offline_sessions (offline_session_id, fiscal_number, state, opened_at, closed_at) \
+         VALUES (randomblob(16), ?, 'CLOSED', '2026-07-01T00:00:00Z', '2026-07-01T01:00:00Z')",
+    )
+    .bind(FN)
+    .execute(pool)
+    .await
+    .unwrap();
+    for state in ["CLOSING", "OPENED_LOCAL_PENDING_DRAIN"] {
+        sqlx::query("UPDATE node_state SET shift_state = ? WHERE fiscal_number = ?")
+            .bind(state)
+            .bind(FN)
+            .execute(pool)
+            .await
+            .unwrap();
+        held_pass(&g).await;
+        assert_eq!(node_mode(pool).await, "STOP_MODE", "{state}");
+    }
+    assert_eq!(session_states(pool).await, vec!["CLOSED"]);
+    let said = audit_rows(pool, NOT_ENTERED).await;
+    assert_eq!(said.len(), 1, "once per hold and reason: {said:?}");
+    assert_eq!(said[0].1["why"], "SHIFT_NOT_OPENED");
+}
+
+/// Nothing is said about a register that sells offline already, though the codes have run down to
+/// the reserve; once it is stopped and that is what keeps it stopped, it is said — once.
+#[tokio::test]
+async fn s1_a_reason_is_said_when_it_keeps_the_register_stopped_and_not_before() {
+    let g = shift_with_codes(5).await;
+    lose(&g, "SELL", CASH_SALE, Fate::Taken).await;
+    moved_offline(&g).await;
+    sales_offline(&g, 1, 2).await;
+    for _ in 0..2 {
+        held_pass(&g).await;
+        assert_eq!(node_mode(g.app.db()).await, "OFFLINE");
+    }
+    one_session_nothing_said(g.app.db()).await;
+
+    let g = g.restart().await;
+    let pool = g.app.db();
+    for _ in 0..2 {
+        held_pass(&g).await;
+        assert_eq!(node_mode(pool).await, "STOP_MODE");
+    }
+    let said = audit_rows(pool, NOT_ENTERED).await;
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said[0].1["why"], "NO_OFFLINE_CODES");
+    clean(pool).await;
+}
+
 // ─── S2, S3: the link is back ────────────────────────────────────────────────
 
 const COMPLETED: &str = "OPERATOR_COMPLETION";
