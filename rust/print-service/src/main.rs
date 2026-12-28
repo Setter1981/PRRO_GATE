@@ -44,7 +44,7 @@ async fn session_stopped() {
     }
 }
 
-fn in_session(config: Option<&Path>, base_port: u16) -> anyhow::Result<()> {
+fn in_session(config: Option<&Path>, base_port: u16, origins: &[String]) -> anyhow::Result<()> {
     session::leave_own_console();
     // Without a console a panic's message has nowhere to go but the log.
     let usual = std::panic::take_hook();
@@ -64,14 +64,20 @@ fn in_session(config: Option<&Path>, base_port: u16) -> anyhow::Result<()> {
     }
     let own = session::own_folder(std::env::var_os("LOCALAPPDATA"));
     let stop = session_stopped();
-    session::run(config.as_deref(), base_port, session::id(), &own, stop)
+    let config = config.as_deref();
+    session::run(config, base_port, origins, session::id(), &own, stop)
 }
 
-fn console(config: Option<&Path>, listen: Option<SocketAddr>) -> anyhow::Result<()> {
+fn console(
+    config: Option<&Path>,
+    listen: Option<SocketAddr>,
+    origins: &[String],
+) -> anyhow::Result<()> {
     let mut settings = match config {
         Some(config) => Settings::load(config).context("the settings are refused")?,
         None => Settings::default(),
-    };
+    }
+    .with_origins(origins)?;
     if let Some(listen) = listen {
         settings.listen = listen;
     }
@@ -122,11 +128,23 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match (cli.command, cli.config) {
         (Some(Command::Service { command }), _) => service(command),
-        (Some(Command::Session { config, base_port }), _) => {
-            in_session(config.as_deref(), base_port)
-        }
-        (Some(Command::Serve { config, listen }), _) => console(config.as_deref(), listen),
-        (None, Some(config)) => console(Some(&config), None),
+        (
+            Some(Command::Session {
+                config,
+                base_port,
+                allow_origin,
+            }),
+            _,
+        ) => in_session(config.as_deref(), base_port, &allow_origin),
+        (
+            Some(Command::Serve {
+                config,
+                listen,
+                allow_origin,
+            }),
+            _,
+        ) => console(config.as_deref(), listen, &allow_origin),
+        (None, Some(config)) => console(Some(&config), None, &[]),
         // The parser has already asked for one of the two.
         (None, None) => anyhow::bail!("--config <file> is required"),
     }

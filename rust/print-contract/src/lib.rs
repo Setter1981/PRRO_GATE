@@ -222,7 +222,7 @@
 //! | `qr_not_supported` | refused | a `qr` item on a printer without QR |
 //! | `queue_full` | refused | the printer's queue is full; try again later |
 //! | `stopping` | refused | the service is stopping and accepts nothing new |
-//! | `browser_request` | refused | the request has an `Origin` or a `Sec-Fetch-Site` header, or is an `OPTIONS`: it comes from a web page or a browser, and only programs may call. On every route, before anything else of the request is read |
+//! | `browser_request` | refused | the request comes from a web page (by its `Origin` or `Sec-Fetch-Site` header, or it is an `OPTIONS`) whose origin the settings do not allow (`allowed_origins`, none by default; the rules: [`v2`], "Who may call"). On every route, before anything else of the request is read |
 //! | `device_connect` | failed | could not reach the device (connection refused, folder missing; no Windows printer of that name, no default printer for `@default`, the Windows print spooler does not answer, a Windows queue that would not start the document; for `windows_driver` also: its driver gave no page or font, its page is too narrow for the grid, its port would ask for a file name) |
 //! | `device_write` | failed | the device took part of the job and then failed (for `windows_raw`: writing into the queue or ending the document failed; for `windows_driver`: drawing, a page's end or the document's end failed — the part already given may still print) |
 //! | `device_timeout` | failed | the device did not take the whole job within the device timeout |
@@ -291,7 +291,7 @@ pub mod reason {
     pub const QUEUE_FULL: &str = "queue_full";
     /// The service is stopping.
     pub const STOPPING: &str = "stopping";
-    /// The request comes from a browser.
+    /// The request comes from a web page that may not call.
     pub const BROWSER_REQUEST: &str = "browser_request";
     /// Could not reach the device.
     pub const DEVICE_CONNECT: &str = "device_connect";

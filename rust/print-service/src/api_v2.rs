@@ -299,6 +299,7 @@ async fn about(State(reg): State<Arc<Registry>>) -> Json<v2::About> {
         connections: reg.connections().into_iter().map(String::from).collect(),
         features: reg.features().into_iter().map(String::from).collect(),
         ignored_settings: reg.ignored_settings.clone(),
+        browser_origins: reg.origins.count(),
         session: reg.session,
         listen: reg.listen.to_string(),
     })

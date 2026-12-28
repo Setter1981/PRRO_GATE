@@ -194,10 +194,23 @@
 //! Any program that can reach the port: the service asks nobody who they are. By default it listens
 //! on its own computer only.
 //!
-//! **A browser cannot be a caller**, a web page or its script included: otherwise any page somebody
-//! opens could print through their computer. A request with an `Origin` or a `Sec-Fetch-Site` header
-//! (browsers send them, programs do not) is refused `browser_request` (403) on every route, before
-//! anything else of it is read; so is every `OPTIONS`, and no answer has CORS headers.
+//! **A web page** (a trading program that runs in a browser) is served only if the service's owner
+//! listed its origin, `scheme://host[:port]`; by default none is: otherwise any page somebody opens
+//! could print through their computer. [`About::browser_origins`] says how many are listed. A page
+//! sends its requests as a program does; the browser adds the headers. On every route, before
+//! anything else of the request is read:
+//!
+//! - an `Origin` that is listed: the request is served, and the answer (a refusal too) has
+//!   `Access-Control-Allow-Origin: <that origin>` and `Vary: Origin`. No cookies and no other
+//!   credentials are allowed;
+//! - an `Origin` that is not listed (`null` is none): refused `browser_request` (403), without those
+//!   headers, so the page is not shown the answer — its browser says so in its console;
+//! - `OPTIONS`, a browser's question before a page's request: 204 for a listed origin, with the
+//!   methods `GET, POST`, the header `Content-Type`, and
+//!   `Access-Control-Allow-Private-Network: true` when that is asked; 403 for any other, or without
+//!   an `Origin`;
+//! - no `Origin` but a `Sec-Fetch-Site`: served when it is `none` (an address typed into the browser)
+//!   or `same-origin`, else refused `browser_request`.
 //!
 //! The `Content-Type` of a `POST` must be `application/json` (parameters, `charset`, are allowed);
 //! any other, or none, is refused `bad_request`.
@@ -772,6 +785,10 @@ pub struct About {
     /// service's, or a key is written wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ignored_settings: Vec<String>,
+    /// How many origins of web pages may call it (1 also when any page may); 0: it serves no page.
+    /// A service from before this field, which leaves it out, serves none either.
+    #[serde(default)]
+    pub browser_origins: usize,
     /// The number of the Windows session it runs in, when it runs as a session's own service.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<u32>,

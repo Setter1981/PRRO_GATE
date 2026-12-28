@@ -130,10 +130,12 @@ pub fn for_session(mut settings: Settings, session: u32, port: u16) -> Settings 
 /// Run in the Windows session `session` ([`id`]) until `stop`: log, start, serve. An error has
 /// been said in the log, too. `config` is an absolute path, or `None`: the defaults and no named
 /// printer, for a caller that describes the session's printer in the request (`@default`,
-/// usually). `own` is where the log goes when the settings do not say ([`own_folder`]).
+/// usually). `origins`: those of `--allow-origin`. `own` is where the log goes when the settings do
+/// not say ([`own_folder`]).
 pub fn run(
     config: Option<&Path>,
     base_port: u16,
+    origins: &[String],
     session: Result<u32, String>,
     own: &Path,
     stop: impl Future<Output = ()> + Send + 'static,
@@ -156,7 +158,9 @@ pub fn run(
         .map_err(|e| anyhow!("cannot tell which Windows session this is: {e}"))
         .and_then(|session| {
             let port = port(base_port, session).map_err(|e| anyhow!(e))?;
-            let settings = settings.context("the settings are refused")?;
+            let settings = settings
+                .and_then(|s| s.with_origins(origins))
+                .context("the settings are refused")?;
             Program::start(for_session(settings, session, port))
         });
     let ended = started.and_then(|program| Ok(program.run(stop)?));

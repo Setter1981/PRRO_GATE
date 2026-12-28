@@ -40,6 +40,10 @@ pub enum Command {
         /// address beyond this computer lets any program that can reach the port print.
         #[arg(long, value_name = "IP:PORT")]
         listen: Option<SocketAddr>,
+        /// Let the web pages of this origin call (a trading program that runs in a browser), beside
+        /// those of the settings' `allowed_origins`; may be given several times. "*": any page.
+        #[arg(long, value_name = "SCHEME://HOST[:PORT]")]
+        allow_origin: Vec<String>,
     },
     /// The print service as a Windows service: it runs without anybody logged on, starts with
     /// Windows, and is stopped gracefully by the service manager.
@@ -59,6 +63,9 @@ pub enum Command {
         /// Listen on 127.0.0.1:<base port + number of the Windows session>.
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         base_port: u16,
+        /// Let the web pages of this origin call, as with `serve`; may be given several times.
+        #[arg(long, value_name = "SCHEME://HOST[:PORT]")]
+        allow_origin: Vec<String>,
     },
 }
 

@@ -16,7 +16,9 @@
 //! everything but the drawing calls), `wingdi` (those calls; Windows only), [`serial`] (a serial
 //! port: everything but the system's calls), `winserial` and `unixserial` (those calls, one of them
 //! in a build), [`printers`] (queues and workers), [`api`] and `api_v2` (the routes of the two
-//! versions), [`cli`] (the command line), [`log`] (the console or a file),[`service`] (the program as a Windows service), [`session`] (the program in a person's
+//! versions), `caller` and [`origins`] (which web pages may call), [`cli`] (the command line),
+//! [`log`] (the console or a file), [`service`] (the program as a Windows service), [`session`] (the
+//! program in a person's
 //! Windows session, on a terminal server; its Windows calls: `winsession`). Operator's guide:
 //! `docs/operations/print-service.md`.
 //!
@@ -38,6 +40,7 @@ pub mod described;
 pub mod device;
 pub mod driver;
 pub mod log;
+pub mod origins;
 pub mod plan;
 pub mod printers;
 pub mod render;
@@ -121,6 +124,12 @@ impl Program {
         }
         if let Some(line) = config::open_to_others(self.settings.listen) {
             tracing::warn!("{line}");
+        }
+        if self.settings.allowed_origins.any() {
+            tracing::warn!(
+                "allowed_origins is \"*\": any web page that a person here opens can print and open \
+                 the cash drawer"
+            );
         }
         if let Some(line) = self.settings.no_named_printer() {
             tracing::info!("{line}");

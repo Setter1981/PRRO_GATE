@@ -35,6 +35,7 @@ use crate::config::{valid_address, Platform, PrinterSettings, Settings, Target};
 use crate::described::{key_of, Described, Host};
 use crate::device::{Device, DeviceError, EscposTcp, FileDir, Handover, QueueJob, Unavailable};
 use crate::driver::{Drawer, Pen, WindowsDriver};
+use crate::origins::Origins;
 use crate::render::{self, Frame, Layout, Refusal};
 use crate::serial::{Line, SerialPrinter, SerialSystem};
 use crate::spooler::{InFlight, Spooler, WindowsRaw, READS_IN_FLIGHT};
@@ -706,6 +707,8 @@ pub struct Registry {
     pub session: Option<u32>,
     /// The keys of the settings file that were passed over ([`Settings::ignored`]).
     pub ignored_settings: Vec<String>,
+    /// The web pages that may call.
+    pub origins: Origins,
     named: Vec<Arc<Printer>>,
     inline: Mutex<Vec<Arc<Printer>>>,
     described: Arc<DescribedPrinters>,
@@ -779,6 +782,7 @@ impl Registry {
             listen: settings.listen,
             session: settings.session,
             ignored_settings: settings.ignored.clone(),
+            origins: settings.allowed_origins.clone(),
             named,
             inline: Mutex::new(Vec::new()),
             described: Arc::new(DescribedPrinters {

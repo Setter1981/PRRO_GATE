@@ -1,9 +1,9 @@
-//! Who may call: any program, never a web page in a browser.
+//! Who may call: any program, and of the web pages only those of an origin the settings allow.
 
 mod support;
 
 use axum::body::Body;
-use axum::http::{Method, Request};
+use axum::http::{HeaderMap, Method, Request};
 use axum::Router;
 use serde_json::{json, Value};
 use support::{file, job};
@@ -17,9 +17,14 @@ struct Desk {
 
 impl Desk {
     fn new() -> Desk {
+        Desk::allowing("[]")
+    }
+
+    /// With these `allowed_origins`.
+    fn allowing(origins: &str) -> Desk {
         let dir = tempfile::tempdir().unwrap();
         let toml = format!(
-            "allow_file_connection = true\n{}",
+            "allow_file_connection = true\nallowed_origins = {origins}\n{}",
             file("front", dir.path(), "")
         );
         let settings = print_service::Settings::from_toml(&toml).unwrap();
@@ -47,6 +52,7 @@ impl Desk {
         b
     }
 
+    /// Ask as one who gets no CORS header.
     async fn ask(
         &self,
         method: Method,
@@ -54,23 +60,45 @@ impl Desk {
         headers: &[(&str, &str)],
         body: &Value,
     ) -> (u16, Value) {
+        let (code, headers, answer) = self.send(method, path, headers, body).await;
+        assert_eq!(cors(&headers), [""; 0], "{path}");
+        (code, answer)
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &Value,
+    ) -> (u16, HeaderMap, Value) {
         let mut request = Request::builder().method(method).uri(path);
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
         let request = request.body(Body::from(body.to_string())).unwrap();
         let r = self.app.clone().oneshot(request).await.unwrap();
-        let cors = |h: &axum::http::HeaderName| h.as_str().starts_with("access-control-");
-        assert!(!r.headers().keys().any(cors), "{path}: {:?}", r.headers());
-        let code = r.status().as_u16();
-        let bytes = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
-        (code, serde_json::from_slice(&bytes).unwrap_or_default())
+        let (head, body) = r.into_parts();
+        let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+        let answer = serde_json::from_slice(&bytes).unwrap_or_default();
+        (head.status.as_u16(), head.headers, answer)
     }
 
     /// How many jobs are in the folder.
     fn printed(&self) -> usize {
         std::fs::read_dir(self.dir.path()).unwrap().count()
     }
+}
+
+/// The CORS headers and `Vary` of an answer, `name: value`, sorted.
+fn cors(headers: &HeaderMap) -> Vec<String> {
+    let is_one = |name: &str| name.starts_with("access-control-") || name == "vary";
+    let shown = headers.iter().filter(|(name, _)| is_one(name.as_str()));
+    let mut shown: Vec<String> = shown
+        .map(|(name, value)| format!("{name}: {}", value.to_str().unwrap()))
+        .collect();
+    shown.sort();
+    shown
 }
 
 const JSON: (&str, &str) = ("content-type", "application/json");
@@ -94,7 +122,7 @@ async fn a_web_page_cannot_print_in_either_version() {
             [JSON, CROSS_SITE],
             // What a page that got its own name to this computer's address sends.
             [JSON, ("origin", "http://127.0.0.1:9120")],
-            [JSON, ("sec-fetch-site", "same-origin")],
+            [JSON, ("sec-fetch-site", "same-site")],
             [JSON, ("origin", "null")],
         ] {
             let (code, a) = desk.ask(Method::POST, path, &headers, &body).await;
@@ -124,8 +152,7 @@ async fn a_browser_is_shown_nothing_on_any_route() {
         (Method::POST, "/v2/look", 2),
         (Method::GET, "/v2/look", 2),
     ] {
-        // `none`: the address typed into the browser itself.
-        for header in [ORIGIN, CROSS_SITE, ("sec-fetch-site", "none")] {
+        for header in [ORIGIN, CROSS_SITE, ("sec-fetch-site", "same-site")] {
             let (code, a) = desk.ask(method.clone(), path, &[JSON, header], &look).await;
             assert_eq!(code, 403, "{method} {path} {header:?}: {a}");
             assert_eq!(a["schema_version"], schema, "{path}: {a}");
@@ -158,6 +185,144 @@ async fn options_is_refused_on_every_route() {
             assert_eq!(a["reason_code"], "browser_request", "{path}: {a}");
         }
     }
+}
+
+/// A person looks: the address typed into the browser, a link of the shown page followed.
+#[tokio::test]
+async fn an_address_typed_into_a_browser_shows_the_answer() {
+    let desk = Desk::new();
+    for site in ["none", "same-origin"] {
+        let headers = [("sec-fetch-site", site), ("sec-fetch-mode", "navigate")];
+        for path in ["/v2/about", "/v1/printers", "/v1/printers/front/status"] {
+            let (code, a) = desk.ask(Method::GET, path, &headers, &Value::Null).await;
+            assert_eq!(code, 200, "{path} {site}: {a}");
+            assert!(a["schema_version"].is_u64(), "{path} {site}: {a}");
+        }
+    }
+    let (_, a) = desk.ask(Method::GET, "/v2/about", &[], &Value::Null).await;
+    assert_eq!(a["browser_origins"], 0, "{a}");
+}
+
+/// A trading program that runs in a browser.
+#[tokio::test]
+async fn a_page_of_an_allowed_origin_prints_and_reads_its_answers() {
+    let desk = Desk::allowing(r#"["https://Shop.example", "http://192.0.2.7:8080"]"#);
+    // As browsers write them; the first is in the settings with another case.
+    for (n, origin) in ["https://shop.example", "http://192.0.2.7:8080"].into_iter().enumerate() {
+        let page = [JSON, ("origin", origin), CROSS_SITE];
+        let its = [format!("access-control-allow-origin: {origin}"), "vary: Origin".into()];
+        let (code, headers, a) = desk
+            .send(Method::POST, "/v2/print", &page, &desk.v2_job())
+            .await;
+        assert_eq!((code, &a["outcome"]), (200, &json!("printed")), "{a}");
+        assert_eq!(cors(&headers), its, "{origin}");
+        assert_eq!(desk.printed(), n + 1);
+
+        // Version 1, a look, a refusal and a route that is not there: the page is shown them too.
+        for (method, path, kind, want) in [
+            (Method::GET, "/v1/printers", JSON, 200),
+            (Method::GET, "/v2/about", JSON, 200),
+            (Method::POST, "/v2/print", JSON, 400),
+            (Method::POST, "/v2/print", TEXT, 400),
+            (Method::GET, "/v2/nowhere", JSON, 404),
+        ] {
+            let page = [kind, ("origin", origin)];
+            let (code, headers, a) = desk.send(method, path, &page, &Value::Null).await;
+            assert_eq!(code, want, "{path}: {a}");
+            assert_eq!(cors(&headers), its, "{path}");
+        }
+    }
+    let (_, a) = desk.ask(Method::GET, "/v2/about", &[], &Value::Null).await;
+    assert_eq!(a["browser_origins"], 2, "{a}");
+}
+
+#[tokio::test]
+async fn an_origin_is_allowed_whole_or_not_at_all() {
+    let desk = Desk::allowing(r#"["https://shop.example", "http://192.0.2.7:8080"]"#);
+    let own = desk.v2_job();
+    for origin in [
+        "http://shop.example",
+        "https://shop.example:8443",
+        "https://shop.example.evil.example",
+        "https://shop.exampl",
+        "https://till.shop.example",
+        "http://192.0.2.7",
+        "http://192.0.2.7:80801",
+        "https://192.0.2.7:8080",
+        "null",
+        "",
+    ] {
+        let (code, a) = desk
+            .ask(Method::POST, "/v2/print", &[JSON, ("origin", origin)], &own)
+            .await;
+        assert_eq!(code, 403, "{origin}: {a}");
+        assert_eq!(a["reason_code"], "browser_request", "{origin}: {a}");
+        // What a person needs to allow it.
+        let text = a["reason_text"].as_str().unwrap();
+        assert!(text.contains(origin), "{origin}: {text}");
+        assert!(text.contains("allowed_origins"), "{origin}: {text}");
+    }
+    // An allowed origin beside another one: no browser sends that.
+    let two = [JSON, ORIGIN, ("origin", "https://other.example")];
+    let (code, a) = desk.ask(Method::POST, "/v2/print", &two, &own).await;
+    assert_eq!(code, 403, "{a}");
+    assert_eq!(desk.printed(), 0);
+}
+
+#[tokio::test]
+async fn the_preflight_is_answered_for_an_allowed_origin_only() {
+    let desk = Desk::allowing(r#"["https://shop.example"]"#);
+    let wanted = ("access-control-request-method", "POST");
+    let private = |value| ("access-control-request-private-network", value);
+    let mut its = vec![
+        "access-control-allow-headers: Content-Type",
+        "access-control-allow-methods: GET, POST",
+        "access-control-allow-origin: https://shop.example",
+        "access-control-max-age: 600",
+        "vary: Origin",
+    ];
+    for path in ["/v1/print", "/v2/print", "/v2/look", "/v2/about"] {
+        for asked in [&[ORIGIN, wanted][..], &[ORIGIN, wanted, private("false")][..]] {
+            let (code, headers, a) = desk
+                .send(Method::OPTIONS, path, asked, &Value::Null)
+                .await;
+            assert_eq!((code, a), (204, Value::Null), "{path}");
+            assert_eq!(cors(&headers), its, "{path} {asked:?}");
+        }
+        for other in ["https://shop.example:8443", "null"] {
+            let asked = [("origin", other), wanted, private("true")];
+            let (code, a) = desk.ask(Method::OPTIONS, path, &asked, &Value::Null).await;
+            assert_eq!(code, 403, "{path} {other}: {a}");
+            assert_eq!(a["reason_code"], "browser_request", "{path}: {a}");
+        }
+    }
+    // A page of the internet that calls this very computer.
+    its.insert(3, "access-control-allow-private-network: true");
+    let asked = [ORIGIN, wanted, private("true")];
+    let (code, headers, _) = desk
+        .send(Method::OPTIONS, "/v2/print", &asked, &Value::Null)
+        .await;
+    assert_eq!((code, cors(&headers)), (204, its.iter().map(|h| h.to_string()).collect()));
+}
+
+/// The owner's explicit choice; the answer still names the page's own origin.
+#[tokio::test]
+async fn any_page_may_call_when_the_settings_say_so() {
+    let desk = Desk::allowing(r#"["*"]"#);
+    for (n, origin) in ["https://shop.example", "http://a:1", "null"].into_iter().enumerate() {
+        let page = [JSON, ("origin", origin)];
+        let (code, headers, a) = desk
+            .send(Method::POST, "/v2/print", &page, &desk.v2_job())
+            .await;
+        assert_eq!(code, 200, "{a}");
+        assert_eq!(desk.printed(), n + 1);
+        let its = [format!("access-control-allow-origin: {origin}"), "vary: Origin".into()];
+        assert_eq!(cors(&headers), its);
+    }
+    // One that does not say which page it is.
+    let page = [JSON, CROSS_SITE];
+    let (code, a) = desk.ask(Method::GET, "/v2/about", &page, &Value::Null).await;
+    assert_eq!(code, 403, "{a}");
 }
 
 #[tokio::test]

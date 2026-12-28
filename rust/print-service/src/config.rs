@@ -21,6 +21,7 @@ use serde::de::Visitor;
 use serde::{Deserialize, Deserializer};
 
 use crate::caps::{Capabilities, Overrides};
+use crate::origins::Origins;
 
 /// The default listen address: the local computer only, port 9120.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:9120";
@@ -138,6 +139,8 @@ pub struct Settings {
     /// May a version 2 request describe a folder (connection `file`)? Off: a caller on the
     /// network must not be able to write files (`allow_file_connection`).
     pub allow_file_connection: bool,
+    /// The web pages that may call (`allowed_origins`, and the flag `--allow-origin`).
+    pub allowed_origins: Origins,
     /// The Windows session a run in a person's session is in ([`crate::session`]); not a key of
     /// the file.
     pub session: Option<u32>,
@@ -225,6 +228,8 @@ struct RawSettings {
     max_described_printers: usize,
     #[serde(default)]
     allow_file_connection: bool,
+    #[serde(default)]
+    allowed_origins: Vec<String>,
     #[serde(default = "default_log_level")]
     log_level: String,
     #[serde(default)]
@@ -339,6 +344,15 @@ impl Settings {
         })
     }
 
+    /// These settings with the origins of the command line's `--allow-origin` added to the file's.
+    pub fn with_origins(self, entries: &[String]) -> Result<Settings, SettingsError> {
+        let both = self.allowed_origins.and(entries);
+        Ok(Settings {
+            allowed_origins: both.map_err(|e| err(format!("--allow-origin: {e}")))?,
+            ..self
+        })
+    }
+
     /// These settings, for a Windows service, if one may run with them. It runs under its own
     /// account (LocalSystem), outside every person's session: it does not see their printers, so
     /// [`DEFAULT_PRINTER`] would be nobody's. A printer described in a request is held to the same
@@ -410,6 +424,9 @@ impl Settings {
                 raw.max_described_printers
             )));
         }
+        let allowed_origins = Origins::default()
+            .and(&raw.allowed_origins)
+            .map_err(|e| err(format!("allowed_origins: {e}")))?;
         let log_level = tracing::Level::from_str(&raw.log_level).map_err(|_| {
             err(format!(
                 "log_level = {:?} is not one of error, warn, info, debug, trace",
@@ -466,6 +483,7 @@ impl Settings {
             idle_printer: Duration::from_secs(raw.idle_printer_secs),
             max_described_printers: raw.max_described_printers,
             allow_file_connection: raw.allow_file_connection,
+            allowed_origins,
             session: None,
             windows_service: false,
             log_level,

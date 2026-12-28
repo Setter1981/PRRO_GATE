@@ -70,15 +70,45 @@ settings, lets programs of other computers print. The service asks nobody who th
 that can reach the port can print. The log warns about it in one line at the start; who can reach
 the port is the firewall's business.
 
-**A browser cannot be a caller**, in either version. Otherwise any web page a person opens could
-print, or open the cash drawer, through that person's computer. A request with an `Origin` or a
-`Sec-Fetch-Site` header — browsers send them, programs do not — is refused `browser_request`
-(HTTP 403) on every route, before anything else of it is read. So an address of the service typed
-into a browser shows that refusal too: look at the service with `Invoke-RestMethod` or `curl`. A web
-application prints through its own server or a program on the computer, not from its page. One thing
-is left open: a hostile page whose own host name is made to point at this computer (DNS rebinding)
-could read what the GET routes show, such as the printers' names and the service's version, but it
-cannot print or open the drawer.
+**Web pages are refused** unless the owner allows them, in either version. Otherwise any page a
+person opens could print, or open the cash drawer, through that person's computer. A request a
+browser sends for a page is known by its `Origin` header (programs send none); it is refused
+`browser_request` (HTTP 403) before anything else of it is read. An address of the service typed
+into the browser itself, `http://127.0.0.1:9120/v2/about`, shows the answer. One thing is left open:
+a hostile page whose own host name is made to point at this computer (DNS rebinding) could read what
+the GET routes show, such as the printers' names and the service's version, but it cannot print or
+open the drawer.
+
+**A trading program that runs in a browser** is allowed by the origin of its pages — what the
+browser's address line shows up to the first `/` after the host:
+
+```toml
+allowed_origins = ["https://till.example.com", "http://192.0.2.7:8080"]
+```
+
+or, without a settings file, by the flag, once for each origin (with both, the flag's are added to
+the file's; the `session` form takes it too):
+
+```
+print-service serve --allow-origin https://till.example.com
+```
+
+- The whole origin counts: the scheme, the host and the port. `https://till.example.com` does not
+  allow `http://till.example.com`, port 8443 of the same host, or another name under
+  `example.com`; there are no patterns. The case of the letters does not matter, and the usual port
+  (443, 80) may be left out. An entry that is no origin (a path or a `/` at its end, no scheme) stops
+  the start with a message that names it.
+- The refusal's text names the origin that was refused: copy it from there (the browser's console,
+  its network page, shows the 403).
+- `["*"]`, alone, allows **every** page in the world that a person here opens. The log warns about it
+  at every start.
+- `browser_origins` of `GET /v2/about` is how many are allowed: 0 — this service takes no page.
+- A page loaded by `https://` can call the service of its own computer, `http://127.0.0.1:9120` or
+  `http://localhost:9120`. It **cannot** call a service on **another** computer by `http://`: the
+  browser itself blocks that ("mixed content"), whatever is allowed here. Each computer with a
+  browser then needs its own print service (which may print to a network printer), or the page itself
+  must come by `http://`. Some browsers also ask the person whether the page may reach devices of the
+  local network.
 
 It serves until Ctrl-C (or SIGTERM on Linux). On the stop it accepts nothing new, gives each
 printer up to `stop_grace_ms` to finish the job it is printing, drops what is still queued, and
@@ -340,6 +370,9 @@ max_described_printers = 64
 # Version 2: may a request describe a folder to write jobs into? (Any program that can reach the
 # port could then write files; for tests only.)
 allow_file_connection = false
+# The web pages that may call: the origins ("https://till.example.com") of a trading program that runs
+# in a browser. Empty: no page. ["*"]: any page there is (see "Running it").
+allowed_origins = []
 # error, warn, info, debug or trace.
 log_level = "info"
 # Write the log to this file instead of the console. At 10 MB it is renamed to <file>.1
@@ -505,7 +538,7 @@ number is wrong.
 | `POST /v2/print` | a job |
 | `POST /v2/look` | how a described printer is now |
 | `POST /v2/test` | the test sheet on a described printer |
-| `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`, `unencodable`), `ignored_settings` (keys of its settings file it does not know), the session, the address |
+| `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`, `unencodable`), `ignored_settings` (keys of its settings file it does not know), `browser_origins` (how many origins of web pages may call), the session, the address |
 | `GET /v2/system/printers?wait_ms=5000` | the printers the operating system knows |
 | `GET /v2/system/serial?wait_ms=5000` | the serial ports the operating system knows |
 

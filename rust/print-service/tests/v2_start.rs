@@ -28,6 +28,7 @@ fn serve_takes_a_settings_file_an_address_both_or_nothing() {
     let serve = |config: Option<&str>, listen: Option<&str>| cli::Command::Serve {
         config: config.map(PathBuf::from),
         listen: listen.map(|l| l.parse().unwrap()),
+        allow_origin: vec![],
     };
     for (args, want) in [
         (&["serve"][..], serve(None, None)),
@@ -48,6 +49,48 @@ fn serve_takes_a_settings_file_an_address_both_or_nothing() {
     }
     let e = command(&["serve", "--listen", "localhost:9120"]).unwrap_err();
     assert!(e.contains("--listen"), "{e}");
+    let (a, b) = ("https://till.example", "http://192.0.2.7:8080");
+    assert_eq!(
+        command(&["serve", "--allow-origin", a, "--allow-origin", b]),
+        Ok(cli::Command::Serve {
+            config: None,
+            listen: None,
+            allow_origin: vec![a.into(), b.into()],
+        })
+    );
+}
+
+#[test]
+fn the_allowed_origins_are_checked_at_the_start() {
+    let none = Settings::default().allowed_origins;
+    assert_eq!((none.count(), none.any()), (0, false));
+    let read = |list: &str| Settings::from_toml(&format!("allowed_origins = {list}"));
+    let s = read(r#"["https://Till.example", "https://till.example:443", "http://a:81"]"#).unwrap();
+    assert_eq!(s.allowed_origins.count(), 2);
+    // The flag adds to the file's.
+    let more = ["http://a:82".to_string()];
+    let both = s.clone().with_origins(&more).unwrap().allowed_origins;
+    assert_eq!(both.count(), 3);
+    assert!(both.allow("http://a:81") && both.allow("http://a:82"));
+    let any = read(r#"["*"]"#).unwrap().allowed_origins;
+    assert_eq!((any.count(), any.any()), (1, true));
+
+    for (list, named) in [
+        (r#"["https://till.example", "till.example"]"#, "\"till.example\""),
+        (r#"["https://till.example/app"]"#, "\"https://till.example/app\""),
+        (r#"["https://*.example"]"#, "\"https://*.example\""),
+        (r#"["null"]"#, "\"null\""),
+        (r#"["*", "https://till.example"]"#, "https://till.example"),
+        (r#""https://till.example""#, "allowed_origins"),
+    ] {
+        let e = read(list).unwrap_err().0;
+        assert!(e.contains("allowed_origins"), "{list}: {e}");
+        assert!(e.contains(named), "{list}: {e}");
+    }
+    for wrong in ["till.example", "*"] {
+        let e = s.clone().with_origins(&[wrong.into()]).unwrap_err().0;
+        assert!(e.contains("--allow-origin") && e.contains(wrong), "{e}");
+    }
 }
 
 #[test]
@@ -197,6 +240,7 @@ fn connections() -> Vec<&'static str> {
 
 const NO_NAMED: &str = "only printers described in the request (version 2) can be printed to";
 const OPEN: &str = "any program that can reach this port can print";
+const ANY_PAGE: &str = "any web page that a person here opens can print";
 
 #[test]
 fn without_a_settings_file_the_program_serves_and_says_what_it_is() {
@@ -225,6 +269,23 @@ fn without_a_settings_file_the_program_serves_and_says_what_it_is() {
     assert_eq!(said.len(), 1, "{log:#?}");
     assert!(said[0].contains("INFO"), "{said:?}");
     assert!(!log.iter().any(|l| l.contains(OPEN)), "{log:#?}");
+}
+
+#[test]
+fn any_web_page_is_warned_about_once_and_a_wrong_origin_ends_the_start() {
+    for (origin, warnings) in [("*", 1), ("https://till.example", 0)] {
+        let local = ["serve", "--listen", "127.0.0.1:0", "--allow-origin", origin];
+        let mut p = Program::start(&local);
+        let port = p.port();
+        assert_eq!(about(port).browser_origins, 1);
+        let log = p.all_of_the_start(port);
+        let said: Vec<&String> = log.iter().filter(|l| l.contains(ANY_PAGE)).collect();
+        assert_eq!(said.len(), warnings, "{log:#?}");
+        assert!(said.iter().all(|l| l.contains("WARN")), "{said:?}");
+    }
+    let mut p = Program::start(&["serve", "--allow-origin", "https://till.example/"]);
+    p.says("\"https://till.example/\" is not an origin");
+    assert!(!p.child.wait().unwrap().success());
 }
 
 #[test]
