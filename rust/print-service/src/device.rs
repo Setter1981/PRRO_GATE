@@ -22,7 +22,7 @@ use tokio::net::{TcpSocket, TcpStream};
 
 use crate::driver::Pen;
 use crate::render::{Layout, Refusal};
-use crate::serial::Line;
+use crate::serial::{Line, PortLook};
 
 /// A boxed future, so that [`Device`] can be used as `dyn Device`.
 pub type DeviceFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -171,9 +171,9 @@ pub trait Device: Send + Sync + 'static {
         Box::pin(async { Err(not_serial()) })
     }
 
-    /// [`Device::look`] at a serial port set up as this look says: what the port shows, in words.
-    /// The other devices keep this default, which fails.
-    fn look_on<'a>(&'a self, line: &'a Line) -> DeviceFuture<'a, Result<String, DeviceError>> {
+    /// [`Device::look`] at a serial port set up as this look says: what the port shows. The other
+    /// devices keep this default, which fails.
+    fn look_on<'a>(&'a self, line: &'a Line) -> DeviceFuture<'a, Result<PortLook, DeviceError>> {
         let _ = line;
         Box::pin(async { Err(not_serial()) })
     }

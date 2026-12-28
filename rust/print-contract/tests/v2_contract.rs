@@ -211,6 +211,7 @@ fn the_known_outcomes_and_states_keep_their_words() {
     }
     for (state, word) in [
         (State::Ready, "ready"),
+        (State::NotReady, "not_ready"),
         (State::Unreachable, "unreachable"),
         (State::Unknown, "unknown"),
     ] {

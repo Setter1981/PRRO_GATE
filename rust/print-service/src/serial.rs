@@ -562,13 +562,13 @@ impl SerialPrinter {
 
     /// The printer's lines: of the kept port, else of the port opened for this look and closed
     /// after it. A port another program holds is not waited for.
-    async fn look_now(&self, line: &Line) -> Result<String, DeviceError> {
+    async fn look_now(&self, line: &Line) -> Result<PortLook, DeviceError> {
         let what = "the look";
         let mut place = self
             .place(what, line.open_timeout + self.write_timeout)
             .await?;
         let mut time = self.time(line);
-        let text = |lines: Option<Lines>| ready_text(&self.port, &line.settings, lines);
+        let seen = |lines: Option<Lines>| seen(&self.port, &line.settings, lines);
         if place.is_some() {
             let (system, name) = (self.system.clone(), self.port.clone());
             let looked = self.on_port(what, place, time.deadline, move |place| {
@@ -583,7 +583,7 @@ impl SerialPrinter {
             });
             let (back, lines) = looked.await?;
             if let Some(lines) = lines {
-                return Ok(text(lines));
+                return Ok(seen(lines));
             }
             place = back;
         }
@@ -593,7 +593,7 @@ impl SerialPrinter {
             lines_of(&*system, &name, &*port)
         });
         match looked.await?.1 {
-            Ok(lines) => Ok(text(lines)),
+            Ok(lines) => Ok(seen(lines)),
             Err(e) => Err(not_done(&self.port, &e)),
         }
     }
@@ -616,6 +616,15 @@ fn not_done(port: &str, e: &SerialError) -> DeviceError {
     DeviceError::new(code, format!("serial port {port} {what}: {}", e.text))
 }
 
+/// What a look at a serial port that opens found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortLook {
+    /// The flow control of the connection holds the data back now: the printer's line is low.
+    pub held: bool,
+    /// In words.
+    pub text: String,
+}
+
 /// The lines that are low, for a job that did not go through: the one the flow control obeys, or —
 /// when it obeys none — any the system shows low.
 fn low_lines(flow: Flow, lines: &Lines) -> Option<String> {
@@ -630,18 +639,23 @@ fn low_lines(flow: Flow, lines: &Lines) -> Option<String> {
 }
 
 /// What a look at a port that opens says. No more than is known: the port opens, and what the
-/// printer's lines show where the flow control uses them (`None`: a Bluetooth port).
-fn ready_text(port: &str, settings: &SerialSettings, lines: Option<Lines>) -> String {
+/// printer's line shows where the flow control obeys it (`None`: a Bluetooth port).
+fn seen(port: &str, settings: &SerialSettings, lines: Option<Lines>) -> PortLook {
     let Some(lines) = lines else {
-        return format!(
-            "serial port {port} opens ({settings}); it is a Bluetooth port, which has no lines of \
-             the printer: whether the printer is ready is not known without asking it for its \
-             status, which this service does not do yet"
-        );
+        return PortLook {
+            held: false,
+            text: format!(
+                "serial port {port} opens ({settings}); it is a Bluetooth port, which has no lines \
+                 of the printer: whether the printer is ready is not known without asking it for \
+                 its status, which this service does not do yet"
+            ),
+        };
     };
-    let line = |name: &str, up: Option<bool>| match up {
+    let mut held = false;
+    let mut line = |name: &str, up: Option<bool>| match up {
         Some(true) => format!("{name} is up: the printer is ready to take data"),
         Some(false) => {
+            held = true;
             format!("{name} is low: the printer is off, not connected or not ready to take data")
         }
         None => format!("the system does not tell whether {name} is up"),
@@ -656,7 +670,10 @@ fn ready_text(port: &str, settings: &SerialSettings, lines: Option<Lines>) -> St
             "with XON/XOFF a printer cannot be told from a port with nothing on it".into()
         }
     };
-    format!("serial port {port} opens ({settings}); {shows}")
+    PortLook {
+        held,
+        text: format!("serial port {port} opens ({settings}); {shows}"),
+    }
 }
 
 impl Device for SerialPrinter {
@@ -686,7 +703,7 @@ impl Device for SerialPrinter {
         Box::pin(self.send(bytes, line))
     }
 
-    fn look_on<'a>(&'a self, line: &'a Line) -> DeviceFuture<'a, Result<String, DeviceError>> {
+    fn look_on<'a>(&'a self, line: &'a Line) -> DeviceFuture<'a, Result<PortLook, DeviceError>> {
         Box::pin(self.look_now(line))
     }
 

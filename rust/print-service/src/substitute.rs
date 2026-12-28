@@ -115,12 +115,7 @@ pub fn substitute(
 
 /// A rule is one character, counted once. Its stand-in may be longer: then it is the line itself,
 /// filled with the stand-in — a line of text prints the same bytes as a rule.
-fn rule(
-    ch: &str,
-    chars_per_line: u16,
-    prints: &dyn Fn(char) -> bool,
-    s: &mut Substituted,
-) -> Item {
+fn rule(ch: &str, chars_per_line: u16, prints: &dyn Fn(char) -> bool, s: &mut Substituted) -> Item {
     // More than one character is a bad item, and is refused as it is.
     let one = ch.chars().count() == 1;
     let ch = if one {

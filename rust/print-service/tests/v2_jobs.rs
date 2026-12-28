@@ -244,13 +244,19 @@ async fn a_character_the_page_lacks_is_replaced_and_the_answer_says_which() {
     // Nothing to replace: not a word of it.
     let body = print(at(&stub.address()), mm58(), "wait", on_paper);
     let (_, a) = post(&svc, "/v2/print", &body).await;
-    assert_eq!((&a["outcome"], &a["substituted"]), (&json!("printed"), &json!(null)));
+    assert_eq!(
+        (&a["outcome"], &a["substituted"]),
+        (&json!("printed"), &json!(null))
+    );
 
     let profile = json!({"base": "58mm", "unencodable": "refuse"});
     let body = print(at(&stub.address()), profile, "wait", issued);
     let (code, a) = post(&svc, "/v2/print", &body).await;
     assert_refused(code, &a, "char_not_in_code_page", "cp866");
-    assert_eq!((&a["item_index"], &a["character"]), (&json!(0), &json!("«")));
+    assert_eq!(
+        (&a["item_index"], &a["character"]),
+        (&json!(0), &json!("«"))
+    );
     assert!(a["substituted"].is_null(), "{a}");
     assert_eq!(stub.jobs().len(), 2);
 }
@@ -261,8 +267,14 @@ async fn the_test_sheet_shows_what_the_code_page_lacks() {
     let stub = StubPrinter::recording().await;
     let svc = Service::start("").await;
     for (page, lacks) in [
-        ("cp866", json!({"count": 17, "characters": "Ґ І ґ і ₴ € « »"})),
-        ("cp1125", json!({"count": 13, "characters": "₴ € « » „ “ ” ‘"})),
+        (
+            "cp866",
+            json!({"count": 17, "characters": "Ґ І ґ і ₴ € « »"}),
+        ),
+        (
+            "cp1125",
+            json!({"count": 13, "characters": "₴ € « » „ “ ” ‘"}),
+        ),
         ("cp1251", json!({"count": 2, "characters": "₴ ʼ"})),
     ] {
         for unencodable in ["substitute", "refuse"] {
@@ -273,7 +285,9 @@ async fn the_test_sheet_shows_what_the_code_page_lacks() {
         }
     }
     let sheet = &stub.wait_jobs(6, SOON).await[5];
-    let line = encoding_rs::WINDOWS_1251.encode("АБВГҐДЕЄЖЗИІЇЙКЛМНОПРСТУФХЦЧШЩЬЮЯ\n").0;
+    let line = encoding_rs::WINDOWS_1251
+        .encode("АБВГҐДЕЄЖЗИІЇЙКЛМНОПРСТУФХЦЧШЩЬЮЯ\n")
+        .0;
     // Once by itself as in version 1, once in the line of version 2.
     let found = sheet.windows(line.len()).filter(|w| *w == &line[..]);
     assert_eq!(found.count(), 2);

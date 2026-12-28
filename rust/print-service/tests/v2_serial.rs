@@ -677,17 +677,23 @@ async fn a_look_opens_the_port_and_says_no_more_than_it_knows() {
     assert_eq!(state, "ready");
     assert!(said.contains("COM3 opens"), "{said}");
     assert!(said.contains("cannot be told from a port"), "{said}");
+    // A line nothing obeys is no fault, and no news.
+    assert!(!said.contains("CTS") && !said.contains("DSR"), "{said}");
     let (state, said) = looked(&app, &controlled).await;
-    assert_eq!(state, "ready");
+    assert_eq!(state, "not_ready");
     assert!(said.contains("CTS is low"), "{said}");
+    let (state, said) = looked(&app, &com3(json!({"flow": "dtr_dsr"}))).await;
+    assert_eq!(state, "not_ready");
+    assert!(said.contains("DSR is low"), "{said}");
     ports.set(|s| s.lines = lines(Some(true)));
     let (state, said) = looked(&app, &controlled).await;
     assert_eq!(state, "ready");
     assert!(said.contains("CTS is up"), "{said}");
     ports.set(|s| s.lines = lines(None));
-    let (_, said) = looked(&app, &controlled).await;
+    let (state, said) = looked(&app, &controlled).await;
+    assert_eq!(state, "ready");
     assert!(said.contains("does not tell whether CTS is up"), "{said}");
-    assert_eq!(ports.opens(), (4, 0));
+    assert_eq!(ports.opens(), (5, 0));
     assert_eq!(ports.get(|s| s.written.len()), 0);
 
     // Held by another program: not waited for, and not called unreachable.

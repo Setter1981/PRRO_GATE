@@ -71,9 +71,9 @@
 //! brings its own settings and its own `hold`: the latest job's `hold` is what counts after it.
 //!
 //! **A look at a serial printer** is `ready` when the port opens, and [`PrinterStatus::state_text`]
-//! says what that is worth: without flow control a printer cannot be told from an empty port; with
-//! `rts_cts` or `dtr_dsr` the text says whether the printer's line is up. A port another program
-//! holds is `unknown`.
+//! says what that is worth: without flow control a printer cannot be told from an empty port. With
+//! `rts_cts` or `dtr_dsr` a printer whose line (CTS, DSR) is low takes no data now: that is
+//! `not_ready`. A port another program holds is `unknown`.
 //!
 //! ### `profile` — what it can do, over a base
 //!
@@ -617,6 +617,9 @@ pub struct SkippedItem {
 pub enum State {
     /// The last look or job reached the device.
     Ready,
+    /// The device was reached and does not take data now: the line its flow control obeys is low (a
+    /// serial port with `rts_cts` or `dtr_dsr`).
+    NotReady,
     /// The last look or job could not reach the device.
     Unreachable,
     /// The last look did not finish in time — or a value of a newer service that this version does

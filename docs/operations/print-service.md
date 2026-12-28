@@ -650,9 +650,17 @@ job from its beginning. When it had taken a part, the job is `failed`, `device_w
 never sends a second whole receipt after half a one by itself. What the port took is what the
 operating system took; it cannot tell how much of that was printed.
 
+(On Windows the job's first byte goes alone, and a failure of that write counts as "took nothing":
+Windows does not say more. If the byte did go out all the same, the printer gets it twice — the first
+bytes of a job are `ESC @`, so it sees `ESC ESC @`. By the command tables a printer then either
+begins its command anew at the second `ESC`, and nothing is seen, or passes over the pair and prints
+one `@` in front of the receipt, without the reset. Which one yours does is to be seen on paper: this
+has not been tried on a printer yet.)
+
 **A look** (`POST /v2/look`) opens the port, reads its lines and closes it. It is `ready` when the
 port opens, and `state_text` says what that is worth: without flow control a printer cannot be told
-from a port with nothing on it; with `rts_cts` or `dtr_dsr` it says whether the printer's line is up.
+from a port with nothing on it. With `rts_cts` or `dtr_dsr` it is `not_ready` while the printer holds
+its line (CTS, DSR) low: it is off, not connected, or takes no data now.
 
 On Linux:
 

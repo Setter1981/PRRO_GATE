@@ -200,7 +200,10 @@ impl SerialPort for Port {
             self.bound_writes(deadline)
                 .map_err(|e| failed(Step::Write, &e).after(taken))?;
             // Of a write that failed Windows does not say how much of it went out. So the first one
-            // is a single byte: a link that is gone is found by it, with nothing of the job out.
+            // is a single byte: a link that is gone is found by it, with nothing of the job out —
+            // or, at worst, with one ESC, which the job sent again begins with too (what a printer
+            // makes of the two is in docs/operations/print-service.md, and on the list of what is
+            // to be seen on paper).
             let most = if taken == 0 { 1 } else { PIECE };
             let piece = &bytes[taken..bytes.len().min(taken + most)];
             let mut written = 0u32;

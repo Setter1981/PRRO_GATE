@@ -225,7 +225,11 @@ async fn look(State(reg): State<Arc<Registry>>, body: Result<Bytes, BytesRejecti
         // The key, also when the printer is one the settings name.
         name: d.key.clone(),
         method: d.kind.to_string(),
-        state: state(st.state),
+        state: if looked.not_ready {
+            v2::State::NotReady
+        } else {
+            state(st.state)
+        },
         state_text: looked.text,
         queued: st.queued,
         capabilities: capabilities(&d),
@@ -240,7 +244,6 @@ async fn look(State(reg): State<Arc<Registry>>, body: Result<Bytes, BytesRejecti
 
 /// The most of a printer's key that goes on its test sheet, in characters.
 const NAME_ON_SHEET: usize = 64;
-
 
 async fn test_sheet(
     State(reg): State<Arc<Registry>>,

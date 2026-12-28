@@ -202,6 +202,9 @@ pub struct Looked {
     pub page: Option<DriverPage>,
     /// What was found, in words: why the printer cannot be reached, what a serial port shows.
     pub text: Option<String>,
+    /// The printer was reached and does not take data now (version 1 has no such state, and no such
+    /// printers).
+    pub not_ready: bool,
 }
 
 /// One printer: its device, its capabilities, its queue.
@@ -376,14 +379,18 @@ impl Printer {
     ) -> (PrinterStatus, Looked) {
         let look = async {
             match style.and_then(|s| s.line.as_ref()) {
-                Some(line) => self.device.look_on(line).await.map(|text| Looked {
-                    text: Some(text),
+                Some(line) => self.device.look_on(line).await.map(|port| Looked {
+                    text: Some(port.text),
+                    not_ready: port.held,
                     page: None,
                 }),
                 None => {
                     let pen = style.and_then(|s| s.pen.as_ref());
                     let page = self.device.look(pen).await;
-                    page.map(|page| Looked { page, text: None })
+                    page.map(|page| Looked {
+                        page,
+                        ..Looked::default()
+                    })
                 }
             }
         };
@@ -1191,8 +1198,8 @@ mod tests {
                 Payload::Bytes(Vec::new()),
                 Substituted::default(),
             )
-                .unwrap()
-                .duplicate
+            .unwrap()
+            .duplicate
         };
         assert!(!repeated(&one, "first", true));
         assert!(!repeated(&one, "second", true));
