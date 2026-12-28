@@ -439,6 +439,50 @@ async fn s1_the_entry_reads_the_hold_again() {
     assert!(session_states(pool).await.is_empty());
 }
 
+/// The entry goes on only in the session a restored stop left `OPEN`: over a live session in any
+/// other state (none rests beside such a hold today: put there by hand) nothing moves and nothing is
+/// said. The same register with its session `OPEN` again goes on in it.
+#[tokio::test]
+async fn s1_the_entry_goes_on_only_in_an_open_session() {
+    let g = shift_with_codes(10).await;
+    lose(&g, "SELL", CASH_SALE, Fate::Taken).await;
+    moved_offline(&g).await;
+    let pool = g.app.db();
+    assert!(
+        prro::services::offline_sync::drain_interrupt::restore_stop(pool, FN, "test")
+            .await
+            .unwrap()
+    );
+    for (state, expected) in [("DRAINING", false), ("OPENING", false), ("OPEN", true)] {
+        sqlx::query("UPDATE offline_sessions SET state = ? WHERE fiscal_number = ?")
+            .bind(state)
+            .bind(FN)
+            .execute(pool)
+            .await
+            .unwrap();
+        let moved = g
+            .app
+            .interrupt_drain(FN, Cause::HeldLastChkUnreachable)
+            .await
+            .unwrap();
+        if expected {
+            assert!(moved.is_ok(), "{state}: {moved:?}");
+            assert_eq!(node_mode(pool).await, "OFFLINE", "{state}");
+        } else {
+            assert_eq!(moved, Err(NotInterrupted::SessionNotOpen), "{state}");
+            assert_eq!(node_mode(pool).await, "STOP_MODE", "{state}");
+        }
+        assert_eq!(session_states(pool).await, vec![state], "one session");
+        assert_eq!(
+            audit_rows(pool, INTERRUPTED).await.len(),
+            usize::from(expected),
+            "{state}"
+        );
+    }
+    assert!(audit_rows(pool, NOT_ENTERED).await.is_empty());
+    clean(pool).await;
+}
+
 /// A verdict for a person ends it: a latest check that is not ours, or the resolver's attempts
 /// spent. Marked once per reservation; from there the register does not go offline over it.
 #[tokio::test]
