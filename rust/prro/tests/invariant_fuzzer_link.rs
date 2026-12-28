@@ -1509,10 +1509,7 @@ async fn a_restart_over_a_lost_answer(next_shift: bool) -> (String, String, Vec<
     sale_done(&mut lane, "offline-1").await;
     if next_shift {
         for (command, idem) in [("Z_REPORT", "z"), ("SHIFT_OPEN", "open-2")] {
-            let a = lane
-                .pos(0, command, idem, NO_GOODS)
-                .await
-                .expect("no kill");
+            let a = lane.pos(0, command, idem, NO_GOODS).await.expect("no kill");
             assert!(a.done(), "{command}: {a:?}");
         }
         sale_done(&mut lane, "offline-2").await;
@@ -1546,7 +1543,10 @@ async fn a_restart_over_a_lost_answer(next_shift: bool) -> (String, String, Vec<
 #[tokio::test]
 async fn a_restart_over_a_lost_answer_goes_on_selling_offline() {
     let (mode, sale, why) = a_restart_over_a_lost_answer(false).await;
-    assert_eq!((mode.as_str(), sale.as_str()), ("OFFLINE", "OFFLINE_LOCAL_ACK"));
+    assert_eq!(
+        (mode.as_str(), sale.as_str()),
+        ("OFFLINE", "OFFLINE_LOCAL_ACK")
+    );
     assert!(why.is_empty(), "{why:?}");
 }
 
