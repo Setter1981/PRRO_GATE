@@ -80,27 +80,25 @@ enum Set {
     C,
 }
 
-/// The runs of `data` that are digits only or have none.
-fn runs(data: &str) -> impl Iterator<Item = &[u8]> {
-    let alike = |a: &u8, b: &u8| a.is_ascii_digit() == b.is_ascii_digit();
-    data.as_bytes().chunk_by(alike)
-}
-
-/// How many modules the bar code of `data` has: a run of digits of an even length is in set C, the
-/// rest in set B, and which set it is, a symbol says at the beginning and at each change.
+/// How many modules the bar code of `data` has: as few as it can have in the sets B and C, which is
+/// never more than in set B alone. The symbols are counted for every beginning of the data, by the
+/// set it ends in: a symbol says the set at the beginning and at each change, one is for a character
+/// in set B, one for two digits in set C.
 pub fn barcode_modules(data: &str) -> usize {
-    let mut symbols = 0;
-    let mut before = None;
-    for run in runs(data) {
-        let pairs = run[0].is_ascii_digit() && run.len().is_multiple_of(2);
-        let (set, of_data) = if pairs {
-            (Set::C, run.len() / 2)
-        } else {
-            (Set::B, run.len())
+    let data = data.as_bytes();
+    const NONE: usize = usize::MAX / 2;
+    let mut fewest = vec![(1, 1)];
+    for end in 1..=data.len() {
+        let in_b = fewest[end - 1].0 + 1;
+        let last = &data[..end];
+        let in_c = match last {
+            [.., a, b] if a.is_ascii_digit() && b.is_ascii_digit() => fewest[end - 2].1 + 1,
+            _ => NONE,
         };
-        symbols += of_data + usize::from(before != Some(set));
-        before = Some(set);
+        fewest.push((in_b.min(in_c + 1), in_c.min(in_b + 1)));
     }
+    let symbols = fewest[data.len()].0.min(fewest[data.len()].1);
+    assert!(symbols <= data.len() + 1, "assertion: wider than in set B");
     // And the check symbol.
     11 * (symbols + 1) + STOP.len()
 }
@@ -152,10 +150,14 @@ fn a_bar_code_is_read_back() {
     let right = [104, 48, 42, 42, 17, 18, 19, 35, 55];
     assert_eq!(barcode_data(&bars(&right)).unwrap(), "PJJ123C");
     assert_eq!(barcode_modules("PJJ123C"), bars(&right).len());
-    // `12A`: 105 + 12 + 2·100 + 3·33 = 416 = 4·103 + 4.
-    let both = [105, 12, 100, 33, 4];
-    assert_eq!(barcode_data(&bars(&both)).unwrap(), "12A");
-    assert_eq!(barcode_modules("12A"), bars(&both).len());
+    // `1234A`: 105 + 12 + 2·34 + 3·100 + 4·33 = 617 = 5·103 + 102.
+    let both = [105, 12, 34, 100, 33, 102];
+    assert_eq!(barcode_data(&bars(&both)).unwrap(), "1234A");
+    assert_eq!(barcode_modules("1234A"), bars(&both).len());
+    // The start, the data, the check symbol: in set B alone, or shorter with set C.
+    for (data, symbols) in [("12A", 5), ("A1234B", 8), ("12345678", 6), ("A123456B", 9)] {
+        assert_eq!(barcode_modules(data), 11 * symbols + 13, "{data}");
+    }
     for wrong in [&[104, 48, 50][..], &[48, 48], &[105, 101, 0]] {
         assert!(barcode_data(&bars(wrong)).is_err(), "{wrong:?}");
     }

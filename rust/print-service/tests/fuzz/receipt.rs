@@ -27,7 +27,7 @@ use crate::codes::{barcode_data, barcode_modules, is_after, is_centred, BARCODE_
 use crate::common::{check, ok, post_json, seeds, virtually, Tally, Verdict};
 use crate::fake::World;
 use crate::images;
-use crate::jobs::{has, items_2, profile_2, stand_in, Sheet};
+use crate::jobs::{has, has_unseen, items_2, profile_2, stand_in, Sheet};
 use crate::paper::{read, Dots, Token};
 use crate::tables::{self, text_of, Printed};
 
@@ -1039,7 +1039,9 @@ fn paper_is(
 fn the_paper_holds_the_job_and_nothing_else() {
     let cases = (items_2(), any::<bool>(), profile_2());
     let tallies = MET.map(|(what, _)| Tally::of(what));
+    let unseen = Tally::of("a text or a cell of control characters only");
     check(seeds!("receipt"), cases, |(items, beep, profile)| {
+        unseen.when(has_unseen(items));
         let done = virtually(print(items, *beep, profile))?;
         let answer = &done.answer;
         let sheet = Sheet::from(profile);
@@ -1080,6 +1082,7 @@ fn the_paper_holds_the_job_and_nothing_else() {
     for (tally, (_, n)) in tallies.into_iter().zip(MET) {
         tally.once_in(n);
     }
+    unseen.once_in(64);
 }
 
 /// Letters and the bytes they are on a page, the first one's; the next ones follow it. Written down
@@ -1179,14 +1182,18 @@ fn the_letters_of_a_receipt_have_the_bytes_of_the_page() {
 /// (Of jobs made of items: a raw job is commands, and nobody looks at its bytes.)
 #[test]
 fn no_control_character_reaches_a_printer() {
-    let texts = ("[a-z ]{0,20}", "[a-z ]{0,20}", any::<bool>());
-    let cases = (texts, 0..7usize, profile_2());
+    // Alone too: then nothing else in the item is seen.
+    let beside = || prop_oneof![1 => Just(String::new()), 2 => "[a-z ]{0,20}"];
+    let texts = (beside(), beside(), any::<bool>());
+    let cases = (texts, 0..8usize, profile_2());
+    let alone = Tally::of("a row of cells with one control character, over a sum");
     check(seeds!("control"), cases, |(texts, place, profile)| {
         let (a, b, small) = texts;
+        alone.when(*place == 7);
         let caps = Capabilities::for_driver(profile.base, profile.chars_per_line)?;
         let controls = (0..0xA0u8).map(char::from).filter(|c| c.is_control());
         // A line feed ends a line of a text, and of a table's cell that may be broken.
-        for c in controls.filter(|c| *c != '\n' || ![0, 5].contains(place)) {
+        for c in controls.filter(|c| *c != '\n' || ![0, 5, 7].contains(place)) {
             let text = format!("{a}{c}{b}");
             let pair = |left: &str, right: &str| Item::Pair {
                 left: left.into(),
@@ -1214,9 +1221,15 @@ fn no_control_character_reaches_a_printer() {
                         share: Some(1),
                         ..Column::default()
                     };
+                    let c = c.to_string();
+                    let row = match place {
+                        // Wider than the line's third, it goes under the row.
+                        7 => vec![cell(&c, false), cell(&c, false), cell(&"9".repeat(44), true)],
+                        _ => vec![cell(b, false), cell(&text, *place == 6)],
+                    };
                     Item::Table {
-                        columns: vec![column; 2],
-                        rows: vec![vec![cell(b, false), cell(&text, *place == 6)]],
+                        columns: vec![column; row.len()],
+                        rows: vec![row],
                         condensed: *small,
                     }
                 }
@@ -1239,6 +1252,7 @@ fn no_control_character_reaches_a_printer() {
         }
         Ok(())
     });
+    alone.once_in(64);
 }
 
 // ── R8: the page of a Windows driver ─────────────────────────────────────────

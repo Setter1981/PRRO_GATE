@@ -105,9 +105,63 @@ fn wild_text() -> impl Strategy<Value = String> {
     (line(), wild, line()).prop_map(|(a, c, b)| format!("{a}{c}{b}"))
 }
 
+/// Control characters and nothing else: not seen, and yet not to be lost.
+fn unseen() -> impl Strategy<Value = String> {
+    "[\t\r\n\x1B\x0B\x7F\u{85}]{1,3}"
+}
+
+/// Whether nothing but control characters is in `text`.
+fn is_unseen(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(char::is_control)
+}
+
+/// Whether a job has such a text or cell.
+pub fn has_unseen(items: &[v2::Item]) -> bool {
+    items.iter().any(|item| match item {
+        v2::Item::Text { text, .. } => is_unseen(text),
+        v2::Item::Table { rows, .. } => rows.iter().flatten().any(|cell| is_unseen(&cell.text)),
+        _ => false,
+    })
+}
+
+/// A row whose every cell is such, or every one but a sum that goes under it.
+fn unseen_table() -> impl Strategy<Value = v2::Item> {
+    let columns = columns(2..5, 1..=3, true);
+    (columns, vec(unseen(), 5), any::<[bool; 3]>()).prop_map(|(columns, texts, flags)| {
+        let [with_sum, nowrap, condensed] = flags;
+        let cells = texts.into_iter().take(columns.len());
+        let mut row: Vec<Cell> = cells
+            .map(|text| Cell {
+                text,
+                bold: false,
+                nowrap,
+            })
+            .collect();
+        if with_sum {
+            row[0] = Cell {
+                // Wider than any column but on the widest lines.
+                text: "1 250 000.00".into(),
+                bold: true,
+                nowrap: true,
+            };
+        }
+        v2::Item::Table {
+            columns,
+            rows: vec![row],
+            condensed,
+        }
+    })
+}
+
 /// An item that is refused, or nearly so.
 fn wild_item() -> BoxedStrategy<Item> {
     prop_oneof![
+        1 => unseen().prop_map(|text| Item::Text {
+            text,
+            align: Align::Left,
+            bold: false,
+            size: Size::Normal,
+        }),
         3 => wild_text().prop_map(|text| Item::Text {
             text,
             align: Align::Left,
@@ -147,9 +201,10 @@ fn barcode() -> impl Strategy<Value = v2::Item> {
     let data = prop_oneof![
         2 => "[ -~]{1,48}",
         2 => "[0-9]{1,48}",
-        // Short ones, which fit any paper; runs of digits of both kinds.
+        // Short ones, which fit any paper; runs of digits at the beginning, in the middle, at the end.
         4 => "[A-Z]{0,2}[0-9]{1,8}",
         2 => "[0-9]{1,5}[A-Za-z{-]{1,2}[0-9]{1,5}",
+        3 => "[A-Z][0-9]{1,9}[A-Z]",
     ];
     let text = of(select(&[BarcodeText::Below, BarcodeText::None][..]));
     (data, of(v2::BARCODE_HEIGHTS), text).prop_map(|(data, height, text)| v2::Item::Barcode {
@@ -295,10 +350,14 @@ pub fn good_items_2() -> impl Strategy<Value = Vec<v2::Item>> {
 
 /// [`items`] of version 2.
 pub fn items_2() -> impl Strategy<Value = Vec<v2::Item>> {
-    let wild = prop_oneof![3 => wild_item().prop_map(v2::Item::from), 1 => wild_table()];
+    let wild = prop_oneof![
+        3 => wild_item().prop_map(v2::Item::from),
+        1 => wild_table(),
+        3 => unseen_table(),
+    ];
     let wild =
         (good_items_2(), wild, good_items_2()).prop_map(|(a, x, b)| [a, vec![x], b].concat());
-    prop_oneof![4 => good_items_2(), 1 => wild]
+    prop_oneof![3 => good_items_2(), 1 => wild]
 }
 
 fn base() -> impl Strategy<Value = Base> {

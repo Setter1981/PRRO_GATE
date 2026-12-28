@@ -33,17 +33,31 @@ pub const QUIET_MODULES: u32 = 10;
 
 /// The values of the symbols of `data`, the start, the checksum and the stop included.
 ///
-/// A run of digits of even length goes in set C, two digits a symbol; everything else, a run of odd
-/// length too, in set B.
+/// Set C has two digits a symbol, set B a character a symbol, and a change of the set takes a symbol
+/// itself. So a run of digits goes in set C when it has 4 or more at the beginning or at the end of
+/// the data, 6 or more in the middle, or when it is all the data and 2: no other choice of the sets
+/// takes fewer symbols. An odd run leaves one digit to set B, as the standard's annex on the use of
+/// the sets has it (written from memory): its last one at the beginning of the data, its first one
+/// anywhere else.
 fn symbols(data: &str) -> Vec<u8> {
     let mut rest = data.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(rest.len() + 3);
     let mut set = None;
     while !rest.is_empty() {
         let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-        let pairs = digits > 0 && digits % 2 == 0;
-        let others = rest.iter().take_while(|b| !b.is_ascii_digit()).count();
-        let (run, next) = rest.split_at(digits.max(others));
+        let (begins, ends) = (out.is_empty(), digits == rest.len());
+        let enough = match (begins, ends) {
+            (true, true) => digits == 2 || digits >= 4,
+            (false, false) => digits >= 6,
+            _ => digits >= 4,
+        };
+        let pairs = enough && (begins || digits % 2 == 0);
+        let run = match (pairs, enough) {
+            (true, _) => digits / 2 * 2,
+            (false, true) => 1,
+            (false, false) => digits.max(1),
+        };
+        let (run, next) = rest.split_at(run);
         if set != Some(pairs) {
             out.push(match (set, pairs) {
                 (None, true) => START_C,
@@ -115,19 +129,23 @@ mod tests {
     }
 
     #[test]
-    fn digits_go_in_pairs_where_their_number_is_even() {
+    fn digits_go_in_pairs_where_that_is_shorter() {
         for (data, want) in [
             ("12", &[105, 12][..]),
-            ("1234", &[105, 12, 34]),
             ("123", &[104, 17, 18, 19]),
+            ("1234", &[105, 12, 34]),
+            ("12345", &[105, 12, 34, 100, 21]),
             ("A", &[104, 33]),
-            ("A12B", &[104, 33, 99, 12, 100, 34]),
-            ("A1234", &[104, 33, 99, 12, 34]),
+            ("12A", &[104, 17, 18, 33]),
             ("0099A", &[105, 0, 99, 100, 33]),
-            (
-                "A12345B1234",
-                &[104, 33, 17, 18, 19, 20, 21, 34, 99, 12, 34],
-            ),
+            ("00991A", &[105, 0, 99, 100, 17, 33]),
+            ("A123", &[104, 33, 17, 18, 19]),
+            ("A1234", &[104, 33, 99, 12, 34]),
+            ("A12345", &[104, 33, 17, 99, 23, 45]),
+            ("A1234B", &[104, 33, 17, 18, 19, 20, 34]),
+            ("A12345B", &[104, 33, 17, 18, 19, 20, 21, 34]),
+            ("A123456B", &[104, 33, 99, 12, 34, 56, 100, 34]),
+            ("A1234567B", &[104, 33, 17, 99, 23, 45, 67, 100, 34]),
         ] {
             let got = symbols(data);
             assert_eq!(&got[..got.len() - 2], want, "{data}");

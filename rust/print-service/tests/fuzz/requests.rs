@@ -124,8 +124,30 @@ impl Asked {
     }
 }
 
+/// A request's kind of waiting, its wait and its id.
+fn head() -> impl Strategy<Value = (Mode, Option<u64>, Option<String>)> {
+    (mode(), of(0..20_000u64), of("[a-z0-9]{1,64}"))
+}
+
+/// A job of version 2, printed or shown.
+fn job_2() -> impl Strategy<Value = (&'static str, Value)> {
+    let path = prop_oneof![3 => Just("/v2/print"), 1 => Just("/v2/preview")];
+    let jobs = (path, printer(), head(), any::<bool>(), good_items_2());
+    jobs.prop_map(|(path, printer, (mode, wait_ms, job_id), beep, items)| {
+        let body = v2::PrintRequest {
+            schema_version: 2,
+            printer,
+            mode,
+            wait_ms,
+            job_id,
+            beep,
+            items,
+        };
+        (path, serde_json::to_value(body).unwrap())
+    })
+}
+
 fn asked() -> impl Strategy<Value = Asked> {
-    let head = || (mode(), of(0..20_000u64), of("[a-z0-9]{1,64}"));
     let first = (printer_1(), head(), good_items()).prop_map(|(printer, head, items)| {
         let (mode, wait_ms, job_id) = head;
         let body = PrintRequest {
@@ -137,20 +159,6 @@ fn asked() -> impl Strategy<Value = Asked> {
             items,
         };
         ("/v1/print", serde_json::to_value(body).unwrap())
-    });
-    let path = prop_oneof![3 => Just("/v2/print"), 1 => Just("/v2/preview")];
-    let second = (path, printer(), head(), any::<bool>(), good_items_2());
-    let second = second.prop_map(|(path, printer, (mode, wait_ms, job_id), beep, items)| {
-        let body = v2::PrintRequest {
-            schema_version: 2,
-            printer,
-            mode,
-            wait_ms,
-            job_id,
-            beep,
-            items,
-        };
-        (path, serde_json::to_value(body).unwrap())
     });
     let path = select(&["/v2/look", "/v2/test"][..]);
     let look = (path, printer(), of(100..20_000u64)).prop_map(|(path, printer, wait_ms)| {
@@ -174,7 +182,7 @@ fn asked() -> impl Strategy<Value = Asked> {
             };
             ("/v2/raw", serde_json::to_value(body).unwrap())
         });
-    prop_oneof![3 => first, 4 => second, 2 => look, 2 => raw]
+    prop_oneof![3 => first, 4 => job_2(), 2 => look, 2 => raw]
         .prop_map(|(path, body)| Asked { path, body })
 }
 
@@ -602,6 +610,118 @@ fn a_damaged_request_is_refused_and_no_printer_hears_of_it() {
             }
         })
     });
+}
+
+/// One number outside its bounds, or a number of parts that is.
+#[derive(Debug, Clone)]
+enum Outside {
+    /// An item, and what the refusal must name.
+    Item(Value, &'static str),
+    /// A profile's density, and the command it is for.
+    Density(&'static str, i64),
+}
+
+/// The most of them, by the names they are counted under.
+const OUTSIDE: [&str; 6] = [
+    "text.width or text.height",
+    "barcode.height",
+    "logo.number",
+    "table.columns",
+    "table.rows",
+    "density",
+];
+
+impl Outside {
+    fn name(&self) -> &'static str {
+        match self {
+            Outside::Item(_, name) => name,
+            Outside::Density(..) => "density",
+        }
+    }
+}
+
+fn outside() -> impl Strategy<Value = Outside> {
+    let table = |columns: usize, cells: usize| {
+        json!({
+            "kind": "table",
+            "columns": vec![json!({"share": 1}); columns],
+            "rows": [vec![json!({"text": "x"}); cells]],
+        })
+    };
+    let scale = (any::<bool>(), prop_oneof![Just(0), Just(9), 9..=255]);
+    let scale = scale.prop_map(|(wide, n): (bool, i32)| {
+        let (field, name) = match wide {
+            true => ("width", "text.width"),
+            false => ("height", "text.height"),
+        };
+        let mut item = json!({"kind": "text", "text": "x"});
+        item[field] = json!(n);
+        Outside::Item(item, name)
+    });
+    let height = prop_oneof![Just(15), 0..=15, Just(256), 256..=1000].prop_map(|n: i32| {
+        let item = json!({"kind": "barcode", "data": "12", "height": n});
+        Outside::Item(item, "barcode.height")
+    });
+    let number = prop_oneof![Just(0), Just(256), 256..=1000].prop_map(|n: i32| {
+        let item = json!({"kind": "logo", "number": n});
+        Outside::Item(item, "logo.number")
+    });
+    let columns = prop_oneof![Just(0usize), Just(9), 9..=20usize]
+        .prop_map(move |n| Outside::Item(table(n, n), "table.columns"));
+    let cells = (1..=8usize, any::<bool>()).prop_map(move |(n, more)| {
+        let cells = if more { n + 1 } else { n - 1 };
+        Outside::Item(table(n, cells), "table.rows")
+    });
+    let density = prop_oneof![
+        prop_oneof![Just(-7), Just(9), -300..=-7, 9..=300].prop_map(|n| ("gs_paren_k", n)),
+        prop_oneof![Just(-1), Just(256), -300..=-1, 256..=600].prop_map(|n| ("dc2_hash", n)),
+    ];
+    let density = density.prop_map(|(command, n)| Outside::Density(command, n));
+    prop_oneof![scale, height, number, columns, cells, density]
+}
+
+#[test]
+fn a_number_outside_its_bounds_is_refused_and_no_printer_hears_of_it() {
+    let tallies = OUTSIDE.map(Tally::of);
+    let cases = (job_2(), outside(), any::<Index>());
+    check(seeds!("outside"), cases, |(job, outside, at)| {
+        let (path, mut body) = job.clone();
+        let items = body["items"].as_array_mut().unwrap();
+        let (code, index) = match outside {
+            Outside::Item(item, _) => {
+                let index = at.index(items.len() + 1);
+                items.insert(index, item.clone());
+                ("bad_request", Some(index))
+            }
+            Outside::Density(command, n) => {
+                let profile = &mut body["printer"]["profile"];
+                profile["density_command"] = json!(command);
+                profile["density"] = json!(n);
+                ("bad_printer", None)
+            }
+        };
+        for (tally, name) in tallies.iter().zip(OUTSIDE) {
+            tally.when(name.contains(outside.name()));
+        }
+        let asked = Asked { path, body };
+        virtually(async {
+            let (world, app) = service();
+            let (status, answer) = post(&app, asked.path, asked.body.to_string()).await;
+            refused(&asked, status, &answer, &world)?;
+            let text = word(&answer, "reason_text");
+            // A preview's refusal has the item in its words only.
+            let told = answer["item_index"].as_u64().map(|i| i as usize);
+            let place = index.is_none_or(|i| text.starts_with(&format!("item {i}: ")));
+            let right = place && (told == index || !asked.is_a_job());
+            let named = text.contains(outside.name());
+            ok(right && named && word(&answer, "reason_code") == code, || {
+                format!("{status}: {answer}, not {code} for item {index:?}")
+            })
+        })
+    });
+    for tally in tallies {
+        tally.once_in(64);
+    }
 }
 
 /// Bytes of a body are changed; what it says then may still be a request.
