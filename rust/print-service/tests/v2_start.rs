@@ -64,9 +64,8 @@ fn the_settings_of_described_printers_have_defaults_and_bounds() {
         (true, false, "described in the request (version 1) can"),
         (false, false, "nothing can be printed"),
     ] {
-        let text = format!(
-            "allow_inline_printer = {inline}\nallow_described_printer = {described}\n"
-        );
+        let text =
+            format!("allow_inline_printer = {inline}\nallow_described_printer = {described}\n");
         let said = Settings::from_toml(&text).unwrap().no_named_printer();
         assert!(said.as_ref().unwrap().contains(want), "{text}: {said:?}");
     }

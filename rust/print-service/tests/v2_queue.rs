@@ -63,7 +63,13 @@ async fn is_a_repeat(svc: &Service, path: &str, body: &Value) -> bool {
 
 /// Which of `words` each job has in it, in the order the jobs came.
 fn words(jobs: &[Vec<u8>], words: &[&str]) -> Vec<String> {
-    let has = |job: &str| words.iter().filter(|w| job.contains(**w)).copied().collect();
+    let has = |job: &str| {
+        words
+            .iter()
+            .filter(|w| job.contains(**w))
+            .copied()
+            .collect()
+    };
     jobs.iter()
         .map(|j| has(&String::from_utf8_lossy(j)))
         .collect()

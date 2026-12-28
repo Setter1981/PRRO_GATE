@@ -287,7 +287,9 @@ fn plain(field: &str, value: &str) -> Result<(), String> {
 fn connection(c: &Connection) -> Result<Option<Place>, String> {
     let (method, target) = match c {
         Connection::Tcp(Tcp { address }) => {
-            let host = address.rsplit_once(':').map_or(&**address, |(host, _)| host);
+            let host = address
+                .rsplit_once(':')
+                .map_or(&**address, |(host, _)| host);
             at_most("the host of address", host, HOST_MAX)?;
             if !valid_address(address) || address.chars().any(char::is_control) {
                 return Err(format!(
