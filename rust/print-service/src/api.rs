@@ -23,7 +23,6 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::config::Target;
-use crate::described::is_unknown_field;
 use crate::device::DeviceError;
 use crate::printers::{Accepted, JobStatus, NotAccepted, Prepared, Printer, Registry, Style};
 use crate::render::{self, Refusal};
@@ -163,11 +162,11 @@ pub(crate) fn read_body(body: &[u8], schema: u32) -> Result<Value, Refusal> {
     }
 }
 
-/// A request's items, read one by one, so that a refusal names the item. An item with a field
-/// the contract does not have is refused with `unknown_field`.
+/// A request's items, read one by one with `read` (it gets the item and its kind), so that a
+/// refusal names the item.
 pub(crate) fn read_items(
     request: &Value,
-    unknown_field: &'static str,
+    read: impl Fn(&Value, &str) -> Result<Item, Refusal>,
 ) -> Result<Vec<Item>, Refusal> {
     let items = request
         .get("items")
@@ -192,16 +191,7 @@ pub(crate) fn read_items(
                 ),
             ));
         }
-        let item = serde_json::from_value::<Item>(item.clone()).map_err(|e| {
-            let e = e.to_string();
-            let code = if is_unknown_field(&e) {
-                unknown_field
-            } else {
-                reason::BAD_ITEM
-            };
-            bad_item(code, index, format!("{kind}: {e}"))
-        })?;
-        parsed.push(item);
+        parsed.push(read(item, kind).map_err(|r| bad_item(r.code, index, r.text))?);
     }
     Ok(parsed)
 }
@@ -224,7 +214,10 @@ pub(crate) fn check_job_id(job_id: Option<&str>) -> Result<(), Refusal> {
 /// the rest.
 fn parse(body: &[u8], allow_inline: bool) -> Result<PrintRequest, Refusal> {
     let value = read_body(body, SCHEMA_VERSION)?;
-    let parsed = read_items(&value, reason::BAD_ITEM)?;
+    let parsed = read_items(&value, |item, kind| {
+        serde_json::from_value::<Item>(item.clone())
+            .map_err(|e| bad(reason::BAD_ITEM, format!("{kind}: {e}")))
+    })?;
     match value.get("printer") {
         Some(Value::String(_)) => {}
         Some(d @ Value::Object(_)) => {

@@ -309,10 +309,7 @@ impl EscposTcp {
 /// One write call is given at most the send buffer. Windows takes a single write whole, whatever
 /// its size, while the buffer has room — a job written in one call would be "printed" there with
 /// nobody reading it. Written in pieces, it waits for the printer on every system.
-pub async fn send_whole(
-    to: &mut (impl AsyncWrite + Unpin),
-    bytes: &[u8],
-) -> std::io::Result<()> {
+pub async fn send_whole(to: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> std::io::Result<()> {
     for piece in bytes.chunks(TCP_SEND_BUFFER as usize) {
         to.write_all(piece).await?;
     }

@@ -157,7 +157,9 @@ fn printer_of(reg: &Registry, request: &Value) -> Result<Checked, Refusal> {
 /// problem: JSON, `schema_version`, each item, the printer's description, the rest.
 fn parse_print(reg: &Registry, body: &[u8]) -> Result<(v2::PrintRequest, Checked), Refusal> {
     let mut request = read_body(body, SCHEMA_VERSION)?;
-    let items = read_items(&request, reason::BAD_REQUEST)?;
+    let items = read_items(&request, |item, kind| {
+        described::read_object(item, kind, Some("kind"), reason::BAD_ITEM)
+    })?;
     let printer = printer_of(reg, &request)?;
     // The rest of the request; its items are the ones read one by one above.
     request["items"] = Value::Array(Vec::new());

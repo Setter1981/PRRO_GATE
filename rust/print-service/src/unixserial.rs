@@ -228,9 +228,12 @@ impl Port {
     }
 
     fn put(&self, bytes: &[u8], deadline: Instant) -> Result<(), SerialError> {
-        write_whole(bytes, &self.file, |e| failed(Step::Write, e), || {
-            self.wait_for_room(deadline)
-        })
+        write_whole(
+            bytes,
+            &self.file,
+            |e| failed(Step::Write, e),
+            || self.wait_for_room(deadline),
+        )
     }
 
     /// Wait until every byte has left.

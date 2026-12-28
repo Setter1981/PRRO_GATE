@@ -788,6 +788,24 @@ async fn the_rest_of_a_bad_request_is_refused_as_in_version_1() {
         ("items", json!([]), "bad_request", "items"),
         ("items", json!([{"kind": "photo"}]), "unknown_item", "photo"),
         ("items", json!([{"kind": "text"}]), "bad_item", "`text`"),
+        (
+            "items",
+            json!([{"kind": "cut"}, {"kind": "pair", "left": "a", "right": 5}]),
+            "bad_item",
+            "item 1: pair.right: invalid type",
+        ),
+        (
+            "items",
+            json!([{"kind": "text", "text": "x", "align": "middle"}]),
+            "bad_item",
+            "item 0: text.align: unknown variant",
+        ),
+        (
+            "items",
+            json!([{"kind": "feed", "lines": 256}]),
+            "bad_item",
+            "item 0: feed.lines: ",
+        ),
         // No code page's matter: refused, never replaced.
         ("items", text("\u{1B}@"), "char_not_in_code_page", "U+001B"),
     ] {

@@ -153,9 +153,7 @@ async fn options_is_refused_on_every_route() {
         "/v2/system/serial",
     ] {
         for headers in [&[ORIGIN, wanted][..], &[][..]] {
-            let (code, a) = desk
-                .ask(Method::OPTIONS, path, headers, &Value::Null)
-                .await;
+            let (code, a) = desk.ask(Method::OPTIONS, path, headers, &Value::Null).await;
             assert_eq!(code, 403, "{path} {headers:?}: {a}");
             assert_eq!(a["reason_code"], "browser_request", "{path}: {a}");
         }

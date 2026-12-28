@@ -42,7 +42,7 @@ const UNKNOWN_FIELD: &str = "unknown field `";
 
 /// Whether `error` is about a field that is not in the contract: `bad_request` in version 2,
 /// wherever it is.
-pub fn is_unknown_field(error: &str) -> bool {
+fn is_unknown_field(error: &str) -> bool {
     error.starts_with(UNKNOWN_FIELD)
 }
 
