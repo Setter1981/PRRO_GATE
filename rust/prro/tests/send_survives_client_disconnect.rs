@@ -783,3 +783,83 @@ async fn the_begin_is_not_minted_while_a_delivery_is_in_flight() {
     );
     reg.stop().await;
 }
+
+/// An outage that counts how many times the connection was tried.
+struct CountedOutage(AtomicUsize);
+#[async_trait]
+impl DpsReachability for CountedOutage {
+    async fn reachable(&self, _timeout: Duration) -> bool {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        false
+    }
+}
+
+/// A register stopped for a reason that is NOT a resting online document is left alone by the
+/// automatic entry: the connection is not even tried, nothing is recorded, the stop stays. Only a
+/// stop over a resting online document is asked whether the register may sell offline over it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_without_a_resting_online_document_is_left_alone_by_the_automatic_entry() {
+    let reg = Register::start().await;
+    reg.seed_codes().await;
+    sqlx::query("UPDATE node_state SET mode = 'STOP_MODE' WHERE fiscal_number = ?")
+        .bind(FN)
+        .execute(reg.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        count(
+            reg.pool(),
+            "SELECT COUNT(*) FROM delivery_reservation WHERE fiscal_number = ?"
+        )
+        .await,
+        0,
+        "the premise: no document rests"
+    );
+
+    let probe = CountedOutage(AtomicUsize::new(0));
+    let auto = prro::services::offline_sync::auto_entry::AutoEntry {
+        probe: &probe,
+        attempts: 1,
+        timeout: Duration::from_millis(10),
+        pause: Duration::ZERO,
+    };
+    let outcome = prro::services::offline_sync::auto_entry::ensure(
+        reg.pool(),
+        &auto,
+        &prro::services::time_budget::SystemClock,
+        prro::services::time_budget::EnforcementToggles::default(),
+        FN,
+    )
+    .await
+    .expect("the automatic entry decides");
+
+    assert_eq!(
+        outcome,
+        prro::services::offline_sync::auto_entry::Outcome::NotNeeded,
+        "a stop that is not over a resting online document is not the automatic entry's"
+    );
+    assert_eq!(
+        probe.0.load(Ordering::SeqCst),
+        0,
+        "the connection is not tried for such a register"
+    );
+    assert_eq!(
+        count(
+            reg.pool(),
+            "SELECT COUNT(*) FROM audit_log WHERE entity_id = ? \
+               AND event_type = 'AUTO_GO_OFFLINE_NOT_ENTERED'"
+        )
+        .await,
+        0,
+        "nothing is recorded about it"
+    );
+    assert_eq!(
+        scalar(
+            reg.pool(),
+            "SELECT mode FROM node_state WHERE fiscal_number = ?"
+        )
+        .await,
+        "STOP_MODE"
+    );
+    reg.stop().await;
+}
