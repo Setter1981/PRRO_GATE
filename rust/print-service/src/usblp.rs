@@ -167,11 +167,15 @@ fn text(file: &Path) -> Option<String> {
 }
 
 #[cfg(test)]
+#[path = "usblp_tests.rs"]
+mod without_a_printer;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     /// `name`: the interface's folder; its class, subclass and protocol after it.
-    fn plug(devices: &Path, name: &str, class: &str, ids: [&str; 3], lp: Option<&str>) {
+    pub(super) fn plug(devices: &Path, name: &str, class: &str, ids: [&str; 3], lp: Option<&str>) {
         let (socket, _) = name.split_once(':').unwrap();
         let (interface, device) = (devices.join(name), devices.join(socket));
         std::fs::create_dir_all(&interface).unwrap();

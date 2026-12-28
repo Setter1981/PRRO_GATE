@@ -494,6 +494,18 @@ mod tests {
     }
 
     #[test]
+    fn two_printers_have_two_keys() {
+        let key = |serial, port| wanted(serial, port).key();
+        for (one, other) in [
+            (key(Some("J2@1-1.2"), None), key(Some("J2"), Some("1-1.2"))),
+            (key(Some("J2\"@\"1-1"), None), key(Some("J2"), Some("1-1"))),
+            (key(Some("1-1"), None), key(None, Some("1-1"))),
+        ] {
+            assert_ne!(one, other);
+        }
+    }
+
+    #[test]
     fn a_printers_key_and_name_have_what_was_given() {
         for (serial, port, key, name) in [
             (None, None, "usb:04b8:0202", "USB printer 04b8:0202"),
