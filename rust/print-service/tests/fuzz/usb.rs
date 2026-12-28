@@ -174,7 +174,7 @@ struct Plugged {
     socket: usize,
     /// The number of its device file.
     file: usize,
-    /// Which plugging in it is, of all.
+    /// Which plugging in it is, of all; a change of its driver is one.
     time: usize,
 }
 
@@ -220,7 +220,13 @@ impl Seen {
             }
             Change::Pull(printer) => self.pull(printer),
             Change::Held(printer, on) => self.held[printer] = on,
-            Change::Taken(printer, on) => self.taken[printer] = on,
+            Change::Taken(printer, on) => {
+                self.taken[printer] = on;
+                // A driver that lets go of a printer leaves every handle on it dead.
+                self.times += 1;
+                let its = self.bus.iter_mut().filter(|p| p.printer == printer);
+                its.for_each(|p| p.time = self.times);
+            }
             Change::Says(printer, byte) => self.says[printer] = byte,
         }
     }
