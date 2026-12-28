@@ -147,7 +147,7 @@ async fn both_versions_describe_one_printer_whichever_came_first() {
         tokio::time::sleep(Duration::from_millis(1200)).await;
         let name = format!("inline:{}", stub.address());
         assert_eq!(svc.printer_state(&name).await["name"], name);
-        let (code, st) = svc.get(&format!("/v1/printers/{name}")).await;
+        let (code, st) = svc.get(&format!("/v1/printers/{name}/status")).await;
         assert_eq!((code, st["state"].as_str()), (200, Some("ready")), "{st}");
         assert!(is_a_repeat(&svc, "/v2/print", &by_2("a")).await);
         assert!(!is_a_repeat(&svc, "/v2/print", &by_2("b")).await);
@@ -336,5 +336,7 @@ async fn once_the_stop_began_every_described_printer_is_refused_stopping() {
             );
         }
     }
+    // The first look, and nothing after it.
+    stub.wait_jobs(1, SOON).await;
     assert_eq!(stub.connections(), 1);
 }
