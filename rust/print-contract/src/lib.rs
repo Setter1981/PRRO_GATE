@@ -101,10 +101,10 @@
 //! | `accepted_not_finished` | 202 |
 //! | `failed` | 502 |
 //! | `refused`: `unknown_printer` | 404 |
-//! | `refused`: `inline_printer_off` | 403 |
+//! | `refused`: `inline_printer_off`, `browser_request` | 403 |
 //! | `refused`: `queue_full`, `stopping` | 503 |
 //! | `refused`: any other reason | 400 |
-//! | [`ErrorAnswer`]: `unknown_printer` / `bad_request` | 404 / 400 |
+//! | [`ErrorAnswer`]: `unknown_printer` / `bad_request` / `browser_request` | 404 / 400 / 403 |
 //! | [`ErrorAnswer`] of the system printer list: `device_connect` / `device_timeout` | 502 / 504 |
 //!
 //! ## The system's printers — for a setup page
@@ -222,6 +222,7 @@
 //! | `qr_not_supported` | refused | a `qr` item on a printer without QR |
 //! | `queue_full` | refused | the printer's queue is full; try again later |
 //! | `stopping` | refused | the service is stopping and accepts nothing new |
+//! | `browser_request` | refused | the request has an `Origin` or a `Sec-Fetch-Site` header, or is an `OPTIONS`: it comes from a web page or a browser, and only programs may call. On every route, before anything else of the request is read |
 //! | `device_connect` | failed | could not reach the device (connection refused, folder missing; no Windows printer of that name, no default printer for `@default`, the Windows print spooler does not answer, a Windows queue that would not start the document; for `windows_driver` also: its driver gave no page or font, its page is too narrow for the grid, its port would ask for a file name) |
 //! | `device_write` | failed | the device took part of the job and then failed (for `windows_raw`: writing into the queue or ending the document failed; for `windows_driver`: drawing, a page's end or the document's end failed — the part already given may still print) |
 //! | `device_timeout` | failed | the device did not take the whole job within the device timeout |
@@ -290,6 +291,8 @@ pub mod reason {
     pub const QUEUE_FULL: &str = "queue_full";
     /// The service is stopping.
     pub const STOPPING: &str = "stopping";
+    /// The request comes from a browser.
+    pub const BROWSER_REQUEST: &str = "browser_request";
     /// Could not reach the device.
     pub const DEVICE_CONNECT: &str = "device_connect";
     /// The device failed while taking the job.
@@ -310,6 +313,7 @@ pub mod reason {
         QR_NOT_SUPPORTED,
         QUEUE_FULL,
         STOPPING,
+        BROWSER_REQUEST,
         DEVICE_CONNECT,
         DEVICE_WRITE,
         DEVICE_TIMEOUT,

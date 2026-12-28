@@ -286,7 +286,7 @@ fn reason_codes_are_unique_lowercase_words() {
         );
         assert!(seen.insert(*code), "twice: {code}");
     }
-    assert_eq!(reason::ALL.len(), 14);
+    assert_eq!(reason::ALL.len(), 15);
 }
 
 #[test]

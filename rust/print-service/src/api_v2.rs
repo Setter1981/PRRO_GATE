@@ -57,7 +57,7 @@ fn substituted(s: &Substituted) -> Option<v2::Substituted> {
     })
 }
 
-fn job_response(done: Answered) -> Response {
+pub(crate) fn job_response(done: Answered) -> Response {
     let a = done.answer;
     let status = http_status(&a);
     let answer = v2::JobAnswer {
@@ -84,7 +84,7 @@ fn job_response(done: Answered) -> Response {
     (status, Json(answer)).into_response()
 }
 
-fn error_response(status: StatusCode, code: &str, text: String) -> Response {
+pub(crate) fn error_response(status: StatusCode, code: &str, text: String) -> Response {
     let answer = v2::ErrorAnswer {
         schema_version: SCHEMA_VERSION,
         reason_code: code.to_string(),

@@ -191,8 +191,16 @@
 //!
 //! ## Who may call
 //!
-//! Anybody who can reach the port: the service asks nobody who they are. By default it listens on
-//! its own computer only.
+//! Any program that can reach the port: the service asks nobody who they are. By default it listens
+//! on its own computer only.
+//!
+//! **A browser cannot be a caller**, a web page or its script included: otherwise any page somebody
+//! opens could print through their computer. A request with an `Origin` or a `Sec-Fetch-Site` header
+//! (browsers send them, programs do not) is refused `browser_request` (403) on every route, before
+//! anything else of it is read; so is every `OPTIONS`, and no answer has CORS headers.
+//!
+//! The `Content-Type` of a `POST` must be `application/json` (parameters, `charset`, are allowed);
+//! any other, or none, is refused `bad_request`.
 //!
 //! ## Example
 //!
@@ -226,9 +234,9 @@ pub const SCHEMA_VERSION: u32 = 2;
 /// The stable reason codes of version 2.
 pub mod reason {
     pub use crate::reason::{
-        BAD_ITEM, BAD_PRINTER, BAD_REQUEST, BAD_SCHEMA_VERSION, CHAR_NOT_IN_CODE_PAGE,
-        DEVICE_CONNECT, DEVICE_TIMEOUT, DEVICE_WRITE, QR_NOT_SUPPORTED, QUEUE_FULL, STOPPING,
-        UNKNOWN_ITEM,
+        BAD_ITEM, BAD_PRINTER, BAD_REQUEST, BAD_SCHEMA_VERSION, BROWSER_REQUEST,
+        CHAR_NOT_IN_CODE_PAGE, DEVICE_CONNECT, DEVICE_TIMEOUT, DEVICE_WRITE, QR_NOT_SUPPORTED,
+        QUEUE_FULL, STOPPING, UNKNOWN_ITEM,
     };
 
     /// The described connection is valid, but this service does not print through it.
@@ -254,6 +262,7 @@ pub mod reason {
         QR_NOT_SUPPORTED,
         QUEUE_FULL,
         STOPPING,
+        BROWSER_REQUEST,
         DEVICE_CONNECT,
         DEVICE_BUSY,
         DEVICE_WRITE,

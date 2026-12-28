@@ -70,6 +70,13 @@ settings, lets programs of other computers print. The service asks nobody who th
 that can reach the port can print. The log warns about it in one line at the start; who can reach
 the port is the firewall's business.
 
+**A browser cannot be a caller**, in either version. Otherwise any web page a person opens could
+print, or open the cash drawer, through that person's computer. A request with an `Origin` or a
+`Sec-Fetch-Site` header — browsers send them, programs do not — is refused `browser_request`
+(HTTP 403) on every route, before anything else of it is read. So an address of the service typed
+into a browser shows that refusal too: look at the service with `Invoke-RestMethod` or `curl`. A web
+application prints through its own server or a program on the computer, not from its page.
+
 It serves until Ctrl-C (or SIGTERM on Linux). On the stop it accepts nothing new, gives each
 printer up to `stop_grace_ms` to finish the job it is printing, drops what is still queued, and
 exits. The log goes to the standard error output, or to a file (`log_file`, below): one line per
@@ -590,9 +597,10 @@ written: name one printer once.)
 What names a printer has a longest length, in characters (`bad_printer` beyond it): the host of an
 address 253, a Windows printer's name 260, a folder 1024, a serial port 255.
 
-**Strict requests, open answers.** A field of a request the service does not know is refused
-`bad_request` with its name — a newer caller learns that this service is older. A caller must pass
-over the fields of an answer it does not know. The reason codes are version 1's without
+**Strict requests, open answers.** The `Content-Type` of a `POST` must be `application/json`
+(`; charset=utf-8` may follow), and the body at most 2 MB; else `bad_request`. A field of a request
+the service does not know is refused `bad_request` with its name — a newer caller learns that this
+service is older. A caller must pass over the fields of an answer it does not know. The reason codes are version 1's without
 `unknown_printer` and `inline_printer_off`, and four more: `described_printer_off` (HTTP 403),
 `connection_not_supported` (HTTP 400), `too_many_printers` (HTTP 503) and `device_busy` (HTTP 502:
 another program holds the serial port).
@@ -815,7 +823,7 @@ The answer about a job on an `@default` printer also names the Windows printer i
 
 The reason codes (`reason_code`): `bad_request`, `bad_schema_version`, `unknown_printer`,
 `inline_printer_off`, `bad_printer`, `unknown_item`, `bad_item`, `char_not_in_code_page`,
-`qr_not_supported`, `queue_full`, `stopping` (all `refused`); `device_connect`,
+`qr_not_supported`, `queue_full`, `stopping`, `browser_request` (all `refused`); `device_connect`,
 `device_write`, `device_timeout` (all `failed`). Their meaning is in the `print-contract` crate.
 
 ### Every printer — `GET /v1/printers`

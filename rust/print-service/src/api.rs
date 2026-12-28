@@ -9,6 +9,7 @@ use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
+use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -41,6 +42,8 @@ pub fn router(reg: Arc<Registry>) -> Router {
         .route("/v1/system/printers", get(system_printers))
         .merge(crate::api_v2::routes())
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        // Outside everything else, the paths and methods that are not there included.
+        .layer(from_fn_with_state(reg.clone(), crate::caller::check))
         .with_state(reg)
 }
 
@@ -69,7 +72,9 @@ pub(crate) fn http_status(a: &JobAnswer) -> StatusCode {
 pub(crate) fn refusal_status(code: &str) -> StatusCode {
     match code {
         reason::UNKNOWN_PRINTER => StatusCode::NOT_FOUND,
-        reason::INLINE_PRINTER_OFF | v2::reason::DESCRIBED_PRINTER_OFF => StatusCode::FORBIDDEN,
+        reason::BROWSER_REQUEST
+        | reason::INLINE_PRINTER_OFF
+        | v2::reason::DESCRIBED_PRINTER_OFF => StatusCode::FORBIDDEN,
         reason::QUEUE_FULL | reason::STOPPING | v2::reason::TOO_MANY_PRINTERS => {
             StatusCode::SERVICE_UNAVAILABLE
         }
@@ -77,11 +82,11 @@ pub(crate) fn refusal_status(code: &str) -> StatusCode {
     }
 }
 
-fn job_response(a: JobAnswer) -> Response {
+pub(crate) fn job_response(a: JobAnswer) -> Response {
     (http_status(&a), Json(a)).into_response()
 }
 
-fn error_response(status: StatusCode, code: &str, text: String) -> Response {
+pub(crate) fn error_response(status: StatusCode, code: &str, text: String) -> Response {
     let a = ErrorAnswer {
         schema_version: SCHEMA_VERSION,
         reason_code: code.to_string(),

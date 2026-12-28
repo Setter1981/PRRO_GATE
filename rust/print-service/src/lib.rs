@@ -29,6 +29,7 @@
 
 pub mod api;
 mod api_v2;
+mod caller;
 pub mod caps;
 pub mod cli;
 pub mod codepage;
