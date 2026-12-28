@@ -376,6 +376,50 @@ fn the_paper_holds_the_job_and_nothing_else() {
     });
 }
 
+/// Every one of them in every job, whatever the profile: one that got through would be a command.
+#[test]
+fn no_control_character_reaches_a_printer() {
+    let around = ("[a-z ]{0,40}", "[a-z ]{0,40}", 0..4usize);
+    check(seeds!("control"), (around, profile()), |((a, b, place), profile)| {
+        let caps = Capabilities::for_driver(profile.base, profile.chars_per_line)?;
+        let controls = (0..0xA0u8).map(char::from).filter(|c| c.is_control());
+        // A line feed ends a line of a text, and nothing else.
+        for c in controls.filter(|c| *place > 0 || *c != '\n') {
+            let text = format!("{a}{c}{b}");
+            let item = match place {
+                0 => Item::Text {
+                    text,
+                    align: Align::Left,
+                    bold: false,
+                    size: Size::Normal,
+                },
+                1 => Item::Pair {
+                    left: text,
+                    right: b.clone(),
+                    bold: false,
+                },
+                2 => Item::Pair {
+                    left: b.clone(),
+                    right: text,
+                    bold: false,
+                },
+                _ => Item::Rule { ch: c.to_string() },
+            };
+            let items = [item];
+            let (code, answer, bytes) = virtually(print(&items, profile)).remove(0);
+            let named = answer.character == Some(c.to_string());
+            ok(code == 400 && named && bytes.is_none(), || {
+                format!("{c:?}: {code} {answer:?}, the printer got {bytes:?}")
+            })?;
+            let drawn = drawing_layout_framed(&items, &caps, &Frame::default());
+            ok(drawn.is_err_and(|r| r.character == Some(c)), || {
+                format!("{c:?} is drawn")
+            })?;
+        }
+        Ok(())
+    });
+}
+
 // ── R8: the page of a Windows driver ─────────────────────────────────────────
 
 fn page() -> impl Strategy<Value = PageInfo> {
