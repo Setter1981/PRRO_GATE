@@ -93,7 +93,14 @@
 //!
 //! An error that is not about a job (unknown printer on the status route, a malformed query, a
 //! system printer list that could not be read) is answered with [`ErrorAnswer`]. The HTTP status
-//! is only a coarse mirror of the answer; always read the JSON body:
+//! is only a coarse mirror of the answer; always read the JSON body.
+//!
+//! Send the body with `Content-Type: application/json`. A `POST` whose type is
+//! `application/x-www-form-urlencoded`, `multipart/form-data` or `text/plain` is refused
+//! `browser_request`, with a body or without one: a form on any web page can send those. (Some
+//! programs put the first of them by themselves: `curl -d`, PowerShell's `Invoke-RestMethod
+//! -Method Post`.) Any other type, or none, is taken.
+//!
 //!
 //! | answer | HTTP |
 //! |---|---|
@@ -160,8 +167,10 @@
 //!
 //! ## Job ids — against a network retry only
 //!
-//! `job_id` is optional (1 to 128 characters). When the same `job_id` for the same printer comes
-//! again while the service remembers it, the job is **not** printed again. A printer of the
+//! `job_id` is optional (1 to 128 characters). When the same job comes again with the same `job_id`
+//! for the same printer while the service remembers it, it is **not** printed again. The same id
+//! with something else to print is another job: it is printed, and the id is its own from then on.
+//! To print the same thing once more on purpose, give it a new id. A printer of the
 //! settings has its last 200 accepted jobs remembered; the printers that requests describe share the
 //! service's last 2000 job ids. The answer is the first job's outcome as known now (`duplicate: true`). In `wait` mode
 //! the repeat waits for the first job like the first request would. This memory is **in the
@@ -222,7 +231,7 @@
 //! | `qr_not_supported` | refused | a `qr` item on a printer without QR |
 //! | `queue_full` | refused | the printer's queue is full; try again later |
 //! | `stopping` | refused | the service is stopping and accepts nothing new |
-//! | `browser_request` | refused | the request comes from a web page (by its `Origin` or `Sec-Fetch-Site` header, or it is an `OPTIONS`) whose origin the settings do not allow (`allowed_origins`, none by default; the rules: [`v2`], "Who may call"). On every route, before anything else of the request is read |
+//! | `browser_request` | refused | the request comes from a web page (by its `Origin` or `Sec-Fetch-Site` header, or it is an `OPTIONS`) whose origin the settings do not allow (`allowed_origins`, none by default; the rules: [`v2`], "Who may call"), or its `Content-Type` is one a form sends. On every route, before anything else of the request is read |
 //! | `device_connect` | failed | could not reach the device (connection refused, folder missing; no Windows printer of that name, no default printer for `@default`, the Windows print spooler does not answer, a Windows queue that would not start the document; for `windows_driver` also: its driver gave no page or font, its page is too narrow for the grid, its port would ask for a file name) |
 //! | `device_write` | failed | the device took part of the job and then failed (for `windows_raw`: writing into the queue or ending the document failed; for `windows_driver`: drawing, a page's end or the document's end failed — the part already given may still print) |
 //! | `device_timeout` | failed | the device did not take the whole job within the device timeout |

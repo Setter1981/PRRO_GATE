@@ -257,6 +257,8 @@ fn job_id_hint(body: &[u8]) -> Option<String> {
 /// What a job came to: the answer both versions share, and what only version 2 says.
 pub(crate) struct Answered {
     pub answer: JobAnswer,
+    /// [`Accepted::reused`].
+    pub reused: bool,
     pub notes: Notes,
 }
 
@@ -265,6 +267,7 @@ impl From<JobAnswer> for Answered {
     fn from(answer: JobAnswer) -> Answered {
         Answered {
             answer,
+            reused: false,
             notes: Notes::default(),
         }
     }
@@ -283,6 +286,7 @@ async fn follow(
     let Accepted {
         mut status,
         duplicate,
+        reused,
         notes,
     } = accepted;
     // The outcome as known now; the pages of a drawn job once it was handed over.
@@ -350,7 +354,11 @@ async fn follow(
     a.duplicate = duplicate;
     a.pages = pages;
     a.system_printer = system_printer;
-    Answered { answer: a, notes }
+    Answered {
+        answer: a,
+        reused,
+        notes,
+    }
 }
 
 /// One job for a printer, as a request asks for it.
@@ -358,7 +366,7 @@ pub(crate) struct Order<'a> {
     pub items: &'a [v2::Item],
     pub style: &'a Style,
     pub job_id: String,
-    /// The `job_id` is the caller's (a repeat of it is not printed again).
+    /// The `job_id` is the caller's (the same job sent with it again is not printed again).
     pub from_caller: bool,
     pub mode: Mode,
     pub wait: Duration,

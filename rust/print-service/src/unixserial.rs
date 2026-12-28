@@ -3,12 +3,14 @@
 //!
 //! * The port is opened without waiting (`O_NONBLOCK`) and stays so: a write gives what the system
 //!   has room for, `poll` waits for more room until the deadline.
-//! * Leaving the port is waited for by looking at the output queue (`TIOCOUTQ`) until the deadline;
-//!   `tcdrain`, which knows no deadline, is called only when that queue is empty, for the few bytes
-//!   still in the port's own chip.
+//! * Leaving the port is waited for by looking at the output queue (`TIOCOUTQ`) until the deadline,
+//!   and then for the time the few bytes in the port's own chip need. `tcdrain`, which would wait
+//!   for those too, is not called: it knows no deadline, and with a USB adapter whose printer is
+//!   not ready it may not come back for long.
 //! * Unix has no DTR/DSR flow control of its own. It is done here: a small piece at a time, each
-//!   one let out before the next, and none is begun while the printer holds DSR low. A piece
-//!   ([`PIECE`]) is smaller than the room printers keep free when they lower the line.
+//!   one let out (by the output queue and by its time on the wire) before the next, and none is
+//!   begun while the printer holds DSR low. A piece ([`PIECE`]) is smaller than the room printers
+//!   keep free when they lower the line.
 //! * A Bluetooth port (`/dev/rfcomm0`) is opened WITH waiting: the system comes back when the link
 //!   to the printer is made, or with the reason why it was not.
 //! * An exclusive port is marked `TIOCEXCL`, which the system answers `EBUSY` for at the next open
@@ -26,14 +28,12 @@ use std::time::{Duration, Instant};
 use print_contract::v2::{Flow, Parity, SerialPortInfo};
 
 use crate::serial::{
-    write_whole, Fault, Lines, SerialError, SerialPort, SerialSettings, SerialSystem, Step,
+    pause, wait_until_sent, wire_time, write_whole, Fault, Lines, SerialError, SerialPort,
+    SerialSettings, SerialSystem, Step, CHIP, LOOK_EVERY,
 };
 
 /// The bytes sent at a time under DTR/DSR flow control.
 const PIECE: usize = 64;
-
-/// How often the output queue and the DSR line are looked at.
-const LOOK_EVERY: Duration = Duration::from_millis(5);
 
 /// The serial ports of this system.
 pub(crate) struct UnixSerial;
@@ -41,6 +41,7 @@ pub(crate) struct UnixSerial;
 struct Port {
     file: File,
     exclusive: bool,
+    baud: u32,
     /// DTR/DSR flow control, done here.
     paced: bool,
     /// Bytes were written and are not known to have left.
@@ -63,6 +64,11 @@ fn checked(result: libc::c_int) -> io::Result<()> {
     } else {
         Ok(())
     }
+}
+
+/// The port's driver does not know the question it was asked.
+fn is_unknown(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ENOTTY | libc::EINVAL))
 }
 
 /// An `ioctl` that reads one number.
@@ -106,6 +112,7 @@ impl SerialSystem for UnixSerial {
         Ok(Box::new(Port {
             file,
             exclusive,
+            baud: settings.baud,
             paced: settings.flow == Flow::DtrDsr,
             unsent: false,
         }))
@@ -236,23 +243,16 @@ impl Port {
         )
     }
 
-    /// Wait until every byte has left.
-    fn emptied(&self, deadline: Instant) -> Result<(), SerialError> {
-        // A system that does not tell the queue's length: `tcdrain` alone then.
-        while read_number!(self.fd(), libc::TIOCOUTQ).is_ok_and(|n| n > 0) {
-            if Instant::now() >= deadline {
-                return Err(SerialError::timed_out(Step::Drain));
+    /// Wait until the output queue is empty, and `chip` more.
+    fn emptied(&self, deadline: Instant, chip: Duration) -> Result<(), SerialError> {
+        wait_until_sent(deadline, chip, || {
+            match read_number!(self.fd(), libc::TIOCOUTQ) {
+                Ok(n) => Ok(Some(n.unsigned_abs())),
+                Err(e) if is_unknown(&e) => Ok(None),
+                // The port is gone, and what was in its queue with it.
+                Err(e) => Err(failed(Step::Drain, &e)),
             }
-            std::thread::sleep(LOOK_EVERY);
-        }
-        loop {
-            // SAFETY: only the descriptor is given, the open port's.
-            match checked(unsafe { libc::tcdrain(self.fd()) }) {
-                Ok(()) => break Ok(()),
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => break Err(failed(Step::Drain, &e)),
-            }
-        }
+        })
     }
 
     fn wait_for_dsr(&self, deadline: Instant) -> Result<(), SerialError> {
@@ -275,18 +275,23 @@ impl SerialPort for Port {
         let mut taken = 0;
         for piece in bytes.chunks(PIECE) {
             self.wait_for_dsr(deadline).map_err(|e| e.after(taken))?;
+            let begun = Instant::now();
             self.put(piece, deadline).map_err(|e| {
                 let more = e.taken;
                 e.after(taken + more)
             })?;
             taken += piece.len();
-            self.emptied(deadline).map_err(|e| e.after(taken))?;
+            self.emptied(deadline, Duration::ZERO)
+                .map_err(|e| e.after(taken))?;
+            // An adapter's queue is empty before the wire is.
+            let on_the_wire = wire_time(piece.len(), self.baud);
+            pause(on_the_wire.saturating_sub(begun.elapsed()), deadline);
         }
         Ok(())
     }
 
     fn drain(&mut self, deadline: Instant) -> Result<(), SerialError> {
-        self.emptied(deadline)?;
+        self.emptied(deadline, wire_time(CHIP, self.baud))?;
         self.unsent = false;
         Ok(())
     }
@@ -298,9 +303,7 @@ impl SerialPort for Port {
                 dsr: Some(bits & libc::TIOCM_DSR != 0),
             }),
             // A port without such lines.
-            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTTY | libc::EINVAL)) => {
-                Ok(Lines::default())
-            }
+            Err(e) if is_unknown(&e) => Ok(Lines::default()),
             Err(e) => Err(failed(Step::Write, &e)),
         }
     }

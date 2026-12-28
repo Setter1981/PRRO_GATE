@@ -41,10 +41,13 @@ start, naming it (`windows_raw` and `windows_driver` work only on Windows).
   job, failed, or when the time the caller gave ran out (the job then stays in the queue and is
   still printed). "Print and forget" (`"mode": "queue"`) answers at once. Every wait is bounded
   by the service's maximum (`max_wait_ms`).
-- **No double prints on a network retry.** A request may carry a `job_id`. The same `job_id` for
-  the same printer is not printed again while the service remembers it: the last 200 jobs of a
-  printer of the settings; for the printers that requests describe, the last 2000 ids of them all
-  together, also after such a printer was dropped as idle.
+- **No double prints on a network retry.** A request may carry a `job_id`. The same job sent again
+  with the same `job_id` to the same printer is not printed again while the service remembers it: the
+  last 200 jobs of a printer of the settings; for the printers that requests describe, the last 2000
+  ids of them all together, also after such a printer was dropped as idle. The same `job_id` with
+  something else to print is another job and is printed; version 2 says so in the answer
+  (`"job_id_reused": true`: the calling program gives two jobs one id, which is its mistake). To
+  print the same thing once more on purpose, a program gives it a new `job_id`.
 - **No retries.** A job the printer refused is reported `failed` and not sent again by the
   service; to print again, the program sends a new request.
 - **Memory only.** The queues and the remembered job ids are kept in memory. **A restart drops
@@ -73,7 +76,11 @@ the port is the firewall's business.
 **Web pages are refused** unless the owner allows them, in either version. Otherwise any page a
 person opens could print, or open the cash drawer, through that person's computer. A request a
 browser sends for a page is known by its `Origin` header (programs send none); it is refused
-`browser_request` (HTTP 403) before anything else of it is read. An address of the service typed
+`browser_request` (HTTP 403) before anything else of it is read. An old browser sends a page's form
+without that header, so the `Content-Type` of a form (`application/x-www-form-urlencoded`,
+`multipart/form-data`, `text/plain`) is refused the same way: **a program that calls version 1 with
+`curl -d` or PowerShell must say `application/json`** (`-H 'Content-Type: application/json'`,
+`-ContentType 'application/json'`), as version 2 asks of everybody. An address of the service typed
 into the browser itself, `http://127.0.0.1:9120/v2/about`, shows the answer. One thing is left open:
 a hostile page whose own host name is made to point at this computer (DNS rebinding) could read what
 the GET routes show, such as the printers' names and the service's version, but it cannot print or
@@ -102,6 +109,10 @@ print-service serve --allow-origin https://till.example.com
   its network page, shows the 403).
 - `["*"]`, alone, allows **every** page in the world that a person here opens. The log warns about it
   at every start.
+- **A page opened from a file** (`file:///…`, a program that shows its pages from its own folder) has
+  the origin `null`, and so has every other such page: it cannot be named in the list, only `*` lets
+  it in. Such a front end must be served from an address, `http://127.0.0.1:…` will do, and that
+  address allowed.
 - `browser_origins` of `GET /v2/about` is how many are allowed: 0 — this service takes no page.
 - A page loaded by `https://` can call the service of its own computer, `http://127.0.0.1:9120` or
   `http://localhost:9120`. It **cannot** call a service on **another** computer by `http://`: the
@@ -133,7 +144,11 @@ Caused by:
 newer version. The key is ignored, the log warns about it in one line at the start —
 `settings: this version does not know the key "printer #2 (\"kitchen\"): colour" and ignores it` —
 and `GET /v2/about` lists it in `ignored_settings`. Look there when a setting seems to do nothing:
-the key may be written wrong. A key it does know, with a value that is no good, refuses the start.
+the key may be written wrong. **A key with one letter wrong** (one missing, one too many, another
+one, two neighbours swapped) stops the start and names the one that was meant, because the default
+would otherwise stay in force and nobody would know:
+`settings: allow_descibed_printer: did you mean allow_described_printer?` A key it does know, with a
+value that is no good, refuses the start too.
 
 ### As a Windows service
 
@@ -195,7 +210,7 @@ print on proves nothing about the service), in PowerShell:
 # What the service itself sees; the name goes into `printer = "…"` as it is here.
 (Invoke-RestMethod http://127.0.0.1:9120/v1/system/printers).printers
 # The test sheet on the printer `front` of the settings: "printed", and look at the paper.
-Invoke-RestMethod -Method Post http://127.0.0.1:9120/v1/printers/front/test
+Invoke-RestMethod -Method Post -ContentType 'application/json' http://127.0.0.1:9120/v1/printers/front/test
 ```
 
 ## On a terminal server
@@ -597,7 +612,8 @@ replaced and the job is printed; nothing is replaced that the page has:
 | « » „ “ ” | " |
 | ‘ ’ ʼ | ' |
 | – — … | - - ... |
-| the no-break space | a space |
+| the no-break hyphen, the minus sign (U+2212), × | - - x |
+| the no-break space, the narrow one, the thin space | a space |
 | № | N |
 | € ₴ | EUR, грн |
 | anything else | ? |
@@ -681,12 +697,17 @@ port is one printer and one queue whatever each request says of `hold`; the late
 **A port another program holds** is tried again until `write_timeout_ms` has passed; then the job is
 `failed`, `device_busy`, nothing sent. A look does not wait: it answers `unknown` and says so.
 
-**`write_timeout_ms` is for the whole job**, its way through the wire included: at 9600 a second is
-less than a kilobyte. A long receipt on a slow port needs more than the 5 seconds of the default. A
-job that did not go through in time is `failed`, `device_timeout`; the text names the line the
+**A job has `write_timeout_ms` and the time its bytes need at the port's speed** (10 bits each, and a
+quarter on top; at 9600 a second is less than a kilobyte), so a long receipt on a slow port needs no
+other setting. A job that did not go through in that time is `failed`, `device_timeout`; the text names the line the
 printer holds low (`CTS low`, `DSR low`), and a part of the job may be on paper. Opening the port is
 not counted in it: that has `open_timeout_ms`, and past it the job is `failed`, `device_connect`,
-nothing sent. So a job may take the two together.
+nothing sent. So a job may take the two together. A stop of the service waits `stop_grace_ms` as ever,
+however long the job in hand still needs.
+
+**`printed`** means here that the port took every byte, and that the bytes left the computer as far as
+the system tells: on Linux the service waits for the system's queue and then the time of the last few
+bytes; on Windows for the port's queue, where the driver tells it.
 
 **A kept port that fails** (`keep_open`: the adapter was pulled out and put back, a Bluetooth printer
 fell asleep): when the port took nothing of the job, the service opens it again, once, and sends the
@@ -712,8 +733,9 @@ On Linux:
 - An open port is not closed to others by the system. `keep_open` closes it to them, but not to
   `root`, and a program that opened the port earlier without asking for it alone is not noticed:
   both would then print. Give the printer's port to one program.
-- One port has several paths (`/dev/ttyUSB0`, `/dev/serial/by-id/…`): for the service they are
-  different printers. Write it one way everywhere.
+- One port has several paths (`/dev/ttyUSB0`, `/dev/serial/by-id/…`): for the service they are one
+  printer, called by the path the others lead to. A lasting name is looked up at every request, so it
+  finds the adapter also when that is another `ttyUSB` than before.
 - The system has no DTR/DSR flow control; the service does it itself, 64 bytes at a time.
 
 #### A Bluetooth printer

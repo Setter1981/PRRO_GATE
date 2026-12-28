@@ -582,6 +582,29 @@ fn a_key_this_version_does_not_know_is_passed_over_and_named() {
     assert!(t.contains("max_wait_ms"), "{t}");
 }
 
+/// A letter less, more, another one, two the other way round: the default of the key that was meant
+/// would stay in force and nobody would know.
+#[test]
+fn a_key_with_one_letter_wrong_does_not_start_and_names_the_right_one() {
+    for (wrong, meant) in [
+        ("allow_descibed_printer", "allow_described_printer"),
+        ("allow_described_printers", "allow_described_printer"),
+        ("max_wait_mz", "max_wait_ms"),
+        ("lsiten", "listen"),
+        ("isten", "listen"),
+    ] {
+        let t = refused(&format!("{wrong} = false\n{ONE_PRINTER}"));
+        assert_eq!(t, format!("settings: {wrong}: did you mean {meant}?"));
+    }
+    let t = refused(&format!("{ONE_PRINTER}drawr = false\n"));
+    assert_eq!(t, "printer #1 (\"front\"): drawr: did you mean drawer?");
+    // Two letters away, and two swapped that are not neighbours: another key.
+    for other in ["lisen2", "lnstei"] {
+        let s = Settings::from_toml(&format!("{other} = 1\n{ONE_PRINTER}")).unwrap();
+        assert_eq!(s.ignored, [other]);
+    }
+}
+
 #[test]
 fn incomplete_or_bad_entries_are_refused() {
     let cases = [

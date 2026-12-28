@@ -70,7 +70,11 @@ fn skipped(items: Vec<print_contract::SkippedItem>) -> Vec<v2::SkippedItem> {
 }
 
 pub(crate) fn job_response(done: Answered) -> Response {
-    let Answered { answer: a, notes } = done;
+    let Answered {
+        answer: a,
+        reused,
+        notes,
+    } = done;
     let status = http_status(&a);
     let answer = v2::JobAnswer {
         schema_version: SCHEMA_VERSION,
@@ -82,6 +86,7 @@ pub(crate) fn job_response(done: Answered) -> Response {
         character: a.character,
         skipped: skipped(a.skipped),
         duplicate: a.duplicate,
+        job_id_reused: reused,
         pages: a.pages,
         system_printer: a.system_printer,
         substituted: substituted(&notes.substituted),

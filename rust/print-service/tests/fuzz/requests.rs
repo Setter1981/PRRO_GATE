@@ -142,7 +142,7 @@ fn asked() -> impl Strategy<Value = Asked> {
             beep: false,
             items: of_version_2(&items),
         };
-        ("/v2/print",serde_json::to_value(body).unwrap())
+        ("/v2/print", serde_json::to_value(body).unwrap())
     });
     let path = select(&["/v2/look", "/v2/test"][..]);
     let look = (path, printer(), of(100..20_000u64)).prop_map(|(path, printer, wait_ms)| {
@@ -503,12 +503,16 @@ fn a_damaged_request_is_refused_and_no_printer_hears_of_it() {
             }
             let request = request.body(Body::from(sent.body)).unwrap();
             let (code, answer) = ask(&app, request).await;
-            // Version 1 takes a body of any content type, as it always did.
-            if matches!(damage, Damage::ContentType(_)) && asked.schema() == 1 {
+            let first = asked.schema() == 1;
+            // A type that a form can send, which version 1 takes for a web page's.
+            let of_a_form = |kind: &str| kind.starts_with("text/") || kind.ends_with("urlencoded");
+            let form = first && sent.content_type.is_some_and(of_a_form);
+            // It takes a body of any other, as it always did.
+            if matches!(damage, Damage::ContentType(_)) && first && !form {
                 accepted(asked, code, &answer)
             } else {
                 refused(asked, code, &answer, &world)?;
-                let browser = sent.header.is_some();
+                let browser = sent.header.is_some() || form;
                 let is_browser = code == 403 && word(&answer, "reason_code") == "browser_request";
                 ok(browser == is_browser, || format!("{code}: {answer}"))?;
                 let text = word(&answer, "reason_text");

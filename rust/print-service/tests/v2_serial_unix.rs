@@ -54,6 +54,52 @@ fn slave_is_closed(master: &mut File) -> bool {
     e.kind() != ErrorKind::WouldBlock
 }
 
+/// `/dev/serial/by-id/…` and `/dev/ttyUSB0`: one port, one printer, and what is opened is the port.
+#[tokio::test]
+async fn a_link_to_a_port_and_the_port_are_one_printer() {
+    let (_master, port) = terminal();
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("by-id");
+    let look = |port: String| {
+        let connection = json!({"kind": "serial", "port": port, "baud": 9600});
+        json!({
+            "schema_version": 2,
+            "printer": {"connection": connection, "profile": {"base": "80mm"}},
+        })
+    };
+    let reg = Registry::start(&Settings::default());
+    let app = print_service::api::router(reg);
+    let looked = async |port: String| -> Value {
+        let request = Request::post("/v2/look")
+            .header("content-type", "application/json")
+            .body(Body::from(look(port).to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(request).await.unwrap();
+        let st = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
+        serde_json::from_slice(&st.unwrap()).unwrap()
+    };
+    // Every port's name begins with /dev/.
+    let by_link = format!("/dev/..{}", link.display());
+    let gone = looked(by_link.clone()).await;
+    assert_eq!(gone["name"], format!("serial:{by_link}"), "{gone}");
+    assert_eq!(gone["state"], "unreachable", "{gone}");
+
+    std::os::unix::fs::symlink(&port, &link).unwrap();
+    for name in [by_link.clone(), port.clone()] {
+        let st = looked(name).await;
+        assert_eq!(st["name"], format!("serial:{port}"), "{st}");
+        assert_eq!(st["state"], "ready", "{st}");
+    }
+    // The adapter is another port now: the lasting name leads there.
+    let (_other_master, other) = terminal();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    let st = looked(by_link).await;
+    assert_eq!(st["name"], format!("serial:{other}"), "{st}");
+    let said = st["state_text"].as_str().unwrap();
+    assert!(said.contains(&other), "{said}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_job_goes_through_the_systems_own_calls() {
     let (mut master, port) = terminal();

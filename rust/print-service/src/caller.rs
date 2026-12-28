@@ -53,10 +53,11 @@ pub(crate) async fn check(
         Ok(page) => page,
         Err(r) => return refuse(r),
     };
-    // Version 1 takes a body whatever its type is said to be, as it always did.
-    let wrong_type = (v2 && request.method() == Method::POST)
-        .then(|| not_json(request.headers()))
-        .flatten();
+    let wrong_type = match (request.method() == Method::POST, v2) {
+        (true, true) => not_json(request.headers()),
+        (true, false) => of_a_form(request.headers()),
+        (false, _) => None,
+    };
     let mut answer = if let Some(r) = wrong_type {
         refuse(r)
     } else if request.method() == Method::OPTIONS {
@@ -128,13 +129,38 @@ fn preflight(asked: &HeaderMap) -> Response {
     answer
 }
 
+/// The type a `Content-Type` names, without its parameters.
+fn kind(given: &HeaderValue) -> Option<&str> {
+    let whole = given.to_str().ok()?;
+    whole.split(';').next().map(str::trim)
+}
+
+/// The types a form on a web page can send.
+const FORM_TYPES: [&str; 3] = [
+    "application/x-www-form-urlencoded",
+    "multipart/form-data",
+    "text/plain",
+];
+
+/// Version 1 takes a body whatever its type is said to be, as it always did — but for the types of
+/// a form: any page can have one sent to this address without asking, and an old browser (Internet
+/// Explorer 11, Firefox of its time) sends neither `Origin` nor `Sec-Fetch-Site` with it.
+fn of_a_form(headers: &HeaderMap) -> Option<Refusal> {
+    let mut kinds = headers.get_all(CONTENT_TYPE).iter().filter_map(kind);
+    let form = kinds.find(|k| FORM_TYPES.iter().any(|f| k.eq_ignore_ascii_case(f)))?;
+    let text = format!(
+        "the header Content-Type is {form}, which a form on any web page can send: send \
+         application/json"
+    );
+    Some(Refusal::new(reason::BROWSER_REQUEST, text))
+}
+
 fn not_json(headers: &HeaderMap) -> Option<Refusal> {
     let given = headers.get(CONTENT_TYPE);
-    let kind = given
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(';').next())
-        .map(str::trim);
-    if kind.is_some_and(|k| k.eq_ignore_ascii_case("application/json")) {
+    if given
+        .and_then(kind)
+        .is_some_and(|k| k.eq_ignore_ascii_case("application/json"))
+    {
         return None;
     }
     let got = match given {

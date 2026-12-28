@@ -236,8 +236,9 @@ async fn a_character_the_page_lacks_is_replaced_and_the_answer_says_which() {
     assert_eq!(a["substituted"], said, "{a}");
     assert_eq!(stub.wait_jobs(1, SOON).await, [bytes_of(&on_paper, &caps)]);
 
-    // A repeat tells of the job that was printed, not of its own text.
-    body["items"] = text("x");
+    // A repeat, though nothing of it is printed, tells of the job that was. (`"` for the other
+    // quotes: on paper it is the same job.)
+    body["items"][0]["text"] = json!("Кава \"Зірка\" № 5, їжа");
     let (_, a) = post(&svc, "/v2/print", &body).await;
     assert_eq!((&a["duplicate"], &a["substituted"]), (&json!(true), &said));
 
@@ -259,6 +260,40 @@ async fn a_character_the_page_lacks_is_replaced_and_the_answer_says_which() {
     );
     assert!(a["substituted"].is_null(), "{a}");
     assert_eq!(stub.jobs().len(), 2);
+}
+
+/// Never "printed" about a job that was not: a used id with something else in it is another job.
+#[tokio::test]
+async fn a_used_job_id_with_something_else_to_print_is_a_new_job() {
+    let stub = StubPrinter::recording().await;
+    let svc = Service::start(&tcp("front", &stub.address(), "")).await;
+    // In both versions; version 1 has no word for it.
+    for (n, v) in [(0, 1), (1, 2)] {
+        let path = format!("/v{v}/print");
+        let sent = async |items: Value| {
+            let mut body = if v == 1 {
+                job("front", "wait", items)
+            } else {
+                print(at(&stub.address()), json!({"base": "80mm"}), "wait", items)
+            };
+            body["job_id"] = json!("order-7");
+            let (code, a) = post(&svc, &path, &body).await;
+            assert_eq!((code, a["outcome"].as_str()), (200, Some("printed")), "{a}");
+            (
+                a["duplicate"] == true,
+                a["job_id_reused"].as_bool().unwrap_or(false),
+            )
+        };
+        let said = v == 2;
+        // The named printer's id is known to it in version 2 as well: it is the same printer.
+        let first = sent(text(&format!("one {v}"))).await;
+        assert_eq!(first, (false, n > 0));
+        assert_eq!(sent(text("two")).await, (false, said));
+        assert_eq!(sent(text("two")).await, (true, false));
+        // The id is the last job's: the first is not known by it any more.
+        assert_eq!(sent(text(&format!("one {v}"))).await, (false, said));
+        assert_eq!(stub.wait_jobs(3 * (n + 1), SOON).await.len(), 3 * (n + 1));
+    }
 }
 
 /// The sheet of version 2 has the whole alphabet on it and is printed on every code page.

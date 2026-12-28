@@ -128,7 +128,7 @@ fn job() -> impl Strategy<Value = JobAnswer> {
         of(any::<u32>()),
         some_words(),
         of(replaced),
-        (of(any::<u8>()), any::<[bool; 3]>()),
+        (of(any::<u8>()), any::<[bool; 4]>()),
     );
     (select(outcomes.to_vec()), said, more).prop_map(|(outcome, said, more)| JobAnswer {
         schema_version: 2,
@@ -147,6 +147,7 @@ fn job() -> impl Strategy<Value = JobAnswer> {
         qr_as_text: more.5 .1[0],
         barcode_as_text: more.5 .1[1],
         beep_unsupported: more.5 .1[2],
+        job_id_reused: more.5 .1[3],
     })
 }
 
@@ -170,7 +171,12 @@ fn status() -> impl Strategy<Value = PrinterStatus> {
         words(),
         any::<u8>(),
         select(vec![Cutter::None, Cutter::Partial, Cutter::Full]),
-        select(vec![QrDrawing::Native, QrDrawing::Raster, QrDrawing::None]),
+        select(vec![
+            QrDrawing::Native,
+            QrDrawing::Raster,
+            QrDrawing::BitImage,
+            QrDrawing::None,
+        ]),
         any::<bool>(),
     )
         .prop_map(

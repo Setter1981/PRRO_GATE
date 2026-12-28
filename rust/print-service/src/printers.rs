@@ -15,7 +15,9 @@
 //!
 //! The core knows a printer's device only as a [`Device`].
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -115,6 +117,17 @@ impl Payload {
             Payload::Drawing(..) => 0,
         }
     }
+
+    /// What tells two jobs of one id apart: a hash of what goes on paper, kept in memory only. The
+    /// settings of a serial port are not on it.
+    fn mark(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        match self {
+            Payload::Bytes(b) | Payload::Serial(b, _) => b.hash(&mut h),
+            Payload::Drawing(layout, pen) => format!("{layout:?} {pen:?}").hash(&mut h),
+        }
+        h.finish()
+    }
 }
 
 /// A job made ready for a printer at acceptance.
@@ -136,6 +149,8 @@ struct Recent {
     printer: String,
     /// The caller's id; `None` for a job without one.
     job_id: Option<String>,
+    /// [`Payload::mark`] of the job.
+    mark: u64,
     status: watch::Receiver<JobStatus>,
     notes: Notes,
 }
@@ -184,6 +199,9 @@ pub struct Accepted {
     pub status: watch::Receiver<JobStatus>,
     /// `true` when the `job_id` repeated an accepted job: nothing new was queued.
     pub duplicate: bool,
+    /// `true` when the `job_id` was that of an accepted job that carried something else: this one is
+    /// queued, and has the id from now on.
+    pub reused: bool,
     /// Of the job that is printed: the first one's, when this one repeats it.
     pub notes: Notes,
 }
@@ -271,9 +289,10 @@ impl Printer {
         })
     }
 
-    /// Queue a job. A `job_id` from the caller that this printer's memory still has is not queued
-    /// again: the first job is followed instead. (The memory is locked to the end: two requests
-    /// with one id at the same moment are one job.)
+    /// Queue a job. One with a `job_id` from the caller that this printer's memory still has, and
+    /// with the same payload, is not queued again: the first job is followed instead. With another
+    /// payload it is another job, which a caller gave a used id: it is queued. (The memory is locked
+    /// to the end: two requests with one id at the same moment are one job.)
     pub fn submit(
         &self,
         job_id: &str,
@@ -281,18 +300,17 @@ impl Printer {
         payload: Payload,
         notes: Notes,
     ) -> Result<Accepted, NotAccepted> {
+        let mark = payload.mark();
         let mut jobs = self.memory.jobs.lock().expect("job ids");
-        if from_caller {
-            if let Some(r) = jobs
-                .iter()
-                .find(|r| r.job_id.as_deref() == Some(job_id) && r.printer == self.key)
-            {
-                return Ok(Accepted {
-                    status: r.status.clone(),
-                    duplicate: true,
-                    notes: r.notes.clone(),
-                });
-            }
+        let known = |r: &Recent| r.job_id.as_deref() == Some(job_id) && r.printer == self.key;
+        let used = jobs.iter().position(known).filter(|_| from_caller);
+        if let Some(r) = used.map(|i| &jobs[i]).filter(|r| r.mark == mark) {
+            return Ok(Accepted {
+                status: r.status.clone(),
+                duplicate: true,
+                reused: false,
+                notes: r.notes.clone(),
+            });
         }
         let (tx, rx) = watch::channel(JobStatus::Pending);
         self.pending.fetch_add(1, Ordering::SeqCst);
@@ -303,6 +321,9 @@ impl Printer {
         };
         match self.queue.try_send(job) {
             Ok(()) => {
+                if let Some(i) = used {
+                    jobs.remove(i);
+                }
                 if from_caller || self.memory.nameless {
                     if jobs.len() >= self.memory.size {
                         jobs.pop_front();
@@ -310,6 +331,7 @@ impl Printer {
                     jobs.push_back(Recent {
                         printer: self.key.clone(),
                         job_id: from_caller.then(|| job_id.to_string()),
+                        mark,
                         status: rx.clone(),
                         notes: notes.clone(),
                     });
@@ -317,6 +339,7 @@ impl Printer {
                 Ok(Accepted {
                     status: rx,
                     duplicate: false,
+                    reused: used.is_some(),
                     notes,
                 })
             }

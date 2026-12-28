@@ -6,7 +6,8 @@
 //! address that is no IP address with a port, a method this build does not have — refuses the
 //! start with a text that names the entry. Nothing is guessed. Only a KEY this version does not
 //! know is passed over, with a warning ([`Settings::ignored`]): a file written for a newer version
-//! must not stop the older one it is replaced by.
+//! must not stop the older one it is replaced by. A key that is one letter away from a known one is
+//! taken for that one written wrong, and refused.
 //!
 //! An entry is checked whole first (its keys, its capabilities), then whether this build has its
 //! method ([`method_available`]): so the same refusals are seen, and tested, on every platform.
@@ -198,12 +199,33 @@ impl<'de> Deserializer<'de> for &mut Keys {
     }
 }
 
-/// The keys of `table` that `T` does not read.
-fn unknown_keys<'de, T: Deserialize<'de>>(table: &toml::Table) -> Vec<String> {
+/// The keys of `table` that `T` does not read. `Err`: one of them is a known key with one letter
+/// wrong — passed over, it would leave that key's default in force without a word.
+fn unknown_keys<'de, T: Deserialize<'de>>(table: &toml::Table) -> Result<Vec<String>, String> {
     let mut known = Keys(&[]);
     let _ = T::deserialize(&mut known);
-    let unknown = table.keys().filter(|k| !known.0.contains(&k.as_str()));
-    unknown.cloned().collect()
+    let mut unknown = Vec::new();
+    for key in table.keys().filter(|k| !known.0.contains(&k.as_str())) {
+        if let Some(meant) = known.0.iter().find(|k| one_edit_away(key, k)) {
+            return Err(format!("{key}: did you mean {meant}?"));
+        }
+        unknown.push(key.clone());
+    }
+    Ok(unknown)
+}
+
+/// One letter more, one less, another one, or two neighbours the other way round.
+fn one_edit_away(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let same = |(x, y): &(&char, &char)| x == y;
+    let start = a.iter().zip(&b).take_while(same).count();
+    let (a, b) = (&a[start..], &b[start..]);
+    let end = a.iter().rev().zip(b.iter().rev()).take_while(same).count();
+    match (&a[..a.len() - end], &b[..b.len() - end]) {
+        ([_], []) | ([], [_]) | ([_], [_]) => true,
+        ([x, y], [z, w]) => (x, y) == (w, z),
+        _ => false,
+    }
 }
 
 #[derive(Deserialize)]
@@ -384,7 +406,8 @@ impl Settings {
         let wrong = |e: toml::de::Error| err(format!("settings: {}", e.to_string().trim()));
         let raw: RawSettings = toml::from_str(text).map_err(wrong)?;
         let table: toml::Table = toml::from_str(text).map_err(wrong)?;
-        let mut ignored = unknown_keys::<RawSettings>(&table);
+        let typo = |e: String| err(format!("settings: {e}"));
+        let mut ignored = unknown_keys::<RawSettings>(&table).map_err(typo)?;
 
         let listen: SocketAddr = raw.listen.parse().map_err(|_| {
             err(format!(
@@ -447,7 +470,8 @@ impl Settings {
         for (i, value) in raw.printer.into_iter().enumerate() {
             let entry = entry_label(i, &value);
             let unknown = value.as_table().map(unknown_keys::<RawPrinter>);
-            let unknown = unknown.unwrap_or_default();
+            let unknown = unknown.unwrap_or_else(|| Ok(Vec::new()));
+            let unknown = unknown.map_err(|e| err(format!("{entry}: {e}")))?;
             let p = printer(value, platform).map_err(|e| {
                 // A key written wrong is often the reason: the one that is missing then.
                 let also = if unknown.is_empty() {

@@ -7,17 +7,20 @@
 //! always was). A look goes to the device past its queue, so a look and a job may be on one device
 //! at once.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
+use print_contract::Cut;
 use print_service::printers::Registry;
+use print_service::render::esc;
 use print_service::{api, Settings};
 use proptest::prelude::*;
 use serde_json::{json, Value};
 
-use crate::common::{check, get, ok, post_json, seeds, virtually, word, Verdict};
+use crate::common::{cases, check, get, ok, post_json, seeds, virtually, word, Verdict};
 use crate::fake::{Attempt, Fault, Moment, World};
 
 const QUEUE_LEN: usize = 3;
@@ -225,7 +228,34 @@ impl Told {
     fn mark(&self) -> Option<String> {
         mark(self.n, &self.ask.what)
     }
+
+    /// Whether its job ends in the cut of its own profile: the one thing of the profiles that is on
+    /// paper with a text this short.
+    fn cut(&self) -> bool {
+        self.mark().is_some() && self.answer["schema_version"] == 2 && self.ask.way % 4 == CUTTING
+    }
+
+    /// Both ask for the same job: one id, one printer, the same on paper. A sheet's id is its own.
+    fn asks_the_same(&self, o: &Told) -> bool {
+        self.named_alike(o) && self.mark() == o.mark() && self.cut() == o.cut()
+    }
+
+    fn named_alike(&self, o: &Told) -> bool {
+        self.key() == o.key() && self.job_id() == o.job_id()
+    }
+
+    /// The job on the device is what it asked for.
+    fn is_of(&self, a: &Attempt) -> bool {
+        // The test sheet begins with PRINT TEST.
+        let text = self.mark().unwrap_or("PRINT".into());
+        let cut = esc::cut(Cut::Partial).unwrap();
+        let framed = self.mark().is_none() || a.bytes.ends_with(&cut) == self.cut();
+        a.key == self.key() && a.job_id == self.job_id() && a.has(&text) && framed
+    }
 }
+
+/// The profile (of [`send`]) with a cut after the job.
+const CUTTING: usize = 1;
 
 /// The text of a print job, whole on a line of any printer.
 fn mark(n: usize, what: &What) -> Option<String> {
@@ -252,7 +282,7 @@ async fn send(app: &Router, n: usize, ask: &Ask) -> (u16, Value) {
     };
     let profile = match ask.way % 4 {
         0 => json!({"base": "58mm"}),
-        1 => json!({"base": "80mm", "code_page": "cp1251", "feed_after": 2, "cut_after": true}),
+        CUTTING => json!({"base": "80mm", "code_page": "cp1251", "feed_after": 2, "cut_after": true}),
         2 => json!({"base": "80mm", "chars_per_line": 40, "drawer": true}),
         _ => json!({"base": "58mm", "chars_per_line": 16, "qr": "none"}),
     };
@@ -402,10 +432,21 @@ async fn run(case: &Case) -> Result<(Arc<World>, Story), String> {
 }
 
 impl Story {
-    /// The jobs `t`'s answer is about, on its printer.
+    /// The jobs `t`'s answer may be about, on its printer: one, unless the same job was asked for,
+    /// then another one with its id, then the first again.
     fn jobs_of(&self, t: &Told) -> Vec<&Attempt> {
-        let its = |a: &&Attempt| a.key == t.key() && a.job_id == t.job_id();
-        self.attempts.iter().filter(its).collect()
+        self.attempts.iter().filter(|a| t.is_of(a)).collect()
+    }
+
+    /// The accepted requests for the job that `t` asks for, its own among them.
+    fn firsts(&self, t: &Told) -> Vec<&Told> {
+        let same = |o: &&Told| o.accepted() && o.asks_the_same(t);
+        self.told.iter().filter(same).collect()
+    }
+
+    /// The job of `t` when there is no doubt which it is; `Some(None)`: not sent to its printer.
+    fn job_of(&self, t: &Told) -> Option<Option<&Attempt>> {
+        (self.firsts(t).len() == 1).then(|| self.jobs_of(t).first().copied())
     }
 
     /// The jobs accepted for a printer.
@@ -419,37 +460,33 @@ impl Story {
     /// Q1, Q4: a job is on paper once, whole, whoever asks for it again; a refused one is not.
     fn once(&self, settled: bool) -> Verdict {
         for t in &self.told {
-            let jobs = self.jobs_of(t);
             if t.is_look() || (t.refused() && !t.job_id().starts_with("order-")) {
-                ok(jobs.is_empty(), || format!("printed all the same: {t:?}"))?;
+                let its = |a: &Attempt| a.key == t.key() && a.job_id == t.job_id();
+                ok(!self.attempts.iter().any(its), || {
+                    format!("printed all the same: {t:?}")
+                })?;
                 continue;
             }
             if t.refused() {
                 continue;
             }
-            ok(jobs.len() <= 1, || {
+            let (jobs, firsts) = (self.jobs_of(t), self.firsts(t));
+            ok(!firsts.is_empty(), || {
+                format!("called a repeat, and of nothing: {t:?}")
+            })?;
+            ok(jobs.len() <= firsts.len(), || {
                 format!("{} times on the printer: {t:?}", jobs.len())
             })?;
-            let same = |o: &&Told| o.job_id() == t.job_id();
-            let firsts = self.accepted(t.key()).filter(same).count();
-            ok(firsts == 1, || {
-                format!("{firsts} jobs were accepted with the id of {t:?}")
-            })?;
+            let in_time = |f: &&&Told| f.answered.n < self.stop.n;
             if settled && t.answered.n < self.stop.n {
-                ok(jobs.iter().any(|a| a.ended.is_some()), || {
+                let over = jobs.iter().filter(|a| a.ended.is_some()).count();
+                ok(over >= firsts.iter().filter(in_time).count(), || {
                     format!("never sent to its printer: {t:?}")
                 })?;
             }
-            if t.accepted() {
-                // The test sheet begins with PRINT TEST.
-                let text = t.mark().unwrap_or("PRINT".into());
-                let its = |a: &&Attempt| a.has(&text);
-                ok(jobs.iter().all(its), || {
-                    format!("another text on paper than that of {t:?}")
-                })?;
-            }
+            self.known_by_its_id(t)?;
         }
-        // The text of a request that was refused, or that repeated another one, is nowhere.
+        // The text of a request that was refused is nowhere.
         for t in self.told.iter().filter(|t| !t.accepted()) {
             if let Some(mark) = t.mark().filter(|m| m.starts_with('#')) {
                 ok(!self.attempts.iter().any(|a| a.has(&mark)), || {
@@ -458,20 +495,56 @@ impl Story {
             }
         }
         for a in &self.attempts {
-            let its = |t: &Told| t.job_id() == a.job_id;
-            ok(self.accepted(&a.key).any(its), || {
+            ok(self.accepted(&a.key).any(|t| t.is_of(a)), || {
                 format!("nobody asked for {a:?}")
             })?;
         }
         Ok(())
     }
 
+    /// An id is that of the last job accepted with it: the same job again is a repeat, another one is
+    /// new. What was asked for at one moment may have been taken in either order.
+    fn known_by_its_id(&self, t: &Told) -> Verdict {
+        let before = |a: &Told, b: &Told| a.answered.n < b.sent.n;
+        let of_its_id = |o: &&Told| o.n != t.n && o.accepted() && o.named_alike(t);
+        let named: Vec<&Told> = self.told.iter().filter(of_its_id).collect();
+        let (same, other): (Vec<&Told>, Vec<&Told>) =
+            named.iter().copied().partition(|o| o.asks_the_same(t));
+        if t.accepted() {
+            // Unless another job may have had the id since.
+            let lost = |f: &Told| other.iter().any(|o| !before(o, f) && !before(t, o));
+            ok(!same.iter().any(|f| before(f, t) && !lost(f)), || {
+                format!("the same job was printed again: {t:?}")
+            })?;
+        } else {
+            // Of one that no other job had taken the id from for sure.
+            let taken = |f: &Told| other.iter().any(|o| before(f, o) && before(o, t));
+            ok(same.iter().any(|f| !before(t, f) && !taken(f)), || {
+                format!("not a repeat of what the id was last given to: {t:?}")
+            })?;
+        }
+        let said = &t.answer["job_id_reused"];
+        let rightly = if *said == true {
+            t.accepted() && t.answer["schema_version"] == 2 && other.iter().any(|o| !before(t, o))
+        } else {
+            let new = !named.iter().any(|o| before(o, t));
+            said.is_null() && (new || !t.accepted() || t.answer["schema_version"] == 1)
+        };
+        ok(rightly, || {
+            format!("the answer about the id is not true: {t:?}")
+        })
+    }
+
     /// Q5: the answer is what had happened by then.
     fn truth(&self) -> Verdict {
         for t in self.told.iter().filter(|t| !t.is_look() && !t.refused()) {
-            let job = self.jobs_of(t).first().copied();
-            let by_then = job.and_then(|a| a.result_before(t.answered));
-            let true_words = match t.outcome() {
+            let jobs = self.jobs_of(t);
+            let mut by_then: Vec<_> = jobs.iter().map(|a| a.result_before(t.answered)).collect();
+            if jobs.len() < self.firsts(t).len() {
+                // One of them did not get to its printer.
+                by_then.push(None);
+            }
+            let true_words = |by_then: Option<Result<(), &str>>| match t.outcome() {
                 "printed" => by_then == Some(Ok(())),
                 "failed" => by_then == Some(Err(t.reason())),
                 // A new job in queue mode is not waited for.
@@ -479,8 +552,8 @@ impl Story {
                 "accepted_not_finished" => t.wait().is_some() && by_then.is_none(),
                 _ => false,
             };
-            ok(true_words, || {
-                format!("the answer is not true: {t:?}; the job: {job:?}")
+            ok(by_then.into_iter().any(true_words), || {
+                format!("the answer is not true: {t:?}; the job: {jobs:?}")
             })?;
         }
         for a in &self.attempts {
@@ -496,11 +569,13 @@ impl Story {
     /// Q2: a printer's jobs go in the order they were accepted in.
     fn order(&self) -> Verdict {
         for b in self.told.iter().filter(|t| t.accepted()) {
-            let Some(second) = self.jobs_of(b).first().copied() else {
+            let Some(Some(second)) = self.job_of(b) else {
                 continue;
             };
             for a in self.accepted(b.key()).filter(|a| a.answered.n < b.sent.n) {
-                let first = self.jobs_of(a).first().copied();
+                let Some(first) = self.job_of(a) else {
+                    continue;
+                };
                 ok(first.is_some_and(|a| a.begun.n < second.begun.n), || {
                     format!("{b:?} was printed before {a:?}")
                 })?;
@@ -525,7 +600,7 @@ impl Story {
             })?;
         }
         for t in self.told.iter().filter(|t| t.accepted()) {
-            let Some(job) = self.jobs_of(t).first().copied() else {
+            let Some(Some(job)) = self.job_of(t) else {
                 continue;
             };
             let on_it = self.attempts.iter().filter(|a| a.key == job.key);
@@ -542,8 +617,9 @@ impl Story {
 
     /// Whether `t` keeps its printer busy at some moment of `other`'s being answered.
     fn busy_during(&self, t: &Told, other: &Told) -> bool {
-        let job_over = |a: &&Attempt| a.result_before(other.sent).is_some();
-        let done = !t.accepted() || self.jobs_of(t).iter().any(job_over);
+        let job_over = |a: &&&Attempt| a.result_before(other.sent).is_some();
+        let over = self.jobs_of(t).iter().filter(job_over).count();
+        let done = !t.accepted() || over >= self.firsts(t).len();
         let answered = t.answered.n < other.sent.n;
         !t.refused() && t.sent.n < other.answered.n && !(answered && done)
     }
@@ -644,8 +720,14 @@ impl Story {
 
 #[test]
 fn every_accepted_job_is_printed_once_and_the_answers_are_true() {
+    // Cases with an id given to a second job, and those with a real repeat.
+    let (reused, repeated) = (Cell::new(0), Cell::new(0));
     check(seeds!("queue"), case(), |case| {
         let (world, story) = virtually(run(case))?;
+        for (count, word) in [(&reused, "job_id_reused"), (&repeated, "duplicate")] {
+            let said = story.told.iter().any(|t| t.answer[word] == true);
+            count.set(count.get() + u32::from(said));
+        }
         ok(world.broken().is_empty(), || world.broken().join("; "))?;
         story.once(case.settled)?;
         story.truth()?;
@@ -655,4 +737,10 @@ fn every_accepted_job_is_printed_once_and_the_answers_are_true() {
         story.looks(&world)?;
         story.made_once(&world)
     });
+    let (reused, repeated) = (reused.get(), repeated.get());
+    println!("an id used again in {reused} cases, a repeat in {repeated}");
+    assert!(
+        cases() < 64 || reused.min(repeated) * 8 >= cases(),
+        "too rare"
+    );
 }

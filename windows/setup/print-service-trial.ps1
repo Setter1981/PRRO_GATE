@@ -121,7 +121,7 @@ try {
     foreach ($printer in @($system.printers)) { Write-Host "          $($printer.name) | $($printer.driver) | $($printer.port) | default: $($printer.default)" }
 
     Write-Host '== 7. A test page to the "file" printer'
-    $answer = Invoke-RestMethod -Method Post -Uri "$url/v1/printers/trial/test" -TimeoutSec 15
+    $answer = Invoke-RestMethod -Method Post -ContentType 'application/json' -Uri "$url/v1/printers/trial/test" -TimeoutSec 15
     Check 'printed' ($answer.outcome -eq 'printed') "$($answer.outcome)"
     $pages = @(Get-ChildItem -Path $out -Filter '*.prn' -ErrorAction SilentlyContinue)
     Check 'the page is a file beside the settings' ($pages.Count -eq 1 -and $pages[0].Length -gt 0) "$($pages.Count) file(s) in $out"

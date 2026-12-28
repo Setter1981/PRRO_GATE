@@ -1181,7 +1181,7 @@ switch ($Action) {
         Write-Host "Настройки: $PrintConfigFile"
         Write-Host "Журнал: $(Join-Path $PrintDir 'logs\print-service.log') (или log_file из настроек)"
         Write-Host 'Проверочная страница (адрес - listen из настроек, front - имя вашего принтера в них):'
-        Write-Host '    powershell -Command "Invoke-RestMethod -Method Post http://127.0.0.1:9120/v1/printers/front/test"'
+        Write-Host '    powershell -Command "Invoke-RestMethod -Method Post -ContentType ''application/json'' http://127.0.0.1:9120/v1/printers/front/test"'
         Write-Host 'Снять службу: print-service-off.cmd.'
     }
 

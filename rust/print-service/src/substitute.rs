@@ -30,8 +30,15 @@ pub const TABLE: &[(char, &[&str])] = &[
     ('ʼ', &["'"]),
     ('–', &["-"]),
     ('—', &["-"]),
+    // The no-break hyphen, the minus sign.
+    ('\u{2011}', &["-"]),
+    ('\u{2212}', &["-"]),
+    ('×', &["x"]),
     ('…', &["..."]),
     ('\u{A0}', &[" "]),
+    // The narrow no-break space (thousands are often parted by it), the thin space.
+    ('\u{202F}', &[" "]),
+    ('\u{2009}', &[" "]),
     ('№', &["N"]),
     ('€', &["EUR"]),
     ('₴', &["грн", "UAH"]),
@@ -197,6 +204,11 @@ mod tests {
         let (out, count, first) = on(CodePage::Cp866, table);
         assert_eq!(out, "i I г Г \" \" \" \" \" ' ' ' - - ... EUR грн");
         assert_eq!((count, first.as_str()), (17, "іІґҐ«»„“"));
+        // How trading programs write sums; no page of the three has any of these.
+        for page in CodePage::ALL {
+            let (out, count, _) = on(page, "\u{2212}1\u{202F}234\u{2009}грн 2×3 К\u{2011}2");
+            assert_eq!((out.as_str(), count), ("-1 234 грн 2x3 К-2", 5), "{page:?}");
+        }
         // The rows no page of this service needs, on a page of ASCII alone.
         let mut s = Substituted::default();
         let out = s.text("їЇєЄґ№\u{A0}₴☃", &|c| c.is_ascii());

@@ -228,7 +228,7 @@ Defender, которые добавил комплект, и кто имеет �
    Служба видит только локальные принтеры компьютера; принтер, подключённый пользователем для
    себя (\\сервер\принтер), ей не виден.
    Проверочная страница (вместо front — имя принтера из настроек):
-       powershell -Command "Invoke-RestMethod -Method Post http://127.0.0.1:9120/v1/printers/front/test"
+       powershell -Command "Invoke-RestMethod -Method Post -ContentType 'application/json' http://127.0.0.1:9120/v1/printers/front/test"
    После изменения настроек (окно от администратора):
        net stop PrroPrintService        net start PrroPrintService
    Журнал: %ProgramData%\PrroWebCheckRig\print-service\logs\print-service.log. Если служба не

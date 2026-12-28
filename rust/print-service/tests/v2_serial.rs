@@ -15,8 +15,8 @@ use print_contract::v2::{self, Flow, Parity, SerialPortInfo};
 use print_service::config::Platform;
 use print_service::printers::{Registry, Systems};
 use print_service::serial::{
-    dcb, windows_port, Fault, Lines, SerialError, SerialPort, SerialSettings, SerialSystem, Step,
-    OPENS_IN_FLIGHT,
+    dcb, queue_limit, wait_until_sent, windows_port, wire_time, Fault, Lines, SerialError,
+    SerialPort, SerialSettings, SerialSystem, Step, OPENS_IN_FLIGHT,
 };
 use print_service::Settings;
 use serde_json::{json, Value};
@@ -378,6 +378,77 @@ fn the_windows_flags_say_the_flow_control_and_nothing_that_is_not_asked_for() {
         let s = SerialSettings { parity, ..plain };
         assert_eq!(dcb::bits(&s), base | 1 << 1);
     }
+}
+
+/// XON / XOFF limits go by the queue there is, a quarter of it each; what the port says of them is
+/// not looked at.
+#[test]
+fn the_limits_of_the_input_queue_are_a_quarter_of_it() {
+    for (queue, limit) in [
+        (4096, 1024),
+        (14, 3),
+        (0, 64),
+        (200_000, 50_000),
+        (u32::MAX, u16::MAX),
+    ] {
+        assert_eq!(queue_limit(queue), limit, "{queue}");
+    }
+}
+
+// ── the time a job has, and the end of it ────────────────────────────────────
+
+/// Bytes that all are taken leave the port at its speed: 10 bits each, and a quarter on top.
+#[tokio::test]
+async fn a_slow_line_gives_a_job_the_time_its_bytes_need_besides() {
+    assert_eq!(wire_time(960, 9600), Duration::from_millis(1250));
+    let ports = Arc::new(FakePorts::default());
+    let app = hurried(&ports);
+    let slow = com3(json!({"baud": 1200}));
+    printed(&app, &slow).await;
+    let bytes = ports.get(|s| s.written[0].len());
+    let allowed = SHORT + wire_time(bytes, 1200);
+    assert!(allowed > SHORT + Duration::from_millis(50), "{allowed:?}");
+
+    ports.set(|s| s.taking = Taking::Nothing);
+    let t = Instant::now();
+    let said = failed(&app, &slow, "device_timeout").await;
+    assert!(t.elapsed() >= allowed, "{:?} {allowed:?}", t.elapsed());
+    let within = format!("within {} ms", allowed.as_millis());
+    assert!(said.contains(&within), "{said}, not {within}");
+}
+
+#[test]
+fn the_wait_for_the_last_byte_ends_with_the_queue_or_at_the_deadline() {
+    const LITTLE: Duration = Duration::from_millis(60);
+    let never = Duration::from_secs(3600);
+    let queue_of = |mut left: Vec<Option<u32>>| {
+        move || Ok::<_, SerialError>(if left.len() > 1 { left.remove(0) } else { left[0] })
+    };
+    // Empty at last, and then the chip's own time.
+    let t = Instant::now();
+    let sent = wait_until_sent(t + SOON, LITTLE, queue_of(vec![Some(9), Some(2), Some(0)]));
+    assert_eq!(sent, Ok(()));
+    assert!(t.elapsed() >= LITTLE && t.elapsed() < SOON);
+    // A printer that takes nothing more: until the deadline, and it is said.
+    let t = Instant::now();
+    let sent = wait_until_sent(t + LITTLE, never, queue_of(vec![Some(1)]));
+    assert_eq!(sent, Err(SerialError::timed_out(Step::Drain)));
+    assert!(t.elapsed() >= LITTLE && t.elapsed() < SOON);
+    // The queue is empty: the time of the chip ends at the deadline too, and the job was taken.
+    let t = Instant::now();
+    let sent = wait_until_sent(t + LITTLE, never, queue_of(vec![Some(0)]));
+    assert_eq!(sent, Ok(()));
+    assert!(t.elapsed() < SOON);
+    // A driver that does not tell its queue: every byte was taken, and that is all there is to know.
+    let t = Instant::now();
+    assert_eq!(
+        wait_until_sent(t + LITTLE, Duration::ZERO, queue_of(vec![None])),
+        Ok(())
+    );
+    // A port that is gone is not waited for.
+    let gone = SerialError::new(Step::Drain, Fault::Failed, "no device");
+    let sent = wait_until_sent(t + SOON, never, || Err(gone.clone()));
+    assert_eq!(sent, Err(gone.clone()));
 }
 
 // ── who has the port ─────────────────────────────────────────────────────────

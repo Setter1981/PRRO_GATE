@@ -65,7 +65,8 @@
 //! files.
 //!
 //! **A serial printer** gets the same ESC/POS bytes as a `tcp` one, and `printed` means that every
-//! byte has left the port. The whole job has the time the service gives a device; a printer that
+//! byte was taken by the port (on Linux: has left it). The whole job has the time the service gives
+//! a device, and the time its bytes need at the port's speed; a printer that
 //! does not take the data (it is off, or its flow control holds the line) ends the job
 //! `device_timeout`, and what had not left is thrown away. `port` is what the service's own computer
 //! calls it: `COM<number>` on Windows, a `/dev/…` path elsewhere; another form is refused
@@ -180,9 +181,10 @@
 //! | `ґ` `Ґ` | `г` `Г` |
 //! | `«` `»` `„` `“` `”` | `"` |
 //! | `‘` `’` `ʼ` | `'` |
-//! | `–` `—` | `-` |
+//! | `–` `—`, the no-break hyphen (U+2011), the minus sign (U+2212) | `-` |
 //! | `…` | `...` |
-//! | the no-break space | a space |
+//! | `×` | `x` |
+//! | the no-break space, the narrow one (U+202F), the thin space (U+2009) | a space |
 //! | `№` | `N` |
 //! | `€` | `EUR` |
 //! | `₴` | `грн`, or `UAH` |
@@ -209,7 +211,7 @@
 //! |---|---|
 //! | `tcp` | `tcp:<host>:<port>`: an IP address in its usual form, a host name in lower case without a dot at its end |
 //! | `windows_raw`, `windows_driver` | `windows_raw:<name in lower case>`, `windows_driver:<name in lower case>` (`@default` is a key of its own) |
-//! | `serial` | `serial:<port>`: `COM3` in capitals on Windows, the path as it was given elsewhere (two paths of one port are two keys) |
+//! | `serial` | `serial:<port>`: `COM3` in capitals on Windows; elsewhere the path the given one leads to (`/dev/serial/by-id/…` and `/dev/ttyUSB0` are one key), or as it was given when there is no such device now |
 //! | `file` | `file:<dir>`, without a slash at its end |
 //!
 //! So two callers that describe one address share one queue, and their jobs print one after
@@ -228,7 +230,9 @@
 //! `idle_printer_secs`, 600 s by default) is dropped, and the next request makes it anew. The job
 //! ids are not dropped with it: the service remembers the last 2000 of the printers that requests
 //! describe, all of them together, until it is restarted. A `job_id` protects against a network
-//! retry, not against a repeat the next day.
+//! retry, not against a repeat the next day. It is one job's: the same id with something else to
+//! print is another job, which is printed, and the answer says so ([`JobAnswer::job_id_reused`]).
+//! To print the same thing once more on purpose, give it a new id.
 //!
 //! At most `max_described_printers` (64 by default) are kept at once; a request that would make one
 //! more takes the place of the one that has been idle longest (dropped before its time then), and
@@ -276,7 +280,11 @@
 //!   or `same-origin`, else refused `browser_request`.
 //!
 //! The `Content-Type` of a `POST` must be `application/json` (parameters, `charset`, are allowed);
-//! any other, or none, is refused `bad_request`.
+//! any other, or none, is refused `bad_request`. (Version 1 refuses the types a form can send,
+//! `browser_request`: an old browser sends a form of another site without an `Origin`.)
+//!
+//! A page opened from a file has the origin `null`, which no list can name: only `*` allows it. Serve
+//! such a page from an address.
 //!
 //! ## Example
 //!
@@ -838,7 +846,7 @@ pub enum Outcome {
 }
 
 /// The answer about a job (`POST /v2/print`, `POST /v2/test`). The fields are those of the
-/// version 1 answer ([`crate::JobAnswer`]), and from `substituted` on what version 2 says more: how
+/// version 1 answer ([`crate::JobAnswer`]), `job_id_reused`, and from `substituted` on how
 /// the paper differs from what was asked. In the answer to a repeated `job_id` those are of the job
 /// that is printed, the first one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -866,6 +874,10 @@ pub struct JobAnswer {
     /// `true` when this request repeated an accepted `job_id`: nothing new was printed.
     #[serde(default, skip_serializing_if = "crate::is_false")]
     pub duplicate: bool,
+    /// `true` when the `job_id` was that of an earlier job that printed something else: this one was
+    /// taken as a new job. The caller gives two jobs one id, which it should not.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub job_id_reused: bool,
     /// `windows_driver` only, once the job was handed to the Windows queue: the pages its drawing
     /// took.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -342,9 +342,14 @@ async fn any_page_may_call_when_the_settings_say_so() {
 }
 
 #[tokio::test]
-async fn a_version_1_program_is_answered_whatever_type_it_says() {
+async fn a_version_1_program_is_answered_unless_its_type_is_a_forms() {
     let desk = Desk::new();
-    let types: [&[(&str, &str)]; 3] = [&[JSON], &[TEXT], &[]];
+    let types: [&[(&str, &str)]; 4] = [
+        &[JSON],
+        &[],
+        &[("content-type", "application/json; charset=utf-8")],
+        &[("content-type", "application/octet-stream")],
+    ];
     for (n, headers) in types.into_iter().enumerate() {
         let (code, a) = desk
             .ask(Method::POST, "/v1/print", headers, &desk.v1_job())
@@ -353,6 +358,33 @@ async fn a_version_1_program_is_answered_whatever_type_it_says() {
         assert_eq!(a["outcome"], "printed", "{headers:?}: {a}");
         assert_eq!(desk.printed(), n + 1);
     }
+    let before = desk.printed();
+    // What a form of a page of any site sends, by a browser that says nothing of the page.
+    for kind in [
+        "text/plain",
+        "Text/Plain; charset=utf-8",
+        "application/x-www-form-urlencoded",
+        "multipart/form-data; boundary=x",
+    ] {
+        for (path, body) in [
+            ("/v1/print", desk.v1_job()),
+            ("/v1/printers/front/test", Value::Null),
+        ] {
+            let headers = [("content-type", kind)];
+            let (code, a) = desk.ask(Method::POST, path, &headers, &body).await;
+            assert_eq!(code, 403, "{path} {kind}: {a}");
+            assert_eq!(a["schema_version"], 1, "{path} {kind}: {a}");
+            assert_eq!(a["reason_code"], "browser_request", "{path} {kind}: {a}");
+            let text = a["reason_text"].as_str().unwrap();
+            assert!(text.contains("send application/json"), "{text}");
+        }
+    }
+    assert_eq!(desk.printed(), before);
+    // A look at a printer has no body to be of a type.
+    let (code, a) = desk
+        .ask(Method::GET, "/v1/printers", &[TEXT], &Value::Null)
+        .await;
+    assert_eq!(code, 200, "{a}");
 }
 
 #[tokio::test]

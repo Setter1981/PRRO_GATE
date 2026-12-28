@@ -215,6 +215,43 @@ pub fn write_whole(
     Ok(())
 }
 
+/// How often the output queue and the printer's lines are looked at.
+pub(crate) const LOOK_EVERY: Duration = Duration::from_millis(5);
+
+/// The bytes that a port's own chip, or the one of a USB adapter, may still have when the system's
+/// queue is empty.
+pub(crate) const CHIP: usize = 64;
+
+/// How long `bytes` take on the wire: 10 bits each, and a quarter on top for a parity bit, a second
+/// stop bit and a printer that now and then holds the line.
+pub fn wire_time(bytes: usize, baud: u32) -> Duration {
+    Duration::from_micros(bytes as u64 * 12_500_000 / u64::from(baud))
+}
+
+/// Sleep for `time`, but not beyond `deadline`.
+pub(crate) fn pause(time: Duration, deadline: Instant) {
+    std::thread::sleep(time.min(deadline.saturating_duration_since(Instant::now())));
+}
+
+/// Wait until every byte written has left the port: until the system's queue is empty, and `chip`
+/// more, the time of what is in the chip then, which nobody can be asked about without waiting for
+/// it without end. `queued` asks for the bytes in the queue; `None`: the system does not tell. A
+/// queue that is not empty at the `deadline` is a failure; the wait for the chip only ends there.
+pub fn wait_until_sent(
+    deadline: Instant,
+    chip: Duration,
+    mut queued: impl FnMut() -> Result<Option<u32>, SerialError>,
+) -> Result<(), SerialError> {
+    while queued()?.is_some_and(|n| n > 0) {
+        if Instant::now() >= deadline {
+            return Err(SerialError::timed_out(Step::Drain));
+        }
+        std::thread::sleep(LOOK_EVERY);
+    }
+    pause(chip, deadline);
+    Ok(())
+}
+
 /// This build's serial ports.
 pub fn system() -> Option<Arc<dyn SerialSystem>> {
     #[cfg(windows)]
@@ -224,6 +261,16 @@ pub fn system() -> Option<Arc<dyn SerialSystem>> {
     #[cfg(not(any(windows, unix)))]
     let system: Option<Arc<dyn SerialSystem>> = None;
     system
+}
+
+/// How much of a port's input queue may fill before XOFF, and drain before XON, as the Windows `DCB`
+/// has it (`XonLim`, `XoffLim`): both are set from the size of the `queue`, never given back as they
+/// were read — some USB adapters tell values that they then refuse. Used by `winserial`; here, so
+/// that it is tested on every platform.
+pub fn queue_limit(queue: u32) -> u16 {
+    // 0: the driver does not tell. No queue is smaller than this.
+    let queue = if queue == 0 { 256 } else { queue };
+    u16::try_from(queue / 4).unwrap_or(u16::MAX)
 }
 
 /// The bit field of the Windows `DCB` structure (`windows-sys` has it as one number): which bits
@@ -329,7 +376,8 @@ struct Failure {
 /// rest.
 struct Time {
     opening: Duration,
-    /// The end of the rest: of waiting for a port another program holds, and of the writing.
+    /// The end of the rest: of waiting for a port another program holds, and of the writing, which
+    /// has the time its bytes need on the wire besides ([`wire_time`]).
     deadline: Instant,
 }
 
@@ -408,7 +456,8 @@ impl SerialPrinter {
         deadline: Instant,
         f: impl FnOnce(&mut Option<Kept>) -> T + Send + 'static,
     ) -> Result<(Place, T), DeviceError> {
-        let bound = deadline.saturating_duration_since(Instant::now()) + GRACE;
+        let time = deadline.saturating_duration_since(Instant::now());
+        let bound = time + GRACE;
         let call = tokio::task::spawn_blocking(move || {
             let done = f(&mut place);
             (place, done)
@@ -424,7 +473,7 @@ impl SerialPrinter {
                 format!(
                     "serial port {}: the system did not answer within {} ms",
                     self.port,
-                    self.write_timeout.as_millis()
+                    time.as_millis()
                 ),
             )),
         }
@@ -516,6 +565,8 @@ impl SerialPrinter {
             .place(what, line.open_timeout + self.write_timeout)
             .await?;
         let mut time = self.time(line);
+        // The bytes cannot leave faster than the line goes, however ready the printer is.
+        let on_the_wire = wire_time(data.len(), line.settings.baud);
         let mut before = place.take();
         if before.as_ref().is_some_and(|k| k.settings != line.settings) {
             // Closed before it is opened with the other settings.
@@ -533,7 +584,7 @@ impl SerialPrinter {
                 }
             };
             let (system, name) = (self.system.clone(), self.port.clone());
-            let (data, deadline) = (data.clone(), time.deadline);
+            let (data, deadline) = (data.clone(), time.deadline + on_the_wire);
             // The port stays in its place only when the job went through and asked for that; in
             // every other case it is closed here.
             let sent = self.on_port(what, place, deadline, move |place| {
@@ -565,13 +616,16 @@ impl SerialPrinter {
                     );
                     place = back;
                 }
-                Err(f) => return Err(self.failed(&f, line.settings.flow)),
+                Err(f) => {
+                    let allowed = self.write_timeout + on_the_wire;
+                    return Err(self.failed(&f, line.settings.flow, allowed));
+                }
             }
         }
     }
 
-    /// The failure of a job on an open port as the service says it.
-    fn failed(&self, failure: &Failure, flow: Flow) -> DeviceError {
+    /// The failure of a job on an open port as the service says it. `allowed`: the time it had.
+    fn failed(&self, failure: &Failure, flow: Flow, allowed: Duration) -> DeviceError {
         let Failure { error, lines } = failure;
         if error.fault != Fault::TimedOut {
             return not_done(&self.port, error);
@@ -586,7 +640,7 @@ impl SerialPrinter {
                 "serial port {} did not take the job within {} ms{low}; a part of the job may be on \
                  paper, the rest was thrown away",
                 self.port,
-                self.write_timeout.as_millis()
+                allowed.as_millis()
             ),
         )
     }

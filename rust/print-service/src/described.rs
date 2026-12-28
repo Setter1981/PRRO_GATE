@@ -256,7 +256,7 @@ pub fn supported(checked: Checked, have: &[&str]) -> Result<Described, Refusal> 
 /// and of the described ones alike.
 pub fn key_of(target: &Target, platform: Platform) -> String {
     match target {
-        // Windows does not tell `com3` from `COM3`; elsewhere a port is a path.
+        // Windows does not tell `com3` from `COM3`; elsewhere a port is a path ([`real_port`]).
         Target::Serial(port) if platform == Platform::Windows => {
             format!("serial:{}", port.to_ascii_uppercase())
         }
@@ -370,7 +370,11 @@ fn connection(c: &Connection, host: Host) -> Result<Option<Place>, String> {
         }
         Connection::Serial(s) => {
             serial(s, host.platform)?;
-            (Method::Serial, Target::Serial(s.port.clone()))
+            let port = match host.platform {
+                Platform::Windows => s.port.clone(),
+                Platform::Other(_) => real_port(&s.port),
+            };
+            (Method::Serial, Target::Serial(port))
         }
         Connection::Usb(u) => {
             for (field, value) in [("serial", &u.serial), ("port_path", &u.port_path)] {
@@ -393,6 +397,16 @@ fn connection(c: &Connection, host: Host) -> Result<Option<Place>, String> {
         method,
         target,
     }))
+}
+
+/// The port that `port` leads to now: a lasting name (`/dev/serial/by-id/…`) is a link to it, and one
+/// port is one printer whatever it is called by. Both the key and what is opened come from it, so
+/// that the printer of `/dev/ttyUSB0` never prints to where a link leads by then. A port that is not
+/// there now is known by the name it was given.
+fn real_port(port: &str) -> String {
+    let real = std::fs::canonicalize(port).ok();
+    let real = real.and_then(|p| p.into_os_string().into_string().ok());
+    real.unwrap_or_else(|| port.to_string())
 }
 
 fn serial(s: &v2::Serial, platform: Platform) -> Result<(), String> {

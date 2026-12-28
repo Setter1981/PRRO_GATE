@@ -6,7 +6,9 @@
 //! * A write is bounded by the port's own write timeout (`SetCommTimeouts`), set to what is left of
 //!   the job's time before every piece: Windows then answers with fewer bytes than were given.
 //! * Leaving the port is waited for by looking at the output queue (`ClearCommError`) until the
-//!   deadline; `FlushFileBuffers`, which knows no deadline, is called only when that queue is empty.
+//!   deadline. `FlushFileBuffers` is not called: it knows no deadline, and a driver that does not
+//!   have it would fail a job that was taken whole. A driver that does not tell its queue is not
+//!   asked again: every byte was taken.
 //! * Opening a Bluetooth port connects, and `CreateFileW` can be neither bounded nor cancelled from
 //!   here: the caller stops waiting for it (`serial`), and the port it may still give is closed.
 //! * The last-error value is read right after the call that failed.
@@ -19,31 +21,27 @@ use std::time::{Duration, Instant};
 
 use print_contract::v2::{Parity, SerialPortInfo};
 use windows_sys::Win32::Devices::Communication::{
-    ClearCommError, GetCommModemStatus, GetCommState, PurgeComm, SetCommState, SetCommTimeouts,
-    COMMTIMEOUTS, COMSTAT, DCB, EVENPARITY, MS_CTS_ON, MS_DSR_ON, NOPARITY, ODDPARITY, ONESTOPBIT,
-    PURGE_TXABORT, PURGE_TXCLEAR, TWOSTOPBITS,
+    ClearCommError, GetCommModemStatus, GetCommProperties, GetCommState, PurgeComm, SetCommState,
+    SetCommTimeouts, COMMPROP, COMMTIMEOUTS, COMSTAT, DCB, EVENPARITY, MS_CTS_ON, MS_DSR_ON,
+    NOPARITY, ODDPARITY, ONESTOPBIT, PURGE_TXABORT, PURGE_TXCLEAR, TWOSTOPBITS,
 };
 use windows_sys::Win32::Foundation::{
     BOOL, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_MORE_DATA,
     ERROR_NOT_SUPPORTED, ERROR_NO_MORE_ITEMS, ERROR_SEM_TIMEOUT, ERROR_SHARING_VIOLATION,
     ERROR_SUCCESS, ERROR_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
 };
-use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, WriteFile, OPEN_EXISTING,
-};
+use windows_sys::Win32::Storage::FileSystem::{CreateFileW, WriteFile, OPEN_EXISTING};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ,
 };
 
 use crate::serial::{
-    dcb, windows_port, Fault, Lines, SerialError, SerialPort, SerialSettings, SerialSystem, Step,
+    dcb, queue_limit, wait_until_sent, windows_port, Fault, Lines, SerialError, SerialPort,
+    SerialSettings, SerialSystem, Step, LOOK_EVERY,
 };
 
 /// The bytes given to Windows in one write.
 const PIECE: usize = 1024;
-
-/// How often the output queue is looked at.
-const LOOK_EVERY: Duration = Duration::from_millis(5);
 
 /// A write that took nothing this long before its time was out did not wait for the printer: there
 /// is nothing behind the port any more. (Windows keeps the time to some 16 ms.)
@@ -155,8 +153,19 @@ impl Port {
         };
         state.XonChar = XON;
         state.XoffChar = XOFF;
+        state.XonLim = queue_limit(self.input_queue());
+        state.XoffLim = state.XonLim;
         // SAFETY: `state` was filled in by GetCommState and is valid during the call.
         checked(unsafe { SetCommState(self.raw(), &state) })
+    }
+
+    /// The size of the input queue; 0: the driver does not tell.
+    fn input_queue(&self) -> u32 {
+        // SAFETY: a COMMPROP is plain numbers; all zeros is a valid one.
+        let mut now: COMMPROP = unsafe { zeroed() };
+        // SAFETY: `now` is valid during the call.
+        let asked = checked(unsafe { GetCommProperties(self.raw(), &mut now) });
+        asked.map_or(0, |()| now.dwCurrentRxQueue)
     }
 
     /// Writes from here on may take until `deadline`.
@@ -233,14 +242,7 @@ impl SerialPort for Port {
     }
 
     fn drain(&mut self, deadline: Instant) -> Result<(), SerialError> {
-        while self.queued().map_err(|e| failed(Step::Drain, &e))? > 0 {
-            if Instant::now() >= deadline {
-                return Err(SerialError::timed_out(Step::Drain));
-            }
-            std::thread::sleep(LOOK_EVERY);
-        }
-        // SAFETY: only the handle is given, the open port's.
-        checked(unsafe { FlushFileBuffers(self.raw()) }).map_err(|e| failed(Step::Drain, &e))?;
+        wait_until_sent(deadline, Duration::ZERO, || Ok(self.queued().ok()))?;
         self.unsent = false;
         Ok(())
     }
