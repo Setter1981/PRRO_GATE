@@ -683,6 +683,9 @@ printer of 58 mm that was tried printed as before.
   it wins. It does not follow `chars_per_line`: a printer that really has more than 32 of its usual
   letters (12 dots each) on 58 mm has more dots too, and the profile says so in `dots_per_line`. A printer
   wraps or cuts what is wider than what it was told.
+- A `dots_per_line` below 384 on 58 mm narrows the text too: 32 usual letters take 384 dots, and a full
+  line of them no longer fits in what the printer was told. Whoever lowered it only to make a QR code
+  smaller gives `"print_area_dots": 384` beside it.
 - With `"base": "80mm"` nothing is sent unless the profile gives the key.
 - The answer of `/v2/look` has it, `capabilities.print_area_dots`: what will be sent, 0 for nothing.
 - A raw job is never told it. A printer keeps what it was told until the next `ESC @`: a raw job that
