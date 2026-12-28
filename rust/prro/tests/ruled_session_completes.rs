@@ -2393,6 +2393,32 @@ async fn s11_the_finalize_asks_again_whether_the_session_is_finished_beside_the_
     a_senior_z_closes_the_shift(&g, number, "offline-z").await;
 }
 
+/// S12. The shift's own offline opening cancelled by the ruling on the session's BEGIN, on a register
+/// that refusal had blocked (`-11`): the ruling does not lift the block, so the shift that never was
+/// is not closed either — by nobody — and the register stays as it is.
+#[tokio::test]
+async fn s12_a_shift_never_opened_is_not_closed_on_a_blocked_register() {
+    for closed in [false, true] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        opened_offline(&g, closed).await;
+        g.tax.reject_send_with(0, -11);
+        drain_tick(&g).await.expect("the drain tick");
+        assert_eq!(node_mode(pool).await, "BLOCKED", "fixture");
+        assert_eq!(projection(pool).await.0, RMR, "fixture");
+        let report = ruled(&g).await;
+        assert_eq!(report.exit_code, 0, "{report:?}");
+        assert_eq!(doc_state(pool, "offline-open").await, "CANCELLED");
+        ten_minutes(&g, false).await;
+        assert_eq!(node_mode(pool).await, "BLOCKED");
+        assert_eq!(projection(pool).await.0, RMR, "not closed");
+        assert_eq!(row_state(pool, current(pool).await).await, RMR);
+        assert!(audit_rows(pool, "DELIVERY_RESUMED_AFTER_STOP")
+            .await
+            .is_empty());
+    }
+}
+
 /// A shift opened AND, with `closed`, closed offline; the link back.
 async fn opened_offline(g: &Gateway, closed: bool) {
     g.tax.check_the_chain();
