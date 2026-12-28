@@ -561,7 +561,7 @@ number is wrong.
 | `POST /v2/look` | how a described printer is now |
 | `POST /v2/test` | the test sheet on a described printer |
 | `POST /v2/preview` | what a job would look like on paper, without printing it: **Preview**, below |
-| `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`, `unencodable`, `qr_picture`, `barcode`, `condensed`, `beep`, `density`, `preview`, `text_scale`, `underline`, `inverse`, `table`, `image`, `logo`, `raw`), `ignored_settings` (keys of its settings file it does not know), `browser_origins` (how many origins of web pages may call), the session, the address |
+| `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`, `unencodable`, `qr_picture`, `barcode`, `condensed`, `beep`, `density`, `preview`, `text_scale`, `underline`, `inverse`, `table`, `image`, `logo`, `raw`, `status`), `ignored_settings` (keys of its settings file it does not know), `browser_origins` (how many origins of web pages may call), the session, the address |
 | `GET /v2/system/printers?wait_ms=5000` | the printers the operating system knows |
 | `GET /v2/system/serial?wait_ms=5000` | the serial ports the operating system knows |
 
@@ -615,11 +615,14 @@ those it has.
 | `feed_before`, `feed_after` | empty lines (0–255) before the job's first item and after its last one |
 | `cut_after` | `true`: a cut after that; on a printer without a cutter it is in `skipped`, with the number of the job's items as its `index` |
 | `unencodable` | what to do with a letter the code page lacks: `substitute` (the default) or `refuse` |
+| `status` | how the printer is asked whether it is ready: `none` (the default) or `dle_eot` (**Is the printer ready**, below) |
+| `check_before_print` | `true`: a job is not sent to a printer that is known not to be ready; `false` if absent |
 
 The feeds and the cut are added to the job's own `feed` and `cut` items, never put instead of them. A
 `windows_driver` printer takes only `base`, `chars_per_line`, `chars_per_line_condensed`,
-`max_text_scale`, `image`, `feed_before`, `feed_after` and `unencodable` (`stored_logo` too, but it
-does nothing there: a driver has no such memory).
+`max_text_scale`, `image`, `feed_before`, `feed_after` and `unencodable` (`stored_logo`, `status` and
+`check_before_print` too, but they do nothing there: a driver has no such memory and passes no answer
+of the printer back).
 
 **What version 2 prints besides the items of version 1:**
 
@@ -755,6 +758,55 @@ the very moment the stop began may be answered `queued` and its job dropped with
 **Only the named printers.** With `allow_described_printer = false` the service prints only to the
 printers of its settings: `/v2/print`, `/v2/raw`, `/v2/look` and `/v2/test` are refused
 `described_printer_off`, and `GET /v2/about` says `"described_printers": false`.
+
+### Is the printer ready
+
+`POST /v2/look` answers it in `status`, beside what it always answered:
+
+```json
+"status": {"ready": "no", "reasons": ["offline", "paper_out"], "source": "printer_answer"}
+```
+
+- `ready`: `yes`, `no`, or `unknown` — nobody could be asked, or nobody answered.
+- `reasons`: `paper_out`, `paper_low`, `cover_open`, `offline`, `error`, `cutter_error`, `no_answer`,
+  `not_connected`; a newer service may have more. Paper that is only running out does not make a printer
+  not ready: `yes`, with `paper_low`.
+- `source`: `printer_answer` (it said so itself), `port_signal` (the connection), `none`.
+
+| connection | without `status` in the profile | with `"status": "dle_eot"` |
+|---|---|---|
+| `tcp` | no connection: `no`, `not_connected`; else `unknown` | the printer's own answer |
+| `serial` | the port does not open: `no`, `not_connected`. With `rts_cts` the line CTS, with `dtr_dsr` the line DSR: low is `no`, `offline`; high is `unknown`. With `none` or `xon_xoff` the lines are not looked at: many cables do not have them | the same; and where the line is not low, the printer's own answer |
+| `windows_raw`, `windows_driver`, `file` | `unknown` | `unknown`: nothing of the printer's comes back, and what the Windows queue shows is no answer of the printer |
+
+**`dle_eot`** is the question most ESC/POS printers answer: `DLE EOT` 1, 2, 3 and 4, one byte back for
+each, at most half a second for each. A printer that does not know it stays silent: `unknown` with
+`no_answer`, and it prints as before — try it once with a look, and leave `status` out if it is so.
+It needs a connection that carries data back: a serial cable with the printer's transmit line, a
+network printer that answers on the same port. Bytes the printer sent before it was asked are thrown
+away. An answer that comes more than about a second late, to a question that was given up, cannot be
+told from a new one: this is known, and such a printer should not have `status`.
+
+**`check_before_print`** asks the same before each job. A printer known not to be ready gets **nothing**
+of the job, and the answer says why (HTTP 503):
+
+```json
+{"schema_version": 2, "outcome": "not_ready", "job_id": "order-1042",
+ "reason_text": "the printer, asked: no paper",
+ "status": {"ready": "no", "reasons": ["paper_out"], "source": "printer_answer"}}
+```
+
+The job is over and is not remembered: put the paper in and send it again with the same `job_id`.
+`unknown` prints. With `"mode": "queue"` the answer `queued` comes before anybody is asked; the end of
+such a job is in `last_error` of a look. A printer that is not connected ends a checked job `not_ready`,
+`not_connected`; without the check it is `failed`, `device_connect`, as ever. A port that another program
+holds is `failed`, `device_busy`, either way.
+
+A question never goes into the middle of a job: a look at a printer that is just getting one says so in
+`state_text`, with `unknown`. The question before a job has the job's own time (`write_timeout_ms`), and
+only that printer's jobs wait for it. A raw job has no profile and is never asked about: look first.
+
+**Ready is not printed.** Paper can run out after the question, in the middle of a receipt.
 
 ### A printer on a serial port
 
@@ -1065,7 +1117,8 @@ For an `@default` printer the answer names the Windows printer the sheet went to
   A serial port only by version 2.
 - No check of who sends a job, on this computer or beyond it.
 - No named printer models (presets) yet: every capability is set per printer.
-- No question to the printer about paper-out. Bar codes, images, tables and logos only by version 2.
+- No question about paper after a job: `printed` is that the printer took the bytes. Before a job, only by
+  version 2 (**Is the printer ready**). Bar codes, images, tables and logos only by version 2.
 - Nothing survives a restart: queued jobs and job ids are in memory.
 - By design, never: a "COPY" mark, a record of what was printed, removing jobs from a queue,
   printing a whole job as a picture, putting a logo into a printer's memory, a signal to any outside
@@ -1095,6 +1148,10 @@ real printer; write down the model and what came out.
 | a logo in the middle | the same | some printers do not move a stored logo by `ESC a` |
 | enlarged and inverse text by `windows_driver` | the same texts | white letters on black legible in the driver's font |
 | a kept serial port that fails at the first byte (Windows) | pull the adapter out and put it back between two jobs with `keep_open` | the printer may get `ESC ESC @`: is there a stray `@` in front of the receipt |
+| the answers to `DLE EOT` | a look with `"status": "dle_eot"`: all well; without paper; little paper; the cover open; switched off | `reasons` are the truth each time. The bits are from memory of Epson's table (the table is in `rust/print-service/src/status.rs`), nobody has seen a printer answer |
+| a printer that does not know `DLE EOT` | the same look, then a receipt | `no_answer`, and nothing on paper for the question |
+| the lines of a serial cable | a look with `rts_cts`, then with `dtr_dsr`: the printer on, off, the cover open | `offline` when it is off or takes no data |
+| a bar code with runs of digits, as `raster` | `A1234567`, `12345B`, `A12B` | it scans to the same data (which digit of an odd run stays outside the pairs is from memory of the standard's annex; the code is right either way) |
 | the length of a driver's page | a long receipt by `windows_driver` | one page or several; what is fed at the end |
 | condensed lines by `windows_driver` | a `condensed` line | legible in the font the driver gives |
 | a program that calls version 1 from Windows PowerShell 5.1 with `-Method Post` and no body | `Invoke-RestMethod` without `-ContentType` | Windows PowerShell 5.1 sends a form type on a POST without a body: from memory, to confirm on the operator's PC (it is then refused `browser_request`) |

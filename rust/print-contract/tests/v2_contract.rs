@@ -266,7 +266,8 @@ fn whether_a_printer_is_ready_is_said_in_these_words_and_open_to_new_ones() {
     let read = |v: &Value| serde_json::from_value::<Status>(v.clone()).unwrap();
     let words = ["paper_out", "paper_low", "cover_open", "offline"];
     let more = ["error", "cutter_error", "no_answer", "not_connected"];
-    let v = json!({"ready": "no", "reasons": [words, more].concat(), "source": "printer_answer"});
+    let words = [words, more].concat();
+    let v = json!({"ready": "no", "reasons": words, "source": "printer_answer"});
     let status = read(&v);
     let want = [
         StatusReason::PaperOut,
