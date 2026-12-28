@@ -243,7 +243,7 @@ fn mark(n: usize, what: &What) -> Option<String> {
 /// Send request `n` the way `ask` says.
 async fn send(app: &Router, n: usize, ask: &Ask) -> (u16, Value) {
     let site = &SITES[ask.site];
-    let version_1 = ask.way % 3 == 0;
+    let version_1 = ask.way.is_multiple_of(3);
     let spelling = site.spellings[ask.way % site.spellings.len()];
     let connection = if site.key.starts_with("serial") {
         json!({"kind": "serial", "port": spelling, "baud": 9600})
@@ -380,7 +380,8 @@ async fn run(case: &Case) -> Result<(Arc<World>, Story), String> {
     })?;
     let mut told = Vec::new();
     for w in waiting {
-        told.push(w.await.map_err(|e| format!("a request was not answered: {e}"))?);
+        let answered = w.await;
+        told.push(answered.map_err(|e| format!("a request was not answered: {e}"))?);
     }
     drop(app);
     drop(reg);
@@ -542,7 +543,7 @@ impl Story {
     /// Whether `t` keeps its printer busy at some moment of `other`'s being answered.
     fn busy_during(&self, t: &Told, other: &Told) -> bool {
         let job_over = |a: &&Attempt| a.result_before(other.sent).is_some();
-        let done = !t.accepted() || self.jobs_of(t).iter().any(|a| job_over(&a));
+        let done = !t.accepted() || self.jobs_of(t).iter().any(job_over);
         let answered = t.answered.n < other.sent.n;
         !t.refused() && t.sent.n < other.answered.n && !(answered && done)
     }
@@ -562,7 +563,8 @@ impl Story {
             if !t.refused() {
                 continue;
             }
-            let others = self.told.iter().filter(|o| o.n != t.n && self.busy_during(o, t));
+            let beside = |o: &&Told| o.n != t.n && self.busy_during(o, t);
+            let others = self.told.iter().filter(beside);
             let rightly = match t.reason() {
                 "queue_full" => {
                     let queued = others.filter(|o| o.accepted() && o.key() == t.key());
@@ -578,7 +580,9 @@ impl Story {
                 "stopping" => t.answered.n > self.stop.n,
                 _ => false,
             };
-            ok(rightly && t.code == 503, || format!("refused for nothing: {t:?}"))?;
+            ok(rightly && t.code == 503, || {
+                format!("refused for nothing: {t:?}")
+            })?;
         }
         let started = |a: &&Attempt| a.begun.n > self.stop.n;
         ok(!self.attempts.iter().any(|a| started(&a)), || {
@@ -622,10 +626,10 @@ impl Story {
         ok(of(FRONT).count() == 1, || {
             "the named printer was made again".to_string()
         })?;
-        let version_1 = |t: &&Told| {
-            t.ask.site == KITCHEN && t.answer["schema_version"] == 1 && !t.refused()
-        };
-        if let Some(since) = self.told.iter().filter(version_1).map(|t| t.answered.n).min() {
+        let version_1 =
+            |t: &&Told| t.ask.site == KITCHEN && t.answer["schema_version"] == 1 && !t.refused();
+        let first = self.told.iter().filter(version_1).map(|t| t.answered.n);
+        if let Some(since) = first.min() {
             ok(of(KITCHEN).all(|m| m.at.n < since), || {
                 "a printer of version 1 was dropped and made again".to_string()
             })?;
