@@ -501,7 +501,9 @@ impl Case {
         }
     }
 
-    /// WORKING, or — a register off the books — over.
+    /// WORKING, or — a register off the books — over. A register that a glitch found stopped is
+    /// `ONLINE` when its stop ends and mints nothing until the next answer about its registration:
+    /// not WORKING yet.
     pub(super) async fn working_or_over(&self, reg: usize) -> Result<(), String> {
         if self.off_the_books(reg) {
             let mode = gateway::node_mode(self.lane.db(), &self.fn_of(reg)).await;
@@ -509,6 +511,8 @@ impl Case {
                 "DEREGISTERED" => Ok(()),
                 _ => Err(format!("the node is {mode}")),
             }
+        } else if self.suspected(reg) {
+            Err("a suspicion of its registration stands".into())
         } else {
             self.working(reg).await
         }

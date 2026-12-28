@@ -155,6 +155,33 @@ fn harness_link_registration() {
     );
 }
 
+/// The 1024-case run's D5 (`harness_link_registration`), shortest form: a mistaken `-13` finds the
+/// register stopped over a sale whose answer was lost. The held resolver ends the stop first, and
+/// the register is `ONLINE` with the suspicion standing until the next question, minutes later: the
+/// settle waits for it, and the register sells.
+#[test]
+fn a_glitch_over_a_stopped_register_ends_after_its_stop() {
+    use lane::registration::Step;
+    use lane::{Kind, Op};
+    lane::run_case(
+        1,
+        &[
+            Op::DropAt { n: 1, took: true },
+            Op::Doc {
+                reg: 0,
+                kind: Kind::Sale,
+            },
+            Op::LinkUp,
+            Op::Registration(Step::Glitch {
+                reg: 0,
+                answers: 1,
+                questions: true,
+            }),
+            Op::Registration(Step::Ask { reg: 0 }),
+        ],
+    );
+}
+
 /// The link lane with the END of an offline session refused (`lane::session_end`): one to three
 /// registers in one gateway, one link.
 #[test]
