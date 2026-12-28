@@ -166,6 +166,8 @@ fn a_glitch_over_a_stopped_register_ends_after_its_stop() {
     lane::run_case(
         1,
         &[
+            // The start's own question is asked here: the next one is ten minutes away.
+            Op::Ticks(1),
             Op::DropAt { n: 1, took: true },
             Op::Doc {
                 reg: 0,
