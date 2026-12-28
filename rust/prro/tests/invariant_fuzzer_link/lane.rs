@@ -2083,8 +2083,9 @@ impl Case {
                  FROM audit_log \
                  WHERE (entity_id = ?1 OR instr(COALESCE(event_payload_json, ''), ?1) > 0) \
                    AND (event_type LIKE 'HELD%' OR event_type LIKE 'OFFLINE_DRAIN%' \
-                        OR event_type LIKE 'DELIVERY%') \
-                 ORDER BY audit_id DESC LIMIT 6",
+                        OR event_type LIKE 'DELIVERY%' OR event_type LIKE 'AUTO_GO_OFFLINE%' \
+                        OR event_type LIKE '%REGISTRATION%') \
+                 ORDER BY audit_id DESC LIMIT 12",
             )
             .bind(&self.lane.registers[reg].fn_id)
             .fetch_all(self.lane.db())

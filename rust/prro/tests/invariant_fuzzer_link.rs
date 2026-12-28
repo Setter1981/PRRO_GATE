@@ -1489,6 +1489,81 @@ async fn plumbing_half_open_answers_only_the_status_question() {
     clean(&lane, "half-open").await;
 }
 
+/// A register sells offline over an online sale whose answer was lost, the link half-open; with
+/// `next_shift` it also closes the shift and opens the next one there. Then a clean restart and an
+/// hour of rounds, the link as it was. Gives the node's mode, the next sale's answer, and the
+/// reasons recorded for not going offline again; the link comes back at the end and the register
+/// sells.
+async fn a_restart_over_a_lost_answer(next_shift: bool) -> (String, String, Vec<String>) {
+    let mut lane = Lane::new(1).await;
+    let fn_id = lane.fns()[0].clone();
+    open_online(&mut lane).await;
+    lane.link.set(LinkState::HalfOpen);
+    let lost = lane
+        .pos(0, "SELL", "lost", CASH_SALE)
+        .await
+        .expect("no kill");
+    assert!(!lost.done(), "{lost:?}");
+    assert!(lane.ticks(10).await);
+    assert_eq!(node_mode(lane.db(), &fn_id).await, "OFFLINE");
+    sale_done(&mut lane, "offline-1").await;
+    if next_shift {
+        for (command, idem) in [("Z_REPORT", "z"), ("SHIFT_OPEN", "open-2")] {
+            let a = lane
+                .pos(0, command, idem, NO_GOODS)
+                .await
+                .expect("no kill");
+            assert!(a.done(), "{command}: {a:?}");
+        }
+        sale_done(&mut lane, "offline-2").await;
+    }
+
+    lane.reboot().await;
+    assert!(lane.ticks(60).await);
+    let mode = node_mode(lane.db(), &fn_id).await;
+    let sale = lane
+        .pos(0, "SELL", "after-the-restart", CASH_SALE)
+        .await
+        .expect("no kill");
+    let why: Vec<String> = sqlx::query_scalar(
+        "SELECT json_extract(event_payload_json, '$.why') FROM audit_log \
+         WHERE event_type = 'AUTO_GO_OFFLINE_NOT_ENTERED' ORDER BY audit_id",
+    )
+    .fetch_all(lane.db())
+    .await
+    .unwrap();
+    clean(&lane, "after the restart").await;
+
+    lane.link.set(LinkState::Up);
+    assert!(lane.ticks(lane::B).await);
+    sale_done(&mut lane, "the-link-is-back").await;
+    clean(&lane, "the link is back").await;
+    (mode, sale.code, why)
+}
+
+/// The restart puts the classic stop back, and the first pass that cannot ask the tax service
+/// sends the register offline again: it goes on selling.
+#[tokio::test]
+async fn a_restart_over_a_lost_answer_goes_on_selling_offline() {
+    let (mode, sale, why) = a_restart_over_a_lost_answer(false).await;
+    assert_eq!((mode.as_str(), sale.as_str()), ("OFFLINE", "OFFLINE_LOCAL_ACK"));
+    assert!(why.is_empty(), "{why:?}");
+}
+
+/// KNOWN GAP, today's behaviour and not the wanted one: the same with the next shift opened during
+/// the outage. The shift is then `OPENED_LOCAL_PENDING_DRAIN`, `auto_entry::may_work_offline` asks
+/// for `OPENED`, and the register that was selling before the restart stays stopped until the tax
+/// service answers.
+#[tokio::test]
+async fn known_gap_a_restart_over_a_lost_answer_stops_a_shift_opened_offline() {
+    let (mode, sale, why) = a_restart_over_a_lost_answer(true).await;
+    assert_eq!(
+        (mode.as_str(), sale.as_str()),
+        ("STOP_MODE", "NODE_WAITS_TAX_SERVICE")
+    );
+    assert_eq!(why, ["SHIFT_NOT_OPENED"]);
+}
+
 /// A kill at the second wire call of a round: the round's process dies, the next start runs; the
 /// rounds after it finish the drain — every document once, in order.
 #[tokio::test]
