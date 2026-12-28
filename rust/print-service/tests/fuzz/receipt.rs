@@ -1176,6 +1176,7 @@ fn the_letters_of_a_receipt_have_the_bytes_of_the_page() {
 }
 
 /// Every one of them in every job, whatever the profile: one that got through would be a command.
+/// (Of jobs made of items: a raw job is commands, and nobody looks at its bytes.)
 #[test]
 fn no_control_character_reaches_a_printer() {
     let texts = ("[a-z ]{0,20}", "[a-z ]{0,20}", any::<bool>());

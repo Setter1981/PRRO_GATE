@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use print_service::cli::{self, Cli};
+use print_service::config::Flags;
 use print_service::session;
 
 fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
@@ -25,7 +26,7 @@ fn the_session_form_takes_the_settings_and_a_base_port() {
         Some(cli::Command::Session {
             config: Some(PathBuf::from("s.toml")),
             base_port: 9200,
-            allow_origin: vec![],
+            flags: Flags::default(),
         })
     );
     // Without a settings file: the defaults, and the printer is described in the request.
@@ -34,18 +35,21 @@ fn the_session_form_takes_the_settings_and_a_base_port() {
         Some(cli::Command::Session {
             config: None,
             base_port: 9200,
-            allow_origin: vec![],
+            flags: Flags::default(),
         })
     );
     let page = ["--allow-origin", "https://till.example"];
+    let flags = [page[0], page[1], "--no-raw"];
+    let args = [&["session", "--base-port", "9200"][..], &flags].concat();
     assert_eq!(
-        parse(&["session", "--base-port", "9200", page[0], page[1]])
-            .unwrap()
-            .command,
+        parse(&args).unwrap().command,
         Some(cli::Command::Session {
             config: None,
             base_port: 9200,
-            allow_origin: vec![page[1].into()],
+            flags: Flags {
+                allow_origin: vec![page[1].into()],
+                no_raw: true,
+            },
         })
     );
     let cases: [(&[&str], &str); 5] = [

@@ -52,6 +52,11 @@ impl Desk {
         b
     }
 
+    fn v2_raw(&self) -> Value {
+        let connection = &self.v2_look()["printer"]["connection"];
+        json!({"schema_version": 2, "connection": connection, "mode": "wait", "data": "eA=="})
+    }
+
     /// Ask as one who gets no CORS header.
     async fn ask(
         &self,
@@ -112,6 +117,7 @@ async fn a_web_page_cannot_print_in_either_version() {
     for (path, schema, body) in [
         ("/v1/print", 1, desk.v1_job()),
         ("/v2/print", 2, desk.v2_job()),
+        ("/v2/raw", 2, desk.v2_raw()),
         ("/v1/printers/front/test", 1, Value::Null),
         ("/v2/test", 2, desk.v2_look()),
     ] {
@@ -173,6 +179,7 @@ async fn options_is_refused_on_every_route() {
         "/v1/printers/front/test",
         "/v1/system/printers",
         "/v2/print",
+        "/v2/raw",
         "/v2/look",
         "/v2/test",
         "/v2/about",

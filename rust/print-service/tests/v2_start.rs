@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use print_contract::v2;
 use print_service::cli::{self, Cli};
+use print_service::config::Flags;
 use print_service::{session, Settings};
 
 const SOON: Duration = Duration::from_secs(20);
@@ -28,7 +29,7 @@ fn serve_takes_a_settings_file_an_address_both_or_nothing() {
     let serve = |config: Option<&str>, listen: Option<&str>| cli::Command::Serve {
         config: config.map(PathBuf::from),
         listen: listen.map(|l| l.parse().unwrap()),
-        allow_origin: vec![],
+        flags: Flags::default(),
     };
     for (args, want) in [
         (&["serve"][..], serve(None, None)),
@@ -50,14 +51,39 @@ fn serve_takes_a_settings_file_an_address_both_or_nothing() {
     let e = command(&["serve", "--listen", "localhost:9120"]).unwrap_err();
     assert!(e.contains("--listen"), "{e}");
     let (a, b) = ("https://till.example", "http://192.0.2.7:8080");
-    assert_eq!(
-        command(&["serve", "--allow-origin", a, "--allow-origin", b]),
-        Ok(cli::Command::Serve {
-            config: None,
-            listen: None,
-            allow_origin: vec![a.into(), b.into()],
-        })
-    );
+    for no_raw in [false, true] {
+        let mut args = vec!["serve", "--allow-origin", a, "--allow-origin", b];
+        args.extend(no_raw.then_some("--no-raw"));
+        assert_eq!(
+            command(&args),
+            Ok(cli::Command::Serve {
+                config: None,
+                listen: None,
+                flags: Flags {
+                    allow_origin: vec![a.into(), b.into()],
+                    no_raw,
+                },
+            })
+        );
+    }
+}
+
+/// Raw jobs are taken unless the file or the flag says no.
+#[test]
+fn raw_jobs_are_left_out_by_the_file_or_the_flag() {
+    for (text, no_raw, allowed) in [
+        ("", false, true),
+        ("", true, false),
+        ("allow_raw = true", true, false),
+        ("allow_raw = false", false, false),
+    ] {
+        let flags = Flags {
+            no_raw,
+            ..Flags::default()
+        };
+        let s = Settings::from_toml(text).unwrap().with_flags(&flags);
+        assert_eq!(s.unwrap().allow_raw, allowed, "{text} {no_raw}");
+    }
 }
 
 #[test]
@@ -261,7 +287,7 @@ fn without_a_settings_file_the_program_serves_and_says_what_it_is() {
     #[rustfmt::skip]
     let features = [
         "serial", "unencodable", "qr_picture", "barcode", "condensed", "beep", "density", "preview",
-        "text_scale", "underline", "inverse", "table", "image", "logo",
+        "text_scale", "underline", "inverse", "table", "image", "logo", "raw",
     ];
     assert_eq!(a.features, features);
     assert_eq!(a.ignored_settings, [""; 0]);

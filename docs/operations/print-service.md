@@ -388,6 +388,9 @@ max_described_printers = 64
 # Version 2: may a request describe a folder to write jobs into? (Any program that can reach the
 # port could then write files; for tests only.)
 allow_file_connection = false
+# Version 2: may a program send the printer's bytes as it made them (`POST /v2/raw`)? false, or the
+# flag --no-raw of `serve` and `session`: refused "raw_disabled".
+allow_raw = true
 # The web pages that may call: the origins ("https://till.example.com") of a trading program that runs
 # in a browser. Empty: no page. ["*"]: any page there is (see "Running it").
 allowed_origins = []
@@ -554,10 +557,11 @@ number is wrong.
 | route | what |
 |---|---|
 | `POST /v2/print` | a job |
+| `POST /v2/raw` | a job in the printer's own bytes, made by the calling program: **A raw job**, below |
 | `POST /v2/look` | how a described printer is now |
 | `POST /v2/test` | the test sheet on a described printer |
 | `POST /v2/preview` | what a job would look like on paper, without printing it: **Preview**, below |
-| `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`, `unencodable`, `qr_picture`, `barcode`, `condensed`, `beep`, `density`, `preview`, `text_scale`, `underline`, `inverse`, `table`, `image`, `logo`), `ignored_settings` (keys of its settings file it does not know), `browser_origins` (how many origins of web pages may call), the session, the address |
+| `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`, `unencodable`, `qr_picture`, `barcode`, `condensed`, `beep`, `density`, `preview`, `text_scale`, `underline`, `inverse`, `table`, `image`, `logo`, `raw`), `ignored_settings` (keys of its settings file it does not know), `browser_origins` (how many origins of web pages may call), the session, the address |
 | `GET /v2/system/printers?wait_ms=5000` | the printers the operating system knows |
 | `GET /v2/system/serial?wait_ms=5000` | the serial ports the operating system knows |
 
@@ -672,6 +676,24 @@ and the printer need not be there. The answer has `lines`, one entry for each li
 `text` and the `size` it would be drawn at; an image is `[image 384x120]`, a logo `[logo 1]`. A job a
 print would refuse is refused here by the same reason.
 
+**A raw job** (`POST /v2/raw`) is for a program that makes the printer's bytes itself: its own ESC/POS,
+or the language of a label printer.
+
+```json
+{"schema_version": 2, "connection": {"kind": "tcp", "address": "192.0.2.10:9100"},
+ "mode": "wait", "job_id": "label-7", "data": "XlhBXkZETGFiZWxeRlNeWFo="}
+```
+
+`data` is base64 (the standard alphabet, with its `=` at the end), 1 to 1 048 576 bytes. There is no
+`profile`. The service looks at none of the bytes, changes none and adds none: no code page, no feed, no
+cut. What they leave the printer in stays; a job of items begins with `ESC @`. The queue is the
+printer's own: raw jobs and jobs of items print in the order they came. The modes, the outcomes and the
+`job_id` are those of `/v2/print` (a repeat is the same id with the same bytes). Any connection but
+`windows_driver`, whose driver draws pages (`raw_needs_a_byte_connection`).
+
+Raw bytes can do to the printer all that it can do, its settings and its memory included. Any program
+that can reach the port can send them; `allow_raw = false` or `--no-raw` leaves them out.
+
 **A letter the code page lacks.** A receipt that was issued must be printed, so such a letter is
 replaced and the job is printed; nothing is replaced that the page has:
 
@@ -723,15 +745,15 @@ address 253, a Windows printer's name 260, a folder 1024, a serial port 255.
 (`; charset=utf-8` may follow), and the body at most 2 MB; else `bad_request`. A field of a request
 the service does not know is refused `bad_request` with its name — a newer caller learns that this
 service is older. A caller must pass over the fields of an answer it does not know. The reason codes are version 1's without
-`unknown_printer` and `inline_printer_off`, and four more: `described_printer_off` (HTTP 403),
-`connection_not_supported` (HTTP 400), `too_many_printers` (HTTP 503) and `device_busy` (HTTP 502:
-another program holds the serial port).
+`unknown_printer` and `inline_printer_off`, and these: `described_printer_off` and `raw_disabled` (HTTP
+403), `connection_not_supported` and `raw_needs_a_byte_connection` (HTTP 400), `too_many_printers`
+(HTTP 503) and `device_busy` (HTTP 502: another program holds the serial port).
 
 **At a stop** requests are refused `stopping`, as in version 1; and as there, a request accepted at
 the very moment the stop began may be answered `queued` and its job dropped with the queue.
 
 **Only the named printers.** With `allow_described_printer = false` the service prints only to the
-printers of its settings: `/v2/print`, `/v2/look` and `/v2/test` are refused
+printers of its settings: `/v2/print`, `/v2/raw`, `/v2/look` and `/v2/test` are refused
 `described_printer_off`, and `GET /v2/about` says `"described_printers": false`.
 
 ### A printer on a serial port

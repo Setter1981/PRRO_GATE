@@ -3,8 +3,8 @@
 use print_contract::v2::{
     reason, About, Capabilities, Connection, Cutter, ErrorAnswer, Flow, Hold, Item, JobAnswer,
     LookRequest, Outcome, PaperBase, Parity, PrintRequest, Printer, PrinterStatus, Profile, Qr,
-    QrDrawing, Serial, SerialPortList, State, SystemPrinterList, Tcp, Usb, CONNECTION_KINDS,
-    SCHEMA_VERSION,
+    QrDrawing, RawRequest, Serial, SerialPortList, State, SystemPrinterList, Tcp, Usb,
+    CONNECTION_KINDS, SCHEMA_VERSION,
 };
 use print_contract::{Base, Cut, Mode};
 use serde_json::{json, Value};
@@ -122,6 +122,15 @@ fn an_unknown_field_anywhere_in_a_request_is_refused_by_its_name() {
         v["mode"] = json!("queue");
         v["items"] = json!([{"kind": "cut"}]);
         refused(serde_json::from_value::<PrintRequest>(v).unwrap_err());
+    }
+    let raw = json!({"schema_version": 2, "connection": connections()[0], "mode": "wait",
+        "wait_ms": 3000, "job_id": "j", "data": "G0A="});
+    let read: RawRequest = serde_json::from_value(raw.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&read).unwrap(), raw);
+    for at in ["", "/connection"] {
+        let mut v = raw.clone();
+        v.pointer_mut(at).unwrap()["extra"] = json!(1);
+        refused(serde_json::from_value::<RawRequest>(v).unwrap_err());
     }
 }
 
@@ -309,6 +318,8 @@ fn the_reason_codes_are_version_ones_that_still_apply_and_version_twos_own() {
             "described_printer_off",
             "too_many_printers",
             "device_busy",
+            "raw_disabled",
+            "raw_needs_a_byte_connection",
         ])
         .collect();
     let mut have = reason::ALL.to_vec();

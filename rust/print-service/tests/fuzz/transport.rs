@@ -14,18 +14,26 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use axum::Router;
+use base64::prelude::{Engine, BASE64_STANDARD};
 use print_contract::reason;
 use print_contract::v2::{self, Flow, Hold, Parity, SerialPortInfo};
+use print_service::config::Platform;
 use print_service::device::{send_whole, Device, DeviceError, TCP_SEND_BUFFER};
+use print_service::printers::{device_of, Registry, Systems};
 use print_service::serial::{
     write_pieces, write_whole, Clock, Fault, Line, Lines, SerialError, SerialPort, SerialPrinter,
     SerialSettings, SerialSystem, Step, EARLY, PIECE,
 };
+use print_service::{api, Settings};
 use proptest::collection::vec;
 use proptest::prelude::*;
+use serde_json::json;
 use tokio::io::AsyncWrite;
 
-use crate::common::{cases, check, check_cases, ok, seeds, virtually, Tally, Verdict};
+use crate::common::{
+    cases, check, check_cases, ok, post_json, seeds, virtually, word, Tally, Verdict,
+};
 
 /// A job of `len` bytes; no two places in it look the same.
 fn bytes(len: usize) -> Vec<u8> {
@@ -401,15 +409,84 @@ fn line(job: &Job) -> Line {
     }
 }
 
+/// Who gives the port its bytes: the device by itself, or the whole service, asked to print them as a
+/// raw job.
+enum Way {
+    Device(SerialPrinter),
+    Service(Arc<Registry>, Router),
+}
+
+impl Way {
+    fn device(ports: &Ports) -> Way {
+        let time = Duration::from_secs(20);
+        Way::Device(SerialPrinter::new("COM3", Arc::new(ports.clone()), time))
+    }
+
+    fn service(ports: &Ports) -> Way {
+        let settings = Settings {
+            write_timeout: Duration::from_secs(20),
+            max_wait: Duration::from_secs(600),
+            idle_printer: Duration::from_secs(86_400),
+            ..Settings::default()
+        };
+        let systems = Systems {
+            platform: Platform::Windows,
+            spooler: None,
+            drawer: None,
+            serial: Some(Arc::new(ports.clone())),
+            devices: Arc::new(device_of),
+        };
+        let reg = Registry::start_on(&settings, systems);
+        let app = api::router(reg.clone());
+        Way::Service(reg, app)
+    }
+
+    /// The reason the job failed for, if it did.
+    async fn send(&self, id: &str, data: &[u8], job: &Job) -> Result<Option<String>, String> {
+        match self {
+            Way::Device(printer) => {
+                let answer = printer.print_on(id, data, &line(job)).await;
+                Ok(answer.err().map(|e| e.code.to_string()))
+            }
+            Way::Service(_, app) => {
+                let connection = json!({"kind": "serial", "port": "COM3", "baud": job.baud,
+                    "hold": job.hold, "open_timeout_ms": 20_000});
+                let body = json!({"schema_version": 2, "mode": "wait", "job_id": id,
+                    "connection": connection, "data": BASE64_STANDARD.encode(data)});
+                let (_, answer) = post_json(app, "/v2/raw", &body).await;
+                match word(&answer, "outcome") {
+                    "printed" => Ok(None),
+                    "failed" => Ok(Some(word(&answer, "reason_code").to_string())),
+                    _ => Err(answer.to_string()),
+                }
+            }
+        }
+    }
+
+    async fn let_go(self) {
+        match self {
+            Way::Device(printer) => printer.release().await,
+            Way::Service(reg, _) => {
+                reg.begin_stop();
+                reg.join_workers().await;
+            }
+        }
+    }
+}
+
 /// How often a port that was kept open took nothing of a job, and how often neither did the one
 /// opened after it.
 type Gone = (u32, u32);
 
-async fn on_a_serial_port(windows: bool, jobs: &[Job]) -> Result<Gone, String> {
+async fn on_a_serial_port(windows: bool, raw: bool, jobs: &[Job]) -> Result<Gone, String> {
     let mut gone = (0, 0);
     let ports = Ports::default();
     ports.with(|s| s.windows = windows);
-    let printer = SerialPrinter::new("COM3", Arc::new(ports.clone()), Duration::from_secs(20));
+    let printer = if raw {
+        Way::service(&ports)
+    } else {
+        Way::device(&ports)
+    };
     // The speed of the port that is kept open.
     let mut kept: Option<u32> = None;
     for (n, job) in jobs.iter().enumerate() {
@@ -422,11 +499,9 @@ async fn on_a_serial_port(windows: bool, jobs: &[Job]) -> Result<Gone, String> {
             s.got = if had { vec![Vec::new()] } else { Vec::new() };
             (s.opened, s.drained) = (0, 0);
         });
-        let id = n.to_string();
-        let answer = printer.print_on(&id, &data, &line(job)).await;
-        let answer = answer.err().map(|e| e.code);
+        let answer = printer.send(&n.to_string(), &data, job).await?;
         let due = due(job, had, windows);
-        ok(answer == due.failure, || {
+        ok(answer.as_deref() == due.failure, || {
             format!("job {n}: {answer:?} instead of {:?}", due.failure)
         })?;
         if had && due.opened == 1 {
@@ -457,7 +532,7 @@ async fn on_a_serial_port(windows: bool, jobs: &[Job]) -> Result<Gone, String> {
             })
         })?;
     }
-    printer.release().await;
+    printer.let_go().await;
     let left = ports.with(|s| s.open_now);
     ok(left == 0, || {
         "the port is open after the release".to_string()
@@ -469,9 +544,9 @@ async fn on_a_serial_port(windows: bool, jobs: &[Job]) -> Result<Gone, String> {
 fn a_serial_port_gets_the_job_once_and_in_order() {
     let gone = Tally::of("a kept port took nothing");
     let twice = Tally::of("nor did the one opened after it");
-    let ways = (any::<bool>(), jobs());
-    check(seeds!("serial"), ways, |(windows, jobs)| {
-        let seen = virtually(on_a_serial_port(*windows, jobs))?;
+    let ways = (any::<bool>(), any::<bool>(), jobs());
+    check(seeds!("serial"), ways, |(windows, raw, jobs)| {
+        let seen = virtually(on_a_serial_port(*windows, *raw, jobs))?;
         gone.add(seen.0);
         twice.add(seen.1);
         Ok(())

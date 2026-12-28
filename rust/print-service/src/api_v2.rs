@@ -15,13 +15,14 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::prelude::{Engine, BASE64_STANDARD};
 use print_contract::v2::{self, reason, SCHEMA_VERSION};
 use serde_json::Value;
 
 use crate::api::{
     bad, check_job_id, clamp_wait, http_status, list_wait, no_list, print_sheet, read_body,
     read_items, read_request, refusal_status, refused, run, system_list, Answered, Order, Sheet,
-    WaitQuery,
+    WaitQuery, What,
 };
 use crate::described::{self, Checked, Described};
 use crate::fit;
@@ -35,6 +36,7 @@ use crate::table;
 pub(crate) fn routes() -> Router<Arc<Registry>> {
     Router::new()
         .route("/v2/print", post(print))
+        .route("/v2/raw", post(raw))
         .route("/v2/preview", post(preview))
         .route("/v2/look", post(look))
         .route("/v2/test", post(test_sheet))
@@ -161,8 +163,8 @@ fn page(p: print_contract::DriverPage) -> v2::DriverPage {
 
 // ── the requests ─────────────────────────────────────────────────────────────
 
-/// The printer a request describes, if the settings let a request describe one.
-fn printer_of(reg: &Registry, request: &Value) -> Result<Checked, Refusal> {
+/// Refused, unless the settings let a request describe a printer.
+fn may_describe(reg: &Registry) -> Result<(), Refusal> {
     if !reg.limits.allow_described_printer {
         return Err(bad(
             reason::DESCRIBED_PRINTER_OFF,
@@ -171,7 +173,43 @@ fn printer_of(reg: &Registry, request: &Value) -> Result<Checked, Refusal> {
              printed to (version 1)",
         ));
     }
+    Ok(())
+}
+
+/// The printer a request describes.
+fn printer_of(reg: &Registry, request: &Value) -> Result<Checked, Refusal> {
+    may_describe(reg)?;
     described::describe(&described::read(request.get("printer"))?, reg.host())
+}
+
+/// Read a raw job: its request, its bytes and its printer.
+fn parse_raw(reg: &Registry, body: &[u8]) -> Result<(v2::RawRequest, Vec<u8>, Checked), Refusal> {
+    let request = read_body(body, SCHEMA_VERSION)?;
+    if !reg.limits.allow_raw {
+        return Err(bad(
+            reason::RAW_DISABLED,
+            "raw jobs are not allowed by the settings (allow_raw = false, or the flag --no-raw)",
+        ));
+    }
+    may_describe(reg)?;
+    let printer = described::of_a_raw_job(request.get("connection"), reg.host())?;
+    let head: v2::RawRequest = described::read_object(&request, "", None, reason::BAD_REQUEST)?;
+    check_job_id(head.job_id.as_deref())?;
+    let bytes = raw_bytes(&head.data).map_err(|e| bad(reason::BAD_REQUEST, e))?;
+    Ok((head, bytes, printer))
+}
+
+/// The bytes of a raw job's `data`.
+fn raw_bytes(data: &str) -> Result<Vec<u8>, String> {
+    let max = v2::MAX_RAW_BYTES;
+    let bytes = BASE64_STANDARD
+        .decode(data)
+        .map_err(|e| format!("data is not base64: {e}"))?;
+    match bytes.len() {
+        0 => Err("data is empty: nothing to print".into()),
+        n if n > max => Err(format!("data has {n} bytes, more than {max}")),
+        _ => Ok(bytes),
+    }
 }
 
 /// Read a print request. The checks go in this order, so the answer names the first real
@@ -304,22 +342,66 @@ async fn print_described(reg: &Registry, body: Result<Bytes, BytesRejection>) ->
         Ok(x) => x,
         Err(answer) => return (*answer).into(),
     };
-    let repeats = match req.job_id {
+    let asked = Asked {
+        job_id: req.job_id,
+        mode: req.mode,
+        wait_ms: req.wait_ms,
+        started,
+    };
+    print_on(reg, printer, What::Items(&req.items), asked).await
+}
+
+async fn raw(State(reg): State<Arc<Registry>>, body: Result<Bytes, BytesRejection>) -> Response {
+    job_response(print_raw(&reg, body).await)
+}
+
+async fn print_raw(reg: &Registry, body: Result<Bytes, BytesRejection>) -> Answered {
+    let started = Instant::now();
+    let (req, bytes, printer) = match read_request(reg, body, started, |b| parse_raw(reg, b)) {
+        Ok(x) => x,
+        Err(answer) => return (*answer).into(),
+    };
+    let asked = Asked {
+        job_id: req.job_id,
+        mode: req.mode,
+        wait_ms: req.wait_ms,
+        started,
+    };
+    print_on(reg, printer, What::Raw(bytes), asked).await
+}
+
+/// How a request asks for its job, whatever it prints.
+struct Asked {
+    job_id: Option<String>,
+    mode: print_contract::Mode,
+    wait_ms: Option<u64>,
+    started: Instant,
+}
+
+/// Print on the printer a request describes.
+async fn print_on(reg: &Registry, printer: Checked, what: What<'_>, asked: Asked) -> Answered {
+    let Asked {
+        job_id,
+        mode,
+        wait_ms,
+        started,
+    } = asked;
+    let repeats = match job_id {
         Some(_) => Repeats::ByIdAndPayload,
         None => Repeats::Never,
     };
-    let job_id = req.job_id.unwrap_or_else(|| reg.next_job_id());
+    let job_id = job_id.unwrap_or_else(|| reg.next_job_id());
     let (printer, d) = match find(reg, printer) {
         Ok(x) => x,
         Err(r) => return refused("-", job_id, r, started).into(),
     };
     let order = Order {
-        items: &req.items,
+        what,
         style: &d.style,
         job_id,
         repeats,
-        mode: req.mode,
-        wait: clamp_wait(reg, req.wait_ms),
+        mode,
+        wait: clamp_wait(reg, wait_ms),
         started,
     };
     run(&printer, order).await

@@ -38,9 +38,9 @@ pub(crate) async fn check(
     let started = Instant::now();
     let path = request.uri().path();
     let v2 = path.starts_with("/v2/");
-    // The two routes that answer about a job answer so here too; it has no id of the caller's: the
-    // body is not read.
-    let job = path.ends_with("/print") || path.ends_with("/test");
+    // The routes that answer about a job answer so here too; it has no id of the caller's: the body
+    // is not read.
+    let job = ["/print", "/raw", "/test"].iter().any(|r| path.ends_with(r));
     let refuse = |r: Refusal| match (job, v2) {
         (true, true) => {
             api_v2::job_response(api::refused("-", reg.next_job_id(), r, started).into())

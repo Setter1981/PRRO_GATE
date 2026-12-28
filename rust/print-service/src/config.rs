@@ -140,6 +140,9 @@ pub struct Settings {
     /// May a version 2 request describe a folder (connection `file`)? Off: a caller on the
     /// network must not be able to write files (`allow_file_connection`).
     pub allow_file_connection: bool,
+    /// Are raw jobs taken, the printer's bytes made by the caller (`allow_raw`, and the flag
+    /// `--no-raw`)?
+    pub allow_raw: bool,
     /// The web pages that may call (`allowed_origins`, and the flag `--allow-origin`).
     pub allowed_origins: Origins,
     /// The Windows session a run in a person's session is in ([`crate::session`]); not a key of
@@ -155,6 +158,19 @@ pub struct Settings {
     /// The keys of the file this version does not know, each once: `colour`,
     /// `printer #2 ("kitchen"): colour`.
     pub ignored: Vec<String>,
+}
+
+/// The settings that may be given on the command line too, of a run in a console or in a person's
+/// session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
+pub struct Flags {
+    /// Let the web pages of this origin call (a trading program that runs in a browser), beside
+    /// those of the settings' `allowed_origins`; may be given several times. "*": any page.
+    #[arg(long, value_name = "SCHEME://HOST[:PORT]")]
+    pub allow_origin: Vec<String>,
+    /// Take no raw jobs (`POST /v2/raw`: the printer's bytes made by the calling program).
+    #[arg(long)]
+    pub no_raw: bool,
 }
 
 /// A refused start, with the reason in words.
@@ -242,7 +258,7 @@ struct RawSettings {
     stop_grace_ms: u64,
     #[serde(default)]
     allow_inline_printer: bool,
-    #[serde(default = "default_allow_described_printer")]
+    #[serde(default = "allowed")]
     allow_described_printer: bool,
     #[serde(default = "default_idle_printer_secs")]
     idle_printer_secs: u64,
@@ -250,6 +266,8 @@ struct RawSettings {
     max_described_printers: usize,
     #[serde(default)]
     allow_file_connection: bool,
+    #[serde(default = "allowed")]
+    allow_raw: bool,
     #[serde(default)]
     allowed_origins: Vec<String>,
     #[serde(default = "default_log_level")]
@@ -275,7 +293,7 @@ fn default_write_timeout_ms() -> u64 {
 fn default_stop_grace_ms() -> u64 {
     5_000
 }
-fn default_allow_described_printer() -> bool {
+fn allowed() -> bool {
     true
 }
 fn default_idle_printer_secs() -> u64 {
@@ -363,6 +381,15 @@ impl Settings {
                 "no [[printer]] in the settings: only printers described in the request{which} \
                  can be printed to; a request that names a printer is refused unknown_printer"
             )
+        })
+    }
+
+    /// These settings with what the command line adds to the file's.
+    pub fn with_flags(self, flags: &Flags) -> Result<Settings, SettingsError> {
+        let allow_raw = self.allow_raw && !flags.no_raw;
+        Ok(Settings {
+            allow_raw,
+            ..self.with_origins(&flags.allow_origin)?
         })
     }
 
@@ -507,6 +534,7 @@ impl Settings {
             idle_printer: Duration::from_secs(raw.idle_printer_secs),
             max_described_printers: raw.max_described_printers,
             allow_file_connection: raw.allow_file_connection,
+            allow_raw: raw.allow_raw,
             allowed_origins,
             session: None,
             windows_service: false,

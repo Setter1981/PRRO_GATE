@@ -75,7 +75,8 @@ pub(crate) fn refusal_status(code: &str) -> StatusCode {
         reason::UNKNOWN_PRINTER => StatusCode::NOT_FOUND,
         reason::BROWSER_REQUEST
         | reason::INLINE_PRINTER_OFF
-        | v2::reason::DESCRIBED_PRINTER_OFF => StatusCode::FORBIDDEN,
+        | v2::reason::DESCRIBED_PRINTER_OFF
+        | v2::reason::RAW_DISABLED => StatusCode::FORBIDDEN,
         reason::QUEUE_FULL | reason::STOPPING | v2::reason::TOO_MANY_PRINTERS => {
             StatusCode::SERVICE_UNAVAILABLE
         }
@@ -363,9 +364,16 @@ async fn follow(
     }
 }
 
+/// What a job puts on paper.
+pub(crate) enum What<'a> {
+    Items(&'a [v2::Item]),
+    /// The printer's bytes, made by the caller.
+    Raw(Vec<u8>),
+}
+
 /// One job for a printer, as a request asks for it.
 pub(crate) struct Order<'a> {
-    pub items: &'a [v2::Item],
+    pub what: What<'a>,
     pub style: &'a Style,
     pub job_id: String,
     /// By the rule of the version the request came through.
@@ -375,10 +383,10 @@ pub(crate) struct Order<'a> {
     pub started: Instant,
 }
 
-/// Lay the job out, queue it, and answer by the request's kind of waiting.
+/// Lay the job out (a raw one is ready), queue it, and answer by the request's kind of waiting.
 pub(crate) async fn run(printer: &Printer, order: Order<'_>) -> Answered {
     let Order {
-        items,
+        what,
         style,
         job_id,
         repeats,
@@ -386,11 +394,15 @@ pub(crate) async fn run(printer: &Printer, order: Order<'_>) -> Answered {
         wait,
         started,
     } = order;
+    let prepared = match what {
+        What::Items(items) => printer.prepare(items, style),
+        What::Raw(bytes) => Ok(Prepared::raw(bytes, style.line)),
+    };
     let Prepared {
         payload,
         skipped,
         notes,
-    } = match printer.prepare(items, style) {
+    } = match prepared {
         Ok(r) => r,
         Err(r) => return refused(&printer.name, job_id, r, started).into(),
     };
@@ -490,7 +502,7 @@ async fn print_named(reg: &Registry, body: Result<Bytes, BytesRejection>) -> Job
     };
     let items: Vec<v2::Item> = req.items.into_iter().map(v2::Item::from).collect();
     let order = Order {
-        items: &items,
+        what: What::Items(&items),
         style: &Style::from(caps),
         job_id,
         repeats,
@@ -682,7 +694,7 @@ pub(crate) async fn print_sheet(
     }
     let items: Vec<v2::Item> = items.into_iter().map(v2::Item::from).collect();
     let order = Order {
-        items: &items,
+        what: What::Items(&items),
         style,
         job_id,
         repeats: Repeats::Never,

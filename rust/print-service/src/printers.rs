@@ -110,6 +110,15 @@ pub enum Payload {
 }
 
 impl Payload {
+    /// The printer's bytes as they are: a laid out job's, or a raw one's. `line`: a serial
+    /// printer's.
+    fn of_bytes(bytes: Vec<u8>, line: Option<Line>) -> Payload {
+        match line {
+            Some(line) => Payload::Serial(bytes, line),
+            None => Payload::Bytes(bytes),
+        }
+    }
+
     /// The bytes of the job, for the log (a drawing has none of its own).
     fn len(&self) -> usize {
         match self {
@@ -150,6 +159,17 @@ pub struct Prepared {
     pub payload: Payload,
     pub skipped: Vec<SkippedItem>,
     pub notes: Notes,
+}
+
+impl Prepared {
+    /// A raw job: the caller's bytes as they came. `line`: a serial printer's.
+    pub fn raw(bytes: Vec<u8>, line: Option<Line>) -> Prepared {
+        Prepared {
+            payload: Payload::of_bytes(bytes, line),
+            skipped: Vec::new(),
+            notes: Notes::default(),
+        }
+    }
 }
 
 struct Job {
@@ -288,13 +308,11 @@ impl Printer {
             notes,
         } = fit::ready(items, caps, frame, *unencodable, drawn)?;
         let skipped = layout.skipped.clone();
-        let payload = match line {
-            _ if drawn => {
-                self.device.check(&layout, pen.as_ref())?;
-                Payload::Drawing(layout, pen.clone())
-            }
-            Some(line) => Payload::Serial(bytes, *line),
-            None => Payload::Bytes(bytes),
+        let payload = if drawn {
+            self.device.check(&layout, pen.as_ref())?;
+            Payload::Drawing(layout, pen.clone())
+        } else {
+            Payload::of_bytes(bytes, *line)
         };
         Ok(Prepared {
             payload,
@@ -720,6 +738,7 @@ pub struct Limits {
     pub allow_described_printer: bool,
     pub max_described_printers: usize,
     pub allow_file_connection: bool,
+    pub allow_raw: bool,
 }
 
 /// Every printer of the service, and the stop.
@@ -787,6 +806,7 @@ impl Registry {
             allow_described_printer: settings.allow_described_printer,
             max_described_printers: settings.max_described_printers,
             allow_file_connection: settings.allow_file_connection,
+            allow_raw: settings.allow_raw,
         };
         let (stop_tx, _) = watch::channel(false);
         let mut workers = Vec::new();
@@ -868,6 +888,7 @@ impl Registry {
             (v2::feature::TABLE, true),
             (v2::feature::IMAGE, true),
             (v2::feature::LOGO, true),
+            (v2::feature::RAW, self.limits.allow_raw),
         ]
         .into_iter()
         .filter_map(|(name, have)| have.then_some(name))

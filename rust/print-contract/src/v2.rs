@@ -30,6 +30,7 @@
 //! | route | what |
 //! |---|---|
 //! | `POST /v2/print` | a print job: body [`PrintRequest`], answer [`JobAnswer`] |
+//! | `POST /v2/raw` | a job whose bytes the caller made itself ("A raw job" below): body [`RawRequest`], answer [`JobAnswer`] |
 //! | `POST /v2/preview` | what a job would put on paper, without printing it: body [`PrintRequest`], answer [`Preview`] |
 //! | `POST /v2/look` | a fresh look at a described printer: body [`LookRequest`], answer [`PrinterStatus`] |
 //! | `POST /v2/test` | the test sheet on a described printer: body [`LookRequest`], answer [`JobAnswer`] |
@@ -39,8 +40,8 @@
 //!
 //! A body longer than 2 MB (2 097 152 bytes) is refused `bad_request`.
 //!
-//! `/v2/preview`, `/v2/look` and the two `/v2/system` routes answer an error with [`ErrorAnswer`]; `/v2/print` and
-//! `/v2/test` answer a [`JobAnswer`] `refused`. The HTTP status mirrors the answer as in version
+//! `/v2/preview`, `/v2/look` and the `/v2/system` routes answer an error with [`ErrorAnswer`];
+//! `/v2/print`, `/v2/raw` and `/v2/test` answer a [`JobAnswer`] `refused`. The HTTP status mirrors the answer as in version
 //! 1; the HTTP status of the new codes is below, with them.
 //!
 //! ## The printer
@@ -110,8 +111,8 @@
 //! items, never instead of them. With `"cut": "none"` a `cut_after` is skipped and reported in
 //! `skipped` like a `cut` item, with `index` = the number of the job's items.
 //!
-//! The density is sent once, at the beginning of each job. No field takes bytes to be sent as they
-//! are.
+//! The density is sent once, at the beginning of each job. No field here takes bytes to be sent
+//! as they are: that is what a raw job is for ("A raw job" below).
 //!
 //! For `windows_driver` the driver draws every letter and cuts and opens a drawer by its own
 //! settings: `code_page`, `code_page_number`, `dots_per_line`, `cut`, `qr`, `qr_size`, `barcode`,
@@ -201,6 +202,26 @@
 //! it fits, and refused `bad_item` when it does not fit at all, as in version 1. A bar code that is
 //! wider than the page the driver turns out to have is printed as text.
 //!
+//! ## A raw job
+//!
+//! `POST /v2/raw` is for a program that makes the printer's bytes itself: its own ESC/POS, or
+//! another language (a label printer's). It gives the printer's `connection` and no profile — there is
+//! nothing to lay out — and the bytes in `data`, base64 of the standard alphabet with its padding:
+//! 1 to 1 048 576 bytes ([`MAX_RAW_BYTES`]).
+//!
+//! The service does not look at the bytes and changes none: no code page, no replaced character, no
+//! check of control characters, and nothing before or after them — no initialising, no feed, no
+//! cut. What they do to the printer (a code page chosen, letters left bold) stays there for the job
+//! that follows; a job of items begins with `ESC @` and sets what it needs.
+//!
+//! Everything else is as with `/v2/print`: the printer's queue is the same one, so raw jobs and jobs
+//! of items print in the order they were accepted; the modes, the waits, the outcomes and the `job_id`
+//! are the same (a repeat: the same id and the same bytes).
+//!
+//! A `windows_driver` connection is refused [`reason::RAW_NEEDS_A_BYTE_CONNECTION`]: a driver draws
+//! pages. A service whose settings leave raw jobs out refuses them all, [`reason::RAW_DISABLED`], and
+//! has no [`feature::RAW`].
+//!
 //! ## Preview
 //!
 //! `POST /v2/preview` takes the body of a print and answers what would be on paper, line by line
@@ -286,12 +307,14 @@
 //! ## Reason codes
 //!
 //! Those of version 1 (with the meaning they have there) without `unknown_printer` and
-//! `inline_printer_off`, and four more; all of them are in [`reason::ALL`].
+//! `inline_printer_off`, and these; all of them are in [`reason::ALL`].
 //!
 //! | code | outcome | HTTP | meaning |
 //! |---|---|---|---|
 //! | `described_printer_off` | refused | 403 | the service's settings leave it only the printers they name (version 1): no request may describe one ([`About::described_printers`]) |
 //! | `connection_not_supported` | refused | 400 | the description is valid, but this service has no such connection (or does not allow it: `file`) |
+//! | `raw_disabled` | refused | 403 | the service's settings leave raw jobs out ("A raw job") |
+//! | `raw_needs_a_byte_connection` | refused | 400 | a raw job for a `windows_driver` connection |
 //! | `too_many_printers` | refused | 503 | the service keeps as many described printers as it may, and every one of them is busy; try again later |
 //! | `device_busy` | failed | 502 | another program holds the serial port, and did not give it back within the time a device has; nothing was sent |
 //!
@@ -373,6 +396,10 @@ pub mod reason {
     pub const TOO_MANY_PRINTERS: &str = "too_many_printers";
     /// The service's settings do not let a request describe a printer.
     pub const DESCRIBED_PRINTER_OFF: &str = "described_printer_off";
+    /// The service's settings do not allow raw jobs.
+    pub const RAW_DISABLED: &str = "raw_disabled";
+    /// A raw job for a printer that takes no bytes: its driver draws pages.
+    pub const RAW_NEEDS_A_BYTE_CONNECTION: &str = "raw_needs_a_byte_connection";
     /// Another program holds the serial port.
     pub const DEVICE_BUSY: &str = "device_busy";
 
@@ -383,6 +410,8 @@ pub mod reason {
         BAD_PRINTER,
         DESCRIBED_PRINTER_OFF,
         CONNECTION_NOT_SUPPORTED,
+        RAW_DISABLED,
+        RAW_NEEDS_A_BYTE_CONNECTION,
         TOO_MANY_PRINTERS,
         UNKNOWN_ITEM,
         BAD_ITEM,
@@ -417,6 +446,27 @@ pub struct PrintRequest {
     #[serde(default, skip_serializing_if = "crate::is_false")]
     pub beep: bool,
     pub items: Vec<Item>,
+}
+
+/// The most bytes of a raw job.
+pub const MAX_RAW_BYTES: usize = 1024 * 1024;
+
+/// `POST /v2/raw`: a job in the printer's own bytes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawRequest {
+    pub schema_version: u32,
+    /// As in a printer's description; any but `windows_driver`.
+    pub connection: Connection,
+    pub mode: Mode,
+    /// As [`PrintRequest::wait_ms`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+    /// As [`PrintRequest::job_id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    /// The bytes in base64 (the standard alphabet, with padding): 1 to [`MAX_RAW_BYTES`] of them.
+    pub data: String,
 }
 
 /// The item kinds of version 2 (the `kind` of an [`Item`]).
@@ -1340,6 +1390,8 @@ pub mod feature {
     pub const IMAGE: &str = "image";
     /// The `logo` item, the profile's `stored_logo`, and `logo_skipped` in the answers.
     pub const LOGO: &str = "logo";
+    /// `POST /v2/raw`. Not there when the service's settings leave raw jobs out.
+    pub const RAW: &str = "raw";
 }
 
 /// `GET /v2/about`: what this service is and what it can do.

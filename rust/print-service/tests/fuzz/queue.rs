@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Router;
+use base64::prelude::{Engine, BASE64_STANDARD};
 use print_contract::Cut;
 use print_service::printers::Registry;
 use print_service::render::esc;
@@ -113,6 +114,11 @@ impl Ask {
         let known = self.site == FRONT || SITES[self.site].inline.is_some();
         known && self.way.is_multiple_of(3) && matches!(self.what, What::Print { .. })
     }
+
+    /// A job in the printer's own bytes, which version 1 has not.
+    fn is_raw(&self) -> bool {
+        matches!(self.what, What::Print { raw: true, .. }) && !self.by_version_1()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +129,8 @@ enum What {
         id: Option<u8>,
         /// The body every request with this id has, or one of its own.
         same: bool,
+        /// See [`Ask::is_raw`].
+        raw: bool,
     },
     Look(u64),
     Sheet(u64),
@@ -135,9 +143,10 @@ fn wait() -> impl Strategy<Value = u64> {
 fn ask(sites: impl Strategy<Value = usize>) -> impl Strategy<Value = Ask> {
     // Few ids, so that one is given again on the same printer often enough.
     let id = prop_oneof![2 => Just(None), 5 => (0..2u8).prop_map(Some)];
+    let raw = proptest::bool::weighted(0.4);
     let what = prop_oneof![
-        6 => (proptest::option::of(wait()), id, any::<bool>())
-            .prop_map(|(wait, id, same)| What::Print { wait, id, same }),
+        6 => (proptest::option::of(wait()), id, any::<bool>(), raw)
+            .prop_map(|(wait, id, same, raw)| What::Print { wait, id, same, raw }),
         2 => wait().prop_map(What::Look),
         1 => wait().prop_map(What::Sheet),
     ];
@@ -239,13 +248,14 @@ impl Told {
     }
 
     fn mark(&self) -> Option<String> {
-        mark(self.n, &self.ask.what)
+        mark(self.n, &self.ask)
     }
 
     /// Whether its job ends in the cut of its own profile: the one thing of the profiles that is on
-    /// paper with a text this short.
+    /// paper with a text this short. (A raw job has no profile.)
     fn cut(&self) -> bool {
-        self.mark().is_some() && self.answer["schema_version"] == 2 && self.ask.way % 4 == CUTTING
+        let of_items = self.mark().is_some() && !self.ask.is_raw();
+        of_items && self.answer["schema_version"] == 2 && self.ask.way % 4 == CUTTING
     }
 
     /// Both ask for the same job: one id, one printer, the same on paper. A sheet's id is its own.
@@ -277,17 +287,26 @@ impl Told {
         // The test sheet begins with PRINT TEST.
         let text = self.mark().unwrap_or("PRINT".into());
         let cut = esc::cut(Cut::Partial).unwrap();
-        let framed = self.mark().is_none() || a.bytes.ends_with(&cut) == self.cut();
-        a.key == self.key() && a.job_id == self.job_id() && a.has(&text) && framed
+        let whole = if self.ask.is_raw() {
+            a.bytes == text.as_bytes()
+        } else {
+            a.has(&text) && (self.mark().is_none() || a.bytes.ends_with(&cut) == self.cut())
+        };
+        a.key == self.key() && a.job_id == self.job_id() && whole
     }
 }
 
 /// The profile (of [`send`]) with a cut after the job.
 const CUTTING: usize = 1;
 
-/// The text of a print job, whole on a line of any printer.
-fn mark(n: usize, what: &What) -> Option<String> {
-    match what {
+/// The text of a print job, whole on a line of any printer; of a raw one, all of it.
+fn mark(n: usize, ask: &Ask) -> Option<String> {
+    match &ask.what {
+        What::Print {
+            id: Some(id),
+            same: true,
+            ..
+        } if ask.is_raw() => Some(format!("@{id}raw;")),
         What::Print {
             id: Some(id),
             same: true,
@@ -326,16 +345,25 @@ async fn send(app: &Router, n: usize, ask: &Ask) -> (u16, Value) {
                 }
                 _ => None,
             };
-            let (path, schema, printer) = match name {
-                Some(name) => ("/v1/print", 1, name),
-                None => ("/v2/print", 2, described),
+            let text = mark(n, ask).unwrap();
+            let items = json!([{"kind": "text", "text": text}]);
+            let (path, mut body) = match name {
+                Some(name) => (
+                    "/v1/print",
+                    json!({"schema_version": 1, "printer": name, "items": items}),
+                ),
+                None if ask.is_raw() => {
+                    let data = BASE64_STANDARD.encode(text);
+                    let body =
+                        json!({"schema_version": 2, "connection": connection, "data": data});
+                    ("/v2/raw", body)
+                }
+                None => (
+                    "/v2/print",
+                    json!({"schema_version": 2, "printer": described, "items": items}),
+                ),
             };
-            let mut body = json!({
-                "schema_version": schema,
-                "printer": printer,
-                "mode": if wait.is_some() { "wait" } else { "queue" },
-                "items": [{"kind": "text", "text": mark(n, &ask.what)}],
-            });
+            body["mode"] = json!(if wait.is_some() { "wait" } else { "queue" });
             if let Some(ms) = wait {
                 body["wait_ms"] = json!(ms);
             }
@@ -617,8 +645,10 @@ impl Story {
         Ok(())
     }
 
-    /// Q2: a printer's jobs go in the order they were accepted in.
-    fn order(&self) -> Verdict {
+    /// Q2: a printer's jobs go in the order they were accepted in. How often a raw job was held
+    /// against one of items.
+    fn order(&self) -> Result<u32, String> {
+        let mut mixed = 0;
         for b in self.told.iter().filter(|t| t.accepted()) {
             let Some(Some(second)) = self.job_of(b) else {
                 continue;
@@ -630,9 +660,10 @@ impl Story {
                 ok(first.is_some_and(|a| a.begun.n < second.begun.n), || {
                     format!("{b:?} was printed before {a:?}")
                 })?;
+                mixed += u32::from(a.ask.is_raw() != b.ask.is_raw());
             }
         }
-        Ok(())
+        Ok(mixed)
     }
 
     /// Q6: nobody waits longer than they asked to, and no printer waits for another one.
@@ -774,6 +805,7 @@ fn every_accepted_job_is_printed_once_and_the_answers_are_true() {
     let reused = Tally::of("an id given to a second job");
     let repeated = Tally::of("a repeat");
     let by_id = Tally::of("another job called a repeat by version 1");
+    let mixed = Tally::of("a raw job and one of items in one queue");
     check(seeds!("queue"), case(), |case| {
         let (world, story) = virtually(run(case))?;
         for (count, word) in [(&reused, "job_id_reused"), (&repeated, "duplicate")] {
@@ -786,7 +818,7 @@ fn every_accepted_job_is_printed_once_and_the_answers_are_true() {
         ok(world.broken().is_empty(), || world.broken().join("; "))?;
         story.once(case.settled)?;
         story.truth()?;
-        story.order()?;
+        mixed.when(story.order()? > 0);
         story.in_time()?;
         story.refusals(case)?;
         story.looks(&world)?;
@@ -795,6 +827,7 @@ fn every_accepted_job_is_printed_once_and_the_answers_are_true() {
     reused.once_in(16);
     repeated.once_in(32);
     by_id.once_in(64);
+    mixed.once_in(16);
 }
 
 // ── the same on several threads ──────────────────────────────────────────────

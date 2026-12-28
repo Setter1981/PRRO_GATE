@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context};
 
-use crate::config::{self, Settings};
+use crate::config::{self, Flags, Settings};
 use crate::log::{self, LogFile};
 use crate::Program;
 
@@ -130,12 +130,12 @@ pub fn for_session(mut settings: Settings, session: u32, port: u16) -> Settings 
 /// Run in the Windows session `session` ([`id`]) until `stop`: log, start, serve. An error has
 /// been said in the log, too. `config` is an absolute path, or `None`: the defaults and no named
 /// printer, for a caller that describes the session's printer in the request (`@default`,
-/// usually). `origins`: those of `--allow-origin`. `own` is where the log goes when the settings do
+/// usually). `flags`: the command line's. `own` is where the log goes when the settings do
 /// not say ([`own_folder`]).
 pub fn run(
     config: Option<&Path>,
     base_port: u16,
-    origins: &[String],
+    flags: &Flags,
     session: Result<u32, String>,
     own: &Path,
     stop: impl Future<Output = ()> + Send + 'static,
@@ -159,7 +159,7 @@ pub fn run(
         .and_then(|session| {
             let port = port(base_port, session).map_err(|e| anyhow!(e))?;
             let settings = settings
-                .and_then(|s| s.with_origins(origins))
+                .and_then(|s| s.with_flags(flags))
                 .context("the settings are refused")?;
             Program::start(for_session(settings, session, port))
         });

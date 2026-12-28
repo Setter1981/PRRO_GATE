@@ -5,6 +5,7 @@
 use axum::body::Body;
 use axum::http::Request;
 use axum::Router;
+use base64::prelude::{Engine, BASE64_STANDARD};
 use print_contract::v2::{self, Connection, Flow, Hold, Parity, Printer, Serial, Tcp};
 use print_contract::{InlinePrinter, Method, Mode, PrintRequest, PrinterRef};
 use print_service::config::Platform;
@@ -63,13 +64,17 @@ fn address() -> impl Strategy<Value = String> {
     (host, 1..=65535u16).prop_map(|(host, port)| format!("{host}:{port}"))
 }
 
-/// A printer this service has a connection to.
-fn printer() -> impl Strategy<Value = Printer> {
-    let connection = prop_oneof![
+/// A connection this service has.
+fn reachable() -> impl Strategy<Value = Connection> {
+    prop_oneof![
         address().prop_map(|address| Connection::Tcp(Tcp { address })),
         serial().prop_map(Connection::Serial),
-    ];
-    (connection, profile_2()).prop_map(|(connection, profile)| Printer {
+    ]
+}
+
+/// A printer this service has a connection to.
+fn printer() -> impl Strategy<Value = Printer> {
+    (reachable(), profile_2()).prop_map(|(connection, profile)| Printer {
         connection,
         profile: v2::Profile {
             // Whatever the job, it can be printed.
@@ -156,7 +161,20 @@ fn asked() -> impl Strategy<Value = Asked> {
         };
         (path, serde_json::to_value(body).unwrap())
     });
-    prop_oneof![3 => first, 4 => second, 2 => look].prop_map(|(path, body)| Asked { path, body })
+    let data = proptest::collection::vec(any::<u8>(), 1..200);
+    let raw = (reachable(), head(), data).prop_map(|(connection, (mode, wait_ms, job_id), data)| {
+        let body = v2::RawRequest {
+            schema_version: 2,
+            connection,
+            mode,
+            wait_ms,
+            job_id,
+            data: BASE64_STANDARD.encode(data),
+        };
+        ("/v2/raw", serde_json::to_value(body).unwrap())
+    });
+    prop_oneof![3 => first, 4 => second, 2 => look, 2 => raw]
+        .prop_map(|(path, body)| Asked { path, body })
 }
 
 fn service() -> (std::sync::Arc<World>, Router) {
@@ -496,7 +514,7 @@ fn damaged(asked: &Asked, damage: &Damage) -> Damaged {
             sent.names = second.then_some(name);
         }
         Damage::Long(at) => {
-            if body["items"].is_array() {
+            if body["mode"].is_string() {
                 body["job_id"] = json!("order-1");
             }
             let held = ["job_id", "address", "port", "code_page", "mode", "kind"];
@@ -728,13 +746,21 @@ fn connection() -> impl Strategy<Value = Connection> {
 #[test]
 fn every_request_reads_back_as_it_was_written() {
     let printers = (connection(), profile_2(), printer_1());
-    let heads = (mode(), of(any::<u64>()), of(any::<String>()));
+    let heads = (mode(), of(any::<u64>()), of(any::<String>()), any::<String>());
     let jobs = (items(), items_2(), any::<bool>());
     let requests = (printers, heads, jobs);
     check(seeds!("types"), requests, |(printers, heads, jobs)| {
         let (connection, profile, named) = printers.clone();
-        let (mode, wait_ms, job_id) = heads.clone();
+        let (mode, wait_ms, job_id, data) = heads.clone();
         let (items, items_2, beep) = jobs.clone();
+        survives(&v2::RawRequest {
+            schema_version: 2,
+            connection: connection.clone(),
+            mode,
+            wait_ms,
+            job_id: job_id.clone(),
+            data,
+        })?;
         let printer = Printer {
             connection,
             profile,
@@ -794,7 +820,8 @@ pub fn settings() -> impl Strategy<Value = File> {
         of(10..=86_400i64),
         of(1..=1024i64),
     );
-    let flags = (of(any::<bool>()), of(any::<bool>()), of(any::<bool>()));
+    let flag = || of(any::<bool>());
+    let flags = (flag(), flag(), flag(), flag());
     let level = of(select(&["error", "warn", "info", "debug", "trace"][..]));
     let listen = of(select(&["127.0.0.1:9120", "0.0.0.0:0", "[::1]:80"][..]));
     let log_file = of("[a-z]{1,8}\\.log");
@@ -816,6 +843,7 @@ pub fn settings() -> impl Strategy<Value = File> {
             set("allow_inline_printer", flags.0.map(Into::into));
             set("allow_described_printer", flags.1.map(Into::into));
             set("allow_file_connection", flags.2.map(Into::into));
+            set("allow_raw", flags.3.map(Into::into));
             let origins = flags.2.map(|_| vec!["https://till.example"].into());
             set("allowed_origins", origins);
             set("log_level", level.map(Into::into));

@@ -10,7 +10,7 @@ use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 use print_contract::v2::{self, reason, Connection, Profile, Tcp, TEXT_SCALES};
-use print_contract::Method;
+use print_contract::{Base, Method};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
@@ -148,7 +148,37 @@ pub struct Host {
 /// Check a description on this `host`. Nothing is asked of the printer, and whether this service
 /// has such a connection is not looked at here ([`supported`]).
 pub fn describe(printer: &v2::Printer, host: Host) -> Result<Checked, Refusal> {
-    let on_connection = |e: String| bad(format!("printer.connection: {e}"));
+    check(printer, host, "printer.connection")
+}
+
+/// The printer of a raw job, by the `connection` of its request; it is checked as in a description.
+pub fn of_a_raw_job(connection: Option<&Value>, host: Host) -> Result<Checked, Refusal> {
+    let Some(connection @ Value::Object(_)) = connection else {
+        return Err(Refusal::new(
+            reason::BAD_REQUEST,
+            "connection must say how to reach the printer: {\"kind\": …}",
+        ));
+    };
+    let connection: Connection =
+        read_object(connection, "connection", Some("kind"), reason::BAD_PRINTER)?;
+    if matches!(connection, Connection::WindowsDriver(_)) {
+        return Err(Refusal::new(
+            reason::RAW_NEEDS_A_BYTE_CONNECTION,
+            "a raw job needs a connection that takes bytes: the driver of a windows_driver printer \
+             draws pages (windows_raw sends bytes to the same Windows printer)",
+        ));
+    }
+    let printer = v2::Printer {
+        connection,
+        // Nothing is laid out with it.
+        profile: Profile::of(Base::Mm80),
+    };
+    check(&printer, host, "connection")
+}
+
+/// [`describe`]; `at` is where in the request the connection is.
+fn check(printer: &v2::Printer, host: Host, at: &str) -> Result<Checked, Refusal> {
+    let on_connection = |e: String| bad(format!("{at}: {e}"));
     let place = connection(&printer.connection, host).map_err(on_connection)?;
     let on_profile = |e: String| bad(format!("printer.profile: {e}"));
     let drawn = matches!(printer.connection, Connection::WindowsDriver(_));

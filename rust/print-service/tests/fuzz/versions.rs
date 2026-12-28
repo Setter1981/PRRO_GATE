@@ -287,6 +287,7 @@ const ABILITIES: &[&str] = &[
     "windows_raw",
     "unencodable",
     "usb",
+    "raw",
     "later",
 ];
 
