@@ -36,16 +36,9 @@ use windows_sys::Win32::System::Registry::{
 };
 
 use crate::serial::{
-    dcb, queue_limit, wait_until_sent, windows_port, Fault, Lines, SerialError, SerialPort,
-    SerialSettings, SerialSystem, Step, LOOK_EVERY,
+    dcb, queue_limit, wait_until_sent, windows_port, write_pieces, Fault, Lines, SerialError,
+    SerialPort, SerialSettings, SerialSystem, Step, SystemClock,
 };
-
-/// The bytes given to Windows in one write.
-const PIECE: usize = 1024;
-
-/// A write that took nothing this long before its time was out did not wait for the printer: there
-/// is nothing behind the port any more. (Windows keeps the time to some 16 ms.)
-const EARLY: Duration = Duration::from_millis(100);
 
 const XON: i8 = 0x11;
 const XOFF: i8 = 0x13;
@@ -201,44 +194,23 @@ impl Port {
 impl SerialPort for Port {
     fn write(&mut self, bytes: &[u8], deadline: Instant) -> Result<(), SerialError> {
         self.unsent = true;
-        let mut taken = 0;
-        while taken < bytes.len() {
-            if Instant::now() >= deadline {
-                return Err(SerialError::timed_out(Step::Write).after(taken));
-            }
-            self.bound_writes(deadline)
-                .map_err(|e| failed(Step::Write, &e).after(taken))?;
-            // Of a write that failed Windows does not say how much of it went out. So the first one
-            // is a single byte: a link that is gone is found by it, with nothing of the job out —
-            // or, at worst, with one ESC, which the job sent again begins with too (what a printer
-            // makes of the two is in docs/operations/print-service.md, and on the list of what is
-            // to be seen on paper).
-            let most = if taken == 0 { 1 } else { PIECE };
-            let piece = &bytes[taken..bytes.len().min(taken + most)];
+        write_pieces(bytes, deadline, &SystemClock, |piece| {
             let mut written = 0u32;
-            // SAFETY: `piece` and `written` are valid during the call, which is synchronous (the
-            // port was opened without FILE_FLAG_OVERLAPPED, and no OVERLAPPED is given).
-            checked(unsafe {
-                WriteFile(
-                    self.raw(),
-                    piece.as_ptr(),
-                    piece.len() as u32,
-                    &mut written,
-                    ptr::null_mut(),
-                )
-            })
-            .map_err(|e| failed(Step::Write, &e).after(taken + written as usize))?;
-            if written == 0 {
-                if taken == 0 && Instant::now() + EARLY < deadline {
-                    let text = "the port takes nothing and does not say why";
-                    return Err(SerialError::new(Step::Write, Fault::Failed, text));
-                }
-                // The timeout ran out, or a driver that has no room yet.
-                std::thread::sleep(LOOK_EVERY);
-            }
-            taken += (written as usize).min(piece.len());
-        }
-        Ok(())
+            let done = self.bound_writes(deadline).and_then(|()| {
+                // SAFETY: `piece` and `written` are valid during the call, which is synchronous (the
+                // port was opened without FILE_FLAG_OVERLAPPED, and no OVERLAPPED is given).
+                checked(unsafe {
+                    WriteFile(
+                        self.raw(),
+                        piece.as_ptr(),
+                        piece.len() as u32,
+                        &mut written,
+                        ptr::null_mut(),
+                    )
+                })
+            });
+            (written as usize, done.map_err(|e| failed(Step::Write, &e)))
+        })
     }
 
     fn drain(&mut self, deadline: Instant) -> Result<(), SerialError> {

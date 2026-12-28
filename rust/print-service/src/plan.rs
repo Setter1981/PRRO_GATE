@@ -383,8 +383,7 @@ pub fn plan(layout: &Layout, page: &PageInfo, grid: &Grid) -> Result<Plan, PlanE
                 let y = |p: &mut Placer| p.place(ch).map_err(|t| page_error(*index, t));
                 for line in lines {
                     let y = y(&mut p)?;
-                    p.cmds
-                        .extend(text_at(&m, y, (cw, ch), *align, *bold, line));
+                    p.cmds.extend(text_at(&m, y, (cw, ch), *align, *bold, line));
                 }
             }
             Block::Barcode {

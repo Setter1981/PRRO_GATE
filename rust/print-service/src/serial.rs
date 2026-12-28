@@ -215,6 +215,69 @@ pub fn write_whole(
     Ok(())
 }
 
+/// The most bytes given to Windows in one write.
+pub const PIECE: usize = 1024;
+
+/// A write that took nothing this long before its time was out did not wait for the printer: there
+/// is nothing behind the port any more. (Windows keeps the time to some 16 ms.)
+pub const EARLY: Duration = Duration::from_millis(100);
+
+/// The time a loop goes by. The system's ([`SystemClock`]) but in tests.
+pub trait Clock {
+    fn now(&self) -> Instant;
+    fn sleep(&self, time: Duration);
+}
+
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn sleep(&self, time: Duration) {
+        std::thread::sleep(time);
+    }
+}
+
+/// Write all of `bytes` to a port whose write comes back when it took everything it was given or
+/// when its own time is out, and says how many bytes it took either way (Windows). `write` gives the
+/// port one piece, with what is left until the `deadline`. The failure says how many of the bytes
+/// the port had taken. Used by `winserial`; here, so that it is tested on every platform.
+pub fn write_pieces(
+    bytes: &[u8],
+    deadline: Instant,
+    clock: &impl Clock,
+    mut write: impl FnMut(&[u8]) -> (usize, Result<(), SerialError>),
+) -> Result<(), SerialError> {
+    let mut taken = 0;
+    while taken < bytes.len() {
+        if clock.now() >= deadline {
+            return Err(SerialError::timed_out(Step::Write).after(taken));
+        }
+        // Of a write that failed Windows does not say how much of it went out. So the first one is
+        // a single byte: a link that is gone is found by it, with nothing of the job out — or, at
+        // worst, with one ESC, which the job sent again begins with too (what a printer makes of
+        // the two is in docs/operations/print-service.md, and on the list of what is to be seen on
+        // paper).
+        let most = if taken == 0 { 1 } else { PIECE };
+        let piece = &bytes[taken..bytes.len().min(taken + most)];
+        let (written, done) = write(piece);
+        let written = written.min(piece.len());
+        done.map_err(|e| e.after(taken + written))?;
+        if written == 0 {
+            if taken == 0 && clock.now() + EARLY < deadline {
+                let text = "the port takes nothing and does not say why";
+                return Err(SerialError::new(Step::Write, Fault::Failed, text));
+            }
+            // The timeout ran out, or a driver that has no room yet.
+            clock.sleep(LOOK_EVERY);
+        }
+        taken += written;
+    }
+    Ok(())
+}
+
 /// How often the output queue and the printer's lines are looked at.
 pub(crate) const LOOK_EVERY: Duration = Duration::from_millis(5);
 

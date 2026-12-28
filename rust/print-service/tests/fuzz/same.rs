@@ -2,17 +2,21 @@
 //! name, then to the same printer described with the same profile.
 //!
 //! Only `substitute` differs by intention, and only for a character the code page lacks: such a job
-//! is sent with `refuse`, version 1's way.
+//! is sent with `refuse`, version 1's way. It is a rare one here: nearly every job is written in the
+//! letters of the profile's own code page, so that there are papers to compare, not two refusals.
+
+use std::cell::Cell;
 
 use print_contract::v2::{Profile, Unencodable};
 use print_contract::Item;
 use print_service::printers::Registry;
 use print_service::{api, Settings};
+use proptest::prelude::*;
 use serde_json::{json, Value};
 
-use crate::common::{check, ok, post_json, seeds, virtually, Verdict};
+use crate::common::{cases, check, ok, post_json, seeds, virtually};
 use crate::fake::World;
-use crate::jobs::{has, items, profile, Sheet};
+use crate::jobs::{good_items, has, items, profile, Sheet};
 
 /// The settings with the printer as `profile` has it, less what version 1 cannot say.
 fn settings(profile: &Profile) -> Settings {
@@ -39,7 +43,45 @@ fn holds(items: &[Item], sheet: &Sheet) -> bool {
     })
 }
 
-async fn both(items: &[Item], named: &Profile) -> Verdict {
+/// The job as this printer prints it: another letter of the page for each one it lacks, and no QR
+/// code if it has none.
+fn printable(items: Vec<Item>, sheet: &Sheet) -> Vec<Item> {
+    let mut own = sheet.page.high_half().to_vec();
+    own.retain(|c| has(sheet.page, *c));
+    let letters = |text: String| -> String {
+        let one = |c: char| match c {
+            '\n' => c,
+            c if has(sheet.page, c) => c,
+            c => own[c as usize % own.len()],
+        };
+        text.chars().map(one).collect()
+    };
+    let printable = |item: Item| match item {
+        Item::Text {
+            text,
+            align,
+            bold,
+            size,
+        } => Item::Text {
+            text: letters(text),
+            align,
+            bold,
+            size,
+        },
+        Item::Pair { left, right, bold } => Item::Pair {
+            left: letters(left),
+            right: letters(right),
+            bold,
+        },
+        Item::Rule { ch } => Item::Rule { ch: letters(ch) },
+        Item::Qr { .. } if !sheet.has_qr => Item::Cut {},
+        other => other,
+    };
+    items.into_iter().map(printable).collect()
+}
+
+/// Whether the job was printed, both times.
+async fn both(items: &[Item], named: &Profile) -> Result<bool, String> {
     let world = World::new();
     let app = api::router(Registry::start_on(&settings(named), world.systems()));
     let mut described = named.clone();
@@ -71,21 +113,36 @@ async fn both(items: &[Item], named: &Profile) -> Verdict {
             "two papers: {:02X?} and {:02X?}",
             jobs[0].bytes, jobs[1].bytes
         )
-    })
+    })?;
+    Ok(printed)
 }
 
 #[test]
 fn a_described_printer_prints_what_the_named_one_does() {
-    use proptest::prelude::Strategy;
-    let named = profile().prop_map(|p| Profile {
-        qr_size: None,
-        feed_before: None,
-        feed_after: None,
-        cut_after: None,
-        unencodable: None,
-        ..p
+    let named = || {
+        profile().prop_map(|p| Profile {
+            qr_size: None,
+            feed_before: None,
+            feed_after: None,
+            cut_after: None,
+            unencodable: None,
+            ..p
+        })
+    };
+    let jobs = prop_oneof![
+        60 => (good_items(), named()).prop_map(|(items, named)| {
+            (printable(items, &Sheet::from(&named)), named)
+        }),
+        1 => (items(), named()),
+    ];
+    let (all, compared) = (Cell::new(0), Cell::new(0));
+    check(seeds!("same"), jobs, |(items, named)| {
+        let printed = virtually(both(items, named))?;
+        all.set(all.get() + 1);
+        compared.set(compared.get() + u32::from(printed));
+        Ok(())
     });
-    check(seeds!("same"), (items(), named), |(items, named)| {
-        virtually(both(items, named))
-    });
+    let (all, compared) = (all.get(), compared.get());
+    println!("the papers of {compared} jobs of {all} were compared");
+    assert!(cases() < 64 || compared * 10 > all * 9, "too rare");
 }

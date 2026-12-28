@@ -9,8 +9,9 @@
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use print_contract::Cut;
@@ -105,6 +106,14 @@ struct Ask {
     /// By which version, name, spelling and profile.
     way: usize,
     what: What,
+}
+
+impl Ask {
+    /// A job in version 1's words, for a printer it has a name or an address for.
+    fn by_version_1(&self) -> bool {
+        let known = self.site == FRONT || SITES[self.site].inline.is_some();
+        known && self.way.is_multiple_of(3) && matches!(self.what, What::Print { .. })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -282,7 +291,9 @@ async fn send(app: &Router, n: usize, ask: &Ask) -> (u16, Value) {
     };
     let profile = match ask.way % 4 {
         0 => json!({"base": "58mm"}),
-        CUTTING => json!({"base": "80mm", "code_page": "cp1251", "feed_after": 2, "cut_after": true}),
+        CUTTING => {
+            json!({"base": "80mm", "code_page": "cp1251", "feed_after": 2, "cut_after": true})
+        }
         2 => json!({"base": "80mm", "chars_per_line": 40, "drawer": true}),
         _ => json!({"base": "58mm", "chars_per_line": 16, "qr": "none"}),
     };
@@ -333,6 +344,20 @@ async fn send(app: &Router, n: usize, ask: &Ask) -> (u16, Value) {
     }
 }
 
+/// Send it, and keep what was answered and when.
+async fn told(app: &Router, world: &World, n: usize, ask: Ask) -> Told {
+    let sent = world.tick();
+    let (code, answer) = send(app, n, &ask).await;
+    Told {
+        n,
+        ask,
+        sent,
+        answered: world.tick(),
+        code,
+        answer,
+    }
+}
+
 /// What came of a case.
 struct Story {
     told: Vec<Told>,
@@ -341,43 +366,45 @@ struct Story {
     stop: Moment,
 }
 
+/// The settings with their one printer.
+fn with_front() -> Settings {
+    let front = "[[printer]]\nname = \"front\"\nmethod = \"escpos_tcp\"\n\
+                 address = \"front.shop:9100\"\nbase = \"58mm\"";
+    Settings {
+        allow_inline_printer: true,
+        ..Settings::from_toml(front).unwrap()
+    }
+}
+
 async fn run(case: &Case) -> Result<(Arc<World>, Story), String> {
-    let mut settings = Settings::from_toml(
-        "[[printer]]\nname = \"front\"\nmethod = \"escpos_tcp\"\naddress = \"front.shop:9100\"\n\
-         base = \"58mm\"",
-    )
-    .unwrap();
+    let mut settings = with_front();
     settings.queue_len = QUEUE_LEN;
     settings.max_wait = Duration::from_millis(MAX_WAIT);
     settings.write_timeout = Duration::from_millis(WRITE_TIMEOUT);
     settings.stop_grace = Duration::from_millis(STOP_GRACE);
     settings.idle_printer = Duration::from_millis(case.idle_ms);
     settings.max_described_printers = case.max_described;
-    settings.allow_inline_printer = true;
 
     let world = World::new();
     let reg = Registry::start_on(&settings, world.systems());
     let app = api::router(reg.clone());
     let mut asks = 0;
     let mut waiting = Vec::new();
+    // Version 1 has described the kitchen's printer: it stays then, and takes no described one's
+    // place.
+    let of_version_1 = Arc::new(AtomicBool::new(false));
     let mut fire = |ask: &Ask| {
         let (n, ask) = (asks, ask.clone());
         asks += 1;
-        let (app, world) = (app.clone(), world.clone());
+        let (app, world, of_version_1) = (app.clone(), world.clone(), of_version_1.clone());
         waiting.push(tokio::spawn(async move {
             if ask.after > 0 {
                 tokio::time::sleep(Duration::from_millis(ask.after)).await;
             }
-            let sent = world.tick();
-            let (code, answer) = send(&app, n, &ask).await;
-            Told {
-                n,
-                ask,
-                sent,
-                answered: world.tick(),
-                code,
-                answer,
+            if ask.site == KITCHEN && ask.by_version_1() {
+                of_version_1.store(true, Ordering::SeqCst);
             }
+            told(&app, &world, n, ask).await
         }));
     };
     for step in &case.steps {
@@ -389,8 +416,10 @@ async fn run(case: &Case) -> Result<(Arc<World>, Story), String> {
         // The worker of a printer that gave its place ends at once, but it must get its turn.
         tokio::time::sleep(Duration::from_millis(1)).await;
         let live: BTreeSet<String> = world.live();
-        let stay = [SITES[FRONT].key, SITES[KITCHEN].key];
-        let described = |key: &&String| !stay.contains(&key.as_str());
+        let kitchen_stays = of_version_1.load(Ordering::SeqCst);
+        let described = |key: &&String| {
+            **key != SITES[FRONT].key && !(kitchen_stays && **key == SITES[KITCHEN].key)
+        };
         let kept = live.iter().filter(described).count();
         ok(kept <= case.max_described, || {
             format!("{kept} described printers are kept: {live:?}")
@@ -555,12 +584,10 @@ impl Story {
             ok(by_then.into_iter().any(true_words), || {
                 format!("the answer is not true: {t:?}; the job: {jobs:?}")
             })?;
-        }
-        for a in &self.attempts {
-            let whole = a.taken == a.bytes.len();
-            let printed = a.ended.is_some_and(|(_, r)| r.is_ok());
-            ok(printed == whole || a.ended.is_none(), || {
-                format!("printed in part: {a:?}")
+            // What the printer took in part is never called printed.
+            let whole = |a: &&Attempt| a.taken == a.bytes.len();
+            ok(t.outcome() != "printed" || jobs.iter().any(whole), || {
+                format!("printed in part: {t:?}; the job: {jobs:?}")
             })?;
         }
         Ok(())
@@ -743,4 +770,116 @@ fn every_accepted_job_is_printed_once_and_the_answers_are_true() {
         cases() < 64 || reused.min(repeated) * 8 >= cases(),
         "too rare"
     );
+}
+
+// ── the same on several threads ──────────────────────────────────────────────
+
+/// Clients that ask at once, each for one thing after another, in real time and on several threads:
+/// how it goes is another thing every time, and nothing is said here of how long it takes.
+#[derive(Debug, Clone)]
+struct Race {
+    max_described: usize,
+    idle_ms: u64,
+    faults: Vec<(usize, Fault)>,
+    clients: Vec<Vec<Ask>>,
+}
+
+fn race() -> impl Strategy<Value = Race> {
+    use proptest::collection::vec;
+    let fault = prop_oneof![
+        5 => (0..3u64).prop_map(Fault::Works),
+        1 => Just(Fault::Refuses),
+        1 => (0..1000usize).prop_map(Fault::Breaks),
+        1 => (0..1000usize).prop_map(Fault::Hangs),
+    ];
+    let at_once = |ask| Ask { after: 0, ..ask };
+    let ask = ask(prop_oneof![3 => 0..3usize, 2 => 3..6usize]).prop_map(at_once);
+    (
+        1..=3usize,
+        prop_oneof![3 => Just(0), 1 => 1..4u64],
+        vec((0..6usize, fault), 0..4),
+        vec(vec(ask, 2..10), 3..8),
+    )
+        .prop_map(|(max_described, idle_ms, faults, clients)| Race {
+            max_described,
+            idle_ms,
+            faults,
+            clients,
+        })
+}
+
+async fn run_race(case: &Race) -> Result<(Arc<World>, Story), String> {
+    let mut settings = with_front();
+    settings.queue_len = 2 * QUEUE_LEN;
+    settings.max_wait = Duration::from_millis(20);
+    settings.write_timeout = Duration::from_millis(5);
+    settings.idle_printer = Duration::from_millis(case.idle_ms);
+    settings.max_described_printers = case.max_described;
+
+    let world = World::new();
+    for (site, fault) in &case.faults {
+        world.set(SITES[*site].key, *fault);
+    }
+    let reg = Registry::start_on(&settings, world.systems());
+    let app = api::router(reg.clone());
+    let mut clients = Vec::new();
+    for (c, asks) in case.clients.iter().cloned().enumerate() {
+        let (app, world) = (app.clone(), world.clone());
+        clients.push(tokio::spawn(async move {
+            let mut answers = Vec::new();
+            for (i, ask) in asks.into_iter().enumerate() {
+                answers.push(told(&app, &world, 100 * c + i, ask).await);
+            }
+            answers
+        }));
+    }
+    let mut answers = Vec::new();
+    for c in clients {
+        let answered = c.await;
+        answers.extend(answered.map_err(|e| format!("a request was not answered: {e}"))?);
+    }
+    // Every job that was accepted is given all the time it may need.
+    let accepted = answers.iter().filter(|t| t.accepted()).count();
+    let over = || {
+        let jobs = world.attempts();
+        jobs.len() >= accepted && jobs.iter().all(|a| a.ended.is_some())
+    };
+    let late = Instant::now() + Duration::from_secs(20);
+    while !over() && Instant::now() < late {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let stop = world.tick();
+    reg.begin_stop();
+    reg.join_workers().await;
+    let attempts = world.attempts();
+    let story = Story {
+        told: answers,
+        attempts,
+        stop,
+    };
+    Ok((world, story))
+}
+
+#[test]
+fn requests_that_race_are_printed_once_and_in_order() {
+    // Cases with a printer that gave its place and was made again.
+    let remade = Cell::new(0);
+    check(seeds!("race"), race(), |case| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_time()
+            .build()
+            .unwrap();
+        let (world, story) = runtime.block_on(run_race(case))?;
+        let made = world.made();
+        let keys: BTreeSet<&str> = made.iter().map(|m| m.key.as_str()).collect();
+        remade.set(remade.get() + u32::from(keys.len() < made.len()));
+        ok(world.broken().is_empty(), || world.broken().join("; "))?;
+        story.once(true)?;
+        story.order()?;
+        story.made_once(&world)
+    });
+    let remade = remade.get();
+    println!("a printer made again in {remade} cases");
+    assert!(cases() < 64 || remade * 4 >= cases(), "too rare");
 }

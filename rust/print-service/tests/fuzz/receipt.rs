@@ -5,20 +5,20 @@
 //! What cannot be checked here: what GDI makes of the plan (the glyphs it draws, a font it puts in
 //! another's place), and what a printer makes of the commands.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 
-use print_contract::v2::{JobAnswer, Outcome, Profile};
-use print_contract::{reason, Align, Cut, Item, Size};
-use print_service::api;
+use print_contract::v2::{JobAnswer, Outcome, Profile, Unencodable};
+use print_contract::{reason, Align, Base, Cut, Item, Size};
 use print_service::caps::Capabilities;
 use print_service::plan::{mm10_to_px, plan, Cmd, Grid, PageInfo, Plan, PlanError, MIN_CELL};
 use print_service::printers::Registry;
 use print_service::render::{drawing_layout_framed, Block, Frame, Layout};
-use print_service::Settings;
+use print_service::{api, fit, Settings};
 use proptest::prelude::*;
 use serde_json::json;
 
-use crate::common::{check, ok, post_json, seeds, virtually, Verdict};
+use crate::common::{cases, check, ok, post_json, seeds, virtually, Verdict};
 use crate::fake::World;
 use crate::jobs::{has, items, of_version_2, profile, stand_in, Sheet};
 use crate::paper::{read, Token};
@@ -102,6 +102,24 @@ impl Replaced {
             out.push_str(stand_in(c, prints));
         }
         out
+    }
+
+    /// The same for all the texts of a job.
+    fn items(&mut self, items: &[Item], prints: &dyn Fn(char) -> bool) -> Vec<Item> {
+        let mut done = items.to_vec();
+        for item in &mut done {
+            match item {
+                Item::Text { text, .. } | Item::Rule { ch: text } => {
+                    *text = self.text(text, prints);
+                }
+                Item::Pair { left, right, .. } => {
+                    *left = self.text(left, prints);
+                    *right = self.text(right, prints);
+                }
+                _ => {}
+            }
+        }
+        done
     }
 }
 
@@ -378,6 +396,93 @@ fn the_paper_holds_the_job_and_nothing_else() {
     });
 }
 
+/// Letters and the bytes they are on a page, the first one's; the next ones follow it. Written down
+/// from the pages' own tables (IBM 866, RST 2018-91, Windows-1251), not taken from the service.
+type Row = (&'static str, u8);
+
+const ASCII: &[Row] = &[
+    ("0123456789", 0x30),
+    ("ABCDEFGHIJKLMNOPQRSTUVWXYZ", 0x41),
+    ("abcdefghijklmnopqrstuvwxyz", 0x61),
+    (" !\"#$%&'()*+,-./", 0x20),
+];
+
+/// The two DOS pages have these at the same places.
+const DOS: &[Row] = &[
+    ("АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ", 0x80),
+    ("абвгдежзийклмноп", 0xA0),
+    ("рстуфхцчшщъыьэюя", 0xE0),
+    ("Ёё", 0xF0),
+    ("№¤", 0xFC),
+    ("\u{A0}", 0xFF),
+];
+
+const CP866: &[Row] = &[("ЄєЇї", 0xF2), ("°", 0xF8)];
+
+const CP1125: &[Row] = &[("ҐґЄєІіЇї", 0xF2)];
+
+const CP1251: &[Row] = &[
+    ("АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ", 0xC0),
+    ("абвгдежзийклмнопрстуфхцчшщъыьэюя", 0xE0),
+    ("Ё", 0xA8),
+    ("ё", 0xB8),
+    ("Є", 0xAA),
+    ("є", 0xBA),
+    ("Ї", 0xAF),
+    ("ї", 0xBF),
+    ("Іі", 0xB2),
+    ("Ґ", 0xA5),
+    ("ґ", 0xB4),
+    ("€", 0x88),
+    ("¤", 0xA4),
+    ("№", 0xB9),
+    ("«", 0xAB),
+    ("»", 0xBB),
+    ("„…", 0x84),
+    ("‘’“”", 0x91),
+    ("–—", 0x96),
+    ("\u{A0}", 0xA0),
+    ("°", 0xB0),
+];
+
+/// Every one of them is sent as its byte, and one the page lacks is refused.
+#[test]
+fn the_letters_of_a_receipt_have_the_bytes_of_the_page() {
+    let pages: [(&str, &[&[Row]], &str); 3] = [
+        ("cp866", &[ASCII, DOS, CP866], "ІіҐґ«»„“”‘’–—…€₴"),
+        ("cp1125", &[ASCII, DOS, CP1125], "«»„“”‘’–—…€₴°"),
+        ("cp1251", &[ASCII, CP1251], "₴"),
+    ];
+    let text = |text: &str| Item::Text {
+        text: text.into(),
+        align: Align::Left,
+        bold: false,
+        size: Size::Normal,
+    };
+    for (page, rows, lacking) in pages {
+        let profile = Profile {
+            code_page: Some(page.into()),
+            unencodable: Some(Unencodable::Refuse),
+            ..Profile::of(Base::Mm80)
+        };
+        for (letters, first) in rows.iter().copied().flatten() {
+            let (code, answer, bytes) = virtually(print(&[text(letters)], &profile)).remove(0);
+            assert_eq!(code, 200, "{page} {letters}: {answer:?}");
+            let mut want: Vec<u8> = (*first..=0xFF).take(len(letters)).collect();
+            want.push(0x0A);
+            let bytes = bytes.unwrap();
+            let there = bytes.windows(want.len()).any(|w| w == want);
+            assert!(there, "{page} {letters}: {bytes:02X?}");
+        }
+        for c in lacking.chars() {
+            let (code, answer, _) =
+                virtually(print(&[text(&c.to_string())], &profile)).remove(0);
+            assert_eq!(code, 400, "{page} {c}: {answer:?}");
+            assert_eq!(answer.character, Some(c.to_string()), "{page}");
+        }
+    }
+}
+
 /// Every one of them in every job, whatever the profile: one that got through would be a command.
 #[test]
 fn no_control_character_reaches_a_printer() {
@@ -552,8 +657,9 @@ fn planned(items: &[Item], layout: &Layout, page: &PageInfo, grid: &Grid) -> Ver
 #[test]
 fn the_drivers_page_holds_every_line_of_the_job() {
     let margin = || prop_oneof![2 => Just(0u16), 1 => 0..=100u16];
-    let cases = (items(), profile(), page(), margin(), margin());
-    check(seeds!("drawing"), cases, |case| {
+    let jobs = (items(), profile(), page(), margin(), margin());
+    let with_replaced = Cell::new(0);
+    check(seeds!("drawing"), jobs, |case| {
         let (items, profile, page, left, right) = case;
         let sheet = Sheet::from(profile);
         let caps = Capabilities::for_driver(profile.base, profile.chars_per_line)?;
@@ -563,11 +669,22 @@ fn the_drivers_page_holds_every_line_of_the_job() {
             cut_after: false,
             beep: false,
         };
-        let prints = |c: char| !c.is_control() && u32::from(c) <= 0xFFFF;
+        // A driver draws the letters of any code page, but no character beyond U+FFFF.
+        let drawn = |c: char| !c.is_control() && u32::from(c) <= 0xFFFF;
+        let prints = |c: char| drawn(c) || (sheet.substitutes && !c.is_control());
         let want = refusal(items, true, prints);
-        let laid_out = drawing_layout_framed(&of_version_2(items), &caps, &frame);
+        let unencodable = profile.unencodable.unwrap_or_default();
+        let laid_out = fit::ready(&of_version_2(items), &caps, &frame, unencodable, true);
         match (laid_out, want) {
-            (Ok(layout), None) => {
+            (Ok(ready), None) => {
+                let layout = ready.layout;
+                let mut replaced = Replaced::default();
+                let items = &replaced.items(items, &drawn);
+                let told = ready.notes.substituted;
+                ok(told.count == replaced.count, || {
+                    format!("{} replaced, told {told:?}", replaced.count)
+                })?;
+                with_replaced.set(with_replaced.get() + u32::from(replaced.count > 0));
                 let grid = Grid {
                     chars_per_line: caps.chars_per_line,
                     margin_left: *left,
@@ -587,4 +704,7 @@ fn the_drivers_page_holds_every_line_of_the_job() {
             (got, want) => Err(format!("{got:?} instead of {want:?}")),
         }
     });
+    let with_replaced = with_replaced.get();
+    println!("a character was replaced in {with_replaced} drawn jobs");
+    assert!(cases() < 64 || with_replaced * 32 >= cases(), "too rare");
 }

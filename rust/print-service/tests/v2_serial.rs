@@ -422,7 +422,13 @@ fn the_wait_for_the_last_byte_ends_with_the_queue_or_at_the_deadline() {
     const LITTLE: Duration = Duration::from_millis(60);
     let never = Duration::from_secs(3600);
     let queue_of = |mut left: Vec<Option<u32>>| {
-        move || Ok::<_, SerialError>(if left.len() > 1 { left.remove(0) } else { left[0] })
+        move || {
+            let now = left[0];
+            if left.len() > 1 {
+                left.remove(0);
+            }
+            Ok::<_, SerialError>(now)
+        }
     };
     // Empty at last, and then the chip's own time.
     let t = Instant::now();

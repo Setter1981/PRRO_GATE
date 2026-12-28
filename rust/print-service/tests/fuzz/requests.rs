@@ -2,6 +2,8 @@
 //! is a name for is refused, by a reason of the contract and with the place in words, and no printer
 //! hears of it. The same for the settings file: accepted, or refused with the key named.
 
+use std::cell::Cell;
+
 use axum::body::Body;
 use axum::http::Request;
 use axum::Router;
@@ -17,7 +19,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::common::{ask, ask_whole, check, get, ok, post, seeds, virtually, word, Verdict};
+use crate::common::{ask, ask_whole, cases, check, get, ok, post, seeds, virtually, word, Verdict};
 use crate::fake::World;
 use crate::jobs::{good_items, items, of_version_2, profile};
 
@@ -231,31 +233,68 @@ fn is_one(a: &Origin, b: &Origin) -> bool {
     (a.0, a.1, port(a)) == (b.0, b.1, port(b))
 }
 
+/// How a header `Origin` is written. No browser writes any but the first and `null` (a page out of a
+/// file).
+fn spelling() -> impl Strategy<Value = &'static str> {
+    prop_oneof![
+        3 => Just("as it is"),
+        1 => Just("in upper case"),
+        6 => select(&[
+            "null", "", "with a path", "with a slash", "with a user", "with a dot", "twice",
+        ][..]),
+    ]
+}
+
+/// The values of the header, and whether they may be an origin at all.
+fn spelled(origin: &Origin, how: &str) -> (Vec<String>, bool) {
+    let plain = written(origin);
+    let (one, right) = match how {
+        "as it is" => (plain, true),
+        "in upper case" => (plain.to_uppercase(), true),
+        "with a path" => (plain + "/till", false),
+        "with a slash" => (plain + "/", false),
+        "with a user" => (plain.replace("://", "://user@"), false),
+        // Another name, to a browser too.
+        "with a dot" => (plain.replacen(origin.1, &format!("{}.", origin.1), 1), false),
+        "twice" => (plain, false),
+        value => (value.to_string(), false),
+    };
+    (vec![one; if how == "twice" { 2 } else { 1 }], right)
+}
+
 #[test]
 fn a_page_is_served_when_its_origin_is_listed_and_only_then() {
     // The page's own origin is often one of those listed.
     let listed = proptest::collection::vec(origin(), 0..5);
-    let cases = (asked(), listed, origin(), any::<Option<Index>>(), 0..8u8);
-    check(seeds!("pages"), cases, |case| {
-        let (asked, listed, other, own, any) = case;
+    let own = (origin(), any::<Option<Index>>(), spelling());
+    // Listed ones, spelled as they must not be.
+    let misspelled = Cell::new(0);
+    let requests = (asked(), listed, own, 0..8u8);
+    check(seeds!("pages"), requests, |case| {
+        let (asked, listed, (other, own, how), any) = case;
         let page = match own {
             Some(at) if !listed.is_empty() => at.get(listed),
             _ => other,
         };
+        let (pages, right) = spelled(page, how);
         let (allowed, entries) = if *any == 0 {
-            (true, vec!["*".to_string()])
+            // Any page, whatever it is called; but it has one origin.
+            (pages.len() == 1, vec!["*".to_string()])
         } else {
             let entries = listed.iter().map(|o| written(o).to_uppercase()).collect();
-            (listed.iter().any(|o| is_one(o, page)), entries)
+            let known = listed.iter().any(|o| is_one(o, page));
+            misspelled.set(misspelled.get() + u32::from(known && !right));
+            (known && right, entries)
         };
-        let page = written(page);
+        let page = &pages[0];
         virtually(async {
             let (world, app) = service_for(&entries);
-            let request = |method: &str| {
-                let r = Request::builder().method(method).uri(asked.path);
+            let request_to = |method: &str, path: &str| {
+                let r = Request::builder().method(method).uri(path);
                 let r = r.header("content-type", "application/json");
-                r.header("origin", &page)
+                pages.iter().fold(r, |r, page| r.header("origin", page))
             };
+            let request = |method: &str| request_to(method, asked.path);
             let before = request("OPTIONS").body(Body::empty()).unwrap();
             let (code, headers, answer) = ask_whole(&app, before).await;
             let shown = |headers: &axum::http::HeaderMap| {
@@ -269,6 +308,19 @@ fn a_page_is_served_when_its_origin_is_listed_and_only_then() {
             let want = if allowed { 204 } else { 403 };
             ok(code == want, || format!("{code}: {answer}"))?;
 
+            for path in ["/v1/printers", "/v2/about"] {
+                let read = request_to("GET", path).body(Body::empty()).unwrap();
+                let (code, headers, answer) = ask_whole(&app, read).await;
+                let want = if allowed { 200 } else { 403 };
+                let told = word(&answer, "reason_code") == "browser_request";
+                ok(code == want && told != allowed, || {
+                    format!("GET {path}: {code}: {answer}")
+                })?;
+                ok(shown(&headers) == own, || {
+                    format!("GET {path}: allowed: {allowed}; {headers:?}")
+                })?;
+            }
+
             let body = Body::from(asked.body.to_string());
             let sent = request("POST").body(body).unwrap();
             let (code, headers, answer) = ask_whole(&app, sent).await;
@@ -279,12 +331,15 @@ fn a_page_is_served_when_its_origin_is_listed_and_only_then() {
                 accepted(asked, code, &answer)
             } else {
                 refused(asked, code, &answer, &world)?;
-                ok(word(&answer, "reason_text").contains(&page), || {
+                ok(word(&answer, "reason_text").contains(page.as_str()), || {
                     format!("{page} is not named: {answer}")
                 })
             }
         })
     });
+    let misspelled = misspelled.get();
+    println!("a listed origin was misspelled in {misspelled} cases");
+    assert!(cases() < 64 || misspelled * 32 >= cases(), "too rare");
 }
 
 // ── damage ───────────────────────────────────────────────────────────────────

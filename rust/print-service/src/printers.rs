@@ -25,8 +25,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use print_contract::v2::{Item, Unencodable};
 use print_contract::{
-    reason, v2, DriverPage, InlinePrinter, Method, Outcome, PrinterStatus, SkippedItem,
-    State, SystemPrinter, SCHEMA_VERSION,
+    reason, v2, DriverPage, InlinePrinter, Method, Outcome, PrinterStatus, SkippedItem, State,
+    SystemPrinter, SCHEMA_VERSION,
 };
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
@@ -1219,14 +1219,9 @@ mod tests {
         let (one, two) = (tcp("192.0.2.10:9101"), tcp("192.0.2.10:9102"));
         let repeated = |d: &Described, id: &str, given: bool| {
             let p = reg.described(d).unwrap();
-            p.submit(
-                id,
-                given,
-                Payload::Bytes(Vec::new()),
-                Notes::default(),
-            )
-            .unwrap()
-            .duplicate
+            p.submit(id, given, Payload::Bytes(Vec::new()), Notes::default())
+                .unwrap()
+                .duplicate
         };
         assert!(!repeated(&one, "first", true));
         assert!(!repeated(&one, "second", true));
