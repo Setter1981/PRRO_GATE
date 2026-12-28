@@ -322,7 +322,9 @@ const BEFORE_THE_NODE: &[Told] = &[
         code: "SHIFT_RELEASE_NODE_MODE",
         commands: &["Z_REPORT"],
         holds: |s| {
-            s.in_manual_reconciliation && s.senior && !["ONLINE", "GOING_ONLINE"].contains(&&*s.mode)
+            s.in_manual_reconciliation
+                && s.senior
+                && !["ONLINE", "GOING_ONLINE"].contains(&&*s.mode)
         },
         over_the_verdict: false,
         counter: "registration: KNOWN LIMIT 7yp9, a senior cashier's Z refused 422 for the mode",
