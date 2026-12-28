@@ -2,7 +2,7 @@
 //! and version as the gateway's own service.
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 
 use super::{launch_arguments, Installation};
+use crate::cli::Launch;
 
 // Windows error codes the person can do something about.
 const ERROR_ACCESS_DENIED: i32 = 5;
@@ -42,7 +43,7 @@ fn translate(name: &str, error: windows_service::Error) -> anyhow::Error {
         Some(ERROR_SERVICE_EXISTS) => anyhow!("service {name:?} is already installed"),
         Some(ERROR_FAILED_SERVICE_CONTROLLER_CONNECT) => anyhow!(
             "`service run` is started by the Windows service manager, not by hand - use \
-             `print-service --config` in a console, or `service install` and start the service"
+             `print-service serve` in a console, or `service install` and start the service"
         ),
         _ => anyhow!("Windows service manager: {io}"),
     }
@@ -70,7 +71,7 @@ pub fn install(name: &str, exe: &Path, installation: &Installation) -> anyhow::R
         start_type: ServiceStartType::AutoStart,
         error_control: ServiceErrorControl::Normal,
         executable_path: exe.to_path_buf(),
-        launch_arguments: launch_arguments(&installation.config, name),
+        launch_arguments: launch_arguments(&installation.launch, name),
         dependencies: vec![],
         account_name: None,
         account_password: None,
@@ -81,9 +82,9 @@ pub fn install(name: &str, exe: &Path, installation: &Installation) -> anyhow::R
         .map_err(|e| translate(name, e))?;
     service
         .set_description(format!(
-            "Prints what this computer's programs send it, on the printers of its settings. \
-             Settings: {}. Log: {}",
-            installation.config.display(),
+            "Prints what programs send it over HTTP, on the printers they describe or its settings \
+             name. Settings: {}. Log: {}",
+            installation.config(),
             installation.log.display()
         ))
         .map_err(|e| translate(name, e))?;
@@ -136,16 +137,16 @@ pub fn uninstall(name: &str, wait: Duration) -> anyhow::Result<()> {
     service.delete().map_err(|e| translate(name, e))
 }
 
-/// The service's name and settings file, for [`service_main`]: the service manager calls it with
-/// neither.
-static PENDING: Mutex<Option<(String, PathBuf)>> = Mutex::new(None);
+/// The service's name and what it runs with, for [`service_main`]: the service manager calls it
+/// with neither.
+static PENDING: Mutex<Option<(String, Launch)>> = Mutex::new(None);
 
 define_windows_service!(ffi_service_main, service_main);
 
 /// Hand this process to the service manager and run as the service `name`. Returns when the
 /// service has stopped. From a console it fails at once: no service manager is waiting.
-pub fn run(name: String, config: PathBuf) -> anyhow::Result<()> {
-    *PENDING.lock().unwrap_or_else(|p| p.into_inner()) = Some((name.clone(), config));
+pub fn run(name: String, launch: Launch) -> anyhow::Result<()> {
+    *PENDING.lock().unwrap_or_else(|p| p.into_inner()) = Some((name.clone(), launch));
     service_dispatcher::start(&name, ffi_service_main).map_err(|e| translate(&name, e))
 }
 
@@ -172,7 +173,7 @@ fn status(state: ServiceState, exit_code: u32, wait_hint: Duration) -> ServiceSt
 }
 
 fn service_main(_arguments: Vec<OsString>) {
-    let Some((name, config)) = PENDING.lock().unwrap_or_else(|p| p.into_inner()).take() else {
+    let Some((name, launch)) = PENDING.lock().unwrap_or_else(|p| p.into_inner()).take() else {
         return;
     };
     // A panic's message goes to the console; a service has none.
@@ -206,12 +207,10 @@ fn service_main(_arguments: Vec<OsString>) {
     // The settings' relative paths start from the settings' folder (the service manager starts
     // the program in the system folder). A folder that cannot be entered: the settings in it
     // cannot be read either, and that is reported below.
-    if let Some(home) = config.parent() {
-        let _ = std::env::set_current_dir(home);
-    }
+    let _ = std::env::set_current_dir(super::home(&launch));
     let exit_code = super::serve(
         &name,
-        &config,
+        &launch,
         |stop_wait| {
             let _ = running.set((handle, stop_wait));
             let _ = handle.set_service_status(status(ServiceState::Running, 0, Duration::ZERO));

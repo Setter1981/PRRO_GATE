@@ -2,7 +2,8 @@
 //! short commit of the checkout the crate is built from, `.dirty` when a tracked file differs from
 //! that commit, `+unknown` when git or a checkout is not there. The text is put together by the
 //! gateway's own file (`prro/src/telemetry/build_id.rs`, std only); asking git is a copy of what
-//! `prro/build.rs` does. Nothing here can fail the build.
+//! `prro/build.rs` does. `PRINT_SERVICE_BUILD_TARGET` — the platform it is built for, as Rust names
+//! it. Nothing here can fail the build.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -39,6 +40,10 @@ fn main() {
     println!(
         "cargo:rustc-env=PRINT_SERVICE_BUILD_ID={}",
         build_id::identity(&version, commit.as_deref(), dirty)
+    );
+    println!(
+        "cargo:rustc-env=PRINT_SERVICE_BUILD_TARGET={}",
+        std::env::var("TARGET").unwrap_or_default()
     );
 }
 

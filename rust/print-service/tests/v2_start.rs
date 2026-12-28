@@ -299,6 +299,19 @@ fn without_a_settings_file_the_program_serves_and_says_what_it_is() {
     let commit = commit.strip_suffix(".dirty").unwrap_or(commit);
     let hash = commit.len() == 8 && commit.bytes().all(|b| b.is_ascii_hexdigit());
     assert!(hash || commit == "unknown", "{build}");
+    let target = a.target.unwrap();
+    assert!(target.contains(std::env::consts::OS), "{target}");
+    assert!(target.contains('-'), "{target}");
+    // `--version` says the same, the gateway's way: name, build, platform.
+    let said = Command::new(env!("CARGO_BIN_EXE_print-service"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(said.status.success());
+    assert_eq!(
+        String::from_utf8(said.stdout).unwrap().trim_end(),
+        format!("print-service {build} ({target})")
+    );
     assert_eq!((a.session, a.listen), (None, format!("127.0.0.1:{port}")));
 
     // One line, for a person who forgot to fill in a settings file; no warning on loopback.

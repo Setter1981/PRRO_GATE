@@ -1524,6 +1524,10 @@ pub struct About {
     /// not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
+    /// The platform it is built for, as Rust names it: `x86_64-pc-windows-msvc`. `None`: an older
+    /// service, which does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     /// `windows`, `linux`, or another system's name.
     pub platform: String,
     /// The contract versions it speaks.

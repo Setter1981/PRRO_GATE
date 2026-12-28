@@ -530,6 +530,7 @@ async fn about(State(reg): State<Arc<Registry>>) -> Json<v2::About> {
         schema_version: SCHEMA_VERSION,
         service_version: env!("CARGO_PKG_VERSION").to_string(),
         build: Some(crate::BUILD.to_string()),
+        target: Some(crate::TARGET.to_string()),
         platform: std::env::consts::OS.to_string(),
         schemas: vec![print_contract::SCHEMA_VERSION, SCHEMA_VERSION],
         described_printers: reg.limits.allow_described_printer,

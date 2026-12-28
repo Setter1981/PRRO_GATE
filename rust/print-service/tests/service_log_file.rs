@@ -2,6 +2,7 @@
 //!
 //! One test only: a process has one log, and the first start opens it.
 
+use print_service::cli::Launch;
 use print_service::service::{self, EXIT_FAILED};
 
 #[test]
@@ -10,10 +11,14 @@ fn a_refused_start_is_said_in_the_log_file_the_settings_name() {
     let config = dir.path().join("settings.toml");
     let named = dir.path().join("mine").join("print.log");
     let usual = dir.path().join("logs").join("print-service.log");
+    let launch = Launch {
+        config: Some(config.clone()),
+        ..Launch::default()
+    };
     let start = || {
         service::serve(
             "PrintTest",
-            &config,
+            &launch,
             |_| panic!("a failed start was reported as running"),
             std::future::pending(),
         )

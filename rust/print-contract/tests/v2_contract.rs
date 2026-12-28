@@ -213,6 +213,7 @@ fn answers_are_open_to_what_a_newer_service_adds() {
     assert_eq!((about.schemas.len(), about.session), (3, None));
     // The other way round: a service from before these fields.
     assert_eq!((about.build, about.ignored_settings.len()), (None, 0));
+    assert_eq!(about.target, None);
     assert_eq!(about.browser_origins, 0);
 
     let list: SystemPrinterList = serde_json::from_value(json!({

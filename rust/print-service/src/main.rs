@@ -94,15 +94,21 @@ fn console(config: Option<&Path>, listen: Option<SocketAddr>, flags: &Flags) -> 
 fn service(command: ServiceCommand) -> anyhow::Result<()> {
     use print_service::service::{installation, windows};
     match command {
-        ServiceCommand::Install { config, name } => {
-            let installation = installation(&config)?;
+        ServiceCommand::Install { launch, name } => {
+            let installation = installation(&launch)?;
             windows::install(&name, &std::env::current_exe()?, &installation)?;
             println!(
-                "SERVICE_INSTALLED OK name={name} config={} log={}\n\
+                "SERVICE_INSTALLED OK name={name} config={} listen={} log={}\n\
                  It starts with Windows. Start it now: sc start {name}",
-                installation.config.display(),
+                installation.config(),
+                installation.listen,
                 installation.log.display()
             );
+            if let Some(line) = print_service::config::open_to_others(installation.listen) {
+                println!(
+                    "WARNING: {line}. Windows Firewall lets other computers in only by a rule."
+                );
+            }
             Ok(())
         }
         ServiceCommand::Uninstall { name, wait_seconds } => {
@@ -112,13 +118,13 @@ fn service(command: ServiceCommand) -> anyhow::Result<()> {
             );
             Ok(())
         }
-        ServiceCommand::Run { config, name } => windows::run(name, config),
+        ServiceCommand::Run { launch, name } => windows::run(name, launch),
     }
 }
 
 #[cfg(not(windows))]
 fn service(_command: ServiceCommand) -> anyhow::Result<()> {
-    anyhow::bail!("Windows services exist only on Windows; use `print-service --config` here")
+    anyhow::bail!("Windows services exist only on Windows; use `print-service serve` here")
 }
 
 fn main() -> anyhow::Result<()> {

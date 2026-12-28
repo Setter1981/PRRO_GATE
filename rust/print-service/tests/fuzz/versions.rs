@@ -333,7 +333,7 @@ const ABILITIES: &[&str] = &[
 fn about() -> impl Strategy<Value = About> {
     let abilities = || vec(select(ABILITIES).prop_map(String::from), 0..4);
     (
-        (words(), of(words()), words(), words()),
+        (words(), of(words()), words(), words(), of(words())),
         (vec(0..5u32, 0..3), any::<bool>(), abilities(), abilities()),
         (vec(words(), 0..3), of(any::<u32>()), 0..9usize),
     )
@@ -341,6 +341,7 @@ fn about() -> impl Strategy<Value = About> {
             schema_version: 2,
             service_version: said.0,
             build: said.1,
+            target: said.4,
             platform: said.2,
             schemas: can.0,
             described_printers: can.1,
@@ -412,7 +413,7 @@ fn a_service_can_do_only_what_it_says() {
     #[rustfmt::skip]
     let fields = [
         "schemas", "described_printers", "connections", "features", "build", "session",
-        "ignored_settings", "browser_origins", "listen",
+        "ignored_settings", "browser_origins", "listen", "target",
     ];
     #[rustfmt::skip]
     let must = ["schemas", "described_printers", "connections", "features", "listen"];
