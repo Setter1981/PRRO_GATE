@@ -293,18 +293,17 @@ async fn an_id_of_the_other_version_is_judged_by_the_rule_of_this_one() {
     let settings = "allow_inline_printer = true\n".to_string();
     let svc = Service::start(&(settings + &tcp("front", &named.address(), ""))).await;
     // A printer of the settings, and one that both versions describe.
-    let inline =
-        json!({"method": "escpos_tcp", "address": described.address(), "base": "80mm"});
+    let inline = json!({"method": "escpos_tcp", "address": described.address(), "base": "80mm"});
     for (stub, name) in [(&named, json!("front")), (&described, inline)] {
         let sent = async |v: u32, id: &str, t: &str| {
             let mut body = if v == 1 {
-                job("front", "wait", text(t))
-            } else {
-                print(at(&stub.address()), json!({"base": "80mm"}), "wait", text(t))
-            };
-            if v == 1 {
+                let mut body = job("front", "wait", text(t));
                 body["printer"] = name.clone();
-            }
+                body
+            } else {
+                let profile = json!({"base": "80mm"});
+                print(at(&stub.address()), profile, "wait", text(t))
+            };
             body["job_id"] = json!(id);
             let (code, a) = post(&svc, &format!("/v{v}/print"), &body).await;
             assert_eq!((code, a["outcome"].as_str()), (200, Some("printed")), "{a}");
@@ -323,8 +322,10 @@ async fn an_id_of_the_other_version_is_judged_by_the_rule_of_this_one() {
         // Within version 1, as it always was.
         assert_eq!(sent(1, "b", "five").await, repeat);
         let jobs = stub.wait_jobs(3, SOON).await;
-        let has = |t: &str| jobs.iter().any(|j| j.windows(t.len()).any(|w| w == t.as_bytes()));
-        assert!(jobs.len() == 3 && ["one", "two", "three"].into_iter().all(has));
+        assert_eq!(jobs.len(), 3);
+        for (job, t) in jobs.iter().zip(["one", "two", "three"]) {
+            assert!(job.windows(t.len()).any(|w| w == t.as_bytes()), "{t}");
+        }
     }
 }
 

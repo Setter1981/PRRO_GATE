@@ -143,6 +143,9 @@ fn a_described_printer_prints_what_the_named_one_does() {
         Ok(())
     });
     let (all, compared) = (all.get(), compared.get());
-    println!("the papers of {compared} jobs of {all} were compared");
-    assert!(cases() < 64 || compared * 10 > all * 9, "too rare");
+    println!("- the papers of {compared} jobs of {all} were compared");
+    assert!(
+        cases() < 64 || compared * 10 > all * 9,
+        "assertion: too rare, the papers of {compared} jobs of {all} were compared"
+    );
 }

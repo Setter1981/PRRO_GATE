@@ -2,8 +2,6 @@
 //! is a name for is refused, by a reason of the contract and with the place in words, and no printer
 //! hears of it. The same for the settings file: accepted, or refused with the key named.
 
-use std::cell::Cell;
-
 use axum::body::Body;
 use axum::http::Request;
 use axum::Router;
@@ -19,7 +17,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::common::{ask, ask_whole, cases, check, get, ok, post, seeds, virtually, word, Verdict};
+use crate::common::{ask, ask_whole, check, get, ok, post, seeds, virtually, word, Seen, Verdict};
 use crate::fake::World;
 use crate::jobs::{good_items, items, of_version_2, profile};
 
@@ -270,8 +268,7 @@ fn a_page_is_served_when_its_origin_is_listed_and_only_then() {
     // The page's own origin is often one of those listed.
     let listed = proptest::collection::vec(origin(), 0..5);
     let own = (origin(), any::<Option<Index>>(), spelling());
-    // Listed ones, spelled as they must not be.
-    let misspelled = Cell::new(0);
+    let misspelled = Seen::of("a listed origin spelled as it must not be");
     let requests = (asked(), listed, own, 0..8u8);
     check(seeds!("pages"), requests, |case| {
         let (asked, listed, (other, own, how), any) = case;
@@ -286,7 +283,7 @@ fn a_page_is_served_when_its_origin_is_listed_and_only_then() {
         } else {
             let entries = listed.iter().map(|o| written(o).to_uppercase()).collect();
             let known = listed.iter().any(|o| is_one(o, page));
-            misspelled.set(misspelled.get() + u32::from(known && !right));
+            misspelled.when(known && !right);
             (known && right, entries)
         };
         let page = &pages[0];
@@ -340,9 +337,7 @@ fn a_page_is_served_when_its_origin_is_listed_and_only_then() {
             }
         })
     });
-    let misspelled = misspelled.get();
-    println!("a listed origin was misspelled in {misspelled} cases");
-    assert!(cases() < 64 || misspelled * 32 >= cases(), "too rare");
+    misspelled.once_in(32);
 }
 
 // ── damage ───────────────────────────────────────────────────────────────────

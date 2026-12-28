@@ -1,5 +1,6 @@
 //! Running a property, the clock, and asking the service.
 
+use std::cell::Cell;
 use std::fmt::Debug;
 use std::future::Future;
 
@@ -26,6 +27,41 @@ pub fn ok(holds: bool, else_say: impl FnOnce() -> String) -> Verdict {
 pub fn cases() -> u32 {
     let given = std::env::var("PRINT_FUZZ_CASES").ok();
     given.and_then(|n| n.parse().ok()).unwrap_or(64)
+}
+
+/// How often the cases of a property had in them what the property is there for: a generator that
+/// almost never makes it proves nothing.
+pub struct Seen {
+    what: &'static str,
+    times: Cell<u32>,
+}
+
+impl Seen {
+    pub fn of(what: &'static str) -> Seen {
+        Seen {
+            what,
+            times: Cell::new(0),
+        }
+    }
+
+    pub fn add(&self, times: u32) {
+        self.times.set(self.times.get() + times);
+    }
+
+    pub fn when(&self, there: bool) {
+        self.add(u32::from(there));
+    }
+
+    /// Say it, and fail when it was seen less than once in `n` cases.
+    pub fn once_in(self, n: u32) {
+        let (what, times, all) = (self.what, self.times.get(), cases());
+        println!("- {what}: {times} in {all} cases");
+        // Fewer cases than this are somebody's own run.
+        assert!(
+            all < 64 || times * n >= all,
+            "assertion: too rare, {what}: {times} in {all} cases, not one in {n}"
+        );
+    }
 }
 
 /// The file of a property's seeds that failed once.

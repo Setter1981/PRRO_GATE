@@ -5,7 +5,6 @@
 //! What cannot be checked here: what GDI makes of the plan (the glyphs it draws, a font it puts in
 //! another's place), and what a printer makes of the commands.
 
-use std::cell::Cell;
 use std::collections::VecDeque;
 
 use print_contract::v2::{JobAnswer, Outcome, Profile, Unencodable};
@@ -18,7 +17,7 @@ use print_service::{api, fit, Settings};
 use proptest::prelude::*;
 use serde_json::json;
 
-use crate::common::{cases, check, ok, post_json, seeds, virtually, Verdict};
+use crate::common::{check, ok, post_json, seeds, virtually, Seen, Verdict};
 use crate::fake::World;
 use crate::jobs::{has, items, of_version_2, profile, stand_in, Sheet};
 use crate::paper::{read, Token};
@@ -657,7 +656,7 @@ fn planned(items: &[Item], layout: &Layout, page: &PageInfo, grid: &Grid) -> Ver
 fn the_drivers_page_holds_every_line_of_the_job() {
     let margin = || prop_oneof![2 => Just(0u16), 1 => 0..=100u16];
     let jobs = (items(), profile(), page(), margin(), margin());
-    let with_replaced = Cell::new(0);
+    let with_replaced = Seen::of("a character replaced in a drawn job");
     check(seeds!("drawing"), jobs, |case| {
         let (items, profile, page, left, right) = case;
         let sheet = Sheet::from(profile);
@@ -683,7 +682,7 @@ fn the_drivers_page_holds_every_line_of_the_job() {
                 ok(told.count == replaced.count, || {
                     format!("{} replaced, told {told:?}", replaced.count)
                 })?;
-                with_replaced.set(with_replaced.get() + u32::from(replaced.count > 0));
+                with_replaced.when(replaced.count > 0);
                 let grid = Grid {
                     chars_per_line: caps.chars_per_line,
                     margin_left: *left,
@@ -703,7 +702,5 @@ fn the_drivers_page_holds_every_line_of_the_job() {
             (got, want) => Err(format!("{got:?} instead of {want:?}")),
         }
     });
-    let with_replaced = with_replaced.get();
-    println!("a character was replaced in {with_replaced} drawn jobs");
-    assert!(cases() < 64 || with_replaced * 32 >= cases(), "too rare");
+    with_replaced.once_in(32);
 }

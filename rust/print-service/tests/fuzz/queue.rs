@@ -7,7 +7,6 @@
 //! always was). A look goes to the device past its queue, so a look and a job may be on one device
 //! at once.
 
-use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -21,7 +20,7 @@ use print_service::{api, Settings};
 use proptest::prelude::*;
 use serde_json::{json, Value};
 
-use crate::common::{cases, check, get, ok, post_json, seeds, virtually, word, Verdict};
+use crate::common::{check, get, ok, post_json, seeds, virtually, word, Seen, Verdict};
 use crate::fake::{Attempt, Fault, Moment, World};
 
 const QUEUE_LEN: usize = 3;
@@ -162,7 +161,8 @@ fn fault() -> impl Strategy<Value = Fault> {
 }
 
 fn case() -> impl Strategy<Value = Case> {
-    let near = || ask(prop_oneof![3 => 0..4usize, 1 => 4..8usize]);
+    // Mostly the two that both versions print to, so that their ids meet.
+    let near = || ask(prop_oneof![3 => 0..2usize, 2 => 2..4usize, 1 => 4..8usize]);
     let step = prop_oneof![
         5 => proptest::collection::vec(near(), 1..=3).prop_map(Step::Together),
         2 => prop_oneof![1..50u64, 100..1200u64, Just(4000)].prop_map(Step::Wait),
@@ -769,19 +769,18 @@ impl Story {
 
 #[test]
 fn every_accepted_job_is_printed_once_and_the_answers_are_true() {
-    // Cases with an id given to a second job, those with a real repeat, and those where version 1
-    // called another job a repeat.
-    let (reused, repeated, by_id) = (Cell::new(0), Cell::new(0), Cell::new(0));
+    let reused = Seen::of("an id given to a second job");
+    let repeated = Seen::of("a repeat");
+    let by_id = Seen::of("another job called a repeat by version 1");
     check(seeds!("queue"), case(), |case| {
         let (world, story) = virtually(run(case))?;
         for (count, word) in [(&reused, "job_id_reused"), (&repeated, "duplicate")] {
-            let said = story.told.iter().any(|t| t.answer[word] == true);
-            count.set(count.get() + u32::from(said));
+            count.when(story.told.iter().any(|t| t.answer[word] == true));
         }
         // A text of its own is in no other job.
         let own = |t: &Told| t.mark().is_some_and(|m| m.starts_with('#'));
         let alone = |t: &Told| t.repeated_by_id() && own(t);
-        by_id.set(by_id.get() + u32::from(story.told.iter().any(alone)));
+        by_id.when(story.told.iter().any(alone));
         ok(world.broken().is_empty(), || world.broken().join("; "))?;
         story.once(case.settled)?;
         story.truth()?;
@@ -791,12 +790,9 @@ fn every_accepted_job_is_printed_once_and_the_answers_are_true() {
         story.looks(&world)?;
         story.made_once(&world)
     });
-    let (reused, repeated, by_id) = (reused.get(), repeated.get(), by_id.get());
-    println!(
-        "an id used again in {reused} cases, a repeat in {repeated}, by the id alone in {by_id}"
-    );
-    let often = reused.min(repeated) * 8 >= cases() && by_id * 16 >= cases();
-    assert!(cases() < 64 || often, "too rare");
+    reused.once_in(8);
+    repeated.once_in(8);
+    by_id.once_in(16);
 }
 
 // ── the same on several threads ──────────────────────────────────────────────
@@ -889,8 +885,7 @@ async fn run_race(case: &Race) -> Result<(Arc<World>, Story), String> {
 
 #[test]
 fn requests_that_race_are_printed_once_and_in_order() {
-    // Cases with a printer that gave its place and was made again.
-    let remade = Cell::new(0);
+    let remade = Seen::of("a printer that gave its place and was made again");
     check(seeds!("race"), race(), |case| {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
@@ -900,13 +895,11 @@ fn requests_that_race_are_printed_once_and_in_order() {
         let (world, story) = runtime.block_on(run_race(case))?;
         let made = world.made();
         let keys: BTreeSet<&str> = made.iter().map(|m| m.key.as_str()).collect();
-        remade.set(remade.get() + u32::from(keys.len() < made.len()));
+        remade.when(keys.len() < made.len());
         ok(world.broken().is_empty(), || world.broken().join("; "))?;
         story.once(true)?;
         story.order()?;
         story.made_once(&world)
     });
-    let remade = remade.get();
-    println!("a printer made again in {remade} cases");
-    assert!(cases() < 64 || remade * 4 >= cases(), "too rare");
+    remade.once_in(4);
 }

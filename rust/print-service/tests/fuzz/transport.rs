@@ -25,7 +25,7 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use tokio::io::AsyncWrite;
 
-use crate::common::{cases, check, check_cases, ok, seeds, virtually, Verdict};
+use crate::common::{cases, check, check_cases, ok, seeds, virtually, Seen, Verdict};
 
 /// A job of `len` bytes; no two places in it look the same.
 fn bytes(len: usize) -> Vec<u8> {
@@ -446,22 +446,17 @@ async fn on_a_serial_port(windows: bool, jobs: &[Job]) -> Result<Gone, String> {
 
 #[test]
 fn a_serial_port_gets_the_job_once_and_in_order() {
-    let (gone, twice) = (Cell::new(0), Cell::new(0));
+    let gone = Seen::of("a kept port took nothing");
+    let twice = Seen::of("nor did the one opened after it");
     let ways = (any::<bool>(), vec(job(), 1..7));
     check(seeds!("serial"), ways, |(windows, jobs)| {
         let seen = virtually(on_a_serial_port(*windows, jobs))?;
-        gone.set(gone.get() + seen.0);
-        twice.set(twice.get() + seen.1);
+        gone.add(seen.0);
+        twice.add(seen.1);
         Ok(())
     });
-    let (gone, twice) = (gone.get(), twice.get());
-    println!(
-        "a kept port took nothing {gone} times, nor did the one opened after it {twice} times"
-    );
-    assert!(
-        cases() < 64 || gone.min(3 * twice) * 8 >= cases(),
-        "too rare"
-    );
+    gone.once_in(8);
+    twice.once_in(24);
 }
 
 /// What a write on Windows does: how many bytes it takes, in how many milliseconds, and whether it
@@ -477,8 +472,12 @@ fn the_loop_of_windows_gives_the_first_byte_alone_and_stops_in_time() {
     let calls = vec((took, ms, fails), 0..12);
     let time = prop_oneof![Just(50u64), Just(300), Just(5000)];
     let len = prop_oneof![1..60usize, 1000..9000usize];
-    // Whole, timed out, nothing taken and too early for that, failed.
-    let ends = [const { Cell::new(0) }; 4];
+    let ends = [
+        Seen::of("taken whole"),
+        Seen::of("timed out"),
+        Seen::of("nothing taken, and too early for that"),
+        Seen::of("failed"),
+    ];
     let jobs = (len, calls, time);
     check(seeds!("pieces"), jobs, |(len, calls, time)| {
         let data = bytes(*len);
@@ -507,7 +506,9 @@ fn the_loop_of_windows_gives_the_first_byte_alone_and_stops_in_time() {
             (took, if fails { Err(gone) } else { Ok(()) })
         });
         ok(wrong.is_none(), || format!("{wrong:?}"))?;
-        ok(data.starts_with(&got), || "other bytes than the job's".into())?;
+        ok(data.starts_with(&got), || {
+            "other bytes than the job's".into()
+        })?;
         let early = clock.now() + EARLY < deadline;
         let (end, rightly) = match &done {
             Ok(()) => (0, got == data && !last.1),
@@ -515,18 +516,16 @@ fn the_loop_of_windows_gives_the_first_byte_alone_and_stops_in_time() {
             Err(e) if e.text != "gone" => (2, got.is_empty() && early && last == (0, false)),
             Err(_) => (3, last.1),
         };
-        ends[end].set(ends[end].get() + 1);
-        let counted = done.as_ref().err().is_none_or(|e| e.taken == got.len());
+        ends[end].add(1);
+        let n = got.len();
+        let counted = done.as_ref().err().is_none_or(|e| e.taken == n);
         ok(rightly && counted, || {
-            format!("{done:?} after {} bytes, the last write {last:?}", got.len())
+            format!("{done:?} after {n} bytes, the last write {last:?}")
         })
     });
-    let ends = ends.map(Cell::into_inner);
-    println!("whole, timed out, nothing, failed: {ends:?}");
-    assert!(
-        cases() < 64 || ends.iter().all(|n| n * 32 >= cases()),
-        "too rare"
-    );
+    for end in ends {
+        end.once_in(32);
+    }
 }
 
 /// A port that another program never gives back: tried until the write timeout, not longer, and
