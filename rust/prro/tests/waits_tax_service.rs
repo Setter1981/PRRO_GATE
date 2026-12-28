@@ -266,6 +266,29 @@ async fn a_hold_that_needs_a_person_stays_a_stop() {
     }
 }
 
+/// A sale's answer is lost, and the start rebuilt the register's state around that hold (NC-03):
+/// the resolver leaves such a hold to a person, so the register does not say that it waits.
+#[tokio::test]
+async fn a_hold_the_start_rebuilt_stays_a_stop() {
+    let g = trading().await;
+    let pool = g.app.db();
+    lose(&g, SELL).await;
+    assert_eq!(stop_reasons(&g).await, ["WAITS_TAX_SERVICE"]);
+    let rid = pending_reservation_hex(pool).await;
+    sqlx::query(
+        "INSERT INTO audit_log (entity_type, entity_id, event_type, severity, event_payload_json) \
+         VALUES ('node_state', ?, 'BOOT_LEDGER_WITHOUT_NODE_STATE_RESERVATION_RESTORED', \
+                 'CRITICAL', ?)",
+    )
+    .bind(FN)
+    .bind(serde_json::json!({ "restored_reservation_id": rid }).to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+    refused_over_the_stop(&g, "next", STOPPED, STOP_ROW).await;
+    assert_eq!(stop_reasons(&g).await, ["NODE_STOP_MODE"]);
+}
+
 /// A stop with nothing held: set by hand, or by a code of the tax service the gateway does not
 /// know.
 #[tokio::test]

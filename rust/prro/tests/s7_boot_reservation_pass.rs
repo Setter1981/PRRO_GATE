@@ -360,6 +360,28 @@ async fn what_was_in_flight_on_a_deregistered_register_rests_as_it_is() {
     }
 }
 
+/// The summary of a start says how many registers it passed by because the tax service no longer
+/// holds them.
+#[tokio::test]
+async fn the_start_counts_the_deregistered_registers_it_passed_by() {
+    let (_d, app, pool) = boot_app_with_db("s7counted.db").await;
+    for (fscl, mode) in [
+        (FN_CS, "DEREGISTERED"),
+        (FN_HOLD, "DEREGISTERED"),
+        (FN_OK, "ONLINE"),
+    ] {
+        seed_fn(&pool, fscl).await;
+        sqlx::query("UPDATE node_state SET mode = ? WHERE fiscal_number = ?")
+            .bind(mode)
+            .bind(fscl)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let summary = app.reconcile_pending().await.expect("the start");
+    assert_eq!(summary.branch_f_deregistered, 2, "{summary:?}");
+}
+
 async fn audit_count(pool: &SqlitePool, event_type: &str) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE event_type = ?")
         .bind(event_type)

@@ -354,6 +354,43 @@ async fn a_press_with_the_cause_still_there_says_so_and_may_be_repeated() {
     assert_eq!(state(&g).await, finished(Over::NoShift, 8));
 }
 
+/// The drain the press orders makes no END — the shift went to manual reconciliation meanwhile
+/// (CRAFTED): the press says that none could be made, not that the tax service refused again: it was
+/// sent nothing.
+#[tokio::test]
+async fn a_press_that_could_make_no_end_does_not_speak_of_a_new_refusal() {
+    let g = end_refused(Over::AShift, -14).await;
+    let pool = g.app.db();
+    for sql in [
+        "UPDATE shifts SET state = ?",
+        "UPDATE node_state SET shift_state = ?",
+    ] {
+        sqlx::query(sql).bind(RMR).execute(pool).await.unwrap();
+    }
+    let (before, sends) = (ledger(pool).await, g.tax.sends());
+    let report = press(&g).await;
+    assert_refused(&report, 65, "DELIVERY_RETRY_NOT_PERMITTED");
+    assert_refused(&report, 65, "no new END of the offline session could be made");
+    assert_eq!((ledger(pool).await, g.tax.sends()), (before, sends));
+}
+
+/// The new END is made and signed, but its send cannot be recorded, so nothing leaves: the press
+/// names the document and where it rests, and does not say that the tax service gave no answer.
+#[tokio::test]
+async fn a_new_end_that_never_went_out_is_not_told_as_unanswered() {
+    const NOT_SENT: &str = "CREATE TRIGGER test_the_end_is_not_sent \
+         BEFORE UPDATE ON fiscal_documents \
+         WHEN NEW.doc_type = 'OFFLINE_SESSION_END' AND NEW.state = 'SENDING' \
+         BEGIN SELECT RAISE(ABORT, 'test: the send is not recorded'); END";
+    let g = end_refused(Over::AShift, -14).await;
+    let sends = g.tax.sends();
+    sqlx::query(NOT_SENT).execute(g.app.db()).await.unwrap();
+    let report = press(&g).await;
+    assert_refused(&report, 65, "DELIVERY_RETRY_NOT_PERMITTED");
+    assert_refused(&report, 65, "local number 5, rests SIGNED");
+    assert_eq!(g.tax.sends(), sends, "nothing left");
+}
+
 /// The new END's answer is lost: it is held like any END — the register stopped until the tax
 /// service says what became of it, no other END made, a press told to wait — and the resolver
 /// settles it: the session closed over that very document.

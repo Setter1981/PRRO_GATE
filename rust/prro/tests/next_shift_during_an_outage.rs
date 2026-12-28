@@ -298,6 +298,27 @@ async fn over_a_sale_with_no_answer_the_evening_z_passes_and_the_next_shift_open
     }
 }
 
+/// The shift's Z rests `SENDING`, and the hold the register sells offline over is ANOTHER document —
+/// the lost sale (CRAFTED: two documents are never on their way at once). Nothing says what became
+/// of that Z, so no shift opens beside it.
+#[tokio::test]
+async fn no_shift_opens_beside_a_z_on_its_way_that_is_not_the_hold() {
+    let g = cut_off_over(SELL, Fate::NotTaken).await;
+    let pool = g.app.db();
+    held_pass(&g).await;
+    issue(&g, CASHIER_A, SELL, "off-1", CASH_SALE).await;
+    issue(&g, CASHIER_A, Z, "z-1", NO_GOODS).await;
+    sqlx::query("UPDATE fiscal_documents SET state = 'SENDING' WHERE doc_type = 'Z_REPORT'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let before = documents(pool).await;
+    let refused = drive(&g, CASHIER_B, OPEN, "open-2", NO_GOODS).await;
+    let told = (refused.status, refused.code.as_str());
+    assert_eq!(told, (422, "SHIFT_CLOSING_IN_FLIGHT"));
+    assert_eq!(documents(pool).await, before, "nothing minted");
+}
+
 /// The same past the 36 h of the offline session: a sale is refused, the Z passes, and the next
 /// shift is refused by the session's limit — until the link is back.
 #[tokio::test]
