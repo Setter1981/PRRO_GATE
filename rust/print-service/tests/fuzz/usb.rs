@@ -100,8 +100,8 @@ fn change() -> impl Strategy<Value = Change> {
     prop_oneof![
         8 => (printer(), 0..SOCKETS).prop_map(|(p, s)| Change::Plug(p, s)),
         3 => printer().prop_map(Change::Pull),
-        1 => (printer(), any::<bool>()).prop_map(|(p, on)| Change::Held(p, on)),
-        1 => (printer(), any::<bool>()).prop_map(|(p, on)| Change::Taken(p, on)),
+        2 => (printer(), any::<bool>()).prop_map(|(p, on)| Change::Held(p, on)),
+        2 => (printer(), any::<bool>()).prop_map(|(p, on)| Change::Taken(p, on)),
         2 => (printer(), byte).prop_map(|(p, byte)| Change::Says(p, byte)),
     ]
 }
