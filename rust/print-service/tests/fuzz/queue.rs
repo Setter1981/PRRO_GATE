@@ -636,10 +636,11 @@ impl Story {
         let (same, other): (Vec<&Told>, Vec<&Told>) =
             named.iter().copied().partition(|o| t.repeats(o));
         if t.accepted() {
-            // Unless another job may have had the id since.
+            // Unless another job may have had the id since. (It may be forgotten by now itself.)
+            let another = |o: &Told, f: &Told| !o.asks_the_same(f) && !before(o, f);
             let lost = |f: &Told| {
                 self.turned_away(f, t.answered)
-                    || other.iter().any(|o| !before(o, f) && !before(t, o))
+                    || named.iter().any(|o| another(o, f) && !before(t, o))
             };
             ok(!same.iter().any(|f| before(f, t) && !lost(f)), || {
                 format!("the same job was printed again: {t:?}")
