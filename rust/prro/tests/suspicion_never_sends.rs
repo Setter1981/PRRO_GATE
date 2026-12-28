@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use drain_stop_common::*;
+use prro::admin::AdminError;
 use prro::operator_actions::{self, ActionReport, ActionRequest, Entry};
 use prro::runtime::bindings::{BindingsRegistry, KeyLoadFailure, OperatorKeyLoader};
 use prro::runtime::ingress::inline_binding::InlineWritePath;
@@ -604,6 +605,77 @@ async fn a_persons_code_request_is_refused_by_name_under_a_suspicion() {
     s.lifted().await;
     s.press(request()).await;
     assert_eq!(s.code_requests(), 1);
+}
+
+/// A code request refused before the wire is told as that refusal, never as a request that failed:
+/// offline documents still to be delivered, "not registered" not confirmed yet, the register ended
+/// while the request waited for its lease.
+#[tokio::test]
+async fn a_code_request_refused_before_the_wire_is_not_told_as_a_failed_one() {
+    let request = |s: &Stand| {
+        let action = ActionRequest::RequestOfflineCodes {
+            fiscal_number: FN.into(),
+            size: Some(10),
+            di: 1,
+        };
+        let (runner, action) = (runner(&s.g), action.parse().unwrap());
+        async move { runner.run_in_service(action, Entry::AdminPage).await }
+    };
+
+    let undelivered = register().await;
+    go_offline(&undelivered.g, 10).await;
+    issue(&undelivered.g, CASHIER_A, "SELL", "off-1", CASH_SALE).await;
+    let refused = request(&undelivered).await.unwrap_err();
+    assert!(
+        matches!(refused, AdminError::ReplenishRefusedDrainFirst(_)),
+        "{refused:?}"
+    );
+    assert_eq!((refused.exit_code(), undelivered.code_requests()), (64, 0));
+
+    let mut suspected = register().await;
+    suspected.suspected_in("ONLINE").await;
+    let refused = request(&suspected).await.unwrap_err();
+    assert!(
+        matches!(&refused, AdminError::RegistrationNotConfirmed(register) if register == FN),
+        "{refused:?}"
+    );
+    assert_eq!((refused.exit_code(), suspected.code_requests()), (75, 0));
+
+    let ended = register().await;
+    let (reconcile, lease) = ended.g.app.deregistration_gates(FN).await;
+    let mut waits = tokio::spawn(request(&ended));
+    let early = tokio::time::timeout(Duration::from_secs(1), &mut waits).await;
+    assert!(early.is_err(), "it waits for the lease: {early:?}");
+    prro::db::tx::with_immediate(ended.pool(), move |tx| {
+        Box::pin(async move {
+            let readings = not_registered_twice();
+            prro::services::deregistered::deregister_tx(tx, &lease, FN, &readings, None).await
+        })
+    })
+    .await
+    .unwrap();
+    drop(reconcile);
+    let refused = waits.await.unwrap().unwrap_err();
+    assert!(
+        matches!(&refused, AdminError::RegisterDeregistered(register) if register == FN),
+        "{refused:?}"
+    );
+    assert_eq!((refused.exit_code(), ended.code_requests()), (65, 0));
+}
+
+/// The suspicion is named before anything else that is missing: «Передати ще раз» on a register
+/// whose cashier key is not loaded is refused by it, not by the key.
+#[tokio::test]
+async fn the_suspicion_is_named_before_a_missing_key() {
+    let mut s = held_online(false).await;
+    s.suspected("STOP_MODE").await;
+    let dps: Arc<dyn DpsChannel> = s.asked.clone();
+    let registry = BindingsRegistry::build_from_db(s.g.app.db_secure(), s.pool(), dps, &Loader)
+        .await
+        .expect("build_from_db");
+    s.g.registry = Arc::new(registry.only(&std::collections::HashSet::new()));
+    assert!(!runner(&s.g).key_loaded(FN), "fixture");
+    s.refuses(send_again()).await;
 }
 
 /// A code request's answer was lost before the suspicion: the question settles it (the tax service's
