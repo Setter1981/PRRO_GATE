@@ -45,9 +45,10 @@ impl Picture {
         dark: impl Fn(u32, u32) -> bool,
     ) -> Picture {
         let left = u32::from(dots_per_line).saturating_sub(width) / 2;
-        let row = |y| (0..left + width).map(|x| x >= left && dark(x - left, y));
+        let dot = |x, y| x >= left && dark(x - left, y);
+        let row = |y| (0..left + width).map(|x| dot(x, y)).collect();
         Picture {
-            rows: (0..height).map(|y| row(y).collect()).collect(),
+            rows: (0..height).map(row).collect(),
         }
     }
 
