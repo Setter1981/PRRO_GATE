@@ -305,7 +305,7 @@ pub struct LinkChannel {
     refused_sends: Mutex<Vec<(String, Option<[u8; 32]>)>>,
     /// How many of a register's next ENDs are refused, and with what code.
     refuse_ends: Mutex<HashMap<String, (usize, i32)>>,
-    /// The ENDs that reached the tax service since the lane last took them.
+    /// The calls made with an END since the lane last took them.
     ends: Mutex<Vec<EndSend>>,
     /// How far the rounds have moved the clock, and when the case began.
     passed_secs: AtomicU64,
@@ -440,13 +440,19 @@ impl LinkChannel {
         ends.insert(fn_id.to_string(), (answers, code));
     }
 
-    /// The ENDs that reached the tax service since the last call of this.
+    /// The calls made with an END since the last call of this.
     pub fn take_ends(&self) -> Vec<EndSend> {
         std::mem::take(&mut *self.ends.lock().unwrap())
     }
 
-    /// The refusal of this document, if it is an END to be refused; every END is noted.
-    async fn end_refused(&self, fn_id: &str, hash: Option<[u8; 32]>) -> Option<i32> {
+    /// The refusal of this document, if it is an END to be refused and the call is `served`; every
+    /// call with an END is noted, whatever becomes of it.
+    async fn end_refused(
+        &self,
+        fn_id: &str,
+        hash: Option<[u8; 32]>,
+        served: bool,
+    ) -> Option<i32> {
         let hash = hash?;
         let doc_type: Option<String> = sqlx::query_scalar(
             "SELECT doc_type FROM fiscal_documents \
@@ -460,7 +466,7 @@ impl LinkChannel {
         doc_type.filter(|t| t == "OFFLINE_SESSION_END")?;
         let first = self.attempts(&hash).wire == 1;
         let refused = match self.refuse_ends.lock().unwrap().get_mut(fn_id) {
-            Some((left, code)) if first && *left > 0 => {
+            Some((left, code)) if served && first && *left > 0 => {
                 *left -= 1;
                 Some(*code)
             }
@@ -905,10 +911,12 @@ impl LinkChannel {
                 a.delivered_or_lost += 1;
             }
         }
+        let served = verdict == Verdict::Serve;
+        let refused = self.end_refused(&envelope.rro_fn, hash, served).await;
         match verdict {
             Verdict::Serve => {
                 self.count_served(CallKind::Send);
-                match self.end_refused(&envelope.rro_fn, hash).await {
+                match refused {
                     Some(code) => refused_reply(code, "stub: the END is refused"),
                     None => self.deliver(envelope).await,
                 }

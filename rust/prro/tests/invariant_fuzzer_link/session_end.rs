@@ -32,7 +32,8 @@ pub const HOUR_ROUNDS: usize = 62;
 
 const E1: &str = "E1 (the gateway makes the next END not sooner than an hour after a refusal)";
 
-/// One END that reached the tax service.
+/// One call with an END, whatever became of it: an END whose answer was lost, or whose process
+/// died at the call, is the next one all the same.
 #[derive(Debug, Clone)]
 pub struct EndSend {
     pub fn_id: String,
