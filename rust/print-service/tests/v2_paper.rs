@@ -56,12 +56,23 @@ async fn a_printer_is_told_the_width_of_its_paper_first_of_all() {
         ),
         (json!({"base": "58mm", "print_area_dots": 0}), &[], 0),
         (json!({"base": "80mm", "print_area_dots": 0}), &[], 0),
-        // How a job is laid out is another matter.
+        // As wide as the service draws, unless the profile says otherwise.
         (
             json!({"base": "58mm", "dots_per_line": 420}),
-            &[0x1D, 0x57, 0x80, 0x01],
-            384,
+            &[0x1D, 0x57, 0xA4, 0x01],
+            420,
         ),
+        (
+            json!({"base": "58mm", "dots_per_line": 420, "print_area_dots": 400}),
+            &[0x1D, 0x57, 0x90, 0x01],
+            400,
+        ),
+        (
+            json!({"base": "58mm", "dots_per_line": 420, "print_area_dots": 0}),
+            &[],
+            0,
+        ),
+        (json!({"base": "80mm", "dots_per_line": 420}), &[], 0),
     ] {
         let printer = json!({"connection": at(&stub), "profile": profile});
         let body = json!({"schema_version": 2, "printer": printer, "mode": "wait", "items": items});

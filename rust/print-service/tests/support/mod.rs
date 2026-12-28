@@ -183,13 +183,13 @@ pub async fn printed(stub: &StubPrinter, body: &Value) -> (Value, Vec<u8>) {
     assert_eq!((code, a["outcome"].as_str()), (200, Some("printed")), "{a}");
     let jobs = stub.wait_jobs(before + 1, Duration::from_secs(10)).await;
     let bytes = jobs.last().unwrap();
-    let narrow = body["printer"]["profile"]["base"] == "58mm";
-    let init: &[u8] = if narrow {
-        &[0x1B, 0x40, 0x1D, 0x57, 0x80, 0x01]
-    } else {
-        &[0x1B, 0x40]
-    };
-    assert_eq!(bytes[..init.len()], *init);
+    let profile = &body["printer"]["profile"];
+    let mut init = vec![0x1B, 0x40];
+    if profile["base"] == "58mm" {
+        let dots = profile["dots_per_line"].as_u64().unwrap_or(384);
+        init.extend([0x1D, 0x57, (dots % 256) as u8, (dots / 256) as u8]);
+    }
+    assert_eq!(bytes[..init.len()], init);
     let page = bytes.windows(2).position(|w| w == [0x1B, 0x74]).unwrap();
     let head = bytes[init.len()..page].to_vec();
     (a, [head, bytes[page + 3..].to_vec()].concat())

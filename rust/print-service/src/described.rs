@@ -565,7 +565,7 @@ fn capabilities(p: &Profile, drawn: bool) -> Result<Capabilities, String> {
     if let Some(n) = p.dots_per_line {
         caps.dots_per_line = within("dots_per_line", n, &DOTS_PER_LINE)?;
     }
-    caps.print_area_dots = print_area(p)?;
+    caps.print_area_dots = print_area(p, caps.dots_per_line)?;
     caps.picture = match p.qr {
         Some(v2::Qr::Raster) => Some(Way::Raster),
         Some(v2::Qr::BitImage) => Some(Way::BitImage),
@@ -578,10 +578,11 @@ fn capabilities(p: &Profile, drawn: bool) -> Result<Capabilities, String> {
 }
 
 /// The width of the paper the printer is told. A tape of 58 mm may be in a printer of 80 mm, which
-/// then centres by its own width: it is told. One of 80 mm is as wide as the printer.
-fn print_area(p: &Profile) -> Result<Option<u16>, String> {
+/// then centres by its own width: it is told the one the service draws in, `dots_per_line` (the
+/// profile's or the base's). One of 80 mm is as wide as the printer.
+fn print_area(p: &Profile, dots_per_line: u16) -> Result<Option<u16>, String> {
     let dots = p.print_area_dots.unwrap_or(match p.base {
-        Base::Mm58 => 384,
+        Base::Mm58 => dots_per_line,
         Base::Mm80 => 0,
     });
     if dots == 0 {

@@ -114,7 +114,7 @@
 //! | `chars_per_line` | 16 to 128 | the base's: 32, 48 |
 //! | `chars_per_line_condensed` | 16 to 128: the same in the printer's small font, for a `condensed` item | the base's: 42, 64 |
 //! | `dots_per_line` | 200 to 1200: how many dots the printer prints across the paper | the base's: 384, 576 |
-//! | `print_area_dots` | 200 to 1200, or 0: the width of the paper in dots, told to the printer at the beginning of each job ("The width of the paper" below); 0: it is not told | 384 with `58mm`, 0 with `80mm` |
+//! | `print_area_dots` | 200 to 1200, or 0: the width of the paper in dots, told to the printer at the beginning of each job ("The width of the paper" below); 0: it is not told | with `58mm` the profile's `dots_per_line` (384 when that is the base's too), 0 with `80mm` |
 //! | `code_page` | `cp866`, `cp1125`, `cp1251` | `cp866` |
 //! | `code_page_number` | the number the printer knows that code page by | the page's usual number |
 //! | `cut` | `none`, `partial`, `full` | the base's: `none`, `partial` |
@@ -145,10 +145,10 @@
 //! **The width of the paper.** A printer puts a centred line, and one at the right edge, by the width
 //! it takes the paper to have: a printer of 80 mm with a tape of 58 mm in it prints them past the
 //! edge. `print_area_dots` tells it the width (`GS W`), right after the `ESC @` a job of items begins
-//! with. It changes nothing in how the service lays a job out: `chars_per_line` and `dots_per_line`
-//! say that, and a printer cuts or wraps what is wider than its print area. So a profile of `58mm`
-//! whose line is longer than 384 dots needs its own `print_area_dots`, or 0; and so does a printer
-//! that misbehaves on the command.
+//! with. A profile of `58mm` need not give it: the printer is told the width the service draws in,
+//! `dots_per_line`. The key changes nothing in how the service lays a job out, and a printer cuts or
+//! wraps what is wider than its print area: with more `chars_per_line` than fit in 384 dots a profile
+//! of `58mm` gives its true `dots_per_line` too. 0 is for a printer that misbehaves on the command.
 //!
 //! For `windows_driver` the driver draws every letter and cuts and opens a drawer by its own
 //! settings: `code_page`, `code_page_number`, `dots_per_line`, `print_area_dots`, `cut`, `qr`,

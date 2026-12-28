@@ -520,7 +520,7 @@ impl From<&Profile> for Sheet {
             dots_of_the_base: dots,
             print_area: match (p.print_area_dots, p.base) {
                 (Some(0), _) | (None, Base::Mm80) => None,
-                (None, Base::Mm58) => Some(384),
+                (None, Base::Mm58) => Some(p.dots_per_line.unwrap_or(384)),
                 (told, _) => told,
             },
             page,

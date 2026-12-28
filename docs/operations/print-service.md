@@ -649,7 +649,7 @@ those it has.
 | `qr` | besides `native` and `none`: `raster` and `bit_image`, the service draws the code (**Codes the printer does not draw**, below) |
 | `qr_size` | the size (1–16) of a QR code whose item gives none |
 | `dots_per_line` | how many dots the printer prints across the paper, 200–1200; 384 on 58 mm and 576 on 80 mm if absent |
-| `print_area_dots` | the width of the paper in dots, 200–1200, told to the printer at the beginning of each job of items; 0: it is not told. 384 on 58 mm and 0 on 80 mm if absent (**A narrow tape in a wide printer**, below) |
+| `print_area_dots` | the width of the paper in dots, 200–1200, told to the printer at the beginning of each job of items; 0: it is not told. If absent, `dots_per_line` on 58 mm and 0 on 80 mm (**A narrow tape in a wide printer**, below) |
 | `barcode` | who draws a bar code: `native` (the printer, the default), `raster` (the service) or `none` (its data is printed as text) |
 | `chars_per_line_condensed` | characters on a line of the printer's small font, 16–128; 42 on 58 mm and 64 on 80 mm if absent |
 | `beep` | how the printer beeps: `none` (the default), `bel` (the character BEL) or `esc_b` (`ESC B`) |
@@ -673,14 +673,16 @@ of the printer back).
 puts a line in the middle, or at the right edge, by its own 80 mm: seen on paper, a line with the sum to
 pay, at the right edge, was not on the receipt at all, while the lines the service fills with spaces
 itself (a `pair`, a `rule`) were whole. So with `"base": "58mm"` each job of items tells the printer that
-the paper is 384 dots wide (`GS W`, the bytes `1D 57 80 01`, right after `ESC @`), and the same lines come
-out in their place. The one printer of 58 mm that was tried printed as before.
+the paper is as wide as the service draws, `dots_per_line`: 384 dots if the profile does not say (`GS W`,
+the bytes `1D 57 80 01`, right after `ESC @`), and the same lines come out in their place. The one
+printer of 58 mm that was tried printed as before.
 
 - A printer that prints something odd at the top of each receipt, or misbehaves in another way since:
   `"print_area_dots": 0`, and it is not told.
-- A profile of 58 mm with a line longer than 384 dots (its own `dots_per_line`, or `chars_per_line` above
-  32 in the usual letters of 12 dots) needs `print_area_dots` as large as that line, or 0: the key does
-  not follow them, and a printer wraps or cuts what is wider than what it was told.
+- A profile of 58 mm with its own `dots_per_line` tells the printer that number; a `print_area_dots` beside
+  it wins. It does not follow `chars_per_line`: a printer that really has more than 32 of its usual
+  letters (12 dots each) on 58 mm has more dots too, and the profile says so in `dots_per_line`. A printer
+  wraps or cuts what is wider than what it was told.
 - With `"base": "80mm"` nothing is sent unless the profile gives the key.
 - The answer of `/v2/look` has it, `capabilities.print_area_dots`: what will be sent, 0 for nothing.
 - A raw job is never told it. A printer keeps what it was told until the next `ESC @`: a raw job that

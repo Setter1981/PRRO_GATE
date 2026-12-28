@@ -393,6 +393,25 @@ async fn a_session_without_a_settings_file_prints_on_the_sessions_default_printe
     assert_eq!((code, a["outcome"].as_str()), (502, Some("failed")), "{a}");
 }
 
+/// The letters of a driver's page are the driver's: there is no code page to find.
+#[tokio::test]
+async fn the_test_sheet_of_a_windows_driver_has_no_code_pages() {
+    let windows = Arc::new(FakeWindows::default());
+    let app = on(&windows, &Settings::default());
+    let printer = json!({"kind": "windows_driver", "printer": "POS-80"});
+    for base in ["58mm", "80mm"] {
+        let body = look(&printer, &json!({"base": base}));
+        let (code, a) = post(&app, "/v2/test", &body).await;
+        assert_eq!((code, a["outcome"].as_str()), (200, Some("printed")), "{a}");
+        let sheet = windows.get(|s| format!("{:?}", s.drawn.last().unwrap().2));
+        // The alphabet, which the block of code pages follows on other printers.
+        assert!(sheet.contains("АБВГҐДЕЄЖЗИІЇЙ"), "{sheet}");
+        for words in ["which code page", "cp866", "cp1125", "cp1251", "Її щастя"] {
+            assert!(!sheet.contains(words), "{words}: {sheet}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_system_printers_are_listed_under_version_2() {
     let windows = Arc::new(FakeWindows::default());
