@@ -45,6 +45,7 @@ use crate::serial::{Line, SerialPrinter, SerialSystem};
 use crate::spooler::{InFlight, Spooler, WindowsRaw, READS_IN_FLIGHT};
 use crate::status::{by_the_connection, unknown, Ask};
 use crate::time::rfc3339;
+use crate::usb::UsbSystem;
 
 /// How many of a named printer's last accepted jobs a repeated `job_id` is looked for in.
 pub const RECENT_JOBS: usize = 200;
@@ -82,8 +83,8 @@ pub struct Style {
     pub frame: Frame,
     /// What a `windows_driver` job is drawn with; `None`: the printer's own.
     pub pen: Option<Pen>,
-    /// How a serial printer's port is set up for the job, and who has it afterwards; `None` for
-    /// every other printer.
+    /// How a serial printer's port is set up for the job, and who has it — or a USB printer —
+    /// afterwards; `None` for every other printer.
     pub line: Option<Line>,
     /// What is done with a character the printer cannot print.
     pub unencodable: Unencodable,
@@ -481,7 +482,10 @@ impl Printer {
                     inner.last_error = Some(e.to_string());
                     inner.last_error_at = Some(SystemTime::now());
                     // Of a Windows printer or a folder nothing is said but that it was not reached.
-                    let asked = matches!(self.method, Method::EscposTcp | Method::Serial);
+                    let asked = matches!(
+                        self.method,
+                        Method::EscposTcp | Method::Serial | Method::Usb
+                    );
                     if asked && e.code == reason::DEVICE_CONNECT {
                         looked.status = by_the_connection(StatusReason::NotConnected);
                     }
@@ -573,11 +577,15 @@ impl Printer {
 }
 
 /// What a failed job or look says of the printer. The device's own bound ran out (or an earlier
-/// call is still blocked), or another program has the port: the printer was not seen, which is
-/// "unknown", not "unreachable".
+/// call is still blocked), another program has the port, or a USB printer is there and cannot be
+/// opened or told from another one: the printer was not seen, which is "unknown", not "unreachable".
 fn state_after(e: &DeviceError) -> State {
     match e.code {
-        reason::DEVICE_TIMEOUT | v2::reason::DEVICE_BUSY => State::Unknown,
+        reason::DEVICE_TIMEOUT
+        | v2::reason::DEVICE_BUSY
+        | v2::reason::USB_AMBIGUOUS
+        | v2::reason::USB_INTERFACE_TAKEN
+        | v2::reason::USB_OPEN_FAILED => State::Unknown,
         _ => State::Unreachable,
     }
 }
@@ -756,6 +764,8 @@ pub struct Systems {
     pub drawer: Option<Arc<dyn Drawer>>,
     /// The serial ports.
     pub serial: Option<Arc<dyn SerialSystem>>,
+    /// The USB printers.
+    pub usb: Option<Arc<dyn UsbSystem>>,
     /// What makes a printer's device out of all these.
     pub devices: Arc<DeviceMaker>,
 }
@@ -767,13 +777,14 @@ pub type DeviceMaker =
 
 impl Systems {
     /// What this build has: [`crate::spooler::system`], [`crate::driver::system`],
-    /// [`crate::serial::system`], [`device_of`].
+    /// [`crate::serial::system`], [`crate::usb::system`], [`device_of`].
     pub fn this() -> Systems {
         Systems {
             platform: Platform::THIS,
             spooler: crate::spooler::system(),
             drawer: crate::driver::system(),
             serial: crate::serial::system(),
+            usb: crate::usb::system(),
             devices: Arc::new(device_of),
         }
     }
@@ -815,9 +826,11 @@ pub struct Registry {
     job_seq: AtomicU64,
     systems: Systems,
     windows_service: bool,
-    /// Requests for the system's printer list, and for its serial port list, in flight.
+    /// Requests for the system's printer list, for its serial port list and for its list of USB
+    /// printers, in flight.
     system_reads: Arc<InFlight>,
     serial_reads: Arc<InFlight>,
+    usb_reads: Arc<InFlight>,
 }
 
 impl Registry {
@@ -894,6 +907,7 @@ impl Registry {
             windows_service: settings.windows_service,
             system_reads: InFlight::new(READS_IN_FLIGHT),
             serial_reads: InFlight::new(READS_IN_FLIGHT),
+            usb_reads: InFlight::new(READS_IN_FLIGHT),
         })
     }
 
@@ -915,6 +929,7 @@ impl Registry {
             ("windows_raw", raw),
             ("windows_driver", raw && drawn),
             ("serial", s.serial.is_some()),
+            ("usb", s.usb.is_some()),
             ("file", self.limits.allow_file_connection),
         ]
         .into_iter()
@@ -942,6 +957,7 @@ impl Registry {
             (v2::feature::LOGO, true),
             (v2::feature::RAW, self.limits.allow_raw),
             (v2::feature::STATUS, true),
+            (v2::feature::USB, self.systems.usb.is_some()),
         ]
         .into_iter()
         .filter_map(|(name, have)| have.then_some(name))
@@ -1026,6 +1042,20 @@ impl Registry {
         match &self.systems.serial {
             None => Ok(None),
             Some(s) => crate::serial::ports(s, &self.serial_reads, wait)
+                .await
+                .map(Some),
+        }
+    }
+
+    /// The USB printers connected to this computer, within `wait`; `Ok(None)` on a build that cannot
+    /// print to them.
+    pub async fn system_usb(
+        &self,
+        wait: Duration,
+    ) -> Result<Option<Vec<v2::UsbPrinterInfo>>, DeviceError> {
+        match &self.systems.usb {
+            None => Ok(None),
+            Some(s) => crate::usb::printers(s, &self.usb_reads, wait)
                 .await
                 .map(Some),
         }
@@ -1173,6 +1203,12 @@ pub fn device_of(
             Some(s) => Arc::new(SerialPrinter::new(port.clone(), s.clone(), write_timeout)),
             None => Arc::new(Unavailable::new(format!(
                 "this build has no serial ports: it cannot reach the printer on {port}"
+            ))),
+        },
+        Target::Usb(wanted) => match &systems.usb {
+            Some(s) => Arc::new(SerialPrinter::usb(wanted.clone(), s.clone(), write_timeout)),
+            None => Arc::new(Unavailable::new(format!(
+                "this build does not print to USB printers: it cannot reach the {wanted}"
             ))),
         },
         Target::WindowsPrinter(name) => match &systems.spooler {

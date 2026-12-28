@@ -1,6 +1,6 @@
 //! Whether a printer can print now ([`Status`]): the questions it is asked (`DLE EOT` 1 to 4) and
-//! what its answers mean. How a question is sent and an answer read is each connection's own
-//! ([`crate::serial`], [`crate::device`]).
+//! what its answers mean, and the port status of a USB printer. How a question is sent and an answer
+//! read is each connection's own ([`crate::serial`], [`crate::device`]).
 //!
 //! The bits are written from memory of Epson's description of `DLE EOT`; that they mean this on a
 //! real printer is on the list "To check on paper" in docs/operations/print-service.md.
@@ -116,7 +116,14 @@ impl Dialogue {
         }
     }
 
-    /// The next question. What the printer sent before it is to be thrown away first.
+    /// Whether what the printer has sent by now is thrown away before the next question. When answers
+    /// may come late, only before the first one: a late answer taken for this one, and the right one
+    /// thrown away, would be four again.
+    pub fn forgets(&self) -> bool {
+        !self.in_doubt || self.answers.is_empty()
+    }
+
+    /// The next question.
     pub fn question(&self) -> Option<[u8; 3]> {
         let n = self.answers.len() as u8 + 1;
         (self.broken.is_none() && self.answers.len() < ANSWERS.len()).then_some([0x10, 0x04, n])
@@ -192,6 +199,30 @@ impl Dialogue {
             in_doubt: self.broken.is_some(),
         }
     }
+}
+
+/// What the port status of a USB printer says, and the same in words. It is the byte that the USB
+/// printer class has for this (`GET_PORT_STATUS`), written from memory as the answers above: bit 5 is
+/// on when there is no paper; bits 4 and 3 are on when the printer is selected and has no error.
+pub fn by_port_status(byte: u8) -> (Status, String) {
+    let shown = [
+        (byte & 0x20 != 0, "no paper", StatusReason::PaperOut),
+        (byte & 0x10 == 0, "not selected", StatusReason::Offline),
+        (byte & 0x08 == 0, "an error", StatusReason::Error),
+    ];
+    let wrong: Vec<_> = shown.into_iter().filter(|s| s.0).collect();
+    let words: Vec<&str> = wrong.iter().map(|s| s.1).collect();
+    let (ready, words) = if wrong.is_empty() {
+        (Ready::Yes, "nothing is wrong".to_string())
+    } else {
+        (Ready::No, words.join(", "))
+    };
+    let status = Status {
+        ready,
+        reasons: wrong.iter().map(|s| s.2).collect(),
+        source: StatusSource::UsbPortStatus,
+    };
+    (status, format!("its port status ({byte:#04x}): {words}"))
 }
 
 /// Nobody could be asked.
@@ -280,6 +311,34 @@ mod tests {
     }
 
     #[test]
+    fn the_bits_of_a_usb_printers_port_mean_what_its_class_says() {
+        for (byte, want, words) in [
+            (0x18, vec![], "nothing is wrong"),
+            // The bits that mean nothing.
+            (0xDF, vec![], "nothing is wrong"),
+            (0x38, vec![PaperOut], "no paper"),
+            (0x08, vec![Offline], "not selected"),
+            (0x10, vec![Error], "an error"),
+            (
+                0x20,
+                vec![PaperOut, Offline, Error],
+                "no paper, not selected, an error",
+            ),
+        ] {
+            let (status, text) = by_port_status(byte);
+            let ready = if want.is_empty() {
+                Ready::Yes
+            } else {
+                Ready::No
+            };
+            assert_eq!(status.ready, ready, "{byte:#x}");
+            assert_eq!(status.reasons, want, "{byte:#x}");
+            assert_eq!(status.source, StatusSource::UsbPortStatus);
+            assert_eq!(text, format!("its port status ({byte:#04x}): {words}"));
+        }
+    }
+
+    #[test]
     fn a_printer_that_does_not_answer_is_not_called_ready() {
         for answers in [
             vec![None],
@@ -313,8 +372,14 @@ mod tests {
         assert_eq!(asked.status.ready, Ready::Yes);
         assert!(!asked.in_doubt);
         // Nobody is late: nothing is waited for.
-        let mut d = Dialogue::begin(false);
-        WELL.map(Some).into_iter().for_each(|a| d.heard(a));
-        assert!(!d.may_have_more());
+        for in_doubt in [false, true] {
+            let mut d = Dialogue::begin(in_doubt);
+            assert!(d.forgets());
+            for answer in WELL {
+                d.heard(Some(answer));
+                assert_eq!(d.forgets(), !in_doubt);
+            }
+            assert_eq!(d.may_have_more(), in_doubt);
+        }
     }
 }

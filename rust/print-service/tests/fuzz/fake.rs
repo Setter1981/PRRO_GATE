@@ -202,6 +202,7 @@ impl World {
             spooler: None,
             drawer: None,
             serial: Some(Arc::new(NoPorts)),
+            usb: None,
             devices: Arc::new(move |ps, systems, write_timeout| {
                 let key = key_of(&ps.target, systems.platform);
                 Arc::new(Paper {

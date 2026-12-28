@@ -154,6 +154,7 @@ async fn a_browser_is_shown_nothing_on_any_route() {
         (Method::GET, "/v2/about", 2),
         (Method::GET, "/v2/system/printers", 2),
         (Method::GET, "/v2/system/serial", 2),
+        (Method::GET, "/v2/system/usb", 2),
         (Method::GET, "/v2/nowhere", 2),
         (Method::POST, "/v2/look", 2),
         (Method::GET, "/v2/look", 2),
@@ -185,6 +186,7 @@ async fn options_is_refused_on_every_route() {
         "/v2/about",
         "/v2/system/printers",
         "/v2/system/serial",
+        "/v2/system/usb",
     ] {
         for headers in [&[ORIGIN, wanted][..], &[][..]] {
             let (code, a) = desk.ask(Method::OPTIONS, path, headers, &Value::Null).await;

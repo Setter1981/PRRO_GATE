@@ -1,9 +1,11 @@
-//! Method `serial`: a printer on a serial port (a real one, or the port a USB adapter makes).
+//! Method `serial`: a printer on a serial port (a real one, or the port a USB adapter makes); and
+//! method `usb`, a USB printer reached directly, which goes the same way.
 //!
 //! Everything but the system's own calls is here: when the port is opened and closed, how long is
 //! waited for a port another program holds, what a failure is called, what a look says. The calls
 //! are behind the [`SerialSystem`] and [`SerialPort`] traits: `winserial` on Windows, `unixserial`
-//! on Unix, a fake in the tests.
+//! on Unix, a fake in the tests. An open USB printer is a [`SerialPort`] too; which printer it is and
+//! how it is found, [`crate::usb`] says.
 //!
 //! Those calls block, and some cannot be cancelled. They run on the blocking pool. The call that
 //! works on an open port holds the printer's lock until it returns, whether or not the service still
@@ -29,7 +31,8 @@ use print_contract::{reason, DriverPage};
 use crate::device::{Device, DeviceError, DeviceFuture, Handover, PortLook};
 use crate::driver::Pen;
 use crate::spooler::{off_runtime, InFlight, Stopped};
-use crate::status::{by_the_connection, unknown, Ask, Asked, Dialogue, ANSWER};
+use crate::status::{by_port_status, by_the_connection, unknown, Ask, Asked, Dialogue, ANSWER};
+use crate::usb::{self, UsbSystem, Wanted};
 
 /// How often a port that another program holds is tried again.
 pub const BUSY_RETRY: Duration = Duration::from_millis(100);
@@ -70,10 +73,11 @@ impl std::fmt::Display for SerialSettings {
     }
 }
 
-/// What one job or look brings for its serial port: how to set it up, and who has it afterwards.
+/// What one job or look brings for its port: how to set it up, and who has it afterwards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Line {
-    pub settings: SerialSettings,
+    /// `None`: a USB printer, which has nothing to set up.
+    pub settings: Option<SerialSettings>,
     pub hold: Hold,
     /// How long an open may take.
     pub open_timeout: Duration,
@@ -86,19 +90,36 @@ pub struct Line {
 impl From<&v2::Serial> for Line {
     fn from(s: &v2::Serial) -> Line {
         Line {
-            settings: SerialSettings {
+            settings: Some(SerialSettings {
                 baud: s.baud,
                 data_bits: s.data_bits.unwrap_or(8),
                 parity: s.parity.unwrap_or_default(),
                 stop_bits: s.stop_bits.unwrap_or(1),
                 flow: s.flow.unwrap_or_default(),
-            },
+            }),
             hold: s.hold.unwrap_or_default(),
             open_timeout: Duration::from_millis(
                 s.open_timeout_ms.unwrap_or(v2::DEFAULT_OPEN_TIMEOUT_MS),
             ),
             ask: Ask::default(),
         }
+    }
+}
+
+impl From<&v2::Usb> for Line {
+    fn from(u: &v2::Usb) -> Line {
+        Line {
+            settings: None,
+            hold: u.hold.unwrap_or_default(),
+            open_timeout: Duration::from_millis(v2::DEFAULT_OPEN_TIMEOUT_MS),
+            ask: Ask::default(),
+        }
+    }
+}
+
+impl Line {
+    fn flow(&self) -> Flow {
+        self.settings.map_or(Flow::None, |s| s.flow)
     }
 }
 
@@ -121,7 +142,7 @@ pub enum Fault {
     Failed,
 }
 
-/// A failure of a serial port.
+/// A failure of a port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SerialError {
     pub step: Step,
@@ -130,6 +151,8 @@ pub struct SerialError {
     pub text: String,
     /// How many of the job's bytes the port had taken before it.
     pub taken: usize,
+    /// The reason code, when it is not the usual one of its step.
+    pub reason: Option<&'static str>,
 }
 
 impl SerialError {
@@ -139,6 +162,15 @@ impl SerialError {
             fault,
             text: text.into(),
             taken: 0,
+            reason: None,
+        }
+    }
+
+    /// This failure, called by a reason code of its own.
+    pub fn called(self, reason: &'static str) -> SerialError {
+        SerialError {
+            reason: Some(reason),
+            ..self
         }
     }
 
@@ -197,6 +229,17 @@ pub trait SerialPort: Send {
 
     /// The next byte the printer sent or sends until `deadline`; `None`: none came.
     fn read(&mut self, deadline: Instant) -> Result<Option<u8>, SerialError>;
+
+    /// The port status of a USB printer ([`by_port_status`]); `None`: the printer or the system does
+    /// not tell. An error may be a printer that is not there any more.
+    fn port_status(&self) -> Result<Option<u8>, SerialError> {
+        Ok(None)
+    }
+
+    /// The IEEE 1284 device id of a USB printer.
+    fn device_id(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Write all of `bytes` to a port that takes as much of a write as it has room for and answers
@@ -407,33 +450,106 @@ pub async fn ports(
     reads: &Arc<InFlight>,
     wait: Duration,
 ) -> Result<Vec<SerialPortInfo>, DeviceError> {
+    let s = system.clone();
+    ask_for_list("serial port list", reads, wait, move || s.list()).await
+}
+
+/// What `list` answers within `wait`; `what` is the name of that list of the system's.
+pub(crate) async fn ask_for_list<T: Send + 'static>(
+    what: &str,
+    reads: &Arc<InFlight>,
+    wait: Duration,
+    list: impl FnOnce() -> Result<Vec<T>, String> + Send + 'static,
+) -> Result<Vec<T>, DeviceError> {
     let Some(token) = reads.enter() else {
         return Err(DeviceError::new(
             reason::DEVICE_TIMEOUT,
-            "earlier requests for the system's serial port list have not been answered yet",
+            format!("earlier requests for the system's {what} have not been answered yet"),
         ));
     };
-    let s = system.clone();
-    match off_runtime(token, wait, move || s.list()).await {
+    match off_runtime(token, wait, list).await {
         Ok(Ok(list)) => Ok(list),
         Ok(Err(e)) | Err(Stopped::Panicked(e)) => Err(DeviceError::new(
             reason::DEVICE_CONNECT,
-            format!("the system did not give its serial port list: {e}"),
+            format!("the system did not give its {what}: {e}"),
         )),
         Err(Stopped::TimedOut) => Err(DeviceError::new(
             reason::DEVICE_TIMEOUT,
             format!(
-                "the system did not give its serial port list within {} ms",
+                "the system did not give its {what} within {} ms",
                 wait.as_millis()
             ),
         )),
     }
 }
 
+/// What a printer's port is and what opens it.
+enum Link {
+    Serial {
+        port: String,
+        system: Arc<dyn SerialSystem>,
+    },
+    Usb {
+        wanted: Wanted,
+        system: Arc<dyn UsbSystem>,
+    },
+}
+
+impl std::fmt::Display for Link {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Link::Serial { port, .. } => write!(f, "serial port {port}"),
+            Link::Usb { wanted, .. } => write!(f, "{wanted}"),
+        }
+    }
+}
+
+impl Link {
+    fn open(
+        &self,
+        settings: Option<&SerialSettings>,
+        exclusive: bool,
+    ) -> Result<Box<dyn SerialPort>, SerialError> {
+        match (self, settings) {
+            (Link::Serial { port, system }, Some(s)) => system.open(port, s, exclusive),
+            (Link::Serial { .. }, None) => {
+                let text = "the job does not say how the port is set up";
+                Err(SerialError::new(Step::Configure, Fault::Failed, text))
+            }
+            // Looked for anew every time: a printer that was plugged in again is another device to
+            // the system.
+            (Link::Usb { wanted, system }, _) => usb::open(&**system, wanted),
+        }
+    }
+
+    /// What an open that did not come back is called.
+    fn not_opened(&self) -> &'static str {
+        match self {
+            Link::Serial { .. } => reason::DEVICE_CONNECT,
+            Link::Usb { .. } => v2::reason::USB_OPEN_FAILED,
+        }
+    }
+
+    /// The printer's lines; `None` on a Bluetooth port, whose driver answers for lines that no wire
+    /// has, and for a USB printer. An error is a port that is not there any more.
+    fn lines(&self, port: &dyn SerialPort) -> Result<Option<Lines>, SerialError> {
+        let Link::Serial { port: name, system } = self else {
+            return Ok(None);
+        };
+        let lines = port.lines()?;
+        let bluetooth = system.list().is_ok_and(|ports| {
+            ports
+                .iter()
+                .any(|p| p.bluetooth && p.port.eq_ignore_ascii_case(name))
+        });
+        Ok((!bluetooth).then_some(lines))
+    }
+}
+
 /// A port kept open between jobs, and how it was set up.
 struct Kept {
     port: Box<dyn SerialPort>,
-    settings: SerialSettings,
+    settings: Option<SerialSettings>,
 }
 
 /// The place of the port between jobs. Whatever works on an open port holds it.
@@ -454,22 +570,6 @@ struct Time {
     deadline: Instant,
 }
 
-/// The printer's lines, `None` on a Bluetooth port: its driver answers for lines that no wire has.
-/// An error is a port that is not there any more.
-fn lines_of(
-    system: &dyn SerialSystem,
-    name: &str,
-    port: &dyn SerialPort,
-) -> Result<Option<Lines>, SerialError> {
-    let lines = port.lines()?;
-    let bluetooth = system.list().is_ok_and(|ports| {
-        ports
-            .iter()
-            .any(|p| p.bluetooth && p.port.eq_ignore_ascii_case(name))
-    });
-    Ok((!bluetooth).then_some(lines))
-}
-
 /// Ask the printer on an open port. The port must be drained: a question in the middle of a job would
 /// be taken for a part of it.
 fn ask(
@@ -480,7 +580,9 @@ fn ask(
     let in_time = || deadline.min(Instant::now() + ANSWER);
     let mut dialogue = Dialogue::begin(in_doubt);
     while let Some(question) = dialogue.question() {
-        port.forget_input()?;
+        if dialogue.forgets() {
+            port.forget_input()?;
+        }
         let until = in_time();
         match port.write(&question, until) {
             Ok(()) => dialogue.heard(port.read(until)?),
@@ -499,44 +601,64 @@ fn ask(
 struct Found {
     status: Status,
     lines: Option<Lines>,
-    /// The printer's own answers, in words, when it was asked.
-    answers: Option<String>,
+    /// What the port status and the printer's own answers say, in words, when there are any.
+    said: Vec<String>,
 }
 
-/// Whether the printer on an open port is ready: its line, where the flow control obeys it, then its
-/// own answers. `in_doubt`: [`Asked::in_doubt`] of the last time this printer was asked.
-fn find_out(
-    system: &dyn SerialSystem,
-    name: &str,
-    port: &mut dyn SerialPort,
-    line: &Line,
-    in_doubt: &AtomicBool,
+/// How the printer on an open port is asked whether it is ready.
+struct Questions {
+    link: Arc<Link>,
+    line: Line,
+    /// [`Asked::in_doubt`] of the last time this printer was asked.
+    in_doubt: Arc<AtomicBool>,
     deadline: Instant,
-) -> Result<Found, SerialError> {
-    let lines = lines_of(system, name, port)?;
-    let obeyed = lines.and_then(|l| obeyed_line(line.settings.flow, &l));
-    let mut found = Found {
-        status: unknown(),
-        lines,
-        answers: None,
-    };
-    if let Some((_, Some(false))) = obeyed {
-        // A question would not leave the port.
-        found.status = by_the_connection(StatusReason::Offline);
-    } else if line.ask.query == StatusQuery::DleEot {
-        let asked = ask(port, in_doubt.load(Ordering::SeqCst), deadline)?;
-        in_doubt.store(asked.in_doubt, Ordering::SeqCst);
-        found.status = asked.status;
-        found.answers = Some(asked.text);
-    }
-    Ok(found)
 }
 
-/// A printer on a serial port. Which settings a job is sent with, and whether the port stays open
-/// after it, the job itself says ([`Line`]).
+impl Questions {
+    /// Its line, where the flow control obeys it, or its port status; then its own answers. `kept`:
+    /// the port was open before.
+    fn ask(&self, port: &mut dyn SerialPort, kept: bool) -> Result<Found, SerialError> {
+        let lines = self.link.lines(port)?;
+        let obeyed = lines.and_then(|l| obeyed_line(self.line.flow(), &l));
+        let mut found = Found {
+            status: unknown(),
+            lines,
+            said: Vec::new(),
+        };
+        if let Some((_, Some(false))) = obeyed {
+            // A question would not leave the port.
+            found.status = by_the_connection(StatusReason::Offline);
+            return Ok(found);
+        }
+        let port_status = match port.port_status() {
+            // The printer of this port may be gone, and there again behind another one.
+            Err(e) if kept => return Err(e),
+            // It was found just now, and cannot tell.
+            status => status.unwrap_or(None),
+        };
+        if let Some(byte) = port_status {
+            let (status, text) = by_port_status(byte);
+            found.status = status;
+            found.said.push(text);
+        }
+        if self.line.ask.query == StatusQuery::DleEot {
+            let asked = ask(port, self.in_doubt.load(Ordering::SeqCst), self.deadline)?;
+            self.in_doubt.store(asked.in_doubt, Ordering::SeqCst);
+            found.said.push(asked.text);
+            if asked.status.ready == Ready::Unknown && found.status.ready == Ready::No {
+                found.status.reasons.extend(asked.status.reasons);
+            } else {
+                found.status = asked.status;
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// A printer on a serial port, or on USB. Which settings a job is sent with, and whether the port
+/// stays open after it, the job itself says ([`Line`]).
 pub struct SerialPrinter {
-    port: String,
-    system: Arc<dyn SerialSystem>,
+    link: Arc<Link>,
     write_timeout: Duration,
     /// The port between jobs, if it is kept open.
     kept: Arc<tokio::sync::Mutex<Option<Kept>>>,
@@ -552,13 +674,35 @@ impl SerialPrinter {
         system: Arc<dyn SerialSystem>,
         write_timeout: Duration,
     ) -> SerialPrinter {
+        let port = port.into();
+        SerialPrinter::on(Link::Serial { port, system }, write_timeout)
+    }
+
+    /// The USB printer `wanted`.
+    pub fn usb(
+        wanted: Wanted,
+        system: Arc<dyn UsbSystem>,
+        write_timeout: Duration,
+    ) -> SerialPrinter {
+        SerialPrinter::on(Link::Usb { wanted, system }, write_timeout)
+    }
+
+    fn on(link: Link, write_timeout: Duration) -> SerialPrinter {
         SerialPrinter {
-            port: port.into(),
-            system,
+            link: Arc::new(link),
             write_timeout,
             kept: Arc::new(tokio::sync::Mutex::new(None)),
             opening: InFlight::new(OPENS_IN_FLIGHT),
             in_doubt: Arc::default(),
+        }
+    }
+
+    fn questions(&self, line: &Line, deadline: Instant) -> Questions {
+        Questions {
+            link: self.link.clone(),
+            line: *line,
+            in_doubt: self.in_doubt.clone(),
+            deadline,
         }
     }
 
@@ -577,9 +721,9 @@ impl SerialPrinter {
             DeviceError::new(
                 reason::DEVICE_TIMEOUT,
                 format!(
-                    "serial port {}: an earlier job or look has not returned from the system yet; \
-                     {what} was not begun",
-                    self.port
+                    "{}: an earlier job or look has not returned from the system yet; {what} was not \
+                     begun",
+                    self.link
                 ),
             )
         })
@@ -604,13 +748,13 @@ impl SerialPrinter {
             Ok(Ok(done)) => Ok(done),
             Ok(Err(e)) => Err(DeviceError::new(
                 reason::DEVICE_WRITE,
-                format!("serial port {}: {what} failed: {e}", self.port),
+                format!("{}: {what} failed: {e}", self.link),
             )),
             Err(_) => Err(DeviceError::new(
                 reason::DEVICE_TIMEOUT,
                 format!(
-                    "serial port {}: the system did not answer within {} ms",
-                    self.port,
+                    "{}: the system did not answer within {} ms",
+                    self.link,
                     time.as_millis()
                 ),
             )),
@@ -625,21 +769,24 @@ impl SerialPrinter {
         patient: bool,
         time: &mut Time,
     ) -> Result<Box<dyn SerialPort>, DeviceError> {
-        let not_opened = |text: String| Err(DeviceError::new(reason::DEVICE_CONNECT, text));
+        let link = &self.link;
+        let not_opened = |text: String| {
+            let text = format!("{link}: {text}");
+            Err(DeviceError::new(link.not_opened(), text))
+        };
         loop {
             let Some(token) = self.opening.enter() else {
                 return not_opened(format!(
-                    "serial port {}: {OPENS_IN_FLIGHT} earlier opens of it have not come back from \
-                     the system yet; nothing was sent",
-                    self.port
+                    "{OPENS_IN_FLIGHT} earlier opens of it have not come back from the system yet; \
+                     nothing was sent"
                 ));
             };
-            let (system, port, settings) = (self.system.clone(), self.port.clone(), line.settings);
+            let (link, settings) = (link.clone(), line.settings);
             let begun = Instant::now();
             // Given up, the call runs on; the port it may still give is dropped with its result,
             // which closes it.
             let opened = off_runtime(token, time.opening, move || {
-                system.open(&port, &settings, exclusive)
+                link.open(settings.as_ref(), exclusive)
             })
             .await;
             let took = begun.elapsed();
@@ -654,18 +801,20 @@ impl SerialPrinter {
                     }
                     tokio::time::sleep(BUSY_RETRY.min(left)).await;
                 }
-                Ok(Err(e)) => return Err(not_done(&self.port, &e)),
+                Ok(Err(e)) => return Err(not_done(&self.link, &e)),
                 Err(Stopped::TimedOut) => {
+                    let ms = line.open_timeout.as_millis();
+                    let such = match &*self.link {
+                        Link::Serial { .. } => {
+                            " - a Bluetooth printer that is off or out of range looks like this"
+                        }
+                        Link::Usb { .. } => "",
+                    };
                     return not_opened(format!(
-                        "serial port {}: the port did not open in {} ms - a Bluetooth printer that \
-                         is off or out of range looks like this; nothing was sent",
-                        self.port,
-                        line.open_timeout.as_millis()
-                    ))
+                        "the port did not open in {ms} ms{such}; nothing was sent"
+                    ));
                 }
-                Err(Stopped::Panicked(e)) => {
-                    return not_opened(format!("serial port {}: the open failed: {e}", self.port))
-                }
+                Err(Stopped::Panicked(e)) => return not_opened(format!("the open failed: {e}")),
             }
         }
     }
@@ -687,10 +836,7 @@ impl SerialPrinter {
         };
         DeviceError::new(
             v2::reason::DEVICE_BUSY,
-            format!(
-                "serial port {} is held by {holder} ({}){tried}",
-                self.port, e.text
-            ),
+            format!("{} is held by {holder} ({}){tried}", self.link, e.text),
         )
     }
 
@@ -704,7 +850,9 @@ impl SerialPrinter {
             .await?;
         let mut time = self.time(line);
         // The bytes cannot leave faster than the line goes, however ready the printer is.
-        let on_the_wire = wire_time(data.len(), line.settings.baud);
+        let on_the_wire = line
+            .settings
+            .map_or(Duration::ZERO, |s| wire_time(data.len(), s.baud));
         let mut before = place.take();
         if before.as_ref().is_some_and(|k| k.settings != line.settings) {
             // Closed before it is opened with the other settings.
@@ -729,16 +877,15 @@ impl SerialPrinter {
                     (Kept { port, settings }, false)
                 }
             };
-            let (system, name) = (self.system.clone(), self.port.clone());
             let (data, deadline) = (data.clone(), time.deadline + on_the_wire);
-            let (line_now, in_doubt) = (*line, self.in_doubt.clone());
+            let questions = self.questions(line, deadline);
             // The port stays in its place only when nothing failed and the job asked for that; in
             // every other case it is closed here.
             let sent = self.on_port(what, place, deadline, move |place| {
                 let port = &mut *open.port;
-                let sent = if line_now.ask.before_job {
-                    find_out(&*system, &name, port, &line_now, &in_doubt, deadline)
-                        .map(|found| Some(found).filter(|f| f.status.ready == Ready::No))
+                let sent = if questions.line.ask.before_job {
+                    let found = questions.ask(port, had);
+                    found.map(|found| Some(found).filter(|f| f.status.ready == Ready::No))
                 } else {
                     Ok(None)
                 };
@@ -757,7 +904,7 @@ impl SerialPrinter {
                         Ok(not_ready)
                     }
                     Err(error) => {
-                        let lines = lines_of(&*system, &name, &*open.port).unwrap_or_default();
+                        let lines = questions.link.lines(&*open.port).unwrap_or_default();
                         Err(Failure { error, lines })
                     }
                 }
@@ -766,7 +913,7 @@ impl SerialPrinter {
             match sent {
                 Ok(None) => return Ok(Handover::Taken),
                 Ok(Some(found)) => {
-                    let PortLook { status, text } = seen(&self.port, &line.settings, found);
+                    let PortLook { status, text } = seen(&self.link, line, found);
                     let text = text.unwrap_or_default();
                     return Ok(Handover::NotReady { status, text });
                 }
@@ -776,15 +923,15 @@ impl SerialPrinter {
                 // sent again: half a receipt would be followed by a whole one.
                 Err(f) if had && f.error.fault == Fault::Failed && f.error.taken == 0 => {
                     tracing::info!(
-                        port = %self.port,
+                        port = %self.link,
                         error = %f.error.text,
-                        "the open serial port took nothing of the job; opening it again"
+                        "the open port took nothing of the job; opening it again"
                     );
                     place = back;
                 }
                 Err(f) => {
                     let allowed = self.write_timeout + on_the_wire;
-                    return Err(self.failed(&f, line.settings.flow, allowed));
+                    return Err(self.failed(&f, line.flow(), allowed));
                 }
             }
         }
@@ -794,7 +941,7 @@ impl SerialPrinter {
     fn failed(&self, failure: &Failure, flow: Flow, allowed: Duration) -> DeviceError {
         let Failure { error, lines } = failure;
         if error.fault != Fault::TimedOut {
-            return not_done(&self.port, error);
+            return not_done(&self.link, error);
         }
         let low = lines
             .and_then(|lines| low_lines(flow, &lines))
@@ -803,9 +950,9 @@ impl SerialPrinter {
         DeviceError::new(
             reason::DEVICE_TIMEOUT,
             format!(
-                "serial port {} did not take the job within {} ms{low}; a part of the job may be on \
-                 paper, the rest was thrown away",
-                self.port,
+                "{} did not take the job within {} ms{low}; a part of the job may be on paper, the \
+                 rest was thrown away",
+                self.link,
                 allowed.as_millis()
             ),
         )
@@ -819,18 +966,11 @@ impl SerialPrinter {
             .place(what, line.open_timeout + self.write_timeout)
             .await?;
         let mut time = self.time(line);
-        let seen = |found: Found| seen(&self.port, &line.settings, found);
-        let looking = |deadline: Instant| {
-            let (system, name) = (self.system.clone(), self.port.clone());
-            let (line, in_doubt) = (*line, self.in_doubt.clone());
-            move |port: &mut dyn SerialPort| {
-                find_out(&*system, &name, port, &line, &in_doubt, deadline)
-            }
-        };
+        let seen = |found: Found| seen(&self.link, line, found);
         if place.is_some() {
-            let look = looking(time.deadline);
+            let questions = self.questions(line, time.deadline);
             let looked = self.on_port(what, place, time.deadline, move |place| {
-                let found = look(&mut *place.as_mut()?.port).ok();
+                let found = questions.ask(&mut *place.as_mut()?.port, true).ok();
                 if found.is_none() {
                     // The device behind the kept port is gone (an adapter pulled out): see what the
                     // port is now.
@@ -845,17 +985,19 @@ impl SerialPrinter {
             place = back;
         }
         let mut port = self.open(line, false, false, &mut time).await?;
-        let look = looking(time.deadline);
-        let looked = self.on_port(what, place, time.deadline, move |_| look(&mut *port));
+        let questions = self.questions(line, time.deadline);
+        let looked = self.on_port(what, place, time.deadline, move |_| {
+            questions.ask(&mut *port, false)
+        });
         match looked.await?.1 {
             Ok(found) => Ok(seen(found)),
-            Err(e) => Err(not_done(&self.port, &e)),
+            Err(e) => Err(not_done(&self.link, &e)),
         }
     }
 }
 
 /// A step that failed at once.
-fn not_done(port: &str, e: &SerialError) -> DeviceError {
+fn not_done(link: &Link, e: &SerialError) -> DeviceError {
     let (code, what) = match e.step {
         Step::Open => (reason::DEVICE_CONNECT, "cannot be opened"),
         Step::Configure => (reason::DEVICE_CONNECT, "does not take these settings"),
@@ -868,7 +1010,8 @@ fn not_done(port: &str, e: &SerialError) -> DeviceError {
             "failed while the job was being sent (a part of it may be on paper)",
         ),
     };
-    DeviceError::new(code, format!("serial port {port} {what}: {}", e.text))
+    let code = e.reason.unwrap_or(code);
+    DeviceError::new(code, format!("{link} {what}: {}", e.text))
 }
 
 /// The printer's line that the flow control obeys, and what it shows. With the other two the lines
@@ -896,9 +1039,9 @@ fn low_lines(flow: Flow, lines: &Lines) -> Option<String> {
 /// What a look at a port that opens says. No more than is known: the port opens, what the printer's
 /// line shows where the flow control obeys it (a Bluetooth port has no lines), and what the printer
 /// answered if it was asked.
-fn seen(port: &str, settings: &SerialSettings, found: Found) -> PortLook {
-    let obeyed = found.lines.map(|l| obeyed_line(settings.flow, &l));
-    let shows = match (obeyed, &found.answers) {
+fn seen(link: &Link, line: &Line, found: Found) -> PortLook {
+    let obeyed = found.lines.map(|l| obeyed_line(line.flow(), &l));
+    let shows = match (obeyed, link) {
         (Some(Some((name, Some(true)))), _) => {
             format!("{name} is up: the printer is ready to take data")
         }
@@ -906,24 +1049,27 @@ fn seen(port: &str, settings: &SerialSettings, found: Found) -> PortLook {
             format!("{name} is low: the printer is off, not connected or not ready to take data")
         }
         (Some(Some((name, None))), _) => format!("the system does not tell whether {name} is up"),
-        // Its answers say more than what cannot be seen without them.
-        (Some(None) | None, Some(_)) => String::new(),
-        (Some(None), None) => {
-            let how = if settings.flow == Flow::XonXoff {
+        // What it said is more than what cannot be seen without it.
+        _ if !found.said.is_empty() => String::new(),
+        (Some(None), _) => {
+            let how = if line.flow() == Flow::XonXoff {
                 "with XON/XOFF"
             } else {
                 "without flow control"
             };
             format!("{how} a printer cannot be told from a port with nothing on it")
         }
-        (None, None) => "it is a Bluetooth port, which has no lines of the printer: whether the \
-                         printer is ready is not known without asking it (status = \"dle_eot\" in \
-                         its profile)"
-            .to_string(),
+        (None, Link::Serial { .. }) => {
+            "it is a Bluetooth port, which has no lines of the printer: whether the printer is ready \
+             is not known without asking it (status = \"dle_eot\" in its profile)"
+                .to_string()
+        }
+        (None, Link::Usb { .. }) => "its port status cannot be read".to_string(),
     };
-    let opens = format!("serial port {port} opens ({settings})");
-    let said = [opens, shows, found.answers.unwrap_or_default()];
-    let said: Vec<String> = said.into_iter().filter(|s| !s.is_empty()).collect();
+    let how = line.settings.map(|s| format!(" ({s})")).unwrap_or_default();
+    let mut said = vec![format!("{link} opens{how}"), shows];
+    said.extend(found.said);
+    said.retain(|s| !s.is_empty());
     PortLook {
         status: found.status,
         text: Some(said.join("; ")),
@@ -983,6 +1129,6 @@ impl Device for SerialPrinter {
 fn no_line() -> DeviceError {
     DeviceError::new(
         reason::DEVICE_CONNECT,
-        "a serial printer needs the settings of its port with every job",
+        "this printer needs the settings of its port with every job",
     )
 }

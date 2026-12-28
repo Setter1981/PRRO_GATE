@@ -405,6 +405,8 @@ pub enum Method {
     /// ESC/POS commands over a serial port. Version 2 only ([`v2::Serial`]): the settings have no
     /// such method, and no version 1 answer names it.
     Serial,
+    /// ESC/POS commands to a USB printer directly. Version 2 only ([`v2::Usb`]), as `Serial`.
+    Usb,
 }
 
 impl Method {
@@ -416,6 +418,7 @@ impl Method {
             Method::WindowsRaw => "windows_raw",
             Method::WindowsDriver => "windows_driver",
             Method::Serial => "serial",
+            Method::Usb => "usb",
         }
     }
 }

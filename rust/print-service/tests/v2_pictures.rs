@@ -393,7 +393,8 @@ async fn a_preview_shows_the_paper_and_touches_nothing() {
     let (code, a) = post(&svc, "/v2/preview", &body).await;
     assert_eq!((code, &a["reason_code"]), (400, &json!("bad_item")), "{a}");
     body["items"] = json!([{"kind": "rule"}]);
-    body["printer"]["connection"] = json!({"kind": "usb", "vendor_id": 1, "product_id": 2});
+    // The settings do not allow it.
+    body["printer"]["connection"] = json!({"kind": "file", "dir": "/nowhere"});
     let (code, a) = post(&svc, "/v2/preview", &body).await;
     assert_eq!(code, 200, "{a}");
     assert_eq!(a["lines"][0]["text"], "-".repeat(32), "{a}");

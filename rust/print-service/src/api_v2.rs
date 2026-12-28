@@ -43,6 +43,7 @@ pub(crate) fn routes() -> Router<Arc<Registry>> {
         .route("/v2/about", get(about))
         .route("/v2/system/printers", get(system_printers))
         .route("/v2/system/serial", get(system_serial))
+        .route("/v2/system/usb", get(system_usb))
 }
 
 // ── the answers in their version 2 form ──────────────────────────────────────
@@ -579,6 +580,25 @@ async fn system_serial(
             schema_version: SCHEMA_VERSION,
             supported: ports.is_some(),
             ports: ports.unwrap_or_default(),
+        })
+        .into_response(),
+        Err((status, code, text)) => error_response(status, code, text),
+    }
+}
+
+async fn system_usb(
+    State(reg): State<Arc<Registry>>,
+    query: Result<Query<WaitQuery>, QueryRejection>,
+) -> Response {
+    let list = match list_wait(&reg, query) {
+        Ok(wait) => reg.system_usb(wait).await.map_err(no_list),
+        Err(e) => Err(e),
+    };
+    match list {
+        Ok(printers) => Json(v2::UsbPrinterList {
+            schema_version: SCHEMA_VERSION,
+            supported: printers.is_some(),
+            printers: printers.unwrap_or_default(),
         })
         .into_response(),
         Err((status, code, text)) => error_response(status, code, text),

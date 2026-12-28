@@ -28,6 +28,10 @@ fn mode() -> impl Strategy<Value = Mode> {
     select(&[Mode::Wait, Mode::Queue][..])
 }
 
+fn hold() -> impl Strategy<Value = Hold> {
+    select(&[Hold::PerJob, Hold::KeepOpen][..])
+}
+
 fn serial() -> impl Strategy<Value = Serial> {
     (
         "(COM|com)[1-9][0-9]?",
@@ -38,7 +42,7 @@ fn serial() -> impl Strategy<Value = Serial> {
         of(select(
             &[Flow::None, Flow::RtsCts, Flow::DtrDsr, Flow::XonXoff][..],
         )),
-        of(select(&[Hold::PerJob, Hold::KeepOpen][..])),
+        of(hold()),
         of(v2::OPEN_TIMEOUT_MS),
     )
         .prop_map(
@@ -783,6 +787,7 @@ fn a_damaged_query_is_refused() {
         "/v1/system/printers",
         "/v2/system/printers",
         "/v2/system/serial",
+        "/v2/system/usb",
         "/v1/printers/front/test",
     ];
     virtually(async {
@@ -851,13 +856,14 @@ fn connection() -> impl Strategy<Value = Connection> {
             }
         ),
         serial().prop_map(Connection::Serial),
-        (any::<u16>(), any::<u16>(), of(words()), of(words())).prop_map(
-            |(vendor_id, product_id, serial, port_path)| {
+        (any::<[u16; 2]>(), of(words()), of(words()), of(hold())).prop_map(
+            |([vendor_id, product_id], serial, port_path, hold)| {
                 Connection::Usb(v2::Usb {
                     vendor_id,
                     product_id,
                     serial,
                     port_path,
+                    hold,
                 })
             }
         ),

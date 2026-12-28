@@ -23,6 +23,7 @@ use serde::{Deserialize, Deserializer};
 
 use crate::caps::{Capabilities, Overrides};
 use crate::origins::Origins;
+use crate::usb::Wanted;
 
 /// The default listen address: the local computer only, port 9120.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:9120";
@@ -47,6 +48,8 @@ pub enum Target {
     /// A serial port, by the system's name for it. Only a version 2 request describes one: the
     /// settings have no such method.
     Serial(String),
+    /// A USB printer, by what tells it from the others. The settings have no such method either.
+    Usb(Wanted),
 }
 
 impl Target {
@@ -56,7 +59,7 @@ impl Target {
         match self {
             Target::WindowsPrinter(name) => name == DEFAULT_PRINTER,
             Target::WindowsDriver(d) => d.printer == DEFAULT_PRINTER,
-            Target::Tcp(_) | Target::Dir(_) | Target::Serial(_) => false,
+            Target::Tcp(_) | Target::Dir(_) | Target::Serial(_) | Target::Usb(_) => false,
         }
     }
 }
@@ -771,6 +774,7 @@ fn printer(value: toml::Value, platform: Platform) -> Result<PrinterSettings, St
         }
         // `method` above knows no such name: a serial printer is only described in a request.
         Method::Serial => return Err("a serial printer cannot be named in the settings".into()),
+        Method::Usb => return Err("a usb printer cannot be named in the settings".into()),
     };
     let caps = if method == Method::WindowsDriver {
         Capabilities::for_driver(raw.base, raw.chars_per_line)?

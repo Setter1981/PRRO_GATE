@@ -417,7 +417,7 @@ async fn ask_on(stream: &mut TcpStream, in_doubt: &mut bool) -> std::io::Result<
     let mut dialogue = Dialogue::begin(std::mem::replace(in_doubt, true));
     while let Some(question) = dialogue.question() {
         // What was sent before the question is not its answer.
-        loop {
+        while dialogue.forgets() {
             match stream.try_read(&mut [0; 64]) {
                 Ok(0) => break,
                 Ok(_) => {}

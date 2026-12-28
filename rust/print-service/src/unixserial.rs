@@ -97,7 +97,7 @@ struct Port {
     unsent: bool,
 }
 
-fn failed(step: Step, e: &io::Error) -> SerialError {
+pub(crate) fn failed(step: Step, e: &io::Error) -> SerialError {
     let fault = if e.raw_os_error() == Some(libc::EBUSY) {
         Fault::Busy
     } else {

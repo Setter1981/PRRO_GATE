@@ -54,7 +54,7 @@ struct Port {
     unsent: bool,
 }
 
-fn failed(step: Step, e: &io::Error) -> SerialError {
+pub(crate) fn failed(step: Step, e: &io::Error) -> SerialError {
     let busy = [ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION];
     let code = e.raw_os_error().map_or(0, |c| c as u32);
     let fault = if step == Step::Open && busy.contains(&code) {
@@ -68,7 +68,7 @@ fn failed(step: Step, e: &io::Error) -> SerialError {
 }
 
 /// The result of a Windows call that answers 0 for an error.
-fn checked(result: BOOL) -> io::Result<()> {
+pub(crate) fn checked(result: BOOL) -> io::Result<()> {
     if result == 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -76,8 +76,9 @@ fn checked(result: BOOL) -> io::Result<()> {
     }
 }
 
-/// A Rust text as Windows wants it. (A port's name was checked: it has no NUL.)
-fn wide(s: &str) -> Vec<u16> {
+/// A Rust text as Windows wants it. (A port's name was checked: it has no NUL; a USB printer's path
+/// comes from Windows itself.)
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
@@ -287,7 +288,7 @@ impl Drop for Key {
 }
 
 /// The text of `units` up to its NUL.
-fn text(units: &[u16]) -> String {
+pub(crate) fn text(units: &[u16]) -> String {
     let end = units.iter().position(|u| *u == 0).unwrap_or(units.len());
     String::from_utf16_lossy(&units[..end])
 }

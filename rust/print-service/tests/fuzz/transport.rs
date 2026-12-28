@@ -406,13 +406,13 @@ fn due(job: &Job, kept: bool, windows: bool) -> Due {
 
 fn line(job: &Job) -> Line {
     Line {
-        settings: SerialSettings {
+        settings: Some(SerialSettings {
             baud: job.baud,
             data_bits: 8,
             parity: Parity::None,
             stop_bits: 1,
             flow: Flow::None,
-        },
+        }),
         hold: job.hold,
         open_timeout: Duration::from_secs(20),
         ask: Ask::default(),
@@ -444,6 +444,7 @@ impl Way {
             spooler: None,
             drawer: None,
             serial: Some(Arc::new(ports.clone())),
+            usb: None,
             devices: Arc::new(device_of),
         };
         let reg = Registry::start_on(&settings, systems);
@@ -888,13 +889,13 @@ async fn on_a_slow_port(turns: Vec<Turn>) -> Verdict {
             s.got.clear();
         });
         let line = Line {
-            settings: SerialSettings {
+            settings: Some(SerialSettings {
                 baud,
                 data_bits: 8,
                 parity: Parity::None,
                 stop_bits: 1,
                 flow: Flow::None,
-            },
+            }),
             hold: if turn.keep {
                 Hold::KeepOpen
             } else {

@@ -264,9 +264,9 @@ fn about(port: u16) -> v2::About {
 /// What this build prints through by itself.
 fn connections() -> Vec<&'static str> {
     if cfg!(windows) {
-        vec!["tcp", "windows_raw", "windows_driver", "serial"]
+        vec!["tcp", "windows_raw", "windows_driver", "serial", "usb"]
     } else {
-        vec!["tcp", "serial"]
+        vec!["tcp", "serial", "usb"]
     }
 }
 
@@ -288,7 +288,7 @@ fn without_a_settings_file_the_program_serves_and_says_what_it_is() {
     let features = [
         "serial", "unencodable", "qr_picture", "barcode", "condensed", "beep", "density", "preview",
         "text_scale", "underline", "inverse", "table", "image", "logo", "raw",
-        "status",
+        "status", "usb",
     ];
     assert_eq!(a.features, features);
     assert_eq!(a.ignored_settings, [""; 0]);
