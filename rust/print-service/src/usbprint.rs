@@ -8,6 +8,7 @@
 //! * The printer's vendor, product and serial number are read from that path; of a printer that is a
 //!   part of a larger device the serial number is the whole device's. Its socket is the way to it
 //!   that Windows knows (its location path).
+//!   The list is sorted by the paths: Windows promises no order.
 //! * Every call on an open printer is an overlapped one: when its time is out it is cancelled
 //!   (`CancelIoEx`), and Windows says how many bytes had gone. A driver that does not let go of a
 //!   cancelled call holds the thread; the caller stops waiting for it (`serial`).
@@ -45,7 +46,7 @@ use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows_sys::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 
 use crate::serial::{
-    pause, write_pieces, Lines, SerialError, SerialPort, Step, SystemClock, LOOK_EVERY,
+    pause, write_pieces, Fault, Lines, SerialError, SerialPort, Step, SystemClock, LOOK_EVERY,
 };
 use crate::status::ANSWER;
 use crate::usb::{device_id_of, windows_name, windows_socket, UsbDevice, UsbSystem};
@@ -262,6 +263,15 @@ impl SerialPort for Port {
         let (answer, n) = self.asked::<1024>(IOCTL_USBPRINT_GET_1284_ID).ok()?;
         Some(device_id_of(&answer[..n]))
     }
+
+    /// The driver cannot ask a printer that is gone for its port status. One that is there and cannot
+    /// tell may look the same: then it is opened anew for every job, which harms nothing.
+    fn still_there(&self) -> Result<(), SerialError> {
+        match self.port_status() {
+            Err(e) if e.fault != Fault::TimedOut => Err(e),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// A list of the Setup API, destroyed when dropped.
@@ -309,6 +319,8 @@ fn list() -> io::Result<Vec<UsbDevice>> {
             Err(e) => return Err(e),
         }
     }
+    // Of a printer's two interfaces the one with the lower number (`mi_00`) comes first.
+    printers.sort_by(|a: &UsbDevice, b| a.path.cmp(&b.path));
     Ok(printers)
 }
 

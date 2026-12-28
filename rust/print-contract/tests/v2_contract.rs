@@ -367,6 +367,7 @@ fn the_reason_codes_are_version_ones_that_still_apply_and_version_twos_own() {
             "raw_disabled",
             "raw_needs_a_byte_connection",
             "usb_ambiguous",
+            "usb_described_twice",
             "usb_interface_taken",
             "usb_open_failed",
         ])

@@ -82,13 +82,15 @@
 //! `rts_cts` or `dtr_dsr` a printer whose line (CTS, DSR) is low takes no data now: that is
 //! `not_ready`. A port another program holds is `unknown`.
 //!
-//! **A USB printer** gets the same ESC/POS bytes, and `printed` means that it took every one.
-//! Nothing is installed for it: Windows and Linux have the driver that lets a program write to a
-//! printer of the USB printer class, and only such printers can be reached (and are in `GET
-//! /v2/system/usb`). `vendor_id` and `product_id` say the model. Which one of that model it is, says
-//! `serial`, or `port_path` for a printer that has no serial number; with both the serial number
-//! decides, and the socket only among printers that share it. A `serial` is compared without regard
-//! to capitals. The printer is looked for by this description at every open, so it is found again
+//! **A USB printer** gets the same ESC/POS bytes, and `printed` means that the system's driver took
+//! every one for it. (On Linux the last piece of a job, 8 KiB at most, may still fail on its way: the
+//! system does not tell that, and it is `printed` too.) Nothing is installed for it: Windows and Linux
+//! have the driver that lets a program write to a printer of the USB printer class, and only printers
+//! that driver has can be reached (and are in `GET /v2/system/usb`).
+//!
+//! `vendor_id` and `product_id` say the model. Which one of that model it is, says `serial`, or
+//! `port_path` for a printer that has no serial number; with both the serial number decides, and the
+//! socket only among printers that share it. A `serial` is compared without regard to capitals. The printer is looked for by this description at every open, so it is found again
 //! after it was pulled out and plugged in (by `port_path`: in the same socket).
 //!
 //! - None is connected: the job ends `device_connect`.
@@ -97,7 +99,9 @@
 //! - It is connected, but the system has not given it to its printer driver (another driver or
 //!   program has it): `usb_interface_taken`.
 //! - The system does not let it be opened: `usb_open_failed`, with the system's error number in the
-//!   text.
+//!   text. The same when the printer was pulled out, or another one took its place, while it was
+//!   opened.
+//! - This service has it open itself, under another description: `usb_described_twice`.
 //!
 //! Nothing was sent in any of these. `hold` means what it does for a serial port.
 //!
@@ -327,7 +331,7 @@
 //! | `tcp` | `tcp:<host>:<port>`: an IP address in its usual form, a host name in lower case without a dot at its end |
 //! | `windows_raw`, `windows_driver` | `windows_raw:<name in lower case>`, `windows_driver:<name in lower case>` (`@default` is a key of its own) |
 //! | `serial` | `serial:<port>`: `COM3` in capitals on Windows; elsewhere the path the given one leads to (`/dev/serial/by-id/…` and `/dev/ttyUSB0` are one key), or as it was given when there is no such device now |
-//! | `usb` | `usb:<vendor>:<product>`, four hexadecimal digits each, then `:<serial>` and `@<port_path>`, those that are given, in capitals: `usb:04b8:0202:J2` |
+//! | `usb` | `usb:<vendor>:<product>`, four hexadecimal digits each, then `:"<serial>"` and `@"<port_path>"`, those that are given, in capitals and in quotes: `usb:04b8:0202:"J2"` |
 //! | `file` | `file:<dir>`, without a slash at its end |
 //!
 //! So two callers that describe one address share one queue, and their jobs print one after
@@ -337,7 +341,9 @@
 //!
 //! A host name is not resolved to find the key: **a host name and its IP address are two keys**, so
 //! two queues — the service then may connect to the printer twice at once. So are a USB printer's
-//! serial number and its socket. Describe one printer one way.
+//! two numbers alone, its serial number and its socket: there only one of the queues can have the
+//! printer at a time, and a job of the other one ends `usb_described_twice` when it is not given back
+//! in time (with `keep_open` it is not). **One printer, one description**, `hold` aside.
 //!
 //! What names a printer has a longest length, in characters: the host of an address 253, a Windows
 //! printer's name 260, a `dir` 1024, a serial `port` and the `serial` and `port_path` of a USB printer
@@ -372,7 +378,8 @@
 //! | `device_busy` | failed | 502 | another program holds the serial port or the USB printer, and did not give it back within the time a device has; nothing was sent |
 //! | `usb_ambiguous` | failed | 502 | more than one connected USB printer fits the description; nothing was sent |
 //! | `usb_interface_taken` | failed | 502 | the USB printer is connected, but the system has not given it to its printer driver; nothing was sent |
-//! | `usb_open_failed` | failed | 502 | the system did not let the USB printer be opened; nothing was sent |
+//! | `usb_open_failed` | failed | 502 | the system did not let the USB printer be opened, or the printer changed while it was opened; nothing was sent |
+//! | `usb_described_twice` | failed | 502 | this service itself has the USB printer open, for requests that describe it in another way ("One queue per physical printer"), and did not give it back within the time a device has; nothing was sent |
 //!
 //! The outcome `not_ready` has no reason code, its `status` says why; its HTTP status is 503.
 //!
@@ -466,6 +473,8 @@ pub mod reason {
     pub const USB_INTERFACE_TAKEN: &str = "usb_interface_taken";
     /// The USB printer could not be opened.
     pub const USB_OPEN_FAILED: &str = "usb_open_failed";
+    /// This service has the USB printer open itself, for requests that describe it in another way.
+    pub const USB_DESCRIBED_TWICE: &str = "usb_described_twice";
 
     /// Every reason code of version 2.
     pub const ALL: &[&str] = &[
@@ -489,6 +498,7 @@ pub mod reason {
         USB_AMBIGUOUS,
         USB_INTERFACE_TAKEN,
         USB_OPEN_FAILED,
+        USB_DESCRIBED_TWICE,
         DEVICE_WRITE,
         DEVICE_TIMEOUT,
     ];

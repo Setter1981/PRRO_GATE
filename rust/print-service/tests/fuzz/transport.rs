@@ -252,10 +252,10 @@ impl Clock for Hands {
 
 impl Port {
     /// With the loop the Unix ports have.
-    fn write_as_unix(&self, bytes: &[u8]) -> Result<(), SerialError> {
+    fn write_as_unix(&self, bytes: &[u8], deadline: Instant) -> Result<(), SerialError> {
         let for_good = Mutex::new(false);
         let broken = |e: &io::Error| SerialError::new(Step::Write, Fault::Failed, e.to_string());
-        write_whole(bytes, End(&self.0, &for_good), broken, || {
+        write_whole(bytes, deadline, End(&self.0, &for_good), broken, || {
             if *for_good.lock().unwrap() {
                 Err(SerialError::timed_out(Step::Write))
             } else {
@@ -297,7 +297,7 @@ impl SerialPort for Port {
         if self.0.with(|s| s.windows) {
             self.write_as_windows(bytes, deadline)
         } else {
-            self.write_as_unix(bytes)
+            self.write_as_unix(bytes, deadline)
         }
     }
 

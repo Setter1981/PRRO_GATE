@@ -331,6 +331,10 @@ impl SerialPort for Handle {
     fn port_status(&self) -> Result<Option<u8>, SerialError> {
         self.bus.with(|s| Ok(s.says[self.printer(s)?]))
     }
+
+    fn still_there(&self) -> Result<(), SerialError> {
+        self.bus.with(|s| self.printer(s)).map(|_| ())
+    }
 }
 
 /// Serial numbers are compared so.
@@ -355,9 +359,9 @@ fn who(s: &Seen, model: u16, serial: Option<&str>, place: Option<&str>) -> Who {
     match fit[..] {
         [] => Err(reason::DEVICE_CONNECT),
         [one] if s.taken[one.printer] => Err(v2::reason::USB_INTERFACE_TAKEN),
-        [one] if s.held[one.printer] || s.open.contains(&one.time) => {
-            Err(v2::reason::DEVICE_BUSY)
-        }
+        // By the service itself, for another description: a description comes to its own handle first.
+        [one] if s.open.contains(&one.time) => Err(v2::reason::USB_DESCRIBED_TWICE),
+        [one] if s.held[one.printer] => Err(v2::reason::DEVICE_BUSY),
         [one] => Ok(one),
         _ => Err(v2::reason::USB_AMBIGUOUS),
     }
@@ -510,7 +514,8 @@ impl Run {
         }
         self.met[0] += u32::from(want.0 == "printed" && one_of > 1);
         self.met[4] += u32::from(want.1 == v2::reason::USB_INTERFACE_TAKEN);
-        self.met[5] += u32::from(want.1 == v2::reason::DEVICE_BUSY);
+        let held = [v2::reason::DEVICE_BUSY, v2::reason::USB_DESCRIBED_TWICE];
+        self.met[5] += u32::from(held.contains(&want.1));
         self.met[6] += u32::from(want.0 == "not_ready" && found.is_ok());
         self.kept.remove(&key);
         if let (Ok(p), true, true) = (found, m.keep, want.0 != "failed") {
@@ -598,8 +603,9 @@ impl Run {
 async fn on_the_bus(steps: &[Step]) -> Result<[u32; 8], String> {
     let bus = Bus(Arc::default());
     let settings = Settings {
-        // Of real time: a held printer is tried again no longer.
-        write_timeout: Duration::from_millis(1),
+        // Of real time: a held printer is tried again so long, and every other job has it from its
+        // open to its first byte.
+        write_timeout: Duration::from_millis(100),
         max_wait: Duration::from_secs(600),
         idle_printer: Duration::from_secs(86_400),
         max_described_printers: 1000,

@@ -39,29 +39,37 @@ const CHIP: usize = 64;
 /// The bytes sent at a time under DTR/DSR flow control.
 const PIECE: usize = 64;
 
-/// Wait for one of poll's `events` on an open port, until `deadline`: then the time is out.
+/// Wait for one of poll's `events` on an open port. `Ok` is said only when it was seen; at the
+/// `deadline` the time is out, which is a failure like a port that is gone.
 pub(crate) fn wait_for(
     fd: RawFd,
     events: libc::c_short,
     deadline: Instant,
 ) -> Result<(), SerialError> {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        return Err(SerialError::timed_out(Step::Write));
-    }
-    let mut p = libc::pollfd {
-        fd,
-        events,
-        revents: 0,
-    };
-    let ms = libc::c_int::try_from(left.as_millis() + 1).unwrap_or(libc::c_int::MAX);
-    // SAFETY: `p` is one pollfd, valid during the call.
-    match checked(unsafe { libc::poll(&mut p, 1, ms) }) {
-        Err(e) if e.kind() != ErrorKind::Interrupted => Err(failed(Step::Write, &e)),
-        _ if p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 => Err(
-            SerialError::new(Step::Write, Fault::Failed, "the port is gone"),
-        ),
-        _ => Ok(()),
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(SerialError::timed_out(Step::Write));
+        }
+        let mut p = libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        let ms = libc::c_int::try_from(left.as_millis() + 1).unwrap_or(libc::c_int::MAX);
+        // SAFETY: `p` is one pollfd, valid during the call.
+        match checked(unsafe { libc::poll(&mut p, 1, ms) }) {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            polled => polled.map_err(|e| failed(Step::Write, &e))?,
+        }
+        if p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            let text = "the port is gone";
+            return Err(SerialError::new(Step::Write, Fault::Failed, text));
+        }
+        if p.revents & events != 0 {
+            return Ok(());
+        }
+        // The time ran out and nothing was seen.
     }
 }
 
@@ -269,6 +277,7 @@ impl Port {
     fn put(&self, bytes: &[u8], deadline: Instant) -> Result<(), SerialError> {
         write_whole(
             bytes,
+            deadline,
             &self.file,
             |e| failed(Step::Write, e),
             || self.wait_for_room(deadline),

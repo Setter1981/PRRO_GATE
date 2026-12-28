@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use print_contract::{reason, v2};
 
 use super::tests::plug;
-use super::{list, UsbLp};
+use super::{list, not_given, not_opened, Port, UsbLp};
 use crate::device::{Device, Handover};
 use crate::serial::{Fault, Line, SerialError, SerialPort, SerialPrinter};
 use crate::usb::{UsbDevice, UsbSystem, Wanted};
@@ -99,6 +99,35 @@ fn nothing_is_written_after_the_deadline() {
     assert_eq!((e.fault, e.taken), (Fault::TimedOut, 0));
     port.write(b"a receipt", Instant::now() + Duration::from_secs(20))
         .unwrap();
+}
+
+#[test]
+fn what_a_person_can_do_is_said() {
+    let denied = std::io::Error::from_raw_os_error(libc::EACCES);
+    let e = not_opened("/dev/usb/lp0", &denied);
+    assert!(e.text.contains("the group that /dev/usb/lp0 belongs to, usually `lp`"), "{e:?}");
+    let e = not_opened("/dev/usb/lp0", &std::io::Error::from_raw_os_error(libc::ENOENT));
+    assert!(!e.text.contains("group"), "{e:?}");
+
+    let dir = tempfile::tempdir().unwrap();
+    assert!(not_given(dir.path()).contains("another driver"));
+    assert!(not_given(&dir.path().join("usblp")).contains("`modprobe usblp`"));
+}
+
+/// A printer that is gone is found so before anything is written to it: the pipe has lost its reader.
+#[test]
+fn a_printer_that_is_gone_is_said_to_be() {
+    let dir = tempfile::tempdir().unwrap();
+    let lp0 = dir.path().join("lp0");
+    let held = pipe(&lp0);
+    let gone = Port(OpenOptions::new().write(true).open(&lp0).unwrap());
+    assert_eq!(gone.still_there(), Ok(()));
+    // One that is only busy is there.
+    let mut full = Port(gone.0.try_clone().unwrap());
+    full.write(&[b'x'; 4096], Instant::now() + Duration::from_secs(20)).unwrap();
+    assert_eq!(gone.still_there(), Ok(()));
+    drop(held);
+    assert_eq!(gone.still_there().unwrap_err().fault, Fault::Failed);
 }
 
 /// The driver itself names 04b8:0202, a receipt printer whose interface says the maker's own class.

@@ -403,9 +403,12 @@ pub enum Method {
     /// job's text and QR codes on the driver's page. Windows only.
     WindowsDriver,
     /// ESC/POS commands over a serial port. Version 2 only ([`v2::Serial`]): the settings have no
-    /// such method, and no version 1 answer names it.
+    /// such method, and no version 1 answer names it: the refusal of an unknown method lists the
+    /// four above, as it always did, so this one is not read either.
+    #[serde(skip_deserializing)]
     Serial,
     /// ESC/POS commands to a USB printer directly. Version 2 only ([`v2::Usb`]), as `Serial`.
+    #[serde(skip_deserializing)]
     Usb,
 }
 
