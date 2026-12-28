@@ -790,9 +790,8 @@ fn the_paper_holds_the_job_and_nothing_else() {
             (Some(want), Some(_)) => Err(format!("printed in spite of {want:?}")),
             (None, None) => Err(format!("not printed: {answer:?}")),
             (None, Some(bytes)) => {
-                ok(answer.outcome == Outcome::Printed && done.code == 200, || {
-                    format!("printed, and yet {answer:?}")
-                })?;
+                let said = answer.outcome == Outcome::Printed && done.code == 200;
+                ok(said, || format!("printed, and yet {answer:?}"))?;
                 let met = paper_is(items, *beep, &sheet, &done, bytes)?;
                 for (tally, (what, _)) in tallies.iter().zip(MET) {
                     tally.when(met.contains(what));
@@ -906,7 +905,8 @@ fn the_letters_of_a_receipt_have_the_bytes_of_the_page() {
 fn no_control_character_reaches_a_printer() {
     let texts = ("[a-z ]{0,20}", "[a-z ]{0,20}", any::<bool>());
     let cases = (texts, 0..5usize, profile_2());
-    check(seeds!("control"), cases, |((a, b, small), place, profile)| {
+    check(seeds!("control"), cases, |(texts, place, profile)| {
+        let (a, b, small) = texts;
         let caps = Capabilities::for_driver(profile.base, profile.chars_per_line)?;
         let controls = (0..0xA0u8).map(char::from).filter(|c| c.is_control());
         // A line feed ends a line of a text, and nothing else.
@@ -1120,7 +1120,8 @@ impl Drawing<'_> {
             }
             Err(PlanError::Item(r)) => {
                 let index = r.item_index.unwrap_or(usize::MAX);
-                let too_small = metrics(page, grid)?.grid_w / (self.sheet.condensed as u32) < MIN_CELL;
+                let cell = metrics(page, grid)?.grid_w / self.sheet.condensed as u32;
+                let too_small = cell < MIN_CELL;
                 let known = match self.items.get(index) {
                     Some(Item::Qr { .. }) => true,
                     Some(Item::Text { condensed, .. } | Item::Pair { condensed, .. }) => {

@@ -556,7 +556,8 @@ number is wrong.
 | `POST /v2/print` | a job |
 | `POST /v2/look` | how a described printer is now |
 | `POST /v2/test` | the test sheet on a described printer |
-| `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`, `unencodable`), `ignored_settings` (keys of its settings file it does not know), `browser_origins` (how many origins of web pages may call), the session, the address |
+| `POST /v2/preview` | what a job would look like on paper, without printing it: **Preview**, below |
+| `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`, `unencodable`, `qr_picture`, `barcode`, `condensed`, `beep`, `density`, `preview`), `ignored_settings` (keys of its settings file it does not know), `browser_origins` (how many origins of web pages may call), the session, the address |
 | `GET /v2/system/printers?wait_ms=5000` | the printers the operating system knows |
 | `GET /v2/system/serial?wait_ms=5000` | the serial ports the operating system knows |
 
@@ -593,18 +594,51 @@ A connection this service does not have is refused `connection_not_supported`; `
 those it has.
 
 **The profile** — what the printer is: `base` and, over it, the keys of a `[[printer]]` entry
-(`chars_per_line`, `code_page`, `code_page_number`, `cut`, `qr`, `drawer`), and five more:
+(`chars_per_line`, `code_page`, `code_page_number`, `cut`, `qr`, `drawer`), and more:
 
 | key | what |
 |---|---|
+| `qr` | besides `native` and `none`: `raster` and `bit_image`, the service draws the code (**Codes the printer does not draw**, below) |
 | `qr_size` | the size (1–16) of a QR code whose item gives none |
+| `dots_per_line` | how many dots the printer prints across the paper, 200–1200; 384 on 58 mm and 576 on 80 mm if absent |
+| `barcode` | who draws a bar code: `native` (the printer, the default), `raster` (the service) or `none` (its data is printed as text) |
+| `chars_per_line_condensed` | characters on a line of the printer's small font, 16–128; 42 on 58 mm and 64 on 80 mm if absent |
+| `beep` | how the printer beeps: `none` (the default), `bel` (the character BEL) or `esc_b` (`ESC B`) |
+| `density_command`, `density` | how dark to print, sent at the beginning of each job: `gs_paren_k` with -6 (lightest) to 8, 0 is the usual; `dc2_hash` with 0 to 255, the command's own number. Both or neither |
 | `feed_before`, `feed_after` | empty lines (0–255) before the job's first item and after its last one |
 | `cut_after` | `true`: a cut after that; on a printer without a cutter it is in `skipped`, with the number of the job's items as its `index` |
 | `unencodable` | what to do with a letter the code page lacks: `substitute` (the default) or `refuse` |
 
 The feeds and the cut are added to the job's own `feed` and `cut` items, never put instead of them. A
-`windows_driver` printer takes only `base`, `chars_per_line`, `feed_before`, `feed_after` and
-`unencodable`.
+`windows_driver` printer takes only `base`, `chars_per_line`, `chars_per_line_condensed`,
+`feed_before`, `feed_after` and `unencodable`.
+
+**What version 2 prints besides the items of version 1:**
+
+- `"condensed": true` on a `text` or a `pair`: the printer's small font, more characters to a line
+  (`chars_per_line_condensed`).
+- `{"kind": "barcode", "data": "1042-77"}`: a Code 128 bar code, 1 to 48 Latin letters, digits and
+  signs. `height` in dots (16–255, 80 if absent); `"text": "none"` leaves out the data under the bars.
+- `"beep": true` beside `items`: the printer beeps when the receipt is ready, before the cut. A printer
+  whose profile has no `beep` prints the job, and the answer says `"beep_unsupported": true`.
+
+**Codes the printer does not draw.** Many cheap printers print rubbish, or nothing, for a QR code sent
+as `native`. Try `"qr": "raster"`, and `"qr": "bit_image"` when that prints rubbish too: the service
+then draws the code and sends it as a picture; `"barcode": "raster"` does the same for bar codes. The
+receipt is printed whatever the size of the code:
+
+- wider than the paper: the squares are made smaller, down to 2 dots, and the answer says
+  `"qr_size_used": 3`;
+- too wide at 2 dots as well: its data is printed as text in its place, `"qr_as_text": true` (for a bar
+  code, too wide at 1 dot, `"barcode_as_text": true`).
+
+A code that comes out cut at the right edge or not in the middle: `dots_per_line` is wrong.
+
+**Preview** (`POST /v2/preview`): the same body as a print. Nothing is printed, queued or remembered,
+and the printer need not be there. The answer has `lines`, one entry for each line on paper with its
+`text` after wrapping and replacing, `align`, `bold`, `double` and `condensed`; a QR code or a bar code
+is one entry (`"kind": "qr"`) with its data as the `text` and the `size` it would be drawn at. A job a
+print would refuse is refused here by the same reason.
 
 **A letter the code page lacks.** A receipt that was issued must be printed, so such a letter is
 replaced and the job is printed; nothing is replaced that the page has:
@@ -977,7 +1011,27 @@ For an `@default` printer the answer names the Windows printer the sheet went to
   A serial port only by version 2.
 - No check of who sends a job, on this computer or beyond it.
 - No named printer models (presets) yet: every capability is set per printer.
-- No pictures or logos, no barcodes, no question to the printer about paper-out.
+- No pictures or logos (bar codes, only by version 2), no question to the printer about paper-out.
 - Nothing survives a restart: queued jobs and job ids are in memory.
 - By design, never: a "COPY" mark, a record of what was printed, removing jobs from a queue,
   printing a whole job as a picture, a signal to any outside collector.
+
+## To check on paper
+
+What the tests cannot tell, because no printer has been asked yet. Each line is one thing to try with a
+real printer; write down the model and what came out.
+
+| what | how to try it | what to look at |
+|---|---|---|
+| a QR code as `raster` and as `bit_image` | `/v2/test` with each | it scans; no white line across it; in the middle; the text after a `bit_image` one has its usual line spacing |
+| the line spacing of `bit_image` (`ESC 3 24`) | the same | some printers count the 24 not in dots: gaps or overlapping in the picture |
+| a picture on a printer whose `dots_per_line` is not a multiple of 8 | a QR code as large as the paper | the picture's bytes pass the edge by up to 7 blank dots: nothing is wrapped or shifted |
+| a bar code as `native` | items with a short and a long number | it scans; a long one (module 1): `GS w` often takes only 2 to 6, and a printer that passes over the 1 prints it wider than the paper, or not at all |
+| a bar code as `raster` | the same | it scans, the short one and the long one |
+| the small font | a `condensed` line of 42 (58 mm) or 64 (80 mm) characters | it takes exactly one line; else set `chars_per_line_condensed` |
+| `beep` as `bel` and as `esc_b` | a job with `"beep": true` | it beeps, and `ESC B` leaves no letters on paper |
+| the density | `gs_paren_k` with -6 and 8, `dc2_hash` with a small and a large number | the darkness changes and nothing is printed for the command; the ranges are from memory, not from a printer's manual |
+| a kept serial port that fails at the first byte (Windows) | pull the adapter out and put it back between two jobs with `keep_open` | the printer may get `ESC ESC @`: is there a stray `@` in front of the receipt |
+| the length of a driver's page | a long receipt by `windows_driver` | one page or several; what is fed at the end |
+| condensed lines by `windows_driver` | a `condensed` line | legible in the font the driver gives |
+| a program that calls version 1 from Windows PowerShell 5.1 with `-Method Post` and no body | `Invoke-RestMethod` without `-ContentType` | Windows PowerShell 5.1 sends a form type on a POST without a body: from memory, to confirm on the operator's PC (it is then refused `browser_request`) |

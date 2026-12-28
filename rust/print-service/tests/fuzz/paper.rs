@@ -122,20 +122,20 @@ fn qr(b: &[u8]) -> Option<(Token, usize)> {
 
 /// The four commands of one bar code: the letters, the height, the module, the code.
 fn barcode(b: &[u8]) -> Option<(Token, usize)> {
-    let [0x1D, b'H', text @ (0 | 2), 0x1D, b'h', height, 0x1D, b'w', size, rest @ ..] = b else {
-        return None;
-    };
-    let [0x1D, b'k', 73, len, rest @ ..] = rest else {
-        return None;
-    };
-    let data = rest.get(..usize::from(*len))?;
-    let token = Token::Barcode {
-        size: *size,
-        height: *height,
-        text: *text == 2,
-        data: data.to_vec(),
-    };
-    Some((token, 13 + data.len()))
+    let (head, rest) = b.split_at_checked(13)?;
+    match head {
+        [0x1D, b'H', text @ (0 | 2), 0x1D, b'h', height, 0x1D, b'w', size, 0x1D, b'k', 73, len] => {
+            let data = rest.get(..usize::from(*len))?;
+            let token = Token::Barcode {
+                size: *size,
+                height: *height,
+                text: *text == 2,
+                data: data.to_vec(),
+            };
+            Some((token, 13 + data.len()))
+        }
+        _ => None,
+    }
 }
 
 /// A number of two bytes, the low one first.
@@ -153,20 +153,16 @@ fn dots(bytes: &[u8]) -> Vec<bool> {
 }
 
 fn raster(b: &[u8]) -> Option<(Token, usize)> {
-    let [_, _, _, _, xl, xh, yl, yh, rest @ ..] = b else {
-        return None;
-    };
-    let (across, rows) = (both(*xl, *xh), both(*yl, *yh));
+    let (head, rest) = b.split_at_checked(8)?;
+    let (across, rows) = (both(head[4], head[5]), both(head[6], head[7]));
     let data = rest.get(..across * rows)?;
     let picture = data.chunks(across.max(1)).map(dots).collect();
     Some((Token::Raster(picture), 8 + data.len()))
 }
 
 fn columns(b: &[u8]) -> Option<(Token, usize)> {
-    let [_, _, _, nl, nh, rest @ ..] = b else {
-        return None;
-    };
-    let data = rest.get(..3 * both(*nl, *nh))?;
+    let (head, rest) = b.split_at_checked(5)?;
+    let data = rest.get(..3 * both(head[3], head[4]))?;
     let columns: Dots = data.chunks(3).map(dots).collect();
     let row = |y: usize| columns.iter().map(|c| c[y]).collect();
     let feed = rest.get(data.len())?;

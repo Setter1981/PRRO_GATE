@@ -70,8 +70,9 @@ fn qr_data() -> impl Strategy<Value = String> {
     ]
 }
 
-/// An item every printer takes, a QR code aside.
-fn good_item() -> impl Strategy<Value = Item> {
+/// An item every printer takes, a QR code aside. (Boxed, as the others that much is built of: whole
+/// they are larger than a test's stack.)
+fn good_item() -> BoxedStrategy<Item> {
     prop_oneof![
         5 => (text(), align(), any::<bool>(), size())
             .prop_map(|(text, align, bold, size)| Item::Text { text, align, bold, size }),
@@ -84,6 +85,7 @@ fn good_item() -> impl Strategy<Value = Item> {
         1 => Just(Item::Cut {}),
         1 => Just(Item::Drawer {}),
     ]
+    .boxed()
 }
 
 /// A text with a character that no printer may be given, or any at all.
@@ -96,7 +98,7 @@ fn wild_text() -> impl Strategy<Value = String> {
 }
 
 /// An item that is refused, or nearly so.
-fn wild_item() -> impl Strategy<Value = Item> {
+fn wild_item() -> BoxedStrategy<Item> {
     prop_oneof![
         3 => wild_text().prop_map(|text| Item::Text {
             text,
@@ -115,6 +117,7 @@ fn wild_item() -> impl Strategy<Value = Item> {
         )
             .prop_map(|(n, size)| Item::Qr { data: "1".repeat(n), size }),
     ]
+    .boxed()
 }
 
 /// The items of a job nothing is wrong with, a letter the code page lacks aside.
@@ -141,8 +144,11 @@ fn barcode() -> impl Strategy<Value = v2::Item> {
         2 => "[0-9]{1,5}[A-Za-z{-]{1,2}[0-9]{1,5}",
     ];
     let text = of(select(&[BarcodeText::Below, BarcodeText::None][..]));
-    (data, of(v2::BARCODE_HEIGHTS), text)
-        .prop_map(|(data, height, text)| v2::Item::Barcode { data, height, text })
+    (data, of(v2::BARCODE_HEIGHTS), text).prop_map(|(data, height, text)| v2::Item::Barcode {
+        data,
+        height,
+        text,
+    })
 }
 
 /// A QR code too large for a narrow paper; the control characters in it are no text's.
@@ -153,7 +159,7 @@ fn large_qr() -> impl Strategy<Value = v2::Item> {
 
 /// An item of version 2 nothing is wrong with: those of version 1, in the small font sometimes, bar
 /// codes and more QR codes.
-fn good_item_2() -> impl Strategy<Value = v2::Item> {
+fn good_item_2() -> BoxedStrategy<v2::Item> {
     let of_version_1 = (good_item(), any::<bool>()).prop_map(|(item, small)| {
         let mut item = v2::Item::from(item);
         if let v2::Item::Text { condensed, .. } | v2::Item::Pair { condensed, .. } = &mut item {
@@ -161,7 +167,7 @@ fn good_item_2() -> impl Strategy<Value = v2::Item> {
         }
         item
     });
-    prop_oneof![14 => of_version_1, 3 => barcode(), 1 => large_qr()]
+    prop_oneof![14 => of_version_1, 3 => barcode(), 1 => large_qr()].boxed()
 }
 
 /// [`good_items`] of version 2.
@@ -191,7 +197,7 @@ fn density() -> impl Strategy<Value = (Option<DensityCommand>, Option<i16>)> {
 }
 
 /// A profile with all that version 2 has.
-pub fn profile_2() -> impl Strategy<Value = Profile> {
+pub fn profile_2() -> BoxedStrategy<Profile> {
     const QRS: &[v2::Qr] = &[
         v2::Qr::Native,
         v2::Qr::Raster,
@@ -200,7 +206,12 @@ pub fn profile_2() -> impl Strategy<Value = Profile> {
         v2::Qr::BitImage,
         v2::Qr::None,
     ];
-    const BARCODES: &[Barcode] = &[Barcode::Native, Barcode::Raster, Barcode::Raster, Barcode::None];
+    const BARCODES: &[Barcode] = &[
+        Barcode::Native,
+        Barcode::Raster,
+        Barcode::Raster,
+        Barcode::None,
+    ];
     let more = (
         weighted(0.8, select(QRS)),
         weighted(0.8, prop_oneof![Just(200), 200..=400u16, 200..=1200u16]),
@@ -209,7 +220,7 @@ pub fn profile_2() -> impl Strategy<Value = Profile> {
         weighted(0.8, select(&[Beep::None, Beep::Bel, Beep::EscB][..])),
         density(),
     );
-    (profile(), more).prop_map(|(p, more)| {
+    let whole = (profile(), more).prop_map(|(p, more)| {
         let (qr, dots_per_line, barcode, chars_per_line_condensed, beep, density) = more;
         Profile {
             qr,
@@ -221,11 +232,12 @@ pub fn profile_2() -> impl Strategy<Value = Profile> {
             density: density.1,
             ..p
         }
-    })
+    });
+    whole.boxed()
 }
 
 /// A profile of a printer that takes commands, with what version 1 has too; all of it is valid.
-pub fn profile() -> impl Strategy<Value = Profile> {
+pub fn profile() -> BoxedStrategy<Profile> {
     let paper = (
         base(),
         of(prop_oneof![Just(16), 16..=128u16]),
@@ -242,7 +254,7 @@ pub fn profile() -> impl Strategy<Value = Profile> {
         of(any::<bool>()),
         of(select(&[Unencodable::Substitute, Unencodable::Refuse][..])),
     );
-    (paper, around).prop_map(|(paper, around)| {
+    let whole = (paper, around).prop_map(|(paper, around)| {
         let (base, chars_per_line, page, code_page_number, cut, qr) = paper;
         let (qr_size, drawer, feed_before, feed_after, cut_after, unencodable) = around;
         Profile {
@@ -259,7 +271,8 @@ pub fn profile() -> impl Strategy<Value = Profile> {
             unencodable,
             ..Profile::of(base)
         }
-    })
+    });
+    whole.boxed()
 }
 
 /// A profile with the contract's defaults filled in.
