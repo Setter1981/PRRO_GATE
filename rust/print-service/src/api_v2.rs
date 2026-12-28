@@ -78,12 +78,20 @@ pub(crate) fn job_response(done: Answered) -> Response {
         answer: a,
         reused,
         notes,
+        not_ready,
     } = done;
-    let status = http_status(&a);
+    let (status, outcome, reason_code) = match not_ready {
+        Some(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            v2::Outcome::NotReady,
+            None,
+        ),
+        None => (http_status(&a), outcome(a.outcome), a.reason_code),
+    };
     let answer = v2::JobAnswer {
         schema_version: SCHEMA_VERSION,
-        outcome: outcome(a.outcome),
-        reason_code: a.reason_code,
+        outcome,
+        reason_code,
         reason_text: a.reason_text,
         job_id: a.job_id,
         item_index: a.item_index,
@@ -101,6 +109,7 @@ pub(crate) fn job_response(done: Answered) -> Response {
         text_scale_lowered: notes.text_scale_lowered,
         image_skipped: notes.image_skipped,
         logo_skipped: notes.logo_skipped,
+        status: not_ready,
     };
     (status, Json(answer)).into_response()
 }
@@ -455,12 +464,12 @@ async fn look(State(reg): State<Arc<Registry>>, body: Result<Bytes, BytesRejecti
         // The key, also when the printer is one the settings name.
         name: d.key.clone(),
         method: d.kind.to_string(),
-        state: if looked.not_ready {
-            v2::State::NotReady
-        } else {
-            state(st.state)
+        state: match (st.state, looked.status.ready) {
+            (print_contract::State::Ready, v2::Ready::No) => v2::State::NotReady,
+            (reached, _) => state(reached),
         },
         state_text: looked.text,
+        status: Some(looked.status),
         queued: st.queued,
         capabilities: capabilities(&d),
         last_error: st.last_error,

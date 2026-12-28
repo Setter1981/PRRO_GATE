@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use print_contract::v2::{Item, Unencodable};
+use print_contract::v2::{Item, Status, StatusQuery, StatusReason, Unencodable};
 use print_contract::{
     reason, v2, DriverPage, InlinePrinter, Method, Outcome, PrinterStatus, SkippedItem, State,
     SystemPrinter, SCHEMA_VERSION,
@@ -34,13 +34,16 @@ use tokio::task::JoinHandle;
 use crate::caps::{Capabilities, Overrides};
 use crate::config::{valid_address, Platform, PrinterSettings, Settings, Target};
 use crate::described::{key_of, Described, Host};
-use crate::device::{Device, DeviceError, EscposTcp, FileDir, Handover, QueueJob, Unavailable};
+use crate::device::{
+    Device, DeviceError, EscposTcp, FileDir, Handover, PortLook, QueueJob, Unavailable,
+};
 use crate::driver::{Drawer, Pen, WindowsDriver};
 use crate::fit::{self, Notes, Ready};
 use crate::origins::Origins;
 use crate::render::{Frame, Layout, Refusal};
 use crate::serial::{Line, SerialPrinter, SerialSystem};
 use crate::spooler::{InFlight, Spooler, WindowsRaw, READS_IN_FLIGHT};
+use crate::status::{by_the_connection, unknown, Ask};
 use crate::time::rfc3339;
 
 /// How many of a named printer's last accepted jobs a repeated `job_id` is looked for in.
@@ -61,6 +64,8 @@ pub enum JobStatus {
     Printed(Handover),
     /// The device failed; not retried.
     Failed(DeviceError),
+    /// The printer was asked first and is not ready: it got nothing of the job. In words too.
+    NotReady(Status, String),
 }
 
 impl JobStatus {
@@ -82,6 +87,8 @@ pub struct Style {
     pub line: Option<Line>,
     /// What is done with a character the printer cannot print.
     pub unencodable: Unencodable,
+    /// What the printer is asked; a serial printer's is in `line` too.
+    pub ask: Ask,
 }
 
 /// A job laid out with these capabilities and nothing else (version 1).
@@ -93,6 +100,7 @@ impl From<Capabilities> for Style {
             pen: None,
             line: None,
             unencodable: Unencodable::Refuse,
+            ask: Ask::default(),
         }
     }
 }
@@ -102,6 +110,8 @@ impl From<Capabilities> for Style {
 pub enum Payload {
     /// The printer's own commands (ESC/POS bytes).
     Bytes(Vec<u8>),
+    /// The same, for a printer that is asked first whether it is ready.
+    IfReady(Vec<u8>, StatusQuery),
     /// The same, for a serial port set up as the job says.
     Serial(Vec<u8>, Line),
     /// The job's layout, for a device that draws it (`windows_driver`), and what with (`None`:
@@ -122,17 +132,17 @@ impl Payload {
     /// The bytes of the job, for the log (a drawing has none of its own).
     fn len(&self) -> usize {
         match self {
-            Payload::Bytes(b) | Payload::Serial(b, _) => b.len(),
+            Payload::Bytes(b) | Payload::IfReady(b, _) | Payload::Serial(b, _) => b.len(),
             Payload::Drawing(..) => 0,
         }
     }
 
     /// What tells two jobs of one id apart: a hash of what goes on paper, kept in memory only. The
-    /// settings of a serial port are not on it.
+    /// settings of a serial port are not on it, nor whether the printer is asked first.
     fn mark(&self) -> u64 {
         let mut h = DefaultHasher::new();
         match self {
-            Payload::Bytes(b) | Payload::Serial(b, _) => b.hash(&mut h),
+            Payload::Bytes(b) | Payload::IfReady(b, _) | Payload::Serial(b, _) => b.hash(&mut h),
             Payload::Drawing(layout, pen) => format!("{layout:?} {pen:?}").hash(&mut h),
         }
         h.finish()
@@ -248,15 +258,34 @@ pub enum NotAccepted {
 }
 
 /// What a fresh look learned besides the printer's state.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Looked {
     /// The driver's page with this look's grid on it, when the look measured it.
     pub page: Option<DriverPage>,
-    /// What was found, in words: why the printer cannot be reached, what a serial port shows.
+    /// What was found, in words: why the printer cannot be reached, what a serial port shows, what
+    /// the printer answered.
     pub text: Option<String>,
-    /// The printer was reached and does not take data now (version 1 has no such state, and no such
-    /// printers).
-    pub not_ready: bool,
+    /// Whether it can print now (version 1 does not say it).
+    pub status: Status,
+}
+
+impl Looked {
+    fn port(PortLook { status, text }: PortLook) -> Looked {
+        Looked {
+            page: None,
+            text,
+            status,
+        }
+    }
+
+    /// Nothing is known but, perhaps, the driver's page.
+    fn page(page: Option<DriverPage>) -> Looked {
+        Looked {
+            page,
+            text: None,
+            status: unknown(),
+        }
+    }
 }
 
 /// One printer: its device, its capabilities, its queue.
@@ -300,6 +329,7 @@ impl Printer {
             pen,
             line,
             unencodable,
+            ask,
         } = style;
         let drawn = self.method == Method::WindowsDriver;
         let Ready {
@@ -311,6 +341,8 @@ impl Printer {
         let payload = if drawn {
             self.device.check(&layout, pen.as_ref())?;
             Payload::Drawing(layout, pen.clone())
+        } else if ask.before_job && line.is_none() {
+            Payload::IfReady(bytes, ask.query)
         } else {
             Payload::of_bytes(bytes, *line)
         };
@@ -322,8 +354,9 @@ impl Printer {
     }
 
     /// Queue a job. One that by `repeats` is the repeat of a job this printer's memory still has is
-    /// not queued again: the first job is followed instead. (The memory is locked to the end: two
-    /// requests with one id at the same moment are one job.)
+    /// not queued again: the first job is followed instead — unless the printer was not ready for
+    /// that one ([`JobStatus::NotReady`]), which then counts for nothing. (The memory is locked to the
+    /// end: two requests with one id at the same moment are one job.)
     pub fn submit(
         &self,
         job_id: &str,
@@ -336,8 +369,11 @@ impl Printer {
         let mut jobs = self.memory.jobs.lock().expect("job ids");
         let known = |r: &Recent| r.job_id.as_deref() == Some(job_id) && r.printer == self.key;
         let used = jobs.iter().position(known).filter(|_| from_caller);
-        let same = |r: &&Recent| repeats == Repeats::ById || r.mark == mark;
-        if let Some(r) = used.map(|i| &jobs[i]).filter(same) {
+        let same = |r: &Recent| repeats == Repeats::ById || r.mark == mark;
+        let reused = used.is_some_and(|i| !same(&jobs[i]));
+        let not_sent = |r: &Recent| matches!(*r.status.borrow(), JobStatus::NotReady(..));
+        let first = used.map(|i| &jobs[i]);
+        if let Some(r) = first.filter(|r| same(r) && !not_sent(r)) {
             return Ok(Accepted {
                 status: r.status.clone(),
                 duplicate: true,
@@ -372,7 +408,7 @@ impl Printer {
                 Ok(Accepted {
                     status: rx,
                     duplicate: false,
-                    reused: used.is_some(),
+                    reused,
                     notes,
                 })
             }
@@ -421,23 +457,18 @@ impl Printer {
     ) -> (PrinterStatus, Looked) {
         let look = async {
             match style.and_then(|s| s.line.as_ref()) {
-                Some(line) => self.device.look_on(line).await.map(|port| Looked {
-                    text: Some(port.text),
-                    not_ready: port.held,
-                    page: None,
-                }),
+                Some(line) => self.device.look_on(line).await.map(Looked::port),
+                None if style.is_some_and(|s| s.ask.query != StatusQuery::None) => {
+                    self.device.look_asking().await.map(Looked::port)
+                }
                 None => {
                     let pen = style.and_then(|s| s.pen.as_ref());
-                    let page = self.device.look(pen).await;
-                    page.map(|page| Looked {
-                        page,
-                        ..Looked::default()
-                    })
+                    self.device.look(pen).await.map(Looked::page)
                 }
             }
         };
         let result = tokio::time::timeout(wait, look).await;
-        let mut looked = Looked::default();
+        let mut looked = Looked::page(None);
         {
             let mut inner = self.inner.lock().expect("printer state");
             match result {
@@ -449,6 +480,11 @@ impl Printer {
                     inner.state = state_after(&e);
                     inner.last_error = Some(e.to_string());
                     inner.last_error_at = Some(SystemTime::now());
+                    // Of a Windows printer or a folder nothing is said but that it was not reached.
+                    let asked = matches!(self.method, Method::EscposTcp | Method::Serial);
+                    if asked && e.code == reason::DEVICE_CONNECT {
+                        looked.status = by_the_connection(StatusReason::NotConnected);
+                    }
                     looked.text = Some(e.text);
                 }
                 Err(_) => inner.state = State::Unknown,
@@ -484,6 +520,15 @@ impl Printer {
             let mut inner = self.inner.lock().expect("printer state");
             inner.last_used = tokio::time::Instant::now();
             match &result {
+                Ok(Handover::NotReady { status, text }) => {
+                    inner.state = if status.reasons.contains(&StatusReason::NotConnected) {
+                        State::Unreachable
+                    } else {
+                        State::Ready
+                    };
+                    inner.last_error = Some(format!("not_ready: {text}"));
+                    inner.last_error_at = Some(now);
+                }
                 Ok(_) => {
                     inner.state = State::Ready;
                     inner.last_printed_at = Some(now);
@@ -498,11 +543,15 @@ impl Printer {
         self.pending.fetch_sub(1, Ordering::SeqCst);
         let bytes = job.payload.len();
         match result {
+            Ok(Handover::NotReady { status, text }) => {
+                tracing::warn!(printer = %self.name, job_id = %job.id, outcome = "not_ready", reasons = ?status.reasons, bytes, ms, "job");
+                job.status.send_replace(JobStatus::NotReady(status, text));
+            }
             Ok(h) => {
                 // `system_printer` (what `@default` was) is in the line only when there is one.
                 let system_printer = h.system_printer();
                 match &h {
-                    Handover::Taken => {
+                    Handover::Taken | Handover::NotReady { .. } => {
                         tracing::info!(printer = %self.name, job_id = %job.id, outcome = "printed", bytes, ms, "job");
                     }
                     Handover::Queued(q) => {
@@ -675,6 +724,9 @@ async fn worker(
         let started = Instant::now();
         let result = match &job.payload {
             Payload::Bytes(bytes) => p.device.print(&job.id, bytes).await,
+            Payload::IfReady(bytes, query) => {
+                p.device.print_if_ready(&job.id, bytes, *query).await
+            }
             Payload::Serial(bytes, line) => p.device.print_on(&job.id, bytes, line).await,
             Payload::Drawing(layout, pen) => p.device.draw(&job.id, layout, pen.as_ref()).await,
         };
@@ -889,6 +941,7 @@ impl Registry {
             (v2::feature::IMAGE, true),
             (v2::feature::LOGO, true),
             (v2::feature::RAW, self.limits.allow_raw),
+            (v2::feature::STATUS, true),
         ]
         .into_iter()
         .filter_map(|(name, have)| have.then_some(name))

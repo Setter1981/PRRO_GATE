@@ -4,8 +4,8 @@
 use std::ops::{Range, RangeInclusive};
 
 use print_contract::v2::{
-    self, Barcode, BarcodeText, Beep, Cell, Column, DensityCommand, Images, Profile, StoredLogo,
-    Unencodable,
+    self, Barcode, BarcodeText, Beep, Cell, Column, DensityCommand, Images, Profile, StatusQuery,
+    StoredLogo, Unencodable,
 };
 use print_contract::{Align, Base, Cut, Item, Size};
 use print_service::codepage::CodePage;
@@ -401,10 +401,12 @@ pub fn profile_2() -> BoxedStrategy<Profile> {
         weighted(0.8, prop_oneof![1..=3u8, v2::TEXT_SCALES]),
         weighted(0.3, select(&[Images::Picture, Images::None][..])),
         weighted(0.8, select(LOGOS)),
+        of(select(&[StatusQuery::None, StatusQuery::DleEot][..])),
+        of(any::<bool>()),
     );
     let whole = (profile(), more, of_items).prop_map(|(p, more, of_items)| {
         let (qr, dots_per_line, barcode, chars_per_line_condensed, beep, density) = more;
-        let (max_text_scale, image, stored_logo) = of_items;
+        let (max_text_scale, image, stored_logo, status, check_before_print) = of_items;
         Profile {
             qr,
             dots_per_line,
@@ -416,6 +418,8 @@ pub fn profile_2() -> BoxedStrategy<Profile> {
             max_text_scale,
             image,
             stored_logo,
+            status,
+            check_before_print,
             ..p
         }
     });

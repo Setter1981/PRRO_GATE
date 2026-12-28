@@ -106,6 +106,8 @@
 //! | `feed_after` | 0 to 255 lines fed after the job's last item | 0 |
 //! | `cut_after` | `true`: a cut after `feed_after` | `false` |
 //! | `unencodable` | `substitute`, `refuse`: what to do with a character the code page lacks | `substitute` |
+//! | `status` | `none`, `dle_eot` (`DLE EOT` 1 to 4): how the printer is asked whether it is ready ("Is the printer ready" below) | `none` |
+//! | `check_before_print` | `true`: a job is sent only when the printer is not known to be out of order | `false` |
 //!
 //! `feed_before`, `feed_after` and `cut_after` are **added** to the job's own `feed` and `cut`
 //! items, never instead of them. With `"cut": "none"` a `cut_after` is skipped and reported in
@@ -119,7 +121,9 @@
 //! `drawer`, `beep`, `density_command`, `density` and `cut_after` are refused (`bad_printer`); the
 //! others apply. A `condensed` item is drawn in the same font, narrower: as high as the others, and
 //! `chars_per_line_condensed` characters to the line. `stored_logo` is taken and does nothing, there
-//! and for `file`: neither has such a memory, and a `logo` item is skipped.
+//! and for `file`: neither has such a memory, and a `logo` item is skipped. `status` and
+//! `check_before_print` are taken and do nothing for `windows_raw`, `windows_driver` and `file`: such
+//! a printer cannot be asked.
 //!
 //! A description that is not valid is refused `bad_printer`, and the text names the field.
 //!
@@ -222,6 +226,31 @@
 //! pages. A service whose settings leave raw jobs out refuses them all, [`reason::RAW_DISABLED`], and
 //! has no [`feature::RAW`].
 //!
+//! ## Is the printer ready
+//!
+//! A look says it in [`PrinterStatus::status`]: `{"ready": "no", "reasons": ["paper_out"], "source":
+//! "printer_answer"}`. `ready` is `unknown` whenever it is not known: the service does not guess.
+//!
+//! What is asked, in this order; the first that says `no` is the answer:
+//!
+//! | connection | asked | |
+//! |---|---|---|
+//! | `tcp`, `serial` | is the connection made | not made: `no`, `not_connected`, by `port_signal`. Made: that alone is `unknown`, a printer without paper connects too. A serial port another program holds is `unknown` |
+//! | `serial` | the line its `flow` obeys: CTS with `rts_cts`, DSR with `dtr_dsr` | low: `no`, `offline`, by `port_signal`. Up: it takes data, `unknown`. With `none` and `xon_xoff`, and on a Bluetooth port, the lines are not looked at |
+//! | `tcp`, `serial` | the printer itself, when the profile's `status` is `dle_eot` | its answers: `yes` or `no`, by `printer_answer`. An answer that does not come within 500 ms, or is no answer to that question: `unknown`, `no_answer` (`no` if an earlier one of the four had said so) |
+//! | `windows_raw`, `windows_driver`, `file` | nothing | `unknown`, by `none`: the flags of a Windows queue are the driver's guess, not the printer's word |
+//!
+//! `paper_low` is said of a printer that is ready: it still prints.
+//!
+//! With `"check_before_print": true` a job's printer is asked the same just before the job, on the
+//! connection the job then goes by. `no`: the job ends [`Outcome::NotReady`] with this in
+//! [`JobAnswer::status`], and not one byte of it is sent. The service forgets its `job_id` then: the
+//! same job asked for again is tried again. `yes` and `unknown`: it is printed. In `queue` mode the
+//! caller is answered before that is known, so ask for such a job in `wait` mode.
+//!
+//! The printer is never asked in the middle of a job: a look waits until the job in hand has gone,
+//! and is `unknown` when its own time is out before that.
+//!
 //! ## Preview
 //!
 //! `POST /v2/preview` takes the body of a print and answers what would be on paper, line by line
@@ -317,6 +346,8 @@
 //! | `raw_needs_a_byte_connection` | refused | 400 | a raw job for a `windows_driver` connection |
 //! | `too_many_printers` | refused | 503 | the service keeps as many described printers as it may, and every one of them is busy; try again later |
 //! | `device_busy` | failed | 502 | another program holds the serial port, and did not give it back within the time a device has; nothing was sent |
+//!
+//! The outcome `not_ready` has no reason code, its `status` says why; its HTTP status is 503.
 //!
 //! While the service stops, every request is refused `stopping` (503). A request accepted at the
 //! very moment the stop began may be answered `queued` (or `accepted_not_finished`) and its job
@@ -970,6 +1001,17 @@ pub enum Unencodable {
     Refuse,
 }
 
+/// How a printer is asked whether it is ready ("Is the printer ready" in the module's docs).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusQuery {
+    /// It is not.
+    #[default]
+    None,
+    /// By `DLE EOT` 1 to 4, which it answers with a byte each.
+    DleEot,
+}
+
 /// What a printer can do, over a base (the table is in the module's docs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1017,6 +1059,10 @@ pub struct Profile {
     pub cut_after: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unencodable: Option<Unencodable>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<StatusQuery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_before_print: Option<bool>,
 }
 
 impl Profile {
@@ -1044,6 +1090,8 @@ impl Profile {
             feed_after: None,
             cut_after: None,
             unencodable: None,
+            status: None,
+            check_before_print: None,
         }
     }
 }
@@ -1064,6 +1112,68 @@ pub enum Outcome {
     Refused,
     /// The device failed; see `reason_code`. The service does not retry it.
     Failed,
+    /// The profile's `check_before_print`: the printer is not ready, `status` says why. Nothing was
+    /// sent, and the same `job_id` prints when it is asked for again.
+    NotReady,
+    /// A value of a newer service that this version does not know. Never sent by this one.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Whether a printer can print now ("Is the printer ready" in the module's docs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    pub ready: Ready,
+    /// Why it is not; and what there is to say of one that is (`paper_low`), or that did not answer.
+    #[serde(default)]
+    pub reasons: Vec<StatusReason>,
+    /// Where this is known from.
+    pub source: StatusSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ready {
+    Yes,
+    No,
+    /// Nobody could be asked, or nobody answered — or a value of a newer service that this version
+    /// does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What is the matter with a printer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusReason {
+    PaperOut,
+    /// It still prints.
+    PaperLow,
+    CoverOpen,
+    Offline,
+    Error,
+    CutterError,
+    /// It was asked and did not answer, or not in the form it should.
+    NoAnswer,
+    /// It cannot be reached.
+    NotConnected,
+    /// A value of a newer service that this version does not know. Never sent by this one.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Where a [`Status`] is known from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusSource {
+    /// The connection: whether it is made, and a serial port's CTS or DSR.
+    PortSignal,
+    /// The port status of a USB printer.
+    UsbPortStatus,
+    /// What the printer itself answered, or did not.
+    PrinterAnswer,
+    /// Nobody could be asked.
+    None,
     /// A value of a newer service that this version does not know. Never sent by this one.
     #[serde(other)]
     Unknown,
@@ -1134,6 +1244,9 @@ pub struct JobAnswer {
     /// The same of a `logo` item.
     #[serde(default, skip_serializing_if = "crate::is_false")]
     pub logo_skipped: bool,
+    /// `not_ready` only: what the printer was found to be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<Status>,
 }
 
 /// What a job would put on paper (`POST /v2/preview`).
@@ -1247,8 +1360,8 @@ pub struct SkippedItem {
 pub enum State {
     /// The last look or job reached the device.
     Ready,
-    /// The device was reached and does not take data now: the line its flow control obeys is low (a
-    /// serial port with `rts_cts` or `dtr_dsr`).
+    /// The device was reached and [`PrinterStatus::status`] says `no`: the line its flow control
+    /// obeys is low (a serial port with `rts_cts` or `dtr_dsr`), or it said so itself.
     NotReady,
     /// The last look or job could not reach the device.
     Unreachable,
@@ -1323,6 +1436,9 @@ pub struct PrinterStatus {
     /// for parsing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_text: Option<String>,
+    /// Whether it can print now. `None`: an older service, which does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<Status>,
     /// Jobs accepted and not finished yet (the one being printed included), whoever sent them.
     pub queued: usize,
     pub capabilities: Capabilities,
@@ -1392,6 +1508,9 @@ pub mod feature {
     pub const LOGO: &str = "logo";
     /// `POST /v2/raw`. Not there when the service's settings leave raw jobs out.
     pub const RAW: &str = "raw";
+    /// `status` in the answer to a look, the profile's `status` and `check_before_print`, and the
+    /// outcome `not_ready`.
+    pub const STATUS: &str = "status";
 }
 
 /// `GET /v2/about`: what this service is and what it can do.

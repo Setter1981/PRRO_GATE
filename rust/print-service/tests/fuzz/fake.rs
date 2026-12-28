@@ -5,22 +5,26 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use print_contract::v2::SerialPortInfo;
+use print_contract::v2::{
+    Ready, SerialPortInfo, Status, StatusQuery, StatusReason, StatusSource,
+};
 use print_contract::{reason, DriverPage};
 use print_service::config::{Platform, Target};
 use print_service::described::key_of;
-use print_service::device::{Device, DeviceError, DeviceFuture, Handover};
+use print_service::device::{Device, DeviceError, DeviceFuture, Handover, PortLook};
 use print_service::driver::Pen;
 use print_service::printers::Systems;
 use print_service::serial::{
-    Fault as PortFault, Line, PortLook, SerialError, SerialPort, SerialSettings, SerialSystem, Step,
+    Fault as PortFault, Line, SerialError, SerialPort, SerialSettings, SerialSystem, Step,
 };
+use print_service::status::unknown;
 use tokio::time::Instant;
 
-/// What a printer does with a job from now on. (One that is reached but not ready, without paper, is
-/// not here: a job is not checked against that until the piece with the printer's status query.)
+/// What a printer does with a job from now on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
+    /// Has no paper, and says so when it is asked. It takes a job it is not asked before.
+    NotReady,
     /// Prints a job in this many milliseconds.
     Works(u64),
     /// Cannot be reached.
@@ -62,13 +66,38 @@ impl Attempt {
     }
 }
 
+/// What a job that was not sent for it ends with.
+pub const NOT_READY: &str = "not_ready";
+
 /// One look at a device.
 #[derive(Debug, Clone)]
 pub struct Look {
     pub key: String,
     pub begun: Moment,
-    /// `None`: given up.
-    pub ended: Option<(Moment, bool)>,
+    /// The state it saw. `None`: given up.
+    pub ended: Option<(Moment, &'static str)>,
+}
+
+/// What the printer answers when it is asked; or that it could not be.
+fn told(fault: Fault) -> Status {
+    let (ready, reasons, source) = match fault {
+        Fault::NotReady => (
+            Ready::No,
+            vec![StatusReason::PaperOut],
+            StatusSource::PrinterAnswer,
+        ),
+        Fault::Refuses => (
+            Ready::No,
+            vec![StatusReason::NotConnected],
+            StatusSource::PortSignal,
+        ),
+        _ => (Ready::Yes, Vec::new(), StatusSource::PrinterAnswer),
+    };
+    Status {
+        ready,
+        reasons,
+        source,
+    }
 }
 
 /// When something happened: its place in the order of everything, and the time.
@@ -230,7 +259,13 @@ impl Drop for InHand<'_> {
 }
 
 impl Paper {
-    async fn take(&self, job_id: &str, bytes: &[u8]) -> Result<Handover, DeviceError> {
+    /// `checked`: only when it is ready.
+    async fn take(
+        &self,
+        job_id: &str,
+        bytes: &[u8],
+        checked: bool,
+    ) -> Result<Handover, DeviceError> {
         let _in_hand = InHand::new(self);
         let fault = self.world.fault(&self.key);
         let n = self.world.with(|s| {
@@ -260,6 +295,11 @@ impl Paper {
         let taken = |upto: usize| self.world.with(|s| s.attempts[n].taken = upto);
         let part = |thousandths: usize| bytes.len() * thousandths / 1000;
         let result = match fault {
+            Fault::NotReady | Fault::Refuses if checked => Err(NOT_READY),
+            Fault::NotReady => {
+                taken(bytes.len());
+                Ok(())
+            }
             Fault::Works(ms) => {
                 tokio::time::sleep(Duration::from_millis(ms / 2)).await;
                 taken(bytes.len() / 2);
@@ -283,12 +323,19 @@ impl Paper {
             let at = s.tick();
             s.attempts[n].ended = Some((at, result));
         });
-        result
-            .map(|()| Handover::Taken)
-            .map_err(|code| DeviceError::new(code, "the script says so"))
+        let text = "the script says so";
+        match result {
+            Ok(()) => Ok(Handover::Taken),
+            Err(NOT_READY) => Ok(Handover::NotReady {
+                status: told(fault),
+                text: text.into(),
+            }),
+            Err(code) => Err(DeviceError::new(code, text)),
+        }
     }
 
-    async fn see(&self) -> Result<(), DeviceError> {
+    /// `asked`: whether it is ready, not only whether it is there.
+    async fn see(&self, asked: bool) -> Result<PortLook, DeviceError> {
         let _in_hand = InHand::new(self);
         let n = self.world.with(|s| {
             let begun = s.tick();
@@ -299,19 +346,27 @@ impl Paper {
             });
             s.looks.len() - 1
         });
-        let result = match self.world.fault(&self.key) {
-            Fault::Works(_) | Fault::Breaks(_) => {
-                tokio::time::sleep(LOOK).await;
-                Ok(())
-            }
-            Fault::Refuses => Err(DeviceError::new(reason::DEVICE_CONNECT, "refused")),
+        let fault = self.world.fault(&self.key);
+        let state = match fault {
+            Fault::Refuses => "unreachable",
             Fault::Hangs(_) => std::future::pending().await,
+            Fault::NotReady if asked => NOT_READY,
+            Fault::NotReady | Fault::Works(_) | Fault::Breaks(_) => "ready",
         };
+        if fault != Fault::Refuses {
+            tokio::time::sleep(LOOK).await;
+        }
         self.world.with(|s| {
             let at = s.tick();
-            s.looks[n].ended = Some((at, result.is_ok()));
+            s.looks[n].ended = Some((at, state));
         });
-        result
+        match fault {
+            Fault::Refuses => Err(DeviceError::new(reason::DEVICE_CONNECT, "refused")),
+            _ => Ok(PortLook {
+                status: if asked { told(fault) } else { unknown() },
+                text: None,
+            }),
+        }
     }
 
     fn asked_as(&self, serial: bool) {
@@ -329,17 +384,27 @@ impl Device for Paper {
         bytes: &'a [u8],
     ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
         self.asked_as(false);
-        Box::pin(self.take(job_id, bytes))
+        Box::pin(self.take(job_id, bytes, false))
+    }
+
+    fn print_if_ready<'a>(
+        &'a self,
+        job_id: &'a str,
+        bytes: &'a [u8],
+        _query: StatusQuery,
+    ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
+        self.asked_as(false);
+        Box::pin(self.take(job_id, bytes, true))
     }
 
     fn print_on<'a>(
         &'a self,
         job_id: &'a str,
         bytes: &'a [u8],
-        _line: &'a Line,
+        line: &'a Line,
     ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
         self.asked_as(true);
-        Box::pin(self.take(job_id, bytes))
+        Box::pin(self.take(job_id, bytes, line.ask.before_job))
     }
 
     fn look<'a>(
@@ -347,17 +412,17 @@ impl Device for Paper {
         _pen: Option<&'a Pen>,
     ) -> DeviceFuture<'a, Result<Option<DriverPage>, DeviceError>> {
         self.asked_as(false);
-        Box::pin(async { self.see().await.map(|()| None) })
+        Box::pin(async { self.see(false).await.map(|_| None) })
     }
 
-    fn look_on<'a>(&'a self, _line: &'a Line) -> DeviceFuture<'a, Result<PortLook, DeviceError>> {
+    fn look_asking(&self) -> DeviceFuture<'_, Result<PortLook, DeviceError>> {
+        self.asked_as(false);
+        Box::pin(self.see(true))
+    }
+
+    fn look_on<'a>(&'a self, line: &'a Line) -> DeviceFuture<'a, Result<PortLook, DeviceError>> {
         self.asked_as(true);
-        Box::pin(async {
-            self.see().await.map(|()| PortLook {
-                held: false,
-                text: "it opens".into(),
-            })
-        })
+        Box::pin(self.see(line.ask.query != StatusQuery::None))
     }
 }
 

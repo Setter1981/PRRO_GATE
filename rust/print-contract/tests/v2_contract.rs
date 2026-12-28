@@ -3,8 +3,8 @@
 use print_contract::v2::{
     reason, About, Capabilities, Connection, Cutter, ErrorAnswer, Flow, Hold, Item, JobAnswer,
     LookRequest, Outcome, PaperBase, Parity, PrintRequest, Printer, PrinterStatus, Profile, Qr,
-    QrDrawing, RawRequest, Serial, SerialPortList, State, SystemPrinterList, Tcp, Usb,
-    CONNECTION_KINDS, SCHEMA_VERSION,
+    QrDrawing, RawRequest, Ready, Serial, SerialPortList, State, Status, StatusReason,
+    StatusSource, SystemPrinterList, Tcp, Usb, CONNECTION_KINDS, SCHEMA_VERSION,
 };
 use print_contract::{Base, Cut, Mode};
 use serde_json::{json, Value};
@@ -141,7 +141,8 @@ fn a_profile_has_every_difference_and_the_raster_qr() {
         "code_page": "cp1125", "code_page_number": 7, "cut": "full", "qr": "raster", "qr_size": 4,
         "barcode": "none", "drawer": true, "beep": "esc_b", "density_command": "gs_paren_k",
         "density": -6, "max_text_scale": 2, "image": "none", "stored_logo": "gs_paren_l",
-        "feed_before": 1, "feed_after": 2, "cut_after": false, "unencodable": "refuse"
+        "feed_before": 1, "feed_after": 2, "cut_after": false, "unencodable": "refuse",
+        "status": "dle_eot", "check_before_print": true
     });
     let p: Profile = serde_json::from_value(v.clone()).unwrap();
     assert_eq!((p.cut, p.qr), (Some(Cut::Full), Some(Qr::Raster)));
@@ -242,6 +243,7 @@ fn the_known_outcomes_and_states_keep_their_words() {
         (Outcome::AcceptedNotFinished, "accepted_not_finished"),
         (Outcome::Refused, "refused"),
         (Outcome::Failed, "failed"),
+        (Outcome::NotReady, "not_ready"),
     ] {
         assert_eq!(serde_json::to_value(outcome).unwrap(), json!(word));
         let read: Outcome = serde_json::from_value(json!(word)).unwrap();
@@ -257,6 +259,42 @@ fn the_known_outcomes_and_states_keep_their_words() {
         let read: State = serde_json::from_value(json!(word)).unwrap();
         assert_eq!(read, state);
     }
+}
+
+#[test]
+fn whether_a_printer_is_ready_is_said_in_these_words_and_open_to_new_ones() {
+    let read = |v: &Value| serde_json::from_value::<Status>(v.clone()).unwrap();
+    let words = ["paper_out", "paper_low", "cover_open", "offline"];
+    let more = ["error", "cutter_error", "no_answer", "not_connected"];
+    let v = json!({"ready": "no", "reasons": [words, more].concat(), "source": "printer_answer"});
+    let status = read(&v);
+    let want = [
+        StatusReason::PaperOut,
+        StatusReason::PaperLow,
+        StatusReason::CoverOpen,
+        StatusReason::Offline,
+        StatusReason::Error,
+        StatusReason::CutterError,
+        StatusReason::NoAnswer,
+        StatusReason::NotConnected,
+    ];
+    assert_eq!((status.ready, &status.reasons[..]), (Ready::No, &want[..]));
+    assert_eq!(serde_json::to_value(&status).unwrap(), v);
+    for (ready, source) in [
+        ("yes", "usb_port_status"),
+        ("unknown", "none"),
+        ("no", "port_signal"),
+    ] {
+        let v = json!({"ready": ready, "reasons": [], "source": source});
+        assert_eq!(serde_json::to_value(read(&v)).unwrap(), v);
+    }
+    let v = json!({"ready": "soon", "reasons": ["hot"], "source": "smoke", "since": 5});
+    let want = Status {
+        ready: Ready::Unknown,
+        reasons: vec![StatusReason::Unknown],
+        source: StatusSource::Unknown,
+    };
+    assert_eq!(read(&v), want);
 }
 
 /// A paper, a cutter or a way to draw QR codes that a newer service has does not break an older

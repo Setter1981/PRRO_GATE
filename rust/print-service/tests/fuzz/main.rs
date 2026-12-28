@@ -6,7 +6,8 @@
 //! - [`queue`] (Q) — generated requests to several printers at once, over fake devices and a clock
 //!   that costs nothing;
 //! - [`transport`] (T) — the bytes on the wire for any cutting, any "try again", any failure;
-//! - [`receipt`] (R) — what is on paper, read back by a reader of our own ESC/POS commands;
+//! - [`status`] (S) — whether a printer is ready, against what it was when it was asked;
+//! - [`receipt`] (R)— what is on paper, read back by a reader of our own ESC/POS commands;
 //! - [`same`] (M) — version 2 prints what version 1 prints;
 //! - [`requests`] (P) — damaged requests and settings;
 //! - [`versions`] (V) — callers and services of different versions.
@@ -24,6 +25,7 @@ mod queue;
 mod receipt;
 mod requests;
 mod same;
+mod status;
 mod tables;
 mod transport;
 mod versions;

@@ -4,7 +4,8 @@
 //! * The port is an [`OwnedHandle`], closed on every path. An open port is exclusive by itself: a
 //!   second open is refused "access denied", which is what "another program holds it" looks like.
 //! * A write is bounded by the port's own write timeout (`SetCommTimeouts`), set to what is left of
-//!   the job's time before every piece: Windows then answers with fewer bytes than were given.
+//!   the job's time before every piece: Windows then answers with fewer bytes than were given. A read
+//!   of one byte is bounded the same way.
 //! * Leaving the port is waited for by looking at the output queue (`ClearCommError`) until the
 //!   deadline. `FlushFileBuffers` is not called: it knows no deadline, and a driver that does not
 //!   have it would fail a job that was taken whole. A driver that does not tell its queue is not
@@ -23,14 +24,15 @@ use print_contract::v2::{Parity, SerialPortInfo};
 use windows_sys::Win32::Devices::Communication::{
     ClearCommError, GetCommModemStatus, GetCommProperties, GetCommState, PurgeComm, SetCommState,
     SetCommTimeouts, COMMPROP, COMMTIMEOUTS, COMSTAT, DCB, EVENPARITY, MS_CTS_ON, MS_DSR_ON,
-    NOPARITY, ODDPARITY, ONESTOPBIT, PURGE_TXABORT, PURGE_TXCLEAR, TWOSTOPBITS,
+    NOPARITY, ODDPARITY, ONESTOPBIT, PURGE_RXABORT, PURGE_RXCLEAR, PURGE_TXABORT, PURGE_TXCLEAR,
+    TWOSTOPBITS,
 };
 use windows_sys::Win32::Foundation::{
     BOOL, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_MORE_DATA,
     ERROR_NOT_SUPPORTED, ERROR_NO_MORE_ITEMS, ERROR_SEM_TIMEOUT, ERROR_SHARING_VIOLATION,
     ERROR_SUCCESS, ERROR_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
 };
-use windows_sys::Win32::Storage::FileSystem::{CreateFileW, WriteFile, OPEN_EXISTING};
+use windows_sys::Win32::Storage::FileSystem::{CreateFileW, ReadFile, WriteFile, OPEN_EXISTING};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ,
 };
@@ -161,18 +163,19 @@ impl Port {
         asked.map_or(0, |()| now.dwCurrentRxQueue)
     }
 
-    /// Writes from here on may take until `deadline`.
-    fn bound_writes(&self, deadline: Instant) -> io::Result<()> {
+    /// Reads and writes from here on may take until `deadline`.
+    fn bound(&self, deadline: Instant) -> io::Result<()> {
         let left = deadline.saturating_duration_since(Instant::now());
         // 0 would mean "for ever".
         let ms = u32::try_from(left.as_millis())
             .unwrap_or(u32::MAX - 1)
             .max(1);
         let timeouts = COMMTIMEOUTS {
-            // Nothing is read; a read would answer at once.
+            // These three together: a read answers at once with what is there, and when there is
+            // nothing, with the first byte that comes in this time.
             ReadIntervalTimeout: u32::MAX,
-            ReadTotalTimeoutMultiplier: 0,
-            ReadTotalTimeoutConstant: 0,
+            ReadTotalTimeoutMultiplier: u32::MAX,
+            ReadTotalTimeoutConstant: ms,
             WriteTotalTimeoutMultiplier: 0,
             WriteTotalTimeoutConstant: ms,
         };
@@ -196,7 +199,7 @@ impl SerialPort for Port {
         self.unsent = true;
         write_pieces(bytes, deadline, &SystemClock, |piece| {
             let mut written = 0u32;
-            let done = self.bound_writes(deadline).and_then(|()| {
+            let done = self.bound(deadline).and_then(|()| {
                 // SAFETY: `piece` and `written` are valid during the call, which is synchronous (the
                 // port was opened without FILE_FLAG_OVERLAPPED, and no OVERLAPPED is given).
                 checked(unsafe {
@@ -235,6 +238,26 @@ impl SerialPort for Port {
                 Ok(Lines::default())
             }
             Err(e) => Err(failed(Step::Write, &e)),
+        }
+    }
+
+    fn forget_input(&mut self) -> Result<(), SerialError> {
+        // SAFETY: only the open port's handle and constants are given.
+        checked(unsafe { PurgeComm(self.raw(), PURGE_RXABORT | PURGE_RXCLEAR) })
+            .map_err(|e| failed(Step::Write, &e))
+    }
+
+    fn read(&mut self, deadline: Instant) -> Result<Option<u8>, SerialError> {
+        let (mut byte, mut n) = (0u8, 0u32);
+        let done = self.bound(deadline).and_then(|()| {
+            // SAFETY: `byte` has room for the one byte asked for, and it and `n` are valid during the
+            // call, which is synchronous (as in `write`).
+            checked(unsafe { ReadFile(self.raw(), &mut byte, 1, &mut n, ptr::null_mut()) })
+        });
+        match done.map_err(|e| failed(Step::Write, &e)) {
+            Ok(()) => Ok((n > 0).then_some(byte)),
+            Err(e) if e.fault == Fault::TimedOut => Ok(None),
+            Err(e) => Err(e),
         }
     }
 }

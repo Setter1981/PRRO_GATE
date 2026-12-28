@@ -5,9 +5,9 @@
 
 use print_contract::v2::{
     Ability, About, Align, Capabilities, Cutter, Double, DriverPage, ErrorAnswer, JobAnswer,
-    Outcome, PaperBase, Preview, PreviewKind, PreviewLine, PrinterStatus, QrDrawing,
-    SerialPortInfo, SerialPortList, SkippedItem, State, Substituted, SystemPrinter,
-    SystemPrinterList,
+    Outcome, PaperBase, Preview, PreviewKind, PreviewLine, PrinterStatus, QrDrawing, Ready,
+    SerialPortInfo, SerialPortList, SkippedItem, State, Status, StatusReason, StatusSource,
+    Substituted, SystemPrinter, SystemPrinterList,
 };
 use print_service::config::Platform;
 use print_service::Settings;
@@ -66,7 +66,7 @@ impl Tomorrow {
                 let line = o.contains_key("align");
                 for (key, value) in o.iter_mut() {
                     let grows = match key.as_str() {
-                        "outcome" | "state" | "base" | "cut" | "qr" => true,
+                        "outcome" | "state" | "base" | "cut" | "qr" | "ready" | "source" => true,
                         "kind" | "double" => line,
                         _ => false,
                     };
@@ -74,6 +74,11 @@ impl Tomorrow {
                         *value = json!(word);
                     } else {
                         self.other_words(value, word);
+                    }
+                    if key == "reasons" {
+                        let reasons = value.as_array_mut().unwrap().iter_mut();
+                        let new = reasons.filter(|_| take(&mut self.words));
+                        new.for_each(|r| *r = json!(word));
                     }
                 }
             }
@@ -118,6 +123,7 @@ fn job() -> impl Strategy<Value = JobAnswer> {
         Outcome::AcceptedNotFinished,
         Outcome::Refused,
         Outcome::Failed,
+        Outcome::NotReady,
     ];
     let said = (
         some_words(),
@@ -136,6 +142,7 @@ fn job() -> impl Strategy<Value = JobAnswer> {
         some_words(),
         of(replaced),
         (of(any::<u8>()), any::<[bool; 7]>()),
+        of(readiness()),
     );
     (select(outcomes.to_vec()), said, more).prop_map(|(outcome, said, more)| JobAnswer {
         schema_version: 2,
@@ -158,6 +165,36 @@ fn job() -> impl Strategy<Value = JobAnswer> {
         text_scale_lowered: more.5 .1[4],
         image_skipped: more.5 .1[5],
         logo_skipped: more.5 .1[6],
+        status: more.6,
+    })
+}
+
+fn readiness() -> impl Strategy<Value = Status> {
+    let reasons = [
+        StatusReason::PaperOut,
+        StatusReason::PaperLow,
+        StatusReason::CoverOpen,
+        StatusReason::Offline,
+        StatusReason::Error,
+        StatusReason::CutterError,
+        StatusReason::NoAnswer,
+        StatusReason::NotConnected,
+    ];
+    let sources = [
+        StatusSource::PortSignal,
+        StatusSource::UsbPortStatus,
+        StatusSource::PrinterAnswer,
+        StatusSource::None,
+    ];
+    let status = (
+        select(vec![Ready::Yes, Ready::No, Ready::Unknown]),
+        vec(select(reasons.to_vec()), 0..4),
+        select(sources.to_vec()),
+    );
+    status.prop_map(|(ready, reasons, source)| Status {
+        ready,
+        reasons,
+        source,
     })
 }
 
@@ -263,6 +300,7 @@ fn status() -> impl Strategy<Value = PrinterStatus> {
         some_words(),
         of(page),
         some_words(),
+        of(readiness()),
     );
     (said, capabilities, more).prop_map(|(said, capabilities, more)| PrinterStatus {
         schema_version: 2,
@@ -270,6 +308,7 @@ fn status() -> impl Strategy<Value = PrinterStatus> {
         method: said.1,
         state: said.2,
         state_text: said.3,
+        status: more.5,
         queued: said.4,
         capabilities,
         last_error: more.0,

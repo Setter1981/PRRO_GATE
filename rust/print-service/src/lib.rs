@@ -55,6 +55,7 @@ pub mod serial;
 pub mod service;
 pub mod session;
 pub mod spooler;
+pub mod status;
 pub mod substitute;
 pub mod table;
 pub mod time;

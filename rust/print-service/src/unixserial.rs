@@ -18,7 +18,7 @@
 //!   lets several programs have one port open.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
@@ -38,6 +38,51 @@ const CHIP: usize = 64;
 
 /// The bytes sent at a time under DTR/DSR flow control.
 const PIECE: usize = 64;
+
+/// Wait for one of poll's `events` on an open port, until `deadline`: then the time is out.
+pub(crate) fn wait_for(
+    fd: RawFd,
+    events: libc::c_short,
+    deadline: Instant,
+) -> Result<(), SerialError> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(SerialError::timed_out(Step::Write));
+    }
+    let mut p = libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    let ms = libc::c_int::try_from(left.as_millis() + 1).unwrap_or(libc::c_int::MAX);
+    // SAFETY: `p` is one pollfd, valid during the call.
+    match checked(unsafe { libc::poll(&mut p, 1, ms) }) {
+        Err(e) if e.kind() != ErrorKind::Interrupted => Err(failed(Step::Write, &e)),
+        _ if p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 => Err(
+            SerialError::new(Step::Write, Fault::Failed, "the port is gone"),
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// The next byte that comes from an open port until `deadline`; `None`: none did.
+pub(crate) fn next_byte(file: &File, deadline: Instant) -> Result<Option<u8>, SerialError> {
+    let mut file = file;
+    let mut byte = [0];
+    loop {
+        match file.read(&mut byte) {
+            Ok(n) if n > 0 => return Ok(Some(byte[0])),
+            // Nothing, whatever poll says of it: not asked again at once.
+            Ok(_) => pause(LOOK_EVERY, deadline),
+            Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
+            Err(e) => return Err(failed(Step::Write, &e)),
+        }
+        match wait_for(file.as_raw_fd(), libc::POLLIN, deadline) {
+            Err(e) if e.fault == Fault::TimedOut => return Ok(None),
+            waited => waited?,
+        }
+    }
+}
 
 /// The serial ports of this system.
 pub(crate) struct UnixSerial;
@@ -218,24 +263,7 @@ impl Port {
 
     /// Wait until the port has room for more, until `deadline`.
     fn wait_for_room(&self, deadline: Instant) -> Result<(), SerialError> {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(SerialError::timed_out(Step::Write));
-        }
-        let mut p = libc::pollfd {
-            fd: self.fd(),
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        let ms = libc::c_int::try_from(left.as_millis() + 1).unwrap_or(libc::c_int::MAX);
-        // SAFETY: `p` is one pollfd, valid during the call.
-        match checked(unsafe { libc::poll(&mut p, 1, ms) }) {
-            Err(e) if e.kind() != ErrorKind::Interrupted => Err(failed(Step::Write, &e)),
-            _ if p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 => Err(
-                SerialError::new(Step::Write, Fault::Failed, "the port is gone"),
-            ),
-            _ => Ok(()),
-        }
+        wait_for(self.fd(), libc::POLLOUT, deadline)
     }
 
     fn put(&self, bytes: &[u8], deadline: Instant) -> Result<(), SerialError> {
@@ -310,6 +338,16 @@ impl SerialPort for Port {
             Err(e) if is_unknown(&e) => Ok(Lines::default()),
             Err(e) => Err(failed(Step::Write, &e)),
         }
+    }
+
+    fn forget_input(&mut self) -> Result<(), SerialError> {
+        // SAFETY: only the open port's descriptor and a constant are given.
+        checked(unsafe { libc::tcflush(self.fd(), libc::TCIFLUSH) })
+            .map_err(|e| failed(Step::Write, &e))
+    }
+
+    fn read(&mut self, deadline: Instant) -> Result<Option<u8>, SerialError> {
+        next_byte(&self.file, deadline)
     }
 }
 

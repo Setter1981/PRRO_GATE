@@ -24,6 +24,7 @@ use crate::picture::Way;
 use crate::printers::Style;
 use crate::render::{Frame, Refusal, QR_SIZES};
 use crate::serial::Line;
+use crate::status::Ask;
 
 /// A described printer, checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,7 +188,16 @@ fn check(printer: &v2::Printer, host: Host, at: &str) -> Result<Checked, Refusal
         // A folder keeps no logos.
         caps.stored_logo = v2::StoredLogo::None;
     }
+    // The others cannot be asked.
+    let ask = match printer.connection {
+        Connection::Tcp(_) | Connection::Serial(_) => Ask {
+            query: printer.profile.status.unwrap_or_default(),
+            before_job: printer.profile.check_before_print.unwrap_or(false),
+        },
+        _ => Ask::default(),
+    };
     Ok(Checked {
+        ask,
         kind: printer.connection.kind(),
         frame: Frame {
             feed_before: printer.profile.feed_before.unwrap_or(0),
@@ -197,7 +207,10 @@ fn check(printer: &v2::Printer, host: Host, at: &str) -> Result<Checked, Refusal
             beep: false,
         },
         line: match &printer.connection {
-            Connection::Serial(s) => Some(Line::from(s)),
+            Connection::Serial(s) => Some(Line {
+                ask,
+                ..Line::from(s)
+            }),
             _ => None,
         },
         unencodable: printer.profile.unencodable.unwrap_or_default(),
@@ -210,6 +223,7 @@ fn check(printer: &v2::Printer, host: Host, at: &str) -> Result<Checked, Refusal
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checked {
     pub kind: &'static str,
+    ask: Ask,
     pub(crate) caps: Capabilities,
     pub(crate) frame: Frame,
     /// A serial port's settings.
@@ -238,6 +252,7 @@ struct Place {
 pub fn supported(checked: Checked, have: &[&str]) -> Result<Described, Refusal> {
     let Checked {
         kind,
+        ask,
         caps,
         frame,
         line,
@@ -267,6 +282,7 @@ pub fn supported(checked: Checked, have: &[&str]) -> Result<Described, Refusal> 
                     pen,
                     line,
                     unencodable,
+                    ask,
                 },
             })
         }

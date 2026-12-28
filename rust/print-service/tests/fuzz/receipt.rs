@@ -1085,6 +1085,41 @@ fn the_paper_holds_the_job_and_nothing_else() {
     unseen.once_in(64);
 }
 
+/// Runs of digits of every length at every place, each drawn: the bars are read back, and are as many
+/// as [`barcode_modules`] says at the least.
+#[test]
+fn a_drawn_bar_code_has_as_few_symbols_as_it_can_have() {
+    let part = prop_oneof![2 => "[0-9]{1,9}", 1 => "[A-Z{-]{1,3}"];
+    let data = proptest::collection::vec(part, 1..6).prop_map(|parts| parts.concat());
+    let profile = Profile {
+        barcode: Some(Barcode::Raster),
+        dots_per_line: Some(1200),
+        ..Profile::of(Base::Mm80)
+    };
+    let sheet = Sheet::from(&profile);
+    let short = Tally::of("two or three digits between letters");
+    check(seeds!("narrowest"), data, |data| {
+        let digits = |b: &u8| b.is_ascii_digit();
+        let runs: Vec<&[u8]> = data
+            .as_bytes()
+            .chunk_by(|a, b| digits(a) == digits(b))
+            .collect();
+        let inner = runs.get(1..runs.len() - 1).unwrap_or_default();
+        short.when(inner.iter().any(|r| digits(&r[0]) && [2, 3].contains(&r.len())));
+        let items = [Item::Barcode {
+            data: data.clone(),
+            height: None,
+            text: Some(BarcodeText::None),
+        }];
+        let done = virtually(print(&items, false, &profile))?;
+        let bytes = done.bytes.as_ref();
+        let bytes = bytes.ok_or_else(|| format!("not printed: {:?}", done.answer))?;
+        let met = paper_is(&items, false, &sheet, &done, bytes)?;
+        ok(met.contains("a bar code drawn"), || format!("{met:?}"))
+    });
+    short.once_in(16);
+}
+
 /// Letters and the bytes they are on a page, the first one's; the next ones follow it. Written down
 /// from the pages' own tables (IBM 866, RST 2018-91, Windows-1251), not taken from the service.
 type Row = (&'static str, u8);

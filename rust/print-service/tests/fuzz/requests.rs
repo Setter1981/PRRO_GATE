@@ -436,6 +436,7 @@ const NEEDED: &[&str] = &[
 const WORDS: &[&str] = &[
     "mode", "kind", "base", "cut", "qr", "align", "size", "parity", "flow", "hold", "code_page",
     "method", "barcode", "beep", "density_command", "image", "stored_logo",
+    "status",
 ];
 
 /// The places of `body`, as JSON pointers, whose last name and value are as `wanted` says; the body

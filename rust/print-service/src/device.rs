@@ -16,13 +16,15 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use print_contract::v2::{Ready, Status, StatusQuery, StatusReason};
 use print_contract::{reason, DriverPage, Outcome};
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 
 use crate::driver::Pen;
 use crate::render::{Layout, Refusal};
-use crate::serial::{Line, PortLook};
+use crate::serial::Line;
+use crate::status::{by_the_connection, unknown, Asked, Dialogue, ANSWER};
 
 /// A boxed future, so that [`Device`] can be used as `dyn Device`.
 pub type DeviceFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -73,6 +75,21 @@ pub enum Handover {
     /// A print queue of the system took the whole drawn document (`windows_driver`), for
     /// [`Device::follow`]; and the pages the drawing took.
     Drawn { job: QueueJob, pages: u32 },
+    /// The job was to be sent only to a printer that is ready ([`crate::status::Ask::before_job`]),
+    /// and this one is not. It got nothing of the job.
+    NotReady {
+        status: Status,
+        /// In words.
+        text: String,
+    },
+}
+
+/// What a look at a printer that can be asked for its state found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortLook {
+    pub status: Status,
+    /// In words, when there is something to say.
+    pub text: Option<String>,
 }
 
 /// A job in a print queue of the system.
@@ -89,7 +106,7 @@ impl Handover {
     /// The job to follow in `wait` mode, if it went into a print queue.
     pub fn queue_job(&self) -> Option<&QueueJob> {
         match self {
-            Handover::Taken => None,
+            Handover::Taken | Handover::NotReady { .. } => None,
             Handover::Queued(job) | Handover::Drawn { job, .. } => Some(job),
         }
     }
@@ -98,7 +115,7 @@ impl Handover {
     pub fn pages(&self) -> Option<u32> {
         match self {
             Handover::Drawn { pages, .. } => Some(*pages),
-            Handover::Taken | Handover::Queued(_) => None,
+            Handover::Taken | Handover::NotReady { .. } | Handover::Queued(_) => None,
         }
     }
 
@@ -127,6 +144,30 @@ pub trait Device: Send + Sync + 'static {
         &'a self,
         pen: Option<&'a Pen>,
     ) -> DeviceFuture<'a, Result<Option<DriverPage>, DeviceError>>;
+
+    /// [`Device::print`] of a job that is sent only to a printer that is ready: it is connected to,
+    /// and asked by `query`, first. A device that cannot be asked prints, which is this default.
+    fn print_if_ready<'a>(
+        &'a self,
+        job_id: &'a str,
+        bytes: &'a [u8],
+        query: StatusQuery,
+    ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
+        let _ = query;
+        self.print(job_id, bytes)
+    }
+
+    /// [`Device::look`] that asks the printer itself whether it is ready ([`StatusQuery::DleEot`]). A
+    /// device that cannot be asked keeps this default: nothing is known.
+    fn look_asking(&self) -> DeviceFuture<'_, Result<PortLook, DeviceError>> {
+        Box::pin(async {
+            self.look(None).await?;
+            Ok(PortLook {
+                status: unknown(),
+                text: None,
+            })
+        })
+    }
 
     /// `wait` mode, after [`Handover::Queued`]: follow the job in the print queue for at most
     /// `wait` and say what the caller is answered — `printed` or `accepted_not_finished`, with
@@ -159,8 +200,8 @@ pub trait Device: Send + Sync + 'static {
         })
     }
 
-    /// [`Device::print`] over a serial port set up as this job says. The other devices keep this
-    /// default, which fails.
+    /// [`Device::print`] over a serial port set up as this job says, its printer asked first if the
+    /// job says so ([`Line::ask`]). The other devices keep this default, which fails.
     fn print_on<'a>(
         &'a self,
         job_id: &'a str,
@@ -268,6 +309,10 @@ pub const TCP_SEND_BUFFER: u32 = 16 * 1024;
 pub struct EscposTcp {
     address: String,
     write_timeout: Duration,
+    /// Held while the printer gets a job, and while it is asked something: a look's question must not
+    /// reach it in the middle of a job, on whatever connection. Inside: [`Asked::in_doubt`] of the
+    /// last time it was asked.
+    talking: tokio::sync::Mutex<bool>,
 }
 
 impl EscposTcp {
@@ -275,6 +320,7 @@ impl EscposTcp {
         EscposTcp {
             address: address.into(),
             write_timeout,
+            talking: tokio::sync::Mutex::new(false),
         }
     }
 
@@ -292,16 +338,116 @@ impl EscposTcp {
         connect_any(&self.address, &addresses, self.write_timeout).await
     }
 
-    async fn send(&self, bytes: &[u8]) -> Result<(), DeviceError> {
-        let mut stream = self.connect().await?;
-        let write_err = |e: std::io::Error| {
-            DeviceError::new(
-                reason::DEVICE_WRITE,
-                format!("writing to {} failed: {e}", self.address),
-            )
-        };
-        send_whole(&mut stream, bytes).await.map_err(write_err)
+    fn write_err(&self, e: &std::io::Error) -> DeviceError {
+        DeviceError::new(
+            reason::DEVICE_WRITE,
+            format!("writing to {} failed: {e}", self.address),
+        )
     }
+
+    /// The device's time is out.
+    fn late(&self, what: &str) -> DeviceError {
+        DeviceError::new(
+            reason::DEVICE_TIMEOUT,
+            format!(
+                "{} did not {what} within {} ms",
+                self.address,
+                self.write_timeout.as_millis()
+            ),
+        )
+    }
+
+    /// Send a job. `ask`: only when the printer, asked so first, is not known to be out of order.
+    async fn send(&self, bytes: &[u8], ask: Option<StatusQuery>) -> Result<Handover, DeviceError> {
+        // A look has it for no longer than its own bound, and the job's time begins after.
+        let mut in_doubt = self.talking.lock().await;
+        let deadline = tokio::time::Instant::now() + self.write_timeout;
+        let connected = tokio::time::timeout_at(deadline, self.connect()).await;
+        let mut stream = match connected.unwrap_or_else(|_| Err(self.late("take the job"))) {
+            Ok(stream) => stream,
+            Err(e) if ask.is_some() => {
+                return Ok(Handover::NotReady {
+                    status: by_the_connection(StatusReason::NotConnected),
+                    text: e.text,
+                })
+            }
+            Err(e) => return Err(e),
+        };
+        let sent = async {
+            if ask == Some(StatusQuery::DleEot) {
+                let asked = ask_on(&mut stream, &mut in_doubt).await;
+                let Asked { status, text, .. } = asked.map_err(|e| self.write_err(&e))?;
+                if status.ready == Ready::No {
+                    return Ok(Handover::NotReady { status, text });
+                }
+            }
+            let sent = send_whole(&mut stream, bytes).await;
+            sent.map(|()| Handover::Taken)
+                .map_err(|e| self.write_err(&e))
+        };
+        let sent = tokio::time::timeout_at(deadline, sent).await;
+        sent.unwrap_or_else(|_| Err(self.late("take the job")))
+    }
+
+    /// Connect and ask the printer, when no job is being sent.
+    async fn look_and_ask(&self) -> Result<PortLook, DeviceError> {
+        // Taken before the connection is made: many printers serve one at a time, and a job's comes
+        // first.
+        let Ok(mut in_doubt) = tokio::time::timeout(ANSWER, self.talking.lock()).await else {
+            self.connect().await?;
+            return Ok(PortLook {
+                status: unknown(),
+                text: Some("a job is being sent; the printer was not asked".into()),
+            });
+        };
+        let mut stream = self.connect().await?;
+        let asked = ask_on(&mut stream, &mut in_doubt).await;
+        let asked = asked.map_err(|e| self.write_err(&e))?;
+        Ok(PortLook {
+            status: asked.status,
+            text: Some(asked.text),
+        })
+    }
+}
+
+/// Ask the printer on its connection `DLE EOT` 1 to 4. `in_doubt`: [`Asked::in_doubt`] of the last
+/// time, and then of this one.
+async fn ask_on(stream: &mut TcpStream, in_doubt: &mut bool) -> std::io::Result<Asked> {
+    // Whoever waits for this may stop to; then answers may still come.
+    let mut dialogue = Dialogue::begin(std::mem::replace(in_doubt, true));
+    while let Some(question) = dialogue.question() {
+        // What was sent before the question is not its answer.
+        loop {
+            match stream.try_read(&mut [0; 64]) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e),
+            }
+        }
+        let answer = async {
+            stream.write_all(&question).await?;
+            next_byte(stream).await
+        };
+        let answer = tokio::time::timeout(ANSWER, answer).await;
+        dialogue.heard(answer.unwrap_or(Ok(None))?);
+    }
+    if dialogue.may_have_more() {
+        let more = tokio::time::timeout(ANSWER, next_byte(stream)).await;
+        if more.unwrap_or(Ok(None))?.is_some() {
+            dialogue.had_more();
+        }
+    }
+    let asked = dialogue.end();
+    *in_doubt = asked.in_doubt;
+    Ok(asked)
+}
+
+/// `None`: the printer closed its side.
+async fn next_byte(stream: &mut TcpStream) -> std::io::Result<Option<u8>> {
+    let mut byte = [0];
+    let n = stream.read(&mut byte).await?;
+    Ok((n > 0).then_some(byte[0]))
 }
 
 /// Write a job's bytes, whole, and close the connection for writing.
@@ -372,19 +518,16 @@ impl Device for EscposTcp {
         _job_id: &'a str,
         bytes: &'a [u8],
     ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
-        Box::pin(async move {
-            match tokio::time::timeout(self.write_timeout, self.send(bytes)).await {
-                Ok(result) => result.map(|()| Handover::Taken),
-                Err(_) => Err(DeviceError::new(
-                    reason::DEVICE_TIMEOUT,
-                    format!(
-                        "{} did not take the job within {} ms",
-                        self.address,
-                        self.write_timeout.as_millis()
-                    ),
-                )),
-            }
-        })
+        Box::pin(self.send(bytes, None))
+    }
+
+    fn print_if_ready<'a>(
+        &'a self,
+        _job_id: &'a str,
+        bytes: &'a [u8],
+        query: StatusQuery,
+    ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
+        Box::pin(self.send(bytes, Some(query)))
     }
 
     fn look<'a>(
@@ -392,6 +535,14 @@ impl Device for EscposTcp {
         _pen: Option<&'a Pen>,
     ) -> DeviceFuture<'a, Result<Option<DriverPage>, DeviceError>> {
         Box::pin(async move { self.connect().await.map(|_| None) })
+    }
+
+    fn look_asking(&self) -> DeviceFuture<'_, Result<PortLook, DeviceError>> {
+        Box::pin(async {
+            // The caller's wait may be longer; a job waits for this no longer than for its printer.
+            let look = tokio::time::timeout(self.write_timeout, self.look_and_ask()).await;
+            look.unwrap_or_else(|_| Err(self.late("answer")))
+        })
     }
 }
 

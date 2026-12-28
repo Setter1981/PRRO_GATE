@@ -22,7 +22,7 @@ use proptest::prelude::*;
 use serde_json::{json, Value};
 
 use crate::common::{check, get, ok, post_json, seeds, virtually, word, Tally, Verdict};
-use crate::fake::{Attempt, Fault, Moment, World};
+use crate::fake::{Attempt, Fault, Moment, World, NOT_READY};
 
 const QUEUE_LEN: usize = 3;
 const MAX_WAIT: u64 = 3000;
@@ -166,6 +166,7 @@ fn fault() -> impl Strategy<Value = Fault> {
         3 => (0..40u64).prop_map(Fault::Works),
         2 => (100..900u64).prop_map(Fault::Works),
         1 => Just(Fault::Refuses),
+        3 => Just(Fault::NotReady),
         1 => (0..1000usize).prop_map(Fault::Breaks),
         3 => (0..1000usize).prop_map(Fault::Hangs),
     ]
@@ -299,6 +300,9 @@ impl Told {
 /// The profile (of [`send`]) with a cut after the job.
 const CUTTING: usize = 1;
 
+/// The profile whose jobs are for a printer that is ready.
+const CHECKING: usize = 2;
+
 /// The text of a print job, whole on a line of any printer; of a raw one, all of it.
 fn mark(n: usize, ask: &Ask) -> Option<String> {
     match &ask.what {
@@ -332,7 +336,8 @@ async fn send(app: &Router, n: usize, ask: &Ask) -> (u16, Value) {
         CUTTING => {
             json!({"base": "80mm", "code_page": "cp1251", "feed_after": 2, "cut_after": true})
         }
-        2 => json!({"base": "80mm", "chars_per_line": 40, "drawer": true}),
+        CHECKING => json!({"base": "80mm", "chars_per_line": 40, "drawer": true,
+            "status": "dle_eot", "check_before_print": true}),
         _ => json!({"base": "58mm", "chars_per_line": 16, "qr": "none"}),
     };
     let described = json!({"connection": connection, "profile": profile});
@@ -581,9 +586,17 @@ impl Story {
         Ok(())
     }
 
+    /// Whether a job of `t` was not sent, by `moment`, for its printer was not ready. Which of the
+    /// jobs that are the same it was, is not known.
+    fn turned_away(&self, t: &Told, moment: Moment) -> bool {
+        let away = |a: &&Attempt| a.result_before(moment) == Some(Err(NOT_READY));
+        self.jobs_of(t).iter().any(away)
+    }
+
     /// An id is that of the last job accepted with it: the same job again is a repeat, another one is
-    /// new to version 2 and a repeat to version 1. What was asked for at one moment may have been
-    /// taken in either order.
+    /// new to version 2 and a repeat to version 1. A job that its printer was not ready for is
+    /// forgotten: asked for again it is new. What was asked for at one moment may have been taken in
+    /// either order.
     fn known_by_its_id(&self, t: &Told) -> Verdict {
         let before = |a: &Told, b: &Told| a.answered.n < b.sent.n;
         let of_its_id = |o: &&Told| o.n != t.n && o.accepted() && o.named_alike(t);
@@ -592,13 +605,19 @@ impl Story {
             named.iter().copied().partition(|o| t.repeats(o));
         if t.accepted() {
             // Unless another job may have had the id since.
-            let lost = |f: &Told| other.iter().any(|o| !before(o, f) && !before(t, o));
+            let lost = |f: &Told| {
+                self.turned_away(f, t.answered)
+                    || other.iter().any(|o| !before(o, f) && !before(t, o))
+            };
             ok(!same.iter().any(|f| before(f, t) && !lost(f)), || {
                 format!("the same job was printed again: {t:?}")
             })?;
         } else {
             // Of one that no other job had taken the id from for sure.
-            let taken = |f: &Told| other.iter().any(|o| before(f, o) && before(o, t));
+            let taken = |f: &Told| {
+                (self.firsts(f).len() == 1 && self.turned_away(f, t.sent))
+                    || other.iter().any(|o| before(f, o) && before(o, t))
+            };
             ok(same.iter().any(|f| !before(t, f) && !taken(f)), || {
                 format!("not a repeat of what the id was last given to: {t:?}")
             })?;
@@ -607,7 +626,8 @@ impl Story {
         let rightly = if *said == true {
             t.accepted() && t.answer["schema_version"] == 2 && other.iter().any(|o| !before(t, o))
         } else {
-            let new = !named.iter().any(|o| before(o, t));
+            // Or the id was that of the same job.
+            let new = !other.iter().any(|o| before(o, t)) || same.iter().any(|f| !before(t, f));
             said.is_null() && (new || !t.accepted() || t.answer["schema_version"] == 1)
         };
         ok(rightly, || {
@@ -626,7 +646,9 @@ impl Story {
             }
             let true_words = |by_then: Option<Result<(), &str>>| match t.outcome() {
                 "printed" => by_then == Some(Ok(())),
-                "failed" => by_then == Some(Err(t.reason())),
+                "failed" => by_then == Some(Err(t.reason())) && t.reason() != NOT_READY,
+                // In version 1's words, the same.
+                NOT_READY => by_then == Some(Err(NOT_READY)) && t.code == 503,
                 // A new job in queue mode is not waited for.
                 "queued" => t.wait().is_none() && (t.accepted() || by_then.is_none()),
                 "accepted_not_finished" => t.wait().is_some() && by_then.is_none(),
@@ -639,6 +661,10 @@ impl Story {
             let whole = |a: &&Attempt| a.taken == a.bytes.len();
             ok(t.outcome() != "printed" || jobs.iter().any(whole), || {
                 format!("printed in part: {t:?}; the job: {jobs:?}")
+            })?;
+            let away = |a: &&&Attempt| a.ended.is_some_and(|(_, r)| r == Err(NOT_READY));
+            ok(jobs.iter().filter(away).all(|a| a.taken == 0), || {
+                format!("sent to a printer that is not ready: {t:?}; the job: {jobs:?}")
             })?;
         }
         Ok(())
@@ -758,19 +784,22 @@ impl Story {
     fn looks(&self, world: &World) -> Verdict {
         let looks = world.looks();
         for t in self.told.iter().filter(|t| t.is_look() && !t.refused()) {
-            let its = |showed: bool| {
-                looks.iter().any(|l| {
-                    let within = l.key == t.key() && l.begun.n > t.sent.n;
-                    let showed_so = |(at, s): (Moment, bool)| at.n < t.answered.n && s == showed;
-                    within && l.ended.is_some_and(showed_so)
-                })
+            let state = word(&t.answer, "state");
+            let showed_so = |(at, s): (Moment, &str)| at.n < t.answered.n && s == state;
+            let its = looks.iter().any(|l| {
+                let within = l.key == t.key() && l.begun.n > t.sent.n;
+                within && l.ended.is_some_and(showed_so)
+            });
+            let asked = t.answer["schema_version"] == 2 && t.ask.way % 4 == CHECKING;
+            let ready = match state {
+                "ready" if asked => "yes",
+                "not_ready" | "unreachable" => "no",
+                _ => "unknown",
             };
-            let true_words = match word(&t.answer, "state") {
-                "ready" => its(true),
-                "unreachable" => its(false),
-                "unknown" => true,
-                _ => false,
-            };
+            // Version 1 does not say it.
+            let said = t.answer["status"]["ready"].as_str();
+            let said_so = said == (t.answer["schema_version"] == 2).then_some(ready);
+            let true_words = (its || state == "unknown") && said_so;
             ok(true_words, || format!("the look saw nothing such: {t:?}"))?;
         }
         Ok(())
@@ -805,6 +834,8 @@ fn every_accepted_job_is_printed_once_and_the_answers_are_true() {
     let repeated = Tally::of("a repeat");
     let by_id = Tally::of("another job called a repeat by version 1");
     let mixed = Tally::of("a raw job and one of items in one queue");
+    let away = Tally::of("a job its printer was not ready for");
+    let again = Tally::of("the same asked for again, and not a repeat");
     check(seeds!("queue"), case(), |case| {
         let (world, story) = virtually(run(case))?;
         for (count, word) in [(&reused, "job_id_reused"), (&repeated, "duplicate")] {
@@ -814,6 +845,10 @@ fn every_accepted_job_is_printed_once_and_the_answers_are_true() {
         let alone = |t: &&Told| !story.told.iter().any(|o| same(t, o));
         let mut called = story.told.iter().filter(|t| t.repeated_by_id());
         by_id.when(called.any(|t| alone(&t)));
+        let turned = |t: &&Told| t.accepted() && story.turned_away(t, story.stop);
+        away.when(story.told.iter().any(|t| turned(&t)));
+        let twice = |t: &&Told| story.firsts(t).len() > 1 && story.turned_away(t, t.sent);
+        again.when(story.told.iter().filter(|t| t.accepted()).any(|t| twice(&t)));
         ok(world.broken().is_empty(), || world.broken().join("; "))?;
         story.once(case.settled)?;
         story.truth()?;
@@ -827,6 +862,8 @@ fn every_accepted_job_is_printed_once_and_the_answers_are_true() {
     repeated.once_in(32);
     by_id.once_in(64);
     mixed.once_in(16);
+    away.once_in(16);
+    again.once_in(64);
 }
 
 // ── the same on several threads ──────────────────────────────────────────────
@@ -846,6 +883,7 @@ fn race() -> impl Strategy<Value = Race> {
     let fault = prop_oneof![
         5 => (0..3u64).prop_map(Fault::Works),
         1 => Just(Fault::Refuses),
+        2 => Just(Fault::NotReady),
         1 => (0..1000usize).prop_map(Fault::Breaks),
         1 => (0..1000usize).prop_map(Fault::Hangs),
     ];

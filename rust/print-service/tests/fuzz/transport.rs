@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use base64::prelude::{Engine, BASE64_STANDARD};
 use print_contract::reason;
-use print_contract::v2::{self, Flow, Hold, Parity, SerialPortInfo};
+use print_contract::v2::{self, Flow, Hold, Parity, Ready, SerialPortInfo, StatusQuery};
 use print_service::config::Platform;
 use print_service::device::{send_whole, Device, DeviceError, TCP_SEND_BUFFER};
 use print_service::printers::{device_of, Registry, Systems};
@@ -25,6 +25,7 @@ use print_service::serial::{
     write_pieces, write_whole, Clock, Fault, Line, Lines, SerialError, SerialPort, SerialPrinter,
     SerialSettings, SerialSystem, Step, EARLY, PIECE,
 };
+use print_service::status::Ask;
 use print_service::{api, Settings};
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -315,6 +316,14 @@ impl SerialPort for Port {
     fn lines(&self) -> Result<Lines, SerialError> {
         Ok(Lines::default())
     }
+
+    fn forget_input(&mut self) -> Result<(), SerialError> {
+        Ok(())
+    }
+
+    fn read(&mut self, _deadline: Instant) -> Result<Option<u8>, SerialError> {
+        Ok(None)
+    }
 }
 
 /// What a link makes of a job: how many bytes it takes, and why it stops before the end.
@@ -406,6 +415,7 @@ fn line(job: &Job) -> Line {
         },
         hold: job.hold,
         open_timeout: Duration::from_secs(20),
+        ask: Ask::default(),
     }
 }
 
@@ -820,6 +830,8 @@ impl SerialPort for SlowPort {
         ports.call(|| {
             let take = |bytes: &[u8]| ports.with(|s| s.got.extend_from_slice(bytes));
             match ports.with(|s| s.does.take()) {
+                // A look's question; no job is this short.
+                None if bytes.len() == 3 => Ok(()),
                 Some(Slow::Works(_, ms)) => {
                     let (first, rest) = bytes.split_at(bytes.len() / 2);
                     take(first);
@@ -846,6 +858,15 @@ impl SerialPort for SlowPort {
 
     fn lines(&self) -> Result<Lines, SerialError> {
         self.0.call(|| Ok(Lines::default()))
+    }
+
+    fn forget_input(&mut self) -> Result<(), SerialError> {
+        self.0.call(|| Ok(()))
+    }
+
+    /// A printer that is well.
+    fn read(&mut self, _deadline: Instant) -> Result<Option<u8>, SerialError> {
+        self.0.call(|| Ok(Some(0x12)))
     }
 }
 
@@ -880,12 +901,16 @@ async fn on_a_slow_port(turns: Vec<Turn>) -> Verdict {
                 Hold::PerJob
             },
             open_timeout: TIME,
+            ask: Ask {
+                query: StatusQuery::DleEot,
+                before_job: false,
+            },
         };
         // The look comes second: it waits for the job.
         let job = printer.print_on("job", &data, &line);
         let (answer, looked) = if turn.looked_at {
             let (answer, looked) = tokio::join!(job, printer.look_on(&line));
-            (answer, Some(looked.map(|_| ())))
+            (answer, Some(looked.map(|look| look.status.ready)))
         } else {
             (job.await, None)
         };
@@ -901,7 +926,7 @@ async fn on_a_slow_port(turns: Vec<Turn>) -> Verdict {
         if let Slow::Stuck(_) = turn.does {
             // The call still has the port: the next one, a look or a job, is not begun.
             let next = match looked {
-                Some(looked) => looked,
+                Some(looked) => looked.map(|_| ()),
                 None => printer.print_on("next", b"next", &line).await.map(|_| ()),
             };
             let not_begun = |e: &DeviceError| {
@@ -911,7 +936,9 @@ async fn on_a_slow_port(turns: Vec<Turn>) -> Verdict {
                 here(format!("the next one: {next:?}"))
             })?;
         } else if let Some(looked) = looked {
-            ok(looked.is_ok(), || here(format!("the look: {looked:?}")))?;
+            ok(looked == Ok(Ready::Yes), || {
+                here(format!("the look: {looked:?}"))
+            })?;
         }
         kept = (answer.is_ok() && turn.keep).then_some(baud);
         ports.with(|s| s.let_go = true);

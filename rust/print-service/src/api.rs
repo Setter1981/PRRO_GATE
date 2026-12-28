@@ -263,6 +263,9 @@ pub(crate) struct Answered {
     /// [`Accepted::reused`].
     pub reused: bool,
     pub notes: Notes,
+    /// The printer was not ready and got nothing; `answer`, which has no such outcome, says that it
+    /// failed.
+    pub not_ready: Option<v2::Status>,
 }
 
 /// A job that was not accepted.
@@ -272,6 +275,7 @@ impl From<JobAnswer> for Answered {
             answer,
             reused: false,
             notes: Notes::default(),
+            not_ready: None,
         }
     }
 }
@@ -300,6 +304,12 @@ async fn follow(
             JobStatus::Failed(e) => (
                 Outcome::Failed,
                 Some((e.code.to_string(), e.text.clone())),
+                None,
+            ),
+            // Version 1 sees one only as the repeat of a version 2 job that had not ended yet.
+            JobStatus::NotReady(_, text) => (
+                Outcome::Failed,
+                Some((reason::DEVICE_CONNECT.to_string(), text.clone())),
                 None,
             ),
         }
@@ -333,7 +343,11 @@ async fn follow(
         (Mode::Queue, _) if !duplicate => None,
         (_, JobStatus::Printed(h)) => h.system_printer().map(String::from),
         (_, JobStatus::Failed(e)) => e.system_printer.clone(),
-        (_, JobStatus::Pending) => None,
+        (_, JobStatus::Pending | JobStatus::NotReady(..)) => None,
+    };
+    let not_ready = match &*status.borrow() {
+        JobStatus::NotReady(s, _) if outcome == Outcome::Failed => Some(s.clone()),
+        _ => None,
     };
     if duplicate {
         tracing::info!(
@@ -361,6 +375,7 @@ async fn follow(
         answer: a,
         reused,
         notes,
+        not_ready,
     }
 }
 

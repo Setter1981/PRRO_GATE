@@ -185,6 +185,15 @@ impl SerialPort for FakePort {
     fn lines(&self) -> Result<Lines, SerialError> {
         Ok(self.0.get(|s| s.lines))
     }
+
+    fn forget_input(&mut self) -> Result<(), SerialError> {
+        Ok(())
+    }
+
+    /// It never says anything: `tests/fuzz/status.rs` has one that does.
+    fn read(&mut self, _deadline: Instant) -> Result<Option<u8>, SerialError> {
+        Ok(None)
+    }
 }
 
 impl Drop for FakePort {
