@@ -17,7 +17,8 @@ use print_service::serial::{
 };
 use tokio::time::Instant;
 
-/// What a printer does with a job from now on.
+/// What a printer does with a job from now on. (One that is reached but not ready, without paper, is
+/// not here: a job is not checked against that until the piece with the printer's status query.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
     /// Prints a job in this many milliseconds.
