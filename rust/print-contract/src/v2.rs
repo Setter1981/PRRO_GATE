@@ -8,8 +8,9 @@
 //! that.
 //!
 //! What a job is — the items, the modes, the waits, the job ids, what `printed` means for each way
-//! to reach a printer — is exactly what the crate's own docs say of version 1. Only what differs
-//! is here. Version 1 stays as it is, on its own routes.
+//! to reach a printer — is exactly what the crate's own docs say of version 1, and more kinds and
+//! fields of items ("Items" below). Only what differs is here. Version 1 stays as it is, on its own
+//! routes.
 //!
 //! ## Versioning: requests are strict, answers are open
 //!
@@ -29,6 +30,7 @@
 //! | route | what |
 //! |---|---|
 //! | `POST /v2/print` | a print job: body [`PrintRequest`], answer [`JobAnswer`] |
+//! | `POST /v2/preview` | what a job would put on paper, without printing it: body [`PrintRequest`], answer [`Preview`] |
 //! | `POST /v2/look` | a fresh look at a described printer: body [`LookRequest`], answer [`PrinterStatus`] |
 //! | `POST /v2/test` | the test sheet on a described printer: body [`LookRequest`], answer [`JobAnswer`] |
 //! | `GET /v2/about` | what this service is: [`About`] |
@@ -37,7 +39,7 @@
 //!
 //! A body longer than 2 MB (2 097 152 bytes) is refused `bad_request`.
 //!
-//! `/v2/look` and the two `/v2/system` routes answer an error with [`ErrorAnswer`]; `/v2/print` and
+//! `/v2/preview`, `/v2/look` and the two `/v2/system` routes answer an error with [`ErrorAnswer`]; `/v2/print` and
 //! `/v2/test` answer a [`JobAnswer`] `refused`. The HTTP status mirrors the answer as in version
 //! 1; the HTTP status of the new codes is below, with them.
 //!
@@ -83,12 +85,18 @@
 //! |---|---|---|
 //! | `base` | `"58mm"`, `"80mm"` | required |
 //! | `chars_per_line` | 16 to 128 | the base's: 32, 48 |
+//! | `chars_per_line_condensed` | 16 to 128: the same in the printer's small font, for a `condensed` item | the base's: 42, 64 |
+//! | `dots_per_line` | 200 to 1200: how many dots the printer prints across the paper | the base's: 384, 576 |
 //! | `code_page` | `cp866`, `cp1125`, `cp1251` | `cp866` |
 //! | `code_page_number` | the number the printer knows that code page by | the page's usual number |
 //! | `cut` | `none`, `partial`, `full` | the base's: `none`, `partial` |
-//! | `qr` | `native`, `raster` (not in this service yet: refused `bad_printer`), `none` | `native` |
-//! | `qr_size` | 1 to 16: the module size of a `qr` item that gives none | the base's: 5, 6 |
+//! | `qr` | `native`, `raster`, `bit_image`, `none`: who draws a QR code ("Pictures" below) | `native` |
+//! | `qr_size` | 1 to 16: the module size, in dots, of a `qr` item that gives none | the base's: 5, 6 |
+//! | `barcode` | `native`, `raster`, `none`: who draws a `barcode` item ("Pictures" below) | `native` |
 //! | `drawer` | `true`, `false` | `false` |
+//! | `beep` | `none`, `bel` (the character BEL), `esc_b` (`ESC B`, two beeps): how the printer beeps for a job with `beep` | `none` |
+//! | `density_command` | `none`, `gs_paren_k` (`GS ( K`, function 49), `dc2_hash` (`DC2 #`): how the printer is told how dark to print | `none` |
+//! | `density` | with `gs_paren_k`: -6 to 8, 0 is the printer's usual one, below it lighter; with `dc2_hash`: 0 to 255, the command's own number | none: required with a `density_command`, refused without one |
 //! | `feed_before` | 0 to 255 lines fed before the job's first item | 0 |
 //! | `feed_after` | 0 to 255 lines fed after the job's last item | 0 |
 //! | `cut_after` | `true`: a cut after `feed_after` | `false` |
@@ -98,11 +106,66 @@
 //! items, never instead of them. With `"cut": "none"` a `cut_after` is skipped and reported in
 //! `skipped` like a `cut` item, with `index` = the number of the job's items.
 //!
+//! The density is sent once, at the beginning of each job. No field takes bytes to be sent as they
+//! are.
+//!
 //! For `windows_driver` the driver draws every letter and cuts and opens a drawer by its own
-//! settings: `code_page`, `code_page_number`, `cut`, `qr`, `qr_size`, `drawer` and `cut_after` are
-//! refused (`bad_printer`); the others apply.
+//! settings: `code_page`, `code_page_number`, `dots_per_line`, `cut`, `qr`, `qr_size`, `barcode`,
+//! `drawer`, `beep`, `density_command`, `density` and `cut_after` are refused (`bad_printer`); the
+//! others apply. A `condensed` item is drawn in the same font, narrower: as high as the others, and
+//! `chars_per_line_condensed` characters to the line.
 //!
 //! A description that is not valid is refused `bad_printer`, and the text names the field.
+//!
+//! ## Items
+//!
+//! Those of version 1, and:
+//!
+//! | kind | fields | what it prints |
+//! |---|---|---|
+//! | `text`, `pair` | `condensed` (default `false`) | the same in the printer's small font (font B), wrapped to `chars_per_line_condensed` |
+//! | `barcode` | `data`, `height`, `text` | a Code 128 bar code, centred. `data`: 1 to 48 characters of ASCII, space to `~`. `height`: 16 to 255 dots, default 80. `text`: `below` (default) prints the data under the bars, `none` does not |
+//!
+//! A `barcode` item with anything wrong in it is refused `bad_request`, and the text names the
+//! field.
+//!
+//! A job may carry `"beep": true` ([`PrintRequest::beep`]): the printer beeps after the last item
+//! that prints something, before what is fed and cut after it. A printer without a beep in its
+//! profile prints the job all the same, and the answer says `beep_unsupported`.
+//!
+//! ### Pictures: a QR code and a bar code the service draws itself
+//!
+//! With `"qr": "native"` the printer draws the code from its data, at the size asked. Many cheap
+//! printers cannot: with `raster` the service draws the same code and sends it as a picture
+//! (`GS v 0`), with `bit_image` as the older column picture (`ESC *`, 24 dots a line), for a printer
+//! that has no `GS v 0`. The picture is centred on `dots_per_line`, with 4 modules of blank paper on
+//! each side, and is sent in bands of at most 48 dot rows.
+//!
+//! It is always printed. A code wider than the paper at the size asked is drawn smaller, down to 2
+//! dots a module (a size of 1 is drawn at 2 too); the answer says the size
+//! ([`JobAnswer::qr_size_used`]). One that does not fit at 2 is not drawn: its data is printed as
+//! text in its place, and the answer says so ([`JobAnswer::qr_as_text`]). In that text a character
+//! the printer lacks is always replaced, with `"unencodable": "refuse"` too, and a control
+//! character other than `"\n"` is `?`.
+//!
+//! A bar code is drawn by the printer (`native`: `GS k`) or by the service (`raster`: the picture
+//! goes the way `qr` names, by `GS v 0` when `qr` is `native` or `none`). Its bars are 2 dots a
+//! module, 1 when that is too wide for the paper (10 modules of blank paper on each side counted).
+//! One that is still too wide, and every one with `"barcode": "none"`, is printed as text, and the
+//! answer says so ([`JobAnswer::barcode_as_text`]).
+//!
+//! For `windows_driver` the service draws both on the driver's page. A QR code is made smaller until
+//! it fits, and refused `bad_item` when it does not fit at all, as in version 1. A bar code that is
+//! wider than the page the driver turns out to have is printed as text.
+//!
+//! ## Preview
+//!
+//! `POST /v2/preview` takes the body of a print and answers what would be on paper, line by line
+//! ([`Preview`]): the texts as they are laid out, wrapped and with the replaced characters in them, a
+//! place for each QR code and bar code, an empty line for each line fed. Nothing is queued, no
+//! `job_id` is remembered, and the printer is not asked anything: a description of a connection this
+//! service does not have is previewed too. What a print would refuse because of the job or the
+//! profile, a preview refuses, by the same reason.
 //!
 //! ### A character the code page lacks
 //!
@@ -126,7 +189,7 @@
 //!
 //! The width of a line is counted with what is printed. The answer says what was replaced
 //! ([`JobAnswer::substituted`]), so that the caller can tell a person which code page to choose. The
-//! data of a `qr` item is not text and is never changed. A `rule` whose character has a longer
+//! data of a `qr` item is not text and is never changed (unless it is printed as text). A `rule` whose character has a longer
 //! stand-in is filled with it.
 //!
 //! With `"refuse"` the job is refused `char_not_in_code_page`, as in version 1. **A control
@@ -239,7 +302,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::{Align, Base, Cut, Item, Mode, Size, ITEM_KINDS, MAX_JOB_ID_CHARS};
+pub use crate::{Align, Base, Cut, Mode, Size, MAX_JOB_ID_CHARS};
 
 /// The schema version of every request and answer of this module.
 pub const SCHEMA_VERSION: u32 = 2;
@@ -298,7 +361,132 @@ pub struct PrintRequest {
     /// Against a network retry (see the crate docs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_id: Option<String>,
+    /// Beep once the job is printed, the way the profile says ([`Profile::beep`]).
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub beep: bool,
     pub items: Vec<Item>,
+}
+
+/// The item kinds of version 2 (the `kind` of an [`Item`]).
+pub const ITEM_KINDS: &[&str] = &[
+    "text", "pair", "rule", "qr", "barcode", "feed", "cut", "drawer",
+];
+
+/// How many characters the data of a `barcode` may have.
+pub const BARCODE_CHARS: std::ops::RangeInclusive<usize> = 1..=48;
+
+/// What the `height` of a `barcode` may be, in dots.
+pub const BARCODE_HEIGHTS: std::ops::RangeInclusive<u8> = 16..=255;
+
+/// The `height` of a `barcode` that gives none.
+pub const DEFAULT_BARCODE_HEIGHT: u8 = 80;
+
+/// One print element: those of version 1 ([`crate::Item`]) and what version 2 has more.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Item {
+    Text {
+        text: String,
+        #[serde(default)]
+        align: Align,
+        #[serde(default)]
+        bold: bool,
+        #[serde(default)]
+        size: Size,
+        #[serde(default, skip_serializing_if = "crate::is_false")]
+        condensed: bool,
+    },
+    Pair {
+        left: String,
+        right: String,
+        #[serde(default)]
+        bold: bool,
+        #[serde(default, skip_serializing_if = "crate::is_false")]
+        condensed: bool,
+    },
+    Rule {
+        #[serde(default = "crate::default_rule_ch")]
+        ch: String,
+    },
+    Qr {
+        data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<u8>,
+    },
+    /// A Code 128 bar code.
+    Barcode {
+        /// [`BARCODE_CHARS`] characters, space to `~`.
+        data: String,
+        /// One of [`BARCODE_HEIGHTS`] (default [`DEFAULT_BARCODE_HEIGHT`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<u8>,
+        /// Default `below`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<BarcodeText>,
+    },
+    Feed {
+        lines: u8,
+    },
+    // Not unit variants: as in version 1.
+    Cut {},
+    Drawer {},
+}
+
+impl Item {
+    /// The item's `kind` as it is written in JSON.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Item::Text { .. } => "text",
+            Item::Pair { .. } => "pair",
+            Item::Rule { .. } => "rule",
+            Item::Qr { .. } => "qr",
+            Item::Barcode { .. } => "barcode",
+            Item::Feed { .. } => "feed",
+            Item::Cut {} => "cut",
+            Item::Drawer {} => "drawer",
+        }
+    }
+}
+
+/// The same item, with none of what version 2 has more.
+impl From<crate::Item> for Item {
+    fn from(item: crate::Item) -> Item {
+        use crate::Item as V1;
+        match item {
+            V1::Text {
+                text,
+                align,
+                bold,
+                size,
+            } => Item::Text {
+                text,
+                align,
+                bold,
+                size,
+                condensed: false,
+            },
+            V1::Pair { left, right, bold } => Item::Pair {
+                left,
+                right,
+                bold,
+                condensed: false,
+            },
+            V1::Rule { ch } => Item::Rule { ch },
+            V1::Qr { data, size } => Item::Qr { data, size },
+            V1::Feed { lines } => Item::Feed { lines },
+            V1::Cut {} => Item::Cut {},
+            V1::Drawer {} => Item::Drawer {},
+        }
+    }
+}
+
+/// Where the data of a `barcode` is printed as letters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BarcodeText {
+    #[default]
+    Below,
+    None,
 }
 
 /// `POST /v2/look` and `POST /v2/test`.
@@ -491,10 +679,62 @@ pub struct File {
 pub enum Qr {
     /// The printer draws them itself.
     Native,
-    /// The service sends them as a picture. Defined here; a service that cannot do it refuses it
-    /// `bad_printer`.
+    /// The service draws them and sends a picture (`GS v 0`). A service that cannot do it (it has
+    /// no [`feature::QR_PICTURE`]) refuses it `bad_printer`.
     Raster,
+    /// The same by the older column picture (`ESC *`).
+    BitImage,
     None,
+}
+
+/// How a printer prints bar codes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Barcode {
+    /// The printer draws them itself (`GS k`).
+    #[default]
+    Native,
+    /// The service draws them and sends a picture.
+    Raster,
+    /// Not at all: the data is printed as text.
+    None,
+}
+
+/// How a printer beeps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Beep {
+    /// It does not.
+    #[default]
+    None,
+    /// At the character BEL.
+    Bel,
+    /// At `ESC B`.
+    EscB,
+}
+
+/// How a printer is told how dark to print.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DensityCommand {
+    /// It is not: it prints as it is set.
+    #[default]
+    None,
+    /// `GS ( K`, function 49.
+    GsParenK,
+    /// `DC2 #`.
+    Dc2Hash,
+}
+
+impl DensityCommand {
+    /// What [`Profile::density`] may be with it; nothing without a command.
+    pub fn range(self) -> Option<std::ops::RangeInclusive<i16>> {
+        match self {
+            DensityCommand::None => None,
+            DensityCommand::GsParenK => Some(-6..=8),
+            DensityCommand::Dc2Hash => Some(0..=255),
+        }
+    }
 }
 
 /// What is done with a character the printer cannot print (the module's docs).
@@ -516,6 +756,10 @@ pub struct Profile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chars_per_line: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chars_per_line_condensed: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dots_per_line: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_page: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_page_number: Option<u8>,
@@ -526,7 +770,16 @@ pub struct Profile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qr_size: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub barcode: Option<Barcode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drawer: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beep: Option<Beep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub density_command: Option<DensityCommand>,
+    /// One of the command's [`DensityCommand::range`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub density: Option<i16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feed_before: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -543,12 +796,18 @@ impl Profile {
         Profile {
             base,
             chars_per_line: None,
+            chars_per_line_condensed: None,
+            dots_per_line: None,
             code_page: None,
             code_page_number: None,
             cut: None,
             qr: None,
             qr_size: None,
+            barcode: None,
             drawer: None,
+            beep: None,
+            density_command: None,
+            density: None,
             feed_before: None,
             feed_after: None,
             cut_after: None,
@@ -579,7 +838,9 @@ pub enum Outcome {
 }
 
 /// The answer about a job (`POST /v2/print`, `POST /v2/test`). The fields are those of the
-/// version 1 answer ([`crate::JobAnswer`]), and `substituted`.
+/// version 1 answer ([`crate::JobAnswer`]), and from `substituted` on what version 2 says more: how
+/// the paper differs from what was asked. In the answer to a repeated `job_id` those are of the job
+/// that is printed, the first one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobAnswer {
     pub schema_version: u32,
@@ -612,10 +873,93 @@ pub struct JobAnswer {
     /// `"@default"` only: the Windows printer this job went to (or was refused by).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_printer: Option<String>,
-    /// What the printer could not print and was replaced; left out when nothing was. In the answer
-    /// to a repeated `job_id`: of the job that is printed, the first one.
+    /// What the printer could not print and was replaced; left out when nothing was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub substituted: Option<Substituted>,
+    /// A QR code the service drew was drawn at this many dots a module, not at the size asked; of
+    /// several such codes, the smallest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qr_size_used: Option<u8>,
+    /// A QR code did not fit the paper: its data was printed as text.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub qr_as_text: bool,
+    /// A bar code did not fit the paper, or the profile has none: its data was printed as text.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub barcode_as_text: bool,
+    /// The job asked for a beep, and the printer has none in its profile.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub beep_unsupported: bool,
+}
+
+/// What a job would put on paper (`POST /v2/preview`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Preview {
+    pub schema_version: u32,
+    /// The width the job was laid out for ([`Profile::chars_per_line`]).
+    pub chars_per_line: u16,
+    /// From the top of the paper to its end.
+    pub lines: Vec<PreviewLine>,
+    /// As [`JobAnswer`] would say them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SkippedItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub substituted: Option<Substituted>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qr_size_used: Option<u8>,
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub qr_as_text: bool,
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub barcode_as_text: bool,
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub beep_unsupported: bool,
+}
+
+/// One printed line of a [`Preview`], or the place of a code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewLine {
+    pub kind: PreviewKind,
+    /// `text`: the line as it is printed. `qr`, `barcode`: the data.
+    pub text: String,
+    #[serde(default)]
+    pub align: Align,
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub bold: bool,
+    /// Left out when the letters are of the usual size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub double: Option<Double>,
+    /// In the small font.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub condensed: bool,
+    /// `qr`, `barcode`: the dots of one module, as it would be drawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u8>,
+    /// `barcode`: the height of the bars, in dots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u8>,
+}
+
+/// What a [`PreviewLine`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewKind {
+    Text,
+    Qr,
+    Barcode,
+    /// A value of a newer service that this version does not know. Never sent by this one.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Which way the letters of a [`PreviewLine`] are twice their size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Double {
+    Height,
+    Width,
+    Both,
+    /// A value of a newer service that this version does not know. Never sent by this one.
+    #[serde(other)]
+    Unknown,
 }
 
 /// The characters of a job that were printed as something else.
@@ -682,6 +1026,7 @@ pub enum Cutter {
 pub enum QrDrawing {
     Native,
     Raster,
+    BitImage,
     None,
     /// A value of a newer service that this version does not know. Never sent by this one.
     #[serde(other)]
@@ -757,6 +1102,19 @@ pub mod feature {
     pub const SERIAL: &str = "serial";
     /// The profile's `unencodable`, and `substituted` in the answers.
     pub const UNENCODABLE: &str = "unencodable";
+    /// `raster` and `bit_image` of the profile's `qr`, its `dots_per_line`, and `qr_size_used` and
+    /// `qr_as_text` in the answers.
+    pub const QR_PICTURE: &str = "qr_picture";
+    /// The `barcode` item, the profile's `barcode`, and `barcode_as_text` in the answers.
+    pub const BARCODE: &str = "barcode";
+    /// `condensed` of an item, and the profile's `chars_per_line_condensed`.
+    pub const CONDENSED: &str = "condensed";
+    /// A job's `beep`, the profile's `beep`, and `beep_unsupported` in the answers.
+    pub const BEEP: &str = "beep";
+    /// The profile's `density_command` and `density`.
+    pub const DENSITY: &str = "density";
+    /// `POST /v2/preview`.
+    pub const PREVIEW: &str = "preview";
 }
 
 /// `GET /v2/about`: what this service is and what it can do.

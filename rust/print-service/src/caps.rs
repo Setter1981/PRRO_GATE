@@ -6,10 +6,15 @@
 //! [`Overrides`] applied by [`Capabilities::build`] — there is no preset format yet.
 
 use crate::codepage::CodePage;
+use crate::picture::Way;
+use print_contract::v2::{Barcode, Beep, DensityCommand};
 use print_contract::{Base, Cut, Qr};
 
 /// Characters per line accepted in settings and inline printers.
 pub const CHARS_PER_LINE: std::ops::RangeInclusive<u16> = 16..=128;
+
+/// Dots across the paper accepted in a described printer's profile.
+pub const DOTS_PER_LINE: std::ops::RangeInclusive<u16> = 200..=1200;
 
 /// What a printer can do, as the service lays jobs out for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +28,17 @@ pub struct Capabilities {
     /// The QR module size (dots) when the item gives none.
     pub qr_size: u8,
     pub drawer: bool,
+    // What only a version 2 profile can change.
+    /// How the service sends a QR code it draws; `None`: the printer (or its Windows driver) draws
+    /// it, or there is none.
+    pub picture: Option<Way>,
+    pub barcode: Barcode,
+    pub dots_per_line: u16,
+    /// Characters to the line in the printer's small font.
+    pub chars_per_line_condensed: u16,
+    pub beep: Beep,
+    /// Sent at the beginning of each job.
+    pub density: Option<(DensityCommand, i16)>,
 }
 
 /// Differences from a base, as the settings (or an inline printer) give them.
@@ -44,10 +60,15 @@ impl Capabilities {
     /// * Both: `cp866` as number 17 (Epson's `PC866`, the Cyrillic page printers most often
     ///   have) — it has **no** Ukrainian `і`/`ґ`: for Ukrainian text set `code_page = "cp1251"`
     ///   (or `cp1125`) and the number from the printer's self-test page; QR native; no drawer.
+    /// * The small font: 42 characters on 58 mm, 64 on 80 mm (a 9-dot font).
     pub fn base_defaults(base: Base) -> Capabilities {
         let (chars_per_line, cut, qr_size) = match base {
             Base::Mm58 => (32, Cut::None, 5),
             Base::Mm80 => (48, Cut::Partial, 6),
+        };
+        let (dots_per_line, chars_per_line_condensed) = match base {
+            Base::Mm58 => (384, 42),
+            Base::Mm80 => (576, 64),
         };
         Capabilities {
             base,
@@ -58,6 +79,12 @@ impl Capabilities {
             qr: Qr::Native,
             qr_size,
             drawer: false,
+            picture: None,
+            barcode: Barcode::Native,
+            dots_per_line,
+            chars_per_line_condensed,
+            beep: Beep::None,
+            density: None,
         }
     }
 
@@ -98,8 +125,8 @@ impl Capabilities {
     }
 
     /// A printer whose Windows driver draws the page (`windows_driver`): the base's width, or
-    /// its own `chars_per_line`; QR always (the service draws it); no cut and no drawer of the
-    /// service's own — the driver cuts and opens a drawer by its own settings, so such items are
+    /// its own `chars_per_line`; QR and bar codes always (the service draws them); no cut and no
+    /// drawer of the service's own — the driver cuts and opens a drawer by its own settings, so such items are
     /// skipped and reported. The code page is not used (the driver draws any letter).
     pub fn for_driver(base: Base, chars_per_line: Option<u16>) -> Result<Capabilities, String> {
         let o = Overrides {
@@ -109,6 +136,7 @@ impl Capabilities {
         let mut caps = Capabilities::build(base, &o)?;
         caps.cut = Cut::None;
         caps.qr = Qr::Native;
+        caps.barcode = Barcode::Raster;
         caps.drawer = false;
         Ok(caps)
     }

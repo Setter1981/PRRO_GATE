@@ -7,7 +7,8 @@
 //! and the wrapping are counted with what is printed. Control characters are no code page's matter:
 //! they are left where they are, and refuse the job.
 
-use print_contract::{Align, Item, Size};
+use print_contract::v2::Item;
+use print_contract::{Align, Size};
 
 /// The stand-ins, best first. One place, documented in `print_contract::v2`.
 pub const TABLE: &[(char, &[&str])] = &[
@@ -71,6 +72,63 @@ impl Substituted {
         }
         out
     }
+
+    /// The data of a code that is printed as text: control characters are replaced in it too, for
+    /// nobody typed it as a text. A line feed ends a line.
+    pub fn data(&mut self, data: &str, prints: &dyn Fn(char) -> bool) -> String {
+        let mut shown = String::with_capacity(data.len());
+        for c in data.chars() {
+            if c.is_control() && c != '\n' {
+                self.add(c);
+                shown.push_str(NOTHING_BETTER);
+            } else {
+                shown += &self.text(c.encode_utf8(&mut [0; 4]), prints);
+            }
+        }
+        shown
+    }
+
+    /// `item` as a printer that prints only what `prints` says can print it, on a line of
+    /// `chars_per_line`. The data of a code is not text.
+    pub fn item(
+        &mut self,
+        item: &Item,
+        chars_per_line: u16,
+        prints: &dyn Fn(char) -> bool,
+    ) -> Item {
+        match item {
+            Item::Text {
+                text,
+                align,
+                bold,
+                size,
+                condensed,
+            } => Item::Text {
+                text: self.text(text, prints),
+                align: *align,
+                bold: *bold,
+                size: *size,
+                condensed: *condensed,
+            },
+            Item::Pair {
+                left,
+                right,
+                bold,
+                condensed,
+            } => Item::Pair {
+                left: self.text(left, prints),
+                right: self.text(right, prints),
+                bold: *bold,
+                condensed: *condensed,
+            },
+            Item::Rule { ch } => rule(ch, chars_per_line, prints, self),
+            Item::Qr { .. }
+            | Item::Barcode { .. }
+            | Item::Feed { .. }
+            | Item::Cut {}
+            | Item::Drawer {} => item.clone(),
+        }
+    }
 }
 
 /// What is printed for `c`, which the printer does not print.
@@ -79,38 +137,6 @@ fn stand_in(c: char, prints: &dyn Fn(char) -> bool) -> &'static str {
     rows.flat_map(|(_, to)| to.iter().copied())
         .find(|to| to.chars().all(prints))
         .unwrap_or(NOTHING_BETTER)
-}
-
-/// `items` as a printer that prints only what `prints` says can print them, on a line of
-/// `chars_per_line`. The data of a QR code is not text.
-pub fn substitute(
-    items: &[Item],
-    chars_per_line: u16,
-    prints: &dyn Fn(char) -> bool,
-) -> (Vec<Item>, Substituted) {
-    let mut s = Substituted::default();
-    let items = items.iter().map(|item| match item {
-        Item::Text {
-            text,
-            align,
-            bold,
-            size,
-        } => Item::Text {
-            text: s.text(text, prints),
-            align: *align,
-            bold: *bold,
-            size: *size,
-        },
-        Item::Pair { left, right, bold } => Item::Pair {
-            left: s.text(left, prints),
-            right: s.text(right, prints),
-            bold: *bold,
-        },
-        Item::Rule { ch } => rule(ch, chars_per_line, prints, &mut s),
-        Item::Qr { .. } | Item::Feed { .. } | Item::Cut {} | Item::Drawer {} => item.clone(),
-    });
-    let items = items.collect();
-    (items, s)
 }
 
 /// A rule is one character, counted once. Its stand-in may be longer: then it is the line itself,
@@ -135,6 +161,7 @@ fn rule(ch: &str, chars_per_line: u16, prints: &dyn Fn(char) -> bool, s: &mut Su
         align: Align::Left,
         bold: false,
         size: Size::Normal,
+        condensed: false,
     }
 }
 
@@ -183,12 +210,20 @@ mod tests {
     }
 
     #[test]
+    fn the_data_of_a_code_printed_as_text_has_no_control_character_left() {
+        let mut s = Substituted::default();
+        let out = s.data("a\u{1B}\nі\r", &|c| CodePage::Cp866.encode(c).is_some());
+        assert_eq!((out.as_str(), s.count), ("a?\ni?", 3));
+    }
+
+    #[test]
     fn a_rule_is_one_character_and_fills_the_line() {
         let page = CodePage::Cp866;
         let rule = |ch: &str| {
             let item = Item::Rule { ch: ch.into() };
-            let (items, s) = substitute(&[item], 32, &|c| page.encode(c).is_some());
-            (items[0].clone(), s.count)
+            let mut s = Substituted::default();
+            let item = s.item(&item, 32, &|c| page.encode(c).is_some());
+            (item, s.count)
         };
         let short = |ch: &str| Item::Rule { ch: ch.into() };
         assert_eq!(rule("═"), (short("═"), 0));

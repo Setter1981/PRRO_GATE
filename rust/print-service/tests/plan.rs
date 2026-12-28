@@ -150,6 +150,7 @@ fn the_layout_of_the_fixed_job_is_the_grid_every_method_prints() {
                 align: Align::Center,
                 bold: true,
                 size: Size::Double,
+                condensed: None,
                 lines: vec!["Чек".into()],
             },
             Block::Lines {
@@ -157,6 +158,7 @@ fn the_layout_of_the_fixed_job_is_the_grid_every_method_prints() {
                 align: Align::Left,
                 bold: false,
                 size: Size::Normal,
+                condensed: None,
                 lines: vec!["Хліб".into()],
             },
             Block::Rule {
@@ -169,6 +171,7 @@ fn the_layout_of_the_fixed_job_is_the_grid_every_method_prints() {
                 align: Align::Left,
                 bold: false,
                 size: Size::Normal,
+                condensed: None,
                 lines: vec![format!("Хліб{}25.00", " ".repeat(39))],
             },
             Block::Qr {

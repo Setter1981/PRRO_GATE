@@ -15,16 +15,15 @@
 //!
 //! The core knows a printer's device only as a [`Device`].
 
-use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use print_contract::v2::Unencodable;
+use print_contract::v2::{Item, Unencodable};
 use print_contract::{
-    reason, v2, DriverPage, InlinePrinter, Item, Method, Outcome, PrinterStatus, SkippedItem,
+    reason, v2, DriverPage, InlinePrinter, Method, Outcome, PrinterStatus, SkippedItem,
     State, SystemPrinter, SCHEMA_VERSION,
 };
 use tokio::sync::{mpsc, watch, Notify};
@@ -35,11 +34,11 @@ use crate::config::{valid_address, Platform, PrinterSettings, Settings, Target};
 use crate::described::{key_of, Described, Host};
 use crate::device::{Device, DeviceError, EscposTcp, FileDir, Handover, QueueJob, Unavailable};
 use crate::driver::{Drawer, Pen, WindowsDriver};
+use crate::fit::{self, Notes, Ready};
 use crate::origins::Origins;
-use crate::render::{self, Frame, Layout, Refusal};
+use crate::render::{Frame, Layout, Refusal};
 use crate::serial::{Line, SerialPrinter, SerialSystem};
 use crate::spooler::{InFlight, Spooler, WindowsRaw, READS_IN_FLIGHT};
-use crate::substitute::{substitute, Substituted};
 use crate::time::rfc3339;
 
 /// How many of a named printer's last accepted jobs a repeated `job_id` is looked for in.
@@ -123,7 +122,7 @@ impl Payload {
 pub struct Prepared {
     pub payload: Payload,
     pub skipped: Vec<SkippedItem>,
-    pub substituted: Substituted,
+    pub notes: Notes,
 }
 
 struct Job {
@@ -138,7 +137,7 @@ struct Recent {
     /// The caller's id; `None` for a job without one.
     job_id: Option<String>,
     status: watch::Receiver<JobStatus>,
-    substituted: Substituted,
+    notes: Notes,
 }
 
 /// The last accepted jobs, the oldest out first: what a repeated `job_id` is looked for in. It
@@ -186,7 +185,7 @@ pub struct Accepted {
     /// `true` when the `job_id` repeated an accepted job: nothing new was queued.
     pub duplicate: bool,
     /// Of the job that is printed: the first one's, when this one repeats it.
-    pub substituted: Substituted,
+    pub notes: Notes,
 }
 
 /// Why a job was not accepted.
@@ -251,39 +250,25 @@ impl Printer {
             unencodable,
         } = style;
         let drawn = self.method == Method::WindowsDriver;
-        let (items, substituted) = match unencodable {
-            Unencodable::Refuse => (Cow::Borrowed(items), Substituted::default()),
-            Unencodable::Substitute => {
-                let prints = |c| {
-                    if drawn {
-                        render::is_drawn(c)
-                    } else {
-                        caps.code_page.encode(c).is_some()
-                    }
-                };
-                let (items, s) = substitute(items, caps.chars_per_line, &prints);
-                (Cow::Owned(items), s)
+        let Ready {
+            layout,
+            bytes,
+            notes,
+        } = fit::ready(items, caps, frame, *unencodable, drawn)?;
+        let skipped = layout.skipped.clone();
+        let payload = match line {
+            _ if drawn => {
+                self.device.check(&layout, pen.as_ref())?;
+                Payload::Drawing(layout, pen.clone())
             }
+            Some(line) => Payload::Serial(bytes, *line),
+            None => Payload::Bytes(bytes),
         };
-        if drawn {
-            let layout = render::drawing_layout_framed(&items, caps, frame)?;
-            self.device.check(&layout, pen.as_ref())?;
-            Ok(Prepared {
-                substituted,
-                skipped: layout.skipped.clone(),
-                payload: Payload::Drawing(layout, pen.clone()),
-            })
-        } else {
-            let r = render::render_framed(&items, caps, frame)?;
-            Ok(Prepared {
-                substituted,
-                payload: match line {
-                    Some(line) => Payload::Serial(r.bytes, *line),
-                    None => Payload::Bytes(r.bytes),
-                },
-                skipped: r.skipped,
-            })
-        }
+        Ok(Prepared {
+            payload,
+            skipped,
+            notes,
+        })
     }
 
     /// Queue a job. A `job_id` from the caller that this printer's memory still has is not queued
@@ -294,7 +279,7 @@ impl Printer {
         job_id: &str,
         from_caller: bool,
         payload: Payload,
-        substituted: Substituted,
+        notes: Notes,
     ) -> Result<Accepted, NotAccepted> {
         let mut jobs = self.memory.jobs.lock().expect("job ids");
         if from_caller {
@@ -305,7 +290,7 @@ impl Printer {
                 return Ok(Accepted {
                     status: r.status.clone(),
                     duplicate: true,
-                    substituted: r.substituted.clone(),
+                    notes: r.notes.clone(),
                 });
             }
         }
@@ -326,13 +311,13 @@ impl Printer {
                         printer: self.key.clone(),
                         job_id: from_caller.then(|| job_id.to_string()),
                         status: rx.clone(),
-                        substituted: substituted.clone(),
+                        notes: notes.clone(),
                     });
                 }
                 Ok(Accepted {
                     status: rx,
                     duplicate: false,
-                    substituted,
+                    notes,
                 })
             }
             Err(e) => {
@@ -833,6 +818,12 @@ impl Registry {
         [
             (v2::feature::SERIAL, self.systems.serial.is_some()),
             (v2::feature::UNENCODABLE, true),
+            (v2::feature::QR_PICTURE, true),
+            (v2::feature::BARCODE, true),
+            (v2::feature::CONDENSED, true),
+            (v2::feature::BEEP, true),
+            (v2::feature::DENSITY, true),
+            (v2::feature::PREVIEW, true),
         ]
         .into_iter()
         .filter_map(|(name, have)| have.then_some(name))
@@ -1209,7 +1200,7 @@ mod tests {
                 id,
                 given,
                 Payload::Bytes(Vec::new()),
-                Substituted::default(),
+                Notes::default(),
             )
             .unwrap()
             .duplicate

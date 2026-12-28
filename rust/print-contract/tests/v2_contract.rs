@@ -128,8 +128,10 @@ fn an_unknown_field_anywhere_in_a_request_is_refused_by_its_name() {
 #[test]
 fn a_profile_has_every_difference_and_the_raster_qr() {
     let v = json!({
-        "base": "58mm", "chars_per_line": 30, "code_page": "cp1125", "code_page_number": 7,
-        "cut": "full", "qr": "raster", "qr_size": 4, "drawer": true, "feed_before": 1,
+        "base": "58mm", "chars_per_line": 30, "chars_per_line_condensed": 40, "dots_per_line": 360,
+        "code_page": "cp1125", "code_page_number": 7, "cut": "full", "qr": "raster", "qr_size": 4,
+        "barcode": "none", "drawer": true, "beep": "esc_b", "density_command": "gs_paren_k",
+        "density": -6, "feed_before": 1,
         "feed_after": 2, "cut_after": false, "unencodable": "refuse"
     });
     let p: Profile = serde_json::from_value(v.clone()).unwrap();
@@ -255,6 +257,12 @@ fn the_capabilities_of_an_answer_are_open_to_new_values() {
             json!(Cut::Full),
             json!(Qr::Raster),
             (PaperBase::Mm80, Cutter::Full, QrDrawing::Raster),
+        ),
+        (
+            json!(Base::Mm80),
+            json!(Cut::Full),
+            json!(Qr::BitImage),
+            (PaperBase::Mm80, Cutter::Full, QrDrawing::BitImage),
         ),
     ] {
         let word = |v: &Value| v.as_str().unwrap().to_string();

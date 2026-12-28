@@ -9,7 +9,9 @@
 //!
 //! Modules: [`config`] (the settings), [`caps`] and [`codepage`] (what a printer can do),
 //! [`described`] (a printer described in a version 2 request),
-//! [`render`] (the layout every method prints, and its ESC/POS bytes), [`device`] (the output
+//! [`fit`] and [`substitute`] (what is changed in a job so that this printer can print it),
+//! [`render`] (the layout every method prints, and its ESC/POS bytes), [`picture`] and `code128`
+//! (the codes the service draws itself), `preview` (the layout as an answer), [`device`] (the output
 //! seam: `escpos_tcp`, `file`), [`spooler`] (`windows_raw`: the Windows print queue, everything
 //! but the Windows calls), `winspool` (those calls; Windows only), [`plan`] (`windows_driver`:
 //! the layout on the driver's page as drawing commands, pure), [`driver`] (`windows_driver`:
@@ -34,14 +36,18 @@ mod api_v2;
 mod caller;
 pub mod caps;
 pub mod cli;
+mod code128;
 pub mod codepage;
 pub mod config;
 pub mod described;
 pub mod device;
 pub mod driver;
+pub mod fit;
 pub mod log;
 pub mod origins;
+pub mod picture;
 pub mod plan;
+mod preview;
 pub mod printers;
 pub mod render;
 pub mod serial;

@@ -29,6 +29,11 @@
 //!   receipt-printer dots of [`DOT_DPI`]), at least [`MIN_QR_MODULE`], made smaller until the
 //!   symbol fits the grid's width (and, on a paged printer, one page); one that does not fit
 //!   even at [`MIN_QR_MODULE`] is refused (`bad_item`).
+//! * **Condensed text.** The same face as high as the other letters and narrower: a cell of the
+//!   grid's width over the condensed characters to the line.
+//! * **Bar codes.** Our own (`crate::code128`), its bars black rectangles as the QR's modules are,
+//!   centred, the dots of a module those of [`DOT_DPI`], fewer (one at least) where the page is
+//!   narrower than the base's; one that does not fit the grid even so is its data as text.
 //! * **Pages.** On a page as long as the job (the driver granted the length asked:
 //!   [`PageInfo::custom_length`]) there is no page break. Otherwise a line, a rule or a QR that
 //!   would not fit the rest of the page starts the next page ([`Cmd::PageBreak`]): nothing is cut
@@ -39,7 +44,8 @@ use print_contract::{reason, Align, Size};
 use qrcode::bits::Bits;
 use qrcode::{Color, EcLevel, QrCode, Version};
 
-use crate::render::{Block, Layout, Refusal};
+use crate::code128;
+use crate::render::{pieces, Block, Layout, Refusal};
 
 /// The dot `qr.size` counts in: a receipt printer's (most thermal heads print 203 dots an inch,
 /// 8 a millimetre), so a `size` means the same on paper for every method.
@@ -295,6 +301,51 @@ fn page_error(index: usize, text: String) -> PlanError {
     PlanError::Page(format!("item {index}: {text}"))
 }
 
+/// One line of text at `y` in cells of `cell` (width, height), placed on the grid by `align`; a
+/// line of spaces is nothing.
+fn text_at(
+    m: &Metrics,
+    y: u32,
+    cell: (u32, u32),
+    align: Align,
+    bold: bool,
+    line: &str,
+) -> Option<Cmd> {
+    if line.chars().all(|c| c == ' ') {
+        return None;
+    }
+    let (cell_w, cell_h) = cell;
+    let free = m
+        .grid_w
+        .saturating_sub(line.chars().count() as u32 * cell_w);
+    let x = m.grid_x
+        + match align {
+            Align::Left => 0,
+            Align::Center => free / 2,
+            Align::Right => free,
+        };
+    Some(Cmd::Text {
+        x,
+        y,
+        cell_w,
+        cell_h,
+        bold,
+        text: line.to_string(),
+    })
+}
+
+/// The runs of dark modules among `n`: where each starts, and where it has ended.
+fn runs(n: u32, dark: impl Fn(u32) -> bool) -> Vec<(u32, u32)> {
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for i in (0..n).filter(|i| dark(*i)) {
+        match runs.last_mut() {
+            Some((_, end)) if *end == i => *end = i + 1,
+            _ => runs.push((i, i + 1)),
+        }
+    }
+    runs
+}
+
 /// The drawing of `layout` on `page`, with the printer's `grid`.
 pub fn plan(layout: &Layout, page: &PageInfo, grid: &Grid) -> Result<Plan, PlanError> {
     let m = metrics(page, grid).map_err(PlanError::Page)?;
@@ -312,35 +363,65 @@ pub fn plan(layout: &Layout, page: &PageInfo, grid: &Grid) -> Result<Plan, PlanE
                 align,
                 bold,
                 size,
+                condensed,
                 lines,
             } => {
+                let cell_w = condensed.map_or(m.cell_w, |n| m.grid_w / u32::from(n.max(1)));
+                if cell_w < MIN_CELL {
+                    let text = format!(
+                        "condensed letters of {cell_w} px cannot be read ({MIN_CELL} at least): \
+                         set fewer chars_per_line_condensed"
+                    );
+                    return Err(item_error(*index, text));
+                }
                 let (cw, ch) = match size {
-                    Size::Normal => (m.cell_w, m.cell_h),
-                    Size::DoubleHeight => (m.cell_w, 2 * m.cell_h),
-                    Size::DoubleWidth => (2 * m.cell_w, m.cell_h),
-                    Size::Double => (2 * m.cell_w, 2 * m.cell_h),
+                    Size::Normal => (cell_w, m.cell_h),
+                    Size::DoubleHeight => (cell_w, 2 * m.cell_h),
+                    Size::DoubleWidth => (2 * cell_w, m.cell_h),
+                    Size::Double => (2 * cell_w, 2 * m.cell_h),
                 };
+                let y = |p: &mut Placer| p.place(ch).map_err(|t| page_error(*index, t));
                 for line in lines {
-                    let y = p.place(ch).map_err(|t| page_error(*index, t))?;
-                    if line.chars().all(|c| c == ' ') {
-                        continue;
+                    let y = y(&mut p)?;
+                    p.cmds
+                        .extend(text_at(&m, y, (cw, ch), *align, *bold, line));
+                }
+            }
+            Block::Barcode {
+                index,
+                data,
+                size,
+                height,
+                text,
+            } => {
+                let bars = code128::modules(data);
+                let n = bars.len() as u32;
+                let width = n + 2 * code128::QUIET_MODULES;
+                let dot = |dpi: u32| (dpi / DOT_DPI).max(1);
+                let asked = (u32::from(*size) * page.dpi_x / DOT_DPI).max(1);
+                let mx = asked.min(m.grid_w / width);
+                let place = |p: &mut Placer, h| p.place(h).map_err(|t| page_error(*index, t));
+                let mut letters = text.clone();
+                if mx < dot(page.dpi_x) {
+                    letters = pieces(data, (m.grid_w / m.cell_w) as usize);
+                } else {
+                    let h = u32::from(*height) * page.dpi_y / DOT_DPI;
+                    let y = place(&mut p, h.max(1))?;
+                    let x = m.grid_x + (m.grid_w - n * mx) / 2;
+                    for (start, end) in runs(n, |i| bars[i as usize]) {
+                        p.cmds.push(Cmd::Rect {
+                            x: x + start * mx,
+                            y,
+                            w: (end - start) * mx,
+                            h: h.max(1),
+                        });
                     }
-                    let n = line.chars().count() as u32;
-                    let free = m.grid_w.saturating_sub(n * cw);
-                    let x = m.grid_x
-                        + match align {
-                            Align::Left => 0,
-                            Align::Center => free / 2,
-                            Align::Right => free,
-                        };
-                    p.cmds.push(Cmd::Text {
-                        x,
-                        y,
-                        cell_w: cw,
-                        cell_h: ch,
-                        bold: *bold,
-                        text: line.clone(),
-                    });
+                }
+                for line in &letters {
+                    let y = place(&mut p, m.cell_h)?;
+                    let cell = (m.cell_w, m.cell_h);
+                    p.cmds
+                        .extend(text_at(&m, y, cell, Align::Center, false, line));
                 }
             }
             Block::Rule { index, ch, line } => {
@@ -399,20 +480,11 @@ pub fn plan(layout: &Layout, page: &PageInfo, grid: &Grid) -> Result<Plan, PlanE
                 let qx = m.grid_x + (m.grid_w - n * mx) / 2;
                 let qy = y + QR_QUIET_MODULES * my;
                 for row in 0..n {
-                    let mut col = 0;
-                    while col < n {
-                        if !code.dark(col, row) {
-                            col += 1;
-                            continue;
-                        }
-                        let start = col;
-                        while col < n && code.dark(col, row) {
-                            col += 1;
-                        }
+                    for (start, end) in runs(n, |col| code.dark(col, row)) {
                         p.cmds.push(Cmd::Rect {
                             x: qx + start * mx,
                             y: qy + row * my,
-                            w: (col - start) * mx,
+                            w: (end - start) * mx,
                             h: my,
                         });
                     }
@@ -424,8 +496,8 @@ pub fn plan(layout: &Layout, page: &PageInfo, grid: &Grid) -> Result<Plan, PlanE
                 }
             }
             // A driver printer's capabilities have neither (its driver decides): its layout
-            // never holds them; there is nothing to draw.
-            Block::Cut { .. } | Block::Drawer => {}
+            // never holds them, nor a beep; there is nothing to draw.
+            Block::Cut { .. } | Block::Drawer | Block::Beep => {}
         }
     }
     Ok(Plan {

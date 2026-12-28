@@ -131,6 +131,11 @@ pub fn items() -> impl Strategy<Value = Vec<Item>> {
     prop_oneof![3 => good_items(), 1 => wild]
 }
 
+/// The same items as version 2 has them.
+pub fn of_version_2(items: &[Item]) -> Vec<v2::Item> {
+    items.iter().cloned().map(v2::Item::from).collect()
+}
+
 fn base() -> impl Strategy<Value = Base> {
     select(&[Base::Mm58, Base::Mm80][..])
 }
@@ -157,7 +162,6 @@ pub fn profile() -> impl Strategy<Value = Profile> {
         let (base, chars_per_line, page, code_page_number, cut, qr) = paper;
         let (qr_size, drawer, feed_before, feed_after, cut_after, unencodable) = around;
         Profile {
-            base,
             chars_per_line,
             code_page: page.map(|p| p.name().to_string()),
             code_page_number,
@@ -169,6 +173,7 @@ pub fn profile() -> impl Strategy<Value = Profile> {
             feed_after,
             cut_after,
             unencodable,
+            ..Profile::of(base)
         }
     })
 }

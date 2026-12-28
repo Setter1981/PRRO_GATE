@@ -6,6 +6,7 @@
 //! [`crate::caps`]), so a description and a `[[printer]]` entry mean the same.
 
 use std::net::IpAddr;
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 use print_contract::v2::{self, reason, Connection, Profile, Tcp};
@@ -13,12 +14,13 @@ use print_contract::Method;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-use crate::caps::{Capabilities, Overrides};
+use crate::caps::{Capabilities, Overrides, CHARS_PER_LINE, DOTS_PER_LINE};
 use crate::config::{
     margin, valid_address, valid_font, valid_windows_printer, DriverSettings, Platform, Target,
     DEFAULT_PRINTER,
 };
 use crate::driver::Pen;
+use crate::picture::Way;
 use crate::printers::Style;
 use crate::render::{Frame, Refusal, QR_SIZES};
 use crate::serial::Line;
@@ -157,6 +159,8 @@ pub fn describe(printer: &v2::Printer, host: Host) -> Result<Checked, Refusal> {
             feed_before: printer.profile.feed_before.unwrap_or(0),
             feed_after: printer.profile.feed_after.unwrap_or(0),
             cut_after: printer.profile.cut_after.unwrap_or(false),
+            // The request's, not the printer's.
+            beep: false,
         },
         line: match &printer.connection {
             Connection::Serial(s) => Some(Line::from(s)),
@@ -172,13 +176,20 @@ pub fn describe(printer: &v2::Printer, host: Host) -> Result<Checked, Refusal> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checked {
     pub kind: &'static str,
-    caps: Capabilities,
-    frame: Frame,
+    pub(crate) caps: Capabilities,
+    pub(crate) frame: Frame,
     /// A serial port's settings.
     line: Option<Line>,
-    unencodable: v2::Unencodable,
+    pub(crate) unencodable: v2::Unencodable,
     /// `None`: a kind no build has yet.
     place: Option<Place>,
+}
+
+impl Checked {
+    /// Whether the printer's Windows driver draws its jobs.
+    pub(crate) fn is_drawn(&self) -> bool {
+        self.kind == "windows_driver"
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -445,10 +456,15 @@ fn capabilities(p: &Profile, drawn: bool) -> Result<Capabilities, String> {
         for (key, given) in [
             ("code_page", p.code_page.is_some()),
             ("code_page_number", p.code_page_number.is_some()),
+            ("dots_per_line", p.dots_per_line.is_some()),
             ("cut", p.cut.is_some()),
             ("qr", p.qr.is_some()),
             ("qr_size", p.qr_size.is_some()),
+            ("barcode", p.barcode.is_some()),
             ("drawer", p.drawer.is_some()),
+            ("beep", p.beep.is_some()),
+            ("density_command", p.density_command.is_some()),
+            ("density", p.density.is_some()),
             ("cut_after", p.cut_after.is_some()),
         ] {
             if given {
@@ -458,14 +474,14 @@ fn capabilities(p: &Profile, drawn: bool) -> Result<Capabilities, String> {
                 ));
             }
         }
-        return Capabilities::for_driver(p.base, p.chars_per_line);
+        let mut caps = Capabilities::for_driver(p.base, p.chars_per_line)?;
+        condensed(p, &mut caps)?;
+        return Ok(caps);
     }
-    let qr = match p.qr {
-        None => None,
-        Some(v2::Qr::Native) => Some(print_contract::Qr::Native),
-        Some(v2::Qr::None) => Some(print_contract::Qr::None),
-        Some(v2::Qr::Raster) => return Err("qr raster is not in this build yet".into()),
-    };
+    let qr = p.qr.map(|qr| match qr {
+        v2::Qr::Native | v2::Qr::Raster | v2::Qr::BitImage => print_contract::Qr::Native,
+        v2::Qr::None => print_contract::Qr::None,
+    });
     let overrides = Overrides {
         chars_per_line: p.chars_per_line,
         code_page: p.code_page.clone(),
@@ -481,7 +497,54 @@ fn capabilities(p: &Profile, drawn: bool) -> Result<Capabilities, String> {
         }
         caps.qr_size = size;
     }
+    condensed(p, &mut caps)?;
+    if let Some(n) = p.dots_per_line {
+        caps.dots_per_line = within("dots_per_line", n, &DOTS_PER_LINE)?;
+    }
+    caps.picture = match p.qr {
+        Some(v2::Qr::Raster) => Some(Way::Raster),
+        Some(v2::Qr::BitImage) => Some(Way::BitImage),
+        Some(v2::Qr::Native | v2::Qr::None) | None => None,
+    };
+    caps.barcode = p.barcode.unwrap_or_default();
+    caps.beep = p.beep.unwrap_or_default();
+    caps.density = density(p)?;
     Ok(caps)
+}
+
+fn within(field: &str, n: u16, allowed: &RangeInclusive<u16>) -> Result<u16, String> {
+    if !allowed.contains(&n) {
+        return Err(format!(
+            "{field} {n} is outside {}..={}",
+            allowed.start(),
+            allowed.end()
+        ));
+    }
+    Ok(n)
+}
+
+fn condensed(p: &Profile, caps: &mut Capabilities) -> Result<(), String> {
+    if let Some(n) = p.chars_per_line_condensed {
+        caps.chars_per_line_condensed = within("chars_per_line_condensed", n, &CHARS_PER_LINE)?;
+    }
+    Ok(())
+}
+
+fn density(p: &Profile) -> Result<Option<(v2::DensityCommand, i16)>, String> {
+    let command = p.density_command.unwrap_or_default();
+    match (command.range(), p.density) {
+        (None, None) => Ok(None),
+        (None, Some(n)) => Err(format!(
+            "density {n} needs a density_command: how this printer is told it"
+        )),
+        (Some(_), None) => Err("density is missing: density_command needs one".into()),
+        (Some(range), Some(n)) if !range.contains(&n) => Err(format!(
+            "density {n} is outside {}..={}, what its density_command takes",
+            range.start(),
+            range.end()
+        )),
+        (Some(_), Some(n)) => Ok(Some((command, n))),
+    }
 }
 
 #[cfg(test)]

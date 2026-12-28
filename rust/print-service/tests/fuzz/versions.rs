@@ -128,6 +128,7 @@ fn job() -> impl Strategy<Value = JobAnswer> {
         of(any::<u32>()),
         some_words(),
         of(replaced),
+        (of(any::<u8>()), any::<[bool; 3]>()),
     );
     (select(outcomes.to_vec()), said, more).prop_map(|(outcome, said, more)| JobAnswer {
         schema_version: 2,
@@ -142,6 +143,10 @@ fn job() -> impl Strategy<Value = JobAnswer> {
         pages: more.2,
         system_printer: more.3,
         substituted: more.4,
+        qr_size_used: more.5 .0,
+        qr_as_text: more.5 .1[0],
+        barcode_as_text: more.5 .1[1],
+        beep_unsupported: more.5 .1[2],
     })
 }
 

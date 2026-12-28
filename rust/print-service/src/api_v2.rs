@@ -23,6 +23,9 @@ use crate::api::{
     WaitQuery,
 };
 use crate::described::{self, Checked, Described};
+use crate::fit;
+use crate::picture::Way;
+use crate::preview::lines;
 use crate::printers::{wire_capabilities, InUse, Registry, Style};
 use crate::render::Refusal;
 use crate::substitute::Substituted;
@@ -30,6 +33,7 @@ use crate::substitute::Substituted;
 pub(crate) fn routes() -> Router<Arc<Registry>> {
     Router::new()
         .route("/v2/print", post(print))
+        .route("/v2/preview", post(preview))
         .route("/v2/look", post(look))
         .route("/v2/test", post(test_sheet))
         .route("/v2/about", get(about))
@@ -57,8 +61,16 @@ fn substituted(s: &Substituted) -> Option<v2::Substituted> {
     })
 }
 
+fn skipped(items: Vec<print_contract::SkippedItem>) -> Vec<v2::SkippedItem> {
+    let named = items.into_iter().map(|s| v2::SkippedItem {
+        index: s.index,
+        kind: s.kind,
+    });
+    named.collect()
+}
+
 pub(crate) fn job_response(done: Answered) -> Response {
-    let a = done.answer;
+    let Answered { answer: a, notes } = done;
     let status = http_status(&a);
     let answer = v2::JobAnswer {
         schema_version: SCHEMA_VERSION,
@@ -68,18 +80,15 @@ pub(crate) fn job_response(done: Answered) -> Response {
         job_id: a.job_id,
         item_index: a.item_index,
         character: a.character,
-        skipped: a
-            .skipped
-            .into_iter()
-            .map(|s| v2::SkippedItem {
-                index: s.index,
-                kind: s.kind,
-            })
-            .collect(),
+        skipped: skipped(a.skipped),
         duplicate: a.duplicate,
         pages: a.pages,
         system_printer: a.system_printer,
-        substituted: substituted(&done.substituted),
+        substituted: substituted(&notes.substituted),
+        qr_size_used: notes.qr_size_used,
+        qr_as_text: notes.qr_as_text,
+        barcode_as_text: notes.barcode_as_text,
+        beep_unsupported: notes.beep_unsupported,
     };
     (status, Json(answer)).into_response()
 }
@@ -116,9 +125,11 @@ fn capabilities(d: &Described) -> v2::Capabilities {
             print_contract::Cut::Partial => v2::Cutter::Partial,
             print_contract::Cut::Full => v2::Cutter::Full,
         },
-        qr: match c.qr {
-            print_contract::Qr::Native => v2::QrDrawing::Native,
-            print_contract::Qr::None => v2::QrDrawing::None,
+        qr: match (c.qr, d.style.caps.picture) {
+            (print_contract::Qr::None, _) => v2::QrDrawing::None,
+            (print_contract::Qr::Native, None) => v2::QrDrawing::Native,
+            (print_contract::Qr::Native, Some(Way::Raster)) => v2::QrDrawing::Raster,
+            (print_contract::Qr::Native, Some(Way::BitImage)) => v2::QrDrawing::BitImage,
         },
         drawer: c.drawer,
     }
@@ -157,17 +168,51 @@ fn printer_of(reg: &Registry, request: &Value) -> Result<Checked, Refusal> {
 /// problem: JSON, `schema_version`, each item, the printer's description, the rest.
 fn parse_print(reg: &Registry, body: &[u8]) -> Result<(v2::PrintRequest, Checked), Refusal> {
     let mut request = read_body(body, SCHEMA_VERSION)?;
-    let items = read_items(&request, |item, kind| {
-        described::read_object(item, kind, Some("kind"), reason::BAD_ITEM)
-    })?;
-    let printer = printer_of(reg, &request)?;
+    let items = read_items(&request, v2::ITEM_KINDS, read_item)?;
+    let mut printer = printer_of(reg, &request)?;
     // The rest of the request; its items are the ones read one by one above.
     request["items"] = Value::Array(Vec::new());
     let mut head: v2::PrintRequest =
         described::read_object(&request, "", None, reason::BAD_REQUEST)?;
     head.items = items;
     check_job_id(head.job_id.as_deref())?;
+    printer.frame.beep = head.beep;
     Ok((head, printer))
+}
+
+/// One item. A bar code that no printer could draw is the caller's mistake (`bad_request`).
+fn read_item(item: &Value, kind: &str) -> Result<v2::Item, Refusal> {
+    let code = if kind == "barcode" {
+        reason::BAD_REQUEST
+    } else {
+        reason::BAD_ITEM
+    };
+    let item = described::read_object(item, kind, Some("kind"), code)?;
+    if let v2::Item::Barcode { data, height, .. } = &item {
+        let (chars, heights) = (v2::BARCODE_CHARS, v2::BARCODE_HEIGHTS);
+        let ascii = data.chars().all(|c| (' '..='~').contains(&c));
+        if !ascii || !chars.contains(&data.len()) {
+            return Err(bad(
+                code,
+                format!(
+                    "barcode.data must be {} to {} characters of ASCII, space to \"~\"",
+                    chars.start(),
+                    chars.end()
+                ),
+            ));
+        }
+        if let Some(n) = height.filter(|n| !heights.contains(n)) {
+            return Err(bad(
+                code,
+                format!(
+                    "barcode.height {n} is outside {}..={}",
+                    heights.start(),
+                    heights.end()
+                ),
+            ));
+        }
+    }
+    Ok(item)
 }
 
 fn parse_look(reg: &Registry, body: &[u8]) -> Result<(v2::LookRequest, Checked), Refusal> {
@@ -209,6 +254,35 @@ async fn print_described(reg: &Registry, body: Result<Bytes, BytesRejection>) ->
         started,
     };
     run(&printer, order).await
+}
+
+/// What a print would put on paper: the same reading and the same laying out, and no printer.
+async fn preview(
+    State(reg): State<Arc<Registry>>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let laid_out = body
+        .map_err(|e| bad(reason::BAD_REQUEST, e.body_text()))
+        .and_then(|b| parse_print(&reg, &b))
+        .and_then(|(req, p)| {
+            fit::ready(&req.items, &p.caps, &p.frame, p.unencodable, p.is_drawn())
+        });
+    let fit::Ready { layout, notes, .. } = match laid_out {
+        Ok(ready) => ready,
+        Err(r) => return error_response(refusal_status(r.code), r.code, r.text),
+    };
+    Json(v2::Preview {
+        schema_version: SCHEMA_VERSION,
+        chars_per_line: layout.chars_per_line,
+        lines: lines(&layout),
+        skipped: skipped(layout.skipped),
+        substituted: substituted(&notes.substituted),
+        qr_size_used: notes.qr_size_used,
+        qr_as_text: notes.qr_as_text,
+        barcode_as_text: notes.barcode_as_text,
+        beep_unsupported: notes.beep_unsupported,
+    })
+    .into_response()
 }
 
 async fn look(State(reg): State<Arc<Registry>>, body: Result<Bytes, BytesRejection>) -> Response {

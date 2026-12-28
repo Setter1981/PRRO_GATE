@@ -18,9 +18,17 @@
 //!
 //! [`render`] lays out and encodes item by item, so the refusal names the first item that cannot
 //! be printed, whichever of the two steps refuses it.
+//!
+//! The items are version 2's, which has all of version 1's; the functions that take version 1's
+//! ([`layout`], [`render`], [`drawing_layout`]) print them as they are, with nothing around them.
+
+use print_contract::v2::{self, Barcode, BarcodeText, Beep, DEFAULT_BARCODE_HEIGHT};
+use print_contract::{reason, Align, Cut, Item, Method, Qr, Size, SkippedItem, MAX_QR_DATA_BYTES};
 
 use crate::caps::Capabilities;
-use print_contract::{reason, Align, Cut, Item, Method, Qr, Size, SkippedItem, MAX_QR_DATA_BYTES};
+use crate::code128;
+use crate::picture::{self, Picture, Way};
+use crate::plan::qr_matrix;
 
 /// The ESC/POS commands the service emits.
 ///
@@ -31,6 +39,7 @@ use print_contract::{reason, Align, Cut, Item, Method, Qr, Size, SkippedItem, MA
 /// constants here, not looked up in a printer profile: the dozen bytes are clearer that way. The
 /// cut and the QR need more care — see [`cut`] and [`qr`].
 pub mod esc {
+    use print_contract::v2::{Beep, DensityCommand};
     use print_contract::{Align, Cut, Size};
 
     /// `ESC @` — reset the printer to its defaults.
@@ -110,6 +119,42 @@ pub mod esc {
         v.extend_from_slice(&[0x1D, 0x28, 0x6B, 0x03, 0x00, 0x31, 0x51, 0x30]);
         v
     }
+
+    /// `ESC M 1` — the small font, font B.
+    pub const FONT_B: [u8; 3] = [0x1B, 0x4D, 1];
+    /// `ESC M 0` — the usual one. `ESC !` chooses a font too: sent after it.
+    pub const FONT_A: [u8; 3] = [0x1B, 0x4D, 0];
+
+    /// A Code 128 bar code with the printer's own engine: `GS H n` (the data below the bars, or
+    /// not), `GS h n` (the height), `GS w n` (the dots of a module), `GS k 73 n d…` with `data` as
+    /// `code128::native` writes it.
+    pub fn barcode(data: &[u8], size: u8, height: u8, text: bool) -> Vec<u8> {
+        let mut v = vec![0x1D, 0x48, if text { 2 } else { 0 }];
+        v.extend([0x1D, 0x68, height, 0x1D, 0x77, size]);
+        v.extend([0x1D, 0x6B, 73, data.len() as u8]);
+        v.extend_from_slice(data);
+        v
+    }
+
+    /// A beep the printer's way: the character BEL, or `ESC B n t` (two beeps, each 2 × 50 ms or
+    /// 2 × 100 ms long, as the printer has it).
+    pub fn beep(how: Beep) -> &'static [u8] {
+        match how {
+            Beep::None => &[],
+            Beep::Bel => &[0x07],
+            Beep::EscB => &[0x1B, 0x42, 2, 2],
+        }
+    }
+
+    /// How dark to print: `GS ( K 2 0 49 m`, where `m` below zero is 256 less, or `DC2 # n`.
+    pub fn density(command: DensityCommand, n: i16) -> Vec<u8> {
+        let n = n.to_le_bytes()[0];
+        match command {
+            DensityCommand::None => Vec::new(),
+            DensityCommand::GsParenK => vec![0x1D, 0x28, 0x4B, 2, 0, 49, n],
+            DensityCommand::Dc2Hash => vec![0x12, 0x23, n],
+        }
+    }
 }
 
 /// Why a job is refused at acceptance.
@@ -172,6 +217,8 @@ pub enum Block {
         align: Align,
         bold: bool,
         size: Size,
+        /// In the small font: how many of its characters the line has.
+        condensed: Option<u16>,
         lines: Vec<String>,
     },
     /// A `rule`: `line` is `ch` the grid's whole width.
@@ -186,6 +233,17 @@ pub enum Block {
         data: String,
         size: u8,
     },
+    /// A `barcode` item: its data, the dots of a module, the height in dots, and what is printed
+    /// as letters under the bars, line by line.
+    Barcode {
+        index: usize,
+        data: String,
+        size: u8,
+        height: u8,
+        text: Vec<String>,
+    },
+    /// The printer beeps.
+    Beep,
     /// Paper feed, in lines.
     Feed { lines: u8 },
     /// A cut of a printer that has a cutter (`kind` is never `none`).
@@ -198,66 +256,93 @@ pub enum Block {
 /// prints it. Invalid items are refused (with their index); the characters are not checked
 /// against a code page here — [`render`] does that for the methods that send bytes.
 pub fn layout(items: &[Item], caps: &Capabilities) -> Result<Layout, Refusal> {
-    lay_out(items, caps, |_| Ok(()))
+    lay_out(&of_version_2(items), caps, &Frame::default(), |_| Ok(()))
 }
 
-/// [`layout`], with `each` called on every block as soon as it is laid out: a refusal of `each`
-/// is the job's refusal, so an output step that refuses item by item names the first item it
-/// cannot print, before a later item's layout refusal.
-pub fn lay_out(
-    items: &[Item],
-    caps: &Capabilities,
-    each: impl FnMut(&Block) -> Result<(), Refusal>,
-) -> Result<Layout, Refusal> {
-    lay_out_framed(items, caps, &Frame::default(), each)
+/// Version 1's items as version 2 has them.
+fn of_version_2(items: &[Item]) -> Vec<v2::Item> {
+    items.iter().cloned().map(v2::Item::from).collect()
 }
 
-/// What a described printer's profile adds around every job: paper fed before its first item and
-/// after its last, and a cut at the very end. Added to the job's own items, never instead of them.
+/// What is added around a job's items, never instead of them: by a described printer's profile,
+/// paper fed before its first item and after its last, and a cut at the very end; by the request, a
+/// beep.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Frame {
     pub feed_before: u8,
     pub feed_after: u8,
     pub cut_after: bool,
+    /// After the last item that prints something. A printer without a beep does nothing for it.
+    pub beep: bool,
 }
 
-/// [`lay_out`] with `frame` around the items. A cut the printer cannot do is skipped as a `cut`
+/// Whether an item puts something on paper.
+fn prints(item: &v2::Item) -> bool {
+    use v2::Item::{Barcode, Cut, Drawer, Feed, Pair, Qr, Rule, Text};
+    match item {
+        Text { .. } | Pair { .. } | Rule { .. } | Qr { .. } | Barcode { .. } => true,
+        Feed { .. } | Cut {} | Drawer {} => false,
+    }
+}
+
+/// Lay `items` out with `frame` around them. A cut the printer cannot do is skipped as a `cut`
 /// item is, with the index after the last item.
-pub fn lay_out_framed(
-    items: &[Item],
+///
+/// `each` is called on every block as soon as it is laid out: a refusal of `each` is the job's
+/// refusal, so an output step that refuses item by item names the first item it cannot print,
+/// before a later item's layout refusal.
+fn lay_out(
+    items: &[v2::Item],
     caps: &Capabilities,
     frame: &Frame,
     mut each: impl FnMut(&Block) -> Result<(), Refusal>,
 ) -> Result<Layout, Refusal> {
     let mut blocks = Vec::with_capacity(items.len());
     let mut skipped = Vec::new();
-    let mut add = |index: usize, item: &Item| -> Result<(), Refusal> {
-        match lay_out_item(index, item, caps)? {
-            Some(block) => {
-                each(&block)?;
-                blocks.push(block);
-            }
-            None => skipped.push(SkippedItem {
-                index,
-                kind: item.kind().into(),
-            }),
-        }
+    let mut put = |block: Block| -> Result<(), Refusal> {
+        each(&block)?;
+        blocks.push(block);
         Ok(())
     };
-    let after = items.len();
+    let mut add = |index: usize, item: &v2::Item| -> Result<Option<Block>, Refusal> {
+        let block = lay_out_item(index, item, caps)?;
+        if block.is_none() {
+            skipped.push(SkippedItem {
+                index,
+                kind: item.kind().into(),
+            });
+        }
+        Ok(block)
+    };
+    // The beep comes before the item of this index.
+    let beep_at = (frame.beep && caps.beep != Beep::None)
+        .then(|| items.iter().rposition(prints).map_or(0, |last| last + 1));
     if frame.feed_before > 0 {
-        let lines = frame.feed_before;
-        add(0, &Item::Feed { lines })?;
+        put(Block::Feed {
+            lines: frame.feed_before,
+        })?;
     }
     for (index, item) in items.iter().enumerate() {
-        add(index, item)?;
+        if beep_at == Some(index) {
+            put(Block::Beep)?;
+        }
+        if let Some(block) = add(index, item)? {
+            put(block)?;
+        }
+    }
+    let after = items.len();
+    if beep_at == Some(after) {
+        put(Block::Beep)?;
     }
     if frame.feed_after > 0 {
-        let lines = frame.feed_after;
-        add(after, &Item::Feed { lines })?;
+        put(Block::Feed {
+            lines: frame.feed_after,
+        })?;
     }
     if frame.cut_after {
-        add(after, &Item::Cut {})?;
+        if let Some(block) = add(after, &v2::Item::Cut {})? {
+            put(block)?;
+        }
     }
     Ok(Layout {
         chars_per_line: caps.chars_per_line,
@@ -267,15 +352,24 @@ pub fn lay_out_framed(
 }
 
 /// One item on the grid; `None`: the printer cannot do it and it is skipped (`cut`, `drawer`).
-fn lay_out_item(index: usize, item: &Item, caps: &Capabilities) -> Result<Option<Block>, Refusal> {
+fn lay_out_item(
+    index: usize,
+    item: &v2::Item,
+    caps: &Capabilities,
+) -> Result<Option<Block>, Refusal> {
+    use v2::Item;
     let full = usize::from(caps.chars_per_line);
+    let small = |condensed: &bool| condensed.then_some(caps.chars_per_line_condensed);
     let block = match item {
         Item::Text {
             text,
             align,
             bold,
             size,
+            condensed,
         } => {
+            let condensed = small(condensed);
+            let full = condensed.map_or(full, usize::from);
             let width = match size {
                 Size::DoubleWidth | Size::Double => full / 2,
                 Size::Normal | Size::DoubleHeight => full,
@@ -285,16 +379,26 @@ fn lay_out_item(index: usize, item: &Item, caps: &Capabilities) -> Result<Option
                 align: *align,
                 bold: *bold,
                 size: *size,
+                condensed,
                 lines: text_lines(text, width),
             }
         }
-        Item::Pair { left, right, bold } => Block::Lines {
-            index,
-            align: Align::Left,
-            bold: *bold,
-            size: Size::Normal,
-            lines: pair_lines(left, right, full),
-        },
+        Item::Pair {
+            left,
+            right,
+            bold,
+            condensed,
+        } => {
+            let condensed = small(condensed);
+            Block::Lines {
+                index,
+                align: Align::Left,
+                bold: *bold,
+                size: Size::Normal,
+                condensed,
+                lines: pair_lines(left, right, condensed.map_or(full, usize::from)),
+            }
+        }
         Item::Rule { ch } => {
             let mut chars = ch.chars();
             let c = match (chars.next(), chars.next()) {
@@ -345,6 +449,24 @@ fn lay_out_item(index: usize, item: &Item, caps: &Capabilities) -> Result<Option
                 size,
             }
         }
+        Item::Barcode { data, height, text } => {
+            let size = barcode_size(data, caps).ok_or_else(|| {
+                let why = "the bar code does not fit this printer's paper";
+                Refusal::item(reason::BAD_ITEM, index, why)
+            })?;
+            Block::Barcode {
+                index,
+                data: data.clone(),
+                size,
+                height: height.unwrap_or(DEFAULT_BARCODE_HEIGHT),
+                text: match text.unwrap_or_default() {
+                    BarcodeText::None => Vec::new(),
+                    // The printer's own letters: how it breaks a long line is its matter.
+                    BarcodeText::Below if caps.barcode == Barcode::Native => vec![data.clone()],
+                    BarcodeText::Below => pieces(data, full),
+                },
+            }
+        }
         Item::Feed { lines } => Block::Feed { lines: *lines },
         Item::Cut {} => match caps.cut {
             Cut::None => return Ok(None),
@@ -360,28 +482,50 @@ fn lay_out_item(index: usize, item: &Item, caps: &Capabilities) -> Result<Option
     Ok(Some(block))
 }
 
+/// The dots of a module the bar code of `data` is printed at; `None`: the printer has no bar codes,
+/// or it does not fit the paper.
+pub(crate) fn barcode_size(data: &str, caps: &Capabilities) -> Option<u8> {
+    let modules = match caps.barcode {
+        Barcode::Native => code128::native_modules(data),
+        Barcode::Raster => code128::modules(data).len() as u32,
+        Barcode::None => return None,
+    };
+    picture::barcode_size(modules, caps.dots_per_line)
+}
+
+/// `text` in lines of `width` characters, every character kept.
+pub(crate) fn pieces(text: &str, width: usize) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    chars.chunks(width).map(|c| c.iter().collect()).collect()
+}
+
 /// Lay `items` out for a printer with `caps` and encode the layout as ESC/POS bytes. Every job
 /// starts with `ESC @` and the printer's code page.
 pub fn render(items: &[Item], caps: &Capabilities) -> Result<Rendered, Refusal> {
-    render_framed(items, caps, &Frame::default())
+    let (bytes, layout) = render_framed(&of_version_2(items), caps, &Frame::default())?;
+    Ok(Rendered {
+        bytes,
+        skipped: layout.skipped,
+    })
 }
 
-/// [`render`] with `frame` around the items (after the job's opening commands).
+/// [`render`] with `frame` around the items (after the job's opening commands, the printer's
+/// density among them), and the layout the bytes are of.
 pub fn render_framed(
-    items: &[Item],
+    items: &[v2::Item],
     caps: &Capabilities,
     frame: &Frame,
-) -> Result<Rendered, Refusal> {
+) -> Result<(Vec<u8>, Layout), Refusal> {
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(&esc::INIT);
+    if let Some((command, n)) = caps.density {
+        out.extend(esc::density(command, n));
+    }
     out.extend_from_slice(&esc::code_page(caps.code_page_number));
-    let laid = lay_out_framed(items, caps, frame, |block| {
+    let layout = lay_out(items, caps, frame, |block| {
         escpos_block(&mut out, block, caps)
     })?;
-    Ok(Rendered {
-        bytes: out,
-        skipped: laid.skipped,
-    })
+    Ok((out, layout))
 }
 
 /// One block as ESC/POS bytes: the print mode once per item, then its lines.
@@ -392,13 +536,20 @@ fn escpos_block(out: &mut Vec<u8>, block: &Block, caps: &Capabilities) -> Result
             align,
             bold,
             size,
+            condensed,
             lines,
         } => {
             out.extend_from_slice(&esc::align(*align));
             out.extend_from_slice(&esc::mode(*bold, *size));
+            if condensed.is_some() {
+                out.extend_from_slice(&esc::FONT_B);
+            }
             for line in lines {
                 encode_into(out, *index, line, caps)?;
                 out.push(esc::LF);
+            }
+            if condensed.is_some() {
+                out.extend_from_slice(&esc::FONT_A);
             }
         }
         Block::Rule { index, line, .. } => {
@@ -407,11 +558,47 @@ fn escpos_block(out: &mut Vec<u8>, block: &Block, caps: &Capabilities) -> Result
             encode_into(out, *index, line, caps)?;
             out.push(esc::LF);
         }
-        Block::Qr { data, size, .. } => {
-            out.extend_from_slice(&esc::align(Align::Center));
-            out.extend_from_slice(&esc::qr(data.as_bytes(), *size));
+        Block::Qr { index, data, size } => match caps.picture {
+            None => {
+                out.extend_from_slice(&esc::align(Align::Center));
+                out.extend_from_slice(&esc::qr(data.as_bytes(), *size));
+                out.extend_from_slice(&esc::align(Align::Left));
+            }
+            Some(way) => {
+                let code =
+                    qr_matrix(data).map_err(|t| Refusal::item(reason::BAD_ITEM, *index, t))?;
+                let drawn = Picture::of_qr(&code, *size, caps.dots_per_line);
+                out.extend_from_slice(&esc::align(Align::Left));
+                out.extend(drawn.commands(way));
+            }
+        },
+        Block::Barcode {
+            index,
+            data,
+            size,
+            height,
+            text,
+        } => {
+            if caps.barcode == Barcode::Native {
+                let native = code128::native(data);
+                out.extend_from_slice(&esc::align(Align::Center));
+                out.extend(esc::barcode(&native, *size, *height, !text.is_empty()));
+                out.extend_from_slice(&esc::align(Align::Left));
+                return Ok(());
+            }
+            let drawn = Picture::of_barcode(data, *size, *height, caps.dots_per_line);
             out.extend_from_slice(&esc::align(Align::Left));
+            out.extend(drawn.commands(caps.picture.unwrap_or(Way::Raster)));
+            if !text.is_empty() {
+                out.extend_from_slice(&esc::align(Align::Center));
+                out.extend_from_slice(&esc::mode(false, Size::Normal));
+            }
+            for line in text {
+                encode_into(out, *index, line, caps)?;
+                out.push(esc::LF);
+            }
         }
+        Block::Beep => out.extend_from_slice(esc::beep(caps.beep)),
         Block::Feed { lines } => out.extend_from_slice(&esc::feed(*lines)),
         Block::Cut { kind } => {
             if let Some(bytes) = esc::cut(*kind) {
@@ -428,7 +615,13 @@ fn block_text(block: &Block) -> Option<(usize, &[String])> {
     match block {
         Block::Lines { index, lines, .. } => Some((*index, lines)),
         Block::Rule { index, line, .. } => Some((*index, std::slice::from_ref(line))),
-        Block::Qr { .. } | Block::Feed { .. } | Block::Cut { .. } | Block::Drawer => None,
+        // A bar code's data is ASCII.
+        Block::Qr { .. }
+        | Block::Barcode { .. }
+        | Block::Beep
+        | Block::Feed { .. }
+        | Block::Cut { .. }
+        | Block::Drawer => None,
     }
 }
 
@@ -444,16 +637,16 @@ pub(crate) fn is_drawn(c: char) -> bool {
 /// character beyond U+FFFF (an emoji, for one): it is two UTF-16 units to Windows and would not
 /// keep to the character grid. Same reason code as a character outside a code page.
 pub fn drawing_layout(items: &[Item], caps: &Capabilities) -> Result<Layout, Refusal> {
-    drawing_layout_framed(items, caps, &Frame::default())
+    drawing_layout_framed(&of_version_2(items), caps, &Frame::default())
 }
 
 /// [`drawing_layout`] with `frame` around the items.
 pub fn drawing_layout_framed(
-    items: &[Item],
+    items: &[v2::Item],
     caps: &Capabilities,
     frame: &Frame,
 ) -> Result<Layout, Refusal> {
-    lay_out_framed(items, caps, frame, |block| {
+    lay_out(items, caps, frame, |block| {
         let Some((index, lines)) = block_text(block) else {
             return Ok(());
         };
@@ -644,9 +837,11 @@ pub fn test_sheet(name: &str, method: Method, caps: &Capabilities) -> Vec<Item> 
         Cut::Partial => "partial",
         Cut::Full => "full",
     };
-    let qr = match caps.qr {
-        Qr::Native => "native",
-        Qr::None => "none",
+    let qr = match (caps.qr, caps.picture) {
+        (Qr::None, _) => "none",
+        (Qr::Native, None) => "native",
+        (Qr::Native, Some(Way::Raster)) => "raster",
+        (Qr::Native, Some(Way::BitImage)) => "bit_image",
     };
     let mut items = vec![
         Item::Text {

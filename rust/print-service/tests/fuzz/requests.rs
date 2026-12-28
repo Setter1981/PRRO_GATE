@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 
 use crate::common::{ask, ask_whole, check, get, ok, post, seeds, virtually, word, Verdict};
 use crate::fake::World;
-use crate::jobs::{good_items, items, profile};
+use crate::jobs::{good_items, items, of_version_2, profile};
 
 // ── requests nothing is wrong with ───────────────────────────────────────────
 
@@ -139,9 +139,10 @@ fn asked() -> impl Strategy<Value = Asked> {
             mode,
             wait_ms,
             job_id,
-            items,
+            beep: false,
+            items: of_version_2(&items),
         };
-        ("/v2/print", serde_json::to_value(body).unwrap())
+        ("/v2/print",serde_json::to_value(body).unwrap())
     });
     let path = select(&["/v2/look", "/v2/test"][..]);
     let look = (path, printer(), of(100..20_000u64)).prop_map(|(path, printer, wait_ms)| {
@@ -681,7 +682,8 @@ fn every_request_reads_back_as_it_was_written() {
             mode,
             wait_ms,
             job_id: job_id.clone(),
-            items: items.clone(),
+            beep: false,
+            items: of_version_2(&items),
         })?;
         survives(&PrintRequest {
             schema_version: 1,

@@ -24,9 +24,9 @@ use tokio::sync::watch;
 
 use crate::config::Target;
 use crate::device::DeviceError;
+use crate::fit::Notes;
 use crate::printers::{Accepted, JobStatus, NotAccepted, Prepared, Printer, Registry, Style};
 use crate::render::{self, Refusal};
-use crate::substitute::Substituted;
 
 /// The longest body of a request, in bytes: a longer one is refused `bad_request`. A receipt has a
 /// few kilobytes.
@@ -163,11 +163,12 @@ pub(crate) fn read_body(body: &[u8], schema: u32) -> Result<Value, Refusal> {
 }
 
 /// A request's items, read one by one with `read` (it gets the item and its kind), so that a
-/// refusal names the item.
-pub(crate) fn read_items(
+/// refusal names the item. `kinds` are the kinds this version of the contract has.
+pub(crate) fn read_items<T>(
     request: &Value,
-    read: impl Fn(&Value, &str) -> Result<Item, Refusal>,
-) -> Result<Vec<Item>, Refusal> {
+    kinds: &[&str],
+    read: impl Fn(&Value, &str) -> Result<T, Refusal>,
+) -> Result<Vec<T>, Refusal> {
     let items = request
         .get("items")
         .and_then(Value::as_array)
@@ -181,14 +182,11 @@ pub(crate) fn read_items(
             .get("kind")
             .and_then(Value::as_str)
             .ok_or_else(|| bad_item(reason::BAD_ITEM, index, "an item needs a \"kind\""))?;
-        if !ITEM_KINDS.contains(&kind) {
+        if !kinds.contains(&kind) {
             return Err(bad_item(
                 reason::UNKNOWN_ITEM,
                 index,
-                format!(
-                    "unknown item kind {kind:?} (known: {})",
-                    ITEM_KINDS.join(", ")
-                ),
+                format!("unknown item kind {kind:?} (known: {})", kinds.join(", ")),
             ));
         }
         parsed.push(read(item, kind).map_err(|r| bad_item(r.code, index, r.text))?);
@@ -214,7 +212,7 @@ pub(crate) fn check_job_id(job_id: Option<&str>) -> Result<(), Refusal> {
 /// the rest.
 fn parse(body: &[u8], allow_inline: bool) -> Result<PrintRequest, Refusal> {
     let value = read_body(body, SCHEMA_VERSION)?;
-    let parsed = read_items(&value, |item, kind| {
+    let parsed = read_items(&value, ITEM_KINDS, |item, kind| {
         serde_json::from_value::<Item>(item.clone())
             .map_err(|e| bad(reason::BAD_ITEM, format!("{kind}: {e}")))
     })?;
@@ -259,7 +257,7 @@ fn job_id_hint(body: &[u8]) -> Option<String> {
 /// What a job came to: the answer both versions share, and what only version 2 says.
 pub(crate) struct Answered {
     pub answer: JobAnswer,
-    pub substituted: Substituted,
+    pub notes: Notes,
 }
 
 /// A job that was not accepted.
@@ -267,7 +265,7 @@ impl From<JobAnswer> for Answered {
     fn from(answer: JobAnswer) -> Answered {
         Answered {
             answer,
-            substituted: Substituted::default(),
+            notes: Notes::default(),
         }
     }
 }
@@ -285,7 +283,7 @@ async fn follow(
     let Accepted {
         mut status,
         duplicate,
-        substituted,
+        notes,
     } = accepted;
     // The outcome as known now; the pages of a drawn job once it was handed over.
     let now = |s: &JobStatus| -> (Outcome, Option<(String, String)>, Option<u32>) {
@@ -352,15 +350,12 @@ async fn follow(
     a.duplicate = duplicate;
     a.pages = pages;
     a.system_printer = system_printer;
-    Answered {
-        answer: a,
-        substituted,
-    }
+    Answered { answer: a, notes }
 }
 
 /// One job for a printer, as a request asks for it.
 pub(crate) struct Order<'a> {
-    pub items: &'a [Item],
+    pub items: &'a [v2::Item],
     pub style: &'a Style,
     pub job_id: String,
     /// The `job_id` is the caller's (a repeat of it is not printed again).
@@ -384,12 +379,12 @@ pub(crate) async fn run(printer: &Printer, order: Order<'_>) -> Answered {
     let Prepared {
         payload,
         skipped,
-        substituted,
+        notes,
     } = match printer.prepare(items, style) {
         Ok(r) => r,
         Err(r) => return refused(&printer.name, job_id, r, started).into(),
     };
-    let accepted = match printer.submit(&job_id, from_caller, payload, substituted) {
+    let accepted = match printer.submit(&job_id, from_caller, payload, notes) {
         Ok(a) => a,
         Err(n) => {
             let r = not_accepted(n, printer);
@@ -480,8 +475,9 @@ async fn print_named(reg: &Registry, body: Result<Bytes, BytesRejection>) -> Job
             Err(r) => return refused("-", job_id, r, started),
         },
     };
+    let items: Vec<v2::Item> = req.items.into_iter().map(v2::Item::from).collect();
     let order = Order {
-        items: &req.items,
+        items: &items,
         style: &Style::from(caps),
         job_id,
         from_caller,
@@ -671,6 +667,7 @@ pub(crate) async fn print_sheet(
         let at = items.iter().rposition(is_text).map_or(0, |i| i + 1);
         items.insert(at, render::sample());
     }
+    let items: Vec<v2::Item> = items.into_iter().map(v2::Item::from).collect();
     let order = Order {
         items: &items,
         style,

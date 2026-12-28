@@ -20,7 +20,7 @@ use serde_json::json;
 
 use crate::common::{check, ok, post_json, seeds, virtually, Verdict};
 use crate::fake::World;
-use crate::jobs::{has, items, profile, stand_in, Sheet};
+use crate::jobs::{has, items, of_version_2, profile, stand_in, Sheet};
 use crate::paper::{read, Token};
 
 /// A job on a fresh printer, twice: the answer and the bytes of each.
@@ -413,7 +413,7 @@ fn no_control_character_reaches_a_printer() {
             ok(code == 400 && named && bytes.is_none(), || {
                 format!("{c:?}: {code} {answer:?}, the printer got {bytes:?}")
             })?;
-            let drawn = drawing_layout_framed(&items, &caps, &Frame::default());
+            let drawn = drawing_layout_framed(&of_version_2(&items), &caps, &Frame::default());
             ok(drawn.is_err_and(|r| r.character == Some(c)), || {
                 format!("{c:?} is drawn")
             })?;
@@ -561,10 +561,12 @@ fn the_drivers_page_holds_every_line_of_the_job() {
             feed_before: sheet.feed_before,
             feed_after: sheet.feed_after,
             cut_after: false,
+            beep: false,
         };
         let prints = |c: char| !c.is_control() && u32::from(c) <= 0xFFFF;
         let want = refusal(items, true, prints);
-        match (drawing_layout_framed(items, &caps, &frame), want) {
+        let laid_out = drawing_layout_framed(&of_version_2(items), &caps, &frame);
+        match (laid_out, want) {
             (Ok(layout), None) => {
                 let grid = Grid {
                     chars_per_line: caps.chars_per_line,
