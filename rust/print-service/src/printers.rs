@@ -1079,6 +1079,27 @@ mod tests {
         until_workers(&reg, 1).await;
     }
 
+    /// The moment between: a printer gave its place away, another one on the same key took a place,
+    /// and the first one's worker looks whether it may be dropped.
+    #[tokio::test]
+    async fn a_printer_that_lost_its_place_does_not_drop_the_next_one_on_its_key() {
+        let reg = registry(1, Duration::from_secs(600));
+        let d = tcp("192.0.2.10:9101");
+        let old = reg.described(&d).unwrap().0.clone();
+        drop(reg.described(&tcp("192.0.2.10:9102")).unwrap());
+        let new = reg.described(&d).unwrap().0.clone();
+        assert!(!Arc::ptr_eq(&old, &new));
+        let table = DescribedPrinters {
+            by_key: Mutex::new(HashMap::from([(d.key, new.clone())])),
+            keep: Duration::ZERO,
+        };
+        let left = || table.by_key.lock().unwrap().len();
+        assert_eq!(table.drop_if_idle(&old).await, None);
+        assert_eq!(left(), 1);
+        assert_eq!(table.drop_if_idle(&new).await, None);
+        assert_eq!(left(), 0);
+    }
+
     #[tokio::test]
     async fn a_busy_printer_is_not_dropped_even_when_an_idle_one_is_not_kept_at_all() {
         let reg = registry(1, Duration::ZERO);

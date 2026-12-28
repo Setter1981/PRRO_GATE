@@ -7,6 +7,8 @@
 //!   the job's time before every piece: Windows then answers with fewer bytes than were given.
 //! * Leaving the port is waited for by looking at the output queue (`ClearCommError`) until the
 //!   deadline; `FlushFileBuffers`, which knows no deadline, is called only when that queue is empty.
+//! * Opening a Bluetooth port connects, and `CreateFileW` can be neither bounded nor cancelled from
+//!   here: the caller stops waiting for it (`serial`), and the port it may still give is closed.
 //! * The last-error value is read right after the call that failed.
 
 use std::io;
@@ -34,7 +36,7 @@ use windows_sys::Win32::System::Registry::{
 };
 
 use crate::serial::{
-    dcb, Fault, Lines, SerialError, SerialPort, SerialSettings, SerialSystem, Step,
+    dcb, windows_port, Fault, Lines, SerialError, SerialPort, SerialSettings, SerialSystem, Step,
 };
 
 /// The bytes given to Windows in one write.
@@ -42,6 +44,10 @@ const PIECE: usize = 1024;
 
 /// How often the output queue is looked at.
 const LOOK_EVERY: Duration = Duration::from_millis(5);
+
+/// A write that took nothing this long before its time was out did not wait for the printer: there
+/// is nothing behind the port any more. (Windows keeps the time to some 16 ms.)
+const EARLY: Duration = Duration::from_millis(100);
 
 const XON: i8 = 0x11;
 const XOFF: i8 = 0x13;
@@ -184,15 +190,19 @@ impl Port {
 }
 
 impl SerialPort for Port {
-    fn write(&mut self, mut bytes: &[u8], deadline: Instant) -> Result<(), SerialError> {
+    fn write(&mut self, bytes: &[u8], deadline: Instant) -> Result<(), SerialError> {
         self.unsent = true;
-        while !bytes.is_empty() {
+        let mut taken = 0;
+        while taken < bytes.len() {
             if Instant::now() >= deadline {
-                return Err(SerialError::timed_out(Step::Write));
+                return Err(SerialError::timed_out(Step::Write).after(taken));
             }
             self.bound_writes(deadline)
-                .map_err(|e| failed(Step::Write, &e))?;
-            let piece = &bytes[..bytes.len().min(PIECE)];
+                .map_err(|e| failed(Step::Write, &e).after(taken))?;
+            // Of a write that failed Windows does not say how much of it went out. So the first one
+            // is a single byte: a link that is gone is found by it, with nothing of the job out.
+            let most = if taken == 0 { 1 } else { PIECE };
+            let piece = &bytes[taken..bytes.len().min(taken + most)];
             let mut written = 0u32;
             // SAFETY: `piece` and `written` are valid during the call, which is synchronous (the
             // port was opened without FILE_FLAG_OVERLAPPED, and no OVERLAPPED is given).
@@ -205,12 +215,16 @@ impl SerialPort for Port {
                     ptr::null_mut(),
                 )
             })
-            .map_err(|e| failed(Step::Write, &e))?;
+            .map_err(|e| failed(Step::Write, &e).after(taken + written as usize))?;
             if written == 0 {
+                if taken == 0 && Instant::now() + EARLY < deadline {
+                    let text = "the port takes nothing and does not say why";
+                    return Err(SerialError::new(Step::Write, Fault::Failed, text));
+                }
                 // The timeout ran out, or a driver that has no room yet.
                 std::thread::sleep(LOOK_EVERY);
             }
-            bytes = &bytes[(written as usize).min(piece.len())..];
+            taken += (written as usize).min(piece.len());
         }
         Ok(())
     }
@@ -311,10 +325,10 @@ fn list() -> io::Result<Vec<SerialPortInfo>> {
             )
         };
         match code {
-            ERROR_SUCCESS if kind == REG_SZ => ports.push(SerialPortInfo {
-                port: text(&data[..(data_len as usize / 2).min(data.len())]),
-                description: Some(text(&name)),
-            }),
+            ERROR_SUCCESS if kind == REG_SZ => {
+                let port = text(&data[..(data_len as usize / 2).min(data.len())]);
+                ports.push(windows_port(text(&name), port));
+            }
             // Not a port's value.
             ERROR_SUCCESS | ERROR_MORE_DATA => {}
             ERROR_NO_MORE_ITEMS => break,

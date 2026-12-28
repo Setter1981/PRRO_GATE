@@ -204,10 +204,9 @@ pub fn supported(checked: Checked, have: &[&str]) -> Result<Described, Refusal> 
         }) => {
             let pen = match &target {
                 Target::WindowsDriver(d) => Some(Pen::new(d, &caps)),
-                Target::Tcp(_)
-                | Target::Dir(_)
-                | Target::WindowsPrinter(_)
-                | Target::Serial(_) => None,
+                Target::Tcp(_) | Target::Dir(_) | Target::WindowsPrinter(_) | Target::Serial(_) => {
+                    None
+                }
             };
             Ok(Described {
                 key,
@@ -424,6 +423,14 @@ fn serial(s: &v2::Serial, platform: Platform) -> Result<(), String> {
     }
     if let Some(n) = s.stop_bits.filter(|n| !(1..=2).contains(n)) {
         return Err(format!("stop_bits {n} is not 1 or 2"));
+    }
+    let allowed = v2::OPEN_TIMEOUT_MS;
+    if let Some(n) = s.open_timeout_ms.filter(|n| !allowed.contains(n)) {
+        return Err(format!(
+            "open_timeout_ms {n} is outside {}..={}",
+            allowed.start(),
+            allowed.end()
+        ));
     }
     Ok(())
 }

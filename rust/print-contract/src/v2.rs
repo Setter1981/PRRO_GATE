@@ -50,7 +50,7 @@
 //! | `tcp` | `address` | a network ESC/POS printer, `host:port` (usually port 9100) |
 //! | `windows_raw` | `printer` | a printer of the Windows print system, by its Windows name or `"@default"`: the service's ESC/POS bytes go through its queue as they are |
 //! | `windows_driver` | `printer`, `font`?, `margin_left_mm`?, `margin_right_mm`? | a printer of the Windows print system whose Windows driver draws the page; the margins are 0 to 10 mm |
-//! | `serial` | `port`, `baud`, `data_bits`?, `parity`?, `stop_bits`?, `flow`?, `hold`? | a printer on a serial port ([`Serial`]) |
+//! | `serial` | `port`, `baud`, `data_bits`?, `parity`?, `stop_bits`?, `flow`?, `hold`?, `open_timeout_ms`? | a printer on a serial port ([`Serial`]) |
 //! | `usb` | `vendor_id`, `product_id`, `serial`?, `port_path`? | a USB printer reached directly ([`Usb`]) |
 //! | `file` | `dir` | one file per job in a folder of the service's computer; for tests and diagnostics only |
 //!
@@ -335,7 +335,13 @@ pub struct WindowsDriver {
 /// The speeds a serial connection may have (`baud`).
 pub const BAUD_RATES: &[u32] = &[1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200];
 
-/// A printer on a serial port.
+/// What `open_timeout_ms` may be.
+pub const OPEN_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 500..=30_000;
+
+/// `open_timeout_ms` when it is left out.
+pub const DEFAULT_OPEN_TIMEOUT_MS: u64 = 8_000;
+
+/// A printer on a serial port, a Bluetooth one included.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Serial {
@@ -358,6 +364,10 @@ pub struct Serial {
     /// Default `per_job`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<Hold>,
+    /// How long the port may take to open, one of [`OPEN_TIMEOUT_MS`] (default
+    /// [`DEFAULT_OPEN_TIMEOUT_MS`]). On a Bluetooth port the open is the connecting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_timeout_ms: Option<u64>,
 }
 
 /// The parity of a serial connection.
@@ -709,6 +719,9 @@ pub struct SerialPortInfo {
     /// What the system calls the device behind it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// A Bluetooth port: opening it connects to the printer. Left out when it is not one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bluetooth: bool,
 }
 
 /// An error that is not about a job.

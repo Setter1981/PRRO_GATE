@@ -9,6 +9,8 @@
 //! * Unix has no DTR/DSR flow control of its own. It is done here: a small piece at a time, each
 //!   one let out before the next, and none is begun while the printer holds DSR low. A piece
 //!   ([`PIECE`]) is smaller than the room printers keep free when they lower the line.
+//! * A Bluetooth port (`/dev/rfcomm0`) is opened WITH waiting: the system comes back when the link
+//!   to the printer is made, or with the reason why it was not.
 //! * An exclusive port is marked `TIOCEXCL`, which the system answers `EBUSY` for at the next open
 //!   (but not to root). A program that opened the port before without that mark is not seen: Unix
 //!   lets several programs have one port open.
@@ -78,14 +80,22 @@ impl SerialSystem for UnixSerial {
         settings: &SerialSettings,
         exclusive: bool,
     ) -> Result<Box<dyn SerialPort>, SerialError> {
+        let radio = is_bluetooth(Path::new(port));
+        let at_once = if radio { 0 } else { libc::O_NONBLOCK };
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+            .custom_flags(libc::O_NOCTTY | at_once)
             .open(port)
             .map_err(|e| failed(Step::Open, &e))?;
         let fd = file.as_raw_fd();
-        configure(fd, settings).map_err(|e| failed(Step::Configure, &e))?;
+        if radio {
+            // SAFETY: F_SETFL takes one number; the descriptor is the open port's. The access mode
+            // it was opened with stays whatever is given here.
+            checked(unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) })
+                .map_err(|e| failed(Step::Open, &e))?;
+        }
+        configure(fd, settings, radio).map_err(|e| failed(Step::Configure, &e))?;
         if exclusive {
             // SAFETY: TIOCEXCL takes no argument; the descriptor is the open port's.
             checked(unsafe { libc::ioctl(fd, libc::TIOCEXCL as _) })
@@ -126,7 +136,19 @@ fn attributes(fd: RawFd) -> io::Result<libc::termios> {
     Ok(unsafe { t.assume_init() })
 }
 
-fn configure(fd: RawFd, s: &SerialSettings) -> io::Result<()> {
+/// The names of the Bluetooth ports (`rfcomm bind` makes them).
+const BLUETOOTH: &str = "rfcomm";
+
+/// Whether `port`, itself or as a link, is a Bluetooth port.
+fn is_bluetooth(port: &Path) -> bool {
+    let real = std::fs::canonicalize(port);
+    let name = real.as_deref().unwrap_or(port).file_name();
+    name.is_some_and(|n| n.to_string_lossy().starts_with(BLUETOOTH))
+}
+
+/// `radio`: a Bluetooth port. It is left without `CLOCAL`: the setting outlives the close, and with
+/// it the next open would not wait for the link.
+fn configure(fd: RawFd, s: &SerialSettings, radio: bool) -> io::Result<()> {
     let speed = speed(s.baud)
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, format!("speed {}", s.baud)))?;
     let shape = libc::CSIZE | libc::PARENB | libc::PARODD | libc::CSTOPB | libc::CRTSCTS;
@@ -150,7 +172,8 @@ fn configure(fd: RawFd, s: &SerialSettings) -> io::Result<()> {
     let mut t = attributes(fd)?;
     // SAFETY: `t` is a termios filled in by the system.
     unsafe { libc::cfmakeraw(&mut t) };
-    t.c_cflag = (t.c_cflag & !shape) | wanted | libc::CREAD | libc::CLOCAL;
+    let local = if radio { 0 } else { libc::CLOCAL };
+    t.c_cflag = (t.c_cflag & !(shape | libc::CLOCAL)) | wanted | libc::CREAD | local;
     t.c_iflag &= !(libc::IXON | libc::IXOFF | libc::IXANY);
     if s.flow == Flow::XonXoff {
         t.c_iflag |= libc::IXON;
@@ -202,16 +225,24 @@ impl Port {
         }
     }
 
-    fn put(&self, mut bytes: &[u8], deadline: Instant) -> Result<(), SerialError> {
-        while !bytes.is_empty() {
-            match (&self.file).write(bytes) {
-                Ok(n) if n > 0 => bytes = &bytes[n..],
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) if e.kind() != ErrorKind::WouldBlock => {
-                    return Err(failed(Step::Write, &e))
+    fn put(&self, bytes: &[u8], deadline: Instant) -> Result<(), SerialError> {
+        let mut taken = 0;
+        while taken < bytes.len() {
+            let done = match (&self.file).write(&bytes[taken..]) {
+                // No room is said by WouldBlock.
+                Ok(0) => {
+                    let text = "the port takes nothing and does not say why";
+                    Err(SerialError::new(Step::Write, Fault::Failed, text))
                 }
-                _ => self.wait_for_room(deadline)?,
-            }
+                Ok(n) => {
+                    taken += n;
+                    Ok(())
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => Ok(()),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => self.wait_for_room(deadline),
+                Err(e) => Err(failed(Step::Write, &e)),
+            };
+            done.map_err(|e| e.after(taken))?;
         }
         Ok(())
     }
@@ -252,10 +283,15 @@ impl SerialPort for Port {
         if !self.paced {
             return self.put(bytes, deadline);
         }
+        let mut taken = 0;
         for piece in bytes.chunks(PIECE) {
-            self.wait_for_dsr(deadline)?;
-            self.put(piece, deadline)?;
-            self.emptied(deadline)?;
+            self.wait_for_dsr(deadline).map_err(|e| e.after(taken))?;
+            self.put(piece, deadline).map_err(|e| {
+                let more = e.taken;
+                e.after(taken + more)
+            })?;
+            taken += piece.len();
+            self.emptied(deadline).map_err(|e| e.after(taken))?;
         }
         Ok(())
     }
@@ -312,13 +348,14 @@ fn list(dev: &Path) -> io::Result<Vec<SerialPortInfo>> {
             ports.push(SerialPortInfo {
                 port: target.display().to_string(),
                 description: Some(link.file_name().to_string_lossy().into_owned()),
+                bluetooth: false,
             });
         }
     }
     let mut others: Vec<(usize, u32, String)> = Vec::new();
     for entry in std::fs::read_dir(dev)? {
         let name = entry?.file_name().to_string_lossy().into_owned();
-        let known = ["ttyUSB", "ttyACM", "ttyS"].iter().enumerate();
+        let known = ["ttyUSB", "ttyACM", BLUETOOTH, "ttyS"].iter().enumerate();
         let numbered = known
             .filter_map(|(i, kind)| Some((i, name.strip_prefix(kind)?.parse::<u32>().ok()?)))
             .next();
@@ -332,6 +369,7 @@ fn list(dev: &Path) -> io::Result<Vec<SerialPortInfo>> {
     for (_, _, port) in others {
         if !ports.iter().any(|p| p.port == port) {
             ports.push(SerialPortInfo {
+                bluetooth: is_bluetooth(Path::new(&port)),
                 port,
                 description: None,
             });
@@ -348,15 +386,18 @@ mod tests {
     fn the_list_has_every_port_once_and_the_name_of_its_adapter() {
         let dir = tempfile::tempdir().unwrap();
         let dev = dir.path().canonicalize().unwrap();
-        for name in ["ttyS10", "ttyS2", "ttyUSB0", "ttyACM0", "tty1", "ttySx", "null"] {
+        for name in [
+            "ttyS10", "ttyS2", "ttyUSB0", "ttyACM0", "rfcomm0", "tty1", "ttySx", "null",
+        ] {
             std::fs::write(dev.join(name), "").unwrap();
         }
         let bare = |name: &str| SerialPortInfo {
             port: dev.join(name).display().to_string(),
             description: None,
+            bluetooth: name == "rfcomm0",
         };
         // No adapter known by its name.
-        let want = ["ttyUSB0", "ttyACM0", "ttyS2", "ttyS10"].map(bare);
+        let want = ["ttyUSB0", "ttyACM0", "rfcomm0", "ttyS2", "ttyS10"].map(bare);
         assert_eq!(list(&dev).unwrap(), want);
 
         let by_id = dev.join("serial/by-id");

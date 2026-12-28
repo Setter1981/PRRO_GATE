@@ -15,7 +15,8 @@ use print_contract::v2::{self, Flow, Parity, SerialPortInfo};
 use print_service::config::Platform;
 use print_service::printers::{Registry, Systems};
 use print_service::serial::{
-    dcb, Fault, Lines, SerialError, SerialPort, SerialSettings, SerialSystem, Step,
+    dcb, windows_port, Fault, Lines, SerialError, SerialPort, SerialSettings, SerialSystem, Step,
+    OPENS_IN_FLIGHT,
 };
 use print_service::Settings;
 use serde_json::{json, Value};
@@ -53,6 +54,17 @@ struct Seen {
     held: bool,
     taking: Taking,
     lines: Lines,
+    /// The links made so far are gone; the next write on one takes this many bytes and fails.
+    asleep: Option<Asleep>,
+    /// So many opens, from now on, do not come back until `let_go`.
+    hanging: usize,
+    let_go: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Asleep {
+    links: usize,
+    taken: usize,
 }
 
 /// The serial ports of the fake system; every port behaves the same.
@@ -81,9 +93,18 @@ impl FakePorts {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
+
+    /// The printer fell asleep: a write on the link there is takes `taken` bytes and fails.
+    fn fall_asleep(&self, taken: usize) {
+        self.set(|s| {
+            let links = s.opened.len();
+            s.asleep = Some(Asleep { links, taken });
+        });
+    }
 }
 
-struct FakePort(Arc<FakePorts>);
+/// An open port, and which open made it (from 1).
+struct FakePort(Arc<FakePorts>, usize);
 
 /// The system hands out ports that know it, so it is the `Arc` that is the system.
 struct FakeSystem(Arc<FakePorts>);
@@ -95,6 +116,15 @@ impl SerialSystem for FakeSystem {
         settings: &SerialSettings,
         exclusive: bool,
     ) -> Result<Box<dyn SerialPort>, SerialError> {
+        let mut hangs = false;
+        self.0.set(|s| {
+            hangs = s.hanging > 0;
+            s.hanging = s.hanging.saturating_sub(1);
+        });
+        let at_last = Instant::now() + SOON;
+        while hangs && !self.0.get(|s| s.let_go) && Instant::now() < at_last {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let mut seen = self.0 .0.lock().unwrap();
         if seen.held {
             seen.refused += 1;
@@ -103,20 +133,29 @@ impl SerialSystem for FakeSystem {
         seen.opened.push((port.into(), *settings, exclusive));
         seen.open_now += 1;
         seen.most_at_once = seen.most_at_once.max(seen.open_now);
-        Ok(Box::new(FakePort(self.0.clone())))
+        Ok(Box::new(FakePort(self.0.clone(), seen.opened.len())))
     }
 
     fn list(&self) -> Result<Vec<SerialPortInfo>, String> {
-        let port = |port: &str, description: Option<&str>| SerialPortInfo {
-            port: port.into(),
-            description: description.map(String::from),
+        let nameless = SerialPortInfo {
+            port: "COM1".into(),
+            description: None,
+            bluetooth: false,
         };
-        Ok(vec![port("COM3", Some("\\Device\\VCP0")), port("COM1", None)])
+        Ok(vec![
+            windows_port("\\Device\\VCP0".into(), "COM3".into()),
+            nameless,
+            windows_port("\\Device\\BthModem0".into(), "COM5".into()),
+        ])
     }
 }
 
 impl SerialPort for FakePort {
     fn write(&mut self, bytes: &[u8], deadline: Instant) -> Result<(), SerialError> {
+        if let Some(a) = self.0.get(|s| s.asleep).filter(|a| self.1 <= a.links) {
+            let gone = SerialError::new(Step::Write, Fault::Failed, "the link is gone");
+            Err(gone.after(a.taken))?;
+        }
         // Whatever a test does, its runtime can end.
         let at_last = Instant::now() + SOON;
         loop {
@@ -269,7 +308,10 @@ async fn a_serial_printer_gets_the_bytes_a_network_one_gets() {
         {"kind": "cut"},
         {"kind": "drawer"},
     ]);
-    for connection in [com3(json!({})), json!({"kind": "tcp", "address": stub.address()})] {
+    for connection in [
+        com3(json!({})),
+        json!({"kind": "tcp", "address": stub.address()}),
+    ] {
         let mut body = job(&connection);
         body["printer"]["profile"] = profile.clone();
         body["items"] = items.clone();
@@ -377,11 +419,137 @@ async fn after_a_failed_write_the_next_job_opens_the_port_anew() {
     printed(&app, &kept()).await;
     ports.set(|s| s.taking = Taking::Fails);
     let said = failed(&app, &kept(), "device_write").await;
-    assert!(said.contains("COM3") && said.contains("no device"), "{said}");
-    assert_eq!(ports.opens(), (1, 0));
+    assert!(said.contains("COM3 failed before it took anything"), "{said}");
+    assert!(said.contains("no device"), "{said}");
+    // It was opened again, once.
+    assert_eq!(ports.opens(), (2, 0));
+    // A port opened for the job is not.
+    failed(&app, &com3(json!({})), "device_write").await;
+    assert_eq!(ports.opens(), (3, 0));
     ports.set(|s| s.taking = Taking::Everything);
     printed(&app, &kept()).await;
+    assert_eq!(ports.opens(), (4, 1));
+}
+
+// ── a Bluetooth printer: the open is the connecting, and the link drops by itself ────────────────
+
+#[tokio::test]
+async fn an_open_that_does_not_come_back_is_given_up_and_its_port_is_never_used() {
+    let ports = Arc::new(FakePorts::default());
+    ports.set(|s| s.hanging = 1);
+    let app = hurried(&ports);
+    let to = com3(json!({"open_timeout_ms": 500, "hold": "keep_open"}));
+    let t = Instant::now();
+    let said = failed(&app, &to, "device_connect").await;
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    assert!(said.contains("the port did not open in 500 ms"), "{said}");
+    assert!(said.contains("a Bluetooth printer that is off"), "{said}");
+    assert_eq!(ports.opens(), (0, 0));
+
+    // The first open is still out: the next job does not wait for it.
+    printed(&app, &to).await;
+    assert_eq!(ports.opens(), (1, 1));
+    ports.set(|s| s.let_go = true);
+    let until = Instant::now() + SOON;
+    while ports.opens() != (2, 1) {
+        assert!(Instant::now() < until, "{:?}", ports.opens());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The port that came late was closed; the one that is kept prints on.
+    printed(&app, &to).await;
     assert_eq!(ports.opens(), (2, 1));
+    assert_eq!(ports.get(|s| s.written.len()), 2);
+}
+
+#[tokio::test]
+async fn opens_that_do_not_come_back_are_not_piled_up() {
+    let ports = Arc::new(FakePorts::default());
+    ports.set(|s| s.hanging = usize::MAX);
+    let app = hurried(&ports);
+    let to = com3(json!({"open_timeout_ms": 500}));
+    for _ in 0..OPENS_IN_FLIGHT {
+        failed(&app, &to, "device_connect").await;
+    }
+    let said = failed(&app, &to, "device_connect").await;
+    assert!(said.contains("have not come back"), "{said}");
+    ports.set(|s| {
+        s.hanging = 0;
+        s.let_go = true;
+    });
+    let until = Instant::now() + SOON;
+    while ports.opens() != (OPENS_IN_FLIGHT, 0) {
+        assert!(Instant::now() < until, "{:?}", ports.opens());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    printed(&app, &to).await;
+}
+
+/// The open's time is its own: a job is not short of time to be written after a slow one.
+#[tokio::test]
+async fn a_slow_open_takes_nothing_from_the_time_of_the_writing() {
+    let ports = Arc::new(FakePorts::default());
+    ports.set(|s| s.hanging = 1);
+    let app = hurried(&ports);
+    let to = com3(json!({}));
+    let (_, ()) = tokio::join!(printed(&app, &to), async {
+        tokio::time::sleep(SHORT * 3).await;
+        ports.set(|s| s.let_go = true);
+    });
+    assert_eq!(ports.opens(), (1, 0));
+}
+
+#[tokio::test]
+async fn a_link_that_dropped_is_made_anew_once_when_nothing_of_the_job_was_taken() {
+    let ports = Arc::new(FakePorts::default());
+    let app = service(&ports);
+    printed(&app, &kept()).await;
+    ports.fall_asleep(0);
+    printed(&app, &kept()).await;
+    assert_eq!(ports.opens(), (2, 1));
+    // The whole job, from its first byte.
+    let written = ports.get(|s| s.written.clone());
+    assert_eq!((written.len(), &written[0]), (2, &written[1]));
+}
+
+#[tokio::test]
+async fn a_job_taken_in_part_when_the_link_dropped_is_failed_and_not_sent_again() {
+    let ports = Arc::new(FakePorts::default());
+    let app = service(&ports);
+    printed(&app, &kept()).await;
+    ports.fall_asleep(1);
+    let said = failed(&app, &kept(), "device_write").await;
+    assert!(said.contains("a part of it may be on paper"), "{said}");
+    assert_eq!(ports.opens(), (1, 0));
+    assert_eq!(ports.get(|s| s.written.len()), 1);
+    printed(&app, &kept()).await;
+    assert_eq!(ports.opens(), (2, 1));
+}
+
+#[tokio::test]
+async fn nothing_is_said_from_the_lines_of_a_bluetooth_port() {
+    let ports = Arc::new(FakePorts::default());
+    ports.set(|s| {
+        s.lines = Lines {
+            cts: Some(false),
+            dsr: Some(false),
+        }
+    });
+    let app = hurried(&ports);
+    for hold in ["per_job", "keep_open"] {
+        let mut to = com3(json!({"flow": "rts_cts", "hold": hold}));
+        to["port"] = json!("com5");
+        printed(&app, &to).await;
+        let (state, said) = looked(&app, &to).await;
+        assert_eq!(state, "ready", "{said}");
+        assert!(said.contains("COM5 opens"), "{said}");
+        assert!(said.contains("is not known without asking"), "{said}");
+        assert!(!said.contains("CTS") && !said.contains("low"), "{said}");
+    }
+    ports.set(|s| s.taking = Taking::Nothing);
+    let mut to = com3(json!({"flow": "rts_cts"}));
+    to["port"] = json!("COM5");
+    let said = failed(&app, &to, "device_timeout").await;
+    assert!(!said.contains("low"), "{said}");
 }
 
 #[tokio::test]
@@ -476,7 +644,7 @@ async fn a_call_that_does_not_come_back_does_not_hold_the_queue_for_ever() {
     let ports = Arc::new(FakePorts::default());
     ports.set(|s| s.taking = Taking::Hangs);
     let app = hurried(&ports);
-    let to = com3(json!({}));
+    let to = com3(json!({"open_timeout_ms": 500}));
     failed(&app, &to, "device_timeout").await;
     let said = failed(&app, &to, "device_timeout").await;
     assert!(said.contains("was not begun"), "{said}");
@@ -553,12 +721,15 @@ async fn the_ports_of_the_computer_are_listed() {
     let app = service(&ports);
     let (code, v) = get(&app, "/v2/system/serial?wait_ms=2000").await;
     assert_eq!(code, 200, "{v}");
+    // Only a Bluetooth port says what it is.
+    let com3 = json!({"port": "COM3", "description": "\\Device\\VCP0"});
+    assert_eq!((&v["ports"][0], &v["ports"][1]), (&com3, &json!({"port": "COM1"})));
+    let radio = &v["ports"][2];
+    assert_eq!((&radio["port"], &radio["bluetooth"]), (&json!("COM5"), &json!(true)));
+    let what = radio["description"].as_str().unwrap();
+    assert!(what.contains("BthModem0") && what.contains("the outgoing one prints"), "{what}");
     let list: v2::SerialPortList = serde_json::from_value(v).unwrap();
     assert_eq!((list.schema_version, list.supported), (2, true));
-    let names: Vec<&str> = list.ports.iter().map(|p| p.port.as_str()).collect();
-    assert_eq!(names, ["COM3", "COM1"]);
-    let what = list.ports[0].description.as_deref();
-    assert_eq!(what, Some("\\Device\\VCP0"));
     let (code, v) = get(&app, "/v2/system/serial?wait=1").await;
     assert_eq!((code, v["schema_version"].as_u64()), (400, Some(2)), "{v}");
     let (_, about) = get(&app, "/v2/about").await;

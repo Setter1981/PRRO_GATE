@@ -16,7 +16,7 @@ fn connections() -> Vec<Value> {
         json!({"kind": "windows_driver", "printer": "P", "font": "Consolas",
                "margin_left_mm": 2.5, "margin_right_mm": 1.0}),
         json!({"kind": "serial", "port": "COM3", "baud": 9600, "data_bits": 7, "parity": "even",
-               "stop_bits": 2, "flow": "rts_cts", "hold": "keep_open"}),
+               "stop_bits": 2, "flow": "rts_cts", "hold": "keep_open", "open_timeout_ms": 12000}),
         json!({"kind": "usb", "vendor_id": 1208, "product_id": 514, "serial": "A1",
                "port_path": "1-2.3"}),
         json!({"kind": "file", "dir": "/tmp/out"}),
@@ -81,6 +81,7 @@ fn what_a_serial_or_usb_connection_leaves_out_is_left_out() {
         stop_bits: None,
         flow: None,
         hold: None,
+        open_timeout_ms: None,
     };
     assert_eq!(c, Connection::Serial(serial));
     assert_eq!(serde_json::to_value(&c).unwrap(), v);

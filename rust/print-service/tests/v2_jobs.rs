@@ -454,6 +454,14 @@ async fn a_description_that_is_not_valid_is_refused_naming_the_field() {
         (serial("port", json!("/dev/")), "printer.connection: port"),
         (serial("data_bits", json!(9)), "connection: data_bits 9"),
         (serial("stop_bits", json!(0)), "connection: stop_bits 0"),
+        (
+            serial("open_timeout_ms", json!(499)),
+            "connection: open_timeout_ms 499",
+        ),
+        (
+            serial("open_timeout_ms", json!(30_001)),
+            "connection: open_timeout_ms 30001",
+        ),
         (serial("parity", json!("mark")), "connection.parity: "),
         (serial("flow", json!("yes")), "printer.connection.flow: "),
         (serial("hold", json!(true)), "printer.connection.hold: "),

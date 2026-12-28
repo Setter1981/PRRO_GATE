@@ -515,7 +515,7 @@ modes, the waits, the `job_id` and the answers mean what they mean in version 1 
 | `windows_raw` | `printer` (a name or `"@default"`) | `windows_raw` |
 | `windows_driver` | `printer`; `font`, `margin_left_mm`, `margin_right_mm` | `windows_driver` |
 | `file` | `dir` | `file`; only with `allow_file_connection = true` |
-| `serial` | `port`, `baud`; `data_bits`, `parity`, `stop_bits`, `flow`, `hold` | version 2 only: **A printer on a serial port**, below |
+| `serial` | `port`, `baud`; `data_bits`, `parity`, `stop_bits`, `flow`, `hold`, `open_timeout_ms` | version 2 only: **A printer on a serial port**, below |
 | `usb` | `vendor_id`, `product_id`; `serial`, `port_path` | not in this build yet |
 
 A connection this service does not have is refused `connection_not_supported`; `GET /v2/about` lists
@@ -568,8 +568,8 @@ printers of its settings: `/v2/print`, `/v2/look` and `/v2/test` are refused
 
 ### A printer on a serial port
 
-A COM port of the computer, or the one a USB adapter makes. It gets the same bytes as a network
-printer.
+A COM port of the computer, or the one a USB adapter or a paired Bluetooth printer makes (**A
+Bluetooth printer**, below). It gets the same bytes as a network printer.
 
 ```json
 {"kind": "serial", "port": "COM3", "baud": 9600, "flow": "rts_cts"}
@@ -582,6 +582,7 @@ printer.
 | `data_bits`, `parity`, `stop_bits` | 7 or 8; `none`, `even`, `odd`; 1 or 2 | 8, `none`, 1 |
 | `flow` | how the printer holds the data back when its memory is full: `none`, `rts_cts`, `dtr_dsr`, `xon_xoff` | `none` |
 | `hold` | who has the port between jobs (below) | `per_job` |
+| `open_timeout_ms` | how long the port may take to open, 500 to 30000 | 8000 |
 
 The speed and the rest must be what the printer is set to (its self-test prints them); with other
 settings it prints rubbish, and the service cannot know. **Give the flow control when the cable has
@@ -601,7 +602,15 @@ port is one printer and one queue whatever each request says of `hold`; the late
 **`write_timeout_ms` is for the whole job**, its way through the wire included: at 9600 a second is
 less than a kilobyte. A long receipt on a slow port needs more than the 5 seconds of the default. A
 job that did not go through in time is `failed`, `device_timeout`; the text names the line the
-printer holds low (`CTS low`, `DSR low`), and a part of the job may be on paper.
+printer holds low (`CTS low`, `DSR low`), and a part of the job may be on paper. Opening the port is
+not counted in it: that has `open_timeout_ms`, and past it the job is `failed`, `device_connect`,
+nothing sent. So a job may take the two together.
+
+**A kept port that fails** (`keep_open`: the adapter was pulled out and put back, a Bluetooth printer
+fell asleep): when the port took nothing of the job, the service opens it again, once, and sends the
+job from its beginning. When it had taken a part, the job is `failed`, `device_write` — the service
+never sends a second whole receipt after half a one by itself. What the port took is what the
+operating system took; it cannot tell how much of that was printed.
 
 **A look** (`POST /v2/look`) opens the port, reads its lines and closes it. It is `ready` when the
 port opens, and `state_text` says what that is worth: without flow control a printer cannot be told
@@ -616,6 +625,40 @@ On Linux:
 - One port has several paths (`/dev/ttyUSB0`, `/dev/serial/by-id/…`): for the service they are
   different printers. Write it one way everywhere.
 - The system has no DTR/DSR flow control; the service does it itself, 64 bytes at a time.
+
+#### A Bluetooth printer
+
+A receipt printer with ordinary ("Classic") Bluetooth is a serial port to the service: the connection
+is `serial`, `baud` must be given and changes nothing. A printer with Bluetooth LOW ENERGY only is
+not supported: the system makes no serial port for it.
+
+```json
+{"kind": "serial", "port": "COM5", "baud": 9600, "hold": "keep_open"}
+```
+
+**On Windows**: pair the printer (Settings, Bluetooth, Add device; the code is often `0000` or
+`1234`), then open "More Bluetooth settings", the tab "COM Ports". A paired printer may have two
+ports there: take the one whose direction is **Outgoing**. If there is none, add an outgoing port for
+the printer. The incoming one opens too, and nothing is printed.
+
+**On Linux**: pair the printer (`bluetoothctl`: `pair`, `trust`), then make its port with
+`rfcomm bind 0 <the printer's address> 1` — `/dev/rfcomm0`, channel 1 with most printers. The port is
+gone after a restart of the computer: run the command at its start. The account of the service needs
+the right to the device (usually the group `dialout`).
+
+`GET /v2/system/serial` marks such a port `"bluetooth": true`. It does not know which of the two
+Windows ports is the outgoing one.
+
+- **Opening the port is connecting to the printer.** It takes a second or more; a printer that is off
+  or out of range is refused by the system after some seconds, or never: the job is `failed`,
+  `device_connect`, at the latest after `open_timeout_ms`.
+- **Take `keep_open`**: with `per_job` every receipt waits for the connecting.
+- **When the printer falls asleep** the link drops. The next job finds that out, connects again and
+  prints (the printer must wake up by itself or be on), as **A kept port that fails** says above. If
+  the system still took a part of the job before it noticed, the job is `failed` and the cashier
+  prints again.
+- **Its lines say nothing**, so a look says only that the port opens; whether the printer has paper or
+  is closed is not known.
 
 ## Routes
 
