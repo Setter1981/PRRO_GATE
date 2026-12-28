@@ -557,7 +557,7 @@ number is wrong.
 | `POST /v2/look` | how a described printer is now |
 | `POST /v2/test` | the test sheet on a described printer |
 | `POST /v2/preview` | what a job would look like on paper, without printing it: **Preview**, below |
-| `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`, `unencodable`, `qr_picture`, `barcode`, `condensed`, `beep`, `density`, `preview`), `ignored_settings` (keys of its settings file it does not know), `browser_origins` (how many origins of web pages may call), the session, the address |
+| `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`, `unencodable`, `qr_picture`, `barcode`, `condensed`, `beep`, `density`, `preview`, `text_scale`, `underline`, `inverse`, `table`, `image`, `logo`), `ignored_settings` (keys of its settings file it does not know), `browser_origins` (how many origins of web pages may call), the session, the address |
 | `GET /v2/system/printers?wait_ms=5000` | the printers the operating system knows |
 | `GET /v2/system/serial?wait_ms=5000` | the serial ports the operating system knows |
 
@@ -605,13 +605,17 @@ those it has.
 | `chars_per_line_condensed` | characters on a line of the printer's small font, 16–128; 42 on 58 mm and 64 on 80 mm if absent |
 | `beep` | how the printer beeps: `none` (the default), `bel` (the character BEL) or `esc_b` (`ESC B`) |
 | `density_command`, `density` | how dark to print, sent at the beginning of each job: `gs_paren_k` with -6 (lightest) to 8, 0 is the usual; `dc2_hash` with 0 to 255, the command's own number. Both or neither |
+| `max_text_scale` | the most times the printer can enlarge its letters, 1–8; 8 if absent. A cheap printer may take only 2 |
+| `image` | `picture` (the default), or `none`: images are left out |
+| `stored_logo` | how the printer prints a logo kept in its own memory: `fs_p` (`FS p`), `gs_paren_l` (`GS ( L`), or `none` (the default): logos are left out |
 | `feed_before`, `feed_after` | empty lines (0–255) before the job's first item and after its last one |
 | `cut_after` | `true`: a cut after that; on a printer without a cutter it is in `skipped`, with the number of the job's items as its `index` |
 | `unencodable` | what to do with a letter the code page lacks: `substitute` (the default) or `refuse` |
 
 The feeds and the cut are added to the job's own `feed` and `cut` items, never put instead of them. A
 `windows_driver` printer takes only `base`, `chars_per_line`, `chars_per_line_condensed`,
-`feed_before`, `feed_after` and `unencodable`.
+`max_text_scale`, `image`, `feed_before`, `feed_after` and `unencodable` (`stored_logo` too, but it
+does nothing there: a driver has no such memory).
 
 **What version 2 prints besides the items of version 1:**
 
@@ -619,8 +623,35 @@ The feeds and the cut are added to the job's own `feed` and `cut` items, never p
   (`chars_per_line_condensed`).
 - `{"kind": "barcode", "data": "1042-77"}`: a Code 128 bar code, 1 to 48 Latin letters, digits and
   signs. `height` in dots (16–255, 80 if absent); `"text": "none"` leaves out the data under the bars.
+- `"width": 4, "height": 3` on a `text`: the letters that many times as wide and as high, 1–8 each (the
+  number of a ticket). Not together with `size`. More than the profile's `max_text_scale` is printed at
+  that, and the answer says `"text_scale_lowered": true`.
+- `"underline": true` and `"inverse": true` (white on black) on a `text`.
+- `{"kind": "table", …}`: **Tables**, below.
+- `{"kind": "image", "data": "iVBORw0…"}`: a picture, a PNG file in base64 (256 KiB of it at most), with
+  `align` and, if it must be narrower than the paper, `width_dots`. It is printed in black and white; one
+  that is too wide is made smaller, never larger, by a whole number of times: a picture made for the
+  printer's own dots (`dots_per_line`) comes out sharp. A printer whose profile says `"image": "none"`
+  prints the job without it: `"image_skipped": true`.
+- `{"kind": "logo", "number": 1}`: a logo kept in the printer's own memory (1–255, 1 if absent), centred.
+  The logo is put there by the printer maker's program, not by this service. A printer whose profile has
+  no `stored_logo` prints the job without it: `"logo_skipped": true`.
 - `"beep": true` beside `items`: the printer beeps when the receipt is ready, before the cut. A printer
   whose profile has no `beep` prints the job, and the answer says `"beep_unsupported": true`.
+
+**Tables.**
+
+```json
+{"kind": "table",
+ "columns": [{"share": 3}, {"share": 1, "align": "right"}, {"share": 2, "align": "right"}],
+ "rows": [[{"text": "Coffee"}, {"text": "2"}, {"text": "1 234.00", "nowrap": true, "bold": true}]]}
+```
+
+1 to 8 columns with one space between them; every one has a `share` of the line, or every one a `width`
+in characters. A cell wraps inside its column, and a row is as high as its highest cell. A cell with
+`"nowrap": true` is never broken: **give it to every sum of money**. When such a cell does not fit its
+column, the row's `nowrap` cells go to the next line, at the right edge. Columns wider than the line are
+refused `bad_request`. `"condensed": true` prints the whole table in the small font.
 
 **Codes the printer does not draw.** Many cheap printers print rubbish, or nothing, for a QR code sent
 as `native`. Try `"qr": "raster"`, and `"qr": "bit_image"` when that prints rubbish too: the service
@@ -636,8 +667,9 @@ A code that comes out cut at the right edge or not in the middle: `dots_per_line
 
 **Preview** (`POST /v2/preview`): the same body as a print. Nothing is printed, queued or remembered,
 and the printer need not be there. The answer has `lines`, one entry for each line on paper with its
-`text` after wrapping and replacing, `align`, `bold`, `double` and `condensed`; a QR code or a bar code
-is one entry (`"kind": "qr"`) with its data as the `text` and the `size` it would be drawn at. A job a
+`text` after wrapping and replacing, `align`, `bold`, `double`, `scale` (`[4, 3]`), `underline`,
+`inverse` and `condensed`; a QR code or a bar code is one entry (`"kind": "qr"`) with its data as the
+`text` and the `size` it would be drawn at; an image is `[image 384x120]`, a logo `[logo 1]`. A job a
 print would refuse is refused here by the same reason.
 
 **A letter the code page lacks.** A receipt that was issued must be printed, so such a letter is
@@ -1011,7 +1043,8 @@ For an `@default` printer the answer names the Windows printer the sheet went to
   A serial port only by version 2.
 - No check of who sends a job, on this computer or beyond it.
 - No named printer models (presets) yet: every capability is set per printer.
-- No pictures or logos (bar codes, only by version 2), no question to the printer about paper-out.
+- No question to the printer about paper-out. Bar codes, images, tables and logos only by version 2;
+  nothing puts a logo into a printer's memory.
 - Nothing survives a restart: queued jobs and job ids are in memory.
 - By design, never: a "COPY" mark, a record of what was printed, removing jobs from a queue,
   printing a whole job as a picture, a signal to any outside collector.
@@ -1031,6 +1064,14 @@ real printer; write down the model and what came out.
 | the small font | a `condensed` line of 42 (58 mm) or 64 (80 mm) characters | it takes exactly one line; else set `chars_per_line_condensed` |
 | `beep` as `bel` and as `esc_b` | a job with `"beep": true` | it beeps, and `ESC B` leaves no letters on paper |
 | the density | `gs_paren_k` with -6 and 8, `dc2_hash` with a small and a large number | the darkness changes and nothing is printed for the command; the ranges are from memory, not from a printer's manual |
+| enlarged letters (`GS !`) | a `text` with `width` and `height` 1, 2, 3 and 8, with `condensed` and without | the size grows each time; one that stops growing: set `max_text_scale`; the text after it is of the usual size |
+| underlined and inverse text (`ESC -`, `GS B`) | a `text` with each, then both, then a plain one | the plain one is plain again. With both many printers leave the line out: from memory |
+| a table with some cells bold (`ESC E`) | the example of **Tables** | the columns stand under one another: bold letters are as wide as the others |
+| an image | a PNG as wide as the paper and one twice as wide, on the left, in the middle, on the right | sharp, no white line across it, at its place; how long a high one takes |
+| a stored logo by `fs_p` | put two logos into the printer with its maker's program, print `number` 1 and 2 | `FS p n 0` is sent: `1C 70 01 00`, `1C 70 02 00` |
+| a stored logo by `gs_paren_l` | the same | `GS ( L`, function 69, is sent: `1D 28 4C 06 00 30 45 kc1 kc2 01 01`. The two key codes are from memory, nobody has seen them work: number 1 is `20 20`, 2 is `20 21`, 95 is `20 7E`, 96 is `21 20` (counted up from two spaces, the second one first). The maker's program shows under which two characters it keeps a logo |
+| a logo in the middle | the same | some printers do not move a stored logo by `ESC a` |
+| enlarged and inverse text by `windows_driver` | the same texts | white letters on black legible in the driver's font |
 | a kept serial port that fails at the first byte (Windows) | pull the adapter out and put it back between two jobs with `keep_open` | the printer may get `ESC ESC @`: is there a stray `@` in front of the receipt |
 | the length of a driver's page | a long receipt by `windows_driver` | one page or several; what is fed at the end |
 | condensed lines by `windows_driver` | a `condensed` line | legible in the font the driver gives |

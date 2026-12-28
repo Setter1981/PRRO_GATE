@@ -1,7 +1,7 @@
 //! The JSON shapes of version 2, as another program sees them: requests strict, answers open.
 
 use print_contract::v2::{
-    reason, About, Capabilities, Connection, Cutter, ErrorAnswer, Flow, Hold, JobAnswer,
+    reason, About, Capabilities, Connection, Cutter, ErrorAnswer, Flow, Hold, Item, JobAnswer,
     LookRequest, Outcome, PaperBase, Parity, PrintRequest, Printer, PrinterStatus, Profile, Qr,
     QrDrawing, Serial, SerialPortList, State, SystemPrinterList, Tcp, Usb, CONNECTION_KINDS,
     SCHEMA_VERSION,
@@ -131,8 +131,8 @@ fn a_profile_has_every_difference_and_the_raster_qr() {
         "base": "58mm", "chars_per_line": 30, "chars_per_line_condensed": 40, "dots_per_line": 360,
         "code_page": "cp1125", "code_page_number": 7, "cut": "full", "qr": "raster", "qr_size": 4,
         "barcode": "none", "drawer": true, "beep": "esc_b", "density_command": "gs_paren_k",
-        "density": -6, "feed_before": 1,
-        "feed_after": 2, "cut_after": false, "unencodable": "refuse"
+        "density": -6, "max_text_scale": 2, "image": "none", "stored_logo": "gs_paren_l",
+        "feed_before": 1, "feed_after": 2, "cut_after": false, "unencodable": "refuse"
     });
     let p: Profile = serde_json::from_value(v.clone()).unwrap();
     assert_eq!((p.cut, p.qr), (Some(Cut::Full), Some(Qr::Raster)));
@@ -141,6 +141,32 @@ fn a_profile_has_every_difference_and_the_raster_qr() {
     assert_eq!(bare, json!({"base": "58mm"}));
     let e = serde_json::from_value::<Printer>(json!({"profile": bare})).unwrap_err();
     assert!(e.to_string().contains("missing field `connection`"), "{e}");
+}
+
+/// Read and written again they are the same: what is left out keeps being left out.
+#[test]
+fn the_items_beyond_a_receipt_keep_their_words() {
+    let items = json!([
+        {"kind": "text", "text": "17", "align": "center", "bold": false, "width": 8, "height": 6,
+         "underline": true, "inverse": true},
+        {"kind": "text", "text": "x", "align": "left", "bold": true, "size": "double"},
+        {"kind": "table", "columns": [{"share": 2, "align": "left"}, {"share": 1, "align": "right"}],
+         "rows": [[{"text": "a"}, {"text": "1.00", "bold": true, "nowrap": true}]],
+         "condensed": true},
+        {"kind": "image", "data": "iVBORw0=", "align": "right", "width_dots": 200},
+        {"kind": "logo", "number": 2},
+        {"kind": "logo"},
+    ]);
+    let read: Vec<Item> = serde_json::from_value(items.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&read).unwrap(), items);
+    for wrong in [
+        json!({"kind": "image"}),
+        json!({"kind": "table", "columns": [{"width": 5}]}),
+        json!({"kind": "table", "columns": [{"width": 5, "extra": 1}], "rows": []}),
+        json!({"kind": "table", "columns": [], "rows": [[{"text": "a", "extra": 1}]]}),
+    ] {
+        serde_json::from_value::<Item>(wrong).unwrap_err();
+    }
 }
 
 /// An older caller reads a newer service: fields it does not know are passed over, an outcome or a

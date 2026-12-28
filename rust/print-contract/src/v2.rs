@@ -98,6 +98,9 @@
 //! | `beep` | `none`, `bel` (the character BEL), `esc_b` (`ESC B`, two beeps): how the printer beeps for a job with `beep` | `none` |
 //! | `density_command` | `none`, `gs_paren_k` (`GS ( K`, function 49), `dc2_hash` (`DC2 #`): how the printer is told how dark to print | `none` |
 //! | `density` | with `gs_paren_k`: -6 to 8, 0 is the printer's usual one, below it lighter; with `dc2_hash`: 0 to 255, the command's own number | none: required with a `density_command`, refused without one |
+//! | `max_text_scale` | 1 to 8: the most times its letters can be enlarged, for the `width` and `height` of a `text` item | 8 |
+//! | `image` | `picture`, `none`: whether it prints an `image` item | `picture` |
+//! | `stored_logo` | `none`, `fs_p` (`FS p`), `gs_paren_l` (`GS ( L`, function 69): how the printer is told to print a logo kept in its own memory | `none` |
 //! | `feed_before` | 0 to 255 lines fed before the job's first item | 0 |
 //! | `feed_after` | 0 to 255 lines fed after the job's last item | 0 |
 //! | `cut_after` | `true`: a cut after `feed_after` | `false` |
@@ -114,7 +117,8 @@
 //! settings: `code_page`, `code_page_number`, `dots_per_line`, `cut`, `qr`, `qr_size`, `barcode`,
 //! `drawer`, `beep`, `density_command`, `density` and `cut_after` are refused (`bad_printer`); the
 //! others apply. A `condensed` item is drawn in the same font, narrower: as high as the others, and
-//! `chars_per_line_condensed` characters to the line.
+//! `chars_per_line_condensed` characters to the line. `stored_logo` is taken and does nothing, there
+//! and for `file`: neither has such a memory, and a `logo` item is skipped.
 //!
 //! A description that is not valid is refused `bad_printer`, and the text names the field.
 //!
@@ -125,10 +129,48 @@
 //! | kind | fields | what it prints |
 //! |---|---|---|
 //! | `text`, `pair` | `condensed` (default `false`) | the same in the printer's small font (font B), wrapped to `chars_per_line_condensed` |
+//! | `text` | `width`, `height` | 1 to 8 each: the letters that many times as wide and as high (the one left out is 1). The line is wrapped to `chars_per_line` divided by `width`. Not together with `size` |
+//! | `text` | `underline`, `inverse` (default `false`) | underlined; white on black. With both the letters are white on black, without a line |
+//! | `table` | `columns`, `rows`, `condensed` | "Tables" below |
+//! | `image` | `data`, `align`, `width_dots` | "Images" below |
+//! | `logo` | `number` (1 to 255, default 1) | the logo of this number from the printer's own memory, centred. A printer whose profile has no `stored_logo` prints the job without it, and the answer says `logo_skipped`. Nothing here writes a logo into the printer |
 //! | `barcode` | `data`, `height`, `text` | a Code 128 bar code, centred. `data`: 1 to 48 characters of ASCII, space to `~`. `height`: 16 to 255 dots, default 80. `text`: `below` (default) prints the data under the bars, `none` does not |
 //!
-//! A `barcode` item with anything wrong in it is refused `bad_request`, and the text names the
-//! field.
+//! A `barcode`, `table`, `image` or `logo` item with anything wrong in it, and a `text` item whose
+//! `width` or `height` is wrong or stands beside a `size`, is refused `bad_request`, and the text
+//! names the field.
+//!
+//! Letters larger than the profile's `max_text_scale` are printed at that scale, and the answer says
+//! `text_scale_lowered`. The four sizes of `size` are not limited by it.
+//!
+//! ### Tables
+//!
+//! ```json
+//! {"kind": "table",
+//!  "columns": [{"share": 3}, {"share": 1, "align": "right"}],
+//!  "rows": [[{"text": "Coffee", "bold": true}, {"text": "1 234.00", "nowrap": true}]]}
+//! ```
+//!
+//! There are 1 to 8 columns, with one space between them; all of them have a `width` or all of them
+//! a `share`. `width` is a column's width in characters; `share` is its part of the line: what the
+//! spaces leave of `chars_per_line` is divided by the shares, exactly. Columns that are wider than
+//! the line together, or a share that leaves a column no character, are refused.
+//!
+//! Every row has a cell for every column. A cell is wrapped inside its column (`"\n"` starts a new
+//! line, as in a `text`), and the row is as high as its highest cell. A cell with `"nowrap": true` is
+//! never broken: when it is wider than its column, the row's `nowrap` cells go under the row, at the
+//! right edge — as the right part of a `pair` does that leaves no room for the left one. Only a cell
+//! longer than the whole line is still wrapped to it.
+//!
+//! ### Images
+//!
+//! `data` is a PNG file in base64, 256 KiB of it at most: black and white, grey or colour, of at most
+//! 8 000 000 dots. A dot darker than half is black, a transparent one is white. An image wider than
+//! `width_dots` (default: `dots_per_line`; more than that is taken as that) is made smaller by a
+//! whole number of times, never larger; what is left may be 4096 dots high. It is sent as a QR code
+//! the service draws is: the way the profile's `qr` names, by `GS v 0` when that is `native` or
+//! `none`. A PNG that cannot be read is refused `bad_request`, and nothing is printed. A printer with
+//! `"image": "none"` prints the job without it, and the answer says `image_skipped`.
 //!
 //! A job may carry `"beep": true` ([`PrintRequest::beep`]): the printer beeps after the last item
 //! that prints something, before what is fed and cut after it. A printer without a beep in its
@@ -163,7 +205,8 @@
 //!
 //! `POST /v2/preview` takes the body of a print and answers what would be on paper, line by line
 //! ([`Preview`]): the texts as they are laid out, wrapped and with the replaced characters in them, a
-//! place for each QR code and bar code, an empty line for each line fed. Nothing is queued, no
+//! place for each QR code and bar code, `[image 120x80]` for an image of 120 by 80 dots, `[logo 1]` for
+//! a logo, an empty line for each line fed. Nothing is queued, no
 //! `job_id` is remembered, and the printer is not asked anything: a description of a connection this
 //! service does not have is previewed too. What a print would refuse because of the job or the
 //! profile, a preview refuses, by the same reason.
@@ -378,8 +421,23 @@ pub struct PrintRequest {
 
 /// The item kinds of version 2 (the `kind` of an [`Item`]).
 pub const ITEM_KINDS: &[&str] = &[
-    "text", "pair", "rule", "qr", "barcode", "feed", "cut", "drawer",
+    "text", "pair", "rule", "table", "qr", "barcode", "image", "logo", "feed", "cut", "drawer",
 ];
+
+/// What the `width` and the `height` of a `text` may be, and [`Profile::max_text_scale`].
+pub const TEXT_SCALES: std::ops::RangeInclusive<u8> = 1..=8;
+
+/// How many columns a `table` may have.
+pub const TABLE_COLUMNS: std::ops::RangeInclusive<usize> = 1..=8;
+
+/// The longest `data` of an `image`, in characters of base64.
+pub const MAX_IMAGE_DATA: usize = 256 * 1024;
+
+/// The most dots of an `image`'s PNG, its width times its height.
+pub const MAX_IMAGE_DOTS: u64 = 8_000_000;
+
+/// The most rows of dots of an `image` on paper.
+pub const MAX_IMAGE_ROWS: u32 = 4096;
 
 /// How many characters the data of a `barcode` may have.
 pub const BARCODE_CHARS: std::ops::RangeInclusive<usize> = 1..=48;
@@ -400,10 +458,21 @@ pub enum Item {
         align: Align,
         #[serde(default)]
         bold: bool,
-        #[serde(default)]
-        size: Size,
+        /// One of the four sizes (default `normal`), or `width` and `height`, not both.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<Size>,
         #[serde(default, skip_serializing_if = "crate::is_false")]
         condensed: bool,
+        /// One of [`TEXT_SCALES`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<u8>,
+        #[serde(default, skip_serializing_if = "crate::is_false")]
+        underline: bool,
+        /// White on black.
+        #[serde(default, skip_serializing_if = "crate::is_false")]
+        inverse: bool,
     },
     Pair {
         left: String,
@@ -417,10 +486,33 @@ pub enum Item {
         #[serde(default = "crate::default_rule_ch")]
         ch: String,
     },
+    Table {
+        /// [`TABLE_COLUMNS`] of them.
+        columns: Vec<Column>,
+        /// Each has a cell for each column.
+        rows: Vec<Vec<Cell>>,
+        #[serde(default, skip_serializing_if = "crate::is_false")]
+        condensed: bool,
+    },
     Qr {
         data: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         size: Option<u8>,
+    },
+    Image {
+        /// A PNG file in base64, [`MAX_IMAGE_DATA`] at most.
+        data: String,
+        #[serde(default)]
+        align: Align,
+        /// The most dots across the paper it takes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width_dots: Option<u16>,
+    },
+    /// A logo of the printer's own memory.
+    Logo {
+        /// 1 to 255 (default 1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        number: Option<u8>,
     },
     /// A Code 128 bar code.
     Barcode {
@@ -441,14 +533,57 @@ pub enum Item {
     Drawer {},
 }
 
+/// A column of a `table`: its `width` in characters or its `share` of the line, one of the two, and
+/// the same one for every column of the table.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Column {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<u16>,
+    #[serde(default)]
+    pub align: Align,
+}
+
+/// A cell of a `table`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cell {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub bold: bool,
+    /// Never broken, a sum of money for one.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub nowrap: bool,
+}
+
 impl Item {
+    /// A plain line of text.
+    pub fn text(text: impl Into<String>) -> Item {
+        Item::Text {
+            text: text.into(),
+            align: Align::Left,
+            bold: false,
+            size: None,
+            condensed: false,
+            width: None,
+            height: None,
+            underline: false,
+            inverse: false,
+        }
+    }
+
     /// The item's `kind` as it is written in JSON.
     pub fn kind(&self) -> &'static str {
         match self {
             Item::Text { .. } => "text",
             Item::Pair { .. } => "pair",
             Item::Rule { .. } => "rule",
+            Item::Table { .. } => "table",
             Item::Qr { .. } => "qr",
+            Item::Image { .. } => "image",
+            Item::Logo { .. } => "logo",
             Item::Barcode { .. } => "barcode",
             Item::Feed { .. } => "feed",
             Item::Cut {} => "cut",
@@ -471,8 +606,12 @@ impl From<crate::Item> for Item {
                 text,
                 align,
                 bold,
-                size,
+                size: Some(size),
                 condensed: false,
+                width: None,
+                height: None,
+                underline: false,
+                inverse: false,
             },
             V1::Pair { left, right, bold } => Item::Pair {
                 left,
@@ -709,6 +848,30 @@ pub enum Barcode {
     None,
 }
 
+/// Whether a printer prints images.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Images {
+    /// As the pictures the service draws.
+    #[default]
+    Picture,
+    /// Not at all: an image is skipped.
+    None,
+}
+
+/// How a printer is told to print a logo of its own memory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoredLogo {
+    /// It has none: a logo is skipped.
+    #[default]
+    None,
+    /// `FS p`.
+    FsP,
+    /// `GS ( L`, function 69.
+    GsParenL,
+}
+
 /// How a printer beeps.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -789,6 +952,13 @@ pub struct Profile {
     /// One of the command's [`DensityCommand::range`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub density: Option<i16>,
+    /// One of [`TEXT_SCALES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_text_scale: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<Images>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_logo: Option<StoredLogo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feed_before: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -817,6 +987,9 @@ impl Profile {
             beep: None,
             density_command: None,
             density: None,
+            max_text_scale: None,
+            image: None,
+            stored_logo: None,
             feed_before: None,
             feed_after: None,
             cut_after: None,
@@ -902,6 +1075,15 @@ pub struct JobAnswer {
     /// The job asked for a beep, and the printer has none in its profile.
     #[serde(default, skip_serializing_if = "crate::is_false")]
     pub beep_unsupported: bool,
+    /// Letters were asked larger than the profile's `max_text_scale`, and printed at that scale.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub text_scale_lowered: bool,
+    /// An `image` item was skipped (it is in `skipped` too): the printer's profile has none.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub image_skipped: bool,
+    /// The same of a `logo` item.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub logo_skipped: bool,
 }
 
 /// What a job would put on paper (`POST /v2/preview`).
@@ -925,18 +1107,33 @@ pub struct Preview {
     pub barcode_as_text: bool,
     #[serde(default, skip_serializing_if = "crate::is_false")]
     pub beep_unsupported: bool,
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub text_scale_lowered: bool,
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub image_skipped: bool,
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub logo_skipped: bool,
 }
 
-/// One printed line of a [`Preview`], or the place of a code.
+/// One printed line of a [`Preview`], or the place of a code or a picture.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreviewLine {
     pub kind: PreviewKind,
-    /// `text`: the line as it is printed. `qr`, `barcode`: the data.
+    /// `text`: the line as it is printed. `qr`, `barcode`: the data. `image`, `logo`: `[image 120x80]`,
+    /// `[logo 1]`.
     pub text: String,
     #[serde(default)]
     pub align: Align,
+    /// Every letter of the line is bold (a table's line may have only some).
     #[serde(default, skip_serializing_if = "crate::is_false")]
     pub bold: bool,
+    /// The letters are this many times as wide and as high ([`Item::Text`]'s `width` and `height`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<[u8; 2]>,
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub underline: bool,
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub inverse: bool,
     /// Left out when the letters are of the usual size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub double: Option<Double>,
@@ -958,6 +1155,8 @@ pub enum PreviewKind {
     Text,
     Qr,
     Barcode,
+    Image,
+    Logo,
     /// A value of a newer service that this version does not know. Never sent by this one.
     #[serde(other)]
     Unknown,
@@ -1128,6 +1327,19 @@ pub mod feature {
     pub const DENSITY: &str = "density";
     /// `POST /v2/preview`.
     pub const PREVIEW: &str = "preview";
+    /// `width` and `height` of a `text`, the profile's `max_text_scale`, and `text_scale_lowered` in
+    /// the answers.
+    pub const TEXT_SCALE: &str = "text_scale";
+    /// `underline` of a `text`.
+    pub const UNDERLINE: &str = "underline";
+    /// `inverse` of a `text`.
+    pub const INVERSE: &str = "inverse";
+    /// The `table` item.
+    pub const TABLE: &str = "table";
+    /// The `image` item, the profile's `image`, and `image_skipped` in the answers.
+    pub const IMAGE: &str = "image";
+    /// The `logo` item, the profile's `stored_logo`, and `logo_skipped` in the answers.
+    pub const LOGO: &str = "logo";
 }
 
 /// `GET /v2/about`: what this service is and what it can do.

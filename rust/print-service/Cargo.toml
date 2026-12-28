@@ -13,7 +13,7 @@ path = "src/main.rs"
 name = "print_service"
 path = "src/lib.rs"
 
-# Every dependency below is already in the workspace lockfile (no network at build time).
+# Every dependency below but `png` is already in the workspace lockfile.
 [dependencies]
 print-contract = { path = "../print-contract" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync", "io-util"] }
@@ -30,6 +30,9 @@ encoding_rs = "0.8"
 # QR codes drawn by the service itself (method `windows_driver`): the workspace's own QR
 # encoder (the gateway uses it), without its image and SVG features — no new crate.
 qrcode = { version = "0.14", default-features = false }
+# The `image` item: a PNG in base64. The decoder is Rust alone, no C library.
+base64 = "0.22"
+png = "0.18"
 
 # The Windows print spooler (method `windows_raw`, src/winspool.rs) and GDI (method
 # `windows_driver`, src/wingdi.rs). Already in the lockfile (prro_hostinfo, tokio's mio and
@@ -37,8 +40,8 @@ qrcode = { version = "0.14", default-features = false }
 # mention its types; Storage_Xps is where windows-sys keeps GDI's StartDocW / StartPage /
 # EndPage / EndDoc. Console and RemoteDesktop for a run in a person's session
 # (src/winsession.rs): three kernel32 calls. Devices_Communication for a serial port
-# (src/winserial.rs), with Storage_FileSystem and System_IO, where windows-sys keeps CreateFileW,
-# WriteFile and FlushFileBuffers, and System_Registry for the list of the ports.
+# (src/winserial.rs), with Storage_FileSystem and System_IO, where windows-sys keeps CreateFileW and
+# WriteFile, and System_Registry for the list of the ports.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Devices_Communication",

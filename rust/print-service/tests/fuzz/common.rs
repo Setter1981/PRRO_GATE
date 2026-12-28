@@ -97,7 +97,8 @@ pub fn check_cases<S: Strategy>(
         property(&case).map_err(TestCaseError::fail)
     });
     if let Err(e) = result {
-        panic!("{e}");
+        // The reason on the first line with the word a log is searched by.
+        panic!("assertion of a property: {e}");
     }
 }
 

@@ -8,7 +8,6 @@
 //! they are left where they are, and refuse the job.
 
 use print_contract::v2::Item;
-use print_contract::{Align, Size};
 
 /// The stand-ins, best first. One place, documented in `print_contract::v2`.
 pub const TABLE: &[(char, &[&str])] = &[
@@ -103,38 +102,28 @@ impl Substituted {
         chars_per_line: u16,
         prints: &dyn Fn(char) -> bool,
     ) -> Item {
-        match item {
-            Item::Text {
-                text,
-                align,
-                bold,
-                size,
-                condensed,
-            } => Item::Text {
-                text: self.text(text, prints),
-                align: *align,
-                bold: *bold,
-                size: *size,
-                condensed: *condensed,
-            },
-            Item::Pair {
-                left,
-                right,
-                bold,
-                condensed,
-            } => Item::Pair {
-                left: self.text(left, prints),
-                right: self.text(right, prints),
-                bold: *bold,
-                condensed: *condensed,
-            },
-            Item::Rule { ch } => rule(ch, chars_per_line, prints, self),
+        let mut item = item.clone();
+        match &mut item {
+            Item::Text { text, .. } => *text = self.text(text, prints),
+            Item::Pair { left, right, .. } => {
+                *left = self.text(left, prints);
+                *right = self.text(right, prints);
+            }
+            Item::Table { rows, .. } => {
+                for cell in rows.iter_mut().flatten() {
+                    cell.text = self.text(&cell.text, prints);
+                }
+            }
+            Item::Rule { ch } => return rule(ch, chars_per_line, prints, self),
             Item::Qr { .. }
             | Item::Barcode { .. }
+            | Item::Image { .. }
+            | Item::Logo { .. }
             | Item::Feed { .. }
             | Item::Cut {}
-            | Item::Drawer {} => item.clone(),
+            | Item::Drawer {} => {}
         }
+        item
     }
 }
 
@@ -159,17 +148,8 @@ fn rule(ch: &str, chars_per_line: u16, prints: &dyn Fn(char) -> bool, s: &mut Su
     if !one || ch.chars().count() == 1 {
         return Item::Rule { ch };
     }
-    Item::Text {
-        text: ch
-            .chars()
-            .cycle()
-            .take(usize::from(chars_per_line))
-            .collect(),
-        align: Align::Left,
-        bold: false,
-        size: Size::Normal,
-        condensed: false,
-    }
+    let line = ch.chars().cycle().take(usize::from(chars_per_line));
+    Item::text(line.collect::<String>())
 }
 
 #[cfg(test)]

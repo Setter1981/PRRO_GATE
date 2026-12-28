@@ -43,6 +43,7 @@ pub mod described;
 pub mod device;
 pub mod driver;
 pub mod fit;
+mod image;
 pub mod log;
 pub mod origins;
 pub mod picture;
@@ -55,6 +56,7 @@ pub mod service;
 pub mod session;
 pub mod spooler;
 pub mod substitute;
+pub mod table;
 pub mod time;
 #[cfg(unix)]
 #[allow(unsafe_code)]

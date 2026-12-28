@@ -7,7 +7,7 @@
 
 use crate::codepage::CodePage;
 use crate::picture::Way;
-use print_contract::v2::{Barcode, Beep, DensityCommand};
+use print_contract::v2::{Barcode, Beep, DensityCommand, Images, StoredLogo, TEXT_SCALES};
 use print_contract::{Base, Cut, Qr};
 
 /// Characters per line accepted in settings and inline printers.
@@ -39,6 +39,10 @@ pub struct Capabilities {
     pub beep: Beep,
     /// Sent at the beginning of each job.
     pub density: Option<(DensityCommand, i16)>,
+    /// The most times its letters are enlarged for a `text` with a `width` or a `height`.
+    pub max_text_scale: u8,
+    pub image: Images,
+    pub stored_logo: StoredLogo,
 }
 
 /// Differences from a base, as the settings (or an inline printer) give them.
@@ -85,6 +89,9 @@ impl Capabilities {
             chars_per_line_condensed,
             beep: Beep::None,
             density: None,
+            max_text_scale: *TEXT_SCALES.end(),
+            image: Images::Picture,
+            stored_logo: StoredLogo::None,
         }
     }
 

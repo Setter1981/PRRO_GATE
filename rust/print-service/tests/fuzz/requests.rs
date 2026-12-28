@@ -401,14 +401,14 @@ fn damage() -> impl Strategy<Value = Damage> {
 #[rustfmt::skip]
 const NEEDED: &[&str] = &[
     "schema_version", "printer", "mode", "items", "kind", "text", "left", "right", "data", "lines",
-    "connection", "profile", "address", "port", "baud", "base", "method",
+    "connection", "profile", "address", "port", "baud", "base", "method", "columns", "rows",
 ];
 
 /// Whose value is one of a list of words.
 #[rustfmt::skip]
 const WORDS: &[&str] = &[
     "mode", "kind", "base", "cut", "qr", "align", "size", "parity", "flow", "hold", "code_page",
-    "method", "barcode", "beep", "density_command",
+    "method", "barcode", "beep", "density_command", "image", "stored_logo",
 ];
 
 /// The places of `body`, as JSON pointers, whose last name and value are as `wanted` says; the body

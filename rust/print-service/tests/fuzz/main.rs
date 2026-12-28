@@ -17,11 +17,13 @@
 mod codes;
 mod common;
 mod fake;
+mod images;
 mod jobs;
 mod paper;
 mod queue;
 mod receipt;
 mod requests;
 mod same;
+mod tables;
 mod transport;
 mod versions;

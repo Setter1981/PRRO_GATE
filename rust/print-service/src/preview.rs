@@ -4,6 +4,7 @@ use print_contract::v2::{Double, PreviewKind, PreviewLine};
 use print_contract::{Align, Size};
 
 use crate::render::{Block, Layout};
+use crate::table::{letters, Span};
 
 /// What `layout` puts on paper, from top to bottom.
 pub fn lines(layout: &Layout) -> Vec<PreviewLine> {
@@ -15,9 +16,13 @@ pub fn lines(layout: &Layout) -> Vec<PreviewLine> {
                 bold,
                 size,
                 condensed,
+                look,
                 lines,
                 ..
             } => out.extend(lines.iter().map(|line| PreviewLine {
+                scale: look.scale.map(|(width, height)| [width, height]),
+                underline: look.underline,
+                inverse: look.inverse,
                 align: *align,
                 bold: *bold,
                 double: match size {
@@ -29,6 +34,28 @@ pub fn lines(layout: &Layout) -> Vec<PreviewLine> {
                 condensed: condensed.is_some(),
                 ..entry(PreviewKind::Text, line)
             })),
+            Block::Table {
+                condensed, lines, ..
+            } => out.extend(lines.iter().map(|line| {
+                let gap = |span: &Span| !span.bold && span.text.chars().all(|c| c == ' ');
+                let mut cells = line.iter().filter(|span| !gap(span)).peekable();
+                PreviewLine {
+                    bold: cells.peek().is_some() && cells.all(|span| span.bold),
+                    condensed: condensed.is_some(),
+                    ..entry(PreviewKind::Text, &letters(line))
+                }
+            })),
+            Block::Image { align, picture } => out.push(PreviewLine {
+                align: *align,
+                ..entry(
+                    PreviewKind::Image,
+                    &format!("[image {}x{}]", picture.width(), picture.height()),
+                )
+            }),
+            Block::Logo { number } => out.push(PreviewLine {
+                align: Align::Center,
+                ..entry(PreviewKind::Logo, &format!("[logo {number}]"))
+            }),
             Block::Rule { line, .. } => out.push(entry(PreviewKind::Text, line)),
             Block::Qr { data, size, .. } => out.push(PreviewLine {
                 align: Align::Center,
@@ -69,6 +96,9 @@ fn entry(kind: PreviewKind, text: &str) -> PreviewLine {
         text: text.to_string(),
         align: Align::Left,
         bold: false,
+        scale: None,
+        underline: false,
+        inverse: false,
         double: None,
         condensed: false,
         size: None,

@@ -1,8 +1,14 @@
-//! The pictures the service draws for a printer that cannot draw a QR code or a bar code itself, and
-//! the two ways to send one: a raster image (`GS v 0`) and the older column image (`ESC *`).
+//! The pictures the service sends: a QR code or a bar code drawn for a printer that cannot draw it
+//! itself, an image of the job. And the two ways to send one: a raster image (`GS v 0`) and the older
+//! column image (`ESC *`).
 //!
-//! A picture begins at the paper's left edge and has the blank dots that centre the code in it: some
-//! printers do not align a picture by `ESC a`.
+//! A picture is sent from the paper's left edge, with the blank dots before it that put it in its
+//! place: some printers do not align a picture by `ESC a`.
+
+use std::fmt;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use print_contract::Align;
 
 use crate::code128;
 use crate::plan::{QrMatrix, QR_QUIET_MODULES};
@@ -31,25 +37,80 @@ const SPACING_OF_AN_IMAGE: [u8; 3] = [0x1B, 0x33, COLUMN as u8];
 const SPACING_OF_TEXT: [u8; 2] = [0x1B, 0x32];
 
 /// Dots, row by row.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Picture {
     rows: Vec<Vec<bool>>,
 }
 
+/// Its size and a hash of its dots: a job is told from another by the text of its layout.
+impl fmt::Debug for Picture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut hash = DefaultHasher::new();
+        self.rows.hash(&mut hash);
+        let (w, h) = (self.width(), self.height());
+        write!(f, "Picture({w}x{h} {:016x})", hash.finish())
+    }
+}
+
 impl Picture {
-    /// `width` dots by `height`, `dark` of a column and a row, in the middle of `dots_per_line`.
+    /// `width` dots by `height`, `dark` of a column and a row.
+    pub fn of(width: u32, height: u32, dark: impl Fn(u32, u32) -> bool) -> Picture {
+        let row = |y| (0..width).map(|x| dark(x, y)).collect();
+        Picture {
+            rows: (0..height).map(row).collect(),
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        self.rows.first().map_or(0, Vec::len) as u32
+    }
+
+    pub fn height(&self) -> u32 {
+        self.rows.len() as u32
+    }
+
+    /// Whether the dot in column `x`, row `y` is black.
+    pub fn dark(&self, x: u32, y: u32) -> bool {
+        self.rows[y as usize][x as usize]
+    }
+
+    /// `step` times smaller each way: a dot is black when half of those it stands for are.
+    pub fn smaller(&self, step: u32) -> Picture {
+        if step <= 1 {
+            return self.clone();
+        }
+        let (w, h) = (self.width(), self.height());
+        Picture::of(w.div_ceil(step), h.div_ceil(step), |x, y| {
+            let columns = x * step..((x + 1) * step).min(w);
+            let rows = y * step..((y + 1) * step).min(h);
+            let all = columns.len() * rows.len();
+            let black = rows.flat_map(|y| columns.clone().map(move |x| (x, y)));
+            2 * black.filter(|(x, y)| self.dark(*x, *y)).count() >= all
+        })
+    }
+
+    /// The picture with the blank dots before it that put it at `align` on `dots_per_line`.
+    pub fn placed(mut self, align: Align, dots_per_line: u16) -> Picture {
+        let free = u32::from(dots_per_line).saturating_sub(self.width());
+        let left = match align {
+            Align::Left => 0,
+            Align::Center => free / 2,
+            Align::Right => free,
+        };
+        for row in &mut self.rows {
+            row.splice(0..0, (0..left).map(|_| false));
+        }
+        self
+    }
+
+    /// [`Picture::of`] in the middle of `dots_per_line`.
     fn centred(
         width: u32,
         height: u32,
         dots_per_line: u16,
         dark: impl Fn(u32, u32) -> bool,
     ) -> Picture {
-        let left = u32::from(dots_per_line).saturating_sub(width) / 2;
-        let dot = |x, y| x >= left && dark(x - left, y);
-        let row = |y| (0..left + width).map(|x| dot(x, y)).collect();
-        Picture {
-            rows: (0..height).map(row).collect(),
-        }
+        Picture::of(width, height, dark).placed(Align::Center, dots_per_line)
     }
 
     /// A QR code with `size` dots a module and its quiet zone.

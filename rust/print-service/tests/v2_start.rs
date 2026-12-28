@@ -261,6 +261,7 @@ fn without_a_settings_file_the_program_serves_and_says_what_it_is() {
     #[rustfmt::skip]
     let features = [
         "serial", "unencodable", "qr_picture", "barcode", "condensed", "beep", "density", "preview",
+        "text_scale", "underline", "inverse", "table", "image", "logo",
     ];
     assert_eq!(a.features, features);
     assert_eq!(a.ignored_settings, [""; 0]);

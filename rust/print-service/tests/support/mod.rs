@@ -164,6 +164,30 @@ pub fn job(printer: &str, mode: &str, items: Value) -> Value {
     serde_json::json!({"schema_version": 1, "printer": printer, "mode": mode, "items": items})
 }
 
+/// A version 2 job for the network printer at `address`, that is waited for.
+pub fn described_job(address: &str, profile: &Value, items: &Value) -> Value {
+    serde_json::json!({
+        "schema_version": 2,
+        "printer": {"connection": {"kind": "tcp", "address": address}, "profile": profile},
+        "mode": "wait",
+        "items": items,
+    })
+}
+
+/// Print a version 2 job: the answer, and the bytes the printer got but `ESC @` and the code page.
+pub async fn printed(stub: &StubPrinter, body: &Value) -> (Value, Vec<u8>) {
+    let svc = Service::start("").await;
+    let before = stub.jobs().len();
+    let (code, a) = svc.post_raw("/v2/print", &body.to_string()).await;
+    assert_eq!((code, a["outcome"].as_str()), (200, Some("printed")), "{a}");
+    let jobs = stub.wait_jobs(before + 1, Duration::from_secs(10)).await;
+    let bytes = jobs.last().unwrap();
+    assert_eq!(bytes[..2], [0x1B, 0x40]);
+    let page = bytes.windows(2).position(|w| w == [0x1B, 0x74]).unwrap();
+    let head = bytes[2..page].to_vec();
+    (a, [head, bytes[page + 3..].to_vec()].concat())
+}
+
 /// A stub network printer: it accepts connections and, once released (at once for
 /// [`StubPrinter::recording`]), reads each connection to its end and records the bytes. Its
 /// receive buffer is small, like a real printer's, so a big job fills it and the sender

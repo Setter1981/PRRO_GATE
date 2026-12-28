@@ -135,7 +135,7 @@ fn job() -> impl Strategy<Value = JobAnswer> {
         of(any::<u32>()),
         some_words(),
         of(replaced),
-        (of(any::<u8>()), any::<[bool; 4]>()),
+        (of(any::<u8>()), any::<[bool; 7]>()),
     );
     (select(outcomes.to_vec()), said, more).prop_map(|(outcome, said, more)| JobAnswer {
         schema_version: 2,
@@ -155,26 +155,38 @@ fn job() -> impl Strategy<Value = JobAnswer> {
         barcode_as_text: more.5 .1[1],
         beep_unsupported: more.5 .1[2],
         job_id_reused: more.5 .1[3],
+        text_scale_lowered: more.5 .1[4],
+        image_skipped: more.5 .1[5],
+        logo_skipped: more.5 .1[6],
     })
 }
 
 /// A preview says of a job what the answer to it says, and the lines.
 fn preview() -> impl Strategy<Value = Preview> {
-    let kinds = [PreviewKind::Text, PreviewKind::Qr, PreviewKind::Barcode];
+    let kinds = [
+        PreviewKind::Text,
+        PreviewKind::Qr,
+        PreviewKind::Barcode,
+        PreviewKind::Image,
+        PreviewKind::Logo,
+    ];
     let doubles = [Double::Height, Double::Width, Double::Both];
     let line = (
         (select(kinds.to_vec()), words()),
         select(vec![Align::Left, Align::Center, Align::Right]),
-        any::<[bool; 2]>(),
-        of(select(doubles.to_vec())),
+        any::<[bool; 4]>(),
+        (of(select(doubles.to_vec())), of(any::<[u8; 2]>())),
         (of(any::<u8>()), of(any::<u8>())),
     )
-        .prop_map(|(what, align, flags, double, dots)| PreviewLine {
+        .prop_map(|(what, align, flags, times, dots)| PreviewLine {
             kind: what.0,
             text: what.1,
             align,
             bold: flags[0],
-            double,
+            scale: times.1,
+            underline: flags[2],
+            inverse: flags[3],
+            double: times.0,
             condensed: flags[1],
             size: dots.0,
             height: dots.1,
@@ -189,6 +201,9 @@ fn preview() -> impl Strategy<Value = Preview> {
         qr_as_text: job.qr_as_text,
         barcode_as_text: job.barcode_as_text,
         beep_unsupported: job.beep_unsupported,
+        text_scale_lowered: job.text_scale_lowered,
+        image_skipped: job.image_skipped,
+        logo_skipped: job.logo_skipped,
     })
 }
 

@@ -862,6 +862,12 @@ impl Registry {
             (v2::feature::BEEP, true),
             (v2::feature::DENSITY, true),
             (v2::feature::PREVIEW, true),
+            (v2::feature::TEXT_SCALE, true),
+            (v2::feature::UNDERLINE, true),
+            (v2::feature::INVERSE, true),
+            (v2::feature::TABLE, true),
+            (v2::feature::IMAGE, true),
+            (v2::feature::LOGO, true),
         ]
         .into_iter()
         .filter_map(|(name, have)| have.then_some(name))

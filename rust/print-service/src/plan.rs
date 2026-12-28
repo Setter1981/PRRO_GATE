@@ -34,18 +34,24 @@
 //! * **Bar codes.** Our own (`crate::code128`), its bars black rectangles as the QR's modules are,
 //!   centred, the dots of a module those of [`DOT_DPI`], fewer (one at least) where the page is
 //!   narrower than the base's; one that does not fit the grid even so is its data as text.
+//! * **Enlarged, underlined, inverse text.** The cell so many times as wide and as high; a black
+//!   rectangle at the foot of the line's cells; a black rectangle over them and white letters.
+//! * **Tables.** Each line of the layout, its bold pieces in the bold face.
+//! * **Images.** The dots of the layout as the bars of a bar code are. Only an image higher than a
+//!   page is cut by the page's end.
 //! * **Pages.** On a page as long as the job (the driver granted the length asked:
 //!   [`PageInfo::custom_length`]) there is no page break. Otherwise a line, a rule or a QR that
 //!   would not fit the rest of the page starts the next page ([`Cmd::PageBreak`]): nothing is cut
 //!   in the middle, nothing is lost or repeated. The plan reports its `pages` and the `length`
 //!   the job needs laid end to end.
 
-use print_contract::{reason, Align, Size};
+use print_contract::{reason, Align};
 use qrcode::bits::Bits;
 use qrcode::{Color, EcLevel, QrCode, Version};
 
 use crate::code128;
-use crate::render::{pieces, Block, Layout, Refusal};
+use crate::picture::Picture;
+use crate::render::{char_len, pieces, Block, Layout, Look, Refusal};
 
 /// The dot `qr.size` counts in: a receipt printer's (most thermal heads print 203 dots an inch,
 /// 8 a millimetre), so a `size` means the same on paper for every method.
@@ -133,6 +139,8 @@ pub enum Cmd {
         cell_w: u32,
         cell_h: u32,
         bold: bool,
+        /// On a black rectangle drawn before it; else the letters are black.
+        white: bool,
         text: String,
     },
     /// A black rectangle of whole pixels.
@@ -315,23 +323,60 @@ fn text_at(
         return None;
     }
     let (cell_w, cell_h) = cell;
-    let free = m
-        .grid_w
-        .saturating_sub(line.chars().count() as u32 * cell_w);
-    let x = m.grid_x
-        + match align {
-            Align::Left => 0,
-            Align::Center => free / 2,
-            Align::Right => free,
-        };
     Some(Cmd::Text {
-        x,
+        x: left_of(m, char_len(line) as u32 * cell_w, align),
         y,
         cell_w,
         cell_h,
         bold,
+        white: false,
         text: line.to_string(),
     })
+}
+
+/// Where something `width` pixels wide begins on the grid.
+fn left_of(m: &Metrics, width: u32, align: Align) -> u32 {
+    let free = m.grid_w.saturating_sub(width);
+    m.grid_x
+        + match align {
+            Align::Left => 0,
+            Align::Center => free / 2,
+            Align::Right => free,
+        }
+}
+
+/// [`text_at`] with what `look` has beside the letters, along the whole line, spaces too: a line
+/// under them, or black they are white on (without a line then, as a receipt printer has it).
+fn looking(
+    m: &Metrics,
+    y: u32,
+    cell: (u32, u32),
+    align: Align,
+    bold: bool,
+    look: Look,
+    line: &str,
+) -> Vec<Cmd> {
+    let mut letters = text_at(m, y, cell, align, bold, line);
+    let w = char_len(line) as u32 * cell.0;
+    let (x, h) = (left_of(m, w, align), cell.1);
+    if w == 0 || !(look.inverse || look.underline) {
+        return letters.into_iter().collect();
+    }
+    if look.inverse {
+        if let Some(Cmd::Text { white, .. }) = &mut letters {
+            *white = true;
+        }
+        let black = Cmd::Rect { x, y, w, h };
+        return std::iter::once(black).chain(letters).collect();
+    }
+    let thick = (h / 12).max(1);
+    let under = Cmd::Rect {
+        x,
+        y: y + h - thick,
+        w,
+        h: thick,
+    };
+    letters.into_iter().chain([under]).collect()
 }
 
 /// The runs of dark modules among `n`: where each starts, and where it has ended.
@@ -344,6 +389,57 @@ fn runs(n: u32, dark: impl Fn(u32) -> bool) -> Vec<(u32, u32)> {
         }
     }
     runs
+}
+
+/// The width of a letter's cell on a line of the usual ones, or of `condensed` of them.
+fn letter_w(m: &Metrics, index: usize, condensed: Option<u16>) -> Result<u32, PlanError> {
+    let cell_w = condensed.map_or(m.cell_w, |n| m.grid_w / u32::from(n.max(1)));
+    if cell_w < MIN_CELL {
+        let text = format!(
+            "condensed letters of {cell_w} px cannot be read ({MIN_CELL} at least): set fewer \
+             chars_per_line_condensed"
+        );
+        return Err(item_error(index, text));
+    }
+    Ok(cell_w)
+}
+
+/// An image, its dots those of [`DOT_DPI`] in whole pixels, fewer where the grid is narrower. On one
+/// page if it fits one, else its rows go on from page to page.
+fn image(
+    p: &mut Placer,
+    m: &Metrics,
+    page: &PageInfo,
+    align: Align,
+    picture: &Picture,
+) -> Result<(), PlanError> {
+    // A page narrower than the paper the job was laid out for.
+    let picture = &picture.smaller(picture.width().div_ceil(m.grid_w));
+    let (w, h) = (picture.width(), picture.height());
+    let mx = (page.dpi_x / DOT_DPI).clamp(1, m.grid_w / w.max(1));
+    let my = ((mx * page.dpi_y + page.dpi_x / 2) / page.dpi_x).max(1);
+    let x = left_of(m, w * mx, align);
+    let whole = p.page_h.is_none_or(|page_h| h * my <= page_h);
+    let mut top = 0;
+    if whole {
+        top = p.place(h * my).map_err(PlanError::Page)?;
+    }
+    for row in 0..h {
+        let y = if whole {
+            top + row * my
+        } else {
+            p.place(my).map_err(PlanError::Page)?
+        };
+        for (start, end) in runs(w, |col| picture.dark(col, row)) {
+            p.cmds.push(Cmd::Rect {
+                x: x + start * mx,
+                y,
+                w: (end - start) * mx,
+                h: my,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The drawing of `layout` on `page`, with the printer's `grid`.
@@ -364,28 +460,40 @@ pub fn plan(layout: &Layout, page: &PageInfo, grid: &Grid) -> Result<Plan, PlanE
                 bold,
                 size,
                 condensed,
+                look,
                 lines,
             } => {
-                let cell_w = condensed.map_or(m.cell_w, |n| m.grid_w / u32::from(n.max(1)));
-                if cell_w < MIN_CELL {
-                    let text = format!(
-                        "condensed letters of {cell_w} px cannot be read ({MIN_CELL} at least): \
-                         set fewer chars_per_line_condensed"
-                    );
-                    return Err(item_error(*index, text));
-                }
-                let (cw, ch) = match size {
-                    Size::Normal => (cell_w, m.cell_h),
-                    Size::DoubleHeight => (cell_w, 2 * m.cell_h),
-                    Size::DoubleWidth => (2 * cell_w, m.cell_h),
-                    Size::Double => (2 * cell_w, 2 * m.cell_h),
-                };
-                let y = |p: &mut Placer| p.place(ch).map_err(|t| page_error(*index, t));
+                let cell_w = letter_w(&m, *index, *condensed)?;
+                let (wide, high) = look.times(*size);
+                let cell = (u32::from(wide) * cell_w, u32::from(high) * m.cell_h);
                 for line in lines {
-                    let y = y(&mut p)?;
-                    p.cmds.extend(text_at(&m, y, (cw, ch), *align, *bold, line));
+                    let y = p.place(cell.1).map_err(|t| page_error(*index, t))?;
+                    p.cmds
+                        .extend(looking(&m, y, cell, *align, *bold, *look, line));
                 }
             }
+            Block::Table {
+                index,
+                condensed,
+                lines,
+            } => {
+                let cell_w = letter_w(&m, *index, *condensed)?;
+                for line in lines {
+                    let y = p.place(m.cell_h).map_err(|t| page_error(*index, t))?;
+                    let mut at = 0;
+                    for span in line {
+                        let m = Metrics {
+                            grid_x: m.grid_x + at * cell_w,
+                            ..m
+                        };
+                        let cell = (cell_w, m.cell_h);
+                        let letters = text_at(&m, y, cell, Align::Left, span.bold, &span.text);
+                        p.cmds.extend(letters);
+                        at += char_len(&span.text) as u32;
+                    }
+                }
+            }
+            Block::Image { align, picture } => image(&mut p, &m, page, *align, picture)?,
             Block::Barcode {
                 index,
                 data,
@@ -445,6 +553,7 @@ pub fn plan(layout: &Layout, page: &PageInfo, grid: &Grid) -> Result<Plan, PlanE
                         cell_w: m.cell_w,
                         cell_h: m.cell_h,
                         bold: false,
+                        white: false,
                         text: line.clone(),
                     }),
                 }
@@ -495,8 +604,8 @@ pub fn plan(layout: &Layout, page: &PageInfo, grid: &Grid) -> Result<Plan, PlanE
                 }
             }
             // A driver printer's capabilities have neither (its driver decides): its layout
-            // never holds them, nor a beep; there is nothing to draw.
-            Block::Cut { .. } | Block::Drawer | Block::Beep => {}
+            // never holds them, nor a beep or a logo; there is nothing to draw.
+            Block::Cut { .. } | Block::Drawer | Block::Beep | Block::Logo { .. } => {}
         }
     }
     Ok(Plan {

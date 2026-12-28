@@ -8,8 +8,9 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use print_contract::v2::{
-    Barcode, BarcodeText, Beep, Double, ErrorAnswer, Item, JobAnswer, Outcome, Preview,
-    PreviewKind, PreviewLine, Profile, Qr, SkippedItem, Substituted, Unencodable,
+    Barcode, BarcodeText, Beep, Cell, Column, Double, ErrorAnswer, Images, Item, JobAnswer,
+    Outcome, Preview, PreviewKind, PreviewLine, Profile, Qr, SkippedItem, StoredLogo, Substituted,
+    Unencodable,
 };
 use print_contract::{reason, Align, Base, Cut, Size};
 use print_service::caps::Capabilities;
@@ -22,11 +23,13 @@ use print_service::{api, fit, Settings};
 use proptest::prelude::*;
 use serde_json::json;
 
-use crate::codes::{barcode_data, barcode_modules, is_centred, BARCODE_QUIET, QR_QUIET};
+use crate::codes::{barcode_data, barcode_modules, is_after, is_centred, BARCODE_QUIET, QR_QUIET};
 use crate::common::{check, ok, post_json, seeds, virtually, Tally, Verdict};
 use crate::fake::World;
+use crate::images;
 use crate::jobs::{has, items_2, profile_2, stand_in, Sheet};
 use crate::paper::{read, Dots, Token};
+use crate::tables::{self, text_of, Printed};
 
 /// What came of a job.
 struct Done {
@@ -91,30 +94,80 @@ async fn print(items: &[Item], beep: bool, profile: &Profile) -> Result<Done, St
 }
 
 /// Why a job must be refused, by the contract: the first item with something wrong, the reason, the
-/// character.
+/// character. (Of a table any of its unprintable ones: which comes first is a matter of its lines.)
+#[derive(Debug, PartialEq)]
+struct Refused {
+    index: usize,
+    code: &'static str,
+    characters: Vec<char>,
+}
+
+impl Refused {
+    fn is(&self, index: Option<usize>, code: &str, character: Option<char>) -> bool {
+        let same = match character {
+            Some(c) => self.characters.contains(&c),
+            None => self.characters.is_empty(),
+        };
+        same && (index, code) == (Some(self.index), self.code)
+    }
+}
+
 fn refusal(
     items: &[Item],
+    sheet: &Sheet,
     has_qr: bool,
     prints: impl Fn(char) -> bool,
-) -> Option<(usize, &'static str, Option<char>)> {
+) -> Option<Refused> {
     items.iter().enumerate().find_map(|(index, item)| {
+        let refused = |code, characters| Refused {
+            index,
+            code,
+            characters,
+        };
         let unprintable = |text: &str| {
             let c = text.chars().find(|c| !prints(*c))?;
-            Some((index, reason::CHAR_NOT_IN_CODE_PAGE, Some(c)))
+            Some(refused(reason::CHAR_NOT_IN_CODE_PAGE, vec![c]))
         };
-        let bad = |code| Some((index, code, None));
+        let bad = |code| Some(refused(code, Vec::new()));
         match item {
             Item::Text { text, .. } => unprintable(&text.replace('\n', "")),
             Item::Pair { left, right, .. } => unprintable(left).or_else(|| unprintable(right)),
+            Item::Table {
+                columns,
+                rows,
+                condensed,
+            } => {
+                let line = if *condensed {
+                    sheet.condensed
+                } else {
+                    sheet.width
+                };
+                let of_cell = |cell: &Cell| {
+                    let ends_a_line = |c: char| c == '\n' && !cell.nowrap;
+                    let wrong = |c: &char| !prints(*c) && !ends_a_line(*c);
+                    cell.text.chars().filter(wrong).collect::<Vec<_>>()
+                };
+                let wrong: Vec<char> = rows.iter().flatten().flat_map(of_cell).collect();
+                if tables::widths(columns, line).is_none() {
+                    bad(reason::BAD_REQUEST)
+                } else {
+                    (!wrong.is_empty()).then(|| refused(reason::CHAR_NOT_IN_CODE_PAGE, wrong))
+                }
+            }
             Item::Rule { ch } if ch.chars().count() != 1 => bad(reason::BAD_ITEM),
             Item::Rule { ch } => unprintable(ch),
             Item::Qr { .. } if !has_qr => bad(reason::QR_NOT_SUPPORTED),
             Item::Qr { data, size } => {
                 let wrong_size = size.is_some_and(|s| !(1..=16).contains(&s));
                 let wrong = wrong_size || !(1..=2331).contains(&data.len());
-                wrong.then_some((index, reason::BAD_ITEM, None))
+                wrong.then(|| refused(reason::BAD_ITEM, Vec::new()))
             }
-            Item::Barcode { .. } | Item::Feed { .. } | Item::Cut {} | Item::Drawer {} => None,
+            Item::Barcode { .. }
+            | Item::Image { .. }
+            | Item::Logo { .. }
+            | Item::Feed { .. }
+            | Item::Cut {}
+            | Item::Drawer {} => None,
         }
     })
 }
@@ -175,10 +228,19 @@ impl Replaced {
                     *left = self.text(left, prints);
                     *right = self.text(right, prints);
                 }
+                Item::Table { rows, .. } => *rows = self.rows(rows, prints),
                 _ => {}
             }
         }
         done
+    }
+
+    fn rows(&mut self, rows: &[Vec<Cell>], prints: &dyn Fn(char) -> bool) -> Vec<Vec<Cell>> {
+        let mut rows = rows.to_vec();
+        for cell in rows.iter_mut().flatten() {
+            cell.text = self.text(&cell.text, prints);
+        }
+        rows
     }
 
     /// As an answer says it.
@@ -272,6 +334,26 @@ fn pair_is(lines: &[String], left: &str, right: &str, width: usize) -> Verdict {
     }
 }
 
+/// The lines of a `table`: those the contract says, none wider than `width`, and a cell that is not
+/// broken whole in one of them.
+fn table_is(lines: &[Printed], columns: &[Column], rows: &[Vec<Cell>], width: usize) -> Verdict {
+    let texts: Vec<String> = lines.iter().map(|line| text_of(line)).collect();
+    ok(texts.iter().all(|line| len(line) <= width), || {
+        format!("wider than {width}: {texts:#?}")
+    })?;
+    let whole = |cell: &&Cell| cell.nowrap && len(&cell.text) <= width;
+    for cell in rows.iter().flatten().filter(whole) {
+        ok(texts.iter().any(|line| line.contains(&cell.text)), || {
+            format!("{:?} is not whole in {texts:#?}", cell.text)
+        })?;
+    }
+    let want = tables::on_paper(columns, rows, width);
+    ok(lines == want, || {
+        let want: Vec<String> = want.iter().map(|line| text_of(line)).collect();
+        format!("{texts:#?} instead of {want:#?} (or other letters are bold)")
+    })
+}
+
 /// `data` in lines of `width` characters.
 fn pieces(data: &str, width: usize) -> Vec<String> {
     let chars: Vec<char> = data.chars().collect();
@@ -285,9 +367,26 @@ struct Look {
     bold: bool,
     size: Size,
     condensed: bool,
+    /// How many times as wide and as high.
+    scale: Option<(u8, u8)>,
+    underline: bool,
+    inverse: bool,
 }
 
 impl Look {
+    /// That of a `text` with this `width` and `height`, and whether they are lowered.
+    fn scaled(self, width: Option<u8>, height: Option<u8>, sheet: &Sheet) -> (Look, bool) {
+        let asked = (width.unwrap_or(1), height.unwrap_or(1));
+        let most = sheet.max_scale;
+        let scale = (asked.0.min(most), asked.1.min(most));
+        let given = width.or(height).is_some();
+        let look = Look {
+            scale: given.then_some(scale),
+            ..self
+        };
+        (look, given && scale != asked)
+    }
+
     /// How many of its characters a line of `sheet` has.
     fn width(&self, sheet: &Sheet) -> usize {
         let width = if self.condensed {
@@ -295,10 +394,11 @@ impl Look {
         } else {
             sheet.width
         };
-        match self.size {
-            Size::DoubleWidth | Size::Double => width / 2,
-            Size::Normal | Size::DoubleHeight => width,
-        }
+        let of_size = match self.size {
+            Size::DoubleWidth | Size::Double => 2,
+            Size::Normal | Size::DoubleHeight => 1,
+        };
+        width / self.scale.map_or(of_size, |(wide, _)| usize::from(wide))
     }
 
     fn mode(&self) -> u8 {
@@ -318,6 +418,9 @@ impl Look {
             text: text.into(),
             align: self.align,
             bold: self.bold,
+            scale: self.scale.map(|(wide, high)| [wide, high]),
+            underline: self.underline,
+            inverse: self.inverse,
             double: match self.size {
                 Size::Normal => None,
                 Size::DoubleHeight => Some(Double::Height),
@@ -336,10 +439,13 @@ const CENTRED: Look = Look {
     bold: false,
     size: Size::Normal,
     condensed: false,
+    scale: None,
+    underline: false,
+    inverse: false,
 };
 
 /// What a run of the property must have met, and in how many cases at least one of them.
-const MET: [(&str, u32); 10] = [
+const MET: [(&str, u32); 18] = [
     ("a QR code sent as a raster image", 32),
     ("a QR code sent as a column image", 32),
     ("a QR code drawn smaller", 32),
@@ -350,6 +456,14 @@ const MET: [(&str, u32); 10] = [
     ("condensed text wrapped", 8),
     ("a beep", 32),
     ("a density", 8),
+    ("enlarged text", 16),
+    ("text enlarged less than asked", 64),
+    ("underlined or inverse text", 16),
+    ("a table", 16),
+    ("cells of a table under their row", 64),
+    ("an image", 32),
+    ("an image made smaller", 64),
+    ("a stored logo", 64),
 ];
 
 /// A printed job read from its first command to its last. What it finds is what the answers must
@@ -364,6 +478,9 @@ struct Reader<'a> {
     qr_size_used: Option<u8>,
     qr_as_text: bool,
     barcode_as_text: bool,
+    scale_lowered: bool,
+    image_skipped: bool,
+    logo_skipped: bool,
     /// The lines and the codes, from top to bottom.
     shown: Vec<PreviewLine>,
     /// Which of [`MET`].
@@ -404,10 +521,33 @@ impl Reader<'_> {
         if look.condensed {
             self.expect(Token::Font(1))?;
         }
+        if let Some((wide, high)) = look.scale {
+            self.expect(Token::Scale(wide, high))?;
+            self.met.insert("enlarged text");
+        }
+        if look.underline {
+            self.expect(Token::Underline(true))?;
+        }
+        if look.inverse {
+            self.expect(Token::Inverse(true))?;
+        }
         let mut lines = Vec::new();
         while let Some(Token::Line(line)) = self.tokens.front() {
             lines.push(line.clone());
             self.tokens.pop_front();
+        }
+        // Whatever the item changed is as before it.
+        if look.inverse {
+            self.expect(Token::Inverse(false))?;
+        }
+        if look.underline {
+            self.expect(Token::Underline(false))?;
+        }
+        if look.underline || look.inverse {
+            self.met.insert("underlined or inverse text");
+        }
+        if look.scale.is_some() {
+            self.expect(Token::Scale(1, 1))?;
         }
         if look.condensed {
             self.expect(Token::Font(0))?;
@@ -426,6 +566,106 @@ impl Reader<'_> {
     fn text(&mut self, on_paper: &str, look: Look) -> Verdict {
         let (lines, width) = self.lines(look)?;
         text_is(&lines, on_paper, width)
+    }
+
+    fn table(&mut self, columns: &[Column], rows: &[Vec<Cell>], condensed: bool) -> Verdict {
+        let page = self.sheet.page;
+        let rows = if self.sheet.substitutes {
+            self.replaced.rows(rows, &|c| has(page, c))
+        } else {
+            rows.to_vec()
+        };
+        let look = Look {
+            condensed,
+            ..Look::default()
+        };
+        self.align(look.align)?;
+        self.expect(Token::Mode(look.mode()))?;
+        if condensed {
+            self.expect(Token::Font(1))?;
+        }
+        let mut lines: Vec<Printed> = Vec::new();
+        while let Some(Token::Line(_) | Token::Marked(_)) = self.tokens.front() {
+            match self.tokens.pop_front() {
+                Some(Token::Line(line)) => lines.push(line.chars().map(|c| (c, false)).collect()),
+                Some(Token::Marked(line)) => lines.push(line),
+                _ => {}
+            }
+        }
+        if condensed {
+            self.expect(Token::Font(0))?;
+        }
+        let width = look.width(self.sheet);
+        table_is(&lines, columns, &rows, width)?;
+        self.met.insert("a table");
+        let widths = tables::widths(columns, width).unwrap_or_default();
+        let mut cells = rows.iter().flat_map(|row| row.iter().zip(&widths));
+        if cells.any(|(cell, width)| cell.nowrap && len(&cell.text) > *width) {
+            self.met.insert("cells of a table under their row");
+        }
+        for line in &lines {
+            // The switches to bold and back, and the line feed.
+            self.most += line.len() + 6 * columns.len() + 1;
+            let bold = |(c, bold): &(char, bool)| *bold || *c == ' ';
+            self.shown.push(PreviewLine {
+                bold: line.iter().any(|(_, bold)| *bold) && line.iter().all(bold),
+                ..look.line(&text_of(line))
+            });
+        }
+        Ok(())
+    }
+
+    fn image(&mut self, index: usize, data: &str, align: Align, width: Option<u16>) -> Verdict {
+        if !self.sheet.images {
+            self.image_skipped = true;
+            self.skip(index, "image");
+            Ok(())
+        } else {
+            let paper = self.sheet.dots;
+            let (its_own, want) = images::on_paper(data, width.map_or(paper, usize::from).min(paper));
+            let (width, height) = (want[0].len(), want.len());
+            ok(width <= paper, || format!("{width} dots on {paper}"))?;
+            self.met.insert("an image");
+            if width < its_own {
+                self.met.insert("an image made smaller");
+            }
+            let (picture, unit) = self.picture(match self.sheet.qr {
+                Qr::BitImage => Qr::BitImage,
+                _ => Qr::Raster,
+            })?;
+            let left = match align {
+                Align::Left => 0,
+                Align::Center => (paper - width) / 2,
+                Align::Right => paper - width,
+            };
+            is_after(&picture, (width, height), left, unit, |x, y| want[y][x])?;
+            let look = Look {
+                align,
+                ..Look::default()
+            };
+            self.shown.push(PreviewLine {
+                kind: PreviewKind::Image,
+                ..look.line(&format!("[image {width}x{height}]"))
+            });
+            Ok(())
+        }
+    }
+
+    fn logo(&mut self, index: usize, number: u8) -> Verdict {
+        if self.sheet.logo == StoredLogo::None {
+            self.logo_skipped = true;
+            self.skip(index, "logo");
+            Ok(())
+        } else {
+            self.met.insert("a stored logo");
+            self.align(Align::Center)?;
+            self.expect(Token::Logo(self.sheet.logo, number))?;
+            self.shown.push(PreviewLine {
+                kind: PreviewKind::Logo,
+                ..CENTRED.line(&format!("[logo {number}]"))
+            });
+            self.align(Align::Left)
+        }
     }
 
     /// A picture at the paper's left edge, its bands joined, and what its command counts its dots in.
@@ -611,16 +851,39 @@ impl Reader<'_> {
                 bold,
                 size,
                 condensed,
+                width,
+                height,
+                underline,
+                inverse,
             } => {
                 let text = self.on_paper(text);
                 let look = Look {
                     align: *align,
                     bold: *bold,
-                    size: *size,
+                    size: size.unwrap_or_default(),
                     condensed: *condensed,
+                    scale: None,
+                    underline: *underline,
+                    inverse: *inverse,
                 };
+                let (look, lowered) = look.scaled(*width, *height, self.sheet);
+                if lowered {
+                    self.scale_lowered = true;
+                    self.met.insert("text enlarged less than asked");
+                }
                 self.text(&text, look)
             }
+            Item::Table {
+                columns,
+                rows,
+                condensed,
+            } => self.table(columns, rows, *condensed),
+            Item::Image {
+                data,
+                align,
+                width_dots,
+            } => self.image(index, data, *align, *width_dots),
+            Item::Logo { number } => self.logo(index, number.unwrap_or(1)),
             Item::Pair {
                 left,
                 right,
@@ -668,7 +931,12 @@ impl Reader<'_> {
             self.feed(self.sheet.feed_before)?;
         }
         // The beep comes when the last item that is seen on paper is there.
-        let not_seen = |i: &Item| matches!(i, Item::Feed { .. } | Item::Cut {} | Item::Drawer {});
+        let not_seen = |i: &Item| match i {
+            Item::Feed { .. } | Item::Cut {} | Item::Drawer {} => true,
+            Item::Image { .. } => !self.sheet.images,
+            Item::Logo { .. } => self.sheet.logo == StoredLogo::None,
+            _ => false,
+        };
         let seen = items.len() - items.iter().rev().take_while(|i| not_seen(i)).count();
         for (index, item) in items.iter().enumerate() {
             if index == seen {
@@ -718,6 +986,9 @@ fn paper_is(
         qr_size_used: None,
         qr_as_text: false,
         barcode_as_text: false,
+        scale_lowered: false,
+        image_skipped: false,
+        logo_skipped: false,
         shown: Vec::new(),
         met: BTreeSet::new(),
     };
@@ -736,6 +1007,9 @@ fn paper_is(
         qr_as_text: paper.qr_as_text,
         barcode_as_text: paper.barcode_as_text,
         beep_unsupported: beep && sheet.beep == Beep::None,
+        text_scale_lowered: paper.scale_lowered,
+        image_skipped: paper.image_skipped,
+        logo_skipped: paper.logo_skipped,
     };
     let answer = &done.answer;
     let told = Preview {
@@ -745,6 +1019,9 @@ fn paper_is(
         qr_as_text: answer.qr_as_text,
         barcode_as_text: answer.barcode_as_text,
         beep_unsupported: answer.beep_unsupported,
+        text_scale_lowered: answer.text_scale_lowered,
+        image_skipped: answer.image_skipped,
+        logo_skipped: answer.logo_skipped,
         ..want.clone()
     };
     ok(told == want, || {
@@ -770,15 +1047,14 @@ fn the_paper_holds_the_job_and_nothing_else() {
             let replaced = sheet.substitutes && !c.is_control();
             has(sheet.page, c) || replaced
         };
-        match (refusal(items, sheet.has_qr, prints), &done.bytes) {
+        match (refusal(items, &sheet, sheet.has_qr, prints), &done.bytes) {
             (Some(want), None) => {
                 let character = answer.character.as_ref().and_then(|c| c.chars().next());
-                let index = answer.item_index.unwrap_or(usize::MAX);
                 let code_told = answer.reason_code.as_deref().unwrap_or("");
-                let got = (index, code_told, character);
                 let refused = answer.outcome == Outcome::Refused && done.code == 400;
-                ok(refused && got == want, || {
-                    format!("{got:?} instead of {want:?}: {answer:?}")
+                let same = want.is(answer.item_index, code_told, character);
+                ok(refused && same, || {
+                    format!("{answer:?} instead of {want:?}")
                 })?;
                 let shown = done.preview.as_ref().err();
                 let shown = shown.map(|e| (e.reason_code.as_str(), e.reason_text.as_str()));
@@ -855,14 +1131,12 @@ const CP1251: &[Row] = &[
 ];
 
 /// A text as it comes, in the small font or not.
-fn plain(text: &str, condensed: bool) -> Item {
-    Item::Text {
-        text: text.into(),
-        align: Align::Left,
-        bold: false,
-        size: Size::Normal,
-        condensed,
+fn plain(text: &str, small: bool) -> Item {
+    let mut item = Item::text(text);
+    if let Item::Text { condensed, .. } = &mut item {
+        *condensed = small;
     }
+    item
 }
 
 /// Every one of them is sent as its byte, and one the page lacks is refused.
@@ -904,13 +1178,13 @@ fn the_letters_of_a_receipt_have_the_bytes_of_the_page() {
 #[test]
 fn no_control_character_reaches_a_printer() {
     let texts = ("[a-z ]{0,20}", "[a-z ]{0,20}", any::<bool>());
-    let cases = (texts, 0..5usize, profile_2());
+    let cases = (texts, 0..7usize, profile_2());
     check(seeds!("control"), cases, |(texts, place, profile)| {
         let (a, b, small) = texts;
         let caps = Capabilities::for_driver(profile.base, profile.chars_per_line)?;
         let controls = (0..0xA0u8).map(char::from).filter(|c| c.is_control());
-        // A line feed ends a line of a text, and nothing else.
-        for c in controls.filter(|c| *place > 0 || *c != '\n') {
+        // A line feed ends a line of a text, and of a table's cell that may be broken.
+        for c in controls.filter(|c| *c != '\n' || ![0, 5].contains(place)) {
             let text = format!("{a}{c}{b}");
             let pair = |left: &str, right: &str| Item::Pair {
                 left: left.into(),
@@ -923,11 +1197,27 @@ fn no_control_character_reaches_a_printer() {
                 1 => pair(&text, b),
                 2 => pair(b, &text),
                 3 => Item::Rule { ch: c.to_string() },
-                _ => Item::Barcode {
+                4 => Item::Barcode {
                     data: text,
                     height: None,
                     text: None,
                 },
+                _ => {
+                    let cell = |text: &str, nowrap| Cell {
+                        text: text.into(),
+                        bold: *small,
+                        nowrap,
+                    };
+                    let column = Column {
+                        share: Some(1),
+                        ..Column::default()
+                    };
+                    Item::Table {
+                        columns: vec![column; 2],
+                        rows: vec![vec![cell(b, false), cell(&text, *place == 6)]],
+                        condensed: *small,
+                    }
+                }
             };
             let items = [item];
             let done = virtually(print(&items, false, profile))?;
@@ -1048,13 +1338,16 @@ impl Drawing<'_> {
                     text,
                     size,
                     condensed,
+                    width,
+                    height,
                     ..
                 } => {
                     let look = Look {
-                        size: *size,
+                        size: size.unwrap_or_default(),
                         condensed: *condensed,
                         ..Look::default()
                     };
+                    let (look, _) = look.scaled(*width, *height, self.sheet);
                     let width = look.width(self.sheet);
                     ok(own.iter().all(|l| len(l) <= width), || {
                         here(format!("wider than {width}: {own:?}"))
@@ -1072,6 +1365,22 @@ impl Drawing<'_> {
                         ..Look::default()
                     };
                     pair_is(&own, left, right, look.width(self.sheet)).map_err(here)?;
+                }
+                Item::Table {
+                    columns,
+                    rows,
+                    condensed,
+                } => {
+                    let look = Look {
+                        condensed: *condensed,
+                        ..Look::default()
+                    };
+                    let on_paper = tables::on_paper(columns, rows, look.width(self.sheet));
+                    // The letters of one weight that stand together are one text.
+                    for line in &on_paper {
+                        let together = line.chunk_by(|a, b| a.1 == b.1);
+                        lines.extend(together.map(text_of));
+                    }
                 }
                 // These two are drawn as lines.
                 Item::Rule { ch } if !["-", "="].contains(&ch.as_str()) => {
@@ -1124,9 +1433,11 @@ impl Drawing<'_> {
                 let too_small = cell < MIN_CELL;
                 let known = match self.items.get(index) {
                     Some(Item::Qr { .. }) => true,
-                    Some(Item::Text { condensed, .. } | Item::Pair { condensed, .. }) => {
-                        *condensed && too_small
-                    }
+                    Some(
+                        Item::Text { condensed, .. }
+                        | Item::Pair { condensed, .. }
+                        | Item::Table { condensed, .. },
+                    ) => *condensed && too_small,
                     _ => false,
                 };
                 ok(known, || {
@@ -1147,6 +1458,8 @@ fn the_drivers_page_holds_every_line_of_the_job() {
         let sheet = Sheet::from(profile);
         let mut caps = Capabilities::for_driver(profile.base, profile.chars_per_line)?;
         caps.chars_per_line_condensed = sheet.condensed as u16;
+        caps.max_text_scale = sheet.max_scale;
+        caps.image = profile.image.unwrap_or(Images::Picture);
         let frame = Frame {
             feed_before: sheet.feed_before,
             feed_after: sheet.feed_after,
@@ -1156,7 +1469,7 @@ fn the_drivers_page_holds_every_line_of_the_job() {
         // A driver draws the letters of any code page, but no character beyond U+FFFF.
         let drawn = |c: char| !c.is_control() && u32::from(c) <= 0xFFFF;
         let prints = |c: char| drawn(c) || (sheet.substitutes && !c.is_control());
-        let want = refusal(items, true, prints);
+        let want = refusal(items, &sheet, true, prints);
         let unencodable = profile.unencodable.unwrap_or_default();
         let laid_out = fit::ready(items, &caps, &frame, unencodable, true);
         match (laid_out, want) {
@@ -1185,8 +1498,8 @@ fn the_drivers_page_holds_every_line_of_the_job() {
                 drawing.planned(&long, &grid)?;
                 drawing.planned(page, &grid)
             }
-            (Err(r), Some((index, code, c))) => {
-                let same = (r.item_index, r.code, r.character) == (Some(index), code, c);
+            (Err(r), Some(want)) => {
+                let same = want.is(r.item_index, r.code, r.character);
                 ok(same, || format!("refused {r:?} instead of {want:?}"))
             }
             (got, want) => Err(format!("{got:?} instead of {want:?}")),

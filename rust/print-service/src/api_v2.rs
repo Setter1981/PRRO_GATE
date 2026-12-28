@@ -4,6 +4,7 @@
 //! reading a version 2 request, finding the printer it describes, and writing the answers in
 //! their version 2 form.
 
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -29,6 +30,7 @@ use crate::preview::lines;
 use crate::printers::{wire_capabilities, InUse, Registry, Repeats, Style};
 use crate::render::Refusal;
 use crate::substitute::Substituted;
+use crate::table;
 
 pub(crate) fn routes() -> Router<Arc<Registry>> {
     Router::new()
@@ -94,6 +96,9 @@ pub(crate) fn job_response(done: Answered) -> Response {
         qr_as_text: notes.qr_as_text,
         barcode_as_text: notes.barcode_as_text,
         beep_unsupported: notes.beep_unsupported,
+        text_scale_lowered: notes.text_scale_lowered,
+        image_skipped: notes.image_skipped,
+        logo_skipped: notes.logo_skipped,
     };
     (status, Json(answer)).into_response()
 }
@@ -185,39 +190,93 @@ fn parse_print(reg: &Registry, body: &[u8]) -> Result<(v2::PrintRequest, Checked
     Ok((head, printer))
 }
 
-/// One item. A bar code that no printer could draw is the caller's mistake (`bad_request`).
+/// One item. What version 2 has more and no printer could print is the caller's mistake
+/// (`bad_request`).
 fn read_item(item: &Value, kind: &str) -> Result<v2::Item, Refusal> {
-    let code = if kind == "barcode" {
-        reason::BAD_REQUEST
-    } else {
-        reason::BAD_ITEM
+    let code = match kind {
+        "barcode" | "table" | "image" | "logo" => reason::BAD_REQUEST,
+        _ => reason::BAD_ITEM,
     };
+    if kind == "table" {
+        check_parts(item)?;
+    }
     let item = described::read_object(item, kind, Some("kind"), code)?;
-    if let v2::Item::Barcode { data, height, .. } = &item {
-        let (chars, heights) = (v2::BARCODE_CHARS, v2::BARCODE_HEIGHTS);
-        let ascii = data.chars().all(|c| (' '..='~').contains(&c));
-        if !ascii || !chars.contains(&data.len()) {
-            return Err(bad(
-                code,
-                format!(
+    check_item(&item).map_err(|text| bad(reason::BAD_REQUEST, text))?;
+    Ok(item)
+}
+
+/// Each column and cell of a table read by itself, so that the text says which one is wrong.
+fn check_parts(table: &Value) -> Result<(), Refusal> {
+    let code = reason::BAD_REQUEST;
+    let list = |key: &str| {
+        let list = table.get(key).and_then(Value::as_array);
+        list.into_iter().flatten().enumerate()
+    };
+    for (i, column) in list("columns") {
+        described::read_object::<v2::Column>(column, &format!("table.columns[{i}]"), None, code)?;
+    }
+    for (i, row) in list("rows") {
+        let at = format!("table.rows[{i}]");
+        let Some(cells) = row.as_array() else {
+            return Err(bad(code, format!("{at}: it must be a list of cells")));
+        };
+        for (k, cell) in cells.iter().enumerate() {
+            described::read_object::<v2::Cell>(cell, &format!("{at}[{k}]"), None, code)?;
+        }
+    }
+    Ok(())
+}
+
+/// What is wrong with an item whatever printer it goes to; what depends on the printer, the layout
+/// refuses.
+fn check_item(item: &v2::Item) -> Result<(), String> {
+    let within = |field: &str, n: Option<u8>, allowed: RangeInclusive<u8>| match n {
+        Some(n) if !allowed.contains(&n) => Err(format!(
+            "{field} {n} is outside {}..={}",
+            allowed.start(),
+            allowed.end()
+        )),
+        _ => Ok(()),
+    };
+    match item {
+        v2::Item::Text {
+            size,
+            width,
+            height,
+            ..
+        } => {
+            if size.is_some() && (width.is_some() || height.is_some()) {
+                return Err("text.size and text.width or text.height: give one or the other".into());
+            }
+            within("text.width", *width, v2::TEXT_SCALES)?;
+            within("text.height", *height, v2::TEXT_SCALES)
+        }
+        v2::Item::Barcode { data, height, .. } => {
+            let chars = v2::BARCODE_CHARS;
+            let ascii = data.chars().all(|c| (' '..='~').contains(&c));
+            if !ascii || !chars.contains(&data.len()) {
+                return Err(format!(
                     "barcode.data must be {} to {} characters of ASCII, space to \"~\"",
                     chars.start(),
                     chars.end()
-                ),
-            ));
+                ));
+            }
+            within("barcode.height", *height, v2::BARCODE_HEIGHTS)
         }
-        if let Some(n) = height.filter(|n| !heights.contains(n)) {
-            return Err(bad(
-                code,
-                format!(
-                    "barcode.height {n} is outside {}..={}",
-                    heights.start(),
-                    heights.end()
-                ),
-            ));
-        }
+        v2::Item::Table { columns, rows, .. } => table::check(columns, rows),
+        v2::Item::Image {
+            width_dots: Some(0),
+            ..
+        } => Err("image.width_dots must be above 0".into()),
+        v2::Item::Logo { number } => within("logo.number", *number, 1..=u8::MAX),
+        v2::Item::Image { .. }
+        | v2::Item::Pair { .. }
+        | v2::Item::Rule { .. }
+        | v2::Item::Qr { .. }
+        | v2::Item::Feed { .. }
+        | v2::Item::Cut {}
+        | v2::Item::Drawer {} => Ok(()),
     }
-    Ok(item)
 }
 
 fn parse_look(reg: &Registry, body: &[u8]) -> Result<(v2::LookRequest, Checked), Refusal> {
@@ -289,6 +348,9 @@ async fn preview(
         qr_as_text: notes.qr_as_text,
         barcode_as_text: notes.barcode_as_text,
         beep_unsupported: notes.beep_unsupported,
+        text_scale_lowered: notes.text_scale_lowered,
+        image_skipped: notes.image_skipped,
+        logo_skipped: notes.logo_skipped,
     })
     .into_response()
 }

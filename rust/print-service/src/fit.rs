@@ -1,10 +1,11 @@
 //! What is done to a job's items before they are laid out, so that a receipt is printed rather than
 //! refused: a character the printer lacks is replaced ([`crate::substitute`]), a QR code that is
-//! too wide for the paper is made smaller, and one that still is, like a bar code, becomes text.
-//! Each item stays at its place in the job. What was done is told in the answer ([`Notes`]).
+//! too wide for the paper is made smaller, and one that still is, like a bar code, becomes text;
+//! letters larger than the printer's largest are made that large. Each item stays at its place in
+//! the job. What was done is told in the answer ([`Notes`]).
 
-use print_contract::v2::{Beep, Item, Unencodable};
-use print_contract::{Align, Size, MAX_QR_DATA_BYTES};
+use print_contract::v2::{Beep, Images, Item, StoredLogo, Unencodable};
+use print_contract::MAX_QR_DATA_BYTES;
 
 use crate::caps::Capabilities;
 use crate::plan::qr_matrix;
@@ -21,6 +22,9 @@ pub struct Notes {
     pub qr_as_text: bool,
     pub barcode_as_text: bool,
     pub beep_unsupported: bool,
+    pub text_scale_lowered: bool,
+    pub image_skipped: bool,
+    pub logo_skipped: bool,
 }
 
 /// `items` as a printer with `caps` can print them (`drawn`: by its Windows driver). An item that is
@@ -39,25 +43,37 @@ pub fn fit(
             caps.code_page.encode(c).is_some()
         }
     };
+    let is_image = |item: &Item| matches!(item, Item::Image { .. });
+    let is_logo = |item: &Item| matches!(item, Item::Logo { .. });
     let mut notes = Notes {
         beep_unsupported: frame.beep && caps.beep == Beep::None,
+        // The layout skips them.
+        image_skipped: caps.image == Images::None && items.iter().any(is_image),
+        logo_skipped: caps.stored_logo == StoredLogo::None && items.iter().any(is_logo),
         ..Notes::default()
     };
     let mut fitted = Vec::with_capacity(items.len());
     for item in items {
-        fitted.push(match item {
+        let mut item = item.clone();
+        if let Item::Text { width, height, .. } = &mut item {
+            for times in [width, height].into_iter().flatten() {
+                notes.text_scale_lowered |= *times > caps.max_text_scale;
+                *times = (*times).clamp(1, caps.max_text_scale);
+            }
+        }
+        fitted.push(match &item {
             Item::Qr { data, size } if caps.picture.is_some() => {
                 let asked = size.unwrap_or(caps.qr_size);
                 qr(data, asked, caps, &prints, &mut notes).unwrap_or_else(|| item.clone())
             }
             Item::Barcode { data, .. } if barcode_size(data, caps).is_none() => {
                 notes.barcode_as_text = true;
-                text(data.clone())
+                Item::text(data.clone())
             }
             _ if unencodable == Unencodable::Substitute => {
-                notes.substituted.item(item, caps.chars_per_line, &prints)
+                notes.substituted.item(&item, caps.chars_per_line, &prints)
             }
-            _ => item.clone(),
+            _ => item,
         });
     }
     (fitted, notes)
@@ -78,7 +94,7 @@ fn qr(
     let code = qr_matrix(data).ok()?;
     let Some(size) = picture::qr_size(code.width, asked, caps.dots_per_line) else {
         notes.qr_as_text = true;
-        return Some(text(notes.substituted.data(data, prints)));
+        return Some(Item::text(notes.substituted.data(data, prints)));
     };
     if size != asked {
         notes.qr_size_used = Some(notes.qr_size_used.map_or(size, |s| s.min(size)));
@@ -88,16 +104,6 @@ fn qr(
         data: data.to_string(),
         size: Some(size),
     })
-}
-
-fn text(text: String) -> Item {
-    Item::Text {
-        text,
-        align: Align::Left,
-        bold: false,
-        size: Size::Normal,
-        condensed: false,
-    }
 }
 
 /// A job made ready: laid out, and as bytes unless a driver draws it.

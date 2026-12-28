@@ -1,12 +1,20 @@
 //! Jobs and printers' profiles, and what the contract's tables say of a character — written out here
 //! again, not taken from the service.
 
-use print_contract::v2::{self, Barcode, BarcodeText, Beep, DensityCommand, Profile, Unencodable};
+use std::ops::{Range, RangeInclusive};
+
+use print_contract::v2::{
+    self, Barcode, BarcodeText, Beep, Cell, Column, DensityCommand, Images, Profile, StoredLogo,
+    Unencodable,
+};
 use print_contract::{Align, Base, Cut, Item, Size};
 use print_service::codepage::CodePage;
+use proptest::collection::vec;
 use proptest::option::{of, weighted};
 use proptest::prelude::*;
 use proptest::sample::select;
+
+use crate::images::image;
 
 /// Letters of receipts, some of which each code page lacks.
 const SPECIAL: &[char] = &[
@@ -157,8 +165,100 @@ fn large_qr() -> impl Strategy<Value = v2::Item> {
     (data, of(1..=16u8)).prop_map(|(data, size)| v2::Item::Qr { data, size })
 }
 
-/// An item of version 2 nothing is wrong with: those of version 1, in the small font sometimes, bar
-/// codes and more QR codes.
+/// A text of all that version 2 has for one.
+fn text_2() -> impl Strategy<Value = v2::Item> {
+    let scale = || of(v2::TEXT_SCALES);
+    let looks = (align(), any::<[bool; 4]>(), (scale(), scale()));
+    (line(), looks).prop_map(|(text, (align, flags, (width, height)))| v2::Item::Text {
+        text,
+        align,
+        bold: flags[0],
+        size: None,
+        condensed: flags[1],
+        width,
+        height,
+        underline: flags[2],
+        inverse: flags[3],
+    })
+}
+
+/// So many columns, each of a width or of a share.
+fn columns(
+    many: Range<usize>,
+    each: RangeInclusive<u16>,
+    by_share: bool,
+) -> impl Strategy<Value = Vec<Column>> {
+    let column = (each, align()).prop_map(move |(n, align)| Column {
+        width: (!by_share).then_some(n),
+        share: by_share.then_some(n),
+        align,
+    });
+    vec(column, many)
+}
+
+/// A name, of several lines sometimes, or a sum that is not to be broken.
+fn cell() -> impl Strategy<Value = Cell> {
+    let word = prop_oneof![
+        6 => "[a-zа-яіґ.]{1,12}",
+        1 => "[a-z]{13,40}",
+        1 => select(SPECIAL).prop_map(String::from),
+    ];
+    let name = vec(word, 0..5).prop_map(|words| words.join(" "));
+    let sum = "[0-9]{1,3}( [0-9]{3}){0,2}\\.[0-9]{2}( ₴)?";
+    let text = prop_oneof![
+        5 => (name, any::<bool>()).prop_map(|(name, two)| if two { name.replacen(' ', "\n", 1) } else { name }),
+        3 => sum,
+    ];
+    (text, any::<[bool; 2]>()).prop_map(|(text, [bold, whole])| Cell {
+        nowrap: whole && !text.contains('\n'),
+        text,
+        bold,
+    })
+}
+
+fn table(columns: impl Strategy<Value = Vec<Column>>) -> impl Strategy<Value = v2::Item> {
+    let rows = vec(vec(cell(), 8), 1..4);
+    (columns, rows, any::<bool>()).prop_map(|(columns, mut rows, condensed)| {
+        for row in &mut rows {
+            row.truncate(columns.len());
+        }
+        v2::Item::Table {
+            columns,
+            rows,
+            condensed,
+        }
+    })
+}
+
+/// Columns that fit the narrowest line there is, 16 characters.
+fn narrow_columns() -> impl Strategy<Value = Vec<Column>> {
+    prop_oneof![
+        3 => columns(1..5, 1..=3, true),
+        1 => columns(5..9, 1..=1, true),
+        2 => columns(1..4, 1..=4, false),
+    ]
+}
+
+/// A table that may be too wide, or has a letter that may not be printed.
+fn wild_table() -> BoxedStrategy<v2::Item> {
+    let wide = prop_oneof![columns(1..9, 1..=30, false), columns(1..9, 1..=500, true)];
+    let wild = (table(narrow_columns()), wild_text(), any::<bool>());
+    let wild = wild.prop_map(|(mut table, text, nowrap)| {
+        if let v2::Item::Table { rows, .. } = &mut table {
+            let cell = rows.last_mut().and_then(|row| row.last_mut());
+            *cell.unwrap() = Cell {
+                text,
+                bold: false,
+                nowrap,
+            };
+        }
+        table
+    });
+    prop_oneof![2 => table(wide), 1 => wild].boxed()
+}
+
+/// An item of version 2 nothing is wrong with: those of version 1, in the small font sometimes, more
+/// QR codes, and all that version 1 has not.
 fn good_item_2() -> BoxedStrategy<v2::Item> {
     let of_version_1 = (good_item(), any::<bool>()).prop_map(|(item, small)| {
         let mut item = v2::Item::from(item);
@@ -168,7 +268,24 @@ fn good_item_2() -> BoxedStrategy<v2::Item> {
         item
     });
     let qr = (qr_data(), of(1..=16u8)).prop_map(|(data, size)| v2::Item::Qr { data, size });
-    prop_oneof![12 => of_version_1, 3 => barcode(), 3 => qr, 1 => large_qr()].boxed()
+    let width = of(prop_oneof![1..=60u16, 200..=1300u16]);
+    let image = (image(), align(), width).prop_map(|(data, align, width_dots)| v2::Item::Image {
+        data,
+        align,
+        width_dots,
+    });
+    let logo = of(1..=255u8).prop_map(|number| v2::Item::Logo { number });
+    prop_oneof![
+        12 => of_version_1,
+        3 => barcode(),
+        3 => qr,
+        1 => large_qr(),
+        4 => text_2(),
+        4 => table(narrow_columns()),
+        4 => image,
+        3 => logo,
+    ]
+    .boxed()
 }
 
 /// [`good_items`] of version 2.
@@ -178,8 +295,9 @@ pub fn good_items_2() -> impl Strategy<Value = Vec<v2::Item>> {
 
 /// [`items`] of version 2.
 pub fn items_2() -> impl Strategy<Value = Vec<v2::Item>> {
-    let wild = (good_items_2(), wild_item(), good_items_2())
-        .prop_map(|(a, x, b)| [a, vec![x.into()], b].concat());
+    let wild = prop_oneof![3 => wild_item().prop_map(v2::Item::from), 1 => wild_table()];
+    let wild =
+        (good_items_2(), wild, good_items_2()).prop_map(|(a, x, b)| [a, vec![x], b].concat());
     prop_oneof![4 => good_items_2(), 1 => wild]
 }
 
@@ -219,8 +337,15 @@ pub fn profile_2() -> BoxedStrategy<Profile> {
         weighted(0.8, select(&[Beep::None, Beep::Bel, Beep::EscB][..])),
         density(),
     );
-    let whole = (profile(), more).prop_map(|(p, more)| {
+    const LOGOS: &[StoredLogo] = &[StoredLogo::None, StoredLogo::FsP, StoredLogo::GsParenL];
+    let of_items = (
+        of(v2::TEXT_SCALES),
+        weighted(0.3, select(&[Images::Picture, Images::None][..])),
+        weighted(0.8, select(LOGOS)),
+    );
+    let whole = (profile(), more, of_items).prop_map(|(p, more, of_items)| {
         let (qr, dots_per_line, barcode, chars_per_line_condensed, beep, density) = more;
+        let (max_text_scale, image, stored_logo) = of_items;
         Profile {
             qr,
             dots_per_line,
@@ -229,6 +354,9 @@ pub fn profile_2() -> BoxedStrategy<Profile> {
             beep,
             density_command: density.0,
             density: density.1,
+            max_text_scale,
+            image,
+            stored_logo,
             ..p
         }
     });
@@ -291,6 +419,9 @@ pub struct Sheet {
     pub barcode: Barcode,
     pub beep: Beep,
     pub density: Option<(DensityCommand, i16)>,
+    pub max_scale: u8,
+    pub images: bool,
+    pub logo: StoredLogo,
     pub drawer: bool,
     pub feed_before: u8,
     pub feed_after: u8,
@@ -329,6 +460,9 @@ impl From<&Profile> for Sheet {
             barcode: p.barcode.unwrap_or(Barcode::Native),
             beep: p.beep.unwrap_or(Beep::None),
             density: p.density_command.zip(p.density),
+            max_scale: p.max_text_scale.unwrap_or(8),
+            images: p.image != Some(Images::None),
+            logo: p.stored_logo.unwrap_or(StoredLogo::None),
             drawer: p.drawer.unwrap_or(false),
             feed_before: p.feed_before.unwrap_or(0),
             feed_after: p.feed_after.unwrap_or(0),

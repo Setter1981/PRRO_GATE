@@ -1,8 +1,10 @@
 //! A reader of the service's own ESC/POS: it knows exactly the commands `render.rs` and `picture.rs`
 //! may send and takes nothing else.
 
-use print_contract::v2::{Beep, DensityCommand};
+use print_contract::v2::{Beep, DensityCommand, StoredLogo};
 use print_service::codepage::CodePage;
+
+use crate::tables::Printed;
 
 /// Dots, row by row; `true` is black.
 pub type Dots = Vec<Vec<bool>>;
@@ -16,6 +18,11 @@ pub enum Token {
     Mode(u8),
     /// 0 the usual font, 1 the small one.
     Font(u8),
+    /// The letters are so many times as wide and as high.
+    Scale(u8, u8),
+    Underline(bool),
+    /// White on black.
+    Inverse(bool),
     Feed(u8),
     Beep(Beep),
     /// `0x41` full, `0x42` partial.
@@ -38,8 +45,12 @@ pub enum Token {
     Columns(Dots),
     /// How far a line feed goes on, in dots; `None`: the printer's usual way.
     Spacing(Option<u8>),
+    /// A logo of the printer's memory, by its number.
+    Logo(StoredLogo, u8),
     /// A printed line, without its line feed.
     Line(String),
+    /// One with letters that are made bold inside it.
+    Marked(Printed),
 }
 
 /// The whole of `bytes` as commands and printed lines on `page`.
@@ -72,6 +83,17 @@ fn next(b: &[u8], page: CodePage) -> Option<(Token, usize)> {
         [0x1B, b'a', n @ 0..=2, ..] => Some((Token::Align(*n), 3)),
         [0x1B, b'!', n, ..] if n & !0x38 == 0 => Some((Token::Mode(*n), 3)),
         [0x1B, b'M', n @ 0..=1, ..] => Some((Token::Font(*n), 3)),
+        [0x1D, b'!', n, ..] if n & !0x77 == 0 => {
+            Some((Token::Scale((n >> 4) + 1, (n & 0x0F) + 1), 3))
+        }
+        [0x1B, b'-', n @ 0..=1, ..] => Some((Token::Underline(*n == 1), 3)),
+        [0x1D, b'B', n @ 0..=1, ..] => Some((Token::Inverse(*n == 1), 3)),
+        [0x1C, b'p', n @ 1..=255, 0, ..] => Some((Token::Logo(StoredLogo::FsP, *n), 4)),
+        // Two characters it is kept under, space to `~` each: 95 of them.
+        [0x1D, b'(', b'L', 6, 0, 48, 69, a @ 32..=34, b @ 32..=126, 1, 1, ..] => {
+            let number = (a - 32).checked_mul(95)?.checked_add(b - 31)?;
+            Some((Token::Logo(StoredLogo::GsParenL, number), 11))
+        }
         [0x1B, b'd', n, ..] => Some((Token::Feed(*n), 3)),
         [0x07, ..] => Some((Token::Beep(Beep::Bel), 1)),
         [0x1B, b'B', 2, 2, ..] => Some((Token::Beep(Beep::EscB), 4)),
@@ -83,12 +105,28 @@ fn next(b: &[u8], page: CodePage) -> Option<(Token, usize)> {
         [0x1B, b'*', 33, ..] => columns(b),
         [0x1B, b'3', n, ..] => Some((Token::Spacing(Some(*n)), 3)),
         [0x1B, b'2', ..] => Some((Token::Spacing(None), 2)),
-        _ => {
-            let len = b.iter().position(|&x| x == 0x0A)?;
-            let line: Option<String> = b[..len].iter().map(|&x| letter(x, page)).collect();
-            Some((Token::Line(line?), len + 1))
+        _ => line(b, page),
+    }
+}
+
+/// Letters to the line feed; between them only `ESC E`, and it is taken back.
+fn line(b: &[u8], page: CodePage) -> Option<(Token, usize)> {
+    let (mut printed, mut bold, mut rest) = (Printed::new(), false, b);
+    while !rest.starts_with(&[0x0A]) {
+        if let Some((0x1B, [b'E', n @ 0..=1, after @ ..])) = rest.split_first() {
+            (bold, rest) = (*n == 1, after);
+        } else {
+            let (first, after) = rest.split_first()?;
+            printed.push((letter(*first, page)?, bold));
+            rest = after;
         }
     }
+    let token = if printed.iter().any(|(_, bold)| *bold) {
+        Token::Marked(printed)
+    } else {
+        Token::Line(printed.iter().map(|(c, _)| c).collect())
+    };
+    (!bold).then_some((token, b.len() - rest.len() + 1))
 }
 
 /// What a printable byte prints on `page`.

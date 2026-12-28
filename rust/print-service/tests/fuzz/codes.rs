@@ -14,13 +14,23 @@ pub const BARCODE_QUIET: usize = 10;
 /// by, across and down, because its command counts them so.
 pub fn is_centred(
     picture: &Dots,
-    (width, height): (usize, usize),
+    size: (usize, usize),
     paper: usize,
     unit: (usize, usize),
     dark: impl Fn(usize, usize) -> bool,
 ) -> Verdict {
-    ok(width <= paper, || format!("{width} dots on {paper}"))?;
-    let left = (paper - width) / 2;
+    ok(size.0 <= paper, || format!("{} dots on {paper}", size.0))?;
+    is_after(picture, size, (paper - size.0) / 2, unit, dark)
+}
+
+/// The same with `left` blank dots before it.
+pub fn is_after(
+    picture: &Dots,
+    (width, height): (usize, usize),
+    left: usize,
+    unit: (usize, usize),
+    dark: impl Fn(usize, usize) -> bool,
+) -> Verdict {
     let across = (left + width).next_multiple_of(unit.0);
     let down = height.next_multiple_of(unit.1);
     let sizes = (picture.len(), picture.iter().map(Vec::len).max());

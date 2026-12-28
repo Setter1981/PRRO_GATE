@@ -8,36 +8,12 @@ use std::time::Duration;
 
 use print_contract::v2::feature;
 use serde_json::{json, Value};
-use support::{refusing_address, Service, StubPrinter};
+use support::{described_job as job, printed, refusing_address, Service, StubPrinter};
 
 const SOON: Duration = Duration::from_secs(10);
 
-/// A version 2 job that is waited for.
-fn job(address: &str, profile: &Value, items: &Value) -> Value {
-    json!({
-        "schema_version": 2,
-        "printer": {"connection": {"kind": "tcp", "address": address}, "profile": profile},
-        "mode": "wait",
-        "items": items,
-    })
-}
-
 async fn post(svc: &Service, path: &str, body: &Value) -> (u16, Value) {
     svc.post_raw(path, &body.to_string()).await
-}
-
-/// Print and wait: the answer, and the bytes the printer got after `ESC @` and the code page.
-async fn printed(stub: &StubPrinter, body: &Value) -> (Value, Vec<u8>) {
-    let svc = Service::start("").await;
-    let before = stub.jobs().len();
-    let (code, a) = post(&svc, "/v2/print", body).await;
-    assert_eq!((code, a["outcome"].as_str()), (200, Some("printed")), "{a}");
-    let jobs = stub.wait_jobs(before + 1, SOON).await;
-    let bytes = jobs.last().unwrap();
-    assert_eq!(bytes[..2], [0x1B, 0x40]);
-    let page = bytes.windows(2).position(|w| w == [0x1B, 0x74]).unwrap();
-    let head = bytes[2..page].to_vec();
-    (a, [head, bytes[page + 3..].to_vec()].concat())
 }
 
 fn is_there(bytes: &[u8], what: &[u8]) -> bool {

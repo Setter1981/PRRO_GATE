@@ -9,7 +9,7 @@ use std::net::IpAddr;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
-use print_contract::v2::{self, reason, Connection, Profile, Tcp};
+use print_contract::v2::{self, reason, Connection, Profile, Tcp, TEXT_SCALES};
 use print_contract::Method;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -152,7 +152,11 @@ pub fn describe(printer: &v2::Printer, host: Host) -> Result<Checked, Refusal> {
     let place = connection(&printer.connection, host).map_err(on_connection)?;
     let on_profile = |e: String| bad(format!("printer.profile: {e}"));
     let drawn = matches!(printer.connection, Connection::WindowsDriver(_));
-    let caps = capabilities(&printer.profile, drawn).map_err(on_profile)?;
+    let mut caps = capabilities(&printer.profile, drawn).map_err(on_profile)?;
+    if matches!(printer.connection, Connection::File(_)) {
+        // A folder keeps no logos.
+        caps.stored_logo = v2::StoredLogo::None;
+    }
     Ok(Checked {
         kind: printer.connection.kind(),
         frame: Frame {
@@ -489,7 +493,7 @@ fn capabilities(p: &Profile, drawn: bool) -> Result<Capabilities, String> {
             }
         }
         let mut caps = Capabilities::for_driver(p.base, p.chars_per_line)?;
-        condensed(p, &mut caps)?;
+        of_every_printer(p, &mut caps)?;
         return Ok(caps);
     }
     let qr = p.qr.map(|qr| match qr {
@@ -511,7 +515,8 @@ fn capabilities(p: &Profile, drawn: bool) -> Result<Capabilities, String> {
         }
         caps.qr_size = size;
     }
-    condensed(p, &mut caps)?;
+    of_every_printer(p, &mut caps)?;
+    caps.stored_logo = p.stored_logo.unwrap_or_default();
     if let Some(n) = p.dots_per_line {
         caps.dots_per_line = within("dots_per_line", n, &DOTS_PER_LINE)?;
     }
@@ -537,10 +542,17 @@ fn within(field: &str, n: u16, allowed: &RangeInclusive<u16>) -> Result<u16, Str
     Ok(n)
 }
 
-fn condensed(p: &Profile, caps: &mut Capabilities) -> Result<(), String> {
+/// What a printer has whose driver draws its jobs, too.
+fn of_every_printer(p: &Profile, caps: &mut Capabilities) -> Result<(), String> {
     if let Some(n) = p.chars_per_line_condensed {
         caps.chars_per_line_condensed = within("chars_per_line_condensed", n, &CHARS_PER_LINE)?;
     }
+    if let Some(n) = p.max_text_scale {
+        let scales = u16::from(*TEXT_SCALES.start())..=u16::from(*TEXT_SCALES.end());
+        within("max_text_scale", n.into(), &scales)?;
+        caps.max_text_scale = n;
+    }
+    caps.image = p.image.unwrap_or_default();
     Ok(())
 }
 

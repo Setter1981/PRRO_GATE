@@ -22,13 +22,15 @@
 //! The items are version 2's, which has all of version 1's; the functions that take version 1's
 //! ([`layout`], [`render`], [`drawing_layout`]) print them as they are, with nothing around them.
 
-use print_contract::v2::{self, Barcode, BarcodeText, Beep, DEFAULT_BARCODE_HEIGHT};
+use print_contract::v2::{
+    self, Barcode, BarcodeText, Beep, Images, StoredLogo, DEFAULT_BARCODE_HEIGHT,
+};
 use print_contract::{reason, Align, Cut, Item, Method, Qr, Size, SkippedItem, MAX_QR_DATA_BYTES};
 
 use crate::caps::Capabilities;
-use crate::code128;
 use crate::picture::{self, Picture, Way};
 use crate::plan::qr_matrix;
+use crate::{code128, image, table};
 
 /// The ESC/POS commands the service emits.
 ///
@@ -39,7 +41,7 @@ use crate::plan::qr_matrix;
 /// constants here, not looked up in a printer profile: the dozen bytes are clearer that way. The
 /// cut and the QR need more care — see [`cut`] and [`qr`].
 pub mod esc {
-    use print_contract::v2::{Beep, DensityCommand};
+    use print_contract::v2::{Beep, DensityCommand, StoredLogo};
     use print_contract::{Align, Cut, Size};
 
     /// `ESC @` — reset the printer to its defaults.
@@ -125,6 +127,44 @@ pub mod esc {
     /// `ESC M 0` — the usual one. `ESC !` chooses a font too: sent after it.
     pub const FONT_A: [u8; 3] = [0x1B, 0x4D, 0];
 
+    /// `GS ! n` — letters `width` times as wide and `height` times as high, 1 to 8 each: one less
+    /// in the high and in the low four bits. Each of these four settings is taken back after its
+    /// item: a printer may not count `ESC !` as the end of it.
+    pub fn scale(width: u8, height: u8) -> [u8; 3] {
+        [0x1D, 0x21, (width - 1) << 4 | (height - 1)]
+    }
+
+    /// `ESC - n` — underlining on, one dot thick, or off.
+    pub fn underline(on: bool) -> [u8; 3] {
+        [0x1B, 0x2D, u8::from(on)]
+    }
+
+    /// `GS B n` — white letters on black, or not.
+    pub fn inverse(on: bool) -> [u8; 3] {
+        [0x1D, 0x42, u8::from(on)]
+    }
+
+    /// `ESC E n` — bold, or not, inside a line.
+    pub fn bold(on: bool) -> [u8; 3] {
+        [0x1B, 0x45, u8::from(on)]
+    }
+
+    /// The logo `number` (1 to 255) of the printer's memory, at its own size. `FS p n 0`; or
+    /// `GS ( L 6 0 48 69 kc1 kc2 1 1`, where a logo is kept under two characters, each of space to
+    /// `~`: they are counted from two spaces up, the second one first (1 is 32 32, 2 is 32 33,
+    /// 95 is 32 126, 96 is 33 32).
+    pub fn logo(how: StoredLogo, number: u8) -> Vec<u8> {
+        let n = number.saturating_sub(1);
+        match how {
+            StoredLogo::None => Vec::new(),
+            StoredLogo::FsP => vec![0x1C, 0x70, number, 0],
+            StoredLogo::GsParenL => {
+                let key = [32 + n / 95, 32 + n % 95];
+                vec![0x1D, 0x28, 0x4C, 6, 0, 48, 69, key[0], key[1], 1, 1]
+            }
+        }
+    }
+
     /// A Code 128 bar code with the printer's own engine: `GS H n` (the data below the bars, or
     /// not), `GS h n` (the height), `GS w n` (the dots of a module), `GS k 73 n d…` with `data` as
     /// `code128::native` writes it.
@@ -206,6 +246,27 @@ pub struct Layout {
     pub skipped: Vec<SkippedItem>,
 }
 
+/// What a version 2 `text` may have beside its size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Look {
+    /// How many times as wide and as high the letters are; the block's `size` is `normal` then.
+    pub scale: Option<(u8, u8)>,
+    pub underline: bool,
+    pub inverse: bool,
+}
+
+impl Look {
+    /// How many times as wide and as high the letters are, by the scale or by `size`.
+    pub fn times(&self, size: Size) -> (u8, u8) {
+        self.scale.unwrap_or(match size {
+            Size::Normal => (1, 1),
+            Size::DoubleHeight => (1, 2),
+            Size::DoubleWidth => (2, 1),
+            Size::Double => (2, 2),
+        })
+    }
+}
+
 /// One item, laid out. `index` is the item's index in the job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block {
@@ -219,8 +280,19 @@ pub enum Block {
         size: Size,
         /// In the small font: how many of its characters the line has.
         condensed: Option<u16>,
+        look: Look,
         lines: Vec<String>,
     },
+    /// A `table` item, line by line; `condensed` as above.
+    Table {
+        index: usize,
+        condensed: Option<u16>,
+        lines: Vec<table::Line>,
+    },
+    /// An `image` item in its dots.
+    Image { align: Align, picture: Picture },
+    /// A logo of the printer's memory.
+    Logo { number: u8 },
     /// A `rule`: `line` is `ch` the grid's whole width.
     Rule {
         index: usize,
@@ -276,11 +348,13 @@ pub struct Frame {
     pub beep: bool,
 }
 
-/// Whether an item puts something on paper.
-fn prints(item: &v2::Item) -> bool {
-    use v2::Item::{Barcode, Cut, Drawer, Feed, Pair, Qr, Rule, Text};
+/// Whether an item puts something on the paper of a printer with `caps`.
+fn prints(item: &v2::Item, caps: &Capabilities) -> bool {
+    use v2::Item::{Barcode, Cut, Drawer, Feed, Image, Logo, Pair, Qr, Rule, Table, Text};
     match item {
-        Text { .. } | Pair { .. } | Rule { .. } | Qr { .. } | Barcode { .. } => true,
+        Text { .. } | Pair { .. } | Rule { .. } | Table { .. } | Qr { .. } | Barcode { .. } => true,
+        Image { .. } => caps.image == Images::Picture,
+        Logo { .. } => caps.stored_logo != StoredLogo::None,
         Feed { .. } | Cut {} | Drawer {} => false,
     }
 }
@@ -315,8 +389,11 @@ fn lay_out(
         Ok(block)
     };
     // The beep comes before the item of this index.
-    let beep_at = (frame.beep && caps.beep != Beep::None)
-        .then(|| items.iter().rposition(prints).map_or(0, |last| last + 1));
+    let after_the_last = || {
+        let last = items.iter().rposition(|item| prints(item, caps));
+        last.map_or(0, |last| last + 1)
+    };
+    let beep_at = (frame.beep && caps.beep != Beep::None).then(after_the_last);
     if frame.feed_before > 0 {
         put(Block::Feed {
             lines: frame.feed_before,
@@ -351,7 +428,8 @@ fn lay_out(
     })
 }
 
-/// One item on the grid; `None`: the printer cannot do it and it is skipped (`cut`, `drawer`).
+/// One item on the grid; `None`: the printer cannot do it and it is skipped (`cut`, `drawer`,
+/// `image`, `logo`).
 fn lay_out_item(
     index: usize,
     item: &v2::Item,
@@ -367,20 +445,67 @@ fn lay_out_item(
             bold,
             size,
             condensed,
+            width,
+            height,
+            underline,
+            inverse,
         } => {
             let condensed = small(condensed);
             let full = condensed.map_or(full, usize::from);
-            let width = match size {
-                Size::DoubleWidth | Size::Double => full / 2,
-                Size::Normal | Size::DoubleHeight => full,
+            let scaled = width.is_some() || height.is_some();
+            let look = Look {
+                scale: scaled.then(|| (width.unwrap_or(1), height.unwrap_or(1))),
+                underline: *underline,
+                inverse: *inverse,
             };
+            let size = size.unwrap_or_default();
+            let wide = usize::from(look.times(size).0);
             Block::Lines {
                 index,
                 align: *align,
                 bold: *bold,
-                size: *size,
+                size,
                 condensed,
-                lines: text_lines(text, width),
+                look,
+                lines: text_lines(text, full / wide),
+            }
+        }
+        Item::Table {
+            columns,
+            rows,
+            condensed,
+        } => {
+            let condensed = small(condensed);
+            let lines = table::lines(columns, rows, condensed.map_or(full, usize::from));
+            Block::Table {
+                index,
+                condensed,
+                lines: lines.map_err(|e| Refusal::item(reason::BAD_REQUEST, index, e))?,
+            }
+        }
+        Item::Image {
+            data,
+            align,
+            width_dots,
+        } => {
+            // Read for every printer: a bad one is the caller's mistake wherever it goes.
+            let width = width_dots.map_or(caps.dots_per_line, |n| n.min(caps.dots_per_line));
+            let picture = image::picture(data, width)
+                .map_err(|e| Refusal::item(reason::BAD_REQUEST, index, e))?;
+            if caps.image == Images::None {
+                return Ok(None);
+            }
+            Block::Image {
+                align: *align,
+                picture,
+            }
+        }
+        Item::Logo { number } => {
+            if caps.stored_logo == StoredLogo::None {
+                return Ok(None);
+            }
+            Block::Logo {
+                number: number.unwrap_or(1),
             }
         }
         Item::Pair {
@@ -396,6 +521,7 @@ fn lay_out_item(
                 bold: *bold,
                 size: Size::Normal,
                 condensed,
+                look: Look::default(),
                 lines: pair_lines(left, right, condensed.map_or(full, usize::from)),
             }
         }
@@ -537,6 +663,7 @@ fn escpos_block(out: &mut Vec<u8>, block: &Block, caps: &Capabilities) -> Result
             bold,
             size,
             condensed,
+            look,
             lines,
         } => {
             out.extend_from_slice(&esc::align(*align));
@@ -544,13 +671,67 @@ fn escpos_block(out: &mut Vec<u8>, block: &Block, caps: &Capabilities) -> Result
             if condensed.is_some() {
                 out.extend_from_slice(&esc::FONT_B);
             }
+            if let Some((width, height)) = look.scale {
+                out.extend_from_slice(&esc::scale(width, height));
+            }
+            if look.underline {
+                out.extend_from_slice(&esc::underline(true));
+            }
+            if look.inverse {
+                out.extend_from_slice(&esc::inverse(true));
+            }
             for line in lines {
                 encode_into(out, *index, line, caps)?;
+                out.push(esc::LF);
+            }
+            if look.inverse {
+                out.extend_from_slice(&esc::inverse(false));
+            }
+            if look.underline {
+                out.extend_from_slice(&esc::underline(false));
+            }
+            if look.scale.is_some() {
+                out.extend_from_slice(&esc::scale(1, 1));
+            }
+            if condensed.is_some() {
+                out.extend_from_slice(&esc::FONT_A);
+            }
+        }
+        Block::Table {
+            index,
+            condensed,
+            lines,
+        } => {
+            out.extend_from_slice(&esc::align(Align::Left));
+            out.extend_from_slice(&esc::mode(false, Size::Normal));
+            if condensed.is_some() {
+                out.extend_from_slice(&esc::FONT_B);
+            }
+            for line in lines {
+                for span in line {
+                    if span.bold {
+                        out.extend_from_slice(&esc::bold(true));
+                    }
+                    encode_into(out, *index, &span.text, caps)?;
+                    if span.bold {
+                        out.extend_from_slice(&esc::bold(false));
+                    }
+                }
                 out.push(esc::LF);
             }
             if condensed.is_some() {
                 out.extend_from_slice(&esc::FONT_A);
             }
+        }
+        Block::Image { align, picture } => {
+            let placed = picture.clone().placed(*align, caps.dots_per_line);
+            out.extend_from_slice(&esc::align(Align::Left));
+            out.extend(placed.commands(caps.picture.unwrap_or_default()));
+        }
+        Block::Logo { number } => {
+            out.extend_from_slice(&esc::align(Align::Center));
+            out.extend(esc::logo(caps.stored_logo, *number));
+            out.extend_from_slice(&esc::align(Align::Left));
         }
         Block::Rule { index, line, .. } => {
             out.extend_from_slice(&esc::align(Align::Left));
@@ -610,14 +791,19 @@ fn escpos_block(out: &mut Vec<u8>, block: &Block, caps: &Capabilities) -> Result
     Ok(())
 }
 
-/// The text of a block, line by line, with the item it belongs to (`Lines` and `Rule`).
-fn block_text(block: &Block) -> Option<(usize, &[String])> {
+/// The letters of a block with the item it belongs to (`Lines`, `Table` and `Rule`).
+fn block_text(block: &Block) -> Option<(usize, String)> {
     match block {
-        Block::Lines { index, lines, .. } => Some((*index, lines)),
-        Block::Rule { index, line, .. } => Some((*index, std::slice::from_ref(line))),
+        Block::Lines { index, lines, .. } => Some((*index, lines.concat())),
+        Block::Table { index, lines, .. } => {
+            Some((*index, lines.iter().map(table::letters).collect()))
+        }
+        Block::Rule { index, line, .. } => Some((*index, line.clone())),
         // A bar code's data is ASCII.
         Block::Qr { .. }
         | Block::Barcode { .. }
+        | Block::Image { .. }
+        | Block::Logo { .. }
         | Block::Beep
         | Block::Feed { .. }
         | Block::Cut { .. }
@@ -647,10 +833,10 @@ pub fn drawing_layout_framed(
     frame: &Frame,
 ) -> Result<Layout, Refusal> {
     lay_out(items, caps, frame, |block| {
-        let Some((index, lines)) = block_text(block) else {
+        let Some((index, letters)) = block_text(block) else {
             return Ok(());
         };
-        for c in lines.iter().flat_map(|l| l.chars()) {
+        for c in letters.chars() {
             let why = if c.is_control() {
                 format!(
                     "U+{:04X} (a control character) cannot be printed",
@@ -705,7 +891,7 @@ fn encode_into(
     Ok(())
 }
 
-fn char_len(s: &str) -> usize {
+pub(crate) fn char_len(s: &str) -> usize {
     s.chars().count()
 }
 
