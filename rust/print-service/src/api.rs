@@ -25,7 +25,9 @@ use tokio::sync::watch;
 use crate::config::Target;
 use crate::device::DeviceError;
 use crate::fit::Notes;
-use crate::printers::{Accepted, JobStatus, NotAccepted, Prepared, Printer, Registry, Style};
+use crate::printers::{
+    Accepted, JobStatus, NotAccepted, Prepared, Printer, Registry, Repeats, Style,
+};
 use crate::render::{self, Refusal};
 
 /// The longest body of a request, in bytes: a longer one is refused `bad_request`. A receipt has a
@@ -366,8 +368,8 @@ pub(crate) struct Order<'a> {
     pub items: &'a [v2::Item],
     pub style: &'a Style,
     pub job_id: String,
-    /// The `job_id` is the caller's (the same job sent with it again is not printed again).
-    pub from_caller: bool,
+    /// By the rule of the version the request came through.
+    pub repeats: Repeats,
     pub mode: Mode,
     pub wait: Duration,
     pub started: Instant,
@@ -379,7 +381,7 @@ pub(crate) async fn run(printer: &Printer, order: Order<'_>) -> Answered {
         items,
         style,
         job_id,
-        from_caller,
+        repeats,
         mode,
         wait,
         started,
@@ -392,7 +394,7 @@ pub(crate) async fn run(printer: &Printer, order: Order<'_>) -> Answered {
         Ok(r) => r,
         Err(r) => return refused(&printer.name, job_id, r, started).into(),
     };
-    let accepted = match printer.submit(&job_id, from_caller, payload, notes) {
+    let accepted = match printer.submit(&job_id, repeats, payload, notes) {
         Ok(a) => a,
         Err(n) => {
             let r = not_accepted(n, printer);
@@ -462,7 +464,10 @@ async fn print_named(reg: &Registry, body: Result<Bytes, BytesRejection>) -> Job
         Ok(req) => req,
         Err(answer) => return *answer,
     };
-    let from_caller = req.job_id.is_some();
+    let repeats = match req.job_id {
+        Some(_) => Repeats::ById,
+        None => Repeats::Never,
+    };
     let job_id = req.job_id.clone().unwrap_or_else(|| reg.next_job_id());
     let (printer, caps) = match &req.printer {
         PrinterRef::Name(name) => match reg.find(name) {
@@ -488,7 +493,7 @@ async fn print_named(reg: &Registry, body: Result<Bytes, BytesRejection>) -> Job
         items: &items,
         style: &Style::from(caps),
         job_id,
-        from_caller,
+        repeats,
         mode: req.mode,
         wait: clamp_wait(reg, req.wait_ms),
         started,
@@ -680,7 +685,7 @@ pub(crate) async fn print_sheet(
         items: &items,
         style,
         job_id,
-        from_caller: false,
+        repeats: Repeats::Never,
         mode: Mode::Wait,
         wait,
         started,

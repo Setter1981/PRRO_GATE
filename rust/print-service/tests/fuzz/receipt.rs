@@ -475,8 +475,7 @@ fn the_letters_of_a_receipt_have_the_bytes_of_the_page() {
             assert!(there, "{page} {letters}: {bytes:02X?}");
         }
         for c in lacking.chars() {
-            let (code, answer, _) =
-                virtually(print(&[text(&c.to_string())], &profile)).remove(0);
+            let (code, answer, _) = virtually(print(&[text(&c.to_string())], &profile)).remove(0);
             assert_eq!(code, 400, "{page} {c}: {answer:?}");
             assert_eq!(answer.character, Some(c.to_string()), "{page}");
         }

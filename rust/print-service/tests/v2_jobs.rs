@@ -266,33 +266,65 @@ async fn a_character_the_page_lacks_is_replaced_and_the_answer_says_which() {
 #[tokio::test]
 async fn a_used_job_id_with_something_else_to_print_is_a_new_job() {
     let stub = StubPrinter::recording().await;
-    let svc = Service::start(&tcp("front", &stub.address(), "")).await;
-    // In both versions; version 1 has no word for it.
-    for (n, v) in [(0, 1), (1, 2)] {
-        let path = format!("/v{v}/print");
-        let sent = async |items: Value| {
+    let svc = Service::start("").await;
+    let sent = async |items: Value| {
+        let mut body = print(at(&stub.address()), mm58(), "wait", items);
+        body["job_id"] = json!("order-7");
+        let (code, a) = post(&svc, "/v2/print", &body).await;
+        assert_eq!((code, a["outcome"].as_str()), (200, Some("printed")), "{a}");
+        (a["duplicate"] == true, a["job_id_reused"] == true)
+    };
+    assert_eq!(sent(text("one")).await, (false, false));
+    assert_eq!(sent(text("two")).await, (false, true));
+    assert_eq!(sent(text("two")).await, (true, false));
+    // The id is the last job's: the first is not known by it any more.
+    assert_eq!(sent(text("one")).await, (false, true));
+    assert_eq!(stub.wait_jobs(3, SOON).await.len(), 3);
+}
+
+/// Both versions remember one printer's ids together; whether a job is a repeat is judged by the
+/// rule of the version it comes through now.
+#[tokio::test]
+async fn an_id_of_the_other_version_is_judged_by_the_rule_of_this_one() {
+    let (named, described) = (
+        StubPrinter::recording().await,
+        StubPrinter::recording().await,
+    );
+    let settings = "allow_inline_printer = true\n".to_string();
+    let svc = Service::start(&(settings + &tcp("front", &named.address(), ""))).await;
+    // A printer of the settings, and one that both versions describe.
+    let inline =
+        json!({"method": "escpos_tcp", "address": described.address(), "base": "80mm"});
+    for (stub, name) in [(&named, json!("front")), (&described, inline)] {
+        let sent = async |v: u32, id: &str, t: &str| {
             let mut body = if v == 1 {
-                job("front", "wait", items)
+                job("front", "wait", text(t))
             } else {
-                print(at(&stub.address()), json!({"base": "80mm"}), "wait", items)
+                print(at(&stub.address()), json!({"base": "80mm"}), "wait", text(t))
             };
-            body["job_id"] = json!("order-7");
-            let (code, a) = post(&svc, &path, &body).await;
+            if v == 1 {
+                body["printer"] = name.clone();
+            }
+            body["job_id"] = json!(id);
+            let (code, a) = post(&svc, &format!("/v{v}/print"), &body).await;
             assert_eq!((code, a["outcome"].as_str()), (200, Some("printed")), "{a}");
-            (
-                a["duplicate"] == true,
-                a["job_id_reused"].as_bool().unwrap_or(false),
-            )
+            assert!(v == 2 || a.get("job_id_reused").is_none(), "{a}");
+            (a["duplicate"] == true, a["job_id_reused"] == true)
         };
-        let said = v == 2;
-        // The named printer's id is known to it in version 2 as well: it is the same printer.
-        let first = sent(text(&format!("one {v}"))).await;
-        assert_eq!(first, (false, n > 0));
-        assert_eq!(sent(text("two")).await, (false, said));
-        assert_eq!(sent(text("two")).await, (true, false));
-        // The id is the last job's: the first is not known by it any more.
-        assert_eq!(sent(text(&format!("one {v}"))).await, (false, said));
-        assert_eq!(stub.wait_jobs(3 * (n + 1), SOON).await.len(), 3 * (n + 1));
+        let (new, repeat, reused) = ((false, false), (true, false), (false, true));
+        // First through version 1.
+        assert_eq!(sent(1, "a", "one").await, new);
+        assert_eq!(sent(2, "a", "two").await, reused);
+        assert_eq!(sent(2, "a", "two").await, repeat);
+        // First through version 2. What version 1 called a repeat did not take the id.
+        assert_eq!(sent(2, "b", "three").await, new);
+        assert_eq!(sent(1, "b", "four").await, repeat);
+        assert_eq!(sent(2, "b", "three").await, repeat);
+        // Within version 1, as it always was.
+        assert_eq!(sent(1, "b", "five").await, repeat);
+        let jobs = stub.wait_jobs(3, SOON).await;
+        let has = |t: &str| jobs.iter().any(|j| j.windows(t.len()).any(|w| w == t.as_bytes()));
+        assert!(jobs.len() == 3 && ["one", "two", "three"].into_iter().all(has));
     }
 }
 

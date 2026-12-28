@@ -26,7 +26,7 @@ use crate::described::{self, Checked, Described};
 use crate::fit;
 use crate::picture::Way;
 use crate::preview::lines;
-use crate::printers::{wire_capabilities, InUse, Registry, Style};
+use crate::printers::{wire_capabilities, InUse, Registry, Repeats, Style};
 use crate::render::Refusal;
 use crate::substitute::Substituted;
 
@@ -243,7 +243,10 @@ async fn print_described(reg: &Registry, body: Result<Bytes, BytesRejection>) ->
         Ok(x) => x,
         Err(answer) => return (*answer).into(),
     };
-    let from_caller = req.job_id.is_some();
+    let repeats = match req.job_id {
+        Some(_) => Repeats::ByIdAndPayload,
+        None => Repeats::Never,
+    };
     let job_id = req.job_id.unwrap_or_else(|| reg.next_job_id());
     let (printer, d) = match find(reg, printer) {
         Ok(x) => x,
@@ -253,7 +256,7 @@ async fn print_described(reg: &Registry, body: Result<Bytes, BytesRejection>) ->
         items: &req.items,
         style: &d.style,
         job_id,
-        from_caller,
+        repeats,
         mode: req.mode,
         wait: clamp_wait(reg, req.wait_ms),
         started,

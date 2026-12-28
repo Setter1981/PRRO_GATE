@@ -130,6 +130,20 @@ impl Payload {
     }
 }
 
+/// When a job is the repeat of a remembered one, and not printed again. Both versions look in one
+/// [`Memory`]; the rule is that of the version the request in hand came through, whichever the
+/// remembered job came through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Repeats {
+    /// Its id was made up by the service.
+    Never,
+    /// Version 1: the id is the same, whatever the job carries.
+    ById,
+    /// Version 2: the id is the same and so is the payload. With another one it is a new job, to
+    /// which its caller gave a used id.
+    ByIdAndPayload,
+}
+
 /// A job made ready for a printer at acceptance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prepared {
@@ -289,22 +303,23 @@ impl Printer {
         })
     }
 
-    /// Queue a job. One with a `job_id` from the caller that this printer's memory still has, and
-    /// with the same payload, is not queued again: the first job is followed instead. With another
-    /// payload it is another job, which a caller gave a used id: it is queued. (The memory is locked
-    /// to the end: two requests with one id at the same moment are one job.)
+    /// Queue a job. One that by `repeats` is the repeat of a job this printer's memory still has is
+    /// not queued again: the first job is followed instead. (The memory is locked to the end: two
+    /// requests with one id at the same moment are one job.)
     pub fn submit(
         &self,
         job_id: &str,
-        from_caller: bool,
+        repeats: Repeats,
         payload: Payload,
         notes: Notes,
     ) -> Result<Accepted, NotAccepted> {
+        let from_caller = repeats != Repeats::Never;
         let mark = payload.mark();
         let mut jobs = self.memory.jobs.lock().expect("job ids");
         let known = |r: &Recent| r.job_id.as_deref() == Some(job_id) && r.printer == self.key;
         let used = jobs.iter().position(known).filter(|_| from_caller);
-        if let Some(r) = used.map(|i| &jobs[i]).filter(|r| r.mark == mark) {
+        let same = |r: &&Recent| repeats == Repeats::ById || r.mark == mark;
+        if let Some(r) = used.map(|i| &jobs[i]).filter(same) {
             return Ok(Accepted {
                 status: r.status.clone(),
                 duplicate: true,
@@ -1219,7 +1234,12 @@ mod tests {
         let (one, two) = (tcp("192.0.2.10:9101"), tcp("192.0.2.10:9102"));
         let repeated = |d: &Described, id: &str, given: bool| {
             let p = reg.described(d).unwrap();
-            p.submit(id, given, Payload::Bytes(Vec::new()), Notes::default())
+            let rule = if given {
+                Repeats::ByIdAndPayload
+            } else {
+                Repeats::Never
+            };
+            p.submit(id, rule, Payload::Bytes(Vec::new()), Notes::default())
                 .unwrap()
                 .duplicate
         };

@@ -101,7 +101,6 @@
 //! programs put the first of them by themselves: `curl -d`, PowerShell's `Invoke-RestMethod
 //! -Method Post`.) Any other type, or none, is taken.
 //!
-//!
 //! | answer | HTTP |
 //! |---|---|
 //! | `printed`, `queued` | 200 |
@@ -167,10 +166,9 @@
 //!
 //! ## Job ids — against a network retry only
 //!
-//! `job_id` is optional (1 to 128 characters). When the same job comes again with the same `job_id`
-//! for the same printer while the service remembers it, it is **not** printed again. The same id
-//! with something else to print is another job: it is printed, and the id is its own from then on.
-//! To print the same thing once more on purpose, give it a new id. A printer of the
+//! `job_id` is optional (1 to 128 characters). When the same `job_id` for the same printer comes
+//! again while the service remembers it, the job is **not** printed again. A repeat is judged by the
+//! id alone, whatever the job carries; a deliberate reprint needs a new id. A printer of the
 //! settings has its last 200 accepted jobs remembered; the printers that requests describe share the
 //! service's last 2000 job ids. The answer is the first job's outcome as known now (`duplicate: true`). In `wait` mode
 //! the repeat waits for the first job like the first request would. This memory is **in the

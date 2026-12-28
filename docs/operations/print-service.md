@@ -44,10 +44,13 @@ start, naming it (`windows_raw` and `windows_driver` work only on Windows).
 - **No double prints on a network retry.** A request may carry a `job_id`. The same job sent again
   with the same `job_id` to the same printer is not printed again while the service remembers it: the
   last 200 jobs of a printer of the settings; for the printers that requests describe, the last 2000
-  ids of them all together, also after such a printer was dropped as idle. The same `job_id` with
-  something else to print is another job and is printed; version 2 says so in the answer
-  (`"job_id_reused": true`: the calling program gives two jobs one id, which is its mistake). To
-  print the same thing once more on purpose, a program gives it a new `job_id`.
+  ids of them all together, also after such a printer was dropped as idle.
+  - Version 1: a repeat is judged by the id alone; a deliberate reprint needs a new id.
+  - Version 2: a repeat is judged by the id and by what is to be printed. The same id with something
+    else is another job and is printed, and the answer says `"job_id_reused": true` (the calling
+    program gives two jobs one id, which is its mistake); a deliberate reprint needs a new id.
+
+  Both versions share the remembered ids; the version of the later request decides.
 - **No retries.** A job the printer refused is reported `failed` and not sent again by the
   service; to print again, the program sends a new request.
 - **Memory only.** The queues and the remembered job ids are kept in memory. **A restart drops
@@ -572,7 +575,8 @@ number is wrong.
 ```
 
 `/v2/look` and `/v2/test` take the same body without `mode`, `job_id` and `items`. The items, the
-modes, the waits, the `job_id` and the answers mean what they mean in version 1 (**Routes**, below).
+modes, the waits and the answers mean what they mean in version 1 (**Routes**, below); the `job_id`
+too, but for the same id with something else to print (**No double prints**, above).
 
 **The connection** — how to reach the printer:
 

@@ -134,8 +134,10 @@ fn wait() -> impl Strategy<Value = u64> {
 }
 
 fn ask(sites: impl Strategy<Value = usize>) -> impl Strategy<Value = Ask> {
+    // Few ids, so that one is given again on the same printer often enough.
+    let id = prop_oneof![2 => Just(None), 5 => (0..2u8).prop_map(Some)];
     let what = prop_oneof![
-        6 => (proptest::option::of(wait()), proptest::option::of(0..3u8), any::<bool>())
+        6 => (proptest::option::of(wait()), id, any::<bool>())
             .prop_map(|(wait, id, same)| What::Print { wait, id, same }),
         2 => wait().prop_map(What::Look),
         1 => wait().prop_map(What::Sheet),
@@ -251,6 +253,21 @@ impl Told {
 
     fn named_alike(&self, o: &Told) -> bool {
         self.key() == o.key() && self.job_id() == o.job_id()
+    }
+
+    fn of_version_1(&self) -> bool {
+        self.answer["schema_version"] == 1
+    }
+
+    /// It is a repeat when `o` has its id: by the rule of its own version, whatever `o` came
+    /// through. To version 1 the id is enough.
+    fn repeats(&self, o: &Told) -> bool {
+        self.named_alike(o) && (self.of_version_1() || self.asks_the_same(o))
+    }
+
+    /// Called a repeat by version 1, so of any job with its id.
+    fn repeated_by_id(&self) -> bool {
+        self.of_version_1() && self.answer["duplicate"] == true
     }
 
     /// The job on the device is what it asked for.
@@ -464,13 +481,17 @@ impl Story {
     /// The jobs `t`'s answer may be about, on its printer: one, unless the same job was asked for,
     /// then another one with its id, then the first again.
     fn jobs_of(&self, t: &Told) -> Vec<&Attempt> {
-        self.attempts.iter().filter(|a| t.is_of(a)).collect()
+        let named = |a: &Attempt| a.key == t.key() && a.job_id == t.job_id();
+        let its = |a: &&Attempt| t.is_of(a) || (t.repeated_by_id() && named(a));
+        self.attempts.iter().filter(its).collect()
     }
 
-    /// The accepted requests for the job that `t` asks for, its own among them.
+    /// The accepted requests for the job that `t` asks for, its own among them; for a repeat by the
+    /// id alone, those with the id.
     fn firsts(&self, t: &Told) -> Vec<&Told> {
-        let same = |o: &&Told| o.accepted() && o.asks_the_same(t);
-        self.told.iter().filter(same).collect()
+        let its = |o: &Told| t.asks_the_same(o) || (t.repeated_by_id() && t.named_alike(o));
+        let its = |o: &&Told| o.accepted() && its(o);
+        self.told.iter().filter(its).collect()
     }
 
     /// The job of `t` when there is no doubt which it is; `Some(None)`: not sent to its printer.
@@ -532,13 +553,14 @@ impl Story {
     }
 
     /// An id is that of the last job accepted with it: the same job again is a repeat, another one is
-    /// new. What was asked for at one moment may have been taken in either order.
+    /// new to version 2 and a repeat to version 1. What was asked for at one moment may have been
+    /// taken in either order.
     fn known_by_its_id(&self, t: &Told) -> Verdict {
         let before = |a: &Told, b: &Told| a.answered.n < b.sent.n;
         let of_its_id = |o: &&Told| o.n != t.n && o.accepted() && o.named_alike(t);
         let named: Vec<&Told> = self.told.iter().filter(of_its_id).collect();
         let (same, other): (Vec<&Told>, Vec<&Told>) =
-            named.iter().copied().partition(|o| o.asks_the_same(t));
+            named.iter().copied().partition(|o| t.repeats(o));
         if t.accepted() {
             // Unless another job may have had the id since.
             let lost = |f: &Told| other.iter().any(|o| !before(o, f) && !before(t, o));
@@ -747,14 +769,19 @@ impl Story {
 
 #[test]
 fn every_accepted_job_is_printed_once_and_the_answers_are_true() {
-    // Cases with an id given to a second job, and those with a real repeat.
-    let (reused, repeated) = (Cell::new(0), Cell::new(0));
+    // Cases with an id given to a second job, those with a real repeat, and those where version 1
+    // called another job a repeat.
+    let (reused, repeated, by_id) = (Cell::new(0), Cell::new(0), Cell::new(0));
     check(seeds!("queue"), case(), |case| {
         let (world, story) = virtually(run(case))?;
         for (count, word) in [(&reused, "job_id_reused"), (&repeated, "duplicate")] {
             let said = story.told.iter().any(|t| t.answer[word] == true);
             count.set(count.get() + u32::from(said));
         }
+        // A text of its own is in no other job.
+        let own = |t: &Told| t.mark().is_some_and(|m| m.starts_with('#'));
+        let alone = |t: &Told| t.repeated_by_id() && own(t);
+        by_id.set(by_id.get() + u32::from(story.told.iter().any(alone)));
         ok(world.broken().is_empty(), || world.broken().join("; "))?;
         story.once(case.settled)?;
         story.truth()?;
@@ -764,12 +791,12 @@ fn every_accepted_job_is_printed_once_and_the_answers_are_true() {
         story.looks(&world)?;
         story.made_once(&world)
     });
-    let (reused, repeated) = (reused.get(), repeated.get());
-    println!("an id used again in {reused} cases, a repeat in {repeated}");
-    assert!(
-        cases() < 64 || reused.min(repeated) * 8 >= cases(),
-        "too rare"
+    let (reused, repeated, by_id) = (reused.get(), repeated.get(), by_id.get());
+    println!(
+        "an id used again in {reused} cases, a repeat in {repeated}, by the id alone in {by_id}"
     );
+    let often = reused.min(repeated) * 8 >= cases() && by_id * 16 >= cases();
+    assert!(cases() < 64 || often, "too rare");
 }
 
 // ── the same on several threads ──────────────────────────────────────────────

@@ -240,7 +240,8 @@ impl Port {
         let clock = Hands(Cell::new(Instant::now()));
         write_pieces(bytes, deadline, &clock, |piece| {
             self.0.with(|s| {
-                match s.writes.pop_front().unwrap_or(Does::Takes(usize::MAX)) {
+                let does = s.writes.pop_front();
+                match does.unwrap_or(Does::Takes(usize::MAX)) {
                     Does::Takes(most) => {
                         let n = most.min(piece.len());
                         s.got.last_mut().unwrap().extend_from_slice(&piece[..n]);
@@ -454,7 +455,9 @@ fn a_serial_port_gets_the_job_once_and_in_order() {
         Ok(())
     });
     let (gone, twice) = (gone.get(), twice.get());
-    println!("a kept port took nothing {gone} times, nor did the one opened after it {twice} times");
+    println!(
+        "a kept port took nothing {gone} times, nor did the one opened after it {twice} times"
+    );
     assert!(
         cases() < 64 || gone.min(3 * twice) * 8 >= cases(),
         "too rare"
@@ -476,7 +479,8 @@ fn the_loop_of_windows_gives_the_first_byte_alone_and_stops_in_time() {
     let len = prop_oneof![1..60usize, 1000..9000usize];
     // Whole, timed out, nothing taken and too early for that, failed.
     let ends = [const { Cell::new(0) }; 4];
-    check(seeds!("pieces"), (len, calls, time), |(len, calls, time)| {
+    let jobs = (len, calls, time);
+    check(seeds!("pieces"), jobs, |(len, calls, time)| {
         let data = bytes(*len);
         let clock = Hands(Cell::new(Instant::now()));
         let deadline = clock.now() + Duration::from_millis(*time);

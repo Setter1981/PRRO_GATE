@@ -255,7 +255,10 @@ fn spelled(origin: &Origin, how: &str) -> (Vec<String>, bool) {
         "with a slash" => (plain + "/", false),
         "with a user" => (plain.replace("://", "://user@"), false),
         // Another name, to a browser too.
-        "with a dot" => (plain.replacen(origin.1, &format!("{}.", origin.1), 1), false),
+        "with a dot" => (
+            plain.replacen(origin.1, &format!("{}.", origin.1), 1),
+            false,
+        ),
         "twice" => (plain, false),
         value => (value.to_string(), false),
     };
