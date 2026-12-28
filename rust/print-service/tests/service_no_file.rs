@@ -3,28 +3,21 @@
 //!
 //! One test only: a process has one log, and the first start opens it.
 
-use std::net::{TcpListener, TcpStream};
-
 use print_service::cli::Launch;
 use print_service::service;
 
 #[test]
 fn a_service_without_a_settings_file_runs_and_logs_beside_the_program() {
-    let free = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = free.local_addr().unwrap();
-    drop(free);
+    // Any free port: one looked for here could be another program's by the time the service binds.
     let launch = Launch {
-        listen: Some(address),
+        listen: Some("127.0.0.1:0".parse().unwrap()),
         ..Launch::default()
     };
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let code = service::serve(
         "PrintTest",
         &launch,
-        |_| {
-            TcpStream::connect(address).expect("it listens when it is reported as running");
-            stop.send(()).unwrap();
-        },
+        |_| stop.send(()).unwrap(),
         async {
             let _ = stopped.await;
         },
@@ -37,7 +30,11 @@ fn a_service_without_a_settings_file_runs_and_logs_beside_the_program() {
     let mine = said.rfind("service starting").unwrap();
     let mine = &said[mine..];
     assert!(mine.contains("config=none"), "{mine}");
-    assert!(mine.contains(&format!("listen={address}")), "{mine}");
+    // The command line's address, with the port it was given — not the usual one.
+    let serving = mine.lines().find(|l| l.contains("print-service serving"));
+    let listen = serving.unwrap().split("listen=127.0.0.1:").nth(1).unwrap();
+    let port: u16 = listen.split(' ').next().unwrap().parse().unwrap();
+    assert!(port != 0 && port != 9120, "{mine}");
     assert!(
         mine.contains("only printers described in the request"),
         "{mine}"

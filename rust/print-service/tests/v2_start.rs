@@ -397,35 +397,50 @@ fn keys_the_program_does_not_know_are_warned_about_once_each() {
 fn a_session_without_a_settings_file_serves_on_its_port() {
     let dir = tempfile::tempdir().unwrap();
     let number = session::id().unwrap();
-    let port = {
-        let free = TcpListener::bind("127.0.0.1:0").unwrap();
-        free.local_addr().unwrap().port()
-    };
-    let base = (port - u16::try_from(number).unwrap()).to_string();
-    let child = Command::new(env!("CARGO_BIN_EXE_print-service"))
-        .args(["session", "--base-port", &base])
-        .env("LOCALAPPDATA", dir.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let (_silent, lines) = mpsc::channel();
-    let _program = Program {
-        child,
-        lines,
-        log: Vec::new(),
-    };
     let log = || {
         let logs: &Path = &dir.path().join("print-service").join("logs");
         std::fs::read_to_string(logs.join(format!("print-service.{number}.log")))
             .unwrap_or_default()
     };
-    let until = Instant::now() + SOON;
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < until, "it does not listen: {}", log());
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // A session is told its port and cannot ask for any free one, so between the look for a free
+    // port and the program's bind another program may take it. Then ours ends and says so, and
+    // another port is tried; that OUR program listens is read in its log, not from the port.
+    let attempt = |_| {
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let before = log().len();
+        let base = (port - u16::try_from(number).unwrap()).to_string();
+        let child = Command::new(env!("CARGO_BIN_EXE_print-service"))
+            .args(["session", "--base-port", &base])
+            .env("LOCALAPPDATA", dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut program = Program {
+            child,
+            lines: mpsc::channel().1,
+            log: Vec::new(),
+        };
+        let until = Instant::now() + SOON;
+        loop {
+            let ended = program.child.try_wait().unwrap().is_some();
+            let said = log()[before..].to_string();
+            if ended {
+                let taken = format!("cannot listen on 127.0.0.1:{port}");
+                assert!(said.contains(&taken), "it ended: {said}");
+                return None;
+            }
+            if said.contains("print-service serving") {
+                return Some((port, program));
+            }
+            assert!(Instant::now() < until, "it does not listen: {said}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let (port, _program) = (0..10).find_map(attempt).expect("ten ports, all taken");
     let a = about(port);
     assert_eq!(
         (a.session, a.listen),

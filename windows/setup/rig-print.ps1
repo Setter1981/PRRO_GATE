@@ -47,14 +47,37 @@ function Get-PrintServiceUrl([string]$toml) {
 
 # Параметры netsh для нашего правила: show (есть ли оно), delete, add. netsh, а не
 # New-NetFirewallRule: того нет до Windows 8, а netsh advfirewall есть с Vista.
-# add: входящие соединения TCP на порт службы, только к её программе, в сетях «Доменная» и «Частная».
-function Get-PrintFirewallArguments([string]$what, [string]$exe = '', [int]$port = 0) {
+# add: входящие соединения TCP на порт службы, только к её программе, в сетях «Доменная» и «Частная»;
+# $public - ещё и в «Общедоступной» (print-service-on.cmd -PublicNetworks).
+function Get-PrintFirewallArguments([string]$what, [string]$exe = '', [int]$port = 0, [bool]$public = $false) {
     $arguments = @('advfirewall', 'firewall', $what, 'rule', "name=$PrintFirewallRule")
     if ($what -eq 'add') {
-        $arguments += @('dir=in', 'action=allow', 'enable=yes', 'profile=domain,private', 'protocol=TCP', "localport=$port", "program=$exe",
+        $networks = if ($public) { 'domain,private,public' } else { 'domain,private' }
+        $arguments += @('dir=in', 'action=allow', 'enable=yes', "profile=$networks", 'protocol=TCP', "localport=$port", "program=$exe",
             'description=PRRO print service: lets other computers print here. Added by print-service-on.cmd, removed by print-service-off.cmd')
     }
     return $arguments
+}
+
+# Что сказать, если правило открыто только в «Частной» и «Доменной», а компьютер сейчас в сети,
+# которую Windows считает «Общедоступной»: оттуда до службы не достанут, и два выхода. Нет такой сети
+# - ни строки. $networks - подключённые сети: { name, index, category }; $command - print-service-on.cmd.
+function Get-PublicNetworkLines([object[]]$networks, [string]$command) {
+    $public = @($networks | Where-Object { $_.category -eq 'Public' })
+    if ($public.Count -eq 0) { return @() }
+    $names = @($public | ForEach-Object { "«$($_.name)»" }) -join ', '
+    $indexes = @($public | ForEach-Object { $_.index }) -join ','
+    return @(
+        "Служба печати работает, но из сети $names другие компьютеры до неё НЕ ДОСТАНУТ: Windows считает"
+        'эту сеть «Общедоступной», а правило брандмауэра действует только в «Частной» и «Доменной».'
+        'Выхода два, нужен один из них:'
+        '1. Это ваша собственная сеть (магазина, офиса) - сделайте её «Частной». Вставьте в это окно:'
+        "     Set-NetConnectionProfile -InterfaceIndex $indexes -NetworkCategory Private"
+        '   Больше ничего запускать не нужно.'
+        '2. Оставить сеть как есть и открыть службу и в «Общедоступных» сетях. Вставьте в это окно:'
+        "     & '$($command.Replace("'", "''"))' -PublicNetworks"
+        '   Тогда печатать сможет любой компьютер ЛЮБОЙ сети, к которой подключат этот.'
+    )
 }
 
 # Поставлена ли служба этим комплектом: в её команде наша программа и наш файл настроек. Чужую

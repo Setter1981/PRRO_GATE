@@ -165,6 +165,27 @@ try {
     foreach ($part in @('dir=in', 'action=allow', 'protocol=TCP', 'localport=9122', "program=$exe", 'profile=domain,private', 'name=PrroPrintService')) {
         Check "the rule: $part" ($add -ccontains $part) ($add -join ' ')
     }
+    $wide = @(Get-PrintFirewallArguments 'add' $exe 9122 $true)
+    Check 'asked for: the same rule, for public networks too' (($wide -join ' ') -ceq (($add -join ' ') -replace 'profile=domain,private', 'profile=domain,private,public')) ($wide -join ' ')
+    # The networks the computer is on, as Get-ConnectedNetworks gives them; the script's path has a quote.
+    $home1 = [pscustomobject]@{ name = 'Shop'; index = 7; category = 'Private' }
+    $domain = [pscustomobject]@{ name = 'Office'; index = 8; category = 'DomainAuthenticated' }
+    $public1 = [pscustomobject]@{ name = 'Network 2'; index = 12; category = 'Public' }
+    $public2 = [pscustomobject]@{ name = 'Guests'; index = 15; category = 'Public' }
+    $on = 'C:\Shop''s\print-service-on.cmd'
+    Check 'no public network, or not known: nothing is said' (@(Get-PublicNetworkLines @($home1, $domain) $on).Count -eq 0 -and @(Get-PublicNetworkLines @() $on).Count -eq 0)
+    $lines = @(Get-PublicNetworkLines @($home1, $public1) $on)
+    $text = $lines -join "`n"
+    Check 'a public network: it is named, the others are not' ($text.Contains('Network 2') -and -not $text.Contains([string][char]0xAB + 'Shop')) $text
+    $commands = @($lines | Where-Object { $_ -match '^ {5}\S' } | ForEach-Object { $_.Trim() })
+    Check 'two ways out, a ready command each' ($commands.Count -eq 2 -and $commands[0] -ceq 'Set-NetConnectionProfile -InterfaceIndex 12 -NetworkCategory Private' -and $commands[1] -ceq '& ''C:\Shop''''s\print-service-on.cmd'' -PublicNetworks') ($commands -join ' | ')
+    foreach ($command in $commands) {
+        $tokens = $null; $errors = $null
+        [void][System.Management.Automation.Language.Parser]::ParseInput($command, [ref]$tokens, [ref]$errors)
+        Check "it can be pasted: $command" (@($errors).Count -eq 0)
+    }
+    $text = @(Get-PublicNetworkLines @($public1, $public2) $on) -join "`n"
+    Check 'two public networks: both named, one command' ($text.Contains('Network 2') -and $text.Contains('Guests') -and $text.Contains('-InterfaceIndex 12,15 ')) $text
     foreach ($what in 'show', 'delete') {
         $line = @(Get-PrintFirewallArguments $what) -join ' '
         Check "$what goes by our name alone" ($line -ceq "advfirewall firewall $what rule name=PrroPrintService") $line

@@ -215,12 +215,16 @@ itself.
 
 - `print-service-on.cmd` puts a settings file in place if there is none (no printer in it, nothing has
   to be filled in), installs and starts the service, and asks it for `GET /v2/about`. Run again, it
-  starts the service again with the settings as they are now.
+  starts the service again with the settings as they are now; jobs still queued at that moment are
+  lost (see the stop: only the job in hand is finished).
 - When the address in force is not loopback, it adds **one** rule to Windows Firewall,
   `PrroPrintService`: inbound TCP on the service's port, for the kit's `print-service.exe` only, on
   networks Windows calls private or domain, not public. It opens the port **to every computer of those
   networks**; the service has no password. Every run removes the rule first and adds it anew, so there
-  is one, with the port of now; with loopback it stays removed.
+  is one, with the port of now; with loopback it stays removed. Windows often calls a shop's network
+  public: the script then says that other computers will not reach the service and shows the two ways
+  out — make the network private (one command), or `print-service-on.cmd -PublicNetworks`, a rule for
+  public networks too, until the next run without the switch.
 - `print-service-off.cmd` removes the service and the rule. The settings and the log stay.
 
 **What a service sees.** `LocalSystem` is not the person at the computer:
