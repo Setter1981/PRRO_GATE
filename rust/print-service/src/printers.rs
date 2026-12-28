@@ -657,6 +657,8 @@ pub struct Registry {
     /// Where the service listens, and the Windows session it runs in (`GET /v2/about`).
     pub listen: SocketAddr,
     pub session: Option<u32>,
+    /// The keys of the settings file that were passed over ([`Settings::ignored`]).
+    pub ignored_settings: Vec<String>,
     named: Vec<Arc<Printer>>,
     inline: Mutex<Vec<Arc<Printer>>>,
     described: Arc<DescribedPrinters>,
@@ -729,6 +731,7 @@ impl Registry {
             limits,
             listen: settings.listen,
             session: settings.session,
+            ignored_settings: settings.ignored.clone(),
             named,
             inline: Mutex::new(Vec::new()),
             described: Arc::new(DescribedPrinters {
@@ -771,6 +774,13 @@ impl Registry {
         .into_iter()
         .filter_map(|(kind, have)| have.then_some(kind))
         .collect()
+    }
+
+    /// The abilities added to version 2 since its first form that this service has
+    /// (`GET /v2/about`; their names: [`v2::feature`]).
+    pub fn features(&self) -> Vec<&'static str> {
+        let serial = self.systems.serial.is_some();
+        serial.then_some(v2::feature::SERIAL).into_iter().collect()
     }
 
     /// The printer a version 2 request describes, held for that request. One queue per physical

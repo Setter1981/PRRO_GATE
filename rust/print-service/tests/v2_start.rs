@@ -208,7 +208,15 @@ fn without_a_settings_file_the_program_serves_and_says_what_it_is() {
     assert_eq!(a.connections, connections());
     assert_eq!(a.platform, std::env::consts::OS);
     assert_eq!(a.service_version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(a.features, [""; 0]);
+    assert_eq!(a.features, [v2::feature::SERIAL]);
+    assert_eq!(a.ignored_settings, [""; 0]);
+    // The version and the commit (`unknown` when built from no checkout).
+    let build = a.build.unwrap();
+    let commit = build.strip_prefix(concat!(env!("CARGO_PKG_VERSION"), "+"));
+    let commit = commit.unwrap_or_else(|| panic!("{build}"));
+    let commit = commit.strip_suffix(".dirty").unwrap_or(commit);
+    let hash = commit.len() == 8 && commit.bytes().all(|b| b.is_ascii_hexdigit());
+    assert!(hash || commit == "unknown", "{build}");
     assert_eq!((a.session, a.listen), (None, format!("127.0.0.1:{port}")));
 
     // One line, for a person who forgot to fill in a settings file; no warning on loopback.
@@ -250,6 +258,26 @@ fn the_flag_beats_the_files_address_and_the_files_printers_stay() {
     assert_eq!(about(port).connections, want);
     let log = p.all_of_the_start(port);
     assert!(!log.iter().any(|l| l.contains(NO_NAMED)), "{log:#?}");
+}
+
+/// The older version after an update was taken back: the newer one's keys are in the file.
+#[test]
+fn keys_the_program_does_not_know_are_warned_about_once_each() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("settings.toml");
+    let text = "tray = true\n[[printer]]\nname = \"front\"\nmethod = \"escpos_tcp\"\naddress = \"192.0.2.10:9100\"\nbase = \"58mm\"\ncolour = \"red\"\n";
+    std::fs::write(&config, text).unwrap();
+    let config = config.to_str().unwrap();
+    let mut p = Program::start(&["serve", "--config", config, "--listen", "127.0.0.1:0"]);
+    let port = p.port();
+    let want = ["tray", "printer #1 (\"front\"): colour"];
+    assert_eq!(about(port).ignored_settings, want);
+    let log = p.all_of_the_start(port);
+    for key in ["tray", "colour"] {
+        let said: Vec<&String> = log.iter().filter(|l| l.contains(key)).collect();
+        assert_eq!(said.len(), 1, "{log:#?}");
+        assert!(said[0].contains("WARN"), "{said:?}");
+    }
 }
 
 /// A session's service without a settings file: its own port, its log in the person's folder.

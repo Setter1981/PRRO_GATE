@@ -89,6 +89,12 @@ Caused by:
     printer #2 ("kitchen"): unknown method "usb" (known: escpos_tcp, file, windows_raw, windows_driver)
 ```
 
+**A key this version does not know** does not stop the start: the file may have been written for a
+newer version. The key is ignored, the log warns about it in one line at the start —
+`settings: this version does not know the key "printer #2 (\"kitchen\"): colour" and ignores it` —
+and `GET /v2/about` lists it in `ignored_settings`. Look there when a setting seems to do nothing:
+the key may be written wrong. A key it does know, with a value that is no good, refuses the start.
+
 ### As a Windows service
 
 It then runs without a window and without anybody signed in, and starts with Windows. From an
@@ -488,7 +494,7 @@ number is wrong.
 | `POST /v2/print` | a job |
 | `POST /v2/look` | how a described printer is now |
 | `POST /v2/test` | the test sheet on a described printer |
-| `GET /v2/about` | what this service is: its version, whether a request may describe a printer, the connections it has, the session, the address |
+| `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`), `ignored_settings` (keys of its settings file it does not know), the session, the address |
 | `GET /v2/system/printers?wait_ms=5000` | the printers the operating system knows |
 | `GET /v2/system/serial?wait_ms=5000` | the serial ports the operating system knows |
 

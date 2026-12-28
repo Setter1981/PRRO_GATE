@@ -552,11 +552,34 @@ fn a_windows_driver_printers_name_font_and_margins_are_checked() {
 
 #[test]
 fn unknown_keys_are_refused_naming_the_entry() {
+    // Refused is what the key written wrong leaves out; the text names the wrong one too.
     let t = refused(&ONE_PRINTER.replace("base", "paper"));
     assert!(t.contains("printer #1 (\"front\")"), "{t}");
-    assert!(t.contains("paper"), "{t}");
-    let t = refused(&format!("max_wait = 5\n{ONE_PRINTER}"));
-    assert!(t.contains("max_wait"), "{t}");
+    assert!(
+        t.contains("base") && t.contains("not known here: paper"),
+        "{t}"
+    );
+}
+
+/// A file written for a newer version does not stop this one; a key it knows is held to its rules.
+#[test]
+fn a_key_this_version_does_not_know_is_passed_over_and_named() {
+    let text = format!("max_wait = 5\n{ONE_PRINTER}colour = \"red\"\nbeep = {{ times = 2 }}\n");
+    let s = Settings::from_toml(&format!("{text}\n[later]\nlog_level = 5\n")).unwrap();
+    assert_eq!(
+        s.ignored,
+        [
+            "later",
+            "max_wait",
+            "printer #1 (\"front\"): beep",
+            "printer #1 (\"front\"): colour",
+        ]
+    );
+    let known = Settings::from_toml(ONE_PRINTER).unwrap();
+    assert_eq!((&s.printers, s.max_wait), (&known.printers, known.max_wait));
+    assert!(known.ignored.is_empty());
+    let t = refused(&format!("max_wait = 5\nmax_wait_ms = 0\n{ONE_PRINTER}"));
+    assert!(t.contains("max_wait_ms"), "{t}");
 }
 
 #[test]

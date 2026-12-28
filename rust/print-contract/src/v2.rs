@@ -658,12 +658,25 @@ pub struct DriverPage {
     pub font_height_px: u32,
 }
 
+/// The names in [`About::features`]: the abilities added since the first form of this version. A
+/// caller that finds a name there may use what it stands for; a name it does not know is passed
+/// over.
+pub mod feature {
+    /// The `serial` connection (Bluetooth printers too) and `GET /v2/system/serial-ports`.
+    pub const SERIAL: &str = "serial";
+}
+
 /// `GET /v2/about`: what this service is and what it can do.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct About {
     pub schema_version: u32,
-    /// The program's version.
+    /// The program's version, `0.1.0`.
     pub service_version: String,
+    /// Which build it is: the version and the commit, `0.1.0+16706dfe` (`.dirty` after it: built
+    /// from changed files; `+unknown`: not from a checkout). `None`: an older service, which does
+    /// not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
     /// `windows`, `linux`, or another system's name.
     pub platform: String,
     /// The contract versions it speaks.
@@ -673,8 +686,12 @@ pub struct About {
     pub described_printers: bool,
     /// The connection kinds this service prints through.
     pub connections: Vec<String>,
-    /// Abilities added since, by name (none yet).
+    /// Abilities added since the first form of this version, by name ([`feature`]).
     pub features: Vec<String>,
+    /// The keys of its settings file that it does not know and passed over: the file is a newer
+    /// service's, or a key is written wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored_settings: Vec<String>,
     /// The number of the Windows session it runs in, when it runs as a session's own service.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<u32>,

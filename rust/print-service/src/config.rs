@@ -2,9 +2,11 @@
 //! the defaults ([`Settings::default`]) and no named printer, for callers that describe the
 //! printer in the request (version 2 of the contract).
 //!
-//! Anything wrong — an unknown key, two printers with one name, an unknown method, a value out
-//! of range, a listen address that is no IP address with a port, a method this build does not
-//! have — refuses the start with a text that names the entry. Nothing is guessed.
+//! Anything wrong — two printers with one name, an unknown method, a value out of range, a listen
+//! address that is no IP address with a port, a method this build does not have — refuses the
+//! start with a text that names the entry. Nothing is guessed. Only a KEY this version does not
+//! know is passed over, with a warning ([`Settings::ignored`]): a file written for a newer version
+//! must not stop the older one it is replaced by.
 //!
 //! An entry is checked whole first (its keys, its capabilities), then whether this build has its
 //! method ([`method_available`]): so the same refusals are seen, and tested, on every platform.
@@ -15,7 +17,8 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use print_contract::{Base, Cut, Method, Qr};
-use serde::Deserialize;
+use serde::de::Visitor;
+use serde::{Deserialize, Deserializer};
 
 use crate::caps::{Capabilities, Overrides};
 
@@ -145,6 +148,9 @@ pub struct Settings {
     /// ([`crate::service`]).
     pub log_file: Option<PathBuf>,
     pub printers: Vec<PrinterSettings>,
+    /// The keys of the file this version does not know, each once: `colour`,
+    /// `printer #2 ("kitchen"): colour`.
+    pub ignored: Vec<String>,
 }
 
 /// A refused start, with the reason in words.
@@ -163,8 +169,41 @@ fn err(text: impl Into<String>) -> SettingsError {
     SettingsError(text.into())
 }
 
+/// Asks a struct's `Deserialize` which keys it reads.
+struct Keys(&'static [&'static str]);
+
+impl<'de> Deserializer<'de> for &mut Keys {
+    type Error = serde::de::value::Error;
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.0 = fields;
+        self.deserialize_any(visitor)
+    }
+
+    fn deserialize_any<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Self::Error> {
+        Err(serde::de::Error::custom("only the keys were asked for"))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf option unit
+        unit_struct newtype_struct seq tuple tuple_struct map enum identifier ignored_any
+    }
+}
+
+/// The keys of `table` that `T` does not read.
+fn unknown_keys<'de, T: Deserialize<'de>>(table: &toml::Table) -> Vec<String> {
+    let mut known = Keys(&[]);
+    let _ = T::deserialize(&mut known);
+    let unknown = table.keys().filter(|k| !known.0.contains(&k.as_str()));
+    unknown.cloned().collect()
+}
+
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawSettings {
     #[serde(default = "default_listen")]
     listen: String,
@@ -223,7 +262,6 @@ fn default_log_level() -> String {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawPrinter {
     name: String,
     method: String,
@@ -329,8 +367,10 @@ impl Settings {
 
     /// The settings as a build for `platform` checks them.
     pub fn from_toml_on(text: &str, platform: Platform) -> Result<Settings, SettingsError> {
-        let raw: RawSettings =
-            toml::from_str(text).map_err(|e| err(format!("settings: {}", e.to_string().trim())))?;
+        let wrong = |e: toml::de::Error| err(format!("settings: {}", e.to_string().trim()));
+        let raw: RawSettings = toml::from_str(text).map_err(wrong)?;
+        let table: toml::Table = toml::from_str(text).map_err(wrong)?;
+        let mut ignored = unknown_keys::<RawSettings>(&table);
 
         let listen: SocketAddr = raw.listen.parse().map_err(|_| {
             err(format!(
@@ -389,7 +429,18 @@ impl Settings {
         let mut printers: Vec<PrinterSettings> = Vec::new();
         for (i, value) in raw.printer.into_iter().enumerate() {
             let entry = entry_label(i, &value);
-            let p = printer(value, platform).map_err(|e| err(format!("{entry}: {e}")))?;
+            let unknown = value.as_table().map(unknown_keys::<RawPrinter>);
+            let unknown = unknown.unwrap_or_default();
+            let p = printer(value, platform).map_err(|e| {
+                // A key written wrong is often the reason: the one that is missing then.
+                let also = if unknown.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (and keys not known here: {})", unknown.join(", "))
+                };
+                err(format!("{entry}: {e}{also}"))
+            })?;
+            ignored.extend(unknown.iter().map(|key| format!("{entry}: {key}")));
             if let Some(j) = printers
                 .iter()
                 .position(|q| q.name.eq_ignore_ascii_case(&p.name))
@@ -420,6 +471,7 @@ impl Settings {
             log_level,
             log_file: raw.log_file,
             printers,
+            ignored,
         })
     }
 }

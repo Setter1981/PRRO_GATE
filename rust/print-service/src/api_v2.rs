@@ -280,11 +280,13 @@ async fn about(State(reg): State<Arc<Registry>>) -> Json<v2::About> {
     Json(v2::About {
         schema_version: SCHEMA_VERSION,
         service_version: env!("CARGO_PKG_VERSION").to_string(),
+        build: Some(crate::BUILD.to_string()),
         platform: std::env::consts::OS.to_string(),
         schemas: vec![print_contract::SCHEMA_VERSION, SCHEMA_VERSION],
         described_printers: reg.limits.allow_described_printer,
         connections: reg.connections().into_iter().map(String::from).collect(),
-        features: Vec::new(),
+        features: reg.features().into_iter().map(String::from).collect(),
+        ignored_settings: reg.ignored_settings.clone(),
         session: reg.session,
         listen: reg.listen.to_string(),
     })

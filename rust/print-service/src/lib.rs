@@ -68,6 +68,9 @@ use anyhow::Context;
 
 pub use config::{Settings, SettingsError};
 
+/// Which build this is: the version and the commit, `0.1.0+16706dfe` (`build.rs`).
+pub const BUILD: &str = env!("PRINT_SERVICE_BUILD_ID");
+
 /// After the stop: how long a device call still blocked in a thread (a hung print spooler) may
 /// delay the exit. Such a call cannot be cancelled, and the runtime would otherwise wait for it
 /// for ever.
@@ -108,8 +111,12 @@ impl Program {
             printers = self.settings.printers.len(),
             inline = self.settings.allow_inline_printer,
             version = env!("CARGO_PKG_VERSION"),
+            build = BUILD,
             "print-service serving"
         );
+        for key in &self.settings.ignored {
+            tracing::warn!("settings: this version does not know the key {key:?} and ignores it");
+        }
         if let Some(line) = config::open_to_others(self.settings.listen) {
             tracing::warn!("{line}");
         }
