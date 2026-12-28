@@ -618,10 +618,10 @@ enum Outside {
     /// An item, and what the refusal must name.
     Item(Value, &'static str),
     /// A profile's density, and the command it is for.
-    Density(&'static str, i64),
+    Density(&'static str, i32),
 }
 
-/// The most of them, by the names they are counted under.
+/// The names they are counted under.
 const OUTSIDE: [&str; 6] = [
     "text.width or text.height",
     "barcode.height",
@@ -648,7 +648,7 @@ fn outside() -> impl Strategy<Value = Outside> {
             "rows": [vec![json!({"text": "x"}); cells]],
         })
     };
-    let scale = (any::<bool>(), prop_oneof![Just(0), Just(9), 9..=255]);
+    let scale = (any::<bool>(), prop_oneof![Just(0), Just(9), 9..=255i32]);
     let scale = scale.prop_map(|(wide, n): (bool, i32)| {
         let (field, name) = match wide {
             true => ("width", "text.width"),
@@ -673,8 +673,8 @@ fn outside() -> impl Strategy<Value = Outside> {
         Outside::Item(table(n, cells), "table.rows")
     });
     let density = prop_oneof![
-        prop_oneof![Just(-7), Just(9), -300..=-7, 9..=300].prop_map(|n| ("gs_paren_k", n)),
-        prop_oneof![Just(-1), Just(256), -300..=-1, 256..=600].prop_map(|n| ("dc2_hash", n)),
+        prop_oneof![Just(-7), Just(9), -300..=-7i32, 9..=300i32].prop_map(|n| ("gs_paren_k", n)),
+        prop_oneof![Just(-1), Just(256), -300..=-1i32, 256..=600i32].prop_map(|n| ("dc2_hash", n)),
     ];
     let density = density.prop_map(|(command, n)| Outside::Density(command, n));
     prop_oneof![scale, height, number, columns, cells, density]
