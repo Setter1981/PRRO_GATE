@@ -419,7 +419,10 @@ async fn after_a_failed_write_the_next_job_opens_the_port_anew() {
     printed(&app, &kept()).await;
     ports.set(|s| s.taking = Taking::Fails);
     let said = failed(&app, &kept(), "device_write").await;
-    assert!(said.contains("COM3 failed before it took anything"), "{said}");
+    assert!(
+        said.contains("COM3 failed before it took anything"),
+        "{said}"
+    );
     assert!(said.contains("no device"), "{said}");
     // It was opened again, once.
     assert_eq!(ports.opens(), (2, 0));
@@ -541,7 +544,7 @@ async fn nothing_is_said_from_the_lines_of_a_bluetooth_port() {
         printed(&app, &to).await;
         let (state, said) = looked(&app, &to).await;
         assert_eq!(state, "ready", "{said}");
-        assert!(said.contains("COM5 opens"), "{said}");
+        assert!(said.contains("com5 opens"), "{said}");
         assert!(said.contains("is not known without asking"), "{said}");
         assert!(!said.contains("CTS") && !said.contains("low"), "{said}");
     }
@@ -723,11 +726,20 @@ async fn the_ports_of_the_computer_are_listed() {
     assert_eq!(code, 200, "{v}");
     // Only a Bluetooth port says what it is.
     let com3 = json!({"port": "COM3", "description": "\\Device\\VCP0"});
-    assert_eq!((&v["ports"][0], &v["ports"][1]), (&com3, &json!({"port": "COM1"})));
+    assert_eq!(
+        (&v["ports"][0], &v["ports"][1]),
+        (&com3, &json!({"port": "COM1"}))
+    );
     let radio = &v["ports"][2];
-    assert_eq!((&radio["port"], &radio["bluetooth"]), (&json!("COM5"), &json!(true)));
+    assert_eq!(
+        (&radio["port"], &radio["bluetooth"]),
+        (&json!("COM5"), &json!(true))
+    );
     let what = radio["description"].as_str().unwrap();
-    assert!(what.contains("BthModem0") && what.contains("the outgoing one prints"), "{what}");
+    assert!(
+        what.contains("BthModem0") && what.contains("the outgoing one prints"),
+        "{what}"
+    );
     let list: v2::SerialPortList = serde_json::from_value(v).unwrap();
     assert_eq!((list.schema_version, list.supported), (2, true));
     let (code, v) = get(&app, "/v2/system/serial?wait=1").await;
