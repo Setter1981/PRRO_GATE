@@ -162,17 +162,18 @@ fn asked() -> impl Strategy<Value = Asked> {
         (path, serde_json::to_value(body).unwrap())
     });
     let data = proptest::collection::vec(any::<u8>(), 1..200);
-    let raw = (reachable(), head(), data).prop_map(|(connection, (mode, wait_ms, job_id), data)| {
-        let body = v2::RawRequest {
-            schema_version: 2,
-            connection,
-            mode,
-            wait_ms,
-            job_id,
-            data: BASE64_STANDARD.encode(data),
-        };
-        ("/v2/raw", serde_json::to_value(body).unwrap())
-    });
+    let raw =
+        (reachable(), head(), data).prop_map(|(connection, (mode, wait_ms, job_id), data)| {
+            let body = v2::RawRequest {
+                schema_version: 2,
+                connection,
+                mode,
+                wait_ms,
+                job_id,
+                data: BASE64_STANDARD.encode(data),
+            };
+            ("/v2/raw", serde_json::to_value(body).unwrap())
+        });
     prop_oneof![3 => first, 4 => second, 2 => look, 2 => raw]
         .prop_map(|(path, body)| Asked { path, body })
 }
@@ -746,7 +747,12 @@ fn connection() -> impl Strategy<Value = Connection> {
 #[test]
 fn every_request_reads_back_as_it_was_written() {
     let printers = (connection(), profile_2(), printer_1());
-    let heads = (mode(), of(any::<u64>()), of(any::<String>()), any::<String>());
+    let heads = (
+        mode(),
+        of(any::<u64>()),
+        of(any::<String>()),
+        any::<String>(),
+    );
     let jobs = (items(), items_2(), any::<bool>());
     let requests = (printers, heads, jobs);
     check(seeds!("types"), requests, |(printers, heads, jobs)| {

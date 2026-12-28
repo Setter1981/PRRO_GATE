@@ -129,7 +129,10 @@ async fn a_repeat_is_the_same_id_with_the_same_bytes() {
     };
     let first = named(raw(&to, b"A"));
     let a = printed(&svc, "/v2/raw", &first).await;
-    assert_eq!((&a["duplicate"], &a["job_id_reused"]), (&Value::Null, &Value::Null));
+    assert_eq!(
+        (&a["duplicate"], &a["job_id_reused"]),
+        (&Value::Null, &Value::Null)
+    );
     let a = printed(&svc, "/v2/raw", &first).await;
     assert_eq!(a["duplicate"], true, "{a}");
     // Other bytes, and a job of items, are other jobs.
@@ -164,8 +167,14 @@ async fn what_is_not_a_raw_job_is_refused_and_nothing_is_sent() {
         (with("data", json!("_-8=")), "data is not base64"),
         (with("data", json!([1])), "data"),
         (with("connection", Value::Null), "connection must say how"),
-        (with("connection", json!("front")), "connection must say how"),
-        (with("profile", json!({"base": "80mm"})), "unknown field `profile`"),
+        (
+            with("connection", json!("front")),
+            "connection must say how",
+        ),
+        (
+            with("profile", json!({"base": "80mm"})),
+            "unknown field `profile`",
+        ),
         (with("items", json!([])), "unknown field `items`"),
         (with("job_id", json!("")), "job_id"),
         (with("mode", json!("later")), "mode"),
@@ -177,7 +186,13 @@ async fn what_is_not_a_raw_job_is_refused_and_nothing_is_sent() {
     lacking.as_object_mut().unwrap().remove("data");
     let said = refused(&svc, &lacking, 400, "bad_request").await;
     assert!(said.contains("missing field `data`"), "{said}");
-    refused(&svc, &with("schema_version", json!(1)), 400, "bad_schema_version").await;
+    refused(
+        &svc,
+        &with("schema_version", json!(1)),
+        400,
+        "bad_schema_version",
+    )
+    .await;
 
     let said = refused(&svc, &with("connection", at("nowhere")), 400, "bad_printer").await;
     assert!(said.starts_with("connection: "), "{said}");
@@ -197,7 +212,11 @@ async fn a_service_without_raw_jobs_prints_none_and_says_so() {
     let off = |text: &str| Settings::from_toml(text).unwrap();
     for (settings, reason, raw_too) in [
         (off("allow_raw = false"), Some("raw_disabled"), false),
-        (off("allow_described_printer = false"), Some("described_printer_off"), true),
+        (
+            off("allow_described_printer = false"),
+            Some("described_printer_off"),
+            true,
+        ),
         (off(""), None, true),
     ] {
         let svc = Service::start_with(settings).await;

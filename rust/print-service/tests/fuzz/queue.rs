@@ -354,8 +354,7 @@ async fn send(app: &Router, n: usize, ask: &Ask) -> (u16, Value) {
                 ),
                 None if ask.is_raw() => {
                     let data = BASE64_STANDARD.encode(text);
-                    let body =
-                        json!({"schema_version": 2, "connection": connection, "data": data});
+                    let body = json!({"schema_version": 2, "connection": connection, "data": data});
                     ("/v2/raw", body)
                 }
                 None => (

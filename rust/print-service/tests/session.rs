@@ -251,7 +251,8 @@ fn a_session_listens_on_its_own_port_and_not_on_the_settings_and_logs_in_the_per
 fn a_session_that_cannot_start_says_why_in_its_log_and_ends() {
     // The port is taken.
     let mut till = Till::new(FILE_PRINTER);
-    let taken = TcpListener::bind(("127.0.0.1", till.port)).unwrap();
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    till.port = taken.local_addr().unwrap().port();
     till.fails();
     let want = format!("cannot listen on 127.0.0.1:{}", till.port);
     assert!(till.log().contains(&want), "{}", till.log());
