@@ -17,3 +17,21 @@ compile-fail = { max-threads = 1 }
 [[profile.default.overrides]]
 filter = 'binary(/compile_fail/)'
 test-group = 'compile-fail'
+
+# ── The mutation gate's profile: the fuzzer's binaries start last ────────────────
+# Used only by cargo-mutants (`--profile mutants` in `rust/.cargo/mutants.toml`); it inherits
+# everything above. The test SET and every test's own run are unchanged — only the order.
+#
+# Why: nextest starts tests in the order of their binaries' names, so the three
+# `invariant_fuzzer*` binaries start early and their long capstones take the runner's threads
+# for most of the run. A mutant that an ordinary test kills in a second was found only after
+# them: measured on the build server, a caught mutant's run was still inside the capstones
+# (`SLOW [>480s]`) with not one failure seen, and before `--max-fail 1:immediate` such a run
+# took 33–38 minutes. With the fuzzer last, every ordinary test has run before the capstones
+# begin, the first failure ends the run at once, and only a mutant that nothing but the fuzzer
+# catches waits for the fuzzer. The unmutated baseline runs the same tests and is not faster.
+[profile.mutants]
+
+[[profile.mutants.overrides]]
+filter = 'binary(/^invariant_fuzzer/)'
+priority = -100
