@@ -881,6 +881,8 @@ pub struct Case {
     rounding: rounding::Desk,
     /// The registration part (`None`: the case has none).
     books: Option<registration::Books>,
+    /// What the last fresh request found, for D2 (the registration part's cases only).
+    stood: registration::Stood,
     /// A register's last END, when it was refused: its hash and when ([`session_end`]).
     refused_ends: HashMap<String, ([u8; 32], u64)>,
     /// The registers an END of which was refused.
@@ -951,6 +953,7 @@ impl Case {
             codes: Codes::default(),
             rounding: rounding::Desk::default(),
             books: None,
+            stood: registration::Stood::default(),
             refused_ends: HashMap::new(),
             had_a_refused_end: HashSet::new(),
             refused_in_this_step: 0,
@@ -1100,6 +1103,7 @@ impl Case {
         idem: String,
     ) -> Ans {
         let body = self.lane.body(reg, command, &idem, payload);
+        self.stood_before(reg, command, payload).await;
         let ans = self.send(reg, command, &idem, &body).await;
         self.died_before_its_document(&idem);
         self.w.takes += 1;
