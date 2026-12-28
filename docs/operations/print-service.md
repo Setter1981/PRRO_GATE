@@ -53,6 +53,9 @@ start, naming it (`windows_raw` and `windows_driver` work only on Windows).
   Both versions share the remembered ids; the version of the later request decides.
 - **No retries.** A job the printer refused is reported `failed` and not sent again by the
   service; to print again, the program sends a new request.
+  - A job broken in the middle on a serial or USB printer is `failed`, `device_write`, and the text says
+    that "a part of it may be on paper". Whether to print it again is the calling program's decision, and
+    it does so with a new `job_id`: the old one only gets the same answer again.
 - **Memory only.** The queues and the remembered job ids are kept in memory. **A restart drops
   the jobs that were still queued** and forgets the job ids.
 
@@ -669,6 +672,9 @@ The feeds and the cut are added to the job's own `feed` and `cut` items, never p
 `check_before_print` too, but they do nothing there: a driver has no such memory and passes no answer
 of the printer back).
 
+**A printer of 58 mm may have a cutter.** The base `58mm` takes it to have none, and a cut is skipped: for
+a printer that has one, set `cut` in the profile (`"cut": "partial"`).
+
 **A narrow tape in a wide printer.** Many printers of 80 mm take a tape of 58 mm. Such a printer still
 puts a line in the middle, or at the right edge, by its own 80 mm: seen on paper, a line with the sum to
 pay, at the right edge, was not on the receipt at all, while the lines the service fills with spaces
@@ -820,6 +826,11 @@ Ukrainian і and ґ, so they are printed as the Latin i and as г: no other lett
 says it in `substituted`. It cannot be cured by a setting; if it is not good enough, the printer has to be
 another one, or one with a Windows driver that draws the letters (`windows_driver`).
 
+Another such printer may have another table stored: set `code_page` to the one whose line on the test sheet
+can be read. The USB port status of such a printer may say "no paper" with paper loaded: leave `status` out
+(`none`), and `check_before_print` too, because the port status is looked at without `status` as well, and
+no job would be sent.
+
 **One queue per physical printer.** What makes a printer the same one is its connection — the
 address, the Windows printer's name, in capitals or small letters — never the profile: two programs
 that print on one printer with different profiles wait for each other, and each job is laid out by
@@ -890,7 +901,9 @@ until nothing has come from it for half a second, so a look or a checked job the
 (at most 2 seconds; a printer that never becomes quiet is not asked, `unknown`, and neither is any that
 owes an answer when `write_timeout_ms` is under a second). An answer that comes
 later than one second after its question may be taken for a later question's: nothing in an answer says
-what it answers, so a printer as slow as that should not have `status`.
+what it answers, so a printer as slow as that should not have `status`. That a printer owes an answer is
+kept in memory only: when the service is restarted and asks it again within that second, a late answer may
+be taken for the new question's.
 
 **`check_before_print`** asks the same before each job. A printer known not to be ready gets **nothing**
 of the job, and the answer says why (HTTP 503):
@@ -910,6 +923,10 @@ holds is `failed`, `device_busy`, either way, and so are the USB reasons.
 A question never goes into the middle of a job: a look at a printer that is just getting one says so in
 `state_text`, with `unknown`. The question before a job has the job's own time (`write_timeout_ms`), and
 only that printer's jobs wait for it. A raw job has no profile and is never asked about: look first.
+
+**Switch `check_before_print` on for a printer that answers `dle_eot`.** Without it a job sent to a printer
+with no paper was answered `printed`: the printer had taken the bytes, and printed them by itself when paper
+was put in.
 
 **Ready is not printed.** Paper can run out after the question, in the middle of a receipt.
 
