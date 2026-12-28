@@ -647,6 +647,8 @@ fn printer(value: toml::Value, platform: Platform) -> Result<PrinterSettings, St
                 margin_right: margin("margin_right_mm", raw.margin_right_mm)?,
             })
         }
+        // `method` above knows no such name: a serial printer is only described in a request.
+        Method::Serial => return Err("a serial printer cannot be named in the settings".into()),
     };
     let caps = if method == Method::WindowsDriver {
         Capabilities::for_driver(raw.base, raw.chars_per_line)?

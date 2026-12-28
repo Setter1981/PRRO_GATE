@@ -531,7 +531,8 @@ async fn worker(
     loop {
         let job = tokio::select! {
             biased;
-            _ = stop.wait_for(|s| *s) => break,
+            // Its answer is a lock's guard, which must not live while a branch below waits.
+            () = async { drop(stop.wait_for(|s| *s).await) } => break,
             job = rx.recv() => match job {
                 Some(job) => job,
                 None => break,
