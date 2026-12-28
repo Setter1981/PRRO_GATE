@@ -236,3 +236,4 @@ prro/src/runtime/supervisor.rs:166:21: replace > with >= in run
 prro/src/runtime/supervisor.rs:604:23: replace && with || in run_supervised
 prro/src/services/offline_sync/backlog_drain.rs:3922:22: replace match guard end.state == DocState::Ack with false in ensure_and_drain_session_end
 prro/src/services/write_path/stage_acquire.rs:1646:9: delete match arm CashInsufficientInLease{..} in spec_event_for
+prro/src/services/reconciliation/delivery_retry.rs:762:31: replace && with || in make_the_end_again
