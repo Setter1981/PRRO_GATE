@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use print_contract::v2::{Ready, Status, StatusQuery, StatusReason};
 use print_contract::{reason, DriverPage, Outcome};
@@ -24,7 +24,7 @@ use tokio::net::{TcpSocket, TcpStream};
 use crate::driver::Pen;
 use crate::render::{Layout, Refusal};
 use crate::serial::Line;
-use crate::status::{by_the_connection, unknown, Asked, Dialogue, ANSWER};
+use crate::status::{by_the_connection, unknown, Asked, Dialogue, Doubt, Quiet, ANSWER};
 
 /// A boxed future, so that [`Device`] can be used as `dyn Device`.
 pub type DeviceFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -310,9 +310,8 @@ pub struct EscposTcp {
     address: String,
     write_timeout: Duration,
     /// Held while the printer gets a job, and while it is asked something: a look's question must not
-    /// reach it in the middle of a job, on whatever connection. Inside: [`Asked::in_doubt`] of the
-    /// last time it was asked.
-    talking: tokio::sync::Mutex<bool>,
+    /// reach it in the middle of a job, on whatever connection.
+    talking: tokio::sync::Mutex<Doubt>,
 }
 
 impl EscposTcp {
@@ -320,7 +319,7 @@ impl EscposTcp {
         EscposTcp {
             address: address.into(),
             write_timeout,
-            talking: tokio::sync::Mutex::new(false),
+            talking: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -360,7 +359,7 @@ impl EscposTcp {
     /// Send a job. `ask`: only when the printer, asked so first, is not known to be out of order.
     async fn send(&self, bytes: &[u8], ask: Option<StatusQuery>) -> Result<Handover, DeviceError> {
         // A look has it for no longer than its own bound, and the job's time begins after.
-        let mut in_doubt = self.talking.lock().await;
+        let mut doubt = self.talking.lock().await;
         let deadline = tokio::time::Instant::now() + self.write_timeout;
         let connected = tokio::time::timeout_at(deadline, self.connect()).await;
         let mut stream = match connected.unwrap_or_else(|_| Err(self.late("take the job"))) {
@@ -375,8 +374,8 @@ impl EscposTcp {
         };
         let sent = async {
             if ask == Some(StatusQuery::DleEot) {
-                let asked = ask_on(&mut stream, &mut in_doubt).await;
-                let Asked { status, text, .. } = asked.map_err(|e| self.write_err(&e))?;
+                let asked = ask_on(&mut stream, &mut doubt, deadline.into_std()).await;
+                let Asked { status, text } = asked.map_err(|e| self.write_err(&e))?;
                 if status.ready == Ready::No {
                     return Ok(Handover::NotReady { status, text });
                 }
@@ -391,17 +390,21 @@ impl EscposTcp {
 
     /// Connect and ask the printer, when no job is being sent.
     async fn look_and_ask(&self) -> Result<PortLook, DeviceError> {
+        let deadline = Instant::now() + self.write_timeout;
         // Taken before the connection is made: many printers serve one at a time, and a job's comes
         // first.
-        let Ok(mut in_doubt) = tokio::time::timeout(ANSWER, self.talking.lock()).await else {
+        let Ok(mut doubt) = tokio::time::timeout(ANSWER, self.talking.lock()).await else {
             self.connect().await?;
             return Ok(PortLook {
                 status: unknown(),
-                text: Some("a job is being sent; the printer was not asked".into()),
+                text: Some(
+                    "a job is being sent, or another look is asking; the printer was not asked"
+                        .into(),
+                ),
             });
         };
         let mut stream = self.connect().await?;
-        let asked = ask_on(&mut stream, &mut in_doubt).await;
+        let asked = ask_on(&mut stream, &mut doubt, deadline).await;
         let asked = asked.map_err(|e| self.write_err(&e))?;
         Ok(PortLook {
             status: asked.status,
@@ -410,43 +413,75 @@ impl EscposTcp {
     }
 }
 
-/// Ask the printer on its connection `DLE EOT` 1 to 4. `in_doubt`: [`Asked::in_doubt`] of the last
-/// time, and then of this one.
-async fn ask_on(stream: &mut TcpStream, in_doubt: &mut bool) -> std::io::Result<Asked> {
-    // Whoever waits for this may stop to; then answers may still come.
-    let mut dialogue = Dialogue::begin(std::mem::replace(in_doubt, true));
-    while let Some(question) = dialogue.question() {
-        // What was sent before the question is not its answer.
+/// Ask the printer on its connection `DLE EOT` 1 to 4, as [`crate::serial`] does on a port. It is a new
+/// connection each time, but a box that puts a serial printer on the network passes a late answer to
+/// whoever is connected then.
+///
+/// Whoever waits for this may stop to: then `doubt` has the last question.
+async fn ask_on(
+    stream: &mut TcpStream,
+    doubt: &mut Doubt,
+    deadline: Instant,
+) -> std::io::Result<Asked> {
+    let mut dialogue = Dialogue::default();
+    if let Some(asked) = *doubt {
+        forget_input(stream)?;
+        let quiet = Quiet::after(asked, deadline);
         loop {
-            match stream.try_read(&mut [0; 64]) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(e) => return Err(e),
+            let Some(until) = quiet.until() else {
+                dialogue.stop("it did not become quiet");
+                break;
+            };
+            if next_byte(stream, until).await?.is_none() {
+                break;
             }
         }
-        let answer = async {
-            stream.write_all(&question).await?;
-            next_byte(stream).await
-        };
-        let answer = tokio::time::timeout(ANSWER, answer).await;
-        dialogue.heard(answer.unwrap_or(Ok(None))?);
     }
-    if dialogue.may_have_more() {
-        let more = tokio::time::timeout(ANSWER, next_byte(stream)).await;
-        if more.unwrap_or(Ok(None))?.is_some() {
-            dialogue.had_more();
+    while let Some(question) = dialogue.question() {
+        let now = Instant::now();
+        if now >= deadline {
+            dialogue.stop("there was no time left");
+            break;
         }
+        let until = deadline.min(now + ANSWER);
+        forget_input(stream)?;
+        *doubt = Some(Instant::now());
+        let asked = tokio::time::timeout_at(until.into(), stream.write_all(&question)).await;
+        dialogue.heard(match asked {
+            Ok(asked) => {
+                asked?;
+                next_byte(stream, until).await?
+            }
+            Err(_) => None,
+        });
     }
-    let asked = dialogue.end();
-    *in_doubt = asked.in_doubt;
-    Ok(asked)
+    if dialogue.is_whole() {
+        *doubt = None;
+    }
+    Ok(dialogue.end())
 }
 
-/// `None`: the printer closed its side.
-async fn next_byte(stream: &mut TcpStream) -> std::io::Result<Option<u8>> {
+/// Throw away what the printer sent and nobody has read.
+fn forget_input(stream: &TcpStream) -> std::io::Result<()> {
+    loop {
+        match stream.try_read(&mut [0; 64]) {
+            Ok(0) => break Ok(()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break Ok(()),
+            Err(e) => break Err(e),
+        }
+    }
+}
+
+/// The next byte the printer sent or sends until then; `None`: none came. One that closed its side
+/// says nothing more, and that takes as long to find out.
+async fn next_byte(stream: &mut TcpStream, until: Instant) -> std::io::Result<Option<u8>> {
     let mut byte = [0];
-    let n = stream.read(&mut byte).await?;
+    let read = tokio::time::timeout_at(until.into(), stream.read(&mut byte)).await;
+    let n = read.unwrap_or(Ok(0))?;
+    if n == 0 {
+        tokio::time::sleep_until(until.into()).await;
+    }
     Ok((n > 0).then_some(byte[0]))
 }
 

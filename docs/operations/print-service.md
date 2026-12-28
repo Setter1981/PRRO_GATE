@@ -251,6 +251,9 @@ Invoke-RestMethod -Method Post -ContentType 'application/json' -Uri http://127.0
 # The same on a printer of Windows, by its name. A name with letters that are not Latin: say
 # 'application/json; charset=utf-8', or PowerShell 5.1 spoils it.
 Invoke-RestMethod -Method Post -ContentType 'application/json' -Uri http://127.0.0.1:9120/v2/test -Body '{"schema_version":2,"wait_ms":5000,"printer":{"connection":{"kind":"windows_driver","printer":"POS-80"},"profile":{"base":"80mm"}}}'
+# The same on a USB printer, with no Windows driver and no print queue; the two numbers are in the list.
+(Invoke-RestMethod http://127.0.0.1:9120/v2/system/usb).printers
+Invoke-RestMethod -Method Post -ContentType 'application/json' -Uri http://127.0.0.1:9120/v2/test -Body '{"schema_version":2,"wait_ms":5000,"printer":{"connection":{"kind":"usb","vendor_id":1208,"product_id":514},"profile":{"base":"80mm","code_page":"cp1251"}}}'
 # The test sheet on the printer `front` of the settings.
 Invoke-RestMethod -Method Post -ContentType 'application/json' http://127.0.0.1:9120/v1/printers/front/test
 ```
@@ -601,9 +604,10 @@ number is wrong.
 | `POST /v2/look` | how a described printer is now |
 | `POST /v2/test` | the test sheet on a described printer |
 | `POST /v2/preview` | what a job would look like on paper, without printing it: **Preview**, below |
-| `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), `target` (the platform it is built for, `x86_64-pc-windows-msvc`), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`, `unencodable`, `qr_picture`, `barcode`, `condensed`, `beep`, `density`, `preview`, `text_scale`, `underline`, `inverse`, `table`, `image`, `logo`, `raw`, `status`), `ignored_settings` (keys of its settings file it does not know), `browser_origins` (how many origins of web pages may call), the session, the address |
+| `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), `target` (the platform it is built for, `x86_64-pc-windows-msvc`), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`, `unencodable`, `qr_picture`, `barcode`, `condensed`, `beep`, `density`, `preview`, `text_scale`, `underline`, `inverse`, `table`, `image`, `logo`, `raw`, `status`, `usb`), `ignored_settings` (keys of its settings file it does not know), `browser_origins` (how many origins of web pages may call), the session, the address |
 | `GET /v2/system/printers?wait_ms=5000` | the printers the operating system knows |
 | `GET /v2/system/serial?wait_ms=5000` | the serial ports the operating system knows |
+| `GET /v2/system/usb?wait_ms=5000` | the USB printers that are connected: **A USB printer**, below |
 
 ```json
 {
@@ -632,7 +636,7 @@ too, but for the same id with something else to print (**No double prints**, abo
 | `windows_driver` | `printer`; `font`, `margin_left_mm`, `margin_right_mm` | `windows_driver` |
 | `file` | `dir` | `file`; only with `allow_file_connection = true` |
 | `serial` | `port`, `baud`; `data_bits`, `parity`, `stop_bits`, `flow`, `hold`, `open_timeout_ms` | version 2 only: **A printer on a serial port**, below |
-| `usb` | `vendor_id`, `product_id`; `serial`, `port_path` | not in this build yet |
+| `usb` | `vendor_id`, `product_id`; `serial`, `port_path`, `hold` | version 2 only: **A USB printer**, below |
 
 A connection this service does not have is refused `connection_not_supported`; `GET /v2/about` lists
 those it has.
@@ -782,7 +786,8 @@ at the same time. Write it one way everywhere — in the settings and in the req
 written: name one printer once.)
 
 What names a printer has a longest length, in characters (`bad_printer` beyond it): the host of an
-address 253, a Windows printer's name 260, a folder 1024, a serial port 255.
+address 253, a Windows printer's name 260, a folder 1024, a serial port 255, a USB printer's `serial`
+and its `port_path` 255 each.
 
 **Strict requests, open answers.** The `Content-Type` of a `POST` must be `application/json`
 (`; charset=utf-8` may follow), and the body at most 2 MB; else `bad_request`. A field of a request
@@ -790,7 +795,9 @@ the service does not know is refused `bad_request` with its name — a newer cal
 service is older. A caller must pass over the fields of an answer it does not know. The reason codes are version 1's without
 `unknown_printer` and `inline_printer_off`, and these: `described_printer_off` and `raw_disabled` (HTTP
 403), `connection_not_supported` and `raw_needs_a_byte_connection` (HTTP 400), `too_many_printers`
-(HTTP 503) and `device_busy` (HTTP 502: another program holds the serial port).
+(HTTP 503), and with HTTP 502 `device_busy` (another program holds the serial port or the USB printer)
+and `usb_ambiguous`, `usb_interface_taken`, `usb_open_failed` and `usb_described_twice` (**A USB
+printer**, below).
 
 **At a stop** requests are refused `stopping`, as in version 1; and as there, a request accepted at
 the very moment the stop began may be answered `queued` and its job dropped with the queue.
@@ -811,21 +818,28 @@ printers of its settings: `/v2/print`, `/v2/raw`, `/v2/look` and `/v2/test` are 
 - `reasons`: `paper_out`, `paper_low`, `cover_open`, `offline`, `error`, `cutter_error`, `no_answer`,
   `not_connected`; a newer service may have more. Paper that is only running out does not make a printer
   not ready: `yes`, with `paper_low`.
-- `source`: `printer_answer` (it said so itself), `port_signal` (the connection), `none`.
+- `source`: `printer_answer` (it said so itself), `usb_port_status` (the byte every USB printer has for
+  it), `port_signal` (the connection), `none`.
 
 | connection | without `status` in the profile | with `"status": "dle_eot"` |
 |---|---|---|
 | `tcp` | no connection: `no`, `not_connected`; else `unknown` | the printer's own answer |
 | `serial` | the port does not open: `no`, `not_connected`. With `rts_cts` the line CTS, with `dtr_dsr` the line DSR: low is `no`, `offline`; high is `unknown`. With `none` or `xon_xoff` the lines are not looked at: many cables do not have them | the same; and where the line is not low, the printer's own answer |
+| `usb` | not connected: `no`, `not_connected`; else its port status: no paper, not selected, an error | the printer's own answer; if it gives none, the port status when that is `no` |
 | `windows_raw`, `windows_driver`, `file` | `unknown` | `unknown`: nothing of the printer's comes back, and what the Windows queue shows is no answer of the printer |
 
 **`dle_eot`** is the question most ESC/POS printers answer: `DLE EOT` 1, 2, 3 and 4, one byte back for
 each, at most half a second for each. A printer that does not know it stays silent: `unknown` with
 `no_answer`, and it prints as before — try it once with a look, and leave `status` out if it is so.
 It needs a connection that carries data back: a serial cable with the printer's transmit line, a
-network printer that answers on the same port. Bytes the printer sent before it was asked are thrown
-away. An answer that comes more than about a second late, to a question that was given up, cannot be
-told from a new one: this is known, and such a printer should not have `status`.
+network printer that answers on the same port, a USB printer that sends data. Bytes the printer sent
+before it was asked are thrown away. `yes` and `no` are said by all four answers: one that did not come
+in time makes the look `unknown`, whatever the others said. The next question to such a printer waits
+until nothing has come from it for half a second, so a look or a checked job then takes that much longer
+(at most 2 seconds; a printer that never becomes quiet is not asked, `unknown`, and neither is any that
+owes an answer when `write_timeout_ms` is under a second). An answer that comes
+later than one second after its question may be taken for a later question's: nothing in an answer says
+what it answers, so a printer as slow as that should not have `status`.
 
 **`check_before_print`** asks the same before each job. A printer known not to be ready gets **nothing**
 of the job, and the answer says why (HTTP 503):
@@ -840,7 +854,7 @@ The job is over and is not remembered: put the paper in and send it again with t
 `unknown` prints. With `"mode": "queue"` the answer `queued` comes before anybody is asked; the end of
 such a job is in `last_error` of a look. A printer that is not connected ends a checked job `not_ready`,
 `not_connected`; without the check it is `failed`, `device_connect`, as ever. A port that another program
-holds is `failed`, `device_busy`, either way.
+holds is `failed`, `device_busy`, either way, and so are the USB reasons.
 
 A question never goes into the middle of a job: a look at a printer that is just getting one says so in
 `state_text`, with `unknown`. The question before a job has the job's own time (`write_timeout_ms`), and
@@ -955,6 +969,85 @@ Windows ports is the outgoing one.
   prints again.
 - **Its lines say nothing**, so a look says only that the port opens; whether the printer has paper or
   is closed is not known.
+
+### A USB printer
+
+A printer connected by USB, without a Windows print queue and without a driver to install: Windows and
+Linux both have a driver of their own for USB printers. It gets the same bytes as a network printer.
+
+```json
+{"kind": "usb", "vendor_id": 1208, "product_id": 514, "serial": "J2XK004711"}
+```
+
+| field | what | if absent |
+|---|---|---|
+| `vendor_id`, `product_id` | the maker's number and the model's, 0 to 65535 | required |
+| `serial` | the printer's serial number, in capitals or small letters | any |
+| `port_path` | the socket it is in, as `GET /v2/system/usb` names it | any |
+| `hold` | `per_job` or `keep_open`, as for a serial port | `per_job` |
+
+**Take all of it from `GET /v2/system/usb`**, which lists the USB printers that are connected now:
+
+```json
+{"schema_version": 2, "supported": true, "printers": [
+  {"vendor_id": 1208, "product_id": 514, "serial": "J2XK004711", "port_path": "1-1.2",
+   "manufacturer": "EPSON", "model": "TM-T20", "can_open": true}
+]}
+```
+
+`can_open` is whether a job could open it at this moment, `why_not` the reason when it could not.
+`manufacturer` and `model` are the printer's own words, when it tells them. The two numbers are decimal
+here; the system's own tools show them in hexadecimal (`04b8:0202`).
+
+**Which printer.** The serial number decides, whatever socket the printer is in. `port_path` decides when
+no `serial` is given, or among printers that have the same one: cheap printers often all have `0000…`, or
+none. With one printer of its model on the computer the two numbers are enough. When several fit, the job
+is `failed`, `usb_ambiguous`, and the text lists their sockets: **the service never takes the first**.
+
+A printer pulled out and put back, into another socket too, is found again by its description before the
+next job; with `port_path` alone it must be the same socket.
+
+**One printer = one description.** The same printer described in two ways — by its serial number in one
+program and by its socket, or by the two numbers alone, in another — is two queues for the service, and
+only one of them can have the printer. A job of the other is `failed`, `usb_described_twice`, when the
+first does not give the printer back in `write_timeout_ms`; with `keep_open` it does not. The text names
+the other description. Write one and the same everywhere (`hold` may differ).
+
+| the job is `failed` with | what it means |
+|---|---|
+| `device_connect` | it is not connected, or another driver than the system's own has it; the text names the sockets where printers of the model are |
+| `usb_ambiguous` | several printers fit the description |
+| `usb_interface_taken` | Linux: it is connected, but the kernel's printer driver does not have it: CUPS or `ipp-usb` may have taken it, or the module `usblp` is not loaded — the text says which |
+| `device_busy` | another program has it open: tried again until `write_timeout_ms` has passed |
+| `usb_described_twice` | the service itself has it open, for jobs that describe it in another way (above): tried again as long |
+| `usb_open_failed` | the system did not open it, and the text has the system's error number; or it was pulled out, or another printer took its place, at the moment it was opened |
+
+**`hold`, a printer that is pulled out, a job that was taken in part**: as **Who has the port** and **A kept
+port that fails** say of a serial port above. Before a job goes to a kept printer the service asks the
+system whether it is still there, and opens it anew if not.
+
+`printed` means that the system's driver took every byte for the printer. **On Linux the last piece of a
+job (8 KiB at most, so a short receipt whole) can still fail on its way**, when the printer is pulled out
+or switched off at that very moment: the driver tells that to nobody, and the job is `printed`.
+
+A printer that takes nothing for `write_timeout_ms` (it is switched on, but without paper): `failed`,
+`device_timeout`, and a part of the job may be on paper. After that answer the service sends nothing more
+of the job. When the time was over before the first byte, the text says that nothing was sent.
+
+**Its port status** needs no `status` in the profile. Many cheap printers always say that all is well, so
+`yes` is worth less there than an answer to `dle_eot`; one that says nothing is right even when it prints
+would never get a job with `check_before_print` — leave that out then.
+
+- **Windows**: the printer must be under Windows' own driver "USB Printing Support" (Device Manager,
+  Universal Serial Bus controllers). A printer whose maker's driver took its place is not listed: use
+  `windows_raw`. If the printer has a Windows print queue too, do not print by both.
+- **Linux**: the kernel's module `usblp`; the account of the service needs the right to `/dev/usb/lp*`
+  (usually the group `lp`).
+- **A printer with two printer interfaces** is one printer in the list. The first one that can be opened is
+  used, the one with the lower number, always the same.
+- **Not here**: a printer whose USB interface is of the maker's own kind and not of the printer class
+  (unless Linux' `usblp` has it all the same: it knows some models by their numbers), one that only speaks
+  IPP over USB, and Bluetooth LOW ENERGY. They do not appear in `GET /v2/system/usb`.
 
 ## Routes
 
@@ -1153,8 +1246,7 @@ For an `@default` printer the answer names the Windows printer the sheet went to
 
 ## What it does not do (yet)
 
-- No Linux printer device files (`/dev/usb/lp0`) or CUPS, no USB printers reached directly, no OPOS.
-  A serial port only by version 2.
+- No CUPS, no OPOS. A serial port and a USB printer reached directly only by version 2.
 - No check of who sends a job, on this computer or beyond it.
 - No named printer models (presets) yet: every capability is set per printer.
 - No question about paper after a job: `printed` is that the printer took the bytes. Before a job, only by
@@ -1191,6 +1283,18 @@ real printer; write down the model and what came out.
 | the answers to `DLE EOT` | a look with `"status": "dle_eot"`: all well; without paper; little paper; the cover open; switched off | `reasons` are the truth each time. The bits are from memory of Epson's table (the table is in `rust/print-service/src/status.rs`), nobody has seen a printer answer |
 | a printer that does not know `DLE EOT` | the same look, then a receipt | `no_answer`, and nothing on paper for the question |
 | the lines of a serial cable | a look with `rts_cts`, then with `dtr_dsr`: the printer on, off, the cover open | `offline` when it is off or takes no data |
+| a USB printer on Windows | `GET /v2/system/usb`, then a receipt, then a long one | it is listed with its serial number (of a printer that is a part of a larger device, too), its socket, maker and model; the socket stays the same after a restart; it prints. How Windows' driver behaves is from memory, and so are the lines below |
+| two programs and one USB printer (Windows) | another program prints to it by its Windows queue during a job of the service | `device_busy` or both print, but never a mixed receipt |
+| a USB printer that takes nothing (Windows, Linux) | a long receipt with the cover open; close it after the answer | `device_timeout` after `write_timeout_ms`, the service goes on; nothing of the old job comes out later but what the printer had |
+| a USB printer pulled out (Windows, Linux) | with `keep_open`: a receipt; pull the cable out, put it back into the same socket, a receipt; pull it out, put it into another socket, a receipt; pull it out, and a receipt with nothing connected. Then pull it out during a long receipt | each receipt is printed once and whole, at once (Windows: no stray `@` in front of it); with nothing connected `device_connect`, in a second and not after `write_timeout_ms`; pulled out during one: `failed` |
+| a kept USB printer that is only switched off | the same with the printer's switch instead of the cable | the same answers; a printer that stays connected when it is off: `device_timeout` |
+| a kept USB printer that cannot tell its port status (Windows) | three receipts with `keep_open`, the service's log beside them | the log does not say "opening it again" for each one: then the printer cannot tell, and is opened anew every time, which costs a moment and nothing else |
+| the last piece of a job (Linux) | a short receipt; pull the cable out in the moment it is sent, several times | `printed` with nothing on paper is possible and cannot be told by the service; how often it happens |
+| one USB printer in two descriptions | with `keep_open` a receipt by the serial number, then one by the two numbers alone; then the other way round | `usb_described_twice`, and the text names the first description |
+| a USB printer with an interface of the maker's own kind (Linux) | `lsusb -v` of an old EPSON (`04b8:0202`), `GET /v2/system/usb` | it is listed when `/dev/usb/lp*` is there, and prints |
+| the port status of a USB printer | a look: all well; without paper; the cover open | `reasons` are the truth, or it always says `yes`; the meaning of the bits is from memory of the USB printer class |
+| the answers to `DLE EOT` by USB | the same with `"status": "dle_eot"` | an answer comes at all: many cheap printers send nothing by USB |
+| the Linux driver `usblp` | the same on a Linux computer; `lsusb` beside it | the numbers of its calls (`LPGETSTATUS` is `0x060B`) and the files read in `/sys` are from memory |
 | a bar code with runs of digits, as `raster` | `A1234567`, `12345B`, `A12B` | it scans to the same data (which digit of an odd run stays outside the pairs is from memory of the standard's annex; the code is right either way) |
 | the length of a driver's page | a long receipt by `windows_driver` | one page or several; what is fed at the end |
 | condensed lines by `windows_driver` | a `condensed` line | legible in the font the driver gives |

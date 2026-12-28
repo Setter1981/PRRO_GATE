@@ -190,11 +190,16 @@ fn check(printer: &v2::Printer, host: Host, at: &str) -> Result<Checked, Refusal
     }
     // The others cannot be asked.
     let ask = match printer.connection {
-        Connection::Tcp(_) | Connection::Serial(_) => Ask {
+        Connection::Tcp(_) | Connection::Serial(_) | Connection::Usb(_) => Ask {
             query: printer.profile.status.unwrap_or_default(),
             before_job: printer.profile.check_before_print.unwrap_or(false),
         },
         _ => Ask::default(),
+    };
+    let line = match &printer.connection {
+        Connection::Serial(s) => Some(Line::from(s)),
+        Connection::Usb(u) => Some(Line::from(u)),
+        _ => None,
     };
     Ok(Checked {
         ask,
@@ -206,13 +211,7 @@ fn check(printer: &v2::Printer, host: Host, at: &str) -> Result<Checked, Refusal
             // The request's, not the printer's.
             beep: false,
         },
-        line: match &printer.connection {
-            Connection::Serial(s) => Some(Line {
-                ask,
-                ..Line::from(s)
-            }),
-            _ => None,
-        },
+        line: line.map(|line| Line { ask, ..line }),
         unencodable: printer.profile.unencodable.unwrap_or_default(),
         place,
         caps,
@@ -226,11 +225,10 @@ pub struct Checked {
     ask: Ask,
     pub(crate) caps: Capabilities,
     pub(crate) frame: Frame,
-    /// A serial port's settings.
+    /// A serial or a USB printer's.
     line: Option<Line>,
     pub(crate) unencodable: v2::Unencodable,
-    /// `None`: a kind no build has yet.
-    place: Option<Place>,
+    place: Place,
 }
 
 impl Checked {
@@ -259,34 +257,8 @@ pub fn supported(checked: Checked, have: &[&str]) -> Result<Described, Refusal> 
         unencodable,
         place,
     } = checked;
-    match place.filter(|_| have.contains(&kind)) {
-        Some(Place {
-            key,
-            method,
-            target,
-        }) => {
-            let pen = match &target {
-                Target::WindowsDriver(d) => Some(Pen::new(d, &caps)),
-                Target::Tcp(_) | Target::Dir(_) | Target::WindowsPrinter(_) | Target::Serial(_) => {
-                    None
-                }
-            };
-            Ok(Described {
-                key,
-                kind,
-                method,
-                target,
-                style: Style {
-                    caps,
-                    frame,
-                    pen,
-                    line,
-                    unencodable,
-                    ask,
-                },
-            })
-        }
-        None => Err(Refusal::new(
+    if !have.contains(&kind) {
+        return Err(Refusal::new(
             reason::CONNECTION_NOT_SUPPORTED,
             match kind {
                 "file" => "the file connection is off: the settings do not allow it \
@@ -296,10 +268,33 @@ pub fn supported(checked: Checked, have: &[&str]) -> Result<Described, Refusal> 
                     "this build of the print service has no {kind} connection: it works only on \
                      Windows"
                 ),
-                _ => format!("this build of the print service has no {kind} connection yet"),
+                _ => format!("this build of the print service has no {kind} connection"),
             },
-        )),
+        ));
     }
+    let Place {
+        key,
+        method,
+        target,
+    } = place;
+    let pen = match &target {
+        Target::WindowsDriver(d) => Some(Pen::new(d, &caps)),
+        _ => None,
+    };
+    Ok(Described {
+        key,
+        kind,
+        method,
+        target,
+        style: Style {
+            caps,
+            frame,
+            pen,
+            line,
+            unencodable,
+            ask,
+        },
+    })
 }
 
 /// Which physical printer jobs for `target` go to: one key, one queue — of the settings' printers
@@ -311,6 +306,7 @@ pub fn key_of(target: &Target, platform: Platform) -> String {
             format!("serial:{}", port.to_ascii_uppercase())
         }
         Target::Serial(port) => format!("serial:{port}"),
+        Target::Usb(wanted) => wanted.key(),
         Target::Tcp(address) => tcp_key(address),
         Target::WindowsPrinter(name) => windows_key("windows_raw", name),
         Target::WindowsDriver(d) => windows_key("windows_driver", &d.printer),
@@ -377,7 +373,7 @@ fn plain(field: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn connection(c: &Connection, host: Host) -> Result<Option<Place>, String> {
+fn connection(c: &Connection, host: Host) -> Result<Place, String> {
     let (method, target) = match c {
         Connection::Tcp(Tcp { address }) => {
             let host = address
@@ -429,10 +425,11 @@ fn connection(c: &Connection, host: Host) -> Result<Option<Place>, String> {
         Connection::Usb(u) => {
             for (field, value) in [("serial", &u.serial), ("port_path", &u.port_path)] {
                 if let Some(value) = value {
+                    at_most(field, value, PORT_MAX)?;
                     plain(field, value)?;
                 }
             }
-            return Ok(None);
+            (Method::Usb, Target::Usb(u.into()))
         }
     };
     if host.windows_service && target.is_the_default_printer() {
@@ -442,11 +439,11 @@ fn connection(c: &Connection, host: Host) -> Result<Option<Place>, String> {
              session) or give the Windows printer's name"
         ));
     }
-    Ok(Some(Place {
+    Ok(Place {
         key: key_of(&target, host.platform),
         method,
         target,
-    }))
+    })
 }
 
 /// The port that `port` leads to now: a lasting name (`/dev/serial/by-id/…`) is a link to it, and one
@@ -631,7 +628,7 @@ mod tests {
             windows_service: false,
         };
         let checked = describe(&read(Some(&printer)).unwrap(), host).map_err(|e| e.text)?;
-        Ok(checked.place.unwrap().key)
+        Ok(checked.place.key)
     }
 
     fn key(connection: Value) -> String {
@@ -711,6 +708,11 @@ mod tests {
                 "windows_driver:@default",
             ),
             (json!({"kind": "file", "dir": "/tmp/Out"}), "file:/tmp/Out"),
+            (
+                json!({"kind": "usb", "vendor_id": 1208, "product_id": 514, "serial": "j2",
+                       "port_path": "1-1.2", "hold": "keep_open"}),
+                r#"usb:04b8:0202:"J2"@"1-1.2""#,
+            ),
         ] {
             assert_eq!(key(connection), want);
         }

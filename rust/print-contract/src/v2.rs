@@ -37,6 +37,7 @@
 //! | `GET /v2/about` | what this service is: [`About`] |
 //! | `GET /v2/system/printers?wait_ms=N` | the printers the operating system knows: [`SystemPrinterList`] |
 //! | `GET /v2/system/serial?wait_ms=N` | the serial ports the operating system knows: [`SerialPortList`] |
+//! | `GET /v2/system/usb?wait_ms=N` | the USB printers connected to the service's computer: [`UsbPrinterList`] |
 //!
 //! A body longer than 2 MB (2 097 152 bytes) is refused `bad_request`.
 //!
@@ -56,7 +57,7 @@
 //! | `windows_raw` | `printer` | a printer of the Windows print system, by its Windows name or `"@default"`: the service's ESC/POS bytes go through its queue as they are |
 //! | `windows_driver` | `printer`, `font`?, `margin_left_mm`?, `margin_right_mm`? | a printer of the Windows print system whose Windows driver draws the page; the margins are 0 to 10 mm |
 //! | `serial` | `port`, `baud`, `data_bits`?, `parity`?, `stop_bits`?, `flow`?, `hold`?, `open_timeout_ms`? | a printer on a serial port ([`Serial`]) |
-//! | `usb` | `vendor_id`, `product_id`, `serial`?, `port_path`? | a USB printer reached directly ([`Usb`]) |
+//! | `usb` | `vendor_id`, `product_id`, `serial`?, `port_path`?, `hold`? | a USB printer reached directly, past the system's print queue ([`Usb`]) |
 //! | `file` | `dir` | one file per job in a folder of the service's computer; for tests and diagnostics only |
 //!
 //! Not every service has every kind: [`About::connections`] says which ones it prints through. A
@@ -80,6 +81,30 @@
 //! says what that is worth: without flow control a printer cannot be told from an empty port. With
 //! `rts_cts` or `dtr_dsr` a printer whose line (CTS, DSR) is low takes no data now: that is
 //! `not_ready`. A port another program holds is `unknown`.
+//!
+//! **A USB printer** gets the same ESC/POS bytes, and `printed` means that the system's driver took
+//! every one for it. (On Linux the last piece of a job, 8 KiB at most, may still fail on its way: the
+//! system does not tell that, and it is `printed` too.) Nothing is installed for it: Windows and Linux
+//! have the driver that lets a program write to a printer of the USB printer class, and only printers
+//! that driver has can be reached (and are in `GET /v2/system/usb`).
+//!
+//! `vendor_id` and `product_id` say the model. Which one of that model it is, says `serial`, or
+//! `port_path` for a printer that has no serial number; with both the serial number decides, and the
+//! socket only among printers that share it. A `serial` is compared without regard to capitals. The
+//! printer is looked for by this description at every open, so it is found again after it was pulled
+//! out and plugged in (by `port_path`: in the same socket).
+//!
+//! - None is connected: the job ends `device_connect`.
+//! - More than one fits: `usb_ambiguous`, and the text has the `port_path` of each. None is chosen
+//!   for the caller.
+//! - It is connected, but the system has not given it to its printer driver (another driver or
+//!   program has it): `usb_interface_taken`.
+//! - The system does not let it be opened: `usb_open_failed`, with the system's error number in the
+//!   text. The same when the printer was pulled out, or another one took its place, while it was
+//!   opened.
+//! - This service has it open itself, under another description: `usb_described_twice`.
+//!
+//! Nothing was sent in any of these. `hold` means what it does for a serial port.
 //!
 //! ### `profile` — what it can do, over a base
 //!
@@ -231,13 +256,15 @@
 //! A look says it in [`PrinterStatus::status`]: `{"ready": "no", "reasons": ["paper_out"], "source":
 //! "printer_answer"}`. `ready` is `unknown` whenever it is not known: the service does not guess.
 //!
-//! What is asked, in this order; the first that says `no` is the answer:
+//! What is asked, in this order; the first that says `no` is the answer (but see `usb`):
 //!
 //! | connection | asked | |
 //! |---|---|---|
 //! | `tcp`, `serial` | is the connection made | not made: `no`, `not_connected`, by `port_signal`. Made: that alone is `unknown`, a printer without paper connects too. A serial port another program holds is `unknown` |
 //! | `serial` | the line its `flow` obeys: CTS with `rts_cts`, DSR with `dtr_dsr` | low: `no`, `offline`, by `port_signal`. Up: it takes data, `unknown`. With `none` and `xon_xoff`, and on a Bluetooth port, the lines are not looked at |
-//! | `tcp`, `serial` | the printer itself, when the profile's `status` is `dle_eot` | its answers: `yes` or `no`, by `printer_answer`. An answer that does not come within 500 ms, or is no answer to that question: `unknown`, `no_answer` (`no` if an earlier one of the four had said so) |
+//! | `usb` | is it connected | not: `no`, `not_connected`, by `port_signal`. One that another program holds, or that cannot be opened, is `unknown` |
+//! | `usb` | its port status, a byte of the USB printer class | no paper, not selected, an error: `no`, `paper_out`, `offline`, `error`, by `usb_port_status`. None of these: `yes`, by the same — some printers always say so, whatever is the matter with them |
+//! | `tcp`, `serial`, `usb` | the printer itself, when the profile's `status` is `dle_eot` | its answers: `yes` or `no`, by `printer_answer`; a USB printer's count instead of its port status. An answer that does not come within 500 ms, or is no answer to that question: `unknown`, `no_answer` (`no` if an earlier one of the four, or the port status, had said so) |
 //! | `windows_raw`, `windows_driver`, `file` | nothing | `unknown`, by `none`: the flags of a Windows queue are the driver's guess, not the printer's word |
 //!
 //! `paper_low` is said of a printer that is ready: it still prints.
@@ -305,6 +332,7 @@
 //! | `tcp` | `tcp:<host>:<port>`: an IP address in its usual form, a host name in lower case without a dot at its end |
 //! | `windows_raw`, `windows_driver` | `windows_raw:<name in lower case>`, `windows_driver:<name in lower case>` (`@default` is a key of its own) |
 //! | `serial` | `serial:<port>`: `COM3` in capitals on Windows; elsewhere the path the given one leads to (`/dev/serial/by-id/…` and `/dev/ttyUSB0` are one key), or as it was given when there is no such device now |
+//! | `usb` | `usb:<vendor>:<product>`, four hexadecimal digits each, then `:"<serial>"` and `@"<port_path>"`, those that are given, in capitals and in quotes: `usb:04b8:0202:"J2"` |
 //! | `file` | `file:<dir>`, without a slash at its end |
 //!
 //! So two callers that describe one address share one queue, and their jobs print one after
@@ -313,11 +341,14 @@
 //! request described, is the same queue when its key is the same.
 //!
 //! A host name is not resolved to find the key: **a host name and its IP address are two keys**, so
-//! two queues — the service then may connect to the printer twice at once. Describe one printer one
-//! way.
+//! two queues — the service then may connect to the printer twice at once. So are a USB printer's
+//! two numbers alone, its serial number and its socket: there only one of the queues can have the
+//! printer at a time, and a job of the other one ends `usb_described_twice` when it is not given back
+//! in time (with `keep_open` it is not). **One printer, one description**, `hold` aside.
 //!
 //! What names a printer has a longest length, in characters: the host of an address 253, a Windows
-//! printer's name 260, a `dir` 1024, a serial `port` 255. A longer one is refused `bad_printer`.
+//! printer's name 260, a `dir` 1024, a serial `port` and the `serial` and `port_path` of a USB printer
+//! 255. A longer one is refused `bad_printer`.
 //!
 //! A printer that has been idle for a while (nothing queued, nothing in hand; the service's
 //! `idle_printer_secs`, 600 s by default) is dropped, and the next request makes it anew. The job
@@ -345,7 +376,11 @@
 //! | `raw_disabled` | refused | 403 | the service's settings leave raw jobs out ("A raw job") |
 //! | `raw_needs_a_byte_connection` | refused | 400 | a raw job for a `windows_driver` connection |
 //! | `too_many_printers` | refused | 503 | the service keeps as many described printers as it may, and every one of them is busy; try again later |
-//! | `device_busy` | failed | 502 | another program holds the serial port, and did not give it back within the time a device has; nothing was sent |
+//! | `device_busy` | failed | 502 | another program holds the serial port or the USB printer, and did not give it back within the time a device has; nothing was sent |
+//! | `usb_ambiguous` | failed | 502 | more than one connected USB printer fits the description; nothing was sent |
+//! | `usb_interface_taken` | failed | 502 | the USB printer is connected, but the system has not given it to its printer driver; nothing was sent |
+//! | `usb_open_failed` | failed | 502 | the system did not let the USB printer be opened, or the printer changed while it was opened; nothing was sent |
+//! | `usb_described_twice` | failed | 502 | this service itself has the USB printer open, for requests that describe it in another way ("One queue per physical printer"), and did not give it back within the time a device has; nothing was sent |
 //!
 //! The outcome `not_ready` has no reason code, its `status` says why; its HTTP status is 503.
 //!
@@ -431,8 +466,16 @@ pub mod reason {
     pub const RAW_DISABLED: &str = "raw_disabled";
     /// A raw job for a printer that takes no bytes: its driver draws pages.
     pub const RAW_NEEDS_A_BYTE_CONNECTION: &str = "raw_needs_a_byte_connection";
-    /// Another program holds the serial port.
+    /// Another program holds the serial port or the USB printer.
     pub const DEVICE_BUSY: &str = "device_busy";
+    /// More than one connected USB printer fits the description.
+    pub const USB_AMBIGUOUS: &str = "usb_ambiguous";
+    /// The USB printer is connected, and the system's printer driver does not have it.
+    pub const USB_INTERFACE_TAKEN: &str = "usb_interface_taken";
+    /// The USB printer could not be opened.
+    pub const USB_OPEN_FAILED: &str = "usb_open_failed";
+    /// This service has the USB printer open itself, for requests that describe it in another way.
+    pub const USB_DESCRIBED_TWICE: &str = "usb_described_twice";
 
     /// Every reason code of version 2.
     pub const ALL: &[&str] = &[
@@ -453,6 +496,10 @@ pub mod reason {
         BROWSER_REQUEST,
         DEVICE_CONNECT,
         DEVICE_BUSY,
+        USB_AMBIGUOUS,
+        USB_INTERFACE_TAKEN,
+        USB_OPEN_FAILED,
+        USB_DESCRIBED_TWICE,
         DEVICE_WRITE,
         DEVICE_TIMEOUT,
     ];
@@ -868,7 +915,7 @@ pub enum Flow {
     XonXoff,
 }
 
-/// Who has a serial port between jobs.
+/// Who has a serial port, or a USB printer, between jobs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Hold {
@@ -880,8 +927,8 @@ pub enum Hold {
 }
 
 /// A USB printer reached directly: by its serial number when it has one, else by the socket it is
-/// plugged into. With neither: the only connected printer with this vendor and product (two such
-/// printers will be a refusal, defined when a build has this connection).
+/// plugged into. With neither: the only connected printer with this vendor and product (with two
+/// such printers a job ends [`reason::USB_AMBIGUOUS`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Usb {
@@ -893,6 +940,9 @@ pub struct Usb {
     /// The socket, as the service's own device list names it (an opaque string).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port_path: Option<String>,
+    /// Default `per_job`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<Hold>,
 }
 
 /// A folder of the service's computer: one file per job.
@@ -1511,6 +1561,8 @@ pub mod feature {
     /// `status` in the answer to a look, the profile's `status` and `check_before_print`, and the
     /// outcome `not_ready`.
     pub const STATUS: &str = "status";
+    /// The `usb` connection and `GET /v2/system/usb`.
+    pub const USB: &str = "usb";
 }
 
 /// `GET /v2/about`: what this service is and what it can do.
@@ -1620,6 +1672,40 @@ pub struct SerialPortInfo {
     /// A Bluetooth port: opening it connects to the printer. Left out when it is not one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bluetooth: bool,
+}
+
+/// `GET /v2/system/usb`: the USB printers connected to the service's computer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsbPrinterList {
+    pub schema_version: u32,
+    /// `false` on a build that has no such list (then `printers` is empty).
+    pub supported: bool,
+    pub printers: Vec<UsbPrinterInfo>,
+}
+
+/// One connected device of the USB printer class. The first four fields are those of a `usb`
+/// connection ([`Usb`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsbPrinterInfo {
+    pub vendor_id: u16,
+    pub product_id: u16,
+    /// Left out when the device has none. (Printers of one cheap model may all have the same one.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    /// Left out when the system does not tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_path: Option<String>,
+    /// Who made it and what it is, in the printer's own words (its IEEE 1284 device id), when it can
+    /// be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manufacturer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Whether the service could open it just now.
+    pub can_open: bool,
+    /// Why not. Human-readable (English), not stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why_not: Option<String>,
 }
 
 /// An error that is not about a job.

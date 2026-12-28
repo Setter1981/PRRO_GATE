@@ -7,7 +7,8 @@
 //!   that costs nothing;
 //! - [`transport`] (T) — the bytes on the wire for any cutting, any "try again", any failure;
 //! - [`status`] (S) — whether a printer is ready, against what it was when it was asked;
-//! - [`receipt`] (R)— what is on paper, read back by a reader of our own ESC/POS commands;
+//! - [`usb`] (U) — which USB printer gets the job, when they come, go and look alike;
+//! - [`receipt`] (R) — what is on paper, read back by a reader of our own ESC/POS commands;
 //! - [`same`] (M) — version 2 prints what version 1 prints;
 //! - [`requests`] (P) — damaged requests and settings;
 //! - [`versions`] (V) — callers and services of different versions.
@@ -28,4 +29,5 @@ mod same;
 mod status;
 mod tables;
 mod transport;
+mod usb;
 mod versions;

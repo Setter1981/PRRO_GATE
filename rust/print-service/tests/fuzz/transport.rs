@@ -33,7 +33,7 @@ use serde_json::json;
 use tokio::io::AsyncWrite;
 
 use crate::common::{
-    cases, check, check_cases, ok, post_json, seeds, virtually, word, Tally, Verdict,
+    cases, check, check_cases, check_met, ok, post_json, seeds, virtually, word, Tally, Verdict,
 };
 
 /// A job of `len` bytes; no two places in it look the same.
@@ -252,10 +252,10 @@ impl Clock for Hands {
 
 impl Port {
     /// With the loop the Unix ports have.
-    fn write_as_unix(&self, bytes: &[u8]) -> Result<(), SerialError> {
+    fn write_as_unix(&self, bytes: &[u8], deadline: Instant) -> Result<(), SerialError> {
         let for_good = Mutex::new(false);
         let broken = |e: &io::Error| SerialError::new(Step::Write, Fault::Failed, e.to_string());
-        write_whole(bytes, End(&self.0, &for_good), broken, || {
+        write_whole(bytes, deadline, End(&self.0, &for_good), broken, || {
             if *for_good.lock().unwrap() {
                 Err(SerialError::timed_out(Step::Write))
             } else {
@@ -297,7 +297,7 @@ impl SerialPort for Port {
         if self.0.with(|s| s.windows) {
             self.write_as_windows(bytes, deadline)
         } else {
-            self.write_as_unix(bytes)
+            self.write_as_unix(bytes, deadline)
         }
     }
 
@@ -406,13 +406,13 @@ fn due(job: &Job, kept: bool, windows: bool) -> Due {
 
 fn line(job: &Job) -> Line {
     Line {
-        settings: SerialSettings {
+        settings: Some(SerialSettings {
             baud: job.baud,
             data_bits: 8,
             parity: Parity::None,
             stop_bits: 1,
             flow: Flow::None,
-        },
+        }),
         hold: job.hold,
         open_timeout: Duration::from_secs(20),
         ask: Ask::default(),
@@ -444,6 +444,7 @@ impl Way {
             spooler: None,
             drawer: None,
             serial: Some(Arc::new(ports.clone())),
+            usb: None,
             devices: Arc::new(device_of),
         };
         let reg = Registry::start_on(&settings, systems);
@@ -552,17 +553,16 @@ async fn on_a_serial_port(windows: bool, raw: bool, jobs: &[Job]) -> Result<Gone
 
 #[test]
 fn a_serial_port_gets_the_job_once_and_in_order() {
-    let gone = Tally::of("a kept port took nothing");
-    let twice = Tally::of("nor did the one opened after it");
+    let gone = Tally::of("a kept port took nothing", 16);
+    let twice = Tally::of("nor did the one opened after it", 64);
     let ways = (any::<bool>(), any::<bool>(), jobs());
-    check(seeds!("serial"), ways, |(windows, raw, jobs)| {
+    check_met(seeds!("serial"), ways, &[&gone, &twice], |case| {
+        let (windows, raw, jobs) = case;
         let seen = virtually(on_a_serial_port(*windows, *raw, jobs))?;
-        gone.add(seen.0);
-        twice.add(seen.1);
+        gone.when(seen.0 > 0);
+        twice.when(seen.1 > 0);
         Ok(())
     });
-    gone.once_in(8);
-    twice.once_in(24);
 }
 
 /// What a write on Windows does: how many bytes it takes, in how many milliseconds, and whether it
@@ -579,13 +579,14 @@ fn the_loop_of_windows_gives_the_first_byte_alone_and_stops_in_time() {
     let time = prop_oneof![Just(50u64), Just(300), Just(5000)];
     let len = prop_oneof![1..60usize, 1000..9000usize];
     let ends = [
-        Tally::of("taken whole"),
-        Tally::of("timed out"),
-        Tally::of("nothing taken, and too early for that"),
-        Tally::of("failed"),
+        Tally::of("taken whole", 32),
+        Tally::of("timed out", 64),
+        Tally::of("nothing taken, and too early for that", 64),
+        Tally::of("failed", 32),
     ];
     let jobs = (len, calls, time);
-    check(seeds!("pieces"), jobs, |(len, calls, time)| {
+    check_met(seeds!("pieces"), jobs, &ends.each_ref(), |case| {
+        let (len, calls, time) = case;
         let data = bytes(*len);
         let clock = Hands(Cell::new(Instant::now()));
         let deadline = clock.now() + Duration::from_millis(*time);
@@ -622,16 +623,13 @@ fn the_loop_of_windows_gives_the_first_byte_alone_and_stops_in_time() {
             Err(e) if e.text != "gone" => (2, got.is_empty() && early && last == (0, false)),
             Err(_) => (3, last.1),
         };
-        ends[end].add(1);
+        ends[end].when(true);
         let n = got.len();
         let counted = done.as_ref().err().is_none_or(|e| e.taken == n);
         ok(rightly && counted, || {
             format!("{done:?} after {n} bytes, the last write {last:?}")
         })
     });
-    for end in ends {
-        end.once_in(64);
-    }
 }
 
 /// A port that another program never gives back: tried until the write timeout, not longer, and
@@ -888,13 +886,13 @@ async fn on_a_slow_port(turns: Vec<Turn>) -> Verdict {
             s.got.clear();
         });
         let line = Line {
-            settings: SerialSettings {
+            settings: Some(SerialSettings {
                 baud,
                 data_bits: 8,
                 parity: Parity::None,
                 stop_bits: 1,
                 flow: Flow::None,
-            },
+            }),
             hold: if turn.keep {
                 Hold::KeepOpen
             } else {

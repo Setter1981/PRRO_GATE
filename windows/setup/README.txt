@@ -232,6 +232,14 @@ Defender, которые добавил комплект, и кто имеет �
        Invoke-RestMethod -Method Post -ContentType 'application/json' -Uri http://127.0.0.1:9120/v2/test -Body '{"schema_version":2,"wait_ms":5000,"printer":{"connection":{"kind":"tcp","address":"192.0.2.10:9100"},"profile":{"base":"80mm","code_page":"cp1251"}}}'
    Принтер Windows — его имя вместо POS-80, буква в букву как в списке принтеров Windows:
        Invoke-RestMethod -Method Post -ContentType 'application/json' -Uri http://127.0.0.1:9120/v2/test -Body '{"schema_version":2,"wait_ms":5000,"printer":{"connection":{"kind":"windows_driver","printer":"POS-80"},"profile":{"base":"80mm"}}}'
+   Принтер, подключённый по USB, печатает и БЕЗ драйвера Windows и без очереди печати. Откройте в
+   браузере   http://127.0.0.1:9120/v2/system/usb   — там подключённые USB-принтеры; числа vendor_id и
+   product_id вашего впишите вместо 1208 и 514:
+       Invoke-RestMethod -Method Post -ContentType 'application/json' -Uri http://127.0.0.1:9120/v2/test -Body '{"schema_version":2,"wait_ms":5000,"printer":{"connection":{"kind":"usb","vendor_id":1208,"product_id":514},"profile":{"base":"80mm","code_page":"cp1251"}}}'
+   Подключён, а в списке его нет — обычно у него драйвер производителя: печатайте как на принтер
+   Windows. Дешёвый
+   принтер может говорить о себе неправду — «нет бумаги», когда она есть. Печати это не мешает, если
+   печатающая программа сама не включила проверку перед печатью (check_before_print).
    Должно быть outcome: printed — и страница на бумаге. Бумага 58 мм — "58mm" вместо "80mm". Если в
    имени принтера есть кириллица — 'application/json; charset=utf-8' вместо 'application/json'.
    Служба видит только локальные принтеры компьютера; принтер, подключённый пользователем для

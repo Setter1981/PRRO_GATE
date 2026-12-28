@@ -29,39 +29,32 @@ pub fn cases() -> u32 {
     given.and_then(|n| n.parse().ok()).unwrap_or(64)
 }
 
-/// How often the cases of a property had in them what the property is there for: a generator that
-/// almost never makes it proves nothing.
+/// How many cases of a property had in them what the property is there for: a generator that almost
+/// never makes it proves nothing. [`check_met`] sees to it that one case in `once_in` had, and has the
+/// rule for that number.
 pub struct Tally {
     what: &'static str,
-    times: Cell<u32>,
+    once_in: u32,
+    cases: Cell<u32>,
 }
 
 impl Tally {
-    pub fn of(what: &'static str) -> Tally {
+    pub fn of(what: &'static str, once_in: u32) -> Tally {
+        assert!(once_in <= 128, "{what}: see `check_met`");
         Tally {
             what,
-            times: Cell::new(0),
+            once_in,
+            cases: Cell::new(0),
         }
     }
 
-    pub fn add(&self, times: u32) {
-        self.times.set(self.times.get() + times);
-    }
-
+    /// Whether the case had it. Called once in a case.
     pub fn when(&self, there: bool) {
-        self.add(u32::from(there));
+        self.cases.set(self.cases.get() + u32::from(there));
     }
 
-    /// Say it, and fail when it was seen less than once in `n` cases. The cases of a run are drawn at
-    /// random: `n` is several times what the generator usually has, or a run fails by chance.
-    pub fn once_in(self, n: u32) {
-        let (what, times, all) = (self.what, self.times.get(), cases());
-        println!("- {what}: {times} in {all} cases");
-        // Fewer cases than this are somebody's own run.
-        assert!(
-            all < 64 || times * n >= all,
-            "assertion: too rare, {what}: {times} in {all} cases, not one in {n}"
-        );
+    fn is_met(&self, of: u32) -> bool {
+        self.cases.get() * self.once_in >= of
     }
 }
 
@@ -114,6 +107,80 @@ where
     S::Value: Debug,
 {
     check_cases(cases(), seeds, strategy, property);
+}
+
+/// The most cases that are tried for the sake of the tallies.
+const ENOUGH: u32 = 2048;
+
+/// [`check`], and none of the `tallies` may be too rare.
+///
+/// The cases are drawn at random, so an honest run of 64 may have too few of something. It is no
+/// failure then: as many cases more are tried, until every tally has its share or there were
+/// [`ENOUGH`]. Every run of the gate has thus met each of them, and one that fails by chance is not to be
+/// expected. The rule: the generator makes a thing at least four times as often as its tally asks, one
+/// in 32 cases for `once_in` 128 (or in nearly every case, with a tally that asks for half of them).
+/// Then `2048 / once_in = a` cases of [`ENOUGH`] are asked for, 16 at the least, and `4a` expected; by
+/// Chernoff's bound fewer than `a` come with a probability below `exp(-(3 - ln 4) a)`, which is
+/// `exp(-25.8)`, 6 in 10^12. How often a thing is made the line printed here says; look at it with
+/// `PRINT_FUZZ_CASES=6400` when a generator is changed.
+pub fn check_met<S: Strategy>(
+    seeds: &'static str,
+    strategy: S,
+    tallies: &[&Tally],
+    property: impl Fn(&S::Value) -> Verdict,
+) where
+    S::Value: Debug,
+{
+    // The cases that failed once come first in every round. They are not of the generator's making.
+    let saved = std::fs::read_to_string(seeds).unwrap_or_default();
+    let saved = saved.lines().filter(|l| l.starts_with("cc ")).count();
+    let round = cases();
+    let mut all = 0;
+    loop {
+        let tried = Cell::new(0);
+        check_cases(round, seeds, &strategy, |case| {
+            let before: Vec<u32> = tallies.iter().map(|t| t.cases.get()).collect();
+            property(case)?;
+            if tried.replace(tried.get() + 1) < saved {
+                let counts = tallies.iter().zip(before);
+                counts.for_each(|(tally, cases)| tally.cases.set(cases));
+            }
+            Ok(())
+        });
+        all += round;
+        // Fewer cases than this are somebody's own run.
+        if round < 64 || all >= ENOUGH || tallies.iter().all(|t| t.is_met(all)) {
+            break;
+        }
+    }
+    are_met(tallies, all);
+}
+
+/// [`check`] of as many cases of each of the `kinds`. What a tally counts, one kind makes in every
+/// case of it: that many there are, whatever is drawn.
+pub fn check_kinds<V: Debug>(
+    seeds: &'static str,
+    kinds: &[BoxedStrategy<V>],
+    tallies: &[&Tally],
+    property: impl Fn(&V) -> Verdict,
+) {
+    let n = kinds.len() as u32;
+    let each = cases().div_ceil(n);
+    for kind in kinds {
+        check_cases(each, seeds, kind, &property);
+    }
+    are_met(tallies, each * n);
+}
+
+fn are_met(tallies: &[&Tally], all: u32) {
+    for tally in tallies {
+        let (what, times, n) = (tally.what, tally.cases.get(), tally.once_in);
+        println!("- {what}: {times} in {all} cases");
+        assert!(
+            all < 64 || tally.is_met(all),
+            "assertion: too rare, {what}: {times} in {all} cases, not one in {n}"
+        );
+    }
 }
 
 /// Run `f` on a clock that moves only when nothing is left to do: a wait costs no time, and a case

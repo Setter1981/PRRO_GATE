@@ -41,10 +41,13 @@ png = "0.18"
 # EndPage / EndDoc. Console and RemoteDesktop for a run in a person's session
 # (src/winsession.rs): three kernel32 calls. Devices_Communication for a serial port
 # (src/winserial.rs), with Storage_FileSystem and System_IO, where windows-sys keeps CreateFileW and
-# WriteFile, and System_Registry for the list of the ports.
+# WriteFile, and System_Registry for the list of the ports. Devices_DeviceAndDriverInstallation and
+# System_Threading for a USB printer (src/usbprint.rs): the Setup API's list of the devices and an
+# event; the numbers of the driver itself are in Graphics_Printing.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Devices_Communication",
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Printing",
@@ -55,12 +58,14 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_IO",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
 ] }
 # The program as a Windows service (src/service/windows.rs): the gateway's own crate and version,
 # already in the lockfile.
 windows-service = "0.8"
 
-# A serial port on Unix (src/unixserial.rs): termios and the modem lines. Already in the lockfile
+# A serial port on Unix (src/unixserial.rs), termios and the modem lines, and a USB printer on Linux
+# (src/usblp.rs), one ioctl. Already in the lockfile
 # (tokio and many others use it): no new crate.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

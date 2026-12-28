@@ -5,8 +5,6 @@
 //! is sent with `refuse`, version 1's way. It is a rare one here: nearly every job is written in the
 //! letters of the profile's own code page, so that there are papers to compare, not two refusals.
 
-use std::cell::Cell;
-
 use print_contract::v2::{Profile, Unencodable};
 use print_contract::Item;
 use print_service::printers::Registry;
@@ -14,7 +12,7 @@ use print_service::{api, Settings};
 use proptest::prelude::*;
 use serde_json::{json, Value};
 
-use crate::common::{cases, check, ok, post_json, seeds, virtually};
+use crate::common::{check_met, ok, post_json, seeds, virtually, Tally};
 use crate::fake::World;
 use crate::jobs::{good_items, has, items, profile, Sheet};
 
@@ -135,17 +133,9 @@ fn a_described_printer_prints_what_the_named_one_does() {
         }),
         1 => (items(), named()),
     ];
-    let (all, compared) = (Cell::new(0), Cell::new(0));
-    check(seeds!("same"), jobs, |(items, named)| {
-        let printed = virtually(both(items, named))?;
-        all.set(all.get() + 1);
-        compared.set(compared.get() + u32::from(printed));
+    let compared = Tally::of("two papers compared, not two refusals", 2);
+    check_met(seeds!("same"), jobs, &[&compared], |(items, named)| {
+        compared.when(virtually(both(items, named))?);
         Ok(())
     });
-    let (all, compared) = (all.get(), compared.get());
-    println!("- the papers of {compared} jobs of {all} were compared");
-    assert!(
-        cases() < 64 || compared * 10 > all * 9,
-        "assertion: too rare, the papers of {compared} jobs of {all} were compared"
-    );
 }

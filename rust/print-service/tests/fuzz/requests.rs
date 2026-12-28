@@ -18,7 +18,9 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::common::{ask, ask_whole, check, get, ok, post, seeds, virtually, word, Tally, Verdict};
+use crate::common::{
+    ask, ask_whole, check, check_met, get, ok, post, seeds, virtually, word, Tally, Verdict,
+};
 use crate::fake::World;
 use crate::jobs::{good_items, good_items_2, items, items_2, profile, profile_2};
 
@@ -26,6 +28,10 @@ use crate::jobs::{good_items, good_items_2, items, items_2, profile, profile_2};
 
 fn mode() -> impl Strategy<Value = Mode> {
     select(&[Mode::Wait, Mode::Queue][..])
+}
+
+fn hold() -> impl Strategy<Value = Hold> {
+    select(&[Hold::PerJob, Hold::KeepOpen][..])
 }
 
 fn serial() -> impl Strategy<Value = Serial> {
@@ -38,7 +44,7 @@ fn serial() -> impl Strategy<Value = Serial> {
         of(select(
             &[Flow::None, Flow::RtsCts, Flow::DtrDsr, Flow::XonXoff][..],
         )),
-        of(select(&[Hold::PerJob, Hold::KeepOpen][..])),
+        of(hold()),
         of(v2::OPEN_TIMEOUT_MS),
     )
         .prop_map(
@@ -299,9 +305,9 @@ fn a_page_is_served_when_its_origin_is_listed_and_only_then() {
     // The page's own origin is often one of those listed.
     let listed = proptest::collection::vec(origin(), 0..5);
     let own = (origin(), any::<Option<Index>>(), spelling());
-    let misspelled = Tally::of("a listed origin spelled as it must not be");
+    let misspelled = Tally::of("a listed origin spelled as it must not be", 64);
     let requests = (asked(), listed, own, 0..8u8);
-    check(seeds!("pages"), requests, |case| {
+    check_met(seeds!("pages"), requests, &[&misspelled], |case| {
         let (asked, listed, (other, own, how), any) = case;
         let page = match own {
             Some(at) if !listed.is_empty() => at.get(listed),
@@ -368,7 +374,6 @@ fn a_page_is_served_when_its_origin_is_listed_and_only_then() {
             }
         })
     });
-    misspelled.once_in(32);
 }
 
 // ── damage ───────────────────────────────────────────────────────────────────
@@ -683,9 +688,10 @@ fn outside() -> impl Strategy<Value = Outside> {
 
 #[test]
 fn a_number_outside_its_bounds_is_refused_and_no_printer_hears_of_it() {
-    let tallies = OUTSIDE.map(Tally::of);
+    let tallies = OUTSIDE.map(|name| Tally::of(name, 32));
     let cases = (job_2(), outside(), any::<Index>());
-    check(seeds!("outside"), cases, |(job, outside, at)| {
+    check_met(seeds!("outside"), cases, &tallies.each_ref(), |case| {
+        let (job, outside, at) = case;
         let (path, mut body) = job.clone();
         let items = body["items"].as_array_mut().unwrap();
         let (code, index) = match outside {
@@ -715,14 +721,12 @@ fn a_number_outside_its_bounds_is_refused_and_no_printer_hears_of_it() {
             let place = index.is_none_or(|i| text.starts_with(&format!("item {i}: ")));
             let right = place && (told == index || !asked.is_a_job());
             let named = text.contains(outside.name());
-            ok(right && named && word(&answer, "reason_code") == code, || {
-                format!("{status}: {answer}, not {code} for item {index:?}")
-            })
+            ok(
+                right && named && word(&answer, "reason_code") == code,
+                || format!("{status}: {answer}, not {code} for item {index:?}"),
+            )
         })
     });
-    for tally in tallies {
-        tally.once_in(64);
-    }
 }
 
 /// Bytes of a body are changed; what it says then may still be a request.
@@ -783,6 +787,7 @@ fn a_damaged_query_is_refused() {
         "/v1/system/printers",
         "/v2/system/printers",
         "/v2/system/serial",
+        "/v2/system/usb",
         "/v1/printers/front/test",
     ];
     virtually(async {
@@ -851,13 +856,14 @@ fn connection() -> impl Strategy<Value = Connection> {
             }
         ),
         serial().prop_map(Connection::Serial),
-        (any::<u16>(), any::<u16>(), of(words()), of(words())).prop_map(
-            |(vendor_id, product_id, serial, port_path)| {
+        (any::<[u16; 2]>(), of(words()), of(words()), of(hold())).prop_map(
+            |([vendor_id, product_id], serial, port_path, hold)| {
                 Connection::Usb(v2::Usb {
                     vendor_id,
                     product_id,
                     serial,
                     port_path,
+                    hold,
                 })
             }
         ),

@@ -209,6 +209,7 @@ fn on(ports: &Arc<FakePorts>, settings: &Settings) -> (Router, Arc<Registry>) {
         spooler: None,
         drawer: None,
         serial: Some(Arc::new(FakeSystem(ports.clone()))),
+        usb: None,
         ..Systems::this()
     };
     let reg = Registry::start_on(settings, systems);

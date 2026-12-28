@@ -1,9 +1,15 @@
-//! Lane S: what is said of a printer. A printer on a serial port has paper or has not, and answers
-//! `DLE EOT` in time, late, with nonsense or not at all. A look, and a job that is sent only to a
-//! printer that is ready, say what was so when it was asked — or that it is not known.
+//! Lane S: what is said of a printer. A printer on a serial port or on USB has paper or has not, and
+//! answers `DLE EOT` in time, late, with nonsense or not at all; a USB printer's port status is true,
+//! says that all is well whatever is the matter, or cannot be had. A look, and a job that is sent only
+//! to a printer that is ready, say what was so when it was asked — or that it is not known, when any
+//! answer did not come in time.
 //!
-//! What cannot be checked here: that the bits mean this on a real printer. The table below is from
-//! memory, as the service's is.
+//! An answer that comes later than one second after its question may be taken for a later question's.
+//! What is said then is not looked at, and nothing else is let pass: neither a step before it nor one
+//! after it.
+//!
+//! What cannot be checked here: that the bits mean this on a real printer. The tables below are from
+//! memory, as the service's are.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,13 +20,18 @@ use print_service::config::Platform;
 use print_service::printers::{device_of, Registry, Systems};
 use print_service::serial::{Lines, SerialError, SerialPort, SerialSettings, SerialSystem};
 use print_service::status::ANSWER;
+use print_service::usb::{UsbDevice, UsbSystem};
 use print_service::{api, Settings};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::select;
 use serde_json::{json, Value};
 
-use crate::common::{check, ok, post_json, seeds, virtually, word, Tally, Verdict};
+use crate::common::{check_kinds, ok, post_json, seeds, virtually, word, Tally, Verdict};
+
+/// An answer that comes later than so many milliseconds after its question may be taken for a later
+/// question's.
+const BOUND: u64 = 1000;
 
 /// What is the matter with the printer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -60,6 +71,15 @@ impl State {
     }
 }
 
+/// The port status of a USB printer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortStatus {
+    None,
+    /// The one that means that nothing is wrong, always.
+    Fine,
+    True,
+}
+
 /// How it answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Answers {
@@ -92,32 +112,96 @@ struct Step {
     /// Whether the profile says how the printer is asked.
     asks: bool,
     keep: bool,
-    /// Whether the flow control obeys CTS, and whether that is low.
+    /// Whether the flow control obeys CTS, and whether that is low. (Not on USB.)
     obeyed: bool,
     low: bool,
+    /// On USB only.
+    port: PortStatus,
     what: What,
 }
 
-fn state() -> impl Strategy<Value = State> {
-    let faults = any::<[bool; 6]>().prop_map(|on| State {
+impl Step {
+    /// What the port status says is wrong; `None`: there is none.
+    fn by_port(&self) -> Option<Vec<&'static str>> {
+        let State {
+            paper_out,
+            offline,
+            error,
+            ..
+        } = self.state;
+        let all = [
+            (paper_out, "paper_out"),
+            (offline, "offline"),
+            (error, "error"),
+        ];
+        let wrong = all.into_iter().filter(|(on, _)| *on).map(|(_, word)| word);
+        match self.port {
+            PortStatus::None => None,
+            PortStatus::Fine => Some(Vec::new()),
+            PortStatus::True => Some(wrong.collect()),
+        }
+    }
+
+    /// Whether every answer comes in time.
+    fn is_in_time(&self) -> bool {
+        matches!(self.answers, Answers::After(ms) if ms < 500)
+    }
+
+    /// A look that asks, at a printer that says nothing by its port or its line.
+    fn look(after: u64, state: State, ms: u64, keep: bool) -> Step {
+        Step {
+            after,
+            state,
+            answers: Answers::After(ms),
+            unasked: Vec::new(),
+            asks: true,
+            keep,
+            obeyed: false,
+            low: false,
+            port: PortStatus::None,
+            what: What::Look,
+        }
+    }
+}
+
+fn state_of(on: [bool; 6]) -> State {
+    State {
         offline: on[0],
         cover: on[1],
         paper_out: on[2],
         error: on[3],
         cutter: on[4],
         paper_low: on[5],
-    });
-    let low = |paper_low| State {
-        paper_low,
-        ..State::default()
-    };
-    prop_oneof![2 => any::<bool>().prop_map(low), 3 => faults]
+    }
+}
+
+/// A printer that is well, but for its paper that may be near the end.
+fn well() -> impl Strategy<Value = State> {
+    any::<bool>().prop_map(|low| state_of([false, false, false, false, false, low]))
+}
+
+/// One that has this fault, and maybe others.
+fn faulty(fault: usize) -> impl Strategy<Value = State> {
+    any::<[bool; 6]>().prop_map(move |mut on| {
+        on[fault] = true;
+        state_of(on)
+    })
+}
+
+fn state() -> impl Strategy<Value = State> {
+    prop_oneof![2 => well(), 3 => any::<[bool; 6]>().prop_map(state_of)]
+}
+
+/// Milliseconds, often by the same clock: then a late answer and a right one come together.
+fn ms(from: u64, to: u64) -> impl Strategy<Value = u64> {
+    prop_oneof![from..=to, (from / 50..=to / 50).prop_map(|n| n * 50)]
 }
 
 fn step() -> impl Strategy<Value = Step> {
     let answers = prop_oneof![
-        3 => (0..450u64).prop_map(Answers::After),
-        2 => (550..950u64).prop_map(Answers::After),
+        3 => ms(0, 450).prop_map(Answers::After),
+        2 => ms(550, BOUND).prop_map(Answers::After),
+        1 => ms(BOUND + 50, 2600).prop_map(Answers::After),
         1 => (0..4usize).prop_map(Answers::Stops),
         1 => select(&[0x00, 0xFF, 0x11, 0x13, 0x02, 0x92][..]).prop_map(Answers::Nonsense),
     ];
@@ -133,11 +217,12 @@ fn step() -> impl Strategy<Value = Step> {
         proptest::bool::weighted(0.4),
         any::<bool>(),
         proptest::bool::weighted(0.85),
+        select(&[PortStatus::None, PortStatus::Fine, PortStatus::True][..]),
     );
-    let after = prop_oneof![2 => Just(0), 3 => 0..2000u64];
+    let after = prop_oneof![2 => Just(0), 3 => ms(0, 2000)];
     (after, state(), answers, unasked, line, what).prop_map(
         |(after, state, answers, unasked, line, what)| {
-            let (obeyed, low, keep, asks) = line;
+            let (obeyed, low, keep, asks, port) = line;
             Step {
                 after,
                 state,
@@ -147,20 +232,129 @@ fn step() -> impl Strategy<Value = Step> {
                 keep,
                 obeyed,
                 low,
+                port,
                 what,
             }
         },
     )
 }
 
+/// Whether the printer is on USB, and what happens to it.
+type Case = (bool, Vec<Step>);
+
+/// These steps, and then others.
+fn begun(
+    usb: impl Strategy<Value = bool> + 'static,
+    with: impl Strategy<Value = Vec<Step>> + 'static,
+) -> BoxedStrategy<Case> {
+    let case = (usb, with, vec(step(), 1..12)).prop_map(|(usb, with, then)| {
+        let only_its_own = |step: Step| match usb {
+            true => Step {
+                obeyed: false,
+                ..step
+            },
+            false => Step {
+                port: PortStatus::None,
+                ..step
+            },
+        };
+        let steps = with.into_iter().chain(then);
+        (usb, steps.map(only_its_own).collect())
+    });
+    case.boxed()
+}
+
+/// The kinds of cases. All but the first begin with what is not to be left to chance.
+fn kinds() -> [BoxedStrategy<Case>; 5] {
+    let soon = || ms(0, 400);
+    let in_time = || ms(100, 450);
+    // The first answer of a printer that was offline comes within the bound, after the next look has
+    // begun or before. That look, at a printer that is well now, says so; and the one after it that it
+    // is not.
+    let near = (faulty(0), ms(550, BOUND), soon(), well(), in_time());
+    let near = (near, 0..5usize, any::<bool>()).prop_flat_map(|(first, fault, keep)| {
+        let (offline, late, after, well, answers) = first;
+        faulty(fault).prop_map(move |bad| {
+            vec![
+                Step::look(0, offline, late, keep),
+                Step::look(after, well, answers, keep),
+                Step::look(0, bad, answers, keep),
+            ]
+        })
+    });
+    // It comes beyond the bound, when the next look has just asked and not heard yet.
+    let far = (
+        faulty(0),
+        soon(),
+        well(),
+        in_time(),
+        1..=100u64,
+        any::<bool>(),
+    );
+    let far = far.prop_map(|(offline, after, well, answers, later, keep)| {
+        let late = BOUND + after + later;
+        vec![
+            Step::look(0, offline, late, keep),
+            Step::look(after, well, answers, keep),
+        ]
+    });
+    // Its port status says what is wrong with a printer that nobody asks.
+    let by_port = select(&[0, 2, 3][..])
+        .prop_flat_map(faulty)
+        .prop_map(|bad| {
+            vec![Step {
+                asks: false,
+                port: PortStatus::True,
+                ..Step::look(0, bad, 0, true)
+            }]
+        });
+    // A job is not sent, and is asked for again when the printer is well.
+    let job = (0..5usize).prop_flat_map(faulty);
+    let job = (job, well(), in_time()).prop_map(|(bad, well, answers)| {
+        let job = |state, again| Step {
+            what: What::Job {
+                checked: true,
+                again,
+            },
+            ..Step::look(0, state, answers, true)
+        };
+        vec![job(bad, false), job(well, true)]
+    });
+    [
+        begun(any::<bool>(), Just(Vec::new())),
+        begun(any::<bool>(), near),
+        begun(any::<bool>(), far),
+        begun(Just(true), by_port),
+        begun(any::<bool>(), job),
+    ]
+}
+
+/// A byte the printer sent or will have sent.
+#[derive(Debug, Clone, Copy)]
+struct Coming {
+    at: u64,
+    byte: u8,
+    /// Which question it answers, of all; 0: none.
+    to: usize,
+    /// It comes too late, or it has no place any more: one that came too late was taken for it.
+    stray: bool,
+}
+
 struct Seen {
     /// Milliseconds; only a wait for an answer and the time between two steps take any.
     now: u64,
-    /// What the printer sent or will have sent, by when it is there.
-    coming: Vec<(u64, u8)>,
+    /// By when it is there.
+    coming: Vec<Coming>,
     step: Step,
-    /// How many questions were asked in this step.
+    /// How many questions were asked in this step, and in all.
     questions: usize,
+    all_questions: usize,
+    /// An answer is waited for.
+    waited_for: bool,
+    /// One was taken for an answer in this step that had no place there ([`Coming::stray`]).
+    mistaken: bool,
+    /// How many answers came late, but within the bound, and were thrown away.
+    near: u32,
     /// The jobs of this step.
     got: Vec<Vec<u8>>,
     /// A job has not left the port.
@@ -175,14 +369,36 @@ impl Seen {
             self.broken.push("asked in the middle of a job");
         }
         self.questions += 1;
+        self.all_questions += 1;
+        self.waited_for = true;
         let answer = self.step.state.answers()[n - 1];
         let comes = match self.step.answers {
-            Answers::After(ms) => Some((self.now + ms, answer)),
-            Answers::Stops(after) => (self.questions <= after).then_some((self.now, answer)),
-            Answers::Nonsense(byte) => Some((self.now, byte)),
+            Answers::After(ms) => Some((ms, answer)),
+            Answers::Stops(after) => (self.questions <= after).then_some((0, answer)),
+            Answers::Nonsense(byte) => Some((0, byte)),
         };
-        self.coming.extend(comes);
-        self.coming.sort_by_key(|(at, _)| *at);
+        self.coming.extend(comes.map(|(ms, byte)| Coming {
+            at: self.now + ms,
+            byte,
+            to: self.all_questions,
+            stray: ms > BOUND,
+        }));
+        self.coming.sort_by_key(|c| c.at);
+    }
+
+    /// The service has read `c`.
+    fn read(&mut self, c: Coming) {
+        if !std::mem::take(&mut self.waited_for) {
+            self.threw_away(c);
+        } else if c.stray {
+            self.mistaken = true;
+            let its = self.coming.iter_mut().find(|c| c.to == self.all_questions);
+            its.into_iter().for_each(|c| c.stray = true);
+        }
+    }
+
+    fn threw_away(&mut self, c: Coming) {
+        self.near += u32::from(c.to > 0 && !c.stray);
     }
 }
 
@@ -207,6 +423,24 @@ impl SerialSystem for Printer {
 
     fn list(&self) -> Result<Vec<SerialPortInfo>, String> {
         Ok(Vec::new())
+    }
+}
+
+/// The same printer as the only one on USB.
+impl UsbSystem for Printer {
+    fn list(&self) -> Result<Vec<UsbDevice>, String> {
+        Ok(vec![UsbDevice {
+            vendor_id: 0x04B8,
+            product_id: 0x0202,
+            serial: None,
+            port_path: Some("1-1".into()),
+            id: None,
+            path: Some("lp0".into()),
+        }])
+    }
+
+    fn open(&self, _path: &str) -> Result<Box<dyn SerialPort>, SerialError> {
+        Ok(Box::new(self.clone()))
     }
 }
 
@@ -235,21 +469,37 @@ impl SerialPort for Printer {
     }
 
     fn forget_input(&mut self) -> Result<(), SerialError> {
-        self.with(|s| s.coming.retain(|(at, _)| *at > s.now));
+        self.with(|s| {
+            let there = s.coming.partition_point(|c| c.at <= s.now);
+            let there: Vec<Coming> = s.coming.drain(..there).collect();
+            there.into_iter().for_each(|c| s.threw_away(c));
+        });
         Ok(())
+    }
+
+    fn port_status(&self) -> Result<Option<u8>, SerialError> {
+        let wrong = self.with(|s| s.step.by_port());
+        Ok(wrong.map(|wrong| {
+            let wrong = |word| wrong.contains(&word);
+            let bit = |on: bool, bit: u8| if on { bit } else { 0 };
+            bit(wrong("paper_out"), 0x20)
+                | bit(!wrong("offline"), 0x10)
+                | bit(!wrong("error"), 0x08)
+        }))
     }
 
     fn read(&mut self, _deadline: Instant) -> Result<Option<u8>, SerialError> {
         Ok(self.with(|s| {
             let until = s.now + ANSWER.as_millis() as u64;
             match s.coming.first().copied() {
-                Some((at, byte)) if at <= until => {
+                Some(c) if c.at <= until => {
                     s.coming.remove(0);
-                    s.now = s.now.max(at);
-                    Some(byte)
+                    s.now = s.now.max(c.at);
+                    s.read(c);
+                    Some(c.byte)
                 }
                 _ => {
-                    s.now = until;
+                    (s.now, s.waited_for) = (until, false);
                     None
                 }
             }
@@ -263,47 +513,58 @@ struct Met {
     ready: u32,
     not_ready: u32,
     not_known: u32,
+    by_port: u32,
     not_sent: u32,
     sent_at_last: u32,
+    near: u32,
+    far: u32,
 }
 
-/// Whether `status` is true of the printer in this step. `surely`: every answer comes in time, and
-/// none to an earlier question is on its way.
-fn is_true(step: &Step, status: &Value, surely: bool) -> Verdict {
-    let reasons: Vec<&str> = status["reasons"]
+/// Whether `status` is the truth about the printer in this step: all of it when every answer comes in
+/// time, and nothing by its answers when one does not.
+fn is_true(step: &Step, status: &Value) -> Verdict {
+    let mut reasons: Vec<&str> = status["reasons"]
         .as_array()
         .map(|all| all.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    let (ready, source) = (word(status, "ready"), word(status, "source"));
-    let faults = step.state.faults();
-    let right = if step.obeyed && step.low {
-        (ready, source) == ("no", "port_signal") && reasons == ["offline"]
-    } else if !step.asks {
-        (ready, source) == ("unknown", "none") && reasons.is_empty()
+    let mut faults = step.state.faults();
+    let by_port = step.by_port();
+    let (ready, mut want, source) = if step.obeyed && step.low {
+        ("no", vec!["offline"], "port_signal")
+    } else if step.asks && step.is_in_time() {
+        let ready = if faults.is_empty() { "yes" } else { "no" };
+        faults.extend(step.state.paper_low.then_some("paper_low"));
+        (ready, faults, "printer_answer")
     } else {
-        let said: Vec<&str> = reasons.iter().copied().filter(|r| *r != "no_answer").collect();
-        let whole = said.len() == reasons.len();
-        let low = said.contains(&"paper_low");
-        let true_faults = |r: &&str| faults.contains(r) || (*r == "paper_low" && step.state.paper_low);
-        let known = match ready {
-            "yes" => whole && faults.is_empty() && low == step.state.paper_low,
-            "no" => said.iter().any(|r| faults.contains(r)) && said.iter().all(true_faults),
-            "unknown" => !surely && reasons == ["no_answer"],
-            _ => false,
-        };
-        // Nothing is left out when every answer came.
-        let all = faults.len() + usize::from(step.state.paper_low);
-        known && source == "printer_answer" && (!surely || (whole && said.len() == all))
+        // The port status is no answer of the printer's, and stands without one.
+        let silent = step.asks.then_some("no_answer");
+        match by_port {
+            Some(mut wrong) if !wrong.is_empty() => {
+                wrong.extend(silent);
+                ("no", wrong, "usb_port_status")
+            }
+            _ if step.asks => ("unknown", vec!["no_answer"], "printer_answer"),
+            Some(_) => ("yes", Vec::new(), "usb_port_status"),
+            None => ("unknown", Vec::new(), "none"),
+        }
     };
-    ok(right, || format!("not true: {status}"))
+    reasons.sort_unstable();
+    want.sort_unstable();
+    let said = (word(status, "ready"), reasons, word(status, "source"));
+    let want = (ready, want, source);
+    ok(said == want, || format!("not {want:?}: {status}"))
 }
 
-async fn on_a_printer(steps: &[Step], met: &mut Met) -> Verdict {
+async fn on_a_printer(usb: bool, steps: &[Step], met: &mut Met) -> Verdict {
     let printer = Printer(Arc::new(Mutex::new(Seen {
         now: 0,
         coming: Vec::new(),
         step: steps[0].clone(),
         questions: 0,
+        all_questions: 0,
+        waited_for: false,
+        mistaken: false,
+        near: 0,
         got: Vec::new(),
         printing: false,
         broken: Vec::new(),
@@ -319,6 +580,7 @@ async fn on_a_printer(steps: &[Step], met: &mut Met) -> Verdict {
         spooler: None,
         drawer: None,
         serial: Some(Arc::new(printer.clone())),
+        usb: Some(Arc::new(printer.clone())),
         devices: Arc::new(device_of),
     };
     let reg = Registry::start_on(&settings, systems);
@@ -327,22 +589,25 @@ async fn on_a_printer(steps: &[Step], met: &mut Met) -> Verdict {
     let mut last = (0, false);
     for (n, step) in steps.iter().enumerate() {
         let here = |e: String| format!("step {n}: {e}");
-        let late = printer.with(|s| {
+        printer.with(|s| {
             s.now += step.after;
-            let now = s.now;
-            s.coming.splice(0..0, step.unasked.iter().map(|b| (now, *b)));
-            s.coming.sort_by_key(|(at, _)| *at);
-            (s.step, s.questions) = (step.clone(), 0);
+            let unasked = |byte: &u8| Coming {
+                at: s.now,
+                byte: *byte,
+                to: 0,
+                stray: false,
+            };
+            let unasked: Vec<Coming> = step.unasked.iter().map(unasked).collect();
+            s.coming.splice(0..0, unasked);
+            s.coming.sort_by_key(|c| c.at);
+            (s.step, s.questions, s.mistaken) = (step.clone(), 0, false);
             s.got.clear();
-            s.coming.iter().any(|(at, _)| *at > now)
         });
-        let in_time = matches!(step.answers, Answers::After(ms) if ms < 500);
-        let surely = in_time && !late;
         let on = On {
             app: &app,
+            usb,
             printer: &printer,
             step,
-            surely,
         };
         let done = match step.what {
             What::Look => on.look(met).await,
@@ -351,7 +616,9 @@ async fn on_a_printer(steps: &[Step], met: &mut Met) -> Verdict {
         done.map_err(here)?;
         let broken = printer.with(|s| s.broken.join("; "));
         ok(broken.is_empty(), || here(broken))?;
+        met.far += u32::from(on.is_mistaken());
     }
+    met.near = printer.with(|s| s.near);
     reg.begin_stop();
     reg.join_workers().await;
     Ok(())
@@ -360,13 +627,26 @@ async fn on_a_printer(steps: &[Step], met: &mut Met) -> Verdict {
 /// One step on the service.
 struct On<'a> {
     app: &'a Router,
+    usb: bool,
     printer: &'a Printer,
     step: &'a Step,
-    /// See [`is_true`].
-    surely: bool,
 }
 
 impl On<'_> {
+    /// An answer that came beyond the bound was taken for another in this step, or one whose place such
+    /// a one had taken. This alone lets a status be untrue.
+    fn is_mistaken(&self) -> bool {
+        self.printer.with(|s| s.mistaken)
+    }
+
+    fn is_true(&self, status: &Value) -> Verdict {
+        if self.is_mistaken() {
+            Ok(())
+        } else {
+            is_true(self.step, status)
+        }
+    }
+
     /// The printer as a request describes it.
     fn described(&self, checked: bool) -> Value {
         let mut profile = json!({"base": "80mm"});
@@ -382,8 +662,12 @@ impl On<'_> {
         } else {
             "per_job"
         };
-        json!({"profile": profile, "connection": {"kind": "serial", "port": "COM3", "baud": 9600,
-            "flow": flow, "hold": hold}})
+        let connection = if self.usb {
+            json!({"kind": "usb", "vendor_id": 0x04B8, "product_id": 0x0202, "hold": hold})
+        } else {
+            json!({"kind": "serial", "port": "COM3", "baud": 9600, "flow": flow, "hold": hold})
+        };
+        json!({"profile": profile, "connection": connection})
     }
 
     async fn look(&self, met: &mut Met) -> Verdict {
@@ -392,11 +676,13 @@ impl On<'_> {
             json!({"schema_version": 2, "wait_ms": 20_000, "printer": self.described(false)});
         let (code, answer) = post_json(self.app, "/v2/look", &body).await;
         ok(code == 200, || format!("{code}: {answer}"))?;
-        is_true(step, &answer["status"], self.surely)?;
+        self.is_true(&answer["status"])?;
         let ready = word(&answer["status"], "ready");
         met.ready += u32::from(ready == "yes");
-        met.not_ready += u32::from(ready == "no" && !(step.obeyed && step.low));
         met.not_known += u32::from(ready == "unknown" && step.asks);
+        let source = word(&answer["status"], "source");
+        met.not_ready += u32::from(ready == "no" && source == "printer_answer");
+        met.by_port += u32::from(ready == "no" && source == "usb_port_status");
         let state = if ready == "no" { "not_ready" } else { "ready" };
         ok(word(&answer, "state") == state, || answer.to_string())?;
         let got = self.printer.with(|s| s.got.len());
@@ -442,11 +728,14 @@ impl On<'_> {
             ok(told && answer["reason_code"].is_null(), || {
                 wrong("told otherwise")
             })?;
-            is_true(step, status, self.surely)
+            self.is_true(status)
         } else {
             ok(outcome == "printed" && code == 200, || wrong("not printed"))?;
             let low = step.obeyed && step.low;
-            let known = low || (step.asks && self.surely && !step.state.faults().is_empty());
+            let by_port = step.by_port().is_some_and(|wrong| !wrong.is_empty());
+            let by_port = by_port && !(step.asks && step.is_in_time());
+            let answered = step.asks && step.is_in_time() && !step.state.faults().is_empty();
+            let known = low || ((by_port || answered) && !self.is_mistaken());
             ok(!(checked && known), || wrong("known not to be ready"))?;
             let has_it = |job: &Vec<u8>| job.windows(text.len()).any(|w| w == text.as_bytes());
             ok(got.len() == 1 && got.iter().all(has_it), || {
@@ -459,32 +748,61 @@ impl On<'_> {
     }
 }
 
+/// The first answer of a printer that was offline comes after it was given up; the printer is well when
+/// it is asked again. On both sides of the bound, by one millisecond.
+#[test]
+fn an_answer_within_the_bound_is_not_taken_for_a_later_ones() {
+    let offline = State {
+        offline: true,
+        ..State::default()
+    };
+    for (usb, keep) in [(false, false), (false, true), (true, true)] {
+        for late in [501, 700, BOUND, BOUND + 1] {
+            let look = |state, ms| Step::look(0, state, ms, keep);
+            let steps = [look(offline, late), look(State::default(), 200)];
+            let mut met = Met::default();
+            virtually(on_a_printer(usb, &steps, &mut met)).unwrap();
+            let far = u32::from(late > BOUND);
+            assert_eq!((met.near, met.far), (1 - far, far), "{late}");
+            assert_eq!(met.not_known, 1, "{late}");
+            assert_eq!((met.ready, met.not_ready), (1 - far, far), "{late}");
+        }
+    }
+}
+
 #[test]
 fn what_is_said_of_a_printer_was_so_when_it_was_asked() {
     let tallies = [
-        Tally::of("a look says that the printer is ready"),
-        Tally::of("a look says that it is not, by its answers"),
-        Tally::of("a look says that it is not known"),
-        Tally::of("a job is not sent to a printer that is not ready"),
-        Tally::of("and is printed when it is asked for again"),
+        "a look says that the printer is ready",
+        "a look says that it is not, by its answers",
+        "a look says that it is not known",
+        "a look says that it is not, by a USB printer's port status",
+        "a job is not sent to a printer that is not ready",
+        "and is printed when it is asked for again",
+        "an answer that comes late, but within the bound, is thrown away",
+        "an answer that comes beyond the bound is taken for another",
     ];
-    check(seeds!("status"), vec(step(), 1..12), |steps| {
+    let kinds = kinds();
+    let tallies = tallies.map(|what| Tally::of(what, kinds.len() as u32));
+    check_kinds(seeds!("status"), &kinds, &tallies.each_ref(), |case| {
+        let (usb, steps) = case;
         let mut met = Met::default();
-        virtually(on_a_printer(steps, &mut met))?;
+        virtually(on_a_printer(*usb, steps, &mut met))?;
         let Met {
             ready,
             not_ready,
             not_known,
+            by_port,
             not_sent,
             sent_at_last,
+            near,
+            far,
         } = met;
-        let times = [ready, not_ready, not_known, not_sent, sent_at_last];
-        for (tally, n) in tallies.iter().zip(times) {
-            tally.add(n);
+        let job = [not_sent, sent_at_last];
+        let times = [[ready, not_ready], [not_known, by_port], job, [near, far]];
+        for (tally, n) in tallies.iter().zip(times.concat()) {
+            tally.when(n > 0);
         }
         Ok(())
     });
-    for tally in tallies {
-        tally.once_in(8);
-    }
 }

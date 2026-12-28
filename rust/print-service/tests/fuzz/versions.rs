@@ -7,7 +7,7 @@ use print_contract::v2::{
     Ability, About, Align, Capabilities, Cutter, Double, DriverPage, ErrorAnswer, JobAnswer,
     Outcome, PaperBase, Preview, PreviewKind, PreviewLine, PrinterStatus, QrDrawing, Ready,
     SerialPortInfo, SerialPortList, SkippedItem, State, Status, StatusReason, StatusSource,
-    Substituted, SystemPrinter, SystemPrinterList,
+    Substituted, SystemPrinter, SystemPrinterList, UsbPrinterInfo, UsbPrinterList,
 };
 use print_service::config::Platform;
 use print_service::Settings;
@@ -354,7 +354,14 @@ fn about() -> impl Strategy<Value = About> {
         })
 }
 
-fn lists() -> impl Strategy<Value = (SystemPrinterList, SerialPortList, ErrorAnswer)> {
+type Lists = (
+    SystemPrinterList,
+    SerialPortList,
+    UsbPrinterList,
+    ErrorAnswer,
+);
+
+fn lists() -> impl Strategy<Value = Lists> {
     let printer =
         (words(), words(), words(), any::<bool>()).prop_map(|(name, driver, port, default)| {
             SystemPrinter {
@@ -371,33 +378,56 @@ fn lists() -> impl Strategy<Value = (SystemPrinterList, SerialPortList, ErrorAns
             bluetooth,
         }
     });
+    let usb = (
+        any::<[u16; 2]>(),
+        [some_words(), some_words()],
+        [some_words(), some_words()],
+    );
+    let usb = (usb, any::<bool>(), some_words()).prop_map(|(ids, can_open, why_not)| {
+        let ([vendor_id, product_id], [serial, port_path], [manufacturer, model]) = ids;
+        UsbPrinterInfo {
+            vendor_id,
+            product_id,
+            serial,
+            port_path,
+            manufacturer,
+            model,
+            can_open,
+            why_not,
+        }
+    });
     let error = (words(), words()).prop_map(|(reason_code, reason_text)| ErrorAnswer {
         schema_version: 2,
         reason_code,
         reason_text,
     });
-    (any::<bool>(), vec(printer, 0..3), vec(port, 0..3), error).prop_map(
-        |(supported, printers, ports, error)| {
-            let printers = SystemPrinterList {
-                schema_version: 2,
-                supported,
-                printers,
-            };
-            let ports = SerialPortList {
-                schema_version: 2,
-                supported,
-                ports,
-            };
-            (printers, ports, error)
-        },
-    )
+    let lists = (vec(printer, 0..3), vec(port, 0..3), vec(usb, 0..3));
+    (any::<bool>(), lists, error).prop_map(|(supported, (printers, ports, usb), error)| {
+        let printers = SystemPrinterList {
+            schema_version: 2,
+            supported,
+            printers,
+        };
+        let ports = SerialPortList {
+            schema_version: 2,
+            supported,
+            ports,
+        };
+        let usb = UsbPrinterList {
+            schema_version: 2,
+            supported,
+            printers: usb,
+        };
+        (printers, ports, usb, error)
+    })
 }
 
 #[test]
 fn an_answer_of_a_newer_service_is_read() {
     let answers = (job(), preview(), status(), about(), lists());
     check(seeds!("answers"), (answers, tomorrow()), |(answers, t)| {
-        let (job, preview, status, about, (printers, ports, error)) = answers;
+        let (job, preview, status, about, (printers, ports, usb, error)) = answers;
+        reads(usb, t)?;
         reads(job, t)?;
         reads(preview, t)?;
         reads(status, t)?;

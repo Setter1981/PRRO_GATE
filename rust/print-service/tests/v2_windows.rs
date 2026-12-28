@@ -353,7 +353,7 @@ async fn a_session_without_a_settings_file_prints_on_the_sessions_default_printe
     assert_eq!(about.listen, "127.0.0.1:9212");
     assert_eq!(
         about.connections,
-        ["tcp", "windows_raw", "windows_driver", "serial"]
+        ["tcp", "windows_raw", "windows_driver", "serial", "usb"]
     );
 
     let default = json!({"kind": "windows_driver", "printer": "@default"});
@@ -443,13 +443,15 @@ async fn a_windows_service_refuses_a_described_default_printer() {
     assert_eq!(windows.get(|s| (s.raw.len(), s.drawn.len())), (1, 1));
 }
 
-/// A build without a print system (any system but Windows), here one without serial ports too.
+/// A build without a print system (any system but Windows), here one without serial ports and USB
+/// printers too.
 #[tokio::test]
 async fn a_build_without_windows_refuses_its_connections_and_does_not_name_them() {
     let none = Systems {
         spooler: None,
         drawer: None,
         serial: None,
+        usb: None,
         ..Systems::this()
     };
     let reg = Registry::start_on(&Settings::default(), none);

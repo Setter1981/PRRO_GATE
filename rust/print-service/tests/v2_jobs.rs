@@ -537,23 +537,6 @@ async fn refusal(svc: &Service, connection: Value, profile: Value) -> (u16, Stri
 }
 
 #[tokio::test]
-async fn a_valid_usb_printer_is_not_in_this_build_yet() {
-    let svc = Service::start("").await;
-    for connection in [
-        json!({"kind": "usb", "vendor_id": 1208, "product_id": 514}),
-        json!({"kind": "usb", "vendor_id": 1208, "product_id": 514, "serial": "J2",
-               "port_path": "1-4.2"}),
-    ] {
-        let (code, reason, said) = refusal(&svc, connection, mm58()).await;
-        assert_eq!((code, reason.as_str()), (400, "connection_not_supported"));
-        assert_eq!(
-            said,
-            "this build of the print service has no usb connection yet"
-        );
-    }
-}
-
-#[tokio::test]
 async fn a_description_that_is_not_valid_is_refused_naming_the_field() {
     let svc = Service::start("allow_file_connection = true").await;
     // A port's right name here, and one that is right on the other system.
@@ -610,6 +593,7 @@ async fn a_description_that_is_not_valid_is_refused_naming_the_field() {
         (usb("vendor_id", json!(65536)), "connection.vendor_id: "),
         (usb("serial", json!(" ")), "printer.connection: serial"),
         (usb("port_path", json!("a\u{7}")), "connection: port_path"),
+        (usb("hold", json!(1)), "printer.connection.hold: "),
         (
             json!({"kind": "usb", "vendor_id": 1208}),
             "missing field `product_id`",
@@ -664,6 +648,14 @@ async fn a_description_that_is_not_valid_is_refused_naming_the_field() {
         (
             serial("port", json!(port)),
             "port is longer than 255 characters",
+        ),
+        (
+            usb("serial", json!(a(256))),
+            "serial is longer than 255 characters",
+        ),
+        (
+            usb("port_path", json!(a(256))),
+            "port_path is longer than 255 characters",
         ),
     ] {
         bad_printer(&svc, connection, mm58(), want).await;
@@ -757,14 +749,10 @@ async fn a_file_connection_is_refused_unless_the_settings_allow_it() {
 async fn a_look_and_a_test_sheet_are_refused_where_a_job_is() {
     let dir = tempfile::tempdir().unwrap();
     let svc = Service::start("").await;
-    for connection in [
-        json!({"kind": "file", "dir": dir.path()}),
-        json!({"kind": "usb", "vendor_id": 1208, "product_id": 514}),
-    ] {
-        for path in ["/v2/look", "/v2/test"] {
-            let (code, a) = post(&svc, path, &look(connection.clone(), mm58())).await;
-            assert_refused(code, &a, "connection_not_supported", "connection");
-        }
+    let folder = json!({"kind": "file", "dir": dir.path()});
+    for path in ["/v2/look", "/v2/test"] {
+        let (code, a) = post(&svc, path, &look(folder.clone(), mm58())).await;
+        assert_refused(code, &a, "connection_not_supported", "connection");
     }
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }

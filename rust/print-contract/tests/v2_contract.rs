@@ -4,7 +4,7 @@ use print_contract::v2::{
     reason, About, Capabilities, Connection, Cutter, ErrorAnswer, Flow, Hold, Item, JobAnswer,
     LookRequest, Outcome, PaperBase, Parity, PrintRequest, Printer, PrinterStatus, Profile, Qr,
     QrDrawing, RawRequest, Ready, Serial, SerialPortList, State, Status, StatusReason,
-    StatusSource, SystemPrinterList, Tcp, Usb, CONNECTION_KINDS, SCHEMA_VERSION,
+    StatusSource, SystemPrinterList, Tcp, Usb, UsbPrinterList, CONNECTION_KINDS, SCHEMA_VERSION,
 };
 use print_contract::{Base, Cut, Mode};
 use serde_json::{json, Value};
@@ -18,7 +18,7 @@ fn connections() -> Vec<Value> {
         json!({"kind": "serial", "port": "COM3", "baud": 9600, "data_bits": 7, "parity": "even",
                "stop_bits": 2, "flow": "rts_cts", "hold": "keep_open", "open_timeout_ms": 12000}),
         json!({"kind": "usb", "vendor_id": 1208, "product_id": 514, "serial": "A1",
-               "port_path": "1-2.3"}),
+               "port_path": "1-2.3", "hold": "keep_open"}),
         json!({"kind": "file", "dir": "/tmp/out"}),
     ]
 }
@@ -96,6 +96,7 @@ fn what_a_serial_or_usb_connection_leaves_out_is_left_out() {
         product_id: 514,
         serial: None,
         port_path: None,
+        hold: None,
     };
     assert_eq!(c, Connection::Usb(usb));
 }
@@ -229,6 +230,15 @@ fn answers_are_open_to_what_a_newer_service_adds() {
     .unwrap();
     assert_eq!(ports.ports[0].description, None);
     assert_eq!(ports.ports[1].description.as_deref(), Some("FTDI"));
+    let usb: UsbPrinterList = serde_json::from_value(json!({
+        "schema_version": 2, "supported": true, "more": false, "printers": [
+            {"vendor_id": 1208, "product_id": 514, "can_open": true, "speed": "full"}]
+    }))
+    .unwrap();
+    assert_eq!(
+        (&usb.printers[0].serial, &usb.printers[0].why_not),
+        (&None, &None)
+    );
     let e: ErrorAnswer = serde_json::from_value(json!({
         "schema_version": 2, "reason_code": "new_code", "reason_text": "x", "retry_after_ms": 5
     }))
@@ -360,6 +370,10 @@ fn the_reason_codes_are_version_ones_that_still_apply_and_version_twos_own() {
             "device_busy",
             "raw_disabled",
             "raw_needs_a_byte_connection",
+            "usb_ambiguous",
+            "usb_described_twice",
+            "usb_interface_taken",
+            "usb_open_failed",
         ])
         .collect();
     let mut have = reason::ALL.to_vec();

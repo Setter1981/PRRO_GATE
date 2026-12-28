@@ -17,7 +17,8 @@
 //! the layout on the driver's page as drawing commands, pure), [`driver`] (`windows_driver`:
 //! everything but the drawing calls), `wingdi` (those calls; Windows only), [`serial`] (a serial
 //! port: everything but the system's calls), `winserial` and `unixserial` (those calls, one of them
-//! in a build), [`printers`] (queues and workers), [`api`] and `api_v2` (the routes of the two
+//! in a build), [`usb`] (which of the connected USB printers is meant), `usbprint` and `usblp` (their
+//! calls, on Windows and on Linux), [`status`] (what a printer says of itself), [`printers`] (queues and workers), [`api`] and `api_v2` (the routes of the two
 //! versions), `caller` and [`origins`] (which web pages may call), [`cli`] (the command line),
 //! [`log`] (the console or a file), [`service`] (the program as a Windows service), [`session`] (the
 //! program in a person's
@@ -26,8 +27,8 @@
 //!
 //! The output methods differ by operating system and are compiled per platform; the core
 //! (queues, layout, settings, routes) is one. All `unsafe` code is in `winspool`, `wingdi`,
-//! `winserial`, `unixserial` and `winsession`, and in the entry point a macro makes in
-//! `service::windows`.
+//! `winserial`, `unixserial`, `usbprint`, `usblp` and `winsession`, and in the entry point a macro
+//! makes in `service::windows`.
 
 #![deny(unsafe_code)]
 
@@ -62,6 +63,13 @@ pub mod time;
 #[cfg(unix)]
 #[allow(unsafe_code)]
 mod unixserial;
+pub mod usb;
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+mod usblp;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod usbprint;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod wingdi;
