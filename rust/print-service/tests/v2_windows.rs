@@ -48,7 +48,7 @@ impl FakeWindows {
         f(&self.0.lock().unwrap())
     }
 
-    fn default(&self, name: Option<&str>) {
+    fn default_is(&self, name: Option<&str>) {
         self.0.lock().unwrap().default = name.map(String::from);
     }
 }
@@ -187,7 +187,7 @@ fn want_plan(items: &Value, chars_per_line: u16, margins: (u16, u16)) -> Plan {
 #[tokio::test]
 async fn a_described_windows_raw_printer_gets_the_bytes_by_its_name_or_as_the_default_one() {
     let windows = Arc::new(FakeWindows::default());
-    windows.default(Some("POS (redirected 3)"));
+    windows.default_is(Some("POS (redirected 3)"));
     let app = on(&windows, &Settings::default());
     let items = json!([{"kind": "text", "text": "Хліб"}, {"kind": "cut"}]);
     let profile = json!({"base": "80mm", "code_page": "cp1251"});
@@ -322,7 +322,7 @@ async fn the_feeds_of_a_profile_are_drawn_and_a_cut_after_is_not_for_a_driver() 
 #[tokio::test]
 async fn a_session_without_a_settings_file_prints_on_the_sessions_default_printer() {
     let windows = Arc::new(FakeWindows::default());
-    windows.default(Some("Receipts (redirected 12)"));
+    windows.default_is(Some("Receipts (redirected 12)"));
     let port = session::port(9200, 12).unwrap();
     let settings = session::for_session(Settings::default(), 12, port);
     let app = on(&windows, &settings);
@@ -341,7 +341,7 @@ async fn a_session_without_a_settings_file_prints_on_the_sessions_default_printe
     assert_eq!(a["system_printer"], "Receipts (redirected 12)", "{a}");
 
     // The person connected again: Windows gave the printer another name.
-    windows.default(Some("Receipts (redirected 15)"));
+    windows.default_is(Some("Receipts (redirected 15)"));
     let (_, a) = post(&app, "/v2/print", &job(&default, &profile, "r2", &items)).await;
     assert_eq!(a["system_printer"], "Receipts (redirected 15)", "{a}");
     let drawn = windows.get(|s| s.drawn.clone());
@@ -365,7 +365,7 @@ async fn a_session_without_a_settings_file_prints_on_the_sessions_default_printe
     assert!(sheet.contains("@default = Receipts"), "{sheet}");
 
     // Without a default printer the job fails, and says so.
-    windows.default(None);
+    windows.default_is(None);
     let (code, a) = post(&app, "/v2/print", &job(&default, &profile, "r3", &items)).await;
     assert_eq!((code, a["outcome"].as_str()), (502, Some("failed")), "{a}");
 }

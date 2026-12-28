@@ -1,15 +1,20 @@
 # Print service
 
-`print-service` is a small program that runs on the same computer as the programs that print.
-It puts ready-made print jobs on paper. A program (any program, in any language) sends it a job
+`print-service` is a small program that runs on the same computer as the programs that print (or,
+since version 2, on the one the printer is connected to). It puts ready-made print jobs on paper. A program (any program, in any language) sends it a job
 made of plain print elements — lines of text, a name with a price, a dividing line, a QR code,
-paper feed, cut, cash drawer — and names the printer. The service lays the job out for that
-printer, refuses at once what the printer cannot print, and sends the printer's own commands to
-it.
+paper feed, cut, cash drawer — and names the printer or describes it. The service lays the job out
+for that printer, refuses at once what the printer cannot print, and sends the printer's own
+commands to it.
+
+There are two versions of the way to call it, side by side. In **version 1** (`/v1/…`) a printer is
+an entry of the settings file and a request names it. In **version 2** (`/v2/…`) every request
+describes the printer whole — how to reach it and what it can do — and the service **needs no
+settings file**: see **Version 2** below.
 
 It is a general product: it knows nothing about receipts, registers or taxes. The JSON it speaks
-is described for programmers in the `print-contract` crate (`rust/print-contract/src/lib.rs`);
-this page is for the person who installs and sets it up.
+is described for programmers in the `print-contract` crate (`rust/print-contract/src/lib.rs`,
+version 2 in `v2.rs` beside it); this page is for the person who installs and sets it up.
 
 **This version (P3)** prints to network printers that take ESC/POS commands over TCP (almost
 every receipt printer with a network socket, usually port 9100), to printers of the Windows
@@ -24,8 +29,8 @@ start, naming it (`windows_raw` and `windows_driver` work only on Windows).
 
 ## How it works
 
-- **One service, many printers.** Every printer is a named entry of the settings (`front`,
-  `kitchen`, …). A request names the printer.
+- **One service, many printers.** A printer is a named entry of the settings (`front`,
+  `kitchen`, …) that a request names (version 1), or is described in the request (version 2).
 - **A queue per printer.** Every printer has its own queue and its own worker. A printer that
   hangs (paper out, switched off) only holds up its own jobs; the others keep printing.
 - **Checked at the door.** A job is laid out when the service accepts it. A letter the printer's
@@ -46,8 +51,22 @@ start, naming it (`windows_raw` and `windows_driver` work only on Windows).
 ## Running it
 
 ```
+print-service serve
+print-service serve --listen 192.0.2.5:9120
+print-service serve --config /etc/print-service/settings.toml
 print-service --config /etc/print-service/settings.toml
 ```
+
+**Without a settings file** there are the defaults and no named printer: only printers described in
+the request (version 2) can be printed to, and the log says so in one line at the start — also when
+a settings file has no `[[printer]]` (a request that names a printer is then refused
+`unknown_printer`). `--listen` is the address to listen on instead of the settings' `listen`. The
+last form is the same as the one above it.
+
+**An address beyond this computer** (`0.0.0.0`, a network card's address), in `--listen` or in the
+settings, lets programs of other computers print. The service asks nobody who they are: any program
+that can reach the port can print. The log warns about it in one line at the start; who can reach
+the port is the firewall's business.
 
 It serves until Ctrl-C (or SIGTERM on Linux). On the stop it accepts nothing new, gives each
 printer up to `stop_grace_ms` to finish the job it is printing, drops what is still queued, and
@@ -79,6 +98,7 @@ sc start PrroPrintService
 print-service service uninstall
 ```
 
+- **The settings file** is needed here (it may be an empty file; `listen` is set in it).
 - **`install`** checks the settings first (refused settings are not registered), then registers
   the service `PrroPrintService` — `--name <name>` gives another name (letters, digits, `-`, `_`,
   `.`; then `uninstall` needs the same `--name`). It does not start it. The service runs as
@@ -114,7 +134,9 @@ service) and `print-service-off.cmd`. The kit does not turn it on by itself.
   as a local printer of the computer (for example a local printer on a Standard TCP/IP port).
 - The person's default printer is not its default printer. That is why the service refuses a
   printer that says `printer = "@default"`, at `install` and at its start. (A `windows_raw` or
-  `windows_driver` printer without `printer = "…"` is refused in every form.)
+  `windows_driver` printer without `printer = "…"` is refused in every form.) A version 2 request
+  that describes `"@default"` is not refused by the service: it gets `LocalSystem`'s own default
+  printer, usually none (`failed`, `device_connect`). Do not send it there.
 - It does not see a printer redirected into a person's session of a terminal server: see
   **On a terminal server** below.
 
@@ -140,7 +162,7 @@ that says `printer = "@default"`.
 
 | way | sees | use it for |
 |---|---|---|
-| `print-service --config F` (a console) | what the person at the console sees | trying settings out |
+| `print-service serve` (a console) | what the person at the console sees | trying settings out |
 | `print-service service …` (a Windows service) | the computer's own printers, network addresses | a network printer; a printer of the computer itself — one service for everybody, also on a terminal server |
 | `print-service session --config F --base-port P` (one in every session) | also what is redirected into this session | a printer redirected into a session, with `printer = "@default"` |
 
@@ -153,8 +175,12 @@ queue for them.
 
 ```
 print-service session --config C:\ProgramData\print-service\settings.toml --base-port 9200
+print-service session --base-port 9200
 ```
 
+- **Without `--config`** no settings file is needed: the caller describes the session's printer in
+  every request (version 2, `"printer": "@default"`), and `GET /v2/about` tells it the number of
+  the session it reached.
 - **The port** is the base port plus the number of the Windows session the program runs in
   (`query session` shows the numbers): session 7 listens on `127.0.0.1:9207`. The settings'
   `listen` is not used, and the log says so. A number that makes no valid port (above 65535) or a
@@ -265,11 +291,12 @@ with `-RealPrinter` also a test page on the default printer. It installs nothing
 
 ## Settings
 
-A TOML file. Everything except the printers has a default.
+A TOML file. Everything has a default; the printers are needed only by version 1 requests, which
+name them.
 
 ```toml
-# Where the service listens. Only this computer in this version: a non-loopback address
-# (0.0.0.0, a network card's address) is refused at start.
+# Where the service listens. An address beyond this computer (0.0.0.0, a network card's address)
+# lets any program that can reach the port print; the log warns about it at the start.
 listen = "127.0.0.1:9120"
 # The longest any request may wait, in milliseconds.
 max_wait_ms = 10000
@@ -279,8 +306,18 @@ queue_len = 50
 write_timeout_ms = 5000
 # On a stop: how long the printers may take to finish the job in hand.
 stop_grace_ms = 5000
-# May a request describe a printer itself (address and capabilities) instead of naming one?
+# May a version 1 request describe a printer itself (address and capabilities) instead of naming
+# one? (Version 2 requests always describe it, whatever is said here.)
 allow_inline_printer = false
+# Version 2: how long a described printer with nothing to do is kept, in seconds (10-86400). Its
+# queue and the job ids it remembers go with it.
+idle_printer_secs = 600
+# Version 2: how many described printers are kept at once (1-1024); one more is refused
+# "too_many_printers".
+max_described_printers = 64
+# Version 2: may a request describe a folder to write jobs into? (Any program that can reach the
+# port could then write files; for tests only.)
+allow_file_connection = false
 # error, warn, info, debug or trace.
 log_level = "info"
 # Write the log to this file instead of the console. At 10 MB it is renamed to <file>.1
@@ -438,10 +475,77 @@ switching it on) — it lists its code pages and their numbers — and set `code
 Then print the service's test sheet (below): if the Ukrainian letters on it come out wrong, the
 number is wrong.
 
+## Version 2: the printer described in the request
+
+| route | what |
+|---|---|
+| `POST /v2/print` | a job |
+| `POST /v2/look` | how a described printer is now |
+| `POST /v2/test` | the test sheet on a described printer |
+| `GET /v2/about` | what this service is: its version, the connections it has, the session, the address |
+| `GET /v2/system/printers?wait_ms=5000` | the printers the operating system knows |
+
+```json
+{
+  "schema_version": 2,
+  "printer": {
+    "connection": {"kind": "tcp", "address": "192.0.2.10:9100"},
+    "profile": {"base": "80mm", "code_page": "cp1251", "feed_after": 3, "cut_after": true}
+  },
+  "mode": "wait",
+  "wait_ms": 3000,
+  "job_id": "order-1042",
+  "items": [{"kind": "text", "text": "Хліб"}]
+}
+```
+
+`/v2/look` and `/v2/test` take the same body without `mode`, `job_id` and `items`. The items, the
+modes, the waits, the `job_id` and the answers mean what they mean in version 1 (**Routes**, below).
+
+**The connection** — how to reach the printer:
+
+| `kind` | its fields | as the settings' method |
+|---|---|---|
+| `tcp` | `address` | `escpos_tcp` |
+| `windows_raw` | `printer` (a name or `"@default"`) | `windows_raw` |
+| `windows_driver` | `printer`; `font`, `margin_left_mm`, `margin_right_mm` | `windows_driver` |
+| `file` | `dir` | `file`; only with `allow_file_connection = true` |
+| `serial` | `port`, `baud`; `data_bits`, `parity`, `stop_bits`, `flow`, `hold` | not in this build yet |
+| `usb` | `vendor_id`, `product_id`; `serial`, `port_path` | not in this build yet |
+
+A connection this service does not have is refused `connection_not_supported`; `GET /v2/about` lists
+those it has.
+
+**The profile** — what the printer is: `base` and, over it, the keys of a `[[printer]]` entry
+(`chars_per_line`, `code_page`, `code_page_number`, `cut`, `qr`, `drawer`), and four more:
+
+| key | what |
+|---|---|
+| `qr_size` | the size (1–16) of a QR code whose item gives none |
+| `feed_before`, `feed_after` | empty lines (0–255) before the job's first item and after its last one |
+| `cut_after` | `true`: a cut after that; on a printer without a cutter it is in `skipped`, with the number of the job's items as its `index` |
+
+They are added to the job's own `feed` and `cut` items, never put instead of them. A
+`windows_driver` printer takes only `base`, `chars_per_line`, `feed_before` and `feed_after`.
+
+**One queue per physical printer.** What makes a printer the same one is its connection — the
+address, the Windows printer's name, in capitals or small letters — never the profile: two programs
+that print on one printer with different profiles wait for each other, and each job is laid out by
+its own profile. The queue is made at the first request that describes the printer (a look is one)
+and dropped after `idle_printer_secs` with nothing to do. **The remembered job ids go with it**: a
+repeat of a `job_id` after that is printed again. (A Windows printer and the `@default` that is the
+same printer at the moment are two queues here; the Windows queue is one.)
+
+**Strict requests, open answers.** A field of a request the service does not know is refused
+`bad_request` with its name — a newer caller learns that this service is older. A caller must pass
+over the fields of an answer it does not know. The reason codes are version 1's without
+`unknown_printer` and `inline_printer_off`, and two more: `connection_not_supported` (HTTP 400) and
+`too_many_printers` (HTTP 503).
+
 ## Routes
 
-Local HTTP + JSON on the `listen` address. Every request and answer carries
-`"schema_version": 1`. The HTTP status mirrors the answer (200 printed / queued, 202 accepted
+HTTP + JSON on the `listen` address. These are the routes of version 1: every request and answer
+carries `"schema_version": 1`. The HTTP status mirrors the answer (200 printed / queued, 202 accepted
 but not finished, 502 failed, 4xx / 503 refused), but always read the JSON.
 
 ### Print — `POST /v1/print`
@@ -635,8 +739,8 @@ For an `@default` printer the answer names the Windows printer the sheet went to
 
 ## What it does not do (yet)
 
-- No Linux device files or CUPS, no COM ports, no OPOS.
-- Listens on this computer only.
+- No Linux device files or CUPS, no COM ports, no USB printers reached directly, no OPOS.
+- No check of who sends a job, on this computer or beyond it.
 - No named printer models (presets) yet: every capability is set per printer.
 - No pictures or logos, no barcodes, no question to the printer about paper-out.
 - Nothing survives a restart: queued jobs and job ids are in memory.

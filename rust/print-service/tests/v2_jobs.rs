@@ -133,7 +133,7 @@ async fn the_profiles_feed_and_cut_go_around_the_jobs_own_items() {
 
     let caps = Capabilities {
         cut: Cut::Full,
-        ..Capabilities::defaults(Base::Mm80)
+        ..Capabilities::base_defaults(Base::Mm80)
     };
     let plain = bytes_of(&items, &caps);
     // The job begins with the reset and the code page: the feed comes after them.
@@ -174,7 +174,7 @@ async fn a_cut_after_the_job_on_a_printer_without_a_cutter_is_skipped_and_said()
     );
     let caps = Capabilities {
         cut: Cut::None,
-        ..Capabilities::defaults(Base::Mm80)
+        ..Capabilities::base_defaults(Base::Mm80)
     };
     let want = [&bytes_of(&items, &caps)[..], &esc::feed(2)].concat();
     assert_eq!(stub.wait_jobs(1, SOON).await, [want]);
@@ -236,7 +236,7 @@ async fn two_profiles_on_one_address_share_a_queue_and_each_job_has_its_own_layo
     sent.sort_by_key(|j| std::cmp::Reverse(j.len()));
     assert_eq!(
         sent[0],
-        bytes_of(&big_items(400_000), &Capabilities::defaults(Base::Mm58))
+        bytes_of(&big_items(400_000), &Capabilities::base_defaults(Base::Mm58))
     );
     let caps = Capabilities::build(
         Base::Mm80,
@@ -571,7 +571,7 @@ async fn a_file_connection_is_refused_unless_the_settings_allow_it() {
     let file = std::fs::read_dir(dir.path()).unwrap().next().unwrap();
     assert_eq!(
         std::fs::read(file.unwrap().path()).unwrap(),
-        bytes_of(&text("x"), &Capabilities::defaults(Base::Mm58))
+        bytes_of(&text("x"), &Capabilities::base_defaults(Base::Mm58))
     );
 }
 
