@@ -29,9 +29,20 @@ test_tool = "nextest"
 # YAML); neither executes `prro/src`, which is the only thing this run mutates,
 # so neither could ever kill one of these mutants. Behavioural coverage is
 # untouched. Anything that DOES exercise `prro/src` must never be added here.
+#
+# `--max-fail 1:immediate` (2026-12-28): a mutant is caught by its FIRST failing test, and the
+# verdict needs nothing more. Without it nextest stops starting new tests at that failure but
+# WAITS for the ones already running — and those are the invariant fuzzer's long capstones.
+# Measured on the build server (legs 4 and 56 of #667): the killing test failed in about a
+# second, "Cancelling due to test failure: 15 tests still running", and the run then ended at
+# 1968-2298 s — every caught mutant cost over half an hour for a verdict known long before.
+# The unmutated baseline has no failure, so it runs whole as before; a mutant no test fails on
+# runs whole too, so MISSED means what it meant. Nothing about what is tested changes.
 additional_cargo_test_args = [
     "-E",
     "not (binary(cs1_test_provenance) or binary(cs1r4_integrity_job_coverage))",
+    "--max-fail",
+    "1:immediate",
 ]
 
 # ── FW-1 confirmed dead / deliberately-retained survivors ──
