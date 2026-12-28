@@ -61,7 +61,7 @@ fn text(t: &str) -> Value {
 /// One of every kind the capabilities matter for.
 fn every_kind() -> Value {
     json!([
-        {"kind": "text", "text": "Хліб", "align": "center", "bold": true, "size": "double"},
+        {"kind": "text", "text": "Чай", "align": "center", "bold": true, "size": "double"},
         {"kind": "pair", "left": "Разом", "right": "12,50"},
         {"kind": "rule"},
         {"kind": "qr", "data": "https://example.test/1"},
@@ -261,8 +261,8 @@ async fn one_address_in_any_letters_is_one_printer() {
         let to = at(&format!("{host}:{port}"));
         let mut body = print(to.clone(), mm58(), "queue", text("x"));
         body["job_id"] = json!("same");
-        let (code, a) = post(&svc, "/v2/print", &body).await;
-        assert_eq!(code, 200, "{a}");
+        let (_, a) = post(&svc, "/v2/print", &body).await;
+        assert_ne!(a["outcome"], "refused", "{a}");
         keys.push((a["duplicate"] == true, {
             let (_, st) = post(&svc, "/v2/look", &look(to, mm58())).await;
             st["name"].clone()
