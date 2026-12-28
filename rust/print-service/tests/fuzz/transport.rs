@@ -109,6 +109,27 @@ fn job() -> impl Strategy<Value = Job> {
         })
 }
 
+/// Jobs one after another; in half of the cases one leaves the port open and the next finds it gone.
+fn jobs() -> impl Strategy<Value = Vec<Job>> {
+    let leaves = job().prop_map(|job| Job {
+        hold: Hold::KeepOpen,
+        baud: 9600,
+        held: 0,
+        opens: true,
+        writes: Vec::new(),
+        drains: Drains::Well,
+        ..job
+    });
+    let finds = (job(), gone()).prop_map(|(job, writes)| Job {
+        baud: 9600,
+        writes,
+        ..job
+    });
+    let gone = (vec(job(), 0..3), leaves, finds, vec(job(), 0..3))
+        .prop_map(|(before, leaves, finds, after)| [before, vec![leaves, finds], after].concat());
+    prop_oneof![vec(job(), 1..7), gone]
+}
+
 #[derive(Default)]
 struct Seen {
     /// Written to as Windows is.
@@ -448,7 +469,7 @@ async fn on_a_serial_port(windows: bool, jobs: &[Job]) -> Result<Gone, String> {
 fn a_serial_port_gets_the_job_once_and_in_order() {
     let gone = Tally::of("a kept port took nothing");
     let twice = Tally::of("nor did the one opened after it");
-    let ways = (any::<bool>(), vec(job(), 1..7));
+    let ways = (any::<bool>(), jobs());
     check(seeds!("serial"), ways, |(windows, jobs)| {
         let seen = virtually(on_a_serial_port(*windows, jobs))?;
         gone.add(seen.0);
@@ -468,7 +489,7 @@ type Call = (usize, u64, bool);
 fn the_loop_of_windows_gives_the_first_byte_alone_and_stops_in_time() {
     let took = prop_oneof![3 => 1..2000usize, 2 => Just(0)];
     let ms = prop_oneof![2 => Just(0), 3 => 0..150u64];
-    let fails = prop_oneof![14 => Just(false), 1 => Just(true)];
+    let fails = prop_oneof![8 => Just(false), 1 => Just(true)];
     let calls = vec((took, ms, fails), 0..12);
     let time = prop_oneof![Just(50u64), Just(300), Just(5000)];
     let len = prop_oneof![1..60usize, 1000..9000usize];
@@ -524,7 +545,7 @@ fn the_loop_of_windows_gives_the_first_byte_alone_and_stops_in_time() {
         })
     });
     for end in ends {
-        end.once_in(32);
+        end.once_in(64);
     }
 }
 

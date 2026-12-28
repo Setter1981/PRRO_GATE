@@ -52,7 +52,8 @@ impl Tally {
         self.add(u32::from(there));
     }
 
-    /// Say it, and fail when it was seen less than once in `n` cases.
+    /// Say it, and fail when it was seen less than once in `n` cases. The cases of a run are drawn at
+    /// random: `n` is several times what the generator usually has, or a run fails by chance.
     pub fn once_in(self, n: u32) {
         let (what, times, all) = (self.what, self.times.get(), cases());
         println!("- {what}: {times} in {all} cases");

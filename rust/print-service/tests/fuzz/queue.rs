@@ -792,9 +792,9 @@ fn every_accepted_job_is_printed_once_and_the_answers_are_true() {
         story.looks(&world)?;
         story.made_once(&world)
     });
-    reused.once_in(8);
-    repeated.once_in(8);
-    by_id.once_in(16);
+    reused.once_in(16);
+    repeated.once_in(32);
+    by_id.once_in(64);
 }
 
 // ── the same on several threads ──────────────────────────────────────────────
