@@ -268,6 +268,9 @@ mod tests {
         // Nothing else in the row: no empty line above.
         let alone = vec![cell(""), money(""), money("1 250.00")];
         assert_eq!(printed(&columns, alone, 20), ["            1 250.00"]);
+        // A character that is not seen is not lost on the way to its refusal.
+        let tab = vec![cell("\t"), money(""), money("1 250.00")];
+        assert_eq!(printed(&columns, tab, 20)[0], "\t");
         // Longer than the line itself.
         let longest = vec![cell("a"), money("2"), money(&"9".repeat(21))];
         let nines = "9".repeat(20);
