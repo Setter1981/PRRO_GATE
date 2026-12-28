@@ -678,12 +678,18 @@ impl Case {
                     &property[..2]
                 ))
             }
-            // So is the Z gate, over a shift with receipts not settled yet (`inline::z_gate` runs
-            // before the acquire): `503` as the block is, and no Z exists. A deregistered register
-            // is refused before it.
-            (Some((D2, _)), Ans::Refused(said)) if said == "Z_QUIESCENCE_PENDING" => self
-                .person
-                .count("registration: a Z refused by its gate before the node (D2)"),
+            // A known limit (bd `PRRO_GATE-7yp9`): so is the Z gate, over a shift with receipts not
+            // settled yet — `503` as the block is, and no Z exists; only the reason told is not the
+            // node's. The order is one for every mode that refuses: `run_z_dispatch` asks the gate
+            // (`write_path/inline.rs:3508`), which exempts nothing in them (`ingress/z_builder.rs:
+            // 219`), and the acquire looks at the node after it (`write_path/stage_acquire.rs`:
+            // `GOING_ONLINE` 383, `BLOCKED` 406, `STOP_MODE` 423, `CRYPTO_DEGRADED` 447). Only a
+            // deregistered register is refused before the gate (`inline.rs:1248`).
+            (Some((D2, _)), Ans::Refused(said)) if said == "Z_QUIESCENCE_PENDING" => {
+                self.person.count(
+                    "registration: KNOWN LIMIT 7yp9, a Z refused by its gate before the node (D2)",
+                )
+            }
             (Some((property, code)), other) => self.fail(
                 property,
                 format!("r{reg}: a request answered {other:?}, not refused {code}"),
