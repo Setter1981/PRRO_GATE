@@ -2218,8 +2218,7 @@ async fn told(g: &Gateway) -> Told {
     let said = report.stderr.join("\n");
     assert!(said.contains(OWN_DOCUMENT_CANCELLED), "{said}");
     let first = said.contains("the gateway is finishing its delivery");
-    let support =
-        said.contains("a senior cashier's Z-report is refused now too; contact support");
+    let support = said.contains("a senior cashier's Z-report is refused now too; contact support");
     assert_ne!(first, support, "{said}");
     if first {
         Told::GatewayFirst
