@@ -558,7 +558,10 @@ async fn one_session_nothing_said(pool: &SqlitePool) {
 /// delivered.
 #[tokio::test]
 async fn s1_a_restart_in_a_shift_opened_offline_sells_again() {
-    let g = shift_closed_offline(Fate::NotTaken, true).await.restart().await;
+    let g = shift_closed_offline(Fate::NotTaken, true)
+        .await
+        .restart()
+        .await;
     let pool = g.app.db();
     assert_eq!(node_mode(pool).await, "STOP_MODE");
     assert_eq!(shift_state(pool).await, "OPENED_LOCAL_PENDING_DRAIN");
