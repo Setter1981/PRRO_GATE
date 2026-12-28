@@ -679,8 +679,11 @@ impl Story {
             }
             let true_words = |by_then: Option<Result<(), &str>>| match t.outcome() {
                 "printed" => by_then == Some(Ok(())),
+                // Version 1 has no word of its own for a printer that was not ready.
+                "failed" if t.repeated_by_id() && by_then == Some(Err(NOT_READY)) => {
+                    t.reason() == "device_connect"
+                }
                 "failed" => by_then == Some(Err(t.reason())) && t.reason() != NOT_READY,
-                // In version 1's words, the same.
                 NOT_READY => by_then == Some(Err(NOT_READY)) && t.code == 503,
                 // A new job in queue mode is not waited for.
                 "queued" => t.wait().is_none() && (t.accepted() || by_then.is_none()),

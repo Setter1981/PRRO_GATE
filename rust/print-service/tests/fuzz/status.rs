@@ -285,8 +285,12 @@ fn is_true(step: &Step, status: &Value, surely: bool) -> Verdict {
         let whole = said.len() == reasons.len();
         let low = said.contains(&"paper_low");
         let true_faults = |r: &&str| faults.contains(r) || (*r == "paper_low" && step.state.paper_low);
+        // A printer that was late with an answer, and now gives three of four: the late one is taken
+        // for the fourth, which alone says that the paper is near its end. Four came, nobody can
+        // tell.
+        let missed = !surely && step.answers == Answers::Stops(3) && !low;
         let known = match ready {
-            "yes" => whole && faults.is_empty() && low == step.state.paper_low,
+            "yes" => whole && faults.is_empty() && (low == step.state.paper_low || missed),
             "no" => said.iter().any(|r| faults.contains(r)) && said.iter().all(true_faults),
             "unknown" => !surely && reasons == ["no_answer"],
             _ => false,
