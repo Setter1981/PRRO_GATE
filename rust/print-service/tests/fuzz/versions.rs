@@ -4,9 +4,10 @@
 //! answers and prints what it always did is `tests/v1_golden.rs`.
 
 use print_contract::v2::{
-    Ability, About, Capabilities, Cutter, DriverPage, ErrorAnswer, JobAnswer, Outcome, PaperBase,
-    PrinterStatus, QrDrawing, SerialPortInfo, SerialPortList, SkippedItem, State, Substituted,
-    SystemPrinter, SystemPrinterList,
+    Ability, About, Align, Capabilities, Cutter, Double, DriverPage, ErrorAnswer, JobAnswer,
+    Outcome, PaperBase, Preview, PreviewKind, PreviewLine, PrinterStatus, QrDrawing,
+    SerialPortInfo, SerialPortList, SkippedItem, State, Substituted, SystemPrinter,
+    SystemPrinterList,
 };
 use print_service::config::Platform;
 use print_service::Settings;
@@ -61,8 +62,14 @@ impl Tomorrow {
     fn other_words(&mut self, answer: &mut Value, word: &str) {
         match answer {
             Value::Object(o) => {
+                // A line of a preview; the `kind` of an item that was skipped is any word.
+                let line = o.contains_key("align");
                 for (key, value) in o.iter_mut() {
-                    let grows = ["outcome", "state", "base", "cut", "qr"].contains(&key.as_str());
+                    let grows = match key.as_str() {
+                        "outcome" | "state" | "base" | "cut" | "qr" => true,
+                        "kind" | "double" => line,
+                        _ => false,
+                    };
                     if grows && value.is_string() && take(&mut self.words) {
                         *value = json!(word);
                     } else {
@@ -148,6 +155,40 @@ fn job() -> impl Strategy<Value = JobAnswer> {
         barcode_as_text: more.5 .1[1],
         beep_unsupported: more.5 .1[2],
         job_id_reused: more.5 .1[3],
+    })
+}
+
+/// A preview says of a job what the answer to it says, and the lines.
+fn preview() -> impl Strategy<Value = Preview> {
+    let kinds = [PreviewKind::Text, PreviewKind::Qr, PreviewKind::Barcode];
+    let doubles = [Double::Height, Double::Width, Double::Both];
+    let line = (
+        (select(kinds.to_vec()), words()),
+        select(vec![Align::Left, Align::Center, Align::Right]),
+        any::<[bool; 2]>(),
+        of(select(doubles.to_vec())),
+        (of(any::<u8>()), of(any::<u8>())),
+    )
+        .prop_map(|(what, align, flags, double, dots)| PreviewLine {
+            kind: what.0,
+            text: what.1,
+            align,
+            bold: flags[0],
+            double,
+            condensed: flags[1],
+            size: dots.0,
+            height: dots.1,
+        });
+    (any::<u16>(), vec(line, 0..4), job()).prop_map(|(chars_per_line, lines, job)| Preview {
+        schema_version: 2,
+        chars_per_line,
+        lines,
+        skipped: job.skipped,
+        substituted: job.substituted,
+        qr_size_used: job.qr_size_used,
+        qr_as_text: job.qr_as_text,
+        barcode_as_text: job.barcode_as_text,
+        beep_unsupported: job.beep_unsupported,
     })
 }
 
@@ -298,10 +339,11 @@ fn lists() -> impl Strategy<Value = (SystemPrinterList, SerialPortList, ErrorAns
 
 #[test]
 fn an_answer_of_a_newer_service_is_read() {
-    let answers = (job(), status(), about(), lists());
+    let answers = (job(), preview(), status(), about(), lists());
     check(seeds!("answers"), (answers, tomorrow()), |(answers, t)| {
-        let (job, status, about, (printers, ports, error)) = answers;
+        let (job, preview, status, about, (printers, ports, error)) = answers;
         reads(job, t)?;
+        reads(preview, t)?;
         reads(status, t)?;
         reads(about, t)?;
         reads(printers, t)?;

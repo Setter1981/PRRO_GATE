@@ -1,10 +1,10 @@
 //! Jobs and printers' profiles, and what the contract's tables say of a character — written out here
 //! again, not taken from the service.
 
-use print_contract::v2::{self, Profile, Unencodable};
+use print_contract::v2::{self, Barcode, BarcodeText, Beep, DensityCommand, Profile, Unencodable};
 use print_contract::{Align, Base, Cut, Item, Size};
 use print_service::codepage::CodePage;
-use proptest::option::of;
+use proptest::option::{of, weighted};
 use proptest::prelude::*;
 use proptest::sample::select;
 
@@ -132,16 +132,99 @@ pub fn items() -> impl Strategy<Value = Vec<Item>> {
     prop_oneof![3 => good_items(), 1 => wild]
 }
 
-/// The same items as version 2 has them.
-pub fn of_version_2(items: &[Item]) -> Vec<v2::Item> {
-    items.iter().cloned().map(v2::Item::from).collect()
+fn barcode() -> impl Strategy<Value = v2::Item> {
+    let data = prop_oneof![
+        2 => "[ -~]{1,48}",
+        2 => "[0-9]{1,48}",
+        // Short ones, which fit any paper; runs of digits of both kinds.
+        4 => "[A-Z]{0,2}[0-9]{1,8}",
+        2 => "[0-9]{1,5}[A-Za-z{-]{1,2}[0-9]{1,5}",
+    ];
+    let text = of(select(&[BarcodeText::Below, BarcodeText::None][..]));
+    (data, of(v2::BARCODE_HEIGHTS), text)
+        .prop_map(|(data, height, text)| v2::Item::Barcode { data, height, text })
+}
+
+/// A QR code too large for a narrow paper; the control characters in it are no text's.
+fn large_qr() -> impl Strategy<Value = v2::Item> {
+    let data = "[а-яіґ☺\x1B\t\r\n]{700,1100}";
+    (data, of(1..=16u8)).prop_map(|(data, size)| v2::Item::Qr { data, size })
+}
+
+/// An item of version 2 nothing is wrong with: those of version 1, in the small font sometimes, bar
+/// codes and more QR codes.
+fn good_item_2() -> impl Strategy<Value = v2::Item> {
+    let of_version_1 = (good_item(), any::<bool>()).prop_map(|(item, small)| {
+        let mut item = v2::Item::from(item);
+        if let v2::Item::Text { condensed, .. } | v2::Item::Pair { condensed, .. } = &mut item {
+            *condensed = small;
+        }
+        item
+    });
+    prop_oneof![14 => of_version_1, 3 => barcode(), 1 => large_qr()]
+}
+
+/// [`good_items`] of version 2.
+pub fn good_items_2() -> impl Strategy<Value = Vec<v2::Item>> {
+    proptest::collection::vec(good_item_2(), 1..8)
+}
+
+/// [`items`] of version 2.
+pub fn items_2() -> impl Strategy<Value = Vec<v2::Item>> {
+    let wild = (good_items_2(), wild_item(), good_items_2())
+        .prop_map(|(a, x, b)| [a, vec![x.into()], b].concat());
+    prop_oneof![4 => good_items_2(), 1 => wild]
 }
 
 fn base() -> impl Strategy<Value = Base> {
     select(&[Base::Mm58, Base::Mm80][..])
 }
 
-/// A profile of a printer that takes commands; all of it is valid.
+/// How dark, by which command.
+fn density() -> impl Strategy<Value = (Option<DensityCommand>, Option<i16>)> {
+    prop_oneof![
+        2 => Just((None, None)),
+        1 => Just((Some(DensityCommand::None), None)),
+        2 => (-6..=8i16).prop_map(|n| (Some(DensityCommand::GsParenK), Some(n))),
+        2 => (0..=255i16).prop_map(|n| (Some(DensityCommand::Dc2Hash), Some(n))),
+    ]
+}
+
+/// A profile with all that version 2 has.
+pub fn profile_2() -> impl Strategy<Value = Profile> {
+    const QRS: &[v2::Qr] = &[
+        v2::Qr::Native,
+        v2::Qr::Raster,
+        v2::Qr::Raster,
+        v2::Qr::BitImage,
+        v2::Qr::BitImage,
+        v2::Qr::None,
+    ];
+    const BARCODES: &[Barcode] = &[Barcode::Native, Barcode::Raster, Barcode::Raster, Barcode::None];
+    let more = (
+        weighted(0.8, select(QRS)),
+        weighted(0.8, prop_oneof![Just(200), 200..=400u16, 200..=1200u16]),
+        weighted(0.8, select(BARCODES)),
+        of(prop_oneof![Just(16), 16..=128u16]),
+        weighted(0.8, select(&[Beep::None, Beep::Bel, Beep::EscB][..])),
+        density(),
+    );
+    (profile(), more).prop_map(|(p, more)| {
+        let (qr, dots_per_line, barcode, chars_per_line_condensed, beep, density) = more;
+        Profile {
+            qr,
+            dots_per_line,
+            barcode,
+            chars_per_line_condensed,
+            beep,
+            density_command: density.0,
+            density: density.1,
+            ..p
+        }
+    })
+}
+
+/// A profile of a printer that takes commands, with what version 1 has too; all of it is valid.
 pub fn profile() -> impl Strategy<Value = Profile> {
     let paper = (
         base(),
@@ -183,11 +266,19 @@ pub fn profile() -> impl Strategy<Value = Profile> {
 #[derive(Debug, Clone)]
 pub struct Sheet {
     pub width: usize,
+    /// In the small font.
+    pub condensed: usize,
+    pub dots: usize,
+    pub dots_of_the_base: usize,
     pub page: CodePage,
     pub number: u8,
     pub cut: Cut,
     pub has_qr: bool,
+    pub qr: v2::Qr,
     pub qr_size: u8,
+    pub barcode: Barcode,
+    pub beep: Beep,
+    pub density: Option<(DensityCommand, i16)>,
     pub drawer: bool,
     pub feed_before: u8,
     pub feed_after: u8,
@@ -201,6 +292,10 @@ impl From<&Profile> for Sheet {
             Base::Mm58 => (32, Cut::None, 5),
             Base::Mm80 => (48, Cut::Partial, 6),
         };
+        let (condensed, dots) = match p.base {
+            Base::Mm58 => (42, 384),
+            Base::Mm80 => (64, 576),
+        };
         let page = p.code_page.as_deref().unwrap_or("cp866");
         let (page, number) = match page {
             "cp866" => (CodePage::Cp866, 17),
@@ -210,11 +305,18 @@ impl From<&Profile> for Sheet {
         };
         Sheet {
             width: p.chars_per_line.map_or(width, usize::from),
+            condensed: p.chars_per_line_condensed.map_or(condensed, usize::from),
+            dots: p.dots_per_line.map_or(dots, usize::from),
+            dots_of_the_base: dots,
             page,
             number: p.code_page_number.unwrap_or(number),
             cut: p.cut.unwrap_or(cut),
             has_qr: p.qr != Some(v2::Qr::None),
+            qr: p.qr.unwrap_or(v2::Qr::Native),
             qr_size: p.qr_size.unwrap_or(qr_size),
+            barcode: p.barcode.unwrap_or(Barcode::Native),
+            beep: p.beep.unwrap_or(Beep::None),
+            density: p.density_command.zip(p.density),
             drawer: p.drawer.unwrap_or(false),
             feed_before: p.feed_before.unwrap_or(0),
             feed_after: p.feed_after.unwrap_or(0),

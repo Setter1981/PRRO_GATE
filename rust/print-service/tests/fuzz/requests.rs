@@ -6,7 +6,7 @@ use axum::body::Body;
 use axum::http::Request;
 use axum::Router;
 use print_contract::v2::{self, Connection, Flow, Hold, Parity, Printer, Serial, Tcp};
-use print_contract::{InlinePrinter, Item, Method, Mode, PrintRequest, PrinterRef};
+use print_contract::{InlinePrinter, Method, Mode, PrintRequest, PrinterRef};
 use print_service::config::Platform;
 use print_service::printers::Registry;
 use print_service::{api, Settings};
@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 
 use crate::common::{ask, ask_whole, check, get, ok, post, seeds, virtually, word, Tally, Verdict};
 use crate::fake::World;
-use crate::jobs::{good_items, items, of_version_2, profile};
+use crate::jobs::{good_items, good_items_2, items, items_2, profile, profile_2};
 
 // ── requests nothing is wrong with ───────────────────────────────────────────
 
@@ -69,11 +69,11 @@ fn printer() -> impl Strategy<Value = Printer> {
         address().prop_map(|address| Connection::Tcp(Tcp { address })),
         serial().prop_map(Connection::Serial),
     ];
-    (connection, profile()).prop_map(|(connection, profile)| Printer {
+    (connection, profile_2()).prop_map(|(connection, profile)| Printer {
         connection,
         profile: v2::Profile {
             // Whatever the job, it can be printed.
-            qr: Some(v2::Qr::Native),
+            qr: profile.qr.filter(|qr| *qr != v2::Qr::None),
             unencodable: None,
             ..profile
         },
@@ -115,13 +115,14 @@ impl Asked {
     }
 
     fn is_a_job(&self) -> bool {
-        self.path != "/v2/look"
+        !["/v2/look", "/v2/preview"].contains(&self.path)
     }
 }
 
 fn asked() -> impl Strategy<Value = Asked> {
-    let head = || (mode(), of(0..20_000u64), of("[a-z0-9]{1,64}"), good_items());
-    let first = (printer_1(), head()).prop_map(|(printer, (mode, wait_ms, job_id, items))| {
+    let head = || (mode(), of(0..20_000u64), of("[a-z0-9]{1,64}"));
+    let first = (printer_1(), head(), good_items()).prop_map(|(printer, head, items)| {
+        let (mode, wait_ms, job_id) = head;
         let body = PrintRequest {
             schema_version: 1,
             printer,
@@ -132,17 +133,19 @@ fn asked() -> impl Strategy<Value = Asked> {
         };
         ("/v1/print", serde_json::to_value(body).unwrap())
     });
-    let second = (printer(), head()).prop_map(|(printer, (mode, wait_ms, job_id, items))| {
+    let path = prop_oneof![3 => Just("/v2/print"), 1 => Just("/v2/preview")];
+    let second = (path, printer(), head(), any::<bool>(), good_items_2());
+    let second = second.prop_map(|(path, printer, (mode, wait_ms, job_id), beep, items)| {
         let body = v2::PrintRequest {
             schema_version: 2,
             printer,
             mode,
             wait_ms,
             job_id,
-            beep: false,
-            items: of_version_2(&items),
+            beep,
+            items,
         };
-        ("/v2/print", serde_json::to_value(body).unwrap())
+        (path, serde_json::to_value(body).unwrap())
     });
     let path = select(&["/v2/look", "/v2/test"][..]);
     let look = (path, printer(), of(100..20_000u64)).prop_map(|(path, printer, wait_ms)| {
@@ -178,6 +181,7 @@ fn accepted(asked: &Asked, code: u16, answer: &Value) -> Verdict {
         true if asked.body["mode"] == "queue" => word(answer, "outcome") == "queued",
         true if asked.body["wait_ms"].as_u64().is_some_and(|ms| ms < 10) => true,
         true => word(answer, "outcome") == "printed",
+        false if asked.path == "/v2/preview" => answer["lines"].is_array(),
         false => word(answer, "state") == "ready",
     };
     ok((done && (200..300).contains(&code)) || letter, || {
@@ -404,7 +408,7 @@ const NEEDED: &[&str] = &[
 #[rustfmt::skip]
 const WORDS: &[&str] = &[
     "mode", "kind", "base", "cut", "qr", "align", "size", "parity", "flow", "hold", "code_page",
-    "method",
+    "method", "barcode", "beep", "density_command",
 ];
 
 /// The places of `body`, as JSON pointers, whose last name and value are as `wanted` says; the body
@@ -472,7 +476,9 @@ fn damaged(asked: &Asked, damage: &Damage) -> Damaged {
             sent.names = second.then_some(name);
         }
         Damage::Missing(at) => {
-            let places = places(&body, |name, _| NEEDED.contains(&name));
+            // The `text` of a bar code need not be there.
+            let of_a_barcode = |v: &Value| *v == "below" || *v == "none";
+            let places = places(&body, |name, v| NEEDED.contains(&name) && !of_a_barcode(v));
             let (inside, name) = at.get(&places).rsplit_once('/').unwrap();
             let object = body.pointer_mut(inside).unwrap().as_object_mut();
             object.unwrap().remove(name);
@@ -484,11 +490,13 @@ fn damaged(asked: &Asked, damage: &Damage) -> Damaged {
             sent.names = Some("zz_wrong".into());
         }
         Damage::Negative(at) => {
-            let name = put(&mut body, at, &|_, v| v.is_u64(), json!(-1));
+            // The one number that may be below zero.
+            let wanted = |name: &str, v: &Value| v.is_u64() && name != "density";
+            let name = put(&mut body, at, &wanted, json!(-1));
             sent.names = second.then_some(name);
         }
         Damage::Long(at) => {
-            if asked.path.ends_with("/print") {
+            if body["items"].is_array() {
                 body["job_id"] = json!("order-1");
             }
             let held = ["job_id", "address", "port", "code_page", "mode", "kind"];
@@ -719,11 +727,14 @@ fn connection() -> impl Strategy<Value = Connection> {
 
 #[test]
 fn every_request_reads_back_as_it_was_written() {
-    let printers = (connection(), profile(), printer_1());
-    let heads = (mode(), of(any::<u64>()), of(any::<String>()), items());
-    check(seeds!("types"), (printers, heads), |(printers, heads)| {
+    let printers = (connection(), profile_2(), printer_1());
+    let heads = (mode(), of(any::<u64>()), of(any::<String>()));
+    let jobs = (items(), items_2(), any::<bool>());
+    let requests = (printers, heads, jobs);
+    check(seeds!("types"), requests, |(printers, heads, jobs)| {
         let (connection, profile, named) = printers.clone();
-        let (mode, wait_ms, job_id, items): (_, _, _, Vec<Item>) = heads.clone();
+        let (mode, wait_ms, job_id) = heads.clone();
+        let (items, items_2, beep) = jobs.clone();
         let printer = Printer {
             connection,
             profile,
@@ -739,8 +750,8 @@ fn every_request_reads_back_as_it_was_written() {
             mode,
             wait_ms,
             job_id: job_id.clone(),
-            beep: false,
-            items: of_version_2(&items),
+            beep,
+            items: items_2,
         })?;
         survives(&PrintRequest {
             schema_version: 1,

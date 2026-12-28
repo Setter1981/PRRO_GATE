@@ -1,35 +1,49 @@
 //! Lane R: what is on paper. A job goes through the service to a fake printer; its bytes are read
-//! back by [`crate::paper`] and held against the job, item by item. The same job is laid out and
-//! planned for a Windows driver's page too.
+//! back by [`crate::paper`] and held against the job, item by item, and the preview of the same job
+//! against what was read. The same job is laid out and planned for a Windows driver's page too.
 //!
 //! What cannot be checked here: what GDI makes of the plan (the glyphs it draws, a font it puts in
 //! another's place), and what a printer makes of the commands.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
-use print_contract::v2::{JobAnswer, Outcome, Profile, Unencodable};
-use print_contract::{reason, Align, Base, Cut, Item, Size};
+use print_contract::v2::{
+    Barcode, BarcodeText, Beep, Double, ErrorAnswer, Item, JobAnswer, Outcome, Preview,
+    PreviewKind, PreviewLine, Profile, Qr, SkippedItem, Substituted, Unencodable,
+};
+use print_contract::{reason, Align, Base, Cut, Size};
 use print_service::caps::Capabilities;
-use print_service::plan::{mm10_to_px, plan, Cmd, Grid, PageInfo, Plan, PlanError, MIN_CELL};
+use print_service::plan::{
+    metrics, mm10_to_px, plan, qr_matrix, Cmd, Grid, PageInfo, Plan, PlanError, MIN_CELL,
+};
 use print_service::printers::Registry;
 use print_service::render::{drawing_layout_framed, Block, Frame, Layout};
 use print_service::{api, fit, Settings};
 use proptest::prelude::*;
 use serde_json::json;
 
+use crate::codes::{barcode_data, barcode_modules, is_centred, BARCODE_QUIET, QR_QUIET};
 use crate::common::{check, ok, post_json, seeds, virtually, Tally, Verdict};
 use crate::fake::World;
-use crate::jobs::{has, items, of_version_2, profile, stand_in, Sheet};
-use crate::paper::{read, Token};
+use crate::jobs::{has, items_2, profile_2, stand_in, Sheet};
+use crate::paper::{read, Dots, Token};
 
-/// A job on a fresh printer, twice: the answer and the bytes of each.
-async fn print(items: &[Item], profile: &Profile) -> Vec<(u16, JobAnswer, Option<Vec<u8>>)> {
+/// What came of a job.
+struct Done {
+    preview: Result<Preview, ErrorAnswer>,
+    code: u16,
+    answer: JobAnswer,
+    /// What the printer got.
+    bytes: Option<Vec<u8>>,
+}
+
+/// A job on a fresh printer: its preview, then the job, then the same again with another id.
+async fn print(items: &[Item], beep: bool, profile: &Profile) -> Result<Done, String> {
     let world = World::new();
     let reg = Registry::start_on(&Settings::default(), world.systems());
     let app = api::router(reg);
-    let mut done = Vec::new();
-    for n in 0..2 {
-        let body = json!({
+    let body = |n: u8| {
+        json!({
             "schema_version": 2,
             "printer": {
                 "connection": {"kind": "tcp", "address": "192.0.2.10:9100"},
@@ -37,15 +51,43 @@ async fn print(items: &[Item], profile: &Profile) -> Vec<(u16, JobAnswer, Option
             },
             "mode": "wait",
             "job_id": format!("order-{n}"),
+            "beep": beep,
             "items": items,
-        });
+        })
+    };
+    let (code, shown) = post_json(&app, "/v2/preview", &body(0)).await;
+    ok(world.made().is_empty(), || {
+        "a printer was made for a preview".to_string()
+    })?;
+    let preview = if code == 200 {
+        Ok(serde_json::from_value(shown).unwrap())
+    } else {
+        Err(serde_json::from_value(shown).unwrap())
+    };
+    let mut done = Vec::new();
+    for n in 0..2 {
         let before = world.attempts().len();
-        let (code, answer) = post_json(&app, "/v2/print", &body).await;
-        let answer = serde_json::from_value(answer).unwrap();
+        let (code, answer) = post_json(&app, "/v2/print", &body(n)).await;
+        let answer: JobAnswer = serde_json::from_value(answer).unwrap();
+        ok(!answer.duplicate, || {
+            format!("job {n} is called a repeat: {answer:?}")
+        })?;
         let bytes = world.attempts().into_iter().nth(before).map(|a| a.bytes);
         done.push((code, answer, bytes));
     }
-    done
+    ok(done[0].2 == done[1].2, || {
+        "the same job came out in two ways".to_string()
+    })?;
+    let (code_of_job, answer, bytes) = done.swap_remove(0);
+    ok(code == code_of_job, || {
+        format!("{code} for the preview, {code_of_job} for the job")
+    })?;
+    Ok(Done {
+        preview,
+        code,
+        answer,
+        bytes,
+    })
 }
 
 /// Why a job must be refused, by the contract: the first item with something wrong, the reason, the
@@ -72,7 +114,7 @@ fn refusal(
                 let wrong = wrong_size || !(1..=2331).contains(&data.len());
                 wrong.then_some((index, reason::BAD_ITEM, None))
             }
-            Item::Feed { .. } | Item::Cut {} | Item::Drawer {} => None,
+            Item::Barcode { .. } | Item::Feed { .. } | Item::Cut {} | Item::Drawer {} => None,
         }
     })
 }
@@ -85,20 +127,38 @@ struct Replaced {
 }
 
 impl Replaced {
+    fn add(&mut self, c: char) {
+        self.count += 1;
+        let c = c.to_string();
+        if self.named.len() < 8 && !self.named.contains(&c) {
+            self.named.push(c);
+        }
+    }
+
     /// `text` as it must be on paper.
     fn text(&mut self, text: &str, prints: &dyn Fn(char) -> bool) -> String {
         let mut out = String::new();
         for c in text.chars() {
             if prints(c) || c.is_control() {
                 out.push(c);
-                continue;
+            } else {
+                self.add(c);
+                out.push_str(stand_in(c, prints));
             }
-            self.count += 1;
-            let c_named = c.to_string();
-            if self.named.len() < 8 && !self.named.contains(&c_named) {
-                self.named.push(c_named);
+        }
+        out
+    }
+
+    /// The data of a QR code that is printed as text: no control character of it is.
+    fn data(&mut self, data: &str, prints: &dyn Fn(char) -> bool) -> String {
+        let mut out = String::new();
+        for c in data.chars() {
+            if c.is_control() && c != '\n' {
+                self.add(c);
+                out.push('?');
+            } else {
+                out += &self.text(&c.to_string(), prints);
             }
-            out.push_str(stand_in(c, prints));
         }
         out
     }
@@ -119,6 +179,14 @@ impl Replaced {
             }
         }
         done
+    }
+
+    /// As an answer says it.
+    fn told(&self) -> Option<Substituted> {
+        (self.count > 0).then(|| Substituted {
+            count: self.count,
+            characters: self.named.join(" "),
+        })
     }
 }
 
@@ -204,195 +272,538 @@ fn pair_is(lines: &[String], left: &str, right: &str, width: usize) -> Verdict {
     }
 }
 
-fn mode(bold: bool, size: Size) -> u8 {
-    let bits = match size {
-        Size::Normal => 0,
-        Size::DoubleHeight => 0x10,
-        Size::DoubleWidth => 0x20,
-        Size::Double => 0x30,
-    };
-    bits + if bold { 8 } else { 0 }
+/// `data` in lines of `width` characters.
+fn pieces(data: &str, width: usize) -> Vec<String> {
+    let chars: Vec<char> = data.chars().collect();
+    chars.chunks(width).map(String::from_iter).collect()
 }
 
-/// The tokens of a job, taken one after another.
-struct Reel(VecDeque<Token>);
+/// How a text is printed.
+#[derive(Clone, Copy, Default)]
+struct Look {
+    align: Align,
+    bold: bool,
+    size: Size,
+    condensed: bool,
+}
 
-impl Reel {
+impl Look {
+    /// How many of its characters a line of `sheet` has.
+    fn width(&self, sheet: &Sheet) -> usize {
+        let width = if self.condensed {
+            sheet.condensed
+        } else {
+            sheet.width
+        };
+        match self.size {
+            Size::DoubleWidth | Size::Double => width / 2,
+            Size::Normal | Size::DoubleHeight => width,
+        }
+    }
+
+    fn mode(&self) -> u8 {
+        let bits = match self.size {
+            Size::Normal => 0,
+            Size::DoubleHeight => 0x10,
+            Size::DoubleWidth => 0x20,
+            Size::Double => 0x30,
+        };
+        bits + if self.bold { 8 } else { 0 }
+    }
+
+    /// The line of a preview with it.
+    fn line(&self, text: &str) -> PreviewLine {
+        PreviewLine {
+            kind: PreviewKind::Text,
+            text: text.into(),
+            align: self.align,
+            bold: self.bold,
+            double: match self.size {
+                Size::Normal => None,
+                Size::DoubleHeight => Some(Double::Height),
+                Size::DoubleWidth => Some(Double::Width),
+                Size::Double => Some(Double::Both),
+            },
+            condensed: self.condensed,
+            size: None,
+            height: None,
+        }
+    }
+}
+
+const CENTRED: Look = Look {
+    align: Align::Center,
+    bold: false,
+    size: Size::Normal,
+    condensed: false,
+};
+
+/// What a run of the property must have met, and in how many cases at least one of them.
+const MET: [(&str, u32); 10] = [
+    ("a QR code sent as a raster image", 8),
+    ("a QR code sent as a column image", 8),
+    ("a QR code drawn smaller", 8),
+    ("a QR code printed as text", 32),
+    ("a bar code of the printer's own", 16),
+    ("a bar code drawn", 16),
+    ("a bar code printed as text", 16),
+    ("condensed text wrapped", 4),
+    ("a beep", 8),
+    ("a density", 4),
+];
+
+/// A printed job read from its first command to its last. What it finds is what the answers must
+/// say.
+struct Reader<'a> {
+    sheet: &'a Sheet,
+    tokens: VecDeque<Token>,
+    /// The most bytes the job may take.
+    most: usize,
+    skipped: Vec<SkippedItem>,
+    replaced: Replaced,
+    qr_size_used: Option<u8>,
+    qr_as_text: bool,
+    barcode_as_text: bool,
+    /// The lines and the codes, from top to bottom.
+    shown: Vec<PreviewLine>,
+    /// Which of [`MET`].
+    met: BTreeSet<&'static str>,
+}
+
+impl Reader<'_> {
     fn expect(&mut self, want: Token) -> Verdict {
-        let got = self.0.pop_front();
+        let got = self.tokens.pop_front();
         ok(got.as_ref() == Some(&want), || {
             format!("{got:?} instead of {want:?}")
         })
     }
 
-    fn lines(&mut self) -> Vec<String> {
-        let mut lines = Vec::new();
-        while let Some(Token::Line(line)) = self.0.front() {
-            lines.push(line.clone());
-            self.0.pop_front();
+    fn align(&mut self, align: Align) -> Verdict {
+        self.expect(Token::Align(match align {
+            Align::Left => 0,
+            Align::Center => 1,
+            Align::Right => 2,
+        }))
+    }
+
+    /// A text of the job as it must be on paper.
+    fn on_paper(&mut self, text: &str) -> String {
+        self.most += 8 * len(text);
+        let page = self.sheet.page;
+        if self.sheet.substitutes {
+            self.replaced.text(text, &|c| has(page, c))
+        } else {
+            text.to_string()
         }
-        lines
+    }
+
+    /// The lines of one item (R1), and how many characters they may have.
+    fn lines(&mut self, look: Look) -> Result<(Vec<String>, usize), String> {
+        self.align(look.align)?;
+        self.expect(Token::Mode(look.mode()))?;
+        if look.condensed {
+            self.expect(Token::Font(1))?;
+        }
+        let mut lines = Vec::new();
+        while let Some(Token::Line(line)) = self.tokens.front() {
+            lines.push(line.clone());
+            self.tokens.pop_front();
+        }
+        if look.condensed {
+            self.expect(Token::Font(0))?;
+            if lines.len() > 1 {
+                self.met.insert("condensed text wrapped");
+            }
+        }
+        let width = look.width(self.sheet);
+        ok(lines.iter().all(|l| len(l) <= width), || {
+            format!("wider than {width}: {lines:?}")
+        })?;
+        self.shown.extend(lines.iter().map(|l| look.line(l)));
+        Ok((lines, width))
+    }
+
+    fn text(&mut self, on_paper: &str, look: Look) -> Verdict {
+        let (lines, width) = self.lines(look)?;
+        text_is(&lines, on_paper, width)
+    }
+
+    /// A picture at the paper's left edge, its bands joined, and what its command counts its dots in.
+    fn picture(&mut self, way: Qr) -> Result<(Dots, (usize, usize)), String> {
+        self.align(Align::Left)?;
+        let columns = way == Qr::BitImage;
+        if columns {
+            self.expect(Token::Spacing(Some(24)))?;
+        }
+        let mut picture = Dots::new();
+        while let Some(Token::Raster(band) | Token::Columns(band)) = self.tokens.front() {
+            let its_way = matches!(self.tokens.front(), Some(Token::Columns(_))) == columns;
+            ok(its_way && band.len() <= 48, || {
+                format!("a band of {} rows, not the way {way:?}", band.len())
+            })?;
+            picture.extend(band.iter().cloned());
+            self.tokens.pop_front();
+        }
+        if columns {
+            self.expect(Token::Spacing(None))?;
+        }
+        self.most += (picture.len() + 24) * (self.sheet.dots / 8 + 3);
+        Ok((picture, if columns { (1, 24) } else { (8, 1) }))
+    }
+
+    /// The place of a code in a preview.
+    fn show(&mut self, kind: PreviewKind, data: &str, size: usize, height: Option<u8>) {
+        self.shown.push(PreviewLine {
+            kind,
+            size: Some(size as u8),
+            height,
+            ..CENTRED.line(data)
+        });
+    }
+
+    fn qr(&mut self, data: &str, size: Option<u8>) -> Verdict {
+        let asked = usize::from(size.unwrap_or(self.sheet.qr_size));
+        if self.sheet.qr == Qr::Native {
+            self.most += data.len();
+            self.align(Align::Center)?;
+            self.expect(Token::Qr {
+                size: asked as u8,
+                data: data.as_bytes().to_vec(),
+            })?;
+            self.show(PreviewKind::Qr, data, asked, None);
+            self.align(Align::Left)
+        } else {
+            let code = qr_matrix(data)?;
+            let modules = code.width as usize;
+            let side = modules + 2 * QR_QUIET;
+            let fits = |size: &usize| side * size <= self.sheet.dots;
+            let size = (2..=asked.max(2)).rev().find(fits);
+            if let Some(size) = size {
+                if size != asked {
+                    let least = self.qr_size_used.unwrap_or(u8::MAX);
+                    self.qr_size_used = Some(least.min(size as u8));
+                    self.met.insert("a QR code drawn smaller");
+                }
+                self.met.insert(if self.sheet.qr == Qr::Raster {
+                    "a QR code sent as a raster image"
+                } else {
+                    "a QR code sent as a column image"
+                });
+                let (picture, unit) = self.picture(self.sheet.qr)?;
+                let module = |dot: usize| {
+                    let module = (dot / size).checked_sub(QR_QUIET)?;
+                    (module < modules).then_some(module as u32)
+                };
+                let dark = |x, y| {
+                    let (x, y) = (module(x), module(y));
+                    x.zip(y).is_some_and(|(x, y)| code.dark(x, y))
+                };
+                let dots = side * size;
+                is_centred(&picture, (dots, dots), self.sheet.dots, unit, dark)?;
+                self.show(PreviewKind::Qr, data, size, None);
+                Ok(())
+            } else {
+                self.qr_as_text = true;
+                self.met.insert("a QR code printed as text");
+                self.most += 8 * data.len();
+                let page = self.sheet.page;
+                let text = self.replaced.data(data, &|c| has(page, c));
+                self.text(&text, Look::default())
+            }
+        }
+    }
+
+    fn barcode(&mut self, data: &str, height: u8, below: bool) -> Verdict {
+        let paper = self.sheet.dots;
+        let modules = match self.sheet.barcode {
+            // All of it in one set: a start, a symbol a character, the check; the stop.
+            Barcode::Native => 11 * (data.len() + 2) + 13,
+            _ => barcode_modules(data),
+        };
+        let across = |size: usize| (modules + 2 * BARCODE_QUIET) * size;
+        let size = [2, 1].into_iter().find(|size| across(*size) <= paper);
+        match (self.sheet.barcode, size) {
+            (Barcode::Native, Some(size)) => {
+                self.met.insert("a bar code of the printer's own");
+                self.most += 2 * data.len();
+                self.align(Align::Center)?;
+                self.expect(Token::Barcode {
+                    size: size as u8,
+                    height,
+                    text: below,
+                    data: format!("{{B{}", data.replace('{', "{{")).into_bytes(),
+                })?;
+                self.show(PreviewKind::Barcode, data, size, Some(height));
+                if below {
+                    self.shown.push(CENTRED.line(data));
+                }
+                self.align(Align::Left)
+            }
+            (Barcode::Raster, Some(size)) => {
+                self.met.insert("a bar code drawn");
+                let way = match self.sheet.qr {
+                    Qr::BitImage => Qr::BitImage,
+                    _ => Qr::Raster,
+                };
+                let (picture, unit) = self.picture(way)?;
+                let left = (paper - across(size)) / 2;
+                let bar = |module: usize| {
+                    let row = picture.first();
+                    let dot = row.and_then(|r| r.get(left + (module + BARCODE_QUIET) * size));
+                    dot == Some(&true)
+                };
+                let bars: Vec<bool> = (0..modules).map(bar).collect();
+                let read = barcode_data(&bars)?;
+                ok(read == data, || format!("reads {read:?}, not {data:?}"))?;
+                let dark = |x: usize, _| {
+                    let module = (x / size).checked_sub(BARCODE_QUIET);
+                    module.is_some_and(|m| bars.get(m) == Some(&true))
+                };
+                let sizes = (across(size), usize::from(height));
+                is_centred(&picture, sizes, paper, unit, dark)?;
+                self.show(PreviewKind::Barcode, data, size, Some(height));
+                if below {
+                    self.most += 8 * data.len();
+                    let want = pieces(data, self.sheet.width);
+                    let (lines, _) = self.lines(CENTRED)?;
+                    ok(lines == want, || format!("{lines:?} instead of {want:?}"))?;
+                }
+                Ok(())
+            }
+            (_, _) => {
+                self.barcode_as_text = true;
+                self.met.insert("a bar code printed as text");
+                self.most += 8 * data.len();
+                self.text(data, Look::default())
+            }
+        }
+    }
+
+    fn feed(&mut self, lines: u8) -> Verdict {
+        let blank = (0..lines).map(|_| Look::default().line(""));
+        self.shown.extend(blank);
+        self.expect(Token::Feed(lines))
+    }
+
+    fn skip(&mut self, index: usize, kind: &str) {
+        let kind = kind.into();
+        self.skipped.push(SkippedItem { index, kind });
     }
 
     /// The cut the printer has, or that it was skipped.
-    fn cut(&mut self, kind: Cut, index: usize, skipped: &mut Vec<(usize, String)>) -> Verdict {
-        match kind {
+    fn cut(&mut self, index: usize) -> Verdict {
+        match self.sheet.cut {
             Cut::None => {
-                skipped.push((index, "cut".into()));
+                self.skip(index, "cut");
                 Ok(())
             }
             Cut::Partial => self.expect(Token::Cut(0x42)),
             Cut::Full => self.expect(Token::Cut(0x41)),
         }
     }
-}
 
-/// R1 to R7 for a job that was printed.
-fn paper_is(items: &[Item], sheet: &Sheet, answer: &JobAnswer, bytes: &[u8]) -> Verdict {
-    let prints = |c| has(sheet.page, c);
-    let mut replaced = Replaced::default();
-    let mut on_paper = |text: &str| {
-        if sheet.substitutes {
-            replaced.text(text, &prints)
-        } else {
-            text.to_string()
-        }
-    };
-    let mut skipped = Vec::new();
-    let mut reel = Reel(read(bytes, sheet.page)?.into());
-    reel.expect(Token::Init)?;
-    reel.expect(Token::CodePage(sheet.number))?;
-    if sheet.feed_before > 0 {
-        reel.expect(Token::Feed(sheet.feed_before))?;
-    }
-    let mut most = 64;
-    for (index, item) in items.iter().enumerate() {
-        let here = |e: String| format!("item {index}: {e}");
-        most += 64 + 3 * sheet.width;
+    fn item(&mut self, index: usize, item: &Item) -> Verdict {
+        self.most += 64 + 3 * self.sheet.width.max(self.sheet.condensed);
         match item {
             Item::Text {
                 text,
                 align,
                 bold,
                 size,
+                condensed,
             } => {
-                let n = match align {
-                    Align::Left => 0,
-                    Align::Center => 1,
-                    Align::Right => 2,
+                let text = self.on_paper(text);
+                let look = Look {
+                    align: *align,
+                    bold: *bold,
+                    size: *size,
+                    condensed: *condensed,
                 };
-                reel.expect(Token::Align(n)).map_err(here)?;
-                reel.expect(Token::Mode(mode(*bold, *size))).map_err(here)?;
-                let wide = matches!(size, Size::DoubleWidth | Size::Double);
-                let width = if wide { sheet.width / 2 } else { sheet.width };
-                let lines = reel.lines();
-                ok(lines.iter().all(|l| len(l) <= width), || {
-                    here(format!("wider than {width}: {lines:?}"))
-                })?;
-                let text = on_paper(text);
-                most += 8 * len(&text);
-                text_is(&lines, &text, width).map_err(here)?;
+                self.text(&text, look)
             }
-            Item::Pair { left, right, bold } => {
-                reel.expect(Token::Align(0)).map_err(here)?;
-                reel.expect(Token::Mode(mode(*bold, Size::Normal)))
-                    .map_err(here)?;
-                let lines = reel.lines();
-                ok(lines.iter().all(|l| len(l) <= sheet.width), || {
-                    here(format!("wider than {}: {lines:?}", sheet.width))
+            Item::Pair {
+                left,
+                right,
+                bold,
+                condensed,
+            } => {
+                let (left, right) = (self.on_paper(left), self.on_paper(right));
+                let (lines, width) = self.lines(Look {
+                    bold: *bold,
+                    condensed: *condensed,
+                    ..Look::default()
                 })?;
-                let (left, right) = (on_paper(left), on_paper(right));
-                most += 8 * (len(&left) + len(&right));
-                pair_is(&lines, &left, &right, sheet.width).map_err(here)?;
+                pair_is(&lines, &left, &right, width)
             }
             Item::Rule { ch } => {
-                reel.expect(Token::Align(0)).map_err(here)?;
-                reel.expect(Token::Mode(0)).map_err(here)?;
-                let line = on_paper(ch).chars().cycle().take(sheet.width).collect();
-                reel.expect(Token::Line(line)).map_err(here)?;
+                let one = self.on_paper(ch);
+                let (lines, width) = self.lines(Look::default())?;
+                let whole: String = one.chars().cycle().take(width).collect();
+                ok(lines == [whole], || format!("{lines:?} of {one:?}"))
             }
-            Item::Qr { data, size } => {
-                most += data.len();
-                reel.expect(Token::Align(1)).map_err(here)?;
-                let want = Token::Qr {
-                    size: size.unwrap_or(sheet.qr_size),
-                    data: data.clone().into_bytes(),
-                };
-                reel.expect(want).map_err(here)?;
-                reel.expect(Token::Align(0)).map_err(here)?;
+            Item::Qr { data, size } => self.qr(data, *size),
+            Item::Barcode { data, height, text } => {
+                let below = *text != Some(BarcodeText::None);
+                self.barcode(data, height.unwrap_or(80), below)
             }
-            Item::Feed { lines } => reel.expect(Token::Feed(*lines)).map_err(here)?,
-            Item::Cut {} => reel.cut(sheet.cut, index, &mut skipped).map_err(here)?,
-            Item::Drawer {} if sheet.drawer => reel.expect(Token::Drawer).map_err(here)?,
-            Item::Drawer {} => skipped.push((index, "drawer".into())),
+            Item::Feed { lines } => self.feed(*lines),
+            Item::Cut {} => self.cut(index),
+            Item::Drawer {} if self.sheet.drawer => self.expect(Token::Drawer),
+            Item::Drawer {} => {
+                self.skip(index, "drawer");
+                Ok(())
+            }
         }
     }
-    if sheet.feed_after > 0 {
-        reel.expect(Token::Feed(sheet.feed_after))?;
+
+    /// The whole job.
+    fn job(&mut self, items: &[Item], beep: bool) -> Verdict {
+        self.expect(Token::Init)?;
+        if let Some((command, n)) = self.sheet.density {
+            self.expect(Token::Density(command, n))?;
+            self.met.insert("a density");
+        }
+        self.expect(Token::CodePage(self.sheet.number))?;
+        if self.sheet.feed_before > 0 {
+            self.feed(self.sheet.feed_before)?;
+        }
+        // The beep comes when the last item that is seen on paper is there.
+        let not_seen = |i: &Item| matches!(i, Item::Feed { .. } | Item::Cut {} | Item::Drawer {});
+        let seen = items.len() - items.iter().rev().take_while(|i| not_seen(i)).count();
+        for (index, item) in items.iter().enumerate() {
+            if index == seen {
+                self.beep(beep)?;
+            }
+            let here = |e: String| format!("item {index}: {e}");
+            self.item(index, item).map_err(here)?;
+        }
+        if seen == items.len() {
+            self.beep(beep)?;
+        }
+        if self.sheet.feed_after > 0 {
+            self.feed(self.sheet.feed_after)?;
+        }
+        if self.sheet.cut_after {
+            self.cut(items.len())?;
+        }
+        ok(self.tokens.is_empty(), || {
+            format!("more than the job: {:?}", self.tokens)
+        })
     }
-    if sheet.cut_after {
-        reel.cut(sheet.cut, items.len(), &mut skipped)?;
+
+    fn beep(&mut self, asked: bool) -> Verdict {
+        if asked && self.sheet.beep != Beep::None {
+            self.met.insert("a beep");
+            self.expect(Token::Beep(self.sheet.beep))
+        } else {
+            Ok(())
+        }
     }
-    ok(reel.0.is_empty(), || {
-        format!("more than the job: {:?}", reel.0)
-    })?;
+}
+
+/// R1 to R7 for a job that was printed; which of [`MET`] was in it.
+fn paper_is(
+    items: &[Item],
+    beep: bool,
+    sheet: &Sheet,
+    done: &Done,
+    bytes: &[u8],
+) -> Result<BTreeSet<&'static str>, String> {
+    let mut paper = Reader {
+        sheet,
+        tokens: read(bytes, sheet.page)?.into(),
+        most: 64,
+        skipped: Vec::new(),
+        replaced: Replaced::default(),
+        qr_size_used: None,
+        qr_as_text: false,
+        barcode_as_text: false,
+        shown: Vec::new(),
+        met: BTreeSet::new(),
+    };
+    paper.job(items, beep)?;
+    let most = paper.most;
     ok(bytes.len() <= most, || {
         format!("{} bytes, {most} at most", bytes.len())
     })?;
-
-    let told: Vec<_> = answer
-        .skipped
-        .iter()
-        .map(|s| (s.index, s.kind.clone()))
-        .collect();
-    ok(told == skipped, || {
-        format!("skipped {skipped:?}, the answer says {told:?}")
+    let want = Preview {
+        schema_version: 2,
+        chars_per_line: sheet.width as u16,
+        lines: paper.shown,
+        skipped: paper.skipped,
+        substituted: paper.replaced.told(),
+        qr_size_used: paper.qr_size_used,
+        qr_as_text: paper.qr_as_text,
+        barcode_as_text: paper.barcode_as_text,
+        beep_unsupported: beep && sheet.beep == Beep::None,
+    };
+    let answer = &done.answer;
+    let told = Preview {
+        skipped: answer.skipped.clone(),
+        substituted: answer.substituted.clone(),
+        qr_size_used: answer.qr_size_used,
+        qr_as_text: answer.qr_as_text,
+        barcode_as_text: answer.barcode_as_text,
+        beep_unsupported: answer.beep_unsupported,
+        ..want.clone()
+    };
+    ok(told == want, || {
+        format!("the answer is {answer:?}, on paper there is {want:?}")
     })?;
-    let told = answer.substituted.clone();
-    let told = told.map(|s| (s.count, s.characters));
-    let named = replaced.named.join(" ");
-    let true_words = (replaced.count > 0).then_some((replaced.count, named));
-    ok(told == true_words, || {
-        format!("replaced {true_words:?}, the answer says {told:?}")
-    })
+    let shown = done.preview.as_ref();
+    ok(shown.is_ok_and(|p| *p == want), || {
+        format!("the preview is {shown:?}, on paper there is {want:?}")
+    })?;
+    Ok(paper.met)
 }
 
 #[test]
 fn the_paper_holds_the_job_and_nothing_else() {
-    let cases = (items(), profile());
-    check(seeds!("receipt"), cases, |(items, profile)| {
-        let done = virtually(print(items, profile));
-        ok(done[0].2 == done[1].2, || {
-            "the same job came out in two ways".to_string()
-        })?;
-        let (code, answer, bytes) = &done[0];
+    let cases = (items_2(), any::<bool>(), profile_2());
+    let tallies = MET.map(|(what, _)| Tally::of(what));
+    check(seeds!("receipt"), cases, |(items, beep, profile)| {
+        let done = virtually(print(items, *beep, profile))?;
+        let answer = &done.answer;
         let sheet = Sheet::from(profile);
         // Replacing leaves only the control characters to refuse.
         let prints = |c: char| {
             let replaced = sheet.substitutes && !c.is_control();
             has(sheet.page, c) || replaced
         };
-        match (refusal(items, sheet.has_qr, prints), bytes) {
+        match (refusal(items, sheet.has_qr, prints), &done.bytes) {
             (Some(want), None) => {
                 let character = answer.character.as_ref().and_then(|c| c.chars().next());
                 let index = answer.item_index.unwrap_or(usize::MAX);
                 let code_told = answer.reason_code.as_deref().unwrap_or("");
                 let got = (index, code_told, character);
-                let refused = answer.outcome == Outcome::Refused && *code == 400;
+                let refused = answer.outcome == Outcome::Refused && done.code == 400;
                 ok(refused && got == want, || {
                     format!("{got:?} instead of {want:?}: {answer:?}")
+                })?;
+                let shown = done.preview.as_ref().err();
+                let shown = shown.map(|e| (e.reason_code.as_str(), e.reason_text.as_str()));
+                let told = (code_told, answer.reason_text.as_deref().unwrap_or(""));
+                ok(shown == Some(told), || {
+                    format!("the preview is refused by {shown:?}, the job by {told:?}")
                 })
             }
             (Some(want), Some(_)) => Err(format!("printed in spite of {want:?}")),
             (None, None) => Err(format!("not printed: {answer:?}")),
             (None, Some(bytes)) => {
-                ok(answer.outcome == Outcome::Printed && *code == 200, || {
+                ok(answer.outcome == Outcome::Printed && done.code == 200, || {
                     format!("printed, and yet {answer:?}")
                 })?;
-                paper_is(items, &sheet, answer, bytes)
+                let met = paper_is(items, *beep, &sheet, &done, bytes)?;
+                for (tally, (what, _)) in tallies.iter().zip(MET) {
+                    tally.when(met.contains(what));
+                }
+                Ok(())
             }
         }
     });
+    for (tally, (_, n)) in tallies.into_iter().zip(MET) {
+        tally.once_in(n);
+    }
 }
 
 /// Letters and the bytes they are on a page, the first one's; the next ones follow it. Written down
@@ -444,6 +855,17 @@ const CP1251: &[Row] = &[
     ("°", 0xB0),
 ];
 
+/// A text as it comes, in the small font or not.
+fn plain(text: &str, condensed: bool) -> Item {
+    Item::Text {
+        text: text.into(),
+        align: Align::Left,
+        bold: false,
+        size: Size::Normal,
+        condensed,
+    }
+}
+
 /// Every one of them is sent as its byte, and one the page lacks is refused.
 #[test]
 fn the_letters_of_a_receipt_have_the_bytes_of_the_page() {
@@ -452,31 +874,29 @@ fn the_letters_of_a_receipt_have_the_bytes_of_the_page() {
         ("cp1125", &[ASCII, DOS, CP1125], "«»„“”‘’–—…€₴°"),
         ("cp1251", &[ASCII, CP1251], "₴"),
     ];
-    let text = |text: &str| Item::Text {
-        text: text.into(),
-        align: Align::Left,
-        bold: false,
-        size: Size::Normal,
-    };
     for (page, rows, lacking) in pages {
         let profile = Profile {
             code_page: Some(page.into()),
             unencodable: Some(Unencodable::Refuse),
             ..Profile::of(Base::Mm80)
         };
+        let printed = |text: &str| {
+            let done = virtually(print(&[plain(text, false)], false, &profile));
+            done.unwrap()
+        };
         for (letters, first) in rows.iter().copied().flatten() {
-            let (code, answer, bytes) = virtually(print(&[text(letters)], &profile)).remove(0);
-            assert_eq!(code, 200, "{page} {letters}: {answer:?}");
+            let done = printed(letters);
+            assert_eq!(done.code, 200, "{page} {letters}: {:?}", done.answer);
             let mut want: Vec<u8> = (*first..=0xFF).take(len(letters)).collect();
             want.push(0x0A);
-            let bytes = bytes.unwrap();
+            let bytes = done.bytes.unwrap();
             let there = bytes.windows(want.len()).any(|w| w == want);
             assert!(there, "{page} {letters}: {bytes:02X?}");
         }
         for c in lacking.chars() {
-            let (code, answer, _) = virtually(print(&[text(&c.to_string())], &profile)).remove(0);
-            assert_eq!(code, 400, "{page} {c}: {answer:?}");
-            assert_eq!(answer.character, Some(c.to_string()), "{page}");
+            let done = printed(&c.to_string());
+            assert_eq!(done.code, 400, "{page} {c}: {:?}", done.answer);
+            assert_eq!(done.answer.character, Some(c.to_string()), "{page}");
         }
     }
 }
@@ -484,41 +904,45 @@ fn the_letters_of_a_receipt_have_the_bytes_of_the_page() {
 /// Every one of them in every job, whatever the profile: one that got through would be a command.
 #[test]
 fn no_control_character_reaches_a_printer() {
-    let cases = ("[a-z ]{0,40}", "[a-z ]{0,40}", 0..4usize, profile());
-    check(seeds!("control"), cases, |(a, b, place, profile)| {
+    let texts = ("[a-z ]{0,20}", "[a-z ]{0,20}", any::<bool>());
+    let cases = (texts, 0..5usize, profile_2());
+    check(seeds!("control"), cases, |((a, b, small), place, profile)| {
         let caps = Capabilities::for_driver(profile.base, profile.chars_per_line)?;
         let controls = (0..0xA0u8).map(char::from).filter(|c| c.is_control());
         // A line feed ends a line of a text, and nothing else.
         for c in controls.filter(|c| *place > 0 || *c != '\n') {
             let text = format!("{a}{c}{b}");
+            let pair = |left: &str, right: &str| Item::Pair {
+                left: left.into(),
+                right: right.into(),
+                bold: false,
+                condensed: *small,
+            };
             let item = match place {
-                0 => Item::Text {
-                    text,
-                    align: Align::Left,
-                    bold: false,
-                    size: Size::Normal,
+                0 => plain(&text, *small),
+                1 => pair(&text, b),
+                2 => pair(b, &text),
+                3 => Item::Rule { ch: c.to_string() },
+                _ => Item::Barcode {
+                    data: text,
+                    height: None,
+                    text: None,
                 },
-                1 => Item::Pair {
-                    left: text,
-                    right: b.clone(),
-                    bold: false,
-                },
-                2 => Item::Pair {
-                    left: b.clone(),
-                    right: text,
-                    bold: false,
-                },
-                _ => Item::Rule { ch: c.to_string() },
             };
             let items = [item];
-            let (code, answer, bytes) = virtually(print(&items, profile)).remove(0);
-            let named = answer.character == Some(c.to_string());
-            ok(code == 400 && named && bytes.is_none(), || {
-                format!("{c:?}: {code} {answer:?}, the printer got {bytes:?}")
-            })?;
-            let drawn = drawing_layout_framed(&of_version_2(&items), &caps, &Frame::default());
-            ok(drawn.is_err_and(|r| r.character == Some(c)), || {
-                format!("{c:?} is drawn")
+            let done = virtually(print(&items, false, profile))?;
+            let (code, answer) = (done.code, &done.answer);
+            let named = if *place == 4 {
+                answer.reason_code.as_deref() == Some(reason::BAD_REQUEST)
+            } else {
+                let drawn = drawing_layout_framed(&items, &caps, &Frame::default());
+                ok(drawn.is_err_and(|r| r.character == Some(c)), || {
+                    format!("{c:?} is drawn")
+                })?;
+                answer.character == Some(c.to_string())
+            };
+            ok(code == 400 && named && done.bytes.is_none(), || {
+                format!("{c:?}: {code} {answer:?}, the printer got {:?}", done.bytes)
             })?;
         }
         Ok(())
@@ -597,57 +1021,117 @@ fn drawn_is(p: &Plan, page: &PageInfo, lines: &[String]) -> Verdict {
     })
 }
 
-/// The texts the plan must have: the job's lines in their order.
-fn lines_of(items: &[Item], layout: &Layout, width: usize) -> Result<Vec<String>, String> {
-    let mut lines = Vec::new();
-    for (index, item) in items.iter().enumerate() {
-        let here = |e: String| format!("item {index}: {e}");
-        let own = layout.blocks.iter().find_map(|b| match b {
-            Block::Lines {
-                index: i, lines, ..
-            } if *i == index => Some(lines.clone()),
-            _ => None,
-        });
-        let own = own.unwrap_or_default();
-        match item {
-            Item::Text { text, size, .. } => {
-                let wide = matches!(size, Size::DoubleWidth | Size::Double);
-                let width = if wide { width / 2 } else { width };
-                ok(own.iter().all(|l| len(l) <= width), || {
-                    here(format!("wider than {width}: {own:?}"))
-                })?;
-                text_is(&own, text, width).map_err(here)?;
-            }
-            Item::Pair { left, right, .. } => pair_is(&own, left, right, width).map_err(here)?,
-            // These two are drawn as lines.
-            Item::Rule { ch } if !["-", "="].contains(&ch.as_str()) => lines.push(ch.repeat(width)),
-            _ => {}
-        }
-        // A line of spaces is nothing to draw.
-        lines.extend(own.into_iter().filter(|l| l.chars().any(|c| c != ' ')));
-    }
-    Ok(lines)
+/// A drawn job: its items as they are printed, and the widths of its lines.
+struct Drawing<'a> {
+    items: &'a [Item],
+    layout: &'a Layout,
+    sheet: &'a Sheet,
 }
 
-/// The job on `page`; one it does not fit is refused for a reason there is.
-fn planned(items: &[Item], layout: &Layout, page: &PageInfo, grid: &Grid) -> Verdict {
-    let lines = lines_of(items, layout, usize::from(grid.chars_per_line))?;
-    match plan(layout, page, grid) {
-        Ok(p) => drawn_is(&p, page, &lines),
-        Err(PlanError::Page(e)) => {
-            let margins = [grid.margin_left, grid.margin_right].map(|m| mm10_to_px(m, page.dpi_x));
-            let least = u32::from(grid.chars_per_line) * MIN_CELL + margins[0] + margins[1];
-            let narrow = page.printable_w < least || page.dpi_y * 2 < page.dpi_x;
-            // On a page of its own length a line may be higher than the page.
-            ok(narrow || !page.custom_length, || {
-                format!("the page is wide enough, and yet: {e}")
-            })
+impl Drawing<'_> {
+    /// The texts the plan must have: the job's lines in their order. `narrow`: whether the bar code
+    /// of a data does not fit the page.
+    fn lines(&self, narrow: impl Fn(&str) -> bool) -> Result<Vec<String>, String> {
+        let mut lines = Vec::new();
+        for (index, item) in self.items.iter().enumerate() {
+            let here = |e: String| format!("item {index}: {e}");
+            let laid_out = self.layout.blocks.iter().find_map(|b| match b {
+                Block::Lines {
+                    index: i, lines, ..
+                } if *i == index => Some(lines.clone()),
+                _ => None,
+            });
+            let own = laid_out.clone().unwrap_or_default();
+            let width = self.sheet.width;
+            match item {
+                Item::Text {
+                    text,
+                    size,
+                    condensed,
+                    ..
+                } => {
+                    let look = Look {
+                        size: *size,
+                        condensed: *condensed,
+                        ..Look::default()
+                    };
+                    let width = look.width(self.sheet);
+                    ok(own.iter().all(|l| len(l) <= width), || {
+                        here(format!("wider than {width}: {own:?}"))
+                    })?;
+                    text_is(&own, text, width).map_err(here)?;
+                }
+                Item::Pair {
+                    left,
+                    right,
+                    condensed,
+                    ..
+                } => {
+                    let look = Look {
+                        condensed: *condensed,
+                        ..Look::default()
+                    };
+                    pair_is(&own, left, right, look.width(self.sheet)).map_err(here)?;
+                }
+                // These two are drawn as lines.
+                Item::Rule { ch } if !["-", "="].contains(&ch.as_str()) => {
+                    lines.push(ch.repeat(width));
+                }
+                Item::Barcode { data, text, .. } => {
+                    // Too wide for the paper itself: a text from the first.
+                    let base = self.sheet.dots_of_the_base;
+                    let wide = barcode_modules(data) + 2 * BARCODE_QUIET > base;
+                    ok(wide == laid_out.is_some(), || {
+                        here(format!("too wide: {wide}, laid out as {laid_out:?}"))
+                    })?;
+                    if wide {
+                        text_is(&own, data, width).map_err(here)?;
+                    } else if *text != Some(BarcodeText::None) || narrow(data) {
+                        lines.extend(pieces(data, width));
+                    }
+                }
+                _ => {}
+            }
+            lines.extend(own);
         }
-        Err(PlanError::Item(r)) => {
-            let index = r.item_index.unwrap_or(usize::MAX);
-            ok(matches!(items.get(index), Some(Item::Qr { .. })), || {
-                format!("not a QR code: {r:?}")
-            })
+        // A line of spaces is nothing to draw.
+        lines.retain(|l| l.chars().any(|c| c != ' '));
+        Ok(lines)
+    }
+
+    /// The job on `page`; one it does not fit is refused for a reason there is.
+    fn planned(&self, page: &PageInfo, grid: &Grid) -> Verdict {
+        match plan(self.layout, page, grid) {
+            Ok(p) => {
+                let dot = (page.dpi_x / 203).max(1) as usize;
+                let room = p.metrics.grid_w as usize;
+                let narrow = |data: &str| (barcode_modules(data) + 2 * BARCODE_QUIET) * dot > room;
+                drawn_is(&p, page, &self.lines(narrow)?)
+            }
+            Err(PlanError::Page(e)) => {
+                let margins =
+                    [grid.margin_left, grid.margin_right].map(|m| mm10_to_px(m, page.dpi_x));
+                let least = u32::from(grid.chars_per_line) * MIN_CELL + margins[0] + margins[1];
+                let narrow = page.printable_w < least || page.dpi_y * 2 < page.dpi_x;
+                // On a page of its own length a line may be higher than the page.
+                ok(narrow || !page.custom_length, || {
+                    format!("the page is wide enough, and yet: {e}")
+                })
+            }
+            Err(PlanError::Item(r)) => {
+                let index = r.item_index.unwrap_or(usize::MAX);
+                let too_small = metrics(page, grid)?.grid_w / (self.sheet.condensed as u32) < MIN_CELL;
+                let known = match self.items.get(index) {
+                    Some(Item::Qr { .. }) => true,
+                    Some(Item::Text { condensed, .. } | Item::Pair { condensed, .. }) => {
+                        *condensed && too_small
+                    }
+                    _ => false,
+                };
+                ok(known, || {
+                    format!("neither a QR code nor letters too small: {r:?}")
+                })
+            }
         }
     }
 }
@@ -655,12 +1139,13 @@ fn planned(items: &[Item], layout: &Layout, page: &PageInfo, grid: &Grid) -> Ver
 #[test]
 fn the_drivers_page_holds_every_line_of_the_job() {
     let margin = || prop_oneof![2 => Just(0u16), 1 => 0..=100u16];
-    let jobs = (items(), profile(), page(), margin(), margin());
+    let jobs = (items_2(), profile_2(), page(), margin(), margin());
     let with_replaced = Tally::of("a character replaced in a drawn job");
     check(seeds!("drawing"), jobs, |case| {
         let (items, profile, page, left, right) = case;
         let sheet = Sheet::from(profile);
-        let caps = Capabilities::for_driver(profile.base, profile.chars_per_line)?;
+        let mut caps = Capabilities::for_driver(profile.base, profile.chars_per_line)?;
+        caps.chars_per_line_condensed = sheet.condensed as u16;
         let frame = Frame {
             feed_before: sheet.feed_before,
             feed_after: sheet.feed_after,
@@ -672,10 +1157,9 @@ fn the_drivers_page_holds_every_line_of_the_job() {
         let prints = |c: char| drawn(c) || (sheet.substitutes && !c.is_control());
         let want = refusal(items, true, prints);
         let unencodable = profile.unencodable.unwrap_or_default();
-        let laid_out = fit::ready(&of_version_2(items), &caps, &frame, unencodable, true);
+        let laid_out = fit::ready(items, &caps, &frame, unencodable, true);
         match (laid_out, want) {
             (Ok(ready), None) => {
-                let layout = ready.layout;
                 let mut replaced = Replaced::default();
                 let items = &replaced.items(items, &drawn);
                 let told = ready.notes.substituted;
@@ -692,8 +1176,13 @@ fn the_drivers_page_holds_every_line_of_the_job() {
                     custom_length: true,
                     ..*page
                 };
-                planned(items, &layout, &long, &grid)?;
-                planned(items, &layout, page, &grid)
+                let drawing = Drawing {
+                    items,
+                    layout: &ready.layout,
+                    sheet: &sheet,
+                };
+                drawing.planned(&long, &grid)?;
+                drawing.planned(page, &grid)
             }
             (Err(r), Some((index, code, c))) => {
                 let same = (r.item_index, r.code, r.character) == (Some(index), code, c);

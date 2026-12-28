@@ -14,6 +14,7 @@
 //! `PRINT_FUZZ_CASES` is the number of cases of each property, 64 without it. The seeds of cases
 //! that failed once are in `regressions/`.
 
+mod codes;
 mod common;
 mod fake;
 mod jobs;
