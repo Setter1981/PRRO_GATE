@@ -80,7 +80,7 @@ struct Job {
 fn job() -> impl Strategy<Value = Job> {
     (
         prop_oneof![1..60usize, 1000..9000usize],
-        prop_oneof![Just(Hold::PerJob), 2 => Just(Hold::KeepOpen)],
+        prop_oneof![1 => Just(Hold::PerJob), 2 => Just(Hold::KeepOpen)],
         prop_oneof![4 => Just(9600), 1 => Just(19200)],
         prop_oneof![3 => Just(0), 1 => 1..4usize],
         prop_oneof![9 => Just(true), 1 => Just(false)],

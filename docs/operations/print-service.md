@@ -75,7 +75,10 @@ print, or open the cash drawer, through that person's computer. A request with a
 `Sec-Fetch-Site` header — browsers send them, programs do not — is refused `browser_request`
 (HTTP 403) on every route, before anything else of it is read. So an address of the service typed
 into a browser shows that refusal too: look at the service with `Invoke-RestMethod` or `curl`. A web
-application prints through its own server or a program on the computer, not from its page.
+application prints through its own server or a program on the computer, not from its page. One thing
+is left open: a hostile page whose own host name is made to point at this computer (DNS rebinding)
+could read what the GET routes show, such as the printers' names and the service's version, but it
+cannot print or open the drawer.
 
 It serves until Ctrl-C (or SIGTERM on Linux). On the stop it accepts nothing new, gives each
 printer up to `stop_grace_ms` to finish the job it is printing, drops what is still queued, and
