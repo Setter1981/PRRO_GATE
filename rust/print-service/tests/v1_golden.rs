@@ -122,8 +122,16 @@ async fn version_1_answers_and_prints_what_it_always_did() {
     let settings = [
         "allow_inline_printer = true\n".to_string(),
         tcp("front", &stub.address(), ""),
-        tcp("wide", &stub.address(), "base = \"80mm\"\ncode_page = \"cp1251\"\ndrawer = true"),
-        tcp("narrow", &stub.address(), "chars_per_line = 16\ncode_page = \"cp1125\"\nqr = \"none\""),
+        tcp(
+            "wide",
+            &stub.address(),
+            "base = \"80mm\"\ncode_page = \"cp1251\"\ndrawer = true",
+        ),
+        tcp(
+            "narrow",
+            &stub.address(),
+            "chars_per_line = 16\ncode_page = \"cp1125\"\nqr = \"none\"",
+        ),
         file("folder", dir.path(), ""),
         tcp("dead", &dead, ""),
     ];
@@ -145,7 +153,9 @@ async fn version_1_answers_and_prints_what_it_always_did() {
         let kind = kind.map_or("-", |k| k.to_str().unwrap()).to_string();
         let text = answer.text().await.unwrap();
         let jobs = jobs_of(body, &text);
-        let mut text = text.replace(&stub.address(), "{front}").replace(&dead, "{dead}");
+        let mut text = text
+            .replace(&stub.address(), "{front}")
+            .replace(&dead, "{dead}");
         for key in ["\"last_error_at\":\"", "\"last_printed_at\":\""] {
             text = masked(&text, key, "{time}");
         }
@@ -154,11 +164,16 @@ async fn version_1_answers_and_prints_what_it_always_did() {
         }
         writeln!(story, "< {status} {kind} {text}").unwrap();
         // One after another, so the last one recorded is this one's.
-        let all = stub.wait_jobs(printed + jobs, Duration::from_secs(10)).await;
+        let all = stub
+            .wait_jobs(printed + jobs, Duration::from_secs(10))
+            .await;
         // A look connects and sends nothing.
         printed = all.len();
         if jobs > 0 {
-            let hex: Vec<String> = all[printed - 1].iter().map(|b| format!("{b:02X}")).collect();
+            let hex: Vec<String> = all[printed - 1]
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect();
             writeln!(story, "= {}", hex.join(" ")).unwrap();
         }
     }

@@ -76,8 +76,14 @@ fn the_allowed_origins_are_checked_at_the_start() {
     assert_eq!((any.count(), any.any()), (1, true));
 
     for (list, named) in [
-        (r#"["https://till.example", "till.example"]"#, "\"till.example\""),
-        (r#"["https://till.example/app"]"#, "\"https://till.example/app\""),
+        (
+            r#"["https://till.example", "till.example"]"#,
+            "\"till.example\"",
+        ),
+        (
+            r#"["https://till.example/app"]"#,
+            "\"https://till.example/app\"",
+        ),
         (r#"["https://*.example"]"#, "\"https://*.example\""),
         (r#"["null"]"#, "\"null\""),
         (r#"["*", "https://till.example"]"#, "https://till.example"),
