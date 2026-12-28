@@ -420,7 +420,8 @@ async fn a_slow_line_gives_a_job_the_time_its_bytes_need_besides() {
 #[test]
 fn the_wait_for_the_last_byte_ends_with_the_queue_or_at_the_deadline() {
     const LITTLE: Duration = Duration::from_millis(60);
-    let never = Duration::from_secs(3600);
+    // Longer than a test waits, and yet it comes to an end when it is waited for.
+    let never = 2 * SOON;
     let queue_of = |mut left: Vec<Option<u32>>| {
         move || {
             let now = left[0];
