@@ -290,7 +290,11 @@ async fn the_density_is_sent_once_and_only_in_its_commands_range() {
         (json!("none"), json!(3), "density"),
     ] {
         let (code, a) = post(&svc, "/v2/print", &with(command.clone(), n.clone())).await;
-        assert_eq!((code, &a["reason_code"]), (400, &json!("bad_printer")), "{a}");
+        assert_eq!(
+            (code, &a["reason_code"]),
+            (400, &json!("bad_printer")),
+            "{a}"
+        );
         let text = a["reason_text"].as_str().unwrap();
         assert!(text.contains(field), "{command} {n}: {text}");
     }

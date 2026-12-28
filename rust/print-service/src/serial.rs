@@ -281,10 +281,6 @@ pub fn write_pieces(
 /// How often the output queue and the printer's lines are looked at.
 pub(crate) const LOOK_EVERY: Duration = Duration::from_millis(5);
 
-/// The bytes that a port's own chip, or the one of a USB adapter, may still have when the system's
-/// queue is empty.
-pub(crate) const CHIP: usize = 64;
-
 /// How long `bytes` take on the wire: 10 bits each, and a quarter on top for a parity bit, a second
 /// stop bit and a printer that now and then holds the line.
 pub fn wire_time(bytes: usize, baud: u32) -> Duration {

@@ -87,8 +87,8 @@ mod tests {
     }
 
     fn drawn(data: &str, width: u16) -> Vec<String> {
-        let p = picture(data, width).unwrap();
-        let row = |y| (0..p.width()).map(|x| if p.dark(x, y) { '#' } else { '.' });
+        let p = &picture(data, width).unwrap();
+        let row = |y| (0..p.width()).map(move |x| if p.dark(x, y) { '#' } else { '.' });
         (0..p.height()).map(|y| row(y).collect()).collect()
     }
 

@@ -29,8 +29,12 @@ use print_contract::v2::{Flow, Parity, SerialPortInfo};
 
 use crate::serial::{
     pause, wait_until_sent, wire_time, write_whole, Fault, Lines, SerialError, SerialPort,
-    SerialSettings, SerialSystem, Step, CHIP, LOOK_EVERY,
+    SerialSettings, SerialSystem, Step, LOOK_EVERY,
 };
+
+/// The bytes that a port's own chip, or the one of a USB adapter, may still have when the system's
+/// queue is empty.
+const CHIP: usize = 64;
 
 /// The bytes sent at a time under DTR/DSR flow control.
 const PIECE: usize = 64;

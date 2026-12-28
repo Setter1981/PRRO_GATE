@@ -634,7 +634,7 @@ does nothing there: a driver has no such memory).
   printer's own dots (`dots_per_line`) comes out sharp. A printer whose profile says `"image": "none"`
   prints the job without it: `"image_skipped": true`.
 - `{"kind": "logo", "number": 1}`: a logo kept in the printer's own memory (1–255, 1 if absent), centred.
-  The logo is put there by the printer maker's program, not by this service. A printer whose profile has
+  The logo is put there by the printer maker's program, never by this service. A printer whose profile has
   no `stored_logo` prints the job without it: `"logo_skipped": true`.
 - `"beep": true` beside `items`: the printer beeps when the receipt is ready, before the cut. A printer
   whose profile has no `beep` prints the job, and the answer says `"beep_unsupported": true`.
@@ -773,7 +773,7 @@ other setting. A job that did not go through in that time is `failed`, `device_t
 printer holds low (`CTS low`, `DSR low`), and a part of the job may be on paper. Opening the port is
 not counted in it: that has `open_timeout_ms`, and past it the job is `failed`, `device_connect`,
 nothing sent. So a job may take the two together. A stop of the service waits `stop_grace_ms` as ever,
-however long the job in hand still needs.
+however long the job in hand still needs: a long receipt on a slow port can be cut short by it.
 
 **`printed`** means here that the port took every byte, and that the bytes left the computer as far as
 the system tells: on Linux the service waits for the system's queue and then the time of the last few
@@ -1043,11 +1043,11 @@ For an `@default` printer the answer names the Windows printer the sheet went to
   A serial port only by version 2.
 - No check of who sends a job, on this computer or beyond it.
 - No named printer models (presets) yet: every capability is set per printer.
-- No question to the printer about paper-out. Bar codes, images, tables and logos only by version 2;
-  nothing puts a logo into a printer's memory.
+- No question to the printer about paper-out. Bar codes, images, tables and logos only by version 2.
 - Nothing survives a restart: queued jobs and job ids are in memory.
 - By design, never: a "COPY" mark, a record of what was printed, removing jobs from a queue,
-  printing a whole job as a picture, a signal to any outside collector.
+  printing a whole job as a picture, putting a logo into a printer's memory, a signal to any outside
+  collector.
 
 ## To check on paper
 
