@@ -208,9 +208,15 @@ async fn an_address_typed_into_a_browser_shows_the_answer() {
 async fn a_page_of_an_allowed_origin_prints_and_reads_its_answers() {
     let desk = Desk::allowing(r#"["https://Shop.example", "http://192.0.2.7:8080"]"#);
     // As browsers write them; the first is in the settings with another case.
-    for (n, origin) in ["https://shop.example", "http://192.0.2.7:8080"].into_iter().enumerate() {
+    for (n, origin) in ["https://shop.example", "http://192.0.2.7:8080"]
+        .into_iter()
+        .enumerate()
+    {
         let page = [JSON, ("origin", origin), CROSS_SITE];
-        let its = [format!("access-control-allow-origin: {origin}"), "vary: Origin".into()];
+        let its = [
+            format!("access-control-allow-origin: {origin}"),
+            "vary: Origin".into(),
+        ];
         let (code, headers, a) = desk
             .send(Method::POST, "/v2/print", &page, &desk.v2_job())
             .await;
@@ -282,10 +288,11 @@ async fn the_preflight_is_answered_for_an_allowed_origin_only() {
         "vary: Origin",
     ];
     for path in ["/v1/print", "/v2/print", "/v2/look", "/v2/about"] {
-        for asked in [&[ORIGIN, wanted][..], &[ORIGIN, wanted, private("false")][..]] {
-            let (code, headers, a) = desk
-                .send(Method::OPTIONS, path, asked, &Value::Null)
-                .await;
+        for asked in [
+            &[ORIGIN, wanted][..],
+            &[ORIGIN, wanted, private("false")][..],
+        ] {
+            let (code, headers, a) = desk.send(Method::OPTIONS, path, asked, &Value::Null).await;
             assert_eq!((code, a), (204, Value::Null), "{path}");
             assert_eq!(cors(&headers), its, "{path} {asked:?}");
         }
@@ -302,26 +309,35 @@ async fn the_preflight_is_answered_for_an_allowed_origin_only() {
     let (code, headers, _) = desk
         .send(Method::OPTIONS, "/v2/print", &asked, &Value::Null)
         .await;
-    assert_eq!((code, cors(&headers)), (204, its.iter().map(|h| h.to_string()).collect()));
+    assert_eq!(code, 204);
+    assert_eq!(cors(&headers), its);
 }
 
 /// The owner's explicit choice; the answer still names the page's own origin.
 #[tokio::test]
 async fn any_page_may_call_when_the_settings_say_so() {
     let desk = Desk::allowing(r#"["*"]"#);
-    for (n, origin) in ["https://shop.example", "http://a:1", "null"].into_iter().enumerate() {
+    for (n, origin) in ["https://shop.example", "http://a:1", "null"]
+        .into_iter()
+        .enumerate()
+    {
         let page = [JSON, ("origin", origin)];
         let (code, headers, a) = desk
             .send(Method::POST, "/v2/print", &page, &desk.v2_job())
             .await;
         assert_eq!(code, 200, "{a}");
         assert_eq!(desk.printed(), n + 1);
-        let its = [format!("access-control-allow-origin: {origin}"), "vary: Origin".into()];
+        let its = [
+            format!("access-control-allow-origin: {origin}"),
+            "vary: Origin".into(),
+        ];
         assert_eq!(cors(&headers), its);
     }
     // One that does not say which page it is.
     let page = [JSON, CROSS_SITE];
-    let (code, a) = desk.ask(Method::GET, "/v2/about", &page, &Value::Null).await;
+    let (code, a) = desk
+        .ask(Method::GET, "/v2/about", &page, &Value::Null)
+        .await;
     assert_eq!(code, 403, "{a}");
 }
 

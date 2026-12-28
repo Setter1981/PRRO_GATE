@@ -57,6 +57,8 @@ impl Origins {
 /// `Err` says what is wrong with it.
 fn form(origin: &str) -> Result<String, String> {
     const SHAPE: &str = "it must be scheme://host or scheme://host:port";
+    const HOST: &str = "its host must be a name or an address (a name with other than Latin \
+                        letters: as the browser sends it, \"xn--…\")";
     let (scheme, rest) = origin.split_once("://").ok_or(SHAPE)?;
     let scheme = scheme.to_ascii_lowercase();
     let mut letters = scheme.chars();
@@ -83,13 +85,7 @@ fn form(origin: &str) -> Result<String, String> {
             format!("[{v6}]")
         }
         None if !host.is_empty() && host.chars().all(of_a_name) => host.to_ascii_lowercase(),
-        None => {
-            return Err(
-                "its host must be a name or an address (a name with other than Latin letters: as \
-                 the browser sends it, \"xn--…\")"
-                    .into(),
-            )
-        }
+        None => return Err(HOST.into()),
     };
     let port = match port {
         Some(p) => match p.parse::<u16>() {

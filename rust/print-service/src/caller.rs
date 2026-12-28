@@ -99,9 +99,10 @@ fn page(
         };
     }
     if *method == Method::OPTIONS {
-        return refused("an OPTIONS request without the header Origin: only a browser sends one, \
-                        for a web page"
-            .into());
+        return refused(
+            "an OPTIONS request without the header Origin: only a browser sends one, for a web page"
+                .into(),
+        );
     }
     match headers.get(SEC_FETCH_SITE).map(HeaderValue::as_bytes) {
         None | Some(b"none" | b"same-origin") => Ok(None),
