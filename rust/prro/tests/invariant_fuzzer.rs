@@ -6478,6 +6478,7 @@ async fn s3_step_not_held(
     }
     let before = TimeBefore::of(model, s3);
     let watch = stop_oracle::watch_begin(ctx).await;
+    model.suspected = s3.books.is_suspected();
     let class = Box::pin(s3_step_inner(ctx, model, s3, step, st)).await;
     if class.is_some() {
         time_after_step(ctx, model, s3, &before, &format!("{step:?}")).await;
@@ -6895,7 +6896,8 @@ async fn resolvable_hold(ctx: &interp::FuzzCtx) -> Option<HoldFacts> {
 ///   4. a document the server holds is never sent again, and the pass accepts it (`lastChk`
 ///      shows it — `lastChk` does not lag, E5): `ACK` online; a drain hold and the session's END
 ///      rest `SENT` (or on), the drain's to take on;
-///   5. the server shows the predecessor and attempts remain → exactly one resend;
+///   5. the server shows the predecessor and attempts remain → exactly one resend — and none while
+///      a suspicion stands over the register (`suspected`): the pass asks, and sends nothing;
 ///   6. a resend's answer decides: an id → accepted (as in 4); a lost answer → the hold stays;
 ///   7. the shift's own document on a shift the fixture moved from under it
 ///      ([`HoldFacts::shift_off_its_edge`]): the acceptance of 4 and 6 cannot apply, and the hold
@@ -6904,6 +6906,7 @@ async fn held_resolve_checks(
     ctx: &interp::FuzzCtx,
     script: &DpsScript,
     before: Option<HoldFacts>,
+    suspected: bool,
     real: &interp::RealOutcome,
 ) {
     // The kinds the resolver resolves online (production's one list,
@@ -6993,7 +6996,10 @@ async fn held_resolve_checks(
             "4. the server shows the held document and the pass did not accept it — {label}"
         );
     }
-    if !h.issued && h.predecessor_shown && (h.sends as i64) < max {
+    if suspected {
+        interp::cover("registration: a held document asked about under a suspicion".into());
+        assert_eq!(sent, h.sends, "5. sent again under a suspicion — {label}");
+    } else if !h.issued && h.predecessor_shown && (h.sends as i64) < max {
         assert_eq!(
             sent,
             h.sends + 1,
@@ -7598,7 +7604,7 @@ async fn harness_step(
     }
     cash_line_check(ctx, &format!("{op:?}")).await;
     if let Op::HeldResolve(script) = op {
-        held_resolve_checks(ctx, script, hold_before, &real).await;
+        held_resolve_checks(ctx, script, hold_before, model.suspected, &real).await;
     }
     // The print oracle (model-free, like the identities above): every document this op minted,
     // printed through the reprint route's builder, against its signed XML; the X of the open
@@ -9284,6 +9290,44 @@ proptest! {
         _case.input(format!("case = {case:?}"));
         drive_outage(&case);
     }
+}
+
+/// The unseeded run's property 5 (`harness_registration_outage`), shortest form: a sale held after
+/// a lost answer the tax service never took, a glitch over the stopped register. While the
+/// suspicion stands the resolver asks and sends nothing; once the register is known again the same
+/// pass sends the document, and it is accepted.
+#[test]
+fn a_held_sale_is_asked_about_and_not_sent_while_a_suspicion_stands() {
+    s3_rt().block_on(async {
+        let (mut ctx, mut model, mut s3) = s3_fixture(slice3::Scenario::OnlinePlain).await;
+        let mut st = CrashState::default();
+        let pass = || S3Op::Core(Op::HeldResolve(DpsScript::ack_path()));
+        let lost = DpsScript::lost_with_peer(PeerTruth::NotTook);
+        let mut sent = Vec::new();
+        for step in [
+            S3Op::Core(Op::OnlineSell(lost)),
+            S3Op::Registration(registration::Step::Glitch),
+            pass(),
+            S3Op::Registration(registration::Step::Ask),
+            pass(),
+            S3Op::Registration(registration::Step::Over),
+        ] {
+            let _ = s3_step_by(&mut ctx, &mut model, &mut s3, &step, &mut st).await;
+            sent.push((ctx.send_calls(), ctx.read_node_mode().await));
+        }
+        let (stopped, online) = (NodeMode::StopMode, NodeMode::Online);
+        assert_eq!(
+            sent,
+            [
+                (1, stopped),
+                (1, stopped),
+                (1, stopped),
+                (1, stopped),
+                (2, online),
+                (2, online)
+            ]
+        );
+    });
 }
 
 /// The run's counters are printed; what `demanded` names must be met in a run of the default size.

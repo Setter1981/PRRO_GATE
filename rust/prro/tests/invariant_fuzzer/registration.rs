@@ -92,6 +92,11 @@ impl Books {
     pub fn is_held(&self) -> bool {
         self.blocked || self.struck
     }
+
+    /// A `-13` stands, whatever mode it found the register in.
+    pub fn is_suspected(&self) -> bool {
+        self.age.is_some()
+    }
 }
 
 /// The mode after an answer; `None` — the verdict and the suspicion are both right this near the

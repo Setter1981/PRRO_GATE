@@ -378,6 +378,11 @@ pub struct RefModel {
     /// write path's staged lane, so before the step that settles a lost code-request answer.
     pub current_shift_known: bool,
 
+    /// Does a suspicion stand over the register — the tax service said it does not know it
+    /// (`registration::Books`)? Told by the registration lanes before a step; the gateway may ask
+    /// then, and sends nothing.
+    pub suspected: bool,
+
     /// CS-3 S7-2 — is the FN's **active-reservation fence** raised?  This is a STRICTLY WIDER
     /// predicate than `held_reservation.is_some()` and the two must not be conflated:
     /// `held_reservation` is only the `OUTCOME_OBSERVED` + `PENDING_APPLY` window (an
@@ -967,6 +972,7 @@ impl RefModel {
             pending_t112: None,
             settled_before_document: None,
             current_shift_known: true,
+            suspected: false,
             fence_active: false,
             cashier_busy_elsewhere: false,
             drain_stop_from: None,
@@ -1014,6 +1020,7 @@ impl RefModel {
             pending_t112: None,
             settled_before_document: None,
             current_shift_known: true,
+            suspected: false,
             fence_active: false,
             cashier_busy_elsewhere: false,
             drain_stop_from: None,
@@ -1063,6 +1070,7 @@ impl RefModel {
             pending_t112: None,
             settled_before_document: None,
             current_shift_known: true,
+            suspected: false,
             fence_active: false,
             cashier_busy_elsewhere: false,
             drain_stop_from: None,
@@ -1110,6 +1118,7 @@ impl RefModel {
             pending_t112: None,
             settled_before_document: None,
             current_shift_known: true,
+            suspected: false,
             fence_active: false,
             cashier_busy_elsewhere: false,
             drain_stop_from: None,

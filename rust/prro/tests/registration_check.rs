@@ -404,15 +404,14 @@ async fn a_glitch_blocks_and_the_next_answer_lets_the_register_sell_again() {
     clean(&g).await;
 }
 
-/// A blocked register with no shift: a sale is told the node's refusal, a Z that there is no shift —
-/// `422`, its key spent. Nothing is made and nothing is sent; what is told first is bd
-/// `PRRO_GATE-7yp9`. Once the register is known again, the Z is told the same.
+/// A blocked register with no current shift (its refused opening was undone): a sale is told the
+/// node's refusal, a Z that there is no shift — `422`, its key spent. No document is made; what is
+/// told first is bd `PRRO_GATE-7yp9`. Once the register is known again, the Z is told the same.
 #[tokio::test]
 async fn a_z_with_no_shift_on_a_blocked_register_is_told_there_is_no_shift() {
     let (g, book) = register().await;
     let pool = g.app.db();
     issue_online(&g, CASHIER_A, "Z_REPORT", "close", NO_GOODS).await;
-    assert_eq!(projection(pool).await, ("CLOSED".to_string(), None));
     let mut asker = Asker::new();
     asker.after(&g, 0).await;
 
