@@ -809,11 +809,12 @@ async fn a_stop_without_a_resting_online_document_is_left_alone_by_the_automatic
     assert_eq!(
         count(
             reg.pool(),
-            "SELECT COUNT(*) FROM delivery_reservation WHERE fiscal_number = ?"
+            "SELECT COUNT(*) FROM delivery_reservation \
+             WHERE fiscal_number = ? AND apply_state = 'PENDING_APPLY'"
         )
         .await,
         0,
-        "the premise: no document rests"
+        "the premise: no document rests as a hold"
     );
 
     let probe = CountedOutage(AtomicUsize::new(0));
