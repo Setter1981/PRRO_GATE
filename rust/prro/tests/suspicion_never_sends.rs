@@ -646,14 +646,19 @@ async fn a_code_request_refused_before_the_wire_is_not_told_as_a_failed_one() {
     let mut waits = tokio::spawn(request(&ended));
     let early = tokio::time::timeout(Duration::from_secs(1), &mut waits).await;
     assert!(early.is_err(), "it waits for the lease: {early:?}");
+    // Shared with the transaction, as in production: the lease outlives the commit, or the request
+    // takes it before the commit and still reads the register as it was.
+    let lease = Arc::new(lease);
+    let held = lease.clone();
     prro::db::tx::with_immediate(ended.pool(), move |tx| {
         Box::pin(async move {
             let readings = not_registered_twice();
-            prro::services::deregistered::deregister_tx(tx, &lease, FN, &readings, None).await
+            prro::services::deregistered::deregister_tx(tx, &held, FN, &readings, None).await
         })
     })
     .await
     .unwrap();
+    drop(lease);
     drop(reconcile);
     let refused = waits.await.unwrap().unwrap_err();
     assert!(
