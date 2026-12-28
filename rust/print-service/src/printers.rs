@@ -40,7 +40,7 @@ use crate::device::{
 use crate::driver::{Drawer, Pen, WindowsDriver};
 use crate::fit::{self, Notes, Ready};
 use crate::origins::Origins;
-use crate::render::{Frame, Layout, Refusal};
+use crate::render::{esc, Frame, Layout, Refusal};
 use crate::serial::{Line, SerialPrinter, SerialSystem};
 use crate::spooler::{InFlight, Spooler, WindowsRaw, READS_IN_FLIGHT};
 use crate::status::{by_the_connection, unknown, Ask};
@@ -139,11 +139,18 @@ impl Payload {
     }
 
     /// What tells two jobs of one id apart: a hash of what goes on paper, kept in memory only. The
-    /// settings of a serial port are not on it, nor whether the printer is asked first.
-    fn mark(&self) -> u64 {
+    /// settings of a serial port are not on it, nor whether the printer is asked first, nor the
+    /// width of the paper a job of items told the printer (`print_area`): version 1 tells it none, and
+    /// the same job by the other version is a repeat.
+    fn mark(&self, print_area: Option<u16>) -> u64 {
         let mut h = DefaultHasher::new();
         match self {
-            Payload::Bytes(b) | Payload::IfReady(b, _) | Payload::Serial(b, _) => b.hash(&mut h),
+            Payload::Bytes(b) | Payload::IfReady(b, _) | Payload::Serial(b, _) => {
+                match print_area.and_then(|dots| esc::without_print_area(b, dots)) {
+                    Some(b) => b.hash(&mut h),
+                    None => b.hash(&mut h),
+                }
+            }
             Payload::Drawing(layout, pen) => format!("{layout:?} {pen:?}").hash(&mut h),
         }
         h.finish()
@@ -168,6 +175,8 @@ pub enum Repeats {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prepared {
     pub payload: Payload,
+    /// [`Payload::mark`] of it.
+    pub mark: u64,
     pub skipped: Vec<SkippedItem>,
     pub notes: Notes,
 }
@@ -175,8 +184,10 @@ pub struct Prepared {
 impl Prepared {
     /// A raw job: the caller's bytes as they came. `line`: a serial printer's.
     pub fn raw(bytes: Vec<u8>, line: Option<Line>) -> Prepared {
+        let payload = Payload::of_bytes(bytes, line);
         Prepared {
-            payload: Payload::of_bytes(bytes, line),
+            mark: payload.mark(None),
+            payload,
             skipped: Vec::new(),
             notes: Notes::default(),
         }
@@ -348,25 +359,26 @@ impl Printer {
             Payload::of_bytes(bytes, *line)
         };
         Ok(Prepared {
+            mark: payload.mark(caps.print_area_dots),
             payload,
             skipped,
             notes,
         })
     }
 
-    /// Queue a job. One that by `repeats` is the repeat of a job this printer's memory still has is
-    /// not queued again: the first job is followed instead — unless the printer was not ready for
-    /// that one ([`JobStatus::NotReady`]), which then counts for nothing. (The memory is locked to the
-    /// end: two requests with one id at the same moment are one job.)
+    /// Queue a job made ready ([`Prepared`]). One that by `repeats` is the repeat of a job this
+    /// printer's memory still has is not queued again: the first job is followed instead — unless the
+    /// printer was not ready for that one ([`JobStatus::NotReady`]), which then counts for nothing.
+    /// (The memory is locked to the end: two requests with one id at the same moment are one job.)
     pub fn submit(
         &self,
         job_id: &str,
         repeats: Repeats,
+        mark: u64,
         payload: Payload,
         notes: Notes,
     ) -> Result<Accepted, NotAccepted> {
         let from_caller = repeats != Repeats::Never;
-        let mark = payload.mark();
         let mut jobs = self.memory.jobs.lock().expect("job ids");
         let known = |r: &Recent| r.job_id.as_deref() == Some(job_id) && r.printer == self.key;
         let used = jobs.iter().position(known).filter(|_| from_caller);
@@ -1355,7 +1367,7 @@ mod tests {
             } else {
                 Repeats::Never
             };
-            p.submit(id, rule, Payload::Bytes(Vec::new()), Notes::default())
+            p.submit(id, rule, 0, Payload::Bytes(Vec::new()), Notes::default())
                 .unwrap()
                 .duplicate
         };

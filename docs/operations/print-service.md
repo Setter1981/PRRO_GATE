@@ -687,6 +687,8 @@ out in their place. The one printer of 58 mm that was tried printed as before.
   wants the whole width begins with its own.
 - A printer of the settings file, and any version 1 request, has no such key and is told nothing: such a
   printer with a narrow tape is to be described in version 2 requests, or set to 58 mm by its own means.
+- The same receipt with another `print_area_dots` is the same receipt: with the same `job_id` it is not
+  printed again.
 
 **What version 2 prints besides the items of version 1:**
 

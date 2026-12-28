@@ -59,6 +59,13 @@ pub mod esc {
         [0x1D, 0x57, low, high]
     }
 
+    /// The bytes of a job that told the printer this print area, as they would be had it not; `None`:
+    /// the job does not begin with it.
+    pub fn without_print_area(job: &[u8], dots: u16) -> Option<Vec<u8>> {
+        let rest = job.strip_prefix(&INIT)?.strip_prefix(&print_area(dots))?;
+        Some([&INIT[..], rest].concat())
+    }
+
     /// `ESC t n` — select the character code table.
     pub fn code_page(n: u8) -> [u8; 3] {
         [0x1B, 0x74, n]

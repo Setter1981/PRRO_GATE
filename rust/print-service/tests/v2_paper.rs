@@ -102,6 +102,34 @@ async fn a_raw_job_is_told_nothing_of_the_paper() {
     }
 }
 
+/// The width told is not on paper: the same receipt with another one is the same receipt. The bytes
+/// of a raw job are its own, those of this command too.
+#[tokio::test]
+async fn a_repeat_is_one_whatever_width_the_printer_is_told() {
+    let stub = StubPrinter::recording().await;
+    let svc = Service::start("").await;
+    let items = json!([{"kind": "text", "text": "x"}]);
+    for (n, area) in [Value::Null, json!(0), json!(300)].iter().enumerate() {
+        let mut profile = json!({"base": "58mm"});
+        if !area.is_null() {
+            profile["print_area_dots"] = area.clone();
+        }
+        let printer = json!({"connection": at(&stub), "profile": profile});
+        let body = json!({"schema_version": 2, "printer": printer, "mode": "wait",
+            "job_id": "receipt", "items": items});
+        let (code, a) = svc.post_raw("/v2/print", &body.to_string()).await;
+        assert_eq!((code, a["outcome"].as_str()), (200, Some("printed")), "{a}");
+        assert_eq!(a["duplicate"] == true, n > 0, "{area}: {a}");
+    }
+    for (n, dots) in [100, 200].into_iter().enumerate() {
+        let bytes = [&INIT[..], &[0x1D, 0x57, dots, 0], b"x\n"].concat();
+        let body = json!({"schema_version": 2, "connection": at(&stub), "mode": "wait",
+            "job_id": "label", "data": BASE64_STANDARD.encode(&bytes)});
+        assert_eq!(sent(&svc, &stub, "/v2/raw", &body).await, bytes, "{n}");
+    }
+    assert_eq!(stub.jobs().len(), 3);
+}
+
 // ── the code pages on the test sheet ─────────────────────────────────────────
 
 /// Where `what` begins in `bytes`; it is there once.

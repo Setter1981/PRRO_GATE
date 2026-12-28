@@ -369,7 +369,8 @@
 //! describe, all of them together, until it is restarted. A `job_id` protects against a network
 //! retry, not against a repeat the next day. A repeat is judged by the id and by what is to be
 //! printed: the same id with something else is another job, which is printed, and the answer says so
-//! ([`JobAnswer::job_id_reused`]); a deliberate reprint needs a new id. (Version 1 judges by the id
+//! ([`JobAnswer::job_id_reused`]); a deliberate reprint needs a new id. (The `print_area_dots` a job
+//! of items told the printer is not looked at: the receipt is the same.) (Version 1 judges by the id
 //! alone. The ids are shared, and the version of the later request decides.)
 //!
 //! At most `max_described_printers` (64 by default) are kept at once; a request that would make one

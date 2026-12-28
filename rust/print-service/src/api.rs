@@ -415,13 +415,14 @@ pub(crate) async fn run(printer: &Printer, order: Order<'_>) -> Answered {
     };
     let Prepared {
         payload,
+        mark,
         skipped,
         notes,
     } = match prepared {
         Ok(r) => r,
         Err(r) => return refused(&printer.name, job_id, r, started).into(),
     };
-    let accepted = match printer.submit(&job_id, repeats, payload, notes) {
+    let accepted = match printer.submit(&job_id, repeats, mark, payload, notes) {
         Ok(a) => a,
         Err(n) => {
             let r = not_accepted(n, printer);
