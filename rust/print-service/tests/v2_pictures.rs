@@ -150,10 +150,7 @@ async fn a_bar_code_is_the_printers_the_services_or_text() {
 
     let low = json!([{"kind": "barcode", "data": "A{12", "height": 16, "text": "none"}]);
     let (_, bytes) = printed(&stub, &with("native", &low)).await;
-    assert_eq!(
-        bytes[3..12],
-        [0x1D, b'H', 0, 0x1D, b'h', 16, 0x1D, b'w', 2]
-    );
+    assert_eq!(bytes[3..12], [0x1D, b'H', 0, 0x1D, b'h', 16, 0x1D, b'w', 2]);
 
     // Start B, `A`, `{`, to C, `12`, the check and the stop: 79 modules, 99 with the quiet zones, at
     // 2 dots 198 of 384, 93 blank before it.
@@ -234,8 +231,8 @@ async fn a_condensed_item_is_in_font_b_and_as_wide_as_that_has_characters() {
     )
     .await;
     let small = |line: &str| {
-        let font = |n: u8| [0x1B, b'M', n];
-        [&LEFT[..], &NORMAL, &font(1), line.as_bytes(), b"\n", &font(0)].concat()
+        let line = [&[0x1B, b'M', 1], line.as_bytes(), b"\n", &[0x1B, b'M', 0]];
+        [&LEFT[..], &NORMAL, &line.concat()].concat()
     };
     let pair = format!("a{}9.00", " ".repeat(37));
     let normal = [&LEFT[..], &NORMAL, b"y\n"].concat();
@@ -244,7 +241,8 @@ async fn a_condensed_item_is_in_font_b_and_as_wide_as_that_has_characters() {
     // The profile's own number.
     let profile = json!({"base": "58mm", "chars_per_line_condensed": 40});
     let (_, bytes) = printed(&stub, &job(&stub.address(), &profile, &items)).await;
-    assert!(is_there(&bytes, format!("{}\nxx\n", "x".repeat(40)).as_bytes()));
+    let two = format!("{}\nxx\n", "x".repeat(40));
+    assert!(is_there(&bytes, two.as_bytes()));
 }
 
 // ── the beep and the density ─────────────────────────────────────────────────
@@ -252,7 +250,8 @@ async fn a_condensed_item_is_in_font_b_and_as_wide_as_that_has_characters() {
 #[tokio::test]
 async fn the_printer_beeps_after_the_last_line_and_before_the_cut() {
     let stub = StubPrinter::recording().await;
-    let items = json!([{"kind": "text", "text": "x"}, {"kind": "feed", "lines": 1}, {"kind": "cut"}]);
+    let items =
+        json!([{"kind": "text", "text": "x"}, {"kind": "feed", "lines": 1}, {"kind": "cut"}]);
     let text = [&LEFT[..], &NORMAL, b"x\n"].concat();
     let end = [0x1B, b'd', 1, 0x1D, b'V', 0x42, 0];
     for (beep, sound) in [
@@ -315,8 +314,7 @@ async fn the_density_is_sent_once_and_only_in_its_commands_range() {
         (json!("none"), json!(3), "density"),
     ] {
         let (code, a) = post(&svc, "/v2/print", &with(command.clone(), n.clone())).await;
-        let reason = a["reason_code"].as_str();
-        assert_eq!((code, reason), (400, Some("bad_printer")), "{command} {n}: {a}");
+        assert_eq!((code, &a["reason_code"]), (400, &json!("bad_printer")), "{a}");
         let text = a["reason_text"].as_str().unwrap();
         assert!(text.contains(field), "{command} {n}: {text}");
     }
@@ -413,7 +411,7 @@ async fn a_preview_shows_the_paper_and_touches_nothing() {
     // Refused by the reason a print would have, and never for its connection.
     body["items"] = json!([{"kind": "rule", "ch": "--"}]);
     let (code, a) = post(&svc, "/v2/preview", &body).await;
-    assert_eq!((code, a["reason_code"].as_str()), (400, Some("bad_item")), "{a}");
+    assert_eq!((code, &a["reason_code"]), (400, &json!("bad_item")), "{a}");
     body["items"] = json!([{"kind": "rule"}]);
     body["printer"]["connection"] = json!({"kind": "usb", "vendor_id": 1, "product_id": 2});
     let (code, a) = post(&svc, "/v2/preview", &body).await;
@@ -451,7 +449,8 @@ async fn the_test_sheet_has_the_qr_code_the_profiles_way() {
     .into_iter()
     .enumerate()
     {
-        let mut body = job(&stub.address(), &json!({"base": "80mm", "qr": qr}), &json!([]));
+        let profile = json!({"base": "80mm", "qr": qr});
+        let mut body = job(&stub.address(), &profile, &json!([]));
         let body = body.as_object_mut().unwrap();
         body.remove("items");
         body.remove("mode");
