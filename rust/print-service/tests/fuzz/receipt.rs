@@ -1105,7 +1105,11 @@ fn a_drawn_bar_code_has_as_few_symbols_as_it_can_have() {
             .chunk_by(|a, b| digits(a) == digits(b))
             .collect();
         let inner = runs.get(1..runs.len() - 1).unwrap_or_default();
-        short.when(inner.iter().any(|r| digits(&r[0]) && [2, 3].contains(&r.len())));
+        short.when(
+            inner
+                .iter()
+                .any(|r| digits(&r[0]) && [2, 3].contains(&r.len())),
+        );
         let items = [Item::Barcode {
             data: data.clone(),
             height: None,
@@ -1258,7 +1262,11 @@ fn no_control_character_reaches_a_printer() {
                     let c = c.to_string();
                     let row = match place {
                         // Wider than the line's third, it goes under the row.
-                        7 => vec![cell(&c, false), cell(&c, false), cell(&"9".repeat(44), true)],
+                        7 => vec![
+                            cell(&c, false),
+                            cell(&c, false),
+                            cell(&"9".repeat(44), true),
+                        ],
                         _ => vec![cell(b, false), cell(&text, *place == 6)],
                     };
                     Item::Table {

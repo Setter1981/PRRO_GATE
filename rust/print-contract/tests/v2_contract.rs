@@ -234,7 +234,10 @@ fn answers_are_open_to_what_a_newer_service_adds() {
             {"vendor_id": 1208, "product_id": 514, "can_open": true, "speed": "full"}]
     }))
     .unwrap();
-    assert_eq!((&usb.printers[0].serial, &usb.printers[0].why_not), (&None, &None));
+    assert_eq!(
+        (&usb.printers[0].serial, &usb.printers[0].why_not),
+        (&None, &None)
+    );
     let e: ErrorAnswer = serde_json::from_value(json!({
         "schema_version": 2, "reason_code": "new_code", "reason_text": "x", "retry_after_ms": 5
     }))

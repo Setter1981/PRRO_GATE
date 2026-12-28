@@ -261,7 +261,8 @@ mod tests {
             d.heard(*a);
         }
         assert_eq!(d.question(), None);
-        let whole = answers.len() == 4 && answers.iter().all(|a| a.is_some_and(|a| a & 0x93 == 0x12));
+        let whole =
+            answers.len() == 4 && answers.iter().all(|a| a.is_some_and(|a| a & 0x93 == 0x12));
         assert_eq!(d.is_whole(), whole);
         d.end()
     }

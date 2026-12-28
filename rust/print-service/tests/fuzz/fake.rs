@@ -5,9 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use print_contract::v2::{
-    Ready, SerialPortInfo, Status, StatusQuery, StatusReason, StatusSource,
-};
+use print_contract::v2::{Ready, SerialPortInfo, Status, StatusQuery, StatusReason, StatusSource};
 use print_contract::{reason, DriverPage};
 use print_service::config::{Platform, Target};
 use print_service::described::key_of;

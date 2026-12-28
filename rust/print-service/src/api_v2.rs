@@ -82,11 +82,7 @@ pub(crate) fn job_response(done: Answered) -> Response {
         not_ready,
     } = done;
     let (status, outcome, reason_code) = match not_ready {
-        Some(_) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            v2::Outcome::NotReady,
-            None,
-        ),
+        Some(_) => (StatusCode::SERVICE_UNAVAILABLE, v2::Outcome::NotReady, None),
         None => (http_status(&a), outcome(a.outcome), a.reason_code),
     };
     let answer = v2::JobAnswer {

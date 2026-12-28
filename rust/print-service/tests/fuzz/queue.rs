@@ -888,7 +888,13 @@ fn every_accepted_job_is_printed_once_and_the_answers_are_true() {
         let turned = |t: &&Told| t.accepted() && story.turned_away(t, story.stop);
         away.when(story.told.iter().any(|t| turned(&t)));
         let twice = |t: &&Told| story.firsts(t).len() > 1 && story.turned_away(t, t.sent);
-        again.when(story.told.iter().filter(|t| t.accepted()).any(|t| twice(&t)));
+        again.when(
+            story
+                .told
+                .iter()
+                .filter(|t| t.accepted())
+                .any(|t| twice(&t)),
+        );
         ok(world.broken().is_empty(), || world.broken().join("; "))?;
         story.once(case.settled)?;
         story.truth()?;

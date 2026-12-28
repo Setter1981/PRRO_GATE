@@ -732,9 +732,7 @@ async fn worker(
         let started = Instant::now();
         let result = match &job.payload {
             Payload::Bytes(bytes) => p.device.print(&job.id, bytes).await,
-            Payload::IfReady(bytes, query) => {
-                p.device.print_if_ready(&job.id, bytes, *query).await
-            }
+            Payload::IfReady(bytes, query) => p.device.print_if_ready(&job.id, bytes, *query).await,
             Payload::Serial(bytes, line) => p.device.print_on(&job.id, bytes, line).await,
             Payload::Drawing(layout, pen) => p.device.draw(&job.id, layout, pen.as_ref()).await,
         };
