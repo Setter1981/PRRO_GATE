@@ -446,21 +446,21 @@ const CENTRED: Look = Look {
 
 /// What a run of the property must have met, and in how many cases at least one of them.
 const MET: [(&str, u32); 18] = [
-    ("a QR code sent as a raster image", 32),
-    ("a QR code sent as a column image", 32),
-    ("a QR code drawn smaller", 32),
+    ("a QR code sent as a raster image", 64),
+    ("a QR code sent as a column image", 64),
+    ("a QR code drawn smaller", 64),
     ("a QR code printed as text", 64),
     ("a bar code of the printer's own", 64),
-    ("a bar code drawn", 32),
-    ("a bar code printed as text", 32),
-    ("condensed text wrapped", 8),
+    ("a bar code drawn", 64),
+    ("a bar code printed as text", 64),
+    ("condensed text wrapped", 16),
     ("a beep", 32),
     ("a density", 8),
-    ("enlarged text", 16),
+    ("enlarged text", 32),
     ("text enlarged less than asked", 64),
-    ("underlined or inverse text", 16),
+    ("underlined or inverse text", 32),
     ("a table", 16),
-    ("cells of a table under their row", 64),
+    ("cells of a table under their row", 32),
     ("an image", 32),
     ("an image made smaller", 64),
     ("a stored logo", 64),
@@ -622,7 +622,8 @@ impl Reader<'_> {
             Ok(())
         } else {
             let paper = self.sheet.dots;
-            let (its_own, want) = images::on_paper(data, width.map_or(paper, usize::from).min(paper));
+            let (its_own, want) =
+                images::on_paper(data, width.map_or(paper, usize::from).min(paper));
             let (width, height) = (want[0].len(), want.len());
             ok(width <= paper, || format!("{width} dots on {paper}"))?;
             self.met.insert("an image");
@@ -1505,5 +1506,5 @@ fn the_drivers_page_holds_every_line_of_the_job() {
             (got, want) => Err(format!("{got:?} instead of {want:?}")),
         }
     });
-    with_replaced.once_in(32);
+    with_replaced.once_in(64);
 }

@@ -167,7 +167,7 @@ fn large_qr() -> impl Strategy<Value = v2::Item> {
 
 /// A text of all that version 2 has for one.
 fn text_2() -> impl Strategy<Value = v2::Item> {
-    let scale = || of(v2::TEXT_SCALES);
+    let scale = || weighted(0.8, v2::TEXT_SCALES);
     let looks = (align(), any::<[bool; 4]>(), (scale(), scale()));
     (line(), looks).prop_map(|(text, (align, flags, (width, height)))| v2::Item::Text {
         text,
@@ -277,13 +277,13 @@ fn good_item_2() -> BoxedStrategy<v2::Item> {
     let logo = of(1..=255u8).prop_map(|number| v2::Item::Logo { number });
     prop_oneof![
         12 => of_version_1,
-        3 => barcode(),
-        3 => qr,
-        1 => large_qr(),
-        4 => text_2(),
+        5 => barcode(),
+        4 => qr,
+        2 => large_qr(),
+        5 => text_2(),
         4 => table(narrow_columns()),
         4 => image,
-        3 => logo,
+        4 => logo,
     ]
     .boxed()
 }
@@ -339,7 +339,7 @@ pub fn profile_2() -> BoxedStrategy<Profile> {
     );
     const LOGOS: &[StoredLogo] = &[StoredLogo::None, StoredLogo::FsP, StoredLogo::GsParenL];
     let of_items = (
-        of(v2::TEXT_SCALES),
+        weighted(0.8, prop_oneof![1..=3u8, v2::TEXT_SCALES]),
         weighted(0.3, select(&[Images::Picture, Images::None][..])),
         weighted(0.8, select(LOGOS)),
     );

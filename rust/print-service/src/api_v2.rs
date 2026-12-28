@@ -246,7 +246,9 @@ fn check_item(item: &v2::Item) -> Result<(), String> {
             ..
         } => {
             if size.is_some() && (width.is_some() || height.is_some()) {
-                return Err("text.size and text.width or text.height: give one or the other".into());
+                return Err(
+                    "text.size and text.width or text.height: give one or the other".into(),
+                );
             }
             within("text.width", *width, v2::TEXT_SCALES)?;
             within("text.height", *height, v2::TEXT_SCALES)

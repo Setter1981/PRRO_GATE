@@ -63,7 +63,10 @@ async fn enlarged_letters_take_as_many_times_the_room() {
         .concat()
     };
     let (a, bytes) = printed(&stub, &job(&stub.address(), &mm58(), &items)).await;
-    assert_eq!(bytes, want(0x32, "abcdefgh\nij k\n", 0x30, 0x77, "12345\n6\n"));
+    assert_eq!(
+        bytes,
+        want(0x32, "abcdefgh\nij k\n", 0x30, 0x77, "12345\n6\n")
+    );
     assert!(a["text_scale_lowered"].is_null(), "{a}");
 
     let two = json!({"base": "58mm", "max_text_scale": 2});
@@ -249,7 +252,8 @@ async fn an_item_with_anything_wrong_is_a_bad_request_naming_the_field() {
         item[key] = value;
         item
     };
-    let table = |columns: Value, rows: Value| json!({"kind": "table", "columns": columns, "rows": rows});
+    let table =
+        |columns: Value, rows: Value| json!({"kind": "table", "columns": columns, "rows": rows});
     let one = json!([[{"text": "x"}]]);
     let image = |data: String| json!({"kind": "image", "data": data});
     let not_png = BASE64_STANDARD.encode("GIF89a");
