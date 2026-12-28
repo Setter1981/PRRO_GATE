@@ -43,7 +43,7 @@ additional_cargo_test_args = [
     "not (binary(cs1_test_provenance) or binary(cs1r4_integrity_job_coverage))",
     "--max-fail",
     "1:immediate",
-    # The fuzzer's binaries start last (`rust/.config/nextest.toml`, profile `mutants`).
+    # The fuzzer's long tests start last (`rust/.config/nextest.toml`, profile `mutants`).
     "--profile",
     "mutants",
 ]
