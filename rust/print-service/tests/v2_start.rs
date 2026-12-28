@@ -56,6 +56,20 @@ fn the_settings_of_described_printers_have_defaults_and_bounds() {
     assert_eq!(s.idle_printer, Duration::from_secs(600));
     assert_eq!(s.max_described_printers, 64);
     assert!(!s.allow_file_connection && !s.allow_inline_printer);
+    assert!(s.allow_described_printer);
+    // What the log says when no printer is named, by what a request may describe.
+    for (inline, described, want) in [
+        (false, true, "described in the request (version 2) can"),
+        (true, true, "described in the request can"),
+        (true, false, "described in the request (version 1) can"),
+        (false, false, "nothing can be printed"),
+    ] {
+        let text = format!(
+            "allow_inline_printer = {inline}\nallow_described_printer = {described}\n"
+        );
+        let said = Settings::from_toml(&text).unwrap().no_named_printer();
+        assert!(said.as_ref().unwrap().contains(want), "{text}: {said:?}");
+    }
     assert_eq!(
         (s.listen.to_string(), s.session),
         ("127.0.0.1:9120".into(), None)

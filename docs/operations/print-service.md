@@ -307,13 +307,17 @@ write_timeout_ms = 5000
 # On a stop: how long the printers may take to finish the job in hand.
 stop_grace_ms = 5000
 # May a version 1 request describe a printer itself (address and capabilities) instead of naming
-# one? (Version 2 requests always describe it, whatever is said here.)
+# one?
 allow_inline_printer = false
+# May a version 2 request describe a printer? (It always does.) false: only the printers named
+# below can be printed to, by version 1 requests; every version 2 request with a printer is refused
+# "described_printer_off".
+allow_described_printer = true
 # Version 2: how long a described printer with nothing to do is kept, in seconds (10-86400). Its
 # queue and the job ids it remembers go with it.
 idle_printer_secs = 600
-# Version 2: how many described printers are kept at once (1-1024); one more is refused
-# "too_many_printers".
+# Version 2: how many described printers are kept at once (1-1024). One more takes the place of the
+# one that has been idle longest; it is refused "too_many_printers" only when all of them are busy.
 max_described_printers = 64
 # Version 2: may a request describe a folder to write jobs into? (Any program that can reach the
 # port could then write files; for tests only.)
@@ -482,7 +486,7 @@ number is wrong.
 | `POST /v2/print` | a job |
 | `POST /v2/look` | how a described printer is now |
 | `POST /v2/test` | the test sheet on a described printer |
-| `GET /v2/about` | what this service is: its version, the connections it has, the session, the address |
+| `GET /v2/about` | what this service is: its version, whether a request may describe a printer, the connections it has, the session, the address |
 | `GET /v2/system/printers?wait_ms=5000` | the printers the operating system knows |
 
 ```json
@@ -531,16 +535,32 @@ They are added to the job's own `feed` and `cut` items, never put instead of the
 **One queue per physical printer.** What makes a printer the same one is its connection — the
 address, the Windows printer's name, in capitals or small letters — never the profile: two programs
 that print on one printer with different profiles wait for each other, and each job is laid out by
-its own profile. The queue is made at the first request that describes the printer (a look is one)
-and dropped after `idle_printer_secs` with nothing to do. **The remembered job ids go with it**: a
-repeat of a `job_id` after that is printed again. (A Windows printer and the `@default` that is the
-same printer at the moment are two queues here; the Windows queue is one.)
+its own profile. A printer that the settings name (or a version 1 request described) is the same
+queue too, when its connection is the same. The queue is made at the first request that describes
+the printer (a look is one) and dropped after `idle_printer_secs` with nothing to do, or earlier
+when another printer needs its place (`max_described_printers`). **The remembered job ids go with
+it**: a repeat of a `job_id` after that is printed again. (A Windows printer and the `@default` that
+is the same printer at the moment are two queues here; the Windows queue is one.)
+
+**A host name and its IP address are two printers for the service**: it does not look up the name to
+see that they are one, and two programs that write the address differently may connect to the printer
+at the same time. Write it one way everywhere — in the settings and in the requests.
+
+What names a printer has a longest length, in characters (`bad_printer` beyond it): the host of an
+address 253, a Windows printer's name 260, a folder 1024, a serial port 255.
 
 **Strict requests, open answers.** A field of a request the service does not know is refused
 `bad_request` with its name — a newer caller learns that this service is older. A caller must pass
 over the fields of an answer it does not know. The reason codes are version 1's without
-`unknown_printer` and `inline_printer_off`, and two more: `connection_not_supported` (HTTP 400) and
-`too_many_printers` (HTTP 503).
+`unknown_printer` and `inline_printer_off`, and three more: `described_printer_off` (HTTP 403),
+`connection_not_supported` (HTTP 400) and `too_many_printers` (HTTP 503).
+
+**At a stop** requests are refused `stopping`, as in version 1; and as there, a request accepted at
+the very moment the stop began may be answered `queued` and its job dropped with the queue.
+
+**Only the named printers.** With `allow_described_printer = false` the service prints only to the
+printers of its settings: `/v2/print`, `/v2/look` and `/v2/test` are refused
+`described_printer_off`, and `GET /v2/about` says `"described_printers": false`.
 
 ## Routes
 

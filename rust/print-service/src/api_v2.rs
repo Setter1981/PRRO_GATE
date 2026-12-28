@@ -92,14 +92,21 @@ fn state(s: print_contract::State) -> v2::State {
 fn capabilities(d: &Described) -> v2::Capabilities {
     let c = wire_capabilities(d.method, &d.style.caps);
     v2::Capabilities {
-        base: c.base,
+        base: match c.base {
+            print_contract::Base::Mm58 => v2::PaperBase::Mm58,
+            print_contract::Base::Mm80 => v2::PaperBase::Mm80,
+        },
         chars_per_line: c.chars_per_line,
         code_page: c.code_page,
         code_page_number: c.code_page_number,
-        cut: c.cut,
+        cut: match c.cut {
+            print_contract::Cut::None => v2::Cutter::None,
+            print_contract::Cut::Partial => v2::Cutter::Partial,
+            print_contract::Cut::Full => v2::Cutter::Full,
+        },
         qr: match c.qr {
-            print_contract::Qr::Native => v2::Qr::Native,
-            print_contract::Qr::None => v2::Qr::None,
+            print_contract::Qr::Native => v2::QrDrawing::Native,
+            print_contract::Qr::None => v2::QrDrawing::None,
         },
         drawer: c.drawer,
     }
@@ -121,12 +128,25 @@ fn page(p: print_contract::DriverPage) -> v2::DriverPage {
 
 // ── the requests ─────────────────────────────────────────────────────────────
 
+/// The printer a request describes, if the settings let a request describe one.
+fn printer_of(reg: &Registry, request: &Value) -> Result<Checked, Refusal> {
+    if !reg.limits.allow_described_printer {
+        return Err(bad(
+            reason::DESCRIBED_PRINTER_OFF,
+            "a printer described in the request is not allowed by the settings \
+             (allow_described_printer = false): only the printers the settings name can be \
+             printed to (version 1)",
+        ));
+    }
+    described::describe(&described::read(request.get("printer"))?)
+}
+
 /// Read a print request. The checks go in this order, so the answer names the first real
 /// problem: JSON, `schema_version`, each item, the printer's description, the rest.
-fn parse_print(body: &[u8]) -> Result<(v2::PrintRequest, Checked), Refusal> {
+fn parse_print(reg: &Registry, body: &[u8]) -> Result<(v2::PrintRequest, Checked), Refusal> {
     let mut request = read_body(body, SCHEMA_VERSION)?;
     let items = read_items(&request, reason::BAD_REQUEST)?;
-    let printer = described::describe(&described::read(request.get("printer"))?)?;
+    let printer = printer_of(reg, &request)?;
     // The rest of the request; its items are the ones read one by one above.
     request["items"] = Value::Array(Vec::new());
     let mut head: v2::PrintRequest =
@@ -136,9 +156,9 @@ fn parse_print(body: &[u8]) -> Result<(v2::PrintRequest, Checked), Refusal> {
     Ok((head, printer))
 }
 
-fn parse_look(body: &[u8]) -> Result<(v2::LookRequest, Checked), Refusal> {
+fn parse_look(reg: &Registry, body: &[u8]) -> Result<(v2::LookRequest, Checked), Refusal> {
     let request = read_body(body, SCHEMA_VERSION)?;
-    let printer = described::describe(&described::read(request.get("printer"))?)?;
+    let printer = printer_of(reg, &request)?;
     let head = described::read_object(&request, "", None, reason::BAD_REQUEST)?;
     Ok((head, printer))
 }
@@ -155,7 +175,7 @@ async fn print(State(reg): State<Arc<Registry>>, body: Result<Bytes, BytesReject
 
 async fn print_described(reg: &Registry, body: Result<Bytes, BytesRejection>) -> JobAnswer {
     let started = Instant::now();
-    let (req, printer) = match read_request(reg, body, started, parse_print) {
+    let (req, printer) = match read_request(reg, body, started, |b| parse_print(reg, b)) {
         Ok(x) => x,
         Err(answer) => return *answer,
     };
@@ -180,7 +200,7 @@ async fn print_described(reg: &Registry, body: Result<Bytes, BytesRejection>) ->
 async fn look(State(reg): State<Arc<Registry>>, body: Result<Bytes, BytesRejection>) -> Response {
     let read = body
         .map_err(|e| bad(reason::BAD_REQUEST, e.body_text()))
-        .and_then(|b| parse_look(&b))
+        .and_then(|b| parse_look(&reg, &b))
         .and_then(|(req, printer)| Ok((req, find(&reg, printer)?)));
     let (req, (printer, d)) = match read {
         Ok(x) => x,
@@ -190,7 +210,8 @@ async fn look(State(reg): State<Arc<Registry>>, body: Result<Bytes, BytesRejecti
     let (st, measured) = printer.look_with(d.style.pen.as_ref(), wait).await;
     Json(v2::PrinterStatus {
         schema_version: SCHEMA_VERSION,
-        name: st.name,
+        // The key, also when the printer is one the settings name.
+        name: d.key.clone(),
         method: d.kind.to_string(),
         state: state(st.state),
         queued: st.queued,
@@ -229,7 +250,7 @@ async fn test_sheet(
 
 async fn test_described(reg: &Registry, body: Result<Bytes, BytesRejection>) -> JobAnswer {
     let started = Instant::now();
-    let (req, printer) = match read_request(reg, body, started, parse_look) {
+    let (req, printer) = match read_request(reg, body, started, |b| parse_look(reg, b)) {
         Ok(x) => x,
         Err(answer) => return *answer,
     };
@@ -259,6 +280,7 @@ async fn about(State(reg): State<Arc<Registry>>) -> Json<v2::About> {
         service_version: env!("CARGO_PKG_VERSION").to_string(),
         platform: std::env::consts::OS.to_string(),
         schemas: vec![print_contract::SCHEMA_VERSION, SCHEMA_VERSION],
+        described_printers: reg.limits.allow_described_printer,
         connections: reg.connections().into_iter().map(String::from).collect(),
         features: Vec::new(),
         session: reg.session,

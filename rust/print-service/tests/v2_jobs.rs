@@ -250,8 +250,8 @@ async fn two_profiles_on_one_address_share_a_queue_and_each_job_has_its_own_layo
 
 #[tokio::test]
 async fn one_address_in_any_letters_is_one_printer() {
-    // Room for one printer only: a second key would be refused. Whether the job prints does not
-    // matter here (`localhost` may be the IPv6 one first).
+    // Room for one printer only: a second key would take its place, and its job ids would be gone.
+    // Whether the job prints does not matter here (`localhost` may be the IPv6 one first).
     let svc = Service::start("max_described_printers = 1").await;
     let port = StubPrinter::recording().await.addr.port();
     let mut keys = Vec::new();
@@ -304,7 +304,7 @@ async fn until_there_is_room(svc: &Service, address: &str) {
 #[tokio::test]
 async fn an_idle_printer_is_dropped_with_its_job_ids_and_made_again() {
     let stub = StubPrinter::recording().await;
-    let svc = forgetful(1, Duration::from_millis(600)).await;
+    let svc = forgetful(64, Duration::from_secs(1)).await;
     let mut body = print(at(&stub.address()), mm58(), "wait", text("x"));
     body["job_id"] = json!("order-1");
     let printed = |a: &Value, again: bool| {
@@ -317,14 +317,10 @@ async fn an_idle_printer_is_dropped_with_its_job_ids_and_made_again() {
     printed(&a, true);
     assert_eq!(stub.wait_jobs(1, SOON).await.len(), 1);
 
-    // Another printer finds room only when the first one is gone — and the other way round.
-    until_there_is_room(&svc, &refusing_address()).await;
-    until_there_is_room(&svc, &stub.address()).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
     let (_, a) = post(&svc, "/v2/print", &body).await;
     printed(&a, false);
-    let sent = |jobs: Vec<Vec<u8>>| jobs.iter().filter(|j| !j.is_empty()).count();
-    // Two jobs and one look.
-    assert_eq!(sent(stub.wait_jobs(3, SOON).await), 2);
+    assert_eq!(stub.wait_jobs(2, SOON).await.len(), 2);
 }
 
 #[tokio::test]
@@ -344,34 +340,6 @@ async fn a_printer_with_a_job_in_hand_is_not_idle() {
     stub.release();
     until_there_is_room(&svc, &other).await;
     assert_eq!(stub.wait_jobs(1, SOON).await.len(), 1);
-}
-
-#[tokio::test]
-async fn one_printer_too_many_is_refused_until_another_goes_idle() {
-    let stubs = [
-        StubPrinter::recording().await,
-        StubPrinter::recording().await,
-        StubPrinter::recording().await,
-    ];
-    let svc = forgetful(2, Duration::from_millis(1500)).await;
-    let mut answers = Vec::new();
-    for stub in &stubs {
-        let body = print(at(&stub.address()), mm58(), "wait", text("x"));
-        let (code, a) = post(&svc, "/v2/print", &body).await;
-        answers.push((code, a["reason_code"].clone()));
-    }
-    assert_eq!(
-        answers,
-        [
-            (200, Value::Null),
-            (200, Value::Null),
-            (503, json!("too_many_printers"))
-        ]
-    );
-    assert_eq!(stubs[2].connections(), 0);
-    until_there_is_room(&svc, &stubs[2].address()).await;
-    let body = print(at(&stubs[2].address()), mm58(), "wait", text("x"));
-    printed(&svc, &stubs[2], &body).await;
 }
 
 // ── a look and a test sheet ──────────────────────────────────────────────────
@@ -534,6 +502,32 @@ async fn a_description_that_is_not_valid_is_refused_naming_the_field() {
     for (connection, want) in connections {
         bad_printer(&svc, connection, mm58(), want).await;
     }
+    // What becomes a printer's key has a longest length.
+    let a = |n: usize| "a".repeat(n);
+    let host = format!("{}:9100", a(254));
+    let port = format!("/dev/{}", a(251));
+    for (connection, want) in [
+        (at(&host), "address is longer than 253 characters"),
+        (at(&a(1000)), "address is longer than 253 characters"),
+        (
+            json!({"kind": "windows_raw", "printer": a(261)}),
+            "printer is longer than 260 characters",
+        ),
+        (
+            json!({"kind": "windows_driver", "printer": a(261)}),
+            "printer is longer than 260 characters",
+        ),
+        (
+            json!({"kind": "file", "dir": a(1025)}),
+            "dir is longer than 1024 characters",
+        ),
+        (
+            serial("port", json!(port)),
+            "port is longer than 255 characters",
+        ),
+    ] {
+        bad_printer(&svc, connection, mm58(), want).await;
+    }
 
     let tcp = at("192.0.2.10:9100");
     bad_printer(&svc, tcp.clone(), json!({}), "missing field `base`").await;
@@ -599,6 +593,58 @@ async fn a_file_connection_is_refused_unless_the_settings_allow_it() {
         std::fs::read(file.unwrap().path()).unwrap(),
         bytes_of(&text("x"), &Capabilities::base_defaults(Base::Mm58))
     );
+}
+
+/// A look at a folder writes into it: it must not come to that.
+#[tokio::test]
+async fn a_look_and_a_test_sheet_are_refused_where_a_job_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = Service::start("").await;
+    for connection in [
+        json!({"kind": "file", "dir": dir.path()}),
+        json!({"kind": "serial", "port": "/dev/ttyS0", "baud": 9600}),
+        json!({"kind": "usb", "vendor_id": 1208, "product_id": 514}),
+    ] {
+        for path in ["/v2/look", "/v2/test"] {
+            let (code, a) = post(&svc, path, &look(connection.clone(), mm58())).await;
+            assert_refused(code, &a, "connection_not_supported", "connection");
+        }
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn a_service_for_its_named_printers_only_refuses_every_description() {
+    let stub = StubPrinter::recording().await;
+    let toml = format!(
+        "allow_described_printer = false\n{}",
+        tcp("front", &stub.address(), "")
+    );
+    let svc = Service::start(&toml).await;
+    let here = || at(&stub.address());
+    for (path, body) in [
+        ("/v2/print", print(here(), mm58(), "queue", text("x"))),
+        ("/v2/look", look(here(), mm58())),
+        ("/v2/test", look(here(), mm58())),
+    ] {
+        let (code, a) = post(&svc, path, &body).await;
+        assert_eq!(
+            (code, a["reason_code"].as_str()),
+            (403, Some("described_printer_off")),
+            "{path}: {a}"
+        );
+        let said = a["reason_text"].as_str().unwrap();
+        assert!(said.contains("allow_described_printer"), "{said}");
+    }
+    assert_eq!(stub.connections(), 0);
+    let (_, a) = svc.get("/v2/about").await;
+    assert_eq!(a["described_printers"], false, "{a}");
+    // The named one prints.
+    let (code, a) = svc.print(job("front", "wait", text("x"))).await;
+    assert_eq!((code, a["outcome"].as_str()), (200, Some("printed")), "{a}");
+
+    let (_, a) = Service::start("").await.get("/v2/about").await;
+    assert_eq!(a["described_printers"], true, "{a}");
 }
 
 #[tokio::test]

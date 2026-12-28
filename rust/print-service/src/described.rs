@@ -5,14 +5,18 @@
 //! The values are checked by the functions the settings file is checked with ([`crate::config`],
 //! [`crate::caps`]), so a description and a `[[printer]]` entry mean the same.
 
-use print_contract::v2::{self, reason, Connection, Profile};
+use std::net::IpAddr;
+use std::path::PathBuf;
+
+use print_contract::v2::{self, reason, Connection, Profile, Tcp};
 use print_contract::Method;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use crate::caps::{Capabilities, Overrides};
 use crate::config::{
-    margin, valid_font, valid_windows_printer, DriverSettings, Target, DEFAULT_PRINTER,
+    margin, valid_address, valid_font, valid_windows_printer, DriverSettings, Target,
+    DEFAULT_PRINTER,
 };
 use crate::driver::Pen;
 use crate::printers::Style;
@@ -210,15 +214,41 @@ pub fn supported(checked: Checked, have: &[&str]) -> Result<Described, Refusal> 
     }
 }
 
-/// `host:port`: the host in lower case and the port as a number, so that every way to write one
-/// address gives one key.
-fn tcp_key(address: &str) -> Option<String> {
-    if !crate::config::valid_address(address) || address.chars().any(char::is_control) {
-        return None;
+/// Which physical printer jobs for `target` go to: one key, one queue — of the settings' printers
+/// and of the described ones alike.
+pub fn key_of(target: &Target) -> String {
+    match target {
+        Target::Tcp(address) => tcp_key(address),
+        Target::WindowsPrinter(name) => windows_key("windows_raw", name),
+        Target::WindowsDriver(d) => windows_key("windows_driver", &d.printer),
+        Target::Dir(dir) => {
+            // Without a slash at the end, a doubled one or a `/./`.
+            let dir: PathBuf = dir.components().collect();
+            format!("file:{}", dir.display())
+        }
     }
-    let (host, port) = address.rsplit_once(':')?;
-    let port: u16 = port.parse().ok()?;
-    Some(format!("tcp:{}:{port}", host.to_lowercase()))
+}
+
+/// The key of a valid `host:port`: every way to write one address gives one. An IP address is
+/// written as the standard library writes it, a host name in lower case without the dot of a full
+/// name, the port as a number. A host name is not resolved: it and its IP address are two keys.
+fn tcp_key(address: &str) -> String {
+    let (host, port) = address.rsplit_once(':').unwrap_or((address, ""));
+    let port = port
+        .parse::<u16>()
+        .map_or(port.to_string(), |p| p.to_string());
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    match bare.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+        Ok(IpAddr::V4(ip)) => format!("tcp:{ip}:{port}"),
+        Ok(IpAddr::V6(ip)) => format!("tcp:[{ip}]:{port}"),
+        Err(_) => {
+            let name = host.strip_suffix('.').unwrap_or(host).to_lowercase();
+            format!("tcp:{name}:{port}")
+        }
+    }
 }
 
 /// A Windows printer's key: Windows does not tell capitals from small letters in a printer's name.
@@ -228,6 +258,19 @@ fn windows_key(kind: &str, printer: &str) -> String {
     } else {
         format!("{kind}:{}", printer.to_lowercase())
     }
+}
+
+/// The most characters of what a printer is called by: a key is kept and shown.
+const HOST_MAX: usize = 253;
+const WINDOWS_NAME_MAX: usize = 260;
+const DIR_MAX: usize = 1024;
+const PORT_MAX: usize = 255;
+
+fn at_most(field: &str, value: &str, max: usize) -> Result<(), String> {
+    if value.chars().count() > max {
+        return Err(format!("{field} is longer than {max} characters"));
+    }
+    Ok(())
 }
 
 /// Not empty, no control characters.
@@ -242,52 +285,43 @@ fn plain(field: &str, value: &str) -> Result<(), String> {
 }
 
 fn connection(c: &Connection) -> Result<Option<Place>, String> {
-    let kind = c.kind();
-    let place = match c {
-        Connection::Tcp(t) => {
-            let key = tcp_key(&t.address).ok_or_else(|| {
-                format!(
-                    "address {:?} is not host:port (for example \"192.0.2.10:9100\")",
-                    t.address
-                )
-            })?;
-            Place {
-                key,
-                method: Method::EscposTcp,
-                target: Target::Tcp(t.address.clone()),
+    let (method, target) = match c {
+        Connection::Tcp(Tcp { address }) => {
+            let host = address.rsplit_once(':').map_or(&**address, |(host, _)| host);
+            at_most("the host of address", host, HOST_MAX)?;
+            if !valid_address(address) || address.chars().any(char::is_control) {
+                return Err(format!(
+                    "address {address:?} is not host:port (for example \"192.0.2.10:9100\")"
+                ));
             }
+            (Method::EscposTcp, Target::Tcp(address.clone()))
         }
         Connection::WindowsRaw(w) => {
+            at_most("printer", &w.printer, WINDOWS_NAME_MAX)?;
             valid_windows_printer(&w.printer)?;
-            Place {
-                key: windows_key(kind, &w.printer),
-                method: Method::WindowsRaw,
-                target: Target::WindowsPrinter(w.printer.clone()),
-            }
+            (
+                Method::WindowsRaw,
+                Target::WindowsPrinter(w.printer.clone()),
+            )
         }
         Connection::WindowsDriver(w) => {
+            at_most("printer", &w.printer, WINDOWS_NAME_MAX)?;
             valid_windows_printer(&w.printer)?;
             if let Some(font) = &w.font {
                 valid_font(font)?;
             }
-            Place {
-                key: windows_key(kind, &w.printer),
-                method: Method::WindowsDriver,
-                target: Target::WindowsDriver(DriverSettings {
-                    printer: w.printer.clone(),
-                    font: w.font.clone(),
-                    margin_left: margin("margin_left_mm", w.margin_left_mm)?,
-                    margin_right: margin("margin_right_mm", w.margin_right_mm)?,
-                }),
-            }
+            let settings = DriverSettings {
+                printer: w.printer.clone(),
+                font: w.font.clone(),
+                margin_left: margin("margin_left_mm", w.margin_left_mm)?,
+                margin_right: margin("margin_right_mm", w.margin_right_mm)?,
+            };
+            (Method::WindowsDriver, Target::WindowsDriver(settings))
         }
         Connection::File(f) => {
+            at_most("dir", &f.dir, DIR_MAX)?;
             plain("dir", &f.dir)?;
-            Place {
-                key: format!("{kind}:{}", f.dir),
-                method: Method::File,
-                target: Target::Dir(f.dir.clone().into()),
-            }
+            (Method::File, Target::Dir(f.dir.clone().into()))
         }
         Connection::Serial(s) => {
             serial(s)?;
@@ -302,7 +336,11 @@ fn connection(c: &Connection) -> Result<Option<Place>, String> {
             return Ok(None);
         }
     };
-    Ok(Some(place))
+    Ok(Some(Place {
+        key: key_of(&target),
+        method,
+        target,
+    }))
 }
 
 fn serial(s: &v2::Serial) -> Result<(), String> {
@@ -313,6 +351,7 @@ fn serial(s: &v2::Serial) -> Result<(), String> {
             && digits.chars().all(|c| c.is_ascii_digit())
     };
     let device = |p: &str| p.strip_prefix("/dev/").is_some_and(|rest| !rest.is_empty());
+    at_most("port", &s.port, PORT_MAX)?;
     plain("port", &s.port)?;
     if !com(&s.port) && !device(&s.port) {
         return Err(format!(
@@ -409,6 +448,22 @@ mod tests {
                 "tcp:[2001:db8::1]:9100",
             ),
             (
+                json!({"kind": "tcp", "address": "[2001:0db8:0:0::0001]:9100"}),
+                "tcp:[2001:db8::1]:9100",
+            ),
+            (
+                json!({"kind": "tcp", "address": "::1:9100"}),
+                "tcp:[::1]:9100",
+            ),
+            (
+                json!({"kind": "tcp", "address": "[::ffff:192.0.2.10]:9100"}),
+                "tcp:192.0.2.10:9100",
+            ),
+            (
+                json!({"kind": "tcp", "address": "Printer.Shop.:9100"}),
+                "tcp:printer.shop:9100",
+            ),
+            (
                 json!({"kind": "windows_raw", "printer": "Каса POS-80"}),
                 "windows_raw:каса pos-80",
             ),
@@ -429,6 +484,12 @@ mod tests {
         ] {
             assert_eq!(key(connection), want);
         }
+        let folder = |dir: &str| key(json!({"kind": "file", "dir": dir}));
+        for same in ["/tmp/Out/", "/tmp//Out", "/tmp/./Out/"] {
+            assert_eq!(folder(same), folder("/tmp/Out"), "{same}");
+        }
+        assert_ne!(folder("/tmp/out"), folder("/tmp/Out"));
+        assert_ne!(folder("/"), folder("/tmp"));
     }
 
     #[test]

@@ -170,6 +170,8 @@ pub fn job(printer: &str, mode: &str, items: Value) -> Value {
 pub struct StubPrinter {
     pub addr: SocketAddr,
     jobs: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// The same with the number of the connection each came by.
+    numbered: Arc<Mutex<Vec<(usize, Vec<u8>)>>>,
     connections: Arc<Mutex<usize>>,
     release: watch::Sender<bool>,
     task: JoinHandle<()>,
@@ -196,24 +198,31 @@ impl StubPrinter {
         let jobs = Arc::new(Mutex::new(Vec::new()));
         let connections = Arc::new(Mutex::new(0usize));
         let (release, release_rx) = watch::channel(released);
-        let (j, c) = (jobs.clone(), connections.clone());
+        let numbered = Arc::new(Mutex::new(Vec::new()));
+        let (j, c, all) = (jobs.clone(), connections.clone(), numbered.clone());
         let task = tokio::spawn(async move {
             loop {
                 let Ok((mut conn, _)) = listener.accept().await else {
                     return;
                 };
-                *c.lock().unwrap() += 1;
-                let (j, mut rel) = (j.clone(), release_rx.clone());
+                let n = {
+                    let mut c = c.lock().unwrap();
+                    *c += 1;
+                    *c
+                };
+                let (j, all, mut rel) = (j.clone(), all.clone(), release_rx.clone());
                 tokio::spawn(async move {
                     let _ = rel.wait_for(|r| *r).await;
                     let mut buf = Vec::new();
                     let _ = conn.read_to_end(&mut buf).await;
+                    all.lock().unwrap().push((n, buf.clone()));
                     j.lock().unwrap().push(buf);
                 });
             }
         });
         StubPrinter {
             addr,
+            numbered,
             jobs,
             connections,
             release,
@@ -231,6 +240,15 @@ impl StubPrinter {
 
     pub fn jobs(&self) -> Vec<Vec<u8>> {
         self.jobs.lock().unwrap().clone()
+    }
+
+    /// The recorded jobs in the order their connections came, whichever was read to its end
+    /// first; a connection that sent nothing (a look) is left out.
+    pub fn jobs_as_they_came(&self) -> Vec<Vec<u8>> {
+        let mut all = self.numbered.lock().unwrap().clone();
+        all.sort_by_key(|(n, _)| *n);
+        let sent = all.into_iter().map(|(_, job)| job);
+        sent.filter(|job| !job.is_empty()).collect()
     }
 
     pub fn connections(&self) -> usize {

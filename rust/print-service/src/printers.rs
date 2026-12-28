@@ -9,26 +9,28 @@
 //! Three kinds of printers, one [`Printer`]: the named ones of the settings; the ones version 1
 //! requests describe (`allow_inline_printer`), kept until the stop; and the ones version 2
 //! requests describe ([`Registry::described`]), one per physical printer, made at the first
-//! request that names it and dropped when idle ([`Described`] is what a request says of one).
+//! request that names it and dropped when idle ([`Described`] is what a request says of one). A
+//! version 2 request that describes a printer of the first two kinds uses that one: a physical
+//! printer has one queue, whichever version its jobs come by.
 //!
 //! The core knows a printer's device only as a [`Device`].
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use print_contract::{
     reason, v2, DriverPage, InlinePrinter, Item, Method, Outcome, PrinterStatus, SkippedItem,
     State, SystemPrinter, SCHEMA_VERSION,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
 
 use crate::caps::{Capabilities, Overrides};
 use crate::config::{valid_address, PrinterSettings, Settings, Target};
-use crate::described::Described;
+use crate::described::{key_of, Described};
 use crate::device::{Device, DeviceError, EscposTcp, FileDir, Handover, QueueJob, Unavailable};
 use crate::driver::{Drawer, Pen, WindowsDriver};
 use crate::render::{self, Frame, Layout, Refusal};
@@ -148,8 +150,15 @@ pub struct Printer {
     pub name: String,
     pub method: Method,
     pub caps: Capabilities,
-    /// Where its jobs go, as the settings say.
+    /// Where its jobs go, as the settings or the request that described it say.
     pub target: Target,
+    /// Which physical printer it is ([`crate::described::key_of`]).
+    key: String,
+    /// The version 1 name of a printer that a version 2 request described first and a version 1
+    /// request then described too.
+    inline_name: OnceLock<String>,
+    /// Its place among the described printers was given to another: its worker ends.
+    replaced: Notify,
     device: Arc<dyn Device>,
     queue: mpsc::Sender<Job>,
     /// Jobs accepted and not finished (the one in hand included).
@@ -160,6 +169,11 @@ pub struct Printer {
 }
 
 impl Printer {
+    /// The name version 1 knows it by.
+    pub fn v1_name(&self) -> &str {
+        self.inline_name.get().unwrap_or(&self.name)
+    }
+
     /// Make a job ready for this printer, laid out in `style` (the printer's own, or a
     /// described printer's): ESC/POS bytes, or — for a printer whose driver draws the page — the
     /// layout, checked against the page the driver last gave. A job that cannot be printed is
@@ -241,7 +255,7 @@ impl Printer {
         let inner = self.inner.lock().expect("printer state");
         PrinterStatus {
             schema_version: SCHEMA_VERSION,
-            name: self.name.clone(),
+            name: self.v1_name().to_string(),
             method: self.method,
             state: inner.state,
             queued: self.pending.load(Ordering::SeqCst),
@@ -302,6 +316,10 @@ impl Printer {
 
     fn touch(&self) {
         self.inner.lock().expect("printer state").last_used = tokio::time::Instant::now();
+    }
+
+    fn last_used(&self) -> tokio::time::Instant {
+        self.inner.lock().expect("printer state").last_used
     }
 
     /// `wait` mode, after the job went into a print queue of the system: follow it there for at
@@ -383,19 +401,38 @@ impl DescribedPrinters {
     /// one that is dropped here has no request that could still queue a job.
     fn drop_if_idle(&self, p: &Printer) -> Option<Duration> {
         let mut by_key = self.by_key.lock().expect("described printers");
-        let left = if p.is_idle() {
-            let last_used = p.inner.lock().expect("printer state").last_used;
-            self.keep.saturating_sub(last_used.elapsed())
-        } else {
-            self.keep
-        };
+        if !by_key.get(&p.key).is_some_and(|q| std::ptr::eq(&**q, p)) {
+            // Not here any more: its place was given to another — or it is version 1's now and
+            // stays until the stop.
+            return p.inline_name.get().map(|_| self.keep.max(LOOK_AGAIN));
+        }
+        if !p.is_idle() {
+            return Some(self.keep.max(LOOK_AGAIN));
+        }
+        let left = self.keep.saturating_sub(p.last_used().elapsed());
         if left.is_zero() {
-            by_key.remove(&p.name);
+            by_key.remove(&p.key);
             return None;
         }
         Some(left)
     }
 }
+
+/// Take the place of the described printer that has been idle longest, whose worker then ends.
+/// `false`: every one of them is busy.
+fn make_room(by_key: &mut HashMap<String, Arc<Printer>>) -> bool {
+    let idle = by_key.values().filter(|p| p.is_idle());
+    let Some(oldest) = idle.min_by_key(|p| p.last_used()).cloned() else {
+        return false;
+    };
+    by_key.remove(&oldest.key);
+    oldest.replaced.notify_one();
+    true
+}
+
+/// The shortest time after which a busy described printer is looked at again, however short the
+/// time an idle one is kept.
+const LOOK_AGAIN: Duration = Duration::from_millis(10);
 
 /// A described printer held by one request: it is not dropped as idle meanwhile.
 pub struct InUse(Arc<Printer>);
@@ -431,8 +468,9 @@ async fn after(time: Option<Duration>) {
 }
 
 /// The worker of one printer: one job at a time, until the stop — or, for a printer of
-/// `described`, until it has been idle long enough. On the stop it finishes the job in hand (the
-/// caller bounds how long that may take) and takes no other; what is still queued is dropped.
+/// `described`, until it has been idle long enough or gave its place to another. On the stop it
+/// finishes the job in hand (the caller bounds how long that may take) and takes no other; what is
+/// still queued is dropped.
 async fn worker(
     p: Arc<Printer>,
     mut rx: mpsc::Receiver<Job>,
@@ -449,6 +487,10 @@ async fn worker(
                 Some(job) => job,
                 None => break,
             },
+            () = p.replaced.notified() => {
+                tracing::info!(printer = %p.name, "idle: the described printer gave its place to another, its job ids are gone");
+                break;
+            }
             () = after(look_again) => {
                 look_again = described.as_ref().and_then(|d| d.drop_if_idle(&p));
                 if look_again.is_none() {
@@ -486,6 +528,7 @@ pub struct Limits {
     pub write_timeout: Duration,
     pub stop_grace: Duration,
     pub allow_inline_printer: bool,
+    pub allow_described_printer: bool,
     pub max_described_printers: usize,
     pub allow_file_connection: bool,
 }
@@ -538,6 +581,7 @@ impl Registry {
             write_timeout: settings.write_timeout,
             stop_grace: settings.stop_grace,
             allow_inline_printer: settings.allow_inline_printer,
+            allow_described_printer: settings.allow_described_printer,
             max_described_printers: settings.max_described_printers,
             allow_file_connection: settings.allow_file_connection,
         };
@@ -595,24 +639,34 @@ impl Registry {
         .collect()
     }
 
-    /// The printer a version 2 request describes, held for that request. One queue per key: made
-    /// here at the first request, found again until it has been idle for `idle_printer_secs`.
+    /// The printer a version 2 request describes, held for that request. One queue per physical
+    /// printer, the versions together: the settings' or a version 1 request's printer with the
+    /// same key, if there is one (the job is laid out by the request all the same); else the one
+    /// made here at the first request, found again until it has been idle for
+    /// `idle_printer_secs`.
     pub fn described(&self, d: &Described) -> Result<InUse, Refusal> {
+        if self.is_stopping() {
+            return Err(Refusal::new(reason::STOPPING, "the service is stopping"));
+        }
+        if let Some(p) = self.named.iter().find(|p| p.key == d.key) {
+            return Ok(InUse::new(p.clone()));
+        }
+        // Held to the end: a version 1 request must not make the same printer meanwhile.
+        let inline = self.inline.lock().expect("inline printers");
+        if let Some(p) = inline.iter().find(|p| p.key == d.key) {
+            return Ok(InUse::new(p.clone()));
+        }
         let mut by_key = self.described.by_key.lock().expect("described printers");
         if let Some(p) = by_key.get(&d.key) {
             return Ok(InUse::new(p.clone()));
         }
-        if self.is_stopping() {
-            return Err(Refusal::new(reason::STOPPING, "the service is stopping"));
-        }
         let max = self.limits.max_described_printers;
-        if by_key.len() >= max {
+        if by_key.len() >= max && !make_room(&mut by_key) {
             return Err(Refusal::new(
                 v2::reason::TOO_MANY_PRINTERS,
                 format!(
-                    "the service already keeps {max} described printers (max_described_printers); \
-                     try again when one of them has been idle for {} s",
-                    self.described.keep.as_secs()
+                    "all the {max} described printers the service may keep \
+                     (max_described_printers) are busy; try again later"
                 ),
             ));
         }
@@ -660,7 +714,7 @@ impl Registry {
             return Some(p.clone());
         }
         let inline = self.inline.lock().expect("inline printers");
-        inline.iter().find(|p| p.name == name).cloned()
+        inline.iter().find(|p| p.v1_name() == name).cloned()
     }
 
     /// Every printer, settings order, then the described ones.
@@ -696,7 +750,7 @@ impl Registry {
         let caps = Capabilities::build(d.base, &overrides).map_err(bad)?;
         let name = format!("inline:{}", d.address);
         let mut inline = self.inline.lock().expect("inline printers");
-        if let Some(p) = inline.iter().find(|p| p.name == name) {
+        if let Some(p) = inline.iter().find(|p| p.v1_name() == name) {
             return Ok((p.clone(), caps));
         }
         if self.is_stopping() {
@@ -707,10 +761,21 @@ impl Registry {
                 "requests already described {MAX_INLINE_PRINTERS} printers; name the printer in the settings instead"
             )));
         }
+        let target = Target::Tcp(d.address.clone());
+        {
+            // Version 2 may have made this printer already: its queue is taken over, and like
+            // every version 1 printer it stays until the stop.
+            let mut by_key = self.described.by_key.lock().expect("described printers");
+            if let Some(p) = by_key.remove(&key_of(&target)) {
+                let _ = p.inline_name.set(name);
+                inline.push(p.clone());
+                return Ok((p, caps));
+            }
+        }
         let ps = PrinterSettings {
             name,
             method: Method::EscposTcp,
-            target: Target::Tcp(d.address.clone()),
+            target,
             caps: caps.clone(),
         };
         let (p, handle) = spawn_printer(&ps, &self.limits, &self.stop_tx, None, None, None);
@@ -808,6 +873,9 @@ fn spawn_printer(
         method: ps.method,
         caps: ps.caps.clone(),
         target: ps.target.clone(),
+        key: key_of(&ps.target),
+        inline_name: OnceLock::new(),
+        replaced: Notify::new(),
         device,
         queue: tx,
         pending: AtomicUsize::new(0),
@@ -823,4 +891,82 @@ fn spawn_printer(
     });
     let handle = tokio::spawn(worker(p.clone(), rx, stop_tx.subscribe(), described));
     (p, handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::described;
+    use serde_json::json;
+
+    fn tcp(address: &str) -> Described {
+        let printer = json!({
+            "connection": {"kind": "tcp", "address": address},
+            "profile": {"base": "58mm"}
+        });
+        let checked = described::describe(&described::read(Some(&printer)).unwrap()).unwrap();
+        described::supported(checked, &["tcp"]).unwrap()
+    }
+
+    fn registry(max: usize, keep: Duration) -> Arc<Registry> {
+        Registry::start(&Settings {
+            max_described_printers: max,
+            idle_printer: keep,
+            ..Settings::default()
+        })
+    }
+
+    fn keys(reg: &Registry) -> Vec<String> {
+        reg.described
+            .by_key
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// Wait until `n` workers are running.
+    async fn until_workers(reg: &Registry, n: usize) {
+        for _ in 0..500 {
+            let workers = reg.workers.lock().unwrap();
+            let running = workers.iter().filter(|w| !w.is_finished()).count();
+            drop(workers);
+            if running == n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the workers did not end");
+    }
+
+    #[tokio::test]
+    async fn the_worker_of_a_printer_that_gave_its_place_ends() {
+        let reg = registry(1, Duration::from_secs(600));
+        for port in 9101..9105 {
+            let d = tcp(&format!("192.0.2.10:{port}"));
+            drop(reg.described(&d).unwrap());
+            assert_eq!(keys(&reg), [d.key]);
+            until_workers(&reg, 1).await;
+        }
+        // Held by a request, it keeps its place.
+        let held = reg.described(&tcp("192.0.2.10:9104")).unwrap();
+        let e = reg.described(&tcp("192.0.2.10:9101")).err().unwrap();
+        assert_eq!(e.code, v2::reason::TOO_MANY_PRINTERS);
+        drop(held);
+        reg.described(&tcp("192.0.2.10:9101")).unwrap();
+        until_workers(&reg, 1).await;
+    }
+
+    #[tokio::test]
+    async fn a_busy_printer_is_not_dropped_even_when_an_idle_one_is_not_kept_at_all() {
+        let reg = registry(1, Duration::ZERO);
+        let held = reg.described(&tcp("192.0.2.10:9100")).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(keys(&reg).len(), 1);
+        until_workers(&reg, 1).await;
+        drop(held);
+        until_workers(&reg, 0).await;
+        assert_eq!(keys(&reg).len(), 0);
+    }
 }

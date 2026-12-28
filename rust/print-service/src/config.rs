@@ -106,9 +106,11 @@ pub struct Settings {
     pub write_timeout: Duration,
     /// How long a stop gives the workers to finish the job in hand (`stop_grace_ms`).
     pub stop_grace: Duration,
-    /// May a version 1 request describe its printer (`allow_inline_printer`)? A version 2 request
-    /// always does.
+    /// May a version 1 request describe its printer (`allow_inline_printer`)?
     pub allow_inline_printer: bool,
+    /// May a version 2 request describe its printer (`allow_described_printer`)? It always does:
+    /// off, version 2 prints nothing, and only the named printers are left.
+    pub allow_described_printer: bool,
     /// How long a printer described in a version 2 request is kept with nothing to do
     /// (`idle_printer_secs`).
     pub idle_printer: Duration,
@@ -159,6 +161,8 @@ struct RawSettings {
     stop_grace_ms: u64,
     #[serde(default)]
     allow_inline_printer: bool,
+    #[serde(default = "default_allow_described_printer")]
+    allow_described_printer: bool,
     #[serde(default = "default_idle_printer_secs")]
     idle_printer_secs: u64,
     #[serde(default = "default_max_described_printers")]
@@ -187,6 +191,9 @@ fn default_write_timeout_ms() -> u64 {
 }
 fn default_stop_grace_ms() -> u64 {
     5_000
+}
+fn default_allow_described_printer() -> bool {
+    true
 }
 fn default_idle_printer_secs() -> u64 {
     600
@@ -260,10 +267,15 @@ impl Settings {
     /// fill the file in then sees why a request that names one is refused. `None`: they do.
     pub fn no_named_printer(&self) -> Option<String> {
         self.printers.is_empty().then(|| {
-            let which = if self.allow_inline_printer {
-                ""
-            } else {
-                " (version 2)"
+            let which = match (self.allow_inline_printer, self.allow_described_printer) {
+                (true, true) => "",
+                (false, true) => " (version 2)",
+                (true, false) => " (version 1)",
+                (false, false) => {
+                    return "no [[printer]] in the settings, and they allow no printer described \
+                            in the request: nothing can be printed"
+                        .to_string()
+                }
             };
             format!(
                 "no [[printer]] in the settings: only printers described in the request{which} \
@@ -382,6 +394,7 @@ impl Settings {
             write_timeout: Duration::from_millis(raw.write_timeout_ms),
             stop_grace: Duration::from_millis(raw.stop_grace_ms),
             allow_inline_printer: raw.allow_inline_printer,
+            allow_described_printer: raw.allow_described_printer,
             idle_printer: Duration::from_secs(raw.idle_printer_secs),
             max_described_printers: raw.max_described_printers,
             allow_file_connection: raw.allow_file_connection,

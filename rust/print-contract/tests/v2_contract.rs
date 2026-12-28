@@ -1,9 +1,9 @@
 //! The JSON shapes of version 2, as another program sees them: requests strict, answers open.
 
 use print_contract::v2::{
-    reason, About, Connection, ErrorAnswer, Flow, Hold, JobAnswer, LookRequest, Outcome, Parity,
-    PrintRequest, Printer, PrinterStatus, Profile, Qr, Serial, State, SystemPrinterList, Tcp, Usb,
-    CONNECTION_KINDS, SCHEMA_VERSION,
+    reason, About, Capabilities, Connection, Cutter, ErrorAnswer, Flow, Hold, JobAnswer,
+    LookRequest, Outcome, PaperBase, Parity, PrintRequest, Printer, PrinterStatus, Profile, Qr,
+    QrDrawing, Serial, State, SystemPrinterList, Tcp, Usb, CONNECTION_KINDS, SCHEMA_VERSION,
 };
 use print_contract::{Base, Cut, Mode};
 use serde_json::{json, Value};
@@ -162,11 +162,11 @@ fn answers_are_open_to_what_a_newer_service_adds() {
     }))
     .unwrap();
     assert_eq!(st.state, State::Unknown);
-    assert_eq!(st.capabilities.qr, Qr::Raster);
+    assert_eq!(st.capabilities.qr, QrDrawing::Raster);
 
     let about: About = serde_json::from_value(json!({
         "schema_version": 2, "service_version": "9.0.0", "platform": "linux", "schemas": [1, 2, 3],
-        "connections": ["tcp", "bluetooth"], "features": ["pictures"], "listen": "127.0.0.1:9120",
+        "described_printers": true, "connections": ["tcp", "bluetooth"], "features": ["pictures"], "listen": "127.0.0.1:9120",
         "since": "2027-01-01T00:00:00Z"
     }))
     .unwrap();
@@ -209,13 +209,59 @@ fn the_known_outcomes_and_states_keep_their_words() {
     }
 }
 
+/// A paper, a cutter or a way to draw QR codes that a newer service has does not break an older
+/// caller's reading of the answer; the known values keep the words of a request.
 #[test]
-fn the_reason_codes_are_version_ones_that_still_apply_and_two_more() {
+fn the_capabilities_of_an_answer_are_open_to_new_values() {
+    let caps = |base: &str, cut: &str, qr: &str| {
+        let v = json!({"base": base, "chars_per_line": 48, "code_page": "cp866",
+            "code_page_number": 17, "cut": cut, "qr": qr, "drawer": false});
+        let c: Capabilities = serde_json::from_value(v.clone()).unwrap();
+        (v, c)
+    };
+    let (_, c) = caps("112mm", "wave", "colour");
+    assert_eq!(
+        (c.base, c.cut, c.qr),
+        (PaperBase::Unknown, Cutter::Unknown, QrDrawing::Unknown)
+    );
+    for (base, cut, qr, want) in [
+        (
+            json!(Base::Mm58),
+            json!(Cut::None),
+            json!(Qr::None),
+            (PaperBase::Mm58, Cutter::None, QrDrawing::None),
+        ),
+        (
+            json!(Base::Mm80),
+            json!(Cut::Partial),
+            json!(Qr::Native),
+            (PaperBase::Mm80, Cutter::Partial, QrDrawing::Native),
+        ),
+        (
+            json!(Base::Mm80),
+            json!(Cut::Full),
+            json!(Qr::Raster),
+            (PaperBase::Mm80, Cutter::Full, QrDrawing::Raster),
+        ),
+    ] {
+        let word = |v: &Value| v.as_str().unwrap().to_string();
+        let (v, c) = caps(&word(&base), &word(&cut), &word(&qr));
+        assert_eq!((c.base, c.cut, c.qr), want);
+        assert_eq!(serde_json::to_value(&c).unwrap(), v);
+    }
+}
+
+#[test]
+fn the_reason_codes_are_version_ones_that_still_apply_and_version_twos_own() {
     let mut want: Vec<&str> = print_contract::reason::ALL
         .iter()
         .copied()
         .filter(|c| !["unknown_printer", "inline_printer_off"].contains(c))
-        .chain(["connection_not_supported", "too_many_printers"])
+        .chain([
+            "connection_not_supported",
+            "described_printer_off",
+            "too_many_printers",
+        ])
         .collect();
     let mut have = reason::ALL.to_vec();
     want.sort_unstable();

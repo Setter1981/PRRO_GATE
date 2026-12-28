@@ -20,9 +20,9 @@
 //!   description or in an item, too — is refused `bad_request`, and the text names the field: a
 //!   field you send is either understood or reported, never ignored.
 //! * **Answers are open.** A newer service may add fields to an answer. A caller **must ignore**
-//!   the fields it does not know, and must be ready for a value of `outcome` or `state` it does
-//!   not know (the types here read it as `Unknown`). `reason_code` is a string; new codes may be
-//!   added.
+//!   the fields it does not know, and must be ready for a value it does not know — of `outcome`,
+//!   of `state`, of the capabilities' `base`, `cut` and `qr` (the types here read it as
+//!   `Unknown`). `reason_code` is a string; new codes may be added.
 //!
 //! ## Routes
 //!
@@ -36,7 +36,7 @@
 //!
 //! `/v2/look` and `/v2/system/printers` answer an error with [`ErrorAnswer`]; `/v2/print` and
 //! `/v2/test` answer a [`JobAnswer`] `refused`. The HTTP status mirrors the answer as in version
-//! 1; the two new codes: `connection_not_supported` 400, `too_many_printers` 503.
+//! 1; the HTTP status of the new codes is below, with them.
 //!
 //! ## The printer
 //!
@@ -93,29 +93,45 @@
 //!
 //! | connection | key |
 //! |---|---|
-//! | `tcp` | `tcp:<host in lower case>:<port>` |
+//! | `tcp` | `tcp:<host>:<port>`: an IP address in its usual form, a host name in lower case without a dot at its end |
 //! | `windows_raw`, `windows_driver` | `windows_raw:<name in lower case>`, `windows_driver:<name in lower case>` (`@default` is a key of its own) |
-//! | `file` | `file:<dir>` |
+//! | `file` | `file:<dir>`, without a slash at its end |
 //!
 //! So two callers that describe one address share one queue, and their jobs print one after
 //! another, each laid out by the profile **it** came with (for `windows_driver` also its own font
-//! and margins).
+//! and margins). Version 1 is one of those callers: a printer the settings name, or a version 1
+//! request described, is the same queue when its key is the same.
+//!
+//! A host name is not resolved to find the key: **a host name and its IP address are two keys**, so
+//! two queues — the service then may connect to the printer twice at once. Describe one printer one
+//! way.
+//!
+//! What names a printer has a longest length, in characters: the host of an address 253, a Windows
+//! printer's name 260, a `dir` 1024, a serial `port` 255. A longer one is refused `bad_printer`.
 //!
 //! A printer that has been idle for a while (nothing queued, nothing in hand; the service's
 //! `idle_printer_secs`, 600 s by default) is dropped, and **its memory of job ids goes with it**: a
 //! `job_id` protects against a network retry, not against a repeat ten minutes later. The next
 //! request makes the printer anew. At most `max_described_printers` (64 by default) are kept at
-//! once; a request that would make one more is refused [`reason::TOO_MANY_PRINTERS`].
+//! once; a request that would make one more takes the place of the one that has been idle longest
+//! (dropped before its time then), and is refused [`reason::TOO_MANY_PRINTERS`] when every one of
+//! them is busy. A printer the settings name is never dropped.
 //!
 //! ## Reason codes
 //!
 //! Those of version 1 (with the meaning they have there) without `unknown_printer` and
-//! `inline_printer_off`, and two more; all of them are in [`reason::ALL`].
+//! `inline_printer_off`, and three more; all of them are in [`reason::ALL`].
 //!
 //! | code | outcome | HTTP | meaning |
 //! |---|---|---|---|
+//! | `described_printer_off` | refused | 403 | the service's settings leave it only the printers they name (version 1): no request may describe one ([`About::described_printers`]) |
 //! | `connection_not_supported` | refused | 400 | the description is valid, but this service has no such connection (or does not allow it: `file`) |
-//! | `too_many_printers` | refused | 503 | the service already keeps as many described printers as it may; try again when one has gone idle |
+//! | `too_many_printers` | refused | 503 | the service keeps as many described printers as it may, and every one of them is busy; try again later |
+//!
+//! While the service stops, every request is refused `stopping` (503). A request accepted at the
+//! very moment the stop began may be answered `queued` (or `accepted_not_finished`) and its job
+//! dropped with the queue — in version 1 it is so too: a queue lives in memory and does not outlive
+//! the service.
 //!
 //! ## Who may call
 //!
@@ -163,12 +179,15 @@ pub mod reason {
     pub const CONNECTION_NOT_SUPPORTED: &str = "connection_not_supported";
     /// The service keeps as many described printers as it may.
     pub const TOO_MANY_PRINTERS: &str = "too_many_printers";
+    /// The service's settings do not let a request describe a printer.
+    pub const DESCRIBED_PRINTER_OFF: &str = "described_printer_off";
 
     /// Every reason code of version 2.
     pub const ALL: &[&str] = &[
         BAD_REQUEST,
         BAD_SCHEMA_VERSION,
         BAD_PRINTER,
+        DESCRIBED_PRINTER_OFF,
         CONNECTION_NOT_SUPPORTED,
         TOO_MANY_PRINTERS,
         UNKNOWN_ITEM,
@@ -511,17 +530,53 @@ pub enum State {
     Unknown,
 }
 
+/// [`Base`] as an answer says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PaperBase {
+    #[serde(rename = "58mm")]
+    Mm58,
+    #[serde(rename = "80mm")]
+    Mm80,
+    /// A value of a newer service that this version does not know. Never sent by this one.
+    #[serde(rename = "unknown", other)]
+    Unknown,
+}
+
+/// [`Cut`] as an answer says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cutter {
+    None,
+    Partial,
+    Full,
+    /// A value of a newer service that this version does not know. Never sent by this one.
+    #[serde(other)]
+    Unknown,
+}
+
+/// [`Qr`] as an answer says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QrDrawing {
+    Native,
+    Raster,
+    None,
+    /// A value of a newer service that this version does not know. Never sent by this one.
+    #[serde(other)]
+    Unknown,
+}
+
 /// The capabilities the service lays jobs out with: the request's profile over its base.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
-    pub base: Base,
+    pub base: PaperBase,
     pub chars_per_line: u16,
     /// `cp866`, `cp1125` or `cp1251`; `unicode` for `windows_driver`.
     pub code_page: String,
     /// The number the printer knows that code page by; 0 for `windows_driver`.
     pub code_page_number: u8,
-    pub cut: Cut,
-    pub qr: Qr,
+    pub cut: Cutter,
+    pub qr: QrDrawing,
     pub drawer: bool,
 }
 
@@ -577,6 +632,9 @@ pub struct About {
     pub platform: String,
     /// The contract versions it speaks.
     pub schemas: Vec<u32>,
+    /// Whether a request may describe a printer; `false`: every request of this version that
+    /// carries one is refused [`reason::DESCRIBED_PRINTER_OFF`].
+    pub described_printers: bool,
     /// The connection kinds this service prints through.
     pub connections: Vec<String>,
     /// Abilities added since, by name (none yet).

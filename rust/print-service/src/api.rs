@@ -62,7 +62,7 @@ pub(crate) fn http_status(a: &JobAnswer) -> StatusCode {
 pub(crate) fn refusal_status(code: &str) -> StatusCode {
     match code {
         reason::UNKNOWN_PRINTER => StatusCode::NOT_FOUND,
-        reason::INLINE_PRINTER_OFF => StatusCode::FORBIDDEN,
+        reason::INLINE_PRINTER_OFF | v2::reason::DESCRIBED_PRINTER_OFF => StatusCode::FORBIDDEN,
         reason::QUEUE_FULL | reason::STOPPING | v2::reason::TOO_MANY_PRINTERS => {
             StatusCode::SERVICE_UNAVAILABLE
         }
@@ -572,7 +572,7 @@ async fn test_named(
     };
     let style = Style::from(printer.caps.clone());
     let sheet = Sheet {
-        name: &printer.name,
+        name: printer.v1_name(),
         target: &printer.target,
         style: &style,
     };
