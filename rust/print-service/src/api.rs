@@ -24,8 +24,9 @@ use tokio::sync::watch;
 use crate::config::Target;
 use crate::described::is_unknown_field;
 use crate::device::DeviceError;
-use crate::printers::{Accepted, JobStatus, NotAccepted, Printer, Registry, Style};
+use crate::printers::{Accepted, JobStatus, NotAccepted, Prepared, Printer, Registry, Style};
 use crate::render::{self, Refusal};
+use crate::substitute::Substituted;
 
 pub fn router(reg: Arc<Registry>) -> Router {
     Router::new()
@@ -252,6 +253,22 @@ fn job_id_hint(body: &[u8]) -> Option<String> {
     (n > 0 && n <= MAX_JOB_ID_CHARS).then(|| id.to_string())
 }
 
+/// What a job came to: the answer both versions share, and what only version 2 says.
+pub(crate) struct Answered {
+    pub answer: JobAnswer,
+    pub substituted: Substituted,
+}
+
+/// A job that was not accepted.
+impl From<JobAnswer> for Answered {
+    fn from(answer: JobAnswer) -> Answered {
+        Answered {
+            answer,
+            substituted: Substituted::default(),
+        }
+    }
+}
+
 /// Answer an accepted job by the request's kind of waiting.
 async fn follow(
     printer: &Printer,
@@ -261,10 +278,11 @@ async fn follow(
     wait: Duration,
     skipped: Vec<SkippedItem>,
     started: Instant,
-) -> JobAnswer {
+) -> Answered {
     let Accepted {
         mut status,
         duplicate,
+        substituted,
     } = accepted;
     // The outcome as known now; the pages of a drawn job once it was handed over.
     let now = |s: &JobStatus| -> (Outcome, Option<(String, String)>, Option<u32>) {
@@ -331,7 +349,10 @@ async fn follow(
     a.duplicate = duplicate;
     a.pages = pages;
     a.system_printer = system_printer;
-    a
+    Answered {
+        answer: a,
+        substituted,
+    }
 }
 
 /// One job for a printer, as a request asks for it.
@@ -347,7 +368,7 @@ pub(crate) struct Order<'a> {
 }
 
 /// Lay the job out, queue it, and answer by the request's kind of waiting.
-pub(crate) async fn run(printer: &Printer, order: Order<'_>) -> JobAnswer {
+pub(crate) async fn run(printer: &Printer, order: Order<'_>) -> Answered {
     let Order {
         items,
         style,
@@ -357,18 +378,21 @@ pub(crate) async fn run(printer: &Printer, order: Order<'_>) -> JobAnswer {
         wait,
         started,
     } = order;
-    let prepared = match printer.prepare(items, style) {
+    let Prepared {
+        payload,
+        skipped,
+        substituted,
+    } = match printer.prepare(items, style) {
         Ok(r) => r,
-        Err(r) => return refused(&printer.name, job_id, r, started),
+        Err(r) => return refused(&printer.name, job_id, r, started).into(),
     };
-    let accepted = match printer.submit(&job_id, from_caller, prepared.payload) {
+    let accepted = match printer.submit(&job_id, from_caller, payload, substituted) {
         Ok(a) => a,
         Err(n) => {
             let r = not_accepted(n, printer);
-            return refused(&printer.name, job_id, r, started);
+            return refused(&printer.name, job_id, r, started).into();
         }
     };
-    let skipped = prepared.skipped;
     follow(printer, job_id, accepted, mode, wait, skipped, started).await
 }
 
@@ -462,7 +486,7 @@ async fn print_named(reg: &Registry, body: Result<Bytes, BytesRejection>) -> Job
         wait: clamp_wait(reg, req.wait_ms),
         started,
     };
-    run(&printer, order).await
+    run(&printer, order).await.answer
 }
 
 async fn list(State(reg): State<Arc<Registry>>) -> Json<PrinterList> {
@@ -588,8 +612,11 @@ async fn test_named(
         name: printer.v1_name(),
         target: &printer.target,
         style: &style,
+        sample: false,
     };
-    print_sheet(&printer, sheet, job_id, clamp_wait(reg, wait_ms), started).await
+    let wait = clamp_wait(reg, wait_ms);
+    let done = print_sheet(&printer, sheet, job_id, wait, started).await;
+    done.answer
 }
 
 /// What a test sheet is about: the name on it, the printer's settings and how it is laid out.
@@ -597,6 +624,8 @@ pub(crate) struct Sheet<'a> {
     pub name: &'a str,
     pub target: &'a Target,
     pub style: &'a Style,
+    /// Whether [`render::sample`] is on it (version 2).
+    pub sample: bool,
 }
 
 /// Print the test sheet and wait for it.
@@ -606,13 +635,14 @@ pub(crate) async fn print_sheet(
     job_id: String,
     mut wait: Duration,
     started: Instant,
-) -> JobAnswer {
+) -> Answered {
     let Sheet {
         name,
         target,
         style,
+        sample,
     } = sheet;
-    let items = match target {
+    let mut items = match target {
         // The sheet tells what the driver says of its page: ask it now, within the wait.
         Target::WindowsDriver(d) => {
             let asked = Instant::now();
@@ -632,6 +662,12 @@ pub(crate) async fn print_sheet(
         }
         _ => render::test_sheet(name, printer.method, &style.caps),
     };
+    if sample {
+        // Before the QR, the feed and the cut that end the sheet.
+        let is_text = |i: &Item| matches!(i, Item::Text { .. } | Item::Pair { .. });
+        let at = items.iter().rposition(is_text).map_or(0, |i| i + 1);
+        items.insert(at, render::sample());
+    }
     let order = Order {
         items: &items,
         style,

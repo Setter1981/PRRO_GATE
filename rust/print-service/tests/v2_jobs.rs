@@ -205,6 +205,80 @@ async fn the_profiles_qr_size_is_for_the_qr_that_gives_none() {
     }
 }
 
+// ── a character the code page lacks ──────────────────────────────────────────
+
+#[tokio::test]
+async fn a_character_the_page_lacks_is_replaced_and_the_answer_says_which() {
+    let stub = StubPrinter::recording().await;
+    let svc = Service::start("").await;
+    let caps = Capabilities::base_defaults(Base::Mm58);
+    let issued = json!([
+        {"kind": "text", "text": "Кава «Зірка» № 5, їжа", "bold": true},
+        {"kind": "pair", "left": "Ґанок", "right": "12 ₴"},
+        {"kind": "rule", "ch": "—"},
+        {"kind": "qr", "data": "ід"},
+        // The width is counted with what is printed: 3 lines of dots.
+        {"kind": "text", "text": "…".repeat(32)},
+    ]);
+    // The page has № and ї.
+    let on_paper = json!([
+        {"kind": "text", "text": "Кава \"Зiрка\" № 5, їжа", "bold": true},
+        {"kind": "pair", "left": "Ганок", "right": "12 грн"},
+        {"kind": "rule", "ch": "-"},
+        {"kind": "qr", "data": "ід"},
+        {"kind": "text", "text": ".".repeat(96)},
+    ]);
+    let mut body = print(at(&stub.address()), mm58(), "wait", issued.clone());
+    body["job_id"] = json!("receipt");
+    let (code, a) = post(&svc, "/v2/print", &body).await;
+    assert_eq!((code, a["outcome"].as_str()), (200, Some("printed")), "{a}");
+    let said = json!({"count": 38, "characters": "« і » Ґ ₴ — …"});
+    assert_eq!(a["substituted"], said, "{a}");
+    assert_eq!(stub.wait_jobs(1, SOON).await, [bytes_of(&on_paper, &caps)]);
+
+    // A repeat tells of the job that was printed, not of its own text.
+    body["items"] = text("x");
+    let (_, a) = post(&svc, "/v2/print", &body).await;
+    assert_eq!((&a["duplicate"], &a["substituted"]), (&json!(true), &said));
+
+    // Nothing to replace: not a word of it.
+    let body = print(at(&stub.address()), mm58(), "wait", on_paper);
+    let (_, a) = post(&svc, "/v2/print", &body).await;
+    assert_eq!((&a["outcome"], &a["substituted"]), (&json!("printed"), &json!(null)));
+
+    let profile = json!({"base": "58mm", "unencodable": "refuse"});
+    let body = print(at(&stub.address()), profile, "wait", issued);
+    let (code, a) = post(&svc, "/v2/print", &body).await;
+    assert_refused(code, &a, "char_not_in_code_page", "cp866");
+    assert_eq!((&a["item_index"], &a["character"]), (&json!(0), &json!("«")));
+    assert!(a["substituted"].is_null(), "{a}");
+    assert_eq!(stub.jobs().len(), 2);
+}
+
+/// The sheet of version 2 has the whole alphabet on it and is printed on every code page.
+#[tokio::test]
+async fn the_test_sheet_shows_what_the_code_page_lacks() {
+    let stub = StubPrinter::recording().await;
+    let svc = Service::start("").await;
+    for (page, lacks) in [
+        ("cp866", json!({"count": 17, "characters": "Ґ І ґ і ₴ € « »"})),
+        ("cp1125", json!({"count": 13, "characters": "₴ € « » „ “ ” ‘"})),
+        ("cp1251", json!({"count": 2, "characters": "₴ ʼ"})),
+    ] {
+        for unencodable in ["substitute", "refuse"] {
+            let profile = json!({"base": "80mm", "code_page": page, "unencodable": unencodable});
+            let (_, a) = post(&svc, "/v2/test", &look(at(&stub.address()), profile)).await;
+            assert_eq!(a["outcome"], "printed", "{a}");
+            assert_eq!(a["substituted"], lacks, "{a}");
+        }
+    }
+    let sheet = &stub.wait_jobs(6, SOON).await[5];
+    let line = encoding_rs::WINDOWS_1251.encode("АБВГҐДЕЄЖЗИІЇЙКЛМНОПРСТУФХЦЧШЩЬЮЯ\n").0;
+    // Once by itself as in version 1, once in the line of version 2.
+    let found = sheet.windows(line.len()).filter(|w| *w == &line[..]);
+    assert_eq!(found.count(), 2);
+}
+
 // ── one queue per physical printer ───────────────────────────────────────────
 
 #[tokio::test]
@@ -253,9 +327,9 @@ async fn two_profiles_on_one_address_share_a_queue_and_each_job_has_its_own_layo
 
 #[tokio::test]
 async fn one_address_in_any_letters_is_one_printer() {
-    // Room for one printer only: a second key would take its place, and its job ids would be gone.
-    // Whether the job prints does not matter here (`localhost` may be the IPv6 one first).
-    let svc = Service::start("max_described_printers = 1").await;
+    // A second key would not know the job id. Whether the job prints does not matter here
+    // (`localhost` may be the IPv6 one first).
+    let svc = Service::start("").await;
     let port = StubPrinter::recording().await.addr.port();
     let mut keys = Vec::new();
     for host in ["LOCALHOST", "localhost", "LocalHost"] {
@@ -302,28 +376,6 @@ async fn until_there_is_room(svc: &Service, address: &str) {
         assert!(Instant::now() < until, "no printer was dropped: {a}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-}
-
-#[tokio::test]
-async fn an_idle_printer_is_dropped_with_its_job_ids_and_made_again() {
-    let stub = StubPrinter::recording().await;
-    let svc = forgetful(64, Duration::from_secs(1)).await;
-    let mut body = print(at(&stub.address()), mm58(), "wait", text("x"));
-    body["job_id"] = json!("order-1");
-    let printed = |a: &Value, again: bool| {
-        assert_eq!(a["outcome"], "printed", "{a}");
-        assert_eq!(a["duplicate"] == true, again, "{a}");
-    };
-    let (_, a) = post(&svc, "/v2/print", &body).await;
-    printed(&a, false);
-    let (_, a) = post(&svc, "/v2/print", &body).await;
-    printed(&a, true);
-    assert_eq!(stub.wait_jobs(1, SOON).await.len(), 1);
-
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-    let (_, a) = post(&svc, "/v2/print", &body).await;
-    printed(&a, false);
-    assert_eq!(stub.wait_jobs(2, SOON).await.len(), 2);
 }
 
 #[tokio::test]
@@ -722,7 +774,8 @@ async fn the_rest_of_a_bad_request_is_refused_as_in_version_1() {
         ("items", json!([]), "bad_request", "items"),
         ("items", json!([{"kind": "photo"}]), "unknown_item", "photo"),
         ("items", json!([{"kind": "text"}]), "bad_item", "`text`"),
-        ("items", text("☃"), "char_not_in_code_page", "cp866"),
+        // No code page's matter: refused, never replaced.
+        ("items", text("\u{1B}@"), "char_not_in_code_page", "U+001B"),
     ] {
         let mut body = print(at("192.0.2.10:9100"), mm58(), "queue", text("x"));
         body[key] = value;

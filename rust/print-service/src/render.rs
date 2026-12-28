@@ -432,6 +432,12 @@ fn block_text(block: &Block) -> Option<(usize, &[String])> {
     }
 }
 
+/// Whether a character keeps to the character grid a Windows driver draws (control characters
+/// aside).
+pub(crate) fn is_drawn(c: char) -> bool {
+    u32::from(c) <= 0xFFFF
+}
+
 /// The layout of a job for a printer whose Windows driver draws the page (`windows_driver`).
 /// Not limited to a code page — the driver draws any letter — but a control character (other
 /// than the `"\n"` that ends a line of `text`) is refused as for every printer, and so is a
@@ -457,7 +463,7 @@ pub fn drawing_layout_framed(
                     "U+{:04X} (a control character) cannot be printed",
                     u32::from(c)
                 )
-            } else if u32::from(c) > 0xFFFF {
+            } else if !is_drawn(c) {
                 format!(
                     "'{c}' (U+{:04X}) cannot be printed: the driver's character grid holds \
                      characters up to U+FFFF",
@@ -602,6 +608,17 @@ fn right_aligned(s: &str, width: usize) -> String {
 /// The Ukrainian alphabet, capitals then small letters.
 const UKRAINIAN_UPPER: &str = "АБВГҐДЕЄЖЗИІЇЙКЛМНОПРСТУФХЦЧШЩЬЮЯ";
 const UKRAINIAN_LOWER: &str = "абвгґдеєжзиіїйклмнопрстуфхцчшщьюя";
+
+/// The line version 2 puts on a test sheet: every Ukrainian letter and the money, quote and dash
+/// characters of receipts, printed as a receipt's own text is. A wrong code page is seen here.
+pub fn sample() -> Item {
+    Item::Text {
+        text: format!("{UKRAINIAN_UPPER} {UKRAINIAN_LOWER} ₴ € № « » „ “ ” ‘ ’ ʼ – — …"),
+        align: Align::Left,
+        bold: false,
+        size: Size::Normal,
+    }
+}
 
 /// The test sheet of a printer: its name and capabilities, a ruler of the full width, the
 /// Ukrainian alphabet in its code page (the letters it lacks are listed by code), the code

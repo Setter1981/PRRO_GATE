@@ -15,12 +15,14 @@
 //!
 //! The core knows a printer's device only as a [`Device`].
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use print_contract::v2::Unencodable;
 use print_contract::{
     reason, v2, DriverPage, InlinePrinter, Item, Method, Outcome, PrinterStatus, SkippedItem,
     State, SystemPrinter, SCHEMA_VERSION,
@@ -36,6 +38,7 @@ use crate::driver::{Drawer, Pen, WindowsDriver};
 use crate::render::{self, Frame, Layout, Refusal};
 use crate::serial::{Line, SerialPrinter, SerialSystem};
 use crate::spooler::{InFlight, Spooler, WindowsRaw, READS_IN_FLIGHT};
+use crate::substitute::{substitute, Substituted};
 use crate::time::rfc3339;
 
 /// How many of a named printer's last accepted jobs a repeated `job_id` is looked for in.
@@ -75,6 +78,8 @@ pub struct Style {
     /// How a serial printer's port is set up for the job, and who has it afterwards; `None` for
     /// every other printer.
     pub line: Option<Line>,
+    /// What is done with a character the printer cannot print.
+    pub unencodable: Unencodable,
 }
 
 /// A job laid out with these capabilities and nothing else (version 1).
@@ -85,6 +90,7 @@ impl From<Capabilities> for Style {
             frame: Frame::default(),
             pen: None,
             line: None,
+            unencodable: Unencodable::Refuse,
         }
     }
 }
@@ -116,6 +122,7 @@ impl Payload {
 pub struct Prepared {
     pub payload: Payload,
     pub skipped: Vec<SkippedItem>,
+    pub substituted: Substituted,
 }
 
 struct Job {
@@ -130,6 +137,7 @@ struct Recent {
     /// The caller's id; `None` for a job without one.
     job_id: Option<String>,
     status: watch::Receiver<JobStatus>,
+    substituted: Substituted,
 }
 
 /// The last accepted jobs, the oldest out first: what a repeated `job_id` is looked for in. It
@@ -176,6 +184,8 @@ pub struct Accepted {
     pub status: watch::Receiver<JobStatus>,
     /// `true` when the `job_id` repeated an accepted job: nothing new was queued.
     pub duplicate: bool,
+    /// Of the job that is printed: the first one's, when this one repeats it.
+    pub substituted: Substituted,
 }
 
 /// Why a job was not accepted.
@@ -234,17 +244,35 @@ impl Printer {
             frame,
             pen,
             line,
+            unencodable,
         } = style;
-        if self.method == Method::WindowsDriver {
-            let layout = render::drawing_layout_framed(items, caps, frame)?;
+        let drawn = self.method == Method::WindowsDriver;
+        let (items, substituted) = match unencodable {
+            Unencodable::Refuse => (Cow::Borrowed(items), Substituted::default()),
+            Unencodable::Substitute => {
+                let prints = |c| {
+                    if drawn {
+                        render::is_drawn(c)
+                    } else {
+                        caps.code_page.encode(c).is_some()
+                    }
+                };
+                let (items, s) = substitute(items, caps.chars_per_line, &prints);
+                (Cow::Owned(items), s)
+            }
+        };
+        if drawn {
+            let layout = render::drawing_layout_framed(&items, caps, frame)?;
             self.device.check(&layout, pen.as_ref())?;
             Ok(Prepared {
+                substituted,
                 skipped: layout.skipped.clone(),
                 payload: Payload::Drawing(layout, pen.clone()),
             })
         } else {
-            let r = render::render_framed(items, caps, frame)?;
+            let r = render::render_framed(&items, caps, frame)?;
             Ok(Prepared {
+                substituted,
                 payload: match line {
                     Some(line) => Payload::Serial(r.bytes, *line),
                     None => Payload::Bytes(r.bytes),
@@ -262,6 +290,7 @@ impl Printer {
         job_id: &str,
         from_caller: bool,
         payload: Payload,
+        substituted: Substituted,
     ) -> Result<Accepted, NotAccepted> {
         let mut jobs = self.memory.jobs.lock().expect("job ids");
         if from_caller {
@@ -272,6 +301,7 @@ impl Printer {
                 return Ok(Accepted {
                     status: r.status.clone(),
                     duplicate: true,
+                    substituted: r.substituted.clone(),
                 });
             }
         }
@@ -292,11 +322,13 @@ impl Printer {
                         printer: self.key.clone(),
                         job_id: from_caller.then(|| job_id.to_string()),
                         status: rx.clone(),
+                        substituted: substituted.clone(),
                     });
                 }
                 Ok(Accepted {
                     status: rx,
                     duplicate: false,
+                    substituted,
                 })
             }
             Err(e) => {
@@ -779,8 +811,13 @@ impl Registry {
     /// The abilities added to version 2 since its first form that this service has
     /// (`GET /v2/about`; their names: [`v2::feature`]).
     pub fn features(&self) -> Vec<&'static str> {
-        let serial = self.systems.serial.is_some();
-        serial.then_some(v2::feature::SERIAL).into_iter().collect()
+        [
+            (v2::feature::SERIAL, self.systems.serial.is_some()),
+            (v2::feature::UNENCODABLE, true),
+        ]
+        .into_iter()
+        .filter_map(|(name, have)| have.then_some(name))
+        .collect()
     }
 
     /// The printer a version 2 request describes, held for that request. One queue per physical
@@ -1148,7 +1185,12 @@ mod tests {
         let (one, two) = (tcp("192.0.2.10:9101"), tcp("192.0.2.10:9102"));
         let repeated = |d: &Described, id: &str, given: bool| {
             let p = reg.described(d).unwrap();
-            p.submit(id, given, Payload::Bytes(Vec::new()))
+            p.submit(
+                id,
+                given,
+                Payload::Bytes(Vec::new()),
+                Substituted::default(),
+            )
                 .unwrap()
                 .duplicate
         };

@@ -162,6 +162,7 @@ pub fn describe(printer: &v2::Printer, host: Host) -> Result<Checked, Refusal> {
             Connection::Serial(s) => Some(Line::from(s)),
             _ => None,
         },
+        unencodable: printer.profile.unencodable.unwrap_or_default(),
         place,
         caps,
     })
@@ -175,6 +176,7 @@ pub struct Checked {
     frame: Frame,
     /// A serial port's settings.
     line: Option<Line>,
+    unencodable: v2::Unencodable,
     /// `None`: a kind no build has yet.
     place: Option<Place>,
 }
@@ -194,6 +196,7 @@ pub fn supported(checked: Checked, have: &[&str]) -> Result<Described, Refusal> 
         caps,
         frame,
         line,
+        unencodable,
         place,
     } = checked;
     match place.filter(|_| have.contains(&kind)) {
@@ -218,6 +221,7 @@ pub fn supported(checked: Checked, have: &[&str]) -> Result<Described, Refusal> 
                     frame,
                     pen,
                     line,
+                    unencodable,
                 },
             })
         }

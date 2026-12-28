@@ -90,6 +90,7 @@
 //! | `feed_before` | 0 to 255 lines fed before the job's first item | 0 |
 //! | `feed_after` | 0 to 255 lines fed after the job's last item | 0 |
 //! | `cut_after` | `true`: a cut after `feed_after` | `false` |
+//! | `unencodable` | `substitute`, `refuse`: what to do with a character the code page lacks | `substitute` |
 //!
 //! `feed_before`, `feed_after` and `cut_after` are **added** to the job's own `feed` and `cut`
 //! items, never instead of them. With `"cut": "none"` a `cut_after` is skipped and reported in
@@ -100,6 +101,38 @@
 //! refused (`bad_printer`); the others apply.
 //!
 //! A description that is not valid is refused `bad_printer`, and the text names the field.
+//!
+//! ### A character the code page lacks
+//!
+//! A receipt that was issued must reach the paper, so with `"unencodable": "substitute"` (the
+//! default) such a character is replaced and the job is printed. A character the page has is always
+//! printed as it is. Else the first of these is printed that the page has whole, and `?` when there
+//! is none:
+//!
+//! | character | printed |
+//! |---|---|
+//! | `і` `І` `ї` `Ї` `є` `Є` | Latin `i` `I` `i` `I` `e` `E` |
+//! | `ґ` `Ґ` | `г` `Г` |
+//! | `«` `»` `„` `“` `”` | `"` |
+//! | `‘` `’` `ʼ` | `'` |
+//! | `–` `—` | `-` |
+//! | `…` | `...` |
+//! | the no-break space | a space |
+//! | `№` | `N` |
+//! | `€` | `EUR` |
+//! | `₴` | `грн`, or `UAH` |
+//!
+//! The width of a line is counted with what is printed. The answer says what was replaced
+//! ([`JobAnswer::substituted`]), so that the caller can tell a person which code page to choose. The
+//! data of a `qr` item is not text and is never changed. A `rule` whose character has a longer
+//! stand-in is filled with it.
+//!
+//! With `"refuse"` the job is refused `char_not_in_code_page`, as in version 1. **A control
+//! character is refused in both** (only `"\n"` in a `text` is allowed). For `windows_driver` the
+//! character that cannot be printed is one beyond U+FFFF (an emoji), and it is `?`.
+//!
+//! The test sheet (`POST /v2/test`) has a line with the whole Ukrainian alphabet and
+//! the money, quote and dash characters, and is always printed with `substitute`.
 //!
 //! ## One queue per physical printer
 //!
@@ -127,12 +160,15 @@
 //! printer's name 260, a `dir` 1024, a serial `port` 255. A longer one is refused `bad_printer`.
 //!
 //! A printer that has been idle for a while (nothing queued, nothing in hand; the service's
-//! `idle_printer_secs`, 600 s by default) is dropped, and **its memory of job ids goes with it**: a
-//! `job_id` protects against a network retry, not against a repeat ten minutes later. The next
-//! request makes the printer anew. At most `max_described_printers` (64 by default) are kept at
-//! once; a request that would make one more takes the place of the one that has been idle longest
-//! (dropped before its time then), and is refused [`reason::TOO_MANY_PRINTERS`] when every one of
-//! them is busy. A printer the settings name is never dropped.
+//! `idle_printer_secs`, 600 s by default) is dropped, and the next request makes it anew. The job
+//! ids are not dropped with it: the service remembers the last 2000 of the printers that requests
+//! describe, all of them together, until it is restarted. A `job_id` protects against a network
+//! retry, not against a repeat the next day.
+//!
+//! At most `max_described_printers` (64 by default) are kept at once; a request that would make one
+//! more takes the place of the one that has been idle longest (dropped before its time then), and
+//! is refused [`reason::TOO_MANY_PRINTERS`] when every one of them is busy. A printer the settings
+//! name is never dropped.
 //!
 //! ## Reason codes
 //!
@@ -437,6 +473,17 @@ pub enum Qr {
     None,
 }
 
+/// What is done with a character the printer cannot print (the module's docs).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unencodable {
+    /// Another one is printed instead, and the answer says so ([`JobAnswer::substituted`]).
+    #[default]
+    Substitute,
+    /// The job is refused [`reason::CHAR_NOT_IN_CODE_PAGE`].
+    Refuse,
+}
+
 /// What a printer can do, over a base (the table is in the module's docs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -462,6 +509,8 @@ pub struct Profile {
     pub feed_after: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cut_after: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unencodable: Option<Unencodable>,
 }
 
 impl Profile {
@@ -479,6 +528,7 @@ impl Profile {
             feed_before: None,
             feed_after: None,
             cut_after: None,
+            unencodable: None,
         }
     }
 }
@@ -505,7 +555,7 @@ pub enum Outcome {
 }
 
 /// The answer about a job (`POST /v2/print`, `POST /v2/test`). The fields are those of the
-/// version 1 answer ([`crate::JobAnswer`]).
+/// version 1 answer ([`crate::JobAnswer`]), and `substituted`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobAnswer {
     pub schema_version: u32,
@@ -538,6 +588,20 @@ pub struct JobAnswer {
     /// `"@default"` only: the Windows printer this job went to (or was refused by).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_printer: Option<String>,
+    /// What the printer could not print and was replaced; left out when nothing was. In the answer
+    /// to a repeated `job_id`: of the job that is printed, the first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub substituted: Option<Substituted>,
+}
+
+/// The characters of a job that were printed as something else.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Substituted {
+    /// How many characters of the job's texts were replaced (the character of a `rule` counts
+    /// once).
+    pub count: usize,
+    /// Which ones: the first different ones, 8 at most, with a space between them: `"і ґ"`.
+    pub characters: String,
 }
 
 /// An item that was skipped.
@@ -662,8 +726,10 @@ pub struct DriverPage {
 /// caller that finds a name there may use what it stands for; a name it does not know is passed
 /// over.
 pub mod feature {
-    /// The `serial` connection (Bluetooth printers too) and `GET /v2/system/serial-ports`.
+    /// The `serial` connection (Bluetooth printers too) and `GET /v2/system/serial`.
     pub const SERIAL: &str = "serial";
+    /// The profile's `unencodable`, and `substituted` in the answers.
+    pub const UNENCODABLE: &str = "unencodable";
 }
 
 /// `GET /v2/about`: what this service is and what it can do.

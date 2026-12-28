@@ -316,6 +316,27 @@ async fn the_feeds_of_a_profile_are_drawn_and_a_cut_after_is_not_for_a_driver() 
     );
 }
 
+/// A driver draws every letter; only what its grid does not hold (an emoji) is replaced.
+#[tokio::test]
+async fn a_driver_draws_every_letter_and_an_emoji_as_a_question_mark() {
+    let windows = Arc::new(FakeWindows::default());
+    let app = on(&windows, &Settings::default());
+    let connection = json!({"kind": "windows_driver", "printer": "POS-80"});
+    let items = |t: &str| json!([{"kind": "text", "text": t}]);
+    let issued = items("Їжа «і» 5 ₴ 😀");
+    let profile = json!({"base": "80mm"});
+    let (code, a) = post(&app, "/v2/print", &job(&connection, &profile, "a", &issued)).await;
+    assert_eq!((code, a["outcome"].as_str()), (200, Some("printed")), "{a}");
+    assert_eq!(a["substituted"], json!({"count": 1, "characters": "😀"}));
+    let want = want_plan(&items("Їжа «і» 5 ₴ ?"), 48, (0, 0));
+    assert_eq!(windows.get(|s| s.drawn[0].2.clone()), want);
+
+    let profile = json!({"base": "80mm", "unencodable": "refuse"});
+    let (code, a) = post(&app, "/v2/print", &job(&connection, &profile, "b", &issued)).await;
+    assert_eq!(code, 400, "{a}");
+    assert_eq!(a["reason_code"], "char_not_in_code_page", "{a}");
+}
+
 /// The first client's terminal server: the service of a person's session, no settings file, the
 /// printer of the session described in the request.
 #[tokio::test]

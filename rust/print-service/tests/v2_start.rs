@@ -208,7 +208,10 @@ fn without_a_settings_file_the_program_serves_and_says_what_it_is() {
     assert_eq!(a.connections, connections());
     assert_eq!(a.platform, std::env::consts::OS);
     assert_eq!(a.service_version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(a.features, [v2::feature::SERIAL]);
+    assert_eq!(
+        a.features,
+        [v2::feature::SERIAL, v2::feature::UNENCODABLE]
+    );
     assert_eq!(a.ignored_settings, [""; 0]);
     // The version and the commit (`unknown` when built from no checkout).
     let build = a.build.unwrap();

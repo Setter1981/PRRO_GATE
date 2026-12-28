@@ -481,7 +481,8 @@ exist depends on the page:
 
 The bases default to `cp866` (number 17) because almost every printer has it — but it has **no
 Ukrainian і and ґ**, so Ukrainian text is refused until the printer is set to `cp1251` or
-`cp1125`. The "usual number" is Epson's numbering; printers of other makes often number their
+`cp1125` (a printer described in a version 2 request prints it with other letters instead: **A
+letter the code page lacks**, below). The "usual number" is Epson's numbering; printers of other makes often number their
 tables differently. Print the printer's own self-test page (usually: hold the feed button while
 switching it on) — it lists its code pages and their numbers — and set `code_page_number`.
 Then print the service's test sheet (below): if the Ukrainian letters on it come out wrong, the
@@ -494,7 +495,7 @@ number is wrong.
 | `POST /v2/print` | a job |
 | `POST /v2/look` | how a described printer is now |
 | `POST /v2/test` | the test sheet on a described printer |
-| `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`), `ignored_settings` (keys of its settings file it does not know), the session, the address |
+| `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`, `unencodable`), `ignored_settings` (keys of its settings file it does not know), the session, the address |
 | `GET /v2/system/printers?wait_ms=5000` | the printers the operating system knows |
 | `GET /v2/system/serial?wait_ms=5000` | the serial ports the operating system knows |
 
@@ -530,16 +531,45 @@ A connection this service does not have is refused `connection_not_supported`; `
 those it has.
 
 **The profile** — what the printer is: `base` and, over it, the keys of a `[[printer]]` entry
-(`chars_per_line`, `code_page`, `code_page_number`, `cut`, `qr`, `drawer`), and four more:
+(`chars_per_line`, `code_page`, `code_page_number`, `cut`, `qr`, `drawer`), and five more:
 
 | key | what |
 |---|---|
 | `qr_size` | the size (1–16) of a QR code whose item gives none |
 | `feed_before`, `feed_after` | empty lines (0–255) before the job's first item and after its last one |
 | `cut_after` | `true`: a cut after that; on a printer without a cutter it is in `skipped`, with the number of the job's items as its `index` |
+| `unencodable` | what to do with a letter the code page lacks: `substitute` (the default) or `refuse` |
 
-They are added to the job's own `feed` and `cut` items, never put instead of them. A
-`windows_driver` printer takes only `base`, `chars_per_line`, `feed_before` and `feed_after`.
+The feeds and the cut are added to the job's own `feed` and `cut` items, never put instead of them. A
+`windows_driver` printer takes only `base`, `chars_per_line`, `feed_before`, `feed_after` and
+`unencodable`.
+
+**A letter the code page lacks.** A receipt that was issued must be printed, so such a letter is
+replaced and the job is printed; nothing is replaced that the page has:
+
+| the job's | on paper |
+|---|---|
+| і І ї Ї є Є | the Latin i I i I e E |
+| ґ Ґ | г Г |
+| « » „ “ ” | " |
+| ‘ ’ ʼ | ' |
+| – — … | - - ... |
+| the no-break space | a space |
+| № | N |
+| € ₴ | EUR, грн |
+| anything else | ? |
+
+The answer says it: `"substituted": {"count": 14, "characters": "і ґ"}` — how many letters, and which
+(8 at most); no such field when nothing was replaced. **Show it to the person who sets the printer
+up**: the remedy is another code page (`cp1251`, `cp1125`), not the replacing. Lines are wrapped by
+what is printed; the data of a QR code is never changed. With `"unencodable": "refuse"` the job is
+refused `char_not_in_code_page`, as in version 1. A control character is refused always. On a
+`windows_driver` printer, which draws every letter, only an emoji is replaced, by `?`.
+
+The test sheet of version 2 has one line more than version 1's: the whole alphabet, then the money,
+quote and dash characters. It is printed with the replacing whatever the profile says, and its
+answer has `substituted` too: with letters of another language in that line `code_page_number` is
+wrong; with Latin letters in it the code page lacks the Ukrainian ones.
 
 **One queue per physical printer.** What makes a printer the same one is its connection — the
 address, the Windows printer's name, in capitals or small letters — never the profile: two programs
@@ -548,8 +578,8 @@ its own profile. A printer that the settings name (or a version 1 request descri
 queue too, when its connection is the same. The queue is made at the first request that describes
 the printer (a look is one) and dropped after `idle_printer_secs` with nothing to do, or earlier
 when another printer needs its place (`max_described_printers`). The job ids outlive it: they are the
-service's, and only a restart, or 2000 newer ids, makes a repeat print again. (A Windows printer and the `@default` that
-is the same printer at the moment are two queues here; the Windows queue is one.)
+service's, and only a restart, or 2000 newer ids, makes a repeat print again. (A Windows printer and
+the `@default` that is the same printer at the moment are two queues here; the Windows queue is one.)
 
 **A host name and its IP address are two printers for the service**: it does not look up the name to
 see that they are one, and two programs that write the address differently may connect to the printer

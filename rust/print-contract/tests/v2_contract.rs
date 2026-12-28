@@ -130,7 +130,7 @@ fn a_profile_has_every_difference_and_the_raster_qr() {
     let v = json!({
         "base": "58mm", "chars_per_line": 30, "code_page": "cp1125", "code_page_number": 7,
         "cut": "full", "qr": "raster", "qr_size": 4, "drawer": true, "feed_before": 1,
-        "feed_after": 2, "cut_after": false
+        "feed_after": 2, "cut_after": false, "unencodable": "refuse"
     });
     let p: Profile = serde_json::from_value(v.clone()).unwrap();
     assert_eq!((p.cut, p.qr), (Some(Cut::Full), Some(Qr::Raster)));

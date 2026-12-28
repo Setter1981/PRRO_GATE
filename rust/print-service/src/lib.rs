@@ -44,6 +44,7 @@ pub mod serial;
 pub mod service;
 pub mod session;
 pub mod spooler;
+pub mod substitute;
 pub mod time;
 #[cfg(unix)]
 #[allow(unsafe_code)]

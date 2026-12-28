@@ -15,16 +15,17 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use print_contract::v2::{self, reason, SCHEMA_VERSION};
-use print_contract::{JobAnswer, Method};
 use serde_json::Value;
 
 use crate::api::{
     bad, check_job_id, clamp_wait, http_status, list_wait, no_list, print_sheet, read_body,
-    read_items, read_request, refusal_status, refused, run, system_list, Order, Sheet, WaitQuery,
+    read_items, read_request, refusal_status, refused, run, system_list, Answered, Order, Sheet,
+    WaitQuery,
 };
 use crate::described::{self, Checked, Described};
-use crate::printers::{wire_capabilities, InUse, Registry};
+use crate::printers::{wire_capabilities, InUse, Registry, Style};
 use crate::render::Refusal;
+use crate::substitute::Substituted;
 
 pub(crate) fn routes() -> Router<Arc<Registry>> {
     Router::new()
@@ -48,7 +49,16 @@ fn outcome(o: print_contract::Outcome) -> v2::Outcome {
     }
 }
 
-fn job_response(a: JobAnswer) -> Response {
+fn substituted(s: &Substituted) -> Option<v2::Substituted> {
+    let named: Vec<String> = s.characters.iter().map(char::to_string).collect();
+    (s.count > 0).then(|| v2::Substituted {
+        count: s.count,
+        characters: named.join(" "),
+    })
+}
+
+fn job_response(done: Answered) -> Response {
+    let a = done.answer;
     let status = http_status(&a);
     let answer = v2::JobAnswer {
         schema_version: SCHEMA_VERSION,
@@ -69,6 +79,7 @@ fn job_response(a: JobAnswer) -> Response {
         duplicate: a.duplicate,
         pages: a.pages,
         system_printer: a.system_printer,
+        substituted: substituted(&done.substituted),
     };
     (status, Json(answer)).into_response()
 }
@@ -174,17 +185,17 @@ async fn print(State(reg): State<Arc<Registry>>, body: Result<Bytes, BytesReject
     job_response(print_described(&reg, body).await)
 }
 
-async fn print_described(reg: &Registry, body: Result<Bytes, BytesRejection>) -> JobAnswer {
+async fn print_described(reg: &Registry, body: Result<Bytes, BytesRejection>) -> Answered {
     let started = Instant::now();
     let (req, printer) = match read_request(reg, body, started, |b| parse_print(reg, b)) {
         Ok(x) => x,
-        Err(answer) => return *answer,
+        Err(answer) => return (*answer).into(),
     };
     let from_caller = req.job_id.is_some();
     let job_id = req.job_id.unwrap_or_else(|| reg.next_job_id());
     let (printer, d) = match find(reg, printer) {
         Ok(x) => x,
-        Err(r) => return refused("-", job_id, r, started),
+        Err(r) => return refused("-", job_id, r, started).into(),
     };
     let order = Order {
         items: &req.items,
@@ -230,18 +241,6 @@ async fn look(State(reg): State<Arc<Registry>>, body: Result<Bytes, BytesRejecti
 /// The most of a printer's key that goes on its test sheet, in characters.
 const NAME_ON_SHEET: usize = 64;
 
-/// A described printer's key as its test sheet can print it: a printer may be called in letters
-/// its own code page does not have, and the sheet is not to be refused for that. (A driver draws
-/// any letter.)
-fn name_on_sheet(d: &Described) -> String {
-    let prints =
-        |c| d.method == Method::WindowsDriver || d.style.caps.code_page.encode(c).is_some();
-    d.key
-        .chars()
-        .take(NAME_ON_SHEET)
-        .map(|c| if prints(c) { c } else { '?' })
-        .collect()
-}
 
 async fn test_sheet(
     State(reg): State<Arc<Registry>>,
@@ -250,21 +249,29 @@ async fn test_sheet(
     job_response(test_described(&reg, body).await)
 }
 
-async fn test_described(reg: &Registry, body: Result<Bytes, BytesRejection>) -> JobAnswer {
+async fn test_described(reg: &Registry, body: Result<Bytes, BytesRejection>) -> Answered {
     let started = Instant::now();
     let (req, printer) = match read_request(reg, body, started, |b| parse_look(reg, b)) {
         Ok(x) => x,
-        Err(answer) => return *answer,
+        Err(answer) => return (*answer).into(),
     };
     let job_id = reg.next_job_id();
     let (printer, d) = match find(reg, printer) {
         Ok(x) => x,
-        Err(r) => return refused("-", job_id, r, started),
+        Err(r) => return refused("-", job_id, r, started).into(),
     };
+    // The sheet shows what the code page lacks (the printer's own name may have such letters
+    // too): it is never refused for that.
+    let style = Style {
+        unencodable: v2::Unencodable::Substitute,
+        ..d.style
+    };
+    let name: String = d.key.chars().take(NAME_ON_SHEET).collect();
     let sheet = Sheet {
-        name: &name_on_sheet(&d),
+        name: &name,
         target: &d.target,
-        style: &d.style,
+        style: &style,
+        sample: true,
     };
     print_sheet(
         &printer,
