@@ -22,12 +22,12 @@ fn a_refused_start_is_said_in_the_log_file_the_settings_name() {
     // Refused settings: the reason is where the person will look for the log.
     std::fs::write(
         &config,
-        "log_file = \"mine/print.log\"\nlisten = \"0.0.0.0:0\"\n",
+        "log_file = \"mine/print.log\"\nlisten = \"localhost:0\"\n",
     )
     .unwrap();
     assert_eq!(start(), EXIT_FAILED);
     let said = std::fs::read_to_string(&named).unwrap();
-    assert!(said.contains("not a loopback address"), "{said}");
+    assert!(said.contains("not an IP address"), "{said}");
     assert!(!usual.exists());
 
     // A log file that cannot be opened (a folder) refuses the start; the usual place is used.

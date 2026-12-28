@@ -149,7 +149,7 @@ pub struct Rendered {
 }
 
 /// QR module sizes `GS ( k` accepts.
-const QR_SIZES: std::ops::RangeInclusive<u8> = 1..=16;
+pub const QR_SIZES: std::ops::RangeInclusive<u8> = 1..=16;
 
 /// A job on the printer's character grid: what every output method prints.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,11 +207,31 @@ pub fn layout(items: &[Item], caps: &Capabilities) -> Result<Layout, Refusal> {
 pub fn lay_out(
     items: &[Item],
     caps: &Capabilities,
+    each: impl FnMut(&Block) -> Result<(), Refusal>,
+) -> Result<Layout, Refusal> {
+    lay_out_framed(items, caps, &Frame::default(), each)
+}
+
+/// What a described printer's profile adds around every job: paper fed before its first item and
+/// after its last, and a cut at the very end. Added to the job's own items, never instead of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Frame {
+    pub feed_before: u8,
+    pub feed_after: u8,
+    pub cut_after: bool,
+}
+
+/// [`lay_out`] with `frame` around the items. A cut the printer cannot do is skipped as a `cut`
+/// item is, with the index after the last item.
+pub fn lay_out_framed(
+    items: &[Item],
+    caps: &Capabilities,
+    frame: &Frame,
     mut each: impl FnMut(&Block) -> Result<(), Refusal>,
 ) -> Result<Layout, Refusal> {
     let mut blocks = Vec::with_capacity(items.len());
     let mut skipped = Vec::new();
-    for (index, item) in items.iter().enumerate() {
+    let mut add = |index: usize, item: &Item| -> Result<(), Refusal> {
         match lay_out_item(index, item, caps)? {
             Some(block) => {
                 each(&block)?;
@@ -222,6 +242,22 @@ pub fn lay_out(
                 kind: item.kind().into(),
             }),
         }
+        Ok(())
+    };
+    let after = items.len();
+    if frame.feed_before > 0 {
+        let lines = frame.feed_before;
+        add(0, &Item::Feed { lines })?;
+    }
+    for (index, item) in items.iter().enumerate() {
+        add(index, item)?;
+    }
+    if frame.feed_after > 0 {
+        let lines = frame.feed_after;
+        add(after, &Item::Feed { lines })?;
+    }
+    if frame.cut_after {
+        add(after, &Item::Cut {})?;
     }
     Ok(Layout {
         chars_per_line: caps.chars_per_line,
@@ -327,10 +363,21 @@ fn lay_out_item(index: usize, item: &Item, caps: &Capabilities) -> Result<Option
 /// Lay `items` out for a printer with `caps` and encode the layout as ESC/POS bytes. Every job
 /// starts with `ESC @` and the printer's code page.
 pub fn render(items: &[Item], caps: &Capabilities) -> Result<Rendered, Refusal> {
+    render_framed(items, caps, &Frame::default())
+}
+
+/// [`render`] with `frame` around the items (after the job's opening commands).
+pub fn render_framed(
+    items: &[Item],
+    caps: &Capabilities,
+    frame: &Frame,
+) -> Result<Rendered, Refusal> {
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(&esc::INIT);
     out.extend_from_slice(&esc::code_page(caps.code_page_number));
-    let laid = lay_out(items, caps, |block| escpos_block(&mut out, block, caps))?;
+    let laid = lay_out_framed(items, caps, frame, |block| {
+        escpos_block(&mut out, block, caps)
+    })?;
     Ok(Rendered {
         bytes: out,
         skipped: laid.skipped,
@@ -391,7 +438,16 @@ fn block_text(block: &Block) -> Option<(usize, &[String])> {
 /// character beyond U+FFFF (an emoji, for one): it is two UTF-16 units to Windows and would not
 /// keep to the character grid. Same reason code as a character outside a code page.
 pub fn drawing_layout(items: &[Item], caps: &Capabilities) -> Result<Layout, Refusal> {
-    lay_out(items, caps, |block| {
+    drawing_layout_framed(items, caps, &Frame::default())
+}
+
+/// [`drawing_layout`] with `frame` around the items.
+pub fn drawing_layout_framed(
+    items: &[Item],
+    caps: &Capabilities,
+    frame: &Frame,
+) -> Result<Layout, Refusal> {
+    lay_out_framed(items, caps, frame, |block| {
         let Some((index, lines)) = block_text(block) else {
             return Ok(());
         };

@@ -30,10 +30,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use print_contract::{reason, Outcome, SystemPrinter};
+use print_contract::{reason, DriverPage, Outcome, SystemPrinter};
 
 use crate::config::DEFAULT_PRINTER;
 use crate::device::{Device, DeviceError, DeviceFuture, Handover, QueueJob};
+use crate::driver::Pen;
 
 /// The most reads (looks, job follow-ups, the system printer list) in flight at once for one
 /// printer (for the list: for the service), blocked ones included.
@@ -755,8 +756,15 @@ impl Device for WindowsRaw {
         Box::pin(self.hand_over(job_id, bytes))
     }
 
-    fn look(&self) -> DeviceFuture<'_, Result<(), DeviceError>> {
-        Box::pin(async move { self.look_now().await.map(drop) })
+    fn look<'a>(
+        &'a self,
+        _pen: Option<&'a Pen>,
+    ) -> DeviceFuture<'a, Result<Option<DriverPage>, DeviceError>> {
+        Box::pin(async move { self.look_now().await.map(|_| None) })
+    }
+
+    fn busy(&self) -> bool {
+        self.sending.busy() + self.reading.busy() > 0
     }
 
     fn follow<'a>(

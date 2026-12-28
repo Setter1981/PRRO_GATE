@@ -1,0 +1,473 @@
+//! The printer a version 2 request describes: reading the description ([`read`]), checking it
+//! ([`describe`]) and what it comes to for the service ([`Described`]) — the key of its queue,
+//! where its jobs go, and how THIS request's job is laid out.
+//!
+//! The values are checked by the functions the settings file is checked with ([`crate::config`],
+//! [`crate::caps`]), so a description and a `[[printer]]` entry mean the same.
+
+use print_contract::v2::{self, reason, Connection, Profile};
+use print_contract::Method;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
+
+use crate::caps::{Capabilities, Overrides};
+use crate::config::{
+    margin, valid_font, valid_windows_printer, DriverSettings, Target, DEFAULT_PRINTER,
+};
+use crate::driver::Pen;
+use crate::printers::Style;
+use crate::render::{Frame, Refusal, QR_SIZES};
+
+/// A described printer, checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Described {
+    /// Which physical printer it is: the identity of its connection, never of its profile. One
+    /// key, one queue.
+    pub key: String,
+    /// The `kind` of its connection.
+    pub kind: &'static str,
+    pub method: Method,
+    pub target: Target,
+    /// How this request's job is laid out.
+    pub style: Style,
+}
+
+/// How `serde` begins the text about a field it does not know.
+const UNKNOWN_FIELD: &str = "unknown field `";
+
+/// Whether `error` is about a field that is not in the contract: `bad_request` in version 2,
+/// wherever it is.
+pub fn is_unknown_field(error: &str) -> bool {
+    error.starts_with(UNKNOWN_FIELD)
+}
+
+/// Read a `T` out of the object `value` found at `path` in the request. What is wrong is refused
+/// with `code` (an unknown field: always `bad_request`) and a text that names the field.
+///
+/// `tag` is the field that says which variant of `T` it is, if `T` has variants.
+pub fn read_object<T: DeserializeOwned>(
+    value: &Value,
+    path: &str,
+    tag: Option<&str>,
+    code: &'static str,
+) -> Result<T, Refusal> {
+    let at = |field: Option<&str>| match (path, field) {
+        ("", None) => String::new(),
+        ("", Some(f)) => format!("{f}: "),
+        (p, None) => format!("{p}: "),
+        (p, Some(f)) => format!("{p}.{f}: "),
+    };
+    let Some(object) = value.as_object() else {
+        return Err(Refusal::new(
+            code,
+            format!("{}it must be a JSON object", at(None)),
+        ));
+    };
+    let error = match serde_json::from_value::<T>(value.clone()) {
+        Ok(t) => return Ok(t),
+        Err(e) => e.to_string(),
+    };
+    if is_unknown_field(&error) {
+        return Err(Refusal::new(
+            reason::BAD_REQUEST,
+            format!("{}{error}", at(None)),
+        ));
+    }
+    let field = if error.starts_with("missing field `") {
+        None
+    } else {
+        culprit::<T>(object, tag, &error)
+    };
+    Err(Refusal::new(code, format!("{}{error}", at(field))))
+}
+
+/// The field a reading `error` is about, when its text does not say: `serde` tells what is wrong
+/// ("invalid type: string, expected u32"), not where. Each field is read alone (with the tag, so
+/// that it is the same variant): the first one that gives the same error is the one.
+fn culprit<'a, T: DeserializeOwned>(
+    object: &'a Map<String, Value>,
+    tag: Option<&'a str>,
+    error: &str,
+) -> Option<&'a str> {
+    let tagged: Map<String, Value> = tag
+        .and_then(|t| object.get_key_value(t))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .into_iter()
+        .collect();
+    let fails_so = |fields: Map<String, Value>| {
+        serde_json::from_value::<T>(Value::Object(fields)).is_err_and(|e| e.to_string() == error)
+    };
+    if tag.is_some() && fails_so(tagged.clone()) {
+        return tag.filter(|t| object.contains_key(*t));
+    }
+    object.iter().map(|(k, v)| (k.as_str(), v)).find_map(|(k, v)| {
+        let mut fields = tagged.clone();
+        fields.insert(k.to_string(), v.clone());
+        fails_so(fields).then_some(k)
+    })
+}
+
+fn bad(text: impl Into<String>) -> Refusal {
+    Refusal::new(reason::BAD_PRINTER, text)
+}
+
+/// Read the `printer` of a request.
+pub fn read(printer: Option<&Value>) -> Result<v2::Printer, Refusal> {
+    let Some(value @ Value::Object(object)) = printer else {
+        return Err(Refusal::new(
+            reason::BAD_REQUEST,
+            "printer must be a printer's description: {\"connection\": …, \"profile\": …} \
+             (version 2 has no printers by name)",
+        ));
+    };
+    // Each part by itself first, so that the text says where in it the trouble is.
+    if let Some(c) = object.get("connection") {
+        read_object::<Connection>(c, "printer.connection", Some("kind"), reason::BAD_PRINTER)?;
+    }
+    if let Some(p) = object.get("profile") {
+        read_object::<Profile>(p, "printer.profile", None, reason::BAD_PRINTER)?;
+    }
+    read_object(value, "printer", None, reason::BAD_PRINTER)
+}
+
+/// Check a description. Nothing is asked of the printer, and whether this service has such a
+/// connection is not looked at here ([`supported`]).
+pub fn describe(printer: &v2::Printer) -> Result<Checked, Refusal> {
+    let place =
+        connection(&printer.connection).map_err(|e| bad(format!("printer.connection: {e}")))?;
+    let on_profile = |e: String| bad(format!("printer.profile: {e}"));
+    let drawn = matches!(printer.connection, Connection::WindowsDriver(_));
+    let caps = capabilities(&printer.profile, drawn).map_err(on_profile)?;
+    Ok(Checked {
+        kind: printer.connection.kind(),
+        frame: Frame {
+            feed_before: printer.profile.feed_before.unwrap_or(0),
+            feed_after: printer.profile.feed_after.unwrap_or(0),
+            cut_after: printer.profile.cut_after.unwrap_or(false),
+        },
+        place,
+        caps,
+    })
+}
+
+/// A valid description, whether or not this service can reach such a printer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checked {
+    pub kind: &'static str,
+    caps: Capabilities,
+    frame: Frame,
+    /// `None`: a kind no build has yet.
+    place: Option<Place>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Place {
+    key: String,
+    method: Method,
+    target: Target,
+}
+
+/// The described printer, if this service prints through its connection (`have`:
+/// [`crate::printers::Registry::connections`]).
+pub fn supported(checked: Checked, have: &[&str]) -> Result<Described, Refusal> {
+    let Checked {
+        kind,
+        caps,
+        frame,
+        place,
+    } = checked;
+    match place.filter(|_| have.contains(&kind)) {
+        Some(Place {
+            key,
+            method,
+            target,
+        }) => {
+            let pen = match &target {
+                Target::WindowsDriver(d) => Some(Pen::new(d, &caps)),
+                Target::Tcp(_) | Target::Dir(_) | Target::WindowsPrinter(_) => None,
+            };
+            Ok(Described {
+                key,
+                kind,
+                method,
+                target,
+                style: Style { caps, frame, pen },
+            })
+        }
+        None => Err(Refusal::new(
+            reason::CONNECTION_NOT_SUPPORTED,
+            match kind {
+                "file" => "the file connection is off: the settings do not allow it \
+                           (allow_file_connection = false)"
+                    .to_string(),
+                "windows_raw" | "windows_driver" => format!(
+                    "this build of the print service has no {kind} connection: it works only on \
+                     Windows"
+                ),
+                _ => format!("this build of the print service has no {kind} connection yet"),
+            },
+        )),
+    }
+}
+
+/// `host:port`: the host in lower case and the port as a number, so that every way to write one
+/// address gives one key.
+fn tcp_key(address: &str) -> Option<String> {
+    if !crate::config::valid_address(address) || address.chars().any(char::is_control) {
+        return None;
+    }
+    let (host, port) = address.rsplit_once(':')?;
+    let port: u16 = port.parse().ok()?;
+    Some(format!("tcp:{}:{port}", host.to_lowercase()))
+}
+
+/// A Windows printer's key: Windows does not tell capitals from small letters in a printer's name.
+fn windows_key(kind: &str, printer: &str) -> String {
+    if printer == DEFAULT_PRINTER {
+        format!("{kind}:{DEFAULT_PRINTER}")
+    } else {
+        format!("{kind}:{}", printer.to_lowercase())
+    }
+}
+
+/// Not empty, no control characters.
+fn plain(field: &str, value: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Err(format!("{field} is empty"));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(format!("{field} {value:?} has a control character"));
+    }
+    Ok(())
+}
+
+fn connection(c: &Connection) -> Result<Option<Place>, String> {
+    let kind = c.kind();
+    let place = match c {
+        Connection::Tcp(t) => {
+            let key = tcp_key(&t.address).ok_or_else(|| {
+                format!(
+                    "address {:?} is not host:port (for example \"192.0.2.10:9100\")",
+                    t.address
+                )
+            })?;
+            Place {
+                key,
+                method: Method::EscposTcp,
+                target: Target::Tcp(t.address.clone()),
+            }
+        }
+        Connection::WindowsRaw(w) => {
+            valid_windows_printer(&w.printer)?;
+            Place {
+                key: windows_key(kind, &w.printer),
+                method: Method::WindowsRaw,
+                target: Target::WindowsPrinter(w.printer.clone()),
+            }
+        }
+        Connection::WindowsDriver(w) => {
+            valid_windows_printer(&w.printer)?;
+            if let Some(font) = &w.font {
+                valid_font(font)?;
+            }
+            Place {
+                key: windows_key(kind, &w.printer),
+                method: Method::WindowsDriver,
+                target: Target::WindowsDriver(DriverSettings {
+                    printer: w.printer.clone(),
+                    font: w.font.clone(),
+                    margin_left: margin("margin_left_mm", w.margin_left_mm)?,
+                    margin_right: margin("margin_right_mm", w.margin_right_mm)?,
+                }),
+            }
+        }
+        Connection::File(f) => {
+            plain("dir", &f.dir)?;
+            Place {
+                key: format!("{kind}:{}", f.dir),
+                method: Method::File,
+                target: Target::Dir(f.dir.clone().into()),
+            }
+        }
+        Connection::Serial(s) => {
+            serial(s)?;
+            return Ok(None);
+        }
+        Connection::Usb(u) => {
+            for (field, value) in [("serial", &u.serial), ("port_path", &u.port_path)] {
+                if let Some(value) = value {
+                    plain(field, value)?;
+                }
+            }
+            return Ok(None);
+        }
+    };
+    Ok(Some(place))
+}
+
+fn serial(s: &v2::Serial) -> Result<(), String> {
+    let com = |p: &str| {
+        let digits = p.get(3..).unwrap_or_default();
+        p.get(..3).is_some_and(|c| c.eq_ignore_ascii_case("COM"))
+            && !digits.is_empty()
+            && digits.chars().all(|c| c.is_ascii_digit())
+    };
+    let device = |p: &str| p.strip_prefix("/dev/").is_some_and(|rest| !rest.is_empty());
+    plain("port", &s.port)?;
+    if !com(&s.port) && !device(&s.port) {
+        return Err(format!(
+            "port {:?} is not a serial port (for example \"COM3\" or \"/dev/ttyS0\")",
+            s.port
+        ));
+    }
+    if !v2::BAUD_RATES.contains(&s.baud) {
+        let known: Vec<String> = v2::BAUD_RATES.iter().map(u32::to_string).collect();
+        return Err(format!(
+            "baud {} is not one of {}",
+            s.baud,
+            known.join(", ")
+        ));
+    }
+    if let Some(n) = s.data_bits.filter(|n| !(7..=8).contains(n)) {
+        return Err(format!("data_bits {n} is not 7 or 8"));
+    }
+    if let Some(n) = s.stop_bits.filter(|n| !(1..=2).contains(n)) {
+        return Err(format!("stop_bits {n} is not 1 or 2"));
+    }
+    Ok(())
+}
+
+/// The profile over its base. `drawn`: the printer's Windows driver draws the page.
+fn capabilities(p: &Profile, drawn: bool) -> Result<Capabilities, String> {
+    if drawn {
+        for (key, given) in [
+            ("code_page", p.code_page.is_some()),
+            ("code_page_number", p.code_page_number.is_some()),
+            ("cut", p.cut.is_some()),
+            ("qr", p.qr.is_some()),
+            ("qr_size", p.qr_size.is_some()),
+            ("drawer", p.drawer.is_some()),
+            ("cut_after", p.cut_after.is_some()),
+        ] {
+            if given {
+                return Err(format!(
+                    "{key} is not for a windows_driver connection (the printer's driver draws \
+                     every letter, and cuts and opens a drawer by its own settings)"
+                ));
+            }
+        }
+        return Capabilities::for_driver(p.base, p.chars_per_line);
+    }
+    let qr = match p.qr {
+        None => None,
+        Some(v2::Qr::Native) => Some(print_contract::Qr::Native),
+        Some(v2::Qr::None) => Some(print_contract::Qr::None),
+        Some(v2::Qr::Raster) => return Err("qr raster is not in this build yet".into()),
+    };
+    let overrides = Overrides {
+        chars_per_line: p.chars_per_line,
+        code_page: p.code_page.clone(),
+        code_page_number: p.code_page_number,
+        cut: p.cut,
+        qr,
+        drawer: p.drawer,
+    };
+    let mut caps = Capabilities::build(p.base, &overrides)?;
+    if let Some(size) = p.qr_size {
+        if !QR_SIZES.contains(&size) {
+            return Err(format!("qr_size {size} is outside 1..=16"));
+        }
+        caps.qr_size = size;
+    }
+    Ok(caps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn key(connection: Value) -> String {
+        let printer = json!({"connection": connection, "profile": {"base": "80mm"}});
+        let checked = describe(&read(Some(&printer)).unwrap()).unwrap();
+        checked.place.unwrap().key
+    }
+
+    #[test]
+    fn the_key_is_the_connections_identity() {
+        for (connection, want) in [
+            (
+                json!({"kind": "tcp", "address": "Printer.Shop:9100"}),
+                "tcp:printer.shop:9100",
+            ),
+            (
+                json!({"kind": "tcp", "address": "192.0.2.10:09100"}),
+                "tcp:192.0.2.10:9100",
+            ),
+            (
+                json!({"kind": "tcp", "address": "[2001:DB8::1]:9100"}),
+                "tcp:[2001:db8::1]:9100",
+            ),
+            (
+                json!({"kind": "windows_raw", "printer": "Каса POS-80"}),
+                "windows_raw:каса pos-80",
+            ),
+            (
+                json!({"kind": "windows_raw", "printer": "@default"}),
+                "windows_raw:@default",
+            ),
+            (
+                json!({"kind": "windows_driver", "printer": "POS-80", "font": "Consolas",
+                       "margin_left_mm": 1}),
+                "windows_driver:pos-80",
+            ),
+            (
+                json!({"kind": "windows_driver", "printer": "@default"}),
+                "windows_driver:@default",
+            ),
+            (json!({"kind": "file", "dir": "/tmp/Out"}), "file:/tmp/Out"),
+        ] {
+            assert_eq!(key(connection), want);
+        }
+    }
+
+    #[test]
+    fn a_wrong_field_is_named_and_a_missing_one_is_not_blamed_on_another() {
+        let read = |v: Value| {
+            read_object::<Connection>(&v, "c", Some("kind"), reason::BAD_PRINTER)
+                .unwrap_err()
+                .text
+        };
+        for (connection, want) in [
+            (
+                json!({"kind": "serial", "baud": "9600", "port": "COM1"}),
+                "c.baud: invalid type",
+            ),
+            (
+                json!({"kind": "serial", "baud": 9600, "port": "COM1", "parity": "mark"}),
+                "c.parity: unknown variant `mark`",
+            ),
+            (
+                json!({"address": "h:1", "kind": "bluetooth"}),
+                "c.kind: unknown variant `bluetooth`",
+            ),
+            (
+                json!({"kind": "serial", "baud": 9600}),
+                "c: missing field `port`",
+            ),
+            (json!({"address": "h:1"}), "c: missing field `kind`"),
+            (json!("tcp"), "c: it must be a JSON object"),
+        ] {
+            let text = read(connection);
+            assert!(text.starts_with(want), "want {want:?} in {text:?}");
+        }
+    }
+
+    #[test]
+    fn two_fields_with_the_same_wrong_value_name_the_first() {
+        let profile = json!({"base": "80mm", "feed_after": "x", "feed_before": "x"});
+        let e = read_object::<Profile>(&profile, "p", None, reason::BAD_PRINTER).unwrap_err();
+        assert_eq!(e.code, reason::BAD_PRINTER);
+        assert!(e.text.starts_with("p.feed_after: invalid type"), "{e:?}");
+    }
+}

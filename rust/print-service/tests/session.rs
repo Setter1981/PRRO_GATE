@@ -23,12 +23,19 @@ fn the_session_form_takes_the_settings_and_a_base_port() {
     assert_eq!(
         cli.command,
         Some(cli::Command::Session {
-            config: PathBuf::from("s.toml"),
+            config: Some(PathBuf::from("s.toml")),
             base_port: 9200,
         })
     );
-    let cases: [(&[&str], &str); 6] = [
-        (&["session", "--base-port", "9200"], "--config"),
+    // Without a settings file: the defaults, and the printer is described in the request.
+    assert_eq!(
+        parse(&["session", "--base-port", "9200"]).unwrap().command,
+        Some(cli::Command::Session {
+            config: None,
+            base_port: 9200,
+        })
+    );
+    let cases: [(&[&str], &str); 5] = [
         (&["session", "--config", "s.toml"], "--base-port"),
         (
             &["session", "--config", "s.toml", "--base-port", "0"],

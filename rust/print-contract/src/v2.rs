@@ -353,7 +353,7 @@ pub enum Hold {
 }
 
 /// A USB printer reached directly: by its serial number when it has one, else by the socket it is
-/// plugged into.
+/// plugged into. With neither: the only connected printer with this vendor and product.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Usb {

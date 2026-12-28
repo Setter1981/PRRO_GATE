@@ -6,25 +6,32 @@
 //! only its own worker: every printer has its own. The queues, and the memory of recent job ids,
 //! live in memory only — a restart drops them.
 //!
+//! Three kinds of printers, one [`Printer`]: the named ones of the settings; the ones version 1
+//! requests describe (`allow_inline_printer`), kept until the stop; and the ones version 2
+//! requests describe ([`Registry::described`]), one per physical printer, made at the first
+//! request that names it and dropped when idle ([`Described`] is what a request says of one).
+//!
 //! The core knows a printer's device only as a [`Device`].
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use print_contract::{
-    reason, InlinePrinter, Item, Method, Outcome, PrinterStatus, SkippedItem, State, SystemPrinter,
-    SCHEMA_VERSION,
+    reason, v2, DriverPage, InlinePrinter, Item, Method, Outcome, PrinterStatus, SkippedItem,
+    State, SystemPrinter, SCHEMA_VERSION,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::caps::{Capabilities, Overrides};
 use crate::config::{valid_address, PrinterSettings, Settings, Target};
+use crate::described::Described;
 use crate::device::{Device, DeviceError, EscposTcp, FileDir, Handover, QueueJob, Unavailable};
-use crate::driver::{Drawer, WindowsDriver};
-use crate::render::{self, Layout, Refusal};
+use crate::driver::{Drawer, Pen, WindowsDriver};
+use crate::render::{self, Frame, Layout, Refusal};
 use crate::spooler::{InFlight, Spooler, WindowsRaw, READS_IN_FLIGHT};
 use crate::time::rfc3339;
 
@@ -51,13 +58,35 @@ impl JobStatus {
     }
 }
 
+/// How ONE job is laid out: a described printer's jobs each bring their own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Style {
+    pub caps: Capabilities,
+    /// What is fed and cut around the job.
+    pub frame: Frame,
+    /// What a `windows_driver` job is drawn with; `None`: the printer's own.
+    pub pen: Option<Pen>,
+}
+
+/// A job laid out with these capabilities and nothing else (version 1).
+impl From<Capabilities> for Style {
+    fn from(caps: Capabilities) -> Style {
+        Style {
+            caps,
+            frame: Frame::default(),
+            pen: None,
+        }
+    }
+}
+
 /// What a queued job carries to its device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Payload {
     /// The printer's own commands (ESC/POS bytes).
     Bytes(Vec<u8>),
-    /// The job's layout, for a device that draws it (`windows_driver`).
-    Drawing(Layout),
+    /// The job's layout, for a device that draws it (`windows_driver`), and what with (`None`:
+    /// the printer's own pen).
+    Drawing(Layout, Option<Pen>),
 }
 
 impl Payload {
@@ -65,7 +94,7 @@ impl Payload {
     fn len(&self) -> usize {
         match self {
             Payload::Bytes(b) => b.len(),
-            Payload::Drawing(_) => 0,
+            Payload::Drawing(..) => 0,
         }
     }
 }
@@ -95,6 +124,9 @@ struct Inner {
     last_error: Option<String>,
     last_error_at: Option<SystemTime>,
     last_printed_at: Option<SystemTime>,
+    /// When a job or a request last let go of the printer (a described printer's idle time
+    /// counts from here).
+    last_used: tokio::time::Instant,
 }
 
 /// An accepted job: follow `status` for its outcome.
@@ -122,24 +154,27 @@ pub struct Printer {
     queue: mpsc::Sender<Job>,
     /// Jobs accepted and not finished (the one in hand included).
     pending: AtomicUsize,
+    /// Requests that hold it now ([`InUse`]; described printers only).
+    users: AtomicUsize,
     inner: Mutex<Inner>,
 }
 
 impl Printer {
-    /// Make a job ready for this printer, laid out with `caps` (the printer's own, or a
+    /// Make a job ready for this printer, laid out in `style` (the printer's own, or a
     /// described printer's): ESC/POS bytes, or — for a printer whose driver draws the page — the
     /// layout, checked against the page the driver last gave. A job that cannot be printed is
     /// refused here, before it is queued.
-    pub fn prepare(&self, items: &[Item], caps: &Capabilities) -> Result<Prepared, Refusal> {
+    pub fn prepare(&self, items: &[Item], style: &Style) -> Result<Prepared, Refusal> {
+        let Style { caps, frame, pen } = style;
         if self.method == Method::WindowsDriver {
-            let layout = render::drawing_layout(items, caps)?;
-            self.device.check(&layout)?;
+            let layout = render::drawing_layout_framed(items, caps, frame)?;
+            self.device.check(&layout, pen.as_ref())?;
             Ok(Prepared {
                 skipped: layout.skipped.clone(),
-                payload: Payload::Drawing(layout),
+                payload: Payload::Drawing(layout, pen.clone()),
             })
         } else {
-            let r = render::render(items, caps)?;
+            let r = render::render_framed(items, caps, frame)?;
             Ok(Prepared {
                 payload: Payload::Bytes(r.bytes),
                 skipped: r.skipped,
@@ -201,12 +236,7 @@ impl Printer {
 
     /// The last known state, without looking at the device.
     pub fn status(&self) -> PrinterStatus {
-        let mut capabilities = self.caps.to_wire();
-        if self.method == Method::WindowsDriver {
-            // The driver draws the letters: no code page of the service's own.
-            capabilities.code_page = "unicode".into();
-            capabilities.code_page_number = 0;
-        }
+        let capabilities = wire_capabilities(self.method, &self.caps);
         let page = self.device.page();
         let inner = self.inner.lock().expect("printer state");
         PrinterStatus {
@@ -227,11 +257,25 @@ impl Printer {
     /// A fresh look at the device within `wait`: `ready` when it can be reached, `unreachable`
     /// when it cannot, `unknown` when the look did not finish in time.
     pub async fn look(&self, wait: Duration) -> PrinterStatus {
-        let result = tokio::time::timeout(wait, self.device.look()).await;
+        self.look_with(None, wait).await.0
+    }
+
+    /// [`Printer::look`]; for a printer whose driver draws the page also that page with the grid
+    /// of `pen` (`None`: the printer's own), when this look measured it.
+    pub async fn look_with(
+        &self,
+        pen: Option<&Pen>,
+        wait: Duration,
+    ) -> (PrinterStatus, Option<DriverPage>) {
+        let result = tokio::time::timeout(wait, self.device.look(pen)).await;
+        let mut page = None;
         {
             let mut inner = self.inner.lock().expect("printer state");
             match result {
-                Ok(Ok(())) => inner.state = State::Ready,
+                Ok(Ok(measured)) => {
+                    inner.state = State::Ready;
+                    page = measured;
+                }
                 Ok(Err(e)) => {
                     // The device's own bound ran out (or an earlier look is still blocked):
                     // the look did not finish, which is "unknown", not "unreachable".
@@ -246,7 +290,18 @@ impl Printer {
                 Err(_) => inner.state = State::Unknown,
             }
         }
-        self.status()
+        (self.status(), page)
+    }
+
+    /// Nothing is queued, in hand, held by a request or still in the system's hands.
+    fn is_idle(&self) -> bool {
+        self.users.load(Ordering::SeqCst) == 0
+            && self.pending.load(Ordering::SeqCst) == 0
+            && !self.device.busy()
+    }
+
+    fn touch(&self) {
+        self.inner.lock().expect("printer state").last_used = tokio::time::Instant::now();
     }
 
     /// `wait` mode, after the job went into a print queue of the system: follow it there for at
@@ -259,6 +314,7 @@ impl Printer {
         let now = SystemTime::now();
         {
             let mut inner = self.inner.lock().expect("printer state");
+            inner.last_used = tokio::time::Instant::now();
             match &result {
                 Ok(_) => {
                     inner.state = State::Ready;
@@ -303,10 +359,88 @@ impl Printer {
     }
 }
 
-/// The worker of one printer: one job at a time, until the stop. On the stop it finishes the job
-/// in hand (the caller bounds how long that may take) and takes no other; what is still queued
-/// is dropped.
-async fn worker(p: Arc<Printer>, mut rx: mpsc::Receiver<Job>, mut stop: watch::Receiver<bool>) {
+/// The capabilities as the answers show them.
+pub fn wire_capabilities(method: Method, caps: &Capabilities) -> print_contract::Capabilities {
+    let mut capabilities = caps.to_wire();
+    if method == Method::WindowsDriver {
+        // The driver draws the letters: no code page of the service's own.
+        capabilities.code_page = "unicode".into();
+        capabilities.code_page_number = 0;
+    }
+    capabilities
+}
+
+/// The printers version 2 requests described, by their keys.
+struct DescribedPrinters {
+    by_key: Mutex<HashMap<String, Arc<Printer>>>,
+    /// How long one is kept with nothing to do.
+    keep: Duration,
+}
+
+impl DescribedPrinters {
+    /// Drop `p` if it has been idle long enough (`None`: it is gone, its worker ends); else how
+    /// long until that can be so. A request takes a printer ([`InUse`]) under the same lock, so
+    /// one that is dropped here has no request that could still queue a job.
+    fn drop_if_idle(&self, p: &Printer) -> Option<Duration> {
+        let mut by_key = self.by_key.lock().expect("described printers");
+        let left = if p.is_idle() {
+            let last_used = p.inner.lock().expect("printer state").last_used;
+            self.keep.saturating_sub(last_used.elapsed())
+        } else {
+            self.keep
+        };
+        if left.is_zero() {
+            by_key.remove(&p.name);
+            return None;
+        }
+        Some(left)
+    }
+}
+
+/// A described printer held by one request: it is not dropped as idle meanwhile.
+pub struct InUse(Arc<Printer>);
+
+impl InUse {
+    fn new(p: Arc<Printer>) -> InUse {
+        p.users.fetch_add(1, Ordering::SeqCst);
+        InUse(p)
+    }
+}
+
+impl std::ops::Deref for InUse {
+    type Target = Printer;
+
+    fn deref(&self) -> &Printer {
+        &self.0
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0.users.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// `time` from now; never without one.
+async fn after(time: Option<Duration>) {
+    match time {
+        Some(time) => tokio::time::sleep(time).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The worker of one printer: one job at a time, until the stop — or, for a printer of
+/// `described`, until it has been idle long enough. On the stop it finishes the job in hand (the
+/// caller bounds how long that may take) and takes no other; what is still queued is dropped.
+async fn worker(
+    p: Arc<Printer>,
+    mut rx: mpsc::Receiver<Job>,
+    mut stop: watch::Receiver<bool>,
+    described: Option<Arc<DescribedPrinters>>,
+) {
+    let keep = described.as_ref().map(|d| d.keep);
+    let mut look_again = keep;
     loop {
         let job = tokio::select! {
             biased;
@@ -315,11 +449,22 @@ async fn worker(p: Arc<Printer>, mut rx: mpsc::Receiver<Job>, mut stop: watch::R
                 Some(job) => job,
                 None => break,
             },
+            () = after(look_again) => {
+                look_again = described.as_ref().and_then(|d| d.drop_if_idle(&p));
+                if look_again.is_none() {
+                    tracing::info!(printer = %p.name, "idle: the described printer is dropped, its job ids with it");
+                    break;
+                }
+                continue;
+            }
         };
+        look_again = keep;
         let started = Instant::now();
         let result = match &job.payload {
             Payload::Bytes(bytes) => p.device.print(&job.id, bytes).await,
-            Payload::Drawing(layout) => p.device.draw(&job.id, layout).await,
+            Payload::Drawing(layout, pen) => {
+                p.device.draw(&job.id, layout, pen.as_ref()).await
+            }
         };
         p.finish(job, result, started.elapsed().as_millis() as u64);
     }
@@ -343,13 +488,19 @@ pub struct Limits {
     pub write_timeout: Duration,
     pub stop_grace: Duration,
     pub allow_inline_printer: bool,
+    pub max_described_printers: usize,
+    pub allow_file_connection: bool,
 }
 
 /// Every printer of the service, and the stop.
 pub struct Registry {
     pub limits: Limits,
+    /// Where the service listens, and the Windows session it runs in (`GET /v2/about`).
+    pub listen: SocketAddr,
+    pub session: Option<u32>,
     named: Vec<Arc<Printer>>,
     inline: Mutex<Vec<Arc<Printer>>>,
+    described: Arc<DescribedPrinters>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     stop_tx: watch::Sender<bool>,
     stopping: AtomicBool,
@@ -357,6 +508,8 @@ pub struct Registry {
     job_seq: AtomicU64,
     /// The print system of this build (`windows_raw` printers and the system printer list).
     spooler: Option<Arc<dyn Spooler>>,
+    /// The driver seam of this build (`windows_driver` printers).
+    drawer: Option<Arc<dyn Drawer>>,
     system_reads: Arc<InFlight>,
 }
 
@@ -387,6 +540,8 @@ impl Registry {
             write_timeout: settings.write_timeout,
             stop_grace: settings.stop_grace,
             allow_inline_printer: settings.allow_inline_printer,
+            max_described_printers: settings.max_described_printers,
+            allow_file_connection: settings.allow_file_connection,
         };
         let (stop_tx, _) = watch::channel(false);
         let mut workers = Vec::new();
@@ -394,24 +549,97 @@ impl Registry {
             .printers
             .iter()
             .map(|ps| {
-                let (p, handle) =
-                    spawn_printer(ps, &limits, &stop_tx, spooler.as_ref(), drawer.as_ref());
+                let (p, handle) = spawn_printer(
+                    ps,
+                    &limits,
+                    &stop_tx,
+                    spooler.as_ref(),
+                    drawer.as_ref(),
+                    None,
+                );
                 workers.push(handle);
                 p
             })
             .collect();
         Arc::new(Registry {
             limits,
+            listen: settings.listen,
+            session: settings.session,
             named,
             inline: Mutex::new(Vec::new()),
+            described: Arc::new(DescribedPrinters {
+                by_key: Mutex::new(HashMap::new()),
+                keep: settings.idle_printer,
+            }),
             workers: Mutex::new(workers),
             stop_tx,
             stopping: AtomicBool::new(false),
             stop_started: Mutex::new(None),
             job_seq: AtomicU64::new(0),
             spooler,
+            drawer,
             system_reads: InFlight::new(READS_IN_FLIGHT),
         })
+    }
+
+    /// The connection kinds a version 2 request may describe here: what this build prints
+    /// through, `file` only when the settings allow it.
+    pub fn connections(&self) -> Vec<&'static str> {
+        let (raw, drawn) = (self.spooler.is_some(), self.drawer.is_some());
+        [
+            ("tcp", true),
+            ("windows_raw", raw),
+            ("windows_driver", raw && drawn),
+            ("file", self.limits.allow_file_connection),
+        ]
+        .into_iter()
+        .filter_map(|(kind, have)| have.then_some(kind))
+        .collect()
+    }
+
+    /// The printer a version 2 request describes, held for that request. One queue per key: made
+    /// here at the first request, found again until it has been idle for `idle_printer_secs`.
+    pub fn described(&self, d: &Described) -> Result<InUse, Refusal> {
+        let mut by_key = self.described.by_key.lock().expect("described printers");
+        if let Some(p) = by_key.get(&d.key) {
+            return Ok(InUse::new(p.clone()));
+        }
+        if self.is_stopping() {
+            return Err(Refusal::new(reason::STOPPING, "the service is stopping"));
+        }
+        let max = self.limits.max_described_printers;
+        if by_key.len() >= max {
+            return Err(Refusal::new(
+                v2::reason::TOO_MANY_PRINTERS,
+                format!(
+                    "the service already keeps {max} described printers (max_described_printers); \
+                     try again when one of them has been idle for {} s",
+                    self.described.keep.as_secs()
+                ),
+            ));
+        }
+        let ps = PrinterSettings {
+            name: d.key.clone(),
+            method: d.method,
+            target: d.target.clone(),
+            caps: d.style.caps.clone(),
+        };
+        let (p, handle) = spawn_printer(
+            &ps,
+            &self.limits,
+            &self.stop_tx,
+            self.spooler.as_ref(),
+            self.drawer.as_ref(),
+            Some(self.described.clone()),
+        );
+        {
+            let mut workers = self.workers.lock().expect("workers");
+            // The workers of printers dropped as idle have ended.
+            workers.retain(|w| !w.is_finished());
+            workers.push(handle);
+        }
+        by_key.insert(d.key.clone(), p.clone());
+        Ok(InUse::new(p))
     }
 
     /// The printers the operating system knows, within `wait`; `Ok(None)` on a build without a
@@ -487,7 +715,7 @@ impl Registry {
             target: Target::Tcp(d.address.clone()),
             caps: caps.clone(),
         };
-        let (p, handle) = spawn_printer(&ps, &self.limits, &self.stop_tx, None, None);
+        let (p, handle) = spawn_printer(&ps, &self.limits, &self.stop_tx, None, None, None);
         self.workers.lock().expect("workers").push(handle);
         inline.push(p.clone());
         Ok((p, caps))
@@ -545,6 +773,7 @@ fn spawn_printer(
     stop_tx: &watch::Sender<bool>,
     spooler: Option<&Arc<dyn Spooler>>,
     drawer: Option<&Arc<dyn Drawer>>,
+    described: Option<Arc<DescribedPrinters>>,
 ) -> (Arc<Printer>, JoinHandle<()>) {
     let device: Arc<dyn Device> = match &ps.target {
         Target::Tcp(address) => Arc::new(EscposTcp::new(address.clone(), limits.write_timeout)),
@@ -584,14 +813,16 @@ fn spawn_printer(
         device,
         queue: tx,
         pending: AtomicUsize::new(0),
+        users: AtomicUsize::new(0),
         inner: Mutex::new(Inner {
             recent: VecDeque::new(),
             state: State::Unknown,
             last_error: None,
             last_error_at: None,
             last_printed_at: None,
+            last_used: tokio::time::Instant::now(),
         }),
     });
-    let handle = tokio::spawn(worker(p.clone(), rx, stop_tx.subscribe()));
+    let handle = tokio::spawn(worker(p.clone(), rx, stop_tx.subscribe(), described));
     (p, handle)
 }

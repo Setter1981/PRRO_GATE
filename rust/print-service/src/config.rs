@@ -1,8 +1,10 @@
-//! The service's settings: a TOML file (path by `--config`), checked whole at start.
+//! The service's settings: a TOML file (path by `--config`), checked whole at start — or none:
+//! the defaults ([`Settings::default`]) and no named printer, for callers that describe the
+//! printer in the request (version 2 of the contract).
 //!
 //! Anything wrong — an unknown key, two printers with one name, an unknown method, a value out
-//! of range, a listen address that is not on this computer, a method this build does not have —
-//! refuses the start with a text that names the entry. Nothing is guessed.
+//! of range, a listen address that is no IP address with a port, a method this build does not
+//! have — refuses the start with a text that names the entry. Nothing is guessed.
 //!
 //! An entry is checked whole first (its keys, its capabilities), then whether this build has its
 //! method ([`method_available`]): so the same refusals are seen, and tested, on every platform.
@@ -104,7 +106,21 @@ pub struct Settings {
     pub write_timeout: Duration,
     /// How long a stop gives the workers to finish the job in hand (`stop_grace_ms`).
     pub stop_grace: Duration,
+    /// May a version 1 request describe its printer (`allow_inline_printer`)? A version 2 request
+    /// always does.
     pub allow_inline_printer: bool,
+    /// How long a printer described in a version 2 request is kept with nothing to do
+    /// (`idle_printer_secs`).
+    pub idle_printer: Duration,
+    /// The most printers described in version 2 requests kept at once
+    /// (`max_described_printers`).
+    pub max_described_printers: usize,
+    /// May a version 2 request describe a folder (connection `file`)? Off: a caller on the
+    /// network must not be able to write files (`allow_file_connection`).
+    pub allow_file_connection: bool,
+    /// The Windows session a run in a person's session is in ([`crate::session`]); not a key of
+    /// the file.
+    pub session: Option<u32>,
     pub log_level: tracing::Level,
     /// The log's file (`log_file`); `None`: the console, or a Windows service's usual place
     /// ([`crate::service`]).
@@ -143,6 +159,12 @@ struct RawSettings {
     stop_grace_ms: u64,
     #[serde(default)]
     allow_inline_printer: bool,
+    #[serde(default = "default_idle_printer_secs")]
+    idle_printer_secs: u64,
+    #[serde(default = "default_max_described_printers")]
+    max_described_printers: usize,
+    #[serde(default)]
+    allow_file_connection: bool,
     #[serde(default = "default_log_level")]
     log_level: String,
     #[serde(default)]
@@ -165,6 +187,12 @@ fn default_write_timeout_ms() -> u64 {
 }
 fn default_stop_grace_ms() -> u64 {
     5_000
+}
+fn default_idle_printer_secs() -> u64 {
+    600
+}
+fn default_max_described_printers() -> usize {
+    64
 }
 fn default_log_level() -> String {
     "info".to_string()
@@ -205,7 +233,16 @@ struct RawPrinter {
 /// Bounds of the numeric settings.
 const MS_RANGE: std::ops::RangeInclusive<u64> = 1..=600_000;
 const QUEUE_RANGE: std::ops::RangeInclusive<usize> = 1..=10_000;
+const IDLE_RANGE: std::ops::RangeInclusive<u64> = 10..=86_400;
+const DESCRIBED_RANGE: std::ops::RangeInclusive<usize> = 1..=1024;
 const NAME_MAX: usize = 64;
+
+/// The settings of a start without a settings file: those of an empty one.
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings::from_toml("").expect("an empty settings file is valid")
+    }
+}
 
 impl Settings {
     pub fn load(path: &Path) -> Result<Settings, SettingsError> {
@@ -217,6 +254,22 @@ impl Settings {
         let text = std::fs::read_to_string(path)
             .map_err(|e| err(format!("cannot read settings {}: {e}", path.display())))?;
         Settings::from_toml_on(&text, platform)
+    }
+
+    /// What the log says at the start when the settings name no printer: a person who forgot to
+    /// fill the file in then sees why a request that names one is refused. `None`: they do.
+    pub fn no_named_printer(&self) -> Option<String> {
+        self.printers.is_empty().then(|| {
+            let which = if self.allow_inline_printer {
+                ""
+            } else {
+                " (version 2)"
+            };
+            format!(
+                "no [[printer]] in the settings: only printers described in the request{which} \
+                 can be printed to; a request that names a printer is refused unknown_printer"
+            )
+        })
     }
 
     /// These settings, if a Windows service may run with them. It runs under its own account
@@ -256,13 +309,6 @@ impl Settings {
                 raw.listen
             ))
         })?;
-        if !listen.ip().is_loopback() {
-            return Err(err(format!(
-                "listen = {:?} is not a loopback address: this version serves the local \
-                 computer only (127.0.0.1 or [::1])",
-                raw.listen
-            )));
-        }
         for (key, v) in [
             ("max_wait_ms", raw.max_wait_ms),
             ("write_timeout_ms", raw.write_timeout_ms),
@@ -281,6 +327,18 @@ impl Settings {
             return Err(err(format!(
                 "queue_len = {} is outside 1..=10000",
                 raw.queue_len
+            )));
+        }
+        if !IDLE_RANGE.contains(&raw.idle_printer_secs) {
+            return Err(err(format!(
+                "idle_printer_secs = {} is outside 10..=86400",
+                raw.idle_printer_secs
+            )));
+        }
+        if !DESCRIBED_RANGE.contains(&raw.max_described_printers) {
+            return Err(err(format!(
+                "max_described_printers = {} is outside 1..=1024",
+                raw.max_described_printers
             )));
         }
         let log_level = tracing::Level::from_str(&raw.log_level).map_err(|_| {
@@ -316,11 +374,6 @@ impl Settings {
             }
             printers.push(p);
         }
-        if printers.is_empty() && !raw.allow_inline_printer {
-            return Err(err(
-                "no [[printer]] entries and allow_inline_printer = false: nothing to print to",
-            ));
-        }
 
         Ok(Settings {
             listen,
@@ -329,11 +382,26 @@ impl Settings {
             write_timeout: Duration::from_millis(raw.write_timeout_ms),
             stop_grace: Duration::from_millis(raw.stop_grace_ms),
             allow_inline_printer: raw.allow_inline_printer,
+            idle_printer: Duration::from_secs(raw.idle_printer_secs),
+            max_described_printers: raw.max_described_printers,
+            allow_file_connection: raw.allow_file_connection,
+            session: None,
             log_level,
             log_file: raw.log_file,
             printers,
         })
     }
+}
+
+/// What the log says at the start when the service listens beyond this computer; `None` for a
+/// loopback address. The service asks nobody who they are.
+pub fn open_to_others(listen: SocketAddr) -> Option<String> {
+    (!listen.ip().is_loopback()).then(|| {
+        format!(
+            "listening on {listen}, which is not only this computer: any program that can reach \
+             this port can print"
+        )
+    })
 }
 
 /// `log_file` of settings that are refused for something else: a service says why in the file
@@ -413,7 +481,7 @@ pub fn valid_font(name: &str) -> Result<(), String> {
 pub const MARGIN_MAX_MM: f64 = 10.0;
 
 /// A `margin_left_mm` / `margin_right_mm` setting, in tenths of a millimetre.
-fn margin(key: &str, mm: Option<f64>) -> Result<u16, String> {
+pub fn margin(key: &str, mm: Option<f64>) -> Result<u16, String> {
     let Some(mm) = mm else { return Ok(0) };
     if !mm.is_finite() || !(0.0..=MARGIN_MAX_MM).contains(&mm) {
         return Err(format!("{key} = {mm} is outside 0..=10 (millimetres)"));

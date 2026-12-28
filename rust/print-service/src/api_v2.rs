@@ -1,0 +1,292 @@
+//! The routes of version 2 (`print_contract::v2`): the printer is described in the request.
+//!
+//! A job is run by the same functions as a version 1 job ([`crate::api`]); what is here is
+//! reading a version 2 request, finding the printer it describes, and writing the answers in
+//! their version 2 form.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::body::Bytes;
+use axum::extract::rejection::{BytesRejection, QueryRejection};
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use print_contract::v2::{self, reason, SCHEMA_VERSION};
+use print_contract::{JobAnswer, Method};
+use serde_json::Value;
+
+use crate::api::{
+    bad, check_job_id, clamp_wait, http_status, print_sheet, read_body, read_items, read_request,
+    refusal_status, refused, run, system_list, Order, Sheet, WaitQuery,
+};
+use crate::described::{self, Checked, Described};
+use crate::printers::{wire_capabilities, InUse, Registry};
+use crate::render::Refusal;
+
+pub(crate) fn routes() -> Router<Arc<Registry>> {
+    Router::new()
+        .route("/v2/print", post(print))
+        .route("/v2/look", post(look))
+        .route("/v2/test", post(test_sheet))
+        .route("/v2/about", get(about))
+        .route("/v2/system/printers", get(system_printers))
+}
+
+// ── the answers in their version 2 form ──────────────────────────────────────
+
+fn outcome(o: print_contract::Outcome) -> v2::Outcome {
+    match o {
+        print_contract::Outcome::Printed => v2::Outcome::Printed,
+        print_contract::Outcome::Queued => v2::Outcome::Queued,
+        print_contract::Outcome::AcceptedNotFinished => v2::Outcome::AcceptedNotFinished,
+        print_contract::Outcome::Refused => v2::Outcome::Refused,
+        print_contract::Outcome::Failed => v2::Outcome::Failed,
+    }
+}
+
+fn job_response(a: JobAnswer) -> Response {
+    let status = http_status(&a);
+    let answer = v2::JobAnswer {
+        schema_version: SCHEMA_VERSION,
+        outcome: outcome(a.outcome),
+        reason_code: a.reason_code,
+        reason_text: a.reason_text,
+        job_id: a.job_id,
+        item_index: a.item_index,
+        character: a.character,
+        skipped: a
+            .skipped
+            .into_iter()
+            .map(|s| v2::SkippedItem {
+                index: s.index,
+                kind: s.kind,
+            })
+            .collect(),
+        duplicate: a.duplicate,
+        pages: a.pages,
+        system_printer: a.system_printer,
+    };
+    (status, Json(answer)).into_response()
+}
+
+fn error_response(status: StatusCode, code: &str, text: String) -> Response {
+    let answer = v2::ErrorAnswer {
+        schema_version: SCHEMA_VERSION,
+        reason_code: code.to_string(),
+        reason_text: text,
+    };
+    (status, Json(answer)).into_response()
+}
+
+fn state(s: print_contract::State) -> v2::State {
+    match s {
+        print_contract::State::Ready => v2::State::Ready,
+        print_contract::State::Unreachable => v2::State::Unreachable,
+        print_contract::State::Unknown => v2::State::Unknown,
+    }
+}
+
+fn capabilities(d: &Described) -> v2::Capabilities {
+    let c = wire_capabilities(d.method, &d.style.caps);
+    v2::Capabilities {
+        base: c.base,
+        chars_per_line: c.chars_per_line,
+        code_page: c.code_page,
+        code_page_number: c.code_page_number,
+        cut: c.cut,
+        qr: match c.qr {
+            print_contract::Qr::Native => v2::Qr::Native,
+            print_contract::Qr::None => v2::Qr::None,
+        },
+        drawer: c.drawer,
+    }
+}
+
+fn page(p: print_contract::DriverPage) -> v2::DriverPage {
+    v2::DriverPage {
+        printable_width_px: p.printable_width_px,
+        printable_height_px: p.printable_height_px,
+        printable_width_mm: p.printable_width_mm,
+        dpi_x: p.dpi_x,
+        dpi_y: p.dpi_y,
+        cell_width_px: p.cell_width_px,
+        cell_height_px: p.cell_height_px,
+        font: p.font,
+        font_height_px: p.font_height_px,
+    }
+}
+
+// ── the requests ─────────────────────────────────────────────────────────────
+
+/// Read a print request. The checks go in this order, so the answer names the first real
+/// problem: JSON, `schema_version`, each item, the printer's description, the rest.
+fn parse_print(body: &[u8]) -> Result<(v2::PrintRequest, Checked), Refusal> {
+    let mut request = read_body(body, SCHEMA_VERSION)?;
+    let items = read_items(&request, reason::BAD_REQUEST)?;
+    let printer = described::describe(&described::read(request.get("printer"))?)?;
+    // The rest of the request; its items are the ones read one by one above.
+    request["items"] = Value::Array(Vec::new());
+    let mut head: v2::PrintRequest =
+        described::read_object(&request, "", None, reason::BAD_REQUEST)?;
+    head.items = items;
+    check_job_id(head.job_id.as_deref())?;
+    Ok((head, printer))
+}
+
+fn parse_look(body: &[u8]) -> Result<(v2::LookRequest, Checked), Refusal> {
+    let request = read_body(body, SCHEMA_VERSION)?;
+    let printer = described::describe(&described::read(request.get("printer"))?)?;
+    let head = described::read_object(&request, "", None, reason::BAD_REQUEST)?;
+    Ok((head, printer))
+}
+
+/// The queue of the printer a request describes, held for the request; made if it is not there.
+fn find(reg: &Registry, printer: Checked) -> Result<(InUse, Described), Refusal> {
+    let d = described::supported(printer, &reg.connections())?;
+    Ok((reg.described(&d)?, d))
+}
+
+async fn print(State(reg): State<Arc<Registry>>, body: Result<Bytes, BytesRejection>) -> Response {
+    job_response(print_described(&reg, body).await)
+}
+
+async fn print_described(reg: &Registry, body: Result<Bytes, BytesRejection>) -> JobAnswer {
+    let started = Instant::now();
+    let (req, printer) = match read_request(reg, body, started, parse_print) {
+        Ok(x) => x,
+        Err(answer) => return answer,
+    };
+    let from_caller = req.job_id.is_some();
+    let job_id = req.job_id.unwrap_or_else(|| reg.next_job_id());
+    let (printer, d) = match find(reg, printer) {
+        Ok(x) => x,
+        Err(r) => return refused("-", job_id, r, started),
+    };
+    let order = Order {
+        items: &req.items,
+        style: &d.style,
+        job_id,
+        from_caller,
+        mode: req.mode,
+        wait: clamp_wait(reg, req.wait_ms),
+        started,
+    };
+    run(&printer, order).await
+}
+
+async fn look(State(reg): State<Arc<Registry>>, body: Result<Bytes, BytesRejection>) -> Response {
+    let read = body
+        .map_err(|e| bad(reason::BAD_REQUEST, e.body_text()))
+        .and_then(|b| parse_look(&b))
+        .and_then(|(req, printer)| Ok((req, find(&reg, printer)?)));
+    let (req, (printer, d)) = match read {
+        Ok(x) => x,
+        Err(r) => return error_response(refusal_status(r.code), r.code, r.text),
+    };
+    let wait = clamp_wait(&reg, req.wait_ms);
+    let (st, measured) = printer.look_with(d.style.pen.as_ref(), wait).await;
+    Json(v2::PrinterStatus {
+        schema_version: SCHEMA_VERSION,
+        name: st.name,
+        method: d.kind.to_string(),
+        state: state(st.state),
+        queued: st.queued,
+        capabilities: capabilities(&d),
+        last_error: st.last_error,
+        last_error_at: st.last_error_at,
+        last_printed_at: st.last_printed_at,
+        page: measured.map(page),
+        system_printer: st.system_printer,
+    })
+    .into_response()
+}
+
+/// The most of a printer's key that goes on its test sheet, in characters.
+const NAME_ON_SHEET: usize = 64;
+
+/// A described printer's key as its test sheet can print it: a Windows printer may be called
+/// anything, and the sheet is not to be refused for a letter of the printer's own name.
+fn name_on_sheet(d: &Described) -> String {
+    let prints = |c: char| match d.method {
+        Method::WindowsDriver => u32::from(c) <= 0xFFFF,
+        _ => d.style.caps.code_page.encode(c).is_some(),
+    };
+    d.key
+        .chars()
+        .take(NAME_ON_SHEET)
+        .map(|c| if prints(c) { c } else { '?' })
+        .collect()
+}
+
+async fn test_sheet(
+    State(reg): State<Arc<Registry>>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    job_response(test_described(&reg, body).await)
+}
+
+async fn test_described(reg: &Registry, body: Result<Bytes, BytesRejection>) -> JobAnswer {
+    let started = Instant::now();
+    let (req, printer) = match read_request(reg, body, started, parse_look) {
+        Ok(x) => x,
+        Err(answer) => return answer,
+    };
+    let job_id = reg.next_job_id();
+    let (printer, d) = match find(reg, printer) {
+        Ok(x) => x,
+        Err(r) => return refused("-", job_id, r, started),
+    };
+    let sheet = Sheet {
+        name: &name_on_sheet(&d),
+        target: &d.target,
+        style: &d.style,
+    };
+    print_sheet(
+        &printer,
+        sheet,
+        job_id,
+        clamp_wait(reg, req.wait_ms),
+        started,
+    )
+    .await
+}
+
+async fn about(State(reg): State<Arc<Registry>>) -> Json<v2::About> {
+    Json(v2::About {
+        schema_version: SCHEMA_VERSION,
+        service_version: env!("CARGO_PKG_VERSION").to_string(),
+        platform: std::env::consts::OS.to_string(),
+        schemas: vec![print_contract::SCHEMA_VERSION, SCHEMA_VERSION],
+        connections: reg.connections().into_iter().map(String::from).collect(),
+        features: Vec::new(),
+        session: reg.session,
+        listen: reg.listen.to_string(),
+    })
+}
+
+async fn system_printers(
+    State(reg): State<Arc<Registry>>,
+    query: Result<Query<WaitQuery>, QueryRejection>,
+) -> Response {
+    match system_list(&reg, query).await {
+        Ok(list) => Json(v2::SystemPrinterList {
+            schema_version: SCHEMA_VERSION,
+            supported: list.is_some(),
+            printers: list
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| v2::SystemPrinter {
+                    name: p.name,
+                    driver: p.driver,
+                    port: p.port,
+                    default: p.default,
+                })
+                .collect(),
+        })
+        .into_response(),
+        Err((status, code, text)) => error_response(status, code, text),
+    }
+}

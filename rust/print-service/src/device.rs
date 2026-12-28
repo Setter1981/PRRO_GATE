@@ -19,6 +19,7 @@ use print_contract::{reason, DriverPage, Outcome};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpSocket;
 
+use crate::driver::Pen;
 use crate::render::{Layout, Refusal};
 
 /// A boxed future, so that [`Device`] can be used as `dyn Device`.
@@ -116,8 +117,13 @@ pub trait Device: Send + Sync + 'static {
     ) -> DeviceFuture<'a, Result<Handover, DeviceError>>;
 
     /// A fresh look: can the device be reached now? The caller bounds the wait; a look that does
-    /// not finish in time means "unknown".
-    fn look(&self) -> DeviceFuture<'_, Result<(), DeviceError>>;
+    /// not finish in time means "unknown". A device whose driver draws the page answers with that
+    /// page and the grid of `pen` on it (`None`: the printer's own pen); every other one with
+    /// `None`.
+    fn look<'a>(
+        &'a self,
+        pen: Option<&'a Pen>,
+    ) -> DeviceFuture<'a, Result<Option<DriverPage>, DeviceError>>;
 
     /// `wait` mode, after [`Handover::Queued`]: follow the job in the print queue for at most
     /// `wait` and say what the caller is answered — `printed` or `accepted_not_finished`, with
@@ -132,14 +138,16 @@ pub trait Device: Send + Sync + 'static {
         Box::pin(async { (Outcome::Printed, None) })
     }
 
-    /// Draw one job's layout (a device whose driver draws the page: `windows_driver`). Bounded
-    /// like [`Device::print`]. The other devices take bytes and keep this default, which fails.
+    /// Draw one job's layout with `pen` (`None`: the printer's own), for a device whose driver
+    /// draws the page (`windows_driver`). Bounded like [`Device::print`]. The other devices take
+    /// bytes and keep this default, which fails.
     fn draw<'a>(
         &'a self,
         job_id: &'a str,
         layout: &'a Layout,
+        pen: Option<&'a Pen>,
     ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
-        let _ = (job_id, layout);
+        let _ = (job_id, layout, pen);
         Box::pin(async {
             Err(DeviceError::new(
                 reason::DEVICE_CONNECT,
@@ -148,11 +156,17 @@ pub trait Device: Send + Sync + 'static {
         })
     }
 
-    /// At acceptance, for a device that draws: can `layout` be drawn on the page it knows? A
-    /// refusal here refuses the job before it is queued. The others accept every layout.
-    fn check(&self, layout: &Layout) -> Result<(), Refusal> {
-        let _ = layout;
+    /// At acceptance, for a device that draws: can `layout` be drawn with `pen` on the page it
+    /// knows? A refusal here refuses the job before it is queued. The others accept every layout.
+    fn check(&self, layout: &Layout, pen: Option<&Pen>) -> Result<(), Refusal> {
+        let _ = (layout, pen);
         Ok(())
+    }
+
+    /// A call the service may have stopped waiting for is still in the system's hands (one into a
+    /// hung print spooler cannot be cancelled): such a printer is not idle.
+    fn busy(&self) -> bool {
+        false
     }
 
     /// What the driver said of its page at the last look or job (`windows_driver`); `None` for
@@ -190,7 +204,10 @@ impl Device for Unavailable {
         Box::pin(async move { Err(DeviceError::new(reason::DEVICE_CONNECT, self.why.clone())) })
     }
 
-    fn look(&self) -> DeviceFuture<'_, Result<(), DeviceError>> {
+    fn look<'a>(
+        &'a self,
+        _pen: Option<&'a Pen>,
+    ) -> DeviceFuture<'a, Result<Option<DriverPage>, DeviceError>> {
         Box::pin(async move { Err(DeviceError::new(reason::DEVICE_CONNECT, self.why.clone())) })
     }
 
@@ -198,6 +215,7 @@ impl Device for Unavailable {
         &'a self,
         _job_id: &'a str,
         _layout: &'a Layout,
+        _pen: Option<&'a Pen>,
     ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
         Box::pin(async move { Err(DeviceError::new(reason::DEVICE_CONNECT, self.why.clone())) })
     }
@@ -296,12 +314,15 @@ impl Device for EscposTcp {
         })
     }
 
-    fn look(&self) -> DeviceFuture<'_, Result<(), DeviceError>> {
+    fn look<'a>(
+        &'a self,
+        _pen: Option<&'a Pen>,
+    ) -> DeviceFuture<'a, Result<Option<DriverPage>, DeviceError>> {
         Box::pin(async move {
             let addr = self.resolve().await?;
             tokio::net::TcpStream::connect(addr)
                 .await
-                .map(drop)
+                .map(|_| None)
                 .map_err(|e| {
                     DeviceError::new(
                         reason::DEVICE_CONNECT,
@@ -403,7 +424,10 @@ impl Device for FileDir {
         Box::pin(async move { write.await.map(|()| Handover::Taken) })
     }
 
-    fn look(&self) -> DeviceFuture<'_, Result<(), DeviceError>> {
+    fn look<'a>(
+        &'a self,
+        _pen: Option<&'a Pen>,
+    ) -> DeviceFuture<'a, Result<Option<DriverPage>, DeviceError>> {
         let dir = self.dir.clone();
         let probe = dir.join(format!(".probe-{}", self.next_name()));
         let what = format!("looking at {}", self.dir.display());
@@ -418,6 +442,7 @@ impl Device for FileDir {
                     drop(f);
                     std::fs::remove_file(&probe)
                 })
+                .map(|()| None)
                 .map_err(|e| file_error(&dir, &e))
         }))
     }

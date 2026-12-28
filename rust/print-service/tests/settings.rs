@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use print_contract::{Base, Cut, Method, Qr};
 use print_service::codepage::CodePage;
-use print_service::config::{DriverSettings, Platform, Target, DEFAULT_PRINTER};
+use print_service::config::{open_to_others, DriverSettings, Platform, Target, DEFAULT_PRINTER};
 use print_service::Settings;
 
 const ONE_PRINTER: &str = r#"
@@ -277,8 +277,10 @@ fn the_kits_starter_settings_ask_for_a_printer_and_every_example_in_them_is_acce
     let starter = include_str!("../../../windows/setup/print-service.toml");
     // windows/setup/build.sh writes the byte-order mark and CRLF; Notepad may keep them.
     let shipped = |text: &str| format!("\u{feff}{}", text.replace('\n', "\r\n"));
-    let t = refused_on_windows(&shipped(starter));
-    assert!(t.contains("nothing to print to"), "{t}");
+    // Not filled in, they start a service without a printer by name, and its log says so.
+    let s = Settings::from_toml_on(&shipped(starter), Platform::Windows).unwrap();
+    let t = s.no_named_printer().unwrap();
+    assert!(t.contains("no [[printer]] in the settings"), "{t}");
 
     // An example is lines `#key = value`; what is only said is `# words`.
     let filled: String = starter
@@ -336,8 +338,10 @@ fn a_log_file_is_taken_as_given_and_an_empty_one_is_refused() {
 #[test]
 fn a_listen_address_off_this_computer_is_refused() {
     for listen in ["0.0.0.0:9120", "192.0.2.1:9120", "[::]:9120"] {
-        let t = refused(&format!("listen = \"{listen}\"\n{ONE_PRINTER}"));
-        assert!(t.contains("not a loopback address"), "{listen}: {t}");
+        // Taken since version 2 of the contract, with a warning in the log.
+        let s = Settings::from_toml(&format!("listen = \"{listen}\"\n{ONE_PRINTER}")).unwrap();
+        assert_eq!(s.listen.to_string(), listen);
+        assert!(open_to_others(s.listen).is_some(), "{listen}");
     }
     let t = refused(&format!("listen = \"localhost:9120\"\n{ONE_PRINTER}"));
     assert!(t.contains("not an IP address"), "{t}");
@@ -580,7 +584,6 @@ fn incomplete_or_bad_entries_are_refused() {
             "log_level = \"loud\"\n".to_string() + ONE_PRINTER,
             "log_level",
         ),
-        (String::new(), "nothing to print to"),
     ];
     for (toml, want) in cases {
         let t = refused(&toml);
@@ -588,7 +591,8 @@ fn incomplete_or_bad_entries_are_refused() {
     }
     let file_without_dir = "[[printer]]\nname = \"a\"\nmethod = \"file\"\nbase = \"58mm\"\n";
     assert!(refused(file_without_dir).contains("needs dir"));
-    // No printers is fine when requests may describe them.
+    // No printers is fine: requests may describe them (version 2 needs no switch for that).
+    assert!(Settings::from_toml("").is_ok());
     assert!(Settings::from_toml("allow_inline_printer = true\n").is_ok());
 }
 
@@ -599,7 +603,7 @@ fn the_program_refuses_to_start_with_such_settings() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("settings.toml");
     // Port 0: should the refusal ever be lost, the program binds a free port, not a known one.
-    std::fs::write(&path, format!("listen = \"0.0.0.0:0\"\n{ONE_PRINTER}")).unwrap();
+    std::fs::write(&path, format!("listen = \"localhost:0\"\n{ONE_PRINTER}")).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_print-service"))
         .arg("--config")
         .arg(&path)
@@ -616,7 +620,7 @@ fn the_program_refuses_to_start_with_such_settings() {
         if std::time::Instant::now() > deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("the program started with a listen address off this computer");
+            panic!("the program started with a listen address that is not one");
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -628,5 +632,5 @@ fn the_program_refuses_to_start_with_such_settings() {
         .unwrap()
         .read_to_string(&mut stderr)
         .unwrap();
-    assert!(stderr.contains("not a loopback address"), "{stderr}");
+    assert!(stderr.contains("not an IP address"), "{stderr}");
 }

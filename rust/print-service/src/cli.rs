@@ -1,6 +1,10 @@
-//! The command line: `--config <file>` serves in the console; `service …` is the Windows service;
-//! `session …` serves in a person's Windows session.
+//! The command line: `serve`, or only `--config <file>`, serves in the console; `service …` is the
+//! Windows service; `session …` serves in a person's Windows session.
+//!
+//! `serve` and `session` need no settings file: without one there are the defaults and no named
+//! printer, and every printer is described in the request.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -26,6 +30,17 @@ pub struct Cli {
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub enum Command {
+    /// Serve in this console until Ctrl-C, with a settings file or without one.
+    Serve {
+        /// The settings file (TOML). Without it: the defaults, and only printers described in
+        /// the request (version 2 of the contract).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Listen on this address instead of the settings' `listen` (default 127.0.0.1:9120). An
+        /// address beyond this computer lets any program that can reach the port print.
+        #[arg(long, value_name = "IP:PORT")]
+        listen: Option<SocketAddr>,
+    },
     /// The print service as a Windows service: it runs without anybody logged on, starts with
     /// Windows, and is stopped gracefully by the service manager.
     Service {
@@ -36,9 +51,11 @@ pub enum Command {
     /// printer is redirected into the cashier's session). Started at logon in every session; it
     /// shows no window and ends with the session.
     Session {
-        /// The settings file (TOML), one for every session. Its `listen` is not used here.
+        /// The settings file (TOML), one for every session. Its `listen` is not used here. Without
+        /// it: the defaults, and only printers described in the request (version 2 of the
+        /// contract).
         #[arg(long)]
-        config: PathBuf,
+        config: Option<PathBuf>,
         /// Listen on 127.0.0.1:<base port + number of the Windows session>.
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         base_port: u16,

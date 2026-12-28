@@ -1,18 +1,20 @@
 //! `print-service` — a local print service for receipt printers.
 //!
-//! One service serves many printers. A caller sends a job of neutral print elements over local
-//! HTTP + JSON (the contract: the `print-contract` crate), naming a printer of the settings; the
-//! service lays the job out for that printer's capabilities, refuses at once what it cannot
-//! print, and queues the ready bytes. Every printer has its own queue and its own worker, so a
-//! hung printer never delays another.
+//! One service serves many printers. A caller sends a job of neutral print elements over
+//! HTTP + JSON (the contract: the `print-contract` crate), naming a printer of the settings
+//! (version 1) or describing the printer itself (version 2: the service then needs no settings
+//! file); the service lays the job out for that printer's capabilities, refuses at once what it
+//! cannot print, and queues the ready bytes. Every printer has its own queue and its own worker,
+//! so a hung printer never delays another.
 //!
-//! Modules: [`config`] (the settings file), [`caps`] and [`codepage`] (what a printer can do),
+//! Modules: [`config`] (the settings), [`caps`] and [`codepage`] (what a printer can do),
+//! [`described`] (a printer described in a version 2 request),
 //! [`render`] (the layout every method prints, and its ESC/POS bytes), [`device`] (the output
 //! seam: `escpos_tcp`, `file`), [`spooler`] (`windows_raw`: the Windows print queue, everything
 //! but the Windows calls), `winspool` (those calls; Windows only), [`plan`] (`windows_driver`:
 //! the layout on the driver's page as drawing commands, pure), [`driver`] (`windows_driver`:
 //! everything but the drawing calls), `wingdi` (those calls; Windows only), [`printers`] (queues
-//! and workers), [`api`] (the routes), [`cli`] (the command line), [`log`] (the console or a
+//! and workers), [`api`] and `api_v2` (the routes of the two versions), [`cli`] (the command line), [`log`] (the console or a
 //! file), [`service`] (the program as a Windows service), [`session`] (the program in a person's
 //! Windows session, on a terminal server; its Windows calls: `winsession`). Operator's guide:
 //! `docs/operations/print-service.md`.
@@ -24,10 +26,12 @@
 #![deny(unsafe_code)]
 
 pub mod api;
+mod api_v2;
 pub mod caps;
 pub mod cli;
 pub mod codepage;
 pub mod config;
+pub mod described;
 pub mod device;
 pub mod driver;
 pub mod log;
@@ -95,6 +99,12 @@ impl Program {
             version = env!("CARGO_PKG_VERSION"),
             "print-service serving"
         );
+        if let Some(line) = config::open_to_others(self.settings.listen) {
+            tracing::warn!("{line}");
+        }
+        if let Some(line) = self.settings.no_named_printer() {
+            tracing::info!("{line}");
+        }
         let served = self
             .runtime
             .block_on(serve(self.settings, self.listener, shutdown));
@@ -108,13 +118,15 @@ impl Program {
 /// workers `stop_grace` from the stop signal to finish the job in hand, return. Jobs still
 /// queued are dropped (the queue is in memory).
 pub async fn serve<F>(
-    settings: Settings,
+    mut settings: Settings,
     listener: tokio::net::TcpListener,
     shutdown: F,
 ) -> std::io::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    // The address it really has (`GET /v2/about`): the settings may ask for any free port.
+    settings.listen = listener.local_addr()?;
     let reg = printers::Registry::start(&settings);
     let app = api::router(reg.clone());
     let on_stop = reg.clone();

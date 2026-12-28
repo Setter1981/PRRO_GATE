@@ -1,4 +1,6 @@
-//! The routes: local HTTP + JSON (the contract is the `print-contract` crate).
+//! The routes: HTTP + JSON (the contract is the `print-contract` crate). Here are the routes of
+//! version 1 and what both versions share — reading a body, running a job, following it; the
+//! routes of version 2 are in [`crate::api_v2`].
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,15 +13,17 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use print_contract::{
-    reason, ErrorAnswer, InlinePrinter, Item, JobAnswer, Mode, Outcome, PrintRequest, PrinterList,
-    PrinterRef, SkippedItem, SystemPrinterList, ITEM_KINDS, MAX_JOB_ID_CHARS, SCHEMA_VERSION,
+    reason, v2, ErrorAnswer, InlinePrinter, Item, JobAnswer, Mode, Outcome, PrintRequest,
+    PrinterList, PrinterRef, SkippedItem, SystemPrinter, SystemPrinterList, ITEM_KINDS,
+    MAX_JOB_ID_CHARS, SCHEMA_VERSION,
 };
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::config::Target;
-use crate::printers::{Accepted, JobStatus, NotAccepted, Printer, Registry};
+use crate::described::is_unknown_field;
+use crate::printers::{Accepted, JobStatus, NotAccepted, Printer, Registry, Style};
 use crate::render::{self, Refusal};
 
 pub fn router(reg: Arc<Registry>) -> Router {
@@ -29,32 +33,40 @@ pub fn router(reg: Arc<Registry>) -> Router {
         .route("/v1/printers/:name/status", get(status))
         .route("/v1/printers/:name/test", post(test_sheet))
         .route("/v1/system/printers", get(system_printers))
+        .merge(crate::api_v2::routes())
         .with_state(reg)
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct WaitQuery {
+pub(crate) struct WaitQuery {
     wait_ms: Option<u64>,
 }
 
 /// A caller's wait, clamped to the service's maximum; the maximum when none is given.
-fn clamp_wait(reg: &Registry, wait_ms: Option<u64>) -> Duration {
+pub(crate) fn clamp_wait(reg: &Registry, wait_ms: Option<u64>) -> Duration {
     let max = reg.limits.max_wait;
     wait_ms.map_or(max, |ms| Duration::from_millis(ms).min(max))
 }
 
-fn http_status(a: &JobAnswer) -> StatusCode {
+pub(crate) fn http_status(a: &JobAnswer) -> StatusCode {
     match a.outcome {
         Outcome::Printed | Outcome::Queued => StatusCode::OK,
         Outcome::AcceptedNotFinished => StatusCode::ACCEPTED,
         Outcome::Failed => StatusCode::BAD_GATEWAY,
-        Outcome::Refused => match a.reason_code.as_deref() {
-            Some(reason::UNKNOWN_PRINTER) => StatusCode::NOT_FOUND,
-            Some(reason::INLINE_PRINTER_OFF) => StatusCode::FORBIDDEN,
-            Some(reason::QUEUE_FULL) | Some(reason::STOPPING) => StatusCode::SERVICE_UNAVAILABLE,
-            _ => StatusCode::BAD_REQUEST,
-        },
+        Outcome::Refused => refusal_status(a.reason_code.as_deref().unwrap_or_default()),
+    }
+}
+
+/// The HTTP status of a refusal, by its reason code (both versions' codes).
+pub(crate) fn refusal_status(code: &str) -> StatusCode {
+    match code {
+        reason::UNKNOWN_PRINTER => StatusCode::NOT_FOUND,
+        reason::INLINE_PRINTER_OFF => StatusCode::FORBIDDEN,
+        reason::QUEUE_FULL | reason::STOPPING | v2::reason::TOO_MANY_PRINTERS => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        _ => StatusCode::BAD_REQUEST,
     }
 }
 
@@ -88,7 +100,7 @@ fn answer(outcome: Outcome, job_id: String) -> JobAnswer {
 }
 
 /// A refusal, logged as the job's one line (never its text).
-fn refused(printer: &str, job_id: String, r: Refusal, started: Instant) -> Response {
+pub(crate) fn refused(printer: &str, job_id: String, r: Refusal, started: Instant) -> JobAnswer {
     tracing::info!(
         printer,
         job_id = %job_id,
@@ -103,10 +115,10 @@ fn refused(printer: &str, job_id: String, r: Refusal, started: Instant) -> Respo
     a.reason_text = Some(r.text);
     a.item_index = r.item_index;
     a.character = r.character.map(String::from);
-    job_response(a)
+    a
 }
 
-fn bad(code: &'static str, text: impl Into<String>) -> Refusal {
+pub(crate) fn bad(code: &'static str, text: impl Into<String>) -> Refusal {
     Refusal::new(code, text)
 }
 
@@ -119,31 +131,33 @@ fn bad_item(code: &'static str, index: usize, text: impl Into<String>) -> Refusa
     }
 }
 
-/// Read a print request. The checks go in this order, so the answer names the first real
-/// problem: JSON, `schema_version`, each item's kind and fields, the printer description,
-/// the rest.
-fn parse(body: &[u8], allow_inline: bool) -> Result<PrintRequest, Refusal> {
+/// The body of a request as a JSON object of the contract's version `schema`.
+pub(crate) fn read_body(body: &[u8], schema: u32) -> Result<Value, Refusal> {
     let value: Value = serde_json::from_slice(body)
         .map_err(|e| bad(reason::BAD_REQUEST, format!("the body is not JSON: {e}")))?;
     let obj = value
         .as_object()
         .ok_or_else(|| bad(reason::BAD_REQUEST, "the body must be a JSON object"))?;
     match obj.get("schema_version") {
-        Some(v) if v.as_u64() == Some(u64::from(SCHEMA_VERSION)) => {}
-        Some(v) => {
-            return Err(bad(
-                reason::BAD_SCHEMA_VERSION,
-                format!("schema_version must be {SCHEMA_VERSION}, got {v}"),
-            ))
-        }
-        None => {
-            return Err(bad(
-                reason::BAD_SCHEMA_VERSION,
-                format!("schema_version is missing (it must be {SCHEMA_VERSION})"),
-            ))
-        }
+        Some(v) if v.as_u64() == Some(u64::from(schema)) => Ok(value),
+        Some(v) => Err(bad(
+            reason::BAD_SCHEMA_VERSION,
+            format!("schema_version must be {schema}, got {v}"),
+        )),
+        None => Err(bad(
+            reason::BAD_SCHEMA_VERSION,
+            format!("schema_version is missing (it must be {schema})"),
+        )),
     }
-    let items = obj
+}
+
+/// A request's items, read one by one, so that a refusal names the item. An item with a field
+/// the contract does not have is refused with `unknown_field`.
+pub(crate) fn read_items(
+    request: &Value,
+    unknown_field: &'static str,
+) -> Result<Vec<Item>, Refusal> {
+    let items = request
         .get("items")
         .and_then(Value::as_array)
         .ok_or_else(|| bad(reason::BAD_REQUEST, "items must be a list"))?;
@@ -166,11 +180,40 @@ fn parse(body: &[u8], allow_inline: bool) -> Result<PrintRequest, Refusal> {
                 ),
             ));
         }
-        let item = serde_json::from_value::<Item>(item.clone())
-            .map_err(|e| bad_item(reason::BAD_ITEM, index, format!("{kind}: {e}")))?;
+        let item = serde_json::from_value::<Item>(item.clone()).map_err(|e| {
+            let e = e.to_string();
+            let code = if is_unknown_field(&e) {
+                unknown_field
+            } else {
+                reason::BAD_ITEM
+            };
+            bad_item(code, index, format!("{kind}: {e}"))
+        })?;
         parsed.push(item);
     }
-    match obj.get("printer") {
+    Ok(parsed)
+}
+
+pub(crate) fn check_job_id(job_id: Option<&str>) -> Result<(), Refusal> {
+    if let Some(id) = job_id {
+        let n = id.chars().count();
+        if n == 0 || n > MAX_JOB_ID_CHARS || id.chars().any(char::is_control) {
+            return Err(bad(
+                reason::BAD_REQUEST,
+                format!("job_id must be 1 to {MAX_JOB_ID_CHARS} characters, no control characters"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Read a print request. The checks go in this order, so the answer names the first real
+/// problem: JSON, `schema_version`, each item's kind and fields, the printer description,
+/// the rest.
+fn parse(body: &[u8], allow_inline: bool) -> Result<PrintRequest, Refusal> {
+    let value = read_body(body, SCHEMA_VERSION)?;
+    let parsed = read_items(&value, reason::BAD_ITEM)?;
+    match value.get("printer") {
         Some(Value::String(_)) => {}
         Some(d @ Value::Object(_)) => {
             if !allow_inline {
@@ -196,15 +239,7 @@ fn parse(body: &[u8], allow_inline: bool) -> Result<PrintRequest, Refusal> {
     let mut req: PrintRequest =
         serde_json::from_value(head).map_err(|e| bad(reason::BAD_REQUEST, e.to_string()))?;
     req.items = parsed;
-    if let Some(id) = &req.job_id {
-        let n = id.chars().count();
-        if n == 0 || n > MAX_JOB_ID_CHARS || id.chars().any(char::is_control) {
-            return Err(bad(
-                reason::BAD_REQUEST,
-                format!("job_id must be 1 to {MAX_JOB_ID_CHARS} characters, no control characters"),
-            ));
-        }
-    }
+    check_job_id(req.job_id.as_deref())?;
     Ok(req)
 }
 
@@ -225,7 +260,7 @@ async fn follow(
     wait: Duration,
     skipped: Vec<SkippedItem>,
     started: Instant,
-) -> Response {
+) -> JobAnswer {
     let Accepted {
         mut status,
         duplicate,
@@ -295,7 +330,45 @@ async fn follow(
     a.duplicate = duplicate;
     a.pages = pages;
     a.system_printer = system_printer;
-    job_response(a)
+    a
+}
+
+/// One job for a printer, as a request asks for it.
+pub(crate) struct Order<'a> {
+    pub items: &'a [Item],
+    pub style: &'a Style,
+    pub job_id: String,
+    /// The `job_id` is the caller's (a repeat of it is not printed again).
+    pub from_caller: bool,
+    pub mode: Mode,
+    pub wait: Duration,
+    pub started: Instant,
+}
+
+/// Lay the job out, queue it, and answer by the request's kind of waiting.
+pub(crate) async fn run(printer: &Printer, order: Order<'_>) -> JobAnswer {
+    let Order {
+        items,
+        style,
+        job_id,
+        from_caller,
+        mode,
+        wait,
+        started,
+    } = order;
+    let prepared = match printer.prepare(items, style) {
+        Ok(r) => r,
+        Err(r) => return refused(&printer.name, job_id, r, started),
+    };
+    let accepted = match printer.submit(&job_id, from_caller, prepared.payload) {
+        Ok(a) => a,
+        Err(n) => {
+            let r = not_accepted(n, printer);
+            return refused(&printer.name, job_id, r, started);
+        }
+    };
+    let skipped = prepared.skipped;
+    follow(printer, job_id, accepted, mode, wait, skipped, started).await
 }
 
 /// The job's final status within `wait`; `None` when the wait ran out (or the job was dropped
@@ -320,23 +393,42 @@ fn not_accepted(n: NotAccepted, printer: &Printer) -> Refusal {
     }
 }
 
-async fn print(State(reg): State<Arc<Registry>>, body: Result<Bytes, BytesRejection>) -> Response {
-    let started = Instant::now();
+/// The request of a job, read with `parse`; else its refusal (a stopping service refuses every
+/// one), with the `job_id` of the body when it has one.
+pub(crate) fn read_request<T>(
+    reg: &Registry,
+    body: Result<Bytes, BytesRejection>,
+    started: Instant,
+    parse: impl FnOnce(&[u8]) -> Result<T, Refusal>,
+) -> Result<T, JobAnswer> {
     let body = match body {
         Ok(b) => b,
         Err(e) => {
             let r = bad(reason::BAD_REQUEST, e.body_text());
-            return refused("-", reg.next_job_id(), r, started);
+            return Err(refused("-", reg.next_job_id(), r, started));
         }
     };
-    let fallback_id = || job_id_hint(&body).unwrap_or_else(|| reg.next_job_id());
-    if reg.is_stopping() {
-        let r = bad(reason::STOPPING, "the service is stopping");
-        return refused("-", fallback_id(), r, started);
-    }
-    let req = match parse(&body, reg.limits.allow_inline_printer) {
+    let read = if reg.is_stopping() {
+        Err(bad(reason::STOPPING, "the service is stopping"))
+    } else {
+        parse(&body)
+    };
+    read.map_err(|r| {
+        let id = job_id_hint(&body).unwrap_or_else(|| reg.next_job_id());
+        refused("-", id, r, started)
+    })
+}
+
+async fn print(State(reg): State<Arc<Registry>>, body: Result<Bytes, BytesRejection>) -> Response {
+    job_response(print_named(&reg, body).await)
+}
+
+async fn print_named(reg: &Registry, body: Result<Bytes, BytesRejection>) -> JobAnswer {
+    let started = Instant::now();
+    let allow_inline = reg.limits.allow_inline_printer;
+    let req = match read_request(reg, body, started, |b| parse(b, allow_inline)) {
         Ok(req) => req,
-        Err(r) => return refused("-", fallback_id(), r, started),
+        Err(answer) => return answer,
     };
     let from_caller = req.job_id.is_some();
     let job_id = req.job_id.clone().unwrap_or_else(|| reg.next_job_id());
@@ -359,28 +451,16 @@ async fn print(State(reg): State<Arc<Registry>>, body: Result<Bytes, BytesReject
             Err(r) => return refused("-", job_id, r, started),
         },
     };
-    let prepared = match printer.prepare(&req.items, &caps) {
-        Ok(r) => r,
-        Err(r) => return refused(&printer.name, job_id, r, started),
-    };
-    let accepted = match printer.submit(&job_id, from_caller, prepared.payload) {
-        Ok(a) => a,
-        Err(n) => {
-            let r = not_accepted(n, &printer);
-            return refused(&printer.name, job_id, r, started);
-        }
-    };
-    let wait = clamp_wait(&reg, req.wait_ms);
-    follow(
-        &printer,
+    let order = Order {
+        items: &req.items,
+        style: &Style::from(caps),
         job_id,
-        accepted,
-        req.mode,
-        wait,
-        prepared.skipped,
+        from_caller,
+        mode: req.mode,
+        wait: clamp_wait(reg, req.wait_ms),
         started,
-    )
-    .await
+    };
+    run(&printer, order).await
 }
 
 async fn list(State(reg): State<Arc<Registry>>) -> Json<PrinterList> {
@@ -412,35 +492,40 @@ async fn status(
     Json(printer.look(wait).await).into_response()
 }
 
+/// The printers the operating system knows (`None`: this build has no such list), or the HTTP
+/// status, reason code and text of the error.
+pub(crate) async fn system_list(
+    reg: &Registry,
+    query: Result<Query<WaitQuery>, QueryRejection>,
+) -> Result<Option<Vec<SystemPrinter>>, (StatusCode, &'static str, String)> {
+    let wait_ms = match query {
+        Ok(Query(q)) => q.wait_ms,
+        Err(e) => return Err((StatusCode::BAD_REQUEST, reason::BAD_REQUEST, e.body_text())),
+    };
+    let wait = clamp_wait(reg, wait_ms);
+    reg.system_printers(wait).await.map_err(|e| {
+        let status = if e.code == reason::DEVICE_TIMEOUT {
+            StatusCode::GATEWAY_TIMEOUT
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        (status, e.code, e.text)
+    })
+}
+
 async fn system_printers(
     State(reg): State<Arc<Registry>>,
     query: Result<Query<WaitQuery>, QueryRejection>,
 ) -> Response {
-    let wait_ms = match query {
-        Ok(Query(q)) => q.wait_ms,
-        Err(e) => {
-            return error_response(StatusCode::BAD_REQUEST, reason::BAD_REQUEST, e.body_text())
-        }
-    };
-    let wait = clamp_wait(&reg, wait_ms);
-    let (supported, printers) = match reg.system_printers(wait).await {
-        Ok(None) => (false, Vec::new()),
-        Ok(Some(list)) => (true, list),
-        Err(e) => {
-            let status = if e.code == reason::DEVICE_TIMEOUT {
-                StatusCode::GATEWAY_TIMEOUT
-            } else {
-                StatusCode::BAD_GATEWAY
-            };
-            return error_response(status, e.code, e.text);
-        }
-    };
-    Json(SystemPrinterList {
-        schema_version: SCHEMA_VERSION,
-        supported,
-        printers,
-    })
-    .into_response()
+    match system_list(&reg, query).await {
+        Ok(list) => Json(SystemPrinterList {
+            schema_version: SCHEMA_VERSION,
+            supported: list.is_some(),
+            printers: list.unwrap_or_default(),
+        })
+        .into_response(),
+        Err((status, code, text)) => error_response(status, code, text),
+    }
 }
 
 async fn test_sheet(
@@ -448,6 +533,14 @@ async fn test_sheet(
     Path(name): Path<String>,
     query: Result<Query<WaitQuery>, QueryRejection>,
 ) -> Response {
+    job_response(test_named(&reg, name, query).await)
+}
+
+async fn test_named(
+    reg: &Registry,
+    name: String,
+    query: Result<Query<WaitQuery>, QueryRejection>,
+) -> JobAnswer {
     let started = Instant::now();
     let job_id = reg.next_job_id();
     let wait_ms = match query {
@@ -476,49 +569,63 @@ async fn test_sheet(
         );
         return refused(&name, job_id, r, started);
     };
-    let mut wait = clamp_wait(&reg, wait_ms);
-    let items = match &printer.target {
+    let style = Style::from(printer.caps.clone());
+    let sheet = Sheet {
+        name: &printer.name,
+        target: &printer.target,
+        style: &style,
+    };
+    print_sheet(&printer, sheet, job_id, clamp_wait(reg, wait_ms), started).await
+}
+
+/// What a test sheet is about: the name on it, the printer's settings and how it is laid out.
+pub(crate) struct Sheet<'a> {
+    pub name: &'a str,
+    pub target: &'a Target,
+    pub style: &'a Style,
+}
+
+/// Print the test sheet and wait for it.
+pub(crate) async fn print_sheet(
+    printer: &Printer,
+    sheet: Sheet<'_>,
+    job_id: String,
+    mut wait: Duration,
+    started: Instant,
+) -> JobAnswer {
+    let Sheet {
+        name,
+        target,
+        style,
+    } = sheet;
+    let items = match target {
         // The sheet tells what the driver says of its page: ask it now, within the wait.
         Target::WindowsDriver(d) => {
             let asked = Instant::now();
-            let st = printer.look(wait).await;
+            let (st, page) = printer.look_with(style.pen.as_ref(), wait).await;
             wait = wait.saturating_sub(asked.elapsed());
             let why = st
                 .last_error
                 .clone()
                 .unwrap_or_else(|| "the driver did not answer in time".into());
-            let page = match (&st.state, &st.page) {
-                (print_contract::State::Ready, Some(p)) => Ok(p),
-                _ => Err(why.as_str()),
-            };
+            let page = page.as_ref().ok_or(why.as_str());
             // An `@default` printer's sheet says which Windows printer it is now.
             let mut d = d.clone();
-            if let Some(name) = &st.system_printer {
-                d.printer = format!("{} = {name}", d.printer);
+            if let Some(now) = &st.system_printer {
+                d.printer = format!("{} = {now}", d.printer);
             }
-            crate::driver::test_sheet(&printer.name, &printer.caps, &d, page)
+            crate::driver::test_sheet(name, &style.caps, &d, page)
         }
-        _ => render::test_sheet(&printer.name, printer.method, &printer.caps),
+        _ => render::test_sheet(name, printer.method, &style.caps),
     };
-    let prepared = match printer.prepare(&items, &printer.caps) {
-        Ok(r) => r,
-        Err(r) => return refused(&printer.name, job_id, r, started),
-    };
-    let accepted = match printer.submit(&job_id, false, prepared.payload) {
-        Ok(a) => a,
-        Err(n) => {
-            let r = not_accepted(n, &printer);
-            return refused(&printer.name, job_id, r, started);
-        }
-    };
-    follow(
-        &printer,
+    let order = Order {
+        items: &items,
+        style,
         job_id,
-        accepted,
-        Mode::Wait,
+        from_caller: false,
+        mode: Mode::Wait,
         wait,
-        prepared.skipped,
         started,
-    )
-    .await
+    };
+    run(printer, order).await
 }
