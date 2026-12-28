@@ -1,4 +1,5 @@
 test-support	prro	prro::waits_tax_service	a_hold_that_needs_a_person_stays_a_stop	false
+test-support	prro	prro::waits_tax_service	a_hold_the_start_rebuilt_stays_a_stop	false
 test-support	prro	prro::waits_tax_service	a_lost_answer_of_an_opening_or_a_z_says_in_progress_to_its_own_request_only	false
 test-support	prro	prro::waits_tax_service	a_sale_over_a_lost_answer_is_told_that_the_register_waits	false
 test-support	prro	prro::waits_tax_service	a_stop_with_nothing_held_stays_a_stop	false
