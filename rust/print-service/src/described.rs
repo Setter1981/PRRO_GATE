@@ -711,7 +711,7 @@ mod tests {
             (
                 json!({"kind": "usb", "vendor_id": 1208, "product_id": 514, "serial": "j2",
                        "port_path": "1-1.2", "hold": "keep_open"}),
-                "usb:04b8:0202:J2@1-1.2",
+                r#"usb:04b8:0202:"J2"@"1-1.2""#,
             ),
         ] {
             assert_eq!(key(connection), want);

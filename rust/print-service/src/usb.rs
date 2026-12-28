@@ -6,15 +6,20 @@
 //! `usbprint` on Windows, `usblp` on Linux, a fake in the tests.
 //!
 //! A printer is known by its description alone. The system's name for it (`/dev/usb/lp0`, a path of
-//! Windows) is asked anew at every open: it is another one after the printer was plugged in again.
+//! Windows) is asked anew at every open: it is another one after the printer was plugged in again. And
+//! as it may become another printer's between the list and the open, the list is read once more after
+//! it.
+//!
+//! Two descriptions of one printer are two queues, and only one of them can have it open. What this
+//! service has open is kept in a table, so that the other one is not told of "another program".
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use print_contract::v2::{self, reason, UsbPrinterInfo};
 
 use crate::device::DeviceError;
-use crate::serial::{ask_for_list, Fault, SerialError, SerialPort, Step};
+use crate::serial::{ask_for_list, Fault, Lines, SerialError, SerialPort, Step};
 use crate::spooler::InFlight;
 
 /// A connected device of the USB printer class, as the system tells of it.
@@ -37,15 +42,31 @@ impl UsbDevice {
         let unknown = "a socket the system does not name";
         self.port_path.as_deref().unwrap_or(unknown)
     }
+
+    /// Whether it is this printer, in this socket, by this path. The device id is no part of it: a
+    /// system may come to know it later.
+    fn is(&self, other: &UsbDevice) -> bool {
+        let known = |d: &UsbDevice| UsbDevice {
+            id: None,
+            ..d.clone()
+        };
+        known(self) == known(other)
+    }
 }
 
 /// The USB printers of the system. Every call may block.
 pub trait UsbSystem: Send + Sync + 'static {
-    /// The printers connected now.
+    /// The printers connected now, in an order that does not change by itself: of a printer's two
+    /// interfaces the first that can be opened is.
     fn list(&self) -> Result<Vec<UsbDevice>, String>;
 
     /// Open the printer of this [`UsbDevice::path`].
     fn open(&self, path: &str) -> Result<Box<dyn SerialPort>, SerialError>;
+
+    /// Why a connected printer has no [`UsbDevice::path`], as far as the system tells.
+    fn not_given(&self) -> String {
+        "another driver or program has it".into()
+    }
 }
 
 /// This build's USB printers.
@@ -99,17 +120,20 @@ impl std::fmt::Display for Wanted {
 }
 
 impl Wanted {
-    /// The key of its queue.
+    /// The key of its queue. The two texts are a caller's, with any character in them: they are in
+    /// quotes, so that no two descriptions have one key.
     pub fn key(&self) -> String {
-        let serial = self.serial.as_ref().map(|s| format!(":{s}"));
-        let socket = self.port_path.as_ref().map(|p| format!("@{p}"));
         // As they are compared: without regard to capitals.
-        let more = [serial, socket].into_iter().flatten().collect::<String>();
+        let quoted = |mark: char, text: &Option<String>| {
+            let text = text.as_ref()?.to_ascii_uppercase();
+            Some(format!("{mark}{text:?}"))
+        };
         format!(
-            "usb:{:04x}:{:04x}{}",
+            "usb:{:04x}:{:04x}{}{}",
             self.vendor_id,
             self.product_id,
-            more.to_ascii_uppercase()
+            quoted(':', &self.serial).unwrap_or_default(),
+            quoted('@', &self.port_path).unwrap_or_default()
         )
     }
 }
@@ -193,9 +217,11 @@ fn open_device(
     device: &UsbDevice,
 ) -> Result<Box<dyn SerialPort>, SerialError> {
     let Some(path) = &device.path else {
-        let text = "it is connected, but the system has not given it to its driver for USB printers \
-                    (another driver or program has it)";
-        return Err(not_open(text.into()).called(reason::USB_INTERFACE_TAKEN));
+        let text = format!(
+            "it is connected, but the system has not given it to its driver for USB printers ({})",
+            system.not_given()
+        );
+        return Err(not_open(text).called(reason::USB_INTERFACE_TAKEN));
     };
     system.open(path).map_err(|e| match e.fault {
         Fault::Busy => e,
@@ -204,14 +230,160 @@ fn open_device(
 }
 
 /// Find the printer and open it.
-pub fn open(system: &dyn UsbSystem, wanted: &Wanted) -> Result<Box<dyn SerialPort>, SerialError> {
-    let connected = connected(system).map_err(|e| {
-        not_open(format!(
-            "the system did not give its list of USB printers: {e}"
-        ))
-        .called(reason::USB_OPEN_FAILED)
+pub fn open(
+    system: &Arc<dyn UsbSystem>,
+    wanted: &Wanted,
+) -> Result<Box<dyn SerialPort>, SerialError> {
+    let no_list = |e: String| {
+        let text = format!("the system did not give its list of USB printers: {e}");
+        not_open(text).called(reason::USB_OPEN_FAILED)
+    };
+    let connected = connected(&**system).map_err(no_list)?;
+    let device = choose(wanted, &connected)?;
+    let port = open_device(&**system, device).map_err(|e| {
+        let sibling = (e.fault == Fault::Busy).then(|| open_as(system, device, wanted));
+        match sibling.flatten() {
+            Some(other) => SerialError {
+                text: format!(
+                    "the printer is described in two ways: this service has it open as {other} \
+                     ({}); describe it in one way everywhere",
+                    e.text
+                ),
+                ..e.called(reason::USB_DESCRIBED_TWICE)
+            },
+            None => e,
+        }
     })?;
-    open_device(system, choose(wanted, &connected)?)
+    // The path was of the printer that was chosen. Is it the one that was opened? As long as that is
+    // open, no other printer is given the path.
+    let now = system.list().map_err(no_list)?;
+    if !now.iter().any(|d| d.is(device)) {
+        let text =
+            "the printer changed while it was opened: it was pulled out, or another one took \
+                    its place; nothing was sent";
+        return Err(not_open(text.into()).called(reason::USB_OPEN_FAILED));
+    }
+    Ok(Box::new(Open::new(port, system, device, wanted)))
+}
+
+/// An open port of the system's, shared with the table of what is open.
+type Shared = Mutex<Box<dyn SerialPort>>;
+
+/// A printer this service has open.
+struct Entry {
+    /// The system it is of ([`address`]).
+    system: usize,
+    device: UsbDevice,
+    /// The description it was opened by.
+    by: Wanted,
+    port: Weak<Shared>,
+}
+
+/// What this service has open. Those that were closed go at the next open.
+static OPEN: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+
+/// Nothing is left half done under these locks by a call that panicked.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One system, whichever of its handles is given. (Tests have several.)
+fn address(system: &Arc<dyn UsbSystem>) -> usize {
+    Arc::as_ptr(system).cast::<()>() as usize
+}
+
+/// The other description by which this service has `device` open now.
+fn open_as(system: &Arc<dyn UsbSystem>, device: &UsbDevice, wanted: &Wanted) -> Option<Wanted> {
+    let of = address(system);
+    let others: Vec<(Wanted, Arc<Shared>)> = lock(&OPEN)
+        .iter()
+        .filter(|o| o.system == of && o.device.is(device) && o.by.key() != wanted.key())
+        .filter_map(|o| Some((o.by.clone(), o.port.upgrade()?)))
+        .collect();
+    // A kept one that was pulled out and put back holds nothing any more; one in use does.
+    let holds = |port: &Shared| port.try_lock().map_or(true, |p| p.still_there().is_ok());
+    let held = others.into_iter().find(|(_, port)| holds(port));
+    held.map(|(by, _)| by)
+}
+
+/// A printer that was found and opened.
+struct Open {
+    port: Arc<Shared>,
+    system: Arc<dyn UsbSystem>,
+    device: UsbDevice,
+}
+
+impl Open {
+    fn new(
+        port: Box<dyn SerialPort>,
+        system: &Arc<dyn UsbSystem>,
+        device: &UsbDevice,
+        by: &Wanted,
+    ) -> Open {
+        let port = Arc::new(Mutex::new(port));
+        let mut open = lock(&OPEN);
+        open.retain(|o| o.port.strong_count() > 0);
+        open.push(Entry {
+            system: address(system),
+            device: device.clone(),
+            by: by.clone(),
+            port: Arc::downgrade(&port),
+        });
+        Open {
+            port,
+            system: system.clone(),
+            device: device.clone(),
+        }
+    }
+}
+
+impl SerialPort for Open {
+    fn write(&mut self, bytes: &[u8], deadline: Instant) -> Result<(), SerialError> {
+        let written = lock(&self.port).write(bytes, deadline);
+        written.or_else(|e| {
+            if e.fault == Fault::TimedOut && e.taken == 0 {
+                // Some systems say this of a printer that is gone, too.
+                self.still_there()?;
+            }
+            Err(e)
+        })
+    }
+
+    fn drain(&mut self, deadline: Instant) -> Result<(), SerialError> {
+        lock(&self.port).drain(deadline)
+    }
+
+    fn lines(&self) -> Result<Lines, SerialError> {
+        lock(&self.port).lines()
+    }
+
+    fn forget_input(&mut self) -> Result<(), SerialError> {
+        lock(&self.port).forget_input()
+    }
+
+    fn read(&mut self, deadline: Instant) -> Result<Option<u8>, SerialError> {
+        lock(&self.port).read(deadline)
+    }
+
+    fn port_status(&self) -> Result<Option<u8>, SerialError> {
+        lock(&self.port).port_status()
+    }
+
+    fn device_id(&self) -> Option<String> {
+        lock(&self.port).device_id()
+    }
+
+    /// The system's list does not have the printer as it was opened any more: it was pulled out, or
+    /// moved. The open port itself is asked too: put back into its socket, the printer may look the
+    /// same in the list.
+    fn still_there(&self) -> Result<(), SerialError> {
+        let now = self.system.list();
+        if now.is_ok_and(|now| !now.iter().any(|d| d.is(&self.device))) {
+            let text = "the printer was pulled out, or is in another socket now";
+            return Err(SerialError::new(Step::Before, Fault::Failed, text));
+        }
+        lock(&self.port).still_there()
+    }
 }
 
 /// Who made a printer and what it is, by its IEEE 1284 device id: `MFG:EPSON;MDL:TM-T20;CLS:PRINTER;`.
@@ -494,25 +666,37 @@ mod tests {
     }
 
     #[test]
+    fn two_printers_have_two_keys() {
+        let key = |serial, port| wanted(serial, port).key();
+        for (one, other) in [
+            (key(Some("J2@1-1.2"), None), key(Some("J2"), Some("1-1.2"))),
+            (key(Some("J2\"@\"1-1"), None), key(Some("J2"), Some("1-1"))),
+            (key(Some("1-1"), None), key(None, Some("1-1"))),
+        ] {
+            assert_ne!(one, other);
+        }
+    }
+
+    #[test]
     fn a_printers_key_and_name_have_what_was_given() {
         for (serial, port, key, name) in [
             (None, None, "usb:04b8:0202", "USB printer 04b8:0202"),
             (
                 Some("j2"),
                 None,
-                "usb:04b8:0202:J2",
+                r#"usb:04b8:0202:"J2""#,
                 "USB printer 04b8:0202 (serial number j2)",
             ),
             (
                 None,
                 Some("1-1.2"),
-                "usb:04b8:0202@1-1.2",
+                r#"usb:04b8:0202@"1-1.2""#,
                 "USB printer 04b8:0202 (socket 1-1.2)",
             ),
             (
                 Some("J2"),
                 Some("1-1.2"),
-                "usb:04b8:0202:J2@1-1.2",
+                r#"usb:04b8:0202:"J2"@"1-1.2""#,
                 "USB printer 04b8:0202 (serial number J2, socket 1-1.2)",
             ),
         ] {

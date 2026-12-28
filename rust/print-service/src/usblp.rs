@@ -6,23 +6,28 @@
 //!   - of the interface `bInterfaceClass`, `bInterfaceSubClass`, `bInterfaceProtocol`: `07`, `01` and
 //!     `01` to `03` for a printer that takes bytes (`04` is a printer that speaks IPP over USB);
 //!   - of the interface `usbmisc/lp0`: the name of its device file in `/dev/usb`. It is there only
-//!     when `usblp` has the printer: another program (CUPS, `ipp-usb`) may have taken it;
+//!     when `usblp` has the printer: another program (CUPS, `ipp-usb`) may have taken it. What
+//!     `usblp` has is a printer whatever its class says: the driver knows some by their numbers;
 //!   - of the interface `ieee1284_id`, which `usblp` reads from the printer;
 //!   - of the device `idVendor`, `idProduct`, `serial`.
 //! * The name of the device's folder, the way of sockets from the computer to the printer, is its
-//!   `port_path`: it stays the same as long as the printer is in the same socket.
+//!   `port_path`: it stays the same as long as the printer is in the same socket. The interfaces of
+//!   one device are listed by their names, so the lower number comes first.
 //! * One program at a time has the device file open; the next one is answered `EBUSY`.
 //! * It is opened without waiting (`O_NONBLOCK`): a write gives one piece to the printer, `poll` waits
 //!   until it has taken it. A close throws away the piece that it has not.
+//! * A piece that `usblp` took may still fail on its way to the printer: the driver says so at the
+//!   next write, and after the last piece there is none. So a job whose LAST piece is lost like that
+//!   is `printed` all the same.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use crate::serial::{write_whole, Lines, SerialError, SerialPort, Step};
+use crate::serial::{write_whole, Fault, Lines, SerialError, SerialPort, Step};
 use crate::unixserial::{failed, next_byte, wait_for};
 use crate::usb::{UsbDevice, UsbSystem};
 
@@ -33,8 +38,15 @@ const GET_STATUS: u32 = 0x060B;
 /// something without end is not listened to for ever.
 const READS: usize = 64;
 
+/// How long an open printer is waited for that is asked whether it is there: one that is not says so
+/// at once.
+const MOMENT: Duration = Duration::from_millis(1);
+
 /// The USB printers of this system.
 pub(crate) struct UsbLp;
+
+/// The folder the kernel has for its driver while it is there.
+const DRIVER: &str = "/sys/bus/usb/drivers/usblp";
 
 impl UsbSystem for UsbLp {
     fn list(&self) -> Result<Vec<UsbDevice>, String> {
@@ -48,9 +60,32 @@ impl UsbSystem for UsbLp {
             .write(true)
             .custom_flags(libc::O_NONBLOCK)
             .open(path)
-            .map_err(|e| failed(Step::Open, &e))?;
+            .map_err(|e| not_opened(path, &e))?;
         Ok(Box::new(Port(file)))
     }
+
+    fn not_given(&self) -> String {
+        not_given(Path::new(DRIVER))
+    }
+}
+
+/// `driver`: [`DRIVER`].
+fn not_given(driver: &Path) -> String {
+    if driver.exists() {
+        "another driver or program has it".into()
+    } else {
+        "the kernel's module usblp is not loaded: `modprobe usblp` loads it".into()
+    }
+}
+
+fn not_opened(path: &str, e: &io::Error) -> SerialError {
+    let mut error = failed(Step::Open, e);
+    if e.kind() == ErrorKind::PermissionDenied {
+        error.text += &format!(
+            "; the account of the service must be in the group that {path} belongs to, usually `lp`"
+        );
+    }
+    error
 }
 
 struct Port(File);
@@ -59,6 +94,7 @@ impl SerialPort for Port {
     fn write(&mut self, bytes: &[u8], deadline: Instant) -> Result<(), SerialError> {
         write_whole(
             bytes,
+            deadline,
             &self.0,
             |e| failed(Step::Write, e),
             || wait_for(self.0.as_raw_fd(), libc::POLLOUT, deadline),
@@ -111,6 +147,16 @@ impl SerialPort for Port {
         // The class has one byte of it.
         Ok(Some(status.to_le_bytes()[0]))
     }
+
+    /// `poll` says at once that a printer is gone. (Older kernels do not: then the list tells it, and
+    /// the first write, which fails.)
+    fn still_there(&self) -> Result<(), SerialError> {
+        let there = wait_for(self.0.as_raw_fd(), libc::POLLOUT, Instant::now() + MOMENT);
+        match there {
+            Err(e) if e.fault == Fault::TimedOut => Ok(()),
+            there => there,
+        }
+    }
 }
 
 /// The printers under `devices`, their device files in `dev`.
@@ -120,20 +166,24 @@ fn list(devices: &Path, dev: &Path) -> io::Result<Vec<UsbDevice>> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         folder => folder?,
     };
+    let names = folder.map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()));
+    let mut names = names.collect::<io::Result<Vec<String>>>()?;
+    // The folder has them in no order.
+    names.sort_unstable();
     let mut printers = Vec::new();
-    for entry in folder {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
+    for name in names {
         let Some((socket, _)) = name.split_once(':') else {
             continue;
         };
-        let (interface, device) = (entry.path(), devices.join(socket));
+        let (interface, device) = (devices.join(&name), devices.join(socket));
         let is = |file: &str, one_of: &[&str]| {
             text(&interface.join(file)).is_some_and(|t| one_of.contains(&&*t))
         };
-        let is_printer = is("bInterfaceClass", &["07"])
-            && is("bInterfaceSubClass", &["01"])
-            && is("bInterfaceProtocol", &["01", "02", "03"]);
+        let lp = device_file(&interface);
+        let is_printer = lp.is_some()
+            || is("bInterfaceClass", &["07"])
+                && is("bInterfaceSubClass", &["01"])
+                && is("bInterfaceProtocol", &["01", "02", "03"]);
         let id = |file: &str| u16::from_str_radix(&text(&device.join(file))?, 16).ok();
         // One that was pulled out this moment has no files any more.
         let ids = id("idVendor").zip(id("idProduct"));
@@ -144,7 +194,7 @@ fn list(devices: &Path, dev: &Path) -> io::Result<Vec<UsbDevice>> {
                 serial: text(&device.join("serial")),
                 port_path: Some(socket.to_string()),
                 id: text(&interface.join("ieee1284_id")),
-                path: device_file(&interface).map(|lp| dev.join(lp).display().to_string()),
+                path: lp.map(|lp| dev.join(lp).display().to_string()),
             });
         }
     }
@@ -167,16 +217,24 @@ fn text(file: &Path) -> Option<String> {
 }
 
 #[cfg(test)]
+#[path = "usblp_tests.rs"]
+mod without_a_printer;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     /// `name`: the interface's folder; its class, subclass and protocol after it.
-    fn plug(devices: &Path, name: &str, class: &str, ids: [&str; 3], lp: Option<&str>) {
+    pub(super) fn plug(devices: &Path, name: &str, class: &str, ids: [&str; 3], lp: Option<&str>) {
         let (socket, _) = name.split_once(':').unwrap();
         let (interface, device) = (devices.join(name), devices.join(socket));
         std::fs::create_dir_all(&interface).unwrap();
         std::fs::create_dir_all(&device).unwrap();
-        let files = ["bInterfaceClass", "bInterfaceSubClass", "bInterfaceProtocol"];
+        let files = [
+            "bInterfaceClass",
+            "bInterfaceSubClass",
+            "bInterfaceProtocol",
+        ];
         for (file, value) in files.into_iter().zip(class.split(' ')) {
             std::fs::write(interface.join(file), format!("{value}\n")).unwrap();
         }
@@ -199,7 +257,13 @@ mod tests {
         assert_eq!(list(&devices.join("none"), dev).unwrap(), []);
         assert_eq!(list(devices, dev).unwrap(), []);
 
-        plug(devices, "2-1:1.0", "07 01 02", ["04b8", "0202", "J2"], Some("lp3"));
+        plug(
+            devices,
+            "2-1:1.0",
+            "07 01 02",
+            ["04b8", "0202", "J2"],
+            Some("lp3"),
+        );
         // No serial number, and somebody else has it.
         plug(devices, "1-1.2:1.0", "07 01 01", ["0416", "5011", ""], None);
         // A printer that speaks IPP; a keyboard; a device whose files are gone.

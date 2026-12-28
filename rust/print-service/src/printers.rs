@@ -584,6 +584,7 @@ fn state_after(e: &DeviceError) -> State {
         reason::DEVICE_TIMEOUT
         | v2::reason::DEVICE_BUSY
         | v2::reason::USB_AMBIGUOUS
+        | v2::reason::USB_DESCRIBED_TWICE
         | v2::reason::USB_INTERFACE_TAKEN
         | v2::reason::USB_OPEN_FAILED => State::Unknown,
         _ => State::Unreachable,

@@ -753,7 +753,8 @@ service is older. A caller must pass over the fields of an answer it does not kn
 `unknown_printer` and `inline_printer_off`, and these: `described_printer_off` and `raw_disabled` (HTTP
 403), `connection_not_supported` and `raw_needs_a_byte_connection` (HTTP 400), `too_many_printers`
 (HTTP 503), and with HTTP 502 `device_busy` (another program holds the serial port or the USB printer)
-and `usb_ambiguous`, `usb_interface_taken` and `usb_open_failed` (**A USB printer**, below).
+and `usb_ambiguous`, `usb_interface_taken`, `usb_open_failed` and `usb_described_twice` (**A USB
+printer**, below).
 
 **At a stop** requests are refused `stopping`, as in version 1; and as there, a request accepted at
 the very moment the stop began may be answered `queued` and its job dropped with the queue.
@@ -960,21 +961,34 @@ none. With one printer of its model on the computer the two numbers are enough. 
 is `failed`, `usb_ambiguous`, and the text lists their sockets: **the service never takes the first**.
 
 A printer pulled out and put back, into another socket too, is found again by its description before the
-next job; with `port_path` alone it must be the same socket. One printer described in two ways, by its
-serial number and by its socket, is two queues for the service: describe it one way everywhere.
+next job; with `port_path` alone it must be the same socket.
+
+**One printer = one description.** The same printer described in two ways — by its serial number in one
+program and by its socket, or by the two numbers alone, in another — is two queues for the service, and
+only one of them can have the printer. A job of the other is `failed`, `usb_described_twice`, when the
+first does not give the printer back in `write_timeout_ms`; with `keep_open` it does not. The text names
+the other description. Write one and the same everywhere (`hold` may differ).
 
 | the job is `failed` with | what it means |
 |---|---|
 | `device_connect` | it is not connected, or another driver than the system's own has it; the text names the sockets where printers of the model are |
 | `usb_ambiguous` | several printers fit the description |
-| `usb_interface_taken` | Linux: it is connected, but the kernel's printer driver does not have it (CUPS or `ipp-usb` may have taken it) |
+| `usb_interface_taken` | Linux: it is connected, but the kernel's printer driver does not have it: CUPS or `ipp-usb` may have taken it, or the module `usblp` is not loaded — the text says which |
 | `device_busy` | another program has it open: tried again until `write_timeout_ms` has passed |
-| `usb_open_failed` | the system did not open it; the text has the system's error number |
+| `usb_described_twice` | the service itself has it open, for jobs that describe it in another way (above): tried again as long |
+| `usb_open_failed` | the system did not open it, and the text has the system's error number; or it was pulled out, or another printer took its place, at the moment it was opened |
 
 **`hold`, a printer that is pulled out, a job that was taken in part**: as **Who has the port** and **A kept
-port that fails** say of a serial port above. `printed` means that the printer took every byte from the
-system. A printer that takes nothing for `write_timeout_ms` (it is switched on, but without paper): `failed`,
-`device_timeout`, and a part of the job may be on paper.
+port that fails** say of a serial port above. Before a job goes to a kept printer the service asks the
+system whether it is still there, and opens it anew if not.
+
+`printed` means that the system's driver took every byte for the printer. **On Linux the last piece of a
+job (8 KiB at most, so a short receipt whole) can still fail on its way**, when the printer is pulled out
+or switched off at that very moment: the driver tells that to nobody, and the job is `printed`.
+
+A printer that takes nothing for `write_timeout_ms` (it is switched on, but without paper): `failed`,
+`device_timeout`, and a part of the job may be on paper. After that answer the service sends nothing more
+of the job. When the time was over before the first byte, the text says that nothing was sent.
 
 **Its port status** needs no `status` in the profile. Many cheap printers always say that all is well, so
 `yes` is worth less there than an answer to `dle_eot`; one that says nothing is right even when it prints
@@ -985,8 +999,11 @@ would never get a job with `check_before_print` — leave that out then.
   `windows_raw`. If the printer has a Windows print queue too, do not print by both.
 - **Linux**: the kernel's module `usblp`; the account of the service needs the right to `/dev/usb/lp*`
   (usually the group `lp`).
-- **Not here**: a printer whose USB interface is of the maker's own kind and not of the printer class, one
-  that only speaks IPP over USB, and Bluetooth LOW ENERGY. They do not appear in `GET /v2/system/usb`.
+- **A printer with two printer interfaces** is one printer in the list. The first one that can be opened is
+  used, the one with the lower number, always the same.
+- **Not here**: a printer whose USB interface is of the maker's own kind and not of the printer class
+  (unless Linux' `usblp` has it all the same: it knows some models by their numbers), one that only speaks
+  IPP over USB, and Bluetooth LOW ENERGY. They do not appear in `GET /v2/system/usb`.
 
 ## Routes
 
@@ -1222,10 +1239,15 @@ real printer; write down the model and what came out.
 | the answers to `DLE EOT` | a look with `"status": "dle_eot"`: all well; without paper; little paper; the cover open; switched off | `reasons` are the truth each time. The bits are from memory of Epson's table (the table is in `rust/print-service/src/status.rs`), nobody has seen a printer answer |
 | a printer that does not know `DLE EOT` | the same look, then a receipt | `no_answer`, and nothing on paper for the question |
 | the lines of a serial cable | a look with `rts_cts`, then with `dtr_dsr`: the printer on, off, the cover open | `offline` when it is off or takes no data |
-| a USB printer on Windows | `GET /v2/system/usb`, then a receipt, then a long one | it is listed with its serial number (of a printer that is a part of a larger device, too), its socket, maker and model; the socket stays the same after a restart; it prints. How Windows' driver behaves is from memory, and so are the four lines below |
+| a USB printer on Windows | `GET /v2/system/usb`, then a receipt, then a long one | it is listed with its serial number (of a printer that is a part of a larger device, too), its socket, maker and model; the socket stays the same after a restart; it prints. How Windows' driver behaves is from memory, and so are the lines below |
 | two programs and one USB printer (Windows) | another program prints to it by its Windows queue during a job of the service | `device_busy` or both print, but never a mixed receipt |
 | a USB printer that takes nothing (Windows, Linux) | a long receipt with the cover open; close it after the answer | `device_timeout` after `write_timeout_ms`, the service goes on; nothing of the old job comes out later but what the printer had |
-| a USB printer pulled out (Windows, Linux) | with `keep_open`: between two jobs, put into the same socket and into another; then during a long receipt | the next receipt is printed once and whole (Windows: no stray `@` in front of it); pulled out during one: `failed` |
+| a USB printer pulled out (Windows, Linux) | with `keep_open`: a receipt; pull the cable out, put it back into the same socket, a receipt; pull it out, put it into another socket, a receipt; pull it out, and a receipt with nothing connected. Then pull it out during a long receipt | each receipt is printed once and whole, at once (Windows: no stray `@` in front of it); with nothing connected `device_connect`, in a second and not after `write_timeout_ms`; pulled out during one: `failed` |
+| a kept USB printer that is only switched off | the same with the printer's switch instead of the cable | the same answers; a printer that stays connected when it is off: `device_timeout` |
+| a kept USB printer that cannot tell its port status (Windows) | three receipts with `keep_open`, the service's log beside them | the log does not say "opening it again" for each one: then the printer cannot tell, and is opened anew every time, which costs a moment and nothing else |
+| the last piece of a job (Linux) | a short receipt; pull the cable out in the moment it is sent, several times | `printed` with nothing on paper is possible and cannot be told by the service; how often it happens |
+| one USB printer in two descriptions | with `keep_open` a receipt by the serial number, then one by the two numbers alone; then the other way round | `usb_described_twice`, and the text names the first description |
+| a USB printer with an interface of the maker's own kind (Linux) | `lsusb -v` of an old EPSON (`04b8:0202`), `GET /v2/system/usb` | it is listed when `/dev/usb/lp*` is there, and prints |
 | the port status of a USB printer | a look: all well; without paper; the cover open | `reasons` are the truth, or it always says `yes`; the meaning of the bits is from memory of the USB printer class |
 | the answers to `DLE EOT` by USB | the same with `"status": "dle_eot"` | an answer comes at all: many cheap printers send nothing by USB |
 | the Linux driver `usblp` | the same on a Linux computer; `lsusb` beside it | the numbers of its calls (`LPGETSTATUS` is `0x060B`) and the files read in `/sys` are from memory |

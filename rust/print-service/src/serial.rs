@@ -129,6 +129,8 @@ impl Line {
 pub enum Step {
     Open,
     Configure,
+    /// What comes on an open port before the first byte of a job.
+    Before,
     Write,
     Drain,
 }
@@ -241,19 +243,30 @@ pub trait SerialPort: Send {
     fn device_id(&self) -> Option<String> {
         None
     }
+
+    /// Whether what was opened is still there, as far as the system tells without a byte sent to it.
+    /// Asked of a port that was kept open; an error is a port to be opened anew.
+    fn still_there(&self) -> Result<(), SerialError> {
+        Ok(())
+    }
 }
 
-/// Write all of `bytes` to a port that takes as much of a write as it has room for and answers
-/// `WouldBlock` when it has none: then `wait_for_room` waits, or fails when the time is out. Any
-/// other error `failed` names. The failure says how many of the bytes the port had taken.
+/// Write all of `bytes` by `deadline` to a port that takes as much of a write as it has room for and
+/// answers `WouldBlock` when it has none: then `wait_for_room` waits, or fails when the time is out.
+/// After the deadline the port is given nothing more, whether or not it has room. Any other error
+/// `failed` names. The failure says how many of the bytes the port had taken.
 pub fn write_whole(
     bytes: &[u8],
+    deadline: Instant,
     mut port: impl Write,
     failed: impl Fn(&io::Error) -> SerialError,
     wait_for_room: impl Fn() -> Result<(), SerialError>,
 ) -> Result<(), SerialError> {
     let mut taken = 0;
     while taken < bytes.len() {
+        if Instant::now() >= deadline {
+            return Err(SerialError::timed_out(Step::Write).after(taken));
+        }
         let done = match port.write(&bytes[taken..]) {
             // No room is said by WouldBlock.
             Ok(0) => {
@@ -519,7 +532,7 @@ impl Link {
             }
             // Looked for anew every time: a printer that was plugged in again is another device to
             // the system.
-            (Link::Usb { wanted, system }, _) => usb::open(&**system, wanted),
+            (Link::Usb { wanted, system }, _) => usb::open(system, wanted),
         }
     }
 
@@ -850,6 +863,10 @@ impl SerialPrinter {
         } else {
             String::new()
         };
+        if let Some(code) = e.reason {
+            // It is known who has it.
+            return DeviceError::new(code, format!("{}: {}{tried}", self.link, e.text));
+        }
         DeviceError::new(
             v2::reason::DEVICE_BUSY,
             format!("{} is held by {holder} ({}){tried}", self.link, e.text),
@@ -899,14 +916,28 @@ impl SerialPrinter {
             // every other case it is closed here.
             let sent = self.on_port(what, place, deadline, move |place| {
                 let port = &mut *open.port;
+                // A call into the system may come back when the caller has been told that the job was
+                // given up, and has sent it again. So the time is looked at after each one of them:
+                // no first byte leaves too late, whichever system the port is of.
+                let in_time = || {
+                    if Instant::now() < deadline {
+                        Ok(())
+                    } else {
+                        Err(SerialError::timed_out(Step::Before))
+                    }
+                };
+                // Of a write to a port that is gone some systems only say that it took too long.
+                let there = if had { port.still_there() } else { Ok(()) };
+                let there = there.and_then(|()| in_time());
                 let sent = if questions.line.ask.before_job {
-                    let found = questions.ask(port, had);
+                    let found = there.and_then(|()| questions.ask(port, had));
                     found.map(|found| Some(found).filter(|f| f.status.ready == Ready::No))
                 } else {
-                    Ok(None)
+                    there.map(|()| None)
                 };
                 let sent = sent.and_then(|not_ready| {
                     if not_ready.is_none() {
+                        in_time()?;
                         port.write(&data, deadline)?;
                         port.drain(deadline).map_err(|e| e.after(data.len()))?;
                     }
@@ -959,6 +990,16 @@ impl SerialPrinter {
         if error.fault != Fault::TimedOut {
             return not_done(&self.link, error);
         }
+        if error.step == Step::Before {
+            return DeviceError::new(
+                reason::DEVICE_TIMEOUT,
+                format!(
+                    "{}: the {} ms of the job were over before its first byte; nothing was sent",
+                    self.link,
+                    allowed.as_millis()
+                ),
+            );
+        }
         let low = lines
             .and_then(|lines| low_lines(flow, &lines))
             .map(|l| format!(" ({l}: the printer is off, not connected or not ready)"))
@@ -986,7 +1027,9 @@ impl SerialPrinter {
         if place.is_some() {
             let questions = self.questions(line, time.deadline);
             let looked = self.on_port(what, place, time.deadline, move |place| {
-                let found = questions.ask(&mut *place.as_mut()?.port, true).ok();
+                let port = &mut *place.as_mut()?.port;
+                let there = port.still_there();
+                let found = there.and_then(|()| questions.ask(port, true)).ok();
                 if found.is_none() {
                     // The device behind the kept port is gone (an adapter pulled out): see what the
                     // port is now.
@@ -1017,11 +1060,11 @@ fn not_done(link: &Link, e: &SerialError) -> DeviceError {
     let (code, what) = match e.step {
         Step::Open => (reason::DEVICE_CONNECT, "cannot be opened"),
         Step::Configure => (reason::DEVICE_CONNECT, "does not take these settings"),
-        Step::Write | Step::Drain if e.taken == 0 => (
+        Step::Before | Step::Write | Step::Drain if e.taken == 0 => (
             reason::DEVICE_WRITE,
             "failed before it took anything of the job",
         ),
-        Step::Write | Step::Drain => (
+        Step::Before | Step::Write | Step::Drain => (
             reason::DEVICE_WRITE,
             "failed while the job was being sent (a part of it may be on paper)",
         ),
