@@ -4,7 +4,7 @@ use std::fmt::Debug;
 use std::future::Future;
 
 use axum::body::Body;
-use axum::http::Request;
+use axum::http::{HeaderMap, Request};
 use axum::Router;
 use proptest::prelude::*;
 use proptest::test_runner::{FileFailurePersistence, TestRunner};
@@ -64,11 +64,8 @@ pub fn check_cases<S: Strategy>(
     }
 }
 
-pub fn check<S: Strategy>(
-    seeds: &'static str,
-    strategy: S,
-    property: impl Fn(&S::Value) -> Verdict,
-) where
+pub fn check<S: Strategy>(seeds: &'static str, strategy: S, property: impl Fn(&S::Value) -> Verdict)
+where
     S::Value: Debug,
 {
     check_cases(cases(), seeds, strategy, property);
@@ -87,12 +84,16 @@ pub fn virtually<T>(f: impl Future<Output = T>) -> T {
 
 /// The status and the body of the answer; `Null` when it is not JSON.
 pub async fn ask(app: &Router, request: Request<Body>) -> (u16, Value) {
-    let r = app.clone().oneshot(request).await.unwrap();
-    let code = r.status().as_u16();
-    let body = axum::body::to_bytes(r.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    (code, serde_json::from_slice(&body).unwrap_or_default())
+    let (code, _, answer) = ask_whole(app, request).await;
+    (code, answer)
+}
+
+/// The same with the headers.
+pub async fn ask_whole(app: &Router, request: Request<Body>) -> (u16, HeaderMap, Value) {
+    let (head, body) = app.clone().oneshot(request).await.unwrap().into_parts();
+    let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let answer = serde_json::from_slice(&body).unwrap_or_default();
+    (head.status.as_u16(), head.headers, answer)
 }
 
 pub async fn post(app: &Router, path: &str, body: impl Into<Body>) -> (u16, Value) {

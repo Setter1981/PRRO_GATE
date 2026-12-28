@@ -50,7 +50,13 @@ fn align() -> impl Strategy<Value = Align> {
 }
 
 fn size() -> impl Strategy<Value = Size> {
-    select(&[Size::Normal, Size::DoubleHeight, Size::DoubleWidth, Size::Double][..])
+    const ALL: [Size; 4] = [
+        Size::Normal,
+        Size::DoubleHeight,
+        Size::DoubleWidth,
+        Size::Double,
+    ];
+    select(&ALL[..])
 }
 
 fn qr_data() -> impl Strategy<Value = String> {

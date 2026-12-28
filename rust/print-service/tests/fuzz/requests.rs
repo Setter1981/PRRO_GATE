@@ -17,7 +17,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::common::{ask, check, get, ok, post, seeds, virtually, word, Verdict};
+use crate::common::{ask, ask_whole, check, get, ok, post, seeds, virtually, word, Verdict};
 use crate::fake::World;
 use crate::jobs::{good_items, items, profile};
 
@@ -150,10 +150,15 @@ fn asked() -> impl Strategy<Value = Asked> {
 }
 
 fn service() -> (std::sync::Arc<World>, Router) {
-    let settings = Settings::from_toml(
-        "allow_inline_printer = true\n[[printer]]\nname = \"front\"\nmethod = \"escpos_tcp\"\n\
-         address = \"192.0.2.10:9100\"\nbase = \"80mm\"",
-    );
+    service_for(&["https://till.example".into()])
+}
+
+/// The service, with the origins whose pages may call.
+fn service_for(origins: &[String]) -> (std::sync::Arc<World>, Router) {
+    let settings = Settings::from_toml(&format!(
+        "allowed_origins = {origins:?}\nallow_inline_printer = true\n[[printer]]\n\
+         name = \"front\"\nmethod = \"escpos_tcp\"\naddress = \"192.0.2.10:9100\"\nbase = \"80mm\"",
+    ));
     let world = World::new();
     let app = api::router(Registry::start_on(&settings.unwrap(), world.systems()));
     (world, app)
@@ -183,6 +188,79 @@ fn a_right_request_is_accepted() {
             let body = Body::from(asked.body.to_string());
             let (code, answer) = ask(&app, request.body(body).unwrap()).await;
             accepted(asked, code, &answer)
+        })
+    });
+}
+
+// ── web pages ────────────────────────────────────────────────────────────────
+
+/// A web page's origin: scheme, host, port.
+type Origin = (&'static str, &'static str, Option<u16>);
+
+fn origin() -> impl Strategy<Value = Origin> {
+    (
+        select(&["http", "https"][..]),
+        select(&["till.example", "till.example.net", "ill.example", "192.0.2.7", "[::1]"][..]),
+        select(&[None, Some(80), Some(443), Some(8080), Some(808)][..]),
+    )
+}
+
+fn written((scheme, host, port): &Origin) -> String {
+    let port = port.map(|p| format!(":{p}")).unwrap_or_default();
+    format!("{scheme}://{host}{port}")
+}
+
+/// Two ways to write one origin: a port left out is the scheme's usual one.
+fn is_one(a: &Origin, b: &Origin) -> bool {
+    let port = |o: &Origin| o.2.unwrap_or(if o.0 == "http" { 80 } else { 443 });
+    (a.0, a.1, port(a)) == (b.0, b.1, port(b))
+}
+
+#[test]
+fn a_page_is_served_when_its_origin_is_listed_and_only_then() {
+    // The page's own origin is often one of those listed.
+    let listed = proptest::collection::vec(origin(), 0..5);
+    let cases = (asked(), listed, origin(), any::<Option<Index>>(), 0..8u8);
+    check(seeds!("pages"), cases, |(asked, listed, other, own, any)| {
+        let page = match own {
+            Some(at) if !listed.is_empty() => at.get(listed),
+            _ => other,
+        };
+        let (allowed, entries) = if *any == 0 {
+            (true, vec!["*".to_string()])
+        } else {
+            let entries = listed.iter().map(|o| written(o).to_uppercase()).collect();
+            (listed.iter().any(|o| is_one(o, page)), entries)
+        };
+        let page = written(page);
+        virtually(async {
+            let (world, app) = service_for(&entries);
+            let request = |method: &str| {
+                let r = Request::builder().method(method).uri(asked.path);
+                r.header("origin", &page).header("content-type", "application/json")
+            };
+            let before = request("OPTIONS").body(Body::empty()).unwrap();
+            let (code, headers, answer) = ask_whole(&app, before).await;
+            let shown = |headers: &axum::http::HeaderMap| {
+                let origin = headers.get("access-control-allow-origin");
+                origin.map(|o| o.to_str().unwrap().to_string())
+            };
+            let own = allowed.then(|| page.clone());
+            ok(shown(&headers) == own, || format!("allowed: {allowed}; {headers:?}"))?;
+            ok(code == if allowed { 204 } else { 403 }, || format!("{code}: {answer}"))?;
+
+            let body = Body::from(asked.body.to_string());
+            let sent = request("POST").body(body).unwrap();
+            let (code, headers, answer) = ask_whole(&app, sent).await;
+            ok(shown(&headers) == own, || format!("allowed: {allowed}; {headers:?}"))?;
+            if allowed {
+                accepted(asked, code, &answer)
+            } else {
+                refused(asked, code, &answer, &world)?;
+                ok(word(&answer, "reason_text").contains(&page), || {
+                    format!("{page} is not named: {answer}")
+                })
+            }
         })
     });
 }
@@ -233,9 +311,9 @@ fn damage() -> impl Strategy<Value = Damage> {
         ][..]).prop_map(Damage::ContentType),
         2 => select(&[
             ("origin", "null"),
-            ("origin", "http://192.0.2.1"),
-            ("sec-fetch-site", "same-origin"),
-            ("sec-fetch-site", "none"),
+            ("origin", "http://till.example"),
+            ("sec-fetch-site", "same-site"),
+            ("sec-fetch-site", "cross-site"),
         ][..]).prop_map(|(name, value)| Damage::Browser(name, value)),
     ]
 }
@@ -306,7 +384,8 @@ fn damaged(asked: &Asked, damage: &Damage) -> Damaged {
     match damage {
         Damage::Extra(at) => {
             let places = places(&body, |_, v| v.is_object());
-            body.pointer_mut(at.get(&places)).unwrap()["zz_extra"] = json!(null);
+            let place: &String = at.get(&places);
+            body.pointer_mut(place).unwrap()["zz_extra"] = json!(null);
             sent.names = Some("zz_extra".into());
         }
         Damage::Type(at) => {
@@ -635,6 +714,7 @@ pub fn settings() -> impl Strategy<Value = File> {
             set("allow_inline_printer", flags.0.map(Into::into));
             set("allow_described_printer", flags.1.map(Into::into));
             set("allow_file_connection", flags.2.map(Into::into));
+            set("allowed_origins", flags.2.map(|_| vec!["https://till.example"].into()));
             set("log_level", level.map(Into::into));
             set("listen", listen.map(Into::into));
             set("log_file", log_file.map(Into::into));
@@ -712,7 +792,7 @@ fn wrong() -> impl Strategy<Value = Wrong> {
             ("queue_len", 10_001), ("idle_printer_secs", 9), ("idle_printer_secs", 86_401),
             ("max_described_printers", 0), ("max_described_printers", 1025),
         ][..]).prop_map(|(key, n)| Wrong::Number(key, n)),
-        1 => select(&["listen", "log_level"][..]).prop_map(Wrong::Word),
+        1 => select(&["listen", "log_level", "allowed_origins"][..]).prop_map(Wrong::Word),
         3 => (at(), select(&["method", "base", "cut", "qr", "code_page"][..]))
             .prop_map(|(printer, key)| Wrong::PrinterWord(printer, key)),
         2 => (at(), select(&[

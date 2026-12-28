@@ -359,7 +359,8 @@ async fn run(case: &Case) -> Result<(Arc<World>, Story), String> {
         // The worker of a printer that gave its place ends at once, but it must get its turn.
         tokio::time::sleep(Duration::from_millis(1)).await;
         let live: BTreeSet<String> = world.live();
-        let described = |key: &&String| ![SITES[FRONT].key, SITES[KITCHEN].key].contains(&key.as_str());
+        let stay = [SITES[FRONT].key, SITES[KITCHEN].key];
+        let described = |key: &&String| !stay.contains(&key.as_str());
         let kept = live.iter().filter(described).count();
         ok(kept <= case.max_described, || {
             format!("{kept} described printers are kept: {live:?}")

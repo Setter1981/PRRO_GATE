@@ -185,7 +185,7 @@ fn about() -> impl Strategy<Value = About> {
     (
         (words(), of(words()), words(), words()),
         (vec(0..5u32, 0..3), any::<bool>(), abilities(), abilities()),
-        (vec(words(), 0..3), of(any::<u32>())),
+        (vec(words(), 0..3), of(any::<u32>()), 0..9usize),
     )
         .prop_map(|(said, can, more)| About {
             schema_version: 2,
@@ -198,6 +198,7 @@ fn about() -> impl Strategy<Value = About> {
             features: can.3,
             ignored_settings: more.0,
             session: more.1,
+            browser_origins: more.2,
             listen: said.3,
         })
 }
@@ -256,7 +257,7 @@ fn an_answer_of_a_newer_service_is_read() {
 fn a_service_can_do_only_what_it_says() {
     let fields = [
         "schemas", "described_printers", "connections", "features", "build", "session",
-        "ignored_settings", "listen",
+        "ignored_settings", "browser_origins", "listen",
     ];
     let left_out = of(select(fields.to_vec()));
     check(seeds!("about"), (about(), left_out, tomorrow()), |(about, left_out, t)| {

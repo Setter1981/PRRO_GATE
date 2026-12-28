@@ -235,11 +235,7 @@ impl Paper {
         let n = self.world.with(|s| {
             let begun = s.tick();
             let on_key = |a: &&Attempt| a.key == self.key;
-            if s.attempts
-                .iter()
-                .filter(on_key)
-                .any(|a| a.ended.is_none())
-            {
+            if s.attempts.iter().filter(on_key).any(|a| a.ended.is_none()) {
                 s.broken
                     .push(format!("{}: two jobs on the printer at once", self.key));
             }
