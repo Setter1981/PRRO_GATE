@@ -153,11 +153,31 @@ pub fn check_met<S: Strategy>(
             break;
         }
     }
+    are_met(tallies, all);
+}
+
+/// [`check`] of as many cases of each of the `kinds`. What a tally counts, one kind makes in every
+/// case of it: that many there are, whatever is drawn.
+pub fn check_kinds<V: Debug>(
+    seeds: &'static str,
+    kinds: &[BoxedStrategy<V>],
+    tallies: &[&Tally],
+    property: impl Fn(&V) -> Verdict,
+) {
+    let n = kinds.len() as u32;
+    let each = cases().div_ceil(n);
+    for kind in kinds {
+        check_cases(each, seeds, kind, &property);
+    }
+    are_met(tallies, each * n);
+}
+
+fn are_met(tallies: &[&Tally], all: u32) {
     for tally in tallies {
         let (what, times, n) = (tally.what, tally.cases.get(), tally.once_in);
         println!("- {what}: {times} in {all} cases");
         assert!(
-            round < 64 || tally.is_met(all),
+            all < 64 || tally.is_met(all),
             "assertion: too rare, {what}: {times} in {all} cases, not one in {n}"
         );
     }

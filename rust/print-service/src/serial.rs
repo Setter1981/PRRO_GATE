@@ -19,8 +19,7 @@
 //! At most [`OPENS_IN_FLIGHT`] of one printer are waited out like that.
 
 use std::io::{self, ErrorKind, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use print_contract::v2::{
@@ -31,7 +30,9 @@ use print_contract::{reason, DriverPage};
 use crate::device::{Device, DeviceError, DeviceFuture, Handover, PortLook};
 use crate::driver::Pen;
 use crate::spooler::{off_runtime, InFlight, Stopped};
-use crate::status::{by_port_status, by_the_connection, unknown, Ask, Asked, Dialogue, ANSWER};
+use crate::status::{
+    by_port_status, by_the_connection, unknown, Ask, Asked, Dialogue, Doubt, Quiet, ANSWER,
+};
 use crate::usb::{self, UsbSystem, Wanted};
 
 /// How often a port that another program holds is tried again.
@@ -571,19 +572,34 @@ struct Time {
 }
 
 /// Ask the printer on an open port. The port must be drained: a question in the middle of a job would
-/// be taken for a part of it.
+/// be taken for a part of it. [`crate::device`] has the same for a network printer.
 fn ask(
     port: &mut dyn SerialPort,
-    in_doubt: bool,
+    doubt: &mut Doubt,
     deadline: Instant,
 ) -> Result<Asked, SerialError> {
-    let in_time = || deadline.min(Instant::now() + ANSWER);
-    let mut dialogue = Dialogue::begin(in_doubt);
-    while let Some(question) = dialogue.question() {
-        if dialogue.forgets() {
-            port.forget_input()?;
+    let mut dialogue = Dialogue::default();
+    if let Some(asked) = *doubt {
+        port.forget_input()?;
+        let quiet = Quiet::after(asked, deadline);
+        loop {
+            let Some(until) = quiet.until() else {
+                dialogue.stop("it did not become quiet");
+                break;
+            };
+            if port.read(until)?.is_none() {
+                break;
+            }
         }
-        let until = in_time();
+    }
+    while let Some(question) = dialogue.question() {
+        let until = Instant::now() + ANSWER;
+        if until > deadline {
+            dialogue.stop("there was no time left to wait for an answer");
+            break;
+        }
+        port.forget_input()?;
+        *doubt = Some(Instant::now());
         match port.write(&question, until) {
             Ok(()) => dialogue.heard(port.read(until)?),
             // Nothing of it has left, so the job that may follow is not taken for its end.
@@ -591,8 +607,8 @@ fn ask(
             Err(e) => return Err(e.after(0)),
         }
     }
-    if dialogue.may_have_more() && port.read(in_time())?.is_some() {
-        dialogue.had_more();
+    if dialogue.is_whole() {
+        *doubt = None;
     }
     Ok(dialogue.end())
 }
@@ -609,8 +625,8 @@ struct Found {
 struct Questions {
     link: Arc<Link>,
     line: Line,
-    /// [`Asked::in_doubt`] of the last time this printer was asked.
-    in_doubt: Arc<AtomicBool>,
+    /// Of the last time this printer was asked.
+    doubt: Arc<Mutex<Doubt>>,
     deadline: Instant,
 }
 
@@ -642,8 +658,8 @@ impl Questions {
             found.said.push(text);
         }
         if self.line.ask.query == StatusQuery::DleEot {
-            let asked = ask(port, self.in_doubt.load(Ordering::SeqCst), self.deadline)?;
-            self.in_doubt.store(asked.in_doubt, Ordering::SeqCst);
+            let mut doubt = self.doubt.lock().unwrap_or_else(PoisonError::into_inner);
+            let asked = ask(port, &mut doubt, self.deadline)?;
             found.said.push(asked.text);
             if asked.status.ready == Ready::Unknown && found.status.ready == Ready::No {
                 found.status.reasons.extend(asked.status.reasons);
@@ -664,8 +680,8 @@ pub struct SerialPrinter {
     kept: Arc<tokio::sync::Mutex<Option<Kept>>>,
     /// The opens that have not come back.
     opening: Arc<InFlight>,
-    /// [`Asked::in_doubt`] of the last time the printer was asked. Touched in the port's place only.
-    in_doubt: Arc<AtomicBool>,
+    /// Of the last time the printer was asked. Touched in the port's place only.
+    doubt: Arc<Mutex<Doubt>>,
 }
 
 impl SerialPrinter {
@@ -693,7 +709,7 @@ impl SerialPrinter {
             write_timeout,
             kept: Arc::new(tokio::sync::Mutex::new(None)),
             opening: InFlight::new(OPENS_IN_FLIGHT),
-            in_doubt: Arc::default(),
+            doubt: Arc::default(),
         }
     }
 
@@ -701,7 +717,7 @@ impl SerialPrinter {
         Questions {
             link: self.link.clone(),
             line: *line,
-            in_doubt: self.in_doubt.clone(),
+            doubt: self.doubt.clone(),
             deadline,
         }
     }
@@ -1131,4 +1147,65 @@ fn no_line() -> DeviceError {
         reason::DEVICE_CONNECT,
         "this printer needs the settings of its port with every job",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A printer that sends the answer of one that is well all the time, asked or not.
+    #[derive(Default)]
+    struct Noisy {
+        questions: usize,
+    }
+
+    impl SerialPort for Noisy {
+        fn write(&mut self, _bytes: &[u8], _deadline: Instant) -> Result<(), SerialError> {
+            self.questions += 1;
+            Ok(())
+        }
+
+        fn drain(&mut self, _deadline: Instant) -> Result<(), SerialError> {
+            Ok(())
+        }
+
+        fn lines(&self) -> Result<Lines, SerialError> {
+            Ok(Lines::default())
+        }
+
+        fn forget_input(&mut self) -> Result<(), SerialError> {
+            Ok(())
+        }
+
+        fn read(&mut self, _deadline: Instant) -> Result<Option<u8>, SerialError> {
+            std::thread::sleep(LOOK_EVERY);
+            Ok(Some(0x12))
+        }
+    }
+
+    /// A printer is asked only when the time is left to hear it out, and one in doubt only when it
+    /// became quiet; else nothing is said of it, and it stays in doubt.
+    #[test]
+    fn a_printer_that_cannot_be_heard_out_is_not_asked() {
+        let long_ago = Instant::now();
+        for (mut doubt, time, questions) in [
+            (None, ANSWER / 2, 0),
+            (None, 60 * ANSWER, 4),
+            (Some(long_ago), 5 * ANSWER / 2, 0),
+        ] {
+            let mut port = Noisy::default();
+            let had = doubt;
+            let deadline = Instant::now() + time;
+            let asked = ask(&mut port, &mut doubt, deadline).unwrap();
+            assert_eq!(port.questions, questions, "{time:?}");
+            assert!(Instant::now() < deadline);
+            let ready = if questions == 4 {
+                Ready::Yes
+            } else {
+                Ready::Unknown
+            };
+            assert_eq!(asked.status.ready, ready, "{}", asked.text);
+            assert_eq!(doubt, had);
+        }
+    }
 }

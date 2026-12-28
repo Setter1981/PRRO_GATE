@@ -23,7 +23,7 @@ use proptest::prelude::*;
 use proptest::sample::select;
 use serde_json::{json, Value};
 
-use crate::common::{check_met, get, ok, post_json, seeds, virtually, word, Tally, Verdict};
+use crate::common::{check_kinds, get,ok, post_json, seeds, virtually, word, Tally, Verdict};
 
 /// The printers there are: the model and the serial number.
 const PRINTERS: [(u16, Option<&str>); 6] = [
@@ -165,6 +165,59 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
         }
         all
     })
+}
+
+/// The kinds of cases: what [`MET`] counts begins one of them each, and any other steps follow.
+fn kinds() -> [BoxedStrategy<Vec<Step>>; 4] {
+    let its = |printer, keep| Means {
+        printer,
+        serial: Some(Serial::Its),
+        socket: None,
+        keep,
+    };
+    let job = |means, checked, pulled| Ask::Job {
+        means,
+        checked,
+        pulled,
+    };
+    // Kept, pulled out, and found in another socket; its file is another printer's by then.
+    let again = (0..2usize, 2..PRINTERS.len(), any::<bool>()).prop_map(move |(p, other, checked)| {
+        let ask = job(its(p, true), checked, None);
+        let moved = vec![
+            Change::Pull(p),
+            Change::Plug(other, 1),
+            Change::Plug(p, 2),
+        ];
+        vec![(vec![Change::Plug(p, 0)], ask), (moved, ask)]
+    });
+    // One serial number on two printers; one of them pulled out, and the other another driver's; and
+    // then another program's.
+    let refused = (2..4usize, any::<bool>()).prop_map(move |(p, checked)| {
+        let ask = job(its(p, false), checked, None);
+        let two = vec![Change::Plug(2, 0), Change::Plug(3, 1)];
+        let taken = vec![Change::Pull(5 - p), Change::Taken(p, true)];
+        let held = vec![Change::Taken(p, false), Change::Held(p, true)];
+        vec![(two, ask), (taken, ask), (held, ask)]
+    });
+    // Not ready; and then so, and pulled out in the middle of the job.
+    let out = (0..2usize, 1..30usize, any::<bool>()).prop_map(move |(p, taken, keep)| {
+        let no_paper = vec![Change::Plug(p, 0), Change::Says(p, Some(0x38))];
+        let fine = vec![Change::Says(p, Some(0x18))];
+        vec![
+            (no_paper, job(its(p, keep), true, None)),
+            (fine, job(its(p, keep), false, Some(taken))),
+        ]
+    });
+    let begun = |with: BoxedStrategy<Vec<Step>>| {
+        let case = (with, steps()).prop_map(|(with, then)| [with, then].concat());
+        case.boxed()
+    };
+    [
+        steps().boxed(),
+        begun(again.boxed()),
+        begun(refused.boxed()),
+        begun(out.boxed()),
+    ]
 }
 
 /// A printer that is plugged in.
@@ -645,8 +698,9 @@ async fn on_the_bus(steps: &[Step]) -> Result<[u32; 8], String> {
 
 #[test]
 fn a_job_is_on_the_usb_printer_it_describes_and_on_no_other() {
-    let tallies = MET.map(|what| Tally::of(what, 64));
-    check_met(seeds!("usb"), steps(), &tallies.each_ref(), |steps| {
+    let kinds = kinds();
+    let tallies = MET.map(|what| Tally::of(what, kinds.len() as u32));
+    check_kinds(seeds!("usb"), &kinds, &tallies.each_ref(), |steps| {
         let met = virtually(on_the_bus(steps))?;
         for (tally, n) in tallies.iter().zip(met) {
             tally.when(n > 0);

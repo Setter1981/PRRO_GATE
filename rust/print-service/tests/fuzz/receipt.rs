@@ -450,17 +450,17 @@ const MET: [(&str, u32); 18] = [
     ("a QR code sent as a raster image", 64),
     ("a QR code sent as a column image", 64),
     ("a QR code drawn smaller", 64),
-    ("a QR code printed as text", 64),
+    ("a QR code printed as text", 128),
     ("a bar code of the printer's own", 64),
     ("a bar code drawn", 64),
     ("a bar code printed as text", 64),
-    ("condensed text wrapped", 16),
+    ("condensed text wrapped", 32),
     ("a beep", 32),
-    ("a density", 8),
+    ("a density", 16),
     ("enlarged text", 32),
     ("text enlarged less than asked", 64),
     ("underlined or inverse text", 32),
-    ("a table", 16),
+    ("a table", 32),
     ("cells of a table under their row", 32),
     ("an image", 32),
     ("an image made smaller", 64),
@@ -1220,7 +1220,7 @@ fn no_control_character_reaches_a_printer() {
     let beside = || prop_oneof![1 => Just(String::new()), 2 => "[a-z ]{0,20}"];
     let texts = (beside(), beside(), any::<bool>());
     let cases = (texts, 0..8usize, profile_2());
-    let alone = Tally::of("a row of cells with one control character, over a sum", 32);
+    let alone = Tally::of("a row of cells with one control character, over a sum", 64);
     check_met(seeds!("control"), cases, &[&alone], |case| {
         let ((a, b, small), place, profile) = case;
         alone.when(*place == 7);

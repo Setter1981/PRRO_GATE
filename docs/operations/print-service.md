@@ -789,10 +789,12 @@ each, at most half a second for each. A printer that does not know it stays sile
 `no_answer`, and it prints as before — try it once with a look, and leave `status` out if it is so.
 It needs a connection that carries data back: a serial cable with the printer's transmit line, a
 network printer that answers on the same port, a USB printer that sends data. Bytes the printer sent
-before it was asked are thrown away. A printer whose answer did not come in time is asked more
-carefully the next time: one answer too many, and the service says `unknown`, not a guess. An answer
-that comes more than about a second late, to a question that was given up, cannot always be told from a
-new one: this is known, and such a printer should not have `status`.
+before it was asked are thrown away. `yes` and `no` are said by all four answers: one that did not come
+in time makes the look `unknown`, whatever the others said. The next question to such a printer waits
+until nothing has come from it for half a second, so a look or a checked job then takes that much longer
+(at most 2 seconds; a printer that never becomes quiet is not asked, `unknown`). An answer that comes
+later than one second after its question may be taken for a later question's: nothing in an answer says
+what it answers, so a printer as slow as that should not have `status`.
 
 **`check_before_print`** asks the same before each job. A printer known not to be ready gets **nothing**
 of the job, and the answer says why (HTTP 503):

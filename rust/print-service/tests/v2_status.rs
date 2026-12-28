@@ -24,6 +24,10 @@ struct Seen {
     answers: Option<[u8; 4]>,
     /// What it reads is left in the connection.
     asleep: bool,
+    /// An answer to an earlier question, soon after the next connection is made.
+    late: Option<u8>,
+    /// It reads nothing and sends without end.
+    noisy: bool,
     /// Each connection's bytes but the questions; and how many of these there were.
     got: Vec<Vec<u8>>,
     questions: usize,
@@ -87,6 +91,17 @@ impl Drop for Printer {
 async fn serve(mut conn: TcpStream, seen: Arc<Mutex<Seen>>) {
     let mut got = Vec::new();
     let mut buf = [0; 4096];
+    let (late, noisy) = {
+        let mut s = seen.lock().unwrap();
+        (s.late.take(), s.noisy)
+    };
+    if let Some(byte) = late {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = conn.write_all(&[byte]).await;
+    }
+    while noisy && conn.write_all(&[0x12]).await.is_ok() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     loop {
         while seen.lock().unwrap().asleep {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -176,6 +191,31 @@ async fn a_look_says_what_the_printer_answers() {
     assert_eq!(st["status"], status("unknown", json!([]), "none"));
     assert_eq!(st["state"], "ready");
     assert_eq!(printer.with(|s| s.questions), 9);
+}
+
+/// A box that puts a serial printer on the network: the late answer comes to the next connection. A
+/// link that owes an answer is asked again only when it is quiet.
+#[tokio::test]
+async fn a_late_answer_is_not_taken_for_a_new_one() {
+    let svc = Service::start("").await;
+    let printer = Printer::new(None).await;
+    let unknown = status("unknown", json!(["no_answer"]), "printer_answer");
+    let st = look(&svc, &printer.address, &asking()).await;
+    assert_eq!(st["status"], unknown);
+    // It was offline then, and is well now.
+    printer.with(|s| (s.answers, s.late) = (Some(WELL), Some(0x1A)));
+    let st = look(&svc, &printer.address, &asking()).await;
+    assert_eq!(st["status"], status("yes", json!([]), "printer_answer"));
+    assert_eq!(printer.with(|s| s.questions), 5);
+
+    printer.with(|s| s.answers = None);
+    let st = look(&svc, &printer.address, &asking()).await;
+    assert_eq!(st["status"], unknown);
+    printer.with(|s| (s.answers, s.noisy) = (Some(WELL), true));
+    let st = look(&svc, &printer.address, &asking()).await;
+    assert_eq!(st["status"], unknown);
+    let said = st["state_text"].as_str().unwrap();
+    assert!(said.contains("did not become quiet"), "{said}");
 }
 
 #[tokio::test]

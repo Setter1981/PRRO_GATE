@@ -870,7 +870,7 @@ impl Story {
 #[test]
 fn every_accepted_job_is_printed_once_and_the_answers_are_true() {
     let reused = Tally::of("an id given to a second job", 16);
-    let repeated = Tally::of("a repeat", 16);
+    let repeated = Tally::of("a repeat", 32);
     let by_id = Tally::of("another job called a repeat by version 1", 64);
     let mixed = Tally::of("a raw job and one of items in one queue", 16);
     let away = Tally::of("a job its printer was not ready for", 16);

@@ -5,7 +5,7 @@
 //! The bits are written from memory of Epson's description of `DLE EOT`; that they mean this on a
 //! real printer is on the list "To check on paper" in docs/operations/print-service.md.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use print_contract::v2::{Ready, Status, StatusQuery, StatusReason, StatusSource};
 
@@ -81,46 +81,66 @@ const ANSWERS: [&[Bit]; 4] = [
 /// The bits every answer has the same: 0 is off, 1 and 4 are on, 7 is off.
 const FIXED: (u8, u8) = (0b1001_0011, 0b0001_0010);
 
+/// When the last question was asked of a link that is in doubt: one that owes an answer. `None`: it
+/// owes none. Whoever asks sets it before each question, and takes it away when all were answered.
+pub type Doubt = Option<Instant>;
+
+/// The quiet window. Nothing in an answer says which question it is to, so a link in doubt is asked
+/// again only when nothing has come from it for as long as an answer may take, and no sooner than twice
+/// that after the question it owes the answer to. What comes until then is thrown away.
+///
+/// An answer that comes later than one second after its question may be taken for a later question's:
+/// this much is not kept out, and docs/operations/print-service.md says so.
+#[derive(Debug)]
+pub struct Quiet {
+    not_before: Instant,
+    end: Instant,
+}
+
+impl Quiet {
+    /// The window of a link whose last question was `asked` then. A printer that never stops sending
+    /// is waited for no longer than four answers may take, nor beyond the `deadline`.
+    pub fn after(asked: Instant, deadline: Instant) -> Quiet {
+        Quiet {
+            not_before: asked + 2 * ANSWER,
+            end: deadline.min(Instant::now() + 4 * ANSWER),
+        }
+    }
+
+    /// Until when nothing may come, from now on. `None`: there is no time left for that.
+    pub fn until(&self) -> Option<Instant> {
+        let until = self.not_before.max(Instant::now() + ANSWER);
+        (until <= self.end).then_some(until)
+    }
+}
+
 /// What the answers came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Asked {
     pub status: Status,
     /// In words.
     pub text: String,
-    /// An answer to these questions may still come: the next ones are asked with it in mind
-    /// ([`Dialogue::begin`]).
-    pub in_doubt: bool,
 }
 
-/// The questions, one at a time, and the answers so far.
-///
-/// Nothing in an answer says which question it is to. So the first one that does not come ends the
-/// questions: it could be taken for the answer to the next.
-#[derive(Debug)]
+/// The questions, one at a time, and the answers so far. What the printer has sent before a question
+/// is thrown away: it is no answer to it. The first answer that does not come ends the questions, and
+/// what the others said is not told: `yes` and `no` are said by four answers or not at all.
+#[derive(Debug, Default)]
 pub struct Dialogue {
-    in_doubt: bool,
     answers: Vec<u8>,
-    /// Why the answers are not to be trusted.
+    /// Why there are no four answers.
     broken: Option<String>,
 }
 
 impl Dialogue {
-    /// `in_doubt`: questions asked before were not answered in time ([`Asked::in_doubt`]). Their
-    /// answers may come now, in the place of these; then nothing is told but by all four, with no
-    /// fifth after them ([`Dialogue::may_have_more`]).
-    pub fn begin(in_doubt: bool) -> Dialogue {
-        Dialogue {
-            in_doubt,
-            answers: Vec::new(),
-            broken: None,
-        }
+    /// The printer cannot be asked now, and why.
+    pub fn stop(&mut self, why: &str) {
+        self.broken = Some(why.into());
     }
 
-    /// Whether what the printer has sent by now is thrown away before the next question. When answers
-    /// may come late, only before the first one: a late answer taken for this one, and the right one
-    /// thrown away, would be four again.
-    pub fn forgets(&self) -> bool {
-        !self.in_doubt || self.answers.is_empty()
+    /// Whether every question was answered: the link owes nothing.
+    pub fn is_whole(&self) -> bool {
+        self.answers.len() == ANSWERS.len()
     }
 
     /// The next question.
@@ -144,18 +164,17 @@ impl Dialogue {
         }
     }
 
-    /// Whether it is to be seen, for as long as an answer may take, that no byte comes after the
-    /// last answer.
-    pub fn may_have_more(&self) -> bool {
-        self.in_doubt && self.broken.is_none()
-    }
-
-    /// One did come: the answers were not to these questions.
-    pub fn had_more(&mut self) {
-        self.broken = Some("the answers are not to these questions".into());
-    }
-
     pub fn end(self) -> Asked {
+        if let Some(why) = self.broken {
+            return Asked {
+                status: Status {
+                    ready: Ready::Unknown,
+                    reasons: vec![StatusReason::NoAnswer],
+                    source: StatusSource::PrinterAnswer,
+                },
+                text: format!("the printer, asked: {why}"),
+            };
+        }
         let said = self.answers.iter().zip(&ANSWERS);
         let bits: Vec<&Bit> = said
             .flat_map(|(a, bits)| bits.iter().filter(move |b| a & b.0 != 0))
@@ -167,23 +186,7 @@ impl Dialogue {
             }
         }
         let bad = reasons.iter().any(|r| *r != StatusReason::PaperLow);
-        let ready = match (&self.broken, bad) {
-            (None, false) => Ready::Yes,
-            (None, true) => Ready::No,
-            (Some(_), true) if !self.in_doubt => Ready::No,
-            (Some(_), _) => {
-                reasons.clear();
-                Ready::Unknown
-            }
-        };
-        if self.broken.is_some() {
-            reasons.push(StatusReason::NoAnswer);
-        }
-        let mut words: Vec<&str> = Vec::new();
-        if ready != Ready::Unknown {
-            words.extend(bits.iter().map(|b| b.1));
-        }
-        words.extend(self.broken.as_deref());
+        let words: Vec<&str> = bits.iter().map(|b| b.1).collect();
         let text = if words.is_empty() {
             "the printer answers that it is ready".to_string()
         } else {
@@ -191,12 +194,11 @@ impl Dialogue {
         };
         Asked {
             status: Status {
-                ready,
+                ready: if bad { Ready::No } else { Ready::Yes },
                 reasons,
                 source: StatusSource::PrinterAnswer,
             },
             text,
-            in_doubt: self.broken.is_some(),
         }
     }
 }
@@ -251,16 +253,16 @@ mod tests {
     /// The answers of a printer that is well.
     const WELL: [u8; 4] = [0x12; 4];
 
-    fn told(in_doubt: bool, answers: &[Option<u8>], more: bool) -> Asked {
-        let mut d = Dialogue::begin(in_doubt);
+    fn told(answers: &[Option<u8>]) -> Asked {
+        let mut d = Dialogue::default();
         for (n, a) in (1u8..).zip(answers) {
             assert_eq!(d.question(), Some([0x10, 0x04, n]));
+            assert!(!d.is_whole());
             d.heard(*a);
         }
         assert_eq!(d.question(), None);
-        if d.may_have_more() && more {
-            d.had_more();
-        }
+        let whole = answers.len() == 4 && answers.iter().all(|a| a.is_some_and(|a| a & 0x93 == 0x12));
+        assert_eq!(d.is_whole(), whole);
         d.end()
     }
 
@@ -286,7 +288,7 @@ mod tests {
         ] {
             let mut answers = WELL;
             answers[n - 1] |= mask;
-            let asked = told(false, &answers.map(Some), false);
+            let asked = told(&answers.map(Some));
             let well = want.iter().all(|r| *r == PaperLow);
             let ready = if well { Ready::Yes } else { Ready::No };
             let status = Status {
@@ -295,10 +297,8 @@ mod tests {
                 source: StatusSource::PrinterAnswer,
             };
             assert_eq!(asked.status, status, "{n} {mask:#x}");
-            assert!(!asked.in_doubt);
         }
-        let all = [0x1A, 0x36, 0x1A, 0x72].map(Some);
-        let asked = told(false, &all, false);
+        let asked = told(&[0x1A, 0x36, 0x1A, 0x72].map(Some));
         assert_eq!(
             asked.status.reasons,
             [Offline, CoverOpen, PaperOut, CutterError]
@@ -338,48 +338,37 @@ mod tests {
         }
     }
 
+    /// Neither ready nor not ready, whatever it had said before.
     #[test]
     fn a_printer_that_does_not_answer_is_not_called_ready() {
         for answers in [
             vec![None],
             vec![Some(0x12), None],
-            vec![Some(0x12), Some(0x12), Some(0x12), None],
+            vec![Some(0x1A), None],
+            vec![Some(0x12), Some(0x32), Some(0x12), None],
             vec![Some(0x12), Some(0x12), Some(0xFF)],
             vec![Some(0x00)],
         ] {
-            let asked = told(false, &answers, false);
+            let asked = told(&answers);
             assert_eq!(asked.status.ready, Ready::Unknown, "{answers:?}");
             assert_eq!(asked.status.reasons, [NoAnswer]);
-            assert!(asked.in_doubt);
+            assert_eq!(asked.status.source, StatusSource::PrinterAnswer);
         }
-        // What it had said before that stands.
-        let asked = told(false, &[Some(0x1A), None], false);
-        assert_eq!(asked.status.ready, Ready::No);
-        assert_eq!(asked.status.reasons, [Offline, NoAnswer]);
     }
 
-    /// The printer answers late; these are the answers to the questions before.
+    /// Nothing comes for as long as an answer may take, and until twice that after the last question.
     #[test]
-    fn late_answers_are_not_taken_for_these() {
-        let asked = told(true, &WELL.map(Some), true);
-        assert_eq!(asked.status.ready, Ready::Unknown);
-        assert!(asked.in_doubt);
-        let asked = told(true, &[Some(0x1A), None], false);
-        assert_eq!(asked.status.ready, Ready::Unknown);
-        assert_eq!(asked.status.reasons, [NoAnswer]);
-        // None came late: these are the answers.
-        let asked = told(true, &WELL.map(Some), false);
-        assert_eq!(asked.status.ready, Ready::Yes);
-        assert!(!asked.in_doubt);
-        // Nobody is late: nothing is waited for.
-        for in_doubt in [false, true] {
-            let mut d = Dialogue::begin(in_doubt);
-            assert!(d.forgets());
-            for answer in WELL {
-                d.heard(Some(answer));
-                assert_eq!(d.forgets(), !in_doubt);
-            }
-            assert_eq!(d.may_have_more(), in_doubt);
-        }
+    fn a_link_in_doubt_is_given_time_to_be_quiet() {
+        let now = Instant::now();
+        let far = now + Duration::from_secs(60);
+        // A question of just now, whoever asked it did not wait for the answer.
+        assert!(Quiet::after(now, far).until().unwrap() >= now + 2 * ANSWER);
+        // One of long ago.
+        let quiet = Quiet::after(now - 4 * ANSWER, far);
+        assert!(quiet.until().unwrap() >= now + ANSWER);
+        // No time for that.
+        assert_eq!(Quiet::after(now, now + ANSWER).until(), None);
+        // Not without end.
+        assert!(quiet.end <= Instant::now() + 4 * ANSWER);
     }
 }
