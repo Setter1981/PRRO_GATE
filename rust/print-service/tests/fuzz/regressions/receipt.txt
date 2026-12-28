@@ -1,0 +1,13 @@
+# Seeds of cases that failed once; each is tried again before the new ones.
+# An ESC of the text sent to the printer.
+cc db2ed88056b2c18c4b2d54a4aa3c058f418c78957ab19e654afc0421e193dad4
+# A line one character too long.
+cc 88f89b1c30bf5d3f163edbda0b3348611f71697fce4ffea9350b3171e94c2c9d
+# The high byte of a QR code's length.
+cc 4963a5277f29c1036fdf06ff2534745bb525839825d26bb1357814fc60eb543c
+# The right part of a pair cut short.
+cc a829636d6eeb57323212cbcd3d041b5df31c34d992ecd971fdd68d15bb8672f0
+# A cut nobody asked for.
+cc 0289447c5c267dce023d82273810ca6793001794e4379862c215900d1600c611
+# A character the page has, replaced.
+cc 8f21a8a91a0ea5a48749a59b067d85e4faebc06359b40b82c3472739bf69d8d8

@@ -1,0 +1,11 @@
+# Seeds of cases that failed once; each is tried again before the new ones.
+# A printer that gave its place away took its job ids with it.
+cc 34c47c104f47719908d802b91b96f0d32bc70b81a62c430861988cb2e0c208d1
+# A printer that a request holds was dropped as idle.
+cc 95a468d1b962c5c8e8792e9d7a826a08a610df82c2a9d75904eae1501a7c75d1
+# Two jobs of one printer in the other order.
+cc ddea8eb4b195eb43a4a999782193f4803e6762dae9c86d52b3dd78fc48a7f700
+# A failed job was tried again.
+cc 4cedc0955635ddc94611ad767a4b1530c68b808dd34a7e8d998d14d7925c56f2
+# "Printed" before the printer had it.
+cc 3bc5d7bdd0b65c4ee5ef91fef8b7e9db099fe62cdb2c6e60e5711d6abd2126d6
