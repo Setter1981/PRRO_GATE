@@ -1,0 +1,653 @@
+//! Lane Q: who prints when. Requests of both versions to several printers at once, printers that
+//! fail and hang, waits, displacement, a stop — and after it all, what the devices saw against what
+//! the callers were told.
+//!
+//! Known and allowed, so not generated: a version 1 request that describes the address of a printer
+//! the settings name, or one address in two spellings, makes a queue of its own (version 1 as it
+//! always was). A look goes to the device past its queue, so a look and a job may be on one device
+//! at once.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use print_service::printers::Registry;
+use print_service::{api, Settings};
+use proptest::prelude::*;
+use serde_json::{json, Value};
+
+use crate::common::{check, get, ok, post_json, seeds, virtually, word, Verdict};
+use crate::fake::{Attempt, Fault, Moment, World};
+
+const QUEUE_LEN: usize = 3;
+const MAX_WAIT: u64 = 3000;
+const WRITE_TIMEOUT: u64 = 2000;
+/// Longer than any [`Fault::Works`].
+const STOP_GRACE: u64 = 1000;
+/// Virtual milliseconds an answer may take over its own wait.
+const MARGIN: u64 = 5;
+
+/// The printers of a case: what their keys must be, and the addresses requests call them by.
+struct Site {
+    key: &'static str,
+    /// The address of a version 1 request that describes it.
+    inline: Option<&'static str>,
+    /// The connections of version 2 requests, each another spelling of the same printer.
+    spellings: &'static [&'static str],
+}
+
+/// The first is `front` of the settings; the last four are there to take places.
+const SITES: [Site; 8] = [
+    Site {
+        key: "tcp:front.shop:9100",
+        inline: None,
+        spellings: &["front.shop:9100", "Front.Shop.:9100"],
+    },
+    Site {
+        key: "tcp:kitchen.shop:9100",
+        inline: Some("kitchen.shop:9100"),
+        spellings: &["kitchen.shop:9100", "KITCHEN.shop.:09100"],
+    },
+    Site {
+        key: "tcp:[2001:db8::1]:9100",
+        inline: None,
+        spellings: &["[2001:db8::1]:9100", "[2001:0DB8:0:0::0001]:9100"],
+    },
+    Site {
+        key: "serial:COM3",
+        inline: None,
+        spellings: &["COM3", "com3"],
+    },
+    other("tcp:192.0.2.21:9100", &["192.0.2.21:9100"]),
+    other("tcp:192.0.2.22:9100", &["192.0.2.22:9100"]),
+    other("tcp:192.0.2.23:9100", &["192.0.2.23:9100"]),
+    other("tcp:192.0.2.24:9100", &["192.0.2.24:9100"]),
+];
+
+const fn other(key: &'static str, spellings: &'static [&'static str]) -> Site {
+    Site {
+        key,
+        inline: None,
+        spellings,
+    }
+}
+
+const FRONT: usize = 0;
+const KITCHEN: usize = 1;
+
+#[derive(Debug, Clone)]
+struct Case {
+    max_described: usize,
+    idle_ms: u64,
+    steps: Vec<Step>,
+    /// Whether everything is let to finish before the stop.
+    settled: bool,
+    /// Requests that come while the service stops.
+    late: Vec<Ask>,
+}
+
+#[derive(Debug, Clone)]
+enum Step {
+    Together(Vec<Ask>),
+    Wait(u64),
+    Script(usize, Fault),
+}
+
+#[derive(Debug, Clone)]
+struct Ask {
+    /// Milliseconds after its group.
+    after: u64,
+    site: usize,
+    /// By which version, name, spelling and profile.
+    way: usize,
+    what: What,
+}
+
+#[derive(Debug, Clone)]
+enum What {
+    Print {
+        /// `None`: queue mode.
+        wait: Option<u64>,
+        id: Option<u8>,
+        /// The body every request with this id has, or one of its own.
+        same: bool,
+    },
+    Look(u64),
+    Sheet(u64),
+}
+
+fn wait() -> impl Strategy<Value = u64> {
+    prop_oneof![Just(0), 1..60u64, 300..1500u64, Just(5000)]
+}
+
+fn ask(sites: impl Strategy<Value = usize>) -> impl Strategy<Value = Ask> {
+    let what = prop_oneof![
+        6 => (proptest::option::of(wait()), proptest::option::of(0..3u8), any::<bool>())
+            .prop_map(|(wait, id, same)| What::Print { wait, id, same }),
+        2 => wait().prop_map(What::Look),
+        1 => wait().prop_map(What::Sheet),
+    ];
+    let after = prop_oneof![4 => Just(0), 2 => 1..10u64, 1 => 100..900u64];
+    (after, sites, 0..12usize, what).prop_map(|(after, site, way, what)| Ask {
+        after,
+        site,
+        way,
+        what,
+    })
+}
+
+fn fault() -> impl Strategy<Value = Fault> {
+    prop_oneof![
+        3 => (0..40u64).prop_map(Fault::Works),
+        2 => (100..900u64).prop_map(Fault::Works),
+        1 => Just(Fault::Refuses),
+        1 => (0..1000usize).prop_map(Fault::Breaks),
+        3 => (0..1000usize).prop_map(Fault::Hangs),
+    ]
+}
+
+fn case() -> impl Strategy<Value = Case> {
+    let near = || ask(prop_oneof![3 => 0..4usize, 1 => 4..8usize]);
+    let step = prop_oneof![
+        5 => proptest::collection::vec(near(), 1..=3).prop_map(Step::Together),
+        2 => prop_oneof![1..50u64, 100..1200u64, Just(4000)].prop_map(Step::Wait),
+        2 => (0..4usize, fault()).prop_map(|(p, f)| Step::Script(p, f)),
+        // Other printers take the places.
+        1 => proptest::collection::vec(ask(4..8usize), 2..=4).prop_map(Step::Together),
+    ];
+    (
+        1..=4usize,
+        prop_oneof![Just(0), 20..60u64, Just(400), Just(600_000)],
+        proptest::collection::vec(step, 1..16),
+        any::<bool>(),
+        proptest::collection::vec(near(), 0..4),
+    )
+        .prop_map(|(max_described, idle_ms, steps, settled, late)| Case {
+            max_described,
+            idle_ms,
+            steps,
+            settled,
+            late,
+        })
+}
+
+/// A request that was answered.
+#[derive(Debug)]
+struct Told {
+    n: usize,
+    ask: Ask,
+    sent: Moment,
+    answered: Moment,
+    code: u16,
+    answer: Value,
+}
+
+impl Told {
+    fn key(&self) -> &'static str {
+        SITES[self.ask.site].key
+    }
+
+    fn reason(&self) -> &str {
+        word(&self.answer, "reason_code")
+    }
+
+    fn outcome(&self) -> &str {
+        word(&self.answer, "outcome")
+    }
+
+    fn job_id(&self) -> &str {
+        word(&self.answer, "job_id")
+    }
+
+    fn is_look(&self) -> bool {
+        matches!(self.ask.what, What::Look(_))
+    }
+
+    fn refused(&self) -> bool {
+        self.outcome() == "refused" || (self.is_look() && self.code != 200)
+    }
+
+    /// A job of its own was accepted.
+    fn accepted(&self) -> bool {
+        !self.is_look() && !self.refused() && self.answer["duplicate"] != true
+    }
+
+    /// The wait it asked for; `None`: queue mode.
+    fn wait(&self) -> Option<u64> {
+        let asked = match self.ask.what {
+            What::Print { wait, .. } => wait,
+            What::Look(wait) | What::Sheet(wait) => Some(wait),
+        };
+        asked.map(|w| w.min(MAX_WAIT))
+    }
+
+    fn mark(&self) -> Option<String> {
+        mark(self.n, &self.ask.what)
+    }
+}
+
+/// The text of a print job, whole on a line of any printer.
+fn mark(n: usize, what: &What) -> Option<String> {
+    match what {
+        What::Print {
+            id: Some(id),
+            same: true,
+            ..
+        } => Some(format!("@{id};")),
+        What::Print { .. } => Some(format!("#{n};")),
+        What::Look(_) | What::Sheet(_) => None,
+    }
+}
+
+/// Send request `n` the way `ask` says.
+async fn send(app: &Router, n: usize, ask: &Ask) -> (u16, Value) {
+    let site = &SITES[ask.site];
+    let version_1 = ask.way % 3 == 0;
+    let spelling = site.spellings[ask.way % site.spellings.len()];
+    let connection = if site.key.starts_with("serial") {
+        json!({"kind": "serial", "port": spelling, "baud": 9600})
+    } else {
+        json!({"kind": "tcp", "address": spelling})
+    };
+    let profile = match ask.way % 4 {
+        0 => json!({"base": "58mm"}),
+        1 => json!({"base": "80mm", "code_page": "cp1251", "feed_after": 2, "cut_after": true}),
+        2 => json!({"base": "80mm", "chars_per_line": 40, "drawer": true}),
+        _ => json!({"base": "58mm", "chars_per_line": 16, "qr": "none"}),
+    };
+    let described = json!({"connection": connection, "profile": profile});
+    match &ask.what {
+        What::Print { wait, id, .. } => {
+            let name = match (ask.site, site.inline) {
+                (FRONT, _) if version_1 => Some(json!("front")),
+                (_, Some(address)) if version_1 => {
+                    Some(json!({"method": "escpos_tcp", "address": address, "base": "58mm"}))
+                }
+                _ => None,
+            };
+            let (path, schema, printer) = match name {
+                Some(name) => ("/v1/print", 1, name),
+                None => ("/v2/print", 2, described),
+            };
+            let mut body = json!({
+                "schema_version": schema,
+                "printer": printer,
+                "mode": if wait.is_some() { "wait" } else { "queue" },
+                "items": [{"kind": "text", "text": mark(n, &ask.what)}],
+            });
+            if let Some(ms) = wait {
+                body["wait_ms"] = json!(ms);
+            }
+            if let Some(id) = id {
+                body["job_id"] = json!(format!("order-{id}"));
+            }
+            post_json(app, path, &body).await
+        }
+        What::Look(ms) if version_1 && ask.site == FRONT => {
+            get(app, &format!("/v1/printers/front/status?wait_ms={ms}")).await
+        }
+        What::Sheet(ms) if version_1 && ask.site == FRONT => {
+            let path = format!("/v1/printers/front/test?wait_ms={ms}");
+            post_json(app, &path, &Value::Null).await
+        }
+        What::Look(ms) | What::Sheet(ms) => {
+            let body = json!({"schema_version": 2, "printer": described, "wait_ms": ms});
+            let path = if matches!(ask.what, What::Look(_)) {
+                "/v2/look"
+            } else {
+                "/v2/test"
+            };
+            post_json(app, path, &body).await
+        }
+    }
+}
+
+/// What came of a case.
+struct Story {
+    told: Vec<Told>,
+    attempts: Vec<Attempt>,
+    /// When the stop began.
+    stop: Moment,
+}
+
+async fn run(case: &Case) -> Result<(Arc<World>, Story), String> {
+    let mut settings = Settings::from_toml(
+        "[[printer]]\nname = \"front\"\nmethod = \"escpos_tcp\"\naddress = \"front.shop:9100\"\n\
+         base = \"58mm\"",
+    )
+    .unwrap();
+    settings.queue_len = QUEUE_LEN;
+    settings.max_wait = Duration::from_millis(MAX_WAIT);
+    settings.write_timeout = Duration::from_millis(WRITE_TIMEOUT);
+    settings.stop_grace = Duration::from_millis(STOP_GRACE);
+    settings.idle_printer = Duration::from_millis(case.idle_ms);
+    settings.max_described_printers = case.max_described;
+    settings.allow_inline_printer = true;
+
+    let world = World::new();
+    let reg = Registry::start_on(&settings, world.systems());
+    let app = api::router(reg.clone());
+    let mut asks = 0;
+    let mut waiting = Vec::new();
+    let mut fire = |ask: &Ask| {
+        let (n, ask) = (asks, ask.clone());
+        asks += 1;
+        let (app, world) = (app.clone(), world.clone());
+        waiting.push(tokio::spawn(async move {
+            if ask.after > 0 {
+                tokio::time::sleep(Duration::from_millis(ask.after)).await;
+            }
+            let sent = world.tick();
+            let (code, answer) = send(&app, n, &ask).await;
+            Told {
+                n,
+                ask,
+                sent,
+                answered: world.tick(),
+                code,
+                answer,
+            }
+        }));
+    };
+    for step in &case.steps {
+        match step {
+            Step::Together(group) => group.iter().for_each(&mut fire),
+            Step::Wait(ms) => tokio::time::sleep(Duration::from_millis(*ms)).await,
+            Step::Script(site, fault) => world.set(SITES[*site].key, *fault),
+        }
+        // The worker of a printer that gave its place ends at once, but it must get its turn.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let live: BTreeSet<String> = world.live();
+        let described = |key: &&String| ![SITES[FRONT].key, SITES[KITCHEN].key].contains(&key.as_str());
+        let kept = live.iter().filter(described).count();
+        ok(kept <= case.max_described, || {
+            format!("{kept} described printers are kept: {live:?}")
+        })?;
+    }
+    if case.settled {
+        // Every job there can be, each as slow as a printer may be.
+        tokio::time::sleep(Duration::from_secs(300)).await;
+    }
+    let stop = world.tick();
+    reg.begin_stop();
+    case.late.iter().for_each(&mut fire);
+    reg.join_workers().await;
+    let took = world.tick().ms - stop.ms;
+    ok(took <= STOP_GRACE + MARGIN, || {
+        format!("the stop took {took} ms")
+    })?;
+    let mut told = Vec::new();
+    for w in waiting {
+        told.push(w.await.map_err(|e| format!("a request was not answered: {e}"))?);
+    }
+    drop(app);
+    drop(reg);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let left = world.live();
+    ok(left.is_empty(), || {
+        format!("after the stop there still are {left:?}")
+    })?;
+    let attempts = world.attempts();
+    Ok((
+        world,
+        Story {
+            told,
+            attempts,
+            stop,
+        },
+    ))
+}
+
+impl Story {
+    /// The jobs `t`'s answer is about, on its printer.
+    fn jobs_of(&self, t: &Told) -> Vec<&Attempt> {
+        let its = |a: &&Attempt| a.key == t.key() && a.job_id == t.job_id();
+        self.attempts.iter().filter(its).collect()
+    }
+
+    /// The jobs accepted for a printer.
+    fn accepted(&self, key: &str) -> impl Iterator<Item = &Told> {
+        let key = key.to_string();
+        self.told
+            .iter()
+            .filter(move |t| t.accepted() && t.key() == key)
+    }
+
+    /// Q1, Q4: a job is on paper once, whole, whoever asks for it again; a refused one is not.
+    fn once(&self, settled: bool) -> Verdict {
+        for t in &self.told {
+            let jobs = self.jobs_of(t);
+            if t.is_look() || (t.refused() && !t.job_id().starts_with("order-")) {
+                ok(jobs.is_empty(), || format!("printed all the same: {t:?}"))?;
+                continue;
+            }
+            if t.refused() {
+                continue;
+            }
+            ok(jobs.len() <= 1, || {
+                format!("{} times on the printer: {t:?}", jobs.len())
+            })?;
+            let same = |o: &&Told| o.job_id() == t.job_id();
+            let firsts = self.accepted(t.key()).filter(same).count();
+            ok(firsts == 1, || {
+                format!("{firsts} jobs were accepted with the id of {t:?}")
+            })?;
+            if settled && t.answered.n < self.stop.n {
+                ok(jobs.iter().any(|a| a.ended.is_some()), || {
+                    format!("never sent to its printer: {t:?}")
+                })?;
+            }
+            if t.accepted() {
+                // The test sheet begins with PRINT TEST.
+                let text = t.mark().unwrap_or("PRINT".into());
+                let its = |a: &&Attempt| a.has(&text);
+                ok(jobs.iter().all(its), || {
+                    format!("another text on paper than that of {t:?}")
+                })?;
+            }
+        }
+        // The text of a request that was refused, or that repeated another one, is nowhere.
+        for t in self.told.iter().filter(|t| !t.accepted()) {
+            if let Some(mark) = t.mark().filter(|m| m.starts_with('#')) {
+                ok(!self.attempts.iter().any(|a| a.has(&mark)), || {
+                    format!("on paper all the same: {t:?}")
+                })?;
+            }
+        }
+        for a in &self.attempts {
+            let its = |t: &Told| t.job_id() == a.job_id;
+            ok(self.accepted(&a.key).any(its), || {
+                format!("nobody asked for {a:?}")
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Q5: the answer is what had happened by then.
+    fn truth(&self) -> Verdict {
+        for t in self.told.iter().filter(|t| !t.is_look() && !t.refused()) {
+            let job = self.jobs_of(t).first().copied();
+            let by_then = job.and_then(|a| a.result_before(t.answered));
+            let true_words = match t.outcome() {
+                "printed" => by_then == Some(Ok(())),
+                "failed" => by_then == Some(Err(t.reason())),
+                // A new job in queue mode is not waited for.
+                "queued" => t.wait().is_none() && (t.accepted() || by_then.is_none()),
+                "accepted_not_finished" => t.wait().is_some() && by_then.is_none(),
+                _ => false,
+            };
+            ok(true_words, || {
+                format!("the answer is not true: {t:?}; the job: {job:?}")
+            })?;
+        }
+        for a in &self.attempts {
+            let whole = a.taken == a.bytes.len();
+            let printed = a.ended.is_some_and(|(_, r)| r.is_ok());
+            ok(printed == whole || a.ended.is_none(), || {
+                format!("printed in part: {a:?}")
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Q2: a printer's jobs go in the order they were accepted in.
+    fn order(&self) -> Verdict {
+        for b in self.told.iter().filter(|t| t.accepted()) {
+            let Some(second) = self.jobs_of(b).first().copied() else {
+                continue;
+            };
+            for a in self.accepted(b.key()).filter(|a| a.answered.n < b.sent.n) {
+                let first = self.jobs_of(a).first().copied();
+                ok(first.is_some_and(|a| a.begun.n < second.begun.n), || {
+                    format!("{b:?} was printed before {a:?}")
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Q6: nobody waits longer than they asked to, and no printer waits for another one.
+    fn in_time(&self) -> Verdict {
+        for t in &self.told {
+            let took = t.answered.ms - t.sent.ms;
+            let most = t.wait().unwrap_or(0) + MARGIN;
+            ok(took <= most, || {
+                format!("answered after {took} ms, not {most}: {t:?}")
+            })?;
+            let gave_up = t.outcome() == "accepted_not_finished"
+                || (t.is_look() && t.answer["state"] == "unknown");
+            let cut_short = took < t.wait().unwrap_or(0) && t.answered.n < self.stop.n;
+            ok(!(gave_up && cut_short), || {
+                format!("gave up after {took} ms: {t:?}")
+            })?;
+        }
+        for t in self.told.iter().filter(|t| t.accepted()) {
+            let Some(job) = self.jobs_of(t).first().copied() else {
+                continue;
+            };
+            let on_it = self.attempts.iter().filter(|a| a.key == job.key);
+            let before = on_it
+                .filter(|a| a.begun.n < job.begun.n)
+                .filter_map(|a| a.ended.map(|(at, _)| at.ms));
+            let free = before.max().unwrap_or(0).max(t.sent.ms);
+            ok(job.begun.ms <= free + MARGIN, || {
+                format!("its printer was free at {free} ms: {job:?}")
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Whether `t` keeps its printer busy at some moment of `other`'s being answered.
+    fn busy_during(&self, t: &Told, other: &Told) -> bool {
+        let job_over = |a: &&Attempt| a.result_before(other.sent).is_some();
+        let done = !t.accepted() || self.jobs_of(t).iter().any(|a| job_over(&a));
+        let answered = t.answered.n < other.sent.n;
+        !t.refused() && t.sent.n < other.answered.n && !(answered && done)
+    }
+
+    /// Q7, Q8: why requests are refused.
+    fn refusals(&self, case: &Case) -> Verdict {
+        for t in &self.told {
+            let late = t.sent.n > self.stop.n;
+            // Version 1 answers a look while it stops, as it always did.
+            let v1_look = t.is_look() && t.answer["schema_version"] == 1;
+            if late && !v1_look {
+                ok(t.reason() == "stopping" && t.code == 503, || {
+                    format!("accepted after the stop began: {t:?}")
+                })?;
+                continue;
+            }
+            if !t.refused() {
+                continue;
+            }
+            let others = self.told.iter().filter(|o| o.n != t.n && self.busy_during(o, t));
+            let rightly = match t.reason() {
+                "queue_full" => {
+                    let queued = others.filter(|o| o.accepted() && o.key() == t.key());
+                    queued.count() >= QUEUE_LEN
+                }
+                "too_many_printers" => {
+                    let described = others.filter(|o| o.ask.site != FRONT);
+                    let busy: BTreeSet<&str> = described.map(Told::key).collect();
+                    busy.len() >= case.max_described
+                        && !busy.contains(t.key())
+                        && t.ask.site != FRONT
+                }
+                "stopping" => t.answered.n > self.stop.n,
+                _ => false,
+            };
+            ok(rightly && t.code == 503, || format!("refused for nothing: {t:?}"))?;
+        }
+        let started = |a: &&Attempt| a.begun.n > self.stop.n;
+        ok(!self.attempts.iter().any(|a| started(&a)), || {
+            "a job was begun after the stop".to_string()
+        })?;
+        for a in &self.attempts {
+            let in_grace = matches!(a.fault, Fault::Works(_));
+            ok(!in_grace || a.ended.is_some(), || {
+                format!("the stop did not let it finish: {a:?}")
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Q9: a look says what the device showed it.
+    fn looks(&self, world: &World) -> Verdict {
+        let looks = world.looks();
+        for t in self.told.iter().filter(|t| t.is_look() && !t.refused()) {
+            let its = |showed: bool| {
+                looks.iter().any(|l| {
+                    let within = l.key == t.key() && l.begun.n > t.sent.n;
+                    let showed_so = |(at, s): (Moment, bool)| at.n < t.answered.n && s == showed;
+                    within && l.ended.is_some_and(showed_so)
+                })
+            };
+            let true_words = match word(&t.answer, "state") {
+                "ready" => its(true),
+                "unreachable" => its(false),
+                "unknown" => true,
+                _ => false,
+            };
+            ok(true_words, || format!("the look saw nothing such: {t:?}"))?;
+        }
+        Ok(())
+    }
+
+    /// Q7: a named printer, and one version 1 described, is made once and stays.
+    fn made_once(&self, world: &World) -> Verdict {
+        let made = world.made();
+        let of = |site: usize| made.iter().filter(move |m| m.key == SITES[site].key);
+        ok(of(FRONT).count() == 1, || {
+            "the named printer was made again".to_string()
+        })?;
+        let version_1 = |t: &&Told| {
+            t.ask.site == KITCHEN && t.answer["schema_version"] == 1 && !t.refused()
+        };
+        if let Some(since) = self.told.iter().filter(version_1).map(|t| t.answered.n).min() {
+            ok(of(KITCHEN).all(|m| m.at.n < since), || {
+                "a printer of version 1 was dropped and made again".to_string()
+            })?;
+        }
+        ok(
+            made.iter()
+                .all(|m| SITES.iter().any(|s| s.key == m.key.as_str())),
+            || format!("a printer nobody described: {made:?}"),
+        )
+    }
+}
+
+#[test]
+fn every_accepted_job_is_printed_once_and_the_answers_are_true() {
+    check(seeds!("queue"), case(), |case| {
+        let (world, story) = virtually(run(case))?;
+        ok(world.broken().is_empty(), || world.broken().join("; "))?;
+        story.once(case.settled)?;
+        story.truth()?;
+        story.order()?;
+        story.in_time()?;
+        story.refusals(case)?;
+        story.looks(&world)?;
+        story.made_once(&world)
+    });
+}

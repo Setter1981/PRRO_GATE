@@ -1,0 +1,117 @@
+//! Running a property, the clock, and asking the service.
+
+use std::fmt::Debug;
+use std::future::Future;
+
+use axum::body::Body;
+use axum::http::Request;
+use axum::Router;
+use proptest::prelude::*;
+use proptest::test_runner::{FileFailurePersistence, TestRunner};
+use serde_json::Value;
+use tower::ServiceExt;
+
+/// What a property found wrong, in words.
+pub type Verdict = Result<(), String>;
+
+pub fn ok(holds: bool, else_say: impl FnOnce() -> String) -> Verdict {
+    if holds {
+        Ok(())
+    } else {
+        Err(else_say())
+    }
+}
+
+/// How many cases each property has.
+pub fn cases() -> u32 {
+    let given = std::env::var("PRINT_FUZZ_CASES").ok();
+    given.and_then(|n| n.parse().ok()).unwrap_or(64)
+}
+
+/// The file of a property's seeds that failed once.
+macro_rules! seeds {
+    ($name:literal) => {
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fuzz/regressions/",
+            $name,
+            ".txt"
+        )
+    };
+}
+pub(crate) use seeds;
+
+/// Try `property` on `cases` cases of `strategy`.
+pub fn check_cases<S: Strategy>(
+    cases: u32,
+    seeds: &'static str,
+    strategy: S,
+    property: impl Fn(&S::Value) -> Verdict,
+) where
+    S::Value: Debug,
+{
+    let config = ProptestConfig {
+        cases,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(seeds))),
+        max_shrink_iters: 3000,
+        ..ProptestConfig::default()
+    };
+    let result = TestRunner::new(config).run(&strategy, |case| {
+        property(&case).map_err(TestCaseError::fail)
+    });
+    if let Err(e) = result {
+        panic!("{e}");
+    }
+}
+
+pub fn check<S: Strategy>(
+    seeds: &'static str,
+    strategy: S,
+    property: impl Fn(&S::Value) -> Verdict,
+) where
+    S::Value: Debug,
+{
+    check_cases(cases(), seeds, strategy, property);
+}
+
+/// Run `f` on a clock that moves only when nothing is left to do: a wait costs no time, and a case
+/// goes the same way every time.
+pub fn virtually<T>(f: impl Future<Output = T>) -> T {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(f)
+}
+
+/// The status and the body of the answer; `Null` when it is not JSON.
+pub async fn ask(app: &Router, request: Request<Body>) -> (u16, Value) {
+    let r = app.clone().oneshot(request).await.unwrap();
+    let code = r.status().as_u16();
+    let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (code, serde_json::from_slice(&body).unwrap_or_default())
+}
+
+pub async fn post(app: &Router, path: &str, body: impl Into<Body>) -> (u16, Value) {
+    let request = Request::post(path)
+        .header("content-type", "application/json")
+        .body(body.into())
+        .unwrap();
+    ask(app, request).await
+}
+
+pub async fn post_json(app: &Router, path: &str, body: &Value) -> (u16, Value) {
+    post(app, path, body.to_string()).await
+}
+
+pub async fn get(app: &Router, path: &str) -> (u16, Value) {
+    ask(app, Request::get(path).body(Body::empty()).unwrap()).await
+}
+
+/// A field of an answer as text; empty when it has none.
+pub fn word<'a>(answer: &'a Value, field: &str) -> &'a str {
+    answer[field].as_str().unwrap_or_default()
+}
