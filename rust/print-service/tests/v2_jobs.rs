@@ -480,7 +480,10 @@ async fn a_description_that_is_not_valid_is_refused_naming_the_field() {
         (serial("baud", json!(1000)), "printer.connection: baud 1000"),
         (serial("baud", json!("9600")), "printer.connection.baud: "),
         (serial("port", json!("")), "printer.connection: port"),
-        (serial("port", json!("LPT1")), "port \"LPT1\" is not a serial"),
+        (
+            serial("port", json!("LPT1")),
+            "port \"LPT1\" is not a serial",
+        ),
         (serial("port", json!("COM")), "port \"COM\" is not a serial"),
         (serial("port", json!("/dev/")), "printer.connection: port"),
         (serial("data_bits", json!(9)), "connection: data_bits 9"),
@@ -523,7 +526,10 @@ async fn a_description_that_is_not_valid_is_refused_naming_the_field() {
             json!({"kind": "windows_driver", "printer": "P", "font": ""}),
             "printer.connection: font",
         ),
-        (json!({"kind": "file", "dir": ""}), "connection: dir is empty"),
+        (
+            json!({"kind": "file", "dir": ""}),
+            "connection: dir is empty",
+        ),
     ];
     for (connection, want) in connections {
         bad_printer(&svc, connection, mm58(), want).await;

@@ -381,11 +381,7 @@ async fn the_system_printers_are_listed_under_version_2() {
     assert_eq!(list.printers[0].name, "POS-80");
     assert!(list.printers[0].default);
     let (code, v) = get(&app, "/v2/system/printers?wait=1").await;
-    assert_eq!(
-        (code, v["schema_version"].as_u64()),
-        (400, Some(2)),
-        "{v}"
-    );
+    assert_eq!((code, v["schema_version"].as_u64()), (400, Some(2)), "{v}");
 }
 
 /// A build without a print system (any system but Windows).
@@ -403,7 +399,10 @@ async fn a_build_without_windows_refuses_its_connections_and_does_not_name_them(
             "{a}"
         );
         assert!(
-            a["reason_text"].as_str().unwrap().contains("only on Windows"),
+            a["reason_text"]
+                .as_str()
+                .unwrap()
+                .contains("only on Windows"),
             "{a}"
         );
     }

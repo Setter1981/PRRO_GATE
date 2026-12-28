@@ -31,7 +31,10 @@ fn serve_takes_a_settings_file_an_address_both_or_nothing() {
     };
     for (args, want) in [
         (&["serve"][..], serve(None, None)),
-        (&["serve", "--config", "s.toml"], serve(Some("s.toml"), None)),
+        (
+            &["serve", "--config", "s.toml"],
+            serve(Some("s.toml"), None),
+        ),
         (
             &["serve", "--listen", "0.0.0.0:9120"],
             serve(None, Some("0.0.0.0:9120")),
@@ -53,7 +56,10 @@ fn the_settings_of_described_printers_have_defaults_and_bounds() {
     assert_eq!(s.idle_printer, Duration::from_secs(600));
     assert_eq!(s.max_described_printers, 64);
     assert!(!s.allow_file_connection && !s.allow_inline_printer);
-    assert_eq!((s.listen.to_string(), s.session), ("127.0.0.1:9120".into(), None));
+    assert_eq!(
+        (s.listen.to_string(), s.session),
+        ("127.0.0.1:9120".into(), None)
+    );
     assert!(s.printers.is_empty());
 
     let s = Settings::from_toml(
@@ -61,7 +67,11 @@ fn the_settings_of_described_printers_have_defaults_and_bounds() {
     )
     .unwrap();
     assert_eq!(
-        (s.idle_printer, s.max_described_printers, s.allow_file_connection),
+        (
+            s.idle_printer,
+            s.max_described_printers,
+            s.allow_file_connection
+        ),
         (Duration::from_secs(10), 1024, true)
     );
     for text in ["idle_printer_secs = 86400", "max_described_printers = 1"] {
@@ -98,7 +108,11 @@ impl Program {
             .unwrap();
         let said = BufReader::new(child.stderr.take().unwrap());
         let (tx, lines) = mpsc::channel();
-        std::thread::spawn(move || said.lines().map_while(Result::ok).try_for_each(|l| tx.send(l)));
+        std::thread::spawn(move || {
+            said.lines()
+                .map_while(Result::ok)
+                .try_for_each(|l| tx.send(l))
+        });
         Program {
             child,
             lines,
@@ -260,7 +274,10 @@ fn a_session_without_a_settings_file_serves_on_its_port() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let a = about(port);
-    assert_eq!((a.session, a.listen), (Some(number), format!("127.0.0.1:{port}")));
+    assert_eq!(
+        (a.session, a.listen),
+        (Some(number), format!("127.0.0.1:{port}"))
+    );
     let log = log();
     assert!(log.contains("config=none"), "{log}");
     assert!(log.contains(NO_NAMED), "{log}");
