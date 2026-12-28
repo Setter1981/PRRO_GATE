@@ -17,9 +17,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::common::{
-    ask, ask_whole, check, get, ok, post, seeds, virtually, word, Tally, Verdict,
-};
+use crate::common::{ask, ask_whole, check, get, ok, post, seeds, virtually, word, Tally, Verdict};
 use crate::fake::World;
 use crate::jobs::{good_items, items, of_version_2, profile};
 

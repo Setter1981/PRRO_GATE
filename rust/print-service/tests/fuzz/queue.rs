@@ -142,7 +142,9 @@ fn ask(sites: impl Strategy<Value = usize>) -> impl Strategy<Value = Ask> {
         1 => wait().prop_map(What::Sheet),
     ];
     let after = prop_oneof![4 => Just(0), 2 => 1..10u64, 1 => 100..900u64];
-    (after, sites, 0..12usize, what).prop_map(|(after, site, way, what)| Ask {
+    // Every third way is version 1's; so it comes in two of nine more.
+    let way = prop_oneof![2 => 0..12usize, 1 => (0..4usize).prop_map(|n| 3 * n)];
+    (after, sites, way, what).prop_map(|(after, site, way, what)| Ask {
         after,
         site,
         way,
@@ -777,10 +779,10 @@ fn every_accepted_job_is_printed_once_and_the_answers_are_true() {
         for (count, word) in [(&reused, "job_id_reused"), (&repeated, "duplicate")] {
             count.when(story.told.iter().any(|t| t.answer[word] == true));
         }
-        // A text of its own is in no other job.
-        let own = |t: &Told| t.mark().is_some_and(|m| m.starts_with('#'));
-        let alone = |t: &Told| t.repeated_by_id() && own(t);
-        by_id.when(story.told.iter().any(alone));
+        let same = |t: &Told, o: &Told| o.accepted() && t.asks_the_same(o);
+        let alone = |t: &&Told| !story.told.iter().any(|o| same(t, o));
+        let mut called = story.told.iter().filter(|t| t.repeated_by_id());
+        by_id.when(called.any(|t| alone(&t)));
         ok(world.broken().is_empty(), || world.broken().join("; "))?;
         story.once(case.settled)?;
         story.truth()?;
