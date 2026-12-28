@@ -1,0 +1,267 @@
+//! Starting without a settings file (`serve`, `session`), listening beyond this computer, what
+//! the log says of both — the program itself, run — and the settings of version 2.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use clap::Parser;
+use print_contract::v2;
+use print_service::cli::{self, Cli};
+use print_service::{session, Settings};
+
+const SOON: Duration = Duration::from_secs(20);
+
+// ── the command line and the settings ────────────────────────────────────────
+
+fn command(args: &[&str]) -> Result<cli::Command, String> {
+    Cli::try_parse_from(std::iter::once(&"print-service").chain(args))
+        .map(|cli| cli.command.unwrap())
+        .map_err(|e| e.to_string())
+}
+
+#[test]
+fn serve_takes_a_settings_file_an_address_both_or_nothing() {
+    let serve = |config: Option<&str>, listen: Option<&str>| cli::Command::Serve {
+        config: config.map(PathBuf::from),
+        listen: listen.map(|l| l.parse().unwrap()),
+    };
+    for (args, want) in [
+        (&["serve"][..], serve(None, None)),
+        (&["serve", "--config", "s.toml"], serve(Some("s.toml"), None)),
+        (
+            &["serve", "--listen", "0.0.0.0:9120"],
+            serve(None, Some("0.0.0.0:9120")),
+        ),
+        (
+            &["serve", "--listen", "[::1]:9120", "--config", "s.toml"],
+            serve(Some("s.toml"), Some("[::1]:9120")),
+        ),
+    ] {
+        assert_eq!(command(args), Ok(want), "{args:?}");
+    }
+    let e = command(&["serve", "--listen", "localhost:9120"]).unwrap_err();
+    assert!(e.contains("--listen"), "{e}");
+}
+
+#[test]
+fn the_settings_of_described_printers_have_defaults_and_bounds() {
+    let s = Settings::default();
+    assert_eq!(s.idle_printer, Duration::from_secs(600));
+    assert_eq!(s.max_described_printers, 64);
+    assert!(!s.allow_file_connection && !s.allow_inline_printer);
+    assert_eq!((s.listen.to_string(), s.session), ("127.0.0.1:9120".into(), None));
+    assert!(s.printers.is_empty());
+
+    let s = Settings::from_toml(
+        "idle_printer_secs = 10\nmax_described_printers = 1024\nallow_file_connection = true\n",
+    )
+    .unwrap();
+    assert_eq!(
+        (s.idle_printer, s.max_described_printers, s.allow_file_connection),
+        (Duration::from_secs(10), 1024, true)
+    );
+    for text in ["idle_printer_secs = 86400", "max_described_printers = 1"] {
+        assert!(Settings::from_toml(text).is_ok(), "{text}");
+    }
+    for text in [
+        "idle_printer_secs = 9",
+        "idle_printer_secs = 86401",
+        "max_described_printers = 0",
+        "max_described_printers = 1025",
+    ] {
+        let e = Settings::from_toml(text).unwrap_err().0;
+        assert!(e.contains(text), "{text}: {e}");
+    }
+}
+
+// ── the program itself ───────────────────────────────────────────────────────
+
+/// The running program and the lines of its log.
+struct Program {
+    child: Child,
+    lines: mpsc::Receiver<String>,
+    log: Vec<String>,
+}
+
+impl Program {
+    fn start(args: &[&str]) -> Program {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_print-service"))
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let said = BufReader::new(child.stderr.take().unwrap());
+        let (tx, lines) = mpsc::channel();
+        std::thread::spawn(move || said.lines().map_while(Result::ok).try_for_each(|l| tx.send(l)));
+        Program {
+            child,
+            lines,
+            log: Vec::new(),
+        }
+    }
+
+    /// The next line of the log with `part` in it.
+    fn says(&mut self, part: &str) -> String {
+        let until = Instant::now() + SOON;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            let Ok(line) = self.lines.recv_timeout(left) else {
+                panic!("not said: {part:?}; the log: {:#?}", self.log)
+            };
+            self.log.push(line.clone());
+            if line.contains(part) {
+                break line;
+            }
+        }
+    }
+
+    /// The port it listens on, once it does.
+    fn port(&mut self) -> u16 {
+        let line = self.says("print-service serving");
+        let after = line.split("listen=").nth(1).unwrap();
+        let address = after.split_whitespace().next().unwrap();
+        address.parse::<SocketAddr>().unwrap().port()
+    }
+
+    /// Everything it said up to the end of a request that was answered after the start.
+    fn all_of_the_start(&mut self, port: u16) -> &[String] {
+        about(port);
+        // The lines of the start are written before the first request is answered.
+        std::thread::sleep(Duration::from_millis(100));
+        self.log.extend(self.lines.try_iter());
+        &self.log
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// `GET /v2/about` of the program on this port.
+fn about(port: u16) -> v2::About {
+    let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    c.set_read_timeout(Some(SOON)).unwrap();
+    c.write_all(b"GET /v2/about HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut answer = String::new();
+    c.read_to_string(&mut answer).unwrap();
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{answer}");
+    serde_json::from_str(body).unwrap()
+}
+
+/// What this build prints through by itself.
+fn connections() -> Vec<&'static str> {
+    if cfg!(windows) {
+        vec!["tcp", "windows_raw", "windows_driver"]
+    } else {
+        vec!["tcp"]
+    }
+}
+
+const NO_NAMED: &str = "only printers described in the request (version 2) can be printed to";
+const OPEN: &str = "any program that can reach this port can print";
+
+#[test]
+fn without_a_settings_file_the_program_serves_and_says_what_it_is() {
+    let mut p = Program::start(&["serve", "--listen", "127.0.0.1:0"]);
+    let port = p.port();
+    let a = about(port);
+    assert_eq!(a.schema_version, 2);
+    assert_eq!(a.schemas, [1, 2]);
+    assert_eq!(a.connections, connections());
+    assert_eq!(a.platform, std::env::consts::OS);
+    assert_eq!(a.service_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(a.features, [""; 0]);
+    assert_eq!((a.session, a.listen), (None, format!("127.0.0.1:{port}")));
+
+    // One line, for a person who forgot to fill in a settings file; no warning on loopback.
+    let log = p.all_of_the_start(port);
+    let said: Vec<&String> = log.iter().filter(|l| l.contains(NO_NAMED)).collect();
+    assert_eq!(said.len(), 1, "{log:#?}");
+    assert!(said[0].contains("INFO"), "{said:?}");
+    assert!(!log.iter().any(|l| l.contains(OPEN)), "{log:#?}");
+}
+
+#[test]
+fn an_address_beyond_this_computer_is_warned_about_once() {
+    let mut p = Program::start(&["serve", "--listen", "0.0.0.0:0"]);
+    let port = p.port();
+    assert_eq!(about(port).listen, format!("0.0.0.0:{port}"));
+    let log = p.all_of_the_start(port);
+    let said: Vec<&String> = log.iter().filter(|l| l.contains(OPEN)).collect();
+    assert_eq!(said.len(), 1, "{log:#?}");
+    assert!(said[0].contains("WARN"), "{said:?}");
+    assert!(said[0].contains(&format!("0.0.0.0:{port}")), "{said:?}");
+}
+
+#[test]
+fn the_flag_beats_the_files_address_and_the_files_printers_stay() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("settings.toml");
+    // The file's own address is taken: a program that used it would not start.
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let text = format!(
+        "listen = \"{}\"\nallow_file_connection = true\n[[printer]]\nname = \"front\"\nmethod = \"escpos_tcp\"\naddress = \"192.0.2.10:9100\"\nbase = \"58mm\"\n",
+        taken.local_addr().unwrap()
+    );
+    std::fs::write(&config, text).unwrap();
+    let config = config.to_str().unwrap();
+    let mut p = Program::start(&["serve", "--config", config, "--listen", "127.0.0.1:0"]);
+    let port = p.port();
+    let mut want = connections();
+    want.push("file");
+    assert_eq!(about(port).connections, want);
+    let log = p.all_of_the_start(port);
+    assert!(!log.iter().any(|l| l.contains(NO_NAMED)), "{log:#?}");
+}
+
+/// A session's service without a settings file: its own port, its log in the person's folder.
+#[test]
+fn a_session_without_a_settings_file_serves_on_its_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let number = session::id().unwrap();
+    let port = {
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
+        free.local_addr().unwrap().port()
+    };
+    let base = (port - u16::try_from(number).unwrap()).to_string();
+    let child = Command::new(env!("CARGO_BIN_EXE_print-service"))
+        .args(["session", "--base-port", &base])
+        .env("LOCALAPPDATA", dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (_silent, lines) = mpsc::channel();
+    let _program = Program {
+        child,
+        lines,
+        log: Vec::new(),
+    };
+    let log = || {
+        let logs: &Path = &dir.path().join("print-service").join("logs");
+        std::fs::read_to_string(logs.join(format!("print-service.{number}.log")))
+            .unwrap_or_default()
+    };
+    let until = Instant::now() + SOON;
+    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(Instant::now() < until, "it does not listen: {}", log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let a = about(port);
+    assert_eq!((a.session, a.listen), (Some(number), format!("127.0.0.1:{port}")));
+    let log = log();
+    assert!(log.contains("config=none"), "{log}");
+    assert!(log.contains(NO_NAMED), "{log}");
+}

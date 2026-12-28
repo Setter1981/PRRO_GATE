@@ -72,7 +72,7 @@ pub struct Program {
 }
 
 impl Program {
-    pub fn start(settings: Settings) -> anyhow::Result<Program> {
+    pub fn start(mut settings: Settings) -> anyhow::Result<Program> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -80,6 +80,8 @@ impl Program {
         let listener = runtime
             .block_on(tokio::net::TcpListener::bind(settings.listen))
             .with_context(|| format!("cannot listen on {}", settings.listen))?;
+        // The address it really has (the log's): the settings may ask for any free port.
+        settings.listen = listener.local_addr()?;
         Ok(Program {
             settings,
             runtime,
@@ -125,7 +127,7 @@ pub async fn serve<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    // The address it really has (`GET /v2/about`): the settings may ask for any free port.
+    // For `GET /v2/about`: a caller may bring a listener of its own.
     settings.listen = listener.local_addr()?;
     let reg = printers::Registry::start(&settings);
     let app = api::router(reg.clone());

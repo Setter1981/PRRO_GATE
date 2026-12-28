@@ -207,13 +207,12 @@ async fn look(State(reg): State<Arc<Registry>>, body: Result<Bytes, BytesRejecti
 /// The most of a printer's key that goes on its test sheet, in characters.
 const NAME_ON_SHEET: usize = 64;
 
-/// A described printer's key as its test sheet can print it: a Windows printer may be called
-/// anything, and the sheet is not to be refused for a letter of the printer's own name.
+/// A described printer's key as its test sheet can print it: a printer may be called in letters
+/// its own code page does not have, and the sheet is not to be refused for that. (A driver draws
+/// any letter.)
 fn name_on_sheet(d: &Described) -> String {
-    let prints = |c: char| match d.method {
-        Method::WindowsDriver => u32::from(c) <= 0xFFFF,
-        _ => d.style.caps.code_page.encode(c).is_some(),
-    };
+    let prints =
+        |c| d.method == Method::WindowsDriver || d.style.caps.code_page.encode(c).is_some();
     d.key
         .chars()
         .take(NAME_ON_SHEET)
