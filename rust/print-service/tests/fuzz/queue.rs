@@ -759,7 +759,10 @@ impl Story {
     fn busy_during(&self, t: &Told, other: &Told) -> bool {
         let job_over = |a: &&&Attempt| a.result_before(other.sent).is_some();
         let over = self.jobs_of(t).iter().filter(job_over).count();
-        let done = !t.accepted() || over >= self.firsts(t).len();
+        // The same job may be asked for again, and be a new one, after `other`.
+        let firsts = self.firsts(t).into_iter();
+        let firsts = firsts.filter(|f| f.sent.n < other.answered.n).count();
+        let done = !t.accepted() || over >= firsts;
         let answered = t.answered.n < other.sent.n;
         !t.refused() && t.sent.n < other.answered.n && !(answered && done)
     }
