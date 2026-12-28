@@ -996,6 +996,86 @@ async fn s2_a_tail_that_has_left_refuses_the_resend() {
     assert_eq!(node_mode(pool).await, "STOP_MODE");
 }
 
+/// The offline documents stand over the disputed one only when they join it to the seed: the first
+/// chains from what stood before it AND the last is the seed. Either end elsewhere (put there by hand)
+/// — the disputed document is not sent again, by the resolver or by a person.
+#[tokio::test]
+async fn s2_a_tail_that_does_not_join_the_document_to_the_seed_refuses_the_resend() {
+    for (end, statement) in [
+        (
+            "the last is not the seed",
+            "UPDATE node_state SET last_known_unsigned_xml_sha256 = zeroblob(32)",
+        ),
+        (
+            "the first is rooted elsewhere",
+            "UPDATE fiscal_documents SET previous_hash = zeroblob(32) \
+             WHERE doc_type = 'OFFLINE_SESSION_BEGIN'",
+        ),
+    ] {
+        let g = sold_over("SELL", CASH_SALE, Fate::NotTaken).await;
+        let pool = g.app.db();
+        sqlx::query(statement).execute(pool).await.unwrap();
+        let sends = g.tax.sends();
+        link_is_back(&g).await;
+        held_pass(&g).await;
+        assert_eq!(g.tax.sends(), sends, "{end}: the resolver sends nothing");
+        let report = press(&g).await;
+        assert_ne!(report.exit_code, 0, "{end}: {report:?}");
+        assert_eq!(g.tax.sends(), sends, "{end}: a person sends nothing");
+        assert_eq!(doc_state(pool, "disputed").await, "SENDING", "{end}");
+        assert_eq!(node_mode(pool).await, "STOP_MODE", "{end}");
+    }
+}
+
+/// After the acceptance the tax service's latest check is nothing of ours: no cause explains it, so
+/// nothing is chained anew. The drain goes on as it is, the tax service refuses the first offline
+/// document, and the register stops for a person.
+#[tokio::test]
+async fn s3_a_foreign_check_after_the_acceptance_is_no_cause_to_chain_anew() {
+    let g = sold_over("SELL", CASH_SALE, Fate::Taken).await;
+    let pool = g.app.db();
+    link_is_back(&g).await;
+    held_pass(&g).await;
+    accepted_under_the_tail(&g).await;
+    let printed = (chain_of_begin(pool).await, chain_of(pool, "off-1").await);
+    let sends = g.tax.sends();
+    g.tax.show_a_foreign_check();
+    supervisor_drain(&g).await;
+    assert_eq!(g.tax.sends(), sends + 1, "the first one is sent as it is");
+    assert!(audit_rows(pool, RECHAINED).await.is_empty());
+    assert!(audit_rows(pool, REFUSED).await.is_empty());
+    assert_eq!(audit_rows(pool, HALTED).await.len(), 1, "a person's");
+    assert_eq!(
+        (chain_of_begin(pool).await, chain_of(pool, "off-1").await),
+        printed
+    );
+}
+
+/// The first of the named documents is exempt only on the hash the accepted document itself chains
+/// from: on another one it is a break, though the accepted document is the live tip right before it.
+#[tokio::test]
+async fn s2_the_oracle_holds_the_first_of_the_tail_to_the_accepted_documents_root() {
+    use prro::db::invariant_scan::{scan, Violation};
+    let g = sold_over("SELL", CASH_SALE, Fate::Taken).await;
+    let pool = g.app.db();
+    link_is_back(&g).await;
+    held_pass(&g).await;
+    accepted_under_the_tail(&g).await;
+    sqlx::query(
+        "UPDATE fiscal_documents SET previous_hash = zeroblob(32) \
+         WHERE doc_type = 'OFFLINE_SESSION_BEGIN'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let found = scan(pool).await.unwrap();
+    let (_, begin_lnd) = undelivered(pool).await[0];
+    assert!(
+        matches!(&found[..], [Violation::ChainBreak { lnd, .. }] if *lnd == begin_lnd),
+        "{found:?}"
+    );
+}
+
 /// The oracle's exemption is exact and bound to the WHOLE list: the tail the acceptance named is
 /// clean until it is re-chained; any document of it left out of the row — the first, one in the
 /// middle — or the list in another order, is a break again; so is a named document that does not

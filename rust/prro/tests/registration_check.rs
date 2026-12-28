@@ -846,6 +846,107 @@ async fn a_block_lifted_over_an_unsettled_delivery_goes_to_the_stop() {
     clean(&g).await;
 }
 
+/// The unsettled delivery is not one a register sells offline over: a Z whose answer was lost.
+/// Production stops over it, so the register is put to work by hand. The lift stops it all the same.
+#[tokio::test]
+async fn a_block_lifted_over_a_lost_z_goes_to_the_stop_too() {
+    let (g, book) = register().await;
+    let pool = g.app.db();
+    g.tax.lose_answer_in(0);
+    g.tax.last_chk_down(true);
+    answer(&g, "Z_REPORT", "z").await;
+    assert_eq!(doc_state(pool, "z").await, "SENDING", "fixture: held");
+    put_in_mode(&g, "ONLINE").await;
+
+    book.says(FN, Info::Code(-13));
+    let mut asker = Asker::new();
+    asker.after(&g, 0).await;
+    assert_eq!(node_mode(pool).await, "BLOCKED");
+
+    book.says(FN, Info::Holds);
+    asker.after(&g, 600).await;
+    assert_eq!(node_mode(pool).await, "STOP_MODE", "not to selling offline");
+    let lifted = audit_rows(pool, "REGISTRATION_CONFIRMED_BLOCK_LIFTED").await;
+    assert_eq!(lifted.len(), 1);
+    assert_eq!(lifted[0].1["mode_after"], "STOP_MODE");
+    let ended = audit_rows(pool, "OFFLINE_DRAIN_INTERRUPT_ENDED").await;
+    assert!(ended.is_empty(), "no interrupted drain: {ended:?}");
+
+    g.tax.last_chk_down(false);
+    minutes(&g, 1).await;
+    assert_eq!(doc_state(pool, "z").await, "ACK");
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    clean(&g).await;
+}
+
+/// The row of a reading keeps the tax service's own words; a "registered" has none.
+#[tokio::test]
+async fn the_row_of_a_reading_keeps_the_tax_services_words() {
+    let (g, book) = register().await;
+    let pool = g.app.db();
+    for (info, event, words) in [
+        (
+            Info::NoLink,
+            "REGISTRATION_CHECK_SAYS_NOTHING",
+            Some("DPS transport: stub: no link".to_string()),
+        ),
+        (
+            Info::Code(-13),
+            "REGISTRATION_CHECK_NOT_REGISTERED",
+            Some(refusal(-13).to_string()),
+        ),
+        (Info::Holds, "REGISTRATION_CHECK_REGISTERED", None),
+    ] {
+        book.says(FN, info);
+        press(&g, check_registration()).await;
+        let rows = audit_rows(pool, event).await;
+        assert_eq!(rows.len(), 1, "{event}: {rows:?}");
+        assert_eq!(rows[0].1["answer"].as_str(), words.as_deref(), "{event}");
+    }
+}
+
+/// How long until another "not registered" may finish the register: the hour less what has passed
+/// since the first one.
+#[tokio::test]
+async fn the_time_left_to_the_confirmation_is_counted_from_the_first_answer() {
+    let (g, book) = register().await;
+    book.says(FN, Info::Code(-13));
+    let left = || async {
+        let report = press(&g, check_registration()).await;
+        let said = words(&report);
+        let (_, after) = said.split_once("confirm_in_secs=").expect("the time left");
+        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<i64>().unwrap()
+    };
+    let first = left().await;
+    assert_eq!(first, 3_600);
+    readings_age(g.app.db(), 600).await;
+    let later = left().await;
+    assert!((2_900..=3_000).contains(&later), "{later}");
+}
+
+/// A wish is used up by an answer that says something. One that says nothing leaves it: the register
+/// is asked about again out of turn, ten minutes later, not on the schedule of six hours.
+#[tokio::test]
+async fn a_wish_outlives_an_answer_that_says_nothing() {
+    let (g, book) = register().await;
+    let wishes = g.app.registration_wishes();
+    let mut asker = Asker::new();
+    asker.after(&g, 0).await;
+    wishes.ask_out_of_turn(FN);
+    book.says(FN, Info::NoLink);
+    asker.after(&g, 30).await;
+    assert_eq!(book.asked_about(FN), 2, "out of turn");
+    assert!(wishes.is_filed(FN), "nothing was said: the wish stays");
+
+    book.says(FN, Info::Holds);
+    asker.after(&g, 600).await;
+    assert_eq!(book.asked_about(FN), 3, "asked again out of turn");
+    assert!(!wishes.is_filed(FN), "used up");
+    asker.after(&g, 600).await;
+    assert_eq!(book.asked_about(FN), 3, "the schedule again");
+}
+
 /// The block is lifted, and the tax service's latest check is not ours: the tip guard, which a start
 /// passes by for a blocked register, blocks it at once under its own cause.
 #[tokio::test]

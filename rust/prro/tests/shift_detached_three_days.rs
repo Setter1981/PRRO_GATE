@@ -914,6 +914,25 @@ async fn a_sale_escalated_after_the_detaching_open_is_not_a_drift() {
     assert_clean(pool).await;
 }
 
+/// The next shift is closed offline too, and a third one opened beside both, before the sale is
+/// escalated. The middle shift's opening holds the sale's cash, the first shift's journal no longer
+/// does: the oracle's check of the drawer handed on (O4) finds the difference explained.
+#[tokio::test]
+async fn a_sale_escalated_under_two_detached_shifts_is_not_a_drift() {
+    let (g, first, second) = detached_over_an_unconfirmed_sale().await;
+    issue_clean(&g, CASHIER_B, Z, "z-2", NO_GOODS).await;
+    issue_clean(&g, CASHIER_A, OPEN, "open-3", NO_GOODS).await;
+    let g = started_again_and_the_sale_escalated(g).await;
+    let pool = g.app.db();
+    assert_eq!(detached(pool).await, vec![first, second]);
+    assert_eq!(cash(pool, second).await, 3 * KOP, "never rewritten");
+    assert_eq!(cash(pool, current(pool).await).await, 4 * KOP);
+    assert_clean(pool).await;
+
+    the_link_returns(&g).await;
+    assert_eq!(cash(pool, first).await, 2 * KOP, "stored by the drain");
+}
+
 /// The sale is escalated after the session is closed: the drawer was stored with it both times.
 #[tokio::test]
 async fn a_sale_escalated_after_the_drain_is_not_a_drift_either() {
