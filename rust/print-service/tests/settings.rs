@@ -316,6 +316,13 @@ fn the_kits_starter_settings_ask_for_a_printer_and_every_example_in_them_is_acce
         .collect();
     assert_eq!(default, [false, false, false, true, false]);
     assert_eq!(s.listen.to_string(), "127.0.0.1:9120");
+    assert!(s.allowed_origins.allow("https://till.example.com"));
+    // The other address, for a caller on another computer: a line that is only said.
+    let elsewhere = starter
+        .replace("listen = \"127.0.0.1:9120\"", "")
+        .replace("#   listen", "listen");
+    let wide = Settings::from_toml_on(&shipped(&elsewhere), Platform::Windows).unwrap();
+    assert_eq!(wide.listen.to_string(), "0.0.0.0:9120");
     // Ukrainian text prints (a windows_driver printer has no code page).
     for p in s
         .printers

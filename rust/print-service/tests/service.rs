@@ -161,7 +161,10 @@ fn the_launch_arguments_start_this_service_with_these_settings() {
 
 #[test]
 fn the_help_of_the_service_commands_says_what_each_does() {
-    for (command, says) in [("install", "Register the service"), ("run", "What the service")] {
+    for (command, says) in [
+        ("install", "Register the service"),
+        ("run", "What the service"),
+    ] {
         let help = parse(&["service", command, "--help"]).unwrap_err();
         assert_eq!(help.kind(), ErrorKind::DisplayHelp);
         assert!(help.to_string().starts_with(says), "{help}");

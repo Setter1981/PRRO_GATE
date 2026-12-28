@@ -38,6 +38,9 @@ fn a_service_without_a_settings_file_runs_and_logs_beside_the_program() {
     let mine = &said[mine..];
     assert!(mine.contains("config=none"), "{mine}");
     assert!(mine.contains(&format!("listen={address}")), "{mine}");
-    assert!(mine.contains("only printers described in the request"), "{mine}");
+    assert!(
+        mine.contains("only printers described in the request"),
+        "{mine}"
+    );
     assert!(!mine.contains("ERROR"), "{mine}");
 }

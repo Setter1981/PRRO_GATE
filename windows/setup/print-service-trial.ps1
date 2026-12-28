@@ -10,7 +10,8 @@
     settings without a printer's name are refused at install ->
     install -> a start with the address taken fails at once, the log says why ->
     start -> GET /v1/printers -> GET /v1/system/printers (what the service sees) ->
-    a test page to a "file" printer -> stop -> uninstall
+    a test page to a "file" printer -> the same, the printer described in the request ->
+    stop -> uninstall -> install and start with no settings file, GET /v2/about -> uninstall
 
   Nothing is printed on paper. At the end the service is removed, and the folder too unless a
   step failed (then its log is shown and the folder stays). Asks for Administrator rights itself.
@@ -61,7 +62,7 @@ function Get-SharedLogText {
     try { return (New-Object IO.StreamReader($stream)).ReadToEnd() } finally { $stream.Dispose() }
 }
 function Write-Config([string]$printer) {
-    $text = "listen = `"127.0.0.1:$Port`"`r`n`r`n[[printer]]`r`nname = `"trial`"`r`nbase = `"80mm`"`r`n$printer`r`n"
+    $text = "listen = `"127.0.0.1:$Port`"`r`nallow_file_connection = true`r`n`r`n[[printer]]`r`nname = `"trial`"`r`nbase = `"80mm`"`r`n$printer`r`n"
     [IO.File]::WriteAllText($config, $text, (New-Object Text.UTF8Encoding($false)))
 }
 
@@ -126,14 +127,20 @@ try {
     $pages = @(Get-ChildItem -Path $out -Filter '*.prn' -ErrorAction SilentlyContinue)
     Check 'the page is a file beside the settings' ($pages.Count -eq 1 -and $pages[0].Length -gt 0) "$($pages.Count) file(s) in $out"
 
-    Write-Host '== 8. Stop'
+    Write-Host '== 8. A test page, the printer described in the request (version 2)'
+    $body = @{ schema_version = 2; wait_ms = 5000; printer = @{ connection = @{ kind = 'file'; dir = $out }; profile = @{ base = '80mm'; code_page = 'cp1251' } } } | ConvertTo-Json -Depth 5
+    $answer = Invoke-RestMethod -Method Post -ContentType 'application/json' -Uri "$url/v2/test" -Body $body -TimeoutSec 15
+    Check 'printed' ($answer.outcome -eq 'printed') "$($answer.outcome)"
+    Check 'the page is one file more' (@(Get-ChildItem -Path $out -Filter '*.prn').Count -eq 2)
+
+    Write-Host '== 9. Stop'
     $clock = [Diagnostics.Stopwatch]::StartNew()
     Stop-Service -Name $name
     Check 'stopped' ((Get-Trial).Status -eq 'Stopped') "$((Get-Trial).Status), $([math]::Round($clock.Elapsed.TotalSeconds, 1)) s"
     Check 'with no error' ((Get-WmiObject -Class Win32_Service -Filter "Name='$name'").ExitCode -eq 0)
     Check 'gracefully: the log ends the usual way' ((Get-LogText).TrimEnd().EndsWith('stopped'))
 
-    Write-Host '== 9. Uninstall (of the running service: it is stopped first)'
+    Write-Host '== 10. Uninstall (of the running service: it is stopped first)'
     Start-Service -Name $name
     & $program service uninstall --name $name | Out-Host
     Check 'uninstalled' ($LASTEXITCODE -eq 0) "exit code $LASTEXITCODE"
@@ -142,6 +149,21 @@ try {
     try { Invoke-RestMethod -Uri "$url/v1/printers" -TimeoutSec 5 | Out-Null } catch { $answers = $false }
     Check 'nothing answers any more' (-not $answers)
     Check 'the settings and the log are still there' ((Test-Path -LiteralPath $config) -and (Test-Path -LiteralPath $log))
+
+    Write-Host '== 11. No settings file at all: the address on the command line'
+    # Windows keeps a deleted service while anybody holds it open: let go of what Get-Service gave.
+    [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+    & $program service install --listen "127.0.0.1:$Port" --name $name | Out-Host
+    Check 'installed' ($LASTEXITCODE -eq 0 -and $null -ne (Get-Trial)) "exit code $LASTEXITCODE"
+    if (-not (Get-Trial)) { throw 'the service is not installed: the rest cannot be tried' }
+    Start-Service -Name $name
+    $about = Invoke-RestMethod -Uri "$url/v2/about" -TimeoutSec 15
+    Check 'answers, and says the address in force' ($about.listen -eq "127.0.0.1:$Port") "$($about.listen)"
+    Check 'says which build it is' ("$($about.build)".Contains('+')) "$($about.build) ($($about.target))"
+    & $program --version | Out-Host
+    Check 'its log is beside the program' ((Get-SharedLogText).Contains('config=none')) $log
+    & $program service uninstall --name $name | Out-Host
+    Check 'uninstalled' ($LASTEXITCODE -eq 0 -and $null -eq (Get-Trial)) "exit code $LASTEXITCODE"
 }
 catch {
     # The service's own words, when the failure is an answer of its (a refused job says why).

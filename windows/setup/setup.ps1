@@ -79,7 +79,7 @@ $Files = @(
     'gateway-service-on.cmd', 'gateway-service-off.cmd',
     'autostart-on.cmd', 'autostart-off.cmd', 'journal.cmd', 'reconcile.cmd', 'rehearsal-status.cmd',
     'rig-trust.ps1', 'rig-mode.ps1', 'README.txt',
-    'rig-answer.ps1', 'webcheck-answer-service-on.cmd', 'webcheck-answer-service-off.cmd',
+    'rig-answer.ps1', 'rig-print.ps1', 'webcheck-answer-service-on.cmd', 'webcheck-answer-service-off.cmd',
     'webcheck-answer-on.cmd', 'webcheck-answer-off.cmd', 'webcheck-answer-status.cmd',
     'webcheck-answer-trial.ps1', 'webcheck-answer-trial.cmd', 'setup-files-only.cmd',
     'webcheck-replacement.txt'

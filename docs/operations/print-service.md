@@ -97,7 +97,7 @@ allowed_origins = ["https://till.example.com", "http://192.0.2.7:8080"]
 ```
 
 or, without a settings file, by the flag, once for each origin (with both, the flag's are added to
-the file's; the `session` form takes it too):
+the file's; `session` and `service install` take it too):
 
 ```
 print-service serve --allow-origin https://till.example.com
@@ -159,12 +159,27 @@ It then runs without a window and without anybody signed in, and starts with Win
 administrator's command prompt:
 
 ```
+print-service service install
+print-service service install --listen 0.0.0.0:9120
 print-service service install --config C:\ProgramData\print-service\settings.toml
 sc start PrroPrintService
 print-service service uninstall
 ```
 
-- **The settings file** is needed here (it may be an empty file; `listen` is set in it).
+(one of the three `install` lines).
+
+- **The settings file** is not needed: without `--config` there are the defaults, and every printer
+  is described in the request (version 2).
+- **`--listen`, `--allow-origin`, `--no-raw`** mean what they mean for `serve`: what `install` is
+  given is written into the service's own command line and beats the file (origins are added to the
+  file's). To change them: `uninstall`, then `install` with others.
+- **The address.** For programs of other computers (a terminal server that prints on a workstation's
+  printer) take `0.0.0.0:9120`, every address of this computer, not the address of one network card:
+  Windows may start the service before the network is up, the card then has no address yet, the start
+  fails, and the service stays stopped. An address that is none (`localhost:9120`, no port) is
+  refused at `install`, and at the start with the reason in the log; the usual address is never
+  taken instead. `listen` of `GET /v2/about` is the address in force. **Windows Firewall** lets other
+  computers in only by a rule: the program adds none, the kit's script does (below).
 - **`install`** checks the settings first (refused settings are not registered), then registers
   the service `PrroPrintService` — `--name <name>` gives another name (letters, digits, `-`, `_`,
   `.`; then `uninstall` needs the same `--name`). It does not start it. The service runs as
@@ -176,7 +191,8 @@ print-service service uninstall
   killed. The settings and the log stay.
 - **Changed settings** are read at the next start: `sc stop PrroPrintService`, then `sc start`.
 - **Relative paths** in the settings (`dir`, `log_file`) start from the settings file's folder.
-- **The log** is `logs\print-service.log` beside the settings, or `log_file`.
+- **The log** is `logs\print-service.log` beside the settings (without a settings file: beside the
+  program), or `log_file`.
 - **A start that fails** — refused settings, the address taken by another program, a log file
   that cannot be written — is reported to Windows at once ("service-specific error 1"), and the
   last lines of the log say why. Such a service stays stopped until somebody starts it. (When
@@ -186,12 +202,26 @@ print-service service uninstall
   told it may take `stop_grace_ms` + `max_wait_ms` and a few seconds more. At a shutdown Windows
   may give a service less than that (10 seconds by default on newer versions).
 
-`service run` is what Windows starts; in a console use `print-service --config`. The third way to
+`service run` is what Windows starts; in a console use `print-service serve`. The third way to
 run it, in each person's session, is **On a terminal server** below.
 
-The parallel-run kit (`windows/setup`) does this with two files: `print-service-on.cmd` (the
-first run puts the settings file in place to be filled in, the second installs and starts the
-service) and `print-service-off.cmd`. The kit does not turn it on by itself.
+**Which build it is**: `print-service --version` says `print-service 0.1.0+16706dfe
+(x86_64-pc-windows-msvc)` — the version, the commit it was built from (`.dirty`: from changed files;
+`unknown`: not from a checkout), the platform; `build` and `target` of `GET /v2/about` say the same
+of the service that is running.
+
+The parallel-run kit (`windows/setup`) does this with two files. The kit does not turn it on by
+itself.
+
+- `print-service-on.cmd` puts a settings file in place if there is none (no printer in it, nothing has
+  to be filled in), installs and starts the service, and asks it for `GET /v2/about`. Run again, it
+  starts the service again with the settings as they are now.
+- When the address in force is not loopback, it adds **one** rule to Windows Firewall,
+  `PrroPrintService`: inbound TCP on the service's port, for the kit's `print-service.exe` only, on
+  networks Windows calls private or domain, not public. It opens the port **to every computer of those
+  networks**; the service has no password. Every run removes the rule first and adds it anew, so there
+  is one, with the port of now; with loopback it stays removed.
+- `print-service-off.cmd` removes the service and the rule. The settings and the log stay.
 
 **What a service sees.** `LocalSystem` is not the person at the computer:
 
@@ -212,7 +242,12 @@ print on proves nothing about the service), in PowerShell:
 ```powershell
 # What the service itself sees; the name goes into `printer = "…"` as it is here.
 (Invoke-RestMethod http://127.0.0.1:9120/v1/system/printers).printers
-# The test sheet on the printer `front` of the settings: "printed", and look at the paper.
+# The test sheet on a network printer, no settings needed: "printed", and look at the paper.
+Invoke-RestMethod -Method Post -ContentType 'application/json' -Uri http://127.0.0.1:9120/v2/test -Body '{"schema_version":2,"wait_ms":5000,"printer":{"connection":{"kind":"tcp","address":"192.0.2.10:9100"},"profile":{"base":"80mm","code_page":"cp1251"}}}'
+# The same on a printer of Windows, by its name. A name with letters that are not Latin: say
+# 'application/json; charset=utf-8', or PowerShell 5.1 spoils it.
+Invoke-RestMethod -Method Post -ContentType 'application/json' -Uri http://127.0.0.1:9120/v2/test -Body '{"schema_version":2,"wait_ms":5000,"printer":{"connection":{"kind":"windows_driver","printer":"POS-80"},"profile":{"base":"80mm"}}}'
+# The test sheet on the printer `front` of the settings.
 Invoke-RestMethod -Method Post -ContentType 'application/json' http://127.0.0.1:9120/v1/printers/front/test
 ```
 
@@ -325,9 +360,10 @@ It is plain to see and to turn off: Task Manager → Startup, `regedit`, or
 extra service. The base port is 9200; another one:
 `rehearsal.ps1 -Action PrintSessionOn -PrintBasePort <port>`.
 
-- The first run puts the settings file in place and stops: uncomment example 4 (the session's
-  printer) and run it again. It refuses to work from a kit that is not installed under
-  `%ProgramFiles%`: a program that starts for everybody must not lie where anybody can replace it.
+- It puts the settings file in place if there is none. A caller that describes the session's printer
+  itself (`"@default"`) needs nothing in it; the answering program above names a printer: uncomment
+  example 4 for it. It refuses to work from a kit that is not installed under `%ProgramFiles%`: a
+  program that starts for everybody must not lie where anybody can replace it.
 - **Sessions already open** need a new logon, or the one command `print-session-on.cmd` prints,
   run inside that session (Win+R).
 - `print-session-off.cmd` removes the value. It stops nothing: the programs already running end
@@ -389,7 +425,7 @@ max_described_printers = 64
 # port could then write files; for tests only.)
 allow_file_connection = false
 # Version 2: may a program send the printer's bytes as it made them (`POST /v2/raw`)? false, or the
-# flag --no-raw of `serve` and `session`: refused "raw_disabled".
+# flag --no-raw of every form: refused "raw_disabled".
 allow_raw = true
 # The web pages that may call: the origins ("https://till.example.com") of a trading program that runs
 # in a browser. Empty: no page. ["*"]: any page there is (see "Running it").
@@ -561,7 +597,7 @@ number is wrong.
 | `POST /v2/look` | how a described printer is now |
 | `POST /v2/test` | the test sheet on a described printer |
 | `POST /v2/preview` | what a job would look like on paper, without printing it: **Preview**, below |
-| `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`, `unencodable`, `qr_picture`, `barcode`, `condensed`, `beep`, `density`, `preview`, `text_scale`, `underline`, `inverse`, `table`, `image`, `logo`, `raw`, `status`), `ignored_settings` (keys of its settings file it does not know), `browser_origins` (how many origins of web pages may call), the session, the address |
+| `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), `target` (the platform it is built for, `x86_64-pc-windows-msvc`), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`, `unencodable`, `qr_picture`, `barcode`, `condensed`, `beep`, `density`, `preview`, `text_scale`, `underline`, `inverse`, `table`, `image`, `logo`, `raw`, `status`), `ignored_settings` (keys of its settings file it does not know), `browser_origins` (how many origins of web pages may call), the session, the address |
 | `GET /v2/system/printers?wait_ms=5000` | the printers the operating system knows |
 | `GET /v2/system/serial?wait_ms=5000` | the serial ports the operating system knows |
 
