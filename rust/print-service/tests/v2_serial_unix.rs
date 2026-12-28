@@ -59,7 +59,7 @@ async fn a_job_goes_through_the_systems_own_calls() {
     let (mut master, port) = terminal();
     let reg = Registry::start(&Settings::default());
     let app = print_service::api::router(reg);
-    let items = json!([{"kind": "text", "text": "Хліб"}, {"kind": "feed", "lines": 10}]);
+    let items = json!([{"kind": "text", "text": "Чай"}, {"kind": "feed", "lines": 10}]);
     let caps = Capabilities::base_defaults(Base::Mm80);
     let of: Vec<Item> = serde_json::from_value(items.clone()).unwrap();
     // Among them the bytes a terminal that is not raw would change (a line feed: 0x0A).

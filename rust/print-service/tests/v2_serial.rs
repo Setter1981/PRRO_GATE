@@ -223,7 +223,7 @@ fn look(connection: &Value) -> Value {
 fn job(connection: &Value) -> Value {
     let mut body = look(connection);
     body["mode"] = json!("wait");
-    body["items"] = json!([{"kind": "text", "text": "Хліб"}]);
+    body["items"] = json!([{"kind": "text", "text": "Чай"}]);
     body
 }
 
