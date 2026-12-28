@@ -746,7 +746,8 @@ pub fn settings() -> impl Strategy<Value = File> {
             set("allow_inline_printer", flags.0.map(Into::into));
             set("allow_described_printer", flags.1.map(Into::into));
             set("allow_file_connection", flags.2.map(Into::into));
-            set("allowed_origins", flags.2.map(|_| vec!["https://till.example"].into()));
+            let origins = flags.2.map(|_| vec!["https://till.example"].into());
+            set("allowed_origins", origins);
             set("log_level", level.map(Into::into));
             set("listen", listen.map(Into::into));
             set("log_file", log_file.map(Into::into));
@@ -909,7 +910,8 @@ fn with_wrong(file: &File, wrong: &Wrong) -> (String, Vec<String>) {
 
 #[test]
 fn wrong_settings_are_refused_by_the_name_of_the_key() {
-    check(seeds!("settings"), (settings(), wrong()), |(file, wrong)| {
+    let cases = (settings(), wrong());
+    check(seeds!("settings"), cases, |(file, wrong)| {
         read(&file.text()).map(|_| ())?;
         let (text, names) = with_wrong(file, wrong);
         match read(&text) {

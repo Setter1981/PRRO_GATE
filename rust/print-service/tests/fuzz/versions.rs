@@ -4,7 +4,7 @@
 //! answers and prints what it always did is `tests/v1_golden.rs`.
 
 use print_contract::v2::{
-    About, Ability, Capabilities, Cutter, DriverPage, ErrorAnswer, JobAnswer, Outcome, PaperBase,
+    Ability, About, Capabilities, Cutter, DriverPage, ErrorAnswer, JobAnswer, Outcome, PaperBase,
     PrinterStatus, QrDrawing, SerialPortInfo, SerialPortList, SkippedItem, State, Substituted,
     SystemPrinter, SystemPrinterList,
 };
@@ -247,21 +247,22 @@ fn about() -> impl Strategy<Value = About> {
 }
 
 fn lists() -> impl Strategy<Value = (SystemPrinterList, SerialPortList, ErrorAnswer)> {
-    let printer = (words(), words(), words(), any::<bool>()).prop_map(
-        |(name, driver, port, default)| SystemPrinter {
-            name,
-            driver,
-            port,
-            default,
-        },
-    );
-    let port = (words(), some_words(), any::<bool>()).prop_map(
-        |(port, description, bluetooth)| SerialPortInfo {
+    let printer =
+        (words(), words(), words(), any::<bool>()).prop_map(|(name, driver, port, default)| {
+            SystemPrinter {
+                name,
+                driver,
+                port,
+                default,
+            }
+        });
+    let port = (words(), some_words(), any::<bool>()).prop_map(|(port, description, bluetooth)| {
+        SerialPortInfo {
             port,
             description,
             bluetooth,
-        },
-    );
+        }
+    });
     let error = (words(), words()).prop_map(|(reason_code, reason_text)| ErrorAnswer {
         schema_version: 2,
         reason_code,
@@ -317,7 +318,9 @@ fn a_service_can_do_only_what_it_says() {
         // What a caller cannot read, it does not use either.
         let read: Option<About> = serde_json::from_value(json.clone()).ok();
         let lacks = left_out.is_some_and(|f| must.contains(&f));
-        ok(read.is_none() == lacks, || format!("{read:?} out of {json}"))?;
+        ok(read.is_none() == lacks, || {
+            format!("{read:?} out of {json}")
+        })?;
         let can = |what| read.as_ref().is_some_and(|a| a.supports(what));
         let says = |field: &str, word: Value| {
             read.is_some() && json[field].as_array().is_some_and(|a| a.contains(&word))

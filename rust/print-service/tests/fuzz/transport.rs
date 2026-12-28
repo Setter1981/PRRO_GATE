@@ -334,12 +334,16 @@ async fn on_a_serial_port(jobs: &[Job]) -> Verdict {
             ok(s.open_now == usize::from(kept.is_some()), || {
                 format!("job {n}: {} ports are open after it", s.open_now)
             })?;
-            ok(s.most_at_once <= 1, || format!("job {n}: two ports at once"))
+            ok(s.most_at_once <= 1, || {
+                format!("job {n}: two ports at once")
+            })
         })?;
     }
     printer.release().await;
     let left = ports.with(|s| s.open_now);
-    ok(left == 0, || "the port is open after the release".to_string())
+    ok(left == 0, || {
+        "the port is open after the release".to_string()
+    })
 }
 
 #[test]

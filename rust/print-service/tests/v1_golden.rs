@@ -19,6 +19,7 @@ const PRINT: &str = "/v1/print";
 
 /// Method, path, body. `{front}` is a network printer's address, `{dead}` one where nothing
 /// listens.
+#[rustfmt::skip]
 const REQUESTS: &[(&str, &str, &str)] = &[
     // What is printed.
     // This printer's page has no "і".
