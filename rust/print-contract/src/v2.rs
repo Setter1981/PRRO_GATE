@@ -1,0 +1,616 @@
+//! # Version 2: the printer is described in the job
+//!
+//! In version 1 a printer is an entry of the service's settings and a request names it. In version
+//! 2 there are no names: **every request carries the whole description of the printer** — how to
+//! reach it ([`Connection`]) and what it can do ([`Profile`]). The service keeps no list of
+//! printers and needs no settings file; the caller keeps the list. One print service may serve a
+//! caller on another computer, and the two may be of different versions: this version is built for
+//! that.
+//!
+//! What a job is — the items, the modes, the waits, the job ids, what `printed` means for each way
+//! to reach a printer — is exactly what the crate's own docs say of version 1. Only what differs
+//! is here. Version 1 stays as it is, on its own routes.
+//!
+//! ## Versioning: requests are strict, answers are open
+//!
+//! Every request and every answer carries `"schema_version": 2` ([`SCHEMA_VERSION`]); a request
+//! with another value (or none) is refused `bad_schema_version`.
+//!
+//! * **Requests are strict.** An unknown field anywhere in a request — in the printer's
+//!   description or in an item, too — is refused `bad_request`, and the text names the field: a
+//!   field you send is either understood or reported, never ignored.
+//! * **Answers are open.** A newer service may add fields to an answer. A caller **must ignore**
+//!   the fields it does not know, and must be ready for a value of `outcome` or `state` it does
+//!   not know (the types here read it as `Unknown`). `reason_code` is a string; new codes may be
+//!   added.
+//!
+//! ## Routes
+//!
+//! | route | what |
+//! |---|---|
+//! | `POST /v2/print` | a print job: body [`PrintRequest`], answer [`JobAnswer`] |
+//! | `POST /v2/look` | a fresh look at a described printer: body [`LookRequest`], answer [`PrinterStatus`] |
+//! | `POST /v2/test` | the test sheet on a described printer: body [`LookRequest`], answer [`JobAnswer`] |
+//! | `GET /v2/about` | what this service is: [`About`] |
+//! | `GET /v2/system/printers?wait_ms=N` | the printers the operating system knows: [`SystemPrinterList`] |
+//!
+//! `/v2/look` and `/v2/system/printers` answer an error with [`ErrorAnswer`]; `/v2/print` and
+//! `/v2/test` answer a [`JobAnswer`] `refused`. The HTTP status mirrors the answer as in version
+//! 1; the two new codes: `connection_not_supported` 400, `too_many_printers` 503.
+//!
+//! ## The printer
+//!
+//! `"printer": {"connection": {…}, "profile": {…}}` — both are required.
+//!
+//! ### `connection` — how to reach it, by its `kind`
+//!
+//! | kind | fields | what |
+//! |---|---|---|
+//! | `tcp` | `address` | a network ESC/POS printer, `host:port` (usually port 9100) |
+//! | `windows_raw` | `printer` | a printer of the Windows print system, by its Windows name or `"@default"`: the service's ESC/POS bytes go through its queue as they are |
+//! | `windows_driver` | `printer`, `font`?, `margin_left_mm`?, `margin_right_mm`? | a printer of the Windows print system whose Windows driver draws the page; the margins are 0 to 10 mm |
+//! | `serial` | `port`, `baud`, `data_bits`?, `parity`?, `stop_bits`?, `flow`?, `hold`? | a printer on a serial port ([`Serial`]) |
+//! | `usb` | `vendor_id`, `product_id`, `serial`?, `port_path`? | a USB printer reached directly ([`Usb`]) |
+//! | `file` | `dir` | one file per job in a folder of the service's computer; for tests and diagnostics only |
+//!
+//! Not every service has every kind: [`About::connections`] says which ones it prints through. A
+//! valid description of a kind this service does not have is refused
+//! [`reason::CONNECTION_NOT_SUPPORTED`]. `file` is refused the same way unless the service was
+//! started with the setting that allows it: a caller on the network must not be able to write
+//! files.
+//!
+//! ### `profile` — what it can do, over a base
+//!
+//! | field | values | default |
+//! |---|---|---|
+//! | `base` | `"58mm"`, `"80mm"` | required |
+//! | `chars_per_line` | 16 to 128 | the base's: 32, 48 |
+//! | `code_page` | `cp866`, `cp1125`, `cp1251` | `cp866` |
+//! | `code_page_number` | the number the printer knows that code page by | the page's usual number |
+//! | `cut` | `none`, `partial`, `full` | the base's: `none`, `partial` |
+//! | `qr` | `native`, `raster` (not in this service yet: refused `bad_printer`), `none` | `native` |
+//! | `qr_size` | 1 to 16: the module size of a `qr` item that gives none | the base's: 5, 6 |
+//! | `drawer` | `true`, `false` | `false` |
+//! | `feed_before` | 0 to 255 lines fed before the job's first item | 0 |
+//! | `feed_after` | 0 to 255 lines fed after the job's last item | 0 |
+//! | `cut_after` | `true`: a cut after `feed_after` | `false` |
+//!
+//! `feed_before`, `feed_after` and `cut_after` are **added** to the job's own `feed` and `cut`
+//! items, never instead of them. With `"cut": "none"` a `cut_after` is skipped and reported in
+//! `skipped` like a `cut` item, with `index` = the number of the job's items.
+//!
+//! For `windows_driver` the driver draws every letter and cuts and opens a drawer by its own
+//! settings: `code_page`, `code_page_number`, `cut`, `qr`, `qr_size`, `drawer` and `cut_after` are
+//! refused (`bad_printer`); the others apply.
+//!
+//! A description that is not valid is refused `bad_printer`, and the text names the field.
+//!
+//! ## One queue per physical printer
+//!
+//! The service makes a printer's queue at the first request that describes it (a look and a test
+//! sheet too). Which printer it is, the **connection** says, not the profile. The printer's key,
+//! as [`PrinterStatus::name`] shows it:
+//!
+//! | connection | key |
+//! |---|---|
+//! | `tcp` | `tcp:<host in lower case>:<port>` |
+//! | `windows_raw`, `windows_driver` | `windows_raw:<name in lower case>`, `windows_driver:<name in lower case>` (`@default` is a key of its own) |
+//! | `file` | `file:<dir>` |
+//!
+//! So two callers that describe one address share one queue, and their jobs print one after
+//! another, each laid out by the profile **it** came with (for `windows_driver` also its own font
+//! and margins).
+//!
+//! A printer that has been idle for a while (nothing queued, nothing in hand; the service's
+//! `idle_printer_secs`, 600 s by default) is dropped, and **its memory of job ids goes with it**: a
+//! `job_id` protects against a network retry, not against a repeat ten minutes later. The next
+//! request makes the printer anew. At most `max_described_printers` (64 by default) are kept at
+//! once; a request that would make one more is refused [`reason::TOO_MANY_PRINTERS`].
+//!
+//! ## Reason codes
+//!
+//! Those of version 1 (with the meaning they have there) without `unknown_printer` and
+//! `inline_printer_off`, and two more; all of them are in [`reason::ALL`].
+//!
+//! | code | outcome | HTTP | meaning |
+//! |---|---|---|---|
+//! | `connection_not_supported` | refused | 400 | the description is valid, but this service has no such connection (or does not allow it: `file`) |
+//! | `too_many_printers` | refused | 503 | the service already keeps as many described printers as it may; try again when one has gone idle |
+//!
+//! ## Who may call
+//!
+//! Anybody who can reach the port: the service asks nobody who they are. By default it listens on
+//! its own computer only.
+//!
+//! ## Example
+//!
+//! ```json
+//! POST /v2/print
+//! {
+//!   "schema_version": 2,
+//!   "printer": {
+//!     "connection": {"kind": "tcp", "address": "192.0.2.10:9100"},
+//!     "profile": {"base": "80mm", "code_page": "cp1251", "feed_after": 3, "cut_after": true}
+//!   },
+//!   "mode": "wait",
+//!   "wait_ms": 3000,
+//!   "job_id": "order-1042",
+//!   "items": [
+//!     {"kind": "text", "text": "SHOP", "align": "center", "bold": true, "size": "double"},
+//!     {"kind": "pair", "left": "Bread", "right": "25.00"}
+//!   ]
+//! }
+//!
+//! 200 {"schema_version": 2, "outcome": "printed", "job_id": "order-1042"}
+//! ```
+
+use serde::{Deserialize, Serialize};
+
+pub use crate::{Align, Base, Cut, Item, Mode, Size, ITEM_KINDS, MAX_JOB_ID_CHARS};
+
+/// The schema version of every request and answer of this module.
+pub const SCHEMA_VERSION: u32 = 2;
+
+/// The stable reason codes of version 2.
+pub mod reason {
+    pub use crate::reason::{
+        BAD_ITEM, BAD_PRINTER, BAD_REQUEST, BAD_SCHEMA_VERSION, CHAR_NOT_IN_CODE_PAGE,
+        DEVICE_CONNECT, DEVICE_TIMEOUT, DEVICE_WRITE, QR_NOT_SUPPORTED, QUEUE_FULL, STOPPING,
+        UNKNOWN_ITEM,
+    };
+
+    /// The described connection is valid, but this service does not print through it.
+    pub const CONNECTION_NOT_SUPPORTED: &str = "connection_not_supported";
+    /// The service keeps as many described printers as it may.
+    pub const TOO_MANY_PRINTERS: &str = "too_many_printers";
+
+    /// Every reason code of version 2.
+    pub const ALL: &[&str] = &[
+        BAD_REQUEST,
+        BAD_SCHEMA_VERSION,
+        BAD_PRINTER,
+        CONNECTION_NOT_SUPPORTED,
+        TOO_MANY_PRINTERS,
+        UNKNOWN_ITEM,
+        BAD_ITEM,
+        CHAR_NOT_IN_CODE_PAGE,
+        QR_NOT_SUPPORTED,
+        QUEUE_FULL,
+        STOPPING,
+        DEVICE_CONNECT,
+        DEVICE_WRITE,
+        DEVICE_TIMEOUT,
+    ];
+}
+
+// ── requests: strict ─────────────────────────────────────────────────────────
+
+/// `POST /v2/print`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrintRequest {
+    pub schema_version: u32,
+    pub printer: Printer,
+    pub mode: Mode,
+    /// `wait` mode only: how long to wait, in milliseconds (clamped to the service's maximum).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+    /// Against a network retry (see the crate docs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    pub items: Vec<Item>,
+}
+
+/// `POST /v2/look` and `POST /v2/test`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LookRequest {
+    pub schema_version: u32,
+    pub printer: Printer,
+    /// How long to wait, in milliseconds (clamped to the service's maximum, which is also the
+    /// default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+}
+
+/// A printer, described whole.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Printer {
+    pub connection: Connection,
+    pub profile: Profile,
+}
+
+/// How to reach a printer. The JSON form carries the kind in `kind`:
+/// `{"kind": "tcp", "address": "192.0.2.10:9100"}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Connection {
+    Tcp(Tcp),
+    WindowsRaw(WindowsRaw),
+    WindowsDriver(WindowsDriver),
+    Serial(Serial),
+    Usb(Usb),
+    File(File),
+}
+
+/// The connection kinds this version of the contract knows (the `kind` of a [`Connection`]).
+/// Which of them a service prints through is in [`About::connections`].
+pub const CONNECTION_KINDS: &[&str] = &[
+    "tcp",
+    "windows_raw",
+    "windows_driver",
+    "serial",
+    "usb",
+    "file",
+];
+
+impl Connection {
+    /// The connection's `kind` as it is written in JSON.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Connection::Tcp(_) => "tcp",
+            Connection::WindowsRaw(_) => "windows_raw",
+            Connection::WindowsDriver(_) => "windows_driver",
+            Connection::Serial(_) => "serial",
+            Connection::Usb(_) => "usb",
+            Connection::File(_) => "file",
+        }
+    }
+}
+
+/// A network ESC/POS printer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tcp {
+    /// `host:port` (usually port 9100).
+    pub address: String,
+}
+
+/// A printer of the Windows print system that takes ESC/POS bytes through its queue.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowsRaw {
+    /// The printer's Windows name, or `"@default"` (the default printer of the Windows account
+    /// the service runs under, asked at every job).
+    pub printer: String,
+}
+
+/// A printer of the Windows print system whose driver draws the page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowsDriver {
+    /// As [`WindowsRaw::printer`].
+    pub printer: String,
+    /// The font face to draw with; the service's usual monospace faces when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
+    /// Margins inside the printable area the driver reports, 0 to 10 mm (default 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin_left_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin_right_mm: Option<f64>,
+}
+
+/// The speeds a serial connection may have (`baud`).
+pub const BAUD_RATES: &[u32] = &[1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200];
+
+/// A printer on a serial port.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Serial {
+    /// `COM3`, `/dev/ttyS0`.
+    pub port: String,
+    /// One of [`BAUD_RATES`].
+    pub baud: u32,
+    /// 7 or 8 (default 8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_bits: Option<u8>,
+    /// Default `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parity: Option<Parity>,
+    /// 1 or 2 (default 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_bits: Option<u8>,
+    /// Default `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<Flow>,
+    /// Default `per_job`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<Hold>,
+}
+
+/// The parity of a serial connection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Parity {
+    #[default]
+    None,
+    Even,
+    Odd,
+}
+
+/// The flow control of a serial connection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Flow {
+    #[default]
+    None,
+    RtsCts,
+    DtrDsr,
+    XonXoff,
+}
+
+/// Who has a serial port between jobs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hold {
+    /// The port is opened for a job and closed after it: other programs may use it between jobs.
+    #[default]
+    PerJob,
+    /// The service keeps the port.
+    KeepOpen,
+}
+
+/// A USB printer reached directly: by its serial number when it has one, else by the socket it is
+/// plugged into.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Usb {
+    pub vendor_id: u16,
+    pub product_id: u16,
+    /// The device's own serial number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    /// The socket, as the service's own device list names it (an opaque string).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_path: Option<String>,
+}
+
+/// A folder of the service's computer: one file per job.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct File {
+    pub dir: String,
+}
+
+/// How a printer prints QR codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Qr {
+    /// The printer draws them itself.
+    Native,
+    /// The service sends them as a picture. Defined here; a service that cannot do it refuses it
+    /// `bad_printer`.
+    Raster,
+    None,
+}
+
+/// What a printer can do, over a base (the table is in the module's docs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub base: Base,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chars_per_line: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_page: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_page_number: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<Cut>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qr: Option<Qr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qr_size: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawer: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed_before: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed_after: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_after: Option<bool>,
+}
+
+impl Profile {
+    /// The base as it is, no differences.
+    pub fn of(base: Base) -> Profile {
+        Profile {
+            base,
+            chars_per_line: None,
+            code_page: None,
+            code_page_number: None,
+            cut: None,
+            qr: None,
+            qr_size: None,
+            drawer: None,
+            feed_before: None,
+            feed_after: None,
+            cut_after: None,
+        }
+    }
+}
+
+// ── answers: open (no `deny_unknown_fields`) ─────────────────────────────────
+
+/// The outcome of a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// The device took the bytes.
+    Printed,
+    /// `queue` mode: the job is in the printer's queue.
+    Queued,
+    /// `wait` mode: the wait ran out; the job stays in the queue and will be printed.
+    AcceptedNotFinished,
+    /// Not accepted; see `reason_code`. Nothing was queued.
+    Refused,
+    /// The device failed; see `reason_code`. The service does not retry it.
+    Failed,
+    /// A value of a newer service that this version does not know. Never sent by this one.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The answer about a job (`POST /v2/print`, `POST /v2/test`). The fields are those of the
+/// version 1 answer ([`crate::JobAnswer`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobAnswer {
+    pub schema_version: u32,
+    pub outcome: Outcome,
+    /// One of [`reason`] for `refused` and `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    /// Human-readable detail (English). Not for parsing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_text: Option<String>,
+    /// The caller's `job_id`, or one the service made up.
+    pub job_id: String,
+    /// The index (from 0) of the item a refusal is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_index: Option<usize>,
+    /// The character a `char_not_in_code_page` refusal is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character: Option<String>,
+    /// Items that were skipped because the printer cannot do them (`cut`, `drawer`); the
+    /// profile's `cut_after` has the index after the last item.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SkippedItem>,
+    /// `true` when this request repeated an accepted `job_id`: nothing new was printed.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub duplicate: bool,
+    /// `windows_driver` only, once the job was handed to the Windows queue: the pages its drawing
+    /// took.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages: Option<u32>,
+    /// `"@default"` only: the Windows printer this job went to (or was refused by).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_printer: Option<String>,
+}
+
+/// An item that was skipped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedItem {
+    pub index: usize,
+    pub kind: String,
+}
+
+/// What the service knows about a printer's device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    /// The last look or job reached the device.
+    Ready,
+    /// The last look or job could not reach the device.
+    Unreachable,
+    /// The last look did not finish in time — or a value of a newer service that this version does
+    /// not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The capabilities the service lays jobs out with: the request's profile over its base.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub base: Base,
+    pub chars_per_line: u16,
+    /// `cp866`, `cp1125` or `cp1251`; `unicode` for `windows_driver`.
+    pub code_page: String,
+    /// The number the printer knows that code page by; 0 for `windows_driver`.
+    pub code_page_number: u8,
+    pub cut: Cut,
+    pub qr: Qr,
+    pub drawer: bool,
+}
+
+/// A described printer after a fresh look (`POST /v2/look`). Times are UTC, RFC 3339.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrinterStatus {
+    pub schema_version: u32,
+    /// The printer's key: which queue it is (the module's docs).
+    pub name: String,
+    /// The `kind` of its connection.
+    pub method: String,
+    pub state: State,
+    /// Jobs accepted and not finished yet (the one being printed included), whoever sent them.
+    pub queued: usize,
+    pub capabilities: Capabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_printed_at: Option<String>,
+    /// `windows_driver` only, when this look measured it: the driver's page, and the grid and font
+    /// the service draws on it for this description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<DriverPage>,
+    /// `"@default"` only: the Windows printer that was the default one at the last look or job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_printer: Option<String>,
+}
+
+/// What a printer's Windows driver said of its page, and the character grid and font on it. The
+/// fields are those of [`crate::DriverPage`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DriverPage {
+    pub printable_width_px: u32,
+    pub printable_height_px: u32,
+    pub printable_width_mm: f64,
+    pub dpi_x: u32,
+    pub dpi_y: u32,
+    pub cell_width_px: u32,
+    pub cell_height_px: u32,
+    pub font: String,
+    pub font_height_px: u32,
+}
+
+/// `GET /v2/about`: what this service is and what it can do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct About {
+    pub schema_version: u32,
+    /// The program's version.
+    pub service_version: String,
+    /// `windows`, `linux`, or another system's name.
+    pub platform: String,
+    /// The contract versions it speaks.
+    pub schemas: Vec<u32>,
+    /// The connection kinds this service prints through.
+    pub connections: Vec<String>,
+    /// Abilities added since, by name (none yet).
+    pub features: Vec<String>,
+    /// The number of the Windows session it runs in, when it runs as a session's own service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<u32>,
+    /// The address it listens on.
+    pub listen: String,
+}
+
+/// `GET /v2/system/printers`: the printers the operating system knows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemPrinterList {
+    pub schema_version: u32,
+    /// `false` on a build that has no such list (then `printers` is empty).
+    pub supported: bool,
+    pub printers: Vec<SystemPrinter>,
+}
+
+/// One printer the operating system knows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemPrinter {
+    /// The printer's name, as the `printer` of a `windows_raw` or `windows_driver` connection.
+    pub name: String,
+    pub driver: String,
+    pub port: String,
+    /// Whether it is the system's default printer (for the user the service runs as).
+    pub default: bool,
+}
+
+/// An error that is not about a job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorAnswer {
+    pub schema_version: u32,
+    pub reason_code: String,
+    pub reason_text: String,
+}

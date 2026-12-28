@@ -8,6 +8,9 @@
 //! to the device. This crate is the whole wire contract: JSON over local HTTP. You do not need
 //! Rust to use it; the types below only describe the JSON.
 //!
+//! These docs are version 1. Version 2, in which a request describes its printer instead of naming
+//! one, is the module [`v2`], on routes of its own.
+//!
 //! ## Versioning
 //!
 //! Every request and every answer carries `"schema_version": 1` ([`SCHEMA_VERSION`]). A request
@@ -251,7 +254,9 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The only schema version of this contract. Every request and answer carries it.
+pub mod v2;
+
+/// The schema version of version 1 (version 2 is [`v2`]). Every request and answer carries it.
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// The longest `job_id`, in characters.

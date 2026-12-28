@@ -1,0 +1,224 @@
+//! The JSON shapes of version 2, as another program sees them: requests strict, answers open.
+
+use print_contract::v2::{
+    reason, About, Connection, ErrorAnswer, Flow, Hold, JobAnswer, LookRequest, Outcome, Parity,
+    PrintRequest, Printer, PrinterStatus, Profile, Qr, Serial, State, SystemPrinterList, Tcp, Usb,
+    CONNECTION_KINDS, SCHEMA_VERSION,
+};
+use print_contract::{Base, Cut, Mode};
+use serde_json::{json, Value};
+
+fn connections() -> Vec<Value> {
+    vec![
+        json!({"kind": "tcp", "address": "192.0.2.10:9100"}),
+        json!({"kind": "windows_raw", "printer": "@default"}),
+        json!({"kind": "windows_driver", "printer": "P", "font": "Consolas",
+               "margin_left_mm": 2.5, "margin_right_mm": 1.0}),
+        json!({"kind": "serial", "port": "COM3", "baud": 9600, "data_bits": 7, "parity": "even",
+               "stop_bits": 2, "flow": "rts_cts", "hold": "keep_open"}),
+        json!({"kind": "usb", "vendor_id": 1208, "product_id": 514, "serial": "A1",
+               "port_path": "1-2.3"}),
+        json!({"kind": "file", "dir": "/tmp/out"}),
+    ]
+}
+
+#[test]
+fn the_documented_request_parses() {
+    let req: PrintRequest = serde_json::from_value(json!({
+        "schema_version": 2,
+        "printer": {
+            "connection": {"kind": "tcp", "address": "192.0.2.10:9100"},
+            "profile": {"base": "80mm", "code_page": "cp1251", "feed_after": 3, "cut_after": true}
+        },
+        "mode": "wait",
+        "wait_ms": 3000,
+        "job_id": "order-1042",
+        "items": [
+            {"kind": "text", "text": "SHOP", "align": "center", "bold": true, "size": "double"},
+            {"kind": "pair", "left": "Bread", "right": "25.00"}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(req.schema_version, SCHEMA_VERSION);
+    assert_eq!(SCHEMA_VERSION, 2);
+    assert_eq!(req.mode, Mode::Wait);
+    assert_eq!(req.items.len(), 2);
+    let want = Profile {
+        code_page: Some("cp1251".into()),
+        feed_after: Some(3),
+        cut_after: Some(true),
+        ..Profile::of(Base::Mm80)
+    };
+    assert_eq!(req.printer.profile, want);
+    let tcp = Tcp {
+        address: "192.0.2.10:9100".into(),
+    };
+    assert_eq!(req.printer.connection, Connection::Tcp(tcp));
+}
+
+#[test]
+fn every_connection_kind_is_written_as_it_is_read() {
+    let mut kinds = Vec::new();
+    for v in connections() {
+        let c: Connection = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&c).unwrap(), v);
+        assert_eq!(v["kind"], c.kind());
+        kinds.push(c.kind());
+    }
+    assert_eq!(kinds, CONNECTION_KINDS);
+}
+
+#[test]
+fn what_a_serial_or_usb_connection_leaves_out_is_left_out() {
+    let v = json!({"kind": "serial", "port": "/dev/ttyS0", "baud": 115200});
+    let c: Connection = serde_json::from_value(v.clone()).unwrap();
+    let serial = Serial {
+        port: "/dev/ttyS0".into(),
+        baud: 115_200,
+        data_bits: None,
+        parity: None,
+        stop_bits: None,
+        flow: None,
+        hold: None,
+    };
+    assert_eq!(c, Connection::Serial(serial));
+    assert_eq!(serde_json::to_value(&c).unwrap(), v);
+    // The documented defaults.
+    assert_eq!(Parity::default(), Parity::None);
+    assert_eq!(Flow::default(), Flow::None);
+    assert_eq!(Hold::default(), Hold::PerJob);
+    let v = json!({"kind": "usb", "vendor_id": 1208, "product_id": 514});
+    let c: Connection = serde_json::from_value(v).unwrap();
+    let usb = Usb {
+        vendor_id: 1208,
+        product_id: 514,
+        serial: None,
+        port_path: None,
+    };
+    assert_eq!(c, Connection::Usb(usb));
+}
+
+#[test]
+fn an_unknown_field_anywhere_in_a_request_is_refused_by_its_name() {
+    let refused = |e: serde_json::Error| {
+        let e = e.to_string();
+        assert!(e.contains("unknown field `extra`"), "{e}");
+    };
+    for mut v in connections() {
+        v["extra"] = json!(1);
+        refused(serde_json::from_value::<Connection>(v).unwrap_err());
+    }
+    let good = json!({
+        "schema_version": 2,
+        "printer": {"connection": connections()[0], "profile": {"base": "58mm"}}
+    });
+    serde_json::from_value::<LookRequest>(good.clone()).unwrap();
+    for at in ["", "/printer", "/printer/profile", "/printer/connection"] {
+        let mut v = good.clone();
+        v.pointer_mut(at).unwrap()["extra"] = json!(1);
+        refused(serde_json::from_value::<LookRequest>(v.clone()).unwrap_err());
+        v["mode"] = json!("queue");
+        v["items"] = json!([{"kind": "cut"}]);
+        refused(serde_json::from_value::<PrintRequest>(v).unwrap_err());
+    }
+}
+
+#[test]
+fn a_profile_has_every_difference_and_the_raster_qr() {
+    let v = json!({
+        "base": "58mm", "chars_per_line": 30, "code_page": "cp1125", "code_page_number": 7,
+        "cut": "full", "qr": "raster", "qr_size": 4, "drawer": true, "feed_before": 1,
+        "feed_after": 2, "cut_after": false
+    });
+    let p: Profile = serde_json::from_value(v.clone()).unwrap();
+    assert_eq!((p.cut, p.qr), (Some(Cut::Full), Some(Qr::Raster)));
+    assert_eq!(serde_json::to_value(&p).unwrap(), v);
+    let bare = serde_json::to_value(Profile::of(Base::Mm58)).unwrap();
+    assert_eq!(bare, json!({"base": "58mm"}));
+    let e = serde_json::from_value::<Printer>(json!({"profile": bare})).unwrap_err();
+    assert!(e.to_string().contains("missing field `connection`"), "{e}");
+}
+
+/// An older caller reads a newer service: fields it does not know are passed over, an outcome or a
+/// state it does not know is `Unknown`.
+#[test]
+fn answers_are_open_to_what_a_newer_service_adds() {
+    let a: JobAnswer = serde_json::from_value(json!({
+        "schema_version": 2, "outcome": "printed_in_part", "job_id": "j1", "paper_left_mm": 1200,
+        "skipped": [{"index": 1, "kind": "cut", "why": "no cutter"}]
+    }))
+    .unwrap();
+    assert_eq!(a.outcome, Outcome::Unknown);
+    assert_eq!(a.skipped[0].index, 1);
+
+    let caps = json!({"base": "80mm", "chars_per_line": 48, "code_page": "cp866",
+        "code_page_number": 17, "cut": "partial", "qr": "raster", "drawer": false, "logo": true});
+    let page = json!({"printable_width_px": 576, "printable_height_px": 3200,
+        "printable_width_mm": 72.1, "dpi_x": 203, "dpi_y": 203, "cell_width_px": 12,
+        "cell_height_px": 24, "font": "Consolas", "font_height_px": 22, "scale": 100});
+    let st: PrinterStatus = serde_json::from_value(json!({
+        "schema_version": 2, "name": "tcp:h:9100", "method": "tcp", "state": "out_of_paper",
+        "queued": 0, "capabilities": caps, "page": page, "cover": "closed"
+    }))
+    .unwrap();
+    assert_eq!(st.state, State::Unknown);
+    assert_eq!(st.capabilities.qr, Qr::Raster);
+
+    let about: About = serde_json::from_value(json!({
+        "schema_version": 2, "service_version": "9.0.0", "platform": "linux", "schemas": [1, 2, 3],
+        "connections": ["tcp", "bluetooth"], "features": ["pictures"], "listen": "127.0.0.1:9120",
+        "since": "2027-01-01T00:00:00Z"
+    }))
+    .unwrap();
+    assert_eq!((about.schemas.len(), about.session), (3, None));
+
+    let list: SystemPrinterList = serde_json::from_value(json!({
+        "schema_version": 2, "supported": true, "more": false, "printers": [
+            {"name": "a", "driver": "b", "port": "c", "default": false, "shared": true}]
+    }))
+    .unwrap();
+    assert_eq!(list.printers[0].name, "a");
+    let e: ErrorAnswer = serde_json::from_value(json!({
+        "schema_version": 2, "reason_code": "new_code", "reason_text": "x", "retry_after_ms": 5
+    }))
+    .unwrap();
+    assert_eq!(e.reason_code, "new_code");
+}
+
+#[test]
+fn the_known_outcomes_and_states_keep_their_words() {
+    for (outcome, word) in [
+        (Outcome::Printed, "printed"),
+        (Outcome::Queued, "queued"),
+        (Outcome::AcceptedNotFinished, "accepted_not_finished"),
+        (Outcome::Refused, "refused"),
+        (Outcome::Failed, "failed"),
+    ] {
+        assert_eq!(serde_json::to_value(outcome).unwrap(), json!(word));
+        let read: Outcome = serde_json::from_value(json!(word)).unwrap();
+        assert_eq!(read, outcome);
+    }
+    for (state, word) in [
+        (State::Ready, "ready"),
+        (State::Unreachable, "unreachable"),
+        (State::Unknown, "unknown"),
+    ] {
+        assert_eq!(serde_json::to_value(state).unwrap(), json!(word));
+        let read: State = serde_json::from_value(json!(word)).unwrap();
+        assert_eq!(read, state);
+    }
+}
+
+#[test]
+fn the_reason_codes_are_version_ones_that_still_apply_and_two_more() {
+    let mut want: Vec<&str> = print_contract::reason::ALL
+        .iter()
+        .copied()
+        .filter(|c| !["unknown_printer", "inline_printer_off"].contains(c))
+        .chain(["connection_not_supported", "too_many_printers"])
+        .collect();
+    let mut have = reason::ALL.to_vec();
+    want.sort_unstable();
+    have.sort_unstable();
+    assert_eq!(have, want);
+}
