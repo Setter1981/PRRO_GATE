@@ -427,15 +427,23 @@ fn no_control_character_reaches_a_printer() {
 fn page() -> impl Strategy<Value = PageInfo> {
     let dpi = || prop_oneof![Just(180u32), Just(203), Just(300), Just(600), 72..1200u32];
     let height = prop_oneof![Just(0u32), 40..600u32, 600..20_000u32];
-    (100..6000u32, height, dpi(), dpi(), any::<bool>(), any::<bool>()).prop_map(
-        |(printable_w, printable_h, dpi_x, dpi_y, square, custom_length)| PageInfo {
-            printable_w,
-            printable_h,
-            dpi_x,
-            dpi_y: if square { dpi_x } else { dpi_y },
-            custom_length,
-        },
+    (
+        100..6000u32,
+        height,
+        dpi(),
+        dpi(),
+        any::<bool>(),
+        any::<bool>(),
     )
+        .prop_map(
+            |(printable_w, printable_h, dpi_x, dpi_y, square, custom_length)| PageInfo {
+                printable_w,
+                printable_h,
+                dpi_x,
+                dpi_y: if square { dpi_x } else { dpi_y },
+                custom_length,
+            },
+        )
 }
 
 /// Every mark is within the grid and the page, below or beside what came before it, and the texts
@@ -545,7 +553,8 @@ fn planned(items: &[Item], layout: &Layout, page: &PageInfo, grid: &Grid) -> Ver
 fn the_drivers_page_holds_every_line_of_the_job() {
     let margin = || prop_oneof![2 => Just(0u16), 1 => 0..=100u16];
     let cases = (items(), profile(), page(), margin(), margin());
-    check(seeds!("drawing"), cases, |(items, profile, page, left, right)| {
+    check(seeds!("drawing"), cases, |case| {
+        let (items, profile, page, left, right) = case;
         let sheet = Sheet::from(profile);
         let caps = Capabilities::for_driver(profile.base, profile.chars_per_line)?;
         let frame = Frame {

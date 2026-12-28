@@ -253,12 +253,15 @@ fn due(job: &Job, kept: bool) -> Due {
             opened += usize::from(fresh);
             let (taken, why) = link(&mut writes, job.len);
             links.push(taken);
-            why.or(match job.drains {
+            let why = why.or(match job.drains {
                 Drains::Well => None,
                 Drains::Breaks => Some(reason::DEVICE_WRITE),
                 Drains::Stalls => Some(reason::DEVICE_TIMEOUT),
-            })
-            .map(|why| if taken == 0 && why == reason::DEVICE_WRITE { "nothing" } else { why })
+            });
+            match why {
+                Some(reason::DEVICE_WRITE) if taken == 0 => Some("nothing"),
+                why => why,
+            }
         }
     };
     let mut failure = try_link(!kept);
@@ -266,8 +269,11 @@ fn due(job: &Job, kept: bool) -> Due {
     if kept && failure == Some("nothing") {
         failure = try_link(true);
     }
+    if failure == Some("nothing") {
+        failure = Some(reason::DEVICE_WRITE);
+    }
     Due {
-        failure: failure.map(|f| if f == "nothing" { reason::DEVICE_WRITE } else { f }),
+        failure,
         links,
         opened,
     }
@@ -427,8 +433,8 @@ impl AsyncWrite for Connection {
 fn a_connection_gets_the_job_once_and_in_order() {
     let len = prop_oneof![1..200usize, 10_000..60_000usize];
     let shuts = prop_oneof![5 => Just(true), 1 => Just(false)];
-    let writes = vec(does(), 0..12);
-    check(seeds!("tcp"), (len, writes, shuts), |(len, writes, shuts)| {
+    let cases = (len, vec(does(), 0..12), shuts);
+    check(seeds!("tcp"), cases, |(len, writes, shuts)| {
         let data = bytes(*len);
         let mut to = Connection {
             writes: writes.clone().into(),

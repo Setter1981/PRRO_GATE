@@ -67,7 +67,10 @@ async fn both(items: &[Item], named: &Profile) -> Verdict {
         format!("{} jobs on the printer", jobs.len())
     })?;
     ok(!printed || jobs[0].bytes == jobs[1].bytes, || {
-        format!("two papers: {:02X?} and {:02X?}", jobs[0].bytes, jobs[1].bytes)
+        format!(
+            "two papers: {:02X?} and {:02X?}",
+            jobs[0].bytes, jobs[1].bytes
+        )
     })
 }
 

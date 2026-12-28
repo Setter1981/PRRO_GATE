@@ -34,7 +34,9 @@ fn serial() -> impl Strategy<Value = Serial> {
         of(7..=8u8),
         of(select(&[Parity::None, Parity::Even, Parity::Odd][..])),
         of(1..=2u8),
-        of(select(&[Flow::None, Flow::RtsCts, Flow::DtrDsr, Flow::XonXoff][..])),
+        of(select(
+            &[Flow::None, Flow::RtsCts, Flow::DtrDsr, Flow::XonXoff][..],
+        )),
         of(select(&[Hold::PerJob, Hold::KeepOpen][..])),
         of(v2::OPEN_TIMEOUT_MS),
     )
@@ -53,7 +55,11 @@ fn serial() -> impl Strategy<Value = Serial> {
 }
 
 fn address() -> impl Strategy<Value = String> {
-    let host = prop_oneof!["[a-z]{1,9}\\.shop", Just("192.0.2.9".into()), Just("[2001:db8::9]".into())];
+    let host = prop_oneof![
+        "[a-z]{1,9}\\.shop",
+        Just("192.0.2.9".into()),
+        Just("[2001:db8::9]".into())
+    ];
     (host, 1..=65535u16).prop_map(|(host, port)| format!("{host}:{port}"))
 }
 
@@ -200,7 +206,15 @@ type Origin = (&'static str, &'static str, Option<u16>);
 fn origin() -> impl Strategy<Value = Origin> {
     (
         select(&["http", "https"][..]),
-        select(&["till.example", "till.example.net", "ill.example", "192.0.2.7", "[::1]"][..]),
+        select(
+            &[
+                "till.example",
+                "till.example.net",
+                "ill.example",
+                "192.0.2.7",
+                "[::1]",
+            ][..],
+        ),
         select(&[None, Some(80), Some(443), Some(8080), Some(808)][..]),
     )
 }
@@ -221,7 +235,8 @@ fn a_page_is_served_when_its_origin_is_listed_and_only_then() {
     // The page's own origin is often one of those listed.
     let listed = proptest::collection::vec(origin(), 0..5);
     let cases = (asked(), listed, origin(), any::<Option<Index>>(), 0..8u8);
-    check(seeds!("pages"), cases, |(asked, listed, other, own, any)| {
+    check(seeds!("pages"), cases, |case| {
+        let (asked, listed, other, own, any) = case;
         let page = match own {
             Some(at) if !listed.is_empty() => at.get(listed),
             _ => other,
@@ -237,7 +252,8 @@ fn a_page_is_served_when_its_origin_is_listed_and_only_then() {
             let (world, app) = service_for(&entries);
             let request = |method: &str| {
                 let r = Request::builder().method(method).uri(asked.path);
-                r.header("origin", &page).header("content-type", "application/json")
+                let r = r.header("content-type", "application/json");
+                r.header("origin", &page)
             };
             let before = request("OPTIONS").body(Body::empty()).unwrap();
             let (code, headers, answer) = ask_whole(&app, before).await;
@@ -246,13 +262,18 @@ fn a_page_is_served_when_its_origin_is_listed_and_only_then() {
                 origin.map(|o| o.to_str().unwrap().to_string())
             };
             let own = allowed.then(|| page.clone());
-            ok(shown(&headers) == own, || format!("allowed: {allowed}; {headers:?}"))?;
-            ok(code == if allowed { 204 } else { 403 }, || format!("{code}: {answer}"))?;
+            ok(shown(&headers) == own, || {
+                format!("allowed: {allowed}; {headers:?}")
+            })?;
+            let want = if allowed { 204 } else { 403 };
+            ok(code == want, || format!("{code}: {answer}"))?;
 
             let body = Body::from(asked.body.to_string());
             let sent = request("POST").body(body).unwrap();
             let (code, headers, answer) = ask_whole(&app, sent).await;
-            ok(shown(&headers) == own, || format!("allowed: {allowed}; {headers:?}"))?;
+            ok(shown(&headers) == own, || {
+                format!("allowed: {allowed}; {headers:?}")
+            })?;
             if allowed {
                 accepted(asked, code, &answer)
             } else {
@@ -319,12 +340,14 @@ fn damage() -> impl Strategy<Value = Damage> {
 }
 
 /// What must be there, by the contract.
+#[rustfmt::skip]
 const NEEDED: &[&str] = &[
     "schema_version", "printer", "mode", "items", "kind", "text", "left", "right", "data", "lines",
     "connection", "profile", "address", "port", "baud", "base", "method",
 ];
 
 /// Whose value is one of a list of words.
+#[rustfmt::skip]
 const WORDS: &[&str] = &[
     "mode", "kind", "base", "cut", "qr", "align", "size", "parity", "flow", "hold", "code_page",
     "method",
@@ -520,6 +543,7 @@ fn a_body_of_any_bytes_is_answered() {
 #[test]
 fn the_limit_of_a_body_is_the_one_the_docs_name() {
     assert_eq!(api::MAX_BODY_BYTES, 2 * 1024 * 1024);
+    #[rustfmt::skip]
     let bodies = [
         ("/v1/print", json!({"schema_version": 1, "printer": "front", "mode": "queue",
             "items": [{"kind": "cut"}]})),
@@ -543,14 +567,22 @@ fn the_limit_of_a_body_is_the_one_the_docs_name() {
 /// A route's query is its only field, `wait_ms`.
 #[test]
 fn a_damaged_query_is_refused() {
-    let waits = ["wait_ms=x", "wait_ms=-1", "wait_ms=", "wait_ms", "wait_ms=1.5", "zz=1",
-        "wait_ms=1&wait_ms=2", "wait_ms=99999999999999999999", "wait_ms=1&zz=1", "%FF=1"];
+    #[rustfmt::skip]
+    let waits = [
+        "wait_ms=x", "wait_ms=-1", "wait_ms=", "wait_ms", "wait_ms=1.5", "zz=1",
+        "wait_ms=1&wait_ms=2", "wait_ms=99999999999999999999", "wait_ms=1&zz=1", "%FF=1",
+    ];
+    let paths = [
+        "/v1/printers/front/status",
+        "/v1/system/printers",
+        "/v2/system/printers",
+        "/v2/system/serial",
+        "/v1/printers/front/test",
+    ];
     virtually(async {
         let (world, app) = service();
         for wait in waits {
-            for path in ["/v1/printers/front/status", "/v1/system/printers", "/v2/system/printers",
-                "/v2/system/serial", "/v1/printers/front/test"]
-            {
+            for path in paths {
                 let route = format!("{path}?{wait}");
                 let (code, answer) = if path.ends_with("test") {
                     post(&app, &route, "").await
@@ -743,8 +775,13 @@ fn entry() -> impl Strategy<Value = toml::Table> {
             let drawn = method == "windows_driver";
             for (key, value) in serde_json::to_value(p).unwrap().as_object().unwrap() {
                 let of_a_driver = ["base", "chars_per_line"].contains(&key.as_str());
-                let of_version_2 =
-                    ["qr_size", "feed_before", "feed_after", "cut_after", "unencodable"];
+                let of_version_2 = [
+                    "qr_size",
+                    "feed_before",
+                    "feed_after",
+                    "cut_after",
+                    "unencodable",
+                ];
                 if (!drawn || of_a_driver) && !of_version_2.contains(&key.as_str()) {
                     t.insert(key.clone(), toml::Value::try_from(value).unwrap());
                 }
@@ -887,7 +924,8 @@ fn wrong_settings_are_refused_by_the_name_of_the_key() {
 /// Characters of a settings file are changed: it is accepted or refused in words.
 #[test]
 fn settings_of_any_text_are_read_or_refused() {
-    let to = prop_oneof![select(&['"', '\n', '[', ']', '=', '#', '\\', '\0', '9', '-'][..]), any::<char>()];
+    const ODD: &[char] = &['"', '\n', '[', ']', '=', '#', '\\', '\0', '9', '-'];
+    let to = prop_oneof![select(ODD), any::<char>()];
     let changes = proptest::collection::vec((any::<Index>(), to), 1..5);
     check(seeds!("text"), (settings(), changes), |(file, changes)| {
         let mut text: Vec<char> = file.text().chars().collect();

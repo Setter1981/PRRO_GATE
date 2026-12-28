@@ -100,6 +100,10 @@ fn words() -> impl Strategy<Value = String> {
     any::<String>()
 }
 
+fn some_words() -> impl Strategy<Value = Option<String>> {
+    of(words())
+}
+
 fn job() -> impl Strategy<Value = JobAnswer> {
     let outcomes = [
         Outcome::Printed,
@@ -108,11 +112,23 @@ fn job() -> impl Strategy<Value = JobAnswer> {
         Outcome::Refused,
         Outcome::Failed,
     ];
-    let said = (of(words()), of(words()), words(), of(any::<usize>()), of(words()));
+    let said = (
+        some_words(),
+        some_words(),
+        words(),
+        of(any::<usize>()),
+        some_words(),
+    );
     let skipped = (0..9usize, words()).prop_map(|(index, kind)| SkippedItem { index, kind });
-    let replaced = (1..99usize, words())
-        .prop_map(|(count, characters)| Substituted { count, characters });
-    let more = (vec(skipped, 0..3), any::<bool>(), of(any::<u32>()), of(words()), of(replaced));
+    let replaced =
+        (1..99usize, words()).prop_map(|(count, characters)| Substituted { count, characters });
+    let more = (
+        vec(skipped, 0..3),
+        any::<bool>(),
+        of(any::<u32>()),
+        some_words(),
+        of(replaced),
+    );
     (select(outcomes.to_vec()), said, more).prop_map(|(outcome, said, more)| JobAnswer {
         schema_version: 2,
         outcome,
@@ -130,8 +146,19 @@ fn job() -> impl Strategy<Value = JobAnswer> {
 }
 
 fn status() -> impl Strategy<Value = PrinterStatus> {
-    let states = [State::Ready, State::NotReady, State::Unreachable, State::Unknown];
-    let said = (words(), words(), select(states.to_vec()), of(words()), any::<usize>());
+    let states = [
+        State::Ready,
+        State::NotReady,
+        State::Unreachable,
+        State::Unknown,
+    ];
+    let said = (
+        words(),
+        words(),
+        select(states.to_vec()),
+        some_words(),
+        any::<usize>(),
+    );
     let capabilities = (
         select(vec![PaperBase::Mm58, PaperBase::Mm80]),
         any::<u16>(),
@@ -141,15 +168,17 @@ fn status() -> impl Strategy<Value = PrinterStatus> {
         select(vec![QrDrawing::Native, QrDrawing::Raster, QrDrawing::None]),
         any::<bool>(),
     )
-        .prop_map(|(base, chars_per_line, code_page, number, cut, qr, drawer)| Capabilities {
-            base,
-            chars_per_line,
-            code_page,
-            code_page_number: number,
-            cut,
-            qr,
-            drawer,
-        });
+        .prop_map(
+            |(base, chars_per_line, code_page, number, cut, qr, drawer)| Capabilities {
+                base,
+                chars_per_line,
+                code_page,
+                code_page_number: number,
+                cut,
+                qr,
+                drawer,
+            },
+        );
     let page = (any::<[u32; 7]>(), 0..9999u32, words()).prop_map(|(n, mm10, font)| DriverPage {
         printable_width_px: n[0],
         printable_height_px: n[1],
@@ -161,7 +190,13 @@ fn status() -> impl Strategy<Value = PrinterStatus> {
         font,
         font_height_px: n[6],
     });
-    let more = (of(words()), of(words()), of(words()), of(page), of(words()));
+    let more = (
+        some_words(),
+        some_words(),
+        some_words(),
+        of(page),
+        some_words(),
+    );
     (said, capabilities, more).prop_map(|(said, capabilities, more)| PrinterStatus {
         schema_version: 2,
         name: said.0,
@@ -178,7 +213,15 @@ fn status() -> impl Strategy<Value = PrinterStatus> {
     })
 }
 
-const ABILITIES: &[&str] = &["tcp", "serial", "file", "windows_raw", "unencodable", "usb", "later"];
+const ABILITIES: &[&str] = &[
+    "tcp",
+    "serial",
+    "file",
+    "windows_raw",
+    "unencodable",
+    "usb",
+    "later",
+];
 
 fn about() -> impl Strategy<Value = About> {
     let abilities = || vec(select(ABILITIES).prop_map(String::from), 0..4);
@@ -204,19 +247,21 @@ fn about() -> impl Strategy<Value = About> {
 }
 
 fn lists() -> impl Strategy<Value = (SystemPrinterList, SerialPortList, ErrorAnswer)> {
-    let printer = (words(), words(), words(), any::<bool>())
-        .prop_map(|(name, driver, port, default)| SystemPrinter {
+    let printer = (words(), words(), words(), any::<bool>()).prop_map(
+        |(name, driver, port, default)| SystemPrinter {
             name,
             driver,
             port,
             default,
-        });
-    let port = (words(), of(words()), any::<bool>())
-        .prop_map(|(port, description, bluetooth)| SerialPortInfo {
+        },
+    );
+    let port = (words(), some_words(), any::<bool>()).prop_map(
+        |(port, description, bluetooth)| SerialPortInfo {
             port,
             description,
             bluetooth,
-        });
+        },
+    );
     let error = (words(), words()).prop_map(|(reason_code, reason_text)| ErrorAnswer {
         schema_version: 2,
         reason_code,
@@ -255,12 +300,15 @@ fn an_answer_of_a_newer_service_is_read() {
 
 #[test]
 fn a_service_can_do_only_what_it_says() {
+    #[rustfmt::skip]
     let fields = [
         "schemas", "described_printers", "connections", "features", "build", "session",
         "ignored_settings", "browser_origins", "listen",
     ];
-    let left_out = of(select(fields.to_vec()));
-    check(seeds!("about"), (about(), left_out, tomorrow()), |(about, left_out, t)| {
+    #[rustfmt::skip]
+    let must = ["schemas", "described_printers", "connections", "features", "listen"];
+    let cases = (about(), of(select(fields.to_vec())), tomorrow());
+    check(seeds!("about"), cases, |(about, left_out, t)| {
         let mut json = serde_json::to_value(about).unwrap();
         t.clone().more_fields(&mut json);
         if let Some(field) = left_out {
@@ -268,7 +316,6 @@ fn a_service_can_do_only_what_it_says() {
         }
         // What a caller cannot read, it does not use either.
         let read: Option<About> = serde_json::from_value(json.clone()).ok();
-        let must = ["schemas", "described_printers", "connections", "features", "listen"];
         let lacks = left_out.is_some_and(|f| must.contains(&f));
         ok(read.is_none() == lacks, || format!("{read:?} out of {json}"))?;
         let can = |what| read.as_ref().is_some_and(|a| a.supports(what));
@@ -276,7 +323,8 @@ fn a_service_can_do_only_what_it_says() {
             read.is_some() && json[field].as_array().is_some_and(|a| a.contains(&word))
         };
         for schema in 0..6u32 {
-            ok(can(Ability::Schema(schema)) == says("schemas", json!(schema)), || {
+            let listed = says("schemas", json!(schema));
+            ok(can(Ability::Schema(schema)) == listed, || {
                 format!("schema {schema}: {json}")
             })?;
         }
@@ -304,7 +352,8 @@ fn settings_of_another_version_start_and_name_what_they_passed_over() {
     ];
     // A table's number, a key and its value.
     let unknown = vec((0..5usize, "zz_[a-c]{1,2}", value), 0..6);
-    check(seeds!("unknown"), (settings(), unknown), |(file, unknown)| {
+    let cases = (settings(), unknown);
+    check(seeds!("unknown"), cases, |(file, unknown)| {
         let plain = Settings::from_toml_on(&file.text(), Platform::Windows);
         let mut file = file.clone();
         let mut names = Vec::new();
