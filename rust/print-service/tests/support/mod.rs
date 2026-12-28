@@ -174,7 +174,8 @@ pub fn described_job(address: &str, profile: &Value, items: &Value) -> Value {
     })
 }
 
-/// Print a version 2 job: the answer, and the bytes the printer got but `ESC @` and the code page.
+/// Print a version 2 job: the answer, and the bytes the printer got but `ESC @`, the print area of a
+/// 58 mm paper and the code page.
 pub async fn printed(stub: &StubPrinter, body: &Value) -> (Value, Vec<u8>) {
     let svc = Service::start("").await;
     let before = stub.jobs().len();
@@ -182,9 +183,15 @@ pub async fn printed(stub: &StubPrinter, body: &Value) -> (Value, Vec<u8>) {
     assert_eq!((code, a["outcome"].as_str()), (200, Some("printed")), "{a}");
     let jobs = stub.wait_jobs(before + 1, Duration::from_secs(10)).await;
     let bytes = jobs.last().unwrap();
-    assert_eq!(bytes[..2], [0x1B, 0x40]);
+    let narrow = body["printer"]["profile"]["base"] == "58mm";
+    let init: &[u8] = if narrow {
+        &[0x1B, 0x40, 0x1D, 0x57, 0x80, 0x01]
+    } else {
+        &[0x1B, 0x40]
+    };
+    assert_eq!(bytes[..init.len()], *init);
     let page = bytes.windows(2).position(|w| w == [0x1B, 0x74]).unwrap();
-    let head = bytes[2..page].to_vec();
+    let head = bytes[init.len()..page].to_vec();
     (a, [head, bytes[page + 3..].to_vec()].concat())
 }
 

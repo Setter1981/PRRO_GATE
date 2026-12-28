@@ -1,8 +1,9 @@
 //! Lane M: version 2 prints what version 1 prints. A job goes to a printer of the settings by its
 //! name, then to the same printer described with the same profile.
 //!
-//! Only `substitute` differs by intention, and only for a character the code page lacks: such a job
-//! is sent with `refuse`, version 1's way. It is a rare one here: nearly every job is written in the
+//! Two things differ by intention. Version 1 never tells a printer the width of its paper: the
+//! described one is not told it either (`print_area_dots` 0). And `substitute`, only for a character
+//! the code page lacks: such a job is sent with `refuse`, version 1's way. It is a rare one here: nearly every job is written in the
 //! letters of the profile's own code page, so that there are papers to compare, not two refusals.
 
 use print_contract::v2::{Profile, Unencodable};
@@ -83,6 +84,7 @@ async fn both(items: &[Item], named: &Profile) -> Result<bool, String> {
     let world = World::new();
     let app = api::router(Registry::start_on(&settings(named), world.systems()));
     let mut described = named.clone();
+    described.print_area_dots = Some(0);
     if !holds(items, &Sheet::from(named)) {
         described.unencodable = Some(Unencodable::Refuse);
     }

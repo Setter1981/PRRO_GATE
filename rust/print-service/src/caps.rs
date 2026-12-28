@@ -13,7 +13,7 @@ use print_contract::{Base, Cut, Qr};
 /// Characters per line accepted in settings and inline printers.
 pub const CHARS_PER_LINE: std::ops::RangeInclusive<u16> = 16..=128;
 
-/// Dots across the paper accepted in a described printer's profile.
+/// Dots across the paper accepted in a described printer's profile, its `print_area_dots` too.
 pub const DOTS_PER_LINE: std::ops::RangeInclusive<u16> = 200..=1200;
 
 /// What a printer can do, as the service lays jobs out for it.
@@ -34,6 +34,8 @@ pub struct Capabilities {
     pub picture: Option<Way>,
     pub barcode: Barcode,
     pub dots_per_line: u16,
+    /// The width of the paper a job tells the printer, in dots; `None`: it does not.
+    pub print_area_dots: Option<u16>,
     /// Characters to the line in the printer's small font.
     pub chars_per_line_condensed: u16,
     pub beep: Beep,
@@ -86,6 +88,8 @@ impl Capabilities {
             picture: None,
             barcode: Barcode::Native,
             dots_per_line,
+            // Version 1's bytes stay as they are; version 2's default is in `described`.
+            print_area_dots: None,
             chars_per_line_condensed,
             beep: Beep::None,
             density: None,

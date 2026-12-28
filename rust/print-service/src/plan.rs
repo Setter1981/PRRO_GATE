@@ -604,8 +604,12 @@ pub fn plan(layout: &Layout, page: &PageInfo, grid: &Grid) -> Result<Plan, PlanE
                 }
             }
             // A driver printer's capabilities have neither (its driver decides): its layout
-            // never holds them, nor a beep or a logo; there is nothing to draw.
-            Block::Cut { .. } | Block::Drawer | Block::Beep | Block::Logo { .. } => {}
+            // never holds them, nor a beep, a logo or the code pages; there is nothing to draw.
+            Block::Cut { .. }
+            | Block::Drawer
+            | Block::Beep
+            | Block::Logo { .. }
+            | Block::CodePages => {}
         }
     }
     Ok(Plan {

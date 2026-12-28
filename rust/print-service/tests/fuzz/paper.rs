@@ -12,6 +12,8 @@ pub type Dots = Vec<Vec<bool>>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Token {
     Init,
+    /// The width of the paper, in dots.
+    PrintArea(u16),
     CodePage(u8),
     Density(DensityCommand, i16),
     Align(u8),
@@ -75,6 +77,7 @@ fn next(b: &[u8], page: CodePage) -> Option<(Token, usize)> {
     use DensityCommand::{Dc2Hash, GsParenK};
     match b {
         [0x1B, b'@', ..] => Some((Token::Init, 2)),
+        [0x1D, b'W', low, high, ..] => Some((Token::PrintArea(both(*low, *high) as u16), 4)),
         [0x1B, b't', n, ..] => Some((Token::CodePage(*n), 3)),
         [0x1D, b'(', b'K', 2, 0, 49, m, ..] => {
             Some((Token::Density(GsParenK, i16::from(m.cast_signed())), 7))

@@ -663,7 +663,7 @@ pub(crate) struct Sheet<'a> {
     pub name: &'a str,
     pub target: &'a Target,
     pub style: &'a Style,
-    /// Whether [`render::sample`] is on it (version 2).
+    /// Whether [`render::sample`] is on it, and the code pages after it (version 2).
     pub sample: bool,
 }
 
@@ -701,16 +701,20 @@ pub(crate) async fn print_sheet(
         }
         _ => render::test_sheet(name, printer.method, &style.caps),
     };
+    let mut style = style.clone();
     if sample {
         // Before the QR, the feed and the cut that end the sheet.
         let is_text = |i: &Item| matches!(i, Item::Text { .. } | Item::Pair { .. });
         let at = items.iter().rposition(is_text).map_or(0, |i| i + 1);
         items.insert(at, render::sample());
+        if !matches!(target, Target::WindowsDriver(_)) {
+            style.frame.code_pages_before = Some(at + 1);
+        }
     }
     let items: Vec<v2::Item> = items.into_iter().map(v2::Item::from).collect();
     let order = Order {
         what: What::Items(&items),
-        style,
+        style: &style,
         job_id,
         repeats: Repeats::Never,
         mode: Mode::Wait,

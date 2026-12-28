@@ -210,6 +210,7 @@ fn check(printer: &v2::Printer, host: Host, at: &str) -> Result<Checked, Refusal
             cut_after: printer.profile.cut_after.unwrap_or(false),
             // The request's, not the printer's.
             beep: false,
+            code_pages_before: None,
         },
         line: line.map(|line| Line { ask, ..line }),
         unencodable: printer.profile.unencodable.unwrap_or_default(),
@@ -518,6 +519,7 @@ fn capabilities(p: &Profile, drawn: bool) -> Result<Capabilities, String> {
             ("code_page", p.code_page.is_some()),
             ("code_page_number", p.code_page_number.is_some()),
             ("dots_per_line", p.dots_per_line.is_some()),
+            ("print_area_dots", p.print_area_dots.is_some()),
             ("cut", p.cut.is_some()),
             ("qr", p.qr.is_some()),
             ("qr_size", p.qr_size.is_some()),
@@ -563,6 +565,7 @@ fn capabilities(p: &Profile, drawn: bool) -> Result<Capabilities, String> {
     if let Some(n) = p.dots_per_line {
         caps.dots_per_line = within("dots_per_line", n, &DOTS_PER_LINE)?;
     }
+    caps.print_area_dots = print_area(p)?;
     caps.picture = match p.qr {
         Some(v2::Qr::Raster) => Some(Way::Raster),
         Some(v2::Qr::BitImage) => Some(Way::BitImage),
@@ -572,6 +575,21 @@ fn capabilities(p: &Profile, drawn: bool) -> Result<Capabilities, String> {
     caps.beep = p.beep.unwrap_or_default();
     caps.density = density(p)?;
     Ok(caps)
+}
+
+/// The width of the paper the printer is told. A tape of 58 mm may be in a printer of 80 mm, which
+/// then centres by its own width: it is told. One of 80 mm is as wide as the printer.
+fn print_area(p: &Profile) -> Result<Option<u16>, String> {
+    let dots = p.print_area_dots.unwrap_or(match p.base {
+        Base::Mm58 => 384,
+        Base::Mm80 => 0,
+    });
+    if dots == 0 {
+        return Ok(None);
+    }
+    let dots = within("print_area_dots", dots, &DOTS_PER_LINE);
+    dots.map(Some)
+        .map_err(|e| format!("{e} (0: the printer is not told it)"))
 }
 
 fn within(field: &str, n: u16, allowed: &RangeInclusive<u16>) -> Result<u16, String> {

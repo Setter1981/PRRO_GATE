@@ -43,6 +43,14 @@ fn mm58() -> Value {
     json!({"base": "58mm"})
 }
 
+/// What [`mm58`] comes to: version 1's, and the printer is told the width of its paper.
+fn caps_mm58() -> Capabilities {
+    Capabilities {
+        print_area_dots: Some(384),
+        ..Capabilities::base_defaults(Base::Mm58)
+    }
+}
+
 async fn post(svc: &Service, path: &str, body: &Value) -> (u16, Value) {
     svc.post_raw(path, &body.to_string()).await
 }
@@ -87,7 +95,11 @@ async fn a_described_printer_gets_the_same_bytes_as_a_named_one_with_the_same_ca
     let stub = StubPrinter::recording().await;
     // The same overrides as the settings' keys and as the profile's.
     let kinds = [
-        ("base = \"58mm\"", mm58()),
+        // Version 1 never tells a printer the width of its paper, as version 2 does for 58 mm.
+        (
+            "base = \"58mm\"",
+            json!({"base": "58mm", "print_area_dots": 0}),
+        ),
         ("base = \"80mm\"", json!({"base": "80mm"})),
         (
             "base = \"80mm\"\nchars_per_line = 42\ncode_page = \"cp1251\"\ncode_page_number = 17\ncut = \"full\"\ndrawer = false",
@@ -96,7 +108,8 @@ async fn a_described_printer_gets_the_same_bytes_as_a_named_one_with_the_same_ca
         ),
         (
             "base = \"58mm\"\ncut = \"partial\"\ndrawer = true\nqr = \"native\"",
-            json!({"base": "58mm", "cut": "partial", "drawer": true, "qr": "native"}),
+            json!({"base": "58mm", "cut": "partial", "drawer": true, "qr": "native",
+                   "print_area_dots": 0}),
         ),
     ];
     let settings: String = kinds
@@ -211,7 +224,7 @@ async fn the_profiles_qr_size_is_for_the_qr_that_gives_none() {
 async fn a_character_the_page_lacks_is_replaced_and_the_answer_says_which() {
     let stub = StubPrinter::recording().await;
     let svc = Service::start("").await;
-    let caps = Capabilities::base_defaults(Base::Mm58);
+    let caps = caps_mm58();
     let issued = json!([
         {"kind": "text", "text": "Кава «Зірка» № 5, їжа", "bold": true},
         {"kind": "pair", "left": "Ґанок", "right": "12 ₴"},
@@ -393,7 +406,7 @@ async fn two_profiles_on_one_address_share_a_queue_and_each_job_has_its_own_layo
     assert_eq!(sent.len(), 2);
     // The stub notes a job when it has read it to its end, a big one maybe after the next.
     sent.sort_by_key(|j| std::cmp::Reverse(j.len()));
-    let caps = Capabilities::base_defaults(Base::Mm58);
+    let caps = caps_mm58();
     assert_eq!(sent[0], bytes_of(&big_items(400_000), &caps));
     let caps = Capabilities::build(
         Base::Mm80,
@@ -672,6 +685,14 @@ async fn a_description_that_is_not_valid_is_refused_naming_the_field() {
         ("qr", json!("picture"), "printer.profile.qr: "),
         ("dots_per_line", json!(199), "dots_per_line 199"),
         ("dots_per_line", json!(1201), "dots_per_line 1201"),
+        ("print_area_dots", json!(1), "print_area_dots 1 "),
+        ("print_area_dots", json!(199), "print_area_dots 199"),
+        ("print_area_dots", json!(1201), "print_area_dots 1201"),
+        (
+            "print_area_dots",
+            json!("no"),
+            "printer.profile.print_area_dots: ",
+        ),
         ("chars_per_line_condensed", json!(15), "_condensed 15"),
         ("chars_per_line_condensed", json!(129), "_condensed 129"),
         ("barcode", json!("bit_image"), "printer.profile.barcode: "),
@@ -697,6 +718,7 @@ async fn a_description_that_is_not_valid_is_refused_naming_the_field() {
         ("code_page", json!("cp1251")),
         ("code_page_number", json!(46)),
         ("dots_per_line", json!(384)),
+        ("print_area_dots", json!(0)),
         ("cut", json!("none")),
         ("qr", json!("native")),
         ("qr_size", json!(5)),
@@ -740,7 +762,7 @@ async fn a_file_connection_is_refused_unless_the_settings_allow_it() {
     let file = std::fs::read_dir(dir.path()).unwrap().next().unwrap();
     assert_eq!(
         std::fs::read(file.unwrap().path()).unwrap(),
-        bytes_of(&text("x"), &Capabilities::base_defaults(Base::Mm58))
+        bytes_of(&text("x"), &caps_mm58())
     );
 }
 

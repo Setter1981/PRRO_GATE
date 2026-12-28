@@ -957,6 +957,7 @@ impl Registry {
             (v2::feature::RAW, self.limits.allow_raw),
             (v2::feature::STATUS, true),
             (v2::feature::USB, self.systems.usb.is_some()),
+            (v2::feature::PRINT_AREA, true),
         ]
         .into_iter()
         .filter_map(|(name, have)| have.then_some(name))

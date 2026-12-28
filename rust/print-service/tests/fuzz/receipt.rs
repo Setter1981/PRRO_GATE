@@ -446,7 +446,8 @@ const CENTRED: Look = Look {
 
 /// What a run of the property must have met, and in how many cases at least one of them
 /// ([`check_met`]).
-const MET: [(&str, u32); 18] = [
+const MET: [(&str, u32); 19] = [
+    ("a print area", 16),
     ("a QR code sent as a raster image", 64),
     ("a QR code sent as a column image", 64),
     ("a QR code drawn smaller", 64),
@@ -924,6 +925,10 @@ impl Reader<'_> {
     /// The whole job.
     fn job(&mut self, items: &[Item], beep: bool) -> Verdict {
         self.expect(Token::Init)?;
+        if let Some(dots) = self.sheet.print_area {
+            self.expect(Token::PrintArea(dots))?;
+            self.met.insert("a print area");
+        }
         if let Some((command, n)) = self.sheet.density {
             self.expect(Token::Density(command, n))?;
             self.met.insert("a density");
@@ -1522,6 +1527,7 @@ fn the_drivers_page_holds_every_line_of_the_job() {
             feed_after: sheet.feed_after,
             cut_after: false,
             beep: false,
+            code_pages_before: None,
         };
         // A driver draws the letters of any code page, but no character beyond U+FFFF.
         let drawn = |c: char| !c.is_control() && u32::from(c) <= 0xFFFF;

@@ -412,6 +412,7 @@ async fn the_service_says_what_it_can_do() {
         feature::BEEP,
         feature::DENSITY,
         feature::PREVIEW,
+        feature::PRINT_AREA,
     ] {
         assert!(features.contains(&json!(one)), "{one}: {about}");
     }

@@ -625,10 +625,13 @@ enum Outside {
     Item(Value, &'static str),
     /// A profile's density, and the command it is for.
     Density(&'static str, i32),
+    /// A profile's `print_area_dots`; 0 is not outside.
+    PrintArea(i32),
 }
 
 /// The names they are counted under.
-const OUTSIDE: [&str; 6] = [
+const OUTSIDE: [&str; 7] = [
+    "print_area_dots",
     "text.width or text.height",
     "barcode.height",
     "logo.number",
@@ -642,6 +645,7 @@ impl Outside {
         match self {
             Outside::Item(_, name) => name,
             Outside::Density(..) => "density",
+            Outside::PrintArea(_) => "print_area_dots",
         }
     }
 }
@@ -683,7 +687,9 @@ fn outside() -> impl Strategy<Value = Outside> {
         prop_oneof![Just(-1), Just(256), -300..=-1i32, 256..=600i32].prop_map(|n| ("dc2_hash", n)),
     ];
     let density = density.prop_map(|(command, n)| Outside::Density(command, n));
-    prop_oneof![scale, height, number, columns, cells, density]
+    let area = prop_oneof![1..=199i32, Just(199), Just(1201), 1201..=9999i32];
+    let area = area.prop_map(Outside::PrintArea);
+    prop_oneof![scale, height, number, columns, cells, density, area]
 }
 
 #[test]
@@ -704,6 +710,10 @@ fn a_number_outside_its_bounds_is_refused_and_no_printer_hears_of_it() {
                 let profile = &mut body["printer"]["profile"];
                 profile["density_command"] = json!(command);
                 profile["density"] = json!(n);
+                ("bad_printer", None)
+            }
+            Outside::PrintArea(n) => {
+                body["printer"]["profile"]["print_area_dots"] = json!(n);
                 ("bad_printer", None)
             }
         };

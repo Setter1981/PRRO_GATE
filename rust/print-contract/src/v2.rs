@@ -114,6 +114,7 @@
 //! | `chars_per_line` | 16 to 128 | the base's: 32, 48 |
 //! | `chars_per_line_condensed` | 16 to 128: the same in the printer's small font, for a `condensed` item | the base's: 42, 64 |
 //! | `dots_per_line` | 200 to 1200: how many dots the printer prints across the paper | the base's: 384, 576 |
+//! | `print_area_dots` | 200 to 1200, or 0: the width of the paper in dots, told to the printer at the beginning of each job ("The width of the paper" below); 0: it is not told | 384 with `58mm`, 0 with `80mm` |
 //! | `code_page` | `cp866`, `cp1125`, `cp1251` | `cp866` |
 //! | `code_page_number` | the number the printer knows that code page by | the page's usual number |
 //! | `cut` | `none`, `partial`, `full` | the base's: `none`, `partial` |
@@ -141,13 +142,21 @@
 //! The density is sent once, at the beginning of each job. No field here takes bytes to be sent
 //! as they are: that is what a raw job is for ("A raw job" below).
 //!
+//! **The width of the paper.** A printer puts a centred line, and one at the right edge, by the width
+//! it takes the paper to have: a printer of 80 mm with a tape of 58 mm in it prints them past the
+//! edge. `print_area_dots` tells it the width (`GS W`), right after the `ESC @` a job of items begins
+//! with. It changes nothing in how the service lays a job out: `chars_per_line` and `dots_per_line`
+//! say that, and a printer cuts or wraps what is wider than its print area. So a profile of `58mm`
+//! whose line is longer than 384 dots needs its own `print_area_dots`, or 0; and so does a printer
+//! that misbehaves on the command.
+//!
 //! For `windows_driver` the driver draws every letter and cuts and opens a drawer by its own
-//! settings: `code_page`, `code_page_number`, `dots_per_line`, `cut`, `qr`, `qr_size`, `barcode`,
-//! `drawer`, `beep`, `density_command`, `density` and `cut_after` are refused (`bad_printer`); the
-//! others apply. A `condensed` item is drawn in the same font, narrower: as high as the others, and
-//! `chars_per_line_condensed` characters to the line. `stored_logo` is taken and does nothing, there
-//! and for `file`: neither has such a memory, and a `logo` item is skipped. `status` and
-//! `check_before_print` are taken and do nothing for `windows_raw`, `windows_driver` and `file`: such
+//! settings: `code_page`, `code_page_number`, `dots_per_line`, `print_area_dots`, `cut`, `qr`,
+//! `qr_size`, `barcode`, `drawer`, `beep`, `density_command`, `density` and `cut_after` are refused
+//! (`bad_printer`); the others apply. A `condensed` item is drawn in the same font, narrower: as high
+//! as the others, and `chars_per_line_condensed` characters to the line. `stored_logo` is taken and
+//! does nothing, there and for `file`: neither has such a memory, and a `logo` item is skipped.
+//! `status` and `check_before_print` are taken and do nothing for `windows_raw`, `windows_driver` and `file`: such
 //! a printer cannot be asked.
 //!
 //! A description that is not valid is refused `bad_printer`, and the text names the field.
@@ -241,7 +250,9 @@
 //! The service does not look at the bytes and changes none: no code page, no replaced character, no
 //! check of control characters, and nothing before or after them — no initialising, no feed, no
 //! cut. What they do to the printer (a code page chosen, letters left bold) stays there for the job
-//! that follows; a job of items begins with `ESC @` and sets what it needs.
+//! that follows; a job of items begins with `ESC @` and sets what it needs. The other way round too:
+//! a job of items leaves its code page and its print area in the printer, so a raw job that needs its
+//! own state begins with its own `ESC @`.
 //!
 //! Everything else is as with `/v2/print`: the printer's queue is the same one, so raw jobs and jobs
 //! of items print in the order they were accepted; the modes, the waits, the outcomes and the `job_id`
@@ -319,7 +330,9 @@
 //! character that cannot be printed is one beyond U+FFFF (an emoji), and it is `?`.
 //!
 //! The test sheet (`POST /v2/test`) has a line with the whole Ukrainian alphabet and
-//! the money, quote and dash characters, and is always printed with `substitute`.
+//! the money, quote and dash characters, and is always printed with `substitute`. After it the same few
+//! words are printed in each of the three code pages by its usual number, each line named: the one a
+//! person can read says which `code_page` the printer has (not on a sheet a Windows driver draws).
 //!
 //! ## One queue per physical printer
 //!
@@ -1073,6 +1086,9 @@ pub struct Profile {
     pub chars_per_line_condensed: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dots_per_line: Option<u16>,
+    /// 0: the printer is not told the width of its paper.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub print_area_dots: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_page: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1123,6 +1139,7 @@ impl Profile {
             chars_per_line: None,
             chars_per_line_condensed: None,
             dots_per_line: None,
+            print_area_dots: None,
             code_page: None,
             code_page_number: None,
             cut: None,
@@ -1470,6 +1487,10 @@ pub struct Capabilities {
     pub cut: Cutter,
     pub qr: QrDrawing,
     pub drawer: bool,
+    /// The width of the paper each job of items tells the printer ([`Profile::print_area_dots`]); 0:
+    /// it is not told. `None`: an older service, which tells it to none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub print_area_dots: Option<u16>,
 }
 
 /// A described printer after a fresh look (`POST /v2/look`). Times are UTC, RFC 3339.
@@ -1563,6 +1584,8 @@ pub mod feature {
     pub const STATUS: &str = "status";
     /// The `usb` connection and `GET /v2/system/usb`.
     pub const USB: &str = "usb";
+    /// The profile's `print_area_dots`, and the same in the capabilities of a look.
+    pub const PRINT_AREA: &str = "print_area";
 }
 
 /// `GET /v2/about`: what this service is and what it can do.

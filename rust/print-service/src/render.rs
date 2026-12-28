@@ -28,6 +28,7 @@ use print_contract::v2::{
 use print_contract::{reason, Align, Cut, Item, Method, Qr, Size, SkippedItem, MAX_QR_DATA_BYTES};
 
 use crate::caps::Capabilities;
+use crate::codepage::CodePage;
 use crate::picture::{self, Picture, Way};
 use crate::plan::qr_matrix;
 use crate::{code128, image, table};
@@ -50,6 +51,13 @@ pub mod esc {
     pub const LF: u8 = 0x0A;
     /// `ESC p 0 80 0` — a pulse on drawer pin 2: 160 ms on (`t2 < t1`: the off time is `t1`).
     pub const DRAWER: [u8; 5] = [0x1B, 0x70, 0x00, 0x50, 0x00];
+
+    /// `GS W nL nH` — the width of the print area in dots, the low byte first (in the printer's
+    /// horizontal motion units, which `ESC @` makes a dot). It counts from the start of a line.
+    pub fn print_area(dots: u16) -> [u8; 4] {
+        let [low, high] = dots.to_le_bytes();
+        [0x1D, 0x57, low, high]
+    }
 
     /// `ESC t n` — select the character code table.
     pub fn code_page(n: u8) -> [u8; 3] {
@@ -322,6 +330,8 @@ pub enum Block {
     Cut { kind: Cut },
     /// A drawer pulse of a printer that has a drawer.
     Drawer,
+    /// A few words in every code page, for a test sheet ([`Frame::code_pages_before`]).
+    CodePages,
 }
 
 /// Lay `items` out for a printer with `caps`, without a code page: the grid, as every method
@@ -338,7 +348,7 @@ fn of_version_2(items: &[Item]) -> Vec<v2::Item> {
 
 /// What is added around a job's items, never instead of them: by a described printer's profile,
 /// paper fed before its first item and after its last, and a cut at the very end; by the request, a
-/// beep.
+/// beep; on a test sheet, the code pages.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Frame {
     pub feed_before: u8,
@@ -346,6 +356,8 @@ pub struct Frame {
     pub cut_after: bool,
     /// After the last item that prints something. A printer without a beep does nothing for it.
     pub beep: bool,
+    /// [`Block::CodePages`] before the item of this index.
+    pub code_pages_before: Option<usize>,
 }
 
 /// Whether an item puts something on the paper of a printer with `caps`.
@@ -402,6 +414,9 @@ fn lay_out(
     for (index, item) in items.iter().enumerate() {
         if beep_at == Some(index) {
             put(Block::Beep)?;
+        }
+        if frame.code_pages_before == Some(index) {
+            put(Block::CodePages)?;
         }
         if let Some(block) = add(index, item)? {
             put(block)?;
@@ -626,7 +641,7 @@ pub(crate) fn pieces(text: &str, width: usize) -> Vec<String> {
 }
 
 /// Lay `items` out for a printer with `caps` and encode the layout as ESC/POS bytes. Every job
-/// starts with `ESC @` and the printer's code page.
+/// starts with `ESC @`, the width of the print area if the printer is told it, and its code page.
 pub fn render(items: &[Item], caps: &Capabilities) -> Result<Rendered, Refusal> {
     let (bytes, layout) = render_framed(&of_version_2(items), caps, &Frame::default())?;
     Ok(Rendered {
@@ -635,7 +650,7 @@ pub fn render(items: &[Item], caps: &Capabilities) -> Result<Rendered, Refusal> 
     })
 }
 
-/// [`render`] with `frame` around the items (after the job's opening commands, the printer's
+/// [`render`] with `frame` around the items (after the job's opening commands, the print area and the
 /// density among them), and the layout the bytes are of.
 pub fn render_framed(
     items: &[v2::Item],
@@ -644,6 +659,9 @@ pub fn render_framed(
 ) -> Result<(Vec<u8>, Layout), Refusal> {
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(&esc::INIT);
+    if let Some(dots) = caps.print_area_dots {
+        out.extend_from_slice(&esc::print_area(dots));
+    }
     if let Some((command, n)) = caps.density {
         out.extend(esc::density(command, n));
     }
@@ -787,8 +805,32 @@ fn escpos_block(out: &mut Vec<u8>, block: &Block, caps: &Capabilities) -> Result
             }
         }
         Block::Drawer => out.extend_from_slice(&esc::DRAWER),
+        Block::CodePages => out.extend(code_pages(caps)),
     }
     Ok(())
+}
+
+/// Words that all the pages have, with the letters `Є є Ї ї`: the two DOS pages differ in where
+/// those four are, and `cp1251` in every letter.
+const IN_EVERY_PAGE: &str = "Її щастя: є їжа, Єва";
+
+/// [`Block::CodePages`]: the same words in each page the service knows, by the page's usual number
+/// and after the page's name, no line longer than 32 characters; then the printer's own page again.
+/// The line a person can read is the page the printer has.
+fn code_pages(caps: &Capabilities) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&esc::align(Align::Left));
+    out.extend_from_slice(&esc::mode(false, Size::Normal));
+    out.extend_from_slice(b"which code page can you read?\n");
+    for page in CodePage::ALL {
+        let number = page.default_number();
+        out.extend_from_slice(&esc::code_page(number));
+        let line = format!("{}/{number} {IN_EVERY_PAGE}", page.name());
+        out.extend(line.chars().filter_map(|c| page.encode(c)));
+        out.push(esc::LF);
+    }
+    out.extend_from_slice(&esc::code_page(caps.code_page_number));
+    out
 }
 
 /// The letters of a block with the item it belongs to (`Lines`, `Table` and `Rule`).
@@ -807,7 +849,8 @@ fn block_text(block: &Block) -> Option<(usize, String)> {
         | Block::Beep
         | Block::Feed { .. }
         | Block::Cut { .. }
-        | Block::Drawer => None,
+        | Block::Drawer
+        | Block::CodePages => None,
     }
 }
 

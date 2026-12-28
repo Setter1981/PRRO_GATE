@@ -83,7 +83,8 @@ pub fn lines(layout: &Layout) -> Vec<PreviewLine> {
             Block::Feed { lines } => {
                 out.extend((0..*lines).map(|_| entry(PreviewKind::Text, "")));
             }
-            Block::Beep | Block::Cut { .. } | Block::Drawer => {}
+            // The code pages are a test sheet's, which has no preview.
+            Block::Beep | Block::Cut { .. } | Block::Drawer | Block::CodePages => {}
         }
     }
     out

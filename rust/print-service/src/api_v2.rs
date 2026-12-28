@@ -150,6 +150,7 @@ fn capabilities(d: &Described) -> v2::Capabilities {
             (print_contract::Qr::Native, Some(Way::BitImage)) => v2::QrDrawing::BitImage,
         },
         drawer: c.drawer,
+        print_area_dots: Some(d.style.caps.print_area_dots.unwrap_or(0)),
     }
 }
 

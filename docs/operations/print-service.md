@@ -604,7 +604,7 @@ number is wrong.
 | `POST /v2/look` | how a described printer is now |
 | `POST /v2/test` | the test sheet on a described printer |
 | `POST /v2/preview` | what a job would look like on paper, without printing it: **Preview**, below |
-| `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), `target` (the platform it is built for, `x86_64-pc-windows-msvc`), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`, `unencodable`, `qr_picture`, `barcode`, `condensed`, `beep`, `density`, `preview`, `text_scale`, `underline`, `inverse`, `table`, `image`, `logo`, `raw`, `status`, `usb`), `ignored_settings` (keys of its settings file it does not know), `browser_origins` (how many origins of web pages may call), the session, the address |
+| `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), `target` (the platform it is built for, `x86_64-pc-windows-msvc`), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`, `unencodable`, `qr_picture`, `barcode`, `condensed`, `beep`, `density`, `preview`, `text_scale`, `underline`, `inverse`, `table`, `image`, `logo`, `raw`, `status`, `usb`, `print_area`), `ignored_settings` (keys of its settings file it does not know), `browser_origins` (how many origins of web pages may call), the session, the address |
 | `GET /v2/system/printers?wait_ms=5000` | the printers the operating system knows |
 | `GET /v2/system/serial?wait_ms=5000` | the serial ports the operating system knows |
 | `GET /v2/system/usb?wait_ms=5000` | the USB printers that are connected: **A USB printer**, below |
@@ -649,6 +649,7 @@ those it has.
 | `qr` | besides `native` and `none`: `raster` and `bit_image`, the service draws the code (**Codes the printer does not draw**, below) |
 | `qr_size` | the size (1–16) of a QR code whose item gives none |
 | `dots_per_line` | how many dots the printer prints across the paper, 200–1200; 384 on 58 mm and 576 on 80 mm if absent |
+| `print_area_dots` | the width of the paper in dots, 200–1200, told to the printer at the beginning of each job of items; 0: it is not told. 384 on 58 mm and 0 on 80 mm if absent (**A narrow tape in a wide printer**, below) |
 | `barcode` | who draws a bar code: `native` (the printer, the default), `raster` (the service) or `none` (its data is printed as text) |
 | `chars_per_line_condensed` | characters on a line of the printer's small font, 16–128; 42 on 58 mm and 64 on 80 mm if absent |
 | `beep` | how the printer beeps: `none` (the default), `bel` (the character BEL) or `esc_b` (`ESC B`) |
@@ -667,6 +668,25 @@ The feeds and the cut are added to the job's own `feed` and `cut` items, never p
 `max_text_scale`, `image`, `feed_before`, `feed_after` and `unencodable` (`stored_logo`, `status` and
 `check_before_print` too, but they do nothing there: a driver has no such memory and passes no answer
 of the printer back).
+
+**A narrow tape in a wide printer.** Many printers of 80 mm take a tape of 58 mm. Such a printer still
+puts a line in the middle, or at the right edge, by its own 80 mm: seen on paper, a line with the sum to
+pay, at the right edge, was not on the receipt at all, while the lines the service fills with spaces
+itself (a `pair`, a `rule`) were whole. So with `"base": "58mm"` each job of items tells the printer that
+the paper is 384 dots wide (`GS W`, the bytes `1D 57 80 01`, right after `ESC @`), and the same lines come
+out in their place. The one printer of 58 mm that was tried printed as before.
+
+- A printer that prints something odd at the top of each receipt, or misbehaves in another way since:
+  `"print_area_dots": 0`, and it is not told.
+- A profile of 58 mm with a line longer than 384 dots (its own `dots_per_line`, or `chars_per_line` above
+  32 in the usual letters of 12 dots) needs `print_area_dots` as large as that line, or 0: the key does
+  not follow them, and a printer wraps or cuts what is wider than what it was told.
+- With `"base": "80mm"` nothing is sent unless the profile gives the key.
+- The answer of `/v2/look` has it, `capabilities.print_area_dots`: what will be sent, 0 for nothing.
+- A raw job is never told it. A printer keeps what it was told until the next `ESC @`: a raw job that
+  wants the whole width begins with its own.
+- A printer of the settings file, and any version 1 request, has no such key and is told nothing: such a
+  printer with a narrow tape is to be described in version 2 requests, or set to 58 mm by its own means.
 
 **What version 2 prints besides the items of version 1:**
 
@@ -714,7 +734,8 @@ receipt is printed whatever the size of the code:
 - too wide at 2 dots as well: its data is printed as text in its place, `"qr_as_text": true` (for a bar
   code, too wide at 1 dot, `"barcode_as_text": true`).
 
-A code that comes out cut at the right edge or not in the middle: `dots_per_line` is wrong.
+A code that comes out cut at the right edge or not in the middle: `dots_per_line` is wrong, or the
+printer takes the paper to be wider or narrower than it is (`print_area_dots`).
 
 **Preview** (`POST /v2/preview`): the same body as a print. Nothing is printed, queued or remembered,
 and the printer need not be there. The answer has `lines`, one entry for each line on paper with its
@@ -768,6 +789,29 @@ The test sheet of version 2 has one line more than version 1's: the whole alphab
 quote and dash characters. It is printed with the replacing whatever the profile says, and its
 answer has `substituted` too: with letters of another language in that line `code_page_number` is
 wrong; with Latin letters in it the code page lacks the Ukrainian ones.
+
+**Which code page the printer has** the same sheet shows, in the lines after that one (not by
+`windows_driver`, whose letters are the driver's): the words `Її щастя: є їжа, Єва` in each of the three
+pages, each line sent in its own page and with its own number, after the page's name:
+
+| on paper | in the profile |
+|---|---|
+| only the words after `cp866/17` are right | `"code_page": "cp866"` |
+| only those after `cp1125/44` | `"code_page": "cp1125"` |
+| only those after `cp1251/46` | `"code_page": "cp1251"` |
+| more than one line is right | the lowest of them: `cp1251` and `cp1125` have every Ukrainian letter |
+| no line is right | the printer numbers its pages in its own way: look the number up on its self-test page and set `code_page_number`; the alphabet line above is then printed by it |
+
+Under a wrong page `cp866` and `cp1125` differ from each other only in the letters `Є є Ї ї`: read the
+words to the end.
+
+**A printer that does not know the command for a code page.** Seen on paper: a cheap printer of 58 mm
+passes over `ESC t` whatever the number, and always prints its one built-in table, `cp866`. On its test
+sheet the line `cp866/17` is right and the two others are not, and no `code_page_number` changes that.
+Its profile is `"code_page": "cp866"`; with `cp1251` its receipts cannot be read. `cp866` has no
+Ukrainian і and ґ, so they are printed as the Latin i and as г: no other letter is lost, and each answer
+says it in `substituted`. It cannot be cured by a setting; if it is not good enough, the printer has to be
+another one, or one with a Windows driver that draws the letters (`windows_driver`).
 
 **One queue per physical printer.** What makes a printer the same one is its connection — the
 address, the Windows printer's name, in capitals or small letters — never the profile: two programs
@@ -1258,6 +1302,19 @@ For an `@default` printer the answer names the Windows printer the sheet went to
 
 ## To check on paper
 
+CHECKED ON PAPER 2026-12-28, on Windows 10, on two USB printers described in the requests (no settings
+file): one of 80 mm with a tape of 58 mm in it, and a cheap one of 58 mm:
+
+- a USB printer without a driver is listed by `GET /v2/system/usb`, and prints;
+- a QR code as `native`: on both;
+- double height;
+- the two sides of a `pair` stand where they should;
+- a cut is skipped by the profile of 58 mm.
+
+What came out otherwise is written where it belongs: **A narrow tape in a wide printer**, **A printer that
+does not know the command for a code page** (both above), and a printer whose USB port always says "no
+paper".
+
 What the tests cannot tell, because no printer has been asked yet. Each line is one thing to try with a
 real printer; write down the model and what came out.
 
@@ -1280,13 +1337,16 @@ real printer; write down the model and what came out.
 | a logo in the middle | the same | some printers do not move a stored logo by `ESC a` |
 | enlarged and inverse text by `windows_driver` | the same texts | white letters on black legible in the driver's font |
 | a kept serial port that fails at the first byte (Windows) | pull the adapter out and put it back between two jobs with `keep_open` | the printer may get `ESC ESC @`: is there a stray `@` in front of the receipt |
-| the answers to `DLE EOT` | a look with `"status": "dle_eot"`: all well; without paper; little paper; the cover open; switched off | `reasons` are the truth each time. The bits are from memory of Epson's table (the table is in `rust/print-service/src/status.rs`), nobody has seen a printer answer |
+| the answers to `DLE EOT` | a look with `"status": "dle_eot"`: all well; without paper; little paper; the cover open; switched off | `reasons` are the truth each time. The bits are from memory of Epson's table (the table is in `rust/print-service/src/status.rs`), nobody has seen a printer answer: not tried on 2026-12-28 either |
+| how long a slow printer takes to answer `DLE EOT` | the same look, several times: at rest, right after a long receipt, and while it prints one that another program sent | the time each look takes. The service waits 500 ms for an answer: a printer that needs more is `no_answer`, and is then printed to without being known to be ready |
+| the width of the paper (`GS W`) | a receipt with lines in the middle and at the right edge, by a profile of 58 mm: a printer of 80 mm with a narrow tape, printers of 58 mm of several makes | the lines are whole and in their place, nothing is printed for the command. By hand it was seen on one printer of each kind, not yet as a receipt of the service |
+| the code pages on the test sheet | `/v2/test` | one line of the three is right, and it is the page the printer has; what follows them is in the profile's page |
 | a printer that does not know `DLE EOT` | the same look, then a receipt | `no_answer`, and nothing on paper for the question |
 | the lines of a serial cable | a look with `rts_cts`, then with `dtr_dsr`: the printer on, off, the cover open | `offline` when it is off or takes no data |
-| a USB printer on Windows | `GET /v2/system/usb`, then a receipt, then a long one | it is listed with its serial number (of a printer that is a part of a larger device, too), its socket, maker and model; the socket stays the same after a restart; it prints. How Windows' driver behaves is from memory, and so are the lines below |
+| a USB printer on Windows | `GET /v2/system/usb`, then a receipt, then a long one | listed and printed on 2026-12-28 (above); the rest of this line is open: it is listed with its serial number (of a printer that is a part of a larger device, too), its socket, maker and model; the socket stays the same after a restart; it prints. How Windows' driver behaves is from memory, and so are the lines below |
 | two programs and one USB printer (Windows) | another program prints to it by its Windows queue during a job of the service | `device_busy` or both print, but never a mixed receipt |
 | a USB printer that takes nothing (Windows, Linux) | a long receipt with the cover open; close it after the answer | `device_timeout` after `write_timeout_ms`, the service goes on; nothing of the old job comes out later but what the printer had |
-| a USB printer pulled out (Windows, Linux) | with `keep_open`: a receipt; pull the cable out, put it back into the same socket, a receipt; pull it out, put it into another socket, a receipt; pull it out, and a receipt with nothing connected. Then pull it out during a long receipt | each receipt is printed once and whole, at once (Windows: no stray `@` in front of it); with nothing connected `device_connect`, in a second and not after `write_timeout_ms`; pulled out during one: `failed` |
+| a USB printer pulled out and put back (Windows, Linux): not tried yet | with `keep_open`: a receipt; pull the cable out, put it back into the same socket, a receipt; pull it out, put it into another socket, a receipt; pull it out, and a receipt with nothing connected. Then pull it out during a long receipt | each receipt is printed once and whole, at once (Windows: no stray `@` in front of it); with nothing connected `device_connect`, in a second and not after `write_timeout_ms`; pulled out during one: `failed` |
 | a kept USB printer that is only switched off | the same with the printer's switch instead of the cable | the same answers; a printer that stays connected when it is off: `device_timeout` |
 | a kept USB printer that cannot tell its port status (Windows) | three receipts with `keep_open`, the service's log beside them | the log does not say "opening it again" for each one: then the printer cannot tell, and is opened anew every time, which costs a moment and nothing else |
 | the last piece of a job (Linux) | a short receipt; pull the cable out in the moment it is sent, several times | `printed` with nothing on paper is possible and cannot be told by the service; how often it happens |

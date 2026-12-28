@@ -403,13 +403,15 @@ pub fn profile_2() -> BoxedStrategy<Profile> {
         weighted(0.8, select(LOGOS)),
         of(select(&[StatusQuery::None, StatusQuery::DleEot][..])),
         of(any::<bool>()),
+        of(prop_oneof![2 => Just(0), 1 => Just(200), 3 => 200..=1200u16]),
     );
     let whole = (profile(), more, of_items).prop_map(|(p, more, of_items)| {
         let (qr, dots_per_line, barcode, chars_per_line_condensed, beep, density) = more;
-        let (max_text_scale, image, stored_logo, status, check_before_print) = of_items;
+        let (max_text_scale, image, stored_logo, status, check_before_print, area) = of_items;
         Profile {
             qr,
             dots_per_line,
+            print_area_dots: area,
             barcode,
             chars_per_line_condensed,
             beep,
@@ -473,6 +475,8 @@ pub struct Sheet {
     pub condensed: usize,
     pub dots: usize,
     pub dots_of_the_base: usize,
+    /// The width of the paper the printer is told.
+    pub print_area: Option<u16>,
     pub page: CodePage,
     pub number: u8,
     pub cut: Cut,
@@ -514,6 +518,11 @@ impl From<&Profile> for Sheet {
             condensed: p.chars_per_line_condensed.map_or(condensed, usize::from),
             dots: p.dots_per_line.map_or(dots, usize::from),
             dots_of_the_base: dots,
+            print_area: match (p.print_area_dots, p.base) {
+                (Some(0), _) | (None, Base::Mm80) => None,
+                (None, Base::Mm58) => Some(384),
+                (told, _) => told,
+            },
             page,
             number: p.code_page_number.unwrap_or(number),
             cut: p.cut.unwrap_or(cut),

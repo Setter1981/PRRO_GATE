@@ -270,10 +270,10 @@ fn status() -> impl Strategy<Value = PrinterStatus> {
             QrDrawing::BitImage,
             QrDrawing::None,
         ]),
-        any::<bool>(),
+        (any::<bool>(), of(any::<u16>())),
     )
         .prop_map(
-            |(base, chars_per_line, code_page, number, cut, qr, drawer)| Capabilities {
+            |(base, chars_per_line, code_page, number, cut, qr, (drawer, area))| Capabilities {
                 base,
                 chars_per_line,
                 code_page,
@@ -281,6 +281,7 @@ fn status() -> impl Strategy<Value = PrinterStatus> {
                 cut,
                 qr,
                 drawer,
+                print_area_dots: area,
             },
         );
     let page = (any::<[u32; 7]>(), 0..9999u32, words()).prop_map(|(n, mm10, font)| DriverPage {
