@@ -14,14 +14,9 @@ fn a_service_without_a_settings_file_runs_and_logs_beside_the_program() {
         ..Launch::default()
     };
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let code = service::serve(
-        "PrintTest",
-        &launch,
-        |_| stop.send(()).unwrap(),
-        async {
-            let _ = stopped.await;
-        },
-    );
+    let code = service::serve("PrintTest", &launch, |_| stop.send(()).unwrap(), async {
+        let _ = stopped.await;
+    });
     assert_eq!(code, 0);
     let log = service::installation(&launch).unwrap().log;
     assert!(log.starts_with(std::env::current_exe().unwrap().parent().unwrap()));
