@@ -172,6 +172,37 @@ fn fault() -> impl Strategy<Value = Fault> {
     ]
 }
 
+/// A job for a printer that is ready, while it is not; and the same again, when it may be.
+fn turned_away() -> impl Strategy<Value = Vec<Step>> {
+    // The two ways with the profile [`CHECKING`] that are not version 1's.
+    let way = prop_oneof![Just(CHECKING), Just(CHECKING + 8)];
+    (0..4usize, 0..2u8, way, any::<bool>()).prop_map(|(site, id, way, mended)| {
+        let asked = Step::Together(vec![Ask {
+            after: 0,
+            site,
+            way,
+            what: What::Print {
+                wait: Some(1000),
+                id: Some(id),
+                same: true,
+                raw: false,
+            },
+        }]);
+        let then = if mended {
+            Fault::Works(3)
+        } else {
+            Fault::NotReady
+        };
+        vec![
+            Step::Script(site, Fault::NotReady),
+            asked.clone(),
+            Step::Wait(100),
+            Step::Script(site, then),
+            asked,
+        ]
+    })
+}
+
 fn case() -> impl Strategy<Value = Case> {
     // Mostly the two that both versions print to, so that their ids meet.
     let near = || ask(prop_oneof![3 => 0..2usize, 2 => 2..4usize, 1 => 4..8usize]);
@@ -182,17 +213,18 @@ fn case() -> impl Strategy<Value = Case> {
         // Other printers take the places.
         1 => proptest::collection::vec(ask(4..8usize), 2..=4).prop_map(Step::Together),
     ];
+    let steps = prop_oneof![9 => step.prop_map(|s| vec![s]), 1 => turned_away()];
     (
         1..=4usize,
         prop_oneof![Just(0), 20..60u64, Just(400), Just(600_000)],
-        proptest::collection::vec(step, 1..16),
+        proptest::collection::vec(steps, 1..16),
         any::<bool>(),
         proptest::collection::vec(near(), 0..4),
     )
         .prop_map(|(max_described, idle_ms, steps, settled, late)| Case {
             max_described,
             idle_ms,
-            steps,
+            steps: steps.concat(),
             settled,
             late,
         })

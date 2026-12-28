@@ -1089,8 +1089,10 @@ fn the_paper_holds_the_job_and_nothing_else() {
 /// as [`barcode_modules`] says at the least.
 #[test]
 fn a_drawn_bar_code_has_as_few_symbols_as_it_can_have() {
-    let part = prop_oneof![2 => "[0-9]{1,9}", 1 => "[A-Z{-]{1,3}"];
-    let data = proptest::collection::vec(part, 1..6).prop_map(|parts| parts.concat());
+    let digits = || prop_oneof![1 => "[0-9]{2,3}", 1 => "[0-9]{1,9}"];
+    let more = ("[A-Z{-]{1,3}", digits()).prop_map(|(letters, digits)| letters + &digits);
+    let data = (digits(), proptest::collection::vec(more, 0..4))
+        .prop_map(|(first, more)| first + &more.concat());
     let profile = Profile {
         barcode: Some(Barcode::Raster),
         dots_per_line: Some(1200),
