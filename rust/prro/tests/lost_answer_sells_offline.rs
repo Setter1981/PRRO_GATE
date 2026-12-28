@@ -837,6 +837,31 @@ async fn s3_an_answer_behind_the_accepted_document_sends_nothing() {
     delivered_after_it(&g, &idems).await;
 }
 
+/// The answer is further behind: it names a document older than the one the offline documents chain
+/// from. Behind all the same: nothing is sent, and the documents are delivered once it is there.
+#[tokio::test]
+async fn s3_an_answer_older_than_the_tails_root_sends_nothing_either() {
+    let g = sold_over("SELL", CASH_SALE, Fate::Taken).await;
+    let pool = g.app.db();
+    link_is_back(&g).await;
+    held_pass(&g).await;
+    accepted_under_the_tail(&g).await;
+    let accepted = g.tax.accepted();
+    let sends = g.tax.sends();
+    g.tax.show_as_latest(&accepted[0]);
+    supervisor_drain(&g).await;
+    assert_eq!(g.tax.sends(), sends, "nothing sent");
+    let rows = audit_rows(pool, BEHIND).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, doc_hex(pool, "disputed").await);
+    assert!(audit_rows(pool, RECHAINED).await.is_empty());
+    assert!(audit_rows(pool, HALTED).await.is_empty());
+
+    g.tax.show_as_latest(accepted.last().unwrap());
+    the_drain_finishes(&g, &["disputed", "off-1", "off-2"]).await;
+    delivered_after_it(&g, &["off-1", "off-2"]).await;
+}
+
 /// A drain that was given no keys (an explicit one) cannot chain the offline documents anew: it
 /// sends nothing and says so.
 #[tokio::test]
