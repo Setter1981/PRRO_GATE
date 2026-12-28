@@ -97,8 +97,15 @@ pub fn check_cases<S: Strategy>(
         property(&case).map_err(TestCaseError::fail)
     });
     if let Err(e) = result {
+        let said = e.to_string();
+        // All of it in lines a log keeps whole; the case itself would take hundreds.
+        let words: Vec<&str> = said.split_whitespace().collect();
+        let words: Vec<char> = words.join(" ").chars().collect();
+        for (n, piece) in (1..).zip(words.chunks(270)) {
+            println!("- {n}: {}", piece.iter().collect::<String>());
+        }
         // The reason on the first line with the word a log is searched by.
-        panic!("assertion of a property: {e}");
+        panic!("assertion of a property: {said}");
     }
 }
 
