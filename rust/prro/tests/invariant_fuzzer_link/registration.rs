@@ -372,6 +372,8 @@ fn d2_admits_a_refusal_before_the_node_only_where_it_is_true() {
         senior: true,
         ..blocked("Z_REPORT")
     };
+    let needs_senior = "SHIFT_RELEASE_NEEDS_SENIOR_CASHIER";
+    let node_mode = "SHIFT_RELEASE_NODE_MODE";
     let table = [
         ("CASH_INSUFFICIENT", cash("RETURN", 999), true),
         ("CASH_INSUFFICIENT", cash("SERVICE_OUT", 0), true),
@@ -387,17 +389,17 @@ fn d2_admits_a_refusal_before_the_node_only_where_it_is_true() {
         ("Z_QUIESCENCE_PENDING", waits("SHIFT_CLOSE"), true),
         ("Z_QUIESCENCE_PENDING", blocked("Z_REPORT"), false),
         ("Z_QUIESCENCE_PENDING", waits("SELL"), false),
-        ("SHIFT_RELEASE_NEEDS_SENIOR_CASHIER", manual("Z_REPORT", false), true),
-        ("SHIFT_RELEASE_NEEDS_SENIOR_CASHIER", manual("Z_REPORT", true), false),
-        ("SHIFT_RELEASE_NEEDS_SENIOR_CASHIER", blocked("Z_REPORT"), false),
-        ("SHIFT_RELEASE_NEEDS_SENIOR_CASHIER", manual("SHIFT_CLOSE", false), false),
-        ("SHIFT_RELEASE_NODE_MODE", in_mode("BLOCKED"), true),
-        ("SHIFT_RELEASE_NODE_MODE", in_mode("STOP_MODE"), true),
-        ("SHIFT_RELEASE_NODE_MODE", in_mode("ONLINE"), false),
-        ("SHIFT_RELEASE_NODE_MODE", in_mode("GOING_ONLINE"), false),
-        ("SHIFT_RELEASE_NODE_MODE", manual("Z_REPORT", false), false),
-        ("SHIFT_RELEASE_NODE_MODE", senior_at_an_open_shift, false),
-        ("SHIFT_RELEASE_NODE_MODE", manual("SHIFT_CLOSE", true), false),
+        (needs_senior, manual("Z_REPORT", false), true),
+        (needs_senior, manual("Z_REPORT", true), false),
+        (needs_senior, blocked("Z_REPORT"), false),
+        (needs_senior, manual("SHIFT_CLOSE", false), false),
+        (node_mode, in_mode("BLOCKED"), true),
+        (node_mode, in_mode("STOP_MODE"), true),
+        (node_mode, in_mode("ONLINE"), false),
+        (node_mode, in_mode("GOING_ONLINE"), false),
+        (node_mode, manual("Z_REPORT", false), false),
+        (node_mode, senior_at_an_open_shift, false),
+        (node_mode, manual("SHIFT_CLOSE", true), false),
         ("SHIFT_RELEASE_NO_RULING", manual("Z_REPORT", true), false),
         ("INBOX_REJECTED", no_shift("Z_REPORT"), false),
         ("ACQUIRE_INTERNAL", blocked("SELL"), false),
