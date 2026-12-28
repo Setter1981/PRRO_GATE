@@ -353,7 +353,12 @@ fn about() -> impl Strategy<Value = About> {
         })
 }
 
-type Lists = (SystemPrinterList, SerialPortList, UsbPrinterList, ErrorAnswer);
+type Lists = (
+    SystemPrinterList,
+    SerialPortList,
+    UsbPrinterList,
+    ErrorAnswer,
+);
 
 fn lists() -> impl Strategy<Value = Lists> {
     let printer =
@@ -372,7 +377,11 @@ fn lists() -> impl Strategy<Value = Lists> {
             bluetooth,
         }
     });
-    let usb = (any::<[u16; 2]>(), [some_words(), some_words()], [some_words(), some_words()]);
+    let usb = (
+        any::<[u16; 2]>(),
+        [some_words(), some_words()],
+        [some_words(), some_words()],
+    );
     let usb = (usb, any::<bool>(), some_words()).prop_map(|(ids, can_open, why_not)| {
         let ([vendor_id, product_id], [serial, port_path], [manufacturer, model]) = ids;
         UsbPrinterInfo {
@@ -392,26 +401,24 @@ fn lists() -> impl Strategy<Value = Lists> {
         reason_text,
     });
     let lists = (vec(printer, 0..3), vec(port, 0..3), vec(usb, 0..3));
-    (any::<bool>(), lists, error).prop_map(
-        |(supported, (printers, ports, usb), error)| {
-            let printers = SystemPrinterList {
-                schema_version: 2,
-                supported,
-                printers,
-            };
-            let ports = SerialPortList {
-                schema_version: 2,
-                supported,
-                ports,
-            };
-            let usb = UsbPrinterList {
-                schema_version: 2,
-                supported,
-                printers: usb,
-            };
-            (printers, ports, usb, error)
-        },
-    )
+    (any::<bool>(), lists, error).prop_map(|(supported, (printers, ports, usb), error)| {
+        let printers = SystemPrinterList {
+            schema_version: 2,
+            supported,
+            printers,
+        };
+        let ports = SerialPortList {
+            schema_version: 2,
+            supported,
+            ports,
+        };
+        let usb = UsbPrinterList {
+            schema_version: 2,
+            supported,
+            printers: usb,
+        };
+        (printers, ports, usb, error)
+    })
 }
 
 #[test]

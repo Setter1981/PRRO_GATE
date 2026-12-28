@@ -129,7 +129,11 @@ impl Step {
             error,
             ..
         } = self.state;
-        let all = [(paper_out, "paper_out"), (offline, "offline"), (error, "error")];
+        let all = [
+            (paper_out, "paper_out"),
+            (offline, "offline"),
+            (error, "error"),
+        ];
         let wrong = all.into_iter().filter(|(on, _)| *on).map(|(_, word)| word);
         match self.port {
             PortStatus::None => None,
@@ -279,7 +283,14 @@ fn kinds() -> [BoxedStrategy<Case>; 5] {
         })
     });
     // It comes beyond the bound, when the next look has just asked and not heard yet.
-    let far = (faulty(0), soon(), well(), in_time(), 1..=100u64, any::<bool>());
+    let far = (
+        faulty(0),
+        soon(),
+        well(),
+        in_time(),
+        1..=100u64,
+        any::<bool>(),
+    );
     let far = far.prop_map(|(offline, after, well, answers, later, keep)| {
         let late = BOUND + after + later;
         vec![
@@ -288,13 +299,15 @@ fn kinds() -> [BoxedStrategy<Case>; 5] {
         ]
     });
     // Its port status says what is wrong with a printer that nobody asks.
-    let by_port = select(&[0, 2, 3][..]).prop_flat_map(faulty).prop_map(|bad| {
-        vec![Step {
-            asks: false,
-            port: PortStatus::True,
-            ..Step::look(0, bad, 0, true)
-        }]
-    });
+    let by_port = select(&[0, 2, 3][..])
+        .prop_flat_map(faulty)
+        .prop_map(|bad| {
+            vec![Step {
+                asks: false,
+                port: PortStatus::True,
+                ..Step::look(0, bad, 0, true)
+            }]
+        });
     // A job is not sent, and is asked for again when the printer is well.
     let job = (0..5usize).prop_flat_map(faulty);
     let job = (job, well(), in_time()).prop_map(|(bad, well, answers)| {

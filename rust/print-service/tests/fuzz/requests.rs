@@ -721,9 +721,10 @@ fn a_number_outside_its_bounds_is_refused_and_no_printer_hears_of_it() {
             let place = index.is_none_or(|i| text.starts_with(&format!("item {i}: ")));
             let right = place && (told == index || !asked.is_a_job());
             let named = text.contains(outside.name());
-            ok(right && named && word(&answer, "reason_code") == code, || {
-                format!("{status}: {answer}, not {code} for item {index:?}")
-            })
+            ok(
+                right && named && word(&answer, "reason_code") == code,
+                || format!("{status}: {answer}, not {code} for item {index:?}"),
+            )
         })
     });
 }

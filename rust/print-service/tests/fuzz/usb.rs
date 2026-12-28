@@ -23,7 +23,7 @@ use proptest::prelude::*;
 use proptest::sample::select;
 use serde_json::{json, Value};
 
-use crate::common::{check_kinds, get,ok, post_json, seeds, virtually, word, Tally, Verdict};
+use crate::common::{check_kinds, get, ok, post_json, seeds, virtually, word, Tally, Verdict};
 
 /// The printers there are: the model and the serial number.
 const PRINTERS: [(u16, Option<&str>); 6] = [
@@ -181,15 +181,12 @@ fn kinds() -> [BoxedStrategy<Vec<Step>>; 4] {
         pulled,
     };
     // Kept, pulled out, and found in another socket; its file is another printer's by then.
-    let again = (0..2usize, 2..PRINTERS.len(), any::<bool>()).prop_map(move |(p, other, checked)| {
-        let ask = job(its(p, true), checked, None);
-        let moved = vec![
-            Change::Pull(p),
-            Change::Plug(other, 1),
-            Change::Plug(p, 2),
-        ];
-        vec![(vec![Change::Plug(p, 0)], ask), (moved, ask)]
-    });
+    let again =
+        (0..2usize, 2..PRINTERS.len(), any::<bool>()).prop_map(move |(p, other, checked)| {
+            let ask = job(its(p, true), checked, None);
+            let moved = vec![Change::Pull(p), Change::Plug(other, 1), Change::Plug(p, 2)];
+            vec![(vec![Change::Plug(p, 0)], ask), (moved, ask)]
+        });
     // One serial number on two printers; one of them pulled out, and the other another driver's; and
     // then another program's.
     let refused = (2..4usize, any::<bool>()).prop_map(move |(p, checked)| {

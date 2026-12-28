@@ -438,11 +438,12 @@ async fn ask_on(
         }
     }
     while let Some(question) = dialogue.question() {
-        let until = Instant::now() + ANSWER;
-        if until > deadline {
-            dialogue.stop("there was no time left to wait for an answer");
+        let now = Instant::now();
+        if now >= deadline {
+            dialogue.stop("there was no time left");
             break;
         }
+        let until = deadline.min(now + ANSWER);
         forget_input(stream)?;
         *doubt = Some(Instant::now());
         let asked = tokio::time::timeout_at(until.into(), stream.write_all(&question)).await;

@@ -793,7 +793,8 @@ network printer that answers on the same port, a USB printer that sends data. By
 before it was asked are thrown away. `yes` and `no` are said by all four answers: one that did not come
 in time makes the look `unknown`, whatever the others said. The next question to such a printer waits
 until nothing has come from it for half a second, so a look or a checked job then takes that much longer
-(at most 2 seconds; a printer that never becomes quiet is not asked, `unknown`). An answer that comes
+(at most 2 seconds; a printer that never becomes quiet is not asked, `unknown`, and neither is any that
+owes an answer when `write_timeout_ms` is under a second). An answer that comes
 later than one second after its question may be taken for a later question's: nothing in an answer says
 what it answers, so a printer as slow as that should not have `status`.
 

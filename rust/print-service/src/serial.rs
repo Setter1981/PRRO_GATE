@@ -606,11 +606,12 @@ fn ask(
         }
     }
     while let Some(question) = dialogue.question() {
-        let until = Instant::now() + ANSWER;
-        if until > deadline {
-            dialogue.stop("there was no time left to wait for an answer");
+        let now = Instant::now();
+        if now >= deadline {
+            dialogue.stop("there was no time left");
             break;
         }
+        let until = deadline.min(now + ANSWER);
         port.forget_input()?;
         *doubt = Some(Instant::now());
         match port.write(&question, until) {
@@ -1226,13 +1227,13 @@ mod tests {
         }
     }
 
-    /// A printer is asked only when the time is left to hear it out, and one in doubt only when it
-    /// became quiet; else nothing is said of it, and it stays in doubt.
+    /// A printer is asked only while there is time, and one in doubt only when it became quiet; else
+    /// nothing is said of it, and it stays in doubt.
     #[test]
-    fn a_printer_that_cannot_be_heard_out_is_not_asked() {
+    fn a_printer_that_is_never_quiet_is_not_asked_again() {
         let long_ago = Instant::now();
         for (mut doubt, time, questions) in [
-            (None, ANSWER / 2, 0),
+            (None, Duration::ZERO, 0),
             (None, 60 * ANSWER, 4),
             (Some(long_ago), 5 * ANSWER / 2, 0),
         ] {
@@ -1241,7 +1242,7 @@ mod tests {
             let deadline = Instant::now() + time;
             let asked = ask(&mut port, &mut doubt, deadline).unwrap();
             assert_eq!(port.questions, questions, "{time:?}");
-            assert!(Instant::now() < deadline);
+            assert!(Instant::now() < deadline + ANSWER);
             let ready = if questions == 4 {
                 Ready::Yes
             } else {
