@@ -125,8 +125,8 @@ async fn a_named_printer_and_a_description_of_its_address_are_one_queue() {
     assert_eq!(st["name"], format!("tcp:{}", stub.address()), "{st}");
 }
 
-/// The other way round and for a printer a version 1 request describes: the memory of job ids is
-/// the queue's, so a repeat that comes by the other version is seen as one.
+/// The other way round and for a printer a version 1 request describes: it is one queue, and a
+/// repeat that comes by the other version is seen as one.
 #[tokio::test]
 async fn both_versions_describe_one_printer_whichever_came_first() {
     let settings = Settings {
@@ -287,6 +287,7 @@ async fn one_printer_more_takes_the_place_of_the_one_idle_longest() {
     }
     // Nothing is dropped for its idle time here.
     let svc = Service::start("max_described_printers = 2").await;
+    let kept = |i: usize| has_printed(&svc, &stubs[i]);
     let repeat = |i: usize| {
         let body = with_id(print(at(&stubs[i].address()), "wait", text("x")), "a");
         let svc = &svc;
@@ -297,12 +298,56 @@ async fn one_printer_more_takes_the_place_of_the_one_idle_longest() {
     assert!(repeat(0).await);
     // The third one takes the place of the second, not of the first, which was used after it.
     assert!(!repeat(2).await);
-    assert!(repeat(0).await);
-    assert!(repeat(2).await);
-    // The second is made anew, its job ids forgotten; now the first one goes.
-    assert!(!repeat(1).await);
-    assert!(repeat(2).await);
-    assert!(!repeat(0).await);
+    assert!(kept(0).await);
+    assert!(kept(2).await);
+    // The second is made anew; now the first one goes.
+    assert!(!kept(1).await);
+    assert!(kept(2).await);
+    assert!(!kept(0).await);
+    // The job ids are the service's: whoever gave its place meanwhile, nothing prints twice.
+    for (i, stub) in stubs.iter().enumerate() {
+        assert!(repeat(i).await);
+        assert_eq!(printed_jobs(stub), 1);
+    }
+}
+
+// ── the job ids ──────────────────────────────────────────────────────────────
+
+/// Whether the service's printer at `stub` has printed: it has not when a look made it anew.
+async fn has_printed(svc: &Service, stub: &StubPrinter) -> bool {
+    let (code, st) = post(svc, "/v2/look", &look(at(&stub.address()))).await;
+    assert_eq!(code, 200, "{st}");
+    st["last_printed_at"].is_string()
+}
+
+/// The jobs that came (a look is a connection with nothing in it).
+fn printed_jobs(stub: &StubPrinter) -> usize {
+    stub.jobs().iter().filter(|j| !j.is_empty()).count()
+}
+
+#[tokio::test]
+async fn a_job_id_outlives_the_idle_drop_and_is_of_one_printer() {
+    let (stub, other) = (
+        StubPrinter::recording().await,
+        StubPrinter::recording().await,
+    );
+    let settings = || Settings {
+        idle_printer: Duration::from_millis(50),
+        ..Settings::default()
+    };
+    let svc = Service::start_with(settings()).await;
+    let body = |s: &StubPrinter| with_id(print(at(&s.address()), "wait", text("x")), "a");
+    assert!(!is_a_repeat(&svc, "/v2/print", &body(&stub)).await);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!has_printed(&svc, &stub).await, "it was not dropped");
+    assert!(is_a_repeat(&svc, "/v2/print", &body(&stub)).await);
+    assert_eq!(printed_jobs(&stub), 1);
+    // The same id on another printer is another job.
+    assert!(!is_a_repeat(&svc, "/v2/print", &body(&other)).await);
+    // A restart forgets.
+    let svc = Service::start_with(settings()).await;
+    assert!(!is_a_repeat(&svc, "/v2/print", &body(&stub)).await);
+    assert_eq!(printed_jobs(&stub), 2);
 }
 
 // ── the stop ─────────────────────────────────────────────────────────────────

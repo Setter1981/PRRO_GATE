@@ -3,8 +3,8 @@
 //! A job is accepted already laid out: its bytes, or — for a printer whose driver draws the page —
 //! its layout ([`Payload`]). The worker sends one job at a time to its
 //! device; a failed job is not retried and does not stop the worker. A printer that hangs holds
-//! only its own worker: every printer has its own. The queues, and the memory of recent job ids,
-//! live in memory only — a restart drops them.
+//! only its own worker: every printer has its own. The queues, and the recent job ids
+//! ([`Memory`]), live in memory only — a restart drops them.
 //!
 //! Three kinds of printers, one [`Printer`]: the named ones of the settings; the ones version 1
 //! requests describe (`allow_inline_printer`), kept until the stop; and the ones version 2
@@ -38,8 +38,11 @@ use crate::serial::{Line, SerialPrinter, SerialSystem};
 use crate::spooler::{InFlight, Spooler, WindowsRaw, READS_IN_FLIGHT};
 use crate::time::rfc3339;
 
-/// How many of a printer's last accepted jobs a repeated `job_id` is looked for in.
+/// How many of a named printer's last accepted jobs a repeated `job_id` is looked for in.
 pub const RECENT_JOBS: usize = 200;
+
+/// How many job ids the service remembers for all the printers that requests describe.
+pub const REMEMBERED_JOBS: usize = 2000;
 
 /// The most printers that requests may describe (each gets a queue and a worker).
 pub const MAX_INLINE_PRINTERS: usize = 32;
@@ -122,13 +125,43 @@ struct Job {
 }
 
 struct Recent {
-    /// The caller's id; `None` for a job without one (it still takes a place in the window).
+    /// The printer's key.
+    printer: String,
+    /// The caller's id; `None` for a job without one.
     job_id: Option<String>,
     status: watch::Receiver<JobStatus>,
 }
 
+/// The last accepted jobs, the oldest out first: what a repeated `job_id` is looked for in. It
+/// outlives the printers a request describes, which are dropped when idle; a restart forgets it.
+struct Memory {
+    jobs: Mutex<VecDeque<Recent>>,
+    size: usize,
+    /// Whether a job without an id takes a place too.
+    nameless: bool,
+}
+
+impl Memory {
+    /// A named printer's own, as version 1 has it: its last [`RECENT_JOBS`] jobs.
+    fn of_one_printer() -> Arc<Memory> {
+        Arc::new(Memory {
+            jobs: Mutex::default(),
+            size: RECENT_JOBS,
+            nameless: true,
+        })
+    }
+
+    /// The service's, for every printer that requests describe.
+    fn of_the_service() -> Arc<Memory> {
+        Arc::new(Memory {
+            jobs: Mutex::default(),
+            size: REMEMBERED_JOBS,
+            nameless: false,
+        })
+    }
+}
+
 struct Inner {
-    recent: VecDeque<Recent>,
     state: State,
     last_error: Option<String>,
     last_error_at: Option<SystemTime>,
@@ -181,6 +214,7 @@ pub struct Printer {
     pending: AtomicUsize,
     /// Requests that hold it now ([`InUse`]; described printers only).
     users: AtomicUsize,
+    memory: Arc<Memory>,
     inner: Mutex<Inner>,
 }
 
@@ -220,20 +254,20 @@ impl Printer {
         }
     }
 
-    /// Queue a job. A `job_id` from the caller that is among the last [`RECENT_JOBS`] accepted
-    /// jobs of this printer is not queued again: the first job is followed instead.
+    /// Queue a job. A `job_id` from the caller that this printer's memory still has is not queued
+    /// again: the first job is followed instead. (The memory is locked to the end: two requests
+    /// with one id at the same moment are one job.)
     pub fn submit(
         &self,
         job_id: &str,
         from_caller: bool,
         payload: Payload,
     ) -> Result<Accepted, NotAccepted> {
-        let mut inner = self.inner.lock().expect("printer state");
+        let mut jobs = self.memory.jobs.lock().expect("job ids");
         if from_caller {
-            if let Some(r) = inner
-                .recent
+            if let Some(r) = jobs
                 .iter()
-                .find(|r| r.job_id.as_deref() == Some(job_id))
+                .find(|r| r.job_id.as_deref() == Some(job_id) && r.printer == self.key)
             {
                 return Ok(Accepted {
                     status: r.status.clone(),
@@ -250,13 +284,16 @@ impl Printer {
         };
         match self.queue.try_send(job) {
             Ok(()) => {
-                if inner.recent.len() >= RECENT_JOBS {
-                    inner.recent.pop_front();
+                if from_caller || self.memory.nameless {
+                    if jobs.len() >= self.memory.size {
+                        jobs.pop_front();
+                    }
+                    jobs.push_back(Recent {
+                        printer: self.key.clone(),
+                        job_id: from_caller.then(|| job_id.to_string()),
+                        status: rx.clone(),
+                    });
                 }
-                inner.recent.push_back(Recent {
-                    job_id: from_caller.then(|| job_id.to_string()),
-                    status: rx.clone(),
-                });
                 Ok(Accepted {
                     status: rx,
                     duplicate: false,
@@ -538,7 +575,7 @@ async fn worker(
                 None => break,
             },
             () = p.replaced.notified() => {
-                tracing::info!(printer = %p.name, "idle: the described printer gave its place to another, its job ids are gone");
+                tracing::info!(printer = %p.name, "idle: the described printer gave its place to another");
                 break;
             }
             () = after(look_again) => {
@@ -547,7 +584,7 @@ async fn worker(
                     None => None,
                 };
                 if look_again.is_none() {
-                    tracing::info!(printer = %p.name, "idle: the described printer is dropped, its job ids with it");
+                    tracing::info!(printer = %p.name, "idle: the described printer is dropped");
                     break;
                 }
                 continue;
@@ -623,6 +660,8 @@ pub struct Registry {
     named: Vec<Arc<Printer>>,
     inline: Mutex<Vec<Arc<Printer>>>,
     described: Arc<DescribedPrinters>,
+    /// The job ids of the inline and the described printers.
+    memory: Arc<Memory>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     stop_tx: watch::Sender<bool>,
     stopping: AtomicBool,
@@ -680,7 +719,8 @@ impl Registry {
             .printers
             .iter()
             .map(|ps| {
-                let (p, handle) = spawn_printer(ps, &limits, &stop_tx, &systems, None);
+                let memory = Memory::of_one_printer();
+                let (p, handle) = spawn_printer(ps, &limits, &stop_tx, &systems, memory, None);
                 workers.push(handle);
                 p
             })
@@ -695,6 +735,7 @@ impl Registry {
                 by_key: Mutex::new(HashMap::new()),
                 keep: settings.idle_printer,
             }),
+            memory: Memory::of_the_service(),
             workers: Mutex::new(workers),
             stop_tx,
             stopping: AtomicBool::new(false),
@@ -774,6 +815,7 @@ impl Registry {
             &self.limits,
             &self.stop_tx,
             &self.systems,
+            self.memory.clone(),
             Some(self.described.clone()),
         );
         {
@@ -884,7 +926,14 @@ impl Registry {
             target,
             caps: caps.clone(),
         };
-        let (p, handle) = spawn_printer(&ps, &self.limits, &self.stop_tx, &self.systems, None);
+        let (p, handle) = spawn_printer(
+            &ps,
+            &self.limits,
+            &self.stop_tx,
+            &self.systems,
+            self.memory.clone(),
+            None,
+        );
         self.workers.lock().expect("workers").push(handle);
         inline.push(p.clone());
         Ok((p, caps))
@@ -941,6 +990,7 @@ fn spawn_printer(
     limits: &Limits,
     stop_tx: &watch::Sender<bool>,
     systems: &Systems,
+    memory: Arc<Memory>,
     described: Option<Arc<DescribedPrinters>>,
 ) -> (Arc<Printer>, JoinHandle<()>) {
     let device: Arc<dyn Device> = match &ps.target {
@@ -995,8 +1045,8 @@ fn spawn_printer(
         queue: tx,
         pending: AtomicUsize::new(0),
         users: AtomicUsize::new(0),
+        memory,
         inner: Mutex::new(Inner {
-            recent: VecDeque::new(),
             state: State::Unknown,
             last_error: None,
             last_error_at: None,
@@ -1077,6 +1127,32 @@ mod tests {
         drop(held);
         reg.described(&tcp("192.0.2.10:9101")).unwrap();
         until_workers(&reg, 1).await;
+    }
+
+    #[tokio::test]
+    async fn the_oldest_job_id_goes_when_the_services_memory_is_full() {
+        let reg = Registry::start(&Settings {
+            queue_len: 2 * REMEMBERED_JOBS,
+            ..Settings::default()
+        });
+        let (one, two) = (tcp("192.0.2.10:9101"), tcp("192.0.2.10:9102"));
+        let repeated = |d: &Described, id: &str, given: bool| {
+            let p = reg.described(d).unwrap();
+            p.submit(id, given, Payload::Bytes(Vec::new()))
+                .unwrap()
+                .duplicate
+        };
+        assert!(!repeated(&one, "first", true));
+        assert!(!repeated(&one, "second", true));
+        for n in 2..REMEMBERED_JOBS {
+            assert!(!repeated(&two, &n.to_string(), true));
+        }
+        // A job without an id takes no place.
+        assert!(!repeated(&two, "ps-1", false));
+        assert!(repeated(&one, "first", true));
+        assert!(!repeated(&two, "one more", true));
+        assert!(repeated(&one, "second", true));
+        assert!(!repeated(&one, "first", true));
     }
 
     /// The moment between: a printer gave its place away, another one on the same key took a place,

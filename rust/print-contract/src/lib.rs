@@ -161,8 +161,9 @@
 //! ## Job ids — against a network retry only
 //!
 //! `job_id` is optional (1 to 128 characters). When the same `job_id` for the same printer comes
-//! again while it is among that printer's last 200 accepted jobs, the job is **not** printed
-//! again: the answer is the first job's outcome as known now (`duplicate: true`). In `wait` mode
+//! again while the service remembers it, the job is **not** printed again. A printer of the
+//! settings has its last 200 accepted jobs remembered; the printers that requests describe share the
+//! service's last 2000 job ids. The answer is the first job's outcome as known now (`duplicate: true`). In `wait` mode
 //! the repeat waits for the first job like the first request would. This memory is **in the
 //! service's memory only**: a restart forgets it. Only accepted jobs are remembered — a refused
 //! request (for example `queue_full`) can be sent again with the same id. Without a `job_id` the

@@ -42,7 +42,9 @@ start, naming it (`windows_raw` and `windows_driver` work only on Windows).
   still printed). "Print and forget" (`"mode": "queue"`) answers at once. Every wait is bounded
   by the service's maximum (`max_wait_ms`).
 - **No double prints on a network retry.** A request may carry a `job_id`. The same `job_id` for
-  the same printer, while it is among that printer's last 200 jobs, is not printed again.
+  the same printer is not printed again while the service remembers it: the last 200 jobs of a
+  printer of the settings; for the printers that requests describe, the last 2000 ids of them all
+  together, also after such a printer was dropped as idle.
 - **No retries.** A job the printer refused is reported `failed` and not sent again by the
   service; to print again, the program sends a new request.
 - **Memory only.** The queues and the remembered job ids are kept in memory. **A restart drops
@@ -313,8 +315,8 @@ allow_inline_printer = false
 # below can be printed to, by version 1 requests; every version 2 request with a printer is refused
 # "described_printer_off".
 allow_described_printer = true
-# Version 2: how long a described printer with nothing to do is kept, in seconds (10-86400). Its
-# queue and the job ids it remembers go with it.
+# Version 2: how long a described printer with nothing to do is kept, in seconds (10-86400). The job
+# ids are remembered longer.
 idle_printer_secs = 600
 # Version 2: how many described printers are kept at once (1-1024). One more takes the place of the
 # one that has been idle longest; it is refused "too_many_printers" only when all of them are busy.
@@ -539,8 +541,8 @@ that print on one printer with different profiles wait for each other, and each 
 its own profile. A printer that the settings name (or a version 1 request described) is the same
 queue too, when its connection is the same. The queue is made at the first request that describes
 the printer (a look is one) and dropped after `idle_printer_secs` with nothing to do, or earlier
-when another printer needs its place (`max_described_printers`). **The remembered job ids go with
-it**: a repeat of a `job_id` after that is printed again. (A Windows printer and the `@default` that
+when another printer needs its place (`max_described_printers`). The job ids outlive it: they are the
+service's, and only a restart, or 2000 newer ids, makes a repeat print again. (A Windows printer and the `@default` that
 is the same printer at the moment are two queues here; the Windows queue is one.)
 
 **A host name and its IP address are two printers for the service**: it does not look up the name to
