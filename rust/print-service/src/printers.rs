@@ -462,9 +462,7 @@ async fn worker(
         let started = Instant::now();
         let result = match &job.payload {
             Payload::Bytes(bytes) => p.device.print(&job.id, bytes).await,
-            Payload::Drawing(layout, pen) => {
-                p.device.draw(&job.id, layout, pen.as_ref()).await
-            }
+            Payload::Drawing(layout, pen) => p.device.draw(&job.id, layout, pen.as_ref()).await,
         };
         p.finish(job, result, started.elapsed().as_millis() as u64);
     }

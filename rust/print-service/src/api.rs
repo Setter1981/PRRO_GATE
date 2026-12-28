@@ -400,12 +400,13 @@ pub(crate) fn read_request<T>(
     body: Result<Bytes, BytesRejection>,
     started: Instant,
     parse: impl FnOnce(&[u8]) -> Result<T, Refusal>,
-) -> Result<T, JobAnswer> {
+) -> Result<T, Box<JobAnswer>> {
+    let refused = |job_id, r| Box::new(refused("-", job_id, r, started));
     let body = match body {
         Ok(b) => b,
         Err(e) => {
             let r = bad(reason::BAD_REQUEST, e.body_text());
-            return Err(refused("-", reg.next_job_id(), r, started));
+            return Err(refused(reg.next_job_id(), r));
         }
     };
     let read = if reg.is_stopping() {
@@ -415,7 +416,7 @@ pub(crate) fn read_request<T>(
     };
     read.map_err(|r| {
         let id = job_id_hint(&body).unwrap_or_else(|| reg.next_job_id());
-        refused("-", id, r, started)
+        refused(id, r)
     })
 }
 
@@ -428,7 +429,7 @@ async fn print_named(reg: &Registry, body: Result<Bytes, BytesRejection>) -> Job
     let allow_inline = reg.limits.allow_inline_printer;
     let req = match read_request(reg, body, started, |b| parse(b, allow_inline)) {
         Ok(req) => req,
-        Err(answer) => return answer,
+        Err(answer) => return *answer,
     };
     let from_caller = req.job_id.is_some();
     let job_id = req.job_id.clone().unwrap_or_else(|| reg.next_job_id());

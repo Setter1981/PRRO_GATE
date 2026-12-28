@@ -157,7 +157,7 @@ async fn print_described(reg: &Registry, body: Result<Bytes, BytesRejection>) ->
     let started = Instant::now();
     let (req, printer) = match read_request(reg, body, started, parse_print) {
         Ok(x) => x,
-        Err(answer) => return answer,
+        Err(answer) => return *answer,
     };
     let from_caller = req.job_id.is_some();
     let job_id = req.job_id.unwrap_or_else(|| reg.next_job_id());
@@ -231,7 +231,7 @@ async fn test_described(reg: &Registry, body: Result<Bytes, BytesRejection>) -> 
     let started = Instant::now();
     let (req, printer) = match read_request(reg, body, started, parse_look) {
         Ok(x) => x,
-        Err(answer) => return answer,
+        Err(answer) => return *answer,
     };
     let job_id = reg.next_job_id();
     let (printer, d) = match find(reg, printer) {

@@ -100,10 +100,10 @@ fn culprit<'a, T: DeserializeOwned>(
     if tag.is_some() && fails_so(tagged.clone()) {
         return tag.filter(|t| object.contains_key(*t));
     }
-    object.iter().map(|(k, v)| (k.as_str(), v)).find_map(|(k, v)| {
+    object.iter().find_map(|(k, v)| {
         let mut fields = tagged.clone();
-        fields.insert(k.to_string(), v.clone());
-        fails_so(fields).then_some(k)
+        fields.insert(k.clone(), v.clone());
+        fails_so(fields).then_some(k.as_str())
     })
 }
 

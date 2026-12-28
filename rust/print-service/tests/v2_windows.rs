@@ -4,7 +4,6 @@
 //! tested) — and the service of a person's Windows session with no settings file.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::Request;
@@ -392,9 +391,8 @@ async fn the_system_printers_are_listed_under_version_2() {
 /// A build without a print system (any system but Windows).
 #[tokio::test]
 async fn a_build_without_windows_refuses_its_connections_and_does_not_name_them() {
-    let mut settings = Settings::default();
-    settings.max_wait = Duration::from_secs(5);
-    let app = print_service::api::router(Registry::start_with_drawer(&settings, None, None));
+    let reg = Registry::start_with_drawer(&Settings::default(), None, None);
+    let app = print_service::api::router(reg);
     for kind in ["windows_raw", "windows_driver"] {
         let connection = json!({"kind": kind, "printer": "POS-80"});
         let body = look(&connection, &json!({"base": "80mm"}));

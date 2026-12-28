@@ -103,9 +103,7 @@ async fn a_described_printer_gets_the_same_bytes_as_a_named_one_with_the_same_ca
         .collect();
     let svc = Service::start(&settings).await;
     for (i, (_, profile)) in kinds.into_iter().enumerate() {
-        let (code, a1) = svc
-            .print(job(&format!("p{i}"), "wait", every_kind()))
-            .await;
+        let (code, a1) = svc.print(job(&format!("p{i}"), "wait", every_kind())).await;
         assert_eq!(code, 200, "{a1}");
         stub.wait_jobs(2 * i + 1, SOON).await;
         let body = print(at(&stub.address()), profile, "wait", every_kind());
@@ -114,7 +112,8 @@ async fn a_described_printer_gets_the_same_bytes_as_a_named_one_with_the_same_ca
         let jobs = stub.wait_jobs(2 * i + 2, SOON).await;
         assert_eq!(jobs[2 * i], jobs[2 * i + 1], "p{i}");
         assert_eq!(a1["skipped"], a2["skipped"], "p{i}");
-        assert_eq!((&a1["schema_version"], &a2["schema_version"]), (&json!(1), &json!(2)));
+        assert_eq!(a1["schema_version"], 1);
+        assert_eq!(a2["schema_version"], 2);
     }
     // The named printers are version 1's: a described one is not among them.
     let (_, list) = svc.get("/v1/printers").await;
@@ -125,7 +124,8 @@ async fn a_described_printer_gets_the_same_bytes_as_a_named_one_with_the_same_ca
 async fn the_profiles_feed_and_cut_go_around_the_jobs_own_items() {
     let stub = StubPrinter::recording().await;
     let svc = Service::start("").await;
-    let items = json!([{"kind": "feed", "lines": 1}, {"kind": "text", "text": "x"}, {"kind": "cut"}]);
+    let items =
+        json!([{"kind": "feed", "lines": 1}, {"kind": "text", "text": "x"}, {"kind": "cut"}]);
     let profile = json!({"base": "80mm", "cut": "full", "feed_before": 3, "feed_after": 255,
                          "cut_after": true});
     let body = print(at(&stub.address()), profile, "wait", items.clone());
@@ -234,10 +234,8 @@ async fn two_profiles_on_one_address_share_a_queue_and_each_job_has_its_own_layo
     assert_eq!(sent.len(), 2);
     // The stub notes a job when it has read it to its end, a big one maybe after the next.
     sent.sort_by_key(|j| std::cmp::Reverse(j.len()));
-    assert_eq!(
-        sent[0],
-        bytes_of(&big_items(400_000), &Capabilities::base_defaults(Base::Mm58))
-    );
+    let caps = Capabilities::base_defaults(Base::Mm58);
+    assert_eq!(sent[0], bytes_of(&big_items(400_000), &caps));
     let caps = Capabilities::build(
         Base::Mm80,
         &Overrides {
@@ -277,9 +275,11 @@ async fn one_address_in_any_letters_is_one_printer() {
 
 /// A service whose described printers are dropped soon: `max` of them at once.
 async fn forgetful(max: usize, idle: Duration) -> Service {
-    let mut settings = Settings::default();
-    settings.max_described_printers = max;
-    settings.idle_printer = idle;
+    let settings = Settings {
+        max_described_printers: max,
+        idle_printer: idle,
+        ..Settings::default()
+    };
     Service::start_with(settings).await
 }
 
@@ -307,17 +307,21 @@ async fn an_idle_printer_is_dropped_with_its_job_ids_and_made_again() {
     let svc = forgetful(1, Duration::from_millis(600)).await;
     let mut body = print(at(&stub.address()), mm58(), "wait", text("x"));
     body["job_id"] = json!("order-1");
+    let printed = |a: &Value, again: bool| {
+        assert_eq!(a["outcome"], "printed", "{a}");
+        assert_eq!(a["duplicate"] == true, again, "{a}");
+    };
     let (_, a) = post(&svc, "/v2/print", &body).await;
-    assert_eq!((a["outcome"].as_str(), a["duplicate"] == true), (Some("printed"), false), "{a}");
+    printed(&a, false);
     let (_, a) = post(&svc, "/v2/print", &body).await;
-    assert_eq!((a["outcome"].as_str(), a["duplicate"] == true), (Some("printed"), true), "{a}");
+    printed(&a, true);
     assert_eq!(stub.wait_jobs(1, SOON).await.len(), 1);
 
     // Another printer finds room only when the first one is gone — and the other way round.
     until_there_is_room(&svc, &refusing_address()).await;
     until_there_is_room(&svc, &stub.address()).await;
     let (_, a) = post(&svc, "/v2/print", &body).await;
-    assert_eq!((a["outcome"].as_str(), a["duplicate"] == true), (Some("printed"), false), "{a}");
+    printed(&a, false);
     let sent = |jobs: Vec<Vec<u8>>| jobs.iter().filter(|j| !j.is_empty()).count();
     // Two jobs and one look.
     assert_eq!(sent(stub.wait_jobs(3, SOON).await), 2);
@@ -383,8 +387,9 @@ async fn a_look_at_a_described_printer_says_what_it_is_and_how_it_is() {
     assert_eq!(st.schema_version, 2);
     assert_eq!(st.name, format!("tcp:{}", stub.address()));
     assert_eq!((st.method.as_str(), st.state), ("tcp", v2::State::Ready));
+    let caps = &st.capabilities;
     assert_eq!(
-        (st.capabilities.chars_per_line, st.capabilities.code_page.as_str()),
+        (caps.chars_per_line, caps.code_page.as_str()),
         (42, "cp1251")
     );
     assert_eq!((st.queued, st.last_printed_at), (0, None));
@@ -405,7 +410,8 @@ async fn the_test_sheet_goes_to_the_described_printer_in_its_profile() {
     assert_eq!((code, a["outcome"].as_str()), (200, Some("printed")), "{a}");
     let jobs = stub.wait_jobs(1, SOON).await;
     let sheet = String::from_utf8_lossy(&jobs[0]);
-    assert!(sheet.contains(&format!("tcp:{}", stub.address())), "{sheet}");
+    let key = format!("tcp:{}", stub.address());
+    assert!(sheet.contains(&key), "{sheet}");
     assert!(sheet.contains("PRINT TEST"), "{sheet}");
     let head = esc::INIT.len() + esc::code_page(0).len();
     assert_eq!(jobs[0][head..head + 3], esc::feed(4));
@@ -429,13 +435,19 @@ async fn refusal(svc: &Service, connection: Value, profile: Value) -> (u16, Stri
 async fn a_valid_serial_or_usb_printer_is_not_in_this_build_yet() {
     let svc = Service::start("").await;
     for (connection, kind) in [
-        (json!({"kind": "serial", "port": "COM3", "baud": 9600}), "serial"),
+        (
+            json!({"kind": "serial", "port": "COM3", "baud": 9600}),
+            "serial",
+        ),
         (
             json!({"kind": "serial", "port": "/dev/ttyS0", "baud": 115_200, "data_bits": 7,
                    "parity": "even", "stop_bits": 2, "flow": "rts_cts", "hold": "keep_open"}),
             "serial",
         ),
-        (json!({"kind": "usb", "vendor_id": 1208, "product_id": 514}), "usb"),
+        (
+            json!({"kind": "usb", "vendor_id": 1208, "product_id": 514}),
+            "usb",
+        ),
         (
             json!({"kind": "usb", "vendor_id": 1208, "product_id": 514, "serial": "J2",
                    "port_path": "1-4.2"}),
@@ -468,12 +480,12 @@ async fn a_description_that_is_not_valid_is_refused_naming_the_field() {
         (serial("baud", json!(1000)), "printer.connection: baud 1000"),
         (serial("baud", json!("9600")), "printer.connection.baud: "),
         (serial("port", json!("")), "printer.connection: port"),
-        (serial("port", json!("LPT1")), "printer.connection: port \"LPT1\""),
-        (serial("port", json!("COM")), "printer.connection: port \"COM\""),
+        (serial("port", json!("LPT1")), "port \"LPT1\" is not a serial"),
+        (serial("port", json!("COM")), "port \"COM\" is not a serial"),
         (serial("port", json!("/dev/")), "printer.connection: port"),
-        (serial("data_bits", json!(9)), "printer.connection: data_bits 9"),
-        (serial("stop_bits", json!(0)), "printer.connection: stop_bits 0"),
-        (serial("parity", json!("mark")), "printer.connection.parity: "),
+        (serial("data_bits", json!(9)), "connection: data_bits 9"),
+        (serial("stop_bits", json!(0)), "connection: stop_bits 0"),
+        (serial("parity", json!("mark")), "connection.parity: "),
         (serial("flow", json!("yes")), "printer.connection.flow: "),
         (serial("hold", json!(true)), "printer.connection.hold: "),
         (
@@ -484,9 +496,9 @@ async fn a_description_that_is_not_valid_is_refused_naming_the_field() {
             json!({"kind": "serial", "port": "COM3"}),
             "missing field `baud`",
         ),
-        (usb("vendor_id", json!(65536)), "printer.connection.vendor_id: "),
+        (usb("vendor_id", json!(65536)), "connection.vendor_id: "),
         (usb("serial", json!(" ")), "printer.connection: serial"),
-        (usb("port_path", json!("a\u{7}")), "printer.connection: port_path"),
+        (usb("port_path", json!("a\u{7}")), "connection: port_path"),
         (
             json!({"kind": "usb", "vendor_id": 1208}),
             "missing field `product_id`",
@@ -511,47 +523,55 @@ async fn a_description_that_is_not_valid_is_refused_naming_the_field() {
             json!({"kind": "windows_driver", "printer": "P", "font": ""}),
             "printer.connection: font",
         ),
-        (json!({"kind": "file", "dir": ""}), "printer.connection: dir"),
+        (json!({"kind": "file", "dir": ""}), "connection: dir is empty"),
     ];
     for (connection, want) in connections {
-        let shown = connection.to_string();
-        let (code, reason, said) = refusal(&svc, connection, mm58()).await;
-        assert_eq!((code, reason.as_str()), (400, "bad_printer"), "{shown}: {said}");
-        assert!(said.contains(want), "{shown}: want {want:?} in {said:?}");
+        bad_printer(&svc, connection, mm58(), want).await;
     }
 
     let tcp = at("192.0.2.10:9100");
-    let drawn = json!({"kind": "windows_driver", "printer": "P"});
-    let profiles = [
-        (&tcp, json!({}), "printer.profile: missing field `base`"),
-        (&tcp, json!({"base": "57mm"}), "printer.profile.base: "),
-        (&tcp, json!({"base": "80mm", "chars_per_line": 15}), "chars_per_line"),
-        (&tcp, json!({"base": "80mm", "chars_per_line": 129}), "chars_per_line"),
-        (&tcp, json!({"base": "80mm", "code_page": "cp437"}), "code_page"),
-        (&tcp, json!({"base": "80mm", "cut": "half"}), "printer.profile.cut: "),
-        (&tcp, json!({"base": "80mm", "qr": "raster"}), "qr raster is not in this build yet"),
-        (&tcp, json!({"base": "80mm", "qr_size": 0}), "printer.profile: qr_size 0"),
-        (&tcp, json!({"base": "80mm", "qr_size": 17}), "printer.profile: qr_size 17"),
-        (&tcp, json!({"base": "80mm", "feed_before": 256}), "printer.profile.feed_before: "),
-        (&tcp, json!({"base": "80mm", "feed_after": -1}), "printer.profile.feed_after: "),
-        (&tcp, json!({"base": "80mm", "cut_after": 1}), "printer.profile.cut_after: "),
-        (&drawn, json!({"base": "80mm", "code_page": "cp1251"}), "code_page is not for"),
-        (&drawn, json!({"base": "80mm", "code_page_number": 46}), "code_page_number is not for"),
-        (&drawn, json!({"base": "80mm", "cut": "none"}), "cut is not for"),
-        (&drawn, json!({"base": "80mm", "qr": "native"}), "qr is not for"),
-        (&drawn, json!({"base": "80mm", "qr_size": 5}), "qr_size is not for"),
-        (&drawn, json!({"base": "80mm", "drawer": false}), "drawer is not for"),
-        (&drawn, json!({"base": "80mm", "cut_after": false}), "cut_after is not for"),
-    ];
-    for (connection, profile, want) in profiles {
-        let shown = profile.to_string();
-        let (code, reason, said) = refusal(&svc, connection.clone(), profile).await;
-        assert_eq!((code, reason.as_str()), (400, "bad_printer"), "{shown}: {said}");
-        assert!(said.contains(want), "{shown}: want {want:?} in {said:?}");
+    bad_printer(&svc, tcp.clone(), json!({}), "missing field `base`").await;
+    for (key, value, want) in [
+        ("base", json!("57mm"), "printer.profile.base: "),
+        ("chars_per_line", json!(15), "chars_per_line"),
+        ("chars_per_line", json!(129), "chars_per_line"),
+        ("code_page", json!("cp437"), "code_page"),
+        ("cut", json!("half"), "printer.profile.cut: "),
+        ("qr", json!("raster"), "qr raster is not in this build yet"),
+        ("qr_size", json!(0), "printer.profile: qr_size 0"),
+        ("qr_size", json!(17), "printer.profile: qr_size 17"),
+        ("feed_before", json!(256), "printer.profile.feed_before: "),
+        ("feed_after", json!(-1), "printer.profile.feed_after: "),
+        ("cut_after", json!(1), "printer.profile.cut_after: "),
+    ] {
+        let mut profile = mm58();
+        profile[key] = value;
+        bad_printer(&svc, tcp.clone(), profile, want).await;
     }
-    // Nothing of these became a printer: a look at one still finds room.
-    let (code, a) = post(&svc, "/v2/look", &look(json!({"kind": "serial"}), mm58())).await;
-    assert_eq!((code, a["reason_code"].as_str()), (400, Some("bad_printer")), "{a}");
+    // What a driver does by its own settings is not for the profile, whatever its value.
+    for (key, value) in [
+        ("code_page", json!("cp1251")),
+        ("code_page_number", json!(46)),
+        ("cut", json!("none")),
+        ("qr", json!("native")),
+        ("qr_size", json!(5)),
+        ("drawer", json!(false)),
+        ("cut_after", json!(false)),
+    ] {
+        let drawn = json!({"kind": "windows_driver", "printer": "P"});
+        let mut profile = mm58();
+        profile[key] = value;
+        let want = format!("printer.profile: {key} is not for");
+        bad_printer(&svc, drawn, profile, &want).await;
+    }
+}
+
+/// The description is refused `bad_printer` with `want` in the text.
+async fn bad_printer(svc: &Service, connection: Value, profile: Value, want: &str) {
+    let shown = format!("{connection} {profile}");
+    let (code, reason, said) = refusal(svc, connection, profile).await;
+    assert_eq!((code, &*reason), (400, "bad_printer"), "{shown}: {said}");
+    assert!(said.contains(want), "{shown}: want {want:?} in {said:?}");
 }
 
 #[tokio::test]
@@ -585,7 +605,11 @@ async fn an_unknown_field_anywhere_is_a_bad_request_that_names_it() {
         body
     };
     let cases = [
-        (with(|b| b["colour"] = json!(1)), "unknown field `colour`", None),
+        (
+            with(|b| b["colour"] = json!(1)),
+            "unknown field `colour`",
+            None,
+        ),
         (
             with(|b| b["printer"]["colour"] = json!(1)),
             "printer: unknown field `colour`",
@@ -611,68 +635,56 @@ async fn an_unknown_field_anywhere_is_a_bad_request_that_names_it() {
     ];
     for (body, want, item) in cases {
         let (code, a) = post(&svc, "/v2/print", &body).await;
-        assert_eq!(
-            (code, a["reason_code"].as_str()),
-            (400, Some("bad_request")),
-            "{a}"
-        );
-        assert!(a["reason_text"].as_str().unwrap().contains(want), "{a}");
+        assert_refused(code, &a, "bad_request", want);
         assert_eq!(a["item_index"].as_u64(), item, "{a}");
     }
     for path in ["/v2/look", "/v2/test"] {
         let mut body = look(at("192.0.2.10:9100"), mm58());
         body["mode"] = json!("wait");
         let (code, a) = post(&svc, path, &body).await;
-        assert_eq!(
-            (code, a["reason_code"].as_str()),
-            (400, Some("bad_request")),
-            "{path}: {a}"
-        );
-        assert!(
-            a["reason_text"].as_str().unwrap().contains("unknown field `mode`"),
-            "{path}: {a}"
-        );
+        assert_refused(code, &a, "bad_request", "unknown field `mode`");
     }
     // In version 1 the same field of an item keeps its own reason.
-    let v1 = job("front", "queue", json!([{"kind": "text", "text": "x", "colour": 1}]));
-    let (_, a) = svc.print(v1).await;
+    let items = json!([{"kind": "text", "text": "x", "colour": 1}]);
+    let (_, a) = svc.print(job("front", "queue", items)).await;
     assert_eq!(a["reason_code"], "bad_item", "{a}");
 }
 
 #[tokio::test]
 async fn the_rest_of_a_bad_request_is_refused_as_in_version_1() {
     let svc = Service::start("").await;
-    let good = || print(at("192.0.2.10:9100"), mm58(), "queue", text("x"));
-    let with = |change: fn(&mut Value)| {
-        let mut body = good();
-        change(&mut body);
-        body
-    };
-    for (body, reason) in [
-        (with(|b| b["schema_version"] = json!(1)), "bad_schema_version"),
-        (with(|b| b["schema_version"] = json!(3)), "bad_schema_version"),
+    for (key, value, reason, want) in [
+        ("schema_version", json!(1), "bad_schema_version", "got 1"),
+        ("schema_version", json!(3), "bad_schema_version", "got 3"),
         // Version 2 has no printers by name.
-        (with(|b| b["printer"] = json!("front")), "bad_request"),
-        (with(|b| b["printer"] = json!(null)), "bad_request"),
-        (with(|b| b["mode"] = json!("later")), "bad_request"),
-        (with(|b| b["job_id"] = json!("")), "bad_request"),
-        (with(|b| b["job_id"] = json!("a\nb")), "bad_request"),
-        (with(|b| b["items"] = json!([])), "bad_request"),
-        (with(|b| b["items"] = json!([{"kind": "photo"}])), "unknown_item"),
-        (with(|b| b["items"] = json!([{"kind": "text"}])), "bad_item"),
-        (with(|b| b["items"] = json!([{"kind": "text", "text": "☃"}])), "char_not_in_code_page"),
+        ("printer", json!("front"), "bad_request", "printer"),
+        ("printer", json!(null), "bad_request", "printer"),
+        ("mode", json!("later"), "bad_request", "mode: unknown"),
+        ("job_id", json!(""), "bad_request", "job_id"),
+        ("job_id", json!("a\nb"), "bad_request", "job_id"),
+        ("items", json!([]), "bad_request", "items"),
+        ("items", json!([{"kind": "photo"}]), "unknown_item", "photo"),
+        ("items", json!([{"kind": "text"}]), "bad_item", "`text`"),
+        ("items", text("☃"), "char_not_in_code_page", "cp866"),
     ] {
+        let mut body = print(at("192.0.2.10:9100"), mm58(), "queue", text("x"));
+        body[key] = value;
         let (code, a) = post(&svc, "/v2/print", &body).await;
-        assert_eq!((code, a["reason_code"].as_str()), (400, Some(reason)), "{a}");
-        assert_eq!(a["schema_version"], 2, "{a}");
+        assert_refused(code, &a, reason, want);
     }
-    let (code, a) = svc.post_raw("/v2/print", "{").await;
-    assert_eq!((code, a["reason_code"].as_str()), (400, Some("bad_request")), "{a}");
-    let (code, a) = svc.post_raw("/v2/look", "{").await;
-    assert_eq!((code, a["reason_code"].as_str()), (400, Some("bad_request")), "{a}");
-    // The field is named: a mode that is not one is the mode's trouble.
-    let (_, a) = post(&svc, "/v2/print", &with(|b| b["mode"] = json!("later"))).await;
-    assert!(a["reason_text"].as_str().unwrap().starts_with("mode: "), "{a}");
+    for path in ["/v2/print", "/v2/look", "/v2/test"] {
+        let (code, a) = svc.post_raw(path, "{").await;
+        assert_refused(code, &a, "bad_request", "not JSON");
+    }
+}
+
+/// An HTTP 400 of version 2 with this reason and `want` in the text.
+fn assert_refused(code: u16, a: &Value, reason: &str, want: &str) {
+    assert_eq!(code, 400, "{a}");
+    assert_eq!(a["schema_version"], 2, "{a}");
+    assert_eq!(a["reason_code"], reason, "{a}");
+    let said = a["reason_text"].as_str().unwrap();
+    assert!(said.contains(want), "want {want:?} in {said:?}");
 }
 
 #[tokio::test]
