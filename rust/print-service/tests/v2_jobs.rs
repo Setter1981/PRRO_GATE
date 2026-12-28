@@ -832,7 +832,8 @@ fn assert_refused(code: u16, a: &Value, reason: &str, want: &str) {
 #[tokio::test]
 async fn a_failed_job_fails_as_in_version_1() {
     let svc = Service::start("").await;
-    let body = print(at(&refusing_address()), mm58(), "wait", text("x"));
+    let nobody = refusing_address();
+    let body = print(at(&nobody), mm58(), "wait", text("x"));
     let (code, a) = post(&svc, "/v2/print", &body).await;
     assert_eq!(
         (code, a["outcome"].as_str(), a["reason_code"].as_str()),
@@ -841,14 +842,27 @@ async fn a_failed_job_fails_as_in_version_1() {
     );
 }
 
+/// What the tests above and those of version 1 stand on: the port is nobody else's while the
+/// address is kept, and a connection to it is refused, not left without an answer.
+#[tokio::test]
+async fn an_address_that_refuses_is_held_and_refuses() {
+    let held = refusing_address();
+    let taken = std::net::TcpListener::bind(&*held);
+    assert_eq!(taken.unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
+    for _ in 0..2 {
+        let e = TcpStream::connect(&*held).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused);
+    }
+}
+
 // ── a name of several addresses ──────────────────────────────────────────────
 
 /// `localhost` may be the IPv6 address first while the printer listens on the IPv4 one: every
 /// address is tried within the one bound, and the last error is the one that is told.
 #[tokio::test]
 async fn each_address_of_a_name_is_tried_and_the_last_error_is_told() {
-    let nobody = |s: String| s.parse::<SocketAddr>().unwrap();
-    let (first, second) = (nobody(refusing_address()), nobody(refusing_address()));
+    let held = [refusing_address(), refusing_address()];
+    let [first, second] = [&held[0], &held[1]].map(|a| a.parse::<SocketAddr>().unwrap());
     let stub = StubPrinter::recording().await;
     let whom = |c: TcpStream| c.peer_addr().unwrap();
 

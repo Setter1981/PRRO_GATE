@@ -155,7 +155,7 @@ async fn version_1_answers_and_prints_what_it_always_did() {
         let jobs = jobs_of(body, &text);
         let mut text = text
             .replace(&stub.address(), "{front}")
-            .replace(&dead, "{dead}");
+            .replace(&*dead, "{dead}");
         for key in ["\"last_error_at\":\"", "\"last_printed_at\":\""] {
             text = masked(&text, key, "{time}");
         }

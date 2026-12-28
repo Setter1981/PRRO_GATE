@@ -273,12 +273,31 @@ impl Drop for StubPrinter {
     }
 }
 
-/// An address where nothing listens: a connection is refused at once.
-pub fn refusing_address() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = l.local_addr().unwrap();
-    drop(l);
-    addr.to_string()
+/// An address where nobody answers for as long as this value is kept (see [`refusing_address`]).
+pub struct Refusing {
+    address: String,
+    _held: TcpSocket,
+}
+
+impl std::ops::Deref for Refusing {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.address
+    }
+}
+
+/// An address where nothing listens: a connection is refused at once (Windows asks a closed port
+/// again for about two seconds before it says so). The port is bound and not listening, so that
+/// nobody else is given it meanwhile: keep the value to the end of the test.
+pub fn refusing_address() -> Refusing {
+    let held = TcpSocket::new_v4().unwrap();
+    held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = held.local_addr().unwrap().to_string();
+    Refusing {
+        address,
+        _held: held,
+    }
 }
 
 /// A listener whose accept queue is full: a new connection gets no answer at all (the
