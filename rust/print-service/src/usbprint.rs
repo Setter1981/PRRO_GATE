@@ -43,7 +43,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows_sys::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::IO::{
+    CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED,
+};
 
 use crate::serial::{
     pause, write_pieces, Fault, Lines, SerialError, SerialPort, Step, SystemClock, LOOK_EVERY,
@@ -145,8 +147,7 @@ impl Port {
         let mut went = 0u32;
         // SAFETY: both places are valid during the call, which waits until the call it asks about has
         // ended: from here on nobody writes to `call` or to that call's buffer.
-        let ended =
-            checked(unsafe { GetOverlappedResult(self.raw(), &call, &mut went, TRUE) });
+        let ended = checked(unsafe { GetOverlappedResult(self.raw(), &call, &mut went, TRUE) });
         let ended = match ended {
             Err(e) if is(&e, ERROR_OPERATION_ABORTED) => Ok(()),
             ended => ended,

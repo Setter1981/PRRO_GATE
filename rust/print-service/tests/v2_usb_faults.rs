@@ -208,7 +208,10 @@ async fn post(app: &Router, path: &str, body: &Value) -> (u16, Value) {
     let resp = app.clone().oneshot(req).await.unwrap();
     let code = resp.status().as_u16();
     let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
-    (code, serde_json::from_slice(&bytes.unwrap()).expect("a JSON answer"))
+    (
+        code,
+        serde_json::from_slice(&bytes.unwrap()).expect("a JSON answer"),
+    )
 }
 
 /// The printer with these fields more.
@@ -333,7 +336,11 @@ async fn a_printer_that_took_the_place_of_another_gets_nothing_of_its_job() {
     let to = epson(json!({"serial": "J1"}));
     let (code, a) = job(&app, &to, false).await;
     assert_eq!(usb.with(|s| s.written.clone()), [""; 0], "{a}");
-    assert_eq!((code, a["reason_code"].as_str()), (502, Some("usb_open_failed")), "{a}");
+    assert_eq!(
+        (code, a["reason_code"].as_str()),
+        (502, Some("usb_open_failed")),
+        "{a}"
+    );
     let text = a["reason_text"].as_str().unwrap();
     assert!(text.contains("changed while it was opened"), "{text}");
     usb.closed().await;
@@ -383,7 +390,10 @@ async fn a_printer_described_in_two_ways_is_not_said_to_be_another_programs() {
         assert!(!text.contains("another program"), "{text}");
         let st = looked(&app, &epson(second.0.clone())).await;
         assert_eq!(st["state"], "unknown", "{st}");
-        assert!(st["state_text"].as_str().unwrap().contains("in two ways"), "{st}");
+        assert!(
+            st["state_text"].as_str().unwrap().contains("in two ways"),
+            "{st}"
+        );
         // The one that has it prints on, and gives it back.
         printed(&app, &epson(first.0.clone())).await;
         printed(&app, &epson(second.0.clone())).await;
@@ -406,7 +416,11 @@ async fn version_1_does_not_know_the_methods_of_version_2() {
         let items = json!([{"kind": "text", "text": "Tea"}]);
         let body = json!({"schema_version": 1, "mode": "wait", "printer": printer, "items": items});
         let (code, a) = post(&app, "/v1/print", &body).await;
-        assert_eq!((code, a["reason_code"].as_str()), (400, Some("bad_printer")), "{a}");
+        assert_eq!(
+            (code, a["reason_code"].as_str()),
+            (400, Some("bad_printer")),
+            "{a}"
+        );
         let text = format!(
             "printer: unknown variant `{method}`, expected one of `escpos_tcp`, `file`, \
              `windows_raw`, `windows_driver`"

@@ -258,7 +258,8 @@ pub fn open(
     // open, no other printer is given the path.
     let now = system.list().map_err(no_list)?;
     if !now.iter().any(|d| d.is(device)) {
-        let text = "the printer changed while it was opened: it was pulled out, or another one took \
+        let text =
+            "the printer changed while it was opened: it was pulled out, or another one took \
                     its place; nothing was sent";
         return Err(not_open(text.into()).called(reason::USB_OPEN_FAILED));
     }

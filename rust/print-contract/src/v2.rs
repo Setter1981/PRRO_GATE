@@ -90,8 +90,9 @@
 //!
 //! `vendor_id` and `product_id` say the model. Which one of that model it is, says `serial`, or
 //! `port_path` for a printer that has no serial number; with both the serial number decides, and the
-//! socket only among printers that share it. A `serial` is compared without regard to capitals. The printer is looked for by this description at every open, so it is found again
-//! after it was pulled out and plugged in (by `port_path`: in the same socket).
+//! socket only among printers that share it. A `serial` is compared without regard to capitals. The
+//! printer is looked for by this description at every open, so it is found again after it was pulled
+//! out and plugged in (by `port_path`: in the same socket).
 //!
 //! - None is connected: the job ends `device_connect`.
 //! - More than one fits: `usb_ambiguous`, and the text has the `port_path` of each. None is chosen

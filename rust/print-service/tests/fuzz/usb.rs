@@ -438,7 +438,11 @@ impl Run {
         let (is_there, found, file_of) = bus.with(|s| {
             let there = |k: &Plugged| s.bus.iter().any(|p| p.time == k.time);
             let another = |k: &Plugged| s.bus.iter().any(|p| p.file == k.file);
-            (kept.filter(there), who(s), kept.is_some_and(|k| another(&k)))
+            (
+                kept.filter(there),
+                who(s),
+                kept.is_some_and(|k| another(&k)),
+            )
         });
         if kept.is_some() && is_there.is_none() {
             self.kept.remove(&key);
@@ -582,8 +586,8 @@ impl Run {
             let place = p.port_path.clone().unwrap_or_default();
             (place, (p.product_id, p.serial.as_deref()), p.can_open)
         });
-        let right = said.eq(want.iter().cloned())
-            && told.iter().all(|p| p.why_not.is_none() == p.can_open);
+        let right =
+            said.eq(want.iter().cloned()) && told.iter().all(|p| p.why_not.is_none() == p.can_open);
         ok(code == 200 && list.supported && right, || {
             format!("{told:?} instead of {want:?}")
         })
@@ -606,8 +610,9 @@ async fn on_the_bus(steps: &[Step]) -> Result<[u32; 8], String> {
         // Of real time: a held printer is tried again so long, and every other job has it from its
         // open to its first byte.
         write_timeout: Duration::from_millis(100),
-        max_wait: Duration::from_secs(600),
-        idle_printer: Duration::from_secs(86_400),
+        // Of the runtime's time, which goes on by hours while a held printer is tried again.
+        max_wait: Duration::from_secs(30_000_000),
+        idle_printer: Duration::from_secs(30_000_000),
         max_described_printers: 1000,
         ..Settings::default()
     };

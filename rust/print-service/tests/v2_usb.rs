@@ -267,10 +267,19 @@ async fn the_connected_printers_are_listed() {
 async fn a_build_without_usb_printers_says_so() {
     let app = service(None);
     let (code, a) = post(&app, "/v2/print", &job(&epson(json!({})), plain())).await;
-    assert_eq!((code, a["reason_code"].as_str()), (400, Some("connection_not_supported")));
-    assert_eq!(a["reason_text"], "this build of the print service has no usb connection");
+    assert_eq!(
+        (code, a["reason_code"].as_str()),
+        (400, Some("connection_not_supported"))
+    );
+    assert_eq!(
+        a["reason_text"],
+        "this build of the print service has no usb connection"
+    );
     let v = get(&app, "/v2/system/usb").await;
-    assert_eq!(v, json!({"schema_version": 2, "supported": false, "printers": []}));
+    assert_eq!(
+        v,
+        json!({"schema_version": 2, "supported": false, "printers": []})
+    );
     let about: v2::About = serde_json::from_value(get(&app, "/v2/about").await).unwrap();
     assert!(about.connections.iter().all(|c| c != "usb"), "{about:?}");
     assert!(about.features.iter().all(|f| f != v2::feature::USB));
@@ -282,7 +291,10 @@ async fn a_printer_that_cannot_be_opened_is_told_by_its_name() {
     let app = service(Some(&usb));
     let any = epson(json!({}));
     let text = failed(&app, &any, "device_connect").await;
-    assert!(text.starts_with("USB printer 04b8:0202 cannot be opened: no such"), "{text}");
+    assert!(
+        text.starts_with("USB printer 04b8:0202 cannot be opened: no such"),
+        "{text}"
+    );
 
     // Which one was meant is never guessed.
     usb.connected(&[
@@ -294,7 +306,10 @@ async fn a_printer_that_cannot_be_opened_is_told_by_its_name() {
         assert!(text.contains("in 1-1, 1-2;"), "{text}");
     }
     let (_, st) = post(&app, "/v2/look", &look(&any, plain())).await;
-    assert_eq!((&st["state"], &st["status"]["ready"]), (&json!("unknown"), &json!("unknown")));
+    assert_eq!(
+        (&st["state"], &st["status"]["ready"]),
+        (&json!("unknown"), &json!("unknown"))
+    );
     printed(&app, &epson(json!({"serial": "0000", "port_path": "1-2"}))).await;
 
     usb.connected(&[printer(None, "1-1", None)]);
@@ -343,7 +358,11 @@ async fn a_look_tells_the_port_status() {
     usb.with(|s| s.port_status = Some(NO_PAPER));
     let checked = json!({"base": "80mm", "check_before_print": true});
     let (code, a) = post(&app, "/v2/print", &job(&any, checked)).await;
-    assert_eq!((code, a["outcome"].as_str()), (503, Some("not_ready")), "{a}");
+    assert_eq!(
+        (code, a["outcome"].as_str()),
+        (503, Some("not_ready")),
+        "{a}"
+    );
     assert_eq!(a["status"]["reasons"], json!(["paper_out"]), "{a}");
     assert_eq!(usb.with(|s| s.written.len()), 0);
 }

@@ -230,7 +230,11 @@ mod tests {
         let (interface, device) = (devices.join(name), devices.join(socket));
         std::fs::create_dir_all(&interface).unwrap();
         std::fs::create_dir_all(&device).unwrap();
-        let files = ["bInterfaceClass", "bInterfaceSubClass", "bInterfaceProtocol"];
+        let files = [
+            "bInterfaceClass",
+            "bInterfaceSubClass",
+            "bInterfaceProtocol",
+        ];
         for (file, value) in files.into_iter().zip(class.split(' ')) {
             std::fs::write(interface.join(file), format!("{value}\n")).unwrap();
         }
@@ -253,7 +257,13 @@ mod tests {
         assert_eq!(list(&devices.join("none"), dev).unwrap(), []);
         assert_eq!(list(devices, dev).unwrap(), []);
 
-        plug(devices, "2-1:1.0", "07 01 02", ["04b8", "0202", "J2"], Some("lp3"));
+        plug(
+            devices,
+            "2-1:1.0",
+            "07 01 02",
+            ["04b8", "0202", "J2"],
+            Some("lp3"),
+        );
         // No serial number, and somebody else has it.
         plug(devices, "1-1.2:1.0", "07 01 01", ["0416", "5011", ""], None);
         // A printer that speaks IPP; a keyboard; a device whose files are gone.

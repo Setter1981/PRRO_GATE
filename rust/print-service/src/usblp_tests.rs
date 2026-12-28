@@ -105,8 +105,15 @@ fn nothing_is_written_after_the_deadline() {
 fn what_a_person_can_do_is_said() {
     let denied = std::io::Error::from_raw_os_error(libc::EACCES);
     let e = not_opened("/dev/usb/lp0", &denied);
-    assert!(e.text.contains("the group that /dev/usb/lp0 belongs to, usually `lp`"), "{e:?}");
-    let e = not_opened("/dev/usb/lp0", &std::io::Error::from_raw_os_error(libc::ENOENT));
+    assert!(
+        e.text
+            .contains("the group that /dev/usb/lp0 belongs to, usually `lp`"),
+        "{e:?}"
+    );
+    let e = not_opened(
+        "/dev/usb/lp0",
+        &std::io::Error::from_raw_os_error(libc::ENOENT),
+    );
     assert!(!e.text.contains("group"), "{e:?}");
 
     let dir = tempfile::tempdir().unwrap();
@@ -124,7 +131,8 @@ fn a_printer_that_is_gone_is_said_to_be() {
     assert_eq!(gone.still_there(), Ok(()));
     // One that is only busy is there.
     let mut full = Port(gone.0.try_clone().unwrap());
-    full.write(&[b'x'; 4096], Instant::now() + Duration::from_secs(20)).unwrap();
+    full.write(&[b'x'; 4096], Instant::now() + Duration::from_secs(20))
+        .unwrap();
     assert_eq!(gone.still_there(), Ok(()));
     drop(held);
     assert_eq!(gone.still_there().unwrap_err().fault, Fault::Failed);
@@ -154,7 +162,13 @@ fn the_first_of_two_interfaces_comes_first() {
         }
         for n in interfaces {
             let (name, lp) = (format!("1-{socket}:1.{n}"), format!("lp{socket}{n}"));
-            plug(dir.path(), &name, "07 01 02", ["04b8", "0202", ""], Some(&lp));
+            plug(
+                dir.path(),
+                &name,
+                "07 01 02",
+                ["04b8", "0202", ""],
+                Some(&lp),
+            );
         }
     }
     let all = list(dir.path(), Path::new(DEV)).unwrap();
