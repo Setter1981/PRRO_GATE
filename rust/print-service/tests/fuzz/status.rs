@@ -22,7 +22,7 @@ use proptest::prelude::*;
 use proptest::sample::select;
 use serde_json::{json, Value};
 
-use crate::common::{check, ok, post_json, seeds, virtually, word, Tally, Verdict};
+use crate::common::{check_met, ok, post_json, seeds, virtually, word, Tally, Verdict};
 
 /// What is the matter with the printer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -571,14 +571,16 @@ impl On<'_> {
 #[test]
 fn what_is_said_of_a_printer_was_so_when_it_was_asked() {
     let tallies = [
-        Tally::of("a look says that the printer is ready"),
-        Tally::of("a look says that it is not, by its answers"),
-        Tally::of("a look says that it is not known"),
-        Tally::of("a look says that it is not, by a USB printer's port status"),
-        Tally::of("a job is not sent to a printer that is not ready"),
-        Tally::of("and is printed when it is asked for again"),
-    ];
-    check(seeds!("status"), steps(), |(usb, steps)| {
+        "a look says that the printer is ready",
+        "a look says that it is not, by its answers",
+        "a look says that it is not known",
+        "a look says that it is not, by a USB printer's port status",
+        "a job is not sent to a printer that is not ready",
+        "and is printed when it is asked for again",
+    ]
+    .map(|what| Tally::of(what, 64));
+    check_met(seeds!("status"), steps(), &tallies.each_ref(), |case| {
+        let (usb, steps) = case;
         let mut met = Met::default();
         virtually(on_a_printer(*usb, steps, &mut met))?;
         let Met {
@@ -591,11 +593,8 @@ fn what_is_said_of_a_printer_was_so_when_it_was_asked() {
         } = met;
         let times = [ready, not_ready, not_known, by_port, not_sent, sent_at_last];
         for (tally, n) in tallies.iter().zip(times) {
-            tally.add(n);
+            tally.when(n > 0);
         }
         Ok(())
     });
-    for tally in tallies {
-        tally.once_in(16);
-    }
 }

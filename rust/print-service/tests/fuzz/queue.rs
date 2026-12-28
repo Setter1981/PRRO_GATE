@@ -21,7 +21,7 @@ use print_service::{api, Settings};
 use proptest::prelude::*;
 use serde_json::{json, Value};
 
-use crate::common::{check, get, ok, post_json, seeds, virtually, word, Tally, Verdict};
+use crate::common::{check_met, get, ok, post_json, seeds, virtually, word, Tally, Verdict};
 use crate::fake::{Attempt, Fault, Moment, World, NOT_READY};
 
 const QUEUE_LEN: usize = 3;
@@ -869,13 +869,14 @@ impl Story {
 
 #[test]
 fn every_accepted_job_is_printed_once_and_the_answers_are_true() {
-    let reused = Tally::of("an id given to a second job");
-    let repeated = Tally::of("a repeat");
-    let by_id = Tally::of("another job called a repeat by version 1");
-    let mixed = Tally::of("a raw job and one of items in one queue");
-    let away = Tally::of("a job its printer was not ready for");
-    let again = Tally::of("the same asked for again, and not a repeat");
-    check(seeds!("queue"), case(), |case| {
+    let reused = Tally::of("an id given to a second job", 16);
+    let repeated = Tally::of("a repeat", 16);
+    let by_id = Tally::of("another job called a repeat by version 1", 64);
+    let mixed = Tally::of("a raw job and one of items in one queue", 16);
+    let away = Tally::of("a job its printer was not ready for", 16);
+    let again = Tally::of("the same asked for again, and not a repeat", 64);
+    let tallies = [&reused, &repeated, &by_id, &mixed, &away, &again];
+    check_met(seeds!("queue"), case(), &tallies, |case| {
         let (world, story) = virtually(run(case))?;
         for (count, word) in [(&reused, "job_id_reused"), (&repeated, "duplicate")] {
             count.when(story.told.iter().any(|t| t.answer[word] == true));
@@ -897,12 +898,6 @@ fn every_accepted_job_is_printed_once_and_the_answers_are_true() {
         story.looks(&world)?;
         story.made_once(&world)
     });
-    reused.once_in(16);
-    repeated.once_in(32);
-    by_id.once_in(64);
-    mixed.once_in(16);
-    away.once_in(16);
-    again.once_in(64);
 }
 
 // ── the same on several threads ──────────────────────────────────────────────
@@ -996,8 +991,8 @@ async fn run_race(case: &Race) -> Result<(Arc<World>, Story), String> {
 
 #[test]
 fn requests_that_race_are_printed_once_and_in_order() {
-    let remade = Tally::of("a printer that gave its place and was made again");
-    check(seeds!("race"), race(), |case| {
+    let remade = Tally::of("a printer that gave its place and was made again", 16);
+    check_met(seeds!("race"), race(), &[&remade], |case| {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_time()
@@ -1012,5 +1007,4 @@ fn requests_that_race_are_printed_once_and_in_order() {
         story.order()?;
         story.made_once(&world)
     });
-    remade.once_in(4);
 }

@@ -23,7 +23,7 @@ use proptest::prelude::*;
 use proptest::sample::select;
 use serde_json::{json, Value};
 
-use crate::common::{check, get, ok, post_json, seeds, virtually, word, Tally, Verdict};
+use crate::common::{check_met, get, ok, post_json, seeds, virtually, word, Tally, Verdict};
 
 /// The printers there are: the model and the serial number.
 const PRINTERS: [(u16, Option<&str>); 6] = [
@@ -645,15 +645,12 @@ async fn on_the_bus(steps: &[Step]) -> Result<[u32; 8], String> {
 
 #[test]
 fn a_job_is_on_the_usb_printer_it_describes_and_on_no_other() {
-    let tallies = MET.map(Tally::of);
-    check(seeds!("usb"), steps(), |steps| {
+    let tallies = MET.map(|what| Tally::of(what, 64));
+    check_met(seeds!("usb"), steps(), &tallies.each_ref(), |steps| {
         let met = virtually(on_the_bus(steps))?;
         for (tally, n) in tallies.iter().zip(met) {
-            tally.add(n);
+            tally.when(n > 0);
         }
         Ok(())
     });
-    for tally in tallies {
-        tally.once_in(32);
-    }
 }

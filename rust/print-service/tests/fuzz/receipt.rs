@@ -24,7 +24,7 @@ use proptest::prelude::*;
 use serde_json::json;
 
 use crate::codes::{barcode_data, barcode_modules, is_after, is_centred, BARCODE_QUIET, QR_QUIET};
-use crate::common::{check, ok, post_json, seeds, virtually, Tally, Verdict};
+use crate::common::{check_met, ok, post_json, seeds, virtually, Tally, Verdict};
 use crate::fake::World;
 use crate::images;
 use crate::jobs::{has, has_unseen, items_2, profile_2, stand_in, Sheet};
@@ -444,7 +444,8 @@ const CENTRED: Look = Look {
     inverse: false,
 };
 
-/// What a run of the property must have met, and in how many cases at least one of them.
+/// What a run of the property must have met, and in how many cases at least one of them
+/// ([`check_met`]).
 const MET: [(&str, u32); 18] = [
     ("a QR code sent as a raster image", 64),
     ("a QR code sent as a column image", 64),
@@ -1038,9 +1039,10 @@ fn paper_is(
 #[test]
 fn the_paper_holds_the_job_and_nothing_else() {
     let cases = (items_2(), any::<bool>(), profile_2());
-    let tallies = MET.map(|(what, _)| Tally::of(what));
-    let unseen = Tally::of("a text or a cell of control characters only");
-    check(seeds!("receipt"), cases, |(items, beep, profile)| {
+    let tallies = MET.map(|(what, once_in)| Tally::of(what, once_in));
+    let unseen = Tally::of("a text or a cell of control characters only", 64);
+    let all: Vec<&Tally> = tallies.iter().chain([&unseen]).collect();
+    check_met(seeds!("receipt"), cases, &all, |(items, beep, profile)| {
         unseen.when(has_unseen(items));
         let done = virtually(print(items, *beep, profile))?;
         let answer = &done.answer;
@@ -1079,10 +1081,6 @@ fn the_paper_holds_the_job_and_nothing_else() {
             }
         }
     });
-    for (tally, (_, n)) in tallies.into_iter().zip(MET) {
-        tally.once_in(n);
-    }
-    unseen.once_in(64);
 }
 
 /// Runs of digits of every length at every place, each drawn: the bars are read back, and are as many
@@ -1099,8 +1097,8 @@ fn a_drawn_bar_code_has_as_few_symbols_as_it_can_have() {
         ..Profile::of(Base::Mm80)
     };
     let sheet = Sheet::from(&profile);
-    let short = Tally::of("two or three digits between letters");
-    check(seeds!("narrowest"), data, |data| {
+    let short = Tally::of("two or three digits between letters", 16);
+    check_met(seeds!("narrowest"), data, &[&short], |data| {
         let digits = |b: &u8| b.is_ascii_digit();
         let runs: Vec<&[u8]> = data
             .as_bytes()
@@ -1119,7 +1117,6 @@ fn a_drawn_bar_code_has_as_few_symbols_as_it_can_have() {
         let met = paper_is(&items, false, &sheet, &done, bytes)?;
         ok(met.contains("a bar code drawn"), || format!("{met:?}"))
     });
-    short.once_in(16);
 }
 
 /// Letters and the bytes they are on a page, the first one's; the next ones follow it. Written down
@@ -1223,9 +1220,9 @@ fn no_control_character_reaches_a_printer() {
     let beside = || prop_oneof![1 => Just(String::new()), 2 => "[a-z ]{0,20}"];
     let texts = (beside(), beside(), any::<bool>());
     let cases = (texts, 0..8usize, profile_2());
-    let alone = Tally::of("a row of cells with one control character, over a sum");
-    check(seeds!("control"), cases, |(texts, place, profile)| {
-        let (a, b, small) = texts;
+    let alone = Tally::of("a row of cells with one control character, over a sum", 32);
+    check_met(seeds!("control"), cases, &[&alone], |case| {
+        let ((a, b, small), place, profile) = case;
         alone.when(*place == 7);
         let caps = Capabilities::for_driver(profile.base, profile.chars_per_line)?;
         let controls = (0..0xA0u8).map(char::from).filter(|c| c.is_control());
@@ -1289,7 +1286,6 @@ fn no_control_character_reaches_a_printer() {
         }
         Ok(())
     });
-    alone.once_in(64);
 }
 
 // ── R8: the page of a Windows driver ─────────────────────────────────────────
@@ -1505,8 +1501,8 @@ impl Drawing<'_> {
 fn the_drivers_page_holds_every_line_of_the_job() {
     let margin = || prop_oneof![2 => Just(0u16), 1 => 0..=100u16];
     let jobs = (items_2(), profile_2(), page(), margin(), margin());
-    let with_replaced = Tally::of("a character replaced in a drawn job");
-    check(seeds!("drawing"), jobs, |case| {
+    let with_replaced = Tally::of("a character replaced in a drawn job", 64);
+    check_met(seeds!("drawing"), jobs, &[&with_replaced], |case| {
         let (items, profile, page, left, right) = case;
         let sheet = Sheet::from(profile);
         let mut caps = Capabilities::for_driver(profile.base, profile.chars_per_line)?;
@@ -1558,5 +1554,4 @@ fn the_drivers_page_holds_every_line_of_the_job() {
             (got, want) => Err(format!("{got:?} instead of {want:?}")),
         }
     });
-    with_replaced.once_in(64);
 }
