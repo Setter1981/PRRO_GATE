@@ -3,14 +3,17 @@
 
 mod support;
 
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use print_contract::{v2, Base, Cut, Item};
 use print_service::caps::{Capabilities, Overrides};
+use print_service::device::connect_any;
 use print_service::render::{esc, render};
 use print_service::Settings;
 use serde_json::{json, Value};
-use support::{big_items, job, refusing_address, tcp, Service, StubPrinter};
+use support::{big_items, job, refusing_address, tcp, Service, StubPrinter, Unanswering};
+use tokio::net::TcpStream;
 
 const SOON: Duration = Duration::from_secs(10);
 
@@ -400,33 +403,18 @@ async fn refusal(svc: &Service, connection: Value, profile: Value) -> (u16, Stri
 }
 
 #[tokio::test]
-async fn a_valid_serial_or_usb_printer_is_not_in_this_build_yet() {
+async fn a_valid_usb_printer_is_not_in_this_build_yet() {
     let svc = Service::start("").await;
-    for (connection, kind) in [
-        (
-            json!({"kind": "serial", "port": "COM3", "baud": 9600}),
-            "serial",
-        ),
-        (
-            json!({"kind": "serial", "port": "/dev/ttyS0", "baud": 115_200, "data_bits": 7,
-                   "parity": "even", "stop_bits": 2, "flow": "rts_cts", "hold": "keep_open"}),
-            "serial",
-        ),
-        (
-            json!({"kind": "usb", "vendor_id": 1208, "product_id": 514}),
-            "usb",
-        ),
-        (
-            json!({"kind": "usb", "vendor_id": 1208, "product_id": 514, "serial": "J2",
-                   "port_path": "1-4.2"}),
-            "usb",
-        ),
+    for connection in [
+        json!({"kind": "usb", "vendor_id": 1208, "product_id": 514}),
+        json!({"kind": "usb", "vendor_id": 1208, "product_id": 514, "serial": "J2",
+               "port_path": "1-4.2"}),
     ] {
         let (code, reason, said) = refusal(&svc, connection, mm58()).await;
         assert_eq!((code, reason.as_str()), (400, "connection_not_supported"));
         assert_eq!(
             said,
-            format!("this build of the print service has no {kind} connection yet")
+            "this build of the print service has no usb connection yet"
         );
     }
 }
@@ -434,8 +422,14 @@ async fn a_valid_serial_or_usb_printer_is_not_in_this_build_yet() {
 #[tokio::test]
 async fn a_description_that_is_not_valid_is_refused_naming_the_field() {
     let svc = Service::start("allow_file_connection = true").await;
+    // A port's right name here, and one that is right on the other system.
+    let (port, foreign) = if cfg!(windows) {
+        ("COM3", "/dev/ttyS0")
+    } else {
+        ("/dev/ttyS0", "COM3")
+    };
     let serial = |key: &str, value: Value| {
-        let mut c = json!({"kind": "serial", "port": "COM3", "baud": 9600});
+        let mut c = json!({"kind": "serial", "port": port, "baud": 9600});
         c[key] = value;
         c
     };
@@ -453,6 +447,10 @@ async fn a_description_that_is_not_valid_is_refused_naming_the_field() {
             "port \"LPT1\" is not a serial",
         ),
         (serial("port", json!("COM")), "port \"COM\" is not a serial"),
+        (
+            serial("port", json!(foreign)),
+            "is not a serial port of the computer this service runs on",
+        ),
         (serial("port", json!("/dev/")), "printer.connection: port"),
         (serial("data_bits", json!(9)), "connection: data_bits 9"),
         (serial("stop_bits", json!(0)), "connection: stop_bits 0"),
@@ -464,7 +462,7 @@ async fn a_description_that_is_not_valid_is_refused_naming_the_field() {
             "missing field `port`",
         ),
         (
-            json!({"kind": "serial", "port": "COM3"}),
+            json!({"kind": "serial", "port": port}),
             "missing field `baud`",
         ),
         (usb("vendor_id", json!(65536)), "connection.vendor_id: "),
@@ -602,7 +600,6 @@ async fn a_look_and_a_test_sheet_are_refused_where_a_job_is() {
     let svc = Service::start("").await;
     for connection in [
         json!({"kind": "file", "dir": dir.path()}),
-        json!({"kind": "serial", "port": "/dev/ttyS0", "baud": 9600}),
         json!({"kind": "usb", "vendor_id": 1208, "product_id": 514}),
     ] {
         for path in ["/v2/look", "/v2/test"] {
@@ -749,4 +746,41 @@ async fn a_failed_job_fails_as_in_version_1() {
         (502, Some("failed"), Some("device_connect")),
         "{a}"
     );
+}
+
+// ── a name of several addresses ──────────────────────────────────────────────
+
+/// `localhost` may be the IPv6 address first while the printer listens on the IPv4 one: every
+/// address is tried within the one bound, and the last error is the one that is told.
+#[tokio::test]
+async fn each_address_of_a_name_is_tried_and_the_last_error_is_told() {
+    let nobody = |s: String| s.parse::<SocketAddr>().unwrap();
+    let (first, second) = (nobody(refusing_address()), nobody(refusing_address()));
+    let stub = StubPrinter::recording().await;
+    let whom = |c: TcpStream| c.peer_addr().unwrap();
+
+    let c = connect_any("h:1", &[first, stub.addr], SOON).await.unwrap();
+    assert_eq!(whom(c), stub.addr);
+    let c = connect_any("h:1", &[stub.addr, first], SOON).await.unwrap();
+    assert_eq!(whom(c), stub.addr);
+
+    let e = connect_any("h:1", &[first, second], SOON)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "device_connect");
+    let last = format!("cannot connect to h:1 ({second}): ");
+    assert!(e.text.starts_with(&last), "{}", e.text);
+    let e = connect_any("h:1", &[], SOON).await.unwrap_err();
+    assert_eq!(e.code, "device_connect");
+    assert!(e.text.contains("no address"), "{}", e.text);
+
+    // One that does not answer at all leaves the next one its share of the time.
+    let silent = Unanswering::new().await;
+    let within = Duration::from_secs(2);
+    let t = Instant::now();
+    let c = connect_any("h:1", &[silent.addr, stub.addr], within)
+        .await
+        .unwrap();
+    assert_eq!(whom(c), stub.addr);
+    assert!(t.elapsed() < within, "{:?}", t.elapsed());
 }

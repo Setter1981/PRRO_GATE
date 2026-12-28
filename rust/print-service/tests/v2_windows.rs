@@ -12,7 +12,7 @@ use print_contract::{v2, Base, Item, SystemPrinter};
 use print_service::caps::{Capabilities, Overrides};
 use print_service::driver::{DrawError, Drawer, Measured};
 use print_service::plan::{plan, Grid, PageInfo, Plan};
-use print_service::printers::Registry;
+use print_service::printers::{Registry, Systems};
 use print_service::render::{drawing_layout, render};
 use print_service::spooler::{HandOverError, JobView, PrinterView, SpoolError, Spooler};
 use print_service::{session, Settings};
@@ -330,7 +330,10 @@ async fn a_session_without_a_settings_file_prints_on_the_sessions_default_printe
     let about: v2::About = serde_json::from_value(about).unwrap();
     assert_eq!(about.session, Some(12));
     assert_eq!(about.listen, "127.0.0.1:9212");
-    assert_eq!(about.connections, ["tcp", "windows_raw", "windows_driver"]);
+    assert_eq!(
+        about.connections,
+        ["tcp", "windows_raw", "windows_driver", "serial"]
+    );
 
     let default = json!({"kind": "windows_driver", "printer": "@default"});
     let profile = json!({"base": "80mm"});
@@ -384,10 +387,51 @@ async fn the_system_printers_are_listed_under_version_2() {
     assert_eq!((code, v["schema_version"].as_u64()), (400, Some(2)), "{v}");
 }
 
-/// A build without a print system (any system but Windows).
+/// The service of the computer runs under an account that has no default printer (the settings
+/// file's own check is `tests/settings.rs`).
+#[tokio::test]
+async fn a_windows_service_refuses_a_described_default_printer() {
+    let windows = Arc::new(FakeWindows::default());
+    windows.default_is(Some("POS-80"));
+    let app = on(&windows, &Settings::default().for_a_service().unwrap());
+    let items = json!([{"kind": "text", "text": "x"}]);
+    let profile = json!({"base": "80mm"});
+    for kind in ["windows_raw", "windows_driver"] {
+        let default = json!({"kind": kind, "printer": "@default"});
+        for (path, body) in [
+            ("/v2/print", job(&default, &profile, "a", &items)),
+            ("/v2/look", look(&default, &profile)),
+            ("/v2/test", look(&default, &profile)),
+        ] {
+            let (code, a) = post(&app, path, &body).await;
+            assert_eq!(
+                (code, a["reason_code"].as_str()),
+                (400, Some("bad_printer")),
+                "{path}: {a}"
+            );
+            let text = a["reason_text"].as_str().unwrap();
+            for part in ["printer = \"@default\"", "system account", "session mode"] {
+                assert!(text.contains(part), "{path}: {part:?} is not in {text}");
+            }
+        }
+        // A printer by its name is a service's too.
+        let named = json!({"kind": kind, "printer": "POS-80"});
+        let (code, a) = post(&app, "/v2/print", &job(&named, &profile, "b", &items)).await;
+        assert_eq!((code, a["outcome"].as_str()), (200, Some("printed")), "{a}");
+    }
+    assert_eq!(windows.get(|s| (s.raw.len(), s.drawn.len())), (1, 1));
+}
+
+/// A build without a print system (any system but Windows), here one without serial ports too.
 #[tokio::test]
 async fn a_build_without_windows_refuses_its_connections_and_does_not_name_them() {
-    let reg = Registry::start_with_drawer(&Settings::default(), None, None);
+    let none = Systems {
+        spooler: None,
+        drawer: None,
+        serial: None,
+        ..Systems::this()
+    };
+    let reg = Registry::start_on(&Settings::default(), none);
     let app = print_service::api::router(reg);
     for kind in ["windows_raw", "windows_driver"] {
         let connection = json!({"kind": kind, "printer": "POS-80"});

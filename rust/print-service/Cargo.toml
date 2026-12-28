@@ -36,20 +36,31 @@ qrcode = { version = "0.14", default-features = false }
 # socket2 use it): no new crate. Security because winspool's OpenPrinterW / PRINTER_INFO_2W
 # mention its types; Storage_Xps is where windows-sys keeps GDI's StartDocW / StartPage /
 # EndPage / EndDoc. Console and RemoteDesktop for a run in a person's session
-# (src/winsession.rs): three kernel32 calls.
+# (src/winsession.rs): three kernel32 calls. Devices_Communication for a serial port
+# (src/winserial.rs), with Storage_FileSystem and System_IO, where windows-sys keeps CreateFileW,
+# WriteFile and FlushFileBuffers, and System_Registry for the list of the ports.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
+    "Win32_Devices_Communication",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Printing",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_Storage_Xps",
     "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
 ] }
 # The program as a Windows service (src/service/windows.rs): the gateway's own crate and version,
 # already in the lockfile.
 windows-service = "0.8"
+
+# A serial port on Unix (src/unixserial.rs): termios and the modem lines. Already in the lockfile
+# (tokio and many others use it): no new crate.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

@@ -33,8 +33,9 @@
 //! | `POST /v2/test` | the test sheet on a described printer: body [`LookRequest`], answer [`JobAnswer`] |
 //! | `GET /v2/about` | what this service is: [`About`] |
 //! | `GET /v2/system/printers?wait_ms=N` | the printers the operating system knows: [`SystemPrinterList`] |
+//! | `GET /v2/system/serial?wait_ms=N` | the serial ports the operating system knows: [`SerialPortList`] |
 //!
-//! `/v2/look` and `/v2/system/printers` answer an error with [`ErrorAnswer`]; `/v2/print` and
+//! `/v2/look` and the two `/v2/system` routes answer an error with [`ErrorAnswer`]; `/v2/print` and
 //! `/v2/test` answer a [`JobAnswer`] `refused`. The HTTP status mirrors the answer as in version
 //! 1; the HTTP status of the new codes is below, with them.
 //!
@@ -58,6 +59,21 @@
 //! [`reason::CONNECTION_NOT_SUPPORTED`]. `file` is refused the same way unless the service was
 //! started with the setting that allows it: a caller on the network must not be able to write
 //! files.
+//!
+//! **A serial printer** gets the same ESC/POS bytes as a `tcp` one, and `printed` means that every
+//! byte has left the port. The whole job has the time the service gives a device; a printer that
+//! does not take the data (it is off, or its flow control holds the line) ends the job
+//! `device_timeout`, and what had not left is thrown away. `port` is what the service's own computer
+//! calls it: `COM<number>` on Windows, a `/dev/…` path elsewhere; another form is refused
+//! `bad_printer`. `hold` says who has the port between jobs: with `per_job` it is opened for the job
+//! and closed after it; with `keep_open` the service keeps it, and no other program can have it,
+//! until an error on it, until a `per_job` job, or until the printer is dropped as idle. Each job
+//! brings its own settings and its own `hold`: the latest job's `hold` is what counts after it.
+//!
+//! **A look at a serial printer** is `ready` when the port opens, and [`PrinterStatus::state_text`]
+//! says what that is worth: without flow control a printer cannot be told from an empty port; with
+//! `rts_cts` or `dtr_dsr` the text says whether the printer's line is up. A port another program
+//! holds is `unknown`.
 //!
 //! ### `profile` — what it can do, over a base
 //!
@@ -95,6 +111,7 @@
 //! |---|---|
 //! | `tcp` | `tcp:<host>:<port>`: an IP address in its usual form, a host name in lower case without a dot at its end |
 //! | `windows_raw`, `windows_driver` | `windows_raw:<name in lower case>`, `windows_driver:<name in lower case>` (`@default` is a key of its own) |
+//! | `serial` | `serial:<port>`: `COM3` in capitals on Windows, the path as it was given elsewhere (two paths of one port are two keys) |
 //! | `file` | `file:<dir>`, without a slash at its end |
 //!
 //! So two callers that describe one address share one queue, and their jobs print one after
@@ -120,13 +137,14 @@
 //! ## Reason codes
 //!
 //! Those of version 1 (with the meaning they have there) without `unknown_printer` and
-//! `inline_printer_off`, and three more; all of them are in [`reason::ALL`].
+//! `inline_printer_off`, and four more; all of them are in [`reason::ALL`].
 //!
 //! | code | outcome | HTTP | meaning |
 //! |---|---|---|---|
 //! | `described_printer_off` | refused | 403 | the service's settings leave it only the printers they name (version 1): no request may describe one ([`About::described_printers`]) |
 //! | `connection_not_supported` | refused | 400 | the description is valid, but this service has no such connection (or does not allow it: `file`) |
 //! | `too_many_printers` | refused | 503 | the service keeps as many described printers as it may, and every one of them is busy; try again later |
+//! | `device_busy` | failed | 502 | another program holds the serial port, and did not give it back within the time a device has; nothing was sent |
 //!
 //! While the service stops, every request is refused `stopping` (503). A request accepted at the
 //! very moment the stop began may be answered `queued` (or `accepted_not_finished`) and its job
@@ -181,6 +199,8 @@ pub mod reason {
     pub const TOO_MANY_PRINTERS: &str = "too_many_printers";
     /// The service's settings do not let a request describe a printer.
     pub const DESCRIBED_PRINTER_OFF: &str = "described_printer_off";
+    /// Another program holds the serial port.
+    pub const DEVICE_BUSY: &str = "device_busy";
 
     /// Every reason code of version 2.
     pub const ALL: &[&str] = &[
@@ -197,6 +217,7 @@ pub mod reason {
         QUEUE_FULL,
         STOPPING,
         DEVICE_CONNECT,
+        DEVICE_BUSY,
         DEVICE_WRITE,
         DEVICE_TIMEOUT,
     ];
@@ -367,7 +388,7 @@ pub enum Hold {
     /// The port is opened for a job and closed after it: other programs may use it between jobs.
     #[default]
     PerJob,
-    /// The service keeps the port.
+    /// The service keeps the port for the jobs that follow; no other program can have it.
     KeepOpen,
 }
 
@@ -589,6 +610,11 @@ pub struct PrinterStatus {
     /// The `kind` of its connection.
     pub method: String,
     pub state: State,
+    /// What this look found, in words, when there is something to say beyond `state`: why the
+    /// printer cannot be reached, what a serial port's lines show. Human-readable (English), not
+    /// for parsing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_text: Option<String>,
     /// Jobs accepted and not finished yet (the one being printed included), whoever sent them.
     pub queued: usize,
     pub capabilities: Capabilities,
@@ -664,6 +690,25 @@ pub struct SystemPrinter {
     pub port: String,
     /// Whether it is the system's default printer (for the user the service runs as).
     pub default: bool,
+}
+
+/// `GET /v2/system/serial`: the serial ports the operating system knows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SerialPortList {
+    pub schema_version: u32,
+    /// `false` on a build that has no such list (then `ports` is empty).
+    pub supported: bool,
+    pub ports: Vec<SerialPortInfo>,
+}
+
+/// One serial port the operating system knows. Whether anything is connected to it, no list says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SerialPortInfo {
+    /// The port's name, as the `port` of a `serial` connection.
+    pub port: String,
+    /// What the system calls the device behind it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 /// An error that is not about a job.

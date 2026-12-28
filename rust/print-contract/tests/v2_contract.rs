@@ -3,7 +3,8 @@
 use print_contract::v2::{
     reason, About, Capabilities, Connection, Cutter, ErrorAnswer, Flow, Hold, JobAnswer,
     LookRequest, Outcome, PaperBase, Parity, PrintRequest, Printer, PrinterStatus, Profile, Qr,
-    QrDrawing, Serial, State, SystemPrinterList, Tcp, Usb, CONNECTION_KINDS, SCHEMA_VERSION,
+    QrDrawing, Serial, SerialPortList, State, SystemPrinterList, Tcp, Usb, CONNECTION_KINDS,
+    SCHEMA_VERSION,
 };
 use print_contract::{Base, Cut, Mode};
 use serde_json::{json, Value};
@@ -161,7 +162,7 @@ fn answers_are_open_to_what_a_newer_service_adds() {
         "queued": 0, "capabilities": caps, "page": page, "cover": "closed"
     }))
     .unwrap();
-    assert_eq!(st.state, State::Unknown);
+    assert_eq!((st.state, st.state_text), (State::Unknown, None));
     assert_eq!(st.capabilities.qr, QrDrawing::Raster);
 
     let about: About = serde_json::from_value(json!({
@@ -178,6 +179,13 @@ fn answers_are_open_to_what_a_newer_service_adds() {
     }))
     .unwrap();
     assert_eq!(list.printers[0].name, "a");
+    let ports: SerialPortList = serde_json::from_value(json!({
+        "schema_version": 2, "supported": true, "more": false, "ports": [
+            {"port": "COM3", "in_use": true}, {"port": "/dev/ttyUSB0", "description": "FTDI"}]
+    }))
+    .unwrap();
+    assert_eq!(ports.ports[0].description, None);
+    assert_eq!(ports.ports[1].description.as_deref(), Some("FTDI"));
     let e: ErrorAnswer = serde_json::from_value(json!({
         "schema_version": 2, "reason_code": "new_code", "reason_text": "x", "retry_after_ms": 5
     }))
@@ -261,6 +269,7 @@ fn the_reason_codes_are_version_ones_that_still_apply_and_version_twos_own() {
             "connection_not_supported",
             "described_printer_off",
             "too_many_printers",
+            "device_busy",
         ])
         .collect();
     let mut have = reason::ALL.to_vec();

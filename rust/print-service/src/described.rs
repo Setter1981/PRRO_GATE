@@ -15,12 +15,13 @@ use serde_json::{Map, Value};
 
 use crate::caps::{Capabilities, Overrides};
 use crate::config::{
-    margin, valid_address, valid_font, valid_windows_printer, DriverSettings, Target,
+    margin, valid_address, valid_font, valid_windows_printer, DriverSettings, Platform, Target,
     DEFAULT_PRINTER,
 };
 use crate::driver::Pen;
 use crate::printers::Style;
 use crate::render::{Frame, Refusal, QR_SIZES};
+use crate::serial::Line;
 
 /// A described printer, checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,11 +135,19 @@ pub fn read(printer: Option<&Value>) -> Result<v2::Printer, Refusal> {
     read_object(value, "printer", None, reason::BAD_PRINTER)
 }
 
-/// Check a description. Nothing is asked of the printer, and whether this service has such a
-/// connection is not looked at here ([`supported`]).
-pub fn describe(printer: &v2::Printer) -> Result<Checked, Refusal> {
-    let place =
-        connection(&printer.connection).map_err(|e| bad(format!("printer.connection: {e}")))?;
+/// Where the program runs, as far as a printer's description is held to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Host {
+    pub platform: Platform,
+    /// It runs as a Windows service, under an account that has no default printer.
+    pub windows_service: bool,
+}
+
+/// Check a description on this `host`. Nothing is asked of the printer, and whether this service
+/// has such a connection is not looked at here ([`supported`]).
+pub fn describe(printer: &v2::Printer, host: Host) -> Result<Checked, Refusal> {
+    let on_connection = |e: String| bad(format!("printer.connection: {e}"));
+    let place = connection(&printer.connection, host).map_err(on_connection)?;
     let on_profile = |e: String| bad(format!("printer.profile: {e}"));
     let drawn = matches!(printer.connection, Connection::WindowsDriver(_));
     let caps = capabilities(&printer.profile, drawn).map_err(on_profile)?;
@@ -148,6 +157,10 @@ pub fn describe(printer: &v2::Printer) -> Result<Checked, Refusal> {
             feed_before: printer.profile.feed_before.unwrap_or(0),
             feed_after: printer.profile.feed_after.unwrap_or(0),
             cut_after: printer.profile.cut_after.unwrap_or(false),
+        },
+        line: match &printer.connection {
+            Connection::Serial(s) => Some(Line::from(s)),
+            _ => None,
         },
         place,
         caps,
@@ -160,6 +173,8 @@ pub struct Checked {
     pub kind: &'static str,
     caps: Capabilities,
     frame: Frame,
+    /// A serial port's settings.
+    line: Option<Line>,
     /// `None`: a kind no build has yet.
     place: Option<Place>,
 }
@@ -178,6 +193,7 @@ pub fn supported(checked: Checked, have: &[&str]) -> Result<Described, Refusal> 
         kind,
         caps,
         frame,
+        line,
         place,
     } = checked;
     match place.filter(|_| have.contains(&kind)) {
@@ -188,14 +204,22 @@ pub fn supported(checked: Checked, have: &[&str]) -> Result<Described, Refusal> 
         }) => {
             let pen = match &target {
                 Target::WindowsDriver(d) => Some(Pen::new(d, &caps)),
-                Target::Tcp(_) | Target::Dir(_) | Target::WindowsPrinter(_) => None,
+                Target::Tcp(_)
+                | Target::Dir(_)
+                | Target::WindowsPrinter(_)
+                | Target::Serial(_) => None,
             };
             Ok(Described {
                 key,
                 kind,
                 method,
                 target,
-                style: Style { caps, frame, pen },
+                style: Style {
+                    caps,
+                    frame,
+                    pen,
+                    line,
+                },
             })
         }
         None => Err(Refusal::new(
@@ -216,8 +240,13 @@ pub fn supported(checked: Checked, have: &[&str]) -> Result<Described, Refusal> 
 
 /// Which physical printer jobs for `target` go to: one key, one queue — of the settings' printers
 /// and of the described ones alike.
-pub fn key_of(target: &Target) -> String {
+pub fn key_of(target: &Target, platform: Platform) -> String {
     match target {
+        // Windows does not tell `com3` from `COM3`; elsewhere a port is a path.
+        Target::Serial(port) if platform == Platform::Windows => {
+            format!("serial:{}", port.to_ascii_uppercase())
+        }
+        Target::Serial(port) => format!("serial:{port}"),
         Target::Tcp(address) => tcp_key(address),
         Target::WindowsPrinter(name) => windows_key("windows_raw", name),
         Target::WindowsDriver(d) => windows_key("windows_driver", &d.printer),
@@ -284,7 +313,7 @@ fn plain(field: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn connection(c: &Connection) -> Result<Option<Place>, String> {
+fn connection(c: &Connection, host: Host) -> Result<Option<Place>, String> {
     let (method, target) = match c {
         Connection::Tcp(Tcp { address }) => {
             let host = address
@@ -326,8 +355,8 @@ fn connection(c: &Connection) -> Result<Option<Place>, String> {
             (Method::File, Target::Dir(f.dir.clone().into()))
         }
         Connection::Serial(s) => {
-            serial(s)?;
-            return Ok(None);
+            serial(s, host.platform)?;
+            (Method::Serial, Target::Serial(s.port.clone()))
         }
         Connection::Usb(u) => {
             for (field, value) in [("serial", &u.serial), ("port_path", &u.port_path)] {
@@ -338,14 +367,21 @@ fn connection(c: &Connection) -> Result<Option<Place>, String> {
             return Ok(None);
         }
     };
+    if host.windows_service && target.is_the_default_printer() {
+        return Err(format!(
+            "printer = \"{DEFAULT_PRINTER}\": this service runs as a Windows service, under the \
+             system account, which has no default printer: use the session mode (print-service \
+             session) or give the Windows printer's name"
+        ));
+    }
     Ok(Some(Place {
-        key: key_of(&target),
+        key: key_of(&target, host.platform),
         method,
         target,
     }))
 }
 
-fn serial(s: &v2::Serial) -> Result<(), String> {
+fn serial(s: &v2::Serial, platform: Platform) -> Result<(), String> {
     let com = |p: &str| {
         let digits = p.get(3..).unwrap_or_default();
         p.get(..3).is_some_and(|c| c.eq_ignore_ascii_case("COM"))
@@ -358,6 +394,20 @@ fn serial(s: &v2::Serial) -> Result<(), String> {
     if !com(&s.port) && !device(&s.port) {
         return Err(format!(
             "port {:?} is not a serial port (for example \"COM3\" or \"/dev/ttyS0\")",
+            s.port
+        ));
+    }
+    // A right name of the other system's.
+    let (here, form) = match platform {
+        Platform::Windows => (com(&s.port), "on Windows it is COM and a number, \"COM3\""),
+        Platform::Other(_) => (
+            device(&s.port),
+            "on this system it is a path, \"/dev/ttyS0\"",
+        ),
+    };
+    if !here {
+        return Err(format!(
+            "port {:?} is not a serial port of the computer this service runs on: {form}",
             s.port
         ));
     }
@@ -428,10 +478,42 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn key(connection: Value) -> String {
+    fn key_on(platform: Platform, connection: Value) -> Result<String, String> {
         let printer = json!({"connection": connection, "profile": {"base": "80mm"}});
-        let checked = describe(&read(Some(&printer)).unwrap()).unwrap();
-        checked.place.unwrap().key
+        let host = Host {
+            platform,
+            windows_service: false,
+        };
+        let checked = describe(&read(Some(&printer)).unwrap(), host).map_err(|e| e.text)?;
+        Ok(checked.place.unwrap().key)
+    }
+
+    fn key(connection: Value) -> String {
+        key_on(Platform::THIS, connection).unwrap()
+    }
+
+    #[test]
+    fn a_serial_port_is_named_as_its_own_system_names_it() {
+        const LINUX: Platform = Platform::Other("linux");
+        let key = |platform, port: &str| {
+            key_on(
+                platform,
+                json!({"kind": "serial", "port": port, "baud": 9600}),
+            )
+        };
+        for port in ["COM3", "com3", "Com3"] {
+            assert_eq!(key(Platform::Windows, port).unwrap(), "serial:COM3");
+            let e = key(LINUX, port).unwrap_err();
+            assert!(e.contains("on this system it is a path"), "{e}");
+        }
+        assert_eq!(key(LINUX, "/dev/ttyS0").unwrap(), "serial:/dev/ttyS0");
+        assert_eq!(
+            key(LINUX, "/dev/serial/by-id/usb-X").unwrap(),
+            "serial:/dev/serial/by-id/usb-X"
+        );
+        let e = key(Platform::Windows, "/dev/ttyS0").unwrap_err();
+        assert!(e.contains("printer.connection: port"), "{e}");
+        assert!(e.contains("COM and a number"), "{e}");
     }
 
     #[test]

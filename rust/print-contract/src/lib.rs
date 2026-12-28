@@ -390,6 +390,9 @@ pub enum Method {
     /// A printer of the Windows print system whose driver draws the page: the service draws the
     /// job's text and QR codes on the driver's page. Windows only.
     WindowsDriver,
+    /// ESC/POS commands over a serial port. Version 2 only ([`v2::Serial`]): the settings have no
+    /// such method, and no version 1 answer names it.
+    Serial,
 }
 
 impl Method {
@@ -400,6 +403,7 @@ impl Method {
             Method::File => "file",
             Method::WindowsRaw => "windows_raw",
             Method::WindowsDriver => "windows_driver",
+            Method::Serial => "serial",
         }
     }
 }

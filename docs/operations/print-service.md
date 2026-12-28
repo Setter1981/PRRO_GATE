@@ -135,8 +135,8 @@ service) and `print-service-off.cmd`. The kit does not turn it on by itself.
 - The person's default printer is not its default printer. That is why the service refuses a
   printer that says `printer = "@default"`, at `install` and at its start. (A `windows_raw` or
   `windows_driver` printer without `printer = "…"` is refused in every form.) A version 2 request
-  that describes `"@default"` is not refused by the service: it gets `LocalSystem`'s own default
-  printer, usually none (`failed`, `device_connect`). Do not send it there.
+  that describes `"@default"` is refused there too (`bad_printer`): use the session mode or name the
+  printer.
 - It does not see a printer redirected into a person's session of a terminal server: see
   **On a terminal server** below.
 
@@ -488,6 +488,7 @@ number is wrong.
 | `POST /v2/test` | the test sheet on a described printer |
 | `GET /v2/about` | what this service is: its version, whether a request may describe a printer, the connections it has, the session, the address |
 | `GET /v2/system/printers?wait_ms=5000` | the printers the operating system knows |
+| `GET /v2/system/serial?wait_ms=5000` | the serial ports the operating system knows |
 
 ```json
 {
@@ -514,7 +515,7 @@ modes, the waits, the `job_id` and the answers mean what they mean in version 1 
 | `windows_raw` | `printer` (a name or `"@default"`) | `windows_raw` |
 | `windows_driver` | `printer`; `font`, `margin_left_mm`, `margin_right_mm` | `windows_driver` |
 | `file` | `dir` | `file`; only with `allow_file_connection = true` |
-| `serial` | `port`, `baud`; `data_bits`, `parity`, `stop_bits`, `flow`, `hold` | not in this build yet |
+| `serial` | `port`, `baud`; `data_bits`, `parity`, `stop_bits`, `flow`, `hold` | version 2 only: **A printer on a serial port**, below |
 | `usb` | `vendor_id`, `product_id`; `serial`, `port_path` | not in this build yet |
 
 A connection this service does not have is refused `connection_not_supported`; `GET /v2/about` lists
@@ -544,7 +545,9 @@ is the same printer at the moment are two queues here; the Windows queue is one.
 
 **A host name and its IP address are two printers for the service**: it does not look up the name to
 see that they are one, and two programs that write the address differently may connect to the printer
-at the same time. Write it one way everywhere — in the settings and in the requests.
+at the same time. Write it one way everywhere — in the settings and in the requests. (Two
+`[[printer]]` entries of the settings with one address are two queues, however the address is
+written: name one printer once.)
 
 What names a printer has a longest length, in characters (`bad_printer` beyond it): the host of an
 address 253, a Windows printer's name 260, a folder 1024, a serial port 255.
@@ -552,8 +555,9 @@ address 253, a Windows printer's name 260, a folder 1024, a serial port 255.
 **Strict requests, open answers.** A field of a request the service does not know is refused
 `bad_request` with its name — a newer caller learns that this service is older. A caller must pass
 over the fields of an answer it does not know. The reason codes are version 1's without
-`unknown_printer` and `inline_printer_off`, and three more: `described_printer_off` (HTTP 403),
-`connection_not_supported` (HTTP 400) and `too_many_printers` (HTTP 503).
+`unknown_printer` and `inline_printer_off`, and four more: `described_printer_off` (HTTP 403),
+`connection_not_supported` (HTTP 400), `too_many_printers` (HTTP 503) and `device_busy` (HTTP 502:
+another program holds the serial port).
 
 **At a stop** requests are refused `stopping`, as in version 1; and as there, a request accepted at
 the very moment the stop began may be answered `queued` and its job dropped with the queue.
@@ -561,6 +565,57 @@ the very moment the stop began may be answered `queued` and its job dropped with
 **Only the named printers.** With `allow_described_printer = false` the service prints only to the
 printers of its settings: `/v2/print`, `/v2/look` and `/v2/test` are refused
 `described_printer_off`, and `GET /v2/about` says `"described_printers": false`.
+
+### A printer on a serial port
+
+A COM port of the computer, or the one a USB adapter makes. It gets the same bytes as a network
+printer.
+
+```json
+{"kind": "serial", "port": "COM3", "baud": 9600, "flow": "rts_cts"}
+```
+
+| field | what | if absent |
+|---|---|---|
+| `port` | Windows: `COM3`, in capitals or small letters. Linux: the path, `/dev/ttyUSB0` or a lasting name `/dev/serial/by-id/…`. The other system's form is refused `bad_printer` | required |
+| `baud` | 1200, 2400, 4800, 9600, 19200, 38400, 57600 or 115200 | required |
+| `data_bits`, `parity`, `stop_bits` | 7 or 8; `none`, `even`, `odd`; 1 or 2 | 8, `none`, 1 |
+| `flow` | how the printer holds the data back when its memory is full: `none`, `rts_cts`, `dtr_dsr`, `xon_xoff` | `none` |
+| `hold` | who has the port between jobs (below) | `per_job` |
+
+The speed and the rest must be what the printer is set to (its self-test prints them); with other
+settings it prints rubbish, and the service cannot know. **Give the flow control when the cable has
+it**: with `none` a long job may overrun the printer's memory, and a printer that is off takes the
+job into nothing and the answer is `printed` — nothing comes back to say otherwise.
+`GET /v2/system/serial` lists the ports of the computer, not what is connected to them.
+
+**Who has the port.** With `per_job` the port is opened for each job and closed after it, so a
+customer display's or a scale's program can have it in between. With `keep_open` the service keeps
+it: nobody else can print between its jobs. It gives the port back at a failure on it, after the
+first `per_job` job, when the printer is dropped as idle (`idle_printer_secs`), and at the stop. The
+port is one printer and one queue whatever each request says of `hold`; the latest job decides.
+
+**A port another program holds** is tried again until `write_timeout_ms` has passed; then the job is
+`failed`, `device_busy`, nothing sent. A look does not wait: it answers `unknown` and says so.
+
+**`write_timeout_ms` is for the whole job**, its way through the wire included: at 9600 a second is
+less than a kilobyte. A long receipt on a slow port needs more than the 5 seconds of the default. A
+job that did not go through in time is `failed`, `device_timeout`; the text names the line the
+printer holds low (`CTS low`, `DSR low`), and a part of the job may be on paper.
+
+**A look** (`POST /v2/look`) opens the port, reads its lines and closes it. It is `ready` when the
+port opens, and `state_text` says what that is worth: without flow control a printer cannot be told
+from a port with nothing on it; with `rts_cts` or `dtr_dsr` it says whether the printer's line is up.
+
+On Linux:
+
+- The account of the service needs the right to the port (usually the group `dialout`).
+- An open port is not closed to others by the system. `keep_open` closes it to them, but not to
+  `root`, and a program that opened the port earlier without asking for it alone is not noticed:
+  both would then print. Give the printer's port to one program.
+- One port has several paths (`/dev/ttyUSB0`, `/dev/serial/by-id/…`): for the service they are
+  different printers. Write it one way everywhere.
+- The system has no DTR/DSR flow control; the service does it itself, 64 bytes at a time.
 
 ## Routes
 
@@ -759,7 +814,8 @@ For an `@default` printer the answer names the Windows printer the sheet went to
 
 ## What it does not do (yet)
 
-- No Linux device files or CUPS, no COM ports, no USB printers reached directly, no OPOS.
+- No Linux printer device files (`/dev/usb/lp0`) or CUPS, no USB printers reached directly, no OPOS.
+  A serial port only by version 2.
 - No check of who sends a job, on this computer or beyond it.
 - No named printer models (presets) yet: every capability is set per printer.
 - No pictures or logos, no barcodes, no question to the printer about paper-out.

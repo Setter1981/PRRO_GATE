@@ -29,11 +29,12 @@ use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
 
 use crate::caps::{Capabilities, Overrides};
-use crate::config::{valid_address, PrinterSettings, Settings, Target};
-use crate::described::{key_of, Described};
+use crate::config::{valid_address, Platform, PrinterSettings, Settings, Target};
+use crate::described::{key_of, Described, Host};
 use crate::device::{Device, DeviceError, EscposTcp, FileDir, Handover, QueueJob, Unavailable};
 use crate::driver::{Drawer, Pen, WindowsDriver};
 use crate::render::{self, Frame, Layout, Refusal};
+use crate::serial::{Line, SerialPrinter, SerialSystem};
 use crate::spooler::{InFlight, Spooler, WindowsRaw, READS_IN_FLIGHT};
 use crate::time::rfc3339;
 
@@ -68,6 +69,9 @@ pub struct Style {
     pub frame: Frame,
     /// What a `windows_driver` job is drawn with; `None`: the printer's own.
     pub pen: Option<Pen>,
+    /// How a serial printer's port is set up for the job, and who has it afterwards; `None` for
+    /// every other printer.
+    pub line: Option<Line>,
 }
 
 /// A job laid out with these capabilities and nothing else (version 1).
@@ -77,6 +81,7 @@ impl From<Capabilities> for Style {
             caps,
             frame: Frame::default(),
             pen: None,
+            line: None,
         }
     }
 }
@@ -86,6 +91,8 @@ impl From<Capabilities> for Style {
 pub enum Payload {
     /// The printer's own commands (ESC/POS bytes).
     Bytes(Vec<u8>),
+    /// The same, for a serial port set up as the job says.
+    Serial(Vec<u8>, Line),
     /// The job's layout, for a device that draws it (`windows_driver`), and what with (`None`:
     /// the printer's own pen).
     Drawing(Layout, Option<Pen>),
@@ -95,7 +102,7 @@ impl Payload {
     /// The bytes of the job, for the log (a drawing has none of its own).
     fn len(&self) -> usize {
         match self {
-            Payload::Bytes(b) => b.len(),
+            Payload::Bytes(b) | Payload::Serial(b, _) => b.len(),
             Payload::Drawing(..) => 0,
         }
     }
@@ -145,6 +152,15 @@ pub enum NotAccepted {
     Stopping,
 }
 
+/// What a fresh look learned besides the printer's state.
+#[derive(Debug, Default)]
+pub struct Looked {
+    /// The driver's page with this look's grid on it, when the look measured it.
+    pub page: Option<DriverPage>,
+    /// What was found, in words: why the printer cannot be reached, what a serial port shows.
+    pub text: Option<String>,
+}
+
 /// One printer: its device, its capabilities, its queue.
 pub struct Printer {
     pub name: String,
@@ -179,7 +195,12 @@ impl Printer {
     /// layout, checked against the page the driver last gave. A job that cannot be printed is
     /// refused here, before it is queued.
     pub fn prepare(&self, items: &[Item], style: &Style) -> Result<Prepared, Refusal> {
-        let Style { caps, frame, pen } = style;
+        let Style {
+            caps,
+            frame,
+            pen,
+            line,
+        } = style;
         if self.method == Method::WindowsDriver {
             let layout = render::drawing_layout_framed(items, caps, frame)?;
             self.device.check(&layout, pen.as_ref())?;
@@ -190,7 +211,10 @@ impl Printer {
         } else {
             let r = render::render_framed(items, caps, frame)?;
             Ok(Prepared {
-                payload: Payload::Bytes(r.bytes),
+                payload: match line {
+                    Some(line) => Payload::Serial(r.bytes, *line),
+                    None => Payload::Bytes(r.bytes),
+                },
                 skipped: r.skipped,
             })
         }
@@ -274,37 +298,45 @@ impl Printer {
         self.look_with(None, wait).await.0
     }
 
-    /// [`Printer::look`]; for a printer whose driver draws the page also that page with the grid
-    /// of `pen` (`None`: the printer's own), when this look measured it.
+    /// [`Printer::look`] the way a job in `style` would go (`None`: the printer's own pen), and
+    /// what the look learned besides the state.
     pub async fn look_with(
         &self,
-        pen: Option<&Pen>,
+        style: Option<&Style>,
         wait: Duration,
-    ) -> (PrinterStatus, Option<DriverPage>) {
-        let result = tokio::time::timeout(wait, self.device.look(pen)).await;
-        let mut page = None;
+    ) -> (PrinterStatus, Looked) {
+        let look = async {
+            match style.and_then(|s| s.line.as_ref()) {
+                Some(line) => self.device.look_on(line).await.map(|text| Looked {
+                    text: Some(text),
+                    page: None,
+                }),
+                None => {
+                    let pen = style.and_then(|s| s.pen.as_ref());
+                    let page = self.device.look(pen).await;
+                    page.map(|page| Looked { page, text: None })
+                }
+            }
+        };
+        let result = tokio::time::timeout(wait, look).await;
+        let mut looked = Looked::default();
         {
             let mut inner = self.inner.lock().expect("printer state");
             match result {
-                Ok(Ok(measured)) => {
+                Ok(Ok(found)) => {
                     inner.state = State::Ready;
-                    page = measured;
+                    looked = found;
                 }
                 Ok(Err(e)) => {
-                    // The device's own bound ran out (or an earlier look is still blocked):
-                    // the look did not finish, which is "unknown", not "unreachable".
-                    inner.state = if e.code == reason::DEVICE_TIMEOUT {
-                        State::Unknown
-                    } else {
-                        State::Unreachable
-                    };
+                    inner.state = state_after(&e);
                     inner.last_error = Some(e.to_string());
                     inner.last_error_at = Some(SystemTime::now());
+                    looked.text = Some(e.text);
                 }
                 Err(_) => inner.state = State::Unknown,
             }
         }
-        (self.status(), page)
+        (self.status(), looked)
     }
 
     /// Nothing is queued, in hand, held by a request or still in the system's hands.
@@ -339,11 +371,7 @@ impl Printer {
                     inner.last_printed_at = Some(now);
                 }
                 Err(e) => {
-                    inner.state = if e.code == reason::DEVICE_TIMEOUT {
-                        State::Unknown
-                    } else {
-                        State::Unreachable
-                    };
+                    inner.state = state_after(e);
                     inner.last_error = Some(e.to_string());
                     inner.last_error_at = Some(now);
                 }
@@ -377,6 +405,16 @@ impl Printer {
     }
 }
 
+/// What a failed job or look says of the printer. The device's own bound ran out (or an earlier
+/// call is still blocked), or another program has the port: the printer was not seen, which is
+/// "unknown", not "unreachable".
+fn state_after(e: &DeviceError) -> State {
+    match e.code {
+        reason::DEVICE_TIMEOUT | v2::reason::DEVICE_BUSY => State::Unknown,
+        _ => State::Unreachable,
+    }
+}
+
 /// The capabilities as the answers show them.
 pub fn wire_capabilities(method: Method, caps: &Capabilities) -> print_contract::Capabilities {
     let mut capabilities = caps.to_wire();
@@ -396,20 +434,31 @@ struct DescribedPrinters {
 }
 
 impl DescribedPrinters {
+    /// How long until `p` can have been idle long enough; zero when it has been.
+    fn left(&self, p: &Printer) -> Duration {
+        if p.is_idle() {
+            self.keep.saturating_sub(p.last_used().elapsed())
+        } else {
+            self.keep.max(LOOK_AGAIN)
+        }
+    }
+
     /// Drop `p` if it has been idle long enough (`None`: it is gone, its worker ends); else how
     /// long until that can be so. A request takes a printer ([`InUse`]) under the same lock, so
     /// one that is dropped here has no request that could still queue a job.
-    fn drop_if_idle(&self, p: &Printer) -> Option<Duration> {
+    async fn drop_if_idle(&self, p: &Printer) -> Option<Duration> {
+        if self.left(p).is_zero() {
+            // Before the printer is gone: the next one on the same port must find it free. A job
+            // that comes meanwhile opens the port again.
+            p.device.release().await;
+        }
         let mut by_key = self.by_key.lock().expect("described printers");
         if !by_key.get(&p.key).is_some_and(|q| std::ptr::eq(&**q, p)) {
             // Not here any more: its place was given to another — or it is version 1's now and
             // stays until the stop.
             return p.inline_name.get().map(|_| self.keep.max(LOOK_AGAIN));
         }
-        if !p.is_idle() {
-            return Some(self.keep.max(LOOK_AGAIN));
-        }
-        let left = self.keep.saturating_sub(p.last_used().elapsed());
+        let left = self.left(p);
         if left.is_zero() {
             by_key.remove(&p.key);
             return None;
@@ -492,7 +541,10 @@ async fn worker(
                 break;
             }
             () = after(look_again) => {
-                look_again = described.as_ref().and_then(|d| d.drop_if_idle(&p));
+                look_again = match &described {
+                    Some(d) => d.drop_if_idle(&p).await,
+                    None => None,
+                };
                 if look_again.is_none() {
                     tracing::info!(printer = %p.name, "idle: the described printer is dropped, its job ids with it");
                     break;
@@ -504,6 +556,7 @@ async fn worker(
         let started = Instant::now();
         let result = match &job.payload {
             Payload::Bytes(bytes) => p.device.print(&job.id, bytes).await,
+            Payload::Serial(bytes, line) => p.device.print_on(&job.id, bytes, line).await,
             Payload::Drawing(layout, pen) => p.device.draw(&job.id, layout, pen.as_ref()).await,
         };
         p.finish(job, result, started.elapsed().as_millis() as u64);
@@ -517,6 +570,33 @@ async fn worker(
     }
     if dropped > 0 {
         tracing::info!(printer = %p.name, dropped, "stop: queued jobs dropped (the queue is in memory)");
+    }
+    p.device.release().await;
+}
+
+/// What the service prints through besides the network and folders, and the operating system its
+/// printers are described for: those of this build ([`Systems::this`]) or a test's.
+#[derive(Clone)]
+pub struct Systems {
+    pub platform: Platform,
+    /// The print system (`windows_raw` printers and the system's printer list).
+    pub spooler: Option<Arc<dyn Spooler>>,
+    /// The driver seam (`windows_driver` printers, which need the print system too).
+    pub drawer: Option<Arc<dyn Drawer>>,
+    /// The serial ports.
+    pub serial: Option<Arc<dyn SerialSystem>>,
+}
+
+impl Systems {
+    /// What this build has: [`crate::spooler::system`], [`crate::driver::system`],
+    /// [`crate::serial::system`].
+    pub fn this() -> Systems {
+        Systems {
+            platform: Platform::THIS,
+            spooler: crate::spooler::system(),
+            drawer: crate::driver::system(),
+            serial: crate::serial::system(),
+        }
     }
 }
 
@@ -547,23 +627,21 @@ pub struct Registry {
     stopping: AtomicBool,
     stop_started: Mutex<Option<tokio::time::Instant>>,
     job_seq: AtomicU64,
-    /// The print system of this build (`windows_raw` printers and the system printer list).
-    spooler: Option<Arc<dyn Spooler>>,
-    /// The driver seam of this build (`windows_driver` printers).
-    drawer: Option<Arc<dyn Drawer>>,
+    systems: Systems,
+    windows_service: bool,
+    /// Requests for the system's printer list, and for its serial port list, in flight.
     system_reads: Arc<InFlight>,
+    serial_reads: Arc<InFlight>,
 }
 
 impl Registry {
-    /// Build the printers of the settings and start their workers, with this build's print
-    /// system ([`crate::spooler::system`]) and driver seam ([`crate::driver::system`]). Must run
-    /// inside the Tokio runtime.
+    /// Build the printers of the settings and start their workers, with what this build prints
+    /// through ([`Systems::this`]). Must run inside the Tokio runtime.
     pub fn start(settings: &Settings) -> Arc<Registry> {
-        Registry::start_with(settings, crate::spooler::system())
+        Registry::start_on(settings, Systems::this())
     }
 
-    /// [`Registry::start`] with the given print system (`None`: a build without one) and this
-    /// build's driver seam.
+    /// [`Registry::start`] with the given print system (`None`: a build without one).
     pub fn start_with(settings: &Settings, spooler: Option<Arc<dyn Spooler>>) -> Arc<Registry> {
         Registry::start_with_drawer(settings, spooler, crate::driver::system())
     }
@@ -575,6 +653,16 @@ impl Registry {
         spooler: Option<Arc<dyn Spooler>>,
         drawer: Option<Arc<dyn Drawer>>,
     ) -> Arc<Registry> {
+        let systems = Systems {
+            spooler,
+            drawer,
+            ..Systems::this()
+        };
+        Registry::start_on(settings, systems)
+    }
+
+    /// [`Registry::start`] with the given systems.
+    pub fn start_on(settings: &Settings, systems: Systems) -> Arc<Registry> {
         let limits = Limits {
             max_wait: settings.max_wait,
             queue_len: settings.queue_len,
@@ -591,14 +679,7 @@ impl Registry {
             .printers
             .iter()
             .map(|ps| {
-                let (p, handle) = spawn_printer(
-                    ps,
-                    &limits,
-                    &stop_tx,
-                    spooler.as_ref(),
-                    drawer.as_ref(),
-                    None,
-                );
+                let (p, handle) = spawn_printer(ps, &limits, &stop_tx, &systems, None);
                 workers.push(handle);
                 p
             })
@@ -618,20 +699,31 @@ impl Registry {
             stopping: AtomicBool::new(false),
             stop_started: Mutex::new(None),
             job_seq: AtomicU64::new(0),
-            spooler,
-            drawer,
+            systems,
+            windows_service: settings.windows_service,
             system_reads: InFlight::new(READS_IN_FLIGHT),
+            serial_reads: InFlight::new(READS_IN_FLIGHT),
         })
+    }
+
+    /// Where the program runs, as far as a printer's description is held to it.
+    pub fn host(&self) -> Host {
+        Host {
+            platform: self.systems.platform,
+            windows_service: self.windows_service,
+        }
     }
 
     /// The connection kinds a version 2 request may describe here: what this build prints
     /// through, `file` only when the settings allow it.
     pub fn connections(&self) -> Vec<&'static str> {
-        let (raw, drawn) = (self.spooler.is_some(), self.drawer.is_some());
+        let s = &self.systems;
+        let (raw, drawn) = (s.spooler.is_some(), s.drawer.is_some());
         [
             ("tcp", true),
             ("windows_raw", raw),
             ("windows_driver", raw && drawn),
+            ("serial", s.serial.is_some()),
             ("file", self.limits.allow_file_connection),
         ]
         .into_iter()
@@ -680,8 +772,7 @@ impl Registry {
             &ps,
             &self.limits,
             &self.stop_tx,
-            self.spooler.as_ref(),
-            self.drawer.as_ref(),
+            &self.systems,
             Some(self.described.clone()),
         );
         {
@@ -700,9 +791,23 @@ impl Registry {
         &self,
         wait: Duration,
     ) -> Result<Option<Vec<SystemPrinter>>, DeviceError> {
-        match &self.spooler {
+        match &self.systems.spooler {
             None => Ok(None),
             Some(s) => crate::spooler::system_printers(s, &self.system_reads, wait)
+                .await
+                .map(Some),
+        }
+    }
+
+    /// The serial ports the operating system knows, within `wait`; `Ok(None)` on a build without
+    /// serial ports.
+    pub async fn system_serial(
+        &self,
+        wait: Duration,
+    ) -> Result<Option<Vec<v2::SerialPortInfo>>, DeviceError> {
+        match &self.systems.serial {
+            None => Ok(None),
+            Some(s) => crate::serial::ports(s, &self.serial_reads, wait)
                 .await
                 .map(Some),
         }
@@ -766,7 +871,7 @@ impl Registry {
             // Version 2 may have made this printer already: its queue is taken over, and like
             // every version 1 printer it stays until the stop.
             let mut by_key = self.described.by_key.lock().expect("described printers");
-            if let Some(p) = by_key.remove(&key_of(&target)) {
+            if let Some(p) = by_key.remove(&key_of(&target, self.systems.platform)) {
                 let _ = p.inline_name.set(name);
                 inline.push(p.clone());
                 return Ok((p, caps));
@@ -778,7 +883,7 @@ impl Registry {
             target,
             caps: caps.clone(),
         };
-        let (p, handle) = spawn_printer(&ps, &self.limits, &self.stop_tx, None, None, None);
+        let (p, handle) = spawn_printer(&ps, &self.limits, &self.stop_tx, &self.systems, None);
         self.workers.lock().expect("workers").push(handle);
         inline.push(p.clone());
         Ok((p, caps))
@@ -834,14 +939,23 @@ fn spawn_printer(
     ps: &PrinterSettings,
     limits: &Limits,
     stop_tx: &watch::Sender<bool>,
-    spooler: Option<&Arc<dyn Spooler>>,
-    drawer: Option<&Arc<dyn Drawer>>,
+    systems: &Systems,
     described: Option<Arc<DescribedPrinters>>,
 ) -> (Arc<Printer>, JoinHandle<()>) {
     let device: Arc<dyn Device> = match &ps.target {
         Target::Tcp(address) => Arc::new(EscposTcp::new(address.clone(), limits.write_timeout)),
         Target::Dir(dir) => Arc::new(FileDir::new(dir.clone(), limits.write_timeout)),
-        Target::WindowsPrinter(name) => match spooler {
+        Target::Serial(port) => match &systems.serial {
+            Some(s) => Arc::new(SerialPrinter::new(
+                port.clone(),
+                s.clone(),
+                limits.write_timeout,
+            )),
+            None => Arc::new(Unavailable::new(format!(
+                "this build has no serial ports: it cannot reach the printer on {port}"
+            ))),
+        },
+        Target::WindowsPrinter(name) => match &systems.spooler {
             Some(s) => Arc::new(WindowsRaw::new(
                 name.clone(),
                 s.clone(),
@@ -852,7 +966,7 @@ fn spawn_printer(
                  Windows printer {name:?}"
             ))),
         },
-        Target::WindowsDriver(d) => match (spooler, drawer) {
+        Target::WindowsDriver(d) => match (&systems.spooler, &systems.drawer) {
             (Some(s), Some(dr)) => Arc::new(WindowsDriver::new(
                 d.clone(),
                 &ps.caps,
@@ -873,7 +987,7 @@ fn spawn_printer(
         method: ps.method,
         caps: ps.caps.clone(),
         target: ps.target.clone(),
-        key: key_of(&ps.target),
+        key: key_of(&ps.target, systems.platform),
         inline_name: OnceLock::new(),
         replaced: Notify::new(),
         device,
@@ -904,7 +1018,12 @@ mod tests {
             "connection": {"kind": "tcp", "address": address},
             "profile": {"base": "58mm"}
         });
-        let checked = described::describe(&described::read(Some(&printer)).unwrap()).unwrap();
+        let host = Host {
+            platform: Platform::THIS,
+            windows_service: false,
+        };
+        let printer = described::read(Some(&printer)).unwrap();
+        let checked = described::describe(&printer, host).unwrap();
         described::supported(checked, &["tcp"]).unwrap()
     }
 

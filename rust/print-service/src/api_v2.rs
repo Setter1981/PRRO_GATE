@@ -19,8 +19,8 @@ use print_contract::{JobAnswer, Method};
 use serde_json::Value;
 
 use crate::api::{
-    bad, check_job_id, clamp_wait, http_status, print_sheet, read_body, read_items, read_request,
-    refusal_status, refused, run, system_list, Order, Sheet, WaitQuery,
+    bad, check_job_id, clamp_wait, http_status, list_wait, no_list, print_sheet, read_body,
+    read_items, read_request, refusal_status, refused, run, system_list, Order, Sheet, WaitQuery,
 };
 use crate::described::{self, Checked, Described};
 use crate::printers::{wire_capabilities, InUse, Registry};
@@ -33,6 +33,7 @@ pub(crate) fn routes() -> Router<Arc<Registry>> {
         .route("/v2/test", post(test_sheet))
         .route("/v2/about", get(about))
         .route("/v2/system/printers", get(system_printers))
+        .route("/v2/system/serial", get(system_serial))
 }
 
 // ── the answers in their version 2 form ──────────────────────────────────────
@@ -138,7 +139,7 @@ fn printer_of(reg: &Registry, request: &Value) -> Result<Checked, Refusal> {
              printed to (version 1)",
         ));
     }
-    described::describe(&described::read(request.get("printer"))?)
+    described::describe(&described::read(request.get("printer"))?, reg.host())
 }
 
 /// Read a print request. The checks go in this order, so the answer names the first real
@@ -207,19 +208,20 @@ async fn look(State(reg): State<Arc<Registry>>, body: Result<Bytes, BytesRejecti
         Err(r) => return error_response(refusal_status(r.code), r.code, r.text),
     };
     let wait = clamp_wait(&reg, req.wait_ms);
-    let (st, measured) = printer.look_with(d.style.pen.as_ref(), wait).await;
+    let (st, looked) = printer.look_with(Some(&d.style), wait).await;
     Json(v2::PrinterStatus {
         schema_version: SCHEMA_VERSION,
         // The key, also when the printer is one the settings name.
         name: d.key.clone(),
         method: d.kind.to_string(),
         state: state(st.state),
+        state_text: looked.text,
         queued: st.queued,
         capabilities: capabilities(&d),
         last_error: st.last_error,
         last_error_at: st.last_error_at,
         last_printed_at: st.last_printed_at,
-        page: measured.map(page),
+        page: looked.page.map(page),
         system_printer: st.system_printer,
     })
     .into_response()
@@ -306,6 +308,25 @@ async fn system_printers(
                     default: p.default,
                 })
                 .collect(),
+        })
+        .into_response(),
+        Err((status, code, text)) => error_response(status, code, text),
+    }
+}
+
+async fn system_serial(
+    State(reg): State<Arc<Registry>>,
+    query: Result<Query<WaitQuery>, QueryRejection>,
+) -> Response {
+    let list = match list_wait(&reg, query) {
+        Ok(wait) => reg.system_serial(wait).await.map_err(no_list),
+        Err(e) => Err(e),
+    };
+    match list {
+        Ok(ports) => Json(v2::SerialPortList {
+            schema_version: SCHEMA_VERSION,
+            supported: ports.is_some(),
+            ports: ports.unwrap_or_default(),
         })
         .into_response(),
         Err((status, code, text)) => error_response(status, code, text),

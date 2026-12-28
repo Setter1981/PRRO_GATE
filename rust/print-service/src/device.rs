@@ -6,7 +6,8 @@
 //! file per job in a folder) and [`Unavailable`] (a method this build does not have). The
 //! Windows print queue (`windows_raw`) is [`crate::spooler::WindowsRaw`]; a Windows printer whose
 //! driver draws the page (`windows_driver`) is [`crate::driver::WindowsDriver`] — the one device
-//! that takes a job's [`Layout`] instead of its bytes.
+//! that takes a job's [`Layout`] instead of its bytes; a serial port is
+//! [`crate::serial::SerialPrinter`] — the one whose job says how the port is set up.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -17,10 +18,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use print_contract::{reason, DriverPage, Outcome};
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpSocket;
+use tokio::net::{TcpSocket, TcpStream};
 
 use crate::driver::Pen;
 use crate::render::{Layout, Refusal};
+use crate::serial::Line;
 
 /// A boxed future, so that [`Device`] can be used as `dyn Device`.
 pub type DeviceFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -28,11 +30,12 @@ pub type DeviceFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Why a device did not take a job (or could not be looked at).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceError {
-    /// [`reason::DEVICE_CONNECT`], [`reason::DEVICE_WRITE`] or [`reason::DEVICE_TIMEOUT`].
+    /// [`reason::DEVICE_CONNECT`], [`reason::DEVICE_WRITE`], [`reason::DEVICE_TIMEOUT`] or — a
+    /// serial port only — [`print_contract::v2::reason::DEVICE_BUSY`].
     pub code: &'static str,
     pub text: String,
-    /// For a printer that is `@default` in the settings: the Windows printer it was when this
-    /// failed, if Windows had said so.
+    /// For an `@default` printer: the Windows printer it was when this failed, if Windows had
+    /// said so.
     pub system_printer: Option<String>,
 }
 
@@ -77,7 +80,7 @@ pub enum Handover {
 pub struct QueueJob {
     /// The queue's own job number.
     pub number: u32,
-    /// For a printer that is `@default` in the settings: the Windows printer this job went to.
+    /// For an `@default` printer: the Windows printer this job went to.
     /// The job is followed there, whatever the default printer is by then.
     pub system_printer: Option<String>,
 }
@@ -156,6 +159,31 @@ pub trait Device: Send + Sync + 'static {
         })
     }
 
+    /// [`Device::print`] over a serial port set up as this job says. The other devices keep this
+    /// default, which fails.
+    fn print_on<'a>(
+        &'a self,
+        job_id: &'a str,
+        bytes: &'a [u8],
+        line: &'a Line,
+    ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
+        let _ = (job_id, bytes, line);
+        Box::pin(async { Err(not_serial()) })
+    }
+
+    /// [`Device::look`] at a serial port set up as this look says: what the port shows, in words.
+    /// The other devices keep this default, which fails.
+    fn look_on<'a>(&'a self, line: &'a Line) -> DeviceFuture<'a, Result<String, DeviceError>> {
+        let _ = line;
+        Box::pin(async { Err(not_serial()) })
+    }
+
+    /// Give back what the device holds between jobs (a port kept open): it has no more jobs for
+    /// now. The next job takes it again.
+    fn release(&self) -> DeviceFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
     /// At acceptance, for a device that draws: can `layout` be drawn with `pen` on the page it
     /// knows? A refusal here refuses the job before it is queued. The others accept every layout.
     fn check(&self, layout: &Layout, pen: Option<&Pen>) -> Result<(), Refusal> {
@@ -175,12 +203,19 @@ pub trait Device: Send + Sync + 'static {
         None
     }
 
-    /// For a printer that is `@default` in the settings: the Windows printer it was at the last
-    /// look or job Windows answered (`None`: there was no default printer, or nothing was asked
+    /// For an `@default` printer: the Windows printer it was at the last look or job Windows
+    /// answered (`None`: there was no default printer, or nothing was asked
     /// yet). `None` for every other printer.
     fn system_printer(&self) -> Option<String> {
         None
     }
+}
+
+fn not_serial() -> DeviceError {
+    DeviceError::new(
+        reason::DEVICE_CONNECT,
+        "this printer is not on a serial port",
+    )
 }
 
 /// A printer whose method this build does not have. The settings refuse such a printer at start;
@@ -243,38 +278,22 @@ impl EscposTcp {
         }
     }
 
-    async fn resolve(&self) -> Result<SocketAddr, DeviceError> {
-        let mut addrs = tokio::net::lookup_host(&self.address).await.map_err(|e| {
-            DeviceError::new(
-                reason::DEVICE_CONNECT,
-                format!("cannot resolve {}: {e}", self.address),
-            )
-        })?;
-        addrs.next().ok_or_else(|| {
-            DeviceError::new(
-                reason::DEVICE_CONNECT,
-                format!("{} resolves to no address", self.address),
-            )
-        })
+    /// Resolve the address and connect.
+    async fn connect(&self) -> Result<TcpStream, DeviceError> {
+        let addresses: Vec<SocketAddr> = tokio::net::lookup_host(&self.address)
+            .await
+            .map_err(|e| {
+                DeviceError::new(
+                    reason::DEVICE_CONNECT,
+                    format!("cannot resolve {}: {e}", self.address),
+                )
+            })?
+            .collect();
+        connect_any(&self.address, &addresses, self.write_timeout).await
     }
 
     async fn send(&self, bytes: &[u8]) -> Result<(), DeviceError> {
-        let addr = self.resolve().await?;
-        let connect_err = |e: std::io::Error| {
-            DeviceError::new(
-                reason::DEVICE_CONNECT,
-                format!("cannot connect to {}: {e}", self.address),
-            )
-        };
-        let socket = if addr.is_ipv4() {
-            TcpSocket::new_v4()
-        } else {
-            TcpSocket::new_v6()
-        }
-        .map_err(connect_err)?;
-        // A system that refuses the size keeps its default; the job still prints.
-        let _ = socket.set_send_buffer_size(TCP_SEND_BUFFER);
-        let mut stream = socket.connect(addr).await.map_err(connect_err)?;
+        let mut stream = self.connect().await?;
         let write_err = |e: std::io::Error| {
             DeviceError::new(
                 reason::DEVICE_WRITE,
@@ -291,6 +310,56 @@ impl EscposTcp {
         stream.shutdown().await.map_err(write_err)?;
         Ok(())
     }
+}
+
+/// Connect to the first of the `addresses` that `name` (`host:port`) resolved to and that answers,
+/// tried in their order. One that never answers must not take the whole time from the next: every
+/// address but the last gets an equal share of what is left of `within`; the last one waits as long
+/// as the caller does. When none answers, the error is the last one's.
+pub async fn connect_any(
+    name: &str,
+    addresses: &[SocketAddr],
+    within: Duration,
+) -> Result<TcpStream, DeviceError> {
+    let deadline = tokio::time::Instant::now() + within;
+    let cannot = |why: String| DeviceError::new(reason::DEVICE_CONNECT, why);
+    let mut last = cannot(format!("{name} resolves to no address"));
+    for (i, addr) in addresses.iter().enumerate() {
+        let shown = if addresses.len() == 1 {
+            name.to_string()
+        } else {
+            format!("{name} ({addr})")
+        };
+        let left = addresses.len() - i;
+        let share = deadline.saturating_duration_since(tokio::time::Instant::now()) / left as u32;
+        let connect = connect_to(*addr);
+        let tried = if left == 1 {
+            connect.await
+        } else {
+            tokio::time::timeout(share, connect)
+                .await
+                .unwrap_or_else(|_| {
+                    let text = format!("no answer within {} ms", share.as_millis());
+                    Err(std::io::Error::new(std::io::ErrorKind::TimedOut, text))
+                })
+        };
+        match tried {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = cannot(format!("cannot connect to {shown}: {e}")),
+        }
+    }
+    Err(last)
+}
+
+async fn connect_to(addr: SocketAddr) -> std::io::Result<TcpStream> {
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()
+    } else {
+        TcpSocket::new_v6()
+    }?;
+    // A system that refuses the size keeps its default; the job still prints.
+    let _ = socket.set_send_buffer_size(TCP_SEND_BUFFER);
+    socket.connect(addr).await
 }
 
 impl Device for EscposTcp {
@@ -318,18 +387,7 @@ impl Device for EscposTcp {
         &'a self,
         _pen: Option<&'a Pen>,
     ) -> DeviceFuture<'a, Result<Option<DriverPage>, DeviceError>> {
-        Box::pin(async move {
-            let addr = self.resolve().await?;
-            tokio::net::TcpStream::connect(addr)
-                .await
-                .map(|_| None)
-                .map_err(|e| {
-                    DeviceError::new(
-                        reason::DEVICE_CONNECT,
-                        format!("cannot connect to {}: {e}", self.address),
-                    )
-                })
-        })
+        Box::pin(async move { self.connect().await.map(|_| None) })
     }
 }
 

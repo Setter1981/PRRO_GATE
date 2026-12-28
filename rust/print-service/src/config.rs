@@ -39,6 +39,21 @@ pub enum Target {
     WindowsPrinter(String),
     /// A Windows printer whose driver draws the page (method `windows_driver`).
     WindowsDriver(DriverSettings),
+    /// A serial port, by the system's name for it. Only a version 2 request describes one: the
+    /// settings have no such method.
+    Serial(String),
+}
+
+impl Target {
+    /// Whether it is [`DEFAULT_PRINTER`], the default printer of a person's session: a Windows
+    /// service has none.
+    pub fn is_the_default_printer(&self) -> bool {
+        match self {
+            Target::WindowsPrinter(name) => name == DEFAULT_PRINTER,
+            Target::WindowsDriver(d) => d.printer == DEFAULT_PRINTER,
+            Target::Tcp(_) | Target::Dir(_) | Target::Serial(_) => false,
+        }
+    }
 }
 
 /// A `windows_driver` printer's own settings.
@@ -123,6 +138,8 @@ pub struct Settings {
     /// The Windows session a run in a person's session is in ([`crate::session`]); not a key of
     /// the file.
     pub session: Option<u32>,
+    /// The program runs as a Windows service ([`Settings::for_a_service`]); not a key of the file.
+    pub windows_service: bool,
     pub log_level: tracing::Level,
     /// The log's file (`log_file`); `None`: the console, or a Windows service's usual place
     /// ([`crate::service`]).
@@ -284,17 +301,17 @@ impl Settings {
         })
     }
 
-    /// These settings, if a Windows service may run with them. It runs under its own account
-    /// (LocalSystem), outside every person's session: it does not see their printers, so
-    /// [`DEFAULT_PRINTER`] would be nobody's.
+    /// These settings, for a Windows service, if one may run with them. It runs under its own
+    /// account (LocalSystem), outside every person's session: it does not see their printers, so
+    /// [`DEFAULT_PRINTER`] would be nobody's. A printer described in a request is held to the same
+    /// ([`crate::described`]).
     pub fn for_a_service(self) -> Result<Settings, SettingsError> {
-        let default = |t: &Target| match t {
-            Target::WindowsPrinter(name) => name == DEFAULT_PRINTER,
-            Target::WindowsDriver(d) => d.printer == DEFAULT_PRINTER,
-            Target::Tcp(_) | Target::Dir(_) => false,
-        };
-        match self.printers.iter().position(|p| default(&p.target)) {
-            None => Ok(self),
+        let default = |p: &PrinterSettings| p.target.is_the_default_printer();
+        match self.printers.iter().position(default) {
+            None => Ok(Settings {
+                windows_service: true,
+                ..self
+            }),
             Some(i) => Err(err(format!(
                 "printer #{} ({:?}): printer = \"{DEFAULT_PRINTER}\" is the default printer of a \
                  person's own session, which a Windows service cannot see: give the Windows \
@@ -399,6 +416,7 @@ impl Settings {
             max_described_printers: raw.max_described_printers,
             allow_file_connection: raw.allow_file_connection,
             session: None,
+            windows_service: false,
             log_level,
             log_file: raw.log_file,
             printers,

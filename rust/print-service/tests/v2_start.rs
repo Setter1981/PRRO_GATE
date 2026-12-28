@@ -189,9 +189,9 @@ fn about(port: u16) -> v2::About {
 /// What this build prints through by itself.
 fn connections() -> Vec<&'static str> {
     if cfg!(windows) {
-        vec!["tcp", "windows_raw", "windows_driver"]
+        vec!["tcp", "windows_raw", "windows_driver", "serial"]
     } else {
-        vec!["tcp"]
+        vec!["tcp", "serial"]
     }
 }
 

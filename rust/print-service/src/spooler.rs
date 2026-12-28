@@ -473,7 +473,7 @@ pub async fn system_printers(
 /// every call and dropped with it, so a changed default printer is seen by the very next job.
 #[derive(Debug, Clone)]
 pub(crate) struct Chosen {
-    /// The name in the settings.
+    /// The name in the settings, or in the request that described the printer.
     entry: String,
     /// What Windows said the default printer is, once this call has asked.
     default: Arc<OnceLock<Option<String>>>,
@@ -504,8 +504,8 @@ impl Chosen {
             DeviceError::new(
                 reason::DEVICE_CONNECT,
                 "there is no default printer now for the Windows account this program runs under \
-                 (the settings say printer = \"@default\"): set one in Windows, or give the \
-                 printer's name in the settings",
+                 (this printer is \"@default\"): set one in Windows, or give the printer's name \
+                 instead of \"@default\"",
             )
         })
     }

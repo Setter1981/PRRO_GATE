@@ -173,7 +173,12 @@ fn the_default_printer_is_for_the_windows_methods_and_not_for_a_service() {
     // Printers the settings name are a service's, unchanged.
     for toml in [WINDOWS_PRINTER, DRIVER_PRINTER, ONE_PRINTER] {
         let s = Settings::from_toml_on(toml, Platform::Windows).unwrap();
-        assert_eq!(s.clone().for_a_service(), Ok(s));
+        assert!(!s.windows_service);
+        let of_a_service = Settings {
+            windows_service: true,
+            ..s.clone()
+        };
+        assert_eq!(s.for_a_service(), Ok(of_a_service));
     }
 
     // Not for the other methods, whatever the key.

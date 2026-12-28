@@ -23,6 +23,7 @@ use tokio::sync::watch;
 
 use crate::config::Target;
 use crate::described::is_unknown_field;
+use crate::device::DeviceError;
 use crate::printers::{Accepted, JobStatus, NotAccepted, Printer, Registry, Style};
 use crate::render::{self, Refusal};
 
@@ -493,25 +494,37 @@ async fn status(
     Json(printer.look(wait).await).into_response()
 }
 
-/// The printers the operating system knows (`None`: this build has no such list), or the HTTP
-/// status, reason code and text of the error.
+/// Why a list of the operating system's was not given: the HTTP status, reason code and text.
+pub(crate) type NoList = (StatusCode, &'static str, String);
+
+/// The wait of a request for a list.
+pub(crate) fn list_wait(
+    reg: &Registry,
+    query: Result<Query<WaitQuery>, QueryRejection>,
+) -> Result<Duration, NoList> {
+    match query {
+        Ok(Query(q)) => Ok(clamp_wait(reg, q.wait_ms)),
+        Err(e) => Err((StatusCode::BAD_REQUEST, reason::BAD_REQUEST, e.body_text())),
+    }
+}
+
+/// The operating system did not give a list.
+pub(crate) fn no_list(e: DeviceError) -> NoList {
+    let status = if e.code == reason::DEVICE_TIMEOUT {
+        StatusCode::GATEWAY_TIMEOUT
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    (status, e.code, e.text)
+}
+
+/// The printers the operating system knows (`None`: this build has no such list).
 pub(crate) async fn system_list(
     reg: &Registry,
     query: Result<Query<WaitQuery>, QueryRejection>,
-) -> Result<Option<Vec<SystemPrinter>>, (StatusCode, &'static str, String)> {
-    let wait_ms = match query {
-        Ok(Query(q)) => q.wait_ms,
-        Err(e) => return Err((StatusCode::BAD_REQUEST, reason::BAD_REQUEST, e.body_text())),
-    };
-    let wait = clamp_wait(reg, wait_ms);
-    reg.system_printers(wait).await.map_err(|e| {
-        let status = if e.code == reason::DEVICE_TIMEOUT {
-            StatusCode::GATEWAY_TIMEOUT
-        } else {
-            StatusCode::BAD_GATEWAY
-        };
-        (status, e.code, e.text)
-    })
+) -> Result<Option<Vec<SystemPrinter>>, NoList> {
+    let wait = list_wait(reg, query)?;
+    reg.system_printers(wait).await.map_err(no_list)
 }
 
 async fn system_printers(
@@ -603,13 +616,13 @@ pub(crate) async fn print_sheet(
         // The sheet tells what the driver says of its page: ask it now, within the wait.
         Target::WindowsDriver(d) => {
             let asked = Instant::now();
-            let (st, page) = printer.look_with(style.pen.as_ref(), wait).await;
+            let (st, looked) = printer.look_with(Some(style), wait).await;
             wait = wait.saturating_sub(asked.elapsed());
             let why = st
                 .last_error
                 .clone()
                 .unwrap_or_else(|| "the driver did not answer in time".into());
-            let page = page.as_ref().ok_or(why.as_str());
+            let page = looked.page.as_ref().ok_or(why.as_str());
             // An `@default` printer's sheet says which Windows printer it is now.
             let mut d = d.clone();
             if let Some(now) = &st.system_printer {
