@@ -16,7 +16,7 @@
 //!   lets several programs have one port open.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
@@ -25,7 +25,9 @@ use std::time::{Duration, Instant};
 
 use print_contract::v2::{Flow, Parity, SerialPortInfo};
 
-use crate::serial::{Fault, Lines, SerialError, SerialPort, SerialSettings, SerialSystem, Step};
+use crate::serial::{
+    write_whole, Fault, Lines, SerialError, SerialPort, SerialSettings, SerialSystem, Step,
+};
 
 /// The bytes sent at a time under DTR/DSR flow control.
 const PIECE: usize = 64;
@@ -226,25 +228,9 @@ impl Port {
     }
 
     fn put(&self, bytes: &[u8], deadline: Instant) -> Result<(), SerialError> {
-        let mut taken = 0;
-        while taken < bytes.len() {
-            let done = match (&self.file).write(&bytes[taken..]) {
-                // No room is said by WouldBlock.
-                Ok(0) => {
-                    let text = "the port takes nothing and does not say why";
-                    Err(SerialError::new(Step::Write, Fault::Failed, text))
-                }
-                Ok(n) => {
-                    taken += n;
-                    Ok(())
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => Ok(()),
-                Err(e) if e.kind() == ErrorKind::WouldBlock => self.wait_for_room(deadline),
-                Err(e) => Err(failed(Step::Write, &e)),
-            };
-            done.map_err(|e| e.after(taken))?;
-        }
-        Ok(())
+        write_whole(bytes, &self.file, |e| failed(Step::Write, e), || {
+            self.wait_for_room(deadline)
+        })
     }
 
     /// Wait until every byte has left.

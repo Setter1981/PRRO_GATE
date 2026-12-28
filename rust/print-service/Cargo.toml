@@ -63,6 +63,10 @@ windows-service = "0.8"
 libc = "0.2"
 
 [dev-dependencies]
+# The property tests (tests/fuzz_*.rs): the crate and version the gateway's own fuzzer uses, and
+# tokio's clock that a test can hold (`test-util`). Both already in the lockfile.
+proptest = "1"
+tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 tower = { version = "0.5", features = ["util"] }

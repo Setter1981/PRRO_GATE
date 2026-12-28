@@ -16,6 +16,7 @@
 //! given up is left to end by itself, and the port it may still give is closed at once, unused.
 //! At most [`OPENS_IN_FLIGHT`] of one printer are waited out like that.
 
+use std::io::{self, ErrorKind, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -182,6 +183,36 @@ pub trait SerialPort: Send {
     /// The printer's lines now. An error is a port that is not there any more; a system that does
     /// not tell the lines answers [`Lines::default`].
     fn lines(&self) -> Result<Lines, SerialError>;
+}
+
+/// Write all of `bytes` to a port that takes as much of a write as it has room for and answers
+/// `WouldBlock` when it has none: then `wait_for_room` waits, or fails when the time is out. Any
+/// other error `failed` names. The failure says how many of the bytes the port had taken.
+pub fn write_whole(
+    bytes: &[u8],
+    mut port: impl Write,
+    failed: impl Fn(&io::Error) -> SerialError,
+    wait_for_room: impl Fn() -> Result<(), SerialError>,
+) -> Result<(), SerialError> {
+    let mut taken = 0;
+    while taken < bytes.len() {
+        let done = match port.write(&bytes[taken..]) {
+            // No room is said by WouldBlock.
+            Ok(0) => {
+                let text = "the port takes nothing and does not say why";
+                Err(SerialError::new(Step::Write, Fault::Failed, text))
+            }
+            Ok(n) => {
+                taken += n;
+                Ok(())
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => Ok(()),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => wait_for_room(),
+            Err(e) => Err(failed(&e)),
+        };
+        done.map_err(|e| e.after(taken))?;
+    }
+    Ok(())
 }
 
 /// This build's serial ports.

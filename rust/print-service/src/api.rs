@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, QueryRejection};
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -28,6 +28,10 @@ use crate::printers::{Accepted, JobStatus, NotAccepted, Prepared, Printer, Regis
 use crate::render::{self, Refusal};
 use crate::substitute::Substituted;
 
+/// The longest body of a request, in bytes: a longer one is refused `bad_request`. A receipt has a
+/// few kilobytes.
+pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
 pub fn router(reg: Arc<Registry>) -> Router {
     Router::new()
         .route("/v1/print", post(print))
@@ -36,6 +40,7 @@ pub fn router(reg: Arc<Registry>) -> Router {
         .route("/v1/printers/:name/test", post(test_sheet))
         .route("/v1/system/printers", get(system_printers))
         .merge(crate::api_v2::routes())
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(reg)
 }
 

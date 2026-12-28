@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use print_contract::{reason, DriverPage, Outcome};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 
 use crate::driver::Pen;
@@ -300,16 +300,23 @@ impl EscposTcp {
                 format!("writing to {} failed: {e}", self.address),
             )
         };
-        // One write call is given at most the send buffer. Windows takes a single write whole,
-        // whatever its size, while the buffer has room — a job written in one call would be
-        // "printed" there with nobody reading it. Written in pieces, it waits for the printer
-        // on every system.
-        for piece in bytes.chunks(TCP_SEND_BUFFER as usize) {
-            stream.write_all(piece).await.map_err(write_err)?;
-        }
-        stream.shutdown().await.map_err(write_err)?;
-        Ok(())
+        send_whole(&mut stream, bytes).await.map_err(write_err)
     }
+}
+
+/// Write a job's bytes, whole, and close the connection for writing.
+///
+/// One write call is given at most the send buffer. Windows takes a single write whole, whatever
+/// its size, while the buffer has room — a job written in one call would be "printed" there with
+/// nobody reading it. Written in pieces, it waits for the printer on every system.
+pub async fn send_whole(
+    to: &mut (impl AsyncWrite + Unpin),
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    for piece in bytes.chunks(TCP_SEND_BUFFER as usize) {
+        to.write_all(piece).await?;
+    }
+    to.shutdown().await
 }
 
 /// Connect to the first of the `addresses` that `name` (`host:port`) resolved to and that answers,

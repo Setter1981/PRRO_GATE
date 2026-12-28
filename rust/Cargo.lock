@@ -2027,6 +2027,7 @@ dependencies = [
  "encoding_rs",
  "libc",
  "print-contract",
+ "proptest",
  "qrcode",
  "reqwest",
  "serde",

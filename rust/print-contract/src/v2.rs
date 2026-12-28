@@ -35,6 +35,8 @@
 //! | `GET /v2/system/printers?wait_ms=N` | the printers the operating system knows: [`SystemPrinterList`] |
 //! | `GET /v2/system/serial?wait_ms=N` | the serial ports the operating system knows: [`SerialPortList`] |
 //!
+//! A body longer than 2 MB (2 097 152 bytes) is refused `bad_request`.
+//!
 //! `/v2/look` and the two `/v2/system` routes answer an error with [`ErrorAnswer`]; `/v2/print` and
 //! `/v2/test` answer a [`JobAnswer`] `refused`. The HTTP status mirrors the answer as in version
 //! 1; the HTTP status of the new codes is below, with them.
@@ -766,6 +768,32 @@ pub struct About {
     pub session: Option<u32>,
     /// The address it listens on.
     pub listen: String,
+}
+
+/// Something a caller is about to use of a service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ability<'a> {
+    /// The routes and bodies of a contract version ([`About::schemas`]).
+    Schema(u32),
+    /// A request that describes a printer with this `kind` of connection
+    /// ([`About::connections`]).
+    Connection(&'a str),
+    /// One of [`feature`] ([`About::features`]).
+    Feature(&'a str),
+}
+
+impl About {
+    /// Whether the service that gave this answer has `what`. A caller asks this instead of
+    /// comparing version numbers: what the answer does not list, the service cannot do.
+    pub fn supports(&self, what: Ability<'_>) -> bool {
+        match what {
+            Ability::Schema(version) => self.schemas.contains(&version),
+            Ability::Connection(kind) => {
+                self.described_printers && self.connections.iter().any(|c| c == kind)
+            }
+            Ability::Feature(name) => self.features.iter().any(|f| f == name),
+        }
+    }
 }
 
 /// `GET /v2/system/printers`: the printers the operating system knows.

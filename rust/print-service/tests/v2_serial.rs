@@ -200,6 +200,7 @@ fn on(ports: &Arc<FakePorts>, settings: &Settings) -> (Router, Arc<Registry>) {
         spooler: None,
         drawer: None,
         serial: Some(Arc::new(FakeSystem(ports.clone()))),
+        ..Systems::this()
     };
     let reg = Registry::start_on(settings, systems);
     (print_service::api::router(reg.clone()), reg)
@@ -761,6 +762,7 @@ async fn a_build_without_serial_ports_says_so() {
         spooler: None,
         drawer: None,
         serial: None,
+        ..Systems::this()
     };
     let reg = Registry::start_on(&Settings::default(), systems);
     let app = print_service::api::router(reg);

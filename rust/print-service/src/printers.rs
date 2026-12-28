@@ -662,17 +662,25 @@ pub struct Systems {
     pub drawer: Option<Arc<dyn Drawer>>,
     /// The serial ports.
     pub serial: Option<Arc<dyn SerialSystem>>,
+    /// What makes a printer's device out of all these.
+    pub devices: Arc<DeviceMaker>,
 }
+
+/// Makes the device of a printer that the settings name or a request describes: which printer, what
+/// there is to print through, and how long a device may take to take one job.
+pub type DeviceMaker =
+    dyn Fn(&PrinterSettings, &Systems, Duration) -> Arc<dyn Device> + Send + Sync;
 
 impl Systems {
     /// What this build has: [`crate::spooler::system`], [`crate::driver::system`],
-    /// [`crate::serial::system`].
+    /// [`crate::serial::system`], [`device_of`].
     pub fn this() -> Systems {
         Systems {
             platform: Platform::THIS,
             spooler: crate::spooler::system(),
             drawer: crate::driver::system(),
             serial: crate::serial::system(),
+            devices: Arc::new(device_of),
         }
     }
 }
@@ -1039,33 +1047,23 @@ impl Registry {
     }
 }
 
-fn spawn_printer(
+/// The device of a printer by its target ([`Systems::devices`] of every build).
+pub fn device_of(
     ps: &PrinterSettings,
-    limits: &Limits,
-    stop_tx: &watch::Sender<bool>,
     systems: &Systems,
-    memory: Arc<Memory>,
-    described: Option<Arc<DescribedPrinters>>,
-) -> (Arc<Printer>, JoinHandle<()>) {
-    let device: Arc<dyn Device> = match &ps.target {
-        Target::Tcp(address) => Arc::new(EscposTcp::new(address.clone(), limits.write_timeout)),
-        Target::Dir(dir) => Arc::new(FileDir::new(dir.clone(), limits.write_timeout)),
+    write_timeout: Duration,
+) -> Arc<dyn Device> {
+    match &ps.target {
+        Target::Tcp(address) => Arc::new(EscposTcp::new(address.clone(), write_timeout)),
+        Target::Dir(dir) => Arc::new(FileDir::new(dir.clone(), write_timeout)),
         Target::Serial(port) => match &systems.serial {
-            Some(s) => Arc::new(SerialPrinter::new(
-                port.clone(),
-                s.clone(),
-                limits.write_timeout,
-            )),
+            Some(s) => Arc::new(SerialPrinter::new(port.clone(), s.clone(), write_timeout)),
             None => Arc::new(Unavailable::new(format!(
                 "this build has no serial ports: it cannot reach the printer on {port}"
             ))),
         },
         Target::WindowsPrinter(name) => match &systems.spooler {
-            Some(s) => Arc::new(WindowsRaw::new(
-                name.clone(),
-                s.clone(),
-                limits.write_timeout,
-            )),
+            Some(s) => Arc::new(WindowsRaw::new(name.clone(), s.clone(), write_timeout)),
             None => Arc::new(Unavailable::new(format!(
                 "method \"windows_raw\" works only on Windows: this build cannot reach the \
                  Windows printer {name:?}"
@@ -1077,7 +1075,7 @@ fn spawn_printer(
                 &ps.caps,
                 s.clone(),
                 dr.clone(),
-                limits.write_timeout,
+                write_timeout,
             )),
             _ => Arc::new(Unavailable::new(format!(
                 "method \"windows_driver\" works only on Windows: this build cannot reach the \
@@ -1085,7 +1083,18 @@ fn spawn_printer(
                 d.printer
             ))),
         },
-    };
+    }
+}
+
+fn spawn_printer(
+    ps: &PrinterSettings,
+    limits: &Limits,
+    stop_tx: &watch::Sender<bool>,
+    systems: &Systems,
+    memory: Arc<Memory>,
+    described: Option<Arc<DescribedPrinters>>,
+) -> (Arc<Printer>, JoinHandle<()>) {
+    let device = (systems.devices)(ps, systems, limits.write_timeout);
     let (tx, rx) = mpsc::channel(limits.queue_len);
     let p = Arc::new(Printer {
         name: ps.name.clone(),
