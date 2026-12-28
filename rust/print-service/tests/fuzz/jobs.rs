@@ -167,7 +167,8 @@ fn good_item_2() -> BoxedStrategy<v2::Item> {
         }
         item
     });
-    prop_oneof![14 => of_version_1, 3 => barcode(), 1 => large_qr()].boxed()
+    let qr = (qr_data(), of(1..=16u8)).prop_map(|(data, size)| v2::Item::Qr { data, size });
+    prop_oneof![12 => of_version_1, 3 => barcode(), 3 => qr, 1 => large_qr()].boxed()
 }
 
 /// [`good_items`] of version 2.
@@ -198,13 +199,11 @@ fn density() -> impl Strategy<Value = (Option<DensityCommand>, Option<i16>)> {
 
 /// A profile with all that version 2 has.
 pub fn profile_2() -> BoxedStrategy<Profile> {
-    const QRS: &[v2::Qr] = &[
-        v2::Qr::Native,
-        v2::Qr::Raster,
-        v2::Qr::Raster,
-        v2::Qr::BitImage,
-        v2::Qr::BitImage,
-        v2::Qr::None,
+    let qr = prop_oneof![
+        2 => Just(v2::Qr::Native),
+        6 => Just(v2::Qr::Raster),
+        6 => Just(v2::Qr::BitImage),
+        1 => Just(v2::Qr::None),
     ];
     const BARCODES: &[Barcode] = &[
         Barcode::Native,
@@ -213,7 +212,7 @@ pub fn profile_2() -> BoxedStrategy<Profile> {
         Barcode::None,
     ];
     let more = (
-        weighted(0.8, select(QRS)),
+        weighted(0.9, qr),
         weighted(0.8, prop_oneof![Just(200), 200..=400u16, 200..=1200u16]),
         weighted(0.8, select(BARCODES)),
         of(prop_oneof![Just(16), 16..=128u16]),

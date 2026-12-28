@@ -340,16 +340,16 @@ const CENTRED: Look = Look {
 
 /// What a run of the property must have met, and in how many cases at least one of them.
 const MET: [(&str, u32); 10] = [
-    ("a QR code sent as a raster image", 8),
-    ("a QR code sent as a column image", 8),
-    ("a QR code drawn smaller", 8),
-    ("a QR code printed as text", 32),
-    ("a bar code of the printer's own", 16),
-    ("a bar code drawn", 16),
-    ("a bar code printed as text", 16),
-    ("condensed text wrapped", 4),
-    ("a beep", 8),
-    ("a density", 4),
+    ("a QR code sent as a raster image", 32),
+    ("a QR code sent as a column image", 32),
+    ("a QR code drawn smaller", 32),
+    ("a QR code printed as text", 64),
+    ("a bar code of the printer's own", 64),
+    ("a bar code drawn", 32),
+    ("a bar code printed as text", 32),
+    ("condensed text wrapped", 8),
+    ("a beep", 32),
+    ("a density", 8),
 ];
 
 /// A printed job read from its first command to its last. What it finds is what the answers must
