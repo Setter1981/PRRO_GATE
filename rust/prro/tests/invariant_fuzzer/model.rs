@@ -3378,9 +3378,7 @@ impl RefModel {
             self.session,
             Some(OfflineSessionState::Open | OfflineSessionState::Draining)
         );
-        live && own_cancelled
-            && done
-            && self.ruled_out_lnds.iter().any(|l| self.of_the_session(*l))
+        live && own_cancelled && done && self.ruled_out_lnds.iter().any(|l| self.of_the_session(*l))
     }
 
     /// The post-step of a ruling over a shift the tax service never opened

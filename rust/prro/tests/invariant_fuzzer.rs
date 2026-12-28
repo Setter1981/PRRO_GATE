@@ -9101,8 +9101,7 @@ async fn sent_documents(ctx: &interp::FuzzCtx) -> Vec<(i64, String)> {
 /// What AUD-K8-1 admits over a shift in manual reconciliation: where the session is finished beside
 /// the shift (`beside`, the model's), the step sent one document, and it is an END made by it.
 fn is_the_end_beside_the_shift(beside: bool, sent: &[(i64, String)], next_lnd: i64) -> bool {
-    beside
-        && matches!(sent, [(lnd, kind)] if *lnd >= next_lnd && kind == "OFFLINE_SESSION_END")
+    beside && matches!(sent, [(lnd, kind)] if *lnd >= next_lnd && kind == "OFFLINE_SESSION_END")
 }
 
 #[test]

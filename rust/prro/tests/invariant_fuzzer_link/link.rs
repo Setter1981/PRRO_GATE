@@ -447,12 +447,7 @@ impl LinkChannel {
 
     /// The refusal of this document, if it is an END to be refused and the call is `served`; every
     /// call with an END is noted, whatever becomes of it.
-    async fn end_refused(
-        &self,
-        fn_id: &str,
-        hash: Option<[u8; 32]>,
-        served: bool,
-    ) -> Option<i32> {
+    async fn end_refused(&self, fn_id: &str, hash: Option<[u8; 32]>, served: bool) -> Option<i32> {
         let hash = hash?;
         let doc_type: Option<String> = sqlx::query_scalar(
             "SELECT doc_type FROM fiscal_documents \
