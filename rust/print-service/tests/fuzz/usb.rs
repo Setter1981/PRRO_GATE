@@ -573,14 +573,12 @@ impl Run {
             s.bus.iter().map(one).collect::<Vec<_>>()
         });
         want.sort();
-        let same = |(t, w): (&v2::UsbPrinterInfo, &(String, (u16, Option<&str>), bool))| {
-            let (place, (model, serial), can_open) = w;
-            t.port_path.as_ref() == Some(place)
-                && (t.product_id, t.serial.as_deref()) == (*model, *serial)
-                && t.can_open == *can_open
-                && t.why_not.is_some() != *can_open
-        };
-        let right = told.len() == want.len() && told.iter().zip(&want).all(same);
+        let said = told.iter().map(|p| {
+            let place = p.port_path.clone().unwrap_or_default();
+            (place, (p.product_id, p.serial.as_deref()), p.can_open)
+        });
+        let right = said.eq(want.iter().cloned())
+            && told.iter().all(|p| p.why_not.is_none() == p.can_open);
         ok(code == 200 && list.supported && right, || {
             format!("{told:?} instead of {want:?}")
         })
