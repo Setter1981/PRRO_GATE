@@ -384,6 +384,28 @@ async fn a_new_end_whose_answer_was_lost_is_held_and_no_other_is_made() {
     }
 }
 
+/// The confirmation page of the button says what the press will do here: a NEW END of the session —
+/// not the page of a held document, which there is none of. It changes nothing by itself.
+#[tokio::test]
+async fn the_confirmation_of_the_button_speaks_of_a_new_end() {
+    use admin_ui_common::{post, send, visible_text};
+    for over in BOTH {
+        let g = end_refused(over, -14).await;
+        let router = admin_router(&g, runner(&g));
+        let (cookie, csrf) = operator_actions_common::sign_in(&router).await;
+        let action = format!("/kasa/{FN}/obsluhovuvannia/retry-delivery");
+        let asked = post(&action, Some(&cookie), &[("csrf", csrf.as_str())]);
+        let confirm = send(&router, asked).await;
+        assert_eq!(confirm.status.as_u16(), 200, "{}", confirm.body);
+        let text = visible_text(&confirm.body);
+        let new_end = "Каса надішле нове завершення сесії";
+        assert!(text.contains(new_end), "{over:?}: {text}");
+        let held = "Служба спершу запитає в податковій її останній документ";
+        assert!(!text.contains(held), "{over:?}: {text}");
+        assert_eq!(state(&g).await, refused(over, 1), "{over:?}");
+    }
+}
+
 // ─── the drain by itself ──────────────────────────────────────────────────────
 
 /// An END refused with any code before it had a number (here `-5`): the shift is left alone and
