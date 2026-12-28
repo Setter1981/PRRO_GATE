@@ -1,6 +1,7 @@
 //! Test scaffolding: the service on a free local port, and stub TCP printers.
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -170,8 +171,8 @@ pub fn job(printer: &str, mode: &str, items: Value) -> Value {
 pub struct StubPrinter {
     pub addr: SocketAddr,
     jobs: Arc<Mutex<Vec<Vec<u8>>>>,
-    /// The same with the number of the connection each came by.
-    numbered: Arc<Mutex<Vec<(usize, Vec<u8>)>>>,
+    /// The same by the number of the connection each came by.
+    numbered: Arc<Mutex<BTreeMap<usize, Vec<u8>>>>,
     connections: Arc<Mutex<usize>>,
     release: watch::Sender<bool>,
     task: JoinHandle<()>,
@@ -198,7 +199,7 @@ impl StubPrinter {
         let jobs = Arc::new(Mutex::new(Vec::new()));
         let connections = Arc::new(Mutex::new(0usize));
         let (release, release_rx) = watch::channel(released);
-        let numbered = Arc::new(Mutex::new(Vec::new()));
+        let numbered = Arc::new(Mutex::new(BTreeMap::new()));
         let (j, c, all) = (jobs.clone(), connections.clone(), numbered.clone());
         let task = tokio::spawn(async move {
             loop {
@@ -215,7 +216,7 @@ impl StubPrinter {
                     let _ = rel.wait_for(|r| *r).await;
                     let mut buf = Vec::new();
                     let _ = conn.read_to_end(&mut buf).await;
-                    all.lock().unwrap().push((n, buf.clone()));
+                    all.lock().unwrap().insert(n, buf.clone());
                     j.lock().unwrap().push(buf);
                 });
             }
@@ -245,10 +246,8 @@ impl StubPrinter {
     /// The recorded jobs in the order their connections came, whichever was read to its end
     /// first; a connection that sent nothing (a look) is left out.
     pub fn jobs_as_they_came(&self) -> Vec<Vec<u8>> {
-        let mut all = self.numbered.lock().unwrap().clone();
-        all.sort_by_key(|(n, _)| *n);
-        let sent = all.into_iter().map(|(_, job)| job);
-        sent.filter(|job| !job.is_empty()).collect()
+        let all = self.numbered.lock().unwrap();
+        all.values().filter(|j| !j.is_empty()).cloned().collect()
     }
 
     pub fn connections(&self) -> usize {

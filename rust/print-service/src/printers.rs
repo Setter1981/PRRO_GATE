@@ -929,9 +929,10 @@ mod tests {
     /// Wait until `n` workers are running.
     async fn until_workers(reg: &Registry, n: usize) {
         for _ in 0..500 {
-            let workers = reg.workers.lock().unwrap();
-            let running = workers.iter().filter(|w| !w.is_finished()).count();
-            drop(workers);
+            let running = {
+                let workers = reg.workers.lock().unwrap();
+                workers.iter().filter(|w| !w.is_finished()).count()
+            };
             if running == n {
                 return;
             }
