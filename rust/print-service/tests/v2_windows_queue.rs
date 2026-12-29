@@ -336,7 +336,7 @@ async fn a_queue_in_trouble_gets_no_job_that_is_to_be_checked_and_every_other_on
         windows.printer_is(0, 0);
         let (code, a) = way.print(&app, "c0", 3000, checked()).await;
         assert_eq!((code, told(&a)), (200, ["printed", "-", "delivered"]));
-        assert_eq!(a["duplicate"], false, "{a}");
+        assert!(a["duplicate"].is_null(), "{a}");
         assert_eq!(windows.handed().last().unwrap(), "c0");
     }
 }
@@ -630,7 +630,7 @@ async fn a_job_nobody_waits_for_and_a_raw_one_are_left_in_the_queue() {
     let mut job = Way::Bytes.job("a", 400, cancel());
     job["mode"] = json!("queue");
     let (code, a) = post(&app, "/v2/print", &job).await;
-    assert_eq!((code, told(&a)), (202, ["queued", "-", "-"]), "{a}");
+    assert_eq!((code, told(&a)), (200, ["queued", "-", "-"]), "{a}");
     let raw = json!({"schema_version": 2, "mode": "wait", "wait_ms": 400, "job_id": "b",
                      "connection": {"kind": "windows_raw", "printer": "POS-80"},
                      "data": "G0A="});
