@@ -2,6 +2,8 @@
 //! bytes made. Pure, as [`crate::label`] is. Of the file only its first four bytes are looked at; whether
 //! the font fits into the memory, and what letters it has, the service does not know.
 
+use std::time::Duration;
+
 use base64::prelude::{Engine, BASE64_STANDARD};
 use print_contract::v2::label::{Font, FontAction, LabelLanguage, LabelProfile, MAX_FONT_BYTES};
 use print_contract::v2::reason;
@@ -30,7 +32,25 @@ pub fn ready(font: &Font, profile: &LabelProfile) -> Result<Ready, Refusal> {
     Ok(Ready::of(pieces, Page::Utf8))
 }
 
-fn pieces(font: &Font, language: LabelLanguage) -> Result<Vec<Piece>, String> {
+/// Whether a job of `bytes` goes over a serial port of this speed within the time a font has: 10 bits
+/// each, and a fifth on top. It is known before anything is sent, and a font cut off in the middle is
+/// the worst that can happen: the printer may take the next label for the rest of it.
+pub fn in_time(bytes: usize, baud: u32, limit: Duration) -> Result<(), Refusal> {
+    let needed = Duration::from_micros(bytes as u64 * 12_000_000 / u64::from(baud));
+    if needed <= limit {
+        return Ok(());
+    }
+    let text = format!(
+        "the font needs {} s at {baud} baud, and has {} s (font_write_timeout_ms of the service's \
+         settings); nothing was sent. Load it over USB or the network, or raise the speed or the \
+         setting",
+        needed.as_secs_f64().ceil(),
+        limit.as_secs_f64()
+    );
+    Err(Refusal::new(reason::CONNECTION_TOO_SLOW, text))
+}
+
+fn pieces(font: &Font,language: LabelLanguage) -> Result<Vec<Piece>, String> {
     let name = font.name.as_str();
     if !is_font_name(name) {
         return Err(format!(

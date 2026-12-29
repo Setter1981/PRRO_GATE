@@ -962,6 +962,7 @@ pub fn settings() -> impl Strategy<Value = File> {
         of(0..=600_000i64),
         of(10..=86_400i64),
         of(1..=1024i64),
+        of(ms()),
     );
     let flag = || of(any::<bool>());
     let flags = (flag(), flag(), flag(), flag());
@@ -983,6 +984,7 @@ pub fn settings() -> impl Strategy<Value = File> {
             set("stop_grace_ms", numbers.3.map(Into::into));
             set("idle_printer_secs", numbers.4.map(Into::into));
             set("max_described_printers", numbers.5.map(Into::into));
+            set("font_write_timeout_ms", numbers.6.map(Into::into));
             set("allow_inline_printer", flags.0.map(Into::into));
             set("allow_described_printer", flags.1.map(Into::into));
             set("allow_file_connection", flags.2.map(Into::into));
@@ -1070,6 +1072,7 @@ fn wrong() -> impl Strategy<Value = Wrong> {
             ("write_timeout_ms", 0), ("stop_grace_ms", 600_001), ("queue_len", 0),
             ("queue_len", 10_001), ("idle_printer_secs", 9), ("idle_printer_secs", 86_401),
             ("max_described_printers", 0), ("max_described_printers", 1025),
+            ("font_write_timeout_ms", 0), ("font_write_timeout_ms", 600_001),
         ][..]).prop_map(|(key, n)| Wrong::Number(key, n)),
         1 => select(&["listen", "log_level", "allowed_origins"][..]).prop_map(Wrong::Word),
         3 => (at(), select(&["method", "base", "cut", "qr", "code_page"][..]))

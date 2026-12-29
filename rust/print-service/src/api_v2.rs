@@ -6,7 +6,7 @@
 
 use std::ops::RangeInclusive;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, QueryRejection};
@@ -240,6 +240,8 @@ struct LabelJob {
     mode: print_contract::Mode,
     wait_ms: Option<u64>,
     ready: label::Ready,
+    /// The time the printer may take over it; `None`: the time of any job (`write_timeout_ms`).
+    within: Option<Duration>,
     printer: Checked,
 }
 
@@ -267,6 +269,7 @@ fn parse_label(reg: &Registry, body: &[u8]) -> Result<LabelJob, Refusal> {
     check_job_id(head.job_id.as_deref())?;
     Ok(LabelJob {
         ready: label::ready(&head.label, &profile)?,
+        within: None,
         job_id: head.job_id,
         mode: head.mode,
         wait_ms: head.wait_ms,
@@ -295,8 +298,14 @@ fn parse_font(reg: &Registry, body: &[u8]) -> Result<LabelJob, Refusal> {
     request["font"]["data"] = Value::Null;
     let head: FontRequest = described::read_object(&request, "", None, code)?;
     check_job_id(head.job_id.as_deref())?;
+    let ready = label_font::ready(&font, &profile)?;
+    let within = reg.limits.font_write_timeout;
+    if let Some(baud) = printer.baud() {
+        label_font::in_time(ready.bytes().len(), baud, within)?;
+    }
     Ok(LabelJob {
-        ready: label_font::ready(&font, &profile)?,
+        ready,
+        within: Some(within),
         job_id: head.job_id,
         mode: head.mode,
         wait_ms: head.wait_ms,
@@ -488,6 +497,7 @@ async fn on_a_label_printer(
         mode,
         wait_ms,
         ready,
+        within,
         printer,
     } = match read_request(reg, body, started, |b| parse(reg, b)) {
         Ok(job) => job,
@@ -504,7 +514,7 @@ async fn on_a_label_printer(
         substituted: ready.substituted,
         ..fit::Notes::default()
     };
-    print_on(reg, printer, What::Label(bytes, notes), asked).await
+    print_on(reg, printer, What::Label(bytes, notes, within), asked).await
 }
 
 async fn preview_label(

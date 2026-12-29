@@ -35,6 +35,7 @@ use print_contract::{reason, DriverPage, Outcome, SystemPrinter};
 use crate::config::DEFAULT_PRINTER;
 use crate::device::{Device, DeviceError, DeviceFuture, Handover, QueueJob};
 use crate::driver::Pen;
+use crate::serial::Line;
 
 /// The most reads (looks, job follow-ups, the system printer list) in flight at once for one
 /// printer (for the list: for the service), blocked ones included.
@@ -563,7 +564,12 @@ impl WindowsRaw {
         }
     }
 
-    async fn hand_over(&self, job_id: &str, bytes: &[u8]) -> Result<Handover, DeviceError> {
+    async fn hand_over(
+        &self,
+        job_id: &str,
+        bytes: &[u8],
+        within: Duration,
+    ) -> Result<Handover, DeviceError> {
         let Some(token) = self.sending.enter() else {
             return Err(DeviceError::new(
                 reason::DEVICE_TIMEOUT,
@@ -589,7 +595,7 @@ impl WindowsRaw {
                 !gave_up.load(Ordering::SeqCst)
             }))
         };
-        let handed = off_runtime(token, self.write_timeout, call).await;
+        let handed = off_runtime(token, within, call).await;
         self.remember(&chosen);
         let (printer, system_printer) = (chosen.shown(), chosen.system_printer());
         let result = match handed {
@@ -631,7 +637,7 @@ impl WindowsRaw {
                         "the Windows queue of {printer:?} did not take the job within {} ms; if it \
                          had begun taking it, it may still print it later (look at the Windows \
                          queue before printing again)",
-                        self.write_timeout.as_millis()
+                        within.as_millis()
                     ),
                 ))
             }
@@ -753,7 +759,17 @@ impl Device for WindowsRaw {
         job_id: &'a str,
         bytes: &'a [u8],
     ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
-        Box::pin(self.hand_over(job_id, bytes))
+        Box::pin(self.hand_over(job_id, bytes, self.write_timeout))
+    }
+
+    fn print_within<'a>(
+        &'a self,
+        job_id: &'a str,
+        bytes: &'a [u8],
+        _line: Option<&'a Line>,
+        within: Duration,
+    ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
+        Box::pin(self.hand_over(job_id, bytes, within))
     }
 
     fn look<'a>(

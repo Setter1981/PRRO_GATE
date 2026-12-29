@@ -416,6 +416,8 @@ max_wait_ms = 10000
 queue_len = 50
 # How long a printer may take to take one job before it is reported failed.
 write_timeout_ms = 5000
+# The same for a font loaded into a label printer (`POST /v2/label/font`), and for nothing else.
+font_write_timeout_ms = 120000
 # On a stop: how long the printers may take to finish the job in hand.
 stop_grace_ms = 5000
 # May a version 1 request describe a printer itself (address and capabilities) instead of naming
@@ -861,7 +863,8 @@ and its `port_path` 255 each.
 the service does not know is refused `bad_request` with its name — a newer caller learns that this
 service is older. A caller must pass over the fields of an answer it does not know. The reason codes are version 1's without
 `unknown_printer` and `inline_printer_off`, and these: `described_printer_off` and `raw_disabled` (HTTP
-403), `connection_not_supported` and `raw_needs_a_byte_connection` (HTTP 400), `too_many_printers`
+403), `connection_not_supported`, `raw_needs_a_byte_connection` and `connection_too_slow` (a font for a
+label printer on a slow serial port, below) (HTTP 400), `too_many_printers`
 (HTTP 503), and with HTTP 502 `device_busy` (another program holds the serial port or the USB printer)
 and `usb_ambiguous`, `usb_interface_taken`, `usb_open_failed` and `usb_described_twice` (**A USB
 printer**, below).
@@ -990,13 +993,20 @@ the last one is missing on a TSPL label, ask for one more than there are.
 - **`printed` does not say that the font is there.** It says that the printer took the bytes; the service does
   not read a label printer's answer, so it does not know whether the font fitted into the memory. Print a
   label with it, `Її щастя ґанок`, to see.
-- **A large font takes longer than a receipt.** `write_timeout_ms` (5 seconds if the settings do not say) is
-  for the whole job, and a printer that is slow to take a font of megabytes may not be done: then the answer
-  is `device_timeout`, and the printer is left with a part of a font and may take the next label for the rest
-  of it: switch it off and on. Raise the setting for the time of the set-up. `wait_ms`
-  is no longer than `max_wait_ms` of the settings (10 seconds): after that the answer is
-  `accepted_not_finished`, and the same request, sent again, tells how it ended. A font cut down to the
-  letters that are needed is smaller by many times.
+- **A large font takes longer than a receipt**, and has a time of its own to be sent in:
+  `font_write_timeout_ms` (120 seconds if the settings do not say) instead of `write_timeout_ms`. A printer
+  that is not done by then is left with a part of a font and may take the next label for the rest of it: the
+  answer is `device_timeout`; switch the printer off and on. So do not stop the service while a font is on its
+  way: it gives a job in hand `stop_grace_ms` and no more. The labels sent meanwhile wait in the queue.
+- **Load a font over USB or the network.** Over a serial port 1 MiB takes about 18 minutes at 9600 baud
+  and about 90 seconds at 115200 (10 bits a byte). There the service works out the time first, with a fifth on
+  top, and refuses the font `connection_too_slow` if it is more than `font_write_timeout_ms`: nothing is sent,
+  and the text has the seconds it needs and the seconds it has. Of the other connections the speed is not
+  known, and there is no such refusal.
+- The caller's wait has no rule of its own: `wait_ms` is no longer than `max_wait_ms` of the settings (10
+  seconds), as for every job. After that the answer is `accepted_not_finished`, and the same request with its
+  `job_id`, sent again, tells how it ended.
+- A font cut down to the letters that are needed is smaller by many times.
 - The service brings no font. Free ones that have the Ukrainian letters are, among others, DejaVu Sans,
   Liberation Sans, PT Sans and Noto Sans; read the licence of the one you take.
 - The job goes the way of a raw one, and `allow_raw = false` keeps it out (`raw_disabled`): the file is the
@@ -1113,9 +1123,9 @@ port is one printer and one queue whatever each request says of `hold`; the late
 
 **A job has `write_timeout_ms` and the time its bytes need at the port's speed** (10 bits each, and a
 quarter on top; at 9600 a second is less than a kilobyte), so a long receipt on a slow port needs no
-other setting. A job that did not go through in that time is `failed`, `device_timeout`; the text names the line the
-printer holds low (`CTS low`, `DSR low`), and a part of the job may be on paper. Opening the port is
-not counted in it: that has `open_timeout_ms`, and past it the job is `failed`, `device_connect`,
+other setting (a font for a label printer: `font_write_timeout_ms` in its place). A job that did not go
+through in that time is `failed`, `device_timeout`; the text names the line the printer holds low
+(`CTS low`, `DSR low`), and a part of the job may be on paper. Opening the port is not counted in it: that has `open_timeout_ms`, and past it the job is `failed`, `device_connect`,
 nothing sent. So a job may take the two together. A stop of the service waits `stop_grace_ms` as ever,
 however long the job in hand still needs: a long receipt on a slow port can be cut short by it.
 

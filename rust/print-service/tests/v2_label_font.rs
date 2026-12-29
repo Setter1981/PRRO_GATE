@@ -210,6 +210,58 @@ async fn a_font_goes_the_way_of_a_raw_job() {
     assert_eq!(stub.connections(), 2);
 }
 
+/// A printer that takes nothing for a while: a label is cut off by the ordinary limit, and a font is
+/// waited for by its own.
+#[tokio::test]
+async fn a_slow_printer_has_a_time_of_its_own_for_a_font() {
+    let stub = StubPrinter::paused().await;
+    let svc = Service::start("write_timeout_ms = 300").await;
+    let text = json!({"kind": "text", "x_mm": 0, "y_mm": 0, "text": "a".repeat(3000)});
+    let mut body = request(&stub.address(), "tspl", Value::Null);
+    body.as_object_mut().unwrap().remove("font");
+    body["label"] = json!({"width_mm": 58, "height_mm": 40, "items": vec![text; 100]});
+    let (code, a) = post(&svc, "/v2/label", &body).await;
+    let said = (code, a["reason_code"].as_str());
+    assert_eq!(said, (502, Some("device_timeout")), "{a}");
+    let text = a["reason_text"].as_str().unwrap();
+    assert!(text.contains("within 300 ms"), "{text}");
+
+    let mut file = vec![7; 300_000];
+    file[..4].copy_from_slice(&TRUETYPE[..4]);
+    let body = request(&stub.address(), "tspl", load(&file));
+    let later = async {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert_eq!(stub.connections(), 2);
+        stub.release();
+    };
+    let ((code, a), ()) = tokio::join!(post(&svc, "/v2/label/font", &body), later);
+    assert_eq!((code, &a["outcome"]), (200, &json!("printed")), "{a}");
+    stub.wait_jobs(2, SOON).await;
+    let whole = [&b"DOWNLOAD F,\"SANS.TTF\",300000,"[..], &file].concat();
+    assert!(stub.jobs_as_they_came()[1] == whole);
+}
+
+/// The caller's wait is bounded as for every job: the same request, sent again, tells the end.
+#[tokio::test]
+async fn a_font_is_not_waited_for_longer_than_any_job() {
+    let stub = StubPrinter::paused().await;
+    let svc = Service::start("max_wait_ms = 200").await;
+    let mut file = vec![7; 300_000];
+    file[..4].copy_from_slice(&TRUETYPE[..4]);
+    let mut body = request(&stub.address(), "tspl", load(&file));
+    body["wait_ms"] = json!(60_000);
+    body["job_id"] = json!("font-1");
+    let (code, a) = post(&svc, "/v2/label/font", &body).await;
+    let said = (code, a["outcome"].as_str());
+    assert_eq!(said, (202, Some("accepted_not_finished")), "{a}");
+    stub.release();
+    assert_eq!(stub.wait_jobs(1, SOON).await.len(), 1);
+    let (code, a) = post(&svc, "/v2/label/font", &body).await;
+    let said = (code, a["outcome"].as_str(), a["duplicate"].as_bool());
+    assert_eq!(said, (200, Some("printed"), Some(true)), "{a}");
+    assert_eq!(stub.connections(), 1);
+}
+
 /// These two routes take a file, and the others what they took before.
 #[tokio::test]
 async fn the_longest_font_is_taken_and_a_longer_one_is_not() {

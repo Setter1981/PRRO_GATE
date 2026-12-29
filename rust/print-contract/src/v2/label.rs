@@ -139,8 +139,17 @@
 //! [`JobAnswer`](super::JobAnswer): `printed` says that the printer's side took the bytes, **not** that
 //! the font fitted into its memory. A service whose settings leave out raw jobs refuses it
 //! [`RAW_DISABLED`](super::reason::RAW_DISABLED): the file is the caller's bytes, and the printer keeps
-//! them. The request may be longer than others, [`MAX_FONT_BODY_BYTES`]. `POST /v2/label/font/preview`
-//! takes the same body and answers as the preview below, the file as `<4096 bytes>`.
+//! them. The request may be longer than others, [`MAX_FONT_BODY_BYTES`].
+//!
+//! The printer has more time for a font than for any other job (`font_write_timeout_ms` of the
+//! service's settings): one cut off in the middle may make it take the next label for the rest. The
+//! caller's wait, `wait_ms`, is bounded as for every job; past it the answer is
+//! `accepted_not_finished`, and the same request, sent again, tells how it ended. On a `serial`
+//! connection the time it needs is known beforehand, and a font that needs more than it has is refused
+//! [`CONNECTION_TOO_SLOW`](super::reason::CONNECTION_TOO_SLOW) before anything is sent.
+//!
+//! `POST /v2/label/font/preview` takes the same body and answers as the preview below, the file as
+//! `<4096 bytes>`.
 //!
 //! A `text` names it: in TSPL `"font": "SANS.TTF"`, in ZPL with its memory, `"E:SANS.TTF"` (`E:` is the
 //! flash, `R:` the ram, `B:` a card). The size is `size_pt`, 4 to 200 points of 1/72 inch, or in ZPL

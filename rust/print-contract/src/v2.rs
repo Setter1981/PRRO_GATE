@@ -395,6 +395,7 @@
 //! | `connection_not_supported` | refused | 400 | the description is valid, but this service has no such connection (or does not allow it: `file`) |
 //! | `raw_disabled` | refused | 403 | the service's settings leave raw jobs out ("A raw job"), and with them the font of a label printer |
 //! | `raw_needs_a_byte_connection` | refused | 400 | a raw job or a label for a `windows_driver` connection |
+//! | `connection_too_slow` | refused | 400 | a font for a label printer on a `serial` connection: at the port's speed it needs more time than the service gives a font. Nothing was sent; the text has both times |
 //! | `too_many_printers` | refused | 503 | the service keeps as many described printers as it may, and every one of them is busy; try again later |
 //! | `device_busy` | failed | 502 | another program holds the serial port or the USB printer, and did not give it back within the time a device has; nothing was sent |
 //! | `usb_ambiguous` | failed | 502 | more than one connected USB printer fits the description; nothing was sent |
@@ -488,6 +489,8 @@ pub mod reason {
     pub const RAW_DISABLED: &str = "raw_disabled";
     /// A raw job or a label for a printer that takes no bytes: its driver draws pages.
     pub const RAW_NEEDS_A_BYTE_CONNECTION: &str = "raw_needs_a_byte_connection";
+    /// A font that the serial port, at its speed, cannot take in the time a font has.
+    pub const CONNECTION_TOO_SLOW: &str = "connection_too_slow";
     /// Another program holds the serial port or the USB printer.
     pub const DEVICE_BUSY: &str = "device_busy";
     /// More than one connected USB printer fits the description.
@@ -508,6 +511,7 @@ pub mod reason {
         CONNECTION_NOT_SUPPORTED,
         RAW_DISABLED,
         RAW_NEEDS_A_BYTE_CONNECTION,
+        CONNECTION_TOO_SLOW,
         TOO_MANY_PRINTERS,
         UNKNOWN_ITEM,
         BAD_ITEM,

@@ -461,6 +461,7 @@ fn the_reason_codes_are_version_ones_that_still_apply_and_version_twos_own() {
         .filter(|c| !["unknown_printer", "inline_printer_off"].contains(c))
         .chain([
             "connection_not_supported",
+            "connection_too_slow",
             "described_printer_off",
             "too_many_printers",
             "device_busy",

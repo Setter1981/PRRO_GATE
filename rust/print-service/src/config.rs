@@ -127,6 +127,9 @@ pub struct Settings {
     pub queue_len: usize,
     /// How long a device may take to take one job (`write_timeout_ms`).
     pub write_timeout: Duration,
+    /// The same for a font that is loaded into a label printer (`font_write_timeout_ms`): one cut off
+    /// in the middle may leave the printer taking the next label for the rest of it.
+    pub font_write_timeout: Duration,
     /// How long a stop gives the workers to finish the job in hand (`stop_grace_ms`).
     pub stop_grace: Duration,
     /// May a version 1 request describe its printer (`allow_inline_printer`)?
@@ -257,6 +260,8 @@ struct RawSettings {
     queue_len: usize,
     #[serde(default = "default_write_timeout_ms")]
     write_timeout_ms: u64,
+    #[serde(default = "default_font_write_timeout_ms")]
+    font_write_timeout_ms: u64,
     #[serde(default = "default_stop_grace_ms")]
     stop_grace_ms: u64,
     #[serde(default)]
@@ -292,6 +297,9 @@ fn default_queue_len() -> usize {
 }
 fn default_write_timeout_ms() -> u64 {
     5_000
+}
+fn default_font_write_timeout_ms() -> u64 {
+    120_000
 }
 fn default_stop_grace_ms() -> u64 {
     5_000
@@ -448,6 +456,7 @@ impl Settings {
         for (key, v) in [
             ("max_wait_ms", raw.max_wait_ms),
             ("write_timeout_ms", raw.write_timeout_ms),
+            ("font_write_timeout_ms", raw.font_write_timeout_ms),
         ] {
             if !MS_RANGE.contains(&v) {
                 return Err(err(format!("{key} = {v} is outside 1..=600000")));
@@ -531,6 +540,7 @@ impl Settings {
             max_wait: Duration::from_millis(raw.max_wait_ms),
             queue_len: raw.queue_len,
             write_timeout: Duration::from_millis(raw.write_timeout_ms),
+            font_write_timeout: Duration::from_millis(raw.font_write_timeout_ms),
             stop_grace: Duration::from_millis(raw.stop_grace_ms),
             allow_inline_printer: raw.allow_inline_printer,
             allow_described_printer: raw.allow_described_printer,

@@ -205,6 +205,7 @@ fn the_defaults() {
     assert_eq!(s.max_wait, Duration::from_millis(10_000));
     assert_eq!(s.queue_len, 50);
     assert_eq!(s.write_timeout, Duration::from_secs(5));
+    assert_eq!(s.font_write_timeout, Duration::from_secs(120));
     assert_eq!(s.stop_grace, Duration::from_secs(5));
     assert!(!s.allow_inline_printer);
     assert_eq!(s.log_level, tracing::Level::INFO);
@@ -227,6 +228,7 @@ listen = "127.0.0.1:9120"
 max_wait_ms = 10000
 queue_len = 50
 write_timeout_ms = 5000
+font_write_timeout_ms = 120000
 stop_grace_ms = 5000
 allow_inline_printer = false
 log_level = "info"

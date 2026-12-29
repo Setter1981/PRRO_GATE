@@ -269,6 +269,11 @@ impl Checked {
     pub(crate) fn is_drawn(&self) -> bool {
         self.kind == "windows_driver"
     }
+
+    /// The speed of a serial printer's port; `None` for every other printer.
+    pub(crate) fn baud(&self) -> Option<u32> {
+        Some(self.line?.settings?.baud)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

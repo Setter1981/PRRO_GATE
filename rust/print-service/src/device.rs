@@ -212,6 +212,24 @@ pub trait Device: Send + Sync + 'static {
         Box::pin(async { Err(not_serial()) })
     }
 
+    /// [`Device::print`] — over a `line`, [`Device::print_on`] — of a job that has a time of its own:
+    /// `within`, instead of the device's write timeout. Only for the sending: a printer that does not
+    /// answer, or that another program holds, is waited for no longer than for any job. A device that
+    /// has no bound of its own to replace keeps this default.
+    fn print_within<'a>(
+        &'a self,
+        job_id: &'a str,
+        bytes: &'a [u8],
+        line: Option<&'a Line>,
+        within: Duration,
+    ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
+        let _ = within;
+        match line {
+            Some(line) => self.print_on(job_id, bytes, line),
+            None => self.print(job_id, bytes),
+        }
+    }
+
     /// [`Device::look`] at a serial port set up as this look says: what the port shows. The other
     /// devices keep this default, which fails.
     fn look_on<'a>(&'a self, line: &'a Line) -> DeviceFuture<'a, Result<PortLook, DeviceError>> {
@@ -344,25 +362,32 @@ impl EscposTcp {
         )
     }
 
-    /// The device's time is out.
-    fn late(&self, what: &str) -> DeviceError {
+    /// The time `within` is out.
+    fn late(&self, what: &str, within: Duration) -> DeviceError {
         DeviceError::new(
             reason::DEVICE_TIMEOUT,
             format!(
                 "{} did not {what} within {} ms",
                 self.address,
-                self.write_timeout.as_millis()
+                within.as_millis()
             ),
         )
     }
 
-    /// Send a job. `ask`: only when the printer, asked so first, is not known to be out of order.
-    async fn send(&self, bytes: &[u8], ask: Option<StatusQuery>) -> Result<Handover, DeviceError> {
+    /// Send a job in the time `within`; the connection is waited for no longer than for any job.
+    /// `ask`: only when the printer, asked so first, is not known to be out of order.
+    async fn send(
+        &self,
+        bytes: &[u8],
+        ask: Option<StatusQuery>,
+        within: Duration,
+    ) -> Result<Handover, DeviceError> {
         // A look has it for no longer than its own bound, and the job's time begins after.
         let mut doubt = self.talking.lock().await;
-        let deadline = tokio::time::Instant::now() + self.write_timeout;
-        let connected = tokio::time::timeout_at(deadline, self.connect()).await;
-        let mut stream = match connected.unwrap_or_else(|_| Err(self.late("take the job"))) {
+        let deadline = tokio::time::Instant::now() + within;
+        let connected = tokio::time::timeout(self.write_timeout, self.connect()).await;
+        let late = |_| Err(self.late("take the job", self.write_timeout));
+        let mut stream = match connected.unwrap_or_else(late) {
             Ok(stream) => stream,
             Err(e) if ask.is_some() => {
                 return Ok(Handover::NotReady {
@@ -385,7 +410,7 @@ impl EscposTcp {
                 .map_err(|e| self.write_err(&e))
         };
         let sent = tokio::time::timeout_at(deadline, sent).await;
-        sent.unwrap_or_else(|_| Err(self.late("take the job")))
+        sent.unwrap_or_else(|_| Err(self.late("take the job", within)))
     }
 
     /// Connect and ask the printer, when no job is being sent.
@@ -553,7 +578,17 @@ impl Device for EscposTcp {
         _job_id: &'a str,
         bytes: &'a [u8],
     ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
-        Box::pin(self.send(bytes, None))
+        Box::pin(self.send(bytes, None, self.write_timeout))
+    }
+
+    fn print_within<'a>(
+        &'a self,
+        _job_id: &'a str,
+        bytes: &'a [u8],
+        _line: Option<&'a Line>,
+        within: Duration,
+    ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
+        Box::pin(self.send(bytes, None, within))
     }
 
     fn print_if_ready<'a>(
@@ -562,7 +597,7 @@ impl Device for EscposTcp {
         bytes: &'a [u8],
         query: StatusQuery,
     ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
-        Box::pin(self.send(bytes, Some(query)))
+        Box::pin(self.send(bytes, Some(query), self.write_timeout))
     }
 
     fn look<'a>(
@@ -576,7 +611,7 @@ impl Device for EscposTcp {
         Box::pin(async {
             // The caller's wait may be longer; a job waits for this no longer than for its printer.
             let look = tokio::time::timeout(self.write_timeout, self.look_and_ask()).await;
-            look.unwrap_or_else(|_| Err(self.late("answer")))
+            look.unwrap_or_else(|_| Err(self.late("answer", self.write_timeout)))
         })
     }
 }
@@ -643,14 +678,24 @@ async fn blocking<T: Send + 'static>(
 impl Device for FileDir {
     fn print<'a>(
         &'a self,
+        job_id: &'a str,
+        bytes: &'a [u8],
+    ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
+        self.print_within(job_id, bytes, None, self.write_timeout)
+    }
+
+    fn print_within<'a>(
+        &'a self,
         _job_id: &'a str,
         bytes: &'a [u8],
+        _line: Option<&'a Line>,
+        within: Duration,
     ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
         let dir = self.dir.clone();
         let name = self.next_name();
         let bytes = bytes.to_vec();
         let what = format!("writing a job into {}", self.dir.display());
-        let write = blocking(self.write_timeout, what, move || {
+        let write = blocking(within, what, move || {
             use std::io::Write;
             let part = dir.join(format!(".{name}.part"));
             let done = dir.join(format!("{name}.prn"));

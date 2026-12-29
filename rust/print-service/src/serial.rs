@@ -874,7 +874,14 @@ impl SerialPrinter {
         )
     }
 
-    async fn send(&self, bytes: &[u8], line: &Line) -> Result<Handover, DeviceError> {
+    /// Send a job. `within`: the time for the writing, besides what its bytes need on the wire; the
+    /// port is waited for no longer than for any job.
+    async fn send(
+        &self,
+        bytes: &[u8],
+        line: &Line,
+        within: Duration,
+    ) -> Result<Handover, DeviceError> {
         let what = "the job";
         let keep = line.hold == Hold::KeepOpen;
         let data: Arc<[u8]> = bytes.into();
@@ -887,6 +894,7 @@ impl SerialPrinter {
         let on_the_wire = line
             .settings
             .map_or(Duration::ZERO, |s| wire_time(data.len(), s.baud));
+        let allowed = within + on_the_wire;
         let mut before = place.take();
         if before.as_ref().is_some_and(|k| k.settings != line.settings) {
             // Closed before it is opened with the other settings.
@@ -911,7 +919,9 @@ impl SerialPrinter {
                     (Kept { port, settings }, false)
                 }
             };
-            let (data, deadline) = (data.clone(), time.deadline + on_the_wire);
+            // The end of the time of any job, moved by what this one has more or less.
+            let deadline = time.deadline + allowed - self.write_timeout;
+            let data = data.clone();
             let questions = self.questions(line, deadline);
             // The port stays in its place only when nothing failed and the job asked for that; in
             // every other case it is closed here.
@@ -977,10 +987,7 @@ impl SerialPrinter {
                     );
                     place = back;
                 }
-                Err(f) => {
-                    let allowed = self.write_timeout + on_the_wire;
-                    return Err(self.failed(&f, line.flow(), allowed));
-                }
+                Err(f) => return Err(self.failed(&f, line.flow(), allowed)),
             }
         }
     }
@@ -1160,7 +1167,20 @@ impl Device for SerialPrinter {
         bytes: &'a [u8],
         line: &'a Line,
     ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
-        Box::pin(self.send(bytes, line))
+        Box::pin(self.send(bytes, line, self.write_timeout))
+    }
+
+    fn print_within<'a>(
+        &'a self,
+        _job_id: &'a str,
+        bytes: &'a [u8],
+        line: Option<&'a Line>,
+        within: Duration,
+    ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
+        match line {
+            Some(line) => Box::pin(self.send(bytes, line, within)),
+            None => Box::pin(async { Err(no_line()) }),
+        }
     }
 
     fn look_on<'a>(&'a self, line: &'a Line) -> DeviceFuture<'a, Result<PortLook, DeviceError>> {

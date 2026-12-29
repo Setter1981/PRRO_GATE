@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::Request;
 use axum::Router;
+use base64::prelude::{Engine, BASE64_STANDARD};
 use print_contract::v2::{self, Flow, Parity, SerialPortInfo};
 use print_service::config::Platform;
 use print_service::printers::{Registry, Systems};
@@ -425,6 +426,83 @@ async fn a_slow_line_gives_a_job_the_time_its_bytes_need_besides() {
     assert!(t.elapsed() >= allowed, "{:?} {allowed:?}", t.elapsed());
     let within = format!("within {} ms", allowed.as_millis());
     assert!(said.contains(&within), "{said}, not {within}");
+}
+
+/// A request of a label printer at `COM3`.
+fn for_labels(key: &str, what: Value) -> Value {
+    let printer = json!({"connection": com3(json!({})), "label_profile": {"language": "tspl"}});
+    json!({"schema_version": 2, "mode": "wait", "printer": printer, key: what})
+}
+
+/// A font whose file has so many bytes; its job has 26 more of commands, when they are 3 digits.
+fn font_of(bytes: usize) -> Value {
+    let mut file = vec![7; bytes];
+    file[..4].copy_from_slice(b"\0\x01\0\0");
+    let data = BASE64_STANDARD.encode(file);
+    for_labels(
+        "font",
+        json!({"action": "load", "name": "SANS.TTF", "data": data}),
+    )
+}
+
+#[tokio::test]
+async fn a_slow_port_has_a_time_of_its_own_for_a_font() {
+    let ports = Arc::new(FakePorts::default());
+    let app = hurried(&ports);
+    ports.set(|s| s.taking = Taking::Nothing);
+    let item = json!({"kind": "text", "x_mm": 0, "y_mm": 0, "text": "x"});
+    let label = json!({"width_mm": 58, "height_mm": 40, "items": [item]});
+    let label = for_labels("label", label);
+    let (_, shown) = post(&app, "/v2/label/preview", &label).await;
+    let bytes = shown["bytes"].as_u64().unwrap() as usize;
+    let (_, a) = post(&app, "/v2/label", &label).await;
+    assert_eq!(a["reason_code"], "device_timeout", "{a}");
+    let allowed = SHORT + wire_time(bytes, 9600);
+    let within = format!("within {} ms", allowed.as_millis());
+    let text = a["reason_text"].as_str().unwrap();
+    assert!(text.contains(&within), "{text}, not {within}");
+
+    // At 9600 these bytes add 39 ms to it.
+    let later = async {
+        tokio::time::sleep(2 * SHORT).await;
+        assert_eq!(ports.opens(), (2, 1));
+        ports.set(|s| s.taking = Taking::Everything);
+    };
+    let font = font_of(4);
+    let ((_, a), ()) = tokio::join!(post(&app, "/v2/label/font", &font), later);
+    assert_eq!(a["outcome"], "printed", "{a}");
+    let written = ports.get(|s| s.written.clone());
+    assert_eq!(written, [b"DOWNLOAD F,\"SANS.TTF\",4,\0\x01\0\0"]);
+}
+
+/// What the port cannot take in the time a font has is not begun: 10 bits a byte, and a fifth on top.
+#[tokio::test]
+async fn a_font_that_a_port_is_too_slow_for_is_refused_before_anything_is_sent() {
+    let ports = Arc::new(FakePorts::default());
+    let settings = Settings::from_toml("font_write_timeout_ms = 1000").unwrap();
+    let app = on(&ports, &settings).0;
+    let too_long = font_of(775);
+    for path in ["/v2/label/font", "/v2/label/font/preview"] {
+        let (code, a) = post(&app, path, &too_long).await;
+        let said = (code, a["reason_code"].as_str());
+        assert_eq!(said, (400, Some("connection_too_slow")), "{a}");
+        let text = a["reason_text"].as_str().unwrap();
+        let part = "the font needs 2 s at 9600 baud, and has 1 s";
+        assert!(text.starts_with(part), "{text}");
+    }
+    assert_eq!(ports.opens(), (0, 0));
+    assert_eq!(ports.get(|s| s.written.len()), 0);
+    // A byte less: 800 of them are just a second.
+    let (code, a) = post(&app, "/v2/label/font", &font_of(774)).await;
+    assert_eq!((code, a["outcome"].as_str()), (200, Some("printed")), "{a}");
+    assert_eq!(ports.get(|s| s.written[0].len()), 800);
+
+    // With the settings as they are, a mebibyte.
+    let app = service(&ports);
+    let (_, a) = post(&app, "/v2/label/font", &font_of(1024 * 1024)).await;
+    let text = a["reason_text"].as_str().unwrap();
+    let part = "the font needs 1311 s at 9600 baud, and has 120 s";
+    assert!(text.starts_with(part), "{text}");
 }
 
 #[test]

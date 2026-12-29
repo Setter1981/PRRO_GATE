@@ -115,6 +115,8 @@ pub enum Payload {
     IfReady(Vec<u8>, StatusQuery),
     /// The same, for a serial port set up as the job says.
     Serial(Vec<u8>, Line),
+    /// The bytes of either kind, for a job that has a time of its own instead of the device's.
+    Within(Duration, Vec<u8>, Option<Line>),
     /// The job's layout, for a device that draws it (`windows_driver`), and what with (`None`:
     /// the printer's own pen).
     Drawing(Layout, Option<Pen>),
@@ -133,7 +135,10 @@ impl Payload {
     /// The bytes of the job, for the log (a drawing has none of its own).
     fn len(&self) -> usize {
         match self {
-            Payload::Bytes(b) | Payload::IfReady(b, _) | Payload::Serial(b, _) => b.len(),
+            Payload::Bytes(b)
+            | Payload::IfReady(b, _)
+            | Payload::Serial(b, _)
+            | Payload::Within(_, b, _) => b.len(),
             Payload::Drawing(..) => 0,
         }
     }
@@ -145,7 +150,10 @@ impl Payload {
     fn mark(&self, print_area: Option<u16>) -> u64 {
         let mut h = DefaultHasher::new();
         match self {
-            Payload::Bytes(b) | Payload::IfReady(b, _) | Payload::Serial(b, _) => {
+            Payload::Bytes(b)
+            | Payload::IfReady(b, _)
+            | Payload::Serial(b, _)
+            | Payload::Within(_, b, _) => {
                 match print_area.and_then(|dots| esc::without_print_area(b, dots)) {
                     Some(b) => b.hash(&mut h),
                     None => b.hash(&mut h),
@@ -182,9 +190,13 @@ pub struct Prepared {
 }
 
 impl Prepared {
-    /// A raw job: the caller's bytes as they came. `line`: a serial printer's.
-    pub fn raw(bytes: Vec<u8>, line: Option<Line>) -> Prepared {
-        let payload = Payload::of_bytes(bytes, line);
+    /// A raw job: the caller's bytes as they came. `line`: a serial printer's. `within`: the time the
+    /// device may take over it; `None`: the device's own.
+    pub fn raw(bytes: Vec<u8>, line: Option<Line>, within: Option<Duration>) -> Prepared {
+        let payload = match within {
+            Some(within) => Payload::Within(within, bytes, line),
+            None => Payload::of_bytes(bytes, line),
+        };
         Prepared {
             mark: payload.mark(None),
             payload,
@@ -747,6 +759,10 @@ async fn worker(
             Payload::Bytes(bytes) => p.device.print(&job.id, bytes).await,
             Payload::IfReady(bytes, query) => p.device.print_if_ready(&job.id, bytes, *query).await,
             Payload::Serial(bytes, line) => p.device.print_on(&job.id, bytes, line).await,
+            Payload::Within(within, bytes, line) => {
+                let print = p.device.print_within(&job.id, bytes, line.as_ref(), *within);
+                print.await
+            }
             Payload::Drawing(layout, pen) => p.device.draw(&job.id, layout, pen.as_ref()).await,
         };
         p.finish(job, result, started.elapsed().as_millis() as u64);
@@ -807,6 +823,7 @@ pub struct Limits {
     pub max_wait: Duration,
     pub queue_len: usize,
     pub write_timeout: Duration,
+    pub font_write_timeout: Duration,
     pub stop_grace: Duration,
     pub allow_inline_printer: bool,
     pub allow_described_printer: bool,
@@ -877,6 +894,7 @@ impl Registry {
             max_wait: settings.max_wait,
             queue_len: settings.queue_len,
             write_timeout: settings.write_timeout,
+            font_write_timeout: settings.font_write_timeout,
             stop_grace: settings.stop_grace,
             allow_inline_printer: settings.allow_inline_printer,
             allow_described_printer: settings.allow_described_printer,

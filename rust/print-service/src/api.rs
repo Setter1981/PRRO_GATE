@@ -384,8 +384,9 @@ pub(crate) enum What<'a> {
     Items(&'a [v2::Item]),
     /// The printer's bytes, made by the caller.
     Raw(Vec<u8>),
-    /// The bytes of a label, and what was replaced in it; or those of a font for a label printer.
-    Label(Vec<u8>, Notes),
+    /// The bytes of a label, and what was replaced in it; or those of a font for a label printer, which
+    /// has a time of its own.
+    Label(Vec<u8>, Notes, Option<Duration>),
 }
 
 /// One job for a printer, as a request asks for it.
@@ -414,10 +415,10 @@ pub(crate) async fn run(printer: &Printer, order: Order<'_>) -> Answered {
     } = order;
     let prepared = match what {
         What::Items(items) => printer.prepare(items, style),
-        What::Raw(bytes) => Ok(Prepared::raw(bytes, style.line)),
-        What::Label(bytes, notes) => Ok(Prepared {
+        What::Raw(bytes) => Ok(Prepared::raw(bytes, style.line, None)),
+        What::Label(bytes, notes, within) => Ok(Prepared {
             notes,
-            ..Prepared::raw(bytes, style.line)
+            ..Prepared::raw(bytes, style.line, within)
         }),
     };
     let Prepared {
