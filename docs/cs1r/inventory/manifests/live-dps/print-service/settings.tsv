@@ -1,3 +1,5 @@
+live-dps	print-service	print-service::settings	a_key_this_version_does_not_know_is_passed_over_and_named	false
+live-dps	print-service	print-service::settings	a_key_with_one_letter_wrong_does_not_start_and_names_the_right_one	false
 live-dps	print-service	print-service::settings	a_listen_address_off_this_computer_is_refused	false
 live-dps	print-service	print-service::settings	a_log_file_is_taken_as_given_and_an_empty_one_is_refused	false
 live-dps	print-service	print-service::settings	a_windows_driver_printer_is_named_by_its_windows_name_with_its_font_and_margins	false

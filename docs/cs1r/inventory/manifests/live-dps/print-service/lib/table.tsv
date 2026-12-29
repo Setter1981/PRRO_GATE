@@ -1,0 +1,5 @@
+live-dps	print-service	print-service	table::tests::a_cell_wraps_inside_its_column	false
+live-dps	print-service	print-service	table::tests::a_sum_that_does_not_fit_goes_under_its_row	false
+live-dps	print-service	print-service	table::tests::a_wrong_table_is_named	false
+live-dps	print-service	print-service	table::tests::only_the_bold_cells_are_bold	false
+live-dps	print-service	print-service	table::tests::shares_divide_the_line_exactly	false

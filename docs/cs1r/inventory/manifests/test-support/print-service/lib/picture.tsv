@@ -1,0 +1,4 @@
+test-support	print-service	print-service	picture::tests::a_high_picture_goes_in_bands	false
+test-support	print-service	print-service	picture::tests::a_picture_is_turned_clockwise	false
+test-support	print-service	print-service	picture::tests::the_largest_size_that_fits_is_taken	false
+test-support	print-service	print-service	picture::tests::the_two_ways_send_the_same_dots	false

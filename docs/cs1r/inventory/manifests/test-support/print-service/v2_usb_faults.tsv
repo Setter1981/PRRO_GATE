@@ -1,0 +1,7 @@
+test-support	print-service	print-service::v2_usb_faults	a_first_write_that_finds_the_printer_gone_is_made_once_more	false
+test-support	print-service	print-service::v2_usb_faults	a_job_that_was_given_up_never_reaches_the_printer	false
+test-support	print-service	print-service::v2_usb_faults	a_kept_printer_that_was_moved_is_opened_anew_before_the_first_byte	false
+test-support	print-service	print-service::v2_usb_faults	a_look_does_not_believe_an_old_handle	false
+test-support	print-service	print-service::v2_usb_faults	a_printer_described_in_two_ways_is_not_said_to_be_another_programs	false
+test-support	print-service	print-service::v2_usb_faults	a_printer_that_took_the_place_of_another_gets_nothing_of_its_job	false
+test-support	print-service	print-service::v2_usb_faults	version_1_does_not_know_the_methods_of_version_2	false

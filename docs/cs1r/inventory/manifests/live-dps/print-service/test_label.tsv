@@ -1,0 +1,5 @@
+live-dps	print-service	print-service::test_label	a_label_has_as_much_of_it_as_there_is_place_for	false
+live-dps	print-service	print-service::test_label	a_printer_of_the_settings_gets_one_by_its_name_alone	false
+live-dps	print-service	print-service::test_label	it_is_printed_as_any_label	false
+live-dps	print-service	print-service::test_label	the_letters_are_about_as_high_whatever_the_dots	false
+live-dps	print-service	print-service::test_label	what_is_wrong_in_the_request_is_named	false

@@ -1,0 +1,10 @@
+live-dps	print-service	print-service::v2_queue	a_folder_of_the_settings_and_its_description_are_one_queue	false
+live-dps	print-service	print-service::v2_queue	a_job_id_outlives_the_idle_drop_and_is_of_one_printer	false
+live-dps	print-service	print-service::v2_queue	a_named_printer_and_a_description_of_its_address_are_one_queue	false
+live-dps	print-service	print-service::v2_queue	a_printer_held_only_by_a_slow_look_is_not_dropped	false
+live-dps	print-service	print-service::v2_queue	a_request_around_the_idle_drop_is_neither_lost_nor_printed_twice	false
+live-dps	print-service	print-service::v2_queue	both_versions_describe_one_printer_whichever_came_first	false
+live-dps	print-service	print-service::v2_queue	first_requests_at_the_same_moment_make_one_queue	false
+live-dps	print-service	print-service::v2_queue	once_the_stop_began_every_described_printer_is_refused_stopping	false
+live-dps	print-service	print-service::v2_queue	one_printer_more_takes_the_place_of_the_one_idle_longest	false
+live-dps	print-service	print-service::v2_queue	the_jobs_of_one_address_print_in_the_order_they_were_accepted	false

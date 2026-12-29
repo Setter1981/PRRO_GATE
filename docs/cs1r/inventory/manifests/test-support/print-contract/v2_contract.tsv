@@ -1,0 +1,14 @@
+test-support	print-contract	print-contract::v2_contract	a_font_of_a_label_printer_keeps_its_words	false
+test-support	print-contract	print-contract::v2_contract	a_label_keeps_its_words	false
+test-support	print-contract	print-contract::v2_contract	a_profile_has_every_difference_and_the_raster_qr	false
+test-support	print-contract	print-contract::v2_contract	an_unknown_field_anywhere_in_a_request_is_refused_by_its_name	false
+test-support	print-contract	print-contract::v2_contract	answers_are_open_to_what_a_newer_service_adds	false
+test-support	print-contract	print-contract::v2_contract	every_connection_kind_is_written_as_it_is_read	false
+test-support	print-contract	print-contract::v2_contract	the_capabilities_of_an_answer_are_open_to_new_values	false
+test-support	print-contract	print-contract::v2_contract	the_documented_request_parses	false
+test-support	print-contract	print-contract::v2_contract	the_items_beyond_a_receipt_keep_their_words	false
+test-support	print-contract	print-contract::v2_contract	the_known_outcomes_and_states_keep_their_words	false
+test-support	print-contract	print-contract::v2_contract	the_reason_codes_are_version_ones_that_still_apply_and_version_twos_own	false
+test-support	print-contract	print-contract::v2_contract	what_a_serial_or_usb_connection_leaves_out_is_left_out	false
+test-support	print-contract	print-contract::v2_contract	what_a_windows_queue_says_keeps_its_words_and_is_open_to_new_ones	false
+test-support	print-contract	print-contract::v2_contract	whether_a_printer_is_ready_is_said_in_these_words_and_open_to_new_ones	false

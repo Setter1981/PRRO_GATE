@@ -1,0 +1,4 @@
+live-dps	print-service	print-service	printers::tests::a_busy_printer_is_not_dropped_even_when_an_idle_one_is_not_kept_at_all	false
+live-dps	print-service	print-service	printers::tests::a_printer_that_lost_its_place_does_not_drop_the_next_one_on_its_key	false
+live-dps	print-service	print-service	printers::tests::the_oldest_job_id_goes_when_the_services_memory_is_full	false
+live-dps	print-service	print-service	printers::tests::the_worker_of_a_printer_that_gave_its_place_ends	false

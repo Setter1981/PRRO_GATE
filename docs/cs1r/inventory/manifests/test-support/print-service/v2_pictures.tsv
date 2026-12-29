@@ -1,0 +1,11 @@
+test-support	print-service	print-service::v2_pictures	a_bar_code_is_the_printers_the_services_or_text	false
+test-support	print-service	print-service::v2_pictures	a_bar_code_with_anything_wrong_is_a_bad_request_naming_the_field	false
+test-support	print-service	print-service::v2_pictures	a_condensed_item_is_in_font_b_and_as_wide_as_that_has_characters	false
+test-support	print-service	print-service::v2_pictures	a_preview_shows_the_paper_and_touches_nothing	false
+test-support	print-service	print-service::v2_pictures	a_qr_code_goes_as_a_picture_the_way_the_profile_names	false
+test-support	print-service	print-service::v2_pictures	a_qr_code_too_wide_is_made_smaller_and_then_text	false
+test-support	print-service	print-service::v2_pictures	a_width_out_of_its_bounds_is_refused_naming_the_field	false
+test-support	print-service	print-service::v2_pictures	the_density_is_sent_once_and_only_in_its_commands_range	false
+test-support	print-service	print-service::v2_pictures	the_printer_beeps_after_the_last_line_and_before_the_cut	false
+test-support	print-service	print-service::v2_pictures	the_service_says_what_it_can_do	false
+test-support	print-service	print-service::v2_pictures	the_test_sheet_has_the_qr_code_the_profiles_way	false

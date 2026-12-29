@@ -1,0 +1,10 @@
+test-support	print-service	print-service::v2_start	a_session_without_a_settings_file_serves_on_its_port	false
+test-support	print-service	print-service::v2_start	an_address_beyond_this_computer_is_warned_about_once	false
+test-support	print-service	print-service::v2_start	any_web_page_is_warned_about_once_and_a_wrong_origin_ends_the_start	false
+test-support	print-service	print-service::v2_start	keys_the_program_does_not_know_are_warned_about_once_each	false
+test-support	print-service	print-service::v2_start	raw_jobs_are_left_out_by_the_file_or_the_flag	false
+test-support	print-service	print-service::v2_start	serve_takes_a_settings_file_an_address_both_or_nothing	false
+test-support	print-service	print-service::v2_start	the_allowed_origins_are_checked_at_the_start	false
+test-support	print-service	print-service::v2_start	the_flag_beats_the_files_address_and_the_files_printers_stay	false
+test-support	print-service	print-service::v2_start	the_settings_of_described_printers_have_defaults_and_bounds	false
+test-support	print-service	print-service::v2_start	without_a_settings_file_the_program_serves_and_says_what_it_is	false

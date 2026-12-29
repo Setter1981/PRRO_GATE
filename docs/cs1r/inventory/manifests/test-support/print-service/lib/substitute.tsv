@@ -1,0 +1,5 @@
+test-support	print-service	print-service	substitute::tests::a_character_the_page_has_is_never_replaced	false
+test-support	print-service	print-service	substitute::tests::a_control_character_is_left_for_the_refusal	false
+test-support	print-service	print-service	substitute::tests::a_rule_is_one_character_and_fills_the_line	false
+test-support	print-service	print-service	substitute::tests::every_row_is_used_where_the_page_lacks_the_character	false
+test-support	print-service	print-service	substitute::tests::the_data_of_a_code_printed_as_text_has_no_control_character_left	false

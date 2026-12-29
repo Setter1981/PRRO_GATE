@@ -1,0 +1,2 @@
+live-dps	print-service	print-service	origins::tests::an_origin_has_one_form	false
+live-dps	print-service	print-service	origins::tests::what_is_not_an_origin_has_none	false

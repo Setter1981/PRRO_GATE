@@ -1,0 +1,4 @@
+test-support	print-service	print-service	label::tests::a_length_is_written_with_its_one_decimal_or_without	false
+test-support	print-service	print-service	label::tests::a_millimetre_is_as_many_dots_as_the_printer_has_in_it	false
+test-support	print-service	print-service	label::tests::a_point_is_the_seventy_second_part_of_an_inch	false
+test-support	print-service	print-service	label::tests::the_check_digit_is_the_one_on_goods	false
