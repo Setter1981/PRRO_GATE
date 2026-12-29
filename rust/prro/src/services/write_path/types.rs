@@ -92,16 +92,40 @@ pub struct WorkerContext {
     pub tax_resolution_snapshot_id: Option<i64>,
 }
 
-/// A receipt a Z is issued over although the tax service has not confirmed it yet: the Z gate's one
-/// exemption (`z_builder::z_gate`). Stage 1 records them in the transaction that mints the Z.
+/// What a receipt a Z is issued over waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnconfirmedKind {
+    /// Issued online and numbered by the tax service: its confirmation.
+    Numbered,
+    /// The resting hold the register sells offline over, issued ONLINE: the answer to its send was
+    /// lost.
+    HeldOnline,
+    /// The same hold, issued OFFLINE: its delivery was interrupted with no answer.
+    HeldOffline,
+}
+
+impl UnconfirmedKind {
+    /// The Warning row's `kind`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Numbered => "NUMBERED",
+            Self::HeldOnline => "HELD_ONLINE",
+            Self::HeldOffline => "HELD_OFFLINE",
+        }
+    }
+}
+
+/// A receipt a Z is issued over although the tax service has not confirmed it yet: the Z gate's
+/// exemptions (`z_builder::z_gate`). Stage 1 records them in the transaction that mints the Z.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnconfirmedReceipt {
     pub document_id: DocumentId,
     pub state: DocState,
     /// The register's local number of the receipt.
     pub lnd: i64,
-    /// The number the tax service answered its send with.
-    pub server_fiscal_no: String,
+    /// The number the tax service answered its send with; `None` for a held one.
+    pub server_fiscal_no: Option<String>,
+    pub kind: UnconfirmedKind,
 }
 
 /// Reason for a stage-2 guard rejection.  Carried by
@@ -178,10 +202,16 @@ pub enum RejectionReason {
     NodeBlocked,
     /// Mode = `StopMode` — legal hold / regulatory pause.  Rare.
     NodeStopMode,
+    /// Mode = `StopMode` over a hold the held resolver may still settle by itself: the register
+    /// waits for the tax service, not for a person (`services::stopped_register`). Transient.
+    NodeWaitsTaxService,
     /// Mode = `CryptoDegraded` — crypto subsystem degraded
     /// (key expiry imminent, sidecar down).  Operator MUST intervene
     /// before next op succeeds.
     NodeCryptoDegraded,
+    /// Mode = `Deregistered` — the tax service no longer holds this register. Final: no document
+    /// will ever be issued on it again.
+    RegisterDeregistered,
 
     // ─── Channel-aware shift-guard refusals ──────────────────────────
     /// Online op attempted while shift is in `OpenedLocalPendingDrain`
@@ -238,7 +268,7 @@ pub enum RejectionReason {
     /// same persistence class as `ShiftOpenMissingCashier`).  RETRYABLE
     /// (503, NOT a terminal reject): the `online_convergence` resolver
     /// re-drives the blocker, then the client retries.  Audit shape:
-    /// `write_gate_sibling_pending`.
+    /// `WRITE_GATE_SIBLING_PENDING`.
     WriteGateSiblingPending,
     /// INV-21 TOCTOU close — in-lease cash-floor re-check (HOLE 2).
     ///
@@ -248,7 +278,7 @@ pub enum RejectionReason {
     /// `cash_on_hand < return_cash`.  Fail-closed PRE-MINT (no lnd, no
     /// fiscal_documents row; audit-only — same persistence class as
     /// `WriteGateSiblingPending`).  Seed NOT advanced, doc NOT issued.
-    /// Audit shape: `inv21_cash_insufficient_in_lease`.
+    /// Audit shape: `INV21_CASH_INSUFFICIENT_IN_LEASE`.
     CashInsufficientInLease {
         cash_on_hand_kop: i64,
         return_cash_kop: i64,
@@ -264,7 +294,7 @@ pub enum RejectionReason {
 /// - `NodeMode::Online` → `Channel::Online`
 /// - `NodeMode::Offline` / `NodeMode::GoingOffline` → `Channel::Offline`
 /// - `NodeMode::GoingOnline` / `NodeMode::Blocked` / `NodeMode::StopMode`
-///   / `NodeMode::CryptoDegraded` → REJECTED at mode guard (BEFORE
+///   / `NodeMode::CryptoDegraded` / `NodeMode::Deregistered` → REJECTED at mode guard (BEFORE
 ///   `check_shift_guard` is invoked); no `Channel` value produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Channel {
@@ -289,7 +319,7 @@ pub enum WorkerProcessResult {
     /// create churn under healthy retry loops).
     ///
     /// Piece 17 (round-4 B/C/G clarification): the
-    /// `c-acquire-snapshot-reload-failed` Critical audit is
+    /// `C_ACQUIRE_SNAPSHOT_RELOAD_FAILED` Critical audit is
     /// appended ONLY by the winning worker (the one whose
     /// `mark_rejected_if_new_tx` flipped NEW→REJECTED, `was_new
     /// == true`).  Race-lost workers (`was_new == false`) still

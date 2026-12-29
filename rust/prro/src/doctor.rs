@@ -86,7 +86,7 @@ pub async fn run(config_path: &Path, live_args: Option<LiveArgs>) -> anyhow::Res
 
     // 6. Live DPS section — only when --live is supplied.
     if let Some(args) = live_args {
-        live::run_live_from_env(&pool, &args).await?;
+        live::run_live_from_env(&pool, &cfg.offline.auto_replenish(), &args).await?;
     }
 
     drop(pool);

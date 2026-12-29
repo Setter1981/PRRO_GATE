@@ -410,6 +410,25 @@ listen = "127.0.0.1:8081"
         .expect("boot");
     drop(app);
 
+    // Offline-code numbers with which the gateway would never ask for codes: refused, nothing
+    // written (the next run is no duplicate).
+    let mut never_asks = args();
+    never_asks.min_offline_codes = never_asks.max_offline_codes;
+    let refused = run_add_fn(&cfg_path, never_asks)
+        .await
+        .expect_err("500/500");
+    assert!(
+        matches!(
+            refused,
+            CfgAdminError::OfflineBatchNotAboveMinimum {
+                min: 500,
+                batch: 500
+            }
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(refused.exit_code(), 64);
+
     run_add_fn(&cfg_path, args())
         .await
         .expect("add-fn through the config file");

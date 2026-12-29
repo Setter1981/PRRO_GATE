@@ -67,7 +67,7 @@ pub enum ReleaseRefused {
     NodeMode { mode: String },
     /// P3 — an active or `PENDING_APPLY` delivery reservation exists for the register.
     DeliveryPending,
-    /// P4 — the shift's `SHIFT_OPEN` is not `ACK` with a server number.
+    /// P4 — the shift's `SHIFT_OPEN` is not accepted by the tax service ([`accepted_sql`]).
     ShiftOpenNotAccepted,
     /// P5 — a `Z_REPORT` / `SHIFT_CLOSE` of the shift exists that was not ruled out.
     CloseDocumentPresent { lnd: i64, state: String },
@@ -94,7 +94,8 @@ pub enum ReleaseRefused {
     /// P9 — the register has no submitted document to compare with.
     NoSubmittedTip,
     /// P10 — a document of the register's open offline session reached the tax service; a
-    /// session the tax service knows about is not aborted by this release (this slice).
+    /// session the tax service knows about is not aborted by this release: the drain ends it first
+    /// (`delivery_resume::session_to_finish_beside_the_shift`).
     SessionReachedTaxService { lnd: i64 },
     /// P10 — a document of the register's open offline session is still to be delivered.
     SessionUndelivered { lnd: i64, state: String },
@@ -174,8 +175,9 @@ impl ReleaseRefused {
                 "the register has no submitted document — there is no tip to compare".to_string()
             }
             Self::SessionReachedTaxService { lnd } => format!(
-                "the open offline session has a document the tax service accepted (lnd {lnd}); \
-                 releasing such a shift is not supported yet — the shift is not released"
+                "the open offline session has a document the tax service accepted (lnd {lnd}): the \
+                 gateway first ends that session with the tax service by itself — send the Z again \
+                 when the register is ONLINE; if it stays GOING_ONLINE, contact support"
             ),
             Self::SessionUndelivered { lnd, state } => format!(
                 "the open offline session still has a document to deliver (lnd {lnd}, {state})"
@@ -300,16 +302,28 @@ type ReceiptRow = (
 );
 
 /// What the read-only preconditions established.
-struct Facts {
+pub(crate) struct Facts {
     shift_id: ShiftId,
     mode: String,
     /// The register's open offline session (`OPENING` / `OPEN` / `DRAINING`) to abort.
     session: Option<(OfflineSessionId, OfflineSessionState)>,
 }
 
+/// The tax service has the document: `ACK` with its number, or issued ONLINE, answered with a number
+/// and waiting for the confirmation alone (`fiscal_documents::awaits_only_confirmation`). The
+/// confirmation is not waited for: the convergence that fetches it passes by a register whose shift
+/// is in manual reconciliation, so it would never come while the shift waits for this release.
+fn accepted_sql() -> String {
+    format!(
+        "((state = 'ACK' AND COALESCE(server_fiscal_no, '') != '') OR {})",
+        fiscal_documents::AWAITS_ONLY_CONFIRMATION_SQL
+    )
+}
+
 /// A dead document of the shift neither counts nor blocks: never owed to the tax service, or
 /// ruled out by a person, online or offline (the shared table, `fiscal_documents::is_ruled_out`).
-fn dead_sql() -> String {
+/// Shared with `delivery_resume` ("the shift has no live document").
+pub(crate) fn dead_sql() -> String {
     format!(
         "({} OR {})",
         fiscal_documents::NEVER_OWED_SQL,
@@ -353,8 +367,9 @@ pub(crate) async fn session_reached_tax_service(
 }
 
 /// P1–P8 and P10, in that order, on one connection (a pool connection before the network
-/// check, the write transaction's connection inside it). Reads only.
-async fn check(
+/// check, the write transaction's connection inside it). Reads only. `delivery_resume` asks it too:
+/// whether the senior cashier's Z is the way out it may name.
+pub(crate) async fn check(
     conn: &mut SqliteConnection,
     fiscal_number: &str,
 ) -> sqlx::Result<Result<Facts, ReleaseRefused>> {
@@ -406,11 +421,12 @@ async fn check(
         return Ok(Err(ReleaseRefused::DeliveryPending));
     }
 
-    // P4 — the shift's SHIFT_OPEN is ACK with a server number.
-    let opened: i64 = sqlx::query_scalar(
+    // P4 — the shift's SHIFT_OPEN is accepted (`accepted_sql`).
+    let accepted = accepted_sql();
+    let opened: i64 = sqlx::query_scalar(&format!(
         "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ? AND shift_id = ? \
-           AND doc_type = 'SHIFT_OPEN' AND state = 'ACK' AND COALESCE(server_fiscal_no, '') != ''",
-    )
+           AND doc_type = 'SHIFT_OPEN' AND {accepted}"
+    ))
     .bind(fiscal_number)
     .bind(DbShiftId(shift_id))
     .fetch_one(&mut *conn)
@@ -435,12 +451,11 @@ async fn check(
         return Ok(Err(ReleaseRefused::CloseDocumentPresent { lnd, state }));
     }
 
-    // P6 — every document of the shift is accepted (ACK) or dead.
+    // P6 — every document of the shift is accepted (`accepted_sql`) or dead.
     // ordering-justified: `lnd` is unique per register — a total order.
     let open_doc: Option<(i64, String, String)> = sqlx::query_as(&format!(
         "SELECT lnd, doc_type, state FROM fiscal_documents \
-         WHERE fiscal_number = ? AND shift_id = ? \
-           AND NOT ( (state = 'ACK' AND COALESCE(server_fiscal_no, '') != '') OR {dead} ) \
+         WHERE fiscal_number = ? AND shift_id = ? AND NOT ({accepted} OR {dead}) \
          ORDER BY lnd LIMIT 1"
     ))
     .bind(fiscal_number)

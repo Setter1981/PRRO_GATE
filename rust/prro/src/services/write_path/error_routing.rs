@@ -235,7 +235,7 @@ pub enum AuditEvent {
 }
 
 impl AuditEvent {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::StageSendResult => "STAGE_SEND_RESULT",
             Self::StageSendTransientRetry => "STAGE_SEND_TRANSIENT_RETRY",
@@ -395,7 +395,7 @@ pub fn route_dps_error(err: &DpsError, doc_type: DocType, is_live_send: bool) ->
                 mac_recovery_hint: None,
             },
             AuthorizationKind::FiscalNumberNotRegistered => RoutingDecision {
-                target_state: DocState::ErrorRetryable,
+                target_state: DocState::Rejected,
                 retry_class: RetryClass::FnConfigError,
                 audit_event: AuditEvent::StageSendFnNotRegistered,
                 audit_severity: Severity::Error,
@@ -701,7 +701,7 @@ mod tests {
             DocType::Sell,
             true,
         );
-        assert_eq!(d.target_state, DocState::ErrorRetryable);
+        assert_eq!(d.target_state, DocState::Rejected);
         assert_eq!(d.retry_class, RetryClass::FnConfigError);
         assert_eq!(d.audit_event, AuditEvent::StageSendFnNotRegistered);
         assert_eq!(d.audit_severity, Severity::Error);

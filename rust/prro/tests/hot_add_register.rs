@@ -30,12 +30,15 @@ use prro::runtime::registry_reload::{
     classify_late, fingerprint, reload_and_publish, reload_and_publish_with_known,
     spawn_watch_loop, LateRegister, Reloader,
 };
+use prro::services::offline_sync::auto_replenish::{EVENT_ATTEMPT, EVENT_GRANTED};
 use prro::services::reconciliation::{ReconciliationRuntime, RuntimeView};
 use prro::services::write_path::stage_sign::SigningContext;
 use prro::transports::dps::channel::DpsChannel;
+use prro::transports::dps::dto::OfflineCodesResponse;
 use prro::transports::dps::error::DpsError;
 use prro::App;
 
+use common::scripted_dps::{DpsCall, ScriptedDps};
 use common::StubDpsChannel;
 
 const FN: &str = "4000000001";
@@ -234,11 +237,17 @@ fn channel() -> Arc<dyn DpsChannel> {
 }
 
 async fn boot_app(dir: &Path) -> App {
+    boot_app_with(dir, "").await
+}
+
+/// [`boot_app`] with more config appended.
+async fn boot_app_with(dir: &Path, extra: &str) -> App {
     let db = dir.join("r.db").display().to_string().replace('\\', "/");
     App::boot(
         AppConfig::from_toml(&format!(
             "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{db}\"\n\
-             secure_db_path = \"{db}_secure\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:8443\"\n"
+             secure_db_path = \"{db}_secure\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:8443\"\n\
+             {extra}"
         ))
         .unwrap(),
     )
@@ -250,6 +259,16 @@ async fn boot_app(dir: &Path) -> App {
 async fn stand(fn_mode: FiscalMode) -> Stand {
     let dir = tempfile::tempdir().unwrap();
     let app = boot_app(dir.path()).await;
+    stand_over(dir, app, fn_mode, channel()).await
+}
+
+/// [`stand`] over an app already started, with `main` as the service's channel.
+async fn stand_over(
+    dir: tempfile::TempDir,
+    app: App,
+    fn_mode: FiscalMode,
+    main: Arc<dyn DpsChannel>,
+) -> Stand {
     let key_dir = dir.path().join("keys");
     std::fs::create_dir_all(&key_dir).unwrap();
     add_fn(&app, FN, fn_mode).await;
@@ -258,7 +277,6 @@ async fn stand(fn_mode: FiscalMode) -> Stand {
         .unwrap();
     operator_in(&app, &key_dir, FN, PRIMARY).await;
     let keys = Arc::new(Keys);
-    let main = channel();
     let built_from = fingerprint(&app).await.unwrap();
     let first = BindingsRegistry::build_from_db(
         app.db_secure(),
@@ -795,6 +813,75 @@ async fn the_running_loop_brings_a_new_register_up_by_itself() {
         reload_audit_about(&app, LATE_FN).await,
         vec!["REGISTRY_REGISTER_BROUGHT_UP"]
     );
+
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), watch)
+        .await
+        .expect("the loop stops")
+        .expect("joined")
+        .expect("cleanly");
+}
+
+/// The automatic request on, the tax service there and holding no document of the new register: the
+/// loop asks for its codes once, the shift still closed. The register the service started with is
+/// not asked for.
+#[tokio::test]
+async fn the_running_loop_asks_once_for_the_codes_of_a_register_it_brought_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = boot_app_with(dir.path(), "\n[offline]\nauto_replenish_codes = true\n").await;
+    let calls = || Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tax = Arc::new(ScriptedDps::new(calls(), calls()));
+    tax.push_last(Err(DpsError::NotFound));
+    tax.push_ask_codes(Ok(OfflineCodesResponse {
+        codes: (0..60).map(|i| format!("code-{i}")).collect(),
+    }));
+    let there = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", there.local_addr().unwrap());
+    let s = stand_over(dir, app, FiscalMode::Test, tax.clone()).await;
+    let watcher = reloader(&s, &endpoint, None);
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let watch = spawn_watch_loop(
+        s.app.clone(),
+        watcher,
+        s.live.clone(),
+        s.publisher,
+        stopping,
+    );
+
+    add_fn(&s.app, LATE_FN, FiscalMode::Test).await;
+    operator_in(&s.app, &s.key_dir, LATE_FN, LATE_OP).await;
+
+    let codes = |event: &'static str| {
+        let db = s.app.db().clone();
+        async move {
+            let found: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT entity_id, json_extract(event_payload_json, '$.cause') FROM audit_log \
+                 WHERE event_type = ? ORDER BY audit_id",
+            )
+            .bind(event)
+            .fetch_all(&db)
+            .await
+            .unwrap();
+            found
+        }
+    };
+    for _ in 0..200 {
+        if !codes(EVENT_GRANTED).await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // The looks that follow ask for nothing more.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let once = vec![(
+        LATE_FN.to_string(),
+        Some("after_register_added".to_string()),
+    )];
+    assert_eq!(codes(EVENT_ATTEMPT).await, once);
+    assert_eq!(codes(EVENT_GRANTED).await, once);
+    let asked = |wanted: fn(&DpsCall) -> bool| tax.calls().iter().filter(|c| wanted(c)).count();
+    assert_eq!(asked(|c| matches!(c, DpsCall::LastChk(_))), 1);
+    assert_eq!(asked(|c| matches!(c, DpsCall::AskCodes(_))), 1);
 
     stop.send(true).unwrap();
     tokio::time::timeout(Duration::from_secs(10), watch)

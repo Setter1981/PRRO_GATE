@@ -289,6 +289,22 @@ pub async fn set_mode_stop_mode_tx(tx: &mut WriteTxConn<'_>, fn_id: &str) -> sql
     Ok(res.rows_affected() == 1)
 }
 
+/// `mode = DEREGISTERED` for the FN, from any mode; `false` — no such row. FINAL: migration `060`'s
+/// trigger refuses every UPDATE that would leave the mode, the two setters above and both
+/// `upsert_initial` included (they fail, nothing is written).
+///
+/// Called only by `services::deregistered` (`tests/deregistered_mover.rs` counts the callers).
+pub(crate) async fn set_mode_deregistered_tx(
+    tx: &mut WriteTxConn<'_>,
+    fn_id: &str,
+) -> sqlx::Result<bool> {
+    let res = sqlx::query("UPDATE node_state SET mode = 'DEREGISTERED' WHERE fiscal_number = ?")
+        .bind(fn_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(res.rows_affected() == 1)
+}
+
 /// A′.3 PR-O1 — operator GO_OFFLINE seam.  Flip `node_state.mode`
 /// `ONLINE → OFFLINE` for the FN.  Guarded single-statement CAS
 /// (`WHERE mode = 'ONLINE'`) so a concurrent state change is observed as

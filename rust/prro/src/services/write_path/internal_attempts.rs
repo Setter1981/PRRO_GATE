@@ -1,5 +1,6 @@
-//! The attempts of the gateway's OWN requests: the automatic Z of a shift ([`super::auto_z`]) and
-//! the BEGIN of an offline session ([`super::inline`]). Nobody sends them again under a new key,
+//! The attempts of the gateway's OWN requests: the automatic Z of a shift ([`super::auto_z`]), the
+//! BEGIN of an offline session ([`super::inline`]) and its END
+//! ([`crate::services::offline_sync::session_end`]). Nobody sends them again under a new key,
 //! as a cash program does, so a request row closed without a live document would stand in the way
 //! of its purpose for ever.
 //!
@@ -18,7 +19,7 @@
 //! `PROCESSING` here without a document is nobody's work in progress. It is closed in the
 //! transaction that makes the next attempt.
 
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
 use crate::db::models::enums::{DocState, Severity};
 use crate::db::repositories::audit_log;
@@ -35,7 +36,7 @@ pub(crate) const MAX_ATTEMPTS: u32 = 5;
 pub(crate) const STALE_CLOSED_EVENT: &str = "INTERNAL_REQUEST_LEFT_OPEN_CLOSED";
 
 /// The idempotency key of attempt `ordinal` (from 1) of the purpose whose first key is `first_key`.
-fn attempt_key(first_key: &str, ordinal: u32) -> String {
+pub(crate) fn attempt_key(first_key: &str, ordinal: u32) -> String {
     if ordinal == 1 {
         first_key.to_string()
     } else {
@@ -54,7 +55,7 @@ pub(crate) fn request_id_of(key: &str) -> [u8; 16] {
 /// Is a document of this state owed to the tax service by nobody, and never will be? A `REJECTED`
 /// one only without a number of the tax service's, one in manual reconciliation only when a person
 /// ruled it out ([`fiscal_documents::is_ruled_out`]).
-fn never_owed(state: DocState, has_server_number: bool, superseded: bool) -> bool {
+pub(crate) fn never_owed(state: DocState, has_server_number: bool, superseded: bool) -> bool {
     match state {
         DocState::Aborted | DocState::Cancelled => true,
         DocState::Rejected => !has_server_number,
@@ -88,9 +89,10 @@ pub(crate) enum LastAttempt {
     },
 }
 
-/// The attempts made for the purpose whose first key is `first_key`, judged in one transaction.
-pub(crate) async fn last_attempt_tx(
-    tx: &mut WriteTxConn<'_>,
+/// The attempts made for the purpose whose first key is `first_key`. Reads only; whoever makes the
+/// next attempt judges in the transaction that writes it.
+pub(crate) async fn last_attempt(
+    conn: &mut SqliteConnection,
     first_key: &str,
 ) -> sqlx::Result<LastAttempt> {
     let mut ordinal = 1;
@@ -101,14 +103,14 @@ pub(crate) async fn last_attempt_tx(
         let status: Option<String> =
             sqlx::query_scalar("SELECT status FROM ingress_inbox WHERE request_id = ?")
                 .bind(&request_id[..])
-                .fetch_optional(&mut **tx)
+                .fetch_optional(&mut *conn)
                 .await?;
         let document: Option<(DbDocState, bool, bool)> = sqlx::query_as(
             "SELECT state, COALESCE(server_fiscal_no, '') != '', chain_superseded_at IS NOT NULL \
              FROM fiscal_documents WHERE request_id = ?",
         )
         .bind(&request_id[..])
-        .fetch_optional(&mut **tx)
+        .fetch_optional(&mut *conn)
         .await?;
         if status.is_none() && document.is_none() {
             return Ok(LastAttempt::Free {
@@ -168,7 +170,7 @@ pub(crate) async fn claim(
     with_immediate(pool, move |tx| {
         Box::pin(async move {
             let mut entry = entry;
-            let ordinal = match last_attempt_tx(tx, &purpose.first_key).await? {
+            let ordinal = match last_attempt(tx, &purpose.first_key).await? {
                 LastAttempt::Stands { ordinal, .. } => ordinal,
                 LastAttempt::Free {
                     ordinal, left_open, ..
@@ -177,7 +179,10 @@ pub(crate) async fn claim(
                         return Ok(Claim::Refused(code));
                     }
                     if let Some((request_id, status)) = left_open {
-                        close_left_open_tx(tx, &request_id, &status, &entry).await?;
+                        let (fiscal_number, operation) =
+                            (&entry.fiscal_number, &entry.operation_type);
+                        close_left_open_tx(tx, &request_id, &status, fiscal_number, operation)
+                            .await?;
                     }
                     if ordinal > MAX_ATTEMPTS {
                         record_exhausted_tx(tx, &purpose, &entry.fiscal_number).await?;
@@ -200,11 +205,12 @@ pub(crate) async fn claim(
 
 /// Close the request row a dead process left open, with its audit row — so that the inbox reaper
 /// does not meet it later and call for a person.
-async fn close_left_open_tx(
+pub(crate) async fn close_left_open_tx(
     tx: &mut WriteTxConn<'_>,
     request_id: &[u8; 16],
     status: &str,
-    entry: &NewInboxEntry,
+    fiscal_number: &str,
+    operation_type: &str,
 ) -> anyhow::Result<()> {
     let closed = if status == "NEW" {
         ingress_inbox::mark_rejected_if_new_tx(tx, request_id).await?
@@ -215,8 +221,8 @@ async fn close_left_open_tx(
     let id_hex = hex_encode_lower(request_id);
     let payload = serde_json::json!({
         "request_id": id_hex,
-        "fiscal_number": entry.fiscal_number,
-        "operation_type": entry.operation_type,
+        "fiscal_number": fiscal_number,
+        "operation_type": operation_type,
         "prior_status": status,
     })
     .to_string();
@@ -234,7 +240,7 @@ async fn close_left_open_tx(
 }
 
 /// One CRITICAL row per purpose: the gateway gave up and a person is needed.
-async fn record_exhausted_tx(
+pub(crate) async fn record_exhausted_tx(
     tx: &mut WriteTxConn<'_>,
     purpose: &Purpose,
     fiscal_number: &str,

@@ -84,6 +84,8 @@ pub enum RecheckRefused {
     /// The document's request row rests in a state the recheck may not reopen
     /// ([`ingress_inbox::recheck_request`]); `status` is the row's.
     RequestNotReopenable { status: String },
+    /// The tax service no longer holds the register: it has nobody to answer for.
+    RegisterDeregistered,
 }
 
 impl RecheckRefused {
@@ -96,6 +98,7 @@ impl RecheckRefused {
             Self::ShiftInManualReconciliation => "RECHECK_SHIFT_IN_MANUAL_RECONCILIATION",
             Self::RegisterNotOnline { .. } => "RECHECK_REGISTER_NOT_ONLINE",
             Self::RequestNotReopenable { .. } => "RECHECK_REQUEST_NOT_REOPENABLE",
+            Self::RegisterDeregistered => crate::services::deregistered::REGISTER_DEREGISTERED,
         }
     }
 
@@ -124,6 +127,7 @@ impl RecheckRefused {
                 "the request this document was issued for rests {status}, and it was not the \
                  gateway's own closing of an unconfirmed document — escalate (support)"
             ),
+            Self::RegisterDeregistered => crate::services::deregistered::REFUSAL.to_string(),
         }
     }
 }
@@ -161,6 +165,7 @@ pub async fn check(
     let online = match NodeMode::from_sql_str(&mode) {
         Some(NodeMode::Online) => true,
         Some(NodeMode::Offline | NodeMode::GoingOffline | NodeMode::GoingOnline) => false,
+        Some(NodeMode::Deregistered) => return Ok(Err(RecheckRefused::RegisterDeregistered)),
         Some(NodeMode::StopMode | NodeMode::Blocked | NodeMode::CryptoDegraded) | None => {
             return Ok(Err(RecheckRefused::RegisterStopped { mode }));
         }

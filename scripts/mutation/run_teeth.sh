@@ -505,6 +505,15 @@ run_case "S11 timeout on the selected tests -> gate PASSES" 0 hang ""
 check    "S11 ...counted as a timeout" out_has "1 timeout"
 check    "S11 ...named as not re-run" out_has "timeout (not re-run"
 check    "S11 ...and there was NO full-suite run (the last run is the selected one)" bash -c 'case "$1" in *--cargo-arg=--test=t_a*) true ;; *) false ;; esac' _ "$(argv_last)"
+# S12 — a survivor the baseline already ACCEPTS is NOT re-run on the full suite: it is not a
+# NEW survivor whatever the full suite says, so the re-run cannot change pass/fail, and it costs
+# a whole full-suite run per accepted mutant (it cancelled three legs of #667 at their limit).
+# S3 above is the same survivor with an empty baseline: still confirmed on the full suite, RED.
+run_case "S12 accepted survivor on the selected tests -> gate PASSES" 0 survivor 'prro/src/a.rs:1:1: replace x with y
+'
+check    "S12 ...named as not re-run" out_has "accepted survivor (not re-run"
+check    "S12 ...and there was NO full-suite run (the last run is the selected one)" bash -c 'case "$1" in *--cargo-arg=--test=t_a*) true ;; *) false ;; esac' _ "$(argv_last)"
+check    "S12 ...and nothing is counted as re-run" out_has "(0 re-run on the full suite)"
 # S4 — a run that reports a verdict for a mutant it was NOT asked about leaves the assigned
 # one untested. Never "nothing survived".
 run_case "S4 verdicts for a different mutant than assigned -> refuses" 6 dropped ""

@@ -89,30 +89,43 @@ request_timeout_seconds = 30
 # interval_seconds = 3600     # 300..86400
 # max_skew_seconds = 60       # 10..3600
 
+# [registration]
+# How often the tax service is asked whether it still holds each register: at start and every
+# `check_every_secs`. "Not registered" blocks the register at once (REGISTRATION_NOT_CONFIRMED);
+# it is then asked every 10 minutes, and "not registered" again an hour or more after the first
+# answer ends the register for good (DEREGISTERED). "Registered" lifts the block. No answer, or
+# any other answer, changes nothing.
+# check_every_secs = 21600    # 600..86400
+
 # [offline]
 # Move a register to OFFLINE by itself when the tax service cannot be reached. Before a
 # request of an ONLINE register is served, a connection to the endpoint above is tried; if it
 # cannot be opened `auto_enter_probe_attempts` times in a row AND the register may work offline
-# (its shift is open, offline work is enabled for it, it has an unused offline code, its monthly
-# offline limit is not used up), it goes OFFLINE and the request is served offline. Otherwise
-# the request is refused (503 DPS_UNREACHABLE) with nothing minted, and can be retried.
+# (its shift is open, offline work is enabled for it, it has offline codes enough for the document
+# and for the shift's closing documents, its monthly offline limit is not used up), it goes
+# OFFLINE and the request is served offline. Otherwise the request is refused
+# (503 DPS_UNREACHABLE) with nothing minted, and can be retried.
 # The way back to ONLINE is automatic regardless of this setting.
-# Default: off — an outage then holds the document that met it.
-# auto_enter_on_unreachable = true
+# Default: on. `false` — an outage holds the document that met it.
+# auto_enter_on_unreachable = false
 # auto_enter_probe_attempts = 3       # 1..10
 # auto_enter_probe_timeout_ms = 1500  # 100..10000, one attempt
 #
 # Ask the tax service for offline codes by itself when a register is running low: ONLINE,
 # shift OPENED, nothing of an offline session still to send, free codes at or below the
 # minimum. A register's own min_offline_codes / max_offline_codes (when not 0) win over the
-# two numbers here. If a request gets NO ANSWER the service asks the tax service whether it
-# processed it; until that is settled (the status says CODES_REQUEST_PENDING_CHECK) the
-# automation asks for no codes and tries again after each backoff, and goes on once it is
+# two numbers here; the batch must be above the minimum, or nothing is ever asked. A request a
+# person makes without a size asks for the same batch.
+# If a request gets NO ANSWER the service asks the tax service whether it processed it; until
+# that is settled (the status says CODES_REQUEST_PENDING_CHECK) the automation asks for no codes and tries again after each backoff, and goes on once it is
 # settled. A request that breaks off half-way, or a tax service that says the chains differ,
 # stops the automation for that register (the status says AUTO_REPLENISH_STOPPED) until the
 # tax service has accepted a later document of that register.
-# Default: off - codes then come only from `prro admin request-offline-codes`.
-# auto_replenish_codes = true
+# With it on, the running service also asks ONCE, whatever the shift, right after a register was
+# added to it that is new for the tax service, and right after a register was adopted.
+# Default: on. `false` - codes come only when a person asks (`prro admin request-offline-codes`,
+# the maintenance page).
+# auto_replenish_codes = false
 # auto_replenish_min_free = 50                    # 1..2000
 # auto_replenish_batch = 500                      # 1..2000
 # auto_replenish_check_interval_seconds = 300     # 60..3600

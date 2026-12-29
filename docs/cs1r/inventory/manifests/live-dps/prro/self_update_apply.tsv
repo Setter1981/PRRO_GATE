@@ -40,6 +40,7 @@ live-dps	prro	prro::self_update_apply	an_urgent_update_over_an_open_shift_and_th
 live-dps	prro	prro::self_update_apply	every_fiscal_fact_changed_after_the_backup_is_seen	false
 live-dps	prro	prro::self_update_apply	every_kind_of_preflight_failure_changes_nothing	false
 live-dps	prro	prro::self_update_apply	failed_starts_roll_back_only_past_the_cap	false
+live-dps	prro	prro::self_update_apply	only_a_repeated_start_of_a_new_program_warns	false
 live-dps	prro	prro::self_update_apply	pre_update_backups_are_pruned_when_an_update_ends	false
 live-dps	prro	prro::self_update_apply	resolve_never_leads_to_a_start_on_a_missing_database	false
 live-dps	prro	prro::self_update_apply	the_real_program_confirms_itself_at_its_start	false

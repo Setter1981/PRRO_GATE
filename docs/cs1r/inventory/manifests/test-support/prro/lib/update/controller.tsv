@@ -1,4 +1,5 @@
 test-support	prro	prro	update::controller::tests::a_ban_switched_on_while_the_loop_waits_for_quiet_holds	false
+test-support	prro	prro	update::controller::tests::a_check_without_an_answer_is_no_problem_of_the_journal	false
 test-support	prro	prro	update::controller::tests::a_clock_set_back_starts_the_count_again	false
 test-support	prro	prro	update::controller::tests::a_detached_controller_installs_nothing	false
 test-support	prro	prro	update::controller::tests::a_failed_check_records_prints_and_logs_no_credentials	false

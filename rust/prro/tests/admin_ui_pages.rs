@@ -384,10 +384,10 @@ async fn journal_states_the_severity_in_words() {
     let ui = ui().await;
     seed_register(&ui.main, FN_A, FiscalMode::Test, "А").await;
     for (sev, event) in [
-        (Severity::Info, "E_INFO"),
-        (Severity::Warning, "E_WARNING"),
-        (Severity::Error, "E_ERROR"),
-        (Severity::Critical, "E_CRITICAL"),
+        (Severity::Info, "TEST_INFO"),
+        (Severity::Warning, "TEST_WARNING"),
+        (Severity::Error, "TEST_ERROR"),
+        (Severity::Critical, "TEST_CRITICAL"),
     ] {
         audit_log::append(&ui.main, "node_state", FN_A, event, sev, None, None)
             .await
@@ -396,10 +396,10 @@ async fn journal_states_the_severity_in_words() {
     let cookie = login(&ui, "2101").await;
     let r = send(&ui.router, get("/kasa/4000000001", Some(&cookie))).await;
     for (event, word) in [
-        ("E_INFO", "інформація"),
-        ("E_WARNING", "попередження"),
-        ("E_ERROR", "помилка"),
-        ("E_CRITICAL", "критично"),
+        ("TEST_INFO", "інформація"),
+        ("TEST_WARNING", "попередження"),
+        ("TEST_ERROR", "помилка"),
+        ("TEST_CRITICAL", "критично"),
     ] {
         let row_start = r.body.find(&format!("<td>{event}</td>")).expect(event);
         let row = &r.body[row_start..row_start + r.body[row_start..].find("</tr>").unwrap()];

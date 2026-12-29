@@ -99,6 +99,35 @@ pub enum WireResponse {
     /// `Took`: the server keeps the document (its tip, its latest check, its fiscal id);
     /// `NotTook`: the request never arrived.
     LostWithPeer(PeerTruth),
+    /// bd `PRRO_GATE-6ax5` — the register is not registered (`-13 ERROR_NOT_REGISTERED_RRO`): a
+    /// definite refusal, like [`WireResponse::Reject`] on both lanes but for the class the drain's
+    /// hold records.  **Appended LAST** (corpus-seed indices preserved).
+    NotRegistered,
+    /// bd `PRRO_GATE-ljsc` — a drain's documents are taken up to one, and that one is answered
+    /// `how`. `from_end` counts back from the END of the offline session (0 — the END itself, 1 —
+    /// the last document of the backlog); past the first document it is the first ([`aimed_at`]).
+    /// Only a drain is laid out by it.  **Appended LAST** (corpus-seed indices preserved).
+    Aimed {
+        from_end: u8,
+        how: Aim,
+    },
+}
+
+/// The answer an [`WireResponse::Aimed`] document gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Aim {
+    /// `-14 ERROR_NOT_REGISTERED_SIGNER`, before the document has a number.
+    SignerNotRegistered,
+    /// `-5`, before the document has a number.
+    SessionRefused,
+    /// An answer that cannot be used: [`WireResponse::Superseded`]'s, byte for byte.
+    Unreadable,
+}
+
+/// How many documents of a drain over a `backlog` are taken before the aimed one; `backlog` — the
+/// END is the aimed one.
+pub fn aimed_at(from_end: u8, backlog: usize) -> usize {
+    backlog.saturating_sub(from_end.into())
 }
 
 /// An ORDERED queue of per-call wire responses for a wire-hitting op.  A real
@@ -171,6 +200,16 @@ impl DpsScript {
     /// a held send makes no `lastChk`).
     pub fn lost_with_peer(truth: PeerTruth) -> Self {
         Self(vec![WireResponse::LostWithPeer(truth)])
+    }
+
+    /// The send is refused: the register is not registered.
+    pub fn not_registered() -> Self {
+        Self(vec![WireResponse::NotRegistered])
+    }
+
+    /// A drain whose document `from_end` back from the END is answered `how`.
+    pub fn aimed(from_end: u8, how: Aim) -> Self {
+        Self(vec![WireResponse::Aimed { from_end, how }])
     }
 }
 
@@ -384,6 +423,11 @@ pub enum Op {
     RoundedRepeat {
         other: bool,
     },
+    /// bd `PRRO_GATE-6ax5` — the verdict: the tax service does not know the register any more
+    /// (every later call of its is answered `-13`), and the one mover puts the register into
+    /// `DEREGISTERED`. From there on every op is refused or does nothing. No arm of
+    /// `strategy::op()`. **Appended LAST**.
+    Deregister,
 }
 
 /// The request of an [`Op::Rounded`] (shared with the link lanes). The model makes its legs

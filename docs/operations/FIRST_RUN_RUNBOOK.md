@@ -71,7 +71,9 @@ prro serve --config prro.toml
 `add-fn`:
 
 - `--fn` is exactly 10 digits, `--tax-number` 8–12 digits, `--vat-payer-inn` 12 digits,
-  `0 <= min-offline-codes <= max-offline-codes`. A violation is exit 64 with nothing written.
+  `0 <= min-offline-codes <= max-offline-codes`, and the max above the min as the two are in force
+  (`0` — the gateway's `[offline]` number; both left out — the register follows the gateway):
+  `OFFLINE_CODES_BATCH_NOT_ABOVE_MINIMUM` otherwise. A violation is exit 64 with nothing written.
 - the business's name, the point's name and the address are printed on every receipt: an empty one
   is refused `HEADER_FIELD_EMPTY`. `prro admin set-header` changes them later
   (`admin-runbook.md` §6d.8).

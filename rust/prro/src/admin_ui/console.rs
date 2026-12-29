@@ -43,7 +43,7 @@ use sha2::{Digest, Sha256};
 
 use super::glossary::{self, Tone};
 use super::html::{self, esc, money, RegisterTab};
-use super::ledger::{rounding_line, ZTotals};
+use super::ledger::{doc_state_word, rounding_line, ZTotals};
 use super::pages::{badge, format_qty, internal_error, now, session, signed_in_page, to_login};
 use super::pin::{self, CheckOutcome, DEFAULT_PIN};
 use super::security::Session;
@@ -1779,8 +1779,7 @@ async fn result_html(
         return s;
     };
     let kind = glossary::doc_type(&d.doc_type).unwrap_or(&d.doc_type);
-    let (state_word, tone) = glossary::doc_state(&d.state, d.offline_origin, d.ruled_out)
-        .unwrap_or(("невідомий стан", Tone::Warn));
+    let (state_word, tone) = doc_state_word(&d);
     s.push_str(&format!("<h2>Видано: {} № {}</h2><dl>", esc(kind), d.lnd));
     match (&d.server_fiscal_no, d.offline_origin) {
         (Some(n), _) => s.push_str(&format!(
@@ -2003,7 +2002,14 @@ fn refusal_text(op: ConsoleOp, code: &str) -> String {
             "замало офлайн-кодів, щоб закрити зміну без зв'язку — повторіть, коли зв'язок повернеться"
         }
         "NODE_STOP_MODE" => "касу зупинено — див. сторінку «Обслуговування»",
+        "NODE_WAITS_TAX_SERVICE" => {
+            "каса чекає відповіді податкової про попередній документ і запрацює сама — повторіть \
+             за хвилину"
+        }
         "NODE_BLOCKED" => "касу заблоковано",
+        "REGISTER_DEREGISTERED" => {
+            "касу знято з обліку в податковій; працюйте на новій зареєстрованій касі"
+        }
         "NODE_GOING_ONLINE" => "каса повертається онлайн — повторіть за хвилину",
         "FISCAL_REJECTED" => "податкова відхилила документ",
         "CASHIER_SHIFT_OPEN_ELSEWHERE" => "у касира вже відкрита зміна на іншій касі",
@@ -2544,7 +2550,9 @@ mod tests {
             "OFFLINE_CODES_TOO_FEW_FOR_SHIFT",
             "OFFLINE_CODES_TOO_FEW_TO_CLOSE",
             "NODE_STOP_MODE",
+            "NODE_WAITS_TAX_SERVICE",
             "NODE_BLOCKED",
+            "REGISTER_DEREGISTERED",
             "NODE_GOING_ONLINE",
             "FISCAL_REJECTED",
             "SHIFT_DURATION_LIMIT_EXCEEDED",

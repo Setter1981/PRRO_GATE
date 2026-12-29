@@ -283,49 +283,45 @@ async fn ap02_offline_accepted_stamps_sfn_but_no_seed() {
 
 // ───────────────────────────── ap03 — online reject (-11) ────────────────────
 
-/// Round-2 #3: an online `-13`/`-14` (FN / signer not registered → routing FnConfigError,
-/// node_effect FnConfigError) reject retains the incumbent `ErrorRetryable` doc target —
-/// NOT the blanket `Rejected` projection — so the R6 convergence policy routes it to
-/// RMR/STOP without a wire. The node is NOT blocked. Revert-canary: drop the FnConfigError
-/// arm in apply_outcome → the doc falls through to `Rejected` and this REDs.
+/// An online `-13` / `-14` (the register / the cashier's key is not registered: class and node
+/// effect `FnConfigError`) is a definite refusal of a document that was never numbered: `REJECTED`
+/// like any other, the seed and the number untouched, the reservation released, the node not
+/// blocked and not stopped (bd `PRRO_GATE-6ax5`; it used to rest `ERROR_RETRYABLE`).
 #[tokio::test]
-async fn ap10_online_fn_config_error_targets_error_retryable_not_rejected() {
-    let (_d, pool) = fresh_pool().await;
-    let fscl = "2000000010";
-    let doc = seed_doc(&pool, fscl, 0x11, None).await;
-    authorize(&pool, new_res(0x01, doc, fscl)).await;
-    record(
-        &pool,
-        0x01,
-        "SUBMITTED",
-        "PARSED_DPS_ENVELOPE",
-        Some("FnConfigError"),
-        "FnConfigError",
-        "Rejected",
-        Some("NotRegisteredRro"),
-        Some(&DIG[..]),
-        None,
-    )
-    .await;
+async fn ap10_online_fn_config_error_is_rejected_like_any_definite_refusal() {
+    for verdict in ["NotRegisteredRro", "NotRegisteredSigner"] {
+        let (_d, pool) = fresh_pool().await;
+        let fscl = "2000000010";
+        let doc = seed_doc(&pool, fscl, 0x11, None).await;
+        authorize(&pool, new_res(0x01, doc, fscl)).await;
+        let mode = read_mode(&pool, fscl).await;
+        record(
+            &pool,
+            0x01,
+            "SUBMITTED",
+            "PARSED_DPS_ENVELOPE",
+            Some("FnConfigError"),
+            "FnConfigError",
+            "Rejected",
+            Some(verdict),
+            Some(&DIG[..]),
+            None,
+        )
+        .await;
 
-    let r = apply(&pool, 0x01)
-        .await
-        .expect("online FnConfigError reject applies");
-    assert!(r.applied && !r.seed_advanced && r.server_fiscal_no.is_none());
-    assert_eq!(
-        read_doc_state(&pool, 0x11).await,
-        "ERROR_RETRYABLE",
-        "FnConfigError retains ErrorRetryable (not Rejected) so R6 can escalate it to RMR/STOP"
-    );
-    assert_ne!(
-        read_mode(&pool, fscl).await,
-        "BLOCKED",
-        "FnConfigError does not block the node"
-    );
-    assert_eq!(
-        read_apply_state(&pool, 0x01).await.as_deref(),
-        Some("APPLIED")
-    );
+        let r = apply(&pool, 0x01)
+            .await
+            .expect("online FnConfigError reject applies");
+        assert!(r.applied && !r.seed_advanced && r.server_fiscal_no.is_none());
+        assert_eq!(read_doc_state(&pool, 0x11).await, "REJECTED", "{verdict}");
+        assert!(read_sfn(&pool, 0x11).await.is_none());
+        assert_eq!(read_mode(&pool, fscl).await, mode, "{verdict}");
+        assert_eq!(
+            read_apply_state(&pool, 0x01).await.as_deref(),
+            Some("APPLIED")
+        );
+        assert!(read_pointer(&pool, fscl).await.is_none());
+    }
 }
 
 #[tokio::test]

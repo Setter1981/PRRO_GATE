@@ -292,6 +292,96 @@ async fn s7_p4_boot_pass_resolves_crashed_pending_reservations_wire_free() {
     );
 }
 
+/// bd `PRRO_GATE-6ax5` — whatever a crash left in flight on a register the tax service no longer
+/// holds rests as it is: a call without an answer, an answer not applied, and a call on a register
+/// whose state row is lost too (it is rebuilt in its final mode). The start does not fail on it, a
+/// second one changes nothing, and the register beside it gets its own as ever.
+#[tokio::test]
+async fn what_was_in_flight_on_a_deregistered_register_rests_as_it_is() {
+    const FN_LOST: &str = "3200000004";
+    let (_d, app, pool) = boot_app_with_db("s7gone.db").await;
+    for (fscl, doc, res) in [
+        (FN_CS, 0xA1, 0xA0),
+        (FN_HOLD, 0xC1, 0xC0),
+        (FN_LOST, 0xE1, 0xE0),
+        (FN_OK, 0xB1, 0xB0),
+    ] {
+        seed_fn(&pool, fscl).await;
+        let doc = seed_sending_doc(&pool, fscl, doc).await;
+        authorize(&pool, new_res(res, doc, fscl)).await;
+    }
+    for res in [0xC0, 0xB0] {
+        let id = Some("5100000001");
+        record(&pool, res, None, "NoNodeEffect", "Accepted", id, None, id).await;
+    }
+    for fscl in [FN_CS, FN_HOLD, FN_LOST] {
+        sqlx::query("UPDATE node_state SET mode = 'DEREGISTERED' WHERE fiscal_number = ?")
+            .bind(fscl)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO audit_log(entity_type, entity_id, event_type, severity) \
+         VALUES ('node_state', ?, 'REGISTER_DEREGISTERED', 'CRITICAL')",
+    )
+    .bind(FN_LOST)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM node_state WHERE fiscal_number = ?")
+        .bind(FN_LOST)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    for start in 1..=2 {
+        app.reconcile_pending().await.expect("the start");
+        for (fscl, doc, res, apply_state) in [
+            (FN_CS, 0xA1, 0xA0, None),
+            (FN_HOLD, 0xC1, 0xC0, Some("PENDING_APPLY")),
+            (FN_LOST, 0xE1, 0xE0, None),
+        ] {
+            assert_eq!(
+                node_mode(&pool, fscl).await,
+                "DEREGISTERED",
+                "start {start}"
+            );
+            assert_eq!(doc_state(&pool, doc).await, "SENDING", "{fscl}");
+            let rests = reservation_apply_state(&pool, res).await;
+            assert_eq!(rests.as_deref(), apply_state, "{fscl}");
+        }
+        assert_eq!(node_mode(&pool, FN_OK).await, "ONLINE");
+        assert_eq!(doc_state(&pool, 0xB1).await, "SENT", "its own is applied");
+        assert_eq!(
+            audit_count(&pool, "BOOT_LEDGER_WITHOUT_NODE_STATE_DEREGISTERED").await,
+            1
+        );
+    }
+}
+
+/// The summary of a start says how many registers it passed by because the tax service no longer
+/// holds them.
+#[tokio::test]
+async fn the_start_counts_the_deregistered_registers_it_passed_by() {
+    let (_d, app, pool) = boot_app_with_db("s7counted.db").await;
+    for (fscl, mode) in [
+        (FN_CS, "DEREGISTERED"),
+        (FN_HOLD, "DEREGISTERED"),
+        (FN_OK, "ONLINE"),
+    ] {
+        seed_fn(&pool, fscl).await;
+        sqlx::query("UPDATE node_state SET mode = ? WHERE fiscal_number = ?")
+            .bind(mode)
+            .bind(fscl)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let summary = app.reconcile_pending().await.expect("the start");
+    assert_eq!(summary.branch_f_deregistered, 2, "{summary:?}");
+}
+
 async fn audit_count(pool: &SqlitePool, event_type: &str) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE event_type = ?")
         .bind(event_type)

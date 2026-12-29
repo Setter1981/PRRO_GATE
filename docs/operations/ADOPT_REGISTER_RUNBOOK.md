@@ -199,13 +199,45 @@ afterwards stays `ONLINE` (the start takes the adopted document as our tip).
 last code in `offline_codes_dropped` of the CRITICAL row, a dry-run line beforehand). The other
 program may have asked the tax service for codes and been given exactly the ones this gateway
 held as unused (seen live 2026-12-14), then used some; an offline session on them would be
-refused at the drain. No code is requested by the adoption. Refill: `prro admin
-request-offline-codes` or «Запросити офлайн-коди» on the maintenance page (offered whenever the
-register is `ONLINE`), or the service's automatic request if `[offline] auto_replenish_codes` is
-on (off by default; it asks once the register is `ONLINE` with an opened shift and its free
-codes are at or below the minimum). Until then the register works online only: an outage does
-not move it offline (`AUTO_GO_OFFLINE_NOT_ENTERED`, `NO_OFFLINE_CODES`), and the card says
-«Закінчилися офлайн-коди».
+refused at the drain. New ones: section 10. Until they come the register works online only: an
+outage does not move it offline (`AUTO_GO_OFFLINE_NOT_ENTERED`, `NO_OFFLINE_CODES`), and the card
+says «Закінчилися офлайн-коди».
 
 Not known to the gateway: the other program's cash movements (the next shift opens with the
 cash this gateway counted last) and the offline time it used this month.
+
+## 10. Offline codes right after
+
+Unless the config says `[offline] auto_replenish_codes = false` (on by default) the **running**
+service asks the tax service for offline codes once, with the shift still closed:
+
+- right after an adoption that moved the chain (section 4 or 9; not after `ALREADY_IN_STEP` or
+  `GENESIS`);
+- right after a register is added to it, when the ledger has no document of the register and the
+  tax service, asked for its latest check, says it has none either. A register another program
+  worked with is adopted first, and that adoption asks.
+
+Free codes above the register's minimum, offline work switched off for the register, a document in
+flight: nothing is asked, as in the automatic request. The answer of the adoption — the page's
+message, the command's `ADMIN_ADOPT_REGISTER NOTE …` line — says what came of it, after the count
+of the codes dropped, if any:
+
+| What happened | The page says | What to do |
+|---|---|---|
+| codes came | «отримано нових: N» | nothing |
+| asked, the answer was lost | «нові запитано, але відповіді ДПС ще немає…» | nothing: the gateway finds out by itself and gets the codes once the shift is open |
+| the tax service refused | «нові запитано, але ДПС відмовила…» | request them by hand |
+| the chains disagree | «…ланцюжок у ДПС не збігається з нашим…» | no code is asked for until the tax service accepts a later document |
+| not asked: enough codes, or offline work is off | «нових не запитано: у каси їх достатньо» / «…офлайн-роботу для каси вимкнено» | nothing |
+| not asked: an earlier request is not settled | «…чим закінчився попередній запит, ще не відомо» | wait |
+| not asked: one request cannot lift the register above its minimum | «…одним запитом не отримати більше, ніж мінімум каси» | correct the register's minimum and batch |
+| not asked: the register was busy, or no connection | «…каса була зайнята» / «…немає зв'язку з ДПС» | request them by hand |
+| the request could not be made | «нових не отримано: запит зробити не вдалося» | request them by hand |
+| nobody asked: the setting is off, or the service is stopped | «запросіть нові» when codes were dropped, otherwise nothing | request them by hand |
+
+By hand: `prro admin request-offline-codes`, or «Запросити офлайн-коди» on the maintenance page
+(offered whenever the register is `ONLINE`). The one request is not repeated; with the setting on,
+the ordinary automatic request takes over once the shift is opened online and the free codes are at
+or below the minimum. For a register just added nobody is waiting for an answer: the audit log has
+the request's rows (`"cause": "after_register_added"`; after an adoption `"after_adoption"`), or one
+Info row `OFFLINE_CODES_AFTER_TAKEN_NOT_ASKED` with `why`.

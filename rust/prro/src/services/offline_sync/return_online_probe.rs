@@ -247,6 +247,8 @@ pub enum SkipReason {
     /// Mode is `Blocked` / `StopMode` / `CryptoDegraded` /
     /// `GoingOffline` — out of W8 scope (W7b / W9 territory).
     NodeNotOfflineOrTransition,
+    /// Mode is `Deregistered`: the tax service no longer holds the register, nothing is asked.
+    RegisterDeregistered,
     /// `node_state` row missing — probe has no FN to act on.
     /// Bootstrap-time race; next tick will re-evaluate.
     NodeStateMissing,
@@ -270,6 +272,8 @@ pub(super) fn skip_unless_offline(mode: NodeMode) -> Option<SkipReason> {
         | NodeMode::StopMode
         | NodeMode::CryptoDegraded
         | NodeMode::GoingOffline => Some(SkipReason::NodeNotOfflineOrTransition),
+        // Final: there is no register to return to.
+        NodeMode::Deregistered => Some(SkipReason::RegisterDeregistered),
     }
 }
 

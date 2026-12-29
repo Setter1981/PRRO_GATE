@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
 use crate::db::repositories::{fiscal_documents, fiscal_number_config as fn_cfg};
+use crate::services::offline_sync::auto_replenish::{codes_in_force, Settings as CodeSettings};
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::{CheckSignBlob, DpsOperator};
 use crate::transports::dps::error::DpsError;
@@ -323,9 +324,11 @@ pub struct LiveArgs {
 ///
 /// This function is called by `run_live_from_env` after key loading and
 /// channel construction; it is separate so future tests can supply a stub
-/// channel without going through env-var key loading.
+/// channel without going through env-var key loading. `codes` — the gateway's offline-code
+/// numbers, for a register that has none of its own.
 pub async fn run_live(
     pool: &SqlitePool,
+    codes: &CodeSettings,
     channel: &dyn DpsChannel,
     fn_sign: &CheckSignBlob,
     fiscal_number: &str,
@@ -364,7 +367,7 @@ pub async fn run_live(
     println!("[OK]   reach:  DPS channel connected to server");
 
     // ── Checks 3–5: what the server and the local ledger say ───────────
-    let facts = collect_live(pool, channel, fn_sign, fiscal_number).await;
+    let facts = collect_live(pool, codes, channel, fn_sign, fiscal_number).await;
     print_live_facts(&facts, fiscal_number) && all_ok
 }
 
@@ -398,7 +401,8 @@ pub struct LiveFacts {
     /// offline pool is then not read).
     pub local_tip: Result<Option<String>, String>,
     /// The offline code pool: `None` — not read (the local tip read failed); `Ok(None)` —
-    /// the register is not in `fiscal_number_config`; `Ok(Some((available, min)))`.
+    /// the register is not in `fiscal_number_config`; `Ok(Some((available, min)))`, the minimum
+    /// in force ([`codes_in_force`]).
     pub pool: Option<Result<Option<(i64, i64)>, String>>,
 }
 
@@ -410,6 +414,7 @@ pub struct LiveFacts {
 /// the tip's `data_sign` — NOT over the whole CMS blob.
 pub async fn collect_live(
     pool: &SqlitePool,
+    codes: &CodeSettings,
     channel: &dyn DpsChannel,
     fn_sign: &CheckSignBlob,
     fiscal_number: &str,
@@ -439,7 +444,7 @@ pub async fn collect_live(
     let pool_level = if local_tip.is_err() {
         None
     } else {
-        Some(offline_pool_level(pool, fiscal_number).await)
+        Some(offline_pool_level(pool, codes, fiscal_number).await)
     };
     LiveFacts {
         status,
@@ -451,6 +456,7 @@ pub async fn collect_live(
 
 async fn offline_pool_level(
     pool: &SqlitePool,
+    codes: &CodeSettings,
     fiscal_number: &str,
 ) -> Result<Option<(i64, i64)>, String> {
     let Some(cfg) = fn_cfg::get(pool, fiscal_number)
@@ -462,7 +468,8 @@ async fn offline_pool_level(
     let available = crate::db::repositories::offline_sessions::usable_codes(pool, fiscal_number)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(Some((available, cfg.min_offline_codes)))
+    let min = codes_in_force(codes, cfg.min_offline_codes, cfg.max_offline_codes).min;
+    Ok(Some((available, min)))
 }
 
 /// Print checks 3–5 of `prro doctor --live` from `facts` — the lines it has always printed.
@@ -668,7 +675,11 @@ async fn open_key_from_env(
 /// Loads the JKS key from `PRRO_LIVE_DPS_JKS_PATH` / `PRRO_LIVE_DPS_JKS_PASS`,
 /// builds the `fn_sign` blob, connects `GrpcDpsChannel`, then delegates to
 /// `run_live`.  Exits non-zero (via returned `Err`) if any FAIL verdict fires.
-pub async fn run_live_from_env(pool: &SqlitePool, args: &LiveArgs) -> anyhow::Result<()> {
+pub async fn run_live_from_env(
+    pool: &SqlitePool,
+    codes: &CodeSettings,
+    args: &LiveArgs,
+) -> anyhow::Result<()> {
     use crate::crypto::session::SigningSession;
     use crate::runtime::key_loader::build_fn_sign;
     use prro_crypto::cms::envelope::parse_cert_basic_fields;
@@ -711,6 +722,7 @@ pub async fn run_live_from_env(pool: &SqlitePool, args: &LiveArgs) -> anyhow::Re
     // ── Run live checks ────────────────────────────────────────────────
     let all_ok = run_live(
         pool,
+        codes,
         &channel,
         &fn_sign,
         &args.fiscal_number,

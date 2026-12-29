@@ -1,6 +1,6 @@
 //! The offline codes in the link lane (bd `PRRO_GATE-1v1`, step 5): the small pools and the
 //! automatic request for more ([`Op::Codes`], [`gateway::Pool`]), the faults on that request
-//! ([`Op::OnCodes`]), the re-chain of the undelivered offline tail by each of its two causes, and
+//! ([`Op::OnCodes`]), the re-chain of the undelivered offline tail by each of its three causes, and
 //! the properties P10 and P11.
 //!
 //! **P10 — codes** ([`Case::p10_codes`], after every step): a code is in at most one issued
@@ -8,7 +8,9 @@
 //! saw used it gave; the gateway's codes are, code by code, what [`Held`] says of the answers that
 //! came back (most of an answer is codes the register already has), the documents and the
 //! adoptions, and its own counts (`inserted`, `deduped`, `free`) are true; no code still free here
-//! is one the server saw used; a request is made only with the shift `OPENED`.
+//! is one the server saw used; a request is made only with the shift `OPENED` — but for the ONE that
+//! follows a person's adoption of the register, inside that action, with every other condition of the
+//! automatic request met ([`Case::p10_when_it_asked`]; the prefix's adoption too).
 //!
 //! **P11 — the printed hash** ([`Case::p11_printed_hashes`], after every round and every step): a
 //! document's hash changes only by an `OFFLINE_TAIL_RECHAINED` row that names the old one and the
@@ -17,9 +19,8 @@
 //! neither its hash nor its stored signed file.
 //!
 //! **P6 and P4** each admit a little more, exactly: P6 the two rows of [`CODES_FINDINGS`]'
-//! `CODES-1` and the one of `CODES-5`; P4 the documented refusals of a short pool
-//! ([`Case::the_pool_is_short`]) and a request the lane itself killed before its document
-//! ([`Case::the_lane_killed_it`]).
+//! `CODES-1`; P4 the documented refusals of a short pool ([`Case::the_pool_is_short`]) and a
+//! request the lane itself killed before its document ([`Case::the_lane_killed_it`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -201,6 +202,8 @@ const HELD_AGAIN: &str = "codes: a request returned codes the register already h
 const SPENT_AGAIN: &str =
     "codes: a request returned a code the register had spent locally and not delivered";
 const DIED_AT_A_TAKEN_REQUEST: &str = "codes: the process died at a request the server took";
+/// Counted, not demanded.
+const AFTER_ADOPTION: &str = "codes: the one request after an adoption";
 
 /// Demanded as the lane's [`super::REACH`].
 pub const CODES_REACH: &[&str] = &[
@@ -221,6 +224,9 @@ pub const CODES_REACH: &[&str] = &[
     HELD_AGAIN,
     SPENT_AGAIN,
     DIED_AT_A_TAKEN_REQUEST,
+    "re-chain after an online document taken under the tail: a document or more",
+    "re-chain after an online document taken under the tail: 3 documents or more",
+    "re-chain after an online document taken under the tail: the tail accepted",
 ];
 
 /// The counters of one cause: `(any, three or more, the tail accepted)`.
@@ -228,13 +234,14 @@ fn reach_of(cause: &str) -> Option<(&'static str, &'static str, &'static str)> {
     match cause {
         "codes_request_confirmed_late" => Some((CODES_REACH[3], CODES_REACH[4], CODES_REACH[7])),
         "ruling_not_accepted" => Some((CODES_REACH[5], CODES_REACH[6], CODES_REACH[8])),
+        "held_online_accepted" => Some((CODES_REACH[17], CODES_REACH[18], CODES_REACH[19])),
         _ => None,
     }
 }
 
 // ─── the findings ─────────────────────────────────────────────────────────────────
 
-/// A finding of the codes' part, known and not fixed (as [`super::person::PersonFinding`]).
+/// A finding of the codes' part, known and not fixed.
 pub struct CodesFinding {
     pub id: &'static str,
     pub condition: &'static str,
@@ -276,29 +283,6 @@ pub const CODES_FINDINGS: &[CodesFinding] = &[
                is proven by a_receipt_held_behind_our_own_lost_codes_request_is_ruled_not_accepted: \
                the ruling moves no seed (the receipt was never SENT); the next receipt's \
                settle_before_document moves it to the request's hash.",
-    },
-    CodesFinding {
-        id: "CODES-5",
-        condition: "the lane's own kill fired while the POS request ran; the link's log shows that \
-                    the killed call was that register's latest-check question and that the request \
-                    made no send; the register had earlier made a codes request that got no answer: \
-                    the link lost the answer, or the process died at the request, the server took \
-                    it or may have taken it",
-        admitted: "P6: ONE INBOX_REAPER_NO_DOC_TERMINALISED row, of that request, doc_state null",
-        still_demanded: "P6 for a second such row and for any other request's; every replay of the \
-                         key answers 422 INBOX_REJECTED; the next request is judged as any",
-        reproduction: "codes_5_a_kill_at_the_question_before_a_document_is_a_critical_row",
-        note: "THE MASK GOES when bd PRRO_GATE-dc34 merges. (Its second road, a request that never \
-               left, is gone: such a request leaves nothing to ask about — \
-               codes_5_a_kill_at_the_question_after_a_request_that_never_left_is_a_critical_row.) \
-               What the row starts: \
-               the problem journal records its event type as OUR defect (problems::classify, the \
-               default arm) with no register named (the payload carries none), and a new such \
-               problem wakes the telemetry report (problems/journal.rs, tick); the maintenance \
-               page does not show it (its entity is the request); the node's mode is not touched \
-               (inbox_reaper::apply_reap writes the inbox status and the row). The question is asked at \
-               write_path/inline.rs:1503, the inbox row goes NEW -> PROCESSING only after it, at \
-               write_path/stage_acquire.rs:275, so a kill there leaves it NEW.",
     },
 ];
 
@@ -361,14 +345,14 @@ pub struct Codes {
     /// CODES-4: the hashes of the requests the server took whose answer never came back (dropped by
     /// the link, or the process died at the request).
     answer_lost: HashSet<[u8; 32]>,
-    /// CODES-5: the registers whose codes request, taken or perhaps taken, lost its answer (the
-    /// same two ways).
+    /// The registers whose codes request, taken or perhaps taken, lost its answer (the same two
+    /// ways): their next online document asks a question first.
     maybe_taken: HashSet<usize>,
-    /// CODES-5: did the request just sent die at its question, and the HTTP status it answered.
+    /// Did the request just sent die at that question, and the HTTP status it answered.
     died_at_the_question: bool,
     status: Option<u16>,
-    /// CODES-5: the keys of the requests that died so, and whether the one row was admitted.
-    dead_requests: HashMap<String, bool>,
+    /// The keys of the requests that died so.
+    dead_requests: HashSet<String>,
 }
 
 impl Case {
@@ -376,7 +360,8 @@ impl Case {
         self.lane.registers.iter().position(|r| r.fn_id == fn_id)
     }
 
-    /// The step's requests for codes: the reach counters, what CODES-4 and CODES-5 go by.
+    /// The step's requests for codes: the reach counters, what CODES-4 and a death at the question
+    /// go by.
     pub(super) fn look_at_codes_calls(&mut self, calls: &[CodesCall]) {
         for c in calls {
             self.reach.insert(REQUEST_MADE);
@@ -405,8 +390,10 @@ impl Case {
         }
     }
 
-    /// CODES-5's condition (see [`CODES_FINDINGS`]) on the request just sent, from the link's log
-    /// (`before`: its length when the request was sent) and the lane's record of lost answers.
+    /// Did the request just sent die at its question? The lane's own kill fired while it ran, the
+    /// killed call was the register's latest-check question, the request made no send, and the
+    /// register had a codes request with no answer: from the link's log (`before`: its length when
+    /// the request was sent) and the lane's record of lost answers.
     pub(super) fn look_at_the_death(
         &mut self,
         reg: usize,
@@ -430,24 +417,21 @@ impl Case {
             });
         if self.codes.died_at_the_question {
             self.person
-                .count("CODES-5: died at the question, a codes answer lost");
+                .count("codes: died at the question, a codes answer lost");
         }
     }
 
     /// The request just sent has key `idem`: if it died at the question, it is remembered.
     pub(super) fn died_before_its_document(&mut self, idem: &str) {
         if std::mem::take(&mut self.codes.died_at_the_question) {
-            self.codes
-                .dead_requests
-                .entry(idem.to_string())
-                .or_insert(false);
+            self.codes.dead_requests.insert(idem.to_string());
         }
     }
 
-    /// A LANE CORRECTION to P4, under CODES-5's condition: a process the lane killed is not a
-    /// refusal to sell. That one unanswered request only.
+    /// A LANE CORRECTION to P4, for a request that died at its question: a process the lane killed
+    /// is not a refusal to sell. That one unanswered request only.
     pub(super) fn the_lane_killed_it(&mut self, idem: &str, ans: &Ans) -> bool {
-        let killed = matches!(ans, Ans::NoAnswer) && self.codes.dead_requests.contains_key(idem);
+        let killed = matches!(ans, Ans::NoAnswer) && self.codes.dead_requests.contains(idem);
         if killed {
             self.person
                 .count("lane correction: P4 excused a request the lane killed before its document");
@@ -457,7 +441,7 @@ impl Case {
 
     /// The correction's price: every replay of such a request's key answers the refusal by name.
     pub(super) fn p3_a_dead_request_is_refused_by_name(&self, idem: &str, ans: &Ans) {
-        if !self.codes.dead_requests.contains_key(idem) {
+        if !self.codes.dead_requests.contains(idem) {
             return;
         }
         let named = matches!(ans, Ans::Refused(code) if code == "INBOX_REJECTED");
@@ -473,39 +457,14 @@ impl Case {
         }
     }
 
-    /// CODES-5: is `payload` the one row admitted, of a request that died at the question? (The
-    /// inbox only names the request the row is about.)
-    async fn the_row_of_a_dead_request(&mut self, payload: &str) -> bool {
-        let p: serde_json::Value = serde_json::from_str(payload).unwrap_or_default();
-        let idem: Option<String> = sqlx::query_scalar(
-            "SELECT idempotency_key FROM ingress_inbox WHERE lower(hex(request_id)) = ?",
-        )
-        .bind(p["request_id"].as_str().unwrap_or_default())
-        .fetch_optional(self.lane.db())
-        .await
-        .unwrap();
-        let seen = idem.and_then(|i| self.codes.dead_requests.get_mut(&i));
-        p.get("doc_state").is_some_and(|s| s.is_null())
-            && seen.is_some_and(|seen| !std::mem::replace(seen, true))
-    }
-
-    /// CODES-1 and CODES-5: the Critical rows P6 admits, by `audit_id` (see [`CODES_FINDINGS`]).
+    /// CODES-1: the Critical rows P6 admits, by `audit_id` (see [`CODES_FINDINGS`]).
     pub(super) async fn codes_rows_admitted(
         &mut self,
         rows: &[AuditRow],
         calls: &[CodesCall],
     ) -> HashSet<i64> {
         let mut admitted = HashSet::new();
-        for (id, event, severity, payload, _) in rows {
-            if severity == "CRITICAL"
-                && event == "INBOX_REAPER_NO_DOC_TERMINALISED"
-                && self.the_row_of_a_dead_request(payload).await
-            {
-                admitted.insert(*id);
-                self.findings.insert("CODES-5");
-                self.person.count("CODES-5: one row admitted");
-                continue;
-            }
+        for (id, event, severity, ..) in rows {
             if severity != "CRITICAL"
                 || !matches!(
                     event.as_str(),
@@ -592,10 +551,9 @@ impl Case {
         .unwrap();
         let short = match code {
             // The receipt's own code, the BEGIN's if this session has none, the Z's, and the BEGIN's
-            // of a next session.
-            "OFFLINE_CODE_RESERVE_HELD" => free < 1 + i64::from(!begin) + 1 + 1,
+            // of a next session. The automatic entry counts the same (PRRO_GATE-66oy).
+            "OFFLINE_CODE_RESERVE_HELD" | "DPS_UNREACHABLE" => free < 1 + i64::from(!begin) + 1 + 1,
             "OFFLINE_SESSION_BEGIN_PENDING" => free == 0 && !begin,
-            "DPS_UNREACHABLE" => free == 0,
             _ => false,
         };
         if short {
@@ -607,14 +565,51 @@ impl Case {
         short
     }
 
+    /// P10, when a request may be made. By the loop: only with the shift `OPENED`. Inside a person's
+    /// action: only the adoption asks, once, whatever the shift is; the automatic request is on, the
+    /// register ONLINE, nothing undelivered, nothing in flight, the free codes at the minimum or
+    /// below, the automation not stopped (its latest row neither a request without an outcome nor a
+    /// suspected fork). Not looked at: the codes of documents never delivered against the largest
+    /// request — the lane's register never has so many.
+    fn p10_when_it_asked(&mut self, calls: &[CodesCall]) {
+        let on = (self.lane.gw().app.config().offline).auto_replenish_codes;
+        for c in calls {
+            if c.phase != "operator" {
+                if c.shift_state != "OPENED" {
+                    self.fail(P10, format!("asked with the shift not OPENED: {c:?}"));
+                }
+                continue;
+            }
+            let stopped = matches!(
+                c.at.row_before.as_deref(),
+                Some("AUTO_REPLENISH_ATTEMPT" | "AUTO_REPLENISH_FORK_SUSPECTED")
+            );
+            let may = on
+                && c.at.since_adoption == 1
+                && c.at.mode == "ONLINE"
+                && c.at.undelivered == 0
+                && c.at.in_flight == 0
+                && c.at.free <= gateway::ASK_AT
+                && !stopped;
+            if !may {
+                self.fail(
+                    P10,
+                    format!(
+                        "asked inside a person's action, not as the one after an adoption: {c:?}"
+                    ),
+                );
+            }
+            self.reach.insert(AFTER_ADOPTION);
+            self.person.count(AFTER_ADOPTION);
+        }
+    }
+
     /// P10 (see the module docs).
     pub(super) async fn p10_codes(&mut self, rows: &[AuditRow], calls: &[CodesCall]) {
         if self.reads.is_some() {
             return;
         }
-        if let Some(c) = calls.iter().find(|c| c.shift_state != "OPENED") {
-            self.fail(P10, format!("asked with the shift not OPENED: {c:?}"));
-        }
+        self.p10_when_it_asked(calls);
         for reg in 0..self.lane.registers.len() {
             let fn_id = self.lane.registers[reg].fn_id.clone();
             let docs = gateway::ledger(self.lane.db(), &fn_id).await;
@@ -920,6 +915,9 @@ impl Case {
         self.codes.mark = self.audit_mark;
         let calls = self.lane.link.take_codes_calls();
         self.look_at_codes_calls(&calls);
+        if self.reads.is_none() {
+            self.p10_when_it_asked(&calls);
+        }
         // The codes the register began with, and those of the prefix's answers.
         for reg in 0..self.lane.registers.len() {
             let came = (self.lane.link).codes_arrived(&self.lane.registers[reg].fn_id);

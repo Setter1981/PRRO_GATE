@@ -854,6 +854,10 @@ pub enum ResendRefused {
     /// than the minimum gap. Nothing is recorded; ask again after `wait_secs`.
     #[error("the previous attempt may still be in flight: wait {wait_secs} s")]
     TooSoon { wait_secs: i64 },
+    /// The tax service's "not registered" stands (`registration_check::suspicion_stands`): nothing
+    /// is sent for the register, under either authority. The hold rests as it is.
+    #[error("REGISTRATION_NOT_CONFIRMED: the tax service says the register is not registered")]
+    RegistrationNotConfirmed,
     /// A lower-level SQLite error.
     #[error(transparent)]
     Db(sqlx::Error),
@@ -863,6 +867,10 @@ pub enum ResendRefused {
 /// `BEGIN IMMEDIATE` — the only constructor of [`ResendPermit`].
 ///
 /// Refuses unless ALL hold, in this order:
+///   0. the tax service's "not registered" does not stand over the register
+///      (`registration_check::suspicion_stands`, under either authority) — while it does, the
+///      gateway may ask about the register and sends nothing for it
+///      ([`ResendRefused::RegistrationNotConfirmed`]);
 ///   1. the reservation is a resting transient hold ([`HELD_TRANSIENT_HOLD_FROM_WHERE`]) —
 ///      `OUTCOME_OBSERVED` + `PENDING_APPLY` + `TransientRetry`, the node's active reservation at the
 ///      current generation, its document `SENDING` ([`ResendRefused::NotHeld`]);
@@ -876,7 +884,9 @@ pub enum ResendRefused {
 ///   3. `envelope_hash` (of the envelope the caller rebuilt from the stored signed file) equals the
 ///      reservation's stored envelope hash ([`ResendRefused::BytesDiffer`]);
 ///   4. the node seed equals the document's `previous_hash` — the 4-pre check of the first send,
-///      repeated because time has passed ([`ResendRefused::SeedMoved`]) — not for a drain hold,
+///      repeated because time has passed ([`ResendRefused::SeedMoved`]) — or the seed is the last
+///      of the offline documents the register sold over it, none of which has left
+///      ([`only_an_undelivered_tail_stands_over`], under either authority) — not for a drain hold,
 ///      whose predecessor (for the register's first document: that there is no check at all) the
 ///      `lastChk` before the resend proved;
 ///   5. the document's real wire attempts (`transport_trace`, `is_probe = 0`, the first send
@@ -914,6 +924,21 @@ pub(crate) async fn authorize_resend(
     use crate::services::reconciliation::held_resolution::{
         is_drain_hold, is_held_session_end, AUTO_RESOLVABLE_DOC_TYPES, NC03_RESTORED_EVENT,
     };
+    use crate::services::registration_check;
+    let register: Option<String> = sqlx::query_scalar(
+        "SELECT fiscal_number FROM delivery_reservation WHERE reservation_id = ?",
+    )
+    .bind(&reservation_id[..])
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ResendRefused::Db)?;
+    let register = register.ok_or(ResendRefused::NotHeld)?;
+    if registration_check::suspicion_stands_on(&mut *tx, &register)
+        .await
+        .map_err(ResendRefused::Db)?
+    {
+        return Err(ResendRefused::RegistrationNotConfirmed);
+    }
     let hold = match authority {
         ResendAuthority::HeldResolver { .. } => HELD_TRANSIENT_HOLD_FROM_WHERE,
         ResendAuthority::Operator { .. } => RESTING_HOLD_FROM_WHERE,
@@ -1026,8 +1051,20 @@ pub(crate) async fn authorize_resend(
 
     // An online document's predecessor check, under either authority; an offline one (the
     // resolver's drain hold, E2, or the operator's re-send) has its predecessor proven by the
-    // `lastChk` asked just before (`held_resolution::decide`).
-    if offline_fiscal_no.is_none() && node_seed.as_deref() != previous_hash.as_deref() {
+    // `lastChk` asked just before (`held_resolution::decide`). The one case where the seed stands
+    // elsewhere and the document may still go: the register sold offline over it, and nothing of
+    // what it sold has left (bd `PRRO_GATE-hdgz`).
+    if offline_fiscal_no.is_none()
+        && node_seed.as_deref() != previous_hash.as_deref()
+        && !only_an_undelivered_tail_stands_over(
+            tx,
+            &doc_blob,
+            previous_hash.as_deref(),
+            node_seed.as_deref(),
+        )
+        .await
+        .map_err(ResendRefused::Db)?
+    {
         return Err(ResendRefused::SeedMoved);
     }
 
@@ -1628,16 +1665,13 @@ pub async fn apply_outcome(
                     // seed NOT advanced, SFN NOT stamped — the row rests non-issued).
                     doc_from_sending(tx, doc_id, DocState::Rejected).await?;
                 }
-                Some("FnConfigError") => {
-                    // Round-2 #3: `-13`/`-14` (FN / signer not registered) retains the
-                    // incumbent `ErrorRetryable` target — NOT the blanket `Rejected`
-                    // projection. The R6 convergence policy then routes it to RMR/STOP
-                    // WITHOUT a wire; a `Rejected` doc would never be escalated.
-                    doc_from_sending(tx, doc_id, DocState::ErrorRetryable).await?;
-                }
                 _ => {
                     // A definitive pre-SENT reject leaves `Sending` for `Rejected` (D2:
                     // seed NOT advanced, SFN NOT stamped — the row rests non-issued).
+                    // `-13`/`-14` (`FnConfigError`) among them. Round-2 #3 sent those two to
+                    // `ErrorRetryable`; reversed 2026-12-27 (planner; bd `PRRO_GATE-6ax5`):
+                    // nothing was numbered, so `Rejected` cannot double-issue, and the old
+                    // route left the request open for ever over a document nobody could rule on.
                     doc_from_sending(tx, doc_id, DocState::Rejected).await?;
                 }
             }
@@ -1894,8 +1928,9 @@ pub struct CompletionResult {
     pub rewound_predecessor_seed: Option<Option<[u8; 32]>>,
     /// The offline documents behind the held one that a `NotAcceptedOfflineDeliverRest` completion
     /// left to be delivered (`(document_id, lnd)`, in `lnd` order) — then nothing was cancelled and
-    /// the seed was not rewound. Empty for every other resolution, and for that one with nothing
-    /// behind the held document.
+    /// the seed was not rewound; or the ones the register sold over an ONLINE document that is
+    /// `Accepted` now — then the seed was not advanced. Empty for every other resolution, and for
+    /// those with nothing behind the held document.
     pub kept_tail: Vec<(DocumentId, i64)>,
 }
 
@@ -1993,7 +2028,8 @@ pub enum CompletionError {
 ///    otherwise, whole tx rolls back);
 /// 3. the origin-split effect per resolution:
 ///    - `Accepted{F}` — stamp F; **online** advances the seed from the document's immutable
-///      `unsigned_xml_sha256`, **offline** performs zero seed writes (chain already advanced);
+///      `unsigned_xml_sha256` (left alone when the register sold offline over it: `kept_tail`),
+///      **offline** performs zero seed writes (chain already advanced);
 ///    - `NotAccepted` (online) — document `Sending -> RequiresManualReconciliation`, marked ruled
 ///      out (`fiscal_documents::is_ruled_out`), seed unchanged;
 ///    - `MacReseed{seed}` — install the operator seed, move the document to its manual state
@@ -2177,6 +2213,12 @@ pub async fn complete_operator_pending(
                 .await
                 .map_err(completion_from_apply)?;
             if online {
+                // The register sold offline over it (bd `PRRO_GATE-hdgz`): the seed stays at the
+                // last of those documents — it is the register's chain — and the drain re-chains
+                // them onto this one before its first send.
+                kept_tail = undelivered_tail_over(tx, &fiscal_number, doc_lnd).await?;
+            }
+            if online && kept_tail.is_empty() {
                 let sha = unsigned_sha.ok_or(CompletionError::MissingSeedHash)?;
                 let arr: [u8; 32] = sha.as_slice().try_into().map_err(|_| {
                     CompletionError::Db(sqlx::Error::Decode(
@@ -2474,6 +2516,74 @@ async fn undelivered_successors(
     }
 
     Ok(undelivered)
+}
+
+/// The offline documents the register sold over the ONLINE document of `doc_lnd` while its answer
+/// was lost (bd `PRRO_GATE-hdgz`): [`undelivered_successors`] in the register's live offline
+/// session; empty with no live session, or nothing issued in it. Reads only.
+async fn undelivered_tail_over(
+    tx: &mut WriteTxConn<'_>,
+    fiscal_number: &str,
+    doc_lnd: i64,
+) -> Result<Vec<(DocumentId, i64)>, CompletionError> {
+    let live: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT offline_session_id FROM offline_sessions \
+         WHERE fiscal_number = ? AND state IN ('OPENING','OPEN','DRAINING') LIMIT 1",
+    )
+    .bind(fiscal_number)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(CompletionError::Db)?;
+    match live {
+        Some(session) => undelivered_successors(tx, fiscal_number, &session, doc_lnd).await,
+        None => Ok(Vec::new()),
+    }
+}
+
+/// May an online document whose `previous_hash` is no longer the node's seed still be sent again:
+/// everything after it is [`undelivered_tail_over`] it, that tail starts from the document's own
+/// `previous_hash` and ends at the seed, and no byte of it has ever left (no delivery reservation
+/// with `call_started_at`). Then what the tax service holds is still what stood before the document.
+async fn only_an_undelivered_tail_stands_over(
+    tx: &mut WriteTxConn<'_>,
+    document_id: &[u8],
+    previous_hash: Option<&[u8]>,
+    node_seed: Option<&[u8]>,
+) -> sqlx::Result<bool> {
+    let (fiscal_number, doc_lnd): (String, i64) =
+        sqlx::query_as("SELECT fiscal_number, lnd FROM fiscal_documents WHERE document_id = ?")
+            .bind(document_id)
+            .fetch_one(&mut **tx)
+            .await?;
+    let tail = match undelivered_tail_over(tx, &fiscal_number, doc_lnd).await {
+        Ok(tail) => tail,
+        Err(CompletionError::Db(e)) => return Err(e),
+        // Something after the document is neither undelivered nor dead.
+        Err(_) => return Ok(false),
+    };
+    let mut starts_from = None;
+    let mut ends_at = None;
+    for (id, _) in &tail {
+        let (previous, own, has_left): (Option<Vec<u8>>, Option<Vec<u8>>, bool) = sqlx::query_as(
+            "SELECT previous_hash, unsigned_xml_sha256, \
+                    EXISTS(SELECT 1 FROM delivery_reservation r \
+                            WHERE r.document_id = fiscal_documents.document_id \
+                              AND r.call_started_at IS NOT NULL) \
+             FROM fiscal_documents WHERE document_id = ?",
+        )
+        .bind(DbDocumentId(*id))
+        .fetch_one(&mut **tx)
+        .await?;
+        if has_left {
+            return Ok(false);
+        }
+        starts_from.get_or_insert(previous);
+        ends_at = own;
+    }
+    Ok(
+        starts_from.is_some_and(|root| root.as_deref() == previous_hash)
+            && ends_at.as_deref() == node_seed,
+    )
 }
 
 /// CS-3 gap 4b — cancel every one of [`undelivered_successors`] (the sole

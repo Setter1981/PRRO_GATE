@@ -19,12 +19,16 @@ async fn unauthenticated_pages_redirect_to_login() {
     for path in ["/", "/kasa/4000000001", "/pin"] {
         let r = send(&ui.router, get(path, None)).await;
         assert_eq!(r.status, StatusCode::SEE_OTHER, "{path}");
-        assert_eq!(r.location(), Some("/login"), "{path}");
+        assert_eq!(
+            r.location(),
+            Some(format!("/login?next={path}").as_str()),
+            "{path}"
+        );
     }
     // A made-up session cookie is no session.
     let fake = format!("prro_admin={}", "ab".repeat(32));
     let r = send(&ui.router, get("/", Some(&fake))).await;
-    assert_eq!(r.location(), Some("/login"));
+    assert_eq!(r.location(), Some("/login?next=/"));
     // The sign-in page itself is reachable and asks for the PIN.
     let r = send(&ui.router, get("/login", None)).await;
     assert_eq!(r.status, StatusCode::OK);
@@ -214,7 +218,130 @@ async fn post_without_csrf_token_or_from_a_foreign_origin_is_403() {
         r.set_cookies()
     );
     let r = send(&ui.router, get("/", Some(&cookie))).await;
-    assert_eq!(r.location(), Some("/login"), "signed out");
+    assert_eq!(r.location(), Some("/login?next=/"), "signed out");
+}
+
+/// Submits `pin` in the sign-in form `page` — with every hidden field the form holds.
+async fn submit_pin(ui: &Ui, page: &Resp, pin: &str) -> Resp {
+    let token = page
+        .cookie_value("prro_login_csrf")
+        .expect("login csrf cookie");
+    let next = next_field(page);
+    let mut form = vec![("csrf", token.as_str()), ("pin", pin)];
+    if let Some(n) = &next {
+        form.push(("next", n));
+    }
+    send(
+        &ui.router,
+        post("/login", Some(&format!("prro_login_csrf={token}")), &form),
+    )
+    .await
+}
+
+/// The form's hidden `next`, as a browser reads it.
+fn next_field(page: &Resp) -> Option<String> {
+    let (_, rest) = page.body.split_once("name=\"next\" value=\"")?;
+    let (value, _) = rest.split_once('"')?;
+    Some(value.replace("&#61;", "=").replace("&amp;", "&"))
+}
+
+/// The partner's program opens `/nova-kasa` for the shop's owner: the PIN leads there, not to
+/// the main page. The query survives, and a wrong PIN on the way loses nothing.
+#[tokio::test]
+async fn the_pin_leads_to_the_page_that_was_asked_for() {
+    let ui = ui().await;
+    for (asked, login_page) in [
+        ("/nova-kasa", "/login?next=/nova-kasa"),
+        (
+            "/kasa/4000000001?page=2&q=%D0%9A+1",
+            "/login?next=/kasa/4000000001%3Fpage%3D2%26q%3D%25D0%259A%2B1",
+        ),
+    ] {
+        let r = send(&ui.router, get(asked, None)).await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{asked}");
+        assert_eq!(r.location(), Some(login_page));
+
+        let form = send(&ui.router, get(login_page, None)).await;
+        assert_eq!(form.status, StatusCode::OK);
+        let wrong = submit_pin(&ui, &form, "0000").await;
+        assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(next_field(&wrong).as_deref(), Some(asked), "kept");
+        let r = submit_pin(&ui, &wrong, "2101").await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER);
+        assert_eq!(r.location(), Some(asked));
+
+        // Signed in already: the same address leads there at once.
+        let cookie = format!("prro_admin={}", r.cookie_value("prro_admin").unwrap());
+        let r = send(&ui.router, get(login_page, Some(&cookie))).await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER);
+        assert_eq!(r.location(), Some(asked));
+    }
+}
+
+/// The sign-in never sends a person to another site, nor round in a circle: such an address
+/// leads to the main page — from the address line and from a form somebody made up.
+#[tokio::test]
+async fn the_pin_never_leads_away_from_the_page() {
+    let ui = ui().await;
+    let cookie = login(&ui, "2101").await;
+    let at_the_limit = format!("/{}", "a".repeat(511));
+    let over = format!("/{}", "a".repeat(512));
+    for (encoded, raw) in [
+        ("//host/x", "//host/x"),
+        ("https://host/x", "https://host/x"),
+        ("/x%3Fto%3Dhttps://host", "/x?to=https://host"),
+        ("/%5Chost", "/\\host"),
+        ("/%09/host", "/\t/host"),
+        ("/x%0D%0ASet-Cookie:a", "/x\r\nSet-Cookie:a"),
+        ("/%D0%BA", "/к"),
+        ("nova-kasa", "nova-kasa"),
+        ("", ""),
+        (over.as_str(), over.as_str()),
+        ("/login", "/login"),
+        ("/login%3Fnext%3D/login", "/login?next=/login"),
+        ("/logout", "/logout"),
+    ] {
+        let address = format!("/login?next={encoded}");
+        let form = send(&ui.router, get(&address, None)).await;
+        assert_eq!(form.status, StatusCode::OK, "{raw:?}");
+        assert_eq!(next_field(&form), None, "{raw:?}");
+        let r = send(&ui.router, get(&address, Some(&cookie))).await;
+        assert_eq!(r.location(), Some("/"), "{raw:?}: signed in already");
+
+        let token = form.csrf();
+        let r = send(
+            &ui.router,
+            post(
+                "/login",
+                Some(&format!("prro_login_csrf={token}")),
+                &[("csrf", &token), ("pin", "2101"), ("next", raw)],
+            ),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{raw:?}");
+        assert_eq!(r.location(), Some("/"), "{raw:?}: from the form");
+    }
+    // The longest address allowed still works; one byte more is asked for without it.
+    let r = send(
+        &ui.router,
+        get(&format!("/login?next={at_the_limit}"), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(r.location(), Some(at_the_limit.as_str()));
+    let long_query = format!("/pin?{}", "a".repeat(508));
+    let r = send(&ui.router, get(&long_query, None)).await;
+    assert_eq!(r.location(), Some("/login"));
+}
+
+/// Only a `GET` can be asked again after the PIN: a form's address is not carried.
+#[tokio::test]
+async fn a_post_without_a_session_goes_to_the_bare_sign_in_page() {
+    let ui = ui().await;
+    for path in ["/pin", "/logout", "/nova-kasa/kasa"] {
+        let r = send(&ui.router, post(path, None, &[("csrf", "x")])).await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{path}");
+        assert_eq!(r.location(), Some("/login"), "{path}");
+    }
 }
 
 #[tokio::test]
@@ -235,10 +362,10 @@ async fn session_ends_after_fifteen_idle_minutes() {
     ui.clock.advance_secs(15 * 60 + 1);
     let r = send(&ui.router, get("/", Some(&cookie))).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
-    assert_eq!(r.location(), Some("/login"));
+    assert_eq!(r.location(), Some("/login?next=/"));
     // Gone for good, not just this once.
     let r = send(&ui.router, get("/", Some(&cookie))).await;
-    assert_eq!(r.location(), Some("/login"));
+    assert_eq!(r.location(), Some("/login?next=/"));
 }
 
 #[tokio::test]
@@ -406,7 +533,7 @@ async fn default_pin_banner_until_changed_then_the_old_pin_is_rejected() {
     // The old session ended with the change; the new one works and has no banner.
     assert_eq!(
         send(&ui.router, get("/", Some(&cookie))).await.location(),
-        Some("/login")
+        Some("/login?next=/")
     );
     let r = send(&ui.router, get("/", Some(&fresh))).await;
     assert_eq!(r.status, StatusCode::OK);

@@ -152,7 +152,7 @@ async fn one(
                 .await;
         }
         Err((code, why)) => {
-            tracing::warn!(target: "prro::offline", fiscal_number, code, "the collector's offline wish is refused: {why}");
+            tracing::info!(target: "prro::offline", fiscal_number, code, "the collector's offline wish is refused: {why}");
             audit_log::append(
                 pool,
                 "fn",
@@ -240,6 +240,9 @@ fn code(e: &AdminError) -> String {
         AdminError::NoOfflineCodes { .. } => "NO_OFFLINE_CODES".to_string(),
         AdminError::MonthLimitReached { .. } => "MONTH_LIMIT_REACHED".to_string(),
         AdminError::DeliveryInFlight { .. } => "DELIVERY_IN_FLIGHT".to_string(),
+        AdminError::RegisterDeregistered(_) => {
+            crate::services::deregistered::REGISTER_DEREGISTERED.to_string()
+        }
         AdminError::NotInExpectedMode { observed_mode, .. } => format!("MODE_{observed_mode}"),
         _ => "FAILED".to_string(),
     }

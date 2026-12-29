@@ -41,6 +41,15 @@
 //! `transport_trace` row's start and every `OFFLINE_CODES_REQUEST_AMBIGUOUS` row's time move 60 s
 //! into the past). Nothing else moves the clock.
 //!
+//! **The registration check** runs only in the cases of the registration part
+//! (`lane::registration`, [`Lane::ask_about_registration`]): the service's own look
+//! (`runtime::registration_loop::pass`, its memory the process's) at the end of every round and at
+//! the end of every start — a start's first look asks about every register. Its clock is the
+//! rounds', and so is the age of its readings' rows (`REGISTRATION_CHECK_*`), on which the hour
+//! before the verdict is judged. It asks every [`REGISTRATION_EVERY`], not every six hours: the
+//! interval is a parameter of the look, and a register struck off with nothing to send is then
+//! found within the settle.
+//!
 //! **A kill** ([`Lane::run`]): the link's kill mark makes the n-th wire call panic with
 //! [`Killed`]; every step runs under `catch_unwind`; a step that died drops the whole gateway (the
 //! App, its pools, its process lock, the held loop's state) and boots a new one over the same
@@ -81,6 +90,7 @@ use prro::runtime::ingress::inline_binding::InlineWritePath;
 use prro::runtime::ingress::seam::WritePathEntry;
 use prro::runtime::ingress::server::IngressState;
 use prro::runtime::key_loader::build_fn_sign;
+use prro::runtime::registration_loop;
 use prro::runtime::supervisor::{
     drain_tick_for_testing, probe_tick_for_testing, HeldProbeLoopForTesting,
 };
@@ -95,6 +105,9 @@ use super::link::{Killed, LinkChannel, LinkReach};
 
 /// One round of the supervisor's loops is this much of every clock (see the module docs).
 pub const ROUND_SECS: u64 = 60;
+
+/// How often the registration check asks about a register nothing is wrong with.
+pub const REGISTRATION_EVERY: Duration = Duration::from_secs(1_800);
 
 /// Offline codes per register under [`Pool::Plenty`] (the automatic codes request is off).
 pub const CODES: usize = 300;
@@ -192,6 +205,32 @@ pub struct Gw {
     held: tokio::sync::Mutex<HeldProbeLoopForTesting>,
     /// The state the probe loop keeps for the automatic request for offline codes: the process's.
     codes: tokio::sync::Mutex<CodesLoop>,
+    /// The registration check's loop: the process's.
+    asks: tokio::sync::Mutex<RegistrationLoop>,
+}
+
+/// See [`Gw::asks`] and the module docs.
+#[derive(Default)]
+struct RegistrationLoop {
+    memory: registration_loop::Memory,
+    /// How far this process's rounds have moved the loop's clock.
+    ahead: Duration,
+}
+
+impl RegistrationLoop {
+    async fn look(&mut self, app: &App, registry: &BindingsRegistry, fns: &[String]) {
+        let (_keep, mut shutdown) = tokio::sync::watch::channel(false);
+        registration_loop::pass(
+            app,
+            registry,
+            fns,
+            REGISTRATION_EVERY,
+            &mut self.memory,
+            std::time::Instant::now() + self.ahead,
+            &mut shutdown,
+        )
+        .await;
+    }
 }
 
 /// See [`Gw::codes`] and the module docs.
@@ -256,6 +295,8 @@ pub enum Said {
 /// What a press answered.
 #[derive(Debug, Clone)]
 pub struct Pressed {
+    /// The action changes nothing (`OperatorAction::writes_nothing`).
+    pub reads: bool,
     pub said: Said,
     pub exit_code: i32,
     /// The report, as printed.
@@ -277,6 +318,8 @@ fn said(
             AdoptRegisterOutcome::AlreadyInStep { z_raised: None, .. }
             | AdoptRegisterOutcome::Genesis { z_raised: None, .. },
         )) => Said::NothingToAdopt,
+        // Whatever the tax service said, it was asked and the reading is on record.
+        Ok(ActionOutcome::RegistrationChecked { .. }) => Said::Done,
         Ok(_) if exit_code != 0 => Said::Refused,
         Ok(_) => Said::Done,
     }
@@ -300,6 +343,8 @@ pub struct Lane {
     pub boots_link_down: usize,
     /// Kills that fired inside a start (its reconciliation or the held loop's first pass).
     pub kills_in_a_start: usize,
+    /// The registration check runs (see the module docs).
+    registration: bool,
 }
 
 /// Quiet the default panic message of a kill (a kill is the lane's own, expected panic).
@@ -348,11 +393,13 @@ impl Lane {
             .to_string()
             .replace('\\', "/");
         // The automatic entry probes once (production's default: three attempts 300 ms apart on
-        // the wall clock; the lane's link answers at once and the same every time).
+        // the wall clock; the lane's link answers at once and the same every time). The entry
+        // itself is the injected check's (`with_reachability`), whatever the key says.
         let toml_text = format!(
             "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{db_path}\"\n\
              secure_db_path = \"{db_path}_secure\"\n\n[admin_ui]\nenabled = false\n\
-             listen = \"127.0.0.1:8447\"\n\n[offline]\nauto_enter_probe_attempts = 1\n\
+             listen = \"127.0.0.1:8447\"\n\n[offline]\n\
+             auto_enter_on_unreachable = false\nauto_enter_probe_attempts = 1\n\
              auto_enter_probe_timeout_ms = 100\nauto_replenish_codes = {}\n\
              auto_replenish_min_free = {ASK_AT}\nauto_replenish_batch = {ASK_FOR}\n\
              auto_replenish_check_interval_seconds = {ROUND_SECS}\n",
@@ -393,9 +440,16 @@ impl Lane {
             kills: 0,
             boots_link_down: 0,
             kills_in_a_start: 0,
+            registration: false,
         };
         lane.start(app).await;
         lane
+    }
+
+    /// From now on the registration check runs, and the tax service answers it.
+    pub fn ask_about_registration(&mut self) {
+        self.registration = true;
+        self.link.answer_about_registration();
     }
 
     /// The gateway process now running.
@@ -438,22 +492,29 @@ impl Lane {
             self.link.set_phase("boot");
             let fns = self.fns();
             let link = self.link.clone();
+            let registration = self.registration;
             let started = guarded(async {
                 let outcome = boot_reconciliation(&app, &registry).await;
                 link.close_reads().await;
                 let mut held = HeldProbeLoopForTesting::default();
+                let mut asks = RegistrationLoop::default();
                 // A start whose reconciliation failed spawns no loop (`prro serve` exits).
                 if outcome.is_ok() {
                     link.set_phase("held");
                     held.tick(&app, &registry, &fns).await;
                     link.close_reads().await;
+                    if registration {
+                        link.set_phase("registration");
+                        asks.look(&app, &registry, &fns).await;
+                        link.close_reads().await;
+                    }
                 }
                 link.set_phase("idle");
-                (outcome, held)
+                (outcome, held, asks)
             })
             .await;
             match started {
-                Ok((outcome, held)) => {
+                Ok((outcome, held, asks)) => {
                     if let Err(e) = outcome {
                         self.start_errors.push(e);
                     }
@@ -463,6 +524,7 @@ impl Lane {
                         registry,
                         held: tokio::sync::Mutex::new(held),
                         codes: tokio::sync::Mutex::new(CodesLoop::starting()),
+                        asks: tokio::sync::Mutex::new(asks),
                     });
                     return;
                 }
@@ -566,7 +628,13 @@ impl Lane {
         &mut self,
         action: prro::operator_actions::ActionRequest,
     ) -> Option<Pressed> {
-        self.link.set_phase("operator");
+        // A read-only action has a phase of its own: it works on a register that is over too.
+        let reads = action.parse().is_ok_and(|a| a.writes_nothing());
+        self.link.set_phase(if reads {
+            crate::link::READ_ONLY_ACTION
+        } else {
+            "operator"
+        });
         let killable = self.link.kill_armed();
         self.run(move |lane| {
             async move {
@@ -588,6 +656,7 @@ impl Lane {
                 }
                 let report = prro::operator_actions::report(name, &result);
                 Pressed {
+                    reads,
                     said: said(&result, report.exit_code),
                     exit_code: report.exit_code,
                     report: format!(
@@ -624,14 +693,17 @@ impl Lane {
         .execute(gw.app.db())
         .await
         .expect("the trace's clock moves");
+        self.link.time_passes(ROUND_SECS);
         sqlx::query(
             "UPDATE audit_log SET created_at = datetime(created_at, ?) \
-             WHERE event_type = 'OFFLINE_CODES_REQUEST_AMBIGUOUS'",
+             WHERE event_type = 'OFFLINE_CODES_REQUEST_AMBIGUOUS' \
+                OR event_type LIKE 'REGISTRATION_CHECK_%'",
         )
         .bind(format!("-{ROUND_SECS} seconds"))
         .execute(gw.app.db())
         .await
         .expect("the lost codes answer's clock moves");
+        crate::lane::session_end::time_passes(gw.app.db(), ROUND_SECS).await;
         self.link.set_phase("probe");
         probe_tick_for_testing(&gw.app, &gw.registry, fns).await;
         self.link.close_reads().await;
@@ -659,6 +731,13 @@ impl Lane {
                 fn_sign: &sign,
             };
             let _ = gw.app.converge_online_for_fn(fn_id, &view).await;
+            self.link.close_reads().await;
+        }
+        if self.registration {
+            self.link.set_phase("registration");
+            let mut asks = gw.asks.lock().await;
+            asks.ahead += step;
+            asks.look(&gw.app, &gw.registry, fns).await;
             self.link.close_reads().await;
         }
         self.link.set_phase("idle");

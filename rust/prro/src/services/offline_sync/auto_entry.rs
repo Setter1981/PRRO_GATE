@@ -25,8 +25,8 @@
 //! * not the way back — the return to `ONLINE` is `return_online_probe`, unchanged.
 //!
 //! The register must be allowed offline at the moment of entry: its shift is open, offline
-//! work is enabled for it, it has an unused offline code, and its monthly offline limit is
-//! not used up. Otherwise it stays `ONLINE` and the request is refused as "the tax service
+//! work is enabled for it, it has the offline codes the document that asks needs, and its monthly
+//! offline limit is not used up. Otherwise it stays `ONLINE` and the request is refused as "the tax service
 //! cannot be reached" — before anything is minted.
 
 use std::time::Duration;
@@ -34,9 +34,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use sqlx::SqlitePool;
 
-use crate::db::models::enums::{NodeMode, Severity, ShiftState};
+use crate::db::models::enums::{DocType, NodeMode, Severity, ShiftState};
 use crate::db::repositories::{audit_log, fiscal_number_config, node_state, offline_sessions};
+use crate::services::offline_sync::drain_interrupt;
 use crate::services::time_budget::{self, Clock, EnforcementToggles};
+use crate::services::write_path::inline::codes_the_next_offline_document_needs;
 
 /// Can a connection to the tax service be opened?
 #[async_trait]
@@ -129,13 +131,17 @@ pub enum NotEntered {
     ShiftNotOpened,
     /// Offline work is not enabled for this register.
     OfflineNotEnabled,
-    /// No unused offline code is left.
+    /// Fewer unused offline codes than the document that asks needs.
     NoOfflineCodes,
     /// The monthly offline limit is used up.
     MonthLimitReached,
     /// A document of the register is still on its way to the tax service (an in-flight
     /// delivery reservation, the S7-2 fence): the register does not go offline over it.
     DeliveryInFlight,
+    /// The tax service said the register is not registered and has not taken it back
+    /// (`registration_check::suspicion_stands`): a register stopped over a held document stays
+    /// stopped. An `ONLINE` one is not asked — the write path passes the entry by.
+    RegistrationNotConfirmed,
 }
 
 impl NotEntered {
@@ -146,6 +152,9 @@ impl NotEntered {
             NotEntered::NoOfflineCodes => "NO_OFFLINE_CODES",
             NotEntered::MonthLimitReached => "MONTH_LIMIT_REACHED",
             NotEntered::DeliveryInFlight => "DELIVERY_IN_FLIGHT",
+            NotEntered::RegistrationNotConfirmed => {
+                crate::services::deregistered::REGISTRATION_NOT_CONFIRMED
+            }
         }
     }
 }
@@ -158,16 +167,26 @@ pub enum Outcome {
     Entered { offline_session_id: String },
     /// The tax service cannot be reached and the register may not work offline now.
     NotEntered(NotEntered),
+    /// The same of a register stopped over a resting online document
+    /// (`drain_interrupt::sell_over_online_hold`): the stop stays, and the request is refused by
+    /// the write path as on any stopped register.
+    StaysStopped,
 }
 
 /// The audit `event_type` of an automatic entry — a WARNING (`admin::go_offline_as`): routine
 /// recovery nobody has to act on; the operator's `ADMIN_GO_OFFLINE` is CRITICAL.
 pub const AUTO_GO_OFFLINE_EVENT: &str = "AUTO_GO_OFFLINE";
 
+/// The audit `event_type` (WARNING) of a register that was cut off and may not work offline now.
+pub const NOT_ENTERED_EVENT: &str = "AUTO_GO_OFFLINE_NOT_ENTERED";
+
 /// The reason recorded with an automatic entry (the operator's command records theirs).
 pub const AUTO_ENTRY_REASON: &str = "the tax service could not be reached";
 
-/// Check the connection for a register that is `ONLINE` and move it offline on an outage.
+/// Check the connection for a register that is `ONLINE` and move it offline on an outage. A
+/// register stopped over a resting online document whose answer was lost is asked the same
+/// (`drain_interrupt::resting_online_hold`, bd `PRRO_GATE-hdgz`): cut off, it sells offline over
+/// that document (`drain_interrupt::sell_over_online_hold`); any other stop is left alone.
 ///
 /// Runs under the caller's per-register lease and outside any write transaction: the probe
 /// is network I/O. The move itself is one short transaction (`admin::go_offline_as`).
@@ -178,12 +197,36 @@ pub async fn ensure(
     toggles: EnforcementToggles,
     fiscal_number: &str,
 ) -> anyhow::Result<Outcome> {
+    ensure_for(pool, auto, clock, toggles, fiscal_number, DocType::Sell).await
+}
+
+/// [`ensure`] ahead of a document of `doc_type`: how many offline codes the entry asks for is that
+/// document's own question ([`enter`]).
+pub async fn ensure_for(
+    pool: &SqlitePool,
+    auto: &AutoEntry<'_>,
+    clock: &dyn Clock,
+    toggles: EnforcementToggles,
+    fiscal_number: &str,
+    doc_type: DocType,
+) -> anyhow::Result<Outcome> {
     let Some(node) = node_state::get(pool, fiscal_number).await? else {
         return Ok(Outcome::NotNeeded);
     };
-    if node.mode != NodeMode::Online {
-        return Ok(Outcome::NotNeeded);
-    }
+    let over_a_hold = match node.mode {
+        NodeMode::Online => false,
+        NodeMode::StopMode if drain_interrupt::online_hold_rests(pool, fiscal_number).await? => {
+            true
+        }
+        NodeMode::StopMode
+        | NodeMode::Offline
+        | NodeMode::GoingOffline
+        | NodeMode::GoingOnline
+        | NodeMode::Blocked
+        | NodeMode::CryptoDegraded
+        // The tax service no longer holds the register: it sells nowhere, offline included.
+        | NodeMode::Deregistered => return Ok(Outcome::NotNeeded),
+    };
 
     // A pause before every attempt but the first.
     let mut pause = Duration::ZERO;
@@ -195,6 +238,26 @@ pub async fn ensure(
         pause = auto.pause;
     }
 
+    if over_a_hold {
+        // Boxed: this future is part of the write path's (`run_staged`).
+        let moved = Box::pin(drain_interrupt::sell_over_online_hold(
+            pool,
+            clock,
+            toggles,
+            fiscal_number,
+            drain_interrupt::Cause::HeldConnectionDown,
+        ))
+        .await?;
+        return Ok(match moved {
+            Ok(entered) => Outcome::Entered {
+                offline_session_id: crate::services::write_path::types::hex_encode_lower(
+                    entered.offline_session_id.as_bytes(),
+                ),
+            },
+            Err(_) => Outcome::StaysStopped,
+        });
+    }
+
     enter(
         pool,
         clock,
@@ -203,6 +266,7 @@ pub async fn ensure(
         Trigger::Probe {
             attempts: auto.attempts.max(1),
         },
+        doc_type,
     )
     .await
 }
@@ -222,17 +286,56 @@ pub enum Trigger {
 pub const NEVER_LEFT_ENTRY_REASON: &str =
     "a send to the tax service could not open the connection (nothing was sent)";
 
+/// May `fiscal_number` work offline now — its shift open, offline work enabled for it, at least
+/// `codes_needed` unused offline codes, the monthly limit not used up? `None` — it may; else the
+/// first reason not to. One question for the automatic entry ([`enter`]) and for a register going on
+/// offline over a resting online document (`drain_interrupt::sell_over_online_hold`), both by the
+/// write path's own count of codes. Reads only, outside any write transaction, under the caller's
+/// register lease.
+pub(crate) async fn may_work_offline(
+    pool: &SqlitePool,
+    clock: &dyn Clock,
+    toggles: EnforcementToggles,
+    fiscal_number: &str,
+    codes_needed: i64,
+) -> anyhow::Result<Option<NotEntered>> {
+    let shift = node_state::get(pool, fiscal_number)
+        .await?
+        .map(|node| node.shift_state);
+    Ok(if shift != Some(ShiftState::Opened) {
+        Some(NotEntered::ShiftNotOpened)
+    } else if !fiscal_number_config::get(pool, fiscal_number)
+        .await?
+        .is_some_and(|register| register.offline_enabled)
+    {
+        Some(NotEntered::OfflineNotEnabled)
+    } else if offline_sessions::usable_codes(pool, fiscal_number).await? < codes_needed {
+        Some(NotEntered::NoOfflineCodes)
+    } else if time_budget::offline_month_used_up(pool, clock, toggles, fiscal_number).await? {
+        Some(NotEntered::MonthLimitReached)
+    } else {
+        None
+    })
+}
+
 /// The register is known to be cut off (`trigger`): move it OFFLINE if it may work offline now —
-/// shift open, offline enabled, an unused offline code, the monthly limit not used up, no
-/// delivery in flight — by the operator command's own machinery (`admin::go_offline_as`), or say
-/// why not (`AUTO_GO_OFFLINE_NOT_ENTERED`). A register that is not `ONLINE` is left alone
-/// (`NotNeeded`). Outside any write transaction, under the caller's per-register lease.
+/// shift open, offline enabled, the offline codes the document that asks (`doc_type`) needs, the
+/// monthly limit not used up, no delivery in flight — by the operator command's own machinery
+/// (`admin::go_offline_as`), or say why not (`AUTO_GO_OFFLINE_NOT_ENTERED`). A register that is not
+/// `ONLINE` is left alone (`NotNeeded`). Outside any write transaction, under the caller's
+/// per-register lease.
+///
+/// The codes are counted by the write path (`inline::codes_the_next_offline_document_needs`, bd
+/// `PRRO_GATE-66oy`): with fewer the register would stand `OFFLINE` and refuse the very document it
+/// went there for. A Z needs fewer than a sale, so a cut-off register may still close its shift
+/// with codes no sale could use.
 pub async fn enter(
     pool: &SqlitePool,
     clock: &dyn Clock,
     toggles: EnforcementToggles,
     fiscal_number: &str,
     trigger: Trigger,
+    doc_type: DocType,
 ) -> anyhow::Result<Outcome> {
     let Some(node) = node_state::get(pool, fiscal_number).await? else {
         return Ok(Outcome::NotNeeded);
@@ -242,17 +345,11 @@ pub async fn enter(
     }
 
     // An outage. May this register work offline now?
-    let refusal = if node.shift_state != ShiftState::Opened {
-        Some(NotEntered::ShiftNotOpened)
-    } else if !fiscal_number_config::get(pool, fiscal_number)
-        .await?
-        .is_some_and(|register| register.offline_enabled)
+    let codes_needed = codes_the_next_offline_document_needs(pool, fiscal_number, doc_type).await?;
+    let refusal = if let Some(why) =
+        may_work_offline(pool, clock, toggles, fiscal_number, codes_needed).await?
     {
-        Some(NotEntered::OfflineNotEnabled)
-    } else if offline_sessions::usable_codes(pool, fiscal_number).await? == 0 {
-        Some(NotEntered::NoOfflineCodes)
-    } else if time_budget::offline_month_used_up(pool, clock, toggles, fiscal_number).await? {
-        Some(NotEntered::MonthLimitReached)
+        Some(why)
     } else if crate::db::repositories::delivery_reservation::fn_fence_active_pool(
         pool,
         fiscal_number,
@@ -279,7 +376,7 @@ pub async fn enter(
             pool,
             "fn",
             fiscal_number,
-            "AUTO_GO_OFFLINE_NOT_ENTERED",
+            NOT_ENTERED_EVENT,
             Severity::Warning,
             None,
             Some(&payload),

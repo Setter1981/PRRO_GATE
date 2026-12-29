@@ -1143,7 +1143,7 @@ async fn a_pending_sibling_refusal_frees_the_key_and_the_sale_goes_once_the_sibl
         &sale_body("idem-sibling"),
         "idem-sibling",
         "WRITE_GATE_SIBLING_PENDING",
-        "write_gate_sibling_pending",
+        "WRITE_GATE_SIBLING_PENDING",
     )
     .await;
     assert_eq!(reg.docs("SELL").await, 1, "nothing minted");

@@ -14,6 +14,7 @@ use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
+use super::decisions::{self, Decision};
 use super::store::{self, ts, Occurrence};
 use super::{
     safe_code, safe_kind, tally, ProblemClass, Source, KIND_DOC_STUCK, KIND_FAILED_STOP,
@@ -23,6 +24,7 @@ use super::{
 use crate::runtime::clock_check::ClockCheck;
 use crate::services::reconciliation::boot_phase::SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT;
 use crate::services::time_budget::Clock;
+use crate::services::write_path::error_routing::AuditEvent;
 
 /// `gateway_meta` key: the last audit row the journal has read.
 pub const META_AUDIT_POSITION: &str = "problems.audit_position";
@@ -60,6 +62,23 @@ pub const WATCHED_MODES: [&str; 5] = [
     "GOING_OFFLINE",
     "GOING_ONLINE",
 ];
+
+/// The kinds whose NEW problem wakes the reporter though it is no defect of ours: they do not pass
+/// by themselves, and support has to know of them before the client calls.
+const WAKING_KINDS: [&str; 4] = [
+    // The register does not sell until a person removes the cause.
+    crate::services::offline_sync::session_end::REFUSED_EVENT,
+    SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT,
+    // A document refused `-13` (the register) or `-14` (the cashier's key) — a problem each, by the
+    // code.
+    AuditEvent::StageSendFnNotRegistered.as_str(),
+    crate::services::deregistered::REGISTER_DEREGISTERED,
+];
+
+/// The watchdog says nothing about the documents of a register the tax service no longer holds:
+/// they rest for good, and its own Critical row says so once.
+const NOT_DEREGISTERED_SQL: &str =
+    "fiscal_number NOT IN (SELECT n.fiscal_number FROM node_state n WHERE n.mode = 'DEREGISTERED')";
 
 // ── the ledger oracle seam ───────────────────────────────────────────────────────────────────
 
@@ -227,9 +246,8 @@ pub struct Journal {
     clock: Arc<dyn Clock>,
     clock_check: Option<ClockCheck>,
     ledger_check: Option<Arc<dyn LedgerCheck>>,
-    /// Woken when a NEW problem of class "our defect suspected" is recorded, or a new one of the
-    /// kind [`SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT`] — that one kind of the tax service's, no
-    /// other (the telemetry loop reports soon after one).
+    /// Woken when a NEW problem of class "our defect suspected" is recorded, or a new one of a
+    /// kind of [`WAKING_KINDS`] — no other kind (the telemetry loop reports soon after one).
     wake: Option<Arc<Notify>>,
     /// Crash records, log call sites, companions, resources (`telemetry`).
     extra: Option<Extra>,
@@ -312,7 +330,7 @@ impl Journal {
         self.watch(now, &mut found).await?;
         self.read_extra(now, &mut found).await?;
         let mut summary = TickSummary::default();
-        let mut answer_behind_is_new = false;
+        let mut a_waking_kind_is_new = false;
         for occ in merge(found) {
             let new = store::record(&self.pool, &occ, &self.version).await?;
             summary.recorded += 1;
@@ -321,10 +339,10 @@ impl Journal {
                 if occ.class() == ProblemClass::OurDefect {
                     summary.new_our_defects += 1;
                 }
-                answer_behind_is_new |= occ.kind == SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT;
+                a_waking_kind_is_new |= WAKING_KINDS.contains(&occ.kind.as_str());
             }
         }
-        if summary.new_our_defects > 0 || answer_behind_is_new {
+        if summary.new_our_defects > 0 || a_waking_kind_is_new {
             if let Some(wake) = &self.wake {
                 wake.notify_one();
             }
@@ -342,7 +360,8 @@ impl Journal {
 
     /// New WARNING / ERROR / CRITICAL audit rows — the send stage's (`STAGE_SEND_*`) among them,
     /// read as the tax service's answers. Its two INFO rows, the intent marker written before
-    /// every send and the accepted answer, are never problems.
+    /// every send and the accepted answer, are never problems; neither is a kind decided to be
+    /// none ([`Decision::NotAProblem`]).
     async fn read_audit(&mut self, found: &mut Vec<Occurrence>) -> anyhow::Result<()> {
         let registers = self.known_registers().await?;
         let mut position: i64 = store::meta_get(&self.pool, META_AUDIT_POSITION)
@@ -409,6 +428,9 @@ impl Journal {
                 let Some(kind) = safe_kind(event_type) else {
                     continue;
                 };
+                if decisions::audit(kind, "") == Some(Decision::NotAProblem) {
+                    continue;
+                }
                 let document_id = if entity_type == "fiscal_document" {
                     parse_document_id(entity_id)
                 } else {
@@ -516,6 +538,7 @@ impl Journal {
                         WHERE a.entity_type = 'fiscal_document' \
                           AND a.entity_id = lower(hex(fiscal_documents.document_id)) \
                           AND a.event_type = ?)) \
+               AND {NOT_DEREGISTERED_SQL} \
              ORDER BY updated_at ASC, document_id ASC LIMIT 500"
         ))
         .bind(&cutoff)
@@ -556,11 +579,12 @@ impl Journal {
 
         // Documents held for the operator's decision.
         let held_cutoff = ts(now - chrono::Duration::from_std(self.thresholds.held)?);
-        let held: Vec<(String, Vec<u8>)> = sqlx::query_as(
+        let held: Vec<(String, Vec<u8>)> = sqlx::query_as(&format!(
             "SELECT fiscal_number, document_id FROM delivery_reservation \
              WHERE state = 'OUTCOME_OBSERVED' AND apply_state = 'PENDING_APPLY' \
-               AND updated_at <= ? ORDER BY updated_at ASC, reservation_id ASC LIMIT 500",
-        )
+               AND updated_at <= ? AND {NOT_DEREGISTERED_SQL} \
+             ORDER BY updated_at ASC, reservation_id ASC LIMIT 500"
+        ))
         .bind(&held_cutoff)
         .fetch_all(&self.pool)
         .await?;

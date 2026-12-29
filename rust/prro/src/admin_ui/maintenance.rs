@@ -7,7 +7,8 @@
 //! не має), офлайн / онлайн, запросити
 //! офлайн-коди, прийняти касу
 //! з ДПС, прийняти касу заново (`adopt-register --resume-after-other-program`); and the
-//! READ-ONLY «Перевірити перед зняттям з обліку» (`check-before-deregistration`, in every mode).
+//! READ-ONLY «Перевірити перед зняттям з обліку» (`check-before-deregistration`, in every mode),
+//! «Перевірити реєстрацію каси» (`check-registration`, in every mode but the final one).
 //!
 //! Every action is run by the SERVICE, through the same [`ActionRunner`] the command line's
 //! control channel uses ([`crate::operator_actions`]) — the same checks, refusals and audit
@@ -31,14 +32,17 @@ use super::pages::{badge, internal_error, session, signed_in_page, to_login};
 use super::security::Session;
 use super::AdminUiState;
 use crate::admin::{AdminError, AdoptRegisterOutcome, CheckHeldOutcome, RecheckTipOutcome};
-use crate::db::models::enums::DocType;
+use crate::db::models::enums::{DocType, NodeMode};
 use crate::db::repositories::fiscal_documents::{
     self, AnswerBehindDocument, ProbeEscalatedDocument, ProbeEscalation, UndecidedDocument,
 };
 use crate::db::repositories::fiscal_number_config;
 use crate::operator_actions::{self, ActionOutcome, ActionRequest, Entry};
+use crate::services::deregistered;
 use crate::services::offline_sync::offline_hold;
-use crate::services::reconciliation::delivery_resume::{DeliveryResumeOutcome, ResumeRefused};
+use crate::services::reconciliation::delivery_resume::{
+    DeliveryResumeOutcome, ResumeRefused, WayOut,
+};
 use crate::services::reconciliation::document_recheck::{
     self, NotYet, RecheckRefused, RecheckVerdict,
 };
@@ -68,6 +72,9 @@ const RETRY_EXPLAINED: &str = "Податкова не має цього док�
 /// …and for an online one held after a lost answer (no delivery to go on).
 const RETRY_ONLINE_EXPLAINED: &str = "Податкова не має цього документа. Каса надішле той самий \
      документ ще раз; якщо податкова прийме — каса знову прийматиме чеки.";
+/// …and for the refused END of the offline session: a new document.
+const RETRY_END_EXPLAINED: &str = "Податкова відмовила завершити офлайн-сесію. Каса надішле нове \
+     завершення сесії; якщо податкова прийме — каса повернеться онлайн.";
 
 fn retry_explained(online: bool) -> &'static str {
     if online {
@@ -227,8 +234,9 @@ async fn rechain_refused(
 fn answer_behind_lines(waiting: &[AnswerBehindDocument]) -> String {
     let mut out = String::new();
     for d in waiting.iter().filter(|d| d.is_shown()) {
+        // "While the register is online": an offline register's Z does not wait (`z_builder::z_gate`).
         let z_waits = if d.blocks_z_report() {
-            " Z-звіт каса не прийме, доки документ не підтверджено."
+            " Поки каса онлайн, Z-звіт вона не прийме, доки документ не підтверджено."
         } else {
             ""
         };
@@ -351,6 +359,10 @@ fn recheck_refusal_text(refusal: &RecheckRefused) -> &'static str {
             "Запит цього документа закрито з іншої причини, тож перевірити його ще раз не можна. \
              Зверніться до підтримки."
         }
+        RecheckRefused::RegisterDeregistered => {
+            "Касу знято з обліку в ДПС: про її документи більше не можна запитати. Працюйте на \
+             новій касі."
+        }
         RecheckRefused::RegisterStopped { .. } => {
             "Касу зупинено. Спершу поверніть касу до роботи, потім перевірте документ ще раз."
         }
@@ -447,10 +459,19 @@ pub(super) async fn summary(st: &AdminUiState, fiscal_number: &str) -> Result<St
             .map(mode_badge)
             .unwrap_or_else(|| badge("невідомо", Tone::Neutral)),
     );
-    if !held.is_empty() {
+    // On a register the tax service no longer holds nothing waits for a decision.
+    let (what, how_many) = if mode.as_deref() == Some(NodeMode::Deregistered.as_str()) {
+        let left = deregistered::undelivered(pool, fiscal_number)
+            .await
+            .map_err(|e| internal_error("undelivered", &e))?;
+        ("не передано документів", left.len())
+    } else {
+        ("утримано документів", held.len())
+    };
+    if how_many > 0 {
         out.push_str(&format!(
             " · {}",
-            badge(&format!("утримано документів: {}", held.len()), Tone::Bad)
+            badge(&format!("{what}: {how_many}"), Tone::Bad)
         ));
     }
     out.push_str(&format!(
@@ -597,6 +618,23 @@ async fn render(
             .unwrap_or_else(|| badge("невідомо — каса ще не працювала", Tone::Neutral)),
     );
     body.push_str("</p>");
+    // A register the tax service no longer holds: what is left undelivered, and nothing to press.
+    if mode_s == NodeMode::Deregistered.as_str() {
+        match deregistered::undelivered(pool, fiscal_number).await {
+            Ok(left) => body.push_str(&deregistered_lines(&left)),
+            Err(e) => return internal_error("undelivered", &e),
+        }
+        body.push_str("</div>");
+        return finish(st, sess, fiscal_number, status, &body).await;
+    }
+    let suspected =
+        match crate::services::registration_check::suspicion_stands(pool, fiscal_number).await {
+            Ok(stands) => stands,
+            Err(e) => return internal_error("suspicion_stands", &e),
+        };
+    if suspected {
+        body.push_str(&format!("<p>{}</p>", esc(REGISTRATION_SUSPECTED)));
+    }
     if matches!(mode_s.as_str(), "STOP_MODE" | "BLOCKED") {
         if let Some(r) = &readopt {
             body.push_str(&format!(
@@ -633,6 +671,25 @@ async fn render(
     match fiscal_documents::waiting_answer_behind(pool, fiscal_number).await {
         Ok(waiting) => body.push_str(&answer_behind_lines(&waiting)),
         Err(e) => return internal_error("waiting_answer_behind", &e),
+    }
+    let end_refused =
+        match crate::services::register_health::offline_session_end_refused(pool, fiscal_number)
+            .await
+        {
+            Ok(refused) => refused,
+            Err(e) => return internal_error("offline_session_end_refused", &e),
+        };
+    if let Some(refused) = &end_refused {
+        body.push_str(&format!(
+            "<p>ДПС відмовила завершити офлайн-сесію{}: усі офлайн-документи передано, але каса не \
+             повернеться онлайн, доки ДПС не прийме завершення. Усуньте причину (наприклад, \
+             зареєструйте ключ касира) і натисніть «{RETRY_ACTION}»; служба пробує й сама, не \
+             частіше ніж раз на годину.</p>",
+            refused
+                .code
+                .map(|c| format!(" (код {c})"))
+                .unwrap_or_default()
+        ));
     }
     let key_loaded = (st.inner.actions.as_ref()).map(|runner| runner.key_loaded(fiscal_number));
     match not_confirmed_lines(pool, fiscal_number, &base, &csrf, key_loaded).await {
@@ -840,6 +897,16 @@ async fn render(
                 retry_explained(hold.online),
             ));
         }
+        // The same button over the refused END of the session being delivered — a new END.
+        if end_refused.is_some() && mode_s == "GOING_ONLINE" && !suspected {
+            any = true;
+            body.push_str(&format!(
+                "<div class=\"card\"><h3>{RETRY_ACTION}</h3><form method=\"post\" \
+                 action=\"{base}/retry-delivery\" class=\"row-form\">{csrf}\
+                 <div><button type=\"submit\">{RETRY_ACTION}…</button></div></form>\
+                 <p class=\"small\">{RETRY_END_EXPLAINED}</p></div>"
+            ));
+        }
         if !any && held.is_empty() {
             body.push_str("<p class=\"empty\">Зараз для цієї каси дій немає.</p>");
         }
@@ -856,18 +923,67 @@ async fn render(
              про офлайн), і запитає в ДПС стан каси. Нічого не записується і не \
              відправляється.</p></details>"
         ));
+        // Does the tax service still hold the register?
+        body.push_str(&format!(
+            "<details class=\"card\"{}><summary><h2>Реєстрація каси в ДПС</h2></summary>\
+             <form method=\"post\" action=\"{base}/check-registration\" class=\"row-form\">{csrf}\
+             <div><button class=\"secondary\" type=\"submit\">{REGISTRATION_ACTION}…</button>\
+             </div></form><p class=\"small\">Служба запитає в ДПС, чи зареєстровано касу. Те саме \
+             вона робить сама — після запуску і далі за розкладом.</p></details>",
+            if suspected { " open" } else { "" }
+        ));
     }
+    finish(st, sess, fiscal_number, status, &body).await
+}
 
+async fn finish(
+    st: &AdminUiState,
+    sess: &Session,
+    fiscal_number: &str,
+    status: StatusCode,
+    body: &str,
+) -> Response {
     let mut resp = signed_in_page(
         st,
         sess,
         &format!("Обслуговування каси {fiscal_number}"),
         false,
-        &body,
+        body,
     )
     .await;
     *resp.status_mut() = status;
     resp
+}
+
+/// A register the tax service no longer holds: what that means and the documents it left
+/// undelivered (`deregistered::undelivered`), each with a link to its page.
+fn deregistered_lines(left: &[deregistered::UndeliveredDocument]) -> String {
+    let mut out = String::from(
+        "<p>ДПС зняла касу з обліку: чеків на ній більше не буде, і жодна дія цього не змінить. \
+         Зареєструйте нову касу і працюйте на ній. Історія, друк копій і звіти цієї каси \
+         доступні.</p>",
+    );
+    if left.is_empty() {
+        out.push_str("<p>Усі її документи передано в ДПС.</p>");
+        return out;
+    }
+    out.push_str(&format!(
+        "<p>Не передано в ДПС документів: {}. Їх уже не передати — зверніться до підтримки і \
+         бухгалтера.</p><ul>",
+        left.len()
+    ));
+    for d in left {
+        out.push_str(&format!(
+            "<li>№ {} ({}) — не передано: касу знято з обліку \
+             <span class=\"small mono\">{} · {}</span></li>",
+            d.lnd,
+            esc(&doc_word(&d.doc_type)),
+            esc(&d.document_id),
+            esc(&d.state)
+        ));
+    }
+    out.push_str("</ul>");
+    out
 }
 
 /// The term of a go-offline, as the form asks it: two hours unless changed
@@ -1019,6 +1135,7 @@ fn request_from_form(
                 == Some("1"),
         },
         "check-before-deregistration" => ActionRequest::CheckBeforeDeregistration { fiscal_number },
+        "check-registration" => ActionRequest::CheckRegistration { fiscal_number },
         _ => return None,
     })
 }
@@ -1146,6 +1263,13 @@ async fn confirm_page(
         Ok(h) => h,
         Err(e) => return internal_error("delivery_reservation", &e),
     };
+    let end_refused =
+        match crate::services::register_health::offline_session_end_refused(pool, fiscal_number)
+            .await
+        {
+            Ok(refused) => refused.is_some(),
+            Err(e) => return internal_error("offline_session_end_refused", &e),
+        };
     let first_held = held
         .first()
         .map(describe)
@@ -1240,6 +1364,9 @@ async fn confirm_page(
         }
         ActionRequest::ResumeDelivery { .. } => {
             (RESUME_ACTION, RESUME_EXPLAINED.to_string(), Vec::new())
+        }
+        ActionRequest::RetryDelivery { .. } if end_refused => {
+            (RETRY_ACTION, RETRY_END_EXPLAINED.to_string(), Vec::new())
         }
         ActionRequest::RetryDelivery { .. } => (
             RETRY_ACTION,
@@ -1339,6 +1466,16 @@ async fn confirm_page(
                 .to_string(),
             Vec::new(),
         ),
+        ActionRequest::CheckRegistration { .. } => (
+            REGISTRATION_ACTION,
+            "Служба запитає в ДПС, чи зареєстровано касу. Якщо так — блокування через сумнів у \
+             реєстрації буде знято. Якщо ДПС відповість, що касу не зареєстровано, — касу буде \
+             заблоковано; така сама відповідь через годину або пізніше означатиме, що касу знято з \
+             обліку остаточно. Частіші запити цю годину не скорочують. У ДПС нічого не \
+             відправляється — лише запит."
+                .to_string(),
+            Vec::new(),
+        ),
     };
     fields.push(("confirm", "1".to_string()));
     let hidden_fields: String = fields.iter().map(|(n, v)| hidden(n, v)).collect();
@@ -1365,7 +1502,9 @@ async fn confirm_page(
 
 /// A successful action in plain words.
 fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
-    use crate::services::reconciliation::held_resolution::HeldOutcome;
+    use crate::services::reconciliation::held_resolution::{
+        own_request_stands_before, HeldOutcome,
+    };
     match outcome {
         ActionOutcome::StopModeReset(o) => (
             Tone::Ok,
@@ -1448,11 +1587,17 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
                     format!(
                         "Підтвердження, що ДПС прийняла документ № {}, немає — документ лишається \
                          утриманим, рішення за вами. Спроб відправки: {} з {}; остання повторна \
-                         відправка: {}.",
+                         відправка: {}.{}",
                         resolution.evidence.lnd,
                         resolution.wire_attempts,
                         crate::services::reconciliation::held_resolution::HELD_RESEND_MAX_WIRE_ATTEMPTS,
-                        resolution.last_resend_verdict.as_deref().unwrap_or("не було")
+                        resolution.last_resend_verdict.as_deref().unwrap_or("не було"),
+                        match &resolution.outcome {
+                            HeldOutcome::Kept(reason) => own_request_stands_before(reason),
+                            _ => None,
+                        }
+                        .map(|said| format!(" {}", said.uk))
+                        .unwrap_or_default()
                     ),
                 ),
             }
@@ -1561,31 +1706,35 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
                 o.codes_received, o.inserted
             ),
         ),
-        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::Adopted { adopted, .. })
-            if adopted.history.is_some() =>
-        {
-            (
-                Tone::Ok,
-                format!(
-                    "Касу прийнято заново: ланцюжок підписів продовжено від останнього документа \
+        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::Adopted {
+            adopted,
+            codes_after,
+            ..
+        }) if adopted.history.is_some() => (
+            Tone::Ok,
+            format!(
+                "Касу прийнято заново: ланцюжок підписів продовжено від останнього документа \
                      в ДПС ({}). Номер наступного Z-звіту: {}.{} Історія документів у шлюзі \
                      збережена. Тепер можна відкривати зміну.{}",
-                    adopted.dps_last_chk_id,
-                    adopted.z_after,
-                    if adopted.block_lifted {
-                        " Блокування знято."
-                    } else {
-                        ""
-                    },
-                    codes_dropped_text(adopted.offline_codes_dropped.as_ref()),
-                ),
-            )
-        }
-        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::Adopted { adopted, .. }) => (
+                adopted.dps_last_chk_id,
+                adopted.z_after,
+                if adopted.block_lifted {
+                    " Блокування знято."
+                } else {
+                    ""
+                },
+                codes_text(adopted.offline_codes_dropped.as_ref(), codes_after.as_ref()),
+            ),
+        ),
+        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::Adopted {
+            adopted,
+            codes_after,
+            ..
+        }) => (
             Tone::Ok,
             format!(
                 "Касу прийнято з ДПС: ланцюжок підписів продовжено від останнього документа в \
-                 ДПС ({}). Номер наступного Z-звіту: {}. Тепер можна відкривати зміну.{}",
+                 ДПС ({}). Номер наступного Z-звіту: {}. Тепер можна відкривати зміну.{}{}",
                 adopted.dps_last_chk_id,
                 adopted.z_after,
                 match &adopted.taxpayer_differs {
@@ -1596,7 +1745,8 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
                         t.document.as_deref().unwrap_or("(немає)"),
                         t.configured
                     ),
-                }
+                },
+                codes_text(adopted.offline_codes_dropped.as_ref(), codes_after.as_ref()),
             ),
         ),
         ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::AlreadyInStep {
@@ -1640,6 +1790,62 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
             (Tone::Info, "Перевірку виконано без запису.".to_string())
         }
         ActionOutcome::DeregistrationChecked(checked) => deregistration_text(checked),
+        ActionOutcome::RegistrationChecked { verdict, .. } => registration_text(verdict),
+    }
+}
+
+/// The button of the registration check and its confirmation's title.
+const REGISTRATION_ACTION: &str = "Перевірити реєстрацію каси";
+
+/// The register's state while the tax service's "not registered" waits for its confirmation.
+const REGISTRATION_SUSPECTED: &str = "ДПС відповіла, що касу не зареєстровано, і це ще не \
+     підтверджено. Служба питає ДПС кожні 10 хвилин: якщо каса зареєстрована — робота відновиться \
+     сама; якщо через годину або пізніше відповідь та сама — касу буде знято з обліку остаточно. \
+     Перевірте реєстрацію каси в Електронному кабінеті. До того часу рішення щодо документів і \
+     зняття стопу недоступні.";
+
+/// «Перевірити реєстрацію каси» in plain words.
+fn registration_text(verdict: &crate::services::registration_check::Verdict) -> (Tone, String) {
+    use crate::services::registration_check::Verdict;
+    match verdict {
+        Verdict::Registered { lifted_to: None } => {
+            (Tone::Ok, "ДПС підтвердила: касу зареєстровано.".to_string())
+        }
+        Verdict::Registered {
+            lifted_to: Some(mode),
+        } => (
+            Tone::Ok,
+            format!(
+                "ДПС підтвердила: касу зареєстровано. Блокування знято, каса тепер: {}.",
+                mode_word(mode.as_str())
+            ),
+        ),
+        Verdict::Suspected {
+            mode,
+            confirm_in_secs,
+        } => (
+            Tone::Bad,
+            format!(
+                "ДПС відповіла, що касу не зареєстровано. Каса зараз: {}. Служба перепитає сама; \
+                 остаточний висновок можливий не раніше ніж через {} хв. Перевірте реєстрацію каси \
+                 в Електронному кабінеті.",
+                mode_word(mode.as_str()),
+                (confirm_in_secs + 59) / 60
+            ),
+        ),
+        Verdict::Deregistered { undelivered } => (
+            Tone::Bad,
+            format!(
+                "ДПС підтвердила: касу знято з обліку, і це остаточно. Непереданих документів: \
+                 {undelivered}. Зареєструйте нову касу і працюйте на ній."
+            ),
+        ),
+        // The last two are the action's refusals, never its outcome.
+        Verdict::SaysNothing { .. } | Verdict::AlreadyDeregistered | Verdict::NoNodeState => (
+            Tone::Warn,
+            "ДПС не відповіла на запит про реєстрацію каси. Нічого не змінено — спробуйте пізніше."
+                .to_string(),
+        ),
     }
 }
 
@@ -1827,18 +2033,15 @@ fn dereg_blocker_text(
     }
 }
 
-/// The offline codes a re-adoption dropped, in words (a leading space; empty when none).
-fn codes_dropped_text(
+/// The offline codes after an adoption, in words (`codes_after_adoption_words`; a leading space;
+/// empty when there is nothing to say).
+fn codes_text(
     dropped: Option<&crate::services::reconciliation::adopt::DroppedCodes>,
+    after: Option<&crate::services::offline_sync::auto_replenish::Outcome>,
 ) -> String {
-    match dropped {
-        Some(d) if d.count > 0 => format!(
-            " Невикористані офлайн-коди ({}) вилучено — інша програма могла отримати ті самі: \
-             запросіть нові («Запросити офлайн-коди»).",
-            d.count
-        ),
-        _ => String::new(),
-    }
+    crate::operator_actions::codes_after_adoption_words(dropped, after)
+        .map(|words| format!(" {}", words.page))
+        .unwrap_or_default()
 }
 
 /// A refusal in plain words (the command line's own sentence is shown under it).
@@ -1859,6 +2062,14 @@ fn refusal_text(e: &AdminError) -> String {
             "Зараз каса: {} — ця дія для іншого режиму.",
             mode_word(observed_mode)
         ),
+        AdminError::RegisterDeregistered(_) => "Касу знято з обліку в ДПС, і це остаточно: з нею \
+             більше нічого не можна зробити. Зареєструйте нову касу і працюйте на ній. Нічого не \
+             змінено."
+            .to_string(),
+        AdminError::RegistrationNotConfirmed(_) => "ДПС відповіла, що касу не зареєстровано, і це \
+             ще не підтверджено: до підтвердження ця дія недоступна. Служба перепитає ДПС сама; \
+             повторіть дію після того. Нічого не змінено."
+            .to_string(),
         AdminError::MonthLimitReached { .. } => "Місячний ліміт роботи офлайн (168 год) \
              вичерпано, і він діє: онлайн каса працює, а перейти в офлайн можна буде з \
              наступного місяця (на період воєнного / надзвичайного стану ліміт знімає \
@@ -2016,6 +2227,12 @@ fn refusal_text(e: &AdminError) -> String {
 
 /// A resume carried out, in plain words.
 fn resumed_text(r: &crate::services::reconciliation::delivery_resume::Resumed) -> String {
+    // The one shift that is not returned but closed: the tax service never opened it.
+    if r.shifts.iter().any(|shift| shift.to == "CLOSED") {
+        return "Зміну закрито: її відкриття скасовано рішенням, і ДПС такої зміни не має. \
+                Відкрийте зміну заново, коли каса повернеться онлайн."
+            .to_string();
+    }
     format!(
         "Передачу продовжено: зміни повернуто до стану перед зупинкою ({}); офлайн-документів \
          до передачі: {}.",
@@ -2050,16 +2267,25 @@ fn resume_refusal_text(refusal: &ResumeRefused) -> String {
         ResumeRefused::ShiftsDocumentCancelled {
             lnd,
             doc_type,
-            senior_z_closes,
+            way_out,
             ..
         } => format!(
-            "Рішенням «не прийнято» скасовано і власний документ зміни — № {lnd} ({}): сама каса \
+            "Рішенням «не прийнято» скасовано і власний документ зміни — № {lnd} ({}): сама зміна \
              не повернеться. {}",
             doc_word(doc_type),
-            if *senior_z_closes {
-                "Зміну закриє Z-звіт, проведений старшим касиром."
-            } else {
-                "Зверніться до підтримки: Z-звіт старшого касира тут теж не пройде."
+            match (way_out, doc_type.as_str()) {
+                (WayOut::SeniorZ, _) => "Зміну закриє Z-звіт, проведений старшим касиром.",
+                (WayOut::GatewayFirst, "SHIFT_OPEN") => {
+                    "ДПС цієї зміни не відкривала: служба закриє її сама найближчим часом — тоді \
+                     відкрийте зміну заново."
+                }
+                (WayOut::GatewayFirst, _) => {
+                    "Служба ще завершує передачу цієї офлайн-сесії до ДПС. Коли каса повернеться \
+                     онлайн, зміну закриє Z-звіт, проведений старшим касиром."
+                }
+                (WayOut::Support, _) => {
+                    "Зверніться до підтримки: Z-звіт старшого касира тут зараз теж не пройде."
+                }
             }
         ),
         ResumeRefused::StopEvidenceMismatch { .. } => "Запис журналу про зупинку не збігається \
@@ -2126,6 +2352,14 @@ fn retry_refusal_text(
         R::NotStored { .. } => "Податкова прийняла документ, але записати це зараз не вдалося. \
              Натисніть ще раз — служба спершу запитає податкову."
             .to_string(),
+        R::EndNotNow { .. } => "Касу зупинено, тож завершення офлайн-сесії зараз не передають. \
+             Спершу зніміть зупинку. Нічого не надіслано."
+            .to_string(),
+        R::EndRefusedAgain { code } => format!(
+            "Податкова знову відмовила завершити офлайн-сесію{}. Усуньте причину і натисніть ще \
+             раз.",
+            code.map(|c| format!(" (код {c})")).unwrap_or_default()
+        ),
     }
 }
 
@@ -2333,6 +2567,38 @@ mod tests {
         );
     }
 
+    /// CODES-4 (a): the document is held behind this register's own code request, its answer lost —
+    /// the page and the command say what it is and what to do; over a granted request, or any other
+    /// answer, neither does.
+    #[test]
+    fn a_document_held_behind_our_own_lost_request_names_the_ruling() {
+        use crate::services::reconciliation::held_resolution::KeepReason;
+        use crate::services::reconciliation::tax_answer::{Reading, RequestState};
+        let said = |state| {
+            let outcome = held_checked(HeldOutcome::Kept(KeepReason::AnotherOfOurs {
+                actual_id: "77".into(),
+                reading: Reading::OwnRequest { state },
+            }));
+            let page = outcome_text(&outcome).1;
+            let command = operator_actions::report("check-held", &Ok(outcome)).stdout;
+            (page, command.join("\n"))
+        };
+        let (page, command) = said(RequestState::Outstanding);
+        assert!(
+            page.contains("запит офлайн-кодів цієї каси, відповідь на який загубилась")
+                && page.contains("Ухваліть рішення «не прийнято»"),
+            "{page}"
+        );
+        assert!(
+            command.contains("this register's own request for offline codes")
+                && command.contains("rule it \"not accepted\""),
+            "{command}"
+        );
+        let (page, command) = said(RequestState::Granted);
+        assert!(!page.contains("Ухваліть рішення «не прийнято»"), "{page}");
+        assert!(!command.contains("rule it \"not accepted\""), "{command}");
+    }
+
     fn resolved(cancelled_cohort_count: usize) -> ActionOutcome {
         ActionOutcome::PendingResolved(ResolveOutcome {
             fiscal_number: "4000000001".into(),
@@ -2429,21 +2695,31 @@ mod tests {
     /// shift's document and the way out, or that there is none.
     #[test]
     fn a_shift_whose_own_document_was_cancelled_reads_in_plain_words() {
-        let text = |doc_type: &str, senior_z_closes| {
+        let text = |doc_type: &str, way_out| {
             resume_refusal_text(&ResumeRefused::ShiftsDocumentCancelled {
                 shift_id: "ef".into(),
                 lnd: 9,
                 doc_type: doc_type.into(),
-                senior_z_closes,
+                way_out,
             })
         };
-        let exit = text("Z_REPORT", true);
+        let exit = text("Z_REPORT", WayOut::SeniorZ);
         assert!(exit.contains("№ 9"), "{exit}");
         assert!(
             exit.ends_with("Зміну закриє Z-звіт, проведений старшим касиром."),
             "{exit}"
         );
-        for no_exit in [text("Z_REPORT", false), text("SHIFT_OPEN", false)] {
+        let first = text("Z_REPORT", WayOut::GatewayFirst);
+        assert!(
+            first.contains("ще завершує передачу") && first.contains("старшим касиром"),
+            "{first}"
+        );
+        let first = text("SHIFT_OPEN", WayOut::GatewayFirst);
+        assert!(first.contains("служба закриє її сама"), "{first}");
+        for no_exit in [
+            text("Z_REPORT", WayOut::Support),
+            text("SHIFT_OPEN", WayOut::Support),
+        ] {
             assert!(no_exit.contains("Зверніться до підтримки"), "{no_exit}");
         }
         let refused = AdminError::ResolutionRefusedByItsShift {
@@ -2497,6 +2773,7 @@ mod tests {
                     last: Some("C-98".into()),
                 }),
             },
+            codes_after: None,
         })
     }
 
@@ -2532,7 +2809,112 @@ mod tests {
             ),
             "{text}"
         );
-        assert_eq!(codes_dropped_text(None), "");
+        assert_eq!(codes_text(None, None), "");
+    }
+
+    /// The codes after an adoption, the page's words and the command line's: how many came, asked
+    /// and not answered yet, or not asked and why — with codes dropped and without. Nobody asked
+    /// (the setting off): as with the service stopped.
+    #[test]
+    fn the_codes_after_an_adoption_are_told_as_they_happened() {
+        use crate::operator_actions::codes_after_adoption_words;
+        use crate::services::offline_sync::auto_replenish::{Failure, Outcome, Why};
+        use crate::services::reconciliation::adopt::DroppedCodes;
+        let dropped = DroppedCodes {
+            count: 98,
+            first: Some("C-1".into()),
+            last: Some("C-98".into()),
+        };
+        let words = |dropped: Option<&DroppedCodes>, after: Outcome| {
+            let words = codes_after_adoption_words(dropped, Some(&after)).expect("said");
+            (words.command_line, words.page)
+        };
+        assert_eq!(
+            words(Some(&dropped), Outcome::Granted { inserted: 500 }),
+            (
+                "98 unused offline codes dropped (first C-1, last C-98) — the other program may \
+                 hold the same ones; new codes received: 500"
+                    .to_string(),
+                "Невикористані офлайн-коди (98) вилучено — інша програма могла отримати ті самі: \
+                 отримано нових: 500."
+                    .to_string()
+            )
+        );
+        for (after, en, uk) in [
+            (
+                Outcome::Granted { inserted: 500 },
+                "offline codes: new codes received: 500",
+                "Офлайн-коди: отримано нових: 500.",
+            ),
+            (
+                Outcome::Failed(Failure::Ambiguous),
+                "the tax service's answer has not come yet",
+                "відповіді ДПС ще немає",
+            ),
+            (
+                Outcome::Failed(Failure::Refused),
+                "the tax service refused; request them: prro admin request-offline-codes",
+                "ДПС відмовила — запросіть їх («Запросити офлайн-коди»).",
+            ),
+            (
+                Outcome::Failed(Failure::ForkSuspected),
+                "until a later document is accepted",
+                "доки ДПС не прийме наступний документ.",
+            ),
+            (
+                Outcome::Failed(Failure::Local),
+                "the request could not be made",
+                "запит зробити не вдалося",
+            ),
+            (
+                Outcome::NotAsked(Why::EnoughCodes),
+                "the register has enough",
+                "у каси їх достатньо.",
+            ),
+            (
+                Outcome::NotAsked(Why::RegisterOfflineDisabled),
+                "offline work is off for the register",
+                "офлайн-роботу для каси вимкнено.",
+            ),
+            (
+                Outcome::NotAsked(Why::PendingClear),
+                "an earlier request is not known yet",
+                "чим закінчився попередній запит, ще не відомо.",
+            ),
+            (
+                Outcome::NotAsked(Why::RegistrationNotConfirmed),
+                "the register is not registered",
+                "касу не зареєстровано",
+            ),
+            (
+                Outcome::NotAsked(Why::DocumentInFlight),
+                "the register was busy",
+                "каса була зайнята",
+            ),
+            (
+                Outcome::NotAsked(Why::BatchNotAboveThreshold),
+                "above the register's minimum",
+                "мінімум каси.",
+            ),
+            (
+                Outcome::Unreachable,
+                "no connection to the tax service",
+                "немає зв'язку з ДПС",
+            ),
+        ] {
+            let said = words(None, after.clone());
+            assert!(said.0.contains(en), "{after:?}: {}", said.0);
+            assert!(said.1.contains(uk), "{after:?}: {}", said.1);
+        }
+        let off = Outcome::NotAsked(Why::Disabled);
+        assert_eq!(
+            codes_text(Some(&dropped), Some(&off)),
+            codes_text(Some(&dropped), None)
+        );
+        assert!(
+            codes_text(Some(&dropped), None).ends_with("запросіть нові («Запросити офлайн-коди»).")
+        );
+        assert_eq!(codes_text(None, Some(&off)), "");
     }
 
     /// The mode a register is left in reads in plain words in the report.

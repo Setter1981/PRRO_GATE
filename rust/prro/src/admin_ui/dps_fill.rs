@@ -270,7 +270,7 @@ pub(super) async fn client_for_key(
         .load(&key.operator_id, Path::new(&key.key_path), &password)
         .await
         .map_err(|e| {
-            tracing::warn!(
+            tracing::info!(
                 target: "prro::admin_ui",
                 operators_row_id = key.id,
                 reason = e.reason(),
@@ -291,13 +291,23 @@ pub(super) async fn client_for_key(
 }
 
 /// An outcome other than an answer, in words. The details (they may name the address) stay
-/// in the log.
+/// in the log — as a warning only for an answer that came and could not be read, which may be a
+/// fault of ours; no link, a refusal, nothing found are ordinary, and the page says them.
 pub(super) fn not_answered<T>(outcome: &CmdOutcome<T>) -> String {
-    tracing::warn!(
-        target: "prro::admin_ui",
-        outcome = %outcome.describe().unwrap_or_default(),
-        "the tax service's command API did not answer the admin page"
-    );
+    let described = outcome.describe().unwrap_or_default();
+    if matches!(outcome, CmdOutcome::Decode(_)) {
+        tracing::warn!(
+            target: "prro::admin_ui",
+            outcome = %described,
+            "the tax service's command API did not answer the admin page"
+        );
+    } else {
+        tracing::info!(
+            target: "prro::admin_ui",
+            outcome = %described,
+            "the tax service's command API did not answer the admin page"
+        );
+    }
     match outcome {
         CmdOutcome::NotSupportedInDemo => format!("{NOT_SUPPORTED_IN_DEMO}."),
         CmdOutcome::NotFound => "ДПС не знайшла жодної каси для цього ключа.".to_string(),

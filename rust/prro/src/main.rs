@@ -14,7 +14,7 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Cmd {
     /// Print the exact build and the target it was built for, and exit:
-    /// `prro 0.2.4+16706dfe (x86_64-pc-windows-msvc)`.
+    /// `prro 0.2.5+16706dfe (x86_64-pc-windows-msvc)`.
     Version,
     /// Apply DB migrations (via App::boot) and exit.
     Migrate {
@@ -190,7 +190,7 @@ enum UpdateCmd {
 
 /// The commands that change the ledger — `reset-stop-mode`, `recheck-tip`, `recheck-document`, `check-held`,
 /// `resolve-operator-pending`, `go-offline`, `go-online`, `request-offline-codes`,
-/// `adopt-register` (and the read-only `check-before-deregistration`) — work with
+/// `adopt-register`, `check-registration` (and the read-only `check-before-deregistration`) — work with
 /// the service running: the request goes to the service's control channel (`[control]`) and the
 /// SERVICE runs it, under the register's lock; with the service stopped the command runs by
 /// itself. With the service running but its channel unreachable they refuse (exit 69) and change
@@ -352,6 +352,21 @@ enum AdminCmd {
         fiscal_number: String,
     },
 
+    /// Ask the tax service now whether it still holds the register (the maintenance page:
+    /// "Перевірити реєстрацію каси"). The service asks by itself at its start and every
+    /// `[registration] check_every_secs`; this puts the same question out of turn. Exit 0 —
+    /// registered (a block REGISTRATION_NOT_CONFIRMED is lifted); 65 — not registered: the first
+    /// such answer blocks the register, the same answer an hour or more later ends it for good
+    /// (DEREGISTERED) — asking more often does not shorten the hour; 75 — no answer that says.
+    /// Runs while the service runs (the service does it) or with it stopped.
+    CheckRegistration {
+        #[arg(long)]
+        config: PathBuf,
+        /// The register's fiscal number.
+        #[arg(long = "fn")]
+        fiscal_number: String,
+    },
+
     /// B1 (part 2, §4.1) — resolve an `OUTCOME_OBSERVED + PENDING_APPLY` delivery reservation
     /// held under STOP_MODE.  The counterpart to the `reset-stop-mode` B1 guard: it completes
     /// the reservation with the operator's typed resolution (issuing / manual-terminating the
@@ -484,8 +499,8 @@ enum AdminCmd {
         /// Fiscal number (e.g. 4000162280).
         #[arg(long = "fn")]
         fiscal_number: String,
-        /// Number of codes to request (default: FN's max_offline_codes from
-        /// fiscal_number_config, fall-back to 1 if unset/0).
+        /// Number of codes to request (default: as many as the gateway asks for by itself — the
+        /// register's own number, or `[offline] auto_replenish_batch` when it has none).
         #[arg(long)]
         size: Option<u32>,
         /// DPS endpoint URL — with the service STOPPED only (default
@@ -877,8 +892,8 @@ enum AdminCmd {
         port: Option<u16>,
     },
     /// Change a register's offline settings: may it work offline, and its own minimum /
-    /// batch of offline codes (0 — the gateway's `[offline]` numbers). Only the values given
-    /// change. Runs beside a serving gateway, which reads them at its next look.
+    /// batch of offline codes (0 — the gateway's `[offline]` numbers); the batch in force must be
+    /// above the minimum in force. Only the values given change. Runs beside a serving gateway, which reads them at its next look.
     SetOffline {
         #[arg(long)]
         config: PathBuf,
@@ -1575,6 +1590,17 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 ledger_action(
                     &config,
                     ActionRequest::CheckBeforeDeregistration { fiscal_number },
+                    None,
+                )
+                .await
+            }
+            AdminCmd::CheckRegistration {
+                config,
+                fiscal_number,
+            } => {
+                ledger_action(
+                    &config,
+                    ActionRequest::CheckRegistration { fiscal_number },
                     None,
                 )
                 .await

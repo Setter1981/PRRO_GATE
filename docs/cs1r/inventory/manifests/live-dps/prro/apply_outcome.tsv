@@ -7,7 +7,7 @@ live-dps	prro	prro::apply_outcome	ap06_replay_is_idempotent	false
 live-dps	prro	prro::apply_outcome	ap07_stale_generation_drops_without_mutation	false
 live-dps	prro	prro::apply_outcome	ap08_online_mac_reseed_pending_holds	false
 live-dps	prro	prro::apply_outcome	ap09_online_operator_escalation_holds	false
-live-dps	prro	prro::apply_outcome	ap10_online_fn_config_error_targets_error_retryable_not_rejected	false
+live-dps	prro	prro::apply_outcome	ap10_online_fn_config_error_is_rejected_like_any_definite_refusal	false
 live-dps	prro	prro::apply_outcome	br01_crashed_call_started_resumes_to_pending_stop	false
 live-dps	prro	prro::apply_outcome	br02_resume_is_idempotent	false
 live-dps	prro	prro::apply_outcome	br03_resumed_reservation_holds_the_fn_fence	false

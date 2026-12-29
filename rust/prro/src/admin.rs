@@ -513,6 +513,27 @@ pub enum AdminError {
         later: Option<i64>,
     },
 
+    /// Any action that would send, ask or change something of a register the tax service no longer
+    /// holds (`services::deregistered`): refused before anything is read or asked.
+    #[error(
+        "admin: fiscal_number {0:?}: {}: {} (nothing was changed)",
+        crate::services::deregistered::REGISTER_DEREGISTERED,
+        crate::services::deregistered::REFUSAL
+    )]
+    RegisterDeregistered(String),
+
+    /// A ruling, `retry-delivery`, `resume-delivery` or `reset-stop-mode` while the tax service's
+    /// "not registered" waits for its confirmation (`services::registration_check`), whatever the
+    /// mode. Refused before anything is read or asked; again later (exit 75).
+    #[error(
+        "admin: fiscal_number {0:?}: {}: the tax service answered that this register is not \
+         registered; until that is confirmed or taken back nothing is ruled or sent on it — the \
+         service asks again by itself (`prro admin check-registration` asks now); repeat this \
+         command afterwards (nothing was changed)",
+        crate::services::deregistered::REGISTRATION_NOT_CONFIRMED
+    )]
+    RegistrationNotConfirmed(String),
+
     /// `resume-delivery`: a precondition failed
     /// (`services::reconciliation::delivery_resume::ResumeRefused`, its stable code and
     /// sentence). Nothing was changed but the `DELIVERY_RESUME_REFUSED` journal row.
@@ -683,8 +704,10 @@ impl AdminError {
             | AdminError::AdoptRefused { .. }
             | AdminError::DocumentRecheckRefused { .. }
             | AdminError::DeliveryResumeRefused { .. } => 64,
-            // EX_TEMPFAIL (75): the tax service could not be asked; retry later.
+            // EX_TEMPFAIL (75): the tax service could not be asked, or its last word waits to be
+            // confirmed; retry later.
             AdminError::TipRecheckUnavailable { .. }
+            | AdminError::RegistrationNotConfirmed(_)
             | AdminError::AcceptedCheckUnavailable { .. }
             | AdminError::RulingCheckUnavailable { .. }
             | AdminError::RulingAnswerBehind { .. } => 75,
@@ -699,7 +722,8 @@ impl AdminError {
             | AdminError::ResolutionRefusedOverSessionEnd { .. }
             | AdminError::DeliverRestRefused { .. }
             | AdminError::NotAcceptedButHeld { .. }
-            | AdminError::AcceptedNotConfirmed { .. } => 65,
+            | AdminError::AcceptedNotConfirmed { .. }
+            | AdminError::RegisterDeregistered(_) => 65,
             // EX_UNAVAILABLE (69): the gated offline surface is not enabled yet.
             AdminError::OfflineSurfaceNotReady => 69,
             // EX_IOERR (74): input device failure.
@@ -812,20 +836,18 @@ pub struct ReplenishOutcome {
 
 /// T=112 C5 — resolve the effective replenish size.
 ///
-/// Priority: `explicit_size` if `Some`; else `max_offline_codes` from config
-/// if > 0; else sane default (1).  The C3 builder clamps 0 to error and
+/// Priority: `explicit_size` if `Some`; else the number in force for the register — what the
+/// automatic request asks for and the settings page shows (`auto_replenish::codes_in_force`;
+/// `general` — the gateway's numbers).  The C3 builder clamps an explicit 0 to error and
 /// >2000 to 2000 — we do NOT duplicate that logic here.
-pub fn resolve_replenish_size(max_offline_codes: i64, explicit_size: Option<u32>) -> u32 {
-    match explicit_size {
-        Some(s) => s,
-        None => {
-            if max_offline_codes > 0 {
-                max_offline_codes.min(u32::MAX as i64) as u32
-            } else {
-                1
-            }
-        }
-    }
+pub fn resolve_replenish_size(
+    general: &crate::services::offline_sync::auto_replenish::Settings,
+    max_offline_codes: i64,
+    explicit_size: Option<u32>,
+) -> u32 {
+    use crate::services::offline_sync::auto_replenish::codes_in_force;
+    // `min` does not take part in "how many"; the batch is within 1..=BATCH_CAP.
+    explicit_size.unwrap_or_else(|| codes_in_force(general, 0, max_offline_codes).batch as u32)
 }
 
 /// T=112 C5 — look up the request header's `TN` (the VAT payer number when set, else the
@@ -1137,6 +1159,9 @@ pub enum AdoptRegisterOutcome {
     Adopted {
         fiscal_number: String,
         adopted: crate::services::reconciliation::adopt::Adopted,
+        /// What the one request for offline codes that follows an adoption came to; `None` — not
+        /// made: only the running service asks (`operator_actions::ActionRunner::execute`).
+        codes_after: Option<crate::services::offline_sync::auto_replenish::Outcome>,
     },
     /// The tax service's latest document already is our chain seed; `z_raised` — only the Z
     /// counter was raised (the operator's number, or the tax service's last Z + 1).
@@ -1218,6 +1243,7 @@ pub async fn adopt_register_with(
         Adoption::Adopted(adopted) => Ok(AdoptRegisterOutcome::Adopted {
             fiscal_number: fn_owned(),
             adopted,
+            codes_after: None,
         }),
         Adoption::AlreadyInStep {
             dps_last_chk_id,
@@ -1507,7 +1533,7 @@ pub async fn resolve_operator_pending_by(
             Ok(None) => None,
             Ok(Some(resumed)) => Some(DeliveryResumeOutcome::Resumed(resumed)),
             Err(ResumeError::Refused(refusal)) => {
-                tracing::warn!(
+                tracing::info!(
                     fiscal_number,
                     code = refusal.code(),
                     "operator completion: delivery not resumed after the ruling — {}",
@@ -1593,17 +1619,32 @@ pub async fn retry_delivery_by(
     actor: Option<&str>,
     clock: &dyn crate::services::time_budget::Clock,
 ) -> Result<crate::services::reconciliation::delivery_retry::Retried, AdminError> {
-    use crate::services::reconciliation::delivery_retry::{retry_delivery, RetryError};
     read_mode(pool, fiscal_number).await?;
-    retry_delivery(pool, dps, fn_sign, fiscal_number, actor, clock)
-        .await
-        .map_err(|e| match e {
-            RetryError::Refused(refusal) => AdminError::DeliveryRetryRefused {
-                fiscal_number: fiscal_number.to_string(),
-                refusal: Box::new(refusal),
-            },
-            RetryError::Internal(e) => AdminError::Infrastructure(format!("retry-delivery: {e:#}")),
-        })
+    crate::services::reconciliation::delivery_retry::retry_delivery(
+        pool,
+        dps,
+        fn_sign,
+        fiscal_number,
+        actor,
+        clock,
+    )
+    .await
+    .map_err(|e| delivery_retry_error(fiscal_number, e))
+}
+
+/// Why a delivery was not made again, as the action's error.
+pub(crate) fn delivery_retry_error(
+    fiscal_number: &str,
+    e: crate::services::reconciliation::delivery_retry::RetryError,
+) -> AdminError {
+    use crate::services::reconciliation::delivery_retry::RetryError;
+    match e {
+        RetryError::Refused(refusal) => AdminError::DeliveryRetryRefused {
+            fiscal_number: fiscal_number.to_string(),
+            refusal: Box::new(refusal),
+        },
+        RetryError::Internal(e) => AdminError::Infrastructure(format!("retry-delivery: {e:#}")),
+    }
 }
 
 /// `prro admin recheck-document --fn <FN> --document <ID>` (and the maintenance page's «Перевірити в
@@ -1815,8 +1856,9 @@ pub async fn go_offline_by(
 /// The operator's go-offline (`operator_actions`, both entrances — the command line and the
 /// admin page) needs an offline code: the new session's first document, its BEGIN, takes one,
 /// and with none the register would be OFFLINE and unable to issue anything. Refused with
-/// [`AdminError::NoOfflineCodes`] by the count the automatic entry asks
-/// (`offline_sessions::usable_codes`). Reads only, before anything is written, under the
+/// [`AdminError::NoOfflineCodes`] by the one count of codes a document can take
+/// (`offline_sessions::usable_codes`) — one is enough for a person's order; the automatic entry asks
+/// for what its document needs. Reads only, before anything is written, under the
 /// caller's register lease. [`go_offline_by`]'s own refusals keep their place: a missing reason
 /// and a register that is unknown or not `ONLINE` pass here and are refused there. The library
 /// door [`go_offline`] does not ask.
@@ -3198,7 +3240,7 @@ pub async fn add_operator_by(
             // shipped recovery CLI.
             //
             // Post-fix behaviour: bootstrap failure logs via
-            // tracing::error! + emits Critical audit
+            // tracing::info! + emits Critical audit
             // `ADMIN_FN_DEFAULTS_BOOTSTRAP_FAILED` carrying the
             // sqlite error text.  Operator row stays; add-operator
             // returns Ok.  Operator can then invoke individual
@@ -3210,7 +3252,7 @@ pub async fn add_operator_by(
                 crate::runtime::bootstrap::bootstrap_fn_defaults(pool_secure, &input.fiscal_number)
                     .await
             {
-                tracing::error!(
+                tracing::info!(
                     target: "prro::admin::add_operator",
                     fiscal_number = %input.fiscal_number,
                     cause = %e,
@@ -4316,7 +4358,8 @@ pub async fn run_request_offline_codes(
     // ── 2. Resolve tax_number + effective size from fiscal_number_config ─────
     let (tax_number, max_offline_codes) =
         lookup_fn_config_for_replenish(app.db(), fiscal_number).await?;
-    let size = resolve_replenish_size(max_offline_codes, explicit_size);
+    let general = app.config().offline.auto_replenish();
+    let size = resolve_replenish_size(&general, max_offline_codes, explicit_size);
 
     // ── 3. Load JKS key (mirrors doctor::live::run_live_from_env) ────────────
     let jks_path = std::env::var("PRRO_LIVE_DPS_JKS_PATH").map_err(|_| {
@@ -4378,10 +4421,17 @@ pub(crate) fn replenish_error(
     use crate::services::offline_sync::offline_code_replenish::ReplenishError;
     // bd PRRO_GATE-knk — split the pre-wire "drain first" refusal out of the EX_TEMPFAIL
     // bucket. It is a precondition the operator must clear, not something to retry.
-    if matches!(e, ReplenishError::UndrainedOfflineBacklog { .. }) {
-        AdminError::ReplenishRefusedDrainFirst(e.to_string())
-    } else {
-        AdminError::ReplenishFailed(e.to_string())
+    match e {
+        ReplenishError::UndrainedOfflineBacklog { .. } => {
+            AdminError::ReplenishRefusedDrainFirst(e.to_string())
+        }
+        ReplenishError::RegisterDeregistered { fiscal_number } => {
+            AdminError::RegisterDeregistered(fiscal_number)
+        }
+        ReplenishError::RegistrationNotConfirmed { fiscal_number } => {
+            AdminError::RegistrationNotConfirmed(fiscal_number)
+        }
+        _ => AdminError::ReplenishFailed(e.to_string()),
     }
 }
 
@@ -5130,20 +5180,26 @@ mod tests {
     /// back to `max_offline_codes`; explicit `--size` passes through unchanged.
     #[test]
     fn resolve_replenish_size_from_config_when_not_specified() {
+        let general = crate::config::OfflineCfg::default().auto_replenish();
         // None → falls back to max_offline_codes (100).
-        assert_eq!(resolve_replenish_size(100, None), 100);
+        assert_eq!(resolve_replenish_size(&general, 100, None), 100);
     }
 
     #[test]
     fn resolve_replenish_size_explicit_overrides_config() {
+        let general = crate::config::OfflineCfg::default().auto_replenish();
         // Some(42) → 42, regardless of config value.
-        assert_eq!(resolve_replenish_size(100, Some(42)), 42);
+        assert_eq!(resolve_replenish_size(&general, 100, Some(42)), 42);
     }
 
     #[test]
     fn resolve_replenish_size_zero_config_falls_back_to_default() {
-        // Config 0 → sane default (1).
-        assert_eq!(resolve_replenish_size(0, None), 1);
+        // Config 0 → the gateway's own number, as the settings page shows it.
+        let mut general = crate::config::OfflineCfg::default().auto_replenish();
+        assert_eq!(resolve_replenish_size(&general, 0, None), 500);
+        general.batch = 900;
+        assert_eq!(resolve_replenish_size(&general, 0, None), 900);
+        assert_eq!(resolve_replenish_size(&general, 0, Some(1)), 1);
     }
 
     /// C5 pin (b): missing FN in `fiscal_number_config` → typed error, not panic.

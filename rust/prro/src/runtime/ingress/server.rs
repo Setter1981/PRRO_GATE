@@ -337,7 +337,7 @@ async fn ingress_post(
         // review L-2: shell-level rejections are pre-fiscal (no ledger
         // effect) so they are NOT audited, but a burst (a misconfigured
         // front-end / a probe) must be operator-visible — trace it.
-        tracing::warn!(
+        tracing::info!(
             target: "prro::runtime::ingress",
             fiscal_number = %state.listener_fn,
             source = %source,
@@ -359,7 +359,7 @@ async fn ingress_post(
             // review L-1/L-2: log the parse detail SERVER-SIDE; return a
             // GENERIC message to the wire (do NOT forward a third-party
             // error's Display to the client).
-            tracing::warn!(
+            tracing::info!(
                 target: "prro::runtime::ingress",
                 fiscal_number = %state.listener_fn,
                 source = %source,
@@ -446,7 +446,7 @@ impl Attached {
 }
 
 /// The block of `source` for an answer. Never fails the answer: a refusal is `Failed` with
-/// one warning in the log; a document kind with no printed form is `Absent`.
+/// one line in the log; a document kind with no printed form is `Absent`.
 async fn block_for_answer(
     state: &IngressState,
     source: &PrintSource,
@@ -465,7 +465,7 @@ async fn block_for_answer(
             .await
         }
         Err(()) => {
-            tracing::warn!(
+            tracing::info!(
                 target: "prro::runtime::ingress",
                 fiscal_number = %state.listener_fn,
                 "print block: the width parameter is not a width; the answer goes without it"
@@ -1038,6 +1038,10 @@ pub async fn build_status_at(
         .await
         .map_err(read("last_server_fiscal_no"))?;
 
+    let end_refused =
+        crate::services::register_health::offline_session_end_refused(main_pool, fiscal_number)
+            .await
+            .map_err(read("offline_session_end_refused"))?;
     let offline_session =
         offline_sessions::current_open_or_draining_session(main_pool, fiscal_number)
             .await
@@ -1045,6 +1049,7 @@ pub async fn build_status_at(
             .map(|(id, st)| OfflineSessionInfo {
                 id: request_id_to_string(id.as_bytes()),
                 state: st.as_str().to_string(),
+                end_refused_code: end_refused.as_ref().and_then(|refused| refused.code),
             });
 
     let counters = crate::services::register_health::counters(main_pool, clock, fiscal_number)
@@ -1073,7 +1078,11 @@ pub async fn build_status_at(
         crate::services::register_health::document_not_confirmed(main_pool, fiscal_number)
             .await
             .map_err(read("document_not_confirmed"))?;
-    let mut attention = crate::services::register_health::attention_with_document_not_confirmed(
+    let waits_tax_service =
+        crate::services::register_health::waits_tax_service(main_pool, fiscal_number)
+            .await
+            .map_err(read("waits_tax_service"))?;
+    let attention = crate::services::register_health::attention_with_document_not_confirmed(
         ns.mode,
         ns.shift_state,
         key_valid_to.is_some(),
@@ -1085,11 +1094,29 @@ pub async fn build_status_at(
         tax_answer_behind,
         document_not_confirmed,
     );
+    let attention =
+        crate::services::register_health::attention_naming_the_stop(attention, waits_tax_service);
+    let suspicion_stands =
+        crate::services::registration_check::suspicion_stands(main_pool, fiscal_number)
+            .await
+            .map_err(read("suspicion_stands"))?;
+    let mut attention = crate::services::register_health::attention_naming_the_suspicion(
+        attention,
+        suspicion_stands,
+    );
+    attention = crate::services::register_health::attention_naming_the_refused_end(
+        attention,
+        end_refused.is_some(),
+    );
     if config
         .as_ref()
         .is_some_and(crate::services::register_health::header_incomplete)
     {
         attention.push(crate::services::register_health::HEADER_INCOMPLETE);
+    }
+    // The mode is final: nothing else of the register can be put right, so nothing else is named.
+    if ns.mode == crate::db::models::enums::NodeMode::Deregistered {
+        attention.retain(|reason| *reason == crate::services::deregistered::REGISTER_DEREGISTERED);
     }
 
     Ok(StatusResponse {

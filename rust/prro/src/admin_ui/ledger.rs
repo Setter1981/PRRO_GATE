@@ -349,9 +349,18 @@ fn number_html(d: &DocumentView) -> String {
     }
 }
 
+/// The document's state in words — or that it will never be delivered: the tax service no longer
+/// holds the register.
+pub(super) fn doc_state_word(d: &DocumentView) -> (&'static str, Tone) {
+    if d.undelivered_for_good {
+        return ("не передано — касу знято з обліку", Tone::Bad);
+    }
+    glossary::doc_state(&d.state, d.offline_origin, d.ruled_out)
+        .unwrap_or(("невідомий стан", Tone::Warn))
+}
+
 fn doc_state_badge(d: &DocumentView) -> String {
-    let (w, t) = glossary::doc_state(&d.state, d.offline_origin, d.ruled_out)
-        .unwrap_or(("невідомий стан", Tone::Warn));
+    let (w, t) = doc_state_word(d);
     badge(w, t)
 }
 
@@ -769,6 +778,14 @@ const RECEIPT_FILES: [(&str, &str, &str, &str, &str); 2] = [
     ),
 ];
 
+/// [`no_reply_reason`] of a stored document; one that will never be delivered says so.
+fn why_no_reply(d: &DocumentView) -> &'static str {
+    if d.undelivered_for_good {
+        return "документ не передано в ДПС: касу знято з обліку, квитанції не буде";
+    }
+    no_reply_reason(&d.state, d.ruled_out)
+}
+
 /// Why a document holds no tax-service reply, by its state. `ruled_out` — a person ruled it "not
 /// accepted" (`fiscal_documents::is_ruled_out`): said as the page's badge says it
 /// ([`glossary::doc_state`]), nobody is waited for.
@@ -812,7 +829,7 @@ fn files_section(fiscal_number: &str, doc_hex: &str, d: &DocumentView, kinds: &[
     let reply = if has("KVT1_RAW") {
         link("kvytantsiia", "Завантажити квитанцію ДПС (.p7s)")
     } else {
-        esc(no_reply_reason(&d.state, d.ruled_out))
+        esc(why_no_reply(d))
     };
     format!(
         "<h2>Файли</h2><section class=\"card\"><dl><dt>XML документа</dt><dd>{xml}</dd>\
@@ -857,7 +874,7 @@ pub(super) async fn receipt_file(
                 let why = if *kind == "PAYLOAD_XML" {
                     "XML цього документа немає: документ ще не підписано."
                 } else {
-                    no_reply_reason(&d.state, d.ruled_out)
+                    why_no_reply(&d)
                 };
                 return not_found(&sess.csrf, why);
             }

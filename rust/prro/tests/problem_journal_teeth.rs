@@ -11,6 +11,7 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -28,6 +29,7 @@ use prro::db::repositories::operators::{self, NewOperator};
 use prro::db::repositories::{audit_log, node_state};
 use prro::db::tx::with_immediate;
 use prro::problems as p;
+use prro::problems::decisions::{self, is_decided, Decision, Rule, AUDIT, REFUSALS};
 use prro::problems::journal::{self, Extra, Journal, Thresholds, TickSummary};
 use prro::problems::store::{self, Occurrence, ProblemRow};
 use prro::problems::{classify, explain, report, tally, ProblemClass, Source};
@@ -180,6 +182,7 @@ fn each_known_code_gets_its_class() {
         (Source::Audit, "ADMIN_UI_LOGIN_FAILED", "", Op),
         (Source::Audit, "SHIFT_FORCE_SEAM_REFUSED", "", Op),
         (Source::Audit, "OPERATOR_ORPHAN_FN", "", Op),
+        (Source::Audit, "BACKUP_ON_SAME_DEVICE", "", Op),
         (Source::Audit, "SOMETHING_UNHEARD_OF", "", Ours),
         (
             Source::Dps,
@@ -206,16 +209,21 @@ fn each_known_code_gets_its_class() {
         (
             Source::Refusal,
             p::KIND_INGRESS_REFUSED,
-            "CASHIER_NOT_SENIOR",
+            "SHIFT_ALREADY_OPEN",
             Op,
         ),
         (
             Source::Refusal,
             p::KIND_INGRESS_REFUSED,
-            "OFFLINE_LIMIT_REACHED",
+            "EXCISE_SALE_NOT_ALLOWED",
             Op,
         ),
-        (Source::Refusal, p::KIND_INGRESS_REFUSED, "STOP_MODE", Op),
+        (
+            Source::Refusal,
+            p::KIND_INGRESS_REFUSED,
+            "NODE_STOP_MODE",
+            Op,
+        ),
         (
             Source::Refusal,
             p::KIND_INGRESS_REFUSED,
@@ -455,13 +463,19 @@ fn each_known_problem_gets_its_own_explanation() {
             "",
             "неправильний PIN",
         ),
+        (
+            Source::Audit,
+            "BACKUP_ON_SAME_DEVICE",
+            "",
+            "теку на іншому диску (налаштування [backup] dir)",
+        ),
         // Without a sentence of its own: by its class.
         (Source::Audit, "SOMETHING_UNHEARD_OF", "", "можлива вада"),
         (
             Source::Audit,
             "SHIFT_RELEASE_REFUSED",
             "",
-            "потрібна дія оператора",
+            "Зупинену зміну не звільнено",
         ),
     ];
     let wrong: Vec<String> = table
@@ -477,6 +491,48 @@ fn each_known_problem_gets_its_own_explanation() {
         "wrong explanations:\n{}",
         wrong.join("\n")
     );
+}
+
+/// The tax service's answer decides what the technician reads: which of the two it does not know —
+/// the register or the cashier's key — and that the outcome of a send is not known yet.
+#[test]
+fn a_problem_of_a_send_says_what_its_answer_tells() {
+    for (kind, code, phrase) in [
+        (
+            "STAGE_SEND_FN_NOT_REGISTERED",
+            "-13",
+            "касу не зареєстровано",
+        ),
+        (
+            "STAGE_SEND_FN_NOT_REGISTERED",
+            "-14",
+            "ключ касира не зареєстровано",
+        ),
+        ("STAGE_SEND_PROBE_REQUIRED", "", "з її відповіді не видно"),
+    ] {
+        let text = explain(Source::Dps, kind, code);
+        assert!(text.contains(phrase), "{kind} / {code:?}: {text:?}");
+    }
+}
+
+/// An audit kind is explained by its own sentence; one without it, or in a case the sentence is not
+/// about, by what was decided about it: nothing to do, or possibly our defect.
+#[test]
+fn an_audit_kind_is_explained_by_its_own_sentence_or_else_by_its_decision() {
+    for entry in AUDIT {
+        let phrase = match entry.rule {
+            Rule::Always(_) if !entry.says.is_empty() => entry.says,
+            Rule::Always(Decision::NotAProblem) => "це не проблема, нічого робити не треба",
+            Rule::Always(Decision::Ours | Decision::Undecided)
+            | Rule::ForCode {
+                otherwise: Decision::Ours | Decision::Undecided,
+                ..
+            } => "можлива вада, повідомте розробника",
+            _ => continue,
+        };
+        let text = explain(Source::Audit, entry.kind, "ANY_CODE");
+        assert!(text.contains(phrase), "{}: {text:?}", entry.kind);
+    }
 }
 
 /// The class headings of the admin page and `prro admin problems`: every class has its own
@@ -516,11 +572,409 @@ fn a_row_names_its_register_or_the_gateway() {
     assert_eq!(report::register_word(FN), FN);
 }
 
+// ── the table of decisions ───────────────────────────────────────────────────────────────────
+
+/// The words of a list.
+fn set(words: &str) -> BTreeSet<&str> {
+    words.split_whitespace().collect()
+}
+
+/// What each decision becomes in the journal.
+fn class_of(decision: Decision) -> ProblemClass {
+    match decision {
+        Decision::Environment => ProblemClass::Environment,
+        Decision::TaxService => ProblemClass::TaxService,
+        Decision::OperatorAction => ProblemClass::OperatorAction,
+        Decision::KnownDifference => ProblemClass::KnownDifference,
+        Decision::Ours | Decision::Undecided | Decision::NotAProblem => ProblemClass::OurDefect,
+    }
+}
+
+/// Every entry of the audit table is a token the journal can read, stands once, gets its
+/// decision's class, and — when the class is not ours — says what happened in words of its own.
+#[test]
+fn every_decided_kind_gets_its_decisions_class_and_its_own_sentence() {
+    let mut seen = BTreeSet::new();
+    let mut wrong = Vec::new();
+    for entry in AUDIT {
+        let kind = entry.kind;
+        assert!(p::safe_kind(kind).is_some(), "{kind} is no kind token");
+        assert!(seen.insert(kind), "{kind} stands twice");
+        assert!(is_decided(kind), "{kind}");
+        let cases = match entry.rule {
+            Rule::Always(decision) => vec![("", decision), ("ANY_CODE", decision)],
+            Rule::ForCode {
+                codes,
+                then,
+                otherwise,
+            } => {
+                let mut cases: Vec<_> = codes.iter().map(|code| (*code, then)).collect();
+                cases.extend([("", otherwise), ("ANY_CODE", otherwise)]);
+                cases
+            }
+            Rule::AsTheRefusal => vec![
+                ("NODE_STOP_MODE", Decision::OperatorAction),
+                ("FISCAL_REJECTED", Decision::TaxService),
+                ("NO_SUCH_REFUSAL", Decision::Undecided),
+            ],
+        };
+        for (code, decision) in cases {
+            if decisions::audit(kind, code) != Some(decision) {
+                wrong.push(format!("{kind} / {code:?}: not {decision:?}"));
+            }
+            let class = classify(Source::Audit, kind, code);
+            if class != class_of(decision) {
+                wrong.push(format!("{kind} / {code:?}: {class:?}, want {decision:?}"));
+            }
+            let text = explain(Source::Audit, kind, code);
+            let its_own = !text.starts_with("Подія журналу");
+            if class != ProblemClass::OurDefect && !its_own {
+                wrong.push(format!("{kind} / {code:?}: no sentence of its own"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The other half of the table: a refusal code stands once and gets its decision's class.
+#[test]
+fn every_decided_refusal_gets_its_decisions_class() {
+    let mut seen = BTreeSet::new();
+    for (code, decision) in REFUSALS {
+        assert!(seen.insert(*code), "{code} stands twice");
+        assert_eq!(p::safe_code(code), Some(*code), "{code} is no code token");
+        assert_eq!(decisions::refusal(code), Some(*decision), "{code}");
+        assert_eq!(
+            classify(Source::Refusal, p::KIND_INGRESS_REFUSED, code),
+            class_of(*decision),
+            "{code}"
+        );
+    }
+}
+
+/// What was decided about the audit kinds, written down a second time: a kind that moves from one
+/// class to another moves here too, on purpose. What is neither here nor `Undecided` is `Ours`.
+const AUDIT_DECIDED: &[(Decision, &str)] = &[
+    (
+        Decision::Environment,
+        "AUTO_GO_OFFLINE BOOT_SENT_PROBE_DEFERRED INBOX_REAPER_STOPPED_BEFORE_DOCUMENT \
+         NODE_STATE_BOOT_CRYPTO_DEGRADED_PRESERVED NODE_STATE_BOOT_OFFLINE_REFUSAL \
+         OFFLINE_CODES_REQUEST_NOT_SENT OFFLINE_DRAIN_INTERRUPTED \
+         OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ OPERATOR_KEY_LOAD_FAILED PC_CLOCK_SKEWED \
+         REGISTER_ADOPT_NOT_ASKED RETURN_ONLINE_PROBE_FAILED \
+         RETURN_ONLINE_PROBE_FN_SKIPPED_NO_SIGNER SEND_NEVER_LEFT_ABORTED \
+         STAGE_ACQUIRE_CRYPTO_DEGRADED_REFUSED STAGE_ACQUIRE_GOING_ONLINE_REFUSED \
+         SUPERVISOR_DPS_UNREACHABLE_AT_BOOT TIP_GUARD_PROBE_DEFERRED WRITE_GATE_SIBLING_PENDING",
+    ),
+    (
+        Decision::TaxService,
+        "AUTO_Z_QUIESCENCE_PENDING BOOT_ER_PROBE_DEFERRED BOOT_KVT1_HOLD_DEFERRED \
+         BOOT_LEDGER_WITHOUT_NODE_STATE_DEREGISTERED REGISTER_DEREGISTERED \
+         REGISTER_DEREGISTERED_REFUSED REGISTRATION_NOT_CONFIRMED \
+         REGISTRATION_NOT_CONFIRMED_OVER_STOP \
+         CONVERGE_ER_PROBE_DEFERRED CONVERGE_SUPERSEDED_SHIFT_HELD HELD_RESEND_INTENT \
+         HELD_RESEND_RESULT HELD_TRANSIENT_PROBE INLINE_CONFIRM_EMPTY_ANSWER INLINE_SEND_REJECT \
+         INLINE_SHIFT_OPEN_REFUSED_SHIFT_QUARANTINED INLINE_SHIFT_OPEN_REJECT \
+         INLINE_Z_CLOSE_REJECT INLINE_Z_QUIESCENCE_PENDING INLINE_Z_REFUSED_SHIFT_REOPENED \
+         KVT2_CONFIRM_HOLD KVT2_CONFIRM_PROLONGED_HOLD OFFLINE_CODES_REQUEST_AMBIGUOUS \
+         OFFLINE_CODES_REQUEST_REFUSED OFFLINE_DRAIN_PARTIAL OFFLINE_TAIL_RECHAINED \
+         SENT_DOCUMENT_WAITS_ANSWER_BEHIND SHIFT_BOOT_REFUSED_CLOSE_REOPENED \
+         SHIFT_BOOT_REFUSED_OPEN_RECOVERED STAGE_ACQUIRE_WAITS_TAX_SERVICE_REFUSED \
+         TAX_ANSWER_ID_CONTENT_DISAGREE \
+         TAX_SERVICE_REFUSED_QUESTION TIP_GUARD_DEFERRED_ANSWER_BEHIND \
+         TIP_GUARD_DEFERRED_EMPTY_ANSWER TIP_SUPERSEDED Z_OVER_UNCONFIRMED_DOCUMENT",
+    ),
+    (
+        Decision::OperatorAction,
+        "ACCEPTED_RULING_NOT_CONFIRMED ADMIN_BACKUP_RESTORED ADMIN_OPERATOR_REGISTRATION_FAILED \
+         ADMIN_SEED_OFFLINE_CODES ADMIN_STOP_MODE_RESET ADMIN_TIP_BLOCK_KEPT ADMIN_UI_LOCKED \
+         ADMIN_UI_LOGIN_FAILED AUTO_GO_OFFLINE_NOT_ENTERED AUTO_Z_ATTEMPTS_EXHAUSTED \
+         BACKUP_ON_SAME_DEVICE CASHIER_KEY_SWITCH_FAILED COLLECTOR_OFFLINE_WISH_REFUSED \
+         CONFIG_KEY_DEPRECATED_IGNORED CONTROL_CHANNEL_REFUSED DELIVERY_RESUME_REFUSED \
+         DELIVERY_RETRY_REFUSED EXCISE_STAMP_RESALE_OBSERVED HELD_NEEDS_A_PERSON \
+         HOT_ADD_ENVIRONMENT_MISMATCH HOT_ADD_PREFLIGHT_FAILED INGRESS_EXCISE_REFUSED \
+         INGRESS_EXCISE_STAMP_REFUSED INGRESS_EXCISE_WARNING_ORDINARY_CODE \
+         INGRESS_EXCISE_WARNING_ORDINARY_GROUP INGRESS_EXCISE_WARNING_SPIRITS_NO_STAMP \
+         INGRESS_LISTENER_FN_NOT_PROVISIONED INLINE_CASHIER_SHIFT_OPEN_ELSEWHERE \
+         INLINE_Z_NO_OPEN_SHIFT INV21_CASH_INSUFFICIENT_IN_LEASE \
+         NODE_STATE_BOOT_STOP_MODE_PRESERVED \
+         NOT_ACCEPTED_BUT_TAX_SERVICE_HOLDS_IT NOT_ACCEPTED_RULING_UNPROVEN \
+         OFFLINE_BEGIN_ATTEMPTS_EXHAUSTED OFFLINE_BEGIN_REFUSED_OPENER_KEY_UNAVAILABLE \
+         OFFLINE_CODES_POOL_CANNOT_BE_FILLED OFFLINE_DRAIN_FN_STOP_MODE \
+         OFFLINE_END_ATTEMPTS_EXHAUSTED OFFLINE_SESSION_END_REFUSED \
+         OFFLINE_LIFECYCLE_CODE_POOL_EMPTY_REFUSED OFFLINE_MONTH_168H_PASSED_LIMIT_LIFTED \
+         OFFLINE_SESSION_36H_PASSED_LIMIT_LIFTED OFFLINE_SESSION_ABORTED \
+         OFFLINE_SHIFT_CLOSE_REFUSED OFFLINE_Z_REPORT_BACKLOG_DRAIN_PENDING_REFUSED \
+         OPERATOR_COMPLETION OPERATOR_DELIVERY_RETRY OPERATOR_ORPHAN_FN PAGE_LISTENER_NOT_SERVING \
+         POST_LOCAL_CLOSE_SALE_REFUSED REGISTER_ADOPT_REFUSED REGISTER_HAS_NO_LISTENER \
+         REGISTRY_RELOAD_DEFERRED_SHIFT_OPEN REGISTRY_RELOAD_KEPT_OLD_BINDING \
+         REGISTRY_RELOAD_REGISTER_NEEDS_RESTART REQUEST_REFUSED_CASHIER_KEY_CHANGING \
+         REQUEST_REFUSED_CASHIER_KEY_UNAVAILABLE REQUEST_REFUSED_CASHIER_NOT_REGISTERED \
+         RETURN_ONLINE_PROBE_INTERVAL_CLAMPED RULED_OUT_Z_NUMBER_LEFT_AS_GAP \
+         SHIFT_CLOSE_BY_OTHER_CASHIER SHIFT_CLOSING_IN_FLIGHT_OP_REFUSED SHIFT_FORCE_SEAM_REFUSED \
+         SHIFT_FORCE_TO_ERROR SHIFT_FORCE_TO_MANUAL_RECONCILIATION SHIFT_OPEN_MISSING_CASHIER \
+         SHIFT_OPEN_PENDING_DRAIN_OP_REFUSED SHIFT_OPEN_REFUSED_KEY_EXPIRING \
+         SHIFT_RELEASED_FROM_MANUAL_RECONCILIATION SHIFT_RELEASE_REFUSED \
+         SHIFT_RELEASE_REFUSED_AT_Z SHIFT_RELEASE_REFUSED_NOT_SENIOR SHIFT_SENIOR_CLOSE_REFUSED \
+         SIGNER_CASHIER_MISMATCH STAGE_ACQUIRE_BLOCKED_REFUSED STAGE_ACQUIRE_STOP_MODE_REFUSED \
+         SUPERVISOR_ENVIRONMENT_MISMATCH TAX_SERVICE_NAMES_RULED_OUT_DOCUMENT \
+         TIP_GUARD_BLOCK_KEPT_AT_BOOT TIP_GUARD_DEFERRED_UNDECIDED_DOCUMENT \
+         TIP_GUARD_STALE_LEDGER UPDATE_INSTALL_REFUSED_SECOND_SIGNATURE \
+         UPDATE_WAITED_FOR_CLOSED_SHIFT VAT_NUMBER_DIFFERS_FROM_TAX_SERVICE",
+    ),
+    (Decision::KnownDifference, "IDEMPOTENCY_CONFLICT"),
+    (
+        Decision::NotAProblem,
+        "ADMIN_GO_OFFLINE ADMIN_GO_ONLINE ADMIN_TIP_BLOCK_LIFTED AUTO_REPLENISH_AMBIGUOUS \
+         AUTO_REPLENISH_REFUSED DELIVERY_RESUMED_AFTER_STOP DELIVERY_RETRY_ACCEPTED \
+         HELD_AUTO_RESOLVED INLINE_REFUSED_DOC_ABORTED KVT1_HELD_BY_NEWER_CHAIN_CHECK \
+         REGISTER_ADOPTED_FROM_TAX_SERVICE REGISTER_ADOPT_Z_COUNTER_RAISED \
+         REGISTRATION_CHECK_NOT_REGISTERED \
+         SEND_NEVER_LEFT_REISSUED SENT_HELD_BY_NEWER_CHAIN_CHECK TIP_GUARD_BLOCK_LIFTED_AT_BOOT \
+         UPDATE_RESOLVED UPDATE_SWAPPED",
+    ),
+];
+
+/// The same for the refusal codes.
+const REFUSALS_DECIDED: &[(Decision, &str)] = &[
+    (
+        Decision::Environment,
+        "DPS_UNREACHABLE NODE_CRYPTO_DEGRADED NODE_GOING_ONLINE \
+         SHIFT_RELEASE_TAX_SERVICE_UNAVAILABLE WRITE_GATE_SIBLING_PENDING",
+    ),
+    (
+        Decision::TaxService,
+        "FISCAL_REJECTED NODE_WAITS_TAX_SERVICE REGISTER_DEREGISTERED Z_QUIESCENCE_PENDING",
+    ),
+    (
+        Decision::OperatorAction,
+        "AWAITS_OPERATOR_RULING CASHIER_KEY_CHANGING CASHIER_KEY_UNAVAILABLE \
+         CASHIER_NOT_REGISTERED CASHIER_SHIFT_OPEN_ELSEWHERE CASH_CAP_EXCEEDED CASH_INSUFFICIENT \
+         CASH_INSUFFICIENT_IN_LEASE EXCISE_SALE_NOT_ALLOWED EXCISE_STAMP_COUNT_MISMATCH \
+         EXCISE_STAMP_INVALID EXCISE_STAMP_REPEATED EXCISE_UKTZED_REQUIRED FN_NOT_PROVISIONED \
+         NODE_BLOCKED NODE_STOP_MODE NO_OPEN_SHIFT OFFLINE_CODES_TOO_FEW_FOR_SHIFT \
+         OFFLINE_CODES_TOO_FEW_TO_CLOSE OFFLINE_CODE_POOL_EXHAUSTED OFFLINE_CODE_RESERVE_HELD \
+         OFFLINE_LIFECYCLE_POOL_EMPTY OFFLINE_MONTH_LIMIT_EXCEEDED OFFLINE_SESSION_LIMIT_EXCEEDED \
+         OFFLINE_SHIFT_CLOSE_NOT_SUPPORTED OPERATOR_KEY_EXPIRING POST_LOCAL_CLOSE_SALE_REFUSED \
+         SHIFT_ALREADY_OPEN SHIFT_CLOSE_BY_OTHER_CASHIER SHIFT_CLOSING_IN_FLIGHT \
+         SHIFT_DURATION_LIMIT_EXCEEDED SHIFT_IN_ERROR SHIFT_MANUAL_RECON \
+         SHIFT_OPENER_KEY_UNAVAILABLE SHIFT_OPEN_MISSING_CASHIER SHIFT_OPEN_PENDING_DRAIN \
+         SHIFT_RELEASE_CLOSE_DOCUMENT_PRESENT SHIFT_RELEASE_DELIVERY_PENDING \
+         SHIFT_RELEASE_DETACHED_SHIFT_PRESENT SHIFT_RELEASE_DOCUMENT_NOT_RULED_OUT \
+         SHIFT_RELEASE_NEEDS_SENIOR_CASHIER SHIFT_RELEASE_NODE_MODE \
+         SHIFT_RELEASE_NOT_IN_MANUAL_RECONCILIATION SHIFT_RELEASE_NO_RULING \
+         SHIFT_RELEASE_NO_SUBMITTED_TIP SHIFT_RELEASE_SEED_NOT_CHAIN_TIP \
+         SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE SHIFT_RELEASE_SESSION_UNDELIVERED \
+         SHIFT_RELEASE_SHIFT_OPEN_NOT_ACCEPTED SHIFT_RELEASE_TIP_DIVERGED \
+         SIGNER_CASHIER_MISMATCH Z_REPORT_BACKLOG_DRAIN_PENDING",
+    ),
+    (
+        Decision::KnownDifference,
+        "ACQUIRER_SLIP_FORM_MISMATCH ACQUIRER_SLIP_ON_CASH ARTICLE_CODE_INVALID BAD_REQUEST_KEY \
+         CASH_ROUNDING_NOT_SUPPORTED CASH_ROUNDING_NOT_TEN_KOPECKS CASH_ROUNDING_TOO_LARGE \
+         CASH_ROUNDING_TOTAL_NOT_POSITIVE CASH_ROUNDING_WITHOUT_CASH CHANGE_EXCEEDS_CASH \
+         DECLARED_TOTAL_MISMATCH DOCUMENT_TEXT_INVALID EMPTY_GOODS EPZ_MALFORMED_CARD_LEG \
+         EPZ_PAYMENT_ID_TOO_LOW FN_MISMATCH IDEMPOTENCY_CONFLICT IDEMPOTENCY_KEY_RESERVED \
+         INACTIVE_PAYMENT_METHOD INBOX_REJECTED INVALID_CASHIER_ID MISSING_ITEM_CODE \
+         MISSING_PAYMENT_METHOD PAYMENT_FORM_INDEX_INVALID PAYMENT_SLOT_KIND_MISMATCH \
+         RAW_FRAMES_UNSUPPORTED READ_ONLY_COMMAND RECEIPT_DISCOUNT_NOT_SUPPORTED \
+         RECEIPT_DISCOUNT_REFUSED RETURN_CHECK_NUMBER_INVALID RETURN_CHECK_NUMBER_NOT_SUPPORTED \
+         RETURN_PAYMENTS_MISMATCH SCHEMA_VERSION_MISMATCH SECONDARY_TAX_REQUIRES_DUAL_MODE \
+         TAX_GROUP_NOT_ALLOWED UNDERPAYMENT_REFUSED UNSUPPORTED_COMMAND UNSUPPORTED_COMMAND_TYPE \
+         VALUE_OVERFLOW ZERO_PAYMENT_AMOUNT ZERO_PRICE_LINE ZERO_QUANTITY_LINE",
+    ),
+];
+
+/// Nothing leaves "possibly our defect", and nothing comes back, unnoticed: the two tables agree
+/// with the lists above, both ways. `(kind, decision)` — the ones that differ, named.
+#[test]
+fn what_is_not_ours_is_exactly_what_was_decided() {
+    for (decision, words) in AUDIT_DECIDED {
+        let table: BTreeSet<&str> = AUDIT
+            .iter()
+            .filter(|k| k.rule == Rule::Always(*decision))
+            .map(|k| k.kind)
+            .collect();
+        let differ: Vec<_> = table.symmetric_difference(&set(words)).copied().collect();
+        assert_eq!(differ, Vec::<&str>::new(), "audit kinds, {decision:?}");
+    }
+    for (decision, words) in REFUSALS_DECIDED {
+        let table: BTreeSet<&str> = REFUSALS
+            .iter()
+            .filter(|(_, d)| d == decision)
+            .map(|(code, _)| *code)
+            .collect();
+        let differ: Vec<_> = table.symmetric_difference(&set(words)).copied().collect();
+        assert_eq!(differ, Vec::<&str>::new(), "refusals, {decision:?}");
+    }
+    // The four kinds decided by the row's code (`UPDATE_SECOND_SIGNATURE`'s codes: the last test of
+    // `self_update_second_signature.rs`).
+    let by_code: BTreeSet<&str> = AUDIT
+        .iter()
+        .filter(|k| !matches!(k.rule, Rule::Always(_)))
+        .map(|k| k.kind)
+        .collect();
+    assert_eq!(
+        by_code,
+        set("AUTO_Z_SCHEDULED_ESCALATED AUTO_Z_SHIFT_LIMIT_ESCALATED \
+             INLINE_SEND_NEVER_LEFT_REFUSED UPDATE_SECOND_SIGNATURE")
+    );
+    let never_left = "INLINE_SEND_NEVER_LEFT_REFUSED";
+    assert_eq!(
+        classify(Source::Audit, never_left, "DPS_UNREACHABLE"),
+        ProblemClass::Environment
+    );
+    assert_eq!(
+        classify(Source::Audit, never_left, "INTERNAL_ERROR"),
+        ProblemClass::OurDefect
+    );
+    for kind in ["AUTO_Z_SCHEDULED_ESCALATED", "AUTO_Z_SHIFT_LIMIT_ESCALATED"] {
+        for (code, class) in [
+            ("NODE_STOP_MODE", ProblemClass::OperatorAction),
+            ("NODE_WAITS_TAX_SERVICE", ProblemClass::TaxService),
+            ("DPS_UNREACHABLE", ProblemClass::Environment),
+            ("FISCAL_REJECTED", ProblemClass::TaxService),
+            ("AUTO_Z_INBOX_CONFLICT", ProblemClass::OurDefect),
+        ] {
+            assert_eq!(classify(Source::Audit, kind, code), class, "{kind} {code}");
+        }
+    }
+    // The outcome of a send is not known: the tax service's matter, asked for by the gateway.
+    assert_eq!(
+        classify(Source::Dps, "STAGE_SEND_PROBE_REQUIRED", ""),
+        ProblemClass::TaxService
+    );
+}
+
+/// THE RATCHET. `Undecided` is a place-holder for a kind or a code written for several causes, one
+/// of them ours. These two numbers may only GO DOWN: a new row is decided when it is added; to
+/// decide an old one, split it or tell its causes apart by a code, then lower the number.
+#[test]
+fn the_number_of_undecided_entries_only_goes_down() {
+    let kinds = AUDIT
+        .iter()
+        .filter(|k| {
+            matches!(
+                k.rule,
+                Rule::Always(Decision::Undecided)
+                    | Rule::ForCode {
+                        otherwise: Decision::Undecided,
+                        ..
+                    }
+            )
+        })
+        .count();
+    assert_eq!(kinds, 44, "undecided audit kinds");
+    let codes = REFUSALS
+        .iter()
+        .filter(|(_, d)| *d == Decision::Undecided)
+        .count();
+    assert_eq!(codes, 6, "undecided refusal codes");
+}
+
+/// A row decided to be no problem — it ended well, or another row carries the event — stays in the
+/// audit log and never reaches the journal, whatever its severity.
+#[tokio::test]
+async fn a_row_decided_to_be_no_problem_is_not_journaled() {
+    let d = db().await;
+    let mut j = Journal::new(d.main.clone(), thresholds(), TestClock::at(Utc::now()));
+    let mut written = 0;
+    for entry in AUDIT {
+        if entry.rule == Rule::Always(Decision::NotAProblem) {
+            for severity in [Severity::Warning, Severity::Critical] {
+                audit_log::append(&d.main, "fn", FN, entry.kind, severity, None, None)
+                    .await
+                    .unwrap();
+                written += 1;
+            }
+        }
+    }
+    assert!(written > 0);
+    warn(&d.main, "PC_CLOCK_SKEWED").await;
+    let done = j.tick().await.unwrap();
+    assert_eq!(done.recorded, 1, "the clock alone");
+    let kinds: Vec<String> = store::list(&d.main, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.kind)
+        .collect();
+    assert_eq!(kinds, ["PC_CLOCK_SKEWED"]);
+    let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE entity_type = 'fn'")
+        .fetch_one(&d.main)
+        .await
+        .unwrap();
+    assert_eq!(
+        kept,
+        written + 1,
+        "every row stays, the clock's one beside them"
+    );
+}
+
+/// The audit log's sentinel (`test-support`): nobody can add a row at Warning or above without
+/// deciding what it is. An undecided kind and one that is no kind token stop the writer, by both
+/// doors; a decided one, the send stage's, an Info row and a test's own row pass.
+#[tokio::test]
+async fn an_undecided_audit_kind_cannot_be_written() {
+    let d = db().await;
+    let write = |event: &'static str, severity: Severity, in_tx: bool| {
+        let pool = d.main.clone();
+        tokio::spawn(async move {
+            if in_tx {
+                with_immediate(&pool, move |tx| {
+                    Box::pin(async move {
+                        audit_log::append_tx(tx, "fn", FN, event, severity, None, None).await?;
+                        Ok::<_, anyhow::Error>(())
+                    })
+                })
+                .await
+                .unwrap();
+            } else {
+                audit_log::append(&pool, "fn", FN, event, severity, None, None)
+                    .await
+                    .unwrap();
+            }
+        })
+    };
+    for in_tx in [false, true] {
+        for (event, severity) in [
+            ("SOMETHING_UNHEARD_OF", Severity::Warning),
+            ("SOMETHING_UNHEARD_OF", Severity::Error),
+            ("SOMETHING_UNHEARD_OF", Severity::Critical),
+            ("STAGE_SEND_SOMETHING_NEW", Severity::Warning),
+            ("pc_clock_skewed", Severity::Warning),
+        ] {
+            let refused = write(event, severity, in_tx).await.unwrap_err();
+            let said = refused.into_panic();
+            let said = said.downcast_ref::<String>().expect("a message");
+            assert!(
+                said.contains(event) && said.contains("src/problems/decisions.rs"),
+                "{said}"
+            );
+        }
+        for (event, severity) in [
+            ("PC_CLOCK_SKEWED", Severity::Warning),
+            ("STAGE_SEND_REJECTED", Severity::Critical),
+            ("SOMETHING_UNHEARD_OF", Severity::Info),
+            ("TEST_ANYTHING", Severity::Critical),
+        ] {
+            assert!(write(event, severity, in_tx).await.is_ok(), "{event}");
+        }
+    }
+    let written: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE entity_type = 'fn'")
+            .fetch_one(&d.main)
+            .await
+            .unwrap();
+    assert_eq!(written, 8, "the refused rows were not written");
+}
+
 // ── a tick ───────────────────────────────────────────────────────────────────────────────────
 
-/// A document waiting for the tax service's late answer reaches the collector without the report's
-/// period: a NEW problem of that kind wakes the reporter — no other kind of the tax service's does,
-/// and its repeat does not.
+/// A document waiting for the tax service's late answer, a register the tax service no longer
+/// holds, and a document refused because the register or its signer is not registered reach the
+/// collector without the report's period: a NEW problem of these kinds wakes the reporter — no
+/// other kind of the tax service's does, and its repeat does not.
 #[tokio::test]
 async fn a_document_waiting_for_a_late_answer_wakes_the_reporter_and_no_other_tax_service_problem()
 {
@@ -532,6 +986,8 @@ async fn a_document_waiting_for_a_late_answer_wakes_the_reporter_and_no_other_ta
         ("KVT2_CONFIRM_HOLD", false),
         ("TIP_GUARD_DEFERRED_ANSWER_BEHIND", false),
         ("SENT_DOCUMENT_WAITS_ANSWER_BEHIND", true),
+        ("REGISTER_DEREGISTERED", true),
+        ("STAGE_SEND_FN_NOT_REGISTERED", true),
     ] {
         warn(&d.main, event).await;
         let summary = j.tick().await.unwrap();
@@ -554,7 +1010,7 @@ async fn a_tick_counts_what_it_recorded_and_wakes_the_reporter_only_for_a_new_de
     let mut j = Journal::new(d.main.clone(), thresholds(), TestClock::at(Utc::now()))
         .with_wake(wake.clone());
     // One suspected defect, two problems of the surroundings.
-    warn(&d.main, "SOMETHING_UNHEARD_OF").await;
+    warn(&d.main, "TEST_UNHEARD_OF").await;
     warn(&d.main, "PC_CLOCK_SKEWED").await;
     warn(&d.main, "RETURN_ONLINE_PROBE_FAILED").await;
     assert_eq!(
@@ -568,7 +1024,7 @@ async fn a_tick_counts_what_it_recorded_and_wakes_the_reporter_only_for_a_new_de
     assert!(woken(&wake).await, "a new defect wakes the reporter");
 
     // A repeat: recorded, nothing new.
-    warn(&d.main, "SOMETHING_UNHEARD_OF").await;
+    warn(&d.main, "TEST_UNHEARD_OF").await;
     assert_eq!(
         j.tick().await.unwrap(),
         TickSummary {
@@ -580,7 +1036,7 @@ async fn a_tick_counts_what_it_recorded_and_wakes_the_reporter_only_for_a_new_de
     assert!(!woken(&wake).await, "a repeat wakes nobody");
 
     // A new problem of the surroundings only.
-    warn(&d.main, "TRANSPORT_RETRY").await;
+    warn(&d.main, "OPERATOR_KEY_LOAD_FAILED").await;
     assert_eq!(
         j.tick().await.unwrap(),
         TickSummary {

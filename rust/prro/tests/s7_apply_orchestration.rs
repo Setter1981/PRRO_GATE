@@ -458,6 +458,22 @@ async fn ao03_held_outcome_propagates_as_heldnotautorelease() {
     );
 }
 
+/// The boot reservation pass counts every recorded outcome it leaves to a person, and does no other
+/// work over them.
+#[tokio::test]
+async fn the_boot_pass_counts_every_outcome_it_holds() {
+    let (_d, pool) = fresh_pool().await;
+    for (fscl, doc, res) in [("4001000011", 0x31, 0x01), ("4001000012", 0x32, 0x02)] {
+        seed_fn_node(&pool, fscl, "CLOSED", None).await;
+        let doc = seed_sending_doc(&pool, fscl, doc, "SELL", None, None).await;
+        authorize(&pool, new_res(res, doc, fscl)).await;
+        record_mac_reseed_pending(&pool, res).await;
+    }
+    let guard = ReconcileGuard::for_integration_test_only();
+    let pass = reservation_boot_pass::run(&guard, &pool).await.unwrap();
+    assert_eq!((pass.held, pass.applied, pass.dropped), (2, 0, 0));
+}
+
 // ─── ao04 — the BOOT reservation pass fires the shift edge via orchestration (B3) ──
 
 /// B3 regression tooth (re-audit CRITICAL/MAJOR — external F1 + internal B3). A crash between

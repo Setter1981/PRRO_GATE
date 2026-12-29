@@ -689,7 +689,7 @@ async fn stage1_sell_with_closed_shift_rejects_inbox_no_doc() {
     assert_eq!(doc_count(&pool).await, 0, "no doc on guard reject");
     assert_eq!(next_lnd(&pool).await, 1, "lnd not advanced on guard reject");
     assert_eq!(inbox_status(&pool, &req_id).await, "REJECTED");
-    assert_eq!(audit_count_for_event(&pool, "guard_rejected").await, 1);
+    assert_eq!(audit_count_for_event(&pool, "GUARD_REJECTED").await, 1);
 }
 
 // ─── 8. SHIFT_CLOSE with Opened shift → proceed ───────────────────────
@@ -1265,7 +1265,7 @@ async fn stage1_shift_invariant_violation_caught() {
     assert_eq!(doc_count(&pool).await, 0);
     assert_eq!(inbox_status(&pool, &req_id).await, "REJECTED");
     assert_eq!(
-        audit_count_for_event(&pool, "shift_invariant_violation").await,
+        audit_count_for_event(&pool, "SHIFT_INVARIANT_VIOLATION").await,
         1
     );
 }
@@ -1319,7 +1319,7 @@ async fn stage1_missing_profile_binding_rejects_inbox_no_doc_no_lnd() {
     );
     assert_eq!(inbox_status(&pool, &req_id).await, "REJECTED");
     assert_eq!(
-        audit_count_for_event(&pool, "profile_binding_missing").await,
+        audit_count_for_event(&pool, "PROFILE_BINDING_MISSING").await,
         1
     );
     // Sanity: doc_prepared MUST NOT have been written.
@@ -1367,7 +1367,7 @@ async fn stage1_command_inbox_hash_mismatch_rejects_no_doc_no_lnd() {
     assert_eq!(next_lnd(&pool).await, 1, "lnd not advanced on mismatch");
     assert_eq!(inbox_status(&pool, &req_id).await, "REJECTED");
     assert_eq!(
-        audit_count_for_event(&pool, "command_inbox_mismatch").await,
+        audit_count_for_event(&pool, "COMMAND_INBOX_MISMATCH").await,
         1
     );
 }
@@ -1486,7 +1486,7 @@ async fn stage1_terminal_existing_doc_rejects_not_resumed() {
     );
     assert_eq!(inbox_status(&pool, &req_id).await, "REJECTED");
     assert_eq!(
-        audit_count_for_event(&pool, "terminal_document_for_request_id").await,
+        audit_count_for_event(&pool, "TERMINAL_DOCUMENT_FOR_REQUEST_ID").await,
         1
     );
 }
@@ -1658,7 +1658,7 @@ async fn e_acquire_premint_refused_when_non_issued_sibling_rests() {
         "inbox terminalised"
     );
     assert_eq!(
-        audit_count_for_event(&pool, "write_gate_sibling_pending").await,
+        audit_count_for_event(&pool, "WRITE_GATE_SIBLING_PENDING").await,
         1,
         "audit-only refusal recorded"
     );

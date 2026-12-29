@@ -43,9 +43,10 @@
 //! - P7, P8 (a refused and a read-only action change nothing) and P9 (every stop that needs a
 //!   person has a remedy that works; the table [`person::REMEDIES`], G3 and G4 its first rows):
 //!   [`person`];
-//! - P10 (offline codes) and P11 (printed hashes), and the findings CODES-1, -4 and -5, each under
+//! - P10 (offline codes) and P11 (printed hashes), and the findings CODES-1 and -4, each under
 //!   its exact condition ([`codes::CODES_FINDINGS`]): [`codes`] (CODES-2, a death at a taken codes
-//!   request, is fixed: bd `PRRO_GATE-ch3j`; so is REST-1: bd `PRRO_GATE-dv7n`; so is CODES-3, a
+//!   request, is fixed: bd `PRRO_GATE-ch3j`; so is CODES-5, the Critical row of a death before the
+//!   document: bd `PRRO_GATE-dc34`; so is REST-1: bd `PRRO_GATE-dv7n`; so is CODES-3, a
 //!   document in `KVT1` shut behind our own codes request: rule G9 of the one reading of the tax
 //!   service's answer);
 //! - P12 (no terminal refusal for a document the tax service took), at the end of every case, the
@@ -87,7 +88,7 @@
 //! | an offline session closed in the ledger and open at the server, at the very end of a case | WORKING reads the ledger only; the server refuses the next online document, but only if the case still sends one | a rule for P5 / P2's end (the planner's) |
 //! | the first passes of the return-online probe, the drain and the convergence at a start | production fires them at once too (`tokio::time::interval`: the first tick is immediate); the lane's start runs only the held loop's, and the others come with the next round, a minute of the clock later. Unseen: a defect of the first minute after a start — a request asked right after it that meets what those passes have just done (the register already `GOING_ONLINE`, its session `DRAINING`), a death at a wire call of one of them, a wrong result of the four first passes meeting each other | a start as production runs it (all the loops' first passes), with concurrency |
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 
 use proptest::prelude::*;
@@ -102,8 +103,12 @@ use super::reads::Reads;
 pub mod codes;
 #[path = "person.rs"]
 pub mod person;
+#[path = "registration.rs"]
+pub mod registration;
 #[path = "rounding.rs"]
 pub mod rounding;
+#[path = "session_end.rs"]
+pub mod session_end;
 #[path = "terminal.rs"]
 pub mod terminal;
 
@@ -260,6 +265,15 @@ pub enum Op {
     /// The register's last [`Op::Rounded`] request under its key with another rounding.
     OtherRounding {
         reg: usize,
+    },
+    /// The tax service takes a register off its books, or says so by mistake ([`registration`]).
+    /// With one of these in it the case has the registration check running.
+    Registration(registration::Step),
+    /// The register's next `answers` ENDs are refused `code` ([`session_end`]).
+    EndRefused {
+        reg: usize,
+        answers: usize,
+        code: i32,
     },
 }
 
@@ -435,12 +449,15 @@ pub struct Gap {
 pub const KNOWN_GAPS: &[Gap] = &[
     Gap {
         id: "G1",
-        decision: "the operator's ruling of 2026-12-14: re-issue after a lost answer on an online \
-                   document is built after the pilot",
+        decision: "closed 2026-12-27 (PRRO_GATE-hdgz): the register sells offline over the \
+                   document; what is left is where it may not",
         condition: "the register holds an unresolved reservation of an ONLINE-origin document \
                     (not a shift open, a Z or a session END) whose send got no answer",
-        admitted: "P4: the refusal NODE_STOP_MODE while it rests and the link is not Up (and the \
-                   unanswered request itself)",
+        admitted: "P4, the link not Up: the unanswered request itself; the refusal \
+                   NODE_WAITS_TAX_SERVICE (a person's hold: NODE_STOP_MODE) for K rounds after \
+                   the hold is first seen, with too few free codes for the first offline sale, \
+                   with the month's offline hours spent, or with the resolver's attempts spent \
+                   (G3)",
         still_demanded: "P5 whole; P6",
     },
     Gap {
@@ -643,6 +660,8 @@ pub struct RegW {
     /// (`GOING_ONLINE`, the classic stop put back): P4 gives it [`K`] of them, as after the link
     /// changed.
     rounds_since_press: Option<usize>,
+    /// The unresolved reservation at the end of the last round, and the whole rounds it rested.
+    hold_rested: Option<(String, usize)>,
 }
 
 /// The lane's witness (see the module docs).
@@ -680,6 +699,7 @@ pub const REACH: &[&str] = &[
     "interrupt: held_lastchk_unreachable",
     "restore_stop",
     "a sale issued while a drain hold rests",
+    "a sale issued offline while an online hold rests",
     "the resolver's resend of a drain hold accepted",
     "the resolver found the held document at the server",
     "a kill inside a drain tick",
@@ -690,6 +710,7 @@ pub const REACH: &[&str] = &[
     "the link answered the resolver about a hold, then dropped",
     "HalfOpen for >= 60 rounds over a backlog",
     "an automatic offline entry",
+    "a Z over a held receipt",
     "a never-left online sale re-issued offline",
     "... and its Replay",
     "G1 entered",
@@ -858,6 +879,14 @@ pub struct Case {
     codes: Codes,
     /// The rounded receipts' part.
     rounding: rounding::Desk,
+    /// The registration part (`None`: the case has none).
+    books: Option<registration::Books>,
+    /// A register's last END, when it was refused: its hash and when ([`session_end`]).
+    refused_ends: HashMap<String, ([u8; 32], u64)>,
+    /// The registers an END of which was refused.
+    had_a_refused_end: HashSet<String>,
+    /// The ENDs refused `-5` in this step: the send stage writes one Critical row for each.
+    refused_in_this_step: usize,
     /// The command of the step's last request (the fault counters').
     asked: &'static str,
     /// Every answer given, for P12 ([`terminal`]).
@@ -899,6 +928,7 @@ impl Case {
                         halfopen_rounds: 0,
                         halfopen_backlog: false,
                         rounds_since_press: None,
+                        hold_rested: None,
                     };
                     n
                 ],
@@ -920,6 +950,10 @@ impl Case {
             person: Person::default(),
             codes: Codes::default(),
             rounding: rounding::Desk::default(),
+            books: None,
+            refused_ends: HashMap::new(),
+            had_a_refused_end: HashSet::new(),
+            refused_in_this_step: 0,
             asked: "",
             given: Vec::new(),
             key_was_free: false,
@@ -955,6 +989,10 @@ impl Case {
         }
         case.audit_mark = case.audit_max().await;
         case.codes_begin().await;
+        case.books = registration::Books::of(n, ops);
+        if case.books.is_some() {
+            case.lane.ask_about_registration();
+        }
         case
     }
 
@@ -1180,6 +1218,7 @@ impl Case {
     pub async fn run(&mut self) {
         self.steps().await;
         self.p5_comes_back().await;
+        self.d5_everybody_else_sells().await;
         self.final_replays().await;
         self.p15_cash_lines().await;
         self.p12_no_terminal_refusal_for_a_taken_document().await;
@@ -1252,6 +1291,14 @@ impl Case {
                 {
                     self.reach.insert("a sale issued while a drain hold rests");
                 }
+                if command == "SELL"
+                    && matches!(ans, Ans::Done { offline: true, .. })
+                    && gaps_before[reg].g1
+                {
+                    self.reach
+                        .insert("a sale issued offline while an online hold rests");
+                }
+                self.d2_d4_the_request(reg, &ans);
                 let idx = self.w.reqs.len() - 1;
                 self.p3_answer_is_the_truth(idx, None).await;
                 if down && shift == Shift::Open {
@@ -1268,6 +1315,7 @@ impl Case {
                 };
                 let down = self.lane.link.state() != LinkState::Up;
                 let ans = self.request(reg, command, gateway::NO_GOODS).await;
+                self.d2_d4_the_request(reg, &ans);
                 let idx = self.w.reqs.len() - 1;
                 self.p3_answer_is_the_truth(idx, None).await;
                 if down {
@@ -1327,6 +1375,11 @@ impl Case {
                 self.lane.link.on_codes(*fault);
                 self.lane.link.down_after_a_codes_kill(*down);
             }
+            Op::Registration(step) => self.registration_step(*step).await,
+            Op::EndRefused { reg, answers, code } => {
+                let fn_id = self.lane.registers[*reg].fn_id.clone();
+                self.lane.link.refuse_ends(&fn_id, *answers, *code);
+            }
             Op::OtherProgramBefore { .. } | Op::Codes(_) => {}
         }
     }
@@ -1346,6 +1399,9 @@ impl Case {
             let alive = self.lane.ticks(1).await;
             let events = self.lane.link.take_events();
             self.look_at_events(&events).await;
+            self.registration_look(&events).await;
+            self.e1_the_next_end().await;
+            self.the_glitches_pass();
             self.p11_printed_hashes(&events).await;
             for (reg, hold) in holds.iter().enumerate() {
                 let fn_id = self.lane.registers[reg].fn_id.clone();
@@ -1380,8 +1436,15 @@ impl Case {
                 return;
             }
             self.w.rounds_since_change += 1;
-            for r in &mut self.w.regs {
+            for reg in 0..self.lane.registers.len() {
+                let fn_id = self.lane.registers[reg].fn_id.clone();
+                let hold = active_hold(self.lane.db(), &fn_id).await;
+                let r = &mut self.w.regs[reg];
                 r.rounds_since_press = r.rounds_since_press.map(|n| n + 1);
+                r.hold_rested = hold.map(|h| match r.hold_rested.take() {
+                    Some((known, rounds)) if known == h.reservation_hex => (known, rounds + 1),
+                    _ => (h.reservation_hex, 1),
+                });
             }
         }
     }
@@ -1550,6 +1613,9 @@ impl Case {
     async fn after_step(&mut self, gaps_before: &[Gaps]) {
         let events = self.lane.link.take_events();
         self.look_at_events(&events).await;
+        self.registration_look(&events).await;
+        self.e1_the_next_end().await;
+        self.d3_d4_the_ledger().await;
         self.p11_printed_hashes(&events).await;
         let calls = self.lane.link.take_codes_calls();
         self.look_at_codes_calls(&calls);
@@ -1601,6 +1667,9 @@ impl Case {
                 "AUTO_GO_OFFLINE" => {
                     self.reach.insert("an automatic offline entry");
                 }
+                "Z_OVER_UNCONFIRMED_DOCUMENT" if p["documents"].to_string().contains("HELD_") => {
+                    self.reach.insert("a Z over a held receipt");
+                }
                 "OFFLINE_DRAIN_SKIPPED_RECHAIN_REFUSED" => {
                     let code = p["code"].as_str().unwrap_or("?");
                     self.person.count(format!("re-chain refused: {code}"));
@@ -1627,7 +1696,8 @@ impl Case {
         self.p15_cash_lines().await;
         self.reads_state().await;
         self.p10_codes(&rows, &calls).await;
-        let admitted = self.codes_rows_admitted(&rows, &calls).await;
+        let mut admitted = self.codes_rows_admitted(&rows, &calls).await;
+        admitted.extend(self.rows_of_a_refused_end(&rows));
         self.p6_no_critical_row(&rows, gaps_before, &gaps_after, &admitted);
         if let Some((last, ..)) = rows.last() {
             self.audit_mark = *last;
@@ -1893,6 +1963,37 @@ impl Case {
         .unwrap()
     }
 
+    /// G1's exact condition: the register stopped over an online document may still refuse. The free
+    /// codes are counted here; the month's hours are the one thing taken from production's own row
+    /// about this very document.
+    async fn may_not_sell_over_the_hold(&mut self, reg: usize, now: &Gaps) -> bool {
+        let Some(hold) = &now.hold else {
+            return false;
+        };
+        let rested = match &self.w.regs[reg].hold_rested {
+            Some((known, rounds)) if known == &hold.reservation_hex => *rounds,
+            _ => 0,
+        };
+        if now.g3 || rested < K {
+            return true;
+        }
+        let said: Option<String> = sqlx::query_scalar(
+            "SELECT json_extract(event_payload_json, '$.why') FROM audit_log \
+             WHERE event_type = 'AUTO_GO_OFFLINE_NOT_ENTERED' \
+               AND json_extract(event_payload_json, '$.held_document_id') = ? \
+             ORDER BY audit_id DESC LIMIT 1",
+        )
+        .bind(&hold.document_id)
+        .fetch_optional(self.lane.db())
+        .await
+        .unwrap()
+        .flatten();
+        said.as_deref() == Some("MONTH_LIMIT_REACHED")
+            || self
+                .the_pool_is_short(reg, "OFFLINE_CODE_RESERVE_HELD")
+                .await
+    }
+
     /// P4 — with the link down the register sells (see the design's §4 and [`KNOWN_GAPS`]).
     async fn p4_sells_while_down(
         &mut self,
@@ -1912,11 +2013,18 @@ impl Case {
             .last()
             .map(|r| r.idem.clone())
             .unwrap_or_default();
-        if self.the_lane_killed_it(&idem, ans) {
+        // Neither the registration part's: blocked by a suspicion or deregistered (D2 and D4 judge
+        // the answer), or stopped over a document the tax service definitely refused.
+        if self.the_lane_killed_it(&idem, ans)
+            || self.suspected(reg)
+            || self.refused_in_the_drain(reg)
+        {
             return;
         }
-        // G1: NODE_STOP_MODE while the online hold rests and the link is not up; and the
-        // unanswered request whose own send made the hold — only where G1's cause can be: a
+        // G1: the online hold rests and the link is not up, and the register refuses
+        // NODE_WAITS_TAX_SERVICE (a person's hold: NODE_STOP_MODE) where it may not sell offline
+        // over it ([`KNOWN_GAPS`]); and the
+        // unanswered request whose own send made the hold — only where that can be: a
         // half-open link (its reachability check says yes). Asked over a `Refused` / `Silent`
         // link the automatic entry must have taken the request offline before any send.
         let own_hold = match (&now.hold, ans) {
@@ -1936,7 +2044,11 @@ impl Case {
         };
         let g1 = (before.g1 || now.g1)
             && !link_up
-            && (refused_code == Some("NODE_STOP_MODE") || own_hold);
+            && (own_hold
+                || (matches!(
+                    refused_code,
+                    Some("NODE_STOP_MODE" | "NODE_WAITS_TAX_SERVICE")
+                ) && self.may_not_sell_over_the_hold(reg, &now).await));
         let g2 = before.g2 && refused_code.is_some();
         let g4 = before.g4 && refused_code.is_some();
         let g4_own = now.g4 && own_hold;
@@ -1950,12 +2062,15 @@ impl Case {
             }
         }
         // A truthful ruling cancelled the shift's own Z or opening: the product stops the shift
-        // for the person's next act (admin-runbook §3.5) — or for good (PERSON-1, -2, -4).
-        if refused_code.is_some() && self.shift_cancelled_by_a_ruling(reg).await.is_some() {
+        // for the person's next act (admin-runbook §3.5).
+        if refused_code.is_some() && self.shift_cancelled_by_a_ruling(reg).await {
             return;
         }
+        // The next END of its session waits for its hour (bd `PRRO_GATE-ljsc`).
+        let waits = refused_code.is_some() && self.waits_for_the_next_end(reg).await;
         let r = &self.w.regs[reg];
-        let demanded = (self.w.rounds_since_change >= K || !r.in_delivery_at_change)
+        let demanded = !waits
+            && (self.w.rounds_since_change >= K || !r.in_delivery_at_change)
             && r.rounds_since_press.is_none_or(|n| n >= K);
         if demanded {
             // What production recorded about the register's holds, newest first.
@@ -1999,16 +2114,15 @@ impl Case {
         }
         self.note("the settle: LinkUp".into());
         self.reads_all_clear();
+        for r in &self.lane.registers {
+            self.lane.link.refuse_ends(&r.fn_id, 0, 0);
+        }
         let mut ruled: HashSet<String> = HashSet::new();
         let mut rounds = 0;
         loop {
             let mut not_working = self.ask_refused_z_again().await;
             for reg in 0..self.lane.registers.len() {
-                if let Err(why) = self.working(reg).await {
-                    if let Some(finding) = self.dead_end(reg).await {
-                        self.findings.insert(finding);
-                        continue;
-                    }
+                if let Err(why) = self.working_or_over(reg).await {
                     not_working.push((reg, why));
                 }
             }
@@ -2034,7 +2148,14 @@ impl Case {
             // The gaps open as this round starts (the operator's action below is taken under them).
             let gaps_round = self.all_gaps().await;
             for (reg, why) in &not_working {
-                if rounds < B || self.p9_late_remedies(*reg, rounds, why).await {
+                if rounds < self.settle_rounds_of(*reg) {
+                    continue;
+                }
+                if self.off_the_books(*reg) {
+                    self.note_the_last_rows().await;
+                    self.d6_no_verdict(*reg, rounds, why);
+                }
+                if self.p9_late_remedies(*reg, rounds, why).await {
                     continue;
                 }
                 let gaps = self.gaps(*reg).await;
@@ -2052,7 +2173,10 @@ impl Case {
                 );
             }
             for reg in 0..self.lane.registers.len() {
-                self.early_remedies(reg, rounds, &mut ruled).await;
+                // Refused while a suspicion stands, and for good after the verdict.
+                if !self.off_the_books(reg) && !self.suspected(reg) {
+                    self.early_remedies(reg, rounds, &mut ruled).await;
+                }
             }
             self.rounds(1).await;
             self.after_step(&gaps_round).await;
@@ -2168,7 +2292,7 @@ impl Case {
     /// P2 (the end) — every `Done` answer's document is at the server exactly once; every
     /// document at the server is a `Done` answer's, or a session BEGIN / END.
     async fn p2_final(&mut self) {
-        let mut unconfirmed: Vec<String> = Vec::new();
+        let mut undecided_for_good = Vec::new();
         for (reg, r) in self.lane.registers.iter().enumerate() {
             if self.masked_regs.contains(&reg) {
                 continue;
@@ -2196,7 +2320,9 @@ impl Case {
                 } else {
                     1
                 };
-                if n != want {
+                // Off the books, what was not delivered never is (the status names it).
+                let lost = n == 0 && self.off_the_books(reg);
+                if n != want && !lost {
                     self.fail(
                         "P2 (the server holds what was issued, once)",
                         format!(
@@ -2216,59 +2342,47 @@ impl Case {
                 if matches!(doc_type, "OFFLINE_SESSION_BEGIN" | "OFFLINE_SESSION_END") {
                     continue;
                 }
-                // PERSON-4 (and PERSON-1): a document of the current shift never confirmed, its
-                // request answered 202 for good. Any other document so, in a register a finding
-                // left dead, is admitted too and counted apart: narrowed to the text above, the
-                // 2400 run on a564db06 was red (seed 0b9a0f75).
-                if let Some(d) =
-                    row.filter(|d| matches!(d.state.as_str(), "SENT" | "KVT1" | "KVT2"))
-                {
-                    if let Some(finding) = self.dead_end(reg).await {
-                        let current = self.of_the_current_shift(reg, &id).await;
-                        unconfirmed.push(
-                            if current && matches!(finding, "PERSON-1" | "PERSON-4") {
-                                "P2's end: an unconfirmed document of a dead shift admitted".into()
-                            } else {
-                                format!(
-                                    "P2's end, beyond the entry's text: {finding}, a {} in {} of \
-                                     {} shift",
-                                    d.doc_type,
-                                    d.state,
-                                    if current { "the current" } else { "an earlier" }
-                                )
-                            },
-                        );
-                        continue;
-                    }
-                }
                 if self.reads_admits_at_server(&id) {
                     continue;
                 }
-                {
-                    self.fail(
-                        "P2 (the server holds what was issued, once)",
-                        format!(
-                            "{}: the server holds {} ({id}, {doc_type}), no request was answered \
-                             done with it",
-                            r.fn_id, w.id
-                        ),
-                    );
+                // Taken, but its answer or its confirmation lost, and the register over before the
+                // question was asked: the verdict freezes it not final, and its request is told
+                // "in progress". A document with a final state is judged like any other.
+                let state = row.map_or("no row", |d| d.state.as_str());
+                let undecided = matches!(
+                    state,
+                    "SENDING" | "ERROR_RETRYABLE" | "SENT" | "KVT1" | "KVT2"
+                );
+                if undecided && self.off_the_books(reg) {
+                    undecided_for_good.push(state.to_string());
+                    continue;
                 }
+                self.fail(
+                    "P2 (the server holds what was issued, once)",
+                    format!(
+                        "{}: the server holds {} ({id}, {doc_type}, {state}), no request was \
+                         answered done with it",
+                        r.fn_id, w.id
+                    ),
+                );
             }
         }
-        for admitted in unconfirmed {
-            self.person.count(admitted);
+        for state in undecided_for_good {
+            self.person.count(format!(
+                "registration: a document taken and still {state} when the register was over"
+            ));
         }
     }
 
     /// P6 — no Critical row outside an open gap (G2, G3, G4), a READ finding's window, a person's
-    /// own action, or a codes finding (`of_codes`, by `audit_id`: [`codes::CODES_FINDINGS`]).
+    /// own action, a codes finding ([`codes::CODES_FINDINGS`]) or the tax service's refusal of an
+    /// END ([`session_end`]) — the last two in `admitted`, by `audit_id`.
     fn p6_no_critical_row(
         &self,
         rows: &[AuditRow],
         before: &[Gaps],
         after: &[Gaps],
-        of_codes: &HashSet<i64>,
+        admitted: &HashSet<i64>,
     ) {
         let critical: Vec<&AuditRow> = rows
             .iter()
@@ -2276,14 +2390,15 @@ impl Case {
                 r.2 == "CRITICAL"
                     && !self.reads_admits_row(r.0)
                     && !self.person.wrote(r.0, &r.1)
-                    && !of_codes.contains(&r.0)
+                    && !admitted.contains(&r.0)
+                    && !self.registration_admits_row(&r.1)
             })
             .collect();
         if critical.is_empty() {
             return;
         }
-        let admitted = before.iter().chain(after).any(Gaps::admits_critical);
-        if !admitted {
+        let in_a_gap = before.iter().chain(after).any(Gaps::admits_critical);
+        if !in_a_gap {
             self.fail(
                 "P6 (a link fault alone never writes a Critical row)",
                 format!("{critical:?}"),

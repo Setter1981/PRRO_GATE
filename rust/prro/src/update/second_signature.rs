@@ -23,6 +23,11 @@ use prro_release_trust::{parse_signature, parse_signature_file, SignatureLine, T
 
 use super::fetch::{SecondSignatureFile, MAX_SECOND_SIGNATURE_BYTES};
 
+/// [`SecondSignature::code`] of a release whose second signature is not published yet.
+pub const CODE_MISSING: &str = "SECOND_SIGNATURE_MISSING";
+/// …and of one whose second signature could not be fetched.
+pub const CODE_UNFETCHABLE: &str = "SECOND_SIGNATURE_UNFETCHABLE";
+
 /// What the second signature showed for a release (module docs); [`may_install`] decides by it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecondSignature {
@@ -48,6 +53,18 @@ impl SecondSignature {
             SecondSignature::Missing => "missing",
             SecondSignature::Refused(_) => "refused",
             SecondSignature::Unfetchable(_) => "unfetchable",
+        }
+    }
+
+    /// The audit row's `code`: the same answer as [`Self::kind`], as the problem journal reads it
+    /// (`problems::decisions` tells a wait from a wrong release by it).
+    pub fn code(&self) -> &'static str {
+        match self {
+            SecondSignature::Enough { .. } => "SECOND_SIGNATURE_ENOUGH",
+            SecondSignature::NotEnough { .. } => "SECOND_SIGNATURE_NOT_ENOUGH",
+            SecondSignature::Missing => CODE_MISSING,
+            SecondSignature::Refused(_) => "SECOND_SIGNATURE_REFUSED",
+            SecondSignature::Unfetchable(_) => CODE_UNFETCHABLE,
         }
     }
 

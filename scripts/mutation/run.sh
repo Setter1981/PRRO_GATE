@@ -386,9 +386,19 @@ if [ "$SELECTED" = 1 ]; then
   # timeout (about an hour per hanging mutant), which twice pushed a leg of #510 past its
   # 150-minute limit and failed the gate as "cancelled" (2026-12-14, `i += 1` → `i *= 1` and
   # `from + pos + len` → `- len` in a parser loop: both loop forever, i.e. are detected).
-  python3 - "$SEL" "$RECHECK" <<'PY' || exit $?
+  #
+  # A survivor the baseline already ACCEPTS is NOT re-run either. The gate's verdict is "a NEW
+  # survivor", and an accepted one is not new whatever the full suite says: the re-run can only
+  # leave it "missed" (not new) or find it "caught" (not a survivor) — it cannot change
+  # pass/fail. It costs a whole full-suite run per accepted mutant (1.5–2.5 hours in CI), which
+  # cancelled three legs of #667 at their limit (2026-12-28: a leg with three accepted mutants
+  # of one line can never end in time). A NEW survivor is still confirmed on the full suite.
+  python3 - "$SEL" "$RECHECK" "$BASE/survivors.txt" <<'PY' || exit $?
 import json, os, sys
-sel, recheck = sys.argv[1], sys.argv[2]
+sel, recheck, accepted_path = sys.argv[1], sys.argv[2], sys.argv[3]
+accepted = set()
+if os.path.exists(accepted_path):
+    accepted = {l.rstrip("\n") for l in open(accepted_path) if l.strip()}
 again = []
 for line in open(os.path.join(sel, "groups.tsv")):
     idx, kind = line.split("\t")[:2]
@@ -416,7 +426,11 @@ for line in open(os.path.join(sel, "groups.tsv")):
         sys.exit(6)
     got = {m: v for m, v in got.items() if m in want}
     if kind == "select":
-        again += sorted(m for m, v in got.items() if v == "missed")
+        for m in sorted(m for m, v in got.items() if v == "missed"):
+            if m in accepted:
+                print(f"accepted survivor (not re-run, see above): {m}")
+            else:
+                again.append(m)
         for m in sorted(m for m, v in got.items() if v == "timeout"):
             print(f"timeout (not re-run, see above): {m}")
 open(recheck, "w").write("".join(m + "\n" for m in again))

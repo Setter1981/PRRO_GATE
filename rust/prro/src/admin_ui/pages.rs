@@ -37,8 +37,58 @@ pub(super) fn now(st: &AdminUiState) -> DateTime<Utc> {
     st.inner.clock.now_utc()
 }
 
+const LOGIN: &str = "/login";
+
+/// The longest address the sign-in gives back.
+const NEXT_MAX_BYTES: usize = 512;
+
 pub(super) fn to_login() -> Response {
-    Redirect::to("/login").into_response()
+    Redirect::to(LOGIN).into_response()
+}
+
+/// Whether the sign-in may send a person to `asked` after the PIN — the ONE place that decides
+/// it: an address of this page only, never of another site, and not the sign-in or the sign-out
+/// itself. Only ASCII: the address becomes a `Location` header, and a browser asks in ASCII.
+fn usable_next(asked: Option<&str>) -> Option<&str> {
+    asked.filter(|a| {
+        let path = a.split(['?', '#']).next().unwrap_or_default();
+        a.len() <= NEXT_MAX_BYTES
+            && a.starts_with('/')
+            && !a.starts_with("//")
+            && !a.contains('\\')
+            && !a.contains("://")
+            && a.bytes().all(|b| b.is_ascii() && !b.is_ascii_control())
+            && path != LOGIN
+            && path != "/logout"
+    })
+}
+
+/// A `GET` of `asked` answered by [`to_login`]: the sign-in page is told the asked address
+/// (`/login?next=…`), so the PIN leads back to it. Any other answer is left as it is.
+pub(super) fn keep_asked(resp: &mut Response, asked: &str) {
+    if resp
+        .headers()
+        .get(header::LOCATION)
+        .is_none_or(|v| v != LOGIN)
+    {
+        return;
+    }
+    let Some(next) = usable_next(Some(asked)) else {
+        return;
+    };
+    let encoded: String = next
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    if let Ok(v) = HeaderValue::from_str(&format!("{LOGIN}?next={encoded}")) {
+        resp.headers_mut().insert(header::LOCATION, v);
+    }
 }
 
 pub(super) fn internal_error(what: &str, err: &dyn std::fmt::Display) -> Response {
@@ -1344,14 +1394,23 @@ pub fn payload_summary(payload: Option<&str>) -> String {
 
 // ───────────────────────────── sign-in / PIN ─────────────────────────────
 
-fn login_page(csrf: &str, message: Option<&str>, status: StatusCode) -> Response {
+/// The sign-in form; `next` — where the PIN leads (already through [`usable_next`]).
+fn login_page(
+    csrf: &str,
+    next: Option<&str>,
+    message: Option<&str>,
+    status: StatusCode,
+) -> Response {
     let msg = message
         .map(|m| format!("<p class=\"err\" role=\"alert\">{}</p>", esc(m)))
+        .unwrap_or_default();
+    let next = next
+        .map(|n| format!("<input type=\"hidden\" name=\"next\" value=\"{}\">", esc(n)))
         .unwrap_or_default();
     let body = format!(
         "<div class=\"login card\"><h1>Вхід</h1>{msg}\
          <form method=\"post\" action=\"/login\">\
-         <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{}\">{next}\
          <div><label for=\"pin\">PIN адміністратора</label>\
          <input id=\"pin\" name=\"pin\" type=\"password\" inputmode=\"numeric\" autocomplete=\"current-password\" autofocus required></div>\
          <button type=\"submit\">Увійти</button></form></div>",
@@ -1364,12 +1423,17 @@ fn login_page(csrf: &str, message: Option<&str>, status: StatusCode) -> Response
     resp
 }
 
-/// `GET /login`.
-pub(super) async fn login_form(State(st): State<AdminUiState>, headers: HeaderMap) -> Response {
+/// `GET /login[?next=<address>]`.
+pub(super) async fn login_form(
+    State(st): State<AdminUiState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let next = usable_next(query.get("next").map(String::as_str));
     if session(&st, &headers).is_some() {
-        return Redirect::to("/").into_response();
+        return Redirect::to(next.unwrap_or("/")).into_response();
     }
-    login_page(&security::random_token(), None, StatusCode::OK)
+    login_page(&security::random_token(), next, None, StatusCode::OK)
 }
 
 fn locked_message(until: DateTime<Utc>) -> String {
@@ -1409,15 +1473,18 @@ pub(super) async fn login_post(
         .await
     };
     let fresh = security::random_token();
+    let next = usable_next(form.get("next").map(String::as_str));
     match outcome {
         Err(e) => internal_error("pin_check", &e),
         Ok(CheckOutcome::Locked { until }) => login_page(
             &fresh,
+            next,
             Some(&locked_message(until)),
             StatusCode::TOO_MANY_REQUESTS,
         ),
         Ok(CheckOutcome::Wrong { left }) => login_page(
             &fresh,
+            next,
             Some(&format!(
                 "Невірний PIN. {} {left} {} до блокування на {} хвилин.",
                 plural(left, "Залишилась", "Залишилось", "Залишилось"),
@@ -1431,7 +1498,7 @@ pub(super) async fn login_post(
                 .inner
                 .sessions
                 .create(UiRole::Admin, ADMIN_SUBJECT, now(&st));
-            let mut resp = Redirect::to("/").into_response();
+            let mut resp = Redirect::to(next.unwrap_or("/")).into_response();
             for c in [
                 security::set_cookie(SESSION_COOKIE, &token),
                 security::clear_cookie(LOGIN_CSRF_COOKIE),
@@ -1567,6 +1634,7 @@ pub(super) async fn pin_post(
                 .remove_subject(UiRole::Admin, ADMIN_SUBJECT);
             login_page(
                 &security::random_token(),
+                None,
                 Some(&locked_message(until)),
                 StatusCode::TOO_MANY_REQUESTS,
             )

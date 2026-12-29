@@ -608,9 +608,12 @@ async fn b1_a_lost_send_with_the_tax_service_unreachable_sells_offline_then_heal
     let g = gateway(Seam::Closed).await;
     let pool = g.app.db();
     held_second_sale(&g, 10, sale_lost_on_its_way).await;
-    assert!(attention(pool)
-        .await
-        .contains(&"NODE_STOP_MODE".to_string()));
+    let stopped = attention(pool).await;
+    assert!(
+        stopped.contains(&"WAITS_TAX_SERVICE".to_string())
+            && !stopped.contains(&"NODE_STOP_MODE".to_string()),
+        "the service settles the hold by itself: {stopped:?}"
+    );
     interrupted_over_the_hold(&g, "offline-sell-2").await;
     let status = attention(pool).await;
     assert!(
@@ -620,6 +623,10 @@ async fn b1_a_lost_send_with_the_tax_service_unreachable_sells_offline_then_heal
     assert!(
         !status.contains(&"NODE_STOP_MODE".to_string()),
         "{status:?}"
+    );
+    assert!(
+        !status.contains(&"WAITS_TAX_SERVICE".to_string()),
+        "the register sells: it is not the register that waits, {status:?}"
     );
 
     for i in 4..=6 {
@@ -1160,8 +1167,9 @@ async fn b11_the_detached_shifts_document_held_interrupted_and_healed() {
 }
 
 /// B13. The oracle's new arm is exact: the interrupted state is clean, and a deliberately wrong
-/// ledger next to it is reported (`StuckSending`) — the held document made online-origin; the
-/// held document's session no longer `OPEN` while the node is `OFFLINE`.
+/// ledger next to it is reported (`StuckSending`) — the held document made an online shift
+/// document (an online SALE is sold over: clean); the held document's session no longer `OPEN`
+/// while the node is `OFFLINE`.
 #[tokio::test]
 async fn b13_the_oracle_reports_a_held_send_outside_the_interrupted_state() {
     use prro::db::invariant_scan::{scan, Violation};
@@ -1195,11 +1203,23 @@ async fn b13_the_oracle_reports_a_held_send_outside_the_interrupted_state() {
     .await
     .unwrap();
     assert!(
-        stuck(pool).await,
-        "an online document under OFFLINE is stuck"
+        !stuck(pool).await,
+        "an online sale the register sells offline over is clean"
     );
     sqlx::query(
-        "UPDATE fiscal_documents SET offline_fiscal_no = ? WHERE lower(hex(document_id)) = ?",
+        "UPDATE fiscal_documents SET doc_type = 'SHIFT_CLOSE' WHERE lower(hex(document_id)) = ?",
+    )
+    .bind(&held)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(
+        stuck(pool).await,
+        "an online shift document under OFFLINE is stuck"
+    );
+    sqlx::query(
+        "UPDATE fiscal_documents SET offline_fiscal_no = ?, doc_type = 'SELL' \
+         WHERE lower(hex(document_id)) = ?",
     )
     .bind(number)
     .bind(&held)
@@ -1563,6 +1583,80 @@ async fn u1d_an_answer_behind_does_not_stop_a_register_selling_offline() {
         the_drain_finishes(&g).await;
         for idem in ["offline-sell-2", "offline-sell-4", "offline-sell-5"] {
             assert_eq!(doc_state(pool, idem).await, "ACK", "{case}: {idem}");
+        }
+    }
+}
+
+/// U1e (bd `PRRO_GATE-xpr3`, the recorded case's steps). The session's first sale is held, the
+/// register sells offline over it; the service starts again and, its first question unanswered,
+/// interrupts the drain anew. The link is back, but the tax service's answers are two documents
+/// behind: "no document" (in either shape), then the shift's opening, twice. The link goes half-open
+/// for an hour (its probe of the register gets no answer either, so it is not run here), and a sale
+/// asked then is issued offline: none of those answers ended the interrupt or marked the hold for a
+/// person. A true answer heals it all.
+#[tokio::test]
+async fn u1e_no_document_after_a_restart_then_no_link_the_register_still_sells() {
+    for shape in ["not-found", "empty"] {
+        let g = gateway(Seam::Closed).await;
+        issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+        let opening = g.tax.accepted()[0].clone();
+        go_offline(&g, 10).await;
+        issue(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
+        link_back(&g).await;
+        g.tax.drop_send_in(1); // the BEGIN, the sale <- lost on its way
+        stop(&g).await;
+        assert_eq!(doc_state(g.app.db(), "offline-sell-1").await, "SENDING");
+        interrupted_over_the_hold(&g, "offline-sell-1").await;
+        issue(&g, CASHIER_A, "SELL", "offline-sell-2", CASH_SALE).await;
+
+        link_is_back(&g).await;
+        let g = g.restart().await;
+        let pool = g.app.db();
+        assert_eq!(node_mode(pool).await, "STOP_MODE", "{shape}: the start");
+        g.tax.answer_last_chk_in(0, LastChkReply::CarrierStatus);
+        held_pass(&g).await;
+        assert_eq!(node_mode(pool).await, "OFFLINE", "{shape}: anew");
+        issue(&g, CASHIER_A, "SELL", "offline-sell-3", CASH_SALE).await;
+        let ended = audit_rows(pool, ENDED).await.len();
+        assert_eq!(ended, 1, "{shape}: the start's own");
+
+        let begin = begin(pool).await.1;
+        let (sends, asked) = (g.tax.sends(), g.tax.last_chks());
+        answer_behind(&g, shape, &begin);
+        held_pass(&g).await;
+        g.tax.last_chk_holds_none_no_more();
+        g.tax.show_as_latest(&opening);
+        held_pass(&g).await;
+        held_pass(&g).await;
+        assert_eq!(
+            (g.tax.sends(), g.tax.last_chks()),
+            (sends, asked + 3),
+            "{shape}: asked three times, nothing sent"
+        );
+
+        g.tax.last_chk_down(true);
+        for _ in 0..60 {
+            g.app.advance_drain_backoff_for_testing(FN, MINUTE).await;
+            held_pass(&g).await;
+            supervisor_drain(&g).await;
+        }
+        issue(&g, CASHIER_A, "SELL", "offline-sell-4", CASH_SALE).await;
+        assert_eq!(node_mode(pool).await, "OFFLINE", "{shape}");
+        assert_eq!(audit_rows(pool, ENDED).await.len(), ended, "{shape}");
+        assert!(
+            audit_rows(pool, NEEDS_A_PERSON).await.is_empty(),
+            "{shape}: not marked for a person"
+        );
+        clean(pool).await;
+
+        link_is_back(&g).await;
+        g.tax.show_as_latest(&begin);
+        held_pass(&g).await;
+        assert_eq!(node_mode(pool).await, "GOING_ONLINE", "{shape}: healed");
+        the_drain_finishes(&g).await;
+        for i in 1..=4 {
+            let idem = format!("offline-sell-{i}");
+            assert_eq!(doc_state(pool, &idem).await, "ACK", "{shape}: {idem}");
         }
     }
 }
@@ -2263,10 +2357,16 @@ async fn b12_nothing_else_passes_the_fence() {
     assert_eq!(
         node_mode(pool).await,
         "STOP_MODE",
-        "an online hold stays stopped"
+        "an online hold with no offline codes stays stopped"
     );
     assert!(audit_rows(pool, INTERRUPTED).await.is_empty());
-    // Forced: OFFLINE with a live session and codes — the online hold still fences issuance.
+    // The tax service answers with a check that is not ours: the hold is a person's from here.
+    g.tax.show_a_foreign_check();
+    link_is_back(&g).await;
+    held_pass(&g).await;
+    assert_eq!(audit_rows(pool, NEEDS_A_PERSON).await.len(), 1);
+    // Forced: OFFLINE with a live session and codes — the online hold of a person still fences
+    // issuance (one without the mark is sold over: `tests/lost_answer_sells_offline.rs`).
     sqlx::query("UPDATE node_state SET mode = 'OFFLINE' WHERE fiscal_number = ?")
         .bind(FN)
         .execute(pool)

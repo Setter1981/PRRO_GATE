@@ -149,7 +149,7 @@ fn s7_applyplan_routing_projection_is_locked() {
 
     // ── FN-config (Authorization::FiscalNumberNotRegistered) ──
     let fn_config = RoutingDecision {
-        target_state: DocState::ErrorRetryable,
+        target_state: DocState::Rejected,
         retry_class: RetryClass::FnConfigError,
         audit_event: AuditEvent::StageSendFnNotRegistered,
         audit_severity: Severity::Error,

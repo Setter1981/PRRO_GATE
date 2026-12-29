@@ -1026,7 +1026,7 @@ async fn a_pass_writes_the_roles_of_every_loaded_operator_of_every_register() {
     // A register the gateway has no binding for is skipped, not an unanswered one.
     let registers = vec![FN.to_string(), "4999999999".to_string()];
 
-    let all_answered = refresh_all(app.db(), &registry, &registers, &not_stopped()).await;
+    let all_answered = refresh_all(&app, &registry, &registers, &not_stopped()).await;
 
     assert!(all_answered);
     // The three operators share the fixture's certificate, so all three are found.
@@ -1050,7 +1050,7 @@ async fn a_pass_the_service_did_not_answer_says_so_and_writes_nothing() {
     let dps = Arc::new(OperatorsDps::answering(None));
     let (app, registry) = registry_over(dps).await;
 
-    let all_answered = refresh_all(app.db(), &registry, &[FN.to_string()], &not_stopped()).await;
+    let all_answered = refresh_all(&app, &registry, &[FN.to_string()], &not_stopped()).await;
 
     assert!(!all_answered);
     assert!(roles_repo::list(app.db(), FN).await.unwrap().is_empty());
@@ -1067,7 +1067,7 @@ async fn a_pass_ends_at_once_when_the_gateway_is_stopping() {
     let (raise, stopping) = tokio::sync::watch::channel(false);
     raise.send(true).unwrap();
 
-    let all_answered = refresh_all(app.db(), &registry, &[FN.to_string()], &stopping).await;
+    let all_answered = refresh_all(&app, &registry, &[FN.to_string()], &stopping).await;
 
     assert!(!all_answered);
     assert!(roles_repo::list(app.db(), FN).await.unwrap().is_empty());

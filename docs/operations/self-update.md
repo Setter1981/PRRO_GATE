@@ -103,9 +103,12 @@ version. Once "enough", the answer stands for that manifest for the run of the s
   Шлюз встановлює випуск лише тоді, коли його маніфест підписали 2 різні ключі випуску. Нічого
   не змінено.» (and is audited as the command's).
 * The audit: one `UPDATE_SECOND_SIGNATURE` row per release and answer per run of the service
-  (WARNING unless enough; `"required": true`). The problem journal takes it from there — as it
-  takes `UPDATE_NOT_RETRIED` — so a release that keeps waiting is ONE problem the collector
-  shows, not one per check.
+  (WARNING unless enough; `"required": true`; the answer is its `result` and its `code`). The
+  problem journal takes it from there — as it takes `UPDATE_NOT_RETRIED` — so a release that keeps
+  waiting is ONE problem the collector shows, not one per check. Its class goes by the code: a
+  second signature not published yet or not fetched (`SECOND_SIGNATURE_MISSING`,
+  `SECOND_SIGNATURE_UNFETCHABLE`) is the surroundings; one that is there and is not good
+  (`SECOND_SIGNATURE_REFUSED`, `SECOND_SIGNATURE_NOT_ENOUGH`) is ours — the release has to be fixed.
 
 **The transition.** A gateway of an EARLIER build — one that only reports the second signature,
 or one that does not know `.sig2` at all — still installs on key A alone. A release published
@@ -338,7 +341,7 @@ none waits): `"pending_restart": {"reason": "update", "version": "0.2.5", "since
    what was done (Linux removes the hard link). On Windows each rename of the swap, of its
    undoing and of a rollback is tried again, for some 5 s, while another process holds the
    file for a moment (the antivirus looking at a just-written or just-started program, a
-   process that has just ended) — a WARN line per retry; any other error, or a hold that
+   process that has just ended) — an INFO line per retry; any other error, or a hold that
    lasts, fails as before.
 5. **(e) restart** — see below.
 6. **(f) the new program's start** — it takes the main process lock FIRST (a start awaiting
@@ -573,7 +576,7 @@ the service (the new program confirms itself or is rolled back), or, after a ref
   it serves on); by a rollback, the new program, from `prro.exe.failed` — that start ends
   "start me again", the service manager starts the new program, and it goes on with the
   rollback (the databases are not restored twice). Only if that put-back fails as well is the
-  name left empty (a rollback logs it as an ERROR; the swap only its WARN lines): nothing can
+  name left empty (a rollback logs it as an ERROR; the swap only its INFO lines): nothing can
   be started until `prro.exe.previous` is renamed to `prro.exe` by hand, and the next start
   then finishes the job from the state file. Linux has no such gap.
 * The program started in `awaiting_confirmation` is not checked to BE the new version (a

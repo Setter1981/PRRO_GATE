@@ -324,6 +324,74 @@ pub fn attention_with_document_not_confirmed(
     reasons
 }
 
+/// Whether the register is stopped only until the tax service answers about a held document
+/// (`stopped_register::waits_for_the_tax_service` — the question the refusal code asks too). Reads
+/// only.
+pub async fn waits_tax_service(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<bool> {
+    let mut conn = pool.acquire().await?;
+    super::stopped_register::waits_for_the_tax_service(&mut conn, fiscal_number).await
+}
+
+/// `attention` of a register that may be stopped only until the tax service answers
+/// ([`waits_tax_service`]): `WAITS_TAX_SERVICE`, first, in place of `NODE_STOP_MODE` — the gateway
+/// settles the stop by itself and no person is needed for it. Otherwise `attention` as it is.
+pub fn attention_naming_the_stop(
+    attention: Vec<&'static str>,
+    waits_tax_service: bool,
+) -> Vec<&'static str> {
+    let mut reasons = Vec::with_capacity(attention.len() + 1);
+    if waits_tax_service {
+        reasons.push("WAITS_TAX_SERVICE");
+    }
+    reasons.extend(
+        attention
+            .into_iter()
+            .filter(|reason| !(waits_tax_service && *reason == "NODE_STOP_MODE")),
+    );
+    reasons
+}
+
+/// `attention` of a register the tax service said it does not hold, not confirmed yet
+/// (`registration_check::suspicion_stands`): `REGISTRATION_NOT_CONFIRMED`, first, in every mode and
+/// beside the mode's own reason. Otherwise `attention` as it is.
+pub fn attention_naming_the_suspicion(
+    attention: Vec<&'static str>,
+    suspicion_stands: bool,
+) -> Vec<&'static str> {
+    let mut reasons = Vec::with_capacity(attention.len() + 1);
+    if suspicion_stands {
+        reasons.push("REGISTRATION_NOT_CONFIRMED");
+    }
+    reasons.extend(attention);
+    reasons
+}
+
+/// The refused END of the offline session being delivered, nothing standing in its place
+/// (`session_end::refused_end`, the one read): the register cannot get back to `ONLINE` until
+/// another END is taken. In every mode, with a shift or without one. Reads only.
+pub(crate) async fn offline_session_end_refused(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<Option<super::offline_sync::session_end::RefusedEnd>> {
+    let mut conn = pool.acquire().await?;
+    super::offline_sync::session_end::refused_end(&mut conn, fiscal_number).await
+}
+
+/// `attention` of a register whose offline session's END was refused
+/// ([`offline_session_end_refused`]): `OFFLINE_SESSION_END_REFUSED`, last. The drain makes another
+/// END by itself, but the cause (`-14`: the key is not registered) is usually a person's to remove.
+/// Otherwise `attention` as it is.
+pub fn attention_naming_the_refused_end(
+    attention: Vec<&'static str>,
+    end_refused: bool,
+) -> Vec<&'static str> {
+    let mut reasons = attention;
+    if end_refused {
+        reasons.push("OFFLINE_SESSION_END_REFUSED");
+    }
+    reasons
+}
+
 /// [`attention_with_detached`] for a register that may sell offline with a document held for
 /// its delivery (`held_selling_offline`, [`delivery_held_selling_offline`]): the register sells,
 /// but the held document waits for the tax service, and if it does not heal by itself it needs
@@ -343,6 +411,7 @@ pub fn attention_with_held(
         NodeMode::StopMode => reasons.push("NODE_STOP_MODE"),
         NodeMode::Blocked => reasons.push("NODE_BLOCKED"),
         NodeMode::CryptoDegraded => reasons.push("NODE_CRYPTO_DEGRADED"),
+        NodeMode::Deregistered => reasons.push("REGISTER_DEREGISTERED"),
         NodeMode::Online | NodeMode::GoingOffline | NodeMode::Offline | NodeMode::GoingOnline => {}
     }
     if held_selling_offline {

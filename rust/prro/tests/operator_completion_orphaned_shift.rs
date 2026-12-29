@@ -224,9 +224,11 @@ async fn a_shift_opened_offline_whose_shift_open_is_cancelled_is_escalated_too()
     .expect("the ruling completes");
 
     assert!(outcome.orphaned_shift_escalated);
-    let rmr = "REQUIRES_MANUAL_RECONCILIATION".to_string();
-    assert_eq!(shift_states(&pool).await, (rmr.clone(), rmr));
     assert_eq!(escalation_audits(&pool).await, 1);
+    // …and closed by the same ruling: the tax service never opened it and nothing of it is alive.
+    let closed = "CLOSED".to_string();
+    assert_eq!(shift_states(&pool).await, (closed.clone(), closed));
+    assert_eq!(orphaned_shifts(&pool).await, 0);
 }
 
 #[tokio::test]

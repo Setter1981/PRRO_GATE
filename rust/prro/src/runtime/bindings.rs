@@ -415,7 +415,10 @@ impl BindingsRegistry {
         for row in active_rows {
             // Step 3a — cross-DB FK check.
             //
-            // PII discipline: `tracing::warn!` MUST NOT include the raw
+            // The log lines here are INFO: the audit row beside each is its one entry in the
+            // problem journal.
+            //
+            // PII discipline: a `tracing` line MUST NOT include the raw
             // `operator_id` field.  In the UA PRRO domain `operator_id`
             // is the cashier's INN (Identification Tax Number) — Personal
             // Identifiable Information under Ukrainian privacy law.
@@ -426,7 +429,7 @@ impl BindingsRegistry {
             // (including operator_id) still lands in `audit_log`, which
             // IS the appropriate retention surface for that data.
             if !main_fns.contains(&row.fiscal_number) {
-                tracing::warn!(
+                tracing::info!(
                     target: "prro::runtime::bindings",
                     fiscal_number = %row.fiscal_number,
                     operators_row_id = row.id,
@@ -465,7 +468,7 @@ impl BindingsRegistry {
             let password = match Coding::decode(&row.key_pass_enc) {
                 Ok(p) => p,
                 Err(_) => {
-                    tracing::warn!(
+                    tracing::info!(
                         target: "prro::runtime::bindings",
                         fiscal_number = %row.fiscal_number,
                         operators_row_id = row.id,
@@ -518,7 +521,7 @@ impl BindingsRegistry {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(
+                    tracing::info!(
                         target: "prro::runtime::bindings",
                         fiscal_number = %row.fiscal_number,
                         operators_row_id = row.id,
@@ -581,7 +584,7 @@ impl BindingsRegistry {
                     );
                 }
                 None => {
-                    tracing::error!(
+                    tracing::info!(
                         target: "prro::runtime::bindings",
                         fiscal_number = %fiscal_number,
                         additional_keys_loaded = additional.len(),

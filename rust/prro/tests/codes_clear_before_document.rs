@@ -403,9 +403,9 @@ async fn registry(app: &App, tax: &Arc<TaxService>) -> Arc<BindingsRegistry> {
     )
 }
 
-/// A register trading online behind the production write path: configured, its cashier's key
-/// loaded, the shift opened online and one sale accepted.
-async fn trading_register() -> Rig {
+/// A register just taken into work behind the production write path: configured, its cashier's key
+/// loaded, no shift and no document.
+async fn fresh_register() -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("codes_doc.db");
     let app = boot_app(&db_path).await;
@@ -454,14 +454,19 @@ async fn trading_register() -> Rig {
     .unwrap();
     let tax = TaxService::new(app.db());
     let wp = production_write_path(app.clone(), registry(&app, &tax).await);
-    let mut rig = Rig {
+    Rig {
         _dir: dir,
         db_path,
         app,
         tax,
         wp,
         asked_by_a_sale: 0,
-    };
+    }
+}
+
+/// [`fresh_register`] trading online: the shift opened online and one sale accepted.
+async fn trading_register() -> Rig {
+    let mut rig = fresh_register().await;
     let open = rig
         .request("SHIFT_OPEN", SHIFT_OPEN_PAYLOAD, None, "open")
         .await
@@ -741,6 +746,65 @@ async fn a_processed_request_is_settled_before_the_next_online_sale() {
         "the clear's row precedes every row of the sale"
     );
     assert!(!rig.marked(), "settled: the mark went with it");
+    assert_ledger_clean(pool).await;
+}
+
+/// The first request of all — the one made by itself right after the register was added, no document
+/// and an empty chain — was processed and its answer lost: the shift open settles it first, and is
+/// chained on the request.
+#[tokio::test]
+async fn a_request_lost_right_after_the_register_was_added_is_settled_before_the_shift_opens() {
+    use prro::services::offline_sync::auto_replenish::{
+        ask_once_after_added, Failure, Outcome, Settings,
+    };
+    let rig = fresh_register().await;
+    let pool = rig.pool();
+    // "No document of this register", then no answer about the request.
+    rig.tax.last_q.lock().unwrap().extend([
+        Err(DpsError::NotFound),
+        Err(DpsError::Transport("connection reset".into())),
+    ]);
+    rig.tax.push_codes(lost());
+    let settings = Settings {
+        enabled: true,
+        min_free: 50,
+        batch: 500,
+        check_every: Duration::from_secs(300),
+        backoff: Duration::from_secs(3600),
+        reach_timeout: Duration::from_millis(200),
+    };
+    let ctx = signing_ctx_for(CASHIER);
+    let reach = Reach(AtomicBool::new(true));
+
+    let outcome = ask_once_after_added(
+        &rig.app,
+        rig.tax.as_ref(),
+        &ctx,
+        Some(&reach),
+        &settings,
+        FN,
+    )
+    .await;
+
+    assert_eq!(outcome, Outcome::Failed(Failure::Ambiguous));
+    assert!(outstanding(pool).await);
+    assert_eq!(seed(pool).await, None, "the chain has not moved");
+    let hs = rig.tax.code_request_hash(0);
+
+    let open = rig
+        .request("SHIFT_OPEN", SHIFT_OPEN_PAYLOAD, None, "open")
+        .await
+        .expect("the shift opens online");
+
+    assert_eq!(open.document_state, DocState::Ack, "accepted, no -12");
+    let (_, previous, _) = newest_document(pool).await;
+    assert_eq!(previous, Some(hs.to_vec()), "the chain: request -> shift");
+    assert_eq!(rig.tax.sends(), 1, "one send");
+    assert_eq!(
+        witnesses(pool).await,
+        vec![(hs.to_vec(), "T112_CONFIRMED_LATE".to_string())]
+    );
+    assert!(!outstanding(pool).await);
     assert_ledger_clean(pool).await;
 }
 

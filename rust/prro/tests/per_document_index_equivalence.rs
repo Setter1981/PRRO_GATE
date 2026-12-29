@@ -108,12 +108,26 @@ const LIST_PENDING: &str = r#"SELECT document_id    as "document_id: DbDocumentI
              AND state IN ('PREPARED','SIGNED','ENCRYPTED','SENDING','SENT','KVT1','KVT2','ERROR_RETRYABLE')
            ORDER BY lnd, created_at, document_id"#;
 
-/// `list_shift_issued_receipts` (fiscal_documents.rs) — the Z aggregate, cash on hand.
-const SHIFT_RECEIPTS: &str = "SELECT doc_type, payload_json, signing_config_snapshot_id, \
-                state, offline_fiscal_no, server_fiscal_no \
+/// `counted_shift_receipts` (fiscal_documents.rs) — every sum of a shift: the Z, the drawer, cash on
+/// hand; with `NAMED_BY_A_STANDING_Z_SQL` in its place.
+const SHIFT_RECEIPTS: &str = "SELECT document_id, doc_type, payload_json, signing_config_snapshot_id, \
+                state, offline_fiscal_no, server_fiscal_no, \
+                (CASE WHEN state = 'SENDING' THEN EXISTS ( \
+        SELECT 1 FROM audit_log a \
+        JOIN json_each(a.event_payload_json, '$.documents') n \
+        JOIN fiscal_documents z \
+          ON z.fiscal_number = fiscal_documents.fiscal_number \
+         AND z.shift_id = fiscal_documents.shift_id \
+         AND lower(hex(z.document_id)) = json_extract(a.event_payload_json, '$.z_document_id') \
+        WHERE a.entity_type = 'shift' AND a.entity_id = lower(hex(fiscal_documents.shift_id)) \
+          AND a.event_type = 'Z_OVER_UNCONFIRMED_DOCUMENT' \
+          AND json_extract(n.value, '$.document_id') = lower(hex(fiscal_documents.document_id)) \
+          AND (NOT (z.state = 'REQUIRES_MANUAL_RECONCILIATION' AND z.chain_superseded_at IS NOT NULL) \
+               AND NOT (z.state IN ('CANCELLED','ABORTED') OR (z.state = 'REJECTED' AND COALESCE(z.server_fiscal_no, '') = '')))) \
+                ELSE 0 END) AS named_by_a_standing_z \
          FROM fiscal_documents \
          WHERE fiscal_number = ? AND shift_id = ? \
-           AND doc_type IN ('SELL','RETURN') \
+           AND doc_type IN ('SELL','RETURN','SERVICE_IN','SERVICE_OUT','CASH_ADVANCE_EPZ') \
          ORDER BY lnd";
 
 /// `list_shift_pending_receipts_for_z_quiescence` (fiscal_documents.rs).

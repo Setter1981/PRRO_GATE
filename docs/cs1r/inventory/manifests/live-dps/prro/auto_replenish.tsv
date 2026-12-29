@@ -31,5 +31,6 @@ live-dps	prro	prro::auto_replenish	pass::the_services_own_loop_walks_the_registe
 live-dps	prro	prro::auto_replenish	the_feature_is_off_unless_the_config_turns_it_on_and_its_numbers_are_bounded	false
 live-dps	prro	prro::auto_replenish	the_first_look_is_at_start_and_the_next_one_an_interval_later	false
 live-dps	prro	prro::auto_replenish	the_minimum_itself_is_low_and_one_above_it_is_not	false
+live-dps	prro	prro::auto_replenish	the_numbers_in_force_are_the_registers_own_or_the_gateways	false
 live-dps	prro	prro::auto_replenish	the_status_says_when_the_automation_is_stopped	false
 live-dps	prro	prro::auto_replenish	the_stop_survives_a_restart	false
