@@ -712,13 +712,15 @@ async fn a_wrong_item_is_refused_by_its_number_and_its_field() {
         }
         let mut wrong = body(language);
         wrong["label"]["items"][2] = json!({"kind": "rule"});
-        let a = refused(&svc, &wrong, "unknown_item", "known: text, barcode, qr, datamatrix").await;
+        let part = "known: text, barcode, qr, datamatrix";
+        let a = refused(&svc, &wrong, "unknown_item", part).await;
         assert_eq!(a["item_index"], 2);
     }
     // A picture that is higher than what is left of the label: nothing of it is lost in silence.
     let mut high = body("tspl");
     high["label"]["items"][3]["data"] = json!(png(1, &[0; 200]));
-    refused(&svc, &high, "bad_request", "image: it ends at dot 241 across and 360 down").await;
+    let part = "image: it ends at dot 241 across and 360 down";
+    refused(&svc, &high, "bad_request", part).await;
     let long = |ecc: &str, bytes: usize| {
         let mut body = body("zpl");
         body["label"]["items"][2]["data"] = json!("x".repeat(bytes));
@@ -767,7 +769,8 @@ async fn what_one_language_does_not_have_is_refused_in_it_alone() {
         item.as_object_mut().unwrap().extend(scales);
         item
     };
-    assert_eq!(command("zpl", &tall(json!({}))).0, "^FO0,0^A0N,24,24^FDa^FS\n");
+    let (shown, _) = command("zpl", &tall(json!({})));
+    assert_eq!(shown, "^FO0,0^A0N,24,24^FDa^FS\n");
     let profile = json!({"language": "zpl"});
     let both = label(&json!([tall(json!({"scale_y": 2}))]));
     let both = request(&stub.address(), &profile, &both);
@@ -880,7 +883,8 @@ async fn a_wrong_label_or_printer_is_refused_by_its_field() {
     let mut body = right("tspl");
     body["printer"]["connection"] = json!({"kind": "windows_driver", "printer": "P"});
     let reason = "raw_needs_a_byte_connection";
-    refused(&svc, &body, reason, "a label needs a connection that takes bytes").await;
+    let part = "a label needs a connection that takes bytes";
+    refused(&svc, &body, reason, part).await;
     assert_eq!(stub.connections(), 0);
 }
 
@@ -895,7 +899,8 @@ async fn a_letter_that_may_not_be_replaced_refuses_the_label() {
     let mut body = request("192.0.2.10:9100", &profile, &label(&items));
     let reason = "char_not_in_code_page";
     let a = refused(&svc, &body, reason, "cannot be printed in code page cp1251").await;
-    assert_eq!((&a["item_index"], &a["character"]), (&json!(1), &json!("☺")));
+    assert_eq!(a["item_index"], 1);
+    assert_eq!(a["character"], "☺");
     // A control character is refused whatever the profile says, in both languages.
     for profile in [json!({"language": "tspl"}), json!({"language": "zpl"})] {
         for sign in ["\n", "\u{1B}", "\u{85}"] {
@@ -924,7 +929,8 @@ async fn a_label_goes_the_way_of_a_raw_job() {
     let (code, shown) = post(&svc, "/v2/label/preview", &body).await;
     assert_eq!((code, &shown["bytes"]), (200, &json!(bytes.len())));
     let commands = shown["commands"].as_str().unwrap();
-    assert!(commands.ends_with("1,1,\"Їжа ?\"\r\nPRINT 1,1\r\n"), "{shown}");
+    let end = "1,1,\"Їжа ?\"\r\nPRINT 1,1\r\n";
+    assert!(commands.ends_with(end), "{shown}");
     let replaced = json!({"count": 1, "characters": "☺"});
     assert_eq!(shown["substituted"], replaced);
     // A preview needs no printer.
@@ -935,11 +941,13 @@ async fn a_label_goes_the_way_of_a_raw_job() {
     let want = json!({"schema_version": 2, "outcome": "printed", "job_id": "one",
                       "substituted": replaced});
     assert_eq!((code, &a), (200, &want));
-    assert_eq!(stub.wait_jobs(1, SOON).await, [bytes.clone()]);
+    let jobs = stub.wait_jobs(1, SOON).await;
+    assert_eq!(jobs, std::slice::from_ref(&bytes));
 
     // The same label again; then the same id with another one.
     let (_, a) = post(&svc, "/v2/label", &body).await;
-    assert_eq!((&a["duplicate"], &a["substituted"]), (&json!(true), &replaced), "{a}");
+    assert_eq!(a["duplicate"], true, "{a}");
+    assert_eq!(a["substituted"], replaced, "{a}");
     let raw = json!({"schema_version": 2, "connection": body["printer"]["connection"],
         "mode": "wait", "job_id": "one", "data": BASE64_STANDARD.encode(&bytes)});
     let (_, a) = post(&svc, "/v2/raw", &raw).await;
