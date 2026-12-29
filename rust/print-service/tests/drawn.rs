@@ -125,8 +125,11 @@ fn the_same_text_is_the_same_dots() {
 fn a_text_is_wrapped_at_the_spaces_of_the_box() {
     let face = built_in("sans");
     let whole = lay_out(&face, LONG, 28, None).unwrap();
-    let height = |n: u32| lay_out(&face, &"\n".repeat(n as usize - 1), 28, None);
-    let height = |n: u32| height(n).unwrap().height;
+    let height = |n: usize| {
+        let breaks = "\n".repeat(n - 1);
+        let height = lay_out(&face, &breaks, 28, None).unwrap().height;
+        height
+    };
     for width in [150, 200, 300, 463, whole.width - 1, whole.width] {
         let made = lay_out(&face, LONG, 28, area(width, 50, Align::Left)).unwrap();
         assert_eq!(made.width, width);
@@ -344,8 +347,8 @@ fn a_letter_the_font_lacks_is_replaced_or_refused() {
         let profile = serde_json::from_value(profile).unwrap();
         ready(&label, &profile, &Fonts::default())
     };
-    let made = of("substitute").unwrap();
-    assert_eq!(made.substituted.count, 1);
+    let replaced = of("substitute").unwrap().substituted;
+    assert_eq!((replaced.count, replaced.characters), (1, vec!['漢']));
     let e = of("refuse").unwrap_err();
     assert_eq!(e.code, "char_not_in_code_page");
     assert_eq!((e.item_index, e.character), (Some(0), Some('漢')));

@@ -193,7 +193,7 @@ print-service service uninstall
   (`--wait-seconds`); a service that has not stopped by then is left as it is — it is never
   killed. The settings and the log stay.
 - **Changed settings** are read at the next start: `sc stop PrroPrintService`, then `sc start`.
-- **Relative paths** in the settings (`dir`, `log_file`) start from the settings file's folder.
+- **Relative paths** in the settings (`dir`, `log_file`, `fonts_dir`) start from the settings file's folder.
 - **The log** is `logs\print-service.log` beside the settings (without a settings file: beside the
   program), or `log_file`.
 - **A start that fails** — refused settings, the address taken by another program, a log file
@@ -306,7 +306,7 @@ print-service session --base-port 9200
   before the extension (`D:\logs\print.log` → `D:\logs\print.7.log`); that folder must be writable
   for every cashier. If the file cannot be written, the program still runs: it logs to the
   person's own folder and says so there.
-- **Relative paths** in the settings (`dir`, `log_file`) start from the settings file's folder.
+- **Relative paths** in the settings (`dir`, `log_file`, `fonts_dir`) start from the settings file's folder.
   The cashiers need to read the settings, and to write where `dir` points.
 - **The end.** It runs until the session ends. Windows ends it at logoff without a notice: a job
   the Windows queue already has stays there, a job still waiting in the program is lost. A
@@ -454,6 +454,9 @@ log_level = "info"
 # Left out: the console (a Windows service: logs\print-service.log beside the settings; in a
 # session: print-service\logs in the person's %LOCALAPPDATA%).
 #log_file = "/var/log/print-service.log"
+# A folder of TrueType fonts (.ttf) for the texts of labels that the service draws itself, beside the
+# two it has. A relative path starts where that of log_file does. Left out: only those two.
+#fonts_dir = "/usr/local/share/print-service/fonts"
 
 [[printer]]
 name = "front"
@@ -987,6 +990,7 @@ comes out only the printer knows, and it cuts what does not fit. What is wrong i
 |---|---|
 | `text` | one line. `font`: the printer's own name of it (TSPL `"1"` to `"8"`, or the name of one loaded into the printer; ZPL one character), `"2"` or `"0"` if absent. `scale_x`, `scale_y`: 1–10 times as wide and as high; in ZPL times 20 dots, or `height_mm` for a height of 1.5–100 mm. A TrueType font: `size_pt`, see **A font loaded into the printer** |
 | `text` with `width_mm` | wrapped to that width **by the printer**, `lines` at the most (1–50; if absent, as many as there is place for), `align` `left`, `center` or `right`. The service wraps nothing itself. In ZPL what is beyond the last line is printed over it. `lines` must be given when it is turned, and cannot be for a TSPL font the service does not know the height of (it knows `"0"` to `"8"` and names that end in `.TTF`) |
+| `text` with `"render": "service"` | drawn by the service and sent as a picture: **A text the service draws**, below |
 | `barcode` | `symbology`: `code128`, `gs1_128`, `code39`, `code93`, `ean13`, `ean8`, `upca`, `itf`, `itf14`. `height_mm` (10 if absent), `module` (the narrow bar, 1–10 dots, 2 if absent), `text` `below` or `none`. The digits of an EAN, a UPC and an ITF-14 with the check digit or without it: a wrong one is refused. No frame is drawn round an ITF-14 |
 | `qr` | `cell` 1–10 dots (4 if absent), `ecc` `L`, `M` (if absent), `Q`, `H`. ZPL cannot turn it |
 | `datamatrix` | the code of marked goods. ASCII only; `module` 1–10 dots (4 if absent) |
@@ -1005,7 +1009,43 @@ that sign put before it when the scanner left it out.
 (in TSPL `CODEPAGE`, in ZPL `^CI28`); whether the font has them only the printer knows, and many built-in
 fonts do not. Print one label with `Її щастя ґанок` in every font before the printer is put to work. With
 squares, blanks or other letters in their place: another `code_page` (TSPL), another `font`, or a TrueType
-font with Ukrainian letters loaded into the printer, below. Nothing in `substituted` tells of it.
+font with Ukrainian letters loaded into the printer, below. Nothing in `substituted` tells of it. If none of
+these helps, let the service draw the text.
+
+**A text the service draws** (`"render": "service"`) is the way out for a printer that has no Ukrainian
+letters and takes no font. The service draws this one text and sends it as a picture; everything else on the
+label stays the printer's own command. It is slower than the printer's own text (a line across a label of
+58 mm is some 2 KB, in ZPL twice that), so try the other ways first:
+
+```json
+{"kind": "text", "x_mm": 2, "y_mm": 2, "render": "service", "font": "sans", "size_pt": 9,
+ "width_mm": 54, "lines": 2, "text": "Сир «Їжак» єдиний"}
+```
+
+| key | what |
+|---|---|
+| `font` | `sans` (if absent) or `sans-bold`: DejaVu Sans, built into the service. Or the name of a file in the folder `fonts_dir` of the settings: `"Shop.ttf"`, letters, digits, `-`, `_`, `.` |
+| `size_pt` | 4–200, must be said. `scale_x`, `scale_y` and `height_mm` are not for such a text |
+| `width_mm`, `lines`, `align` | a box, as for the printer's own text, but here **the service** wraps, and knows how wide each letter is: at spaces, and a word that is wider than the box anywhere. Without `lines`: as many as there is place for on the label. Without `width_mm`: not wrapped |
+| `overflow` | with `width_mm`, if there are more lines than that: `cut` (if absent) prints the first ones, `refuse` refuses the label. `texts_cut` in the answer, and in the preview, says how many texts lost their end: the long name of a product is seen there and not only on the shelf |
+| `rotate` | turns the picture |
+
+- `x_mm` and `y_mm` are **the top left corner of the picture as it lies on the label**, however it is turned.
+  (Of its own turned text a printer counts them from the text's first letter.) The whole picture must be on
+  the label, or the label is refused; with `width_mm` it is as wide as that, blank dots included, and blank
+  dots cover what an earlier item printed there.
+- A line break in the text (`\n`) begins a new line.
+- A letter the font lacks is replaced (`substituted`) or refused, as `unencodable` of the profile says; the
+  `code_page` has nothing to do with such a text.
+- In a batch a `text` with a `field` is drawn for every record.
+- A dot is black or white, and the letters are not fitted to the dots: at 203 dpi 6 points are 17 dots, and
+  a letter that small may look uneven. 8 points and more are better.
+- One letter is one sign: no kerning, no ligatures, no writing from right to left, no italics and no
+  underline.
+- **A font of one's own**: put its `.ttf` file (4 MiB at most) into the folder of `fonts_dir`. It is read when
+  it is first asked for and kept: a new file is there at once, for one that was replaced the service must be
+  started again. `GET /v2/printers` lists the fonts by the names a `font` may have; what is wrong in a file is
+  said when a label asks for it. Read the licence of the font.
 
 **Preview** (`POST /v2/label/preview`): the same body; the answer has the `commands` as text, with the dots
 of a picture as `<1024 bytes>`, how many `bytes` it is and `substituted`. Nothing is printed and the printer
@@ -1030,6 +1070,7 @@ not fit:
 | `58 x 40 mm, 203 dpi, tspl` | what the service was told. A frame much too large or too small: the `dpi` |
 | «Їжак, ґава, єдність, зʼїзд» in the profile's `code_page` | the letters, і and ґ above all |
 | TSPL only: the same after `866`, `1251` and `UTF-8`, each in the page it names | **which line can be read**: that is the `code_page` (`cp866`, `cp1251`, `utf8`) for this printer |
+| the same after «служба:», 10 points, drawn by the service | that the way out works on this printer: these letters must always be right. Left out by itself where it does not fit |
 | the same in each of `fonts`, 10 points | whether the font is there and has the letters |
 | Code 128 `TEST-128`, DataMatrix `TEST`, QR code `TEST` | a scanner or a telephone reads them |
 
@@ -1118,8 +1159,9 @@ the last one is missing on a TSPL label, ask for one more than there are.
   seconds), as for every job. After that the answer is `accepted_not_finished`, and the same request with its
   `job_id`, sent again, tells how it ended.
 - A font cut down to the letters that are needed is smaller by many times.
-- The service brings no font. Free ones that have the Ukrainian letters are, among others, DejaVu Sans,
-  Liberation Sans, PT Sans and Noto Sans; read the licence of the one you take.
+- The service brings no font to load (the two it draws with are its own). Free ones that have the Ukrainian
+  letters are, among others, DejaVu Sans, Liberation Sans, PT Sans and Noto Sans; read the licence of the one
+  you take.
 - The job goes the way of a raw one, and `allow_raw = false` keeps it out (`raw_disabled`): the file is the
   caller's bytes, and the printer keeps them.
 
@@ -1131,9 +1173,9 @@ Not there yet:
   answers its state with one byte, a ZPL one answers `~HS` with three lines: for both the service would have to
   **read** from a label printer, on every kind of connection, and know the answers of each language;
 - calibrating the printer to its labels, and measuring the gap, as an action; the printer's own buttons do it;
-- drawing a text as a picture for a printer without Cyrillic;
+- in a text the service draws: kerning, ligatures, writing from right to left, italics, underline;
 - clearing the printer's memory, and pictures kept in it;
-- wrapping by the service, and a new line inside a text;
+- wrapping by the service, and a new line inside a text, for the printer's own letters;
 - the other languages of label printers: EPL, EZPL, TPCL, SBPL, DPL. `POST /v2/raw` takes them all.
 
 ### Is the printer ready
@@ -1538,12 +1580,15 @@ The same printers, and those of labels beside them:
 {"schema_version": 2,
  "printers": [],
  "label_printers": [{"name": "shelf", "language": "tspl", "connection": "tcp",
-                     "width_mm": 58.0, "height_mm": 40.0}]}
+                     "width_mm": 58.0, "height_mm": 40.0}],
+ "fonts": ["sans", "sans-bold", "Shop.ttf"]}
 ```
 
 An entry of `printers` has the keys and the values of version 1. Of a label printer there is what the
 settings say; whether it can be reached is not known. Both lists are always there, empty where the settings
-name none. New keys may be added to this answer, as to every answer of version 2.
+name none. `fonts` is what the service can draw a label's text with (**A text the service draws**): its own
+two, and the files of `fonts_dir` by their names, not yet looked into. New keys may be added to this answer,
+as to every answer of version 2.
 
 ### One printer, looked at now — `GET /v1/printers/{name}/status?wait_ms=2000`
 
@@ -1694,6 +1739,7 @@ real printer; write down the model and what came out.
 | the case of a font's name | a font loaded as `SANS.TTF`, named `sans.ttf` in a TSPL text | whether it is found. The manual says that names are told apart by it, which is why only capitals are loaded |
 | a loaded font in ZPL | the same font by `size_pt` and by `height_mm`, one line and wrapped | the guide's example writes the name in `~DY` with `.TTF`, its table without: is it found as `E:SANS.TTF`; whether an older printer takes the binary form; whether a large font can be wrapped (`^FB`) |
 | the lines of a loaded font | a wrapped `text` with `size_pt` and `lines` | the last line is there, or how much higher than its points a line of this font is |
+| a text the service draws | on a TSPL and on a ZPL printer: `Їжак, ґава, єдність, зʼїзд` with `"render": "service"`, in `sans` and `sans-bold`, 10 points; the same in 6, 7 and 8 points at 203 dpi; one of two lines with `width_mm`, turned by 90 | the letters are right and even; which of the small sizes can still be read, and whether bold is the better one there; how much longer the label takes than one of the printer's own letters |
 | a picture on a label (TSPL `BITMAP`) | an `image` whose width is no multiple of 8 dots | black on white, and no black strip at its right edge. In the manual a dot is black when its bit is 0; a printer of another make may have it the other way |
 | a large picture on a ZPL label | an `image` of more than 99 999 bytes (at 600 dpi) | no white line where its parts meet |
 | a QR code on a label | one of Latin letters, one with Ukrainian ones, one with two lines | a phone reads the same. TSPL: `M2` in the command, without which the manual promises the old kind of code: does a printer of another make take it. ZPL: whether the bytes come out as UTF-8 beside `^CI28` |
