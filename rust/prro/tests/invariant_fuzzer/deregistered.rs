@@ -19,8 +19,8 @@ use crate::op::{
 use crate::oracle::{self, OpClass};
 use crate::slice3::{self, S3Model, S3Op};
 use crate::{
-    hand_over_replayed_row, run_harness, s3_multi_fixture, s3_rt, s3_step_by, start_every_register,
-    time_checks, time_model, tip_guard, CrashState,
+    hand_over_replayed_row, refusals, run_harness, s3_multi_fixture, s3_rt, s3_step_by,
+    start_every_register, time_checks, time_model, tip_guard, CrashState,
 };
 
 /// The tables, each with its rows: the register a row belongs to (empty: no register's, the
@@ -144,9 +144,12 @@ pub async fn silent_step(
     let answer = match step {
         S3Op::Core(op) => {
             hand_over_replayed_row(ctx, model, op);
+            model.suspected = mode != NodeMode::Deregistered;
+            let expected = refusals::expected(model, op);
             // The model reads the mode. It calls a crash, and a due automatic Z the mode refuses, a
             // fault ("adopt what happened"); and in a selling mode, and for a code request, it does
-            // not know the suspicion. What happened is nothing in all of them, held below.
+            // not know the suspicion. What happened is nothing in all of them, held below — a
+            // crossing of a lifted time limit included: the request is refused for the register.
             let adopts = match mode {
                 NodeMode::Deregistered => false,
                 NodeMode::Blocked => matches!(
@@ -155,17 +158,15 @@ pub async fn silent_step(
                 ),
                 _ => true,
             };
-            if adopts {
-                // What it still knows: a limit config lifts, passed by the refused request, is
-                // recorded once.
-                model.judge_time_under_a_suspicion(op);
-            } else {
+            if !adopts {
                 assert!(
                     matches!(model.apply(op), ExpectedOutcome::NoMutation),
                     "{mode:?}, {op:?}: the model moves"
                 );
             }
-            format!("{:?}", Box::pin(interp::run_op(ctx, op)).await)
+            let real = Box::pin(interp::run_op(ctx, op)).await;
+            refusals::check(expected, &real, op);
+            format!("{real:?}")
         }
         S3Op::GoOffline => {
             let answer = slice3::go_offline(ctx).await;

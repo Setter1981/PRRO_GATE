@@ -35,7 +35,9 @@ use std::sync::Arc;
 use proptest::prelude::*;
 use sha2::{Digest, Sha256};
 
-use prro::db::models::enums::{DocState, NodeMode, OfflineSessionState, Protocol, ShiftState};
+use prro::db::models::enums::{
+    DocState, DocType, NodeMode, OfflineSessionState, Protocol, ShiftState,
+};
 use prro::db::models::ids::RequestId;
 use prro::db::repositories::cashier_roles::{self, CashierRole};
 use prro::db::repositories::ingress_inbox::{self as inbox, InboxRow, NewInboxEntry};
@@ -320,7 +322,8 @@ impl S3Model {
     /// `z_builder::z_gate`), which runs BEFORE the BEGIN hoist and every acquire
     /// guard: `None` when the Z never reaches the gate (the interpreter's offline-Z arm needs the
     /// node OFFLINE; the Z surface flag; a shift in manual reconciliation takes the senior
-    /// pre-step; a CLOSED shift has no current shift — `ShiftNotOpen` first). Otherwise
+    /// pre-step; a shift no Z may be taken on — CLOSED, or closed offline and waiting for the
+    /// drain — is refused by its state, whatever its receipts wait for). Otherwise
     /// `Some((finalized, blocked))`: the leading contiguous KVT2 run the gate finalizes to ACK
     /// first (pass 1), and whether anything still pending after it (pass 2) holds the Z
     /// (`RefModel::has_z_quiescence_blocker`, the online Z's too) — then it is refused
@@ -328,10 +331,7 @@ impl S3Model {
     pub fn offline_z_quiescence(&self, model: &RefModel) -> Option<(Vec<i64>, bool)> {
         if !prro::runtime::ingress::z_builder::FULL_Z_SURFACE_READY
             || model.mode != NodeMode::Offline
-            || matches!(
-                model.shift_state,
-                ShiftState::RequiresManualReconciliation | ShiftState::Closed
-            )
+            || RefModel::shift_refusal(DocType::ZReport, model.shift_state, true).is_some()
         {
             return None;
         }

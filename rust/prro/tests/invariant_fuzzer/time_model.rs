@@ -18,11 +18,13 @@
 //! two derivations after every step (`check_budgets`), and the refusal the model predicts with the
 //! one production answers.
 //!
-//! What the model ADOPTS rather than derives (structural facts, read after every step): which
-//! document a new ledger lnd is (`doc_type`), and which SHIFT_OPEN anchors the register's current
-//! shift (`node_state.current_shift_id`: a SHIFT_OPEN binds its new shift at mint, a refused one is
-//! quarantined to no shift, a start may clear an orphan) — the shift machinery is the rest of the
-//! model's and the scan's job; the TIME of the anchor is this module's.
+//! What the model ADOPTS rather than derives (a structural fact, read after every step): which
+//! document a new ledger lnd is (`doc_type`). Which SHIFT_OPEN the current shift is timed from is the
+//! model's own since bd `PRRO_GATE-s3yt`: the latest one, and none once the shift is CLOSED. It used
+//! to be read off the register's `current_shift_id`, which production leaves on a closed shift — so
+//! the model aged a shift nobody could sell on, and agreed with a refusal that hid "no open shift".
+//!
+//! A limit speaks only where nothing else refuses the request (`RefModel::judge_time`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -177,7 +179,7 @@ pub struct TimeModel {
     pub sessions: Vec<Session>,
     /// lnd → (the time the document was stamped at, its type).
     pub docs: BTreeMap<i64, (DateTime<Utc>, DocType)>,
-    /// The SHIFT_OPEN that anchors the current shift (adopted, see the module docs).
+    /// The SHIFT_OPEN the shift in force is timed from (`None`: CLOSED, or a shift without one).
     pub shift_anchor: Option<i64>,
     /// The crossings the write path has recorded (expected audit rows).
     pub crossings: BTreeSet<Crossing>,

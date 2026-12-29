@@ -3,28 +3,196 @@
 //! enough. The code is read out of the interpreter's answer here and held to the one the model
 //! derives from its own state.
 
-use crate::interp::{cover, RealOutcome};
-use crate::model::RefModel;
+use prro::db::models::enums::{DocType, NodeMode, OfflineSessionState, ShiftState};
 
-/// An X report answers exactly where the model says so, and is refused with the model's code
-/// elsewhere ([`RefModel::x_report_refusal`]; it moves nothing, so the state after it is the state
-/// it was asked in).
-pub fn check_x(model: &RefModel, real: &RealOutcome) {
-    let state = model.shift_state;
-    let told = match real {
-        RealOutcome::XReport { .. } => None,
-        RealOutcome::Refused(answer) => {
-            Some(code_of_answer(answer).unwrap_or_else(|| panic!("an X report: {answer}")))
+use crate::interp::{cover, RealOutcome};
+use crate::model::{paid_refusal, RefModel};
+use crate::op::{L5Kind, Op, Stage, WireResponse};
+
+/// What a step's request is answered, as the model has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// Taken: a document, a report — or the step's own crash cut the answer off.
+    Taken,
+    /// Refused with this code.
+    Code(&'static str),
+    /// The interpreter sends nothing in this mode of the node, and says so in its own words.
+    NotSent,
+    /// No request of a cash program or of the automatic Z: a loop, a start, a person, the clock.
+    NotARequest,
+    /// The model cannot name the code — one of [`EXEMPT`].
+    Exempt(&'static str),
+}
+
+/// A row already `DONE` run through the write path again: a repeat of a key never gets there in
+/// production (the ingress answers it from the ledger), so the code it would meet is nobody's.
+const REPLAYED_ROW: &str = "a DONE row run again";
+/// The stages are run by hand up to the crash: nobody is answered.
+const STAGES_BY_HAND: &str = "a crash between the stages";
+/// Held to its first answer where it is sent (`interp::rounded_repeat`, P15).
+const REPEAT_OF_A_KEY: &str = "the same key again";
+
+/// Every exemption, with the most of a hundred answered steps it may take in a lane: more, and the
+/// lane is red — an exemption does not grow unseen.
+pub const EXEMPT: [(&str, u64); 3] = [
+    (REPLAYED_ROW, 10),
+    (STAGES_BY_HAND, 10),
+    (REPEAT_OF_A_KEY, 10),
+];
+
+/// What the request of `op` is answered on a register in this state (before the step).
+pub fn expected(model: &RefModel, op: &Op) -> Answer {
+    match op {
+        Op::AdvanceClock(_)
+        | Op::Basket(_)
+        | Op::Deregister
+        | Op::Reboot
+        | Op::RepeatReboot
+        | Op::GoOnline(_)
+        | Op::Drain(_)
+        | Op::RepeatDrain
+        | Op::GoOnlineWithoutBacklog
+        | Op::Replenish(_)
+        | Op::HeldResolve(_)
+        | Op::OperatorComplete(_) => Answer::NotARequest,
+        Op::DuplicateIdemKey => Answer::Exempt(REPLAYED_ROW),
+        Op::RoundedRepeat { .. } => Answer::Exempt(REPEAT_OF_A_KEY),
+        Op::Crash(Stage::Send | Stage::Kvt1) | Op::CrashSend(_) => {
+            of_a_request(model, op, DocType::Sell)
         }
-        other => panic!("an X report over a shift {state:?} was answered {other:?}"),
+        Op::Crash(_) => Answer::Exempt(STAGES_BY_HAND),
+        Op::XReport => model.x_report_refusal().map_or(Answer::Taken, Answer::Code),
+        // Not due: under 24 h, no shift a Z may be taken on, or its receipts are not settled — asked
+        // again at the next tick. Due, it is a Z like any other.
+        Op::AutoZTick => match model.auto_z_equivalent() {
+            Some(_) if !model.has_z_quiescence_blocker() => {
+                of_a_request(model, op, DocType::ZReport)
+            }
+            _ => Answer::Code("NotDue"),
+        },
+        // The interpreter's hand moves the state first (never of a register that is over).
+        Op::SellWithClosedShift => {
+            let mut forced = model.clone();
+            forced.shift_state = ShiftState::Closed;
+            of_a_request(&forced, op, DocType::Sell)
+        }
+        Op::OfflineSellDuringGoingOnline => {
+            let mut forced = model.clone();
+            if !matches!(
+                model.mode,
+                NodeMode::StopMode | NodeMode::Blocked | NodeMode::Deregistered
+            ) {
+                forced.mode = NodeMode::GoingOnline;
+            }
+            of_a_request(&forced, op, DocType::Sell)
+        }
+        Op::L5Probe(kind) if model.mode == NodeMode::Online && *kind != L5Kind::Valid => {
+            Answer::Code(match kind {
+                L5Kind::OverCap => "CashCapExceeded",
+                L5Kind::ZeroPrice => "ZeroPriceLine",
+                L5Kind::ZeroPayment => "ZeroPaymentAmount",
+                L5Kind::Underpaid | L5Kind::Valid => "UnderpaymentRefused",
+            })
+        }
+        Op::OnlineZReport(_) if model.mode == NodeMode::Online => {
+            of_a_request(model, op, DocType::ZReport)
+        }
+        Op::OfflineZReport if model.mode == NodeMode::Offline => {
+            of_a_request(model, op, DocType::ZReport)
+        }
+        // The conversion's refusals come before anything of the register is asked: an empty drawer
+        // is `CASH_INSUFFICIENT` on a stopped and on a deregistered register too.
+        _ => match (
+            paid_refusal(op, model.drawer_as_read()),
+            model.time_judged_doc(op),
+        ) {
+            (Some(code), _) => Answer::Code(code),
+            (None, Some(doc)) => of_a_request(model, op, doc),
+            (None, None) => Answer::NotSent,
+        },
+    }
+}
+
+/// A request for `doc`: the register's refusals in the model's order, the time limits last of them;
+/// then what is refused only after the document was signed.
+fn of_a_request(model: &RefModel, op: &Op, doc: DocType) -> Answer {
+    let signed_and_refused = || match model.mode {
+        NodeMode::Online => {
+            let first = op.wire_script().and_then(|script| script.0.first());
+            matches!(
+                first,
+                Some(WireResponse::Reject | WireResponse::NotRegistered)
+            )
+            .then_some("FISCAL_REJECTED")
+        }
+        _ => (model.session != Some(OfflineSessionState::Open))
+            .then_some("OFFLINE_NO_ACTIVE_SESSION"),
     };
-    let expected = model.x_report_refusal();
-    assert_eq!(
-        told.as_deref(),
-        expected,
-        "an X report over a shift {state:?} (left: the refusal, None — it answered; right: the model)"
-    );
-    cover(format!("X over {state:?}: {}", expected.unwrap_or("answered")));
+    model
+        .refusal_besides_the_limits(doc, model.cash_out_of(op))
+        .or_else(|| model.time_refusal_for(op))
+        .or_else(signed_and_refused)
+        .map_or(Answer::Taken, Answer::Code)
+}
+
+/// The gateway's answer to a step is the one the model expected, by its code.
+pub fn check(expected: Answer, real: &RealOutcome, op: &Op) {
+    let refused = match real {
+        RealOutcome::Refused(answer) => Some(answer.as_str()),
+        _ => None,
+    };
+    let code = refused.and_then(code_of_answer);
+    let name = first_word(&format!("{op:?}"));
+    match expected {
+        Answer::NotARequest => {}
+        Answer::Exempt(why) => cover(format!("{EXEMPTED}{why}")),
+        Answer::NotSent => assert!(
+            refused.is_some() && code.is_none(),
+            "the refusal's code on {op:?}: the interpreter was to send nothing, but {real:?}"
+        ),
+        Answer::Taken => {
+            assert!(
+                refused.is_none(),
+                "the refusal's code on {op:?}: the model takes the request, production answered \
+                 {real:?}"
+            );
+            cover(format!("{JUDGED}{name}: taken"));
+        }
+        Answer::Code(expected) => {
+            assert_eq!(
+                code.as_deref(),
+                Some(expected),
+                "the refusal's code on {op:?} (left: told, right: the model's) — {real:?}"
+            );
+            cover(format!("{JUDGED}{name}: {expected}"));
+        }
+    }
+}
+
+const EXEMPTED: &str = "answer exempt: ";
+const JUDGED: &str = "answer judged: ";
+
+/// The run's counters, and [`EXEMPT`]'s shares held. A handful of steps says nothing of a share.
+pub fn print_and_hold_the_exemptions(lane: &str) {
+    let met = crate::interp::coverage();
+    let of = |prefix: &str| -> u64 {
+        let ours = met.iter().filter(|(label, _)| label.starts_with(prefix));
+        ours.map(|(_, n)| *n as u64).sum()
+    };
+    let (judged, exempted) = (of(JUDGED), of(EXEMPTED));
+    for (label, n) in met.iter().filter(|(label, _)| label.starts_with("answer ")) {
+        eprintln!("TRACE {lane} {n:>6}  {label}");
+    }
+    eprintln!("TRACE {lane}: {judged} answers judged, {exempted} exempt");
+    let all = judged + exempted;
+    for (why, percent) in EXEMPT {
+        let n = of(&format!("{EXEMPTED}{why}"));
+        assert!(
+            all < 1_000 || n * 100 <= all * percent,
+            "{lane}: {n} of {all} answers are exempt from the code check as {why:?} — more than \
+             {percent} in a hundred"
+        );
+    }
 }
 
 /// The code the cash program is told, read out of an interpreter's `Refused` text — the write
