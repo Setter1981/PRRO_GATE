@@ -1,0 +1,403 @@
+//! # Labels
+//!
+//! `POST /v2/label` prints a label on a label printer: a printer that speaks TSPL or ZPL, not the
+//! ESC/POS of a receipt printer. A label is a list of items, each put at its place in millimetres
+//! from the label's top left corner, and each sent as **the printer's own command**: the printer
+//! draws the letters, the bar codes and the QR codes. A picture is one more item, sent as dots inside
+//! the same label. A label as a whole is never sent as a picture.
+//!
+//! ```json
+//! {"schema_version": 2,
+//!  "printer": {"connection": {"kind": "tcp", "address": "192.0.2.10:9100"},
+//!              "label_profile": {"language": "tspl", "dpi": 203, "code_page": "cp1251"}},
+//!  "mode": "wait", "job_id": "label-7",
+//!  "label": {"width_mm": 58, "height_mm": 40, "media": "gap", "gap_mm": 2, "copies": 1,
+//!    "items": [
+//!      {"kind": "text", "x_mm": 2, "y_mm": 2, "text": "Bread", "font": "3"},
+//!      {"kind": "barcode", "x_mm": 2, "y_mm": 10, "symbology": "ean13", "data": "482000000001"},
+//!      {"kind": "qr", "x_mm": 40, "y_mm": 10, "data": "https://shop.example/1"}]}}
+//! ```
+//!
+//! The service makes the label's bytes and hands them to the queue as it does a raw job's
+//! (`/v2/raw`): the modes, the waits, the outcomes and the `job_id` are the same (a repeat: the same id
+//! and the same bytes), and labels, raw jobs and jobs of items of one printer print in the order they
+//! came. The answer is a [`JobAnswer`](super::JobAnswer), with `substituted` when letters were replaced.
+//!
+//! ## The printer
+//!
+//! `connection` is any but `windows_driver`, which is refused
+//! [`RAW_NEEDS_A_BYTE_CONNECTION`](super::reason::RAW_NEEDS_A_BYTE_CONNECTION): a driver draws pages.
+//! `label_profile`:
+//!
+//! | field | values | default |
+//! |---|---|---|
+//! | `language` | `tspl`, `zpl` | required: a wrong guess prints rubbish |
+//! | `dpi` | 203, 300, 600: the printer's dots per inch | 203 |
+//! | `code_page` | `cp1251`, `cp866`, `utf8`: how the letters are sent | `tspl`: `cp1251`. `zpl`: `utf8`, and nothing else |
+//! | `density` | how dark: `tspl` 0 to 15, `zpl` 0 to 30 | not sent: the printer's own |
+//! | `speed` | inches per second: `tspl` 1 to 18, `zpl` 1 to 14 | not sent: the printer's own |
+//! | `unencodable` | `substitute`, `refuse`: a letter the code page lacks, as in a receipt printer's profile | `substitute` |
+//!
+//! What is wrong in it is refused `bad_printer`.
+//!
+//! ## The label
+//!
+//! | field | values | default |
+//! |---|---|---|
+//! | `width_mm`, `height_mm` | 10 to 300, one decimal at most | required |
+//! | `media` | `gap` (labels with a gap between them), `black_mark`, `continuous` | `gap` |
+//! | `gap_mm` | 0 to 20, one decimal at most: the gap, or the height of the mark. Refused with `continuous`. ZPL has no command for it: the printer measures it itself | 2 |
+//! | `copies` | 1 to 999 | 1 |
+//! | `items` | 1 to 200 of them | required |
+//!
+//! ## The items
+//!
+//! Every item has `x_mm` and `y_mm`, its corner; it must be on the label. `rotate` is 0 (default), 90,
+//! 180 or 270 degrees clockwise. Millimetres are made into dots by rounding.
+//!
+//! | kind | fields | |
+//! |---|---|---|
+//! | `text` | `text`, `font`, `scale_x`, `scale_y`, `height_mm`, `rotate` | one line, not wrapped. `font` is the printer's own name of it: in TSPL `"1"` to `"8"`, or that of a font loaded into the printer (default `"2"`); in ZPL one character, `A` to `Z` or `0` to `9` (default `"0"`). `scale_x`, `scale_y`: 1 to 10 (default 1); in ZPL that many times 20 dots. `height_mm` (ZPL only, instead of the scales): the height of the letters, 1.5 to 100 |
+//! | `barcode` | `symbology`, `data`, `height_mm`, `text`, `module`, `rotate` | `code128`, `code39`, `ean13`, `ean8`, `upca`, `itf` ("Bar codes" below). `height_mm`: 1 to 300 (default 10). `text`: `below` (default), `none`. `module`: the narrow bar, 1 to 10 dots (default 2) |
+//! | `qr` | `data`, `cell`, `ecc`, `rotate` | `cell`: 1 to 10 dots a module (default 4). `ecc`: `L`, `M` (default), `Q`, `H`. ZPL cannot turn one: another `rotate` than 0 is refused |
+//! | `image` | `data`, `width_mm`, `rotate` | a PNG in base64, as an `image` of a receipt: black and white, 256 KiB at most, made smaller by a whole number of times to at most `width_mm` (default: what is left of the label), never larger |
+//! | `line` | `width_mm`, `height_mm` | a filled bar |
+//! | `box` | `width_mm`, `height_mm`, `thickness_mm` | a frame. `thickness_mm`: 0.1 to 30 (default 0.3) |
+//!
+//! A `line`, a `box` and an `image` must be on the label whole: their size is known here. How long a
+//! text or a bar code is, only the printer knows; what does not fit is cut by it.
+//!
+//! A label that comes to more bytes than a raw job may have ([`MAX_RAW_BYTES`](super::MAX_RAW_BYTES))
+//! is refused `bad_request`: its pictures are too large.
+//!
+//! What is wrong in an item is refused `bad_request`, and the text names the item and the field; a kind
+//! that is not there is `unknown_item`. A control character in a `text` is refused
+//! `char_not_in_code_page`. In TSPL a text or a code's data with `\[` in it is refused: with these two
+//! characters the language begins its own signs.
+//!
+//! ### Bar codes
+//!
+//! | symbology | data |
+//! |---|---|
+//! | `code128` | 1 to 48 characters of ASCII, space to `~` |
+//! | `code39` | 1 to 48: digits, capital Latin letters, space, `-.$/+%` |
+//! | `ean13`, `ean8`, `upca` | 12, 7 or 11 digits; or with the check digit 13, 8 or 12, which must be right |
+//! | `itf` | 2 to 48 digits, an even number of them |
+//!
+//! With `tspl` the `module` of `ean13`, `ean8` and `upca` is 8 at most.
+//!
+//! ## Preview
+//!
+//! `POST /v2/label/preview` takes the same body and answers what the printer would get
+//! ([`LabelPreview`]), a picture's dots as `<1024 bytes>`. Nothing is printed, queued or remembered.
+
+use std::ops::RangeInclusive;
+
+use serde::{Deserialize, Serialize};
+
+pub use super::BarcodeText;
+use super::{Connection, Mode, Substituted, Unencodable};
+
+/// How many items a label may have.
+pub const ITEMS: RangeInclusive<usize> = 1..=200;
+
+/// The item kinds (the `kind` of a [`LabelItem`]).
+pub const ITEM_KINDS: &[&str] = &["text", "barcode", "qr", "image", "line", "box"];
+
+/// What the width and the height of a label may be, in millimetres.
+pub const SIDE_MM: RangeInclusive<f64> = 10.0..=300.0;
+
+pub const GAP_MM: RangeInclusive<f64> = 0.0..=20.0;
+
+/// `gap_mm` when it is left out.
+pub const DEFAULT_GAP_MM: f64 = 2.0;
+
+pub const COPIES: RangeInclusive<u16> = 1..=999;
+
+/// The dots per inch a label printer may have.
+pub const DPI: &[u16] = &[203, 300, 600];
+
+pub const DEFAULT_DPI: u16 = 203;
+
+/// What the `rotate` of an item may be.
+pub const ROTATIONS: &[u16] = &[0, 90, 180, 270];
+
+/// What `scale_x` and `scale_y` of a `text` may be.
+pub const SCALES: RangeInclusive<u8> = 1..=10;
+
+/// What `height_mm` of a `text` may be.
+pub const LETTER_MM: RangeInclusive<f64> = 1.5..=100.0;
+
+/// What `height_mm` of a `barcode` may be.
+pub const BARCODE_MM: RangeInclusive<f64> = 1.0..=300.0;
+
+pub const DEFAULT_BARCODE_MM: f64 = 10.0;
+
+/// What the `module` of a `barcode` may be, in dots.
+pub const MODULES: RangeInclusive<u8> = 1..=10;
+
+pub const DEFAULT_MODULE: u8 = 2;
+
+/// What the `cell` of a `qr` may be, in dots.
+pub const CELLS: RangeInclusive<u8> = 1..=10;
+
+pub const DEFAULT_CELL: u8 = 4;
+
+/// What `thickness_mm` of a `box` may be.
+pub const THICKNESS_MM: RangeInclusive<f64> = 0.1..=30.0;
+
+pub const DEFAULT_THICKNESS_MM: f64 = 0.3;
+
+// ── the request: strict ──────────────────────────────────────────────────────
+
+/// `POST /v2/label` and `POST /v2/label/preview`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LabelRequest {
+    pub schema_version: u32,
+    pub printer: LabelPrinter,
+    pub mode: Mode,
+    /// As [`super::PrintRequest::wait_ms`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+    /// As [`super::PrintRequest::job_id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    pub label: Label,
+}
+
+/// A label printer, described whole.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LabelPrinter {
+    /// Any but `windows_driver`.
+    pub connection: Connection,
+    pub label_profile: LabelProfile,
+}
+
+/// What a label printer understands (the table is in the module's docs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LabelProfile {
+    pub language: LabelLanguage,
+    /// One of [`DPI`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpi: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_page: Option<LabelCodePage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub density: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unencodable: Option<Unencodable>,
+}
+
+impl LabelProfile {
+    /// The language, and nothing else said.
+    pub fn of(language: LabelLanguage) -> LabelProfile {
+        LabelProfile {
+            language,
+            dpi: None,
+            code_page: None,
+            density: None,
+            speed: None,
+            unencodable: None,
+        }
+    }
+}
+
+/// The language a label printer speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LabelLanguage {
+    Tspl,
+    Zpl,
+}
+
+/// How the letters of a label are sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LabelCodePage {
+    Cp1251,
+    Cp866,
+    Utf8,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Label {
+    /// One of [`SIDE_MM`].
+    pub width_mm: f64,
+    pub height_mm: f64,
+    /// Default `gap`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<Media>,
+    /// One of [`GAP_MM`] (default [`DEFAULT_GAP_MM`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_mm: Option<f64>,
+    /// One of [`COPIES`] (default 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copies: Option<u16>,
+    /// [`ITEMS`] of them.
+    pub items: Vec<LabelItem>,
+}
+
+/// How a printer sees where a label ends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Media {
+    #[default]
+    Gap,
+    BlackMark,
+    /// It does not: the paper has no end of a label.
+    Continuous,
+}
+
+/// One thing on a label. Its corner is at `x_mm`, `y_mm`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LabelItem {
+    Text {
+        x_mm: f64,
+        y_mm: f64,
+        text: String,
+        /// The printer's own name of it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font: Option<String>,
+        /// One of [`SCALES`] (default 1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scale_x: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scale_y: Option<u8>,
+        /// ZPL only, instead of the scales: one of [`LETTER_MM`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height_mm: Option<f64>,
+        /// One of [`ROTATIONS`] (default 0).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotate: Option<u16>,
+    },
+    Barcode {
+        x_mm: f64,
+        y_mm: f64,
+        symbology: Symbology,
+        data: String,
+        /// One of [`BARCODE_MM`] (default [`DEFAULT_BARCODE_MM`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height_mm: Option<f64>,
+        /// Default `below`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<BarcodeText>,
+        /// One of [`MODULES`] (default [`DEFAULT_MODULE`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        module: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotate: Option<u16>,
+    },
+    Qr {
+        x_mm: f64,
+        y_mm: f64,
+        /// At most [`Ecc::max_bytes`].
+        data: String,
+        /// One of [`CELLS`] (default [`DEFAULT_CELL`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cell: Option<u8>,
+        /// Default `M`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ecc: Option<Ecc>,
+        /// With ZPL 0 only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotate: Option<u16>,
+    },
+    Image {
+        x_mm: f64,
+        y_mm: f64,
+        /// As [`super::Item::Image`]'s.
+        data: String,
+        /// The widest it may be, before it is turned (default: what is left of the label).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotate: Option<u16>,
+    },
+    Line {
+        x_mm: f64,
+        y_mm: f64,
+        width_mm: f64,
+        height_mm: f64,
+    },
+    Box {
+        x_mm: f64,
+        y_mm: f64,
+        width_mm: f64,
+        height_mm: f64,
+        /// One of [`THICKNESS_MM`] (default [`DEFAULT_THICKNESS_MM`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thickness_mm: Option<f64>,
+    },
+}
+
+impl LabelItem {
+    /// The item's `kind` as it is written in JSON.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            LabelItem::Text { .. } => "text",
+            LabelItem::Barcode { .. } => "barcode",
+            LabelItem::Qr { .. } => "qr",
+            LabelItem::Image { .. } => "image",
+            LabelItem::Line { .. } => "line",
+            LabelItem::Box { .. } => "box",
+        }
+    }
+}
+
+/// The bar codes of a label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Symbology {
+    Code128,
+    Code39,
+    Ean13,
+    Ean8,
+    Upca,
+    /// Interleaved 2 of 5.
+    Itf,
+}
+
+/// How much of a QR code may be spoilt before it cannot be read, from the least to the most.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Ecc {
+    L,
+    #[default]
+    M,
+    Q,
+    H,
+}
+
+impl Ecc {
+    /// The most bytes a QR code of this level holds.
+    pub fn max_bytes(self) -> usize {
+        match self {
+            Ecc::L => 2953,
+            Ecc::M => 2331,
+            Ecc::Q => 1663,
+            Ecc::H => 1273,
+        }
+    }
+}
+
+// ── the answer: open ─────────────────────────────────────────────────────────
+
+/// What a label printer would get (`POST /v2/label/preview`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelPreview {
+    pub schema_version: u32,
+    /// The commands, with the letters as they are printed; the dots of a picture are only counted:
+    /// `<1024 bytes>`.
+    pub commands: String,
+    /// How many bytes it is.
+    pub bytes: usize,
+    /// As [`super::JobAnswer::substituted`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub substituted: Option<Substituted>,
+}

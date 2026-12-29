@@ -74,6 +74,24 @@ impl Picture {
         self.rows[y as usize][x as usize]
     }
 
+    /// Turned clockwise by `degrees`: 0, 90, 180 or 270.
+    pub fn turned(&self, degrees: u16) -> Picture {
+        let (w, h) = (self.width(), self.height());
+        match degrees {
+            90 => Picture::of(h, w, |x, y| self.dark(y, h - 1 - x)),
+            180 => Picture::of(w, h, |x, y| self.dark(w - 1 - x, h - 1 - y)),
+            270 => Picture::of(h, w, |x, y| self.dark(w - 1 - y, x)),
+            _ => self.clone(),
+        }
+    }
+
+    /// Its rows as bytes, a bit for each dot and 1 for a black one, each row filled up to a whole
+    /// byte with blank dots.
+    pub fn packed(&self) -> Vec<u8> {
+        let rows = self.rows.iter();
+        rows.flat_map(|row| row.chunks(8).map(byte)).collect()
+    }
+
     /// `step` times smaller each way: a dot is black when half of those it stands for are.
     pub fn smaller(&self, step: u32) -> Picture {
         if step <= 1 {
@@ -259,6 +277,23 @@ mod tests {
             vec![0x1B, 0x32],
         ];
         assert_eq!(p.commands(Way::BitImage), want.concat());
+    }
+
+    #[test]
+    fn a_picture_is_turned_clockwise() {
+        // An L: its foot at the bottom, to the right.
+        let l = Picture::of(2, 3, |x, y| x == 0 || y == 2);
+        let drawn = |p: &Picture| -> Vec<String> {
+            let row = |y| (0..p.width()).map(move |x| if p.dark(x, y) { '#' } else { '.' });
+            (0..p.height()).map(|y| row(y).collect()).collect()
+        };
+        assert_eq!(drawn(&l.turned(0)), ["#.", "#.", "##"]);
+        assert_eq!(drawn(&l.turned(90)), ["###", "#.."]);
+        assert_eq!(drawn(&l.turned(180)), ["##", ".#", ".#"]);
+        assert_eq!(drawn(&l.turned(270)), ["..#", "###"]);
+        assert_eq!(l.turned(90).packed(), [0b1110_0000, 0b1000_0000]);
+        let wide = Picture::of(9, 1, |x, _| x == 8);
+        assert_eq!(wide.packed(), [0, 0b1000_0000]);
     }
 
     #[test]

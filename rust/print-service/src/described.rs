@@ -9,6 +9,7 @@ use std::net::IpAddr;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
+use print_contract::v2::label::{LabelPrinter, LabelProfile};
 use print_contract::v2::{self, reason, Connection, Profile, Tcp, TEXT_SCALES};
 use print_contract::{Base, Method};
 use serde::de::DeserializeOwned;
@@ -20,6 +21,7 @@ use crate::config::{
     DEFAULT_PRINTER,
 };
 use crate::driver::Pen;
+use crate::label;
 use crate::picture::Way;
 use crate::printers::Style;
 use crate::render::{Frame, Refusal, QR_SIZES};
@@ -162,11 +164,49 @@ pub fn of_a_raw_job(connection: Option<&Value>, host: Host) -> Result<Checked, R
     };
     let connection: Connection =
         read_object(connection, "connection", Some("kind"), reason::BAD_PRINTER)?;
+    of_bytes(connection, host, "connection", "a raw job")
+}
+
+/// The printer of a label and what it understands, by the `printer` of its request.
+pub fn of_a_label(
+    printer: Option<&Value>,
+    host: Host,
+) -> Result<(Checked, LabelProfile), Refusal> {
+    let Some(value @ Value::Object(object)) = printer else {
+        return Err(Refusal::new(
+            reason::BAD_REQUEST,
+            "printer must be a label printer's description: {\"connection\": …, \
+             \"label_profile\": …}",
+        ));
+    };
+    // As in [`read`].
+    if let Some(c) = object.get("connection") {
+        read_object::<Connection>(c, "printer.connection", Some("kind"), reason::BAD_PRINTER)?;
+    }
+    if let Some(p) = object.get("label_profile") {
+        read_object::<LabelProfile>(p, "printer.label_profile", None, reason::BAD_PRINTER)?;
+    }
+    let printer: LabelPrinter = read_object(value, "printer", None, reason::BAD_PRINTER)?;
+    let profile = printer.label_profile;
+    label::check_profile(&profile).map_err(|e| bad(format!("printer.label_profile: {e}")))?;
+    let checked = of_bytes(printer.connection, host, "printer.connection", "a label")?;
+    Ok((checked, profile))
+}
+
+/// The printer of `what`, which is bytes already; `at`: as of [`check`].
+fn of_bytes(
+    connection: Connection,
+    host: Host,
+    at: &str,
+    what: &str,
+) -> Result<Checked, Refusal> {
     if matches!(connection, Connection::WindowsDriver(_)) {
         return Err(Refusal::new(
             reason::RAW_NEEDS_A_BYTE_CONNECTION,
-            "a raw job needs a connection that takes bytes: the driver of a windows_driver printer \
-             draws pages (windows_raw sends bytes to the same Windows printer)",
+            format!(
+                "{what} needs a connection that takes bytes: the driver of a windows_driver printer \
+                 draws pages (windows_raw sends bytes to the same Windows printer)"
+            ),
         ));
     }
     let printer = v2::Printer {
@@ -174,7 +214,7 @@ pub fn of_a_raw_job(connection: Option<&Value>, host: Host) -> Result<Checked, R
         // Nothing is laid out with it.
         profile: Profile::of(Base::Mm80),
     };
-    check(&printer, host, "connection")
+    check(&printer, host, at)
 }
 
 /// [`describe`]; `at` is where in the request the connection is.

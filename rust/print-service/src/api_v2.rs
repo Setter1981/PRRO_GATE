@@ -16,6 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::prelude::{Engine, BASE64_STANDARD};
+use print_contract::v2::label::{Label, LabelPreview, LabelRequest, ITEM_KINDS};
 use print_contract::v2::{self, reason, SCHEMA_VERSION};
 use serde_json::Value;
 
@@ -26,6 +27,7 @@ use crate::api::{
 };
 use crate::described::{self, Checked, Described};
 use crate::fit;
+use crate::label;
 use crate::picture::Way;
 use crate::preview::lines;
 use crate::printers::{wire_capabilities, InUse, Registry, Repeats, Style};
@@ -37,6 +39,8 @@ pub(crate) fn routes() -> Router<Arc<Registry>> {
     Router::new()
         .route("/v2/print", post(print))
         .route("/v2/raw", post(raw))
+        .route("/v2/label", post(print_label))
+        .route("/v2/label/preview", post(preview_label))
         .route("/v2/preview", post(preview))
         .route("/v2/look", post(look))
         .route("/v2/test", post(test_sheet))
@@ -219,6 +223,35 @@ fn raw_bytes(data: &str) -> Result<Vec<u8>, String> {
     }
 }
 
+/// Read the request of a label and make the label's bytes. The checks go in the order of
+/// [`parse_print`]'s, and what the sizes of the label decide comes last.
+fn parse_label(
+    reg: &Registry,
+    body: &[u8],
+) -> Result<(LabelRequest, label::Ready, Checked), Refusal> {
+    let mut request = read_body(body, SCHEMA_VERSION)?;
+    let Some(asked) = request.get("label").filter(|label| label.is_object()) else {
+        return Err(bad(
+            reason::BAD_REQUEST,
+            "label must be a label: {\"width_mm\": …, \"height_mm\": …, \"items\": […]}",
+        ));
+    };
+    let code = reason::BAD_REQUEST;
+    let items = read_items(asked, ITEM_KINDS, |item, kind| {
+        described::read_object(item, kind, Some("kind"), code)
+    })?;
+    may_describe(reg)?;
+    let (printer, profile) = described::of_a_label(request.get("printer"), reg.host())?;
+    // The rest of the request, as of a print.
+    request["label"]["items"] = Value::Array(Vec::new());
+    described::read_object::<Label>(&request["label"], "label", None, code)?;
+    let mut head: LabelRequest = described::read_object(&request, "", None, code)?;
+    head.label.items = items;
+    check_job_id(head.job_id.as_deref())?;
+    let ready = label::ready(&head.label, &profile)?;
+    Ok((head, ready, printer))
+}
+
 /// Read a print request. The checks go in this order, so the answer names the first real
 /// problem: JSON, `schema_version`, each item, the printer's description, the rest.
 fn parse_print(reg: &Registry, body: &[u8]) -> Result<(v2::PrintRequest, Checked), Refusal> {
@@ -375,6 +408,54 @@ async fn print_raw(reg: &Registry, body: Result<Bytes, BytesRejection>) -> Answe
         started,
     };
     print_on(reg, printer, What::Raw(bytes), asked).await
+}
+
+async fn print_label(
+    State(reg): State<Arc<Registry>>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    job_response(print_a_label(&reg, body).await)
+}
+
+async fn print_a_label(reg: &Registry, body: Result<Bytes, BytesRejection>) -> Answered {
+    let started = Instant::now();
+    let (req, ready, printer) = match read_request(reg, body, started, |b| parse_label(reg, b)) {
+        Ok(x) => x,
+        Err(answer) => return (*answer).into(),
+    };
+    let asked = Asked {
+        job_id: req.job_id,
+        mode: req.mode,
+        wait_ms: req.wait_ms,
+        started,
+    };
+    let bytes = ready.bytes();
+    let notes = fit::Notes {
+        substituted: ready.substituted,
+        ..fit::Notes::default()
+    };
+    print_on(reg, printer, What::Label(bytes, notes), asked).await
+}
+
+/// What a label printer would get: the same reading and the same bytes, and no printer.
+async fn preview_label(
+    State(reg): State<Arc<Registry>>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let read = body
+        .map_err(|e| bad(reason::BAD_REQUEST, e.body_text()))
+        .and_then(|b| parse_label(&reg, &b));
+    let ready = match read {
+        Ok((_, ready, _)) => ready,
+        Err(r) => return error_response(refusal_status(r.code), r.code, r.text),
+    };
+    Json(LabelPreview {
+        schema_version: SCHEMA_VERSION,
+        commands: ready.shown(),
+        bytes: ready.bytes().len(),
+        substituted: substituted(&ready.substituted),
+    })
+    .into_response()
 }
 
 /// How a request asks for its job, whatever it prints.

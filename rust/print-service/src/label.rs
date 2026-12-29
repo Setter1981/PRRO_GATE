@@ -1,0 +1,733 @@
+//! A label for a label printer (`POST /v2/label`): checked and measured in the printer's dots
+//! ([`sheet`]), then written in its language ([`crate::tspl`], [`crate::zpl`]). Pure: a label and what
+//! its printer understands in, the printer's bytes out ([`ready`]).
+//!
+//! What a language writes in another way is decided in its module; what is wrong whatever the language
+//! is refused here.
+
+use std::fmt::Display;
+use std::ops::RangeInclusive;
+
+use print_contract::v2::label::{
+    self as wire, BarcodeText, Ecc, Label, LabelCodePage, LabelItem, LabelLanguage, LabelProfile,
+    Media, Symbology,
+};
+use print_contract::v2::{reason, Unencodable, BARCODE_CHARS, MAX_RAW_BYTES};
+
+use crate::codepage::CodePage;
+use crate::image;
+use crate::render::{not_in_code_page, Refusal};
+use crate::substitute::Substituted;
+use crate::{tspl, zpl};
+
+/// Millimetres in the dots of a printer: every length and place on a label comes through here.
+pub fn dots(mm: f64, dpi: u16) -> u32 {
+    (mm * f64::from(dpi) / 25.4).round() as u32
+}
+
+/// How the letters go to the printer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Page {
+    /// A byte each.
+    Single(CodePage),
+    Utf8,
+}
+
+impl Page {
+    fn of(page: LabelCodePage) -> Page {
+        match page {
+            LabelCodePage::Cp1251 => Page::Single(CodePage::Cp1251),
+            LabelCodePage::Cp866 => Page::Single(CodePage::Cp866),
+            LabelCodePage::Utf8 => Page::Utf8,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Page::Single(page) => page.name(),
+            Page::Utf8 => "utf8",
+        }
+    }
+
+    fn prints(self, c: char) -> bool {
+        match self {
+            Page::Single(page) => page.encode(c).is_some(),
+            Page::Utf8 => !c.is_control(),
+        }
+    }
+
+    /// The bytes of `text`; it has only what the page prints, and the commands' own characters.
+    pub fn encode(self, text: &str) -> Vec<u8> {
+        match self {
+            Page::Single(page) => {
+                let byte = |c: char| page.encode(c).unwrap_or(b'?');
+                text.chars().map(byte).collect()
+            }
+            Page::Utf8 => text.as_bytes().to_vec(),
+        }
+    }
+
+    /// The text of bytes that [`Page::encode`] and the commands are made of.
+    fn decode(self, bytes: &[u8]) -> String {
+        let Page::Single(page) = self else {
+            return String::from_utf8_lossy(bytes).into_owned();
+        };
+        let letter = |b: &u8| match b.checked_sub(0x80) {
+            Some(high) => page.high_half()[usize::from(high)],
+            None => char::from(*b),
+        };
+        bytes.iter().map(letter).collect()
+    }
+}
+
+/// A length on the label, in tenths of a millimetre: as it is written in a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Tenths(u32);
+
+impl Display for Tenths {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 % 10 {
+            0 => write!(f, "{}", self.0 / 10),
+            tenth => write!(f, "{}.{tenth}", self.0 / 10),
+        }
+    }
+}
+
+/// A label that is right, in the printer's dots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Sheet {
+    /// Across and down.
+    pub size: (Tenths, Tenths),
+    pub size_dots: (u32, u32),
+    pub media: Media,
+    /// The gap, or the height of the mark.
+    pub gap: Tenths,
+    pub copies: u16,
+    pub page: Page,
+    pub density: Option<u8>,
+    pub speed: Option<u8>,
+    pub items: Vec<Placed>,
+}
+
+/// An item at its place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Placed {
+    pub x: u32,
+    pub y: u32,
+    /// Degrees, clockwise. A picture has been turned already.
+    pub rotate: u16,
+    pub what: What,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum What {
+    Text {
+        text: String,
+        font: String,
+        /// Times across and down.
+        scale: (u8, u8),
+        /// The height of the letters in dots, instead of `scale`.
+        height: Option<u32>,
+    },
+    Barcode {
+        symbology: Symbology,
+        /// Without the check digit of an EAN or a UPC: the printer adds it.
+        data: String,
+        height: u32,
+        below: bool,
+        module: u8,
+    },
+    Qr {
+        data: String,
+        cell: u8,
+        ecc: Ecc,
+    },
+    /// As [`crate::picture::Picture::packed`].
+    Image {
+        width: u32,
+        /// Bytes a row.
+        across: u32,
+        rows: u32,
+        dots: Vec<u8>,
+    },
+    Line {
+        width: u32,
+        height: u32,
+    },
+    Box {
+        width: u32,
+        height: u32,
+        thickness: u32,
+    },
+}
+
+/// A piece of the printer's bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Piece {
+    /// Commands, which are text.
+    Commands(Vec<u8>),
+    /// The dots of a picture.
+    Dots(Vec<u8>),
+}
+
+/// A label made ready.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ready {
+    pieces: Vec<Piece>,
+    page: Page,
+    pub substituted: Substituted,
+}
+
+impl Ready {
+    /// What the printer gets.
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut all = Vec::with_capacity(self.len());
+        for piece in &self.pieces {
+            let (Piece::Commands(bytes) | Piece::Dots(bytes)) = piece;
+            all.extend(bytes);
+        }
+        all
+    }
+
+    fn len(&self) -> usize {
+        let bytes = self.pieces.iter().map(|piece| {
+            let (Piece::Commands(bytes) | Piece::Dots(bytes)) = piece;
+            bytes.len()
+        });
+        bytes.sum()
+    }
+
+    /// The same for a person: letters as they are printed, and pictures counted.
+    pub fn shown(&self) -> String {
+        let pieces = self.pieces.iter().map(|piece| match piece {
+            Piece::Commands(bytes) => self.page.decode(bytes),
+            Piece::Dots(bytes) => format!("<{} bytes>", bytes.len()),
+        });
+        pieces.collect()
+    }
+}
+
+/// The bytes of `label` for a printer that understands `profile` ([`check_profile`]: it is right).
+pub fn ready(label: &Label, profile: &LabelProfile) -> Result<Ready, Refusal> {
+    let mut substituted = Substituted::default();
+    let sheet = sheet(label, profile, &mut substituted)?;
+    let pieces = match profile.language {
+        LabelLanguage::Tspl => tspl::commands(&sheet),
+        LabelLanguage::Zpl => zpl::commands(&sheet),
+    };
+    let ready = Ready {
+        pieces,
+        page: sheet.page,
+        substituted,
+    };
+    match ready.len() {
+        n if n > MAX_RAW_BYTES => Err(too_long(n)),
+        _ => Ok(ready),
+    }
+}
+
+fn too_long(bytes: usize) -> Refusal {
+    bad(format!(
+        "the label comes to {bytes} bytes, more than {MAX_RAW_BYTES}: its images are too large"
+    ))
+}
+
+fn bad(text: impl Into<String>) -> Refusal {
+    Refusal::new(reason::BAD_REQUEST, text)
+}
+
+/// `n`, if it is one of `allowed`.
+fn within<T: PartialOrd + Display>(
+    field: &str,
+    n: T,
+    allowed: &RangeInclusive<T>,
+) -> Result<T, String> {
+    if allowed.contains(&n) {
+        return Ok(n);
+    }
+    let (least, most) = (allowed.start(), allowed.end());
+    Err(format!("{field} {n} is outside {least}..={most}"))
+}
+
+fn one_of(field: &str, n: u16, allowed: &[u16]) -> Result<u16, String> {
+    if allowed.contains(&n) {
+        return Ok(n);
+    }
+    let known: Vec<String> = allowed.iter().map(u16::to_string).collect();
+    Err(format!("{field} {n} is not one of {}", known.join(", ")))
+}
+
+/// What is wrong with what a label printer is said to understand.
+pub fn check_profile(p: &LabelProfile) -> Result<(), String> {
+    if let Some(dpi) = p.dpi {
+        one_of("dpi", dpi, wire::DPI)?;
+    }
+    let (density, speed) = match p.language {
+        LabelLanguage::Tspl => (tspl::DENSITY, tspl::SPEED),
+        LabelLanguage::Zpl => (zpl::DENSITY, zpl::SPEED),
+    };
+    for (field, n, allowed) in [("density", p.density, density), ("speed", p.speed, speed)] {
+        if let Some(n) = n {
+            within(field, n, &allowed)?;
+        }
+    }
+    match (p.language, p.code_page) {
+        (LabelLanguage::Zpl, Some(page)) if page != LabelCodePage::Utf8 => Err(format!(
+            "code_page {:?} is not for zpl: its text is always sent as utf8 (leave code_page out)",
+            Page::of(page).name()
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// `mm` in tenths, if it has no more than one decimal.
+fn tenths(field: &str, mm: f64) -> Result<Tenths, String> {
+    let tenths = (mm * 10.0).round();
+    if (mm * 10.0 - tenths).abs() > 1e-6 {
+        return Err(format!("{field} {mm} has more than one decimal"));
+    }
+    Ok(Tenths(tenths as u32))
+}
+
+/// `label` checked and measured.
+fn sheet(
+    label: &Label,
+    profile: &LabelProfile,
+    substituted: &mut Substituted,
+) -> Result<Sheet, Refusal> {
+    let of_label = |e: String| bad(format!("label.{e}"));
+    let side = |field: &str, mm: f64| tenths(field, within(field, mm, &wire::SIDE_MM)?);
+    let width = side("width_mm", label.width_mm).map_err(of_label)?;
+    let height = side("height_mm", label.height_mm).map_err(of_label)?;
+    let media = label.media.unwrap_or_default();
+    if media == Media::Continuous && label.gap_mm.is_some() {
+        return Err(bad("label.gap_mm is not for continuous media: it has no gap"));
+    }
+    let gap = label.gap_mm.unwrap_or(wire::DEFAULT_GAP_MM);
+    let gap = within("gap_mm", gap, &wire::GAP_MM).and_then(|mm| tenths("gap_mm", mm));
+    let copies = within("copies", label.copies.unwrap_or(1), &wire::COPIES);
+    let count = within("items: their number", label.items.len(), &wire::ITEMS);
+    count.map_err(of_label)?;
+
+    let default_page = match profile.language {
+        LabelLanguage::Tspl => LabelCodePage::Cp1251,
+        LabelLanguage::Zpl => LabelCodePage::Utf8,
+    };
+    let dpi = profile.dpi.unwrap_or(wire::DEFAULT_DPI);
+    let mut sheet = Sheet {
+        size: (width, height),
+        size_dots: (dots(label.width_mm, dpi), dots(label.height_mm, dpi)),
+        media,
+        gap: gap.map_err(of_label)?,
+        copies: copies.map_err(of_label)?,
+        page: Page::of(profile.code_page.unwrap_or(default_page)),
+        density: profile.density,
+        speed: profile.speed,
+        items: Vec::with_capacity(label.items.len()),
+    };
+    let mut place = Place {
+        label,
+        language: profile.language,
+        dpi,
+        size_dots: sheet.size_dots,
+        page: sheet.page,
+        unencodable: profile.unencodable.unwrap_or_default(),
+        substituted,
+    };
+    // Pictures are counted as they come: a small file may unpack to a large one.
+    let mut picture_bytes = 0;
+    for (index, item) in label.items.iter().enumerate() {
+        let placed = place.item(index, item)?;
+        if let What::Image { dots, .. } = &placed.what {
+            picture_bytes += dots.len();
+            if picture_bytes > MAX_RAW_BYTES {
+                return Err(too_long(picture_bytes));
+            }
+        }
+        sheet.items.push(placed);
+    }
+    Ok(sheet)
+}
+
+/// Where items are put, and by whom they are printed.
+struct Place<'a> {
+    label: &'a Label,
+    language: LabelLanguage,
+    dpi: u16,
+    size_dots: (u32, u32),
+    page: Page,
+    unencodable: Unencodable,
+    substituted: &'a mut Substituted,
+}
+
+/// The rounding of a place and of a size may add up to a dot more than the label has.
+const ROUNDING: u32 = 1;
+
+impl Place<'_> {
+    fn item(&mut self, index: usize, item: &LabelItem) -> Result<Placed, Refusal> {
+        let text = match item {
+            LabelItem::Text { text, .. } => self.text(index, text)?,
+            _ => String::new(),
+        };
+        self.placed(item, text)
+            .map_err(|e| Refusal::item(reason::BAD_REQUEST, index, e))
+    }
+
+    /// `text` as it is printed: what the code page lacks replaced, or refused.
+    fn text(&mut self, index: usize, text: &str) -> Result<String, Refusal> {
+        let page = self.page;
+        let prints = |c: char| page.prints(c);
+        let text = match self.unencodable {
+            Unencodable::Substitute => self.substituted.text(text, &prints),
+            Unencodable::Refuse => text.to_string(),
+        };
+        // A control character is left for this.
+        match text.chars().find(|c| !prints(*c)) {
+            Some(c) => Err(not_in_code_page(index, c, page.name())),
+            None => Ok(text),
+        }
+    }
+
+    /// `item` in dots; `text`: a text item's, ready to be printed.
+    fn placed(&self, item: &LabelItem, text: String) -> Result<Placed, String> {
+        let (x_mm, y_mm, rotate) = match item {
+            LabelItem::Text {
+                x_mm, y_mm, rotate, ..
+            }
+            | LabelItem::Barcode {
+                x_mm, y_mm, rotate, ..
+            }
+            | LabelItem::Qr {
+                x_mm, y_mm, rotate, ..
+            }
+            | LabelItem::Image {
+                x_mm, y_mm, rotate, ..
+            } => (*x_mm, *y_mm, *rotate),
+            LabelItem::Line { x_mm, y_mm, .. } | LabelItem::Box { x_mm, y_mm, .. } => {
+                (*x_mm, *y_mm, None)
+            }
+        };
+        let kind = item.kind();
+        let named = |e: String| format!("{kind}.{e}");
+        for (field, mm, side) in [
+            ("x_mm", x_mm, self.label.width_mm),
+            ("y_mm", y_mm, self.label.height_mm),
+        ] {
+            if !(0.0..side).contains(&mm) {
+                return Err(format!(
+                    "{kind}.{field} {mm} is not on the label: from 0 to less than {side}"
+                ));
+            }
+        }
+        let (x, y) = (dots(x_mm, self.dpi), dots(y_mm, self.dpi));
+        let rotate = one_of("rotate", rotate.unwrap_or(0), wire::ROTATIONS).map_err(named)?;
+        let what = self.what(item, text, (x, y), rotate).map_err(named)?;
+        // What the service knows the size of must be on the label whole.
+        let (width, height) = match &what {
+            What::Line { width, height } | What::Box { width, height, .. } => (*width, *height),
+            What::Image { width, rows, .. } => (*width, *rows),
+            What::Text { .. } | What::Barcode { .. } | What::Qr { .. } => (0, 0),
+        };
+        let (right, bottom) = (x + width, y + height);
+        let (most_right, lowest) = self.size_dots;
+        if right > most_right + ROUNDING || bottom > lowest + ROUNDING {
+            return Err(format!(
+                "{kind}: it ends at dot {right} across and {bottom} down, and the label at \
+                 {most_right} and {lowest}"
+            ));
+        }
+        Ok(Placed { x, y, rotate, what })
+    }
+
+    /// A length of an item in dots, one at least.
+    fn length(&self, field: &str, mm: f64) -> Result<u32, String> {
+        if mm <= 0.0 {
+            return Err(format!("{field} must be above 0"));
+        }
+        within(field, mm, &(0.0..=*wire::SIDE_MM.end()))?;
+        Ok(dots(mm, self.dpi).max(1))
+    }
+
+    fn what(
+        &self,
+        item: &LabelItem,
+        text: String,
+        at: (u32, u32),
+        rotate: u16,
+    ) -> Result<What, String> {
+        Ok(match item {
+            LabelItem::Text {
+                font,
+                scale_x,
+                scale_y,
+                height_mm,
+                ..
+            } => {
+                self.own_signs("text", &text)?;
+                let scale = |field, n: &Option<u8>| within(field, n.unwrap_or(1), &wire::SCALES);
+                What::Text {
+                    text,
+                    font: self.font(font.as_deref())?,
+                    scale: (scale("scale_x", scale_x)?, scale("scale_y", scale_y)?),
+                    height: match height_mm {
+                        Some(_) if scale_x.is_some() || scale_y.is_some() => {
+                            return Err("height_mm or the scales: give one or the other".into())
+                        }
+                        Some(_) if self.language == LabelLanguage::Tspl => {
+                            return Err("height_mm is not for tspl: scale_y is".into())
+                        }
+                        Some(mm) => {
+                            let mm = within("height_mm", *mm, &wire::LETTER_MM)?;
+                            Some(dots(mm, self.dpi))
+                        }
+                        None => None,
+                    },
+                }
+            }
+            LabelItem::Barcode {
+                symbology,
+                data,
+                height_mm,
+                text,
+                module,
+                ..
+            } => {
+                let height = height_mm.unwrap_or(wire::DEFAULT_BARCODE_MM);
+                within("height_mm", height, &wire::BARCODE_MM)?;
+                let module = module.unwrap_or(wire::DEFAULT_MODULE);
+                within("module", module, &wire::MODULES)?;
+                if self.language == LabelLanguage::Tspl {
+                    within("module", module, &tspl::modules(*symbology))?;
+                }
+                let data = barcode_data(*symbology, data)?;
+                self.own_signs("data", &data)?;
+                What::Barcode {
+                    symbology: *symbology,
+                    data,
+                    height: dots(height, self.dpi).max(1),
+                    below: text.unwrap_or_default() == BarcodeText::Below,
+                    module,
+                }
+            }
+            LabelItem::Qr {
+                data, cell, ecc, ..
+            } => {
+                let ecc = ecc.unwrap_or_default();
+                let cell = within("cell", cell.unwrap_or(wire::DEFAULT_CELL), &wire::CELLS)?;
+                if data.is_empty() || data.len() > ecc.max_bytes() {
+                    return Err(format!(
+                        "data must be 1 to {} bytes with ecc {ecc:?}, got {}",
+                        ecc.max_bytes(),
+                        data.len()
+                    ));
+                }
+                // The lines of a visiting card or of a payment.
+                let control = |c: &char| c.is_control() && !['\r', '\n'].contains(c);
+                if let Some(c) = data.chars().find(control) {
+                    let code = u32::from(c);
+                    return Err(format!("data has U+{code:04X}, a control character"));
+                }
+                self.own_signs("data", data)?;
+                if self.language == LabelLanguage::Zpl && rotate != 0 {
+                    return Err(format!("rotate {rotate} is not for zpl: it turns no QR code"));
+                }
+                What::Qr {
+                    data: data.clone(),
+                    cell,
+                    ecc,
+                }
+            }
+            LabelItem::Image { data, width_mm, .. } => {
+                let (across, down) = (self.size_dots.0 - at.0, self.size_dots.1 - at.1);
+                let left = if [90, 270].contains(&rotate) {
+                    down
+                } else {
+                    across
+                };
+                let most = match width_mm {
+                    Some(mm) => self.length("width_mm", *mm)?,
+                    None => left.max(1),
+                };
+                let picture = image::picture(data, u16::try_from(most).unwrap_or(u16::MAX));
+                // It names the field with the item: `image.data`.
+                let picture = picture.map_err(|e| {
+                    let e = e.strip_prefix("image.").unwrap_or(&e);
+                    e.to_string()
+                })?;
+                let picture = picture.turned(rotate);
+                What::Image {
+                    width: picture.width(),
+                    across: picture.width().div_ceil(8),
+                    rows: picture.height(),
+                    dots: picture.packed(),
+                }
+            }
+            LabelItem::Line {
+                width_mm,
+                height_mm,
+                ..
+            } => What::Line {
+                width: self.length("width_mm", *width_mm)?,
+                height: self.length("height_mm", *height_mm)?,
+            },
+            LabelItem::Box {
+                width_mm,
+                height_mm,
+                thickness_mm,
+                ..
+            } => {
+                let width = self.length("width_mm", *width_mm)?;
+                let height = self.length("height_mm", *height_mm)?;
+                let thickness = thickness_mm.unwrap_or(wire::DEFAULT_THICKNESS_MM);
+                within("thickness_mm", thickness, &wire::THICKNESS_MM)?;
+                What::Box {
+                    width,
+                    height,
+                    // A thicker frame than the box is wide would make it wider.
+                    thickness: dots(thickness, self.dpi).clamp(1, width.min(height)),
+                }
+            }
+        })
+    }
+
+    /// The font, by the printer's own name of it.
+    fn font(&self, font: Option<&str>) -> Result<String, String> {
+        let (default, right, form) = match self.language {
+            LabelLanguage::Tspl => (tspl::FONT, tspl::is_font as fn(&str) -> bool, tspl::FONTS),
+            LabelLanguage::Zpl => (zpl::FONT, zpl::is_font as fn(&str) -> bool, zpl::FONTS),
+        };
+        let font = font.unwrap_or(default);
+        if !right(font) {
+            return Err(format!("font {font:?} is not a font's name: {form}"));
+        }
+        Ok(font.to_string())
+    }
+
+    /// TSPL's own signs in a quoted text (`\["]`, `\[R]`, `\[L]`) begin with these two characters, and
+    /// it has no way to write them for themselves.
+    fn own_signs(&self, field: &str, text: &str) -> Result<(), String> {
+        if self.language == LabelLanguage::Tspl && text.contains(tspl::SIGN) {
+            return Err(format!(
+                "{field} has {:?} in it, with which tspl begins its own signs",
+                tspl::SIGN
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The characters of Code 39 besides digits and capital letters.
+const CODE_39: &str = " -.$/+%";
+
+/// What the printer is given for `data`; or why no such bar code can be.
+fn barcode_data(symbology: Symbology, data: &str) -> Result<String, String> {
+    let chars = BARCODE_CHARS;
+    let (least, most) = (chars.start(), chars.end());
+    let digits = data.chars().all(|c| c.is_ascii_digit());
+    let count = data.chars().count();
+    let long = chars.contains(&count);
+    let with_check = match symbology {
+        Symbology::Code128 => {
+            if !long || !data.chars().all(|c| (' '..='~').contains(&c)) {
+                return Err(format!(
+                    "data of code128 must be {least} to {most} characters of ASCII, space to \"~\""
+                ));
+            }
+            return Ok(data.to_string());
+        }
+        Symbology::Code39 => {
+            let has = |c: char| {
+                c.is_ascii_digit() || c.is_ascii_uppercase() || CODE_39.contains(c)
+            };
+            if !long || !data.chars().all(has) {
+                return Err(format!(
+                    "data of code39 must be {least} to {most} digits, capital Latin letters and \
+                     {CODE_39:?}"
+                ));
+            }
+            return Ok(data.to_string());
+        }
+        Symbology::Itf => {
+            if !digits || !long || count % 2 != 0 {
+                return Err(format!(
+                    "data of itf must be an even number of digits, {most} at most"
+                ));
+            }
+            return Ok(data.to_string());
+        }
+        Symbology::Ean13 => 13,
+        Symbology::Ean8 => 8,
+        Symbology::Upca => 12,
+    };
+    if !digits || !(with_check - 1..=with_check).contains(&count) {
+        let name = format!("{symbology:?}").to_lowercase();
+        return Err(format!(
+            "data of {name} must be {} digits, or {with_check} with the check digit",
+            with_check - 1
+        ));
+    }
+    let (body, check) = data.split_at(with_check - 1);
+    let right = check_digit(body);
+    if !check.is_empty() && check != right.to_string() {
+        return Err(format!(
+            "data {data} has the check digit {check}, and it must be {right}"
+        ));
+    }
+    Ok(body.to_string())
+}
+
+/// The last digit of an EAN or a UPC with these digits before it: they are weighed by 3 and 1 in turn,
+/// the last one by 3.
+fn check_digit(digits: &str) -> u32 {
+    let digits = digits.chars().rev().filter_map(|c| c.to_digit(10));
+    let sum: u32 = digits.zip([3, 1].into_iter().cycle()).map(|(d, w)| d * w).sum();
+    (10 - sum % 10) % 10
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_millimetre_is_as_many_dots_as_the_printer_has_in_it() {
+        for (mm, at_203, at_300, at_600) in [
+            (0.0, 0, 0, 0),
+            (0.1, 1, 1, 2),
+            (0.3, 2, 4, 7),
+            (1.0, 8, 12, 24),
+            (2.0, 16, 24, 47),
+            (10.0, 80, 118, 236),
+            (25.4, 203, 300, 600),
+            (40.0, 320, 472, 945),
+            (58.0, 464, 685, 1370),
+            (58.5, 468, 691, 1382),
+            (300.0, 2398, 3543, 7087),
+        ] {
+            let got = [203, 300, 600].map(|dpi| dots(mm, dpi));
+            assert_eq!(got, [at_203, at_300, at_600], "{mm} mm");
+        }
+    }
+
+    #[test]
+    fn a_length_is_written_with_its_one_decimal_or_without() {
+        for (mm, want) in [(58.0, "58"), (58.5, "58.5"), (0.0, "0"), (10.1, "10.1")] {
+            assert_eq!(tenths("w", mm).unwrap().to_string(), want);
+        }
+        let e = tenths("w", 58.25).unwrap_err();
+        assert_eq!(e, "w 58.25 has more than one decimal");
+    }
+
+    #[test]
+    fn the_check_digit_is_the_one_on_goods() {
+        // Numbers printed in the descriptions of these codes.
+        for (digits, check) in [
+            ("400638133393", 1),
+            ("590123412345", 7),
+            ("9638507", 4),
+            ("03600029145", 2),
+            ("000000000000", 0),
+        ] {
+            assert_eq!(check_digit(digits), check, "{digits}");
+        }
+    }
+}

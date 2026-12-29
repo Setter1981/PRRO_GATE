@@ -384,6 +384,8 @@ pub(crate) enum What<'a> {
     Items(&'a [v2::Item]),
     /// The printer's bytes, made by the caller.
     Raw(Vec<u8>),
+    /// The bytes of a label, and what was replaced in it.
+    Label(Vec<u8>, Notes),
 }
 
 /// One job for a printer, as a request asks for it.
@@ -398,7 +400,8 @@ pub(crate) struct Order<'a> {
     pub started: Instant,
 }
 
-/// Lay the job out (a raw one is ready), queue it, and answer by the request's kind of waiting.
+/// Lay the job out (a raw one and a label are ready), queue it, and answer by the request's kind of
+/// waiting.
 pub(crate) async fn run(printer: &Printer, order: Order<'_>) -> Answered {
     let Order {
         what,
@@ -412,6 +415,10 @@ pub(crate) async fn run(printer: &Printer, order: Order<'_>) -> Answered {
     let prepared = match what {
         What::Items(items) => printer.prepare(items, style),
         What::Raw(bytes) => Ok(Prepared::raw(bytes, style.line)),
+        What::Label(bytes, notes) => Ok(Prepared {
+            notes,
+            ..Prepared::raw(bytes, style.line)
+        }),
     };
     let Prepared {
         payload,

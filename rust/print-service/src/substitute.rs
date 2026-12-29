@@ -66,7 +66,7 @@ impl Substituted {
     }
 
     /// `text` with what the printer does not print replaced.
-    fn text(&mut self, text: &str, prints: &dyn Fn(char) -> bool) -> String {
+    pub fn text(&mut self, text: &str, prints: &dyn Fn(char) -> bool) -> String {
         let mut out = String::with_capacity(text.len());
         for c in text.chars() {
             if prints(c) || c.is_control() {

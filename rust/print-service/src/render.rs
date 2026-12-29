@@ -919,26 +919,26 @@ fn encode_into(
     for c in line.chars() {
         match caps.code_page.encode(c) {
             Some(b) => out.push(b),
-            None => {
-                let what = if c.is_control() {
-                    format!("U+{:04X} (a control character)", u32::from(c))
-                } else {
-                    format!("'{c}' (U+{:04X})", u32::from(c))
-                };
-                let mut r = Refusal::item(
-                    reason::CHAR_NOT_IN_CODE_PAGE,
-                    index,
-                    format!(
-                        "{what} cannot be printed in code page {}",
-                        caps.code_page.name()
-                    ),
-                );
-                r.character = Some(c);
-                return Err(r);
-            }
+            None => return Err(not_in_code_page(index, c, caps.code_page.name())),
         }
     }
     Ok(())
+}
+
+/// The refusal of an item with `c` in its text, which the code page `page` cannot print.
+pub(crate) fn not_in_code_page(index: usize, c: char, page: &str) -> Refusal {
+    let what = if c.is_control() {
+        format!("U+{:04X} (a control character)", u32::from(c))
+    } else {
+        format!("'{c}' (U+{:04X})", u32::from(c))
+    };
+    let mut r = Refusal::item(
+        reason::CHAR_NOT_IN_CODE_PAGE,
+        index,
+        format!("{what} cannot be printed in code page {page}"),
+    );
+    r.character = Some(c);
+    r
 }
 
 pub(crate) fn char_len(s: &str) -> usize {

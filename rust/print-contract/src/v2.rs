@@ -31,6 +31,8 @@
 //! |---|---|
 //! | `POST /v2/print` | a print job: body [`PrintRequest`], answer [`JobAnswer`] |
 //! | `POST /v2/raw` | a job whose bytes the caller made itself ("A raw job" below): body [`RawRequest`], answer [`JobAnswer`] |
+//! | `POST /v2/label` | a label on a label printer (the module [`label`]): body [`label::LabelRequest`], answer [`JobAnswer`] |
+//! | `POST /v2/label/preview` | the commands a label printer would get, without printing: the same body, answer [`label::LabelPreview`] |
 //! | `POST /v2/preview` | what a job would put on paper, without printing it: body [`PrintRequest`], answer [`Preview`] |
 //! | `POST /v2/look` | a fresh look at a described printer: body [`LookRequest`], answer [`PrinterStatus`] |
 //! | `POST /v2/test` | the test sheet on a described printer: body [`LookRequest`], answer [`JobAnswer`] |
@@ -41,8 +43,8 @@
 //!
 //! A body longer than 2 MB (2 097 152 bytes) is refused `bad_request`.
 //!
-//! `/v2/preview`, `/v2/look` and the `/v2/system` routes answer an error with [`ErrorAnswer`];
-//! `/v2/print`, `/v2/raw` and `/v2/test` answer a [`JobAnswer`] `refused`. The HTTP status mirrors the answer as in version
+//! `/v2/preview`, `/v2/label/preview`, `/v2/look` and the `/v2/system` routes answer an error with
+//! [`ErrorAnswer`]; `/v2/print`, `/v2/raw`, `/v2/label` and `/v2/test` answer a [`JobAnswer`] `refused`. The HTTP status mirrors the answer as in version
 //! 1; the HTTP status of the new codes is below, with them.
 //!
 //! ## The printer
@@ -388,7 +390,7 @@
 //! | `described_printer_off` | refused | 403 | the service's settings leave it only the printers they name (version 1): no request may describe one ([`About::described_printers`]) |
 //! | `connection_not_supported` | refused | 400 | the description is valid, but this service has no such connection (or does not allow it: `file`) |
 //! | `raw_disabled` | refused | 403 | the service's settings leave raw jobs out ("A raw job") |
-//! | `raw_needs_a_byte_connection` | refused | 400 | a raw job for a `windows_driver` connection |
+//! | `raw_needs_a_byte_connection` | refused | 400 | a raw job or a label for a `windows_driver` connection |
 //! | `too_many_printers` | refused | 503 | the service keeps as many described printers as it may, and every one of them is busy; try again later |
 //! | `device_busy` | failed | 502 | another program holds the serial port or the USB printer, and did not give it back within the time a device has; nothing was sent |
 //! | `usb_ambiguous` | failed | 502 | more than one connected USB printer fits the description; nothing was sent |
@@ -457,6 +459,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod label;
+
 pub use crate::{Align, Base, Cut, Mode, Size, MAX_JOB_ID_CHARS};
 
 /// The schema version of every request and answer of this module.
@@ -478,7 +482,7 @@ pub mod reason {
     pub const DESCRIBED_PRINTER_OFF: &str = "described_printer_off";
     /// The service's settings do not allow raw jobs.
     pub const RAW_DISABLED: &str = "raw_disabled";
-    /// A raw job for a printer that takes no bytes: its driver draws pages.
+    /// A raw job or a label for a printer that takes no bytes: its driver draws pages.
     pub const RAW_NEEDS_A_BYTE_CONNECTION: &str = "raw_needs_a_byte_connection";
     /// Another program holds the serial port or the USB printer.
     pub const DEVICE_BUSY: &str = "device_busy";
@@ -1587,6 +1591,8 @@ pub mod feature {
     pub const USB: &str = "usb";
     /// The profile's `print_area_dots`, and the same in the capabilities of a look.
     pub const PRINT_AREA: &str = "print_area";
+    /// `POST /v2/label` and `POST /v2/label/preview`.
+    pub const LABEL: &str = "label";
 }
 
 /// `GET /v2/about`: what this service is and what it can do.

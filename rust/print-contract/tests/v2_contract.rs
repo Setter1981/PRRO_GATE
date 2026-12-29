@@ -180,6 +180,61 @@ fn the_items_beyond_a_receipt_keep_their_words() {
     }
 }
 
+/// A label's request is read and written again the same, with everything there is in one; what is left
+/// out keeps being left out.
+#[test]
+fn a_label_keeps_its_words() {
+    use print_contract::v2::label::{LabelItem, LabelLanguage, LabelProfile, LabelRequest};
+    let at = json!({"x_mm": 1.5, "y_mm": 2.0});
+    let item = |more: Value| {
+        let mut item = at.clone();
+        let more = more.as_object().unwrap().clone();
+        item.as_object_mut().unwrap().extend(more);
+        item
+    };
+    let items = json!([
+        item(json!({"kind": "text", "text": "a", "font": "3", "scale_x": 2, "scale_y": 1, "rotate": 90})),
+        item(json!({"kind": "text", "text": "a", "height_mm": 3.5})),
+        item(json!({"kind": "barcode", "symbology": "code128", "data": "a", "height_mm": 8.0,
+                    "text": "none", "module": 3, "rotate": 180})),
+        item(json!({"kind": "qr", "data": "a", "cell": 6, "ecc": "Q", "rotate": 0})),
+        item(json!({"kind": "image", "data": "iVBORw0=", "width_mm": 20.0, "rotate": 270})),
+        item(json!({"kind": "line", "width_mm": 5.0, "height_mm": 0.5})),
+        item(json!({"kind": "box", "width_mm": 5.0, "height_mm": 9.5, "thickness_mm": 0.4})),
+        item(json!({"kind": "box", "width_mm": 5.0, "height_mm": 9.5})),
+    ]);
+    let good = json!({
+        "schema_version": 2,
+        "printer": {"connection": connections()[0],
+            "label_profile": {"language": "tspl", "dpi": 300, "code_page": "utf8", "density": 8,
+                              "speed": 4, "unencodable": "refuse"}},
+        "mode": "wait", "wait_ms": 3000, "job_id": "label-7",
+        "label": {"width_mm": 58.0, "height_mm": 40.0, "media": "black_mark", "gap_mm": 2.5,
+                  "copies": 3, "items": items}
+    });
+    let read: LabelRequest = serde_json::from_value(good.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&read).unwrap(), good);
+    let kinds: Vec<&str> = read.label.items.iter().map(LabelItem::kind).collect();
+    let mut known = kinds.clone();
+    known.dedup();
+    assert_eq!(known, print_contract::v2::label::ITEM_KINDS);
+    let bare = serde_json::to_value(LabelProfile::of(LabelLanguage::Zpl)).unwrap();
+    assert_eq!(bare, json!({"language": "zpl"}));
+
+    for at in ["", "/printer", "/printer/label_profile", "/label"] {
+        let mut v = good.clone();
+        v.pointer_mut(at).unwrap()["extra"] = json!(1);
+        let e = serde_json::from_value::<LabelRequest>(v).unwrap_err();
+        assert!(e.to_string().contains("unknown field `extra`"), "{e}");
+    }
+    for n in 0..kinds.len() {
+        let mut v = good["label"]["items"][n].clone();
+        v["extra"] = json!(1);
+        let e = serde_json::from_value::<LabelItem>(v).unwrap_err();
+        assert!(e.to_string().contains("unknown field `extra`"), "{e}");
+    }
+}
+
 /// An older caller reads a newer service: fields it does not know are passed over, an outcome or a
 /// state it does not know is `Unknown`.
 #[test]

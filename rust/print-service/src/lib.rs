@@ -11,7 +11,8 @@
 //! [`described`] (a printer described in a version 2 request),
 //! [`fit`] and [`substitute`] (what is changed in a job so that this printer can print it),
 //! [`render`] (the layout every method prints, and its ESC/POS bytes), [`picture`] and `code128`
-//! (the codes the service draws itself), `preview` (the layout as an answer), [`device`] (the output
+//! (the codes the service draws itself), [`label`] (a label for a label printer, measured), `tspl` and
+//! `zpl` (its commands in the two languages), `preview` (the layout as an answer), [`device`] (the output
 //! seam: `escpos_tcp`, `file`), [`spooler`] (`windows_raw`: the Windows print queue, everything
 //! but the Windows calls), `winspool` (those calls; Windows only), [`plan`] (`windows_driver`:
 //! the layout on the driver's page as drawing commands, pure), [`driver`] (`windows_driver`:
@@ -45,6 +46,7 @@ pub mod device;
 pub mod driver;
 pub mod fit;
 mod image;
+pub mod label;
 pub mod log;
 pub mod origins;
 pub mod picture;
@@ -60,6 +62,7 @@ pub mod status;
 pub mod substitute;
 pub mod table;
 pub mod time;
+mod tspl;
 #[cfg(unix)]
 #[allow(unsafe_code)]
 mod unixserial;
@@ -82,6 +85,7 @@ mod winsession;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod winspool;
+mod zpl;
 
 use std::future::Future;
 use std::time::Duration;
