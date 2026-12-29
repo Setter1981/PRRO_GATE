@@ -218,9 +218,9 @@ pub struct Refusal {
     pub code: &'static str,
     pub text: String,
     pub item_index: Option<usize>,
-    /// Of a batch of labels.
-    pub record_index: Option<usize>,
     pub character: Option<char>,
+    /// Of a batch of labels, which has at most a thousand.
+    pub record_index: Option<u16>,
 }
 
 impl Refusal {
@@ -245,7 +245,7 @@ impl Refusal {
     pub(crate) fn in_record(self, index: usize) -> Refusal {
         Refusal {
             text: format!("record {index}: {}", self.text),
-            record_index: Some(index),
+            record_index: u16::try_from(index).ok(),
             ..self
         }
     }

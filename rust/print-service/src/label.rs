@@ -496,6 +496,11 @@ fn tenths(field: &str, mm: f64) -> Result<Tenths, String> {
     Ok(Tenths(tenths as u32))
 }
 
+pub(crate) fn check_number_of_records(n: usize) -> Result<(), Refusal> {
+    let number = within("label.records: their number", n, &wire::RECORDS);
+    number.map(|_| ()).map_err(bad)
+}
+
 /// `label` checked and measured, but for its items and its records' values.
 fn sheet(label: &Label, profile: &LabelProfile) -> Result<Sheet, Refusal> {
     let of_label = |e: String| bad(format!("label.{e}"));
@@ -538,8 +543,7 @@ fn sheet(label: &Label, profile: &LabelProfile) -> Result<Sheet, Refusal> {
     let count = within("items: their number", label.items.len(), &wire::ITEMS);
     count.map_err(of_label)?;
     if let Some(records) = &label.records {
-        let count = within("records: their number", records.len(), &wire::RECORDS);
-        count.map_err(of_label)?;
+        check_number_of_records(records.len())?;
         if label.copies.is_some() {
             return Err(bad(
                 "label.copies is not for a label with records: each has its own",

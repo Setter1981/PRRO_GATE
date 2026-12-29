@@ -295,6 +295,7 @@ fn parse_label(reg: &Registry, body: &[u8]) -> Result<LabelJob, Refusal> {
 
 /// The records of a batch, read one by one, so that a refusal names the record.
 fn read_records(list: &[Value]) -> Result<Vec<Record>, Refusal> {
+    label::check_number_of_records(list.len())?;
     let read = list.iter().enumerate().map(|(n, record)| {
         let read = described::read_object(record, "", None, reason::BAD_REQUEST);
         read.map_err(|r| r.in_record(n))
@@ -532,7 +533,7 @@ async fn on_a_label_printer(
         Ok(job) => job,
         Err(answer) => {
             return Answered {
-                record_index,
+                record_index: record_index.map(usize::from),
                 ..(*answer).into()
             }
         }
