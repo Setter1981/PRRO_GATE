@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context};
 
-use crate::config::{self, Settings};
+use crate::config::{self, Flags, Settings};
 use crate::log::{self, LogFile};
 use crate::Program;
 
@@ -94,17 +94,19 @@ pub fn own_folder(local_app_data: Option<OsString>) -> PathBuf {
 /// `log_file` this person cannot write — another person may have had this session number before —
 /// does not keep the printer from them: the log goes to their own folder, and says so.
 fn open_log(
-    config: &Path,
+    config: Option<&Path>,
     settings: &Result<Settings, config::SettingsError>,
     own: &Path,
     session: u32,
 ) -> (Option<LogFile>, Option<String>) {
     let asked = match settings {
         Ok(settings) => settings.log_file.clone(),
-        Err(_) => std::fs::read_to_string(config)
-            .ok()
+        Err(_) => config
+            .and_then(|config| std::fs::read_to_string(config).ok())
             .and_then(|text| config::log_file_of(&text)),
     };
+    // Without a settings file there is no `log_file` that could start from its folder.
+    let config = config.unwrap_or(Path::new(""));
     let path = log_path(config, asked.as_deref(), own, session);
     match LogFile::open(path.clone()) {
         Ok(log) => (Some(log), None),
@@ -115,17 +117,30 @@ fn open_log(
     }
 }
 
+/// The settings of the run in session `session`: its own loopback port `port` ([`port()`])
+/// instead of the settings' `listen`, and the session's number.
+pub fn for_session(mut settings: Settings, session: u32, port: u16) -> Settings {
+    let listen = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    tracing::info!(%listen, not_used = %settings.listen, "listening on this session's port; the settings' listen is not used in a session");
+    settings.listen = listen;
+    settings.session = Some(session);
+    settings
+}
+
 /// Run in the Windows session `session` ([`id`]) until `stop`: log, start, serve. An error has
-/// been said in the log, too. `config` is an absolute path; `own` is where the log goes when the
-/// settings do not say ([`own_folder`]).
+/// been said in the log, too. `config` is an absolute path, or `None`: the defaults and no named
+/// printer, for a caller that describes the session's printer in the request (`@default`,
+/// usually). `flags`: the command line's. `own` is where the log goes when the settings do
+/// not say ([`own_folder`]).
 pub fn run(
-    config: &Path,
+    config: Option<&Path>,
     base_port: u16,
+    flags: &Flags,
     session: Result<u32, String>,
     own: &Path,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    let settings = Settings::load(config);
+    let settings = config.map_or_else(|| Ok(Settings::default()), Settings::load);
     // A session Windows did not tell is refused below; its log is session 0's.
     let number = session.as_ref().copied().unwrap_or(0);
     let (log, not_written) = open_log(config, &settings, own, number);
@@ -133,20 +148,20 @@ pub fn run(
         .as_ref()
         .map_or(tracing::Level::INFO, |s| s.log_level);
     log::init(level, log);
-    tracing::info!(session = number, base_port, config = %config.display(), "print service starting in a Windows session");
+    let file = config.map_or("none".into(), Path::to_string_lossy);
+    tracing::info!(session = number, base_port, config = %file, "print service starting in a Windows session");
     if let Some(why) = not_written {
         tracing::warn!("{why}; the log is this one instead");
     }
 
     let started = session
         .map_err(|e| anyhow!("cannot tell which Windows session this is: {e}"))
-        .and_then(|session| port(base_port, session).map_err(|e| anyhow!(e)))
-        .and_then(|port| {
-            let mut settings = settings.context("the settings are refused")?;
-            let listen = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-            tracing::info!(%listen, not_used = %settings.listen, "listening on this session's port; the settings' listen is not used in a session");
-            settings.listen = listen;
-            Program::start(settings)
+        .and_then(|session| {
+            let port = port(base_port, session).map_err(|e| anyhow!(e))?;
+            let settings = settings
+                .and_then(|s| s.with_flags(flags))
+                .context("the settings are refused")?;
+            Program::start(for_session(settings, session, port))
         });
     let ended = started.and_then(|program| Ok(program.run(stop)?));
     if let Err(reason) = &ended {

@@ -13,7 +13,7 @@ path = "src/main.rs"
 name = "print_service"
 path = "src/lib.rs"
 
-# Every dependency below is already in the workspace lockfile (no network at build time).
+# Every dependency below but `png`, `skrifa` and `zeno` is already in the workspace lockfile.
 [dependencies]
 print-contract = { path = "../print-contract" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync", "io-util"] }
@@ -30,28 +30,55 @@ encoding_rs = "0.8"
 # QR codes drawn by the service itself (method `windows_driver`): the workspace's own QR
 # encoder (the gateway uses it), without its image and SVG features — no new crate.
 qrcode = { version = "0.14", default-features = false }
+# The `image` item: a PNG in base64. The decoder is Rust alone, no C library.
+base64 = "0.22"
+png = "0.18"
+# A text drawn by the service itself (src/drawn.rs): the reader of the font's outlines and the
+# rasterizer. Both are Rust alone and know nothing of the system's fonts.
+skrifa = { version = "0.50", default-features = false, features = ["std"] }
+zeno = { version = "0.3", default-features = false, features = ["std", "eval"] }
 
 # The Windows print spooler (method `windows_raw`, src/winspool.rs) and GDI (method
 # `windows_driver`, src/wingdi.rs). Already in the lockfile (prro_hostinfo, tokio's mio and
 # socket2 use it): no new crate. Security because winspool's OpenPrinterW / PRINTER_INFO_2W
 # mention its types; Storage_Xps is where windows-sys keeps GDI's StartDocW / StartPage /
 # EndPage / EndDoc. Console and RemoteDesktop for a run in a person's session
-# (src/winsession.rs): three kernel32 calls.
+# (src/winsession.rs): three kernel32 calls. Devices_Communication for a serial port
+# (src/winserial.rs), with Storage_FileSystem and System_IO, where windows-sys keeps CreateFileW and
+# WriteFile, and System_Registry for the list of the ports. Devices_DeviceAndDriverInstallation and
+# System_Threading for a USB printer (src/usbprint.rs): the Setup API's list of the devices and an
+# event; the numbers of the driver itself are in Graphics_Printing.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
+    "Win32_Devices_Communication",
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Printing",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_Storage_Xps",
     "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
 ] }
 # The program as a Windows service (src/service/windows.rs): the gateway's own crate and version,
 # already in the lockfile.
 windows-service = "0.8"
 
+# A serial port on Unix (src/unixserial.rs), termios and the modem lines, and a USB printer on Linux
+# (src/usblp.rs), one ioctl. Already in the lockfile
+# (tokio and many others use it): no new crate.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
+# The property tests (tests/fuzz_*.rs): the crate and version the gateway's own fuzzer uses, and
+# tokio's clock that a test can hold (`test-util`). Both already in the lockfile.
+proptest = "1"
+tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 tower = { version = "0.5", features = ["util"] }

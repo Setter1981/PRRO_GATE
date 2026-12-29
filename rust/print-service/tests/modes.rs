@@ -50,7 +50,8 @@ async fn wait_answers_printed_when_the_device_took_the_bytes() {
 
 #[tokio::test]
 async fn wait_answers_failed_when_the_connection_is_refused() {
-    let svc = Service::start(&tcp("front", &refusing_address(), "")).await;
+    let nobody = refusing_address();
+    let svc = Service::start(&tcp("front", &nobody, "")).await;
     let (code, a) = svc.print(job("front", "wait", json!([text("x")]))).await;
     assert_eq!(code, 502);
     assert_eq!(a["outcome"], "failed");

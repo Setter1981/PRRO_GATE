@@ -1,0 +1,4 @@
+test-support	print-service	print-service	code128::tests::a_printer_gets_set_b_with_its_brace_twice	false
+test-support	print-service	print-service	code128::tests::digits_go_in_pairs_where_that_is_shorter	false
+test-support	print-service	print-service	code128::tests::the_checksum_is_weighed_by_the_place	false
+test-support	print-service	print-service	code128::tests::the_table_holds_together	false

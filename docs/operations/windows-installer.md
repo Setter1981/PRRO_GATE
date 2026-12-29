@@ -73,7 +73,7 @@ Welcome → components (the folder is shown there; it is fixed) → «Оновл
 |---|---|
 | Шлюз (required) | installs it and starts it as a Windows service |
 | Відповіді 1С замість WebCheck | puts the files there; Start menu → «Завершити налаштування - відповіді 1С» runs `webcheck-answer-service-on.cmd` in its own window. It needs register pairs first (`mapping.cmd` in the program folder); the switch itself is `webcheck-answer-on.cmd` (`webcheck-replacement.md`) |
-| Друк чеків | puts the files there; Start menu → «Завершити налаштування - друк чеків» runs `print-service-on.cmd`: the first time it makes the settings file and stops, a printer must be named in it, then once more |
+| Друк чеків | puts the files there; Start menu → «Завершити налаштування - друк чеків» runs `print-service-on.cmd`: installs and starts the service. No printer has to be named in its settings file: the program that prints describes it (the answers to 1C need one by name) |
 
 A component already on the PC is ticked and cannot be cleared: it is updated with the gateway.
 

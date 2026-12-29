@@ -1,8 +1,15 @@
-//! The service's settings: a TOML file (path by `--config`), checked whole at start.
+//! The service's settings: a TOML file (path by `--config`), checked whole at start — or none:
+//! the defaults ([`Settings::default`]) and no named printer, for callers that describe the
+//! printer in the request (version 2 of the contract).
 //!
-//! Anything wrong — an unknown key, two printers with one name, an unknown method, a value out
-//! of range, a listen address that is not on this computer, a method this build does not have —
-//! refuses the start with a text that names the entry. Nothing is guessed.
+//! Anything wrong — two printers with one name, an unknown method, a value out of range, a listen
+//! address that is no IP address with a port, a method this build does not have — refuses the
+//! start with a text that names the entry. Nothing is guessed. Only a KEY this version does not
+//! know is passed over, with a warning ([`Settings::ignored`]): a file written for a newer version
+//! must not stop the older one it is replaced by. A key that is one letter away from a known one is
+//! taken for that one written wrong, and refused.
+//!
+//! The `[[label_printer]]` entries are read in [`crate::label_printers`].
 //!
 //! An entry is checked whole first (its keys, its capabilities), then whether this build has its
 //! method ([`method_available`]): so the same refusals are seen, and tested, on every platform.
@@ -13,9 +20,13 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use print_contract::{Base, Cut, Method, Qr};
-use serde::Deserialize;
+use serde::de::Visitor;
+use serde::{Deserialize, Deserializer};
 
 use crate::caps::{Capabilities, Overrides};
+use crate::label_printers::{self, LabelPrinterSettings};
+use crate::origins::Origins;
+use crate::usb::Wanted;
 
 /// The default listen address: the local computer only, port 9120.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:9120";
@@ -37,6 +48,23 @@ pub enum Target {
     WindowsPrinter(String),
     /// A Windows printer whose driver draws the page (method `windows_driver`).
     WindowsDriver(DriverSettings),
+    /// A serial port, by the system's name for it. Only a version 2 request describes one: the
+    /// settings have no such method.
+    Serial(String),
+    /// A USB printer, by what tells it from the others. The settings have no such method either.
+    Usb(Wanted),
+}
+
+impl Target {
+    /// Whether it is [`DEFAULT_PRINTER`], the default printer of a person's session: a Windows
+    /// service has none.
+    pub fn is_the_default_printer(&self) -> bool {
+        match self {
+            Target::WindowsPrinter(name) => name == DEFAULT_PRINTER,
+            Target::WindowsDriver(d) => d.printer == DEFAULT_PRINTER,
+            Target::Tcp(_) | Target::Dir(_) | Target::Serial(_) | Target::Usb(_) => false,
+        }
+    }
 }
 
 /// A `windows_driver` printer's own settings.
@@ -102,14 +130,62 @@ pub struct Settings {
     pub queue_len: usize,
     /// How long a device may take to take one job (`write_timeout_ms`).
     pub write_timeout: Duration,
+    /// The same for a font that is loaded into a label printer (`font_write_timeout_ms`): one cut off
+    /// in the middle may leave the printer taking the next label for the rest of it.
+    pub font_write_timeout: Duration,
+    /// What a batch of labels has beside `write_timeout` for each label of it (`label_time_ms`).
+    pub label_time: Duration,
     /// How long a stop gives the workers to finish the job in hand (`stop_grace_ms`).
     pub stop_grace: Duration,
+    /// May a version 1 request describe its printer (`allow_inline_printer`)?
     pub allow_inline_printer: bool,
+    /// May a version 2 request describe its printer (`allow_described_printer`)? It always does:
+    /// off, version 2 prints nothing, and only the named printers are left.
+    pub allow_described_printer: bool,
+    /// How long a printer described in a version 2 request is kept with nothing to do
+    /// (`idle_printer_secs`).
+    pub idle_printer: Duration,
+    /// The most printers described in version 2 requests kept at once
+    /// (`max_described_printers`).
+    pub max_described_printers: usize,
+    /// May a version 2 request describe a folder (connection `file`)? Off: a caller on the
+    /// network must not be able to write files (`allow_file_connection`).
+    pub allow_file_connection: bool,
+    /// Are raw jobs taken, the printer's bytes made by the caller (`allow_raw`, and the flag
+    /// `--no-raw`)?
+    pub allow_raw: bool,
+    /// The web pages that may call (`allowed_origins`, and the flag `--allow-origin`).
+    pub allowed_origins: Origins,
+    /// The Windows session a run in a person's session is in ([`crate::session`]); not a key of
+    /// the file.
+    pub session: Option<u32>,
+    /// The program runs as a Windows service ([`Settings::for_a_service`]); not a key of the file.
+    pub windows_service: bool,
     pub log_level: tracing::Level,
     /// The log's file (`log_file`); `None`: the console, or a Windows service's usual place
     /// ([`crate::service`]).
     pub log_file: Option<PathBuf>,
+    /// A folder of TrueType fonts for what the service draws (`fonts_dir`), texts of labels and lines of
+    /// receipts, beside the built-in ones. It is looked into when it is asked about.
+    pub fonts_dir: Option<PathBuf>,
     pub printers: Vec<PrinterSettings>,
+    pub label_printers: Vec<LabelPrinterSettings>,
+    /// The keys of the file this version does not know, each once: `colour`,
+    /// `printer #2 ("kitchen"): colour`.
+    pub ignored: Vec<String>,
+}
+
+/// The settings that may be given on the command line too, of a run in a console or in a person's
+/// session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
+pub struct Flags {
+    /// Let the web pages of this origin call (a trading program that runs in a browser), beside
+    /// those of the settings' `allowed_origins`; may be given several times. "*": any page.
+    #[arg(long, value_name = "SCHEME://HOST[:PORT]")]
+    pub allow_origin: Vec<String>,
+    /// Take no raw jobs (`POST /v2/raw`: the printer's bytes made by the calling program).
+    #[arg(long)]
+    pub no_raw: bool,
 }
 
 /// A refused start, with the reason in words.
@@ -128,8 +204,67 @@ fn err(text: impl Into<String>) -> SettingsError {
     SettingsError(text.into())
 }
 
+/// Asks a struct's `Deserialize` which keys it reads.
+struct Keys(&'static [&'static str]);
+
+impl<'de> Deserializer<'de> for &mut Keys {
+    type Error = serde::de::value::Error;
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.0 = fields;
+        self.deserialize_any(visitor)
+    }
+
+    fn deserialize_any<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Self::Error> {
+        Err(serde::de::Error::custom("only the keys were asked for"))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf option unit
+        unit_struct newtype_struct seq tuple tuple_struct map enum identifier ignored_any
+    }
+}
+
+/// The keys that `T` reads.
+pub(crate) fn keys_of<'de, T: Deserialize<'de>>() -> &'static [&'static str] {
+    let mut known = Keys(&[]);
+    let _ = T::deserialize(&mut known);
+    known.0
+}
+
+/// The keys of `table` that are not among the `known`. `Err`: one of them is a known key with one
+/// letter wrong — passed over, it would leave that key's default in force without a word.
+pub(crate) fn unknown_keys(table: &toml::Table, known: &[&str]) -> Result<Vec<String>, String> {
+    let mut unknown = Vec::new();
+    for key in table.keys().filter(|k| !known.contains(&k.as_str())) {
+        if let Some(meant) = known.iter().find(|k| one_edit_away(key, k)) {
+            return Err(format!("{key}: did you mean {meant}?"));
+        }
+        unknown.push(key.clone());
+    }
+    Ok(unknown)
+}
+
+/// One letter more, one less, another one, or two neighbours the other way round.
+fn one_edit_away(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let same = |(x, y): &(&char, &char)| x == y;
+    let start = a.iter().zip(&b).take_while(same).count();
+    let (a, b) = (&a[start..], &b[start..]);
+    let end = a.iter().rev().zip(b.iter().rev()).take_while(same).count();
+    match (&a[..a.len() - end], &b[..b.len() - end]) {
+        ([_], []) | ([], [_]) | ([_], [_]) => true,
+        ([x, y], [z, w]) => (x, y) == (w, z),
+        _ => false,
+    }
+}
+
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawSettings {
     #[serde(default = "default_listen")]
     listen: String,
@@ -139,16 +274,36 @@ struct RawSettings {
     queue_len: usize,
     #[serde(default = "default_write_timeout_ms")]
     write_timeout_ms: u64,
+    #[serde(default = "default_font_write_timeout_ms")]
+    font_write_timeout_ms: u64,
+    #[serde(default = "default_label_time_ms")]
+    label_time_ms: u64,
     #[serde(default = "default_stop_grace_ms")]
     stop_grace_ms: u64,
     #[serde(default)]
     allow_inline_printer: bool,
+    #[serde(default = "allowed")]
+    allow_described_printer: bool,
+    #[serde(default = "default_idle_printer_secs")]
+    idle_printer_secs: u64,
+    #[serde(default = "default_max_described_printers")]
+    max_described_printers: usize,
+    #[serde(default)]
+    allow_file_connection: bool,
+    #[serde(default = "allowed")]
+    allow_raw: bool,
+    #[serde(default)]
+    allowed_origins: Vec<String>,
     #[serde(default = "default_log_level")]
     log_level: String,
     #[serde(default)]
     log_file: Option<PathBuf>,
     #[serde(default)]
+    fonts_dir: Option<PathBuf>,
+    #[serde(default)]
     printer: Vec<toml::Value>,
+    #[serde(default)]
+    label_printer: Vec<toml::Value>,
 }
 
 fn default_listen() -> String {
@@ -163,15 +318,29 @@ fn default_queue_len() -> usize {
 fn default_write_timeout_ms() -> u64 {
     5_000
 }
+fn default_font_write_timeout_ms() -> u64 {
+    120_000
+}
+fn default_label_time_ms() -> u64 {
+    1_500
+}
 fn default_stop_grace_ms() -> u64 {
     5_000
+}
+fn allowed() -> bool {
+    true
+}
+fn default_idle_printer_secs() -> u64 {
+    600
+}
+fn default_max_described_printers() -> usize {
+    64
 }
 fn default_log_level() -> String {
     "info".to_string()
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawPrinter {
     name: String,
     method: String,
@@ -204,8 +373,18 @@ struct RawPrinter {
 
 /// Bounds of the numeric settings.
 const MS_RANGE: std::ops::RangeInclusive<u64> = 1..=600_000;
+const LABEL_TIME_MAX: u64 = 60_000;
 const QUEUE_RANGE: std::ops::RangeInclusive<usize> = 1..=10_000;
+const IDLE_RANGE: std::ops::RangeInclusive<u64> = 10..=86_400;
+const DESCRIBED_RANGE: std::ops::RangeInclusive<usize> = 1..=1024;
 const NAME_MAX: usize = 64;
+
+/// The settings of a start without a settings file: those of an empty one.
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings::from_toml("").expect("an empty settings file is valid")
+    }
+}
 
 impl Settings {
     pub fn load(path: &Path) -> Result<Settings, SettingsError> {
@@ -219,23 +398,65 @@ impl Settings {
         Settings::from_toml_on(&text, platform)
     }
 
-    /// These settings, if a Windows service may run with them. It runs under its own account
-    /// (LocalSystem), outside every person's session: it does not see their printers, so
-    /// [`DEFAULT_PRINTER`] would be nobody's.
+    /// What the log says at the start when the settings name no printer: a person who forgot to
+    /// fill the file in then sees why a request that names one is refused. `None`: they do.
+    pub fn no_named_printer(&self) -> Option<String> {
+        (self.printers.is_empty() && self.label_printers.is_empty()).then(|| {
+            let which = match (self.allow_inline_printer, self.allow_described_printer) {
+                (true, true) => "",
+                (false, true) => " (version 2)",
+                (true, false) => " (version 1)",
+                (false, false) => {
+                    return "no [[printer]] in the settings, and they allow no printer described \
+                            in the request: nothing can be printed"
+                        .to_string()
+                }
+            };
+            format!(
+                "no [[printer]] in the settings: only printers described in the request{which} \
+                 can be printed to; a request that names a printer is refused unknown_printer"
+            )
+        })
+    }
+
+    /// These settings with what the command line adds to the file's.
+    pub fn with_flags(self, flags: &Flags) -> Result<Settings, SettingsError> {
+        let allow_raw = self.allow_raw && !flags.no_raw;
+        Ok(Settings {
+            allow_raw,
+            ..self.with_origins(&flags.allow_origin)?
+        })
+    }
+
+    /// These settings with the origins of the command line's `--allow-origin` added to the file's.
+    pub fn with_origins(self, entries: &[String]) -> Result<Settings, SettingsError> {
+        let both = self.allowed_origins.and(entries);
+        Ok(Settings {
+            allowed_origins: both.map_err(|e| err(format!("--allow-origin: {e}")))?,
+            ..self
+        })
+    }
+
+    /// These settings, for a Windows service, if one may run with them. It runs under its own
+    /// account (LocalSystem), outside every person's session: it does not see their printers, so
+    /// [`DEFAULT_PRINTER`] would be nobody's. A printer described in a request is held to the same
+    /// ([`crate::described`]).
     pub fn for_a_service(self) -> Result<Settings, SettingsError> {
-        let default = |t: &Target| match t {
-            Target::WindowsPrinter(name) => name == DEFAULT_PRINTER,
-            Target::WindowsDriver(d) => d.printer == DEFAULT_PRINTER,
-            Target::Tcp(_) | Target::Dir(_) => false,
-        };
-        match self.printers.iter().position(|p| default(&p.target)) {
-            None => Ok(self),
-            Some(i) => Err(err(format!(
-                "printer #{} ({:?}): printer = \"{DEFAULT_PRINTER}\" is the default printer of a \
+        let default = |p: &PrinterSettings| p.target.is_the_default_printer();
+        let receipts = self.printers.iter().position(default);
+        let receipts = receipts.map(|i| ("printer", i, &self.printers[i].name));
+        let labels = self.label_printers.iter().position(|p| p.is_the_default());
+        let labels = labels.map(|i| ("label_printer", i, &self.label_printers[i].name));
+        match receipts.or(labels) {
+            None => Ok(Settings {
+                windows_service: true,
+                ..self
+            }),
+            Some((kind, i, name)) => Err(err(format!(
+                "{kind} #{} ({name:?}): printer = \"{DEFAULT_PRINTER}\" is the default printer of a \
                  person's own session, which a Windows service cannot see: give the Windows \
                  printer's name, or run the program in the session (print-service session)",
-                i + 1,
-                self.printers[i].name
+                i + 1
             ))),
         }
     }
@@ -247,8 +468,11 @@ impl Settings {
 
     /// The settings as a build for `platform` checks them.
     pub fn from_toml_on(text: &str, platform: Platform) -> Result<Settings, SettingsError> {
-        let raw: RawSettings =
-            toml::from_str(text).map_err(|e| err(format!("settings: {}", e.to_string().trim())))?;
+        let wrong = |e: toml::de::Error| err(format!("settings: {}", e.to_string().trim()));
+        let raw: RawSettings = toml::from_str(text).map_err(wrong)?;
+        let table: toml::Table = toml::from_str(text).map_err(wrong)?;
+        let typo = |e: String| err(format!("settings: {e}"));
+        let mut ignored = unknown_keys(&table, keys_of::<RawSettings>()).map_err(typo)?;
 
         let listen: SocketAddr = raw.listen.parse().map_err(|_| {
             err(format!(
@@ -256,16 +480,10 @@ impl Settings {
                 raw.listen
             ))
         })?;
-        if !listen.ip().is_loopback() {
-            return Err(err(format!(
-                "listen = {:?} is not a loopback address: this version serves the local \
-                 computer only (127.0.0.1 or [::1])",
-                raw.listen
-            )));
-        }
         for (key, v) in [
             ("max_wait_ms", raw.max_wait_ms),
             ("write_timeout_ms", raw.write_timeout_ms),
+            ("font_write_timeout_ms", raw.font_write_timeout_ms),
         ] {
             if !MS_RANGE.contains(&v) {
                 return Err(err(format!("{key} = {v} is outside 1..=600000")));
@@ -277,32 +495,59 @@ impl Settings {
                 raw.stop_grace_ms
             )));
         }
+        if raw.label_time_ms > LABEL_TIME_MAX {
+            return Err(err(format!(
+                "label_time_ms = {} is outside 0..={LABEL_TIME_MAX}",
+                raw.label_time_ms
+            )));
+        }
         if !QUEUE_RANGE.contains(&raw.queue_len) {
             return Err(err(format!(
                 "queue_len = {} is outside 1..=10000",
                 raw.queue_len
             )));
         }
+        if !IDLE_RANGE.contains(&raw.idle_printer_secs) {
+            return Err(err(format!(
+                "idle_printer_secs = {} is outside 10..=86400",
+                raw.idle_printer_secs
+            )));
+        }
+        if !DESCRIBED_RANGE.contains(&raw.max_described_printers) {
+            return Err(err(format!(
+                "max_described_printers = {} is outside 1..=1024",
+                raw.max_described_printers
+            )));
+        }
+        let allowed_origins = Origins::default()
+            .and(&raw.allowed_origins)
+            .map_err(|e| err(format!("allowed_origins: {e}")))?;
         let log_level = tracing::Level::from_str(&raw.log_level).map_err(|_| {
             err(format!(
                 "log_level = {:?} is not one of error, warn, info, debug, trace",
                 raw.log_level
             ))
         })?;
-        if raw
-            .log_file
-            .as_ref()
-            .is_some_and(|p| p.as_os_str().is_empty())
-        {
-            return Err(err(
-                "log_file is empty: give a file's path, or leave the key out",
-            ));
+        for (key, path, what) in [
+            ("log_file", &raw.log_file, "file"),
+            ("fonts_dir", &raw.fonts_dir, "folder"),
+        ] {
+            if path.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+                return Err(err(format!(
+                    "{key} is empty: give a {what}'s path, or leave the key out"
+                )));
+            }
         }
 
         let mut printers: Vec<PrinterSettings> = Vec::new();
         for (i, value) in raw.printer.into_iter().enumerate() {
-            let entry = entry_label(i, &value);
-            let p = printer(value, platform).map_err(|e| err(format!("{entry}: {e}")))?;
+            let entry = entry_label("printer", i, &value);
+            let known = keys_of::<RawPrinter>();
+            let unknown = value.as_table().map(|table| unknown_keys(table, known));
+            let unknown = unknown.unwrap_or_else(|| Ok(Vec::new()));
+            let unknown = unknown.map_err(|e| err(format!("{entry}: {e}")))?;
+            let p = printer(value, platform).map_err(|e| wrong_entry(&entry, &e, &unknown))?;
+            ignored.extend(unknown.iter().map(|key| format!("{entry}: {key}")));
             if let Some(j) = printers
                 .iter()
                 .position(|q| q.name.eq_ignore_ascii_case(&p.name))
@@ -316,10 +561,30 @@ impl Settings {
             }
             printers.push(p);
         }
-        if printers.is_empty() && !raw.allow_inline_printer {
-            return Err(err(
-                "no [[printer]] entries and allow_inline_printer = false: nothing to print to",
-            ));
+
+        let mut label_printers: Vec<LabelPrinterSettings> = Vec::new();
+        for (i, value) in raw.label_printer.into_iter().enumerate() {
+            let entry = entry_label("label_printer", i, &value);
+            let toml::Value::Table(mut table) = value else {
+                return Err(err(format!("{entry}: it must be a table")));
+            };
+            let unknown = label_printers::take_unknown(&mut table);
+            let unknown = unknown.map_err(|e| err(format!("{entry}: {e}")))?;
+            let p = label_printers::read(table, platform);
+            let p = p.map_err(|e| wrong_entry(&entry, &e, &unknown))?;
+            ignored.extend(unknown.iter().map(|key| format!("{entry}: {key}")));
+            let of_a_receipt = printers.iter().map(|q| ("printer", &q.name));
+            let of_labels = label_printers.iter().map(|q| ("label_printer", &q.name));
+            let mut taken = of_a_receipt.enumerate().chain(of_labels.enumerate());
+            let same =
+                |(_, (_, name)): &(usize, (&str, &String))| p.name.eq_ignore_ascii_case(name);
+            if let Some((j, (kind, name))) = taken.find(same) {
+                return Err(err(format!(
+                    "{entry}: the name is taken by {kind} #{} ({name:?})",
+                    j + 1
+                )));
+            }
+            label_printers.push(p);
         }
 
         Ok(Settings {
@@ -327,13 +592,37 @@ impl Settings {
             max_wait: Duration::from_millis(raw.max_wait_ms),
             queue_len: raw.queue_len,
             write_timeout: Duration::from_millis(raw.write_timeout_ms),
+            font_write_timeout: Duration::from_millis(raw.font_write_timeout_ms),
+            label_time: Duration::from_millis(raw.label_time_ms),
             stop_grace: Duration::from_millis(raw.stop_grace_ms),
             allow_inline_printer: raw.allow_inline_printer,
+            allow_described_printer: raw.allow_described_printer,
+            idle_printer: Duration::from_secs(raw.idle_printer_secs),
+            max_described_printers: raw.max_described_printers,
+            allow_file_connection: raw.allow_file_connection,
+            allow_raw: raw.allow_raw,
+            allowed_origins,
+            session: None,
+            windows_service: false,
             log_level,
             log_file: raw.log_file,
+            fonts_dir: raw.fonts_dir,
             printers,
+            label_printers,
+            ignored,
         })
     }
+}
+
+/// What the log says at the start when the service listens beyond this computer; `None` for a
+/// loopback address. The service asks nobody who they are.
+pub fn open_to_others(listen: SocketAddr) -> Option<String> {
+    (!listen.ip().is_loopback()).then(|| {
+        format!(
+            "listening on {listen}, which is not only this computer: any program that can reach \
+             this port can print"
+        )
+    })
 }
 
 /// `log_file` of settings that are refused for something else: a service says why in the file
@@ -345,11 +634,32 @@ pub fn log_file_of(text: &str) -> Option<PathBuf> {
 }
 
 /// `printer #2 ("kitchen")` — how messages name an entry.
-fn entry_label(i: usize, value: &toml::Value) -> String {
+fn entry_label(kind: &str, i: usize, value: &toml::Value) -> String {
     match value.get("name").and_then(toml::Value::as_str) {
-        Some(name) => format!("printer #{} ({name:?})", i + 1),
-        None => format!("printer #{}", i + 1),
+        Some(name) => format!("{kind} #{} ({name:?})", i + 1),
+        None => format!("{kind} #{}", i + 1),
     }
+}
+
+/// `e` of an entry, with its keys that are not known: one written wrong is often the reason, the one
+/// that is missing then.
+fn wrong_entry(entry: &str, e: &str, unknown: &[String]) -> SettingsError {
+    let also = if unknown.is_empty() {
+        String::new()
+    } else {
+        format!(" (and keys not known here: {})", unknown.join(", "))
+    };
+    err(format!("{entry}: {e}{also}"))
+}
+
+/// The name of a printer, if it may be one.
+pub(crate) fn check_name(name: &str) -> Result<(), String> {
+    if !valid_name(name) {
+        return Err(format!(
+            "name {name:?}: use 1 to {NAME_MAX} letters, digits, '-', '_' or '.'"
+        ));
+    }
+    Ok(())
 }
 
 /// A printer's name is used in URLs: letters, digits, `-`, `_`, `.`; 1 to 64 characters.
@@ -413,7 +723,7 @@ pub fn valid_font(name: &str) -> Result<(), String> {
 pub const MARGIN_MAX_MM: f64 = 10.0;
 
 /// A `margin_left_mm` / `margin_right_mm` setting, in tenths of a millimetre.
-fn margin(key: &str, mm: Option<f64>) -> Result<u16, String> {
+pub fn margin(key: &str, mm: Option<f64>) -> Result<u16, String> {
     let Some(mm) = mm else { return Ok(0) };
     if !mm.is_finite() || !(0.0..=MARGIN_MAX_MM).contains(&mm) {
         return Err(format!("{key} = {mm} is outside 0..=10 (millimetres)"));
@@ -478,12 +788,7 @@ fn printer(value: toml::Value, platform: Platform) -> Result<PrinterSettings, St
     let raw: RawPrinter = value
         .try_into()
         .map_err(|e: toml::de::Error| e.to_string().trim().to_string())?;
-    if !valid_name(&raw.name) {
-        return Err(format!(
-            "name {:?}: use 1 to {NAME_MAX} letters, digits, '-', '_' or '.'",
-            raw.name
-        ));
-    }
+    check_name(&raw.name)?;
     let method = method(&raw.method)?;
     let given = [
         raw.address.is_some(),
@@ -548,6 +853,9 @@ fn printer(value: toml::Value, platform: Platform) -> Result<PrinterSettings, St
                 margin_right: margin("margin_right_mm", raw.margin_right_mm)?,
             })
         }
+        // `method` above knows no such name: a serial printer is only described in a request.
+        Method::Serial => return Err("a serial printer cannot be named in the settings".into()),
+        Method::Usb => return Err("a usb printer cannot be named in the settings".into()),
     };
     let caps = if method == Method::WindowsDriver {
         Capabilities::for_driver(raw.base, raw.chars_per_line)?

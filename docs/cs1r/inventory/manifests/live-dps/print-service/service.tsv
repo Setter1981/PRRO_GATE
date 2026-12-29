@@ -3,10 +3,13 @@ live-dps	print-service	print-service::service	a_full_log_is_moved_aside_whole_li
 live-dps	print-service	print-service::service	a_full_log_that_cannot_be_moved_is_written_on	false
 live-dps	print-service	print-service::service	a_stop_may_take_the_grace_and_the_longest_wait_and_more	false
 live-dps	print-service	print-service::service	an_incomplete_or_wrong_service_command_is_refused	false
+live-dps	print-service	print-service::service	install_needs_no_settings_file_and_no_printer	false
 live-dps	print-service	print-service::service	install_refuses_settings_the_service_would_refuse	false
 live-dps	print-service	print-service::service	install_refuses_the_default_printer_naming_the_entry	false
+live-dps	print-service	print-service::service	install_says_the_address_and_refuses_a_wrong_one	false
 live-dps	print-service	print-service::service	install_takes_good_settings_by_their_absolute_path_and_says_where_the_log_goes	false
 live-dps	print-service	print-service::service	the_console_form_is_as_before	false
+live-dps	print-service	print-service::service	the_help_of_the_service_commands_says_what_each_does	false
 live-dps	print-service	print-service::service	the_launch_arguments_start_this_service_with_these_settings	false
 live-dps	print-service	print-service::service	the_service_commands_say_that_they_are_for_windows	false
 live-dps	print-service	print-service::service	the_three_service_forms_and_their_default_name	false

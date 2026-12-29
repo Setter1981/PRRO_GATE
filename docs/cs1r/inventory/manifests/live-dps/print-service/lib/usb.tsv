@@ -1,0 +1,6 @@
+live-dps	print-service	print-service	usb::tests::a_printer_is_found_by_its_serial_number_then_by_its_socket	false
+live-dps	print-service	print-service	usb::tests::a_printer_with_two_interfaces_is_one_printer	false
+live-dps	print-service	print-service	usb::tests::a_printers_key_and_name_have_what_was_given	false
+live-dps	print-service	print-service	usb::tests::the_device_id_names_the_maker_and_the_model	false
+live-dps	print-service	print-service	usb::tests::two_printers_have_two_keys	false
+live-dps	print-service	print-service	usb::tests::windows_names_are_read	false

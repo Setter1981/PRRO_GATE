@@ -139,7 +139,7 @@ printf '%s\r\n' "$mode" >"$kit/kit-mode.txt"
 answers_files=(prro-webcheck-mirror.exe PrroWebCheckTee.dll webcheck-answer-service-on.cmd webcheck-answer-service-off.cmd
   webcheck-answer-on.cmd webcheck-answer-off.cmd webcheck-answer-status.cmd webcheck-replacement.txt mapping.cmd)
 print_files=(print-service.exe print-service.toml print-service-on.cmd print-service-off.cmd
-  print-session-on.cmd print-session-off.cmd)
+  print-session-on.cmd print-session-off.cmd print-service-fonts-license.txt)
 needs() { # <component> <wanted 0|1> <file>...
   local component="$1" wanted="$2" f
   shift 2

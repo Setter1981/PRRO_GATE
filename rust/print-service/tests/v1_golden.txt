@@ -1,0 +1,142 @@
+> POST /v1/print {"schema_version":1,"printer":"front","mode":"wait","job_id":"a-1","items":[{"kind":"text","text":"Дякуємо за покупку","align":"center","bold":true,"size":"double"},{"kind":"text","text":"рядок, що не вміщується в один рядок паперу 58 мм\nдругий рядок","align":"right"},{"kind":"text","text":"","size":"double_height"},{"kind":"rule"},{"kind":"rule","ch":"="},{"kind":"rule","ch":"*"}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"char_not_in_code_page","reason_text":"item 1: 'і' (U+0456) cannot be printed in code page cp866","job_id":"a-1","item_index":1,"character":"і"}
+> POST /v1/print {"schema_version":1,"printer":"wide","mode":"wait","job_id":"a-9","items":[{"kind":"text","text":"Дякуємо за покупку","align":"center","bold":true,"size":"double"},{"kind":"text","text":"рядок, що не вміщується в один рядок паперу 80 мм\nдругий рядок","align":"right"},{"kind":"text","text":"","size":"double_height"},{"kind":"rule","ch":"="}]}
+< 200 application/json {"schema_version":1,"outcome":"printed","job_id":"a-9"}
+= 1B 40 1B 74 2E 1B 61 01 1B 21 38 C4 FF EA F3 BA EC EE 20 E7 E0 20 EF EE EA F3 EF EA F3 0A 1B 61 02 1B 21 00 F0 FF E4 EE EA 2C 20 F9 EE 20 ED E5 20 E2 EC B3 F9 F3 BA F2 FC F1 FF 20 E2 20 EE E4 E8 ED 20 F0 FF E4 EE EA 20 EF E0 EF E5 F0 F3 20 38 30 0A EC EC 0A E4 F0 F3 E3 E8 E9 20 F0 FF E4 EE EA 0A 1B 61 00 1B 21 10 0A 1B 61 00 1B 21 00 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 0A
+> POST /v1/print {"schema_version":1,"printer":"narrow","mode":"wait","wait_ms":5000,"job_id":"a-2","items":[{"kind":"pair","left":"Молоко 2,5% 900 г","right":"42.50 А"},{"kind":"pair","left":"Довга назва товару, для якої не досить одного рядка","right":"1234.00 Б","bold":true},{"kind":"pair","left":"","right":"0.01"},{"kind":"pair","left":"СУМА","right":""},{"kind":"pair","left":"ліве","right":"праве, що довше за весь рядок паперу"}]}
+< 200 application/json {"schema_version":1,"outcome":"printed","job_id":"a-2"}
+= 1B 40 1B 74 2C 1B 61 00 1B 21 00 8C AE AB AE AA AE 20 32 2C 35 25 20 39 30 30 0A A3 20 20 20 20 20 20 20 20 34 32 2E 35 30 20 80 0A 1B 61 00 1B 21 08 84 AE A2 A3 A0 20 AD A0 A7 A2 A0 0A E2 AE A2 A0 E0 E3 2C 20 A4 AB EF 20 EF AA AE F9 0A AD A5 20 A4 AE E1 A8 E2 EC 20 AE A4 AD AE A3 AE 0A E0 EF A4 AA A0 20 20 31 32 33 34 2E 30 30 20 81 0A 1B 61 00 1B 21 00 20 20 20 20 20 20 20 20 20 20 20 20 30 2E 30 31 0A 1B 61 00 1B 21 00 91 93 8C 80 0A 1B 61 00 1B 21 00 AB F7 A2 A5 0A 20 AF E0 A0 A2 A5 2C 20 E9 AE 20 A4 AE A2 E8 A5 0A 20 20 20 A7 A0 20 A2 A5 E1 EC 20 E0 EF A4 AE AA 0A 20 20 20 20 20 20 20 20 20 20 AF A0 AF A5 E0 E3 0A
+> POST /v1/print {"schema_version":1,"printer":"front","mode":"wait","job_id":"a-3","items":[{"kind":"qr","data":"https://example.com/check?id=1&sm=12.50"},{"kind":"qr","data":"чек","size":8},{"kind":"feed","lines":3},{"kind":"cut"},{"kind":"drawer"}]}
+< 200 application/json {"schema_version":1,"outcome":"printed","job_id":"a-3","skipped":[{"index":3,"kind":"cut"},{"index":4,"kind":"drawer"}]}
+= 1B 40 1B 74 11 1B 61 01 1D 28 6B 04 00 31 41 32 00 1D 28 6B 03 00 31 43 05 1D 28 6B 03 00 31 45 31 1D 28 6B 2A 00 31 50 30 68 74 74 70 73 3A 2F 2F 65 78 61 6D 70 6C 65 2E 63 6F 6D 2F 63 68 65 63 6B 3F 69 64 3D 31 26 73 6D 3D 31 32 2E 35 30 1D 28 6B 03 00 31 51 30 1B 61 00 1B 61 01 1D 28 6B 04 00 31 41 32 00 1D 28 6B 03 00 31 43 08 1D 28 6B 03 00 31 45 31 1D 28 6B 09 00 31 50 30 D1 87 D0 B5 D0 BA 1D 28 6B 03 00 31 51 30 1B 61 00 1B 64 03
+> POST /v1/print {"schema_version":1,"printer":"wide","mode":"wait","job_id":"a-4","items":[{"kind":"text","text":"Ґанок «Їжак» – № 7","size":"double_width"},{"kind":"pair","left":"ґудзик","right":"7.00"},{"kind":"rule"},{"kind":"qr","data":"12345"},{"kind":"drawer"},{"kind":"cut"}]}
+< 200 application/json {"schema_version":1,"outcome":"printed","job_id":"a-4"}
+= 1B 40 1B 74 2E 1B 61 00 1B 21 20 A5 E0 ED EE EA 20 AB AF E6 E0 EA BB 20 96 20 B9 20 37 0A 1B 61 00 1B 21 00 B4 F3 E4 E7 E8 EA 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 37 2E 30 30 0A 1B 61 00 1B 21 00 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 0A 1B 61 01 1D 28 6B 04 00 31 41 32 00 1D 28 6B 03 00 31 43 06 1D 28 6B 03 00 31 45 31 1D 28 6B 08 00 31 50 30 31 32 33 34 35 1D 28 6B 03 00 31 51 30 1B 61 00 1B 70 00 50 00 1D 56 42 00
+> POST /v1/print {"schema_version":1,"printer":"narrow","mode":"wait","job_id":"a-5","items":[{"kind":"text","text":"слово ідуже-предуже-довге-слово кінець"},{"kind":"pair","left":"ґанок","right":"1.00"},{"kind":"feed","lines":0},{"kind":"cut"}]}
+< 200 application/json {"schema_version":1,"outcome":"printed","job_id":"a-5","skipped":[{"index":3,"kind":"cut"}]}
+= 1B 40 1B 74 2C 1B 61 00 1B 21 00 E1 AB AE A2 AE 0A F7 A4 E3 A6 A5 2D AF E0 A5 A4 E3 A6 A5 2D A4 AE 0A A2 A3 A5 2D E1 AB AE A2 AE 20 AA F7 AD A5 E6 EC 0A 1B 61 00 1B 21 00 F3 A0 AD AE AA 20 20 20 20 20 20 20 31 2E 30 30 0A 1B 64 00
+> POST /v1/print {"schema_version":1,"printer":"folder","mode":"wait","job_id":"a-6","items":[{"kind":"text","text":"у файл"}]}
+< 200 application/json {"schema_version":1,"outcome":"printed","job_id":"a-6"}
+> POST /v1/print {"schema_version":1,"printer":{"method":"escpos_tcp","address":"{front}","base":"80mm"},"mode":"wait","job_id":"a-7","items":[{"kind":"text","text":"described"},{"kind":"cut"}]}
+< 200 application/json {"schema_version":1,"outcome":"printed","job_id":"a-7"}
+= 1B 40 1B 74 11 1B 61 00 1B 21 00 64 65 73 63 72 69 62 65 64 0A 1D 56 42 00
+> POST /v1/print {"schema_version":1,"printer":{"method":"escpos_tcp","address":"{front}","base":"58mm","chars_per_line":20,"code_page":"cp1251","code_page_number":6,"cut":"full","qr":"native","drawer":true},"mode":"wait","job_id":"a-8","items":[{"kind":"pair","left":"ґ","right":"є"},{"kind":"rule"},{"kind":"drawer"},{"kind":"cut"}]}
+< 200 application/json {"schema_version":1,"outcome":"printed","job_id":"a-8"}
+= 1B 40 1B 74 06 1B 61 00 1B 21 00 B4 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 BA 0A 1B 61 00 1B 21 00 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 0A 1B 70 00 50 00 1D 56 41 00
+> POST /v1/print {"schema_version":1,"printer":"front","mode":"queue","items":[{"kind":"text","text":"queued"}]}
+< 200 application/json {"schema_version":1,"outcome":"queued","job_id":"{made}"}
+= 1B 40 1B 74 11 1B 61 00 1B 21 00 71 75 65 75 65 64 0A
+> POST /v1/print {"schema_version":1,"printer":"front","mode":"wait","job_id":"a-1","items":[{"kind":"text","text":"another text"}]}
+< 200 application/json {"schema_version":1,"outcome":"printed","job_id":"a-1"}
+= 1B 40 1B 74 11 1B 61 00 1B 21 00 61 6E 6F 74 68 65 72 20 74 65 78 74 0A
+> POST /v1/print {"schema_version":1,"printer":"front","mode":"queue","job_id":"a-3","items":[{"kind":"cut"}]}
+< 200 application/json {"schema_version":1,"outcome":"printed","job_id":"a-3","skipped":[{"index":0,"kind":"cut"}],"duplicate":true}
+> POST /v1/printers/front/test 
+< 200 application/json {"schema_version":1,"outcome":"printed","job_id":"{made}","skipped":[{"index":37,"kind":"cut"}]}
+= 1B 40 1B 74 11 1B 61 01 1B 21 38 50 52 49 4E 54 20 54 45 53 54 0A 1B 61 01 1B 21 00 66 72 6F 6E 74 0A 1B 61 00 1B 21 00 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 0A 1B 61 00 1B 21 00 6D 65 74 68 6F 64 3A 20 65 73 63 70 6F 73 5F 74 63 70 0A 1B 61 00 1B 21 00 62 61 73 65 3A 20 35 38 6D 6D 0A 1B 61 00 1B 21 00 63 68 61 72 73 20 70 65 72 20 6C 69 6E 65 3A 20 33 32 0A 1B 61 00 1B 21 00 63 6F 64 65 20 70 61 67 65 3A 20 63 70 38 36 36 2C 20 6E 75 6D 62 65 72 20 31 37 0A 1B 61 00 1B 21 00 63 75 74 3A 20 6E 6F 6E 65 0A 1B 61 00 1B 21 00 71 72 3A 20 6E 61 74 69 76 65 0A 1B 61 00 1B 21 00 64 72 61 77 65 72 3A 20 6E 6F 0A 1B 61 00 1B 21 00 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 0A 1B 61 00 1B 21 00 72 75 6C 65 72 3A 0A 1B 61 00 1B 21 00 20 20 20 20 20 20 20 20 20 31 20 20 20 20 20 20 20 20 20 32 20 20 20 20 20 20 20 20 20 33 20 20 0A 1B 61 00 1B 21 00 31 32 33 34 35 36 37 38 39 30 31 32 33 34 35 36 37 38 39 30 31 32 33 34 35 36 37 38 39 30 31 32 0A 1B 61 00 1B 21 00 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 0A 1B 61 00 1B 21 00 55 6B 72 61 69 6E 69 61 6E 3A 0A 1B 61 00 1B 21 00 80 81 82 83 84 85 F2 86 87 88 F4 89 8A 8B 8C 8D 8E 8F 90 91 92 93 94 95 96 97 98 99 9C 9E 9F 0A 1B 61 00 1B 21 00 A0 A1 A2 A3 A4 A5 F3 A6 A7 A8 F5 A9 AA AB AC AD AE AF E0 E1 E2 E3 E4 E5 E6 E7 E8 E9 EC EE EF 0A 1B 61 00 1B 21 00 6E 6F 74 20 69 6E 20 63 70 38 36 36 3A 20 55 2B 30 34 39 30 20 55 2B 30 34 30 36 0A 55 2B 30 34 39 31 20 55 2B 30 34 35 36 0A 1B 61 00 1B 21 00 63 70 38 36 36 20 62 79 74 65 73 20 38 30 2D 46 46 3A 0A 1B 61 00 1B 21 00 38 78 20 80 81 82 83 84 85 86 87 88 89 8A 8B 8C 8D 8E 8F 0A 1B 61 00 1B 21 00 39 78 20 90 91 92 93 94 95 96 97 98 99 9A 9B 9C 9D 9E 9F 0A 1B 61 00 1B 21 00 41 78 20 A0 A1 A2 A3 A4 A5 A6 A7 A8 A9 AA AB AC AD AE AF 0A 1B 61 00 1B 21 00 42 78 20 B0 B1 B2 B3 B4 B5 B6 B7 B8 B9 BA BB BC BD BE BF 0A 1B 61 00 1B 21 00 43 78 20 C0 C1 C2 C3 C4 C5 C6 C7 C8 C9 CA CB CC CD CE CF 0A 1B 61 00 1B 21 00 44 78 20 D0 D1 D2 D3 D4 D5 D6 D7 D8 D9 DA DB DC DD DE DF 0A 1B 61 00 1B 21 00 45 78 20 E0 E1 E2 E3 E4 E5 E6 E7 E8 E9 EA EB EC ED EE EF 0A 1B 61 00 1B 21 00 46 78 20 F0 F1 F2 F3 F4 F5 F6 F7 F8 F9 FA FB FC FD FE FF 0A 1B 61 00 1B 21 00 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 0A 1B 61 00 1B 21 00 6E 6F 72 6D 61 6C 0A 1B 61 00 1B 21 10 64 6F 75 62 6C 65 20 68 65 69 67 68 74 0A 1B 61 00 1B 21 20 64 6F 75 62 6C 65 20 77 69 64 74 68 0A 1B 61 00 1B 21 30 64 6F 75 62 6C 65 0A 1B 61 00 1B 21 08 62 6F 6C 64 0A 1B 61 00 1B 21 00 70 61 69 72 3A 20 6C 65 66 74 20 20 20 20 20 20 20 20 20 20 72 69 67 68 74 20 31 32 33 2E 34 35 0A 1B 61 01 1D 28 6B 04 00 31 41 32 00 1D 28 6B 03 00 31 43 05 1D 28 6B 03 00 31 45 31 1D 28 6B 1C 00 31 50 30 70 72 69 6E 74 2D 73 65 72 76 69 63 65 20 74 65 73 74 3A 20 66 72 6F 6E 74 1D 28 6B 03 00 31 51 30 1B 61 00 1B 64 03
+> POST /v1/printers/Wide/test?wait_ms=5000 
+< 404 application/json {"schema_version":1,"outcome":"refused","reason_code":"unknown_printer","reason_text":"no printer named \"Wide\"","job_id":"{made}"}
+> POST /v1/printers/narrow/test 
+< 200 application/json {"schema_version":1,"outcome":"printed","job_id":"{made}","skipped":[{"index":35,"kind":"cut"}]}
+= 1B 40 1B 74 2C 1B 61 01 1B 21 38 50 52 49 4E 54 0A 54 45 53 54 0A 1B 61 01 1B 21 00 6E 61 72 72 6F 77 0A 1B 61 00 1B 21 00 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 3D 0A 1B 61 00 1B 21 00 6D 65 74 68 6F 64 3A 0A 65 73 63 70 6F 73 5F 74 63 70 0A 1B 61 00 1B 21 00 62 61 73 65 3A 20 35 38 6D 6D 0A 1B 61 00 1B 21 00 63 68 61 72 73 20 70 65 72 20 6C 69 6E 65 3A 0A 31 36 0A 1B 61 00 1B 21 00 63 6F 64 65 20 70 61 67 65 3A 0A 63 70 31 31 32 35 2C 20 6E 75 6D 62 65 72 0A 34 34 0A 1B 61 00 1B 21 00 63 75 74 3A 20 6E 6F 6E 65 0A 1B 61 00 1B 21 00 71 72 3A 20 6E 6F 6E 65 0A 1B 61 00 1B 21 00 64 72 61 77 65 72 3A 20 6E 6F 0A 1B 61 00 1B 21 00 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 0A 1B 61 00 1B 21 00 72 75 6C 65 72 3A 0A 1B 61 00 1B 21 00 20 20 20 20 20 20 20 20 20 31 20 20 20 20 20 20 0A 1B 61 00 1B 21 00 31 32 33 34 35 36 37 38 39 30 31 32 33 34 35 36 0A 1B 61 00 1B 21 00 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 0A 1B 61 00 1B 21 00 55 6B 72 61 69 6E 69 61 6E 3A 0A 1B 61 00 1B 21 00 80 81 82 83 F2 84 85 F4 86 87 88 F6 F8 89 8A 8B 0A 8C 8D 8E 8F 90 91 92 93 94 95 96 97 98 99 9C 9E 0A 9F 0A 1B 61 00 1B 21 00 A0 A1 A2 A3 F3 A4 A5 F5 A6 A7 A8 F7 F9 A9 AA AB 0A AC AD AE AF E0 E1 E2 E3 E4 E5 E6 E7 E8 E9 EC EE 0A EF 0A 1B 61 00 1B 21 00 63 70 31 31 32 35 20 62 79 74 65 73 0A 38 30 2D 46 46 3A 0A 1B 61 00 1B 21 00 38 78 0A 80 81 82 83 84 85 86 87 88 89 8A 8B 8C 8D 8E 8F 0A 1B 61 00 1B 21 00 39 78 0A 90 91 92 93 94 95 96 97 98 99 9A 9B 9C 9D 9E 9F 0A 1B 61 00 1B 21 00 41 78 0A A0 A1 A2 A3 A4 A5 A6 A7 A8 A9 AA AB AC AD AE AF 0A 1B 61 00 1B 21 00 42 78 0A B0 B1 B2 B3 B4 B5 B6 B7 B8 B9 BA BB BC BD BE BF 0A 1B 61 00 1B 21 00 43 78 0A C0 C1 C2 C3 C4 C5 C6 C7 C8 C9 CA CB CC CD CE CF 0A 1B 61 00 1B 21 00 44 78 0A D0 D1 D2 D3 D4 D5 D6 D7 D8 D9 DA DB DC DD DE DF 0A 1B 61 00 1B 21 00 45 78 0A E0 E1 E2 E3 E4 E5 E6 E7 E8 E9 EA EB EC ED EE EF 0A 1B 61 00 1B 21 00 46 78 0A F0 F1 F2 F3 F4 F5 F6 F7 F8 F9 FA FB FC FD FE FF 0A 1B 61 00 1B 21 00 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 0A 1B 61 00 1B 21 00 6E 6F 72 6D 61 6C 0A 1B 61 00 1B 21 10 64 6F 75 62 6C 65 20 68 65 69 67 68 74 0A 1B 61 00 1B 21 20 64 6F 75 62 6C 65 0A 77 69 64 74 68 0A 1B 61 00 1B 21 30 64 6F 75 62 6C 65 0A 1B 61 00 1B 21 08 62 6F 6C 64 0A 1B 61 00 1B 21 00 70 61 69 0A 72 3A 0A 6C 65 66 0A 74 20 20 20 72 69 67 68 74 20 31 32 33 2E 34 35 0A 1B 64 03
+> POST /v1/print {"schema_version":1,"printer":"dead","mode":"wait","job_id":"b-1","items":[{"kind":"text","text":"x"}]}
+< 502 application/json {"schema_version":1,"outcome":"failed","reason_code":"device_connect","reason_text":"cannot connect to {dead}: Connection refused (os error 111)","job_id":"b-1"}
+> POST /v1/print {"schema_version":1,"printer":"dead","mode":"wait","job_id":"b-1","items":[{"kind":"text","text":"x"}]}
+< 502 application/json {"schema_version":1,"outcome":"failed","reason_code":"device_connect","reason_text":"cannot connect to {dead}: Connection refused (os error 111)","job_id":"b-1","duplicate":true}
+> POST /v1/printers/dead/test 
+< 502 application/json {"schema_version":1,"outcome":"failed","reason_code":"device_connect","reason_text":"cannot connect to {dead}: Connection refused (os error 111)","job_id":"{made}","skipped":[{"index":37,"kind":"cut"}]}
+> GET /v1/printers/front/status 
+< 200 application/json {"schema_version":1,"name":"front","method":"escpos_tcp","state":"ready","queued":0,"capabilities":{"base":"58mm","chars_per_line":32,"code_page":"cp866","code_page_number":17,"cut":"none","qr":"native","drawer":false},"last_printed_at":"{time}"}
+> GET /v1/printers/DEAD/status?wait_ms=5000 
+< 404 application/json {"schema_version":1,"reason_code":"unknown_printer","reason_text":"no printer named \"DEAD\""}
+> GET /v1/printers/folder/status 
+< 200 application/json {"schema_version":1,"name":"folder","method":"file","state":"ready","queued":0,"capabilities":{"base":"58mm","chars_per_line":32,"code_page":"cp866","code_page_number":17,"cut":"none","qr":"native","drawer":false},"last_printed_at":"{time}"}
+> GET /v1/printers 
+< 200 application/json {"schema_version":1,"printers":[{"schema_version":1,"name":"front","method":"escpos_tcp","state":"ready","queued":0,"capabilities":{"base":"58mm","chars_per_line":32,"code_page":"cp866","code_page_number":17,"cut":"none","qr":"native","drawer":false},"last_printed_at":"{time}"},{"schema_version":1,"name":"wide","method":"escpos_tcp","state":"ready","queued":0,"capabilities":{"base":"80mm","chars_per_line":48,"code_page":"cp1251","code_page_number":46,"cut":"partial","qr":"native","drawer":true},"last_printed_at":"{time}"},{"schema_version":1,"name":"narrow","method":"escpos_tcp","state":"ready","queued":0,"capabilities":{"base":"58mm","chars_per_line":16,"code_page":"cp1125","code_page_number":44,"cut":"none","qr":"none","drawer":false},"last_printed_at":"{time}"},{"schema_version":1,"name":"folder","method":"file","state":"ready","queued":0,"capabilities":{"base":"58mm","chars_per_line":32,"code_page":"cp866","code_page_number":17,"cut":"none","qr":"native","drawer":false},"last_printed_at":"{time}"},{"schema_version":1,"name":"dead","method":"escpos_tcp","state":"unreachable","queued":0,"capabilities":{"base":"58mm","chars_per_line":32,"code_page":"cp866","code_page_number":17,"cut":"none","qr":"native","drawer":false},"last_error":"device_connect: cannot connect to {dead}: Connection refused (os error 111)","last_error_at":"{time}"},{"schema_version":1,"name":"inline:{front}","method":"escpos_tcp","state":"ready","queued":0,"capabilities":{"base":"80mm","chars_per_line":48,"code_page":"cp866","code_page_number":17,"cut":"partial","qr":"native","drawer":false},"last_printed_at":"{time}"}]}
+> GET /v1/system/printers 
+< 200 application/json {"schema_version":1,"supported":false,"printers":[]}
+> POST /v1/print 
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_request","reason_text":"the body is not JSON: EOF while parsing a value at line 1 column 0","job_id":"{made}"}
+> POST /v1/print not JSON
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_request","reason_text":"the body is not JSON: expected ident at line 1 column 2","job_id":"{made}"}
+> POST /v1/print [1]
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_request","reason_text":"the body must be a JSON object","job_id":"{made}"}
+> POST /v1/print {"printer":"front"}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_schema_version","reason_text":"schema_version is missing (it must be 1)","job_id":"{made}"}
+> POST /v1/print {"schema_version":2,"printer":"front","job_id":"c-1"}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_schema_version","reason_text":"schema_version must be 1, got 2","job_id":"c-1"}
+> POST /v1/print {"schema_version":"1"}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_schema_version","reason_text":"schema_version must be 1, got \"1\"","job_id":"{made}"}
+> POST /v1/print {"schema_version":1,"printer":"front","mode":"wait"}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_request","reason_text":"items must be a list","job_id":"{made}"}
+> POST /v1/print {"schema_version":1,"printer":"front","mode":"wait","items":[]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_request","reason_text":"items is empty: nothing to print","job_id":"{made}"}
+> POST /v1/print {"schema_version":1,"printer":"front","mode":"wait","items":[{"text":"x"}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_item","reason_text":"item 0: an item needs a \"kind\"","job_id":"{made}","item_index":0}
+> POST /v1/print {"schema_version":1,"printer":"front","mode":"wait","items":[{"kind":"cut"},{"kind":"barcode","data":"1"}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"unknown_item","reason_text":"item 1: unknown item kind \"barcode\" (known: text, pair, rule, qr, feed, cut, drawer)","job_id":"{made}","item_index":1}
+> POST /v1/print {"schema_version":1,"printer":"front","mode":"wait","items":[{"kind":"text"}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_item","reason_text":"item 0: text: missing field `text`","job_id":"{made}","item_index":0}
+> POST /v1/print {"schema_version":1,"printer":"front","mode":"wait","items":[{"kind":"text","text":5}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_item","reason_text":"item 0: text: invalid type: integer `5`, expected a string","job_id":"{made}","item_index":0}
+> POST /v1/print {"schema_version":1,"printer":"front","mode":"wait","items":[{"kind":"text","text":"x","colour":"red"}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_item","reason_text":"item 0: text: unknown field `colour`, expected one of `text`, `align`, `bold`, `size`","job_id":"{made}","item_index":0}
+> POST /v1/print {"schema_version":1,"printer":"front","mode":"wait","items":[{"kind":"text","text":"x","align":"middle"}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_item","reason_text":"item 0: text: unknown variant `middle`, expected one of `left`, `center`, `right`","job_id":"{made}","item_index":0}
+> POST /v1/print {"schema_version":1,"printer":"front","mode":"wait","items":[{"kind":"cut","after":1}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_item","reason_text":"item 0: cut: unknown field `after`, there are no fields","job_id":"{made}","item_index":0}
+> POST /v1/print {"schema_version":1,"printer":"front","mode":"wait","items":[{"kind":"feed","lines":256}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_item","reason_text":"item 0: feed: invalid value: integer `256`, expected u8","job_id":"{made}","item_index":0}
+> POST /v1/print {"schema_version":1,"printer":"front","mode":"wait","items":[{"kind":"rule","ch":"ab"}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_item","reason_text":"item 0: rule.ch must be exactly one character, got \"ab\"","job_id":"{made}","item_index":0}
+> POST /v1/print {"schema_version":1,"printer":"front","mode":"wait","items":[{"kind":"qr","data":""}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_item","reason_text":"item 0: qr.data must be 1 to 2331 bytes, got 0","job_id":"{made}","item_index":0}
+> POST /v1/print {"schema_version":1,"printer":"front","mode":"wait","items":[{"kind":"qr","data":"1","size":17}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_item","reason_text":"item 0: qr.size must be 1 to 16, got 17","job_id":"{made}","item_index":0}
+> POST /v1/print {"schema_version":1,"printer":"front","mode":"wait","items":[{"kind":"pair","left":"a\nb","right":""}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"char_not_in_code_page","reason_text":"item 0: U+000A (a control character) cannot be printed in code page cp866","job_id":"{made}","item_index":0,"character":"\n"}
+> POST /v1/print {"schema_version":1,"printer":"front","mode":"wait","job_id":"c-2","items":[{"kind":"text","text":"ok"},{"kind":"text","text":"ґанок"}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"char_not_in_code_page","reason_text":"item 1: 'ґ' (U+0491) cannot be printed in code page cp866","job_id":"c-2","item_index":1,"character":"ґ"}
+> POST /v1/print {"schema_version":1,"printer":"front","mode":"wait","items":[{"kind":"text","text":"\u001b@"}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"char_not_in_code_page","reason_text":"item 0: U+001B (a control character) cannot be printed in code page cp866","job_id":"{made}","item_index":0,"character":"\u001b"}
+> POST /v1/print {"schema_version":1,"printer":"narrow","mode":"wait","items":[{"kind":"qr","data":"1"}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"qr_not_supported","reason_text":"item 0: this printer has no QR (qr = none)","job_id":"{made}","item_index":0}
+> POST /v1/print {"schema_version":1,"printer":"front","mode":"later","items":[{"kind":"cut"}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_request","reason_text":"unknown variant `later`, expected `wait` or `queue`","job_id":"{made}"}
+> POST /v1/print {"schema_version":1,"printer":"front","items":[{"kind":"cut"}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_request","reason_text":"missing field `mode`","job_id":"{made}"}
+> POST /v1/print {"schema_version":1,"printer":"front","mode":"wait","copies":2,"items":[{"kind":"cut"}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_request","reason_text":"unknown field `copies`, expected one of `schema_version`, `printer`, `mode`, `wait_ms`, `job_id`, `items`","job_id":"{made}"}
+> POST /v1/print {"schema_version":1,"printer":"front","mode":"wait","wait_ms":-1,"items":[{"kind":"cut"}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_request","reason_text":"invalid value: integer `-1`, expected u64","job_id":"{made}"}
+> POST /v1/print {"schema_version":1,"printer":"front","mode":"wait","job_id":"","items":[{"kind":"cut"}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_request","reason_text":"job_id must be 1 to 128 characters, no control characters","job_id":"ps-31"}
+> POST /v1/print {"schema_version":1,"printer":7,"mode":"wait","items":[{"kind":"cut"}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_request","reason_text":"printer must be a printer's name or a printer description","job_id":"{made}"}
+> POST /v1/print {"schema_version":1,"printer":"bar","mode":"wait","items":[{"kind":"cut"}]}
+< 404 application/json {"schema_version":1,"outcome":"refused","reason_code":"unknown_printer","reason_text":"no printer named \"bar\"","job_id":"{made}"}
+> POST /v1/print {"schema_version":1,"printer":{"method":"escpos_tcp","base":"80mm"},"mode":"wait","items":[{"kind":"cut"}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_printer","reason_text":"printer: missing field `address`","job_id":"{made}"}
+> POST /v1/print {"schema_version":1,"printer":{"method":"escpos_tcp","address":"nowhere","base":"80mm"},"mode":"wait","items":[{"kind":"cut"}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_printer","reason_text":"address \"nowhere\" is not host:port (for example \"192.0.2.10:9100\")","job_id":"{made}"}
+> POST /v1/print {"schema_version":1,"printer":{"method":"file","address":"a:1","base":"80mm"},"mode":"wait","items":[{"kind":"cut"}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_printer","reason_text":"only method \"escpos_tcp\" may be described in a request","job_id":"{made}"}
+> POST /v1/print {"schema_version":1,"printer":{"method":"escpos_tcp","address":"a:1","base":"80mm","code_page":"cp437"},"mode":"wait","items":[{"kind":"cut"}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_printer","reason_text":"unknown code_page `cp437` (known: cp866, cp1125, cp1251)","job_id":"{made}"}
+> POST /v1/print {"schema_version":1,"printer":{"method":"escpos_tcp","address":"a:1","base":"80mm","chars_per_line":8},"mode":"wait","items":[{"kind":"cut"}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_printer","reason_text":"chars_per_line 8 is outside 16..=128","job_id":"{made}"}
+> POST /v1/print {"schema_version":1,"printer":{"method":"escpos_tcp","address":"a:1","base":"80mm","colour":1},"mode":"wait","items":[{"kind":"cut"}]}
+< 400 application/json {"schema_version":1,"outcome":"refused","reason_code":"bad_printer","reason_text":"printer: unknown field `colour`, expected one of `method`, `address`, `base`, `chars_per_line`, `code_page`, `code_page_number`, `cut`, `qr`, `drawer`","job_id":"{made}"}
+> GET /v1/printers/bar/status 
+< 404 application/json {"schema_version":1,"reason_code":"unknown_printer","reason_text":"no printer named \"bar\""}
+> GET /v1/printers/front/status?wait_ms=x 
+< 400 application/json {"schema_version":1,"reason_code":"bad_request","reason_text":"Failed to deserialize query string: invalid digit found in string"}
+> GET /v1/system/printers?zz=1 
+< 400 application/json {"schema_version":1,"reason_code":"bad_request","reason_text":"Failed to deserialize query string: unknown field `zz`, expected `wait_ms`"}
+> POST /v1/printers/bar/test 
+< 404 application/json {"schema_version":1,"outcome":"refused","reason_code":"unknown_printer","reason_text":"no printer named \"bar\"","job_id":"{made}"}
+> GET /v1/print 
+< 405 - 
+> GET /v1/nothing 
+< 404 - 
+folder: [1B, 40, 1B, 74, 11, 1B, 61, 00, 1B, 21, 00, E3, 20, E4, A0, A9, AB, 0A]

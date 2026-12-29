@@ -46,10 +46,11 @@ async fn the_list_shows_every_printer_with_its_capabilities_before_any_look() {
 async fn a_fresh_look_tells_ready_unreachable_and_unknown() {
     let stub = StubPrinter::recording().await;
     let silent = Unanswering::new().await;
+    let nobody = refusing_address();
     let toml = format!(
         "{}{}{}",
         tcp("up", &stub.address(), ""),
-        tcp("down", &refusing_address(), ""),
+        tcp("down", &nobody, ""),
         tcp("silent", &silent.address(), "")
     );
     let svc = Service::start(&toml).await;

@@ -1,0 +1,5 @@
+# Seeds of cases that failed once; each is tried again before the new ones.
+# A line one character too long.
+cc 4b453aa2413f85d7fcd67252a4190eba1e87fc0ce9415d107b68acbbd9364d6f
+# The right part of a pair cut short.
+cc 794066c279b3dd9d2e5a5a3a5daeffdb63d775871bb6f2310f55a5834738d5e0

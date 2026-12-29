@@ -6,13 +6,16 @@
 //! themselves are in `winspool.rs` (Windows only, the service's only `unsafe` code); this module
 //! is everything else:
 //!
-//! * [`Spooler`] — the seam: the five things the service asks of a print system. On Windows it
+//! * [`Spooler`] — the seam: what the service asks of a print system. On Windows it
 //!   is the print spooler (`winspool::WinSpool`); tests give a fake.
 //! * the pure mappings — a printer's status flags → ready or not ([`printer_problems`]); what
 //!   the queue shows of a handed-over job → the answer of a `wait` request ([`Follow`]); the
 //!   call that failed → the reason code ([`reason_for_step`]).
 //! * [`WindowsRaw`] — the [`Device`]: every spooler call runs off the async runtime
 //!   (`spawn_blocking`) and under a bound.
+//!
+//! What the queue says of its printer before a job, and what becomes of a job in it, version 2 answers
+//! by [`crate::windows_queue`]; version 1 by [`Follow`], as it always did.
 //!
 //! **A spooler that hangs.** A Windows call cannot be cancelled. When the bound runs out, the
 //! job is answered `failed` / `device_timeout` (a look: `unknown`) and the worker goes on to the
@@ -24,16 +27,22 @@
 //! (`device_timeout`) and is not sent — and at most [`READS_IN_FLIGHT`] reads (looks, follow-ups);
 //! the system printer list too. A hand-over the service stopped waiting for is not started if the
 //! printer had not been opened yet when the bound ran out; one whose document had begun is
-//! finished (never cut short, never deleted), so it may still print later.
+//! finished (never cut short, never deleted), so it may still print later. Only a job that the queue
+//! took whole is ever deleted from it, and only when its version 2 request asks for that
+//! ([`JobReader::delete`]).
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use print_contract::{reason, Outcome, SystemPrinter};
+use print_contract::v2::{QueueSeen, Ready, Status, StuckJob};
+use print_contract::{reason, DriverPage, Outcome, SystemPrinter};
 
 use crate::config::DEFAULT_PRINTER;
-use crate::device::{Device, DeviceError, DeviceFuture, Handover, QueueJob};
+use crate::device::{Device, DeviceError, DeviceFuture, Handover, LookedAtQueue, QueueJob};
+use crate::driver::Pen;
+use crate::serial::Line;
+use crate::windows_queue::{status_of, Fate, QueueView, Watch, Watched};
 
 /// The most reads (looks, job follow-ups, the system printer list) in flight at once for one
 /// printer (for the list: for the service), blocked ones included.
@@ -41,6 +50,10 @@ pub const READS_IN_FLIGHT: usize = 4;
 
 /// How often a `wait` request looks at its job in the Windows queue.
 pub const FOLLOW_EVERY: Duration = Duration::from_millis(100);
+
+/// How long the queue is given to say its state before a job, and to delete one; the device's write
+/// timeout, when that is shorter.
+pub const QUEUE_ANSWERS: Duration = Duration::from_secs(2);
 
 /// The Windows SDK's numbers (`winspool.h`) of the flags this service reads. The Windows build
 /// checks each one against `windows-sys`.
@@ -202,6 +215,21 @@ pub trait Spooler: Send + Sync + 'static {
     /// A job of the printer's queue; `Ok(None)` when the queue no longer has it.
     fn job(&self, printer: &str, job: u32) -> Result<Option<JobView>, SpoolError>;
 
+    /// [`Spooler::printer`] with the count of the jobs in the queue, where the system tells it.
+    fn queue(&self, printer: &str) -> Result<QueueView, SpoolError> {
+        Ok(QueueView {
+            printer: self.printer(printer)?,
+            jobs: None,
+        })
+    }
+
+    /// Delete a job from the printer's queue.
+    fn delete(&self, printer: &str, job: u32) -> Result<(), SpoolError> {
+        let _ = (printer, job);
+        let text = "this print system deletes no jobs";
+        Err(SpoolError::new("deleting a job", 0, text))
+    }
+
     /// The printers the system knows.
     fn printers(&self) -> Result<Vec<SystemPrinter>, SpoolError>;
 
@@ -347,6 +375,11 @@ impl Follow {
         }
     }
 
+    /// The queue was seen deleting the job.
+    pub fn is_being_deleted(&self) -> bool {
+        self.deleting
+    }
+
     /// The wait ran out: the job is still in the queue (or was not seen); it stays there.
     pub fn end(self) -> (Outcome, Option<String>) {
         (Outcome::AcceptedNotFinished, self.last)
@@ -472,7 +505,7 @@ pub async fn system_printers(
 /// every call and dropped with it, so a changed default printer is seen by the very next job.
 #[derive(Debug, Clone)]
 pub(crate) struct Chosen {
-    /// The name in the settings.
+    /// The name in the settings, or in the request that described the printer.
     entry: String,
     /// What Windows said the default printer is, once this call has asked.
     default: Arc<OnceLock<Option<String>>>,
@@ -503,8 +536,8 @@ impl Chosen {
             DeviceError::new(
                 reason::DEVICE_CONNECT,
                 "there is no default printer now for the Windows account this program runs under \
-                 (the settings say printer = \"@default\"): set one in Windows, or give the \
-                 printer's name in the settings",
+                 (this printer is \"@default\"): set one in Windows, or give the printer's name \
+                 instead of \"@default\"",
             )
         })
     }
@@ -518,6 +551,185 @@ impl Chosen {
     /// The printer's name for messages.
     pub(crate) fn shown(&self) -> String {
         self.system_printer().unwrap_or_else(|| self.entry.clone())
+    }
+}
+
+/// Looks at the jobs handed to one printer's queue: apart from the printer, so that a job that is to be
+/// deleted is, whether or not somebody still waits for the answer.
+#[derive(Clone)]
+struct JobReader {
+    /// The name in the settings, or in the request that described the printer.
+    printer: String,
+    spooler: Arc<dyn Spooler>,
+    reading: Arc<InFlight>,
+    write_timeout: Duration,
+}
+
+/// Said of a job that another request is having deleted.
+const IS_BEING_DELETED: &str = "the service is deleting it from the queue";
+
+impl JobReader {
+    /// The queue the job went to: a default printer that has changed since is not asked about it.
+    fn queue_of(&self, job: &QueueJob) -> String {
+        job.system_printer
+            .clone()
+            .unwrap_or_else(|| self.printer.clone())
+    }
+
+    /// A look at a handed-over job.
+    async fn read(&self, job: &QueueJob, bound: Duration) -> JobLook {
+        let Some(token) = self.reading.enter() else {
+            return JobLook::NotRead(
+                "earlier reads of the queue have not been answered yet".into(),
+            );
+        };
+        let (name, s, number) = (self.queue_of(job), self.spooler.clone(), job.number);
+        match off_runtime(token, bound, move || s.job(&name, number)).await {
+            Ok(Ok(None)) => JobLook::Gone,
+            Ok(Ok(Some(job))) => JobLook::There(job),
+            Ok(Err(e)) => JobLook::NotRead(e.to_string()),
+            Err(Stopped::TimedOut) => {
+                JobLook::NotRead("the print system did not answer in time".into())
+            }
+            Err(Stopped::Panicked(e)) => JobLook::NotRead(e),
+        }
+    }
+
+    /// Look at the job every [`FOLLOW_EVERY`] for at most `wait`, until `see` knows the end of it. The
+    /// looks at one that the service is deleting, or has deleted, are not shown to it: what is told of
+    /// such a job is the word of the call that deletes it. `false`: the wait ran out.
+    async fn look_on(
+        &self,
+        job: &QueueJob,
+        wait: Duration,
+        mut see: impl FnMut(JobLook) -> bool,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + wait;
+        let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
+        while !left().is_zero() {
+            let look = self.read(job, left()).await;
+            if job.fate.cancelled().is_some() || (!job.fate.is_taken() && see(look)) {
+                return true;
+            }
+            if left().is_zero() {
+                break;
+            }
+            tokio::time::sleep(FOLLOW_EVERY.min(left())).await;
+        }
+        false
+    }
+
+    /// Version 1's answer about a job.
+    async fn follow(&self, job: &QueueJob, wait: Duration) -> (Outcome, Option<String>) {
+        let (mut follow, mut end) = (Follow::new(), None);
+        self.look_on(job, wait, |look| {
+            end = follow.see(look);
+            end.is_some()
+        })
+        .await;
+        match job.fate.cancelled() {
+            Some(cancelled) => (cancelled.outcome(), cancelled.text),
+            None => end.unwrap_or_else(|| follow.end()),
+        }
+    }
+
+    /// Version 2's: a job is left in the queue, or deleted there (`stuck`).
+    async fn watch(&self, job: &QueueJob, wait: Duration, stuck: StuckJob) -> Watched {
+        let (mut watch, mut end) = (Watch::new(), None);
+        self.look_on(job, wait, |look| {
+            end = watch.see(look, tokio::time::Instant::now().into_std());
+            end.is_some()
+        })
+        .await;
+        if let Some(cancelled) = job.fate.cancelled() {
+            return cancelled;
+        }
+        let end = end.unwrap_or_else(|| watch.end());
+        match stuck {
+            StuckJob::Cancel if end.is_left_there() => self.delete(job, end).await,
+            StuckJob::Leave if end.is_left_there() && job.fate.is_taken() => {
+                end.and(IS_BEING_DELETED)
+            }
+            StuckJob::Cancel | StuckJob::Leave => end,
+        }
+    }
+
+    /// Have a job deleted that was `seen` in the queue. The answer waits for that for no longer than
+    /// [`QUEUE_ANSWERS`]; a job that is deleted later is remembered as deleted all the same.
+    async fn delete(&self, job: &QueueJob, seen: Watched) -> Watched {
+        let bound = self.write_timeout.min(QUEUE_ANSWERS);
+        if !job.fate.take() {
+            // Another request with this job's id has it deleted.
+            let deadline = tokio::time::Instant::now() + bound;
+            while job.fate.cancelled().is_none() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(FOLLOW_EVERY).await;
+            }
+            let cancelled = job.fate.cancelled();
+            return cancelled.unwrap_or_else(|| seen.and(IS_BEING_DELETED));
+        }
+        let Some(token) = self.reading.enter() else {
+            job.fate.settle(&seen);
+            return seen.and(
+                "the service could not delete it: earlier reads of the queue have not been answered yet",
+            );
+        };
+        let (name, s, ours, was) = (
+            self.queue_of(job),
+            self.spooler.clone(),
+            job.clone(),
+            seen.clone(),
+        );
+        let call = move || {
+            let end = delete_ours(&*s, &name, &ours, was);
+            ours.fate.settle(&end);
+            let deleted = end.queue == QueueSeen::Cancelled;
+            tracing::info!(windows_printer = %name, queue_job = ours.number, job_id = %ours.document, deleted, "queue_stuck_job = cancel");
+            end
+        };
+        match off_runtime(token, bound, call).await {
+            Ok(end) => end,
+            Err(Stopped::TimedOut) => seen.and(&format!(
+                "the service asked Windows to delete it, which has not answered within {} ms: it may \
+                 still print, or be deleted",
+                bound.as_millis()
+            )),
+            Err(Stopped::Panicked(e)) => {
+                job.fate.settle(&seen);
+                seen.and(&format!("the service could not delete it: {e}"))
+            }
+        }
+    }
+}
+
+/// Delete OUR job from the queue: the one with its number, if it has its name too. Blocking.
+fn delete_ours(spooler: &dyn Spooler, printer: &str, job: &QueueJob, seen: Watched) -> Watched {
+    let could_not =
+        |seen: Watched, e: SpoolError| seen.and(&format!("the service could not delete it: {e}"));
+    match spooler.job(printer, job.number) {
+        // It has printed after all.
+        Ok(None) => return Watched::delivered(),
+        Ok(Some(there)) if there.document != job.document => {
+            return seen.and(&format!(
+                "the service did not delete it: job {} of the queue is now called {:?}",
+                job.number, there.document
+            ))
+        }
+        Ok(Some(there)) => {
+            let mut watch = Watch::new();
+            if let Some(end) = watch.see(JobLook::There(there), Instant::now()) {
+                return end;
+            }
+            if watch.is_being_deleted() {
+                return watch.end();
+            }
+        }
+        Err(e) => return could_not(seen, e),
+    }
+    match spooler.delete(printer, job.number) {
+        Ok(()) => seen.cancelled(),
+        // Printed between the two calls.
+        Err(_) if matches!(spooler.job(printer, job.number), Ok(None)) => Watched::delivered(),
+        Err(e) => could_not(seen, e),
     }
 }
 
@@ -562,7 +774,12 @@ impl WindowsRaw {
         }
     }
 
-    async fn hand_over(&self, job_id: &str, bytes: &[u8]) -> Result<Handover, DeviceError> {
+    async fn hand_over(
+        &self,
+        job_id: &str,
+        bytes: &[u8],
+        within: Duration,
+    ) -> Result<Handover, DeviceError> {
         let Some(token) = self.sending.enter() else {
             return Err(DeviceError::new(
                 reason::DEVICE_TIMEOUT,
@@ -588,14 +805,16 @@ impl WindowsRaw {
                 !gave_up.load(Ordering::SeqCst)
             }))
         };
-        let handed = off_runtime(token, self.write_timeout, call).await;
+        let handed = off_runtime(token, within, call).await;
         self.remember(&chosen);
         let (printer, system_printer) = (chosen.shown(), chosen.system_printer());
         let result = match handed {
             Ok(Err(no_printer)) => Err(no_printer),
             Ok(Ok(Ok(number))) => Ok(Handover::Queued(QueueJob {
                 number,
+                document: job_id.to_string(),
                 system_printer: system_printer.clone(),
+                fate: Fate::default(),
             })),
             Ok(Ok(Err(HandOverError::Failed {
                 step,
@@ -630,7 +849,7 @@ impl WindowsRaw {
                         "the Windows queue of {printer:?} did not take the job within {} ms; if it \
                          had begun taking it, it may still print it later (look at the Windows \
                          queue before printing again)",
-                        self.write_timeout.as_millis()
+                        within.as_millis()
                     ),
                 ))
             }
@@ -642,107 +861,79 @@ impl WindowsRaw {
         result.map_err(|e| e.of(system_printer))
     }
 
-    /// Look at the printer; which one it was, for a look that goes on with its driver
-    /// (`windows_driver`).
-    pub(crate) async fn look_now(&self) -> Result<Chosen, DeviceError> {
+    /// Look at the printer: what its queue showed, if it could be read, and which printer it was, for a
+    /// look that goes on with its driver (`windows_driver`) — an error when it is not ready.
+    pub(crate) async fn look_now(
+        &self,
+        bound: Duration,
+    ) -> (Option<QueueView>, Result<Chosen, DeviceError>) {
         let Some(token) = self.reading.enter() else {
-            return Err(DeviceError::new(
+            let e = DeviceError::new(
                 reason::DEVICE_TIMEOUT,
                 format!(
                     "earlier looks at the Windows printer {:?} have not been answered yet",
                     self.printer
                 ),
-            ));
+            );
+            return (None, Err(e));
         };
         let chosen = Chosen::new(&self.printer);
         let (s, which) = (self.spooler.clone(), chosen.clone());
-        let call = move || -> Result<_, DeviceError> { Ok(s.printer(&which.name(&*s)?)) };
-        let looked = off_runtime(token, self.write_timeout, call).await;
+        let call = move || -> Result<_, DeviceError> { Ok(s.queue(&which.name(&*s)?)) };
+        let looked = off_runtime(token, bound, call).await;
         self.remember(&chosen);
         let printer = chosen.shown();
         let view = match looked {
             Ok(Ok(Ok(view))) => view,
-            Ok(Err(no_printer)) => return Err(no_printer),
+            Ok(Err(no_printer)) => return (None, Err(no_printer)),
             Ok(Ok(Err(e))) => {
-                return Err(DeviceError::new(
+                let e = DeviceError::new(
                     reason::DEVICE_CONNECT,
                     format!("Windows printer {printer:?}: {e}"),
-                ))
+                );
+                return (None, Err(e));
             }
             Err(Stopped::TimedOut) => {
-                return Err(DeviceError::new(
+                let e = DeviceError::new(
                     reason::DEVICE_TIMEOUT,
                     format!(
                         "the print system did not tell the state of {printer:?} within {} ms",
-                        self.write_timeout.as_millis()
+                        bound.as_millis()
                     ),
-                ))
+                );
+                return (None, Err(e));
             }
             Err(Stopped::Panicked(e)) => {
-                return Err(DeviceError::new(
+                let e = DeviceError::new(
                     reason::DEVICE_CONNECT,
                     format!("looking at the Windows printer {printer:?} failed: {e}"),
-                ))
+                );
+                return (None, Err(e));
             }
         };
-        let problems = printer_problems(view.status, view.attributes);
-        if problems.is_empty() {
+        let PrinterView { status, attributes } = view.printer;
+        let problems = printer_problems(status, attributes);
+        let looked = if problems.is_empty() {
             Ok(chosen)
         } else {
             Err(DeviceError::new(
                 reason::DEVICE_CONNECT,
                 format!(
-                    "Windows printer {printer:?} is not ready: {} (status 0x{:08X}, attributes 0x{:08X})",
-                    problems.join(", "),
-                    view.status,
-                    view.attributes
+                    "Windows printer {printer:?} is not ready: {} (status 0x{status:08X}, attributes 0x{attributes:08X})",
+                    problems.join(", ")
                 ),
             ))
-        }
-    }
-
-    /// A look at a handed-over job, in the queue of the printer it went to: a default printer
-    /// that has changed since is not asked about it.
-    async fn read_job(&self, job: &QueueJob, bound: Duration) -> JobLook {
-        let Some(token) = self.reading.enter() else {
-            return JobLook::NotRead(
-                "earlier reads of the queue have not been answered yet".into(),
-            );
         };
-        let name = job
-            .system_printer
-            .clone()
-            .unwrap_or_else(|| self.printer.clone());
-        let (s, number) = (self.spooler.clone(), job.number);
-        match off_runtime(token, bound, move || s.job(&name, number)).await {
-            Ok(Ok(None)) => JobLook::Gone,
-            Ok(Ok(Some(job))) => JobLook::There(job),
-            Ok(Err(e)) => JobLook::NotRead(e.to_string()),
-            Err(Stopped::TimedOut) => {
-                JobLook::NotRead("the print system did not answer in time".into())
-            }
-            Err(Stopped::Panicked(e)) => JobLook::NotRead(e),
-        }
+        (Some(view), looked)
     }
 
-    async fn follow_job(&self, job: &QueueJob, wait: Duration) -> (Outcome, Option<String>) {
-        let deadline = tokio::time::Instant::now() + wait;
-        let mut follow = Follow::new();
-        loop {
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            if let Some(answer) = follow.see(self.read_job(job, left).await) {
-                return answer;
-            }
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            tokio::time::sleep(FOLLOW_EVERY.min(left)).await;
+    fn jobs(&self) -> JobReader {
+        JobReader {
+            printer: self.printer.clone(),
+            spooler: self.spooler.clone(),
+            reading: self.reading.clone(),
+            write_timeout: self.write_timeout,
         }
-        follow.end()
     }
 }
 
@@ -752,11 +943,45 @@ impl Device for WindowsRaw {
         job_id: &'a str,
         bytes: &'a [u8],
     ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
-        Box::pin(self.hand_over(job_id, bytes))
+        Box::pin(self.hand_over(job_id, bytes, self.write_timeout))
     }
 
-    fn look(&self) -> DeviceFuture<'_, Result<(), DeviceError>> {
-        Box::pin(async move { self.look_now().await.map(drop) })
+    fn print_within<'a>(
+        &'a self,
+        job_id: &'a str,
+        bytes: &'a [u8],
+        _line: Option<&'a Line>,
+        within: Duration,
+    ) -> DeviceFuture<'a, Result<Handover, DeviceError>> {
+        Box::pin(self.hand_over(job_id, bytes, within))
+    }
+
+    fn look<'a>(
+        &'a self,
+        pen: Option<&'a Pen>,
+    ) -> DeviceFuture<'a, Result<Option<DriverPage>, DeviceError>> {
+        Box::pin(async move { self.look_at_queue(pen).await.1 })
+    }
+
+    fn look_at_queue<'a>(&'a self, _pen: Option<&'a Pen>) -> DeviceFuture<'a, LookedAtQueue> {
+        Box::pin(async move {
+            let (view, looked) = self.look_now(self.write_timeout).await;
+            (view, looked.map(|_| None))
+        })
+    }
+
+    fn queue_trouble(&self) -> DeviceFuture<'_, Option<(Status, String)>> {
+        Box::pin(async {
+            let bound = self.write_timeout.min(QUEUE_ANSWERS);
+            let (view, looked) = self.look_now(bound).await;
+            let status = status_of(&view?);
+            let text = looked.err().map(|e| e.text).unwrap_or_default();
+            (status.ready == Ready::No).then_some((status, text))
+        })
+    }
+
+    fn busy(&self) -> bool {
+        self.sending.busy() + self.reading.busy() > 0
     }
 
     fn follow<'a>(
@@ -764,7 +989,27 @@ impl Device for WindowsRaw {
         job: &'a QueueJob,
         wait: Duration,
     ) -> DeviceFuture<'a, (Outcome, Option<String>)> {
-        Box::pin(self.follow_job(job, wait))
+        Box::pin(async move { self.jobs().follow(job, wait).await })
+    }
+
+    fn watch<'a>(
+        &'a self,
+        job: &'a QueueJob,
+        wait: Duration,
+        stuck: StuckJob,
+    ) -> DeviceFuture<'a, Watched> {
+        let jobs = self.jobs();
+        match stuck {
+            StuckJob::Leave => Box::pin(async move { jobs.watch(job, wait, stuck).await }),
+            // Its own task: a caller that went away is no reason to leave the job there.
+            StuckJob::Cancel => Box::pin(async move {
+                let job = job.clone();
+                let watched = tokio::spawn(async move { jobs.watch(&job, wait, stuck).await });
+                watched
+                    .await
+                    .unwrap_or_else(|e| Watched::waiting(Some(e.to_string())))
+            }),
+        }
     }
 
     fn system_printer(&self) -> Option<String> {

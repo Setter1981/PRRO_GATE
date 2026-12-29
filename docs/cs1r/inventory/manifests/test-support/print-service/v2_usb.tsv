@@ -1,0 +1,6 @@
+test-support	print-service	print-service::v2_usb	a_build_without_usb_printers_says_so	false
+test-support	print-service	print-service::v2_usb	a_kept_printer_that_was_plugged_in_again_is_found_by_its_description	false
+test-support	print-service	print-service::v2_usb	a_look_tells_the_port_status	false
+test-support	print-service	print-service::v2_usb	a_printer_that_cannot_be_opened_is_told_by_its_name	false
+test-support	print-service	print-service::v2_usb	a_usb_printer_gets_the_bytes_a_network_one_gets	false
+test-support	print-service	print-service::v2_usb	the_connected_printers_are_listed	false

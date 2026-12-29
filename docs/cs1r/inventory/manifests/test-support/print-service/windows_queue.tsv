@@ -6,6 +6,7 @@ test-support	print-service	print-service::windows_queue	a_job_goes_into_the_queu
 test-support	print-service	print-service::windows_queue	a_job_is_followed_in_the_queue_it_went_to_when_the_default_printer_changes	false
 test-support	print-service	print-service::windows_queue	a_job_still_in_the_queue_is_accepted_not_finished_with_the_queues_words_never_failed	false
 test-support	print-service	print-service::windows_queue	a_printer_the_settings_name_never_asks_for_the_default_one	false
+test-support	print-service	print-service::windows_queue	a_slow_queue_is_waited_for_longer_with_a_font	false
 test-support	print-service	print-service::windows_queue	a_spooler_that_hangs_times_the_job_out_the_worker_goes_on_and_nothing_starts_late	false
 test-support	print-service	print-service::windows_queue	a_status_flag_alone_never_fails_a_job	false
 test-support	print-service	print-service::windows_queue	every_job_flag_has_its_word	false

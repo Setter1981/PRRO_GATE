@@ -1,0 +1,2 @@
+live-dps	print-service	print-service::v2_serial_unix	a_job_goes_through_the_systems_own_calls	false
+live-dps	print-service	print-service::v2_serial_unix	a_link_to_a_port_and_the_port_are_one_printer	false

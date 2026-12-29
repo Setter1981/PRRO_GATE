@@ -1,0 +1,9 @@
+test-support	print-service	print-service::v2_items	a_logo_is_named_to_the_printer_by_its_number	false
+test-support	print-service	print-service::v2_items	a_preview_shows_tables_images_and_logos	false
+test-support	print-service	print-service::v2_items	a_table_stands_in_columns_and_a_sum_is_never_cut	false
+test-support	print-service	print-service::v2_items	an_image_and_a_logo_the_printer_has_not_are_left_out_of_the_job	false
+test-support	print-service	print-service::v2_items	an_image_goes_as_a_picture_at_its_place	false
+test-support	print-service	print-service::v2_items	an_item_with_anything_wrong_is_a_bad_request_naming_the_field	false
+test-support	print-service	print-service::v2_items	enlarged_letters_take_as_many_times_the_room	false
+test-support	print-service	print-service::v2_items	the_drivers_page_has_them_too	false
+test-support	print-service	print-service::v2_items	underlined_and_inverse_end_with_their_item	false
