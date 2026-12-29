@@ -5,6 +5,9 @@
 use sqlx::SqlitePool;
 
 use prro::db::models::enums::NodeMode;
+use prro::db::models::ids::RequestId;
+use prro::db::repositories::ingress_inbox::{self, InboxRow, NewInboxEntry};
+use prro::runtime::ingress::replay::{resolve_replay, ReplayResolution};
 
 use crate::common::scripted_dps::PeerLedger;
 use crate::interp::{self, FuzzCtx};
@@ -24,8 +27,9 @@ use crate::{
 /// gateway's own) and the row.
 type Ledger = Vec<(String, Vec<(String, String)>)>;
 
-/// Every row of every table that says something of a register, but for what a refused request and
-/// a refused action may write: the request box and the journal. The trace of the sends is held by
+/// Every row of every table that says something of a register, but for what a refused request, a
+/// refused action and a start may write (a start closes the open requests, by their documents):
+/// the request box and the journal. The trace of the sends is held by
 /// its keys only: the interpreter moves its times by hand (`let_the_resend_window_pass`).
 ///
 /// Whose a row is, its table's columns say: its fiscal number; without one, its document's.
@@ -273,10 +277,14 @@ async fn a_register_deregistered_online_is_frozen() {
 
 /// The unseeded run's case (`harness_registration_multi_fn`), shortest form: a register the tax
 /// service has struck off beside one the process died in a send of. A step of the first moves
-/// nothing of the second; the start settles the second's cut send — the reservation and the stop,
-/// and no other row — and nothing of the first ([`frozen_step`] holds both).
+/// nothing of the second ([`frozen_step`] holds it); the start settles the second's cut send: the
+/// reservation and the stop. Of the first it closes the open requests, and moves nothing else that
+/// [`whole_ledger`] holds: a request whose document was issued is `DONE`, and a repeat of its key
+/// is answered as before; one the process died with before a document was made is `REJECTED`, and
+/// its repeat is told so instead of "in progress" for ever.
 #[tokio::test]
-async fn a_start_settles_the_register_beside_a_deregistered_one_and_nothing_of_it() {
+async fn a_start_closes_the_open_requests_of_a_deregistered_register_and_moves_nothing_else_of_it()
+{
     let mut pair = s3_multi_fixture(time_model::Lifted::default()).await;
     let mut st = CrashState::default();
     for (at, op) in [
@@ -294,6 +302,28 @@ async fn a_start_settles_the_register_beside_a_deregistered_one_and_nothing_of_i
     let beside = pair[1].0.fn_id().to_string();
     let cut = tip_guard::crash_left_reservation(&pool, &beside).await;
     assert!(cut.is_some(), "no send was cut");
+
+    let struck_off = pair[0].0.fn_id().to_string();
+    let sale = "idem-fuzz-1";
+    request_without_a_document(&pool, &struck_off, sale, "cut-short").await;
+    let issued = "OFFLINE_LOCAL_ACK";
+    let open = [
+        ("SELL", "PROCESSING", issued),
+        ("OFFLINE_SESSION_BEGIN", "PROCESSING", issued),
+        ("SELL", "REJECTED", "no document"),
+        ("SELL", "NEW", "no document"),
+    ];
+    assert_eq!(requests(&pool, &struck_off).await, open.map(owned));
+    let sale_before = asked_again(&pool, &struck_off, sale).await;
+    assert!(
+        matches!(&sale_before, ReplayResolution::Completed(r) if r.issued_offline),
+        "{sale_before:?}"
+    );
+    let cut_short = asked_again(&pool, &struck_off, "cut-short").await;
+    assert!(
+        matches!(&cut_short, ReplayResolution::InProgress(e) if e.error_code == "IN_PROGRESS"),
+        "{cut_short:?}"
+    );
     let before = whole_ledger(&pool).await;
 
     let (ctx, model, s3) = &mut pair[0];
@@ -315,6 +345,73 @@ async fn a_start_settles_the_register_beside_a_deregistered_one_and_nothing_of_i
     assert_eq!(moved, both);
     assert_eq!(pair[1].0.active_held_reservation().await, cut);
     assert_eq!(pair[1].0.read_node_mode().await, NodeMode::StopMode);
+
+    let closed = [
+        ("SELL", "DONE", issued),
+        ("OFFLINE_SESSION_BEGIN", "DONE", issued),
+        ("SELL", "REJECTED", "no document"),
+        ("SELL", "REJECTED", "no document"),
+    ];
+    assert_eq!(requests(&pool, &struck_off).await, closed.map(owned));
+    let sale_after = asked_again(&pool, &struck_off, sale).await;
+    assert_eq!(sale_after, sale_before, "the repeat of an issued sale");
+    let cut_short = asked_again(&pool, &struck_off, "cut-short").await;
+    assert!(
+        matches!(&cut_short, ReplayResolution::Failed(e) if e.error_code == "INBOX_REJECTED"),
+        "{cut_short:?}"
+    );
+}
+
+type Request = (String, String, String);
+
+fn owned((operation, status, document): (&str, &str, &str)) -> Request {
+    (operation.into(), status.into(), document.into())
+}
+
+/// The register's requests in the order they came: what was asked, the row's status, the state of
+/// its document.
+async fn requests(pool: &SqlitePool, register: &str) -> Vec<Request> {
+    sqlx::query_as(
+        "SELECT i.operation_type, i.status, COALESCE(fd.state, 'no document') \
+         FROM ingress_inbox i LEFT JOIN fiscal_documents fd ON fd.request_id = i.request_id \
+         WHERE i.fiscal_number = ? ORDER BY i.rowid",
+    )
+    .bind(register)
+    .fetch_all(pool)
+    .await
+    .expect("the request box")
+}
+
+async fn request_of(pool: &SqlitePool, register: &str, key: &str) -> InboxRow {
+    let found = ingress_inbox::find_by_key(pool, register, key).await;
+    found.expect("the request box").expect("the request")
+}
+
+/// What a repeat of the key is answered: production's own resolver.
+async fn asked_again(pool: &SqlitePool, register: &str, key: &str) -> ReplayResolution {
+    let row = request_of(pool, register, key).await;
+    resolve_replay(&row, pool).await.expect("the answer")
+}
+
+/// A request like `like`'s under a new key, taken in and never begun: the process died there.
+async fn request_without_a_document(pool: &SqlitePool, register: &str, like: &str, key: &str) {
+    let row = request_of(pool, register, like).await;
+    let entry = NewInboxEntry {
+        request_id: *RequestId::new().as_bytes(),
+        fiscal_number: row.fiscal_number,
+        protocol: row.protocol,
+        operation_type: row.operation_type,
+        idempotency_key: key.into(),
+        payload_json: row.payload_json,
+        payload_sha256_canonical: row.payload_sha256_canonical,
+        correlation_id: None,
+        signed_by_cashier_id: row.signed_by_cashier_id,
+        driver_id: row.driver_id,
+        business_ts: row.business_ts,
+        total_sum_kop: row.total_sum_kop,
+    };
+    let taken = ingress_inbox::insert(pool, &entry).await;
+    taken.expect("the request is taken in");
 }
 
 /// The verdict on a register with undelivered documents: selling offline, and stopped in the middle
