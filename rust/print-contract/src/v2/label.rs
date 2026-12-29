@@ -47,8 +47,18 @@
 //! | `width_mm`, `height_mm` | 10 to 300, one decimal at most | required |
 //! | `media` | `gap` (labels with a gap between them), `black_mark`, `continuous` | `gap` |
 //! | `gap_mm` | 0 to 20, one decimal at most: the gap, or the height of the mark. Refused with `continuous`. ZPL has no command for it: the printer measures it itself | 2 |
+//! | `feed_mm` | `continuous` only: 0 to 100, one decimal at most, the empty paper after the label. It makes the label longer; an item has no place on it | 0 |
 //! | `copies` | 1 to 999 | 1 |
+//! | `offset_x_mm`, `offset_y_mm` | -20 to 20: everything moved to the right and down, or back | not sent |
+//! | `direction` | 0, 1: which end of the label comes out first; 1 is turned by 180 degrees | not sent |
+//! | `after_print` | `tear`, `peel`, `cut` | not sent |
+//! | `cut_every` | with `cut` only: 1 to 999, a cut after so many labels | 1 |
+//! | `print_mode` | `direct_thermal`, `thermal_transfer` (with a ribbon) | not sent |
 //! | `items` | 1 to 200 of them | required |
+//!
+//! What is not sent stays as the printer has it, **and what was sent once stays too**: a printer keeps
+//! these settings for the labels that come next. ZPL moves a label back up by 120 dots at most (240 at
+//! 600 dpi): a further `offset_y_mm` is refused.
 //!
 //! ## The items
 //!
@@ -58,8 +68,11 @@
 //! | kind | fields | |
 //! |---|---|---|
 //! | `text` | `text`, `font`, `scale_x`, `scale_y`, `height_mm`, `rotate` | one line, not wrapped. `font` is the printer's own name of it: in TSPL `"1"` to `"8"`, or that of a font loaded into the printer (default `"2"`); in ZPL one character, `A` to `Z` or `0` to `9` (default `"0"`). `scale_x`, `scale_y`: 1 to 10 (default 1); in ZPL that many times 20 dots. `height_mm` (ZPL only, instead of the scales): the height of the letters, 1.5 to 100 |
-//! | `barcode` | `symbology`, `data`, `height_mm`, `text`, `module`, `rotate` | `code128`, `code39`, `ean13`, `ean8`, `upca`, `itf` ("Bar codes" below). `height_mm`: 1 to 300 (default 10). `text`: `below` (default), `none`. `module`: the narrow bar, 1 to 10 dots (default 2) |
+//! | `text` in a box | besides: `width_mm`, `lines`, `align` | with `width_mm` **the printer** wraps the text to that width. `lines`: 1 to 50 (default: as many as there is place for down to the label's end; required with a `rotate`). `align`: `left` (default), `center`, `right` |
+//! | `barcode` | `symbology`, `data`, `height_mm`, `text`, `module`, `rotate` | "Bar codes" below. `height_mm`: 1 to 300 (default 10). `text`: `below` (default), `none`. `module`: the narrow bar, 1 to 10 dots (default 2) |
 //! | `qr` | `data`, `cell`, `ecc`, `rotate` | `cell`: 1 to 10 dots a module (default 4). `ecc`: `L`, `M` (default), `Q`, `H`. ZPL cannot turn one: another `rotate` than 0 is refused |
+//! | `datamatrix` | `data`, `module`, `rotate` | 1 to 1556 characters of ASCII, space to `~`, and the separator GS ("GS1" below). `module`: 1 to 10 dots (default 4) |
+//! | `pdf417` | `data`, `module`, `height_mm`, `rotate` | 1 to 1000 characters of ASCII, space to `~`. `module`: 2 to 9 dots (default 2). `height_mm`: about how high the code as a whole is, 1 to 300 (default 10) |
 //! | `image` | `data`, `width_mm`, `rotate` | a PNG in base64, as an `image` of a receipt: black and white, 256 KiB at most, made smaller by a whole number of times to at most `width_mm` (default: what is left of the label), never larger |
 //! | `line` | `width_mm`, `height_mm` | a filled bar |
 //! | `box` | `width_mm`, `height_mm`, `thickness_mm` | a frame. `thickness_mm`: 0.1 to 30 (default 0.3) |
@@ -80,11 +93,21 @@
 //! | symbology | data |
 //! |---|---|
 //! | `code128` | 1 to 48 characters of ASCII, space to `~` |
-//! | `code39` | 1 to 48: digits, capital Latin letters, space, `-.$/+%` |
-//! | `ean13`, `ean8`, `upca` | 12, 7 or 11 digits; or with the check digit 13, 8 or 12, which must be right |
+//! | `code39`, `code93` | 1 to 48: digits, capital Latin letters, space, `-.$/+%` |
+//! | `ean13`, `ean8`, `upca`, `itf14` | 12, 7, 11 or 13 digits; or with the check digit 13, 8, 12 or 14, which must be right |
 //! | `itf` | 2 to 48 digits, an even number of them |
+//! | `gs1_128` | 3 to 48 characters of ASCII, space to `~`, and GS ("GS1" below); the first two are digits. With `tspl` no `!` |
 //!
 //! With `tspl` the `module` of `ean13`, `ean8` and `upca` is 8 at most.
+//!
+//! ### GS1: the separator and the beginning
+//!
+//! GS1 data is written without the brackets round its application identifiers, and a value of no fixed
+//! length that is not the last is ended by the character GS, in JSON `\u001d`:
+//! `"010482000000001810LOT7\u001d21A1"`. A `gs1_128` gets its sign FNC1 at the beginning from the
+//! service, and an FNC1 for each GS. A `datamatrix` is a GS1 one if its data **begins** with a GS: that
+//! one is sent as FNC1, and every other as the character itself. Without it the code has just these
+//! characters.
 //!
 //! ## Preview
 //!
@@ -97,12 +120,22 @@ use serde::{Deserialize, Serialize};
 
 pub use super::BarcodeText;
 use super::{Connection, Mode, Substituted, Unencodable};
+use crate::Align;
 
 /// How many items a label may have.
 pub const ITEMS: RangeInclusive<usize> = 1..=200;
 
 /// The item kinds (the `kind` of a [`LabelItem`]).
-pub const ITEM_KINDS: &[&str] = &["text", "barcode", "qr", "image", "line", "box"];
+pub const ITEM_KINDS: &[&str] = &[
+    "text",
+    "barcode",
+    "qr",
+    "datamatrix",
+    "pdf417",
+    "image",
+    "line",
+    "box",
+];
 
 /// What the width and the height of a label may be, in millimetres.
 pub const SIDE_MM: RangeInclusive<f64> = 10.0..=300.0;
@@ -112,7 +145,19 @@ pub const GAP_MM: RangeInclusive<f64> = 0.0..=20.0;
 /// `gap_mm` when it is left out.
 pub const DEFAULT_GAP_MM: f64 = 2.0;
 
+/// What `feed_mm` may be.
+pub const FEED_MM: RangeInclusive<f64> = 0.0..=100.0;
+
+/// What `offset_x_mm` and `offset_y_mm` may be.
+pub const OFFSET_MM: RangeInclusive<f64> = -20.0..=20.0;
+
+/// What `direction` may be.
+pub const DIRECTIONS: RangeInclusive<u8> = 0..=1;
+
 pub const COPIES: RangeInclusive<u16> = 1..=999;
+
+/// What `cut_every` may be.
+pub const CUT_EVERY: RangeInclusive<u16> = 1..=999;
 
 /// The dots per inch a label printer may have.
 pub const DPI: &[u16] = &[203, 300, 600];
@@ -128,7 +173,10 @@ pub const SCALES: RangeInclusive<u8> = 1..=10;
 /// What `height_mm` of a `text` may be.
 pub const LETTER_MM: RangeInclusive<f64> = 1.5..=100.0;
 
-/// What `height_mm` of a `barcode` may be.
+/// What `lines` of a `text` may be.
+pub const LINES: RangeInclusive<u16> = 1..=50;
+
+/// What `height_mm` of a `barcode` and of a `pdf417` may be.
 pub const BARCODE_MM: RangeInclusive<f64> = 1.0..=300.0;
 
 pub const DEFAULT_BARCODE_MM: f64 = 10.0;
@@ -136,9 +184,22 @@ pub const DEFAULT_BARCODE_MM: f64 = 10.0;
 /// What the `module` of a `barcode` may be, in dots.
 pub const MODULES: RangeInclusive<u8> = 1..=10;
 
+/// The `module` of a `barcode` and of a `pdf417`.
 pub const DEFAULT_MODULE: u8 = 2;
 
-/// What the `cell` of a `qr` may be, in dots.
+/// What the `module` of a `pdf417` may be, in dots.
+pub const PDF417_MODULES: RangeInclusive<u8> = 2..=9;
+
+/// How many characters a `pdf417` may have: of any of them so many fit.
+pub const PDF417_CHARS: RangeInclusive<usize> = 1..=1000;
+
+/// How many characters a `datamatrix` may have: of any of them so many fit.
+pub const DATAMATRIX_CHARS: RangeInclusive<usize> = 1..=1556;
+
+/// The separator of GS1 data.
+pub const GS: char = '\u{1D}';
+
+/// What the `cell` of a `qr` and the `module` of a `datamatrix` may be, in dots.
 pub const CELLS: RangeInclusive<u8> = 1..=10;
 
 pub const DEFAULT_CELL: u8 = 4;
@@ -236,9 +297,27 @@ pub struct Label {
     /// One of [`GAP_MM`] (default [`DEFAULT_GAP_MM`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap_mm: Option<f64>,
+    /// `continuous` only: one of [`FEED_MM`] (default 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed_mm: Option<f64>,
     /// One of [`COPIES`] (default 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copies: Option<u16>,
+    /// One of [`OFFSET_MM`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_x_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_y_mm: Option<f64>,
+    /// One of [`DIRECTIONS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_print: Option<AfterPrint>,
+    /// With `cut` only: one of [`CUT_EVERY`] (default 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_every: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub print_mode: Option<PrintMode>,
     /// [`ITEMS`] of them.
     pub items: Vec<LabelItem>,
 }
@@ -252,6 +331,28 @@ pub enum Media {
     BlackMark,
     /// It does not: the paper has no end of a label.
     Continuous,
+}
+
+/// What a printer does when a label is printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AfterPrint {
+    /// It stops where the label is torn off.
+    Tear,
+    /// It takes the label off its backing, and waits until the label is taken.
+    Peel,
+    /// It cuts.
+    Cut,
+}
+
+/// What makes the letters black.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrintMode {
+    /// The paper itself.
+    DirectThermal,
+    /// A ribbon.
+    ThermalTransfer,
 }
 
 /// One thing on a label. Its corner is at `x_mm`, `y_mm`.
@@ -273,6 +374,15 @@ pub enum LabelItem {
         /// ZPL only, instead of the scales: one of [`LETTER_MM`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         height_mm: Option<f64>,
+        /// The printer wraps the text to it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width_mm: Option<f64>,
+        /// With `width_mm` only: one of [`LINES`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lines: Option<u16>,
+        /// With `width_mm` only (default `left`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        align: Option<Align>,
         /// One of [`ROTATIONS`] (default 0).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rotate: Option<u16>,
@@ -306,6 +416,31 @@ pub enum LabelItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ecc: Option<Ecc>,
         /// With ZPL 0 only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotate: Option<u16>,
+    },
+    Datamatrix {
+        x_mm: f64,
+        y_mm: f64,
+        /// [`DATAMATRIX_CHARS`] of them. A [`GS`] at the beginning makes it a GS1 code.
+        data: String,
+        /// One of [`CELLS`] (default [`DEFAULT_CELL`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        module: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotate: Option<u16>,
+    },
+    Pdf417 {
+        x_mm: f64,
+        y_mm: f64,
+        /// [`PDF417_CHARS`] of them.
+        data: String,
+        /// One of [`PDF417_MODULES`] (default [`DEFAULT_MODULE`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        module: Option<u8>,
+        /// The whole code: one of [`BARCODE_MM`] (default [`DEFAULT_BARCODE_MM`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height_mm: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rotate: Option<u16>,
     },
@@ -344,6 +479,8 @@ impl LabelItem {
             LabelItem::Text { .. } => "text",
             LabelItem::Barcode { .. } => "barcode",
             LabelItem::Qr { .. } => "qr",
+            LabelItem::Datamatrix { .. } => "datamatrix",
+            LabelItem::Pdf417 { .. } => "pdf417",
             LabelItem::Image { .. } => "image",
             LabelItem::Line { .. } => "line",
             LabelItem::Box { .. } => "box",
@@ -362,6 +499,12 @@ pub enum Symbology {
     Upca,
     /// Interleaved 2 of 5.
     Itf,
+    Code93,
+    /// The code of a box of goods, 14 digits.
+    Itf14,
+    /// Code 128 with the data of GS1.
+    #[serde(rename = "gs1_128")]
+    Gs1128,
 }
 
 /// How much of a QR code may be spoilt before it cannot be read, from the least to the most.

@@ -9,9 +9,10 @@
 
 use std::ops::RangeInclusive;
 
-use print_contract::v2::label::{Media, Symbology};
+use print_contract::v2::label::{AfterPrint, Media, PrintMode, Symbology, GS};
+use print_contract::Align;
 
-use crate::label::{Piece, Placed, Sheet, What};
+use crate::label::{check_digit, datamatrix, Piece, Placed, Sheet, What, PDF417_LEVEL};
 
 pub(crate) const DENSITY: RangeInclusive<u8> = 0..=30;
 
@@ -42,6 +43,28 @@ pub(crate) fn commands(sheet: &Sheet) -> Vec<Piece> {
         Media::Continuous => "N",
     };
     let mut head = format!("^XA\n^CI28\n^PW{width}\n^LL{height}\n^MN{media}\n");
+    head += match sheet.print_mode {
+        Some(PrintMode::DirectThermal) => "^MTD\n",
+        Some(PrintMode::ThermalTransfer) => "^MTT\n",
+        None => "",
+    };
+    head += match sheet.after_print {
+        Some(AfterPrint::Tear) => "^MMT\n",
+        Some(AfterPrint::Peel) => "^MMP\n",
+        Some(AfterPrint::Cut) => "^MMC\n",
+        None => "",
+    };
+    head += match sheet.direction {
+        Some(0) => "^PON\n",
+        Some(_) => "^POI\n",
+        None => "",
+    };
+    if let Some((x, y)) = sheet.offset {
+        // `^LH` has no sign, `^LS` counts to the left, and `^LT` is up when it is negative.
+        let (right, down) = (x.max(0), y.max(0));
+        let (left, up) = (-x.min(0), y.min(0));
+        head += &format!("^LH{right},{down}\n^LS{left}\n^LT{up}\n");
+    }
     if let Some(n) = sheet.density {
         head += &format!("~SD{n:02}\n");
     }
@@ -52,7 +75,12 @@ pub(crate) fn commands(sheet: &Sheet) -> Vec<Piece> {
     for item in &sheet.items {
         pieces.extend(command(item));
     }
-    let tail = format!("^PQ{}\n^XZ", sheet.copies);
+    let cut = match sheet.cut_every {
+        // `Y`: cut, and do not wait for a person.
+        Some(every) => format!(",{every},0,Y"),
+        None => String::new(),
+    };
+    let tail = format!("^PQ{}{cut}\n^XZ", sheet.copies);
     pieces.push(Piece::Commands(tail.into_bytes()));
     pieces
 }
@@ -75,14 +103,35 @@ fn field(data: &str) -> String {
     out + "^FS"
 }
 
-/// The data of a Code 128: in the code's own table (its set B) these three are called by other signs.
+/// The data of a Code 128: in the code's own table (its set B) these three are called by other signs, and
+/// the separator of GS1 is FNC1.
 fn code_128(data: &str) -> String {
     data.chars().fold(String::new(), |out, c| match c {
         '>' => out + ">0",
         '^' => out + "><",
         '~' => out + ">=",
+        GS => out + ">8",
         c => out + c.encode_utf8(&mut [0; 4]),
     })
+}
+
+/// A text or data in which `\` begins a sign (`\&`, a new line): it is written twice.
+fn backslashes(data: &str) -> String {
+    data.replace('\\', "\\\\")
+}
+
+/// The dots of a letter's height, and of its width, at so many times.
+pub(crate) fn letter(times: u8) -> u32 {
+    LETTER * u32::from(times)
+}
+
+/// By how many dots a label may be moved up.
+pub(crate) fn most_up(dpi: u16) -> i32 {
+    if dpi == 600 {
+        240
+    } else {
+        120
+    }
 }
 
 fn turned(degrees: u16) -> char {
@@ -103,14 +152,41 @@ fn command(item: &Placed) -> Vec<Piece> {
             font,
             scale: (across, down),
             height,
+            block,
         } => {
-            let scaled = |times: u8| LETTER * u32::from(times);
             let (height, width) = match height {
                 Some(height) => (*height, *height),
-                None => (scaled(*down), scaled(*across)),
+                None => (letter(*down), letter(*across)),
             };
-            let text = field(text);
+            let text = match block {
+                None => field(text),
+                Some(block) => {
+                    let align = match block.align {
+                        Align::Left => 'L',
+                        Align::Center => 'C',
+                        Align::Right => 'R',
+                    };
+                    let (width, lines) = (block.width, block.lines);
+                    let text = field(&backslashes(text));
+                    format!("^FB{width},{lines},0,{align}{text}")
+                }
+            };
             format!("{at}^A{font}{turn},{height},{width}{text}\n")
+        }
+        What::Datamatrix { data, module, .. } => {
+            // The sign is named: what it is without that depends on the age of the printer.
+            let data = field(&datamatrix(data, '_'));
+            format!("{at}^BX{turn},{module},200,,,,_{data}\n")
+        }
+        What::Pdf417 {
+            data,
+            module,
+            height,
+            ..
+        } => {
+            // The height of `^BY` is the whole code's when a row's is not said.
+            let data = field(&backslashes(data));
+            format!("{at}^BY{module},3,{height}^B7{turn},,{PDF417_LEVEL}{data}\n")
         }
         What::Barcode {
             symbology,
@@ -127,10 +203,16 @@ fn command(item: &Placed) -> Vec<Piece> {
                 Symbology::Ean13 => format!("^BE{turn},{h},{below},N"),
                 Symbology::Ean8 => format!("^B8{turn},{h},{below},N"),
                 Symbology::Upca => format!("^BU{turn},{h},{below},N,Y"),
-                Symbology::Itf => format!("^B2{turn},{h},{below},N,N"),
+                Symbology::Itf | Symbology::Itf14 => format!("^B2{turn},{h},{below},N,N"),
+                Symbology::Code93 => format!("^BA{turn},{h},{below},N,N"),
+                // `A`: it changes to pairs of digits and back by itself.
+                Symbology::Gs1128 => format!("^BC{turn},{h},{below},N,N,A"),
             };
             let data = match symbology {
                 Symbology::Code128 => format!("^FD{}^FS", code_128(data)),
+                // Pairs of digits from the start, and FNC1.
+                Symbology::Gs1128 => format!("^FD>;>8{}^FS", code_128(data)),
+                Symbology::Itf14 => field(&format!("{data}{}", check_digit(data))),
                 _ => field(data),
             };
             // Of the bars of two widths the wide one is three times the narrow one.

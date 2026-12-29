@@ -9,10 +9,11 @@ use std::fmt::Display;
 use std::ops::RangeInclusive;
 
 use print_contract::v2::label::{
-    self as wire, BarcodeText, Ecc, Label, LabelCodePage, LabelItem, LabelLanguage, LabelProfile,
-    Media, Symbology,
+    self as wire, AfterPrint, BarcodeText, Ecc, Label, LabelCodePage, LabelItem, LabelLanguage,
+    LabelProfile, Media, PrintMode, Symbology,
 };
 use print_contract::v2::{reason, Unencodable, BARCODE_CHARS, MAX_RAW_BYTES};
+use print_contract::Align;
 
 use crate::codepage::CodePage;
 use crate::image;
@@ -56,14 +57,18 @@ impl Page {
         }
     }
 
-    /// The bytes of `text`; it has only what the page prints, and the commands' own characters.
-    pub fn encode(self, text: &str) -> Vec<u8> {
+    /// The bytes of a command; the texts in it have only what the page prints. ASCII is itself on every
+    /// page, the ends of the lines too, which no page prints.
+    pub fn encode(self, command: &str) -> Vec<u8> {
         match self {
             Page::Single(page) => {
-                let byte = |c: char| page.encode(c).unwrap_or(b'?');
-                text.chars().map(byte).collect()
+                let byte = |c: char| match u8::try_from(c) {
+                    Ok(ascii) if ascii.is_ascii() => ascii,
+                    _ => page.encode(c).unwrap_or(b'?'),
+                };
+                command.chars().map(byte).collect()
             }
-            Page::Utf8 => text.as_bytes().to_vec(),
+            Page::Utf8 => command.as_bytes().to_vec(),
         }
     }
 
@@ -96,13 +101,20 @@ impl Display for Tenths {
 /// A label that is right, in the printer's dots.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Sheet {
-    /// Across and down.
+    /// Across and down, with the paper fed after the label.
     pub size: (Tenths, Tenths),
     pub size_dots: (u32, u32),
     pub media: Media,
     /// The gap, or the height of the mark.
     pub gap: Tenths,
     pub copies: u16,
+    /// To the right and down, in dots.
+    pub offset: Option<(i32, i32)>,
+    pub direction: Option<u8>,
+    pub after_print: Option<AfterPrint>,
+    /// Labels per cut, if it was said.
+    pub cut_every: Option<u16>,
+    pub print_mode: Option<PrintMode>,
     pub page: Page,
     pub density: Option<u8>,
     pub speed: Option<u8>,
@@ -128,14 +140,29 @@ pub(crate) enum What {
         scale: (u8, u8),
         /// The height of the letters in dots, instead of `scale`.
         height: Option<u32>,
+        /// Wrapped by the printer; `None`: one line.
+        block: Option<Block>,
     },
     Barcode {
         symbology: Symbology,
-        /// Without the check digit of an EAN or a UPC: the printer adds it.
+        /// Without the check digit of an EAN, a UPC or an ITF-14 ([`check_digit`]).
         data: String,
         height: u32,
         below: bool,
         module: u8,
+    },
+    Datamatrix {
+        data: String,
+        module: u8,
+        /// What is left of the label from its corner, across and down.
+        area: (u32, u32),
+    },
+    Pdf417 {
+        data: String,
+        module: u8,
+        height: u32,
+        /// What is left of the label from its corner along its rows.
+        width: u32,
     },
     Qr {
         data: String,
@@ -159,6 +186,15 @@ pub(crate) enum What {
         height: u32,
         thickness: u32,
     },
+}
+
+/// The box a text is wrapped in, in dots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Block {
+    pub width: u32,
+    pub height: u32,
+    pub lines: u32,
+    pub align: Align,
 }
 
 /// A piece of the printer's bytes.
@@ -306,6 +342,21 @@ fn sheet(
     let gap = label.gap_mm.unwrap_or(wire::DEFAULT_GAP_MM);
     let gap = within("gap_mm", gap, &wire::GAP_MM).and_then(|mm| tenths("gap_mm", mm));
     let copies = within("copies", label.copies.unwrap_or(1), &wire::COPIES);
+    if media != Media::Continuous && label.feed_mm.is_some() {
+        return Err(bad("label.feed_mm is for continuous media only"));
+    }
+    let feed_mm = label.feed_mm.unwrap_or(0.0);
+    let feed = within("feed_mm", feed_mm, &wire::FEED_MM).and_then(|mm| tenths("feed_mm", mm));
+    let feed = feed.map_err(of_label)?;
+    if label.cut_every.is_some() && label.after_print != Some(AfterPrint::Cut) {
+        return Err(bad("label.cut_every is for \"after_print\": \"cut\" only"));
+    }
+    if let Some(n) = label.cut_every {
+        within("cut_every", n, &wire::CUT_EVERY).map_err(of_label)?;
+    }
+    if let Some(n) = label.direction {
+        within("direction", n, &wire::DIRECTIONS).map_err(of_label)?;
+    }
     let count = within("items: their number", label.items.len(), &wire::ITEMS);
     count.map_err(of_label)?;
 
@@ -314,12 +365,18 @@ fn sheet(
         LabelLanguage::Zpl => LabelCodePage::Utf8,
     };
     let dpi = profile.dpi.unwrap_or(wire::DEFAULT_DPI);
+    let (across, down) = (dots(label.width_mm, dpi), dots(label.height_mm, dpi));
     let mut sheet = Sheet {
-        size: (width, height),
-        size_dots: (dots(label.width_mm, dpi), dots(label.height_mm, dpi)),
+        size: (width, Tenths(height.0 + feed.0)),
+        size_dots: (across, dots(label.height_mm + feed_mm, dpi)),
         media,
         gap: gap.map_err(of_label)?,
         copies: copies.map_err(of_label)?,
+        offset: offset(label, profile.language, dpi).map_err(of_label)?,
+        direction: label.direction,
+        after_print: label.after_print,
+        cut_every: label.cut_every,
+        print_mode: label.print_mode,
         page: Page::of(profile.code_page.unwrap_or(default_page)),
         density: profile.density,
         speed: profile.speed,
@@ -329,7 +386,7 @@ fn sheet(
         label,
         language: profile.language,
         dpi,
-        size_dots: sheet.size_dots,
+        size_dots: (across, down),
         page: sheet.page,
         unencodable: profile.unencodable.unwrap_or_default(),
         substituted,
@@ -347,6 +404,33 @@ fn sheet(
         sheet.items.push(placed);
     }
     Ok(sheet)
+}
+
+/// How far everything is moved, if it was said.
+fn offset(
+    label: &Label,
+    language: LabelLanguage,
+    dpi: u16,
+) -> Result<Option<(i32, i32)>, String> {
+    if label.offset_x_mm.is_none() && label.offset_y_mm.is_none() {
+        return Ok(None);
+    }
+    let moved = |field: &str, mm: Option<f64>| {
+        let mm = within(field, mm.unwrap_or(0.0), &wire::OFFSET_MM)?;
+        let far = i32::try_from(dots(mm.abs(), dpi)).unwrap_or(i32::MAX);
+        Ok::<i32, String>(if mm < 0.0 { -far } else { far })
+    };
+    let (x, y) = (
+        moved("offset_x_mm", label.offset_x_mm)?,
+        moved("offset_y_mm", label.offset_y_mm)?,
+    );
+    let most = zpl::most_up(dpi);
+    if language == LabelLanguage::Zpl && y < -most {
+        return Err(format!(
+            "offset_y_mm: {y} dots, and zpl moves a label up by {most} at most"
+        ));
+    }
+    Ok(Some((x, y)))
 }
 
 /// Where items are put, and by whom they are printed.
@@ -400,6 +484,12 @@ impl Place<'_> {
             | LabelItem::Qr {
                 x_mm, y_mm, rotate, ..
             }
+            | LabelItem::Datamatrix {
+                x_mm, y_mm, rotate, ..
+            }
+            | LabelItem::Pdf417 {
+                x_mm, y_mm, rotate, ..
+            }
             | LabelItem::Image {
                 x_mm, y_mm, rotate, ..
             } => (*x_mm, *y_mm, *rotate),
@@ -426,7 +516,11 @@ impl Place<'_> {
         let (width, height) = match &what {
             What::Line { width, height } | What::Box { width, height, .. } => (*width, *height),
             What::Image { width, rows, .. } => (*width, *rows),
-            What::Text { .. } | What::Barcode { .. } | What::Qr { .. } => (0, 0),
+            // The width a text is wrapped to is the caller's; how high it comes to be, the printer's.
+            What::Text {
+                block: Some(block), ..
+            } if rotate == 0 => (block.width, 0),
+            _ => (0, 0),
         };
         let (right, bottom) = (x + width, y + height);
         let (most_right, lowest) = self.size_dots;
@@ -461,27 +555,54 @@ impl Place<'_> {
                 scale_x,
                 scale_y,
                 height_mm,
+                width_mm,
+                lines,
+                align,
                 ..
             } => {
                 self.own_signs("text", &text)?;
                 let scale = |field, n: &Option<u8>| within(field, n.unwrap_or(1), &wire::SCALES);
+                let scale = (scale("scale_x", scale_x)?, scale("scale_y", scale_y)?);
+                let font = self.font(font.as_deref())?;
+                let height = match height_mm {
+                    Some(_) if scale_x.is_some() || scale_y.is_some() => {
+                        return Err("height_mm or the scales: give one or the other".into())
+                    }
+                    Some(_) if self.language == LabelLanguage::Tspl => {
+                        return Err("height_mm is not for tspl: scale_y is".into())
+                    }
+                    Some(mm) => {
+                        let mm = within("height_mm", *mm, &wire::LETTER_MM)?;
+                        Some(dots(mm, self.dpi))
+                    }
+                    None => None,
+                };
+                let block = match width_mm {
+                    Some(mm) => {
+                        let line = match self.language {
+                            LabelLanguage::Tspl => tspl::line(&font, scale.1, self.dpi),
+                            LabelLanguage::Zpl => Some(height.unwrap_or(zpl::letter(scale.1))),
+                        };
+                        let width = self.length("width_mm", *mm)?;
+                        let (height, lines) = self.lines(*lines, line, at.1, rotate)?;
+                        Some(Block {
+                            width,
+                            height,
+                            lines,
+                            align: align.unwrap_or_default(),
+                        })
+                    }
+                    None if lines.is_some() || align.is_some() => {
+                        return Err("lines and align are for a text with width_mm".into())
+                    }
+                    None => None,
+                };
                 What::Text {
                     text,
-                    font: self.font(font.as_deref())?,
-                    scale: (scale("scale_x", scale_x)?, scale("scale_y", scale_y)?),
-                    height: match height_mm {
-                        Some(_) if scale_x.is_some() || scale_y.is_some() => {
-                            return Err("height_mm or the scales: give one or the other".into())
-                        }
-                        Some(_) if self.language == LabelLanguage::Tspl => {
-                            return Err("height_mm is not for tspl: scale_y is".into())
-                        }
-                        Some(mm) => {
-                            let mm = within("height_mm", *mm, &wire::LETTER_MM)?;
-                            Some(dots(mm, self.dpi))
-                        }
-                        None => None,
-                    },
+                    font,
+                    scale,
+                    height,
+                    block,
                 }
             }
             LabelItem::Barcode {
@@ -501,6 +622,12 @@ impl Place<'_> {
                 }
                 let data = barcode_data(*symbology, data)?;
                 self.own_signs("data", &data)?;
+                if self.language == LabelLanguage::Tspl
+                    && *symbology == Symbology::Gs1128
+                    && data.contains('!')
+                {
+                    return Err("data of gs1_128 has \"!\", and tspl takes it for a command".into());
+                }
                 What::Barcode {
                     symbology: *symbology,
                     data,
@@ -537,16 +664,55 @@ impl Place<'_> {
                     ecc,
                 }
             }
+            LabelItem::Datamatrix { data, module, .. } => {
+                let module = module.unwrap_or(wire::DEFAULT_CELL);
+                within("module", module, &wire::CELLS)?;
+                let count = data.chars().count();
+                let right = |c: char| is_plain(c) || c == wire::GS;
+                let chars = wire::DATAMATRIX_CHARS;
+                let nothing = data.chars().all(|c| c == wire::GS);
+                if nothing || !chars.contains(&count) || !data.chars().all(right) {
+                    let (least, most) = (chars.start(), chars.end());
+                    return Err(format!(
+                        "data must be {least} to {most} characters of ASCII, space to \"~\", and GS"
+                    ));
+                }
+                self.own_signs("data", data)?;
+                What::Datamatrix {
+                    data: data.clone(),
+                    module,
+                    area: self.left(at),
+                }
+            }
+            LabelItem::Pdf417 {
+                data,
+                module,
+                height_mm,
+                ..
+            } => {
+                let height = height_mm.unwrap_or(wire::DEFAULT_BARCODE_MM);
+                within("height_mm", height, &wire::BARCODE_MM)?;
+                let module = module.unwrap_or(wire::DEFAULT_MODULE);
+                within("module", module, &wire::PDF417_MODULES)?;
+                let chars = wire::PDF417_CHARS;
+                if !chars.contains(&data.chars().count()) || !data.chars().all(is_plain) {
+                    let (least, most) = (chars.start(), chars.end());
+                    return Err(format!(
+                        "data must be {least} to {most} characters of ASCII, space to \"~\""
+                    ));
+                }
+                self.own_signs("data", data)?;
+                What::Pdf417 {
+                    data: data.clone(),
+                    module,
+                    height: dots(height, self.dpi).max(1),
+                    width: self.along(at, rotate),
+                }
+            }
             LabelItem::Image { data, width_mm, .. } => {
-                let (across, down) = (self.size_dots.0 - at.0, self.size_dots.1 - at.1);
-                let left = if [90, 270].contains(&rotate) {
-                    down
-                } else {
-                    across
-                };
                 let most = match width_mm {
                     Some(mm) => self.length("width_mm", *mm)?,
-                    None => left.max(1),
+                    None => self.along(at, rotate),
                 };
                 let picture = image::picture(data, u16::try_from(most).unwrap_or(u16::MAX));
                 // It names the field with the item: `image.data`.
@@ -590,6 +756,47 @@ impl Place<'_> {
         })
     }
 
+    /// What is left of the label from `at`, across and down: a dot at least.
+    fn left(&self, at: (u32, u32)) -> (u32, u32) {
+        let (width, height) = self.size_dots;
+        let left = |side: u32, at: u32| side.saturating_sub(at).max(1);
+        (left(width, at.0), left(height, at.1))
+    }
+
+    /// What is left of it along the rows of an item that is turned.
+    fn along(&self, at: (u32, u32), rotate: u16) -> u32 {
+        let (across, down) = self.left(at);
+        if [90, 270].contains(&rotate) {
+            down
+        } else {
+            across
+        }
+    }
+
+    /// How high a wrapped text is, and in how many lines. `line`: how high one is, if the font tells.
+    fn lines(
+        &self,
+        lines: Option<u16>,
+        line: Option<u32>,
+        y: u32,
+        rotate: u16,
+    ) -> Result<(u32, u32), String> {
+        if let Some(n) = lines {
+            let n = u32::from(within("lines", n, &wire::LINES)?);
+            return match line {
+                Some(line) => Ok((n * line, n)),
+                None => Err("lines: how high a line of this font is is not known".into()),
+            };
+        }
+        if rotate != 0 {
+            return Err("lines must be given for a text with width_mm that is turned".into());
+        }
+        let (_, down) = self.left((0, y));
+        let most = u32::from(*wire::LINES.end());
+        let fit = line.map_or(most, |line| down / line.max(1));
+        Ok((down, fit.clamp(1, most)))
+    }
+
     /// The font, by the printer's own name of it.
     fn font(&self, font: Option<&str>) -> Result<String, String> {
         let (default, right, form) = match self.language {
@@ -616,8 +823,13 @@ impl Place<'_> {
     }
 }
 
-/// The characters of Code 39 besides digits and capital letters.
+/// The characters of Code 39 and Code 93 besides digits and capital letters.
 const CODE_39: &str = " -.$/+%";
+
+/// A character of ASCII that is no command to anybody.
+fn is_plain(c: char) -> bool {
+    (' '..='~').contains(&c)
+}
 
 /// What the printer is given for `data`; or why no such bar code can be.
 fn barcode_data(symbology: Symbology, data: &str) -> Result<String, String> {
@@ -626,22 +838,38 @@ fn barcode_data(symbology: Symbology, data: &str) -> Result<String, String> {
     let digits = data.chars().all(|c| c.is_ascii_digit());
     let count = data.chars().count();
     let long = chars.contains(&count);
+    let name = format!("{symbology:?}").to_lowercase();
     let with_check = match symbology {
         Symbology::Code128 => {
-            if !long || !data.chars().all(|c| (' '..='~').contains(&c)) {
+            if !long || !data.chars().all(is_plain) {
                 return Err(format!(
                     "data of code128 must be {least} to {most} characters of ASCII, space to \"~\""
                 ));
             }
             return Ok(data.to_string());
         }
-        Symbology::Code39 => {
+        Symbology::Gs1128 => {
+            // A value between two separators, and no separator at the ends.
+            let mut values = data.split(wire::GS);
+            let right = values.all(|value| {
+                let ai = value.as_bytes().get(..2);
+                ai.is_some_and(|ai| ai.iter().all(u8::is_ascii_digit)) && value.len() > 2
+            });
+            if !right || !long || !data.chars().all(|c| is_plain(c) || c == wire::GS) {
+                return Err(format!(
+                    "data of gs1_128 must be 3 to {most} characters of ASCII, space to \"~\", with \
+                     GS between the values, each of which begins with the digits of its identifier"
+                ));
+            }
+            return Ok(data.to_string());
+        }
+        Symbology::Code39 | Symbology::Code93 => {
             let has = |c: char| {
                 c.is_ascii_digit() || c.is_ascii_uppercase() || CODE_39.contains(c)
             };
             if !long || !data.chars().all(has) {
                 return Err(format!(
-                    "data of code39 must be {least} to {most} digits, capital Latin letters and \
+                    "data of {name} must be {least} to {most} digits, capital Latin letters and \
                      {CODE_39:?}"
                 ));
             }
@@ -658,9 +886,9 @@ fn barcode_data(symbology: Symbology, data: &str) -> Result<String, String> {
         Symbology::Ean13 => 13,
         Symbology::Ean8 => 8,
         Symbology::Upca => 12,
+        Symbology::Itf14 => 14,
     };
     if !digits || !(with_check - 1..=with_check).contains(&count) {
-        let name = format!("{symbology:?}").to_lowercase();
         return Err(format!(
             "data of {name} must be {} digits, or {with_check} with the check digit",
             with_check - 1
@@ -676,9 +904,34 @@ fn barcode_data(symbology: Symbology, data: &str) -> Result<String, String> {
     Ok(body.to_string())
 }
 
-/// The last digit of an EAN or a UPC with these digits before it: they are weighed by 3 and 1 in turn,
-/// the last one by 3.
-fn check_digit(digits: &str) -> u32 {
+/// How much of a PDF417 may be spoilt, 0 to 8: for a code of a few dozen characters two are enough,
+/// and for a few hundred three.
+pub(crate) const PDF417_LEVEL: u8 = 3;
+
+/// The data of a DataMatrix with `sign` before what is not a letter, as both languages have it: FNC1 is
+/// `1`, the separator `]`, and the sign itself is written twice.
+pub(crate) fn datamatrix(data: &str, sign: char) -> String {
+    let (gs1, data) = match data.strip_prefix(wire::GS) {
+        Some(rest) => (true, rest),
+        None => (false, data),
+    };
+    let mut out = String::new();
+    if gs1 {
+        out.extend([sign, '1']);
+    }
+    for c in data.chars() {
+        match c {
+            wire::GS => out.extend([sign, ']']),
+            c if c == sign => out.extend([sign, sign]),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The last digit of an EAN, a UPC or an ITF-14 with these digits before it: they are weighed by 3 and
+/// 1 in turn, the last one by 3.
+pub(crate) fn check_digit(digits: &str) -> u32 {
     let digits = digits.chars().rev().filter_map(|c| c.to_digit(10));
     let sum: u32 = digits.zip([3, 1].into_iter().cycle()).map(|(d, w)| d * w).sum();
     (10 - sum % 10) % 10
@@ -725,6 +978,7 @@ mod tests {
             ("590123412345", 7),
             ("9638507", 4),
             ("03600029145", 2),
+            ("1540014128876", 3),
             ("000000000000", 0),
         ] {
             assert_eq!(check_digit(digits), check, "{digits}");

@@ -1,0 +1,382 @@
+//! Lane L: labels. A right label is printed, and what the printer gets, read back by a reader of our
+//! own of the two languages, has one command for each item and no other: a text or the data of a code
+//! cannot become a command. A damaged one is refused by name or printed, and never more than that.
+
+use print_service::printers::Registry;
+use print_service::{api, Settings};
+use proptest::collection::vec;
+use proptest::option::of;
+use proptest::prelude::*;
+use proptest::sample::select;
+use serde_json::{json, Value};
+
+use crate::common::{check, check_met, ok, post_json, seeds, virtually, word, Tally, Verdict};
+use crate::fake::World;
+use crate::images::image;
+
+/// What a language could take for its own, and letters of one, two and three bytes.
+const SIGNS: &[char] = &[
+    '"', '\\', ']', '^', '~', '_', '>', '!', '&', ',', 'A', 'z', '0', '5', ' ', 'ї', 'Ґ', '€',
+];
+
+fn text() -> impl Strategy<Value = String> {
+    vec(select(SIGNS), 1..24).prop_map(String::from_iter)
+}
+
+fn ascii(most: usize) -> impl Strategy<Value = String> {
+    vec(' '..='~', 1..most).prop_map(|data| String::from_iter(data).replace('[', "("))
+}
+
+/// Digits, as many as one of `counts`.
+fn digits(counts: &'static [usize]) -> impl Strategy<Value = String> {
+    select(counts).prop_flat_map(|n| vec('0'..='9', n).prop_map(String::from_iter))
+}
+
+fn tenths(range: std::ops::RangeInclusive<u32>) -> impl Strategy<Value = f64> {
+    range.prop_map(|n| f64::from(n) / 10.0)
+}
+
+fn bar_code() -> impl Strategy<Value = Value> {
+    let gs1 = vec((digits(&[2, 3, 4]), "[A-Za-z0-9\"^~>_]{1,6}"), 1..4);
+    let gs1 = gs1.prop_map(|values| {
+        let values: Vec<String> = values.iter().map(|(ai, v)| format!("{ai}{v}")).collect();
+        values.join("\u{1D}")
+    });
+    let own = "[A-Z0-9 .$/+%-]{1,20}";
+    let data = prop_oneof![
+        (Just("code128"), ascii(48).boxed()),
+        (Just("code39"), own.boxed()),
+        (Just("code93"), own.boxed()),
+        (Just("ean13"), digits(&[12]).boxed()),
+        (Just("ean8"), digits(&[7]).boxed()),
+        (Just("upca"), digits(&[11]).boxed()),
+        (Just("itf"), digits(&[2, 8, 48]).boxed()),
+        (Just("itf14"), digits(&[13]).boxed()),
+        (Just("gs1_128"), gs1.boxed()),
+    ];
+    (data, 1..=8u8, select(&["below", "none"][..])).prop_map(|((symbology, data), module, text)| {
+        json!({"kind": "barcode", "symbology": symbology, "data": data, "module": module,
+               "text": text})
+    })
+}
+
+/// An item that is right in both languages, at a place of a label of 40 mm or more.
+fn item() -> impl Strategy<Value = Value> {
+    let lettering = (text(), 1..=10u8, 1..=10u8, of((tenths(10..=200), 1..=50u16)));
+    let lettering = lettering.prop_map(|(text, x, y, block)| {
+        let mut item = json!({"kind": "text", "text": text, "scale_x": x, "scale_y": y});
+        if let Some((width, lines)) = block {
+            item["width_mm"] = json!(width);
+            item["lines"] = json!(lines);
+            item["align"] = json!("center");
+        }
+        item
+    });
+    let marked = ("\u{1D}?", ascii(60), "(\u{1D}[a-z~_]{1,5})?");
+    let sizes = || (tenths(1..=200), tenths(1..=200));
+    let what = prop_oneof![
+        3 => lettering.boxed(),
+        3 => bar_code().boxed(),
+        1 => (text(), 1..=10u8).prop_map(|(data, cell)| {
+            json!({"kind": "qr", "data": data, "cell": cell})
+        }).boxed(),
+        1 => marked.prop_map(|(start, data, more)| {
+            json!({"kind": "datamatrix", "data": format!("{start}{data}{more}")})
+        }).boxed(),
+        1 => ascii(60).prop_map(|data| json!({"kind": "pdf417", "data": data})).boxed(),
+        1 => image().prop_map(|data| {
+            // Dots enough for a picture 40 dots wide and 60 high; a wide one is made smaller.
+            json!({"kind": "image", "data": data, "width_mm": 5})
+        }).boxed(),
+        1 => sizes().prop_map(|(w, h)| {
+            json!({"kind": "line", "width_mm": w, "height_mm": h})
+        }).boxed(),
+        1 => (sizes(), tenths(1..=300)).prop_map(|((w, h), thickness)| {
+            json!({"kind": "box", "width_mm": w, "height_mm": h, "thickness_mm": thickness})
+        }).boxed(),
+    ];
+    let turn = select(&[0, 90, 180, 270][..]);
+    (what, tenths(0..=190), tenths(0..=190), turn).prop_map(|(mut item, x, y, turn)| {
+        item["x_mm"] = json!(x);
+        item["y_mm"] = json!(y);
+        if !["qr", "line", "box"].contains(&word(&item, "kind")) {
+            item["rotate"] = json!(turn);
+        }
+        item
+    })
+}
+
+fn request() -> impl Strategy<Value = Value> {
+    let side = || tenths(400..=3000);
+    let media = select(&["gap", "black_mark", "continuous"][..]);
+    let whole = (
+        of(tenths(0..=100)),
+        of(0..=1u8),
+        of(select(&["tear", "peel", "cut"][..])),
+        of(select(&["direct_thermal", "thermal_transfer"][..])),
+    );
+    let label = (side(), side(), media, 1..=999u16, whole, vec(item(), 1..6));
+    let profile = (
+        select(&["tspl", "zpl"][..]),
+        select(&[203, 300, 600][..]),
+        of(0..=14u8),
+        any::<bool>(),
+    );
+    (label, profile).prop_map(|(label, (language, dpi, n, utf8))| {
+        let (width, height, media, copies, (offset, direction, after, mode), items) = label;
+        let mut label = json!({"width_mm": width, "height_mm": height, "media": media,
+                               "copies": copies, "items": items});
+        for (key, value) in [
+            ("offset_x_mm", json!(offset)),
+            ("offset_y_mm", json!(offset.map(|mm| -mm))),
+            ("direction", json!(direction)),
+            ("after_print", json!(after)),
+            ("print_mode", json!(mode)),
+        ] {
+            if !value.is_null() {
+                label[key] = value;
+            }
+        }
+        let mut profile = json!({"language": language, "dpi": dpi});
+        if let Some(n) = n {
+            profile["density"] = json!(n);
+            profile["speed"] = json!(n.max(1));
+        }
+        if utf8 {
+            profile["code_page"] = json!("utf8");
+        }
+        json!({"schema_version": 2, "mode": "wait", "job_id": "a", "label": label,
+               "printer": {"connection": {"kind": "tcp", "address": "192.0.2.10:9100"},
+                           "label_profile": profile}})
+    })
+}
+
+// ── the reader ───────────────────────────────────────────────────────────────
+
+/// A command: its name, and what it was given; of a field, the data as it is meant.
+type Command = (String, String);
+
+/// The commands of a TSPL label: a line each, but for what is in quotes and the dots of a picture.
+fn read_tspl(bytes: &[u8]) -> Result<Vec<Command>, String> {
+    let mut commands = Vec::new();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (mut line, mut quoted) = (Vec::new(), false);
+        loop {
+            if quoted && rest.starts_with(b"\\[\"]") {
+                line.push(b'"');
+                rest = &rest[4..];
+                continue;
+            }
+            if !quoted && rest.starts_with(b"\r\n") {
+                rest = &rest[2..];
+                break;
+            }
+            let (first, others) = rest.split_first().ok_or("a line without an end")?;
+            quoted ^= *first == b'"';
+            line.push(*first);
+            rest = others;
+            let commas = line.iter().filter(|b| **b == b',').count();
+            if line.starts_with(b"BITMAP ") && commas == 5 {
+                let said = String::from_utf8_lossy(&line[7..]).into_owned();
+                let numbers: Vec<usize> = said.split(',').flat_map(str::parse).collect();
+                let dots = numbers[2] * numbers[3];
+                rest = rest.get(dots..).ok_or("a picture shorter than it says")?;
+            }
+        }
+        let line = String::from_utf8_lossy(&line).into_owned();
+        let (name, given) = line.split_once(' ').unwrap_or((&line, ""));
+        commands.push((name.to_string(), given.to_string()));
+    }
+    Ok(commands)
+}
+
+/// The commands of a ZPL label: from a `^` or a `~` to the next one.
+fn read_zpl(bytes: &[u8]) -> Result<Vec<Command>, String> {
+    let all = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let mut commands: Vec<Command> = Vec::new();
+    let starts: Vec<usize> = all.match_indices(['^', '~']).map(|(at, _)| at).collect();
+    ok(starts.first() == Some(&0), || "it begins with no command".into())?;
+    let ends = starts.iter().skip(1).copied().chain([all.len()]);
+    for (from, to) in starts.iter().copied().zip(ends) {
+        let name = all.get(from..from + 3).ok_or("a command of no name")?;
+        // The name of a font is a part of its command's.
+        let name = if name.starts_with("^A") { "^A" } else { name };
+        let mut given = all[from + name.len()..to].to_string();
+        if name == "^FD" && commands.last().is_some_and(|(name, _)| name == "^FH") {
+            let mut parts = given.split('_');
+            let mut data = parts.next().unwrap_or_default().to_string();
+            for part in parts {
+                let code = part.get(..2).and_then(|hex| u8::from_str_radix(hex, 16).ok());
+                data.push(code.ok_or("a number that is none")?.into());
+                data += &part[2..];
+            }
+            given = data;
+        }
+        commands.push((name.to_string(), given));
+    }
+    Ok(commands)
+}
+
+const TSPL: &[&str] = &[
+    "TEXT", "BLOCK", "BARCODE", "QRCODE", "DMATRIX", "PDF417", "BITMAP", "BAR", "BOX",
+];
+
+const TSPL_SETTINGS: &[&str] = &[
+    "SIZE", "GAP", "BLINE", "SET", "DIRECTION", "REFERENCE", "SHIFT", "CLS", "CODEPAGE", "DENSITY",
+    "SPEED", "PRINT",
+];
+
+const ZPL: &[&str] = &[
+    "^XA", "^CI", "^PW", "^LL", "^MN", "^MT", "^MM", "^PO", "^LH", "^LS", "^LT", "~SD", "^PR", "^FO",
+    "^A", "^FB", "^FH", "^FD", "^FS", "^BY", "^BC", "^B3", "^BA", "^BE", "^B8", "^BU", "^B2", "^BQ",
+    "^BX", "^B7", "^GF", "^GB", "^PQ", "^XZ",
+];
+
+/// The label on paper: its items, each once and in their order, and its texts as they were sent.
+fn paper(body: &Value, bytes: &[u8]) -> Verdict {
+    let (label, profile) = (&body["label"], &body["printer"]["label_profile"]);
+    let items = label["items"].as_array().unwrap();
+    let copies = label["copies"].to_string();
+    let texts = items.iter().filter(|item| item["kind"] == "text");
+    let texts: Vec<&str> = texts.map(|item| word(item, "text")).collect();
+    let is_tspl = profile["language"] == "tspl";
+    let commands = if is_tspl {
+        read_tspl(bytes)?
+    } else {
+        read_zpl(bytes)?
+    };
+    let named = |names: &[&str]| -> Vec<&Command> {
+        let of = commands.iter().filter(|(name, _)| names.contains(&&**name));
+        of.collect()
+    };
+    let known = if is_tspl {
+        named(TSPL).len() + named(TSPL_SETTINGS).len()
+    } else {
+        named(ZPL).len()
+    };
+    ok(known == commands.len(), || format!("not ours: {commands:?}"))?;
+    let (first, last) = (&commands[0], &commands[commands.len() - 1]);
+    let printed: Vec<String> = if is_tspl {
+        ok(first.0 == "SIZE" && named(&["PRINT"]).len() == 1, || {
+            format!("{commands:?}")
+        })?;
+        ok(*last == ("PRINT".into(), format!("1,{copies}")), || {
+            format!("{last:?}")
+        })?;
+        ok(named(TSPL).len() == items.len(), || format!("{commands:?}"))?;
+        // From the third quote, after the font's two; the text's own are read already.
+        let texts = named(&["TEXT", "BLOCK"]).into_iter().map(|(_, given)| {
+            let from = given.match_indices('"').nth(2).unwrap().0;
+            given[from + 1..given.len() - 1].to_string()
+        });
+        texts.collect()
+    } else {
+        ok(first.0 == "^XA" && *last == ("^XZ".into(), String::new()), || {
+            format!("{commands:?}")
+        })?;
+        ok(named(&["^XA", "^XZ"]).len() == 2, || format!("{commands:?}"))?;
+        let quantity = named(&["^PQ"]);
+        ok(quantity.len() == 1 && quantity[0].1.trim_end() == copies, || {
+            format!("{quantity:?}")
+        })?;
+        for one in ["^FO", "^FS"] {
+            let n = named(&[one]).len();
+            ok(n == items.len(), || format!("{n} of {one}: {commands:?}"))?;
+        }
+        let texts = commands.iter().enumerate().filter(|(_, (name, _))| name == "^A");
+        let texts = texts.map(|(at, _)| {
+            let wrapped = commands[at + 1].0 == "^FB";
+            let field = commands[at..].iter().find(|(name, _)| name == "^FD");
+            let field = &field.unwrap().1;
+            if wrapped {
+                field.replace("\\\\", "\\")
+            } else {
+                field.clone()
+            }
+        });
+        texts.collect()
+    };
+    // On a page of a byte a letter some are replaced, and none is UTF-8.
+    ok(is_tspl && profile["code_page"] != "utf8" || printed == texts, || {
+        format!("the texts {texts:?} came to be {printed:?}")
+    })
+}
+
+/// The answer, and what the printer got.
+fn sent(body: &Value) -> (u16, Value, Vec<Vec<u8>>) {
+    virtually(async {
+        let world = World::new();
+        let settings = Settings::from_toml("").unwrap();
+        let app = api::router(Registry::start_on(&settings, world.systems()));
+        let (code, answer) = post_json(&app, "/v2/label", body).await;
+        let jobs = world.attempts().into_iter().map(|job| job.bytes);
+        (code, answer, jobs.collect())
+    })
+}
+
+#[test]
+fn a_text_of_a_label_is_no_command() {
+    let signs = Tally::of("a label with a quote or a caret in a text", 8);
+    let marked = Tally::of("a label with a GS1 code", 32);
+    check_met(seeds!("labels"), request(), &[&signs, &marked], |body| {
+        let items = body["label"]["items"].as_array().unwrap();
+        let has = |signs: &[char]| {
+            let mut texts = items.iter().map(|i| [word(i, "text"), word(i, "data")].concat());
+            texts.any(|text| text.contains(signs))
+        };
+        signs.when(has(&['"', '^']));
+        marked.when(has(&['\u{1D}']));
+        let (code, answer, jobs) = sent(body);
+        ok(code == 200 && answer["outcome"] == "printed", || {
+            format!("{code}: {answer}")
+        })?;
+        ok(jobs.len() == 1, || format!("{} jobs", jobs.len()))?;
+        paper(body, &jobs[0])
+    });
+}
+
+/// Something else in one place of a label.
+#[test]
+fn a_damaged_label_is_refused_or_printed_and_nothing_else() {
+    let odd = prop_oneof![
+        any::<f64>().prop_map(|n| json!(n)),
+        any::<i64>().prop_map(|n| json!(n)),
+        (-3..=1100i32).prop_map(|n| json!(n)),
+        (0..=3000u32).prop_map(|n| json!(f64::from(n) / 10.0)),
+        "\\PC{0,8}".prop_map(|s| json!(s)),
+        Just(json!("\u{0}\n")),
+        Just(Value::Null),
+        Just(json!([])),
+        Just(json!({})),
+    ];
+    let case = (request(), any::<prop::sample::Index>(), odd);
+    check(seeds!("labels_damaged"), case, |(body, at, odd)| {
+        let mut body = body.clone();
+        // Every place of the label and of what its printer understands.
+        let mut places = Vec::new();
+        for key in body["printer"]["label_profile"].as_object().unwrap().keys() {
+            places.push(format!("/printer/label_profile/{key}"));
+        }
+        for key in body["label"].as_object().unwrap().keys() {
+            places.push(format!("/label/{key}"));
+        }
+        for (n, item) in body["label"]["items"].as_array().unwrap().iter().enumerate() {
+            for key in item.as_object().unwrap().keys() {
+                places.push(format!("/label/items/{n}/{key}"));
+            }
+        }
+        *body.pointer_mut(at.get(&places)).unwrap() = odd.clone();
+        let (code, answer, jobs) = sent(&body);
+        if code == 200 {
+            ok(jobs.len() == 1, || format!("{} jobs", jobs.len()))?;
+            let begins = jobs[0].starts_with(b"SIZE ") || jobs[0].starts_with(b"^XA\n");
+            let ends = jobs[0].ends_with(b"^XZ") || jobs[0].ends_with(b"\r\n");
+            ok(begins && ends, || "not a label".into())
+        } else {
+            let said = !word(&answer, "reason_code").is_empty();
+            let known = code == 400 && word(&answer, "outcome") == "refused" && said;
+            ok(known && jobs.is_empty(), || format!("{code}: {answer}"))
+        }
+    });
+}

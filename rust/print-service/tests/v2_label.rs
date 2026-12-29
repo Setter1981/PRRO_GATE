@@ -43,7 +43,7 @@ fn command(language: &str, item: &Value) -> (String, Vec<u8>) {
 }
 
 const TSPL_HEAD: &str =
-    "SIZE 58 mm,40 mm\r\nGAP 2 mm,0 mm\r\nDIRECTION 1\r\nCLS\r\nCODEPAGE 1251\r\n";
+    "SIZE 58 mm,40 mm\r\nGAP 2 mm,0 mm\r\nCLS\r\nCODEPAGE 1251\r\n";
 const TSPL_TAIL: &str = "PRINT 1,1\r\n";
 const ZPL_HEAD: &str = "^XA\n^CI28\n^PW464\n^LL320\n^MNY\n";
 const ZPL_TAIL: &str = "^PQ1\n^XZ";
@@ -115,6 +115,33 @@ fn every_item_has_its_command_in_both_languages() {
             json!({"kind": "barcode", "x_mm": 2, "y_mm": 10, "symbology": "itf", "data": "123456"}),
             "BARCODE 16,80,\"25\",80,1,0,2,6,\"123456\"\r\n",
             "^FO16,80^BY2,3^B2N,80,Y,N,N^FD123456^FS\n",
+        ),
+        (
+            json!({"kind": "barcode", "x_mm": 2, "y_mm": 10, "symbology": "code93", "data": "AB-12"}),
+            "BARCODE 16,80,\"93\",80,1,0,2,6,\"AB-12\"\r\n",
+            "^FO16,80^BY2,3^BAN,80,Y,N,N^FDAB-12^FS\n",
+        ),
+        (
+            json!({"kind": "barcode", "x_mm": 2, "y_mm": 10, "symbology": "itf14",
+                   "data": "1540014128876"}),
+            "BARCODE 16,80,\"ITF14\",80,1,0,2,6,\"1540014128876\"\r\n",
+            "^FO16,80^BY2,3^B2N,80,Y,N,N^FD15400141288763^FS\n",
+        ),
+        (
+            json!({"kind": "datamatrix", "x_mm": 40, "y_mm": 10, "data": "Lot ~7_\"A\""}),
+            "DMATRIX 320,80,144,240,c126,x4,\"Lot ~~7_\\[\"]A\\[\"]\"\r\n",
+            "^FO320,80^BXN,4,200,,,,_^FH^FDLot _7E7_5F_5F\"A\"^FS\n",
+        ),
+        (
+            json!({"kind": "pdf417", "x_mm": 2, "y_mm": 10, "data": "a\\b \"1\""}),
+            "PDF417 16,80,448,80,0,E3,W2,\"a\\b \\[\"]1\\[\"]\"\r\n",
+            "^FO16,80^BY2,3,80^B7N,,3^FDa\\\\b \"1\"^FS\n",
+        ),
+        (
+            json!({"kind": "pdf417", "x_mm": 2, "y_mm": 10, "data": "a", "module": 3,
+                   "height_mm": 20, "rotate": 90}),
+            "PDF417 16,80,240,160,270,E3,W3,\"a\"\r\n",
+            "^FO16,80^BY3,3,160^B7R,,3^FDa^FS\n",
         ),
         (
             json!({"kind": "qr", "x_mm": 40, "y_mm": 10, "data": "https://shop.example/?a=1,2"}),
@@ -190,6 +217,200 @@ fn a_text_stays_a_text() {
     let (_, bytes) = command("tspl", &qr("Чай\""));
     let want = "QRCODE 0,0,H,5,M,0,M2,\"B0007Чай\\[\"]\"\r\n";
     assert_eq!(bytes, want.as_bytes());
+}
+
+/// Goods with a mark: a GS1 DataMatrix begins with FNC1, and the values are ended by GS.
+#[test]
+fn a_datamatrix_of_marked_goods() {
+    let code = |data: &str, rotate: u16| {
+        json!({"kind": "datamatrix", "x_mm": 0, "y_mm": 0, "data": data, "module": 3,
+               "rotate": rotate})
+    };
+    let mark = "\u{1D}010482000000001821A~1_\u{1D}93xYz=";
+    let (shown, _) = command("tspl", &code(mark, 0));
+    let want = "DMATRIX 0,0,464,320,c126,x3,\"~1010482000000001821A~~1_~]93xYz=\"\r\n";
+    assert_eq!(shown, want);
+    let (shown, _) = command("zpl", &code(mark, 0));
+    let field = "^FH^FD_5F1010482000000001821A_7E1_5F_5F_5F]93xYz=^FS\n";
+    assert_eq!(shown, format!("^FO0,0^BXN,3,200,,,,_{field}"));
+    // Not a GS1 one: only what is in the data.
+    let (shown, _) = command("zpl", &code("A\u{1D}B", 90));
+    assert_eq!(shown, "^FO0,0^BXR,3,200,,,,_^FDA_]B^FS\n");
+    let (shown, _) = command("tspl", &code("A\u{1D}B", 90));
+    assert_eq!(shown, "DMATRIX 0,0,464,320,c126,x3,r90,\"A~]B\"\r\n");
+}
+
+#[test]
+fn a_gs1_bar_code_begins_with_fnc1_and_has_one_for_each_separator() {
+    let code = |data: &str| {
+        json!({"kind": "barcode", "x_mm": 0, "y_mm": 0, "symbology": "gs1_128", "data": data})
+    };
+    for (data, tspl, zpl) in [
+        // The manual's own example.
+        ("0112345678901234", "!105!1020112345678901234", ">;>80112345678901234"),
+        // An odd digit, letters, and pairs of digits again.
+        (
+            "10A1234567\u{1D}2112345",
+            "!105!10210!100A1!099234567!102211234!1005",
+            ">;>810A1234567>82112345",
+        ),
+        (
+            "10123\u{1D}21>a",
+            "!105!1021012!1003!10221>a",
+            ">;>810123>821>0a",
+        ),
+        ("10\"^~", "!105!10210!100\\[\"]^~", ">;>810\"><>="),
+    ] {
+        let want = format!("BARCODE 0,0,\"128M\",80,1,0,2,2,\"{tspl}\"\r\n");
+        assert_eq!(command("tspl", &code(data)).0, want);
+        let want = format!("^FO0,0^BY2,3^BCN,80,Y,N,N,A^FD{zpl}^FS\n");
+        assert_eq!(command("zpl", &code(data)).0, want);
+    }
+}
+
+/// With a width a text is wrapped, and by the printer: the service sends it whole.
+#[test]
+fn a_text_in_a_box_is_wrapped_by_the_printer() {
+    let text = |more: Value| {
+        let mut item = json!({"kind": "text", "x_mm": 2, "y_mm": 20, "text": "a\\b \"c\"",
+                              "width_mm": 50});
+        let more = more.as_object().unwrap().clone();
+        item.as_object_mut().unwrap().extend(more);
+        item
+    };
+    let tspl_text = "\"a\\b \\[\"]c\\[\"]\"\r\n";
+    let zpl_text = "^FDa\\\\b \"c\"^FS\n";
+    for (more, tspl, zpl) in [
+        // All the place down to the end of the label: 160 dots, 8 lines of 20.
+        (json!({}), "16,160,400,160,\"2\",0,1,1,0,1,", "N,20,20^FB400,8,0,L"),
+        (
+            json!({"lines": 3, "align": "center", "scale_y": 2}),
+            "16,160,400,120,\"2\",0,1,2,0,2,",
+            "N,40,20^FB400,3,0,C",
+        ),
+        (
+            json!({"lines": 2, "align": "right", "rotate": 270}),
+            "16,160,400,40,\"2\",270,1,1,0,3,",
+            "B,20,20^FB400,2,0,R",
+        ),
+    ] {
+        let want = format!("BLOCK {tspl}{tspl_text}");
+        assert_eq!(command("tspl", &text(more.clone())).0, want);
+        let want = format!("^FO16,160^A0{zpl}{zpl_text}");
+        assert_eq!(command("zpl", &text(more.clone())).0, want);
+    }
+    // Fonts measured in points, and a loaded one of a height nobody told.
+    for (font, height) in [("0", 58), ("a.TTF", 58), ("X.BF2", 160)] {
+        let mut item = text(json!({"font": font, "scale_y": 10}));
+        if height == 58 {
+            item["lines"] = json!(2);
+        }
+        let (shown, _) = command("tspl", &item);
+        let want = format!("BLOCK 16,160,400,{height},\"{font}\",0,1,10,0,1,{tspl_text}");
+        assert_eq!(shown, want);
+    }
+    let (shown, _) = command("zpl", &text(json!({"height_mm": 5})));
+    let want = format!("^FO16,160^A0N,40,40^FB400,4,0,L{zpl_text}");
+    assert_eq!(shown, want);
+}
+
+/// A size is one dot at least, whatever the printer, and two places that differ are not one.
+#[test]
+fn a_small_item_is_not_lost() {
+    for language in ["tspl", "zpl"] {
+        for dpi in [203, 300, 600] {
+            let profile = json!({"language": language, "dpi": dpi});
+            for tenths in 1..=10 {
+                let mm = f64::from(tenths) / 10.0;
+                let items = json!([
+                    {"kind": "line", "x_mm": 0, "y_mm": 0, "width_mm": mm, "height_mm": mm},
+                    {"kind": "box", "x_mm": 0, "y_mm": 0, "width_mm": 20, "height_mm": 20,
+                     "thickness_mm": mm},
+                ]);
+                let shown = lines(&label(&items), &profile).join("\n");
+                let n = (mm * f64::from(dpi) / 25.4).round();
+                assert!(n >= 1.0);
+                let side = (20.0 * f64::from(dpi) / 25.4).round();
+                let want = match language {
+                    "tspl" => format!("BAR 0,0,{n},{n}\nBOX 0,0,{0},{0},{n}", side - 1.0),
+                    _ => format!("^FO0,0^GB{n},{n},{n}^FS\n^FO0,0^GB{side},{side},{n}^FS"),
+                };
+                assert!(shown.contains(&want), "{shown}, not {want}");
+            }
+        }
+    }
+    // 0.2 mm apart at 203 dpi, the coarsest: every one at a dot of its own.
+    let mut before = None;
+    for n in 0..100 {
+        let mm = f64::from(n) / 5.0;
+        let item = json!({"kind": "line", "x_mm": mm, "y_mm": 0, "width_mm": 1, "height_mm": 1});
+        let (shown, _) = command("tspl", &item);
+        let at: u32 = shown[4..].split(',').next().unwrap().parse().unwrap();
+        assert!(before < Some(at), "{mm} mm is at {at} too");
+        before = Some(at);
+    }
+}
+
+/// The settings of a label that are the printer's own when they are left out.
+#[test]
+fn what_is_said_of_the_label_as_a_whole() {
+    let dot = json!([{"kind": "line", "x_mm": 0, "y_mm": 0, "width_mm": 1, "height_mm": 1}]);
+    let of = |more: &Value, language: &str| {
+        let mut label = json!({"width_mm": 58, "height_mm": 40, "copies": 6, "items": dot});
+        let more = more.as_object().unwrap().clone();
+        label.as_object_mut().unwrap().extend(more);
+        let shown = lines(&label, &json!({"language": language}));
+        // Between what every label has.
+        let (before, after) = match language {
+            "tspl" => (2, 4),
+            _ => (5, 3),
+        };
+        assert!(shown.len() >= before + after, "{shown:?}");
+        let own = shown[before..shown.len() - after].join("|");
+        (own, shown.join("|"))
+    };
+    let tear = "SET CUTTER OFF|SET PEEL OFF|SET TEAR ON";
+    for (more, tspl, zpl) in [
+        (json!({}), "", ""),
+        (json!({"direction": 0}), "DIRECTION 0", "^PON"),
+        (json!({"direction": 1}), "DIRECTION 1", "^POI"),
+        (json!({"print_mode": "direct_thermal"}), "SET RIBBON OFF", "^MTD"),
+        (json!({"print_mode": "thermal_transfer"}), "SET RIBBON ON", "^MTT"),
+        (json!({"after_print": "tear"}), tear, "^MMT"),
+        (json!({"after_print": "peel"}), "SET CUTTER OFF|SET PEEL ON", "^MMP"),
+        (json!({"after_print": "cut"}), "SET PEEL OFF|SET CUTTER 1", "^MMC"),
+        (
+            json!({"offset_x_mm": 2, "offset_y_mm": 1.5}),
+            "REFERENCE 16,12|SHIFT 0,0",
+            "^LH16,12|^LS0|^LT0",
+        ),
+        (
+            json!({"offset_x_mm": -2, "offset_y_mm": -15}),
+            "REFERENCE 0,0|SHIFT -16,-120",
+            "^LH0,0|^LS16|^LT-120",
+        ),
+        (json!({"offset_y_mm": -1}), "REFERENCE 0,0|SHIFT 0,-8", "^LH0,0|^LS0|^LT-8"),
+        (
+            json!({"direction": 1, "offset_x_mm": 0, "after_print": "tear",
+                   "print_mode": "direct_thermal"}),
+            &*format!("SET RIBBON OFF|{tear}|DIRECTION 1|REFERENCE 0,0|SHIFT 0,0"),
+            "^MTD|^MMT|^POI|^LH0,0|^LS0|^LT0",
+        ),
+    ] {
+        assert_eq!(of(&more, "tspl").0, tspl, "{more}");
+        let (own, all) = of(&more, "zpl");
+        assert_eq!(own, zpl, "{more}");
+        assert!(all.ends_with("|^PQ6|^XZ"), "{all}");
+    }
+    let cut = json!({"after_print": "cut", "cut_every": 3});
+    assert_eq!(of(&cut, "tspl").0, "SET PEEL OFF|SET CUTTER 3");
+    let (own, all) = of(&cut, "zpl");
+    assert_eq!(own, "^MMC");
+    assert!(all.ends_with("|^PQ6,3,0,Y|^XZ"), "{all}");
+    // The paper fed after the label is a part of its length.
+    let fed = json!({"media": "continuous", "feed_mm": 12.5});
+    assert!(of(&fed, "tspl").1.starts_with("SIZE 58 mm,52.5 mm|GAP 0,0|CLS|"));
+    assert!(of(&fed, "zpl").1.contains("|^LL420|^MNN|"));
 }
 
 /// The bits of a picture: black is 0 in one language and 1 in the other, and what fills a row up to
@@ -283,7 +504,6 @@ fn the_paper_the_copies_and_the_printers_settings() {
         let want = [
             "SIZE 30.5 mm,20 mm",
             tspl,
-            "DIRECTION 1",
             "CLS",
             "CODEPAGE 866",
             "DENSITY 0",
@@ -325,7 +545,7 @@ fn a_letter_the_code_page_lacks() {
         let names: String = made.substituted.characters.iter().collect();
         assert_eq!((made.substituted.count, names.as_str()), (count, which));
         let bytes = made.bytes();
-        let head = bytes.split(|b| *b == b'\r').nth(4).unwrap();
+        let head = bytes.split(|b| *b == b'\r').nth(3).unwrap();
         let named = match page {
             "utf8" => "\nCODEPAGE UTF-8",
             "cp866" => "\nCODEPAGE 866",
@@ -372,6 +592,10 @@ fn right_items() -> Value {
         {"kind": "image", "x_mm": 30, "y_mm": 20, "data": picture(&["#"])},
         {"kind": "line", "x_mm": 1, "y_mm": 30, "width_mm": 20, "height_mm": 1},
         {"kind": "box", "x_mm": 1, "y_mm": 32, "width_mm": 20, "height_mm": 5},
+        {"kind": "text", "x_mm": 1, "y_mm": 1, "text": "a", "width_mm": 50},
+        {"kind": "datamatrix", "x_mm": 40, "y_mm": 1, "data": "a"},
+        {"kind": "pdf417", "x_mm": 1, "y_mm": 1, "data": "a"},
+        {"kind": "barcode", "x_mm": 1, "y_mm": 5, "symbology": "gs1_128", "data": "10a"},
     ])
 }
 
@@ -417,6 +641,30 @@ async fn a_wrong_item_is_refused_by_its_number_and_its_field() {
             (4, "rotate", json!(0), "unknown field `rotate`"),
             (5, "height_mm", json!(8.5), "box: it ends at dot 168 across and 324 down"),
             (5, "thickness_mm", json!(0), "box.thickness_mm 0 is outside"),
+            (0, "lines", json!(2), "text.lines and align are for a text with width_mm"),
+            (0, "align", json!("left"), "text.lines and align are for a text with"),
+            (6, "lines", json!(51), "text.lines 51 is outside 1..=50"),
+            (6, "lines", json!(0), "text.lines 0 is outside 1..=50"),
+            (6, "align", json!("justify"), "text.align: unknown variant"),
+            (6, "rotate", json!(90), "text.lines must be given for a text with width_mm"),
+            (6, "width_mm", json!(57.5), "text: it ends at dot 468 across"),
+            (6, "width_mm", json!(0), "text.width_mm must be above 0"),
+            (7, "data", json!(""), "datamatrix.data must be 1 to 1556 characters"),
+            (7, "data", json!("\u{1D}"), "datamatrix.data must be 1 to 1556"),
+            (7, "data", json!("ї"), "datamatrix.data must be 1 to 1556"),
+            (7, "data", json!("x".repeat(1557)), "datamatrix.data must be 1 to 1556"),
+            (7, "module", json!(11), "datamatrix.module 11 is outside 1..=10"),
+            (8, "data", json!("a\u{1D}"), "pdf417.data must be 1 to 1000 characters"),
+            (8, "data", json!("x".repeat(1001)), "pdf417.data must be 1 to 1000"),
+            (8, "module", json!(1), "pdf417.module 1 is outside 2..=9"),
+            (8, "height_mm", json!(0.9), "pdf417.height_mm 0.9 is outside"),
+            (9, "data", json!("1a2"), "barcode.data of gs1_128 must be 3 to 48"),
+            (9, "data", json!("10"), "barcode.data of gs1_128 must be 3 to 48"),
+            (9, "data", json!("\u{1D}10a"), "barcode.data of gs1_128 must be"),
+            (9, "data", json!("10a\u{1D}"), "barcode.data of gs1_128 must be"),
+            (9, "data", json!("10a\u{1D}b"), "barcode.data of gs1_128 must be"),
+            (9, "symbology", json!("code93"), "data of code93 must be 1 to 48 digits"),
+            (9, "symbology", json!("itf14"), "data of itf14 must be 13 digits, or 14"),
         ] {
             let mut body = body(language);
             body["label"]["items"][n][field] = value;
@@ -455,6 +703,9 @@ async fn what_one_language_does_not_have_is_refused_in_it_alone() {
         (0, "font", json!("TSS24.BF2"), "zpl", "one character, A to Z or 0"),
         (0, "font", json!("a"), "zpl", "one character, A to Z or 0 to 9"),
         (2, "rotate", json!(90), "zpl", "qr.rotate 90 is not for zpl"),
+        (7, "data", json!("\\["), "tspl", part),
+        (8, "data", json!("\\["), "tspl", part),
+        (9, "data", json!("10!"), "tspl", "has \"!\", and tspl takes it"),
     ] {
         for language in ["tspl", "zpl"] {
             let profile = json!({"language": language});
@@ -500,6 +751,13 @@ async fn a_wrong_label_or_printer_is_refused_by_its_field() {
         ("/label", "gap_mm", json!(20.5), "bad_request", "label.gap_mm 20.5 is outside 0..=20"),
         ("/label", "copies", json!(0), "bad_request", "label.copies 0 is outside 1..=999"),
         ("/label", "copies", json!(1000), "bad_request", "label.copies 1000 is outside"),
+        ("/label", "offset_x_mm", json!(20.5), "bad_request", "label.offset_x_mm 20.5 is outside -20..=20"),
+        ("/label", "offset_y_mm", json!(-21), "bad_request", "label.offset_y_mm -21 is outside"),
+        ("/label", "direction", json!(2), "bad_request", "label.direction 2 is outside 0..=1"),
+        ("/label", "after_print", json!("rewind"), "bad_request", "label.after_print: unknown variant"),
+        ("/label", "print_mode", json!("ink"), "bad_request", "label.print_mode: unknown variant"),
+        ("/label", "cut_every", json!(2), "bad_request", "label.cut_every is for \"after_print\": \"cut\""),
+        ("/label", "feed_mm", json!(5), "bad_request", "label.feed_mm is for continuous media only"),
         ("/label", "items", json!([]), "bad_request", "items is empty"),
         ("/label", "items", json!(many), "bad_request", "201 is outside 1..=200"),
         ("/label", "depth_mm", json!(1), "bad_request", "unknown field `depth_mm`"),
@@ -539,6 +797,39 @@ async fn a_wrong_label_or_printer_is_refused_by_its_field() {
     body["label"]["media"] = json!("continuous");
     body["label"]["gap_mm"] = json!(0);
     refused(&svc, &body, "bad_request", "gap_mm is not for continuous").await;
+    for (feed, part) in [(json!(100.5), "is outside 0..=100"), (json!(1.25), "one decimal")] {
+        let mut body = right("zpl");
+        body["label"]["media"] = json!("continuous");
+        body["label"]["feed_mm"] = feed;
+        refused(&svc, &body, "bad_request", part).await;
+    }
+    for every in [0, 1000] {
+        let mut body = right("zpl");
+        body["label"]["after_print"] = json!("cut");
+        body["label"]["cut_every"] = json!(every);
+        refused(&svc, &body, "bad_request", "is outside 1..=999").await;
+    }
+    // ZPL moves a label up by 120 dots at most, 240 at 600 dpi; TSPL by an inch.
+    for (language, dpi, offset, right_one) in [
+        ("zpl", 203, -15.1, false),
+        ("zpl", 300, -10.1, true),
+        ("zpl", 300, -11.0, false),
+        ("zpl", 600, -10.1, true),
+        ("zpl", 600, -11.0, false),
+        ("zpl", 203, 20.0, true),
+        ("tspl", 203, -20.0, true),
+    ] {
+        let mut body = right(language);
+        body["printer"]["label_profile"]["dpi"] = json!(dpi);
+        body["label"]["offset_y_mm"] = json!(offset);
+        if right_one {
+            let (code, a) = post(&svc, "/v2/label/preview", &body).await;
+            assert_eq!(code, 200, "{offset} at {dpi}: {a}");
+        } else {
+            let part = "and zpl moves a label up by";
+            refused(&svc, &body, "bad_request", part).await;
+        }
+    }
 
     // A driver draws pages.
     let mut body = right("tspl");

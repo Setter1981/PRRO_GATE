@@ -184,7 +184,9 @@ fn the_items_beyond_a_receipt_keep_their_words() {
 /// out keeps being left out.
 #[test]
 fn a_label_keeps_its_words() {
-    use print_contract::v2::label::{LabelItem, LabelLanguage, LabelProfile, LabelRequest};
+    use print_contract::v2::label::{
+        LabelItem, LabelLanguage, LabelProfile, LabelRequest, Symbology,
+    };
     let at = json!({"x_mm": 1.5, "y_mm": 2.0});
     let item = |more: Value| {
         let mut item = at.clone();
@@ -194,10 +196,13 @@ fn a_label_keeps_its_words() {
     };
     let items = json!([
         item(json!({"kind": "text", "text": "a", "font": "3", "scale_x": 2, "scale_y": 1, "rotate": 90})),
-        item(json!({"kind": "text", "text": "a", "height_mm": 3.5})),
+        item(json!({"kind": "text", "text": "a", "height_mm": 3.5, "width_mm": 40.0, "lines": 2,
+                    "align": "right"})),
         item(json!({"kind": "barcode", "symbology": "code128", "data": "a", "height_mm": 8.0,
                     "text": "none", "module": 3, "rotate": 180})),
         item(json!({"kind": "qr", "data": "a", "cell": 6, "ecc": "Q", "rotate": 0})),
+        item(json!({"kind": "datamatrix", "data": "\u{1D}01a", "module": 5, "rotate": 90})),
+        item(json!({"kind": "pdf417", "data": "a", "module": 3, "height_mm": 12.0, "rotate": 0})),
         item(json!({"kind": "image", "data": "iVBORw0=", "width_mm": 20.0, "rotate": 270})),
         item(json!({"kind": "line", "width_mm": 5.0, "height_mm": 0.5})),
         item(json!({"kind": "box", "width_mm": 5.0, "height_mm": 9.5, "thickness_mm": 0.4})),
@@ -210,8 +215,13 @@ fn a_label_keeps_its_words() {
                               "speed": 4, "unencodable": "refuse"}},
         "mode": "wait", "wait_ms": 3000, "job_id": "label-7",
         "label": {"width_mm": 58.0, "height_mm": 40.0, "media": "black_mark", "gap_mm": 2.5,
-                  "copies": 3, "items": items}
+                  "feed_mm": 1.0, "copies": 3, "offset_x_mm": -1.5, "offset_y_mm": 2.0,
+                  "direction": 1, "after_print": "cut", "cut_every": 3,
+                  "print_mode": "thermal_transfer", "items": items}
     });
+    let of = |name: &str| serde_json::from_value::<Symbology>(json!(name)).unwrap();
+    let names = [("gs1_128", Symbology::Gs1128), ("itf14", Symbology::Itf14)];
+    assert!(names.iter().all(|(name, code)| of(name) == *code));
     let read: LabelRequest = serde_json::from_value(good.clone()).unwrap();
     assert_eq!(serde_json::to_value(&read).unwrap(), good);
     let kinds: Vec<&str> = read.label.items.iter().map(LabelItem::kind).collect();

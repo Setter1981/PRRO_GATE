@@ -10,9 +10,10 @@
 
 use std::ops::RangeInclusive;
 
-use print_contract::v2::label::{Media, Symbology};
+use print_contract::v2::label::{AfterPrint, Media, PrintMode, Symbology, GS};
+use print_contract::Align;
 
-use crate::label::{Page, Piece, Placed, Sheet, What};
+use crate::label::{datamatrix, Block, Page, Piece, Placed, Sheet, What, PDF417_LEVEL};
 
 pub(crate) const DENSITY: RangeInclusive<u8> = 0..=15;
 
@@ -37,8 +38,34 @@ pub(crate) fn is_font(name: &str) -> bool {
 pub(crate) fn modules(symbology: Symbology) -> RangeInclusive<u8> {
     match symbology {
         Symbology::Ean13 | Symbology::Ean8 | Symbology::Upca => 1..=8,
-        Symbology::Code128 | Symbology::Code39 | Symbology::Itf => 1..=10,
+        Symbology::Code128
+        | Symbology::Code39
+        | Symbology::Itf
+        | Symbology::Code93
+        | Symbology::Itf14
+        | Symbology::Gs1128 => 1..=10,
     }
+}
+
+/// How high a line of `font` is, in dots: the printer's own fonts, and those measured in points. What a
+/// loaded font of another kind is, only the printer knows.
+pub(crate) fn line(font: &str, scale: u8, dpi: u16) -> Option<u32> {
+    let scale = u32::from(scale);
+    let dots = match font {
+        "1" => 12,
+        "2" => 20,
+        "3" => 24,
+        "4" => 32,
+        "5" => 48,
+        "6" => 19,
+        "7" => 27,
+        "8" => 25,
+        _ if font == "0" || font.to_ascii_uppercase().ends_with(".TTF") => {
+            return Some((scale * u32::from(dpi)).div_ceil(72))
+        }
+        _ => return None,
+    };
+    Some(dots * scale)
 }
 
 pub(crate) fn commands(sheet: &Sheet) -> Vec<Piece> {
@@ -50,7 +77,31 @@ pub(crate) fn commands(sheet: &Sheet) -> Vec<Piece> {
         Media::BlackMark => format!("BLINE {gap} mm,0 mm\r\n"),
         Media::Continuous => "GAP 0,0\r\n".to_string(),
     };
-    head += "DIRECTION 1\r\nCLS\r\n";
+    head += match sheet.print_mode {
+        Some(PrintMode::DirectThermal) => "SET RIBBON OFF\r\n",
+        Some(PrintMode::ThermalTransfer) => "SET RIBBON ON\r\n",
+        None => "",
+    };
+    // The printer keeps each of them switched on, and another one would go on too.
+    head += &match sheet.after_print {
+        Some(AfterPrint::Tear) => "SET CUTTER OFF\r\nSET PEEL OFF\r\nSET TEAR ON\r\n".to_string(),
+        Some(AfterPrint::Peel) => "SET CUTTER OFF\r\nSET PEEL ON\r\n".to_string(),
+        Some(AfterPrint::Cut) => {
+            let every = sheet.cut_every.unwrap_or(1);
+            format!("SET PEEL OFF\r\nSET CUTTER {every}\r\n")
+        }
+        None => String::new(),
+    };
+    if let Some(n) = sheet.direction {
+        head += &format!("DIRECTION {n}\r\n");
+    }
+    if let Some((x, y)) = sheet.offset {
+        // The manual gives a reference point no sign, and `SHIFT` one inch either way.
+        let (right, down) = (x.max(0), y.max(0));
+        let (left, up) = (x.min(0), y.min(0));
+        head += &format!("REFERENCE {right},{down}\r\nSHIFT {left},{up}\r\n");
+    }
+    head += "CLS\r\n";
     let page = match sheet.page {
         Page::Single(page) => page.name().trim_start_matches("cp"),
         Page::Utf8 => "UTF-8",
@@ -76,15 +127,92 @@ fn quoted(text: &str) -> String {
     format!("\"{}\"", text.replace('"', "\\[\"]"))
 }
 
+/// GS1 data for a Code 128 whose sets are switched by hand (`128M`): the one way the manual has to put
+/// FNC1 (`!102`) into it. Digits go in pairs (set C, `!105` at the start, `!099` later), the rest in
+/// set B (`!100`). It begins with two digits, and `!` is not in it.
+fn gs1_128(data: &str) -> String {
+    let mut out = String::from("!105!102");
+    let (mut pairs, mut rest) = (true, data);
+    while let Some(c) = rest.chars().next() {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let taken = match (pairs, digits) {
+            _ if c == GS => {
+                out += "!102";
+                1
+            }
+            (true, 2..) => {
+                out += &rest[..2];
+                2
+            }
+            (true, _) => {
+                out += "!100";
+                pairs = false;
+                0
+            }
+            // Shorter than this, going there and back takes more than it saves.
+            (false, 4..) if digits % 2 == 0 => {
+                out += "!099";
+                pairs = true;
+                0
+            }
+            (false, _) => {
+                out.push(c);
+                1
+            }
+        };
+        rest = &rest[taken..];
+    }
+    out
+}
+
 fn command(item: &Placed, page: Page) -> Vec<Piece> {
     let Placed { x, y, rotate, what } = item;
     let line = match what {
         What::Text {
-            text, font, scale, ..
+            text,
+            font,
+            scale: (across, down),
+            block,
+            ..
         } => {
-            let (across, down) = scale;
             let text = quoted(text);
-            format!("TEXT {x},{y},\"{font}\",{rotate},{across},{down},{text}\r\n")
+            let font = format!("\"{font}\",{rotate},{across},{down}");
+            match block {
+                None => format!("TEXT {x},{y},{font},{text}\r\n"),
+                Some(block) => {
+                    let Block { width, height, .. } = block;
+                    let align = match block.align {
+                        Align::Left => 1,
+                        Align::Center => 2,
+                        Align::Right => 3,
+                    };
+                    // No space between the lines but the font's own.
+                    format!("BLOCK {x},{y},{width},{height},{font},0,{align},{text}\r\n")
+                }
+            }
+        }
+        What::Datamatrix {
+            data,
+            module,
+            area: (width, height),
+        } => {
+            let turned = match rotate {
+                0 => String::new(),
+                degrees => format!("r{degrees},"),
+            };
+            let data = quoted(&datamatrix(data, '~'));
+            format!("DMATRIX {x},{y},{width},{height},c126,x{module},{turned}{data}\r\n")
+        }
+        What::Pdf417 {
+            data,
+            module,
+            height,
+            width,
+        } => {
+            // It alone is turned the other way round.
+            let turned = (360 - rotate) % 360;
+            let data = quoted(data);
+            format!("PDF417 {x},{y},{width},{height},{turned},E{PDF417_LEVEL},W{module},{data}\r\n")
         }
         What::Barcode {
             symbology,
@@ -101,8 +229,15 @@ fn command(item: &Placed, page: Page) -> Vec<Piece> {
                 Symbology::Ean8 => ("EAN8", *module),
                 Symbology::Upca => ("UPCA", *module),
                 Symbology::Itf => ("25", 3 * module),
+                Symbology::Code93 => ("93", 3 * module),
+                Symbology::Itf14 => ("ITF14", 3 * module),
+                Symbology::Gs1128 => ("128M", *module),
             };
-            let (below, data) = (u8::from(*below), quoted(data));
+            let data = match symbology {
+                Symbology::Gs1128 => quoted(&gs1_128(data)),
+                _ => quoted(data),
+            };
+            let below = u8::from(*below);
             format!(
                 "BARCODE {x},{y},\"{code}\",{height},{below},{rotate},{module},{wide},{data}\r\n"
             )

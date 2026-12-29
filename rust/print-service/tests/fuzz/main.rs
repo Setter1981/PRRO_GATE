@@ -10,6 +10,7 @@
 //! - [`usb`] (U) — which USB printer gets the job, when they come, go and look alike;
 //! - [`receipt`] (R) — what is on paper, read back by a reader of our own ESC/POS commands;
 //! - [`same`] (M) — version 2 prints what version 1 prints;
+//! - [`labels`] (L) — the commands of a label, read back in both of its languages;
 //! - [`requests`] (P) — damaged requests and settings;
 //! - [`versions`] (V) — callers and services of different versions.
 //!
@@ -21,6 +22,7 @@ mod common;
 mod fake;
 mod images;
 mod jobs;
+mod labels;
 mod paper;
 mod queue;
 mod receipt;
