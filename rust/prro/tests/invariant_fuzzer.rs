@@ -9327,6 +9327,51 @@ fn a_held_sale_is_asked_about_and_not_sent_while_a_suspicion_stands() {
     });
 }
 
+/// The unseeded run's case (`harness_registration`), shortest form: both offline limits lifted, a
+/// register blocked by a suspicion, both limits passed. A request the register refuses still meets
+/// the time limits on its way, and records a lifted one it is past — a row run again as the
+/// document it is: a sale does, a Z does not (whatever was run again before it), a new sale does.
+#[test]
+fn a_replay_under_a_suspicion_meets_the_time_limits_as_its_own_document() {
+    let lifted = time_model::Lifted {
+        session_36h: true,
+        month_168h: true,
+    };
+    let core = S3Op::Core;
+    let struck_off = || S3Op::Registration(registration::Step::OffTheBooks);
+    let a_week = || S3Op::Core(Op::AdvanceClock(7 * 24 * 3600));
+    let a_sale_again = vec![
+        (core(Op::OfflineSell), 0),
+        (struck_off(), 0),
+        (a_week(), 0),
+        (core(Op::DuplicateIdemKey), 2),
+        (core(Op::DuplicateIdemKey), 2),
+    ];
+    let a_z_again = vec![
+        (core(Op::OfflineSell), 0),
+        (core(Op::DuplicateIdemKey), 0),
+        (core(Op::OfflineZReport), 0),
+        (struck_off(), 0),
+        (a_week(), 0),
+        (core(Op::DuplicateIdemKey), 0),
+        (core(Op::OfflineSell), 2),
+    ];
+    for story in [a_sale_again, a_z_again] {
+        s3_rt().block_on(async {
+            let (mut ctx, model, mut s3) = s3_fixture(slice3::Scenario::OfflinePlain).await;
+            ctx.set_lifted(lifted);
+            let mut model = model.with_lifted(lifted);
+            let mut st = CrashState::default();
+            for (step, crossings) in &story {
+                let class = s3_step_by(&mut ctx, &mut model, &mut s3, step, &mut st).await;
+                assert!(class.is_some(), "{step:?} was not run");
+                assert_eq!(model.time.crossings.len(), *crossings, "{step:?}");
+            }
+            assert_eq!(ctx.read_node_mode().await, NodeMode::Blocked);
+        });
+    }
+}
+
 /// The run's counters are printed; what `demanded` names must be met in a run of the default size.
 fn registration_reach(lane: &str, demanded: &[&'static str]) {
     let missing = registration::print_reach(lane, demanded);
