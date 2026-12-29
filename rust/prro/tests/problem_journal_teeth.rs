@@ -493,6 +493,48 @@ fn each_known_problem_gets_its_own_explanation() {
     );
 }
 
+/// The tax service's answer decides what the technician reads: which of the two it does not know —
+/// the register or the cashier's key — and that the outcome of a send is not known yet.
+#[test]
+fn a_problem_of_a_send_says_what_its_answer_tells() {
+    for (kind, code, phrase) in [
+        (
+            "STAGE_SEND_FN_NOT_REGISTERED",
+            "-13",
+            "касу не зареєстровано",
+        ),
+        (
+            "STAGE_SEND_FN_NOT_REGISTERED",
+            "-14",
+            "ключ касира не зареєстровано",
+        ),
+        ("STAGE_SEND_PROBE_REQUIRED", "", "з її відповіді не видно"),
+    ] {
+        let text = explain(Source::Dps, kind, code);
+        assert!(text.contains(phrase), "{kind} / {code:?}: {text:?}");
+    }
+}
+
+/// An audit kind is explained by its own sentence; one without it, or in a case the sentence is not
+/// about, by what was decided about it: nothing to do, or possibly our defect.
+#[test]
+fn an_audit_kind_is_explained_by_its_own_sentence_or_else_by_its_decision() {
+    for entry in AUDIT {
+        let phrase = match entry.rule {
+            Rule::Always(_) if !entry.says.is_empty() => entry.says,
+            Rule::Always(Decision::NotAProblem) => "це не проблема, нічого робити не треба",
+            Rule::Always(Decision::Ours | Decision::Undecided)
+            | Rule::ForCode {
+                otherwise: Decision::Ours | Decision::Undecided,
+                ..
+            } => "можлива вада, повідомте розробника",
+            _ => continue,
+        };
+        let text = explain(Source::Audit, entry.kind, "ANY_CODE");
+        assert!(text.contains(phrase), "{}: {text:?}", entry.kind);
+    }
+}
+
 /// The class headings of the admin page and `prro admin problems`: every class has its own
 /// title, and each title says which class it is.
 #[test]

@@ -17,3 +17,27 @@ compile-fail = { max-threads = 1 }
 [[profile.default.overrides]]
 filter = 'binary(/compile_fail/)'
 test-group = 'compile-fail'
+
+# ── The mutation gate's profile: the fuzzer's long tests start last ──────────────
+# Used only by cargo-mutants (`--profile mutants` in `rust/.cargo/mutants.toml`); it inherits
+# everything above. The test SET and every test's own run are unchanged — only the order.
+#
+# Why: nextest starts tests in the order of their binaries' and then their own names. About
+# thirty tests of the `invariant_fuzzer*` binaries run from two to thirty-five minutes each
+# (the capstones `harness_*` and a few lanes); they come early in that order and hold the
+# runner's threads. Measured on the build server, with `--max-fail 1:immediate` in force: a
+# mutant of `z_gate` that a half-second test of the same binary kills was caught after 1031 s,
+# because that test (`slice3_…`, number 2802 of 4889) waited behind them.
+#
+# With the long tests last, every short test has run before they begin, the first failure ends
+# the run at once, and only a mutant that nothing but a long test catches waits for it. The
+# unmutated baseline runs the same tests and is not faster.
+#
+# The list is by name. A long test that is not in it (a new lane) changes no verdict — it only
+# makes a mutation run slower again: add it here. The source of the list is the baseline log
+# of a mutation run (`PASS [ 100s or more ]`).
+[profile.mutants]
+
+[[profile.mutants.overrides]]
+filter = 'binary(/^invariant_fuzzer/) & test(/^(harness_|cash_rounding_meets_its_paths$|lost_answer_and_paid_receipts_meet_their_paths$|reality_lane_meets_the_servers_refusals_and_the_gateways$|outage_lanes_reach_detached_shifts$|every_caller_reads_the_same_kind_in_the_same_broken_answer$)/)'
+priority = -100

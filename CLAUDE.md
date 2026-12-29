@@ -162,7 +162,9 @@ by **sqlx** with checksum enforcement (`db/mod.rs`): the live set is `001_baseli
 operator's decision 2026-12-27) is `DEREGISTERED` for good. `deregister_tx` is the one way in, from
 any mode: it changes the mode ONLY and writes one Critical row naming every undelivered document;
 shift, session, documents, reservations, seed and counters stay as they were. Every request is
-refused `422 REGISTER_DEREGISTERED` before anything is minted, and a new key does not help. The
+refused `422 REGISTER_DEREGISTERED` before anything is minted, and a new key does not help (one
+answer comes earlier: a cash-out over an empty drawer is `CASH_INSUFFICIENT` — the cash floor is
+checked before the node, on a suspected register too). The
 drain, the held resolver, convergence, the return probe, auto-Z, the roles refresh, the
 registration loop and code requests pass the register by; actions that would change something are
 refused (exit 65); a start repairs and asks nothing (`BranchOutcome::PreservedDeregistered`), also

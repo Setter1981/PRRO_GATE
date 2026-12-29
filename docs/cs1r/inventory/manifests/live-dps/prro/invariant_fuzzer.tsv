@@ -83,6 +83,13 @@ live-dps	prro	prro::invariant_fuzzer	harness_outage_days	false
 live-dps	prro	prro::invariant_fuzzer	harness_outage_days_multi_fn	false
 live-dps	prro	prro::invariant_fuzzer	harness_reality	false
 live-dps	prro	prro::invariant_fuzzer	harness_recovered_go_online_full_snapshot_verified	false
+live-dps	prro	prro::invariant_fuzzer	harness_refused_end	false
+live-dps	prro	prro::invariant_fuzzer	harness_refused_end_multi_fn	false
+live-dps	prro	prro::invariant_fuzzer	harness_refused_end_outage	false
+live-dps	prro	prro::invariant_fuzzer	harness_refused_end_reality	false
+live-dps	prro	prro::invariant_fuzzer	harness_registration	false
+live-dps	prro	prro::invariant_fuzzer	harness_registration_multi_fn	false
+live-dps	prro	prro::invariant_fuzzer	harness_registration_outage	false
 live-dps	prro	prro::invariant_fuzzer	harness_replenish_refused_while_an_offline_backlog_rests	false
 live-dps	prro	prro::invariant_fuzzer	harness_replenish_server_reject_persists_nothing	false
 live-dps	prro	prro::invariant_fuzzer	harness_replenish_survives_crash_and_reboot	false
@@ -110,7 +117,7 @@ live-dps	prro	prro::invariant_fuzzer	interp::pin_hole2_serial_return_second_refu
 live-dps	prro	prro::invariant_fuzzer	interp::sell_with_closed_shift_is_refused	false
 live-dps	prro	prro::invariant_fuzzer	interp::valid_three_op_online_sell_sequence_all_reach_ack	false
 live-dps	prro	prro::invariant_fuzzer	invalid_and_reentry_ops_do_not_mutate	false
-live-dps	prro	prro::invariant_fuzzer	knk_t112_during_backlog_must_not_strand_the_drain	true
+live-dps	prro	prro::invariant_fuzzer	knk_t112_during_backlog_must_not_strand_the_drain	false
 live-dps	prro	prro::invariant_fuzzer	l5_probe_valid_sell_converts_and_issues	false
 live-dps	prro	prro::invariant_fuzzer	l5_probe_valid_then_ordinary_sell_composes	false
 live-dps	prro	prro::invariant_fuzzer	lost_answer_and_paid_receipts_meet_their_paths	false
