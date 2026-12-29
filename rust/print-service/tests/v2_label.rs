@@ -935,7 +935,7 @@ async fn a_wrong_label_or_printer_is_refused_by_its_field() {
         ("", "items", json!([]), "bad_request", "unknown field `items`"),
         ("", "schema_version", json!(1), "bad_schema_version", "must be 2"),
         ("", "job_id", json!(""), "bad_request", "job_id"),
-        ("", "printer", json!("front"), "bad_request", "label printer's description"),
+        ("", "printer", json!(["front"]), "bad_request", "label printer's description"),
         ("/printer", "profile", json!({"base": "58mm"}), "bad_request", "unknown field `profile`"),
         ("/printer", "label_profile", json!({}), "bad_printer", "missing field `language`"),
         ("/printer/label_profile", "language", json!("epl"), "bad_printer", "label_profile.language: "),

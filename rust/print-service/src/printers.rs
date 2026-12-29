@@ -39,6 +39,7 @@ use crate::device::{
 };
 use crate::driver::{Drawer, Pen, WindowsDriver};
 use crate::fit::{self, Notes, Ready};
+use crate::label_printers::LabelPrinterSettings;
 use crate::origins::Origins;
 use crate::render::{esc, Frame, Layout, Refusal};
 use crate::serial::{Line, SerialPrinter, SerialSystem};
@@ -843,6 +844,9 @@ pub struct Registry {
     pub ignored_settings: Vec<String>,
     /// The web pages that may call.
     pub origins: Origins,
+    /// The label printers of the settings. Such a one is described to the service by them instead of by
+    /// the request, and has its queue among the described ones.
+    pub label_printers: Vec<LabelPrinterSettings>,
     named: Vec<Arc<Printer>>,
     inline: Mutex<Vec<Arc<Printer>>>,
     described: Arc<DescribedPrinters>,
@@ -922,6 +926,7 @@ impl Registry {
             session: settings.session,
             ignored_settings: settings.ignored.clone(),
             origins: settings.allowed_origins.clone(),
+            label_printers: settings.label_printers.clone(),
             named,
             inline: Mutex::new(Vec::new()),
             described: Arc::new(DescribedPrinters {

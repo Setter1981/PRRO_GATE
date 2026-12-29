@@ -205,7 +205,7 @@ fn a_font_of_a_label_printer_keeps_its_words() {
 #[test]
 fn a_label_keeps_its_words() {
     use print_contract::v2::label::{
-        LabelItem, LabelLanguage, LabelProfile, LabelRequest, Symbology,
+        LabelItem, LabelLanguage, LabelPrinter, LabelProfile, LabelRequest, Symbology,
     };
     let at = json!({"x_mm": 1.5, "y_mm": 2.0});
     let item = |more: Value| {
@@ -289,9 +289,22 @@ fn a_label_keeps_its_words() {
     for at in ["", "/printer", "/printer/label_profile", "/label"] {
         let mut v = good.clone();
         v.pointer_mut(at).unwrap()["extra"] = json!(1);
-        let e = serde_json::from_value::<LabelRequest>(v).unwrap_err();
+        assert!(serde_json::from_value::<LabelRequest>(v.clone()).is_err());
+        // Of a printer, that may be a name too, the words are its own.
+        let e = match at.starts_with("/printer") {
+            true => serde_json::from_value::<LabelPrinter>(v["printer"].take()).unwrap_err(),
+            false => serde_json::from_value::<LabelRequest>(v).unwrap_err(),
+        };
         assert!(e.to_string().contains("unknown field `extra`"), "{e}");
     }
+
+    // A printer by its name, with its size in the settings.
+    let mut named = good.clone();
+    named["printer"] = json!("shelf");
+    let label = named["label"].as_object_mut().unwrap();
+    label.retain(|key, _| !["width_mm", "height_mm"].contains(&key.as_str()));
+    let read: LabelRequest = serde_json::from_value(named.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&read).unwrap(), named);
     for n in 0..kinds.len() {
         let mut v = good["label"]["items"][n].clone();
         v["extra"] = json!(1);
@@ -486,7 +499,7 @@ fn the_reason_codes_are_version_ones_that_still_apply_and_version_twos_own() {
     let mut want: Vec<&str> = print_contract::reason::ALL
         .iter()
         .copied()
-        .filter(|c| !["unknown_printer", "inline_printer_off"].contains(c))
+        .filter(|c| *c != "inline_printer_off")
         .chain([
             "connection_not_supported",
             "connection_too_slow",

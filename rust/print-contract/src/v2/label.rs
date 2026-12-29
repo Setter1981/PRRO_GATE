@@ -40,11 +40,22 @@
 //!
 //! What is wrong in it is refused `bad_printer`.
 //!
+//! **A printer by its name.** The service's settings may name label printers (`[[label_printer]]`), and on
+//! every route of a label `"printer": "shelf"` is then one of them; a name that is not there is refused
+//! [`UNKNOWN_PRINTER`](super::reason::UNKNOWN_PRINTER) (404). Such a printer has its connection and its
+//! `label_profile` in the settings, and there may be its stock too ([`Stock`]): the label's size, `media`,
+//! `gap_mm`, the offsets, `direction`, `after_print`, `cut`, `cut_every`, `print_mode`. The request's own
+//! `label` goes first, key by key, and the size may then be left out of it. A default goes with the one it
+//! belongs to: the request's `after_print`, if it is another, puts aside the settings' `cut` and
+//! `cut_every`, and its `media` their `gap_mm`. `GET /v1/printers` lists them
+//! ([`LabelPrinterInfo`](crate::LabelPrinterInfo)). A service that takes no described printers
+//! (`allow_described_printer`) prints on the named ones.
+//!
 //! ## The label
 //!
 //! | field | values | default |
 //! |---|---|---|
-//! | `width_mm`, `height_mm` | 10 to 300, one decimal at most | required |
+//! | `width_mm`, `height_mm` | 10 to 300, one decimal at most | the settings' for a named printer; else required |
 //! | `media` | `gap` (labels with a gap between them), `black_mark`, `continuous` | `gap` |
 //! | `gap_mm` | 0 to 20, one decimal at most: the gap, or the height of the mark. Refused with `continuous`. ZPL has no command for it: the printer measures it itself | 2 |
 //! | `feed_mm` | `continuous` only: 0 to 100, one decimal at most, the empty paper after the label. It makes the label longer; an item has no place on it | 0 |
@@ -313,7 +324,7 @@ pub const DEFAULT_THICKNESS_MM: f64 = 0.3;
 #[serde(deny_unknown_fields)]
 pub struct LabelRequest {
     pub schema_version: u32,
-    pub printer: LabelPrinter,
+    pub printer: LabelPrinterRef,
     pub mode: Mode,
     /// As [`super::PrintRequest::wait_ms`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -329,7 +340,7 @@ pub struct LabelRequest {
 #[serde(deny_unknown_fields)]
 pub struct FontRequest {
     pub schema_version: u32,
-    pub printer: LabelPrinter,
+    pub printer: LabelPrinterRef,
     pub mode: Mode,
     /// As [`super::PrintRequest::wait_ms`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -370,6 +381,14 @@ pub enum FontMemory {
     #[default]
     Flash,
     Ram,
+}
+
+/// The printer of a label: one the service's settings name, or a description.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LabelPrinterRef {
+    Name(String),
+    Described(LabelPrinter),
 }
 
 /// A label printer, described whole.
@@ -433,9 +452,11 @@ pub enum LabelCodePage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Label {
-    /// One of [`SIDE_MM`].
-    pub width_mm: f64,
-    pub height_mm: f64,
+    /// One of [`SIDE_MM`]. It may be left out for a printer whose stock the service's settings say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_mm: Option<f64>,
     /// Default `gap`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<Media>,
@@ -471,6 +492,57 @@ pub struct Label {
     /// [`RECORDS`] of them: a batch, with a label for each. Without `copies`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub records: Option<Vec<Record>>,
+}
+
+/// The labels that are in a printer and how it handles them: each field as that of a [`Label`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stock {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<Media>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_x_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_y_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_print: Option<AfterPrint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<LabelCut>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_every: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub print_mode: Option<PrintMode>,
+}
+
+impl Stock {
+    /// One label of it with these items.
+    pub fn label(self, items: Vec<LabelItem>) -> Label {
+        Label {
+            width_mm: self.width_mm,
+            height_mm: self.height_mm,
+            media: self.media,
+            gap_mm: self.gap_mm,
+            feed_mm: None,
+            copies: None,
+            offset_x_mm: self.offset_x_mm,
+            offset_y_mm: self.offset_y_mm,
+            direction: self.direction,
+            after_print: self.after_print,
+            cut: self.cut,
+            cut_every: self.cut_every,
+            print_mode: self.print_mode,
+            items,
+            records: None,
+        }
+    }
 }
 
 /// What one label of a batch has in the `field`s of the items.

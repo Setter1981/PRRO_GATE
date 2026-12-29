@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use print_contract::v2::label::{
     self as wire, AfterPrint, BarcodeText, Ecc, Label, LabelCodePage, LabelCut, LabelItem,
-    LabelLanguage, LabelProfile, Media, PrintMode, Record, Symbology, MAX_BATCH_BYTES,
+    LabelLanguage, LabelProfile, Media, PrintMode, Record, Stock, Symbology, MAX_BATCH_BYTES,
 };
 use print_contract::v2::{reason, Unencodable, BARCODE_CHARS, MAX_RAW_BYTES};
 use print_contract::Align;
@@ -274,13 +274,14 @@ const SHOWN_RECORDS: usize = 2;
 /// The bytes of `label` for a printer that understands `profile` ([`check_profile`]: it is right).
 pub fn ready(label: &Label, profile: &LabelProfile) -> Result<Ready, Refusal> {
     let sheet = sheet(label, profile)?;
+    let (width_mm, height_mm) = size(label).map_err(bad)?;
     let batch = label.records.is_some();
     let dpi = profile.dpi.unwrap_or(wire::DEFAULT_DPI);
     let mut place = Place {
-        label,
+        size_mm: (width_mm, height_mm),
         language: profile.language,
         dpi,
-        size_dots: (dots(label.width_mm, dpi), dots(label.height_mm, dpi)),
+        size_dots: (dots(width_mm, dpi), dots(height_mm, dpi)),
         page: sheet.page,
         unencodable: profile.unencodable.unwrap_or_default(),
         substituted: Substituted::default(),
@@ -503,12 +504,40 @@ pub(crate) fn check_number_of_records(n: usize) -> Result<(), Refusal> {
     number.map(|_| ()).map_err(bad)
 }
 
+/// The width and the height, if both are said.
+fn size(label: &Label) -> Result<(f64, f64), String> {
+    let said = |field: &str, mm: Option<f64>| {
+        mm.ok_or(format!(
+            "label.{field} is missing: neither the request says it nor the settings of its printer"
+        ))
+    };
+    let width = said("width_mm", label.width_mm)?;
+    Ok((width, said("height_mm", label.height_mm)?))
+}
+
+/// What is wrong with the stock the settings say a printer has. It may leave out anything.
+pub(crate) fn check_stock(stock: &Stock, profile: &LabelProfile) -> Result<(), String> {
+    let mut stock = stock.clone();
+    stock.width_mm.get_or_insert(*wire::SIDE_MM.end());
+    stock.height_mm.get_or_insert(*wire::SIDE_MM.end());
+    let any = LabelItem::Line {
+        x_mm: 0.0,
+        y_mm: 0.0,
+        width_mm: 1.0,
+        height_mm: 1.0,
+    };
+    let checked = sheet(&stock.label(vec![any]), profile);
+    let of_the_entry = |r: Refusal| r.text.trim_start_matches("label.").to_string();
+    checked.map(|_| ()).map_err(of_the_entry)
+}
+
 /// `label` checked and measured, but for its items and its records' values.
 fn sheet(label: &Label, profile: &LabelProfile) -> Result<Sheet, Refusal> {
     let of_label = |e: String| bad(format!("label.{e}"));
     let side = |field: &str, mm: f64| tenths(field, within(field, mm, &wire::SIDE_MM)?);
-    let width = side("width_mm", label.width_mm).map_err(of_label)?;
-    let height = side("height_mm", label.height_mm).map_err(of_label)?;
+    let (width_mm, height_mm) = size(label).map_err(bad)?;
+    let width = side("width_mm", width_mm).map_err(of_label)?;
+    let height = side("height_mm", height_mm).map_err(of_label)?;
     let media = label.media.unwrap_or_default();
     if media == Media::Continuous && label.gap_mm.is_some() {
         return Err(bad("label.gap_mm is not for continuous media"));
@@ -565,10 +594,10 @@ fn sheet(label: &Label, profile: &LabelProfile) -> Result<Sheet, Refusal> {
         LabelLanguage::Zpl => LabelCodePage::Utf8,
     };
     let dpi = profile.dpi.unwrap_or(wire::DEFAULT_DPI);
-    let down = dots(label.height_mm + feed_mm, dpi);
+    let down = dots(height_mm + feed_mm, dpi);
     Ok(Sheet {
         size: (width, Tenths(height.0 + feed.0)),
-        size_dots: (dots(label.width_mm, dpi), down),
+        size_dots: (dots(width_mm, dpi), down),
         media,
         gap: gap.map_err(of_label)?,
         offset: offset(label, profile.language, dpi).map_err(of_label)?,
@@ -607,8 +636,8 @@ fn offset(label: &Label, language: LabelLanguage, dpi: u16) -> Result<Option<(i3
 }
 
 /// Where items are put, and by whom they are printed.
-struct Place<'a> {
-    label: &'a Label,
+struct Place {
+    size_mm: (f64, f64),
     language: LabelLanguage,
     dpi: u16,
     size_dots: (u32, u32),
@@ -620,7 +649,7 @@ struct Place<'a> {
 /// The rounding of a place and of a size may add up to a dot more than the label has.
 const ROUNDING: u32 = 1;
 
-impl Place<'_> {
+impl Place {
     /// The commands of `item` with this in it.
     fn commands(
         &mut self,
@@ -687,8 +716,8 @@ impl Place<'_> {
         let kind = item.kind();
         let named = |e: String| format!("{kind}.{e}");
         for (field, mm, side) in [
-            ("x_mm", x_mm, self.label.width_mm),
-            ("y_mm", y_mm, self.label.height_mm),
+            ("x_mm", x_mm, self.size_mm.0),
+            ("y_mm", y_mm, self.size_mm.1),
         ] {
             if !(0.0..side).contains(&mm) {
                 return Err(format!(

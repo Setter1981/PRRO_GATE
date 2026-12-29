@@ -386,12 +386,13 @@
 //!
 //! ## Reason codes
 //!
-//! Those of version 1 (with the meaning they have there) without `unknown_printer` and
-//! `inline_printer_off`, and these; all of them are in [`reason::ALL`].
+//! Those of version 1 (with the meaning they have there) without `inline_printer_off`, and these; all of
+//! them are in [`reason::ALL`]. `unknown_printer` is only of a label printer's name (404): no other request
+//! names a printer.
 //!
 //! | code | outcome | HTTP | meaning |
 //! |---|---|---|---|
-//! | `described_printer_off` | refused | 403 | the service's settings leave it only the printers they name (version 1): no request may describe one ([`About::described_printers`]) |
+//! | `described_printer_off` | refused | 403 | the service's settings leave it only the printers they name (version 1, and the label printers): no request may describe one ([`About::described_printers`]) |
 //! | `connection_not_supported` | refused | 400 | the description is valid, but this service has no such connection (or does not allow it: `file`) |
 //! | `raw_disabled` | refused | 403 | the service's settings leave raw jobs out ("A raw job"), and with them the font of a label printer |
 //! | `raw_needs_a_byte_connection` | refused | 400 | a raw job or a label for a `windows_driver` connection |
@@ -476,7 +477,7 @@ pub mod reason {
     pub use crate::reason::{
         BAD_ITEM, BAD_PRINTER, BAD_REQUEST, BAD_SCHEMA_VERSION, BROWSER_REQUEST,
         CHAR_NOT_IN_CODE_PAGE, DEVICE_CONNECT, DEVICE_TIMEOUT, DEVICE_WRITE, QR_NOT_SUPPORTED,
-        QUEUE_FULL, STOPPING, UNKNOWN_ITEM,
+        QUEUE_FULL, STOPPING, UNKNOWN_ITEM, UNKNOWN_PRINTER,
     };
 
     /// The described connection is valid, but this service does not print through it.
@@ -507,6 +508,7 @@ pub mod reason {
         BAD_REQUEST,
         BAD_SCHEMA_VERSION,
         BAD_PRINTER,
+        UNKNOWN_PRINTER,
         DESCRIBED_PRINTER_OFF,
         CONNECTION_NOT_SUPPORTED,
         RAW_DISABLED,

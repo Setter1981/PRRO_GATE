@@ -971,8 +971,10 @@ pub fn settings() -> impl Strategy<Value = File> {
     let listen = of(select(&["127.0.0.1:9120", "0.0.0.0:0", "[::1]:80"][..]));
     let log_file = of("[a-z]{1,8}\\.log");
     let printers = proptest::collection::vec(entry(), 0..4);
-    (numbers, flags, level, listen, log_file, printers).prop_map(
-        |(numbers, flags, level, listen, log_file, printers)| {
+    let label_printers = proptest::collection::vec(label_entry(), 0..3);
+    let words = (level, listen, log_file);
+    (numbers, flags, words, printers, label_printers).prop_map(
+        |(numbers, flags, (level, listen, log_file), printers, label_printers)| {
             let mut t = toml::Table::new();
             let mut set = |key: &str, value: Option<toml::Value>| {
                 if let Some(value) = value {
@@ -996,6 +998,13 @@ pub fn settings() -> impl Strategy<Value = File> {
             set("log_level", level.map(Into::into));
             set("listen", listen.map(Into::into));
             set("log_file", log_file.map(Into::into));
+            if !label_printers.is_empty() {
+                let mut named = label_printers;
+                for (i, p) in named.iter_mut().enumerate() {
+                    p.insert("name".into(), format!("label-printer-{i}").into());
+                }
+                set("label_printer", Some(named.into()));
+            }
             let mut printers = printers;
             for (i, p) in printers.iter_mut().enumerate() {
                 p.insert("name".into(), format!("printer-{i}").into());
@@ -1043,6 +1052,37 @@ fn entry() -> impl Strategy<Value = toml::Table> {
     )
 }
 
+/// A `[[label_printer]]` entry without its name.
+fn label_entry() -> impl Strategy<Value = toml::Table> {
+    let connection = prop_oneof![
+        address().prop_map(|a| format!("{{ kind = \"tcp\", address = {a:?} }}")),
+        "/[a-z]{1,9}".prop_map(|d| format!("{{ kind = \"file\", dir = {d:?} }}")),
+        "[A-Z]{1,9}".prop_map(|p| format!("{{ kind = \"windows_raw\", printer = {p:?} }}")),
+        Just("{ kind = \"serial\", port = \"COM3\", baud = 9600 }".to_string()),
+        Just("{ kind = \"usb\", vendor_id = 1, product_id = 2 }".to_string()),
+    ];
+    let profile = select(
+        &[
+            "{ language = \"tspl\" }",
+            "{ language = \"tspl\", dpi = 300, code_page = \"cp866\", density = 15 }",
+            "{ language = \"zpl\", speed = 14, unencodable = \"refuse\" }",
+        ][..],
+    );
+    let stock = select(
+        &[
+            "",
+            "width_mm = 58\nheight_mm = 40.5\ngap_mm = 0",
+            "width_mm = 300\nmedia = \"continuous\"\ndirection = 0",
+            "after_print = \"cut\"\ncut_every = 999\noffset_x_mm = -20\noffset_y_mm = 20",
+            "after_print = \"peel\"\nmedia = \"black_mark\"\nprint_mode = \"direct_thermal\"",
+        ][..],
+    );
+    (connection, profile, stock).prop_map(|(connection, profile, stock)| {
+        let entry = format!("connection = {connection}\nlabel_profile = {profile}\n{stock}");
+        toml::from_str(&entry).unwrap()
+    })
+}
+
 fn read(text: &str) -> Result<Settings, String> {
     Settings::from_toml_on(text, Platform::Windows).map_err(|e| e.to_string())
 }
@@ -1063,6 +1103,8 @@ enum Wrong {
     Missing(Index, Index),
     /// Two printers of one name.
     Twice(Index),
+    /// A value of another type in a label printer.
+    LabelType(Index),
 }
 
 fn wrong() -> impl Strategy<Value = Wrong> {
@@ -1087,6 +1129,7 @@ fn wrong() -> impl Strategy<Value = Wrong> {
             .prop_map(|(printer, (key, n))| Wrong::PrinterNumber(printer, key, n)),
         2 => (at(), at()).prop_map(|(printer, key)| Wrong::Missing(printer, key)),
         1 => at().prop_map(Wrong::Twice),
+        2 => at().prop_map(Wrong::LabelType),
     ]
 }
 
@@ -1150,6 +1193,20 @@ fn with_wrong(file: &File, wrong: &Wrong) -> (String, Vec<String>) {
             again.insert("name".into(), name.to_uppercase().into());
             file.printers.push(again);
             vec![entry(n), name.to_uppercase()]
+        }
+        Wrong::LabelType(key) => {
+            let one = "name = \"last\"\nconnection = { kind = \"tcp\", address = \"a:1\" }\n\
+                       label_profile = { language = \"tspl\" }\nwidth_mm = 58\ncut = \"full\"\n\
+                       after_print = \"cut\"\ncut_every = 2\ndirection = 1\nmedia = \"gap\"";
+            let mut one: toml::Table = toml::from_str(one).unwrap();
+            let keys: Vec<String> = one.keys().cloned().collect();
+            let key = key.get(&keys);
+            one.insert(key.clone(), toml::Value::Array(vec![true.into()]));
+            let none = toml::Value::Array(Vec::new());
+            let all = file.top.entry("label_printer").or_insert(none);
+            let all = all.as_array_mut().unwrap();
+            all.push(one.into());
+            vec![format!("label_printer #{}", all.len()), key.clone()]
         }
     };
     (file.text(), names)

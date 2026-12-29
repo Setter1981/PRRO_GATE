@@ -426,9 +426,9 @@ stop_grace_ms = 5000
 # May a version 1 request describe a printer itself (address and capabilities) instead of naming
 # one?
 allow_inline_printer = false
-# May a version 2 request describe a printer? (It always does.) false: only the printers named
-# below can be printed to, by version 1 requests; every version 2 request with a printer is refused
-# "described_printer_off".
+# May a version 2 request describe a printer? false: only the printers named below can be printed to,
+# by version 1 requests and by labels that name a [[label_printer]]; every version 2 request that
+# describes a printer is refused "described_printer_off".
 allow_described_printer = true
 # Version 2: how long a described printer with nothing to do is kept, in seconds (10-86400). The job
 # ids are remembered longer.
@@ -506,6 +506,19 @@ font = "Consolas"
 margin_left_mm = 2.5
 ```
 
+A label printer, which requests to the routes of **Labels** (below) then call by its name:
+
+```toml
+[[label_printer]]
+name = "shelf"
+connection = { kind = "tcp", address = "192.0.2.12:9100" }
+label_profile = { language = "tspl", dpi = 203, code_page = "cp1251" }
+width_mm = 58
+height_mm = 40
+media = "gap"
+gap_mm = 2
+```
+
 ### A printer
 
 | key | what | |
@@ -533,6 +546,17 @@ service sends it the same ESC/POS bytes, so `code_page`, `code_page_number`, `cu
 For that, the Windows printer must pass the bytes on as they are: its driver is the printer
 maker's ESC/POS driver or Windows' own "Generic / Text Only" — a driver that refuses data type
 `RAW` (some newer class drivers) fails the job `device_connect` with the Windows error.
+
+### A label printer
+
+| key of `[[label_printer]]` | what | |
+|---|---|---|
+| `name` | as a printer's; a name that a `[[printer]]` has is refused at the start | required, unique |
+| `connection` | the same table as in a request of version 2 (**The connection**, below), and `file` too, whatever `allow_file_connection` says: the folder is the owner's own choice | required |
+| `label_profile` | the same table as in a request (**Labels**, below) | required |
+| `width_mm`, `height_mm`, `media`, `gap_mm`, `offset_x_mm`, `offset_y_mm`, `direction`, `after_print`, `cut`, `cut_every`, `print_mode` | the stock that is in the printer: what a label has where the request does not say it. They mean and allow what the keys of a `label` do | what the request says |
+
+All of it is checked at the start, and a wrong value stops the service with the entry and the key named.
 
 ### `windows_driver`: the driver draws the page
 
@@ -865,7 +889,7 @@ and its `port_path` 255 each.
 `bad_request`. A field of a request
 the service does not know is refused `bad_request` with its name — a newer caller learns that this
 service is older. A caller must pass over the fields of an answer it does not know. The reason codes are version 1's without
-`unknown_printer` and `inline_printer_off`, and these: `described_printer_off` and `raw_disabled` (HTTP
+`inline_printer_off` (`unknown_printer`, HTTP 404: a label for a name the settings do not have), and these: `described_printer_off` and `raw_disabled` (HTTP
 403), `connection_not_supported`, `raw_needs_a_byte_connection` and `connection_too_slow` (a font for a
 label printer on a slow serial port, below) (HTTP 400), `too_many_printers`
 (HTTP 503), and with HTTP 502 `device_busy` (another program holds the serial port or the USB printer)
@@ -876,8 +900,9 @@ printer**, below).
 the very moment the stop began may be answered `queued` and its job dropped with the queue.
 
 **Only the named printers.** With `allow_described_printer = false` the service prints only to the
-printers of its settings: `/v2/print`, `/v2/raw`, `/v2/label`, `/v2/label/font`, `/v2/look` and
-`/v2/test` are refused `described_printer_off`, and `GET /v2/about` says `"described_printers": false`.
+printers of its settings: `/v2/print`, `/v2/raw`, `/v2/look` and `/v2/test` are refused
+`described_printer_off`, and so are the routes of **Labels** when the request describes the printer; when it
+names one of the settings they print. `GET /v2/about` says `"described_printers": false`.
 
 ### Labels
 
@@ -905,6 +930,21 @@ outcomes and the `job_id` are those of `/v2/raw` (a repeat is the same id with t
 `allow_raw = false` does not keep labels out: the service makes the bytes, not the caller. As before a raw
 job, the printer is not asked whether it is ready.
 
+**A printer by its name.** `printer` is either such a description or the name of a `[[label_printer]]` of the
+settings file (**A label printer**, above), on every route of labels. The stock is in the printer, so the
+settings say it and the request says the rest:
+
+```json
+{"schema_version": 2, "printer": "shelf", "mode": "wait",
+ "label": {"items": [{"kind": "text", "x_mm": 2, "y_mm": 2, "text": "Хліб", "font": "3"}]}}
+```
+
+- What the request says itself goes before the settings, key by key. Two keys take others with them: with
+  another `after_print` than the settings' the `cut` and `cut_every` of the settings are not used, and with
+  another `media` their `gap_mm` is not.
+- A label whose size neither of them says is refused by the name of the missing key. A name the settings do
+  not have is refused `unknown_printer`; `GET /v1/printers` lists those there are.
+
 **What the printer understands** (`label_profile`; what is wrong in it is refused `bad_printer`):
 
 | key | what |
@@ -919,7 +959,7 @@ job, the printer is not asked whether it is ready.
 
 | key | what |
 |---|---|
-| `width_mm`, `height_mm` | 10–300, one decimal |
+| `width_mm`, `height_mm` | 10–300, one decimal. Required, unless the printer is one of the settings and they say it |
 | `media` | `gap` (if absent), `black_mark`, `continuous` |
 | `gap_mm` | the gap between two labels, or the height of the mark: 0–20, 2 if absent. A ZPL printer measures it itself and is not told |
 | `feed_mm` | `continuous` only: empty paper after the label, 0–100. The label is told to be longer by that; there is no other command |
@@ -1062,7 +1102,6 @@ Not there yet:
 - calibrating the printer to its labels, and measuring the gap, as an action; the printer's own buttons do it;
 - drawing a text as a picture for a printer without Cyrillic;
 - clearing the printer's memory, and pictures kept in it;
-- a label on a printer of the settings file, by its name;
 - wrapping by the service, and a new line inside a text;
 - the other languages of label printers: EPL, EZPL, TPCL, SBPL, DPL. `POST /v2/raw` takes them all.
 
@@ -1443,6 +1482,10 @@ What the service last saw of each printer, without asking them:
 `state` is `ready` (the last job or look reached it), `unreachable` (it could not be reached),
 or `unknown` (not looked at yet, or the last look / job got no answer in time). `queued` counts
 the jobs not finished yet, the one being printed included. Times are UTC.
+
+Where the settings name label printers, the answer has them beside, as the settings have them (nothing is
+seen of them): `"label_printers": [{"name": "shelf", "language": "tspl", "connection": "tcp", "width_mm":
+58.0, "height_mm": 40.0}]`. Where they name none there is no such field.
 
 A `windows_driver` printer's entry also shows what its driver said of its page at the last
 look or job, and the grid and font the service chose on it — and its capabilities show

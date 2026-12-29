@@ -173,7 +173,7 @@ pub fn of_a_label(printer: Option<&Value>, host: Host) -> Result<(Checked, Label
         return Err(Refusal::new(
             reason::BAD_REQUEST,
             "printer must be a label printer's description: {\"connection\": …, \
-             \"label_profile\": …}",
+             \"label_profile\": …}, or the name of one in the settings",
         ));
     };
     // As in [`read`].
@@ -184,10 +184,20 @@ pub fn of_a_label(printer: Option<&Value>, host: Host) -> Result<(Checked, Label
         read_object::<LabelProfile>(p, "printer.label_profile", None, reason::BAD_PRINTER)?;
     }
     let printer: LabelPrinter = read_object(value, "printer", None, reason::BAD_PRINTER)?;
-    let profile = printer.label_profile;
-    label::check_profile(&profile).map_err(|e| bad(format!("printer.label_profile: {e}")))?;
-    let checked = of_bytes(printer.connection, host, "printer.connection", "a label")?;
-    Ok((checked, profile))
+    let checked = check_label_printer(&printer, host, "printer.")?;
+    Ok((checked, printer.label_profile))
+}
+
+/// The description of a label printer, checked; `at` is where its keys are.
+pub fn check_label_printer(
+    printer: &LabelPrinter,
+    host: Host,
+    at: &str,
+) -> Result<Checked, Refusal> {
+    label::check_profile(&printer.label_profile)
+        .map_err(|e| bad(format!("{at}label_profile: {e}")))?;
+    let place = format!("{at}connection");
+    of_bytes(printer.connection.clone(), host, &place, "a label")
 }
 
 /// The printer of `what`, which is bytes already; `at`: as of [`check`].
@@ -234,6 +244,7 @@ fn check(printer: &v2::Printer, host: Host, at: &str) -> Result<Checked, Refusal
         _ => None,
     };
     Ok(Checked {
+        by_the_settings: false,
         ask,
         kind: printer.connection.kind(),
         frame: Frame {
@@ -255,6 +266,8 @@ fn check(printer: &v2::Printer, host: Host, at: &str) -> Result<Checked, Refusal
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checked {
     pub kind: &'static str,
+    /// The settings describe it, not the caller: it may be a folder.
+    pub(crate) by_the_settings: bool,
     ask: Ask,
     pub(crate) caps: Capabilities,
     pub(crate) frame: Frame,
@@ -288,6 +301,7 @@ struct Place {
 pub fn supported(checked: Checked, have: &[&str]) -> Result<Described, Refusal> {
     let Checked {
         kind,
+        by_the_settings,
         ask,
         caps,
         frame,
@@ -295,7 +309,7 @@ pub fn supported(checked: Checked, have: &[&str]) -> Result<Described, Refusal> 
         unencodable,
         place,
     } = checked;
-    if !have.contains(&kind) {
+    if !have.contains(&kind) && !(by_the_settings && kind == "file") {
         return Err(Refusal::new(
             reason::CONNECTION_NOT_SUPPORTED,
             match kind {

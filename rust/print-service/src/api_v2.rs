@@ -17,7 +17,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::prelude::{Engine, BASE64_STANDARD};
 use print_contract::v2::label::{
-    Font, FontRequest, Label, LabelPreview, LabelRequest, Record, ITEM_KINDS, MAX_FONT_BODY_BYTES,
+    Font, FontRequest, Label, LabelPreview, LabelProfile, LabelRequest, Record, Stock, ITEM_KINDS,
+    MAX_FONT_BODY_BYTES,
 };
 use print_contract::v2::{self, reason, SCHEMA_VERSION};
 use serde_json::Value;
@@ -31,6 +32,7 @@ use crate::described::{self, Checked, Described};
 use crate::fit;
 use crate::label;
 use crate::label_font;
+use crate::label_printers::add_the_stock;
 use crate::picture::Way;
 use crate::preview::lines;
 use crate::printers::{wire_capabilities, InUse, Limits, Registry, Repeats, Style};
@@ -190,10 +192,31 @@ fn may_describe(reg: &Registry) -> Result<(), Refusal> {
             reason::DESCRIBED_PRINTER_OFF,
             "a printer described in the request is not allowed by the settings \
              (allow_described_printer = false): only the printers the settings name can be \
-             printed to (version 1)",
+             printed to (version 1, and labels)",
         ));
     }
     Ok(())
+}
+
+/// The printer of a label: one the settings name, with its stock, or one the request describes.
+fn label_printer_of<'r>(
+    reg: &'r Registry,
+    request: &Value,
+) -> Result<(Checked, LabelProfile, Option<&'r Stock>), Refusal> {
+    let printer = request.get("printer");
+    let Some(name) = printer.and_then(Value::as_str) else {
+        may_describe(reg)?;
+        let (printer, profile) = described::of_a_label(printer, reg.host())?;
+        return Ok((printer, profile, None));
+    };
+    let Some(named) = reg.label_printers.iter().find(|p| p.name == name) else {
+        let text = format!("no label printer named {name:?}");
+        return Err(bad(reason::UNKNOWN_PRINTER, text));
+    };
+    let mut printer = described::check_label_printer(&named.printer, reg.host(), "")?;
+    printer.by_the_settings = true;
+    let profile = named.printer.label_profile.clone();
+    Ok((printer, profile, Some(&named.stock)))
 }
 
 /// The printer a request describes.
@@ -265,8 +288,10 @@ fn parse_label(reg: &Registry, body: &[u8]) -> Result<LabelJob, Refusal> {
     let records = asked.get("records").and_then(Value::as_array);
     let records = records.map(|list| read_records(list));
     let records = records.transpose()?;
-    may_describe(reg)?;
-    let (printer, profile) = described::of_a_label(request.get("printer"), reg.host())?;
+    let (printer, profile, stock) = label_printer_of(reg, &request)?;
+    if let (Some(stock), Some(asked)) = (stock, request["label"].as_object_mut()) {
+        add_the_stock(asked, stock);
+    }
     // The rest of the request, as of a print.
     request["label"]["items"] = Value::Array(Vec::new());
     if records.is_some() {
@@ -318,8 +343,7 @@ fn parse_font(reg: &Registry, body: &[u8]) -> Result<LabelJob, Refusal> {
         ));
     };
     let font: Font = described::read_object(asked, "font", None, code)?;
-    may_describe(reg)?;
-    let (printer, profile) = described::of_a_label(request.get("printer"), reg.host())?;
+    let (printer, profile, _) = label_printer_of(reg, &request)?;
     // The rest of the request, without the megabytes that are read already.
     request["font"]["data"] = Value::Null;
     let head: FontRequest = described::read_object(&request, "", None, code)?;

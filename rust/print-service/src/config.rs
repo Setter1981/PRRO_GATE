@@ -9,6 +9,8 @@
 //! must not stop the older one it is replaced by. A key that is one letter away from a known one is
 //! taken for that one written wrong, and refused.
 //!
+//! The `[[label_printer]]` entries are read in [`crate::label_printers`].
+//!
 //! An entry is checked whole first (its keys, its capabilities), then whether this build has its
 //! method ([`method_available`]): so the same refusals are seen, and tested, on every platform.
 
@@ -22,6 +24,7 @@ use serde::de::Visitor;
 use serde::{Deserialize, Deserializer};
 
 use crate::caps::{Capabilities, Overrides};
+use crate::label_printers::{self, LabelPrinterSettings};
 use crate::origins::Origins;
 use crate::usb::Wanted;
 
@@ -163,6 +166,7 @@ pub struct Settings {
     /// ([`crate::service`]).
     pub log_file: Option<PathBuf>,
     pub printers: Vec<PrinterSettings>,
+    pub label_printers: Vec<LabelPrinterSettings>,
     /// The keys of the file this version does not know, each once: `colour`,
     /// `printer #2 ("kitchen"): colour`.
     pub ignored: Vec<String>,
@@ -223,14 +227,19 @@ impl<'de> Deserializer<'de> for &mut Keys {
     }
 }
 
-/// The keys of `table` that `T` does not read. `Err`: one of them is a known key with one letter
-/// wrong — passed over, it would leave that key's default in force without a word.
-fn unknown_keys<'de, T: Deserialize<'de>>(table: &toml::Table) -> Result<Vec<String>, String> {
+/// The keys that `T` reads.
+pub(crate) fn keys_of<'de, T: Deserialize<'de>>() -> &'static [&'static str] {
     let mut known = Keys(&[]);
     let _ = T::deserialize(&mut known);
+    known.0
+}
+
+/// The keys of `table` that are not among the `known`. `Err`: one of them is a known key with one
+/// letter wrong — passed over, it would leave that key's default in force without a word.
+pub(crate) fn unknown_keys(table: &toml::Table, known: &[&str]) -> Result<Vec<String>, String> {
     let mut unknown = Vec::new();
-    for key in table.keys().filter(|k| !known.0.contains(&k.as_str())) {
-        if let Some(meant) = known.0.iter().find(|k| one_edit_away(key, k)) {
+    for key in table.keys().filter(|k| !known.contains(&k.as_str())) {
+        if let Some(meant) = known.iter().find(|k| one_edit_away(key, k)) {
             return Err(format!("{key}: did you mean {meant}?"));
         }
         unknown.push(key.clone());
@@ -288,6 +297,8 @@ struct RawSettings {
     log_file: Option<PathBuf>,
     #[serde(default)]
     printer: Vec<toml::Value>,
+    #[serde(default)]
+    label_printer: Vec<toml::Value>,
 }
 
 fn default_listen() -> String {
@@ -385,7 +396,7 @@ impl Settings {
     /// What the log says at the start when the settings name no printer: a person who forgot to
     /// fill the file in then sees why a request that names one is refused. `None`: they do.
     pub fn no_named_printer(&self) -> Option<String> {
-        self.printers.is_empty().then(|| {
+        (self.printers.is_empty() && self.label_printers.is_empty()).then(|| {
             let which = match (self.allow_inline_printer, self.allow_described_printer) {
                 (true, true) => "",
                 (false, true) => " (version 2)",
@@ -427,17 +438,20 @@ impl Settings {
     /// ([`crate::described`]).
     pub fn for_a_service(self) -> Result<Settings, SettingsError> {
         let default = |p: &PrinterSettings| p.target.is_the_default_printer();
-        match self.printers.iter().position(default) {
+        let receipts = self.printers.iter().position(default);
+        let receipts = receipts.map(|i| ("printer", i, &self.printers[i].name));
+        let labels = self.label_printers.iter().position(|p| p.is_the_default());
+        let labels = labels.map(|i| ("label_printer", i, &self.label_printers[i].name));
+        match receipts.or(labels) {
             None => Ok(Settings {
                 windows_service: true,
                 ..self
             }),
-            Some(i) => Err(err(format!(
-                "printer #{} ({:?}): printer = \"{DEFAULT_PRINTER}\" is the default printer of a \
+            Some((kind, i, name)) => Err(err(format!(
+                "{kind} #{} ({name:?}): printer = \"{DEFAULT_PRINTER}\" is the default printer of a \
                  person's own session, which a Windows service cannot see: give the Windows \
                  printer's name, or run the program in the session (print-service session)",
-                i + 1,
-                self.printers[i].name
+                i + 1
             ))),
         }
     }
@@ -453,7 +467,7 @@ impl Settings {
         let raw: RawSettings = toml::from_str(text).map_err(wrong)?;
         let table: toml::Table = toml::from_str(text).map_err(wrong)?;
         let typo = |e: String| err(format!("settings: {e}"));
-        let mut ignored = unknown_keys::<RawSettings>(&table).map_err(typo)?;
+        let mut ignored = unknown_keys(&table, keys_of::<RawSettings>()).map_err(typo)?;
 
         let listen: SocketAddr = raw.listen.parse().map_err(|_| {
             err(format!(
@@ -521,19 +535,12 @@ impl Settings {
 
         let mut printers: Vec<PrinterSettings> = Vec::new();
         for (i, value) in raw.printer.into_iter().enumerate() {
-            let entry = entry_label(i, &value);
-            let unknown = value.as_table().map(unknown_keys::<RawPrinter>);
+            let entry = entry_label("printer", i, &value);
+            let known = keys_of::<RawPrinter>();
+            let unknown = value.as_table().map(|table| unknown_keys(table, known));
             let unknown = unknown.unwrap_or_else(|| Ok(Vec::new()));
             let unknown = unknown.map_err(|e| err(format!("{entry}: {e}")))?;
-            let p = printer(value, platform).map_err(|e| {
-                // A key written wrong is often the reason: the one that is missing then.
-                let also = if unknown.is_empty() {
-                    String::new()
-                } else {
-                    format!(" (and keys not known here: {})", unknown.join(", "))
-                };
-                err(format!("{entry}: {e}{also}"))
-            })?;
+            let p = printer(value, platform).map_err(|e| wrong_entry(&entry, &e, &unknown))?;
             ignored.extend(unknown.iter().map(|key| format!("{entry}: {key}")));
             if let Some(j) = printers
                 .iter()
@@ -547,6 +554,30 @@ impl Settings {
                 )));
             }
             printers.push(p);
+        }
+
+        let mut label_printers: Vec<LabelPrinterSettings> = Vec::new();
+        for (i, value) in raw.label_printer.into_iter().enumerate() {
+            let entry = entry_label("label_printer", i, &value);
+            let toml::Value::Table(mut table) = value else {
+                return Err(err(format!("{entry}: it must be a table")));
+            };
+            let unknown = label_printers::take_unknown(&mut table);
+            let unknown = unknown.map_err(|e| err(format!("{entry}: {e}")))?;
+            let p = label_printers::read(table, platform);
+            let p = p.map_err(|e| wrong_entry(&entry, &e, &unknown))?;
+            ignored.extend(unknown.iter().map(|key| format!("{entry}: {key}")));
+            let of_a_receipt = printers.iter().map(|q| ("printer", &q.name));
+            let of_labels = label_printers.iter().map(|q| ("label_printer", &q.name));
+            let mut taken = of_a_receipt.enumerate().chain(of_labels.enumerate());
+            let same = |(_, (_, name)): &(usize, (&str, &String))| p.name.eq_ignore_ascii_case(name);
+            if let Some((j, (kind, name))) = taken.find(same) {
+                return Err(err(format!(
+                    "{entry}: the name is taken by {kind} #{} ({name:?})",
+                    j + 1
+                )));
+            }
+            label_printers.push(p);
         }
 
         Ok(Settings {
@@ -569,6 +600,7 @@ impl Settings {
             log_level,
             log_file: raw.log_file,
             printers,
+            label_printers,
             ignored,
         })
     }
@@ -594,11 +626,32 @@ pub fn log_file_of(text: &str) -> Option<PathBuf> {
 }
 
 /// `printer #2 ("kitchen")` — how messages name an entry.
-fn entry_label(i: usize, value: &toml::Value) -> String {
+fn entry_label(kind: &str, i: usize, value: &toml::Value) -> String {
     match value.get("name").and_then(toml::Value::as_str) {
-        Some(name) => format!("printer #{} ({name:?})", i + 1),
-        None => format!("printer #{}", i + 1),
+        Some(name) => format!("{kind} #{} ({name:?})", i + 1),
+        None => format!("{kind} #{}", i + 1),
     }
+}
+
+/// `e` of an entry, with its keys that are not known: one written wrong is often the reason, the one
+/// that is missing then.
+fn wrong_entry(entry: &str, e: &str, unknown: &[String]) -> SettingsError {
+    let also = if unknown.is_empty() {
+        String::new()
+    } else {
+        format!(" (and keys not known here: {})", unknown.join(", "))
+    };
+    err(format!("{entry}: {e}{also}"))
+}
+
+/// The name of a printer, if it may be one.
+pub(crate) fn check_name(name: &str) -> Result<(), String> {
+    if !valid_name(name) {
+        return Err(format!(
+            "name {name:?}: use 1 to {NAME_MAX} letters, digits, '-', '_' or '.'"
+        ));
+    }
+    Ok(())
 }
 
 /// A printer's name is used in URLs: letters, digits, `-`, `_`, `.`; 1 to 64 characters.
@@ -727,12 +780,7 @@ fn printer(value: toml::Value, platform: Platform) -> Result<PrinterSettings, St
     let raw: RawPrinter = value
         .try_into()
         .map_err(|e: toml::de::Error| e.to_string().trim().to_string())?;
-    if !valid_name(&raw.name) {
-        return Err(format!(
-            "name {:?}: use 1 to {NAME_MAX} letters, digits, '-', '_' or '.'",
-            raw.name
-        ));
-    }
+    check_name(&raw.name)?;
     let method = method(&raw.method)?;
     let given = [
         raw.address.is_some(),

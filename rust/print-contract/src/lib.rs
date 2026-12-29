@@ -86,7 +86,7 @@
 //! | route | what |
 //! |---|---|
 //! | `POST /v1/print` | a print job: body [`PrintRequest`], answer [`JobAnswer`] |
-//! | `GET /v1/printers` | every printer's last known state: [`PrinterList`] |
+//! | `GET /v1/printers` | every printer's last known state, and the names of the label printers: [`PrinterList`] |
 //! | `GET /v1/printers/{name}/status?wait_ms=N` | a fresh look at one printer: [`PrinterStatus`] |
 //! | `POST /v1/printers/{name}/test?wait_ms=N` | prints the test sheet: [`JobAnswer`] |
 //! | `GET /v1/system/printers?wait_ms=N` | the printers the operating system knows: [`SystemPrinterList`] |
@@ -682,6 +682,26 @@ pub struct DriverPage {
 pub struct PrinterList {
     pub schema_version: u32,
     pub printers: Vec<PrinterStatus>,
+    /// The label printers of the settings; absent if there are none. They print by version 2 alone
+    /// ([`v2::label`]). A caller built before this field cannot read a list that has it, as with
+    /// [`PrinterStatus::system_printer`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub label_printers: Vec<LabelPrinterInfo>,
+}
+
+/// A label printer the settings name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LabelPrinterInfo {
+    pub name: String,
+    pub language: v2::label::LabelLanguage,
+    /// The `kind` of its connection: `tcp`, `usb`.
+    pub connection: String,
+    /// The size of the labels in it, if the settings say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_mm: Option<f64>,
 }
 
 /// `GET /v1/system/printers`: the printers the operating system knows.
