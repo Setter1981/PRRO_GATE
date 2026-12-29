@@ -285,7 +285,8 @@ async fn an_unknown_name_and_a_label_of_no_size_are_refused() {
         assert!(text.starts_with(&part), "{text}");
     }
     // What of the settings and the request together cannot be is refused as in one label.
-    let (_, a) = post(&svc, "/v2/label", &request(&json!({"width_mm": 5}))).await;
+    let label = json!({"width_mm": 5, "height_mm": 40});
+    let (_, a) = post(&svc, "/v2/label", &request(&label)).await;
     let text = a["reason_text"].as_str().unwrap();
     assert!(text.contains("label.width_mm 5 is outside"), "{text}");
     assert_eq!(printer.connections(), 0);
