@@ -309,7 +309,8 @@ pub fn supported(checked: Checked, have: &[&str]) -> Result<Described, Refusal> 
         unencodable,
         place,
     } = checked;
-    if !have.contains(&kind) && !(by_the_settings && kind == "file") {
+    let own_folder = by_the_settings && kind == "file";
+    if !own_folder && !have.contains(&kind) {
         return Err(Refusal::new(
             reason::CONNECTION_NOT_SUPPORTED,
             match kind {

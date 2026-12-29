@@ -250,7 +250,8 @@ async fn a_label_on_a_named_printer_is_a_job_as_any() {
         "font": {"action": "delete", "name": "SANS.TTF"}});
     let (code, a) = post(&svc, "/v2/label/font", &font).await;
     assert_eq!((code, &a["outcome"]), (200, &json!("printed")), "{a}");
-    assert_eq!(printer.wait_jobs(2, SOON).await[1], b"^XA\n^IDE:SANS.TTF^FS\n^XZ");
+    let jobs = printer.wait_jobs(2, SOON).await;
+    assert_eq!(jobs[1], b"^XA^IDE:SANS.TTF^FS^XZ");
 }
 
 #[tokio::test]
