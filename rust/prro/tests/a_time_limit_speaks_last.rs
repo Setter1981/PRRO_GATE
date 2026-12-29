@@ -213,12 +213,7 @@ impl Rig {
     }
 
     /// `op` under `key`, the clock at `clock`.
-    async fn drive(
-        &self,
-        clock: &str,
-        op: &str,
-        key: &str,
-    ) -> Result<FiscalOutcome, FiscalError> {
+    async fn drive(&self, clock: &str, op: &str, key: &str) -> Result<FiscalOutcome, FiscalError> {
         let (payload, total) = match op {
             "SELL" | "RETURN" => (SELL, Some(15000)),
             "SERVICE_IN" | "SERVICE_OUT" => (SERVICE, None),

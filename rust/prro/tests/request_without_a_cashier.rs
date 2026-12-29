@@ -174,8 +174,7 @@ fn command(command_type: &str, cashier: Option<&str>, key: &str) -> CanonicalCom
     let bread = json!([{"name": "Хліб", "quantity_milli": 1000, "price_kopecks": 2550,
                         "tax_group_1": 1, "tax_group_2": 0, "article_code": 101}]);
     let cash = json!([{"type": "CASH", "amount_kopecks": 2550}]);
-    let totals =
-        |sale: u64, back: u64| json!({"sale_kopecks": sale, "return_kopecks": back});
+    let totals = |sale: u64, back: u64| json!({"sale_kopecks": sale, "return_kopecks": back});
     let payload: Value = match command_type {
         "SELL" => json!({"direction": "SALE", "goods": bread, "payments": cash,
                          "totals": totals(2550, 0)}),
@@ -498,13 +497,12 @@ async fn a_shift_opened_by_nobody_is_the_primarys_and_so_are_its_receipts() {
         for op in ["SHIFT_OPEN", "SELL"] {
             assert_eq!(t.documents(op).await, [all_by(OPENER, "ACK")], "{op}");
         }
-        let opener: String = sqlx::query_scalar(
-            "SELECT opened_by_cashier_id FROM shifts WHERE fiscal_number = ?",
-        )
-        .bind(FN)
-        .fetch_one(t.s.db())
-        .await
-        .unwrap();
+        let opener: String =
+            sqlx::query_scalar("SELECT opened_by_cashier_id FROM shifts WHERE fiscal_number = ?")
+                .bind(FN)
+                .fetch_one(t.s.db())
+                .await
+                .unwrap();
         assert_eq!(opener, OPENER);
         prro::db::invariant_scan::assert_clean(t.s.db()).await;
     }
