@@ -2708,7 +2708,13 @@ async fn never_opened_and_not_closed(g: &Gateway, resumes: usize) {
             ("OPERATOR_ACTION".to_string(), "INFO".to_string()),
         ]
     );
-    assert_eq!(told(g).await, Told::Support, "no step of the gateway's");
+    let said = report.stderr.join("\n");
+    assert_eq!(report.exit_code, 64, "{said}");
+    assert!(
+        said.contains(OWN_DOCUMENT_CANCELLED)
+            && said.contains("a senior cashier's Z-report is refused too; contact support"),
+        "no step of the gateway's: {said}"
+    );
     finished_beside_the_shift(g, "offline-open", false).await;
     assert_eq!(current(pool).await, shift);
     assert_eq!(audit_rows(pool, RESUMED).await.len(), resumes);
@@ -2719,7 +2725,8 @@ async fn never_opened_and_not_closed(g: &Gateway, resumes: usize) {
 /// the shift (its own Critical row, with the same `CLOSING_LOCAL_PENDING_DRAIN` before it). Then the
 /// BEGIN is ruled out and the opening `CANCELLED` with it. The newest record about the shift is not
 /// the drain's stop nor the ruling's escalation, so neither the ruling, nor the resume, nor the
-/// drain closes it.
+/// drain closes it. One step is CRAFTED: the stop over the hold, `OFFLINE` → `STOP_MODE` (a ruling
+/// is taken only there, and today the stop is not restored over a shift in manual reconciliation).
 #[tokio::test]
 async fn t1_a_shift_never_opened_that_another_cause_stopped_is_not_closed() {
     let mut g = gateway(Seam::Closed).await;
@@ -2746,6 +2753,11 @@ async fn t1_a_shift_never_opened_that_another_cause_stopped_is_not_closed() {
         ("INLINE_OFFLINE_LIFECYCLE_ABORT_ESCALATE_MANUAL", CLPD),
         "fixture"
     );
+    let stop_mode = sqlx::query("UPDATE node_state SET mode = 'STOP_MODE' WHERE mode = 'OFFLINE'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(stop_mode.rows_affected(), 1, "fixture: crafted");
 
     let report = rule_not_accepted(&g).await;
     assert_eq!(doc_state(pool, "offline-open").await, "CANCELLED");
