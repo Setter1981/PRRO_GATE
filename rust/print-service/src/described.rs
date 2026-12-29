@@ -207,13 +207,7 @@ pub fn check_label_printer(
         queue_stuck_job: printer.label_profile.queue_stuck_job,
         ..Profile::of(Base::Mm80)
     };
-    of_bytes(
-        printer.connection.clone(),
-        profile,
-        host,
-        &place,
-        "a label",
-    )
+    of_bytes(printer.connection.clone(), profile, host, &place, "a label")
 }
 
 /// The printer of `what`, which is bytes already: nothing is laid out with the `profile`. `at`: as of

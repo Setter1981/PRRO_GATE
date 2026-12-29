@@ -67,9 +67,8 @@ impl Tomorrow {
                 let line = o.contains_key("align");
                 for (key, value) in o.iter_mut() {
                     let grows = match key.as_str() {
-                        "outcome" | "state" | "base" | "cut" | "qr" | "ready" | "source" | "queue" => {
-                            true
-                        }
+                        "outcome" | "state" | "base" | "cut" | "qr" | "ready" | "source"
+                        | "queue" => true,
                         "kind" | "double" => line,
                         _ => false,
                     };

@@ -703,9 +703,8 @@ impl JobReader {
 
 /// Delete OUR job from the queue: the one with its number, if it has its name too. Blocking.
 fn delete_ours(spooler: &dyn Spooler, printer: &str, job: &QueueJob, seen: Watched) -> Watched {
-    let could_not = |seen: Watched, e: SpoolError| {
-        seen.and(&format!("the service could not delete it: {e}"))
-    };
+    let could_not =
+        |seen: Watched, e: SpoolError| seen.and(&format!("the service could not delete it: {e}"));
     match spooler.job(printer, job.number) {
         // It has printed after all.
         Ok(None) => return Watched::delivered(),
