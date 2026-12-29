@@ -241,7 +241,8 @@ fn label_printer_of<'r>(
 /// The printer a request describes.
 fn printer_of(reg: &Registry, request: &Value) -> Result<Checked, Refusal> {
     may_describe(reg)?;
-    described::describe(&described::read(request.get("printer"))?, reg.host())
+    let printer = described::read(request.get("printer"))?;
+    described::describe(&printer, reg.host(), &reg.fonts)
 }
 
 fn raw_disabled() -> Refusal {

@@ -708,6 +708,9 @@ async fn a_description_that_is_not_valid_is_refused_naming_the_field() {
         ("feed_before", json!(256), "printer.profile.feed_before: "),
         ("feed_after", json!(-1), "printer.profile.feed_after: "),
         ("cut_after", json!(1), "printer.profile.cut_after: "),
+        ("text", json!("nobody"), "printer.profile.text: "),
+        ("text_font", json!(1), "printer.profile.text_font: "),
+        ("text_font_bold", json!(1), "printer.profile.text_font_bold: "),
     ] {
         let mut profile = mm58();
         profile[key] = value;

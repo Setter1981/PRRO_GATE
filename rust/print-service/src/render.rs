@@ -13,7 +13,8 @@
 //!   feeds, the cut and drawer the printer has, and the items it skipped. Every letter is one
 //!   character of the grid.
 //! * **the output** — [`render`] turns the layout into ESC/POS bytes (the methods that send the
-//!   printer's own commands; the code page is checked here, character by character); the drawing
+//!   printer's own commands; the code page is checked here, character by character, and a line the
+//!   service draws goes as a picture, with every letter at its place of the grid); the drawing
 //!   plan of a Windows driver (`crate::plan`) draws the same layout on the driver's page.
 //!
 //! [`render`] lays out and encodes item by item, so the refusal names the first item that cannot
@@ -29,6 +30,7 @@ use print_contract::{reason, Align, Cut, Item, Method, Qr, Size, SkippedItem, MA
 
 use crate::caps::Capabilities;
 use crate::codepage::CodePage;
+use crate::drawn::GridLine;
 use crate::picture::{self, Picture, Way};
 use crate::plan::qr_matrix;
 use crate::{code128, image, table};
@@ -689,7 +691,43 @@ pub fn render_framed(
     Ok((out, layout))
 }
 
-/// One block as ESC/POS bytes: the print mode once per item, then its lines.
+/// A line of text the service draws, as a picture that goes the way the printer takes pictures.
+fn draw_into(
+    out: &mut Vec<u8>,
+    index: usize,
+    line: &GridLine<'_>,
+    caps: &Capabilities,
+) -> Result<(), Refusal> {
+    let mut letters = line.spans.iter().flat_map(|(text, _)| text.chars());
+    if let Some(c) = letters.find(|c| !caps.prints(*c)) {
+        let lacks = "a line the service draws";
+        return Err(cannot_be_printed(index, c, lacks));
+    }
+    let picture = caps.mono.line(line, caps.dots_per_line);
+    out.extend_from_slice(&esc::align(Align::Left));
+    out.extend(picture.commands(way(caps)));
+    Ok(())
+}
+
+/// How a picture other than a QR code goes.
+fn way(caps: &Capabilities) -> Way {
+    caps.picture.unwrap_or_default()
+}
+
+/// A line of the usual letters and nothing else.
+fn plain_line<'t>(text: &'t str, align: Align, caps: &Capabilities) -> GridLine<'t> {
+    GridLine {
+        spans: vec![(text, false)],
+        align,
+        chars: caps.chars_per_line,
+        times: (1, 1),
+        underline: false,
+        inverse: false,
+    }
+}
+
+/// One block as ESC/POS bytes: the print mode once per item, then its lines. Of an item with lines the
+/// service draws, those between them have the print mode of their own.
 fn escpos_block(out: &mut Vec<u8>, block: &Block, caps: &Capabilities) -> Result<(), Refusal> {
     match block {
         Block::Lines {
@@ -701,35 +739,51 @@ fn escpos_block(out: &mut Vec<u8>, block: &Block, caps: &Capabilities) -> Result
             look,
             lines,
         } => {
-            out.extend_from_slice(&esc::align(*align));
-            out.extend_from_slice(&esc::mode(*bold, *size));
-            if condensed.is_some() {
-                out.extend_from_slice(&esc::FONT_B);
-            }
-            if let Some((width, height)) = look.scale {
-                out.extend_from_slice(&esc::scale(width, height));
-            }
-            if look.underline {
-                out.extend_from_slice(&esc::underline(true));
-            }
-            if look.inverse {
-                out.extend_from_slice(&esc::inverse(true));
-            }
-            for line in lines {
-                encode_into(out, *index, line, caps)?;
-                out.push(esc::LF);
-            }
-            if look.inverse {
-                out.extend_from_slice(&esc::inverse(false));
-            }
-            if look.underline {
-                out.extend_from_slice(&esc::underline(false));
-            }
-            if look.scale.is_some() {
-                out.extend_from_slice(&esc::scale(1, 1));
-            }
-            if condensed.is_some() {
-                out.extend_from_slice(&esc::FONT_A);
+            for lines in lines.chunk_by(|a, b| caps.draws(a) == caps.draws(b)) {
+                if caps.draws(&lines[0]) {
+                    for line in lines {
+                        let line = GridLine {
+                            spans: vec![(line, *bold)],
+                            align: *align,
+                            chars: condensed.unwrap_or(caps.chars_per_line),
+                            times: look.times(*size),
+                            underline: look.underline,
+                            inverse: look.inverse,
+                        };
+                        draw_into(out, *index, &line, caps)?;
+                    }
+                    continue;
+                }
+                out.extend_from_slice(&esc::align(*align));
+                out.extend_from_slice(&esc::mode(*bold, *size));
+                if condensed.is_some() {
+                    out.extend_from_slice(&esc::FONT_B);
+                }
+                if let Some((width, height)) = look.scale {
+                    out.extend_from_slice(&esc::scale(width, height));
+                }
+                if look.underline {
+                    out.extend_from_slice(&esc::underline(true));
+                }
+                if look.inverse {
+                    out.extend_from_slice(&esc::inverse(true));
+                }
+                for line in lines {
+                    encode_into(out, *index, line, caps)?;
+                    out.push(esc::LF);
+                }
+                if look.inverse {
+                    out.extend_from_slice(&esc::inverse(false));
+                }
+                if look.underline {
+                    out.extend_from_slice(&esc::underline(false));
+                }
+                if look.scale.is_some() {
+                    out.extend_from_slice(&esc::scale(1, 1));
+                }
+                if condensed.is_some() {
+                    out.extend_from_slice(&esc::FONT_A);
+                }
             }
         }
         Block::Table {
@@ -737,36 +791,54 @@ fn escpos_block(out: &mut Vec<u8>, block: &Block, caps: &Capabilities) -> Result
             condensed,
             lines,
         } => {
-            out.extend_from_slice(&esc::align(Align::Left));
-            out.extend_from_slice(&esc::mode(false, Size::Normal));
-            if condensed.is_some() {
-                out.extend_from_slice(&esc::FONT_B);
-            }
-            for line in lines {
-                for span in line {
-                    if span.bold {
-                        out.extend_from_slice(&esc::bold(true));
+            let draws = |line: &table::Line| caps.draws(&table::letters(line));
+            for lines in lines.chunk_by(|a, b| draws(a) == draws(b)) {
+                if draws(&lines[0]) {
+                    for line in lines {
+                        let spans = line.iter().map(|span| (&*span.text, span.bold));
+                        let line = GridLine {
+                            spans: spans.collect(),
+                            chars: condensed.unwrap_or(caps.chars_per_line),
+                            ..plain_line("", Align::Left, caps)
+                        };
+                        draw_into(out, *index, &line, caps)?;
                     }
-                    encode_into(out, *index, &span.text, caps)?;
-                    if span.bold {
-                        out.extend_from_slice(&esc::bold(false));
-                    }
+                    continue;
                 }
-                out.push(esc::LF);
-            }
-            if condensed.is_some() {
-                out.extend_from_slice(&esc::FONT_A);
+                out.extend_from_slice(&esc::align(Align::Left));
+                out.extend_from_slice(&esc::mode(false, Size::Normal));
+                if condensed.is_some() {
+                    out.extend_from_slice(&esc::FONT_B);
+                }
+                for line in lines {
+                    for span in line {
+                        if span.bold {
+                            out.extend_from_slice(&esc::bold(true));
+                        }
+                        encode_into(out, *index, &span.text, caps)?;
+                        if span.bold {
+                            out.extend_from_slice(&esc::bold(false));
+                        }
+                    }
+                    out.push(esc::LF);
+                }
+                if condensed.is_some() {
+                    out.extend_from_slice(&esc::FONT_A);
+                }
             }
         }
         Block::Image { align, picture } => {
             let placed = picture.clone().placed(*align, caps.dots_per_line);
             out.extend_from_slice(&esc::align(Align::Left));
-            out.extend(placed.commands(caps.picture.unwrap_or_default()));
+            out.extend(placed.commands(way(caps)));
         }
         Block::Logo { number } => {
             out.extend_from_slice(&esc::align(Align::Center));
             out.extend(esc::logo(caps.stored_logo, *number));
             out.extend_from_slice(&esc::align(Align::Left));
+        }
+        Block::Rule { index, line, .. } if caps.draws(line) => {
+            draw_into(out, *index, &plain_line(line, Align::Left, caps), caps)?;
         }
         Block::Rule { index, line, .. } => {
             out.extend_from_slice(&esc::align(Align::Left));
@@ -804,7 +876,15 @@ fn escpos_block(out: &mut Vec<u8>, block: &Block, caps: &Capabilities) -> Result
             }
             let drawn = Picture::of_barcode(data, *size, *height, caps.dots_per_line);
             out.extend_from_slice(&esc::align(Align::Left));
-            out.extend(drawn.commands(caps.picture.unwrap_or(Way::Raster)));
+            out.extend(drawn.commands(way(caps)));
+            // Its letters are ASCII: all of its lines are drawn or none.
+            if text.iter().any(|line| caps.draws(line)) {
+                for line in text {
+                    let line = plain_line(line, Align::Center, caps);
+                    draw_into(out, *index, &line, caps)?;
+                }
+                return Ok(());
+            }
             if !text.is_empty() {
                 out.extend_from_slice(&esc::align(Align::Center));
                 out.extend_from_slice(&esc::mode(false, Size::Normal));
@@ -822,10 +902,22 @@ fn escpos_block(out: &mut Vec<u8>, block: &Block, caps: &Capabilities) -> Result
             }
         }
         Block::Drawer => out.extend_from_slice(&esc::DRAWER),
-        Block::CodePages => out.extend(code_pages(caps)),
+        Block::CodePages => {
+            out.extend(code_pages(caps));
+            if caps.image == Images::Picture {
+                for line in text_lines(DRAWN_SAMPLE, caps.chars_per_line.into()) {
+                    let line = plain_line(&line, Align::Left, caps);
+                    out.extend(caps.mono.line(&line, caps.dots_per_line).commands(way(caps)));
+                }
+            }
+        }
     }
     Ok(())
 }
+
+/// After the code pages on a test sheet, drawn by the service: "service: " and words with the letters
+/// that a printer lacks most often.
+const DRAWN_SAMPLE: &str = "служба: Їжак, ґава, єдність, зʼїзд";
 
 /// Words that all the pages have, with the letters `Є є Ї ї`: the two DOS pages differ in where
 /// those four are, and `cp1251` in every letter.
@@ -833,7 +925,7 @@ const IN_EVERY_PAGE: &str = "Її щастя: є їжа, Єва";
 
 /// [`Block::CodePages`]: the same words in each page the service knows, by the page's usual number
 /// and after the page's name, no line longer than 32 characters; then the printer's own page again.
-/// The line a person can read is the page the printer has.
+/// The line a person can read is the page the printer has. ([`DRAWN_SAMPLE`] comes after them.)
 fn code_pages(caps: &Capabilities) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&esc::align(Align::Left));

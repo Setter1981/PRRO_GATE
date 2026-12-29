@@ -6,6 +6,7 @@
 //! [`Overrides`] applied by [`Capabilities::build`] — there is no preset format yet.
 
 use crate::codepage::CodePage;
+use crate::drawn::{Mono, Which};
 use crate::picture::Way;
 use print_contract::v2::{Barcode, Beep, DensityCommand, Images, StoredLogo, TEXT_SCALES};
 use print_contract::{Base, Cut, Qr};
@@ -45,6 +46,9 @@ pub struct Capabilities {
     pub max_text_scale: u8,
     pub image: Images,
     pub stored_logo: StoredLogo,
+    /// The lines of text the service draws, and what with.
+    pub drawn: Which,
+    pub mono: Mono,
 }
 
 /// Differences from a base, as the settings (or an inline printer) give them.
@@ -96,6 +100,28 @@ impl Capabilities {
             max_text_scale: *TEXT_SCALES.end(),
             image: Images::Picture,
             stored_logo: StoredLogo::None,
+            drawn: Which::None,
+            mono: Mono::default(),
+        }
+    }
+
+    /// Whether the service draws this line of text.
+    pub fn draws(&self, line: &str) -> bool {
+        let lacks = |c| self.code_page.encode(c).is_none();
+        match self.drawn {
+            Which::None => false,
+            Which::Lacking => line.chars().any(lacks),
+            Which::All => true,
+        }
+    }
+
+    /// Whether `c` can be on paper: as the printer's own letter or in a line the service draws.
+    pub fn prints(&self, c: char) -> bool {
+        let of_the_page = self.code_page.encode(c).is_some();
+        match self.drawn {
+            Which::None => of_the_page,
+            Which::Lacking => of_the_page || self.mono.has(c),
+            Which::All => self.mono.has(c),
         }
     }
 

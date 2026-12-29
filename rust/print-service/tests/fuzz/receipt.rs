@@ -32,16 +32,16 @@ use crate::paper::{read, Dots, Token};
 use crate::tables::{self, text_of, Printed};
 
 /// What came of a job.
-struct Done {
-    preview: Result<Preview, ErrorAnswer>,
+pub struct Done {
+    pub preview: Result<Preview, ErrorAnswer>,
     code: u16,
-    answer: JobAnswer,
+    pub answer: JobAnswer,
     /// What the printer got.
-    bytes: Option<Vec<u8>>,
+    pub bytes: Option<Vec<u8>>,
 }
 
 /// A job on a fresh printer: its preview, then the job, then the same again with another id.
-async fn print(items: &[Item], beep: bool, profile: &Profile) -> Result<Done, String> {
+pub async fn print(items: &[Item], beep: bool, profile: &Profile) -> Result<Done, String> {
     let world = World::new();
     let reg = Registry::start_on(&Settings::default(), world.systems());
     let app = api::router(reg);

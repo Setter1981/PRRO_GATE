@@ -140,7 +140,9 @@
 //! | `feed_before` | 0 to 255 lines fed before the job's first item | 0 |
 //! | `feed_after` | 0 to 255 lines fed after the job's last item | 0 |
 //! | `cut_after` | `true`: a cut after `feed_after` | `false` |
-//! | `unencodable` | `substitute`, `refuse`: what to do with a character the code page lacks | `substitute` |
+//! | `unencodable` | `substitute`, `refuse`, `draw`: what to do with a character the code page lacks | `substitute` |
+//! | `text` | `printer`, `service`: who draws the letters ("The letters the service draws" below) | `printer` |
+//! | `text_font`, `text_font_bold` | the fonts the service draws them with: the names of `GET /v2/printers`, monospaced ones | `mono`, `mono-bold` |
 //! | `status` | `none`, `dle_eot` (`DLE EOT` 1 to 4): how the printer is asked whether it is ready ("Is the printer ready" below) | `none` |
 //! | `check_before_print` | `true`: a job is sent only when the printer is not known to be out of order | `false` |
 //!
@@ -161,8 +163,9 @@
 //!
 //! For `windows_driver` the driver draws every letter and cuts and opens a drawer by its own
 //! settings: `code_page`, `code_page_number`, `dots_per_line`, `print_area_dots`, `cut`, `qr`,
-//! `qr_size`, `barcode`, `drawer`, `beep`, `density_command`, `density` and `cut_after` are refused
-//! (`bad_printer`); the others apply. A `condensed` item is drawn in the same font, narrower: as high
+//! `qr_size`, `barcode`, `drawer`, `beep`, `density_command`, `density`, `cut_after`, `text`,
+//! `text_font`, `text_font_bold` and `draw` of `unencodable` are refused (`bad_printer`); the others
+//! apply. A `condensed` item is drawn in the same font, narrower: as high
 //! as the others, and `chars_per_line_condensed` characters to the line. `stored_logo` is taken and
 //! does nothing, there and for `file`: neither has such a memory, and a `logo` item is skipped.
 //! `status` and `check_before_print` are taken and do nothing for `windows_raw`, `windows_driver` and `file`: such
@@ -334,14 +337,38 @@
 //! data of a `qr` item is not text and is never changed (unless it is printed as text). A `rule` whose character has a longer
 //! stand-in is filled with it.
 //!
-//! With `"refuse"` the job is refused `char_not_in_code_page`, as in version 1. **A control
-//! character is refused in both** (only `"\n"` in a `text` is allowed). For `windows_driver` the
+//! With `"refuse"` the job is refused `char_not_in_code_page`, as in version 1. With `"draw"` the
+//! service draws the line that has such a character (the next section), and only what its font lacks
+//! too is replaced. **A control character is refused in all of them** (only `"\n"` in a `text` is
+//! allowed). For `windows_driver` the
 //! character that cannot be printed is one beyond U+FFFF (an emoji), and it is `?`.
 //!
 //! The test sheet (`POST /v2/test`) has a line with the whole Ukrainian alphabet and
 //! the money, quote and dash characters, and is always printed with `substitute`. After it the same few
 //! words are printed in each of the three code pages by its usual number, each line named: the one a
-//! person can read says which `code_page` the printer has (not on a sheet a Windows driver draws).
+//! person can read says which `code_page` the printer has (not on a sheet a Windows driver draws). The
+//! last of these lines is drawn by the service, unless the profile says `"image": "none"`.
+//!
+//! ### The letters the service draws
+//!
+//! For a printer whose own font has not the letters of a receipt. The service lays the job out as it
+//! always does and sends a line of text as a picture, the way an image goes:
+//!
+//! - `"unencodable": "draw"`: the lines with a character the code page lacks, each of them whole. All the
+//!   others are the printer's own text.
+//! - `"text": "service"`: every line of text, `rule` items and the letters under a bar code the service
+//!   draws too. The code page counts for nothing then, nor does `unencodable`: a character the font
+//!   lacks is replaced whatever it says.
+//!
+//! The letters stand on the same grid the printer's own would: one is `dots_per_line` divided by
+//! `chars_per_line` dots wide (by `chars_per_line_condensed` in a `condensed` item), whole dots, and a line
+//! is 24 dots high, a condensed one too. `bold`, `size`, `width`, `height`, `underline`, `inverse` and
+//! `align` are drawn as well. A picture is much more data than text: about 1.2 KB a line on 58 mm paper.
+//!
+//! The fonts are DejaVu Sans Mono, or a file of the service's fonts folder. One whose letters are of
+//! different widths is refused `bad_printer`, and so are both ways of drawing with `"image": "none"`. A
+//! character the fonts lack is replaced as one the code page lacks is, and is in
+//! [`JobAnswer::substituted`].
 //!
 //! ## One queue per physical printer
 //!
@@ -470,6 +497,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod label;
 
+use self::label::TextRender;
 pub use crate::{Align, Base, Cut, Mode, Size, MAX_JOB_ID_CHARS};
 
 /// The schema version of every request and answer of this module.
@@ -1080,6 +1108,8 @@ pub enum Unencodable {
     Substitute,
     /// The job is refused [`reason::CHAR_NOT_IN_CODE_PAGE`].
     Refuse,
+    /// The service draws the line it is in ("The letters the service draws" in the module's docs).
+    Draw,
 }
 
 /// How a printer is asked whether it is ready ("Is the printer ready" in the module's docs).
@@ -1144,6 +1174,12 @@ pub struct Profile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unencodable: Option<Unencodable>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<TextRender>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_font: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_font_bold: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<StatusQuery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_before_print: Option<bool>,
@@ -1175,6 +1211,9 @@ impl Profile {
             feed_after: None,
             cut_after: None,
             unencodable: None,
+            text: None,
+            text_font: None,
+            text_font_bold: None,
             status: None,
             check_before_print: None,
         }
@@ -1613,6 +1652,8 @@ pub mod feature {
     pub const PRINT_AREA: &str = "print_area";
     /// `POST /v2/label` and the routes that begin with it, and `GET /v2/printers`.
     pub const LABEL: &str = "label";
+    /// The profile's `text`, `text_font` and `text_font_bold`, and `draw` of its `unencodable`.
+    pub const DRAWN_TEXT: &str = "drawn_text";
 }
 
 /// `GET /v2/about`: what this service is and what it can do.

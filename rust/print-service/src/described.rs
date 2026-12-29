@@ -9,8 +9,10 @@ use std::net::IpAddr;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
-use print_contract::v2::label::{LabelPrinter, LabelProfile};
-use print_contract::v2::{self, reason, Connection, Profile, Tcp, TEXT_SCALES};
+use print_contract::v2::label::{LabelPrinter, LabelProfile, TextRender};
+use print_contract::v2::{
+    self, reason, Connection, Images, Profile, Tcp, Unencodable, TEXT_SCALES,
+};
 use print_contract::{Base, Method};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -20,6 +22,7 @@ use crate::config::{
     margin, valid_address, valid_font, valid_windows_printer, DriverSettings, Platform, Target,
     DEFAULT_PRINTER,
 };
+use crate::drawn::{Fonts, Which};
 use crate::driver::Pen;
 use crate::label;
 use crate::picture::Way;
@@ -149,9 +152,9 @@ pub struct Host {
 }
 
 /// Check a description on this `host`. Nothing is asked of the printer, and whether this service
-/// has such a connection is not looked at here ([`supported`]).
-pub fn describe(printer: &v2::Printer, host: Host) -> Result<Checked, Refusal> {
-    check(printer, host, "printer.connection")
+/// has such a connection is not looked at here ([`supported`]). `fonts`: those the service draws with.
+pub fn describe(printer: &v2::Printer, host: Host, fonts: &Fonts) -> Result<Checked, Refusal> {
+    check(printer, host, fonts, "printer.connection")
 }
 
 /// The printer of a raw job, by the `connection` of its request; it is checked as in a description.
@@ -216,16 +219,21 @@ fn of_bytes(connection: Connection, host: Host, at: &str, what: &str) -> Result<
         // Nothing is laid out with it.
         profile: Profile::of(Base::Mm80),
     };
-    check(&printer, host, at)
+    check(&printer, host, &Fonts::default(), at)
 }
 
 /// [`describe`]; `at` is where in the request the connection is.
-fn check(printer: &v2::Printer, host: Host, at: &str) -> Result<Checked, Refusal> {
+fn check(
+    printer: &v2::Printer,
+    host: Host,
+    fonts: &Fonts,
+    at: &str,
+) -> Result<Checked, Refusal> {
     let on_connection = |e: String| bad(format!("{at}: {e}"));
     let place = connection(&printer.connection, host).map_err(on_connection)?;
     let on_profile = |e: String| bad(format!("printer.profile: {e}"));
     let drawn = matches!(printer.connection, Connection::WindowsDriver(_));
-    let mut caps = capabilities(&printer.profile, drawn).map_err(on_profile)?;
+    let mut caps = capabilities(&printer.profile, drawn, fonts).map_err(on_profile)?;
     if matches!(printer.connection, Connection::File(_)) {
         // A folder keeps no logos.
         caps.stored_logo = v2::StoredLogo::None;
@@ -565,7 +573,8 @@ fn serial(s: &v2::Serial, platform: Platform) -> Result<(), String> {
 }
 
 /// The profile over its base. `drawn`: the printer's Windows driver draws the page.
-fn capabilities(p: &Profile, drawn: bool) -> Result<Capabilities, String> {
+fn capabilities(p: &Profile, drawn: bool, fonts: &Fonts) -> Result<Capabilities, String> {
+    let draws_what_lacks = p.unencodable == Some(Unencodable::Draw);
     if drawn {
         for (key, given) in [
             ("code_page", p.code_page.is_some()),
@@ -581,6 +590,10 @@ fn capabilities(p: &Profile, drawn: bool) -> Result<Capabilities, String> {
             ("density_command", p.density_command.is_some()),
             ("density", p.density.is_some()),
             ("cut_after", p.cut_after.is_some()),
+            ("text", p.text.is_some()),
+            ("text_font", p.text_font.is_some()),
+            ("text_font_bold", p.text_font_bold.is_some()),
+            ("unencodable \"draw\"", draws_what_lacks),
         ] {
             if given {
                 return Err(format!(
@@ -626,6 +639,18 @@ fn capabilities(p: &Profile, drawn: bool) -> Result<Capabilities, String> {
     caps.barcode = p.barcode.unwrap_or_default();
     caps.beep = p.beep.unwrap_or_default();
     caps.density = density(p)?;
+    let (key, which) = match p.text.unwrap_or_default() {
+        TextRender::Service => ("text \"service\"", Which::All),
+        TextRender::Printer if draws_what_lacks => ("unencodable \"draw\"", Which::Lacking),
+        TextRender::Printer => ("", Which::None),
+    };
+    if which != Which::None && caps.image == Images::None {
+        return Err(format!(
+            "{key} needs a printer that prints pictures, and this one has image \"none\""
+        ));
+    }
+    caps.drawn = which;
+    caps.mono = fonts.mono(p.text_font.as_deref(), p.text_font_bold.as_deref())?;
     Ok(caps)
 }
 
@@ -698,7 +723,8 @@ mod tests {
             platform,
             windows_service: false,
         };
-        let checked = describe(&read(Some(&printer)).unwrap(), host).map_err(|e| e.text)?;
+        let printer = read(Some(&printer)).unwrap();
+        let checked = describe(&printer, host, &Fonts::default()).map_err(|e| e.text)?;
         Ok(checked.place.key)
     }
 

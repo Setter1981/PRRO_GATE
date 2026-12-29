@@ -36,7 +36,7 @@
 //! | `code_page` | `cp1251`, `cp866`, `utf8`: how the letters are sent | `tspl`: `cp1251`. `zpl`: `utf8`, and nothing else |
 //! | `density` | how dark: `tspl` 0 to 15, `zpl` 0 to 30 | not sent: the printer's own |
 //! | `speed` | inches per second: `tspl` 1 to 18, `zpl` 1 to 14 | not sent: the printer's own |
-//! | `unencodable` | `substitute`, `refuse`: a letter the code page lacks, as in a receipt printer's profile | `substitute` |
+//! | `unencodable` | `substitute`, `refuse`: a letter the code page lacks, as in a receipt printer's profile (its `draw` is refused here: a label's `text` says itself who draws it, by `render`) | `substitute` |
 //!
 //! What is wrong in it is refused `bad_printer`.
 //!
@@ -216,7 +216,7 @@
 //!
 //! | field | values | default |
 //! |---|---|---|
-//! | `font` | `sans`, `sans-bold` (both built in: DejaVu Sans), or the name of a TrueType file in the fonts folder of the service's settings (`fonts_dir`), `NAME.ttf`. `GET /v2/printers` lists them | `sans` |
+//! | `font` | `sans`, `sans-bold`, `mono`, `mono-bold` (built in: DejaVu Sans, DejaVu Sans Mono), or the name of a TrueType file in the fonts folder of the service's settings (`fonts_dir`), `NAME.ttf`. `GET /v2/printers` lists them | `sans` |
 //! | `size_pt` | 4 to 200 points of 1/72 inch. `scale_x`, `scale_y` and `height_mm` are refused | required |
 //! | `width_mm` | the box **the service** wraps the text to: at spaces, and a word that is wider than it anywhere | none: a line for each line of the text, as wide as it is |
 //! | `lines` | with `width_mm` only: 1 to 50, the most there may be | as many as there is place for on the label |
@@ -852,7 +852,8 @@ impl LabelItem {
     }
 }
 
-/// Who makes the letters of a `text`.
+/// Who makes the letters: of a `text` of a label, or of a receipt's lines
+/// ([`Profile::text`](super::Profile::text)).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TextRender {

@@ -8,6 +8,7 @@ use print_contract::v2::{Beep, Images, Item, StoredLogo, Unencodable};
 use print_contract::MAX_QR_DATA_BYTES;
 
 use crate::caps::Capabilities;
+use crate::drawn::Which;
 use crate::plan::qr_matrix;
 use crate::render::{barcode_size, is_drawn, Frame, QR_SIZES};
 use crate::substitute::Substituted;
@@ -42,9 +43,10 @@ pub fn fit(
         if drawn {
             is_drawn(c)
         } else {
-            caps.code_page.encode(c).is_some()
+            caps.prints(c)
         }
     };
+    let replaces = unencodable != Unencodable::Refuse || caps.drawn != Which::None;
     let is_image = |item: &Item| matches!(item, Item::Image { .. });
     let is_logo = |item: &Item| matches!(item, Item::Logo { .. });
     let mut notes = Notes {
@@ -72,9 +74,7 @@ pub fn fit(
                 notes.barcode_as_text = true;
                 Item::text(data.clone())
             }
-            _ if unencodable == Unencodable::Substitute => {
-                notes.substituted.item(&item, caps.chars_per_line, &prints)
-            }
+            _ if replaces => notes.substituted.item(&item, caps.chars_per_line, &prints),
             _ => item,
         });
     }

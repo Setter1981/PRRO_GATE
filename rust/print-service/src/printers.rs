@@ -1000,6 +1000,7 @@ impl Registry {
             (v2::feature::USB, self.systems.usb.is_some()),
             (v2::feature::PRINT_AREA, true),
             (v2::feature::LABEL, true),
+            (v2::feature::DRAWN_TEXT, true),
         ]
         .into_iter()
         .filter_map(|(name, have)| have.then_some(name))
@@ -1328,7 +1329,7 @@ mod tests {
             windows_service: false,
         };
         let printer = described::read(Some(&printer)).unwrap();
-        let checked = described::describe(&printer, host).unwrap();
+        let checked = described::describe(&printer, host, &Fonts::default()).unwrap();
         described::supported(checked, &["tcp"]).unwrap()
     }
 

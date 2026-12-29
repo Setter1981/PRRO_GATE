@@ -565,6 +565,11 @@ pub fn check_profile(p: &LabelProfile) -> Result<(), String> {
             within(field, n, &allowed)?;
         }
     }
+    if p.unencodable == Some(Unencodable::Draw) {
+        let e = "unencodable \"draw\" is for the lines of a receipt: the service draws a text of a \
+                 label with \"render\": \"service\"";
+        return Err(e.into());
+    }
     match (p.language, p.code_page) {
         (LabelLanguage::Zpl, Some(page)) if page != LabelCodePage::Utf8 => Err(format!(
             "code_page {:?} is not for zpl: its text is always sent as utf8 (leave code_page out)",
@@ -808,7 +813,8 @@ impl<'f> Place<'f> {
     ) -> Result<String, Refusal> {
         let text = match self.unencodable {
             Unencodable::Substitute => self.substituted.text(text, prints),
-            Unencodable::Refuse => text.to_string(),
+            // The other one is refused with the profile.
+            Unencodable::Refuse | Unencodable::Draw => text.to_string(),
         };
         // A control character is left for this.
         match text.chars().find(|c| !prints(*c)) {

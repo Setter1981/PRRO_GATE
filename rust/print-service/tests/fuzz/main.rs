@@ -9,6 +9,7 @@
 //! - [`status`] (S) — whether a printer is ready, against what it was when it was asked;
 //! - [`usb`] (U) — which USB printer gets the job, when they come, go and look alike;
 //! - [`receipt`] (R) — what is on paper, read back by a reader of our own ESC/POS commands;
+//! - [`drawn_lines`] (D) — the same of a receipt whose letters the service draws;
 //! - [`same`] (M) — version 2 prints what version 1 prints;
 //! - [`labels`] (L) — the commands of a label, read back in both of its languages;
 //! - [`requests`] (P) — damaged requests and settings;
@@ -19,6 +20,7 @@
 
 mod codes;
 mod common;
+mod drawn_lines;
 mod fake;
 mod images;
 mod jobs;

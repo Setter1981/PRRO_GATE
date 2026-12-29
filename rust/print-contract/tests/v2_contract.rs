@@ -143,7 +143,8 @@ fn a_profile_has_every_difference_and_the_raster_qr() {
         "barcode": "none", "drawer": true, "beep": "esc_b", "density_command": "gs_paren_k",
         "density": -6, "max_text_scale": 2, "image": "none", "stored_logo": "gs_paren_l",
         "feed_before": 1, "feed_after": 2, "cut_after": false, "unencodable": "refuse",
-        "status": "dle_eot", "check_before_print": true, "print_area_dots": 0
+        "status": "dle_eot", "check_before_print": true, "print_area_dots": 0,
+        "text": "service", "text_font": "Till.ttf", "text_font_bold": "mono-bold"
     });
     let p: Profile = serde_json::from_value(v.clone()).unwrap();
     assert_eq!((p.cut, p.qr), (Some(Cut::Full), Some(Qr::Raster)));

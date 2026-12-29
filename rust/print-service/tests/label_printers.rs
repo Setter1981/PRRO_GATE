@@ -341,7 +341,8 @@ async fn a_service_without_them_says_so() {
     let receipts = support::tcp("front", "192.0.2.10:9100", "");
     let (_, list) = Service::start(&receipts).await.get("/v2/printers").await;
     assert_eq!(list["label_printers"], json!([]), "{list}");
-    assert_eq!(list["fonts"], json!(["sans", "sans-bold"]), "{list}");
+    let own = json!(["sans", "sans-bold", "mono", "mono-bold"]);
+    assert_eq!(list["fonts"], own, "{list}");
     let (_, list) = Service::start(BARE).await.get("/v2/printers").await;
     assert_eq!(list["printers"], json!([]), "{list}");
 }

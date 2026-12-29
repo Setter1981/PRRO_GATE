@@ -1,5 +1,5 @@
-DejaVuSans.ttf, DejaVuSans-Bold.ttf: DejaVu fonts, version 2.37, unmodified.
-Taken from the package fonts-dejavu-core 2.37-8build1. Source: https://dejavu-fonts.github.io/
+DejaVuSans.ttf, DejaVuSans-Bold.ttf, DejaVuSansMono.ttf, DejaVuSansMono-Bold.ttf: DejaVu fonts, version 2.37, unmodified.
+Taken from the packages fonts-dejavu-core and fonts-dejavu-mono 2.37-8build1. Source: https://dejavu-fonts.github.io/
 Original author: Stepan Roh <src@users.sourceforge.net>.
 
 Copyright (c) 2003 by Bitstream, Inc. All Rights Reserved.

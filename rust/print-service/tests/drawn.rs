@@ -389,7 +389,7 @@ fn what_is_wrong_is_refused_by_its_name() {
         (json!({"width_mm": 1}), "text.width_mm"),
         (json!({"rotate": 45}), "text.rotate 45 is not one of"),
         (json!({"x_mm": 58}), "text.x_mm 58 is not on the label"),
-        (json!({"font": "serif"}), "text.font \"serif\" is neither \"sans\", \"sans-bold\" nor"),
+        (json!({"font": "serif"}), "text.font \"serif\" is neither \"sans\", \"sans-bold\", \"mono\""),
         (json!({"font": "../fonts/A.ttf"}), "text.font \"../fonts/A.ttf\" is neither"),
         (json!({"font": "A.ttf"}), "text.font \"A.ttf\": the service's settings name no folder"),
         (json!({"text": LONG, "size_pt": 40}), "text: it ends at dot"),
@@ -465,11 +465,12 @@ fn a_file_that_is_no_font_is_refused_by_its_name() {
         assert!(e.starts_with(&format!("font {name:?}: {why}")), "{e}");
     }
     // The list is of the names a request may have.
-    let names = "sans sans-bold cut.ttf empty.ttf inside.ttf large.ttf other.ttf text.ttf";
-    assert_eq!(fonts.names().join(" "), names);
+    let names = "cut.ttf empty.ttf inside.ttf large.ttf other.ttf text.ttf";
+    let own = "sans sans-bold mono mono-bold";
+    assert_eq!(fonts.names().join(" "), format!("{own} {names}"));
 
     let gone = Fonts::of(Some(dir.path().join("gone")));
-    assert_eq!(gone.names(), ["sans", "sans-bold"]);
+    assert_eq!(gone.names(), ["sans", "sans-bold", "mono", "mono-bold"]);
     let e = gone.face("A.ttf").err().unwrap();
     assert!(e.contains("the folder of fonts cannot be read"), "{e}");
 }
@@ -483,7 +484,8 @@ async fn the_answer_says_how_many_texts_were_cut() {
     let folder = dir.path().display();
     let service = Service::start(&format!("fonts_dir = '{folder}'")).await;
     let (_, list) = service.get("/v2/printers").await;
-    assert_eq!(list["fonts"], json!(["sans", "sans-bold", "Shop.ttf"]));
+    let names = json!(["sans", "sans-bold", "mono", "mono-bold", "Shop.ttf"]);
+    assert_eq!(list["fonts"], names);
 
     let printer = StubPrinter::recording().await;
     let item = json!({"font": "Shop.ttf", "field": "name", "width_mm": 25, "lines": 1});
