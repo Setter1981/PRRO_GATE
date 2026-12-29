@@ -10328,7 +10328,10 @@ fn slice3_online_z_waits_for_a_sale_and_not_for_the_sessions_end() {
     let working = (NodeMode::Online, ShiftState::Opened);
 
     let (ledger, modes, minted) = after_the_end(None);
-    assert_eq!((ledger, modes), (delivered.map(String::from).to_vec(), working));
+    assert_eq!(
+        (ledger, modes),
+        (delivered.map(String::from).to_vec(), working)
+    );
     assert_eq!(minted, ["5 Z_REPORT ACK"]);
 
     let unconfirmed = DpsScript::send_ack_then_last_not_found();
