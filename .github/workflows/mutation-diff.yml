@@ -300,7 +300,12 @@ jobs:
     # to 1553 s), and as long again for every mutant only a late test binary kills. Six such
     # mutants are ~190 min: two legs of #605 were cancelled at 150 with no verdict, twice. The
     # work is the same; the limit only stops cutting it off (GitHub's own limit is 360).
-    timeout-minutes: 330
+    # 355, not 330 (2026-12-29, #667): the suite has grown — one mutant that only the whole
+    # suite can judge takes 70-75 min on its selected tests, and a leg of five such mutants ran
+    # 5 h before its re-run began. Accepted survivors are no longer re-run (`run.sh`), which is
+    # the real cure; the limit is raised to what GitHub allows so a slow runner does not cut a
+    # leg that has almost finished.
+    timeout-minutes: 355
     # Disk, again (2026-12-25, #659): three legs ended "cargo test failed in an unmutated tree"
     # with "Free space left: 6 MB" — after 109 GB had been freed. A leg whose mutant the selected
     # tests miss builds the WHOLE suite for the re-run: some 200 test binaries, each linking the
