@@ -118,6 +118,10 @@ fn jobs_of(request: &str, answer: &str) -> usize {
 async fn version_1_answers_and_prints_what_it_always_did() {
     let stub = StubPrinter::recording().await;
     let dead = refusing_address();
+    // The system's own words for a refused connection; the stored story has those of Linux.
+    let refused = std::net::TcpStream::connect(&*dead)
+        .unwrap_err()
+        .to_string();
     let dir = tempfile::tempdir().unwrap();
     let settings = [
         "allow_inline_printer = true\n".to_string(),
@@ -155,7 +159,8 @@ async fn version_1_answers_and_prints_what_it_always_did() {
         let jobs = jobs_of(body, &text);
         let mut text = text
             .replace(&stub.address(), "{front}")
-            .replace(&*dead, "{dead}");
+            .replace(&*dead, "{dead}")
+            .replace(&refused, "Connection refused (os error 111)");
         for key in ["\"last_error_at\":\"", "\"last_printed_at\":\""] {
             text = masked(&text, key, "{time}");
         }

@@ -33,6 +33,12 @@ connection = { kind = "serial", port = "/dev/ttyS0", baud = 9600 }
 label_profile = { language = "zpl" }
 "#;
 
+/// [`BARE`] with a port as the computer this test runs on names them.
+fn bare_here() -> String {
+    let port = if cfg!(windows) { "COM3" } else { "/dev/ttyS0" };
+    BARE.replace("/dev/ttyS0", port)
+}
+
 fn on_linux(toml: &str) -> Result<Settings, String> {
     let read = Settings::from_toml_on(toml, Platform::Other("linux"));
     read.map_err(|e| e.0)
@@ -316,7 +322,7 @@ async fn a_named_printer_may_be_a_folder() {
 #[tokio::test]
 async fn the_list_of_the_printers_has_them() {
     let receipts = support::tcp("front", "192.0.2.10:9100", "");
-    let svc = Service::start(&format!("{receipts}{DOC_EXAMPLE}{BARE}")).await;
+    let svc = Service::start(&format!("{receipts}{DOC_EXAMPLE}{}", bare_here())).await;
     let (code, list) = svc.get("/v2/printers").await;
     assert_eq!((code, &list["schema_version"]), (200, &json!(2)));
     let want = json!([
@@ -343,7 +349,7 @@ async fn a_service_without_them_says_so() {
     assert_eq!(list["label_printers"], json!([]), "{list}");
     let own = json!(["sans", "sans-bold", "mono", "mono-bold"]);
     assert_eq!(list["fonts"], own, "{list}");
-    let (_, list) = Service::start(BARE).await.get("/v2/printers").await;
+    let (_, list) = Service::start(&bare_here()).await.get("/v2/printers").await;
     assert_eq!(list["printers"], json!([]), "{list}");
 }
 
@@ -352,7 +358,7 @@ async fn a_service_without_them_says_so() {
 async fn the_list_of_version_1_knows_nothing_of_them() {
     let receipts = support::tcp("front", "192.0.2.10:9100", "");
     let without = Service::start(&receipts).await;
-    let with = Service::start(&format!("{receipts}{DOC_EXAMPLE}{BARE}")).await;
+    let with = Service::start(&format!("{receipts}{DOC_EXAMPLE}{}", bare_here())).await;
     let list = with.text("/v1/printers").await;
     assert_eq!(list, without.text("/v1/printers").await);
     let begins = r#"{"schema_version":1,"printers":[{"#;

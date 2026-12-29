@@ -821,7 +821,11 @@ mod tests {
                 json!({"kind": "windows_driver", "printer": "@default"}),
                 "windows_driver:@default",
             ),
+            // The folder is written with the separator of the computer the service runs on.
+            #[cfg(not(windows))]
             (json!({"kind": "file", "dir": "/tmp/Out"}), "file:/tmp/Out"),
+            #[cfg(windows)]
+            (json!({"kind": "file", "dir": "C:/tmp/Out"}), "file:C:\\tmp\\Out"),
             (
                 json!({"kind": "usb", "vendor_id": 1208, "product_id": 514, "serial": "j2",
                        "port_path": "1-1.2", "hold": "keep_open"}),
@@ -831,11 +835,13 @@ mod tests {
             assert_eq!(key(connection), want);
         }
         let folder = |dir: &str| key(json!({"kind": "file", "dir": dir}));
-        for same in ["/tmp/Out/", "/tmp//Out", "/tmp/./Out/"] {
-            assert_eq!(folder(same), folder("/tmp/Out"), "{same}");
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        let under = |rest: &str| folder(&format!("{root}{rest}"));
+        for same in ["tmp/Out/", "tmp//Out", "tmp/./Out/"] {
+            assert_eq!(under(same), under("tmp/Out"), "{same}");
         }
-        assert_ne!(folder("/tmp/out"), folder("/tmp/Out"));
-        assert_ne!(folder("/"), folder("/tmp"));
+        assert_ne!(under("tmp/out"), under("tmp/Out"));
+        assert_ne!(under(""), under("tmp"));
     }
 
     #[test]
