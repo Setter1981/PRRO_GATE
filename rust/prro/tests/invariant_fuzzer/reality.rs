@@ -606,11 +606,9 @@ fn refused_op(op: Op) -> Op {
 }
 
 /// Does the core model expect `op` to mint (the request reaches the shift-close role check / the
-/// wire)? A dry run on a copy, with the slice-3 lending of the online Z's earlier-shift receipts.
+/// wire)? A dry run on a copy.
 fn mints(model: &RefModel, op: &Op) -> bool {
-    let mut probe = model.clone();
-    let _lent = slice3::lend_earlier_shift_receipts(&mut probe, op);
-    matches!(probe.apply(op), ExpectedOutcome::Mutated(_))
+    matches!(model.clone().apply(op), ExpectedOutcome::Mutated(_))
 }
 
 /// Predict one step.

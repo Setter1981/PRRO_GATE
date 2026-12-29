@@ -6699,8 +6699,8 @@ async fn s3_step_inner(
     // (`S3Model::offline_z_quiescence`): its pass 1 finalizes the leading KVT2 run, refused or
     // not, and a refusal mints nothing — that step runs as a slice-3 op (`ext_step`).
     // PRRO_GATE-91b — a due automatic Z is the shift's Z (`RefModel::auto_z_equivalent`): it meets
-    // the same Z gate (an offline one: the quiescence below; an online one: the current shift's
-    // receipts lent to the online Z's quiescence check).
+    // the same Z gate (an offline one: the quiescence below; an online one: the model's online-Z
+    // arm, by the same `RefModel::has_z_quiescence_blocker`).
     let z_equivalent = match op {
         Op::AutoZTick => model.auto_z_equivalent().flatten(),
         other => Some(other.clone()),
@@ -6733,12 +6733,9 @@ async fn s3_step_inner(
     let held_before = model.held_reservation;
     let session_before = s3.session_hex.clone();
     let held_drawer = slice3::HeldShiftDrawer::before(ctx, model).await;
-    // The online Z's quiescence is the current shift's (`slice3::lend_earlier_shift_receipts`).
-    let lent = slice3::lend_earlier_shift_receipts(model, z_equivalent.as_ref().unwrap_or(op));
     let over_before = slice3::z_over_rows(ctx).await;
     let class = harness_step(ctx, model, op, st).await;
     slice3::check_z_over_rows(ctx, &goes_over, &over_before, &format!("{op:?}")).await;
-    slice3::give_back_earlier_shift_receipts(model, &lent);
     if class.is_some() {
         let boundaries_after = slice3::boundary_rows(ctx).await;
         slice3::check_new_boundaries(
@@ -6748,7 +6745,7 @@ async fn s3_step_inner(
             &boundaries_after,
             &format!("{op:?}"),
         );
-        s3.note_boundaries(&boundaries_after);
+        s3.note_boundaries(model, &boundaries_after);
     }
     if matches!(class, Some(oracle::OpClass::FaultOrRecovery)) {
         slice3::resync_session_boundaries(ctx, model, s3).await;
@@ -7307,7 +7304,7 @@ async fn ext_step(
                 "slice 3 {label}: the model expects production to refuse {code} (in-flight \
                  receipts of the current shift: {:?}, fence up: {}) but production answered \
                  {real:?}",
-                s3.z_quiescence_pending(model),
+                model.z_quiescence_pending(),
                 model.fence_active
             );
             oracle::OpClass::ExpectedNoMutation
@@ -10296,6 +10293,51 @@ fn slice3_online_z_over_24h_goes_over_an_unconfirmed_receipt() {
     assert_eq!(lane(25, Op::AutoZTick), 1);
 }
 
+/// Fuzzer find 2026-12-28 (`harness_refused_end`, seed `cc 1d668484…` in
+/// `invariant_fuzzer.refused_end.regressions`; a gap of the model): the END of a delivered offline
+/// session rests `SENT` on a register already back `ONLINE`. It is no receipt, so the shift's Z does
+/// not wait for it — and waits for a sale resting `SENT` beside it.
+#[test]
+fn slice3_online_z_waits_for_a_sale_and_not_for_the_sessions_end() {
+    let after_the_end = |sale: Option<DpsScript>| {
+        s3_rt().block_on(async move {
+            let (mut ctx, mut model, mut s3) = s3_fixture(slice3::Scenario::RestartMidDrain).await;
+            let mut st = CrashState::default();
+            let mut steps = slice3::Scenario::RestartMidDrain.prefix();
+            let aimed = DpsScript::aimed(0, op::Aim::SessionRefused);
+            steps.push(S3Op::Core(Op::GoOnline(aimed)));
+            steps.push(S3Op::Core(Op::Drain(DpsScript::ack_path())));
+            steps.extend(sale.map(|script| S3Op::Core(Op::OnlineSell(script))));
+            for step in &steps {
+                let _ = s3_step_by(&mut ctx, &mut model, &mut s3, step, &mut st).await;
+            }
+            let before = s3_ledger_lines(&ctx).await;
+            let modes = (ctx.read_node_mode().await, ctx.read_shift_state().await);
+            let z = S3Op::Core(Op::OnlineZReport(DpsScript::ack_path()));
+            let _ = s3_step_by(&mut ctx, &mut model, &mut s3, &z, &mut st).await;
+            let minted = s3_ledger_lines(&ctx).await.split_off(before.len());
+            (before, modes, minted)
+        })
+    };
+    let delivered = [
+        "1 OFFLINE_SESSION_BEGIN ACK",
+        "2 SELL ACK",
+        "3 SELL ACK",
+        "4 OFFLINE_SESSION_END SENT",
+    ];
+    let working = (NodeMode::Online, ShiftState::Opened);
+
+    let (ledger, modes, minted) = after_the_end(None);
+    assert_eq!((ledger, modes), (delivered.map(String::from).to_vec(), working));
+    assert_eq!(minted, ["5 Z_REPORT ACK"]);
+
+    let unconfirmed = DpsScript::send_ack_then_last_not_found();
+    let (ledger, modes, minted) = after_the_end(Some(unconfirmed));
+    assert_eq!(ledger[..4], delivered);
+    assert_eq!((ledger[4].as_str(), modes), ("5 SELL SENT", working));
+    assert!(minted.is_empty(), "the Z waits for the sale: {minted:?}");
+}
+
 /// How many Zs went over an unconfirmed document so far in this test's process.
 fn z_over_seen() -> usize {
     interp::coverage()
@@ -10838,7 +10880,7 @@ async fn cash_rows_of(ctx: &interp::FuzzCtx) -> Vec<String> {
 /// confirmation is unclear (sent and numbered, the tax service's `lastChk` has nothing yet — it
 /// rests SENT) in a shift the fixture then force-closes; a new shift opens online and its Z is
 /// issued: production's Z gate reads the CURRENT shift's receipts only, and the model refused the
-/// Z for the earlier shift's sale (`slice3::lend_earlier_shift_receipts`).
+/// Z for the earlier shift's sale (`RefModel::z_quiescence_pending` reads the current shift's).
 ///
 /// The content is pinned too: the new shift's Z carries no sale (the per-step Z-aggregation oracle
 /// re-derives it from that shift's receipts), and the sale stays issued in its own shift — neither
@@ -13430,7 +13472,7 @@ async fn reality_refused(
         oracle::OpClass::ExpectedNoMutation,
     )
     .await;
-    reg.s3.observe(&reg.model);
+    reg.s3.observe(&mut reg.model);
 }
 
 /// A drain the server refuses part-way, at cohort document `i > 0` (the core model's drain arms
@@ -13492,7 +13534,7 @@ async fn reality_drain_halts(
         oracle::OpClass::FaultOrRecovery,
     )
     .await;
-    reg.s3.observe(&reg.model);
+    reg.s3.observe(&mut reg.model);
 }
 
 fn drive_reality(case: &reality::RealityCase, n: usize) -> Vec<String> {

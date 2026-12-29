@@ -213,6 +213,15 @@ pub struct RefModel {
     /// from an online-ER (non-issued, a blocker) — the `docs` map stores only
     /// `DocState`, which loses the origin the D5 predicate needs.
     pub offline_origin_lnds: BTreeSet<i64>,
+    /// lnds of the offline sessions' BEGIN / END documents: no receipts, so no Z waits for one
+    /// (the END of a delivered session may rest `SENT` on an `ONLINE` register). Recorded by the
+    /// slice-3 half after every step, each row checked by the identity oracle
+    /// (`S3Model::note_boundaries`).
+    pub boundary_lnds: BTreeSet<i64>,
+    /// lnds that reached the tax service — a server fiscal number was stamped (observed at
+    /// `SENT` / `KVT1` / `KVT2` / `ACK`, `S3Model::observe`; the number stays when a document
+    /// moves on).
+    pub numbered_lnds: BTreeSet<i64>,
     /// B10 — whether this offline session has already minted its DocType=9
     /// OFFLINE_SESSION_BEGIN.  The model predicts the BEGIN INDEPENDENTLY (from
     /// first principles, NOT by mirroring the impl) as the FIRST offline doc of a
@@ -959,6 +968,8 @@ impl RefModel {
             shift_lifecycle_lnds: BTreeSet::new(),
             shift_open_lnds: BTreeSet::new(),
             offline_origin_lnds: BTreeSet::new(),
+            boundary_lnds: BTreeSet::new(),
+            numbered_lnds: BTreeSet::new(),
             session_has_begin: false,
             session_has_end: false,
             end_refused: false,
@@ -1007,6 +1018,8 @@ impl RefModel {
             shift_lifecycle_lnds: BTreeSet::new(),
             shift_open_lnds: BTreeSet::new(),
             offline_origin_lnds: BTreeSet::new(),
+            boundary_lnds: BTreeSet::new(),
+            numbered_lnds: BTreeSet::new(),
             session_has_begin: false,
             session_has_end: false,
             end_refused: false,
@@ -1057,6 +1070,8 @@ impl RefModel {
             shift_lifecycle_lnds: BTreeSet::new(),
             shift_open_lnds: BTreeSet::new(),
             offline_origin_lnds: BTreeSet::new(),
+            boundary_lnds: BTreeSet::new(),
+            numbered_lnds: BTreeSet::new(),
             session_has_begin: false,
             session_has_end: false,
             end_refused: false,
@@ -1105,6 +1120,8 @@ impl RefModel {
             shift_lifecycle_lnds: BTreeSet::new(),
             shift_open_lnds: BTreeSet::new(),
             offline_origin_lnds: BTreeSet::new(),
+            boundary_lnds: BTreeSet::new(),
+            numbered_lnds: BTreeSet::new(),
             session_has_begin: false,
             session_has_end: false,
             end_refused: false,
@@ -2213,57 +2230,98 @@ impl RefModel {
         })
     }
 
-    /// Z quiescence is stricter than the ordinary D5 write gate for RECEIPTS: a
-    /// Z must not aggregate/close the shift while any receipt is still in-flight,
-    /// including retryable or issued-but-not-final `ERROR_RETRYABLE`/`SENT`/
-    /// `KVT1`/`KVT2` docs.  Shift-lifecycle docs are excluded; they advance the
-    /// shift at SEND and are not part of receipt aggregation.  One exemption:
-    /// [`Self::online_z_goes_over`].
-    fn has_z_quiescence_blocker(&self) -> bool {
-        self.docs.iter().any(|(lnd, st)| {
-            !self.shift_lifecycle_lnds.contains(lnd)
-                && matches!(
+    /// The first lnd of the register's CURRENT shift, as the model reads `shift_id = current
+    /// shift`: the current shift began at the latest SHIFT_OPEN (read the same way in
+    /// `escalate_orphaned_pending_drain_shift`); with none, the fixture's seeded shift is current
+    /// and every document is its own.
+    fn current_shift_from(&self) -> i64 {
+        self.shift_open_lnds
+            .iter()
+            .next_back()
+            .copied()
+            .unwrap_or(i64::MIN)
+    }
+
+    /// THE Z-quiescence set, of an online and an offline Z alike: production's
+    /// `fiscal_documents::list_shift_pending_receipts_for_z_quiescence` over the CURRENT shift, in
+    /// lnd order, every clause mirrored:
+    /// - the shift: `shift_id` = the node's current shift ([`Self::current_shift_from`]) — an
+    ///   unconfirmed sale of an EARLIER shift holds no Z of this one (fuzzer find 2026-12-13, seed
+    ///   `cc e90495b2…`: a Z reports its own shift);
+    /// - the doc type: SELL / RETURN / SERVICE_IN / SERVICE_OUT / CASH_ADVANCE_EPZ — every
+    ///   document of the alphabet that is neither a shift-lifecycle document nor a session
+    ///   boundary (fuzzer find 2026-12-28, seed `cc 1d668484…`: the END of a delivered session
+    ///   resting `SENT` held the model's online Z, not production's);
+    /// - the state: PREPARED / SIGNED / ENCRYPTED / SENDING / SENT / KVT1 / KVT2 /
+    ///   ERROR_RETRYABLE, OR manual reconciliation of a document that got a server number, online or
+    ///   offline, and that nobody ruled out (`UNDECIDED_WITH_NUMBER_SQL`).
+    ///
+    /// No production constant carries the set (it is a SQL literal); this is the model's own fork
+    /// of it, like `MODEL_OFFLINE_ISSUED_STATES`.
+    pub fn z_quiescence_pending(&self) -> Vec<(i64, DocState)> {
+        self.docs
+            .range(self.current_shift_from()..)
+            .filter(|(lnd, _)| {
+                !self.shift_lifecycle_lnds.contains(lnd) && !self.boundary_lnds.contains(lnd)
+            })
+            .filter(|(lnd, st)| {
+                matches!(
                     st,
                     DocState::Prepared
                         | DocState::Signed
                         | DocState::Encrypted
                         | DocState::Sending
-                        | DocState::ErrorRetryable
                         | DocState::Sent
                         | DocState::Kvt1
                         | DocState::Kvt2
-                )
-        }) && !self.online_z_goes_over()
+                        | DocState::ErrorRetryable
+                ) || (**st == DocState::RequiresManualReconciliation
+                    && !self.ruled_out_lnds.contains(lnd)
+                    && self.numbered_lnds.contains(lnd))
+            })
+            .map(|(lnd, st)| (*lnd, *st))
+            .collect()
     }
 
-    /// Production's `z_builder::z_gate` exemption on an ONLINE register (operator's decision
-    /// 2026-12-25, item 7), every clause mirrored: the node ONLINE; the shift over 24 h (a shift
-    /// with no SHIFT_OPEN has no age); and every receipt the Z would wait for born online and
-    /// `SENT` / `KVT1` / `KVT2` — with the tax service's number, which such a document always has
-    /// here.  A document in manual reconciliation nobody ruled on is one the Z waits for too.  (The
-    /// offline half is `S3Model::offline_z_quiescence`.)
-    fn online_z_goes_over(&self) -> bool {
-        self.mode == NodeMode::Online
-            && self
-                .time
-                .shift_seconds()
-                .is_some_and(|s| s >= crate::time_model::SHIFT_LIMIT_SECONDS)
-            && self
-                .docs
-                .iter()
-                .filter(|(lnd, _)| !self.shift_lifecycle_lnds.contains(lnd))
-                .all(|(lnd, st)| match st {
-                    DocState::Sent | DocState::Kvt1 | DocState::Kvt2 => {
-                        !self.offline_origin_lnds.contains(lnd)
-                    }
-                    DocState::Prepared
-                    | DocState::Signed
-                    | DocState::Encrypted
-                    | DocState::Sending
-                    | DocState::ErrorRetryable => false,
-                    DocState::RequiresManualReconciliation => self.ruled_out_lnds.contains(lnd),
-                    _ => true,
-                })
+    /// The gate's strict pass (`z_builder::quiesce_shift_before_z`) over that set: the leading
+    /// contiguous KVT2 run, which it finalizes to ACK first, and what still pends after it.
+    pub fn z_strict_pass(&self) -> (Vec<i64>, Vec<(i64, DocState)>) {
+        let mut finalized = self.z_quiescence_pending();
+        let leading = finalized
+            .iter()
+            .take_while(|(_, st)| *st == DocState::Kvt2)
+            .count();
+        let rest = finalized.split_off(leading);
+        (finalized.into_iter().map(|(lnd, _)| lnd).collect(), rest)
+    }
+
+    /// Production's `z_builder::z_gate` over what is still pending after its strict pass (bd
+    /// `PRRO_GATE-tqmr`), every clause mirrored: the node OFFLINE, or ONLINE with the shift over
+    /// 24 h (`Budgets::shift_over_24h`, whatever the lifted limits — `None`: a shift without a
+    /// SHIFT_OPEN has no age); and EVERY document pending of the kind
+    /// `fiscal_documents::awaits_only_confirmation` names — born online, numbered by the tax
+    /// service, `SENT` / `KVT1` / `KVT2`. The gate's other kind, the resting hold an OFFLINE register
+    /// sells over, has no clause: no lane of this model leaves a hold on an OFFLINE register
+    /// (the model's fence); the link lane reaches it (`lane::REACH`, "a Z over a held receipt").
+    pub fn z_goes_over(&self, rest: &[(i64, DocState)]) -> bool {
+        (self.mode == NodeMode::Offline
+            || self.mode == NodeMode::Online
+                && self
+                    .time
+                    .shift_seconds()
+                    .is_some_and(|s| s >= crate::time_model::SHIFT_LIMIT_SECONDS))
+            && rest.iter().all(|(lnd, st)| {
+                matches!(st, DocState::Sent | DocState::Kvt1 | DocState::Kvt2)
+                    && !self.offline_origin_lnds.contains(lnd)
+                    && self.numbered_lnds.contains(lnd)
+            })
+    }
+
+    /// Does the gate hold a Z asked for now (`Z_QUIESCENCE_PENDING`)? Something still pends after
+    /// the strict pass, and the Z is not let through over it.
+    pub fn has_z_quiescence_blocker(&self) -> bool {
+        let (_, rest) = self.z_strict_pass();
+        !rest.is_empty() && !self.z_goes_over(&rest)
     }
 
     /// A RETURN — chain-wise IDENTICAL to a SELL at the model level for lnd/seed/
@@ -2903,8 +2961,12 @@ impl RefModel {
         if self.mode != NodeMode::Online || self.shift_state != ShiftState::Opened {
             return ExpectedOutcome::NoMutation;
         }
-        // A live Z first quiesces the shift.  If the model sees a non-terminal
-        // online blocker, reality refuses before minting a Z row.
+        // A live Z first quiesces the shift: the gate's strict pass finalizes the leading KVT2
+        // run, refused or not.  If a receipt still holds the Z, reality refuses before minting a
+        // Z row.
+        for lnd in self.z_strict_pass().0 {
+            self.docs.insert(lnd, DocState::Ack);
+        }
         if self.has_z_quiescence_blocker() {
             return ExpectedOutcome::NoMutation;
         }
