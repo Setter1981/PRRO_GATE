@@ -80,6 +80,9 @@ mod registration;
 // The END of an offline session (or a document before it) answered with a refusal.
 #[path = "invariant_fuzzer/refused_end.rs"]
 mod refused_end;
+// The code a refused request is answered with, held to the model's.
+#[path = "invariant_fuzzer/refusals.rs"]
+mod refusals;
 
 use slice3::S3Op;
 
@@ -7292,11 +7295,28 @@ async fn ext_step(
                 },
             );
             if verdict != slice3::ZByVerdict::Released {
-                assert!(
-                    matches!(real, interp::RealOutcome::Refused(_)),
-                    "slice 3 {label}: the model refused ({verdict:?}) but production answered \
+                // Which precondition refused decides what the cashier is told to do: the code is
+                // compared, not only the refusal. Off manual reconciliation the interpreter
+                // submits nothing, and its words name no code.
+                let expected = match &verdict {
+                    slice3::ZByVerdict::NotSenior => Some("SHIFT_RELEASE_NEEDS_SENIOR_CASHIER"),
+                    slice3::ZByVerdict::Refused(code) => Some(*code),
+                    _ => None,
+                };
+                let told = match &real {
+                    interp::RealOutcome::Refused(answer) => refusals::code_of_answer(answer),
+                    other => panic!(
+                        "slice 3 {label}: the model refused ({verdict:?}) but production answered \
+                         {other:?}"
+                    ),
+                };
+                assert_eq!(
+                    told.as_deref(),
+                    expected,
+                    "slice 3 {label}: the refusal's code (left) is not the model's ({verdict:?}) — \
                      {real:?}"
                 );
+                interp::cover(format!("ZBy: {}", expected.unwrap_or("not asked")));
             }
             if verdict == slice3::ZByVerdict::Released {
                 let released: i64 = sqlx::query_scalar(
