@@ -164,6 +164,12 @@ async fn version_1_answers_and_prints_what_it_always_did() {
         for key in ["\"last_error_at\":\"", "\"last_printed_at\":\""] {
             text = masked(&text, key, "{time}");
         }
+        // Windows has printers of its own to name; the stored story is of a system that has none.
+        if cfg!(windows) && *path == "/v1/system/printers" {
+            let begins = r#"{"schema_version":1,"supported":true,"printers":["#;
+            assert!(text.starts_with(begins), "{text}");
+            text = r#"{"schema_version":1,"supported":false,"printers":[]}"#.to_string();
+        }
         if !body.contains("job_id") {
             text = masked(&text, "\"job_id\":\"", "{made}");
         }
