@@ -256,6 +256,9 @@ tax service cannot be reached: `drain_interrupt::sell_over_online_hold` moves `S
 in one transaction and touches neither the document nor the seed. It is called on the held-probe
 tick and before a request (`auto_entry::ensure_for`), under the write lease; where the register may
 not work offline it stays stopped, with one `AUTO_GO_OFFLINE_NOT_ENTERED` per hold and reason.
+Only a stopped register is judged. For a new session its shift must be `OPENED`; back into its own
+session, still `OPEN` (a restart put the stop back), the shift is not judged — it may have been
+closed or opened offline there (`auto_entry::EntryInto`, bd `PRRO_GATE-9dvx`).
 After the return the held document is settled FIRST. Taken: the seed stays at the tail's last hash
 and the drain re-chains the tail onto it (cause `held_online_accepted`). It may be resent although
 the seed has moved only while no byte of that tail has left (`only_an_undelivered_tail_stands_over`).
