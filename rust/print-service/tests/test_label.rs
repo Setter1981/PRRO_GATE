@@ -92,13 +92,6 @@ fn a_label_has_as_much_of_it_as_there_is_place_for() {
     let got = on_it((30.0, 80.0), 203, Tspl, &["A.TTF"]).unwrap();
     assert_eq!(got[2..7], small[2..]);
     assert_eq!(got[7..], ["Їжак, ґава, 10 pt"]);
-    // The line the service draws ends nothing: where it is too high, the next one may still be there.
-    let without_it = (120..200).any(|height| {
-        let size = (30.0, f64::from(height) / 10.0);
-        let got = on_it(size, 203, Tspl, &["A.TTF"]).unwrap();
-        got[6.min(got.len())..] == ["Їжак, ґава, 10 pt"]
-    });
-    assert!(without_it);
     let got = on_it((30.0, 12.0), 203, Tspl, &["A.TTF"]).unwrap();
     assert_eq!(got[2..], small[2..5]);
 

@@ -1070,7 +1070,7 @@ not fit:
 | `58 x 40 mm, 203 dpi, tspl` | what the service was told. A frame much too large or too small: the `dpi` |
 | «Їжак, ґава, єдність, зʼїзд» in the profile's `code_page` | the letters, і and ґ above all |
 | TSPL only: the same after `866`, `1251` and `UTF-8`, each in the page it names | **which line can be read**: that is the `code_page` (`cp866`, `cp1251`, `utf8`) for this printer |
-| the same after «служба:», 10 points, drawn by the service | that the way out works on this printer: these letters must always be right. Left out by itself where it does not fit |
+| the same after «служба:», 10 points, drawn by the service | that the way out works on this printer: these letters must always be right |
 | the same in each of `fonts`, 10 points | whether the font is there and has the letters |
 | Code 128 `TEST-128`, DataMatrix `TEST`, QR code `TEST` | a scanner or a telephone reads them |
 

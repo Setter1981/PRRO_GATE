@@ -248,8 +248,7 @@
 //! 2. the size, the `dpi` and the language, as the request has them;
 //! 3. four Ukrainian words in the code page of the profile; with `tspl` also in each page there is, with its
 //!    name before them;
-//! 4. the same drawn by the service in `sans`, 10 points high, after the word «служба» (left out by itself
-//!    where it does not fit);
+//! 4. the same drawn by the service in `sans`, 10 points high, after the word «служба»;
 //! 5. the same in each of `fonts`, 10 points high;
 //! 6. a Code 128 (`TEST-128`), a DataMatrix and a QR code (`TEST`).
 //!
