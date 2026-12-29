@@ -825,7 +825,10 @@ mod tests {
             #[cfg(not(windows))]
             (json!({"kind": "file", "dir": "/tmp/Out"}), "file:/tmp/Out"),
             #[cfg(windows)]
-            (json!({"kind": "file", "dir": "C:/tmp/Out"}), "file:C:\\tmp\\Out"),
+            (
+                json!({"kind": "file", "dir": "C:/tmp/Out"}),
+                "file:C:\\tmp\\Out",
+            ),
             (
                 json!({"kind": "usb", "vendor_id": 1208, "product_id": 514, "serial": "j2",
                        "port_path": "1-1.2", "hold": "keep_open"}),
