@@ -1630,8 +1630,9 @@ The same printers, and those of labels beside them:
 An entry of `printers` has the keys and the values of version 1. Of a label printer there is what the
 settings say; whether it can be reached is not known. Both lists are always there, empty where the settings
 name none. `fonts` is what the service can draw a label's text with (**A text the service draws**), and those
-of one width a receipt's lines (**The letters the service draws**): its own four, and the files of `fonts_dir` by their names, not yet looked into. New keys may be added to this answer,
-as to every answer of version 2.
+of one width a receipt's lines (**The letters the service draws**): its own four, and the files of
+`fonts_dir` by their names, not yet looked into. New keys may be added to this answer, as to every answer
+of version 2.
 
 ### One printer, looked at now — `GET /v1/printers/{name}/status?wait_ms=2000`
 
@@ -1694,8 +1695,8 @@ For an `@default` printer the answer names the Windows printer the sheet went to
   version 2 (**Is the printer ready**). Bar codes, images, tables and logos only by version 2.
 - Nothing survives a restart: queued jobs and job ids are in memory.
 - By design, never: a "COPY" mark, a record of what was printed, removing jobs from a queue,
-  printing a whole job as one picture (the service draws lines, one after another), putting a logo into a printer's memory, a signal to any outside
-  collector.
+  printing a whole job as one picture (the service draws lines, one after another), putting a logo into a
+  printer's memory, a signal to any outside collector.
 
 ## To check on paper
 

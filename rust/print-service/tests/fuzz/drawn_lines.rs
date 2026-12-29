@@ -142,7 +142,7 @@ fn walk(bytes: &[u8], lines: &[PreviewLine], sheet: &Sheet, all: bool) -> Result
                 ok(wide <= across, || format!("{wide} dots on {across}"))?;
                 if line.kind == PreviewKind::Text {
                     let text = &line.text;
-                    ok(all || lacks(text), || format!("drawn for nothing: {text:?}"))?;
+                    ok(all || lacks(text), || format!("needlessly drawn: {text}"))?;
                     ok(wide == across, || format!("{wide} dots, not {across}"))?;
                     is_a_line(&picture, line, sheet)?;
                     met.drawn += 1;

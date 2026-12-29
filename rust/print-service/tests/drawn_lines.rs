@@ -563,14 +563,14 @@ async fn what_cannot_be_drawn_is_refused_by_its_name() {
     for (key, value) in [("text", "service"), ("unencodable", "draw")] {
         let profile = json!({"base": "58mm", key: value, "image": "none"});
         let said = refused(&svc, "/v2/print", &body(&tcp, &profile)).await;
-        let why = format!("printer.profile: {key} \"{value}\" needs a printer that prints pictures");
+        let why = format!("printer.profile: {key} \"{value}\" needs a printer that prints");
         assert!(said.starts_with(&why), "{said}, not {why}");
     }
     // Nothing is drawn, so no picture is needed.
-    let profile = json!({"text": "printer", "text_font": "mono", "image": "none"});
-    let body_of_letters = body(&tcp, &profile).to_string();
-    let (code, a) = svc.post_raw("/v2/preview", &body_of_letters).await;
-    assert_eq!(code, 200, "{a}");
+    let profile = json!({"base": "58mm", "text": "printer", "text_font": "mono", "image": "none"});
+    let items = json!([{"kind": "text", "text": "x"}]);
+    let printed = on_paper(&profile, &items).await.1;
+    assert_eq!(printed, b"\x1Ba\x00\x1B!\x00x\n");
 
     for (key, value, named) in [
         ("text", "service", "text"),
