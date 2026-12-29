@@ -8993,23 +8993,30 @@ fn drive_s3_multi_in_regime(ops: &[(usize, S3Op)], lifted: time_model::Lifted) {
         .build()
         .unwrap();
     rt.block_on(async {
-        let mut a = interp::FuzzCtx::new_offline_open_shift(slice3::S3_CODES).await;
-        a.set_lifted(lifted);
-        let ma = RefModel::new_offline_open_shift(slice3::S3_CODES).with_lifted(lifted);
-        let mut sa = s3_model_for(&a).await;
-        sa.roles = slice3::seed_roles(&a).await;
-        let b = a.sibling_online_open_shift("4000000002").await;
-        slice3::seed_codes(&b, slice3::S3_CODES).await;
-        let mut mb = RefModel::new_online_open_shift()
-            .for_fn("4000000002")
-            .with_lifted(lifted);
-        mb.codes_issued = slice3::S3_CODES;
-        let mut sb = s3_model_for(&b).await;
-        sb.roles = slice3::seed_roles(&b).await;
-        slice3::enable_tax_service_session_rule(&a, &mut sa);
-        slice3::enable_tax_service_session_rule(&b, &mut sb);
-        let _ = run_harness_multi_s3(ops, vec![(a, ma, sa), (b, mb, sb)]).await;
+        let _ = run_harness_multi_s3(ops, s3_multi_fixture(lifted).await).await;
     });
+}
+
+/// The two registers of [`drive_s3_multi`].
+async fn s3_multi_fixture(
+    lifted: time_model::Lifted,
+) -> Vec<(interp::FuzzCtx, RefModel, slice3::S3Model)> {
+    let mut a = interp::FuzzCtx::new_offline_open_shift(slice3::S3_CODES).await;
+    a.set_lifted(lifted);
+    let ma = RefModel::new_offline_open_shift(slice3::S3_CODES).with_lifted(lifted);
+    let mut sa = s3_model_for(&a).await;
+    sa.roles = slice3::seed_roles(&a).await;
+    let b = a.sibling_online_open_shift("4000000002").await;
+    slice3::seed_codes(&b, slice3::S3_CODES).await;
+    let mut mb = RefModel::new_online_open_shift()
+        .for_fn("4000000002")
+        .with_lifted(lifted);
+    mb.codes_issued = slice3::S3_CODES;
+    let mut sb = s3_model_for(&b).await;
+    sb.roles = slice3::seed_roles(&b).await;
+    slice3::enable_tax_service_session_rule(&a, &mut sa);
+    slice3::enable_tax_service_session_rule(&b, &mut sb);
+    vec![(a, ma, sa), (b, mb, sb)]
 }
 
 fn s3_rt() -> tokio::runtime::Runtime {
