@@ -646,7 +646,7 @@ number is wrong.
 | `POST /v2/look` | how a described printer is now |
 | `POST /v2/test` | the test sheet on a described printer |
 | `POST /v2/preview` | what a job would look like on paper, without printing it: **Preview**, below |
-| `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), `target` (the platform it is built for, `x86_64-pc-windows-msvc`), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`, `unencodable`, `qr_picture`, `barcode`, `condensed`, `beep`, `density`, `preview`, `text_scale`, `underline`, `inverse`, `table`, `image`, `logo`, `raw`, `status`, `usb`, `print_area`, `label`, `drawn_text`), `ignored_settings` (keys of its settings file it does not know), `browser_origins` (how many origins of web pages may call), the session, the address |
+| `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), `target` (the platform it is built for, `x86_64-pc-windows-msvc`), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`, `unencodable`, `qr_picture`, `barcode`, `condensed`, `beep`, `density`, `preview`, `text_scale`, `underline`, `inverse`, `table`, `image`, `logo`, `raw`, `status`, `usb`, `print_area`, `label`, `drawn_text`, and on Windows `windows_queue`), `ignored_settings` (keys of its settings file it does not know), `browser_origins` (how many origins of web pages may call), the session, the address |
 | `GET /v2/printers` | the printers the settings name, those of labels too: **Every printer of the settings**, below |
 | `GET /v2/system/printers?wait_ms=5000` | the printers the operating system knows |
 | `GET /v2/system/serial?wait_ms=5000` | the serial ports the operating system knows |
@@ -706,14 +706,14 @@ those it has.
 | `text` | whose letters the receipt is printed with: `printer`, its own (the default), or `service`: the service draws every line |
 | `text_font`, `text_font_bold` | the font of the lines the service draws, and of the bold ones: `mono` and `mono-bold` if absent (DejaVu Sans Mono, built into the service), or the name of a file in the folder `fonts_dir` of the settings. The font must be a monospaced one |
 | `status` | how the printer is asked whether it is ready: `none` (the default) or `dle_eot` (**Is the printer ready**, below) |
-| `check_before_print` | `true`: a job is not sent to a printer that is known not to be ready; `false` if absent |
+| `check_before_print` | `true`: a job is not sent to a printer that is known not to be ready; `false` if absent. Of a printer of Windows its queue is asked (**A printer behind a Windows queue**, below) |
+| `queue_stuck_job` | a printer of Windows: what to do with a job that does not leave the Windows queue. `leave` (the default) or `cancel`: the service deletes it there (**A printer behind a Windows queue**, below). Any other printer: nothing |
 
 The feeds and the cut are added to the job's own `feed` and `cut` items, never put instead of them. A
 `windows_driver` printer takes only `base`, `chars_per_line`, `chars_per_line_condensed`,
-`max_text_scale`, `image`, `feed_before`, `feed_after` and `unencodable`, but not its `draw`: the driver
-draws every letter as it is (`stored_logo`, `status` and
-`check_before_print` too, but they do nothing there: a driver has no such memory and passes no answer
-of the printer back).
+`max_text_scale`, `image`, `feed_before`, `feed_after`, `check_before_print`, `queue_stuck_job` and
+`unencodable`, but not its `draw`: the driver draws every letter as it is (`stored_logo` and `status`
+too, but they do nothing there: a driver has no such memory and passes no answer of the printer back).
 
 **A printer of 58 mm may have a cutter.** The base `58mm` takes it to have none, and a cut is skipped: for
 a printer that has one, set `cut` in the profile (`"cut": "partial"`).
@@ -1003,6 +1003,7 @@ settings say it and the request says the rest:
 | `code_page` | `tspl`: `cp1251` (if absent), `cp866` or `utf8`. `zpl`: always `utf8` |
 | `density`, `speed` | how dark (`tspl` 0–15, `zpl` 0–30) and how fast, inches per second (`tspl` 1–18, `zpl` 1–14). If absent, the printer's own |
 | `unencodable` | as in a receipt printer's profile: a letter the page lacks is replaced and reported (`substituted`), or the label is refused. Not `draw`: a text of a label says itself that the service draws it (`"render": "service"`) |
+| `check_before_print`, `queue_stuck_job` | as in a receipt printer's profile, for a label printer behind a Windows queue (**A printer behind a Windows queue**, below). A label printer itself is not asked, so on a `tcp` or a `file` connection the first does nothing; on `serial` and `usb` it asks what the port shows |
 
 **The label:**
 
@@ -1231,17 +1232,19 @@ Not there yet:
 
 - `ready`: `yes`, `no`, or `unknown` — nobody could be asked, or nobody answered.
 - `reasons`: `paper_out`, `paper_low`, `cover_open`, `offline`, `error`, `cutter_error`, `no_answer`,
-  `not_connected`; a newer service may have more. Paper that is only running out does not make a printer
+  `not_connected`, and those of a Windows queue (**A printer behind a Windows queue**, below); a newer
+  service may have more. Paper that is only running out does not make a printer
   not ready: `yes`, with `paper_low`.
 - `source`: `printer_answer` (it said so itself), `usb_port_status` (the byte every USB printer has for
-  it), `port_signal` (the connection), `none`.
+  it), `port_signal` (the connection), `windows_queue` (what Windows shows of the printer), `none`.
 
 | connection | without `status` in the profile | with `"status": "dle_eot"` |
 |---|---|---|
 | `tcp` | no connection: `no`, `not_connected`; else `unknown` | the printer's own answer |
 | `serial` | the port does not open: `no`, `not_connected`. With `rts_cts` the line CTS, with `dtr_dsr` the line DSR: low is `no`, `offline`; high is `unknown`. With `none` or `xon_xoff` the lines are not looked at: many cables do not have them | the same; and where the line is not low, the printer's own answer |
 | `usb` | not connected: `no`, `not_connected`; else its port status: no paper, not selected, an error | the printer's own answer; if it gives none, the port status when that is `no` |
-| `windows_raw`, `windows_driver`, `file` | `unknown` | `unknown`: nothing of the printer's comes back, and what the Windows queue shows is no answer of the printer |
+| `windows_raw`, `windows_driver` | the Windows queue shows a trouble: `no`; else `unknown`, never `yes` (**A printer behind a Windows queue**, below) | the same: no answer of the printer comes back through a queue |
+| `file` | `unknown` | `unknown` |
 
 **`dle_eot`** is the question most ESC/POS printers answer: `DLE EOT` 1, 2, 3 and 4, one byte back for
 each, at most half a second for each. A printer that does not know it stays silent: `unknown` with
@@ -1282,6 +1285,95 @@ with no paper was answered `printed`: the printer had taken the bytes, and print
 was put in.
 
 **Ready is not printed.** Paper can run out after the question, in the middle of a receipt.
+
+### A printer behind a Windows queue
+
+A program that prints by `windows_raw` or `windows_driver` gives the job to Windows, and Windows gives it to
+the printer when it can. The service cannot ask such a printer anything. It can ask the queue, and in
+version 2 it does so three times: at a look, before a job if `check_before_print` is on, and after the job.
+Receipts and labels alike.
+
+**What the queue does not know.** It shows what the printer's driver, or the port, told Windows, and many
+tell nothing at all: a "Generic / Text Only" driver on a USB port, a printer redirected into a terminal
+session. **A queue that reports no trouble does not mean that the printer is ready**: with no paper in it, too,
+such a queue may show nothing, and the job is `delivered`. That is why a Windows printer is never `yes`, only
+`no` or `unknown`. Try it once with your printer (**To check on paper**, below) before you rely on it.
+
+**With the settings as they are, nothing is held back**: a queue that is paused, or whose printer has no paper,
+still takes the job, exactly as before. What version 2 does without being asked is only that the answer says
+what became of the job. The rest is two keys of the profile, `check_before_print` and `queue_stuck_job`.
+
+**A look** (`POST /v2/look`) shows the queue: every flag Windows has set, in words, and how many jobs wait in
+it, those of other programs too.
+
+```json
+"status": {"ready": "no", "reasons": ["queue_paper_out"], "source": "windows_queue"},
+"windows_queue": {"flags": ["paper out", "printing"], "jobs": 3}
+```
+
+| reason | what Windows shows |
+|---|---|
+| `queue_paused` | the queue is paused |
+| `queue_offline` | the printer is offline or not available, or somebody set "Use printer offline" |
+| `queue_paper_out`, `queue_paper_jam`, `queue_door_open` | no paper; the paper is stuck; a cover is open |
+| `queue_user_intervention` | somebody has to do something at the printer |
+| `queue_error` | an error it does not name, or another one that stops printing |
+
+When nothing of that is set, `ready` is `unknown` and `state_text` says "the Windows queue reports no trouble,
+which does not mean that the printer is ready". `state` may be `ready` there, as it always was: it says that
+Windows has such a printer.
+
+**Before a job**, with `"check_before_print": true`, a queue that shows one of these reasons gets nothing: the
+answer is `not_ready` (HTTP 503) with the `status` above, as for any other printer (**Is the printer ready**,
+above). A queue that shows nothing, or cannot be read within 2 seconds, gets the job.
+
+**After the job**, in `wait` mode, the service watches the job in the queue by its number until the wait runs
+out, and says in `queue` what it saw:
+
+| `queue` | `outcome` | |
+|---|---|---|
+| `delivered` | `printed` | the job left the queue, or is marked printed there: the printer was given all of it. Not: it is on paper |
+| `waiting` | `accepted_not_finished` | the wait is over, and the job is still there: it is being printed, others are before it, the queue is paused |
+| `stuck` | `failed`, with `queue_paper_out`, `queue_offline`, `queue_user_intervention` or `queue_error` | the queue says of this job that it cannot be printed |
+| `cancelled` | `failed`, with one of those, or with `queue_job_cancelled` when only the wait was over | the service deleted the job from the queue, see below |
+| `deleted` | `accepted_not_finished` | somebody else deleted it there; whether it was printed nobody knows |
+
+```json
+{"schema_version": 2, "outcome": "failed", "job_id": "order-1042", "reason_code": "queue_paper_out",
+ "reason_text": "the Windows queue has shown for 1.0 s that the job cannot be printed: paper out. The queue holds the job: it may print when the printer is put right",
+ "queue": "stuck"}
+```
+
+- **`stuck` is not "will not be printed".** The job is still in the queue, and the receipt may come out when
+  the paper is put in. A program that prints it again under a new `job_id` may get it twice.
+- The service looks at the job every 100 ms: a receipt is in the queue for a second or so, and the till waits
+  for the answer, so a longer pause would be felt; one look is one short question to Windows on this computer.
+  The answer waits at most 2 seconds for one look, and a job nobody waits for is not looked at.
+- Drivers show an error for a moment and take it back, so a job is called stuck only when the queue shows it
+  for a second without a break. A job whose wait is shorter than that is `waiting`.
+- While a job is watched, the next job of the same printer is handed over as before; nothing waits for it.
+- The same `job_id` asked for again is watched again, and says how it is now. It is never handed over twice.
+
+**A job that does not leave the queue** stays there with `"queue_stuck_job": "leave"`, the default: what every
+Windows program does. With `"cancel"` the service deletes it, when it is `stuck` and when the wait is over:
+for a shop that does not want a receipt of an hour ago to come out when the paper is put in.
+
+- Only this one job is deleted, by its number, and only if the queue still has it under its own name. Jobs of
+  other programs are never touched.
+- The answer is `failed`, `queue` is `cancelled`, and so is every later answer about this `job_id`, by version
+  1 too (there with `device_connect`). It is not printed again under the same `job_id`: send it with a new
+  one. What the printer had taken of it before may be on paper: look.
+- Give it time: with `cancel` a slow printer's long receipt is deleted too when `wait_ms` ends. The answer may
+  come up to 2 seconds after the wait, for that is how long Windows is given to delete it.
+- A job that left the queue in that very moment is `delivered`. If Windows does not let the service delete it,
+  the answer is that of `leave`, and says so.
+- It works only for a job that is waited for. One sent with `"mode": "queue"`, a raw one (it has no profile),
+  and one that came into the Windows queue after its wait was over stay there. So does one whose service was
+  stopped.
+- The log has a line for every job deleted so.
+
+Version 1 answers as it always did (**Print**, below): it never says `failed` for what a queue shows, and
+deletes nothing.
 
 ### A printer on a serial port
 
@@ -1545,7 +1637,8 @@ version does not ask the printer itself about paper-out or an open cover. By met
   **the service never removes or cancels a job in the Windows queue**: an `accepted_not_finished`
   job stays there and Windows prints it when it can (a person sees it in the printer's queue
   under its `job_id`, which is the document name the service gives it — never its text). With
-  `"mode": "queue"` the service does not look at the Windows queue at all.
+  `"mode": "queue"` the service does not look at the Windows queue at all. This is version 1;
+  version 2 says more, and can do more: **A printer behind a Windows queue**, above.
 
   A Windows printer's failure names the Windows call and carries the Windows error number and
   its text, in `reason_text` and in the printer's `last_error`, for example
@@ -1692,9 +1785,13 @@ For an `@default` printer the answer names the Windows printer the sheet went to
 - No check of who sends a job, on this computer or beyond it.
 - No named printer models (presets) yet: every capability is set per printer.
 - No question about paper after a job: `printed` is that the printer took the bytes. Before a job, only by
-  version 2 (**Is the printer ready**). Bar codes, images, tables and logos only by version 2.
+  version 2 (**Is the printer ready**). Of a printer behind a Windows queue version 2 says what the queue
+  shows (**A printer behind a Windows queue**). Not there yet: the same for the queues of Linux (CUPS); being
+  told by Windows of a change instead of looking every 100 ms; the state of a session's redirected printer
+  seen by a service that does not run in that session. Bar codes, images, tables and logos only by version 2.
 - Nothing survives a restart: queued jobs and job ids are in memory.
-- By design, never: a "COPY" mark, a record of what was printed, removing jobs from a queue,
+- By design, never: a "COPY" mark, a record of what was printed, removing another program's jobs from a
+  queue (its own only by `"queue_stuck_job": "cancel"`),
   printing a whole job as one picture (the service draws lines, one after another), putting a logo into a
   printer's memory, a signal to any outside collector.
 
@@ -1739,6 +1836,10 @@ real printer; write down the model and what came out.
 | a printer on a serial (COM) port | the same by `serial` | it prints |
 | a Bluetooth printer | the same by `serial`, its port made as **A Bluetooth printer** says | it prints |
 | a printer redirected into a session of a terminal server | the same in the session, with `"@default"` | it prints on the printer of this session |
+| what a Windows queue knows of its receipt printer | by `windows_raw`, and once by `windows_driver`: a look and a receipt (`wait_ms` 5000) with the paper out; the cover open; the cable out; the printer switched off; the queue paused by hand; and once with all well | `windows_queue` and `status` of the look, `outcome`, `queue` and `reason_text` of the receipt, each time; how long after the paper was taken out the queue shows it; whether the receipt comes out when all is put right, and once. A queue that shows nothing is a result too: write down the driver and the port |
+| the same on a printer redirected into a session of a terminal server | the same looks and receipts in the session, with `"@default"` | the same. It may well show nothing of the printer: from memory |
+| a job deleted from the queue | the same with the paper out and `"queue_stuck_job": "cancel"`, another program's job in the queue beside it; then the paper is put in | `cancelled`; the other program's job is there and is printed, ours is not; how much of ours is on paper. That a person's program may delete that person's own job without more rights is from memory |
+| the check before a job by the queue | the queue paused by hand, `"check_before_print": true` | `not_ready`, `queue_paused`, nothing in the queue; resumed, the same `job_id` is printed |
 | the service under Linux | the same on a Linux computer | it prints |
 | a QR code as `raster` and as `bit_image` | `/v2/test` with each | it scans; no white line across it; in the middle; the text after a `bit_image` one has its usual line spacing |
 | the line spacing of `bit_image` (`ESC 3 24`) | the same | some printers count the 24 not in dots: gaps or overlapping in the picture |
