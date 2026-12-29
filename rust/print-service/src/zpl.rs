@@ -9,10 +9,12 @@
 
 use std::ops::RangeInclusive;
 
-use print_contract::v2::label::{AfterPrint, Media, PrintMode, Symbology, GS};
+use print_contract::v2::label::{AfterPrint, Media, PrintMode, Symbology};
 use print_contract::Align;
 
-use crate::label::{check_digit, datamatrix, Piece, Placed, Sheet, What, PDF417_LEVEL};
+use crate::label::{
+    check_digit, datamatrix, gs1_parts, Gs1, Piece, Placed, Sheet, What, PDF417_LEVEL,
+};
 
 pub(crate) const DENSITY: RangeInclusive<u8> = 0..=30;
 
@@ -103,16 +105,29 @@ fn field(data: &str) -> String {
     out + "^FS"
 }
 
-/// The data of a Code 128: in the code's own table (its set B) these three are called by other signs, and
-/// the separator of GS1 is FNC1.
+/// The data of a Code 128: in the code's own table (its set B, in which it begins) these three are called
+/// by other signs.
 fn code_128(data: &str) -> String {
     data.chars().fold(String::new(), |out, c| match c {
         '>' => out + ">0",
         '^' => out + "><",
         '~' => out + ">=",
-        GS => out + ">8",
         c => out + c.encode_utf8(&mut [0; 4]),
     })
+}
+
+/// GS1 data for a Code 128 with the signs of the guide's table of invocation codes. The sets are named
+/// here and not left to the printer (`^BC` with the mode `N`): of its automatic mode the guide has one
+/// example with these signs, and does not say that it keeps to them.
+fn gs1_128(data: &str) -> String {
+    let parts = gs1_parts(data).into_iter().map(|part| match part {
+        Gs1::Fnc1 => ">8".to_string(),
+        Gs1::SetB => ">6".to_string(),
+        Gs1::SetC => ">5".to_string(),
+        Gs1::Data(data) => code_128(data),
+    });
+    // Set C at the start.
+    ">;".to_string() + &parts.collect::<String>()
 }
 
 /// A text or data in which `\` begins a sign (`\&`, a new line): it is written twice.
@@ -198,20 +213,17 @@ fn command(item: &Placed) -> Vec<Piece> {
             let below = if *below { 'Y' } else { 'N' };
             // The data under the bars or not; and never above them.
             let code = match symbology {
-                Symbology::Code128 => format!("^BC{turn},{h},{below},N,N"),
+                Symbology::Code128 | Symbology::Gs1128 => format!("^BC{turn},{h},{below},N,N"),
                 Symbology::Code39 => format!("^B3{turn},N,{h},{below},N"),
                 Symbology::Ean13 => format!("^BE{turn},{h},{below},N"),
                 Symbology::Ean8 => format!("^B8{turn},{h},{below},N"),
                 Symbology::Upca => format!("^BU{turn},{h},{below},N,Y"),
                 Symbology::Itf | Symbology::Itf14 => format!("^B2{turn},{h},{below},N,N"),
                 Symbology::Code93 => format!("^BA{turn},{h},{below},N,N"),
-                // `A`: it changes to pairs of digits and back by itself.
-                Symbology::Gs1128 => format!("^BC{turn},{h},{below},N,N,A"),
             };
             let data = match symbology {
                 Symbology::Code128 => format!("^FD{}^FS", code_128(data)),
-                // Pairs of digits from the start, and FNC1.
-                Symbology::Gs1128 => format!("^FD>;>8{}^FS", code_128(data)),
+                Symbology::Gs1128 => format!("^FD{}^FS", gs1_128(data)),
                 Symbology::Itf14 => field(&format!("{data}{}", check_digit(data))),
                 _ => field(data),
             };

@@ -925,6 +925,49 @@ pub(crate) fn datamatrix(data: &str, sign: char) -> String {
     out
 }
 
+/// A part of a GS1-128, which begins in the set of pairs of digits (C). How each is written, the
+/// language says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Gs1<'a> {
+    /// At the beginning, and for each separator; the same in every set.
+    Fnc1,
+    /// From here on a character each.
+    SetB,
+    /// From here on digits, in pairs.
+    SetC,
+    Data(&'a str),
+}
+
+/// GS1 data cut into what goes in pairs of digits and the rest. It begins with two digits
+/// ([`barcode_data`]).
+pub(crate) fn gs1_parts(data: &str) -> Vec<Gs1<'_>> {
+    let mut parts = vec![Gs1::Fnc1];
+    let (mut pairs, mut rest) = (true, data);
+    while !rest.is_empty() {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        // Shorter than this, going there and back takes more than it saves.
+        let worth_it = digits >= 4 && digits.is_multiple_of(2);
+        let taken = if rest.starts_with(wire::GS) {
+            parts.push(Gs1::Fnc1);
+            1
+        } else if pairs && digits < 2 {
+            parts.push(Gs1::SetB);
+            pairs = false;
+            0
+        } else if !pairs && worth_it {
+            parts.push(Gs1::SetC);
+            pairs = true;
+            0
+        } else {
+            let taken = if pairs { 2 } else { 1 };
+            parts.push(Gs1::Data(&rest[..taken]));
+            taken
+        };
+        rest = &rest[taken..];
+    }
+    parts
+}
+
 /// The last digit of an EAN, a UPC or an ITF-14 with these digits before it: they are weighed by 3 and
 /// 1 in turn, the last one by 3.
 pub(crate) fn check_digit(digits: &str) -> u32 {

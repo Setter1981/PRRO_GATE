@@ -219,6 +219,20 @@ fn a_text_stays_a_text() {
     assert_eq!(bytes, want.as_bytes());
 }
 
+/// Whether the printer counts the bytes of a QR code before its own `\["]` becomes a quote or after, its
+/// manual does not say. This is what it is told until paper shows it: the bytes a telephone will read.
+#[test]
+fn a_quote_in_a_counted_qr_code_is_counted_as_one() {
+    let qr = json!({"kind": "qr", "x_mm": 0, "y_mm": 0, "data": "\"Чай\" 1"});
+    let (_, bytes) = command("tspl", &qr);
+    let want = "QRCODE 0,0,M,4,M,0,M2,\"B0010\\[\"]Чай\\[\"] 1\"\r\n";
+    assert_eq!(bytes, want.as_bytes());
+    // Of ASCII alone it is not counted.
+    let qr = json!({"kind": "qr", "x_mm": 0, "y_mm": 0, "data": "\"a\""});
+    let want = "QRCODE 0,0,M,4,A,0,M2,\"\\[\"]a\\[\"]\"\r\n";
+    assert_eq!(command("tspl", &qr).0, want);
+}
+
 /// Goods with a mark: a GS1 DataMatrix begins with FNC1, and the values are ended by GS.
 #[test]
 fn a_datamatrix_of_marked_goods() {
@@ -254,18 +268,24 @@ fn a_gs1_bar_code_begins_with_fnc1_and_has_one_for_each_separator() {
         (
             "10A1234567\u{1D}2112345",
             "!105!10210!100A1!099234567!102211234!1005",
-            ">;>810A1234567>82112345",
+            ">;>810>6A1>5234567>8211234>65",
         ),
         (
             "10123\u{1D}21>a",
             "!105!1021012!1003!10221>a",
-            ">;>810123>821>0a",
+            ">;>81012>63>821>0a",
         ),
-        ("10\"^~", "!105!10210!100\\[\"]^~", ">;>810\"><>="),
+        ("10\"^~", "!105!10210!100\\[\"]^~", ">;>810>6\"><>="),
+        // Two separators, each met in another set.
+        (
+            "010482\u{1D}21A\u{1D}9312",
+            "!105!102010482!10221!100A!102!0999312",
+            ">;>8010482>821>6A>8>59312",
+        ),
     ] {
         let want = format!("BARCODE 0,0,\"128M\",80,1,0,2,2,\"{tspl}\"\r\n");
         assert_eq!(command("tspl", &code(data)).0, want);
-        let want = format!("^FO0,0^BY2,3^BCN,80,Y,N,N,A^FD{zpl}^FS\n");
+        let want = format!("^FO0,0^BY2,3^BCN,80,Y,N,N^FD{zpl}^FS\n");
         assert_eq!(command("zpl", &code(data)).0, want);
     }
 }

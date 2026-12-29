@@ -10,10 +10,12 @@
 
 use std::ops::RangeInclusive;
 
-use print_contract::v2::label::{AfterPrint, Media, PrintMode, Symbology, GS};
+use print_contract::v2::label::{AfterPrint, Media, PrintMode, Symbology};
 use print_contract::Align;
 
-use crate::label::{datamatrix, Block, Page, Piece, Placed, Sheet, What, PDF417_LEVEL};
+use crate::label::{
+    datamatrix, gs1_parts, Block, Gs1, Page, Piece, Placed, Sheet, What, PDF417_LEVEL,
+};
 
 pub(crate) const DENSITY: RangeInclusive<u8> = 0..=15;
 
@@ -128,41 +130,16 @@ fn quoted(text: &str) -> String {
 }
 
 /// GS1 data for a Code 128 whose sets are switched by hand (`128M`): the one way the manual has to put
-/// FNC1 (`!102`) into it. Digits go in pairs (set C, `!105` at the start, `!099` later), the rest in
-/// set B (`!100`). It begins with two digits, and `!` is not in it.
+/// FNC1 into it. `!` is not in the data.
 fn gs1_128(data: &str) -> String {
-    let mut out = String::from("!105!102");
-    let (mut pairs, mut rest) = (true, data);
-    while let Some(c) = rest.chars().next() {
-        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        let taken = match (pairs, digits) {
-            _ if c == GS => {
-                out += "!102";
-                1
-            }
-            (true, 2..) => {
-                out += &rest[..2];
-                2
-            }
-            (true, _) => {
-                out += "!100";
-                pairs = false;
-                0
-            }
-            // Shorter than this, going there and back takes more than it saves.
-            (false, 4..) if digits % 2 == 0 => {
-                out += "!099";
-                pairs = true;
-                0
-            }
-            (false, _) => {
-                out.push(c);
-                1
-            }
-        };
-        rest = &rest[taken..];
-    }
-    out
+    let parts = gs1_parts(data).into_iter().map(|part| match part {
+        Gs1::Fnc1 => "!102",
+        Gs1::SetB => "!100",
+        Gs1::SetC => "!099",
+        Gs1::Data(data) => data,
+    });
+    // Set C at the start.
+    "!105".to_string() + &parts.collect::<String>()
 }
 
 fn command(item: &Placed, page: Page) -> Vec<Piece> {
