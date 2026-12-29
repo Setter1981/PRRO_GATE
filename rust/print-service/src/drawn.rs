@@ -389,7 +389,8 @@ impl Mono {
         let paper = usize::from(dots_per_line);
         let (wide, high) = (line.times.0.max(1), line.times.1.max(1));
         let cell = line.cell(dots_per_line);
-        let count: usize = line.spans.iter().map(|(text, _)| text.chars().count()).sum();
+        let letters = line.spans.iter().map(|(text, _)| text.chars().count());
+        let count: usize = letters.sum();
         let ends = (count * cell).min(paper);
         let begin = match line.align {
             Align::Left => 0,
@@ -400,13 +401,19 @@ impl Mono {
         let mut rows = vec![vec![false; paper]; height];
         let whole = begin..begin + ends;
         if line.inverse {
-            rows.iter_mut().for_each(|row| row[whole.clone()].fill(true));
+            rows.iter_mut()
+                .for_each(|row| row[whole.clone()].fill(true));
         } else if line.underline {
             let last = rows.iter_mut().skip(height - usize::from(high));
             last.for_each(|row| row[whole.clone()].fill(true));
         }
         let usual = Mono::default();
-        let pens = [&self.regular.1, &self.bold.1, &usual.regular.1, &usual.bold.1];
+        let pens = [
+            &self.regular.1,
+            &self.bold.1,
+            &usual.regular.1,
+            &usual.bold.1,
+        ];
         let pens = pens.map(|face| (face, Pen::of(face, cell / usize::from(wide))));
         let mut dots = HashMap::new();
         let mut at = begin;

@@ -223,12 +223,7 @@ fn of_bytes(connection: Connection, host: Host, at: &str, what: &str) -> Result<
 }
 
 /// [`describe`]; `at` is where in the request the connection is.
-fn check(
-    printer: &v2::Printer,
-    host: Host,
-    fonts: &Fonts,
-    at: &str,
-) -> Result<Checked, Refusal> {
+fn check(printer: &v2::Printer, host: Host, fonts: &Fonts, at: &str) -> Result<Checked, Refusal> {
     let on_connection = |e: String| bad(format!("{at}: {e}"));
     let place = connection(&printer.connection, host).map_err(on_connection)?;
     let on_profile = |e: String| bad(format!("printer.profile: {e}"));

@@ -454,8 +454,9 @@ log_level = "info"
 # Left out: the console (a Windows service: logs\print-service.log beside the settings; in a
 # session: print-service\logs in the person's %LOCALAPPDATA%).
 #log_file = "/var/log/print-service.log"
-# A folder of TrueType fonts (.ttf) for the texts of labels that the service draws itself, beside the
-# two it has. A relative path starts where that of log_file does. Left out: only those two.
+# A folder of TrueType fonts (.ttf) for the texts of labels and the lines of receipts that the service
+# draws itself, beside the four it has. A relative path starts where that of log_file does. Left out:
+# only those four.
 #fonts_dir = "/usr/local/share/print-service/fonts"
 
 [[printer]]
@@ -645,7 +646,7 @@ number is wrong.
 | `POST /v2/look` | how a described printer is now |
 | `POST /v2/test` | the test sheet on a described printer |
 | `POST /v2/preview` | what a job would look like on paper, without printing it: **Preview**, below |
-| `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), `target` (the platform it is built for, `x86_64-pc-windows-msvc`), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`, `unencodable`, `qr_picture`, `barcode`, `condensed`, `beep`, `density`, `preview`, `text_scale`, `underline`, `inverse`, `table`, `image`, `logo`, `raw`, `status`, `usb`, `print_area`, `label`), `ignored_settings` (keys of its settings file it does not know), `browser_origins` (how many origins of web pages may call), the session, the address |
+| `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), `target` (the platform it is built for, `x86_64-pc-windows-msvc`), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`, `unencodable`, `qr_picture`, `barcode`, `condensed`, `beep`, `density`, `preview`, `text_scale`, `underline`, `inverse`, `table`, `image`, `logo`, `raw`, `status`, `usb`, `print_area`, `label`, `drawn_text`), `ignored_settings` (keys of its settings file it does not know), `browser_origins` (how many origins of web pages may call), the session, the address |
 | `GET /v2/printers` | the printers the settings name, those of labels too: **Every printer of the settings**, below |
 | `GET /v2/system/printers?wait_ms=5000` | the printers the operating system knows |
 | `GET /v2/system/serial?wait_ms=5000` | the serial ports the operating system knows |
@@ -701,13 +702,16 @@ those it has.
 | `stored_logo` | how the printer prints a logo kept in its own memory: `fs_p` (`FS p`), `gs_paren_l` (`GS ( L`), or `none` (the default): logos are left out |
 | `feed_before`, `feed_after` | empty lines (0–255) before the job's first item and after its last one |
 | `cut_after` | `true`: a cut after that; on a printer without a cutter it is in `skipped`, with the number of the job's items as its `index` |
-| `unencodable` | what to do with a letter the code page lacks: `substitute` (the default) or `refuse` |
+| `unencodable` | what to do with a letter the code page lacks: `substitute` (the default), `refuse`, or `draw`: the service draws the lines that have such a letter (**The letters the service draws**, below) |
+| `text` | whose letters the receipt is printed with: `printer`, its own (the default), or `service`: the service draws every line |
+| `text_font`, `text_font_bold` | the font of the lines the service draws, and of the bold ones: `mono` and `mono-bold` if absent (DejaVu Sans Mono, built into the service), or the name of a file in the folder `fonts_dir` of the settings. The font must be a monospaced one |
 | `status` | how the printer is asked whether it is ready: `none` (the default) or `dle_eot` (**Is the printer ready**, below) |
 | `check_before_print` | `true`: a job is not sent to a printer that is known not to be ready; `false` if absent |
 
 The feeds and the cut are added to the job's own `feed` and `cut` items, never put instead of them. A
 `windows_driver` printer takes only `base`, `chars_per_line`, `chars_per_line_condensed`,
-`max_text_scale`, `image`, `feed_before`, `feed_after` and `unencodable` (`stored_logo`, `status` and
+`max_text_scale`, `image`, `feed_before`, `feed_after` and `unencodable`, but not its `draw`: the driver
+draws every letter as it is (`stored_logo`, `status` and
 `check_before_print` too, but they do nothing there: a driver has no such memory and passes no answer
 of the printer back).
 
@@ -834,7 +838,8 @@ The answer says it: `"substituted": {"count": 14, "characters": "і ґ"}` — ho
 (8 at most); no such field when nothing was replaced. **Show it to the person who sets the printer
 up**: the remedy is another code page (`cp1251`, `cp1125`), not the replacing. Lines are wrapped by
 what is printed; the data of a QR code is never changed. With `"unencodable": "refuse"` the job is
-refused `char_not_in_code_page`, as in version 1. A control character is refused always. On a
+refused `char_not_in_code_page`, as in version 1; with `"draw"` the line is drawn as it is
+(**The letters the service draws**, below). A control character is refused always. On a
 `windows_driver` printer, which draws every letter, only an emoji is replaced, by `?`.
 
 The test sheet of version 2 has one line more than version 1's: the whole alphabet, then the money,
@@ -862,8 +867,46 @@ passes over `ESC t` whatever the number, and always prints its one built-in tabl
 sheet the line `cp866/17` is right and the two others are not, and no `code_page_number` changes that.
 Its profile is `"code_page": "cp866"`; with `cp1251` its receipts cannot be read. `cp866` has no
 Ukrainian і and ґ, so they are printed as the Latin i and as г: no other letter is lost, and each answer
-says it in `substituted`. It cannot be cured by a setting; if it is not good enough, the printer has to be
-another one, or one with a Windows driver that draws the letters (`windows_driver`).
+says it in `substituted`. If that is not good enough, `"unencodable": "draw"` prints every letter as it is:
+the service draws the lines the page has not whole.
+
+**The letters the service draws.** A printer that takes pictures can print any letter, whatever its own
+fonts have: the service draws the line and sends it as a picture. **Set the code page right first** (the
+test sheet, above): the printer's own letters are the fastest and the sharpest there are, and with
+`cp1251` or `cp1125` nothing of a Ukrainian receipt is lacking. Then, in the profile:
+
+- `"unencodable": "draw"` is the gentle remedy: a line that has a letter the page lacks is drawn, whole,
+  and every other line goes as the printer's own text. Only the lines that need it are slower. On a
+  printer that has nothing but `cp866` these are the lines with і, ґ, « or » in them (№, ї and є are in
+  the page).
+- `"text": "service"` draws every line: for a printer whose own letters cannot be used at all. No code page
+  is needed then, and `unencodable` has nothing to do, whatever it says.
+
+What to know of it:
+
+- A line stays the line it was: the same words in it, a `pair` and the columns of a `table` in the same
+  places, because each letter is drawn where the printer would have put its own. `bold`, `size`,
+  `width` and `height`, `condensed`, `underline`, `inverse` and `align` are kept. A line is 24 dots high,
+  the small font's too, times the `height` of its letters.
+- The letters look different from the printer's own, and with `draw` both are on one receipt.
+- It is slower: one line of the usual height is 1.2 KB on 58 mm and 1.7 KB on 80 mm, where a line of text
+  is some 30 to 50 bytes. On a network, USB or Windows printer it is hardly seen; on a serial port at 9600
+  baud each drawn line takes more than a second (the job has the time for it; give it a longer `wait_ms`).
+- The pictures go the way `qr` says, like the images: `GS v 0`, or `ESC *` with `"qr": "bit_image"`. A
+  printer whose `image` is `none` prints no pictures: both keys are refused for it, `bad_printer`.
+- QR codes, bar codes, images, logos, feeds, the cut and the drawer are as they were. The text under a bar
+  code is the printer's own when the printer draws the bars, and a line like others when the service does.
+  A `rule` made of a character the page has is printed by `draw` as the printer's own.
+- A letter that is not in the font either is replaced (by the table above, or by `?`) and is in
+  `substituted`, also under `"text": "service"` with `"unencodable": "refuse"`.
+- **A font of one's own**: put its `.ttf` file (4 MiB at most) into `fonts_dir` and name it in `text_font`,
+  and its bold one in `text_font_bold`; each of the two that is absent is the service's own. Every letter
+  of it must be of one width, and it must have all of the Latin letters, digits and signs: any other is
+  refused `bad_printer`. `GET /v2/printers` has the names, in `fonts`.
+
+At the end of the lines of the three code pages the test sheet has the words `служба: Їжак, ґава, єдність,
+зʼїзд`, drawn by the service whatever the profile says (two lines on 58 mm; none when `image` is `none`).
+If they are right, both keys will work; if there is rubbish in their place, try `"qr": "bit_image"`.
 
 Another such printer may have another table stored: set `code_page` to the one whose line on the test sheet
 can be read. The USB port status of such a printer may say "no paper" with paper loaded: leave `status` out
@@ -959,7 +1002,7 @@ settings say it and the request says the rest:
 | `dpi` | 203 (if absent), 300 or 600. With a wrong one everything is too large or too small |
 | `code_page` | `tspl`: `cp1251` (if absent), `cp866` or `utf8`. `zpl`: always `utf8` |
 | `density`, `speed` | how dark (`tspl` 0–15, `zpl` 0–30) and how fast, inches per second (`tspl` 1–18, `zpl` 1–14). If absent, the printer's own |
-| `unencodable` | as in a receipt printer's profile: a letter the page lacks is replaced and reported (`substituted`), or the label is refused |
+| `unencodable` | as in a receipt printer's profile: a letter the page lacks is replaced and reported (`substituted`), or the label is refused. Not `draw`: a text of a label says itself that the service draws it (`"render": "service"`) |
 
 **The label:**
 
@@ -1024,7 +1067,7 @@ label stays the printer's own command. It is slower than the printer's own text 
 
 | key | what |
 |---|---|
-| `font` | `sans` (if absent) or `sans-bold`: DejaVu Sans, built into the service. Or the name of a file in the folder `fonts_dir` of the settings: `"Shop.ttf"`, letters, digits, `-`, `_`, `.` |
+| `font` | `sans` (if absent) or `sans-bold`: DejaVu Sans, built into the service; `mono` or `mono-bold`: DejaVu Sans Mono, every letter of one width. Or the name of a file in the folder `fonts_dir` of the settings: `"Shop.ttf"`, letters, digits, `-`, `_`, `.` |
 | `size_pt` | 4–200, must be said. `scale_x`, `scale_y` and `height_mm` are not for such a text |
 | `width_mm`, `lines`, `align` | a box, as for the printer's own text, but here **the service** wraps, and knows how wide each letter is: at spaces, and a word that is wider than the box anywhere. Without `lines`: as many as there is place for on the label. Without `width_mm`: not wrapped |
 | `overflow` | with `width_mm`, if there are more lines than that: `cut` (if absent) prints the first ones, `refuse` refuses the label. `texts_cut` in the answer, and in the preview, says how many texts lost their end: the long name of a product is seen there and not only on the shelf |
@@ -1581,13 +1624,13 @@ The same printers, and those of labels beside them:
  "printers": [],
  "label_printers": [{"name": "shelf", "language": "tspl", "connection": "tcp",
                      "width_mm": 58.0, "height_mm": 40.0}],
- "fonts": ["sans", "sans-bold", "Shop.ttf"]}
+ "fonts": ["sans", "sans-bold", "mono", "mono-bold", "Shop.ttf"]}
 ```
 
 An entry of `printers` has the keys and the values of version 1. Of a label printer there is what the
 settings say; whether it can be reached is not known. Both lists are always there, empty where the settings
-name none. `fonts` is what the service can draw a label's text with (**A text the service draws**): its own
-two, and the files of `fonts_dir` by their names, not yet looked into. New keys may be added to this answer,
+name none. `fonts` is what the service can draw a label's text with (**A text the service draws**), and those
+of one width a receipt's lines (**The letters the service draws**): its own four, and the files of `fonts_dir` by their names, not yet looked into. New keys may be added to this answer,
 as to every answer of version 2.
 
 ### One printer, looked at now — `GET /v1/printers/{name}/status?wait_ms=2000`
@@ -1651,7 +1694,7 @@ For an `@default` printer the answer names the Windows printer the sheet went to
   version 2 (**Is the printer ready**). Bar codes, images, tables and logos only by version 2.
 - Nothing survives a restart: queued jobs and job ids are in memory.
 - By design, never: a "COPY" mark, a record of what was printed, removing jobs from a queue,
-  printing a whole job as a picture, putting a logo into a printer's memory, a signal to any outside
+  printing a whole job as one picture (the service draws lines, one after another), putting a logo into a printer's memory, a signal to any outside
   collector.
 
 ## To check on paper
@@ -1706,6 +1749,7 @@ real printer; write down the model and what came out.
 | the density | `gs_paren_k` with -6 and 8, `dc2_hash` with a small and a large number | the darkness changes and nothing is printed for the command; the ranges are from memory, not from a printer's manual |
 | enlarged letters (`GS !`) | a `text` with `width` and `height` 1, 2, 3 and 8, with `condensed` and without | the size grows each time; one that stops growing: set `max_text_scale`; the text after it is of the usual size |
 | underlined and inverse text (`ESC -`, `GS B`) | a `text` with each, then both, then a plain one | the plain one is plain again. With both many printers leave the line out: from memory |
+| the letters the service draws | on the small printer of 58 mm that has only the page `cp866`: `/v2/test`, then a receipt with a `pair`, a `table` with some cells bold, a `condensed` line, a double one and a `rule`, with `"unencodable": "draw"` and with `"text": "service"`; the second once more on 80 mm, by the network and by a serial port | the drawn line of the sheet is right; the letters can be read at the usual size and in the small font (9 dots wide); the columns of the table stand under one another, also where drawn and printed lines follow each other; no white line between two drawn lines that touch, and no gap where one ends; how long the receipt takes beside the same one in the printer's own letters |
 | a table with some cells bold (`ESC E`) | the example of **Tables** | the columns stand under one another: bold letters are as wide as the others |
 | an image | a PNG as wide as the paper and one twice as wide, on the left, in the middle, on the right | sharp, no white line across it, at its place; how long a high one takes |
 | a stored logo by `fs_p` | put two logos into the printer with its maker's program, print `number` 1 and 2 | `FS p n 0` is sent: `1C 70 01 00`, `1C 70 02 00` |

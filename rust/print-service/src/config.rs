@@ -165,8 +165,8 @@ pub struct Settings {
     /// The log's file (`log_file`); `None`: the console, or a Windows service's usual place
     /// ([`crate::service`]).
     pub log_file: Option<PathBuf>,
-    /// A folder of TrueType fonts for the texts the service draws (`fonts_dir`), beside the built-in
-    /// ones. It is looked into when it is asked about.
+    /// A folder of TrueType fonts for what the service draws (`fonts_dir`), texts of labels and lines of
+    /// receipts, beside the built-in ones. It is looked into when it is asked about.
     pub fonts_dir: Option<PathBuf>,
     pub printers: Vec<PrinterSettings>,
     pub label_printers: Vec<LabelPrinterSettings>,

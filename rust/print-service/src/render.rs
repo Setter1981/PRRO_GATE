@@ -907,7 +907,8 @@ fn escpos_block(out: &mut Vec<u8>, block: &Block, caps: &Capabilities) -> Result
             if caps.image == Images::Picture {
                 for line in text_lines(DRAWN_SAMPLE, caps.chars_per_line.into()) {
                     let line = plain_line(&line, Align::Left, caps);
-                    out.extend(caps.mono.line(&line, caps.dots_per_line).commands(way(caps)));
+                    let picture = caps.mono.line(&line, caps.dots_per_line);
+                    out.extend(picture.commands(way(caps)));
                 }
             }
         }

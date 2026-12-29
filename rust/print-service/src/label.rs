@@ -566,9 +566,9 @@ pub fn check_profile(p: &LabelProfile) -> Result<(), String> {
         }
     }
     if p.unencodable == Some(Unencodable::Draw) {
-        let e = "unencodable \"draw\" is for the lines of a receipt: the service draws a text of a \
-                 label with \"render\": \"service\"";
-        return Err(e.into());
+        return Err("unencodable \"draw\" is for the lines of a receipt: \
+                    the service draws a text of a label with \"render\": \"service\""
+            .into());
     }
     match (p.language, p.code_page) {
         (LabelLanguage::Zpl, Some(page)) if page != LabelCodePage::Utf8 => Err(format!(

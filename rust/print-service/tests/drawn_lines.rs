@@ -143,7 +143,8 @@ async fn there_is_a_picture_of_the_papers_width_for_each_printed_line() {
 
 /// The dots of a band from one letter's place to the next.
 fn has_ink(band: &[Vec<bool>], from: usize, wide: usize) -> bool {
-    band.iter().any(|row| row[from..from + wide].contains(&true))
+    let mut rows = band.iter();
+    rows.any(|row| row[from..from + wide].contains(&true))
 }
 
 /// Letters are where the printer's own font has them: a place of a letter has dots, that of a space has
@@ -220,7 +221,8 @@ async fn only_the_letters_are_drawn() {
     let raster = |more: Value| and(&json!({"base": "80mm", "barcode": "raster"}), &more);
     let of_the_printer = on_paper(&raster(json!({})), &items).await.1;
     assert!(of_the_printer.ends_with(b"\x1Ba\x01\x1B!\x00A17\n"));
-    let drawn = on_paper(&raster(json!({"text": "service"})), &items).await.1;
+    let service = raster(json!({"text": "service"}));
+    let drawn = on_paper(&service, &items).await.1;
     let (own, drawn) = (bands(&of_the_printer), bands(&drawn));
     assert_eq!(drawn.len(), own.len() + 1);
     assert_eq!(drawn[..own.len()], own);
@@ -392,9 +394,10 @@ fn drawn(line: &GridLine) -> Picture {
     Mono::default().line(line, 384)
 }
 
-fn black(picture: &Picture) -> u32 {
-    let row = |y| (0..picture.width()).filter(move |x| picture.dark(*x, y)).count();
-    (0..picture.height()).map(row).sum::<usize>() as u32
+fn black(picture: &Picture) -> usize {
+    let across = || 0..picture.width();
+    let row = |y| across().filter(|x| picture.dark(*x, y)).count();
+    (0..picture.height()).map(row).sum()
 }
 
 /// All that a code page has can be drawn: a line is drawn for one letter of it, the others are then
@@ -406,12 +409,13 @@ fn both_fonts_have_the_letters_of_every_page() {
         let face = fonts.face(font).unwrap();
         for c in "іїєґІЇЄҐʼ’«»№₴€…–—".chars() {
             assert!(face.has(c), "{font}: {c}");
-            assert!(black(&drawn(&line(&c.to_string(), font != "mono"))) > 0, "{c}");
+            let letter = drawn(&line(&c.to_string(), font != "mono"));
+            assert!(black(&letter) > 0, "{font}: {c}");
         }
         for page in CodePage::ALL {
-            let high = page.high_half().iter().filter(|c| page.encode(**c).is_some());
-            for c in (' '..='~').chain(high.copied()) {
-                assert!(face.has(c), "{font}: {c:?} of {page:?}");
+            for c in (' '..='~').chain(page.high_half().iter().copied()) {
+                let there = page.encode(c).is_none() || face.has(c);
+                assert!(there, "{font}: {c:?} of {page:?}");
             }
         }
     }
@@ -488,6 +492,14 @@ fn copy(from: &str, dir: &Path, name: &str) {
     std::fs::copy(format!("{OF_THE_SERVICE}/{from}"), dir.join(name)).unwrap();
 }
 
+/// Why a job is refused for its printer.
+async fn refused(svc: &Service, path: &str, body: &Value) -> String {
+    let (code, a) = svc.post_raw(path, &body.to_string()).await;
+    let reason = a["reason_code"].as_str();
+    assert_eq!((code, reason), (400, Some("bad_printer")), "{a}");
+    a["reason_text"].as_str().unwrap().into()
+}
+
 #[tokio::test]
 async fn a_monospaced_font_of_the_folder_is_used_and_no_other() {
     let dir = tempfile::tempdir().unwrap();
@@ -498,7 +510,7 @@ async fn a_monospaced_font_of_the_folder_is_used_and_no_other() {
     let of = |more: Value, bold: bool| {
         let items = json!([{"kind": "text", "text": "Їжак", "bold": bold}]);
         let profile = and(&json!({"base": "58mm", "text": "service"}), &more);
-        described_job(&stub.address(), &profile, &items).to_string()
+        described_job(&stub.address(), &profile, &items)
     };
     for (more, bold) in [
         (json!({}), true),
@@ -508,43 +520,34 @@ async fn a_monospaced_font_of_the_folder_is_used_and_no_other() {
         (json!({}), false),
         (json!({"text_font_bold": "mono"}), true),
     ] {
-        let (code, a) = svc.post_raw("/v2/print", &of(more, bold)).await;
+        let body = of(more, bold).to_string();
+        let (code, a) = svc.post_raw("/v2/print", &body).await;
         assert_eq!((code, a["outcome"].as_str()), (200, Some("printed")), "{a}");
     }
     let jobs = stub.wait_jobs(6, SOON).await;
     assert!(jobs[..4].iter().all(|job| *job == jobs[0]));
     assert!(jobs[4] != jobs[0] && jobs[5] == jobs[4]);
 
-    let e = "is not monospaced: its letters are of different widths";
-    for (more, why) in [
-        (json!({"text_font": "Shop.ttf"}), format!("text_font: font \"Shop.ttf\" {e}")),
-        (json!({"text_font": "sans"}), format!("text_font: font \"sans\" {e}")),
-        (
-            json!({"text_font_bold": "sans-bold"}),
-            format!("text_font_bold: font \"sans-bold\" {e}"),
-        ),
-        (
-            json!({"text_font": "None.ttf"}),
-            "text_font: font \"None.ttf\": it is not in the folder".into(),
-        ),
-        (
-            json!({"text_font": "serif"}),
-            "text_font: font \"serif\" is neither \"sans\"".into(),
-        ),
-        // Whether anything is drawn with it or not.
-        (
-            json!({"text": "printer", "text_font": "sans"}),
-            format!("text_font: font \"sans\" {e}"),
-        ),
-    ] {
-        let (code, a) = svc.post_raw("/v2/print", &of(more, false)).await;
-        assert_eq!((code, a["reason_code"].as_str()), (400, Some("bad_printer")), "{a}");
-        let text = a["reason_text"].as_str().unwrap();
-        assert!(text.starts_with(&format!("printer.profile: {why}")), "{text}, not {why}");
+    // Whether anything is drawn with it or not.
+    for text in ["service", "printer"] {
+        for (key, font, why) in [
+            ("text_font", "Shop.ttf", " is not monospaced: its letters"),
+            ("text_font", "sans", " is not monospaced: its letters"),
+            ("text_font_bold", "sans-bold", " is not monospaced"),
+            ("text_font", "None.ttf", ": it is not in the folder"),
+            ("text_font", "serif", " is neither \"sans\""),
+        ] {
+            let body = of(json!({"text": text, key: font}), false);
+            let said = refused(&svc, "/v2/print", &body).await;
+            let why = format!("printer.profile: {key}: font \"{font}\"{why}");
+            assert!(said.starts_with(&why), "{said}, not {why}");
+        }
     }
     let (_, list) = svc.get("/v2/printers").await;
-    let names = json!(["sans", "sans-bold", "mono", "mono-bold", "Shop.ttf", "Till.ttf"]);
-    assert_eq!(list["fonts"], names);
+    let names: Vec<&str> = "sans sans-bold mono mono-bold Shop.ttf Till.ttf"
+        .split(' ')
+        .collect();
+    assert_eq!(list["fonts"], json!(names));
 }
 
 #[tokio::test]
@@ -552,37 +555,43 @@ async fn what_cannot_be_drawn_is_refused_by_its_name() {
     let svc = Service::start("").await;
     let tcp = json!({"kind": "tcp", "address": "192.0.2.10:9100"});
     let driver = json!({"kind": "windows_driver", "printer": "P"});
-    for (connection, more, why) in [
-        (&tcp, json!({"text": "service", "image": "none"}), "text \"service\" needs a printer that"),
-        (
-            &tcp,
-            json!({"unencodable": "draw", "image": "none"}),
-            "unencodable \"draw\" needs a printer that",
-        ),
-        (&driver, json!({"text": "service"}), "text is not for a windows_driver"),
-        (&driver, json!({"text": "printer"}), "text is not for a windows_driver"),
-        (&driver, json!({"text_font": "mono"}), "text_font is not for a windows_driver"),
-        (&driver, json!({"text_font_bold": "mono"}), "text_font_bold is not for a windows_driver"),
-        (&driver, json!({"unencodable": "draw"}), "unencodable \"draw\" is not for a windows_driver"),
-    ] {
-        let profile = and(&json!({"base": "58mm"}), &more);
+    let body = |connection: &Value, profile: &Value| {
         let printer = json!({"connection": connection, "profile": profile});
-        let items = json!([{"kind": "text", "text": "x"}]);
-        let body = json!({"schema_version": 2, "printer": printer, "mode": "wait", "items": items});
-        let (code, a) = svc.post_raw("/v2/print", &body.to_string()).await;
-        assert_eq!((code, a["reason_code"].as_str()), (400, Some("bad_printer")), "{a}");
-        let text = a["reason_text"].as_str().unwrap();
-        assert!(text.starts_with(&format!("printer.profile: {why}")), "{text}, not {why}");
+        json!({"schema_version": 2, "printer": printer, "mode": "wait",
+               "items": [{"kind": "text", "text": "x"}]})
+    };
+    for (key, value) in [("text", "service"), ("unencodable", "draw")] {
+        let profile = json!({"base": "58mm", key: value, "image": "none"});
+        let said = refused(&svc, "/v2/print", &body(&tcp, &profile)).await;
+        let why = format!("printer.profile: {key} \"{value}\" needs a printer that prints pictures");
+        assert!(said.starts_with(&why), "{said}, not {why}");
+    }
+    // Nothing is drawn, so no picture is needed.
+    let profile = json!({"text": "printer", "text_font": "mono", "image": "none"});
+    let body_of_letters = body(&tcp, &profile).to_string();
+    let (code, a) = svc.post_raw("/v2/preview", &body_of_letters).await;
+    assert_eq!(code, 200, "{a}");
+
+    for (key, value, named) in [
+        ("text", "service", "text"),
+        ("text", "printer", "text"),
+        ("text_font", "mono", "text_font"),
+        ("text_font_bold", "mono", "text_font_bold"),
+        ("unencodable", "draw", "unencodable \"draw\""),
+    ] {
+        let body = body(&driver, &json!({"base": "58mm", key: value}));
+        let said = refused(&svc, "/v2/print", &body).await;
+        let why = format!("printer.profile: {named} is not for a windows_driver");
+        assert!(said.starts_with(&why), "{said}, not {why}");
     }
     // A label's text says itself who draws it.
     let body = json!({"schema_version": 2, "mode": "wait",
         "printer": {"connection": tcp, "label_profile": {"language": "zpl", "unencodable": "draw"}},
         "label": {"width_mm": 58, "height_mm": 40,
                   "items": [{"kind": "text", "x_mm": 2, "y_mm": 3, "text": "x"}]}});
-    let (code, a) = svc.post_raw("/v2/label", &body.to_string()).await;
-    assert_eq!((code, a["reason_code"].as_str()), (400, Some("bad_printer")), "{a}");
-    let text = a["reason_text"].as_str().unwrap();
-    assert!(text.contains("unencodable \"draw\" is for the lines of a receipt"), "{text}");
+    let said = refused(&svc, "/v2/label", &body).await;
+    let why = "unencodable \"draw\" is for the lines of a receipt";
+    assert!(said.contains(why), "{said}");
 }
 
 // ── the test sheet ───────────────────────────────────────────────────────────

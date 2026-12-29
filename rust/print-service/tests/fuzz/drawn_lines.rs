@@ -38,7 +38,7 @@ struct Met {
 /// How many times as wide and as high the letters of `line` are.
 fn times(line: &PreviewLine) -> (usize, usize) {
     let [wide, high] = line.scale.unwrap_or(match line.double {
-        None => [1, 1],
+        None | Some(Double::Unknown) => [1, 1],
         Some(Double::Height) => [1, 2],
         Some(Double::Width) => [2, 1],
         Some(Double::Both) => [2, 2],
