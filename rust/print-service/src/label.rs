@@ -604,13 +604,12 @@ impl Place<'_> {
                     None => None,
                 };
                 match size_pt {
-                    _ if !is_truetype(&font) => {
-                        if size_pt.is_some() {
-                            return Err(format!(
-                                "size_pt is for a TrueType font (NAME.TTF), and {font:?} is none"
-                            ));
-                        }
+                    Some(_) if !is_truetype(&font) => {
+                        return Err(format!(
+                            "size_pt is for a TrueType font (NAME.TTF), and {font:?} is none"
+                        ))
                     }
+                    None if !is_truetype(&font) => {}
                     _ if scaled => {
                         return Err("scale_x and scale_y are not for a TrueType font".into())
                     }
