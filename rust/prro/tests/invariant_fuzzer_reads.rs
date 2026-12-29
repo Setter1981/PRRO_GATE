@@ -1044,12 +1044,15 @@ enum AsksAbout {
     Tip,
     /// A numbered document with ONE newer document of ours taken after it.
     OvertakenByOne,
+    /// The first undelivered offline document, issued while an online sale's answer was unknown: it
+    /// chains from what that sale chains from, and the sale is the tax service's latest check.
+    NotSentOverATakenSale,
 }
 
 /// The kind of the reading (`Reading::name`) of an answer under `fault` — by the answer and by what
 /// is asked about, never by who asks. The register took two sales before the document asked about.
 fn kind_of(fault: FaultKind, about: AsksAbout) -> &'static str {
-    use AsksAbout::{Held, Numbered, OvertakenByOne, Tip};
+    use AsksAbout::{Held, NotSentOverATakenSale, Numbered, OvertakenByOne, Tip};
     match (fault, about) {
         (FaultKind::Silent, _) => "no_answer",
         (FaultKind::Indeterminate | FaultKind::ServerError | FaultKind::Undecodable, _) => {
@@ -1059,7 +1062,9 @@ fn kind_of(fault: FaultKind, about: AsksAbout) -> &'static str {
         (FaultKind::Unopenable, Numbered | Tip) => "this",
         (FaultKind::Unopenable, Held) => "says_nothing",
         (FaultKind::Unopenable, OvertakenByOne) => "own_later",
-        (FaultKind::Lag(1), Numbered | Held) => "predecessor",
+        // The number is the taken sale's, an older document of ours.
+        (FaultKind::Unopenable, NotSentOverATakenSale) => "own_behind",
+        (FaultKind::Lag(1), Numbered | Held | NotSentOverATakenSale) => "predecessor",
         // The tip has no predecessor.
         (FaultKind::Lag(1), Tip) => "own_behind",
         (FaultKind::Lag(1), OvertakenByOne) => "this",
@@ -1093,6 +1098,8 @@ enum Scene {
     DrainOverAReceipt,
     /// An online sale whose answer was lost; rounds.
     HeldSale,
+    /// ... and a sale sold offline over it before the link came back; rounds.
+    HeldSaleSoldOver,
     /// An offline sale the drain holds after a lost answer; rounds; «Передати ще раз»; a ruling.
     HeldByTheDrain,
     HeldByTheDrainRetried,
@@ -1132,6 +1139,10 @@ const DRIVEN: &[(&str, Option<(Scene, AsksAbout)>)] = &[
     (
         "start: SENT probe",
         Some((Scene::StartOverASentSale, AsksAbout::Numbered)),
+    ),
+    (
+        "drain: its look before the first send",
+        Some((Scene::HeldSaleSoldOver, AsksAbout::NotSentOverATakenSale)),
     ),
     (
         "drain: confirm fresh, the session END",
@@ -1314,6 +1325,17 @@ async fn ask_through(scene: Scene, caller: &'static str, fault: FaultKind) -> La
         Scene::HeldSale => {
             link.drop_at(1, true);
             ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+            link.set(link::LinkState::Up);
+            link.break_answer_to(caller, fault);
+            lane.ticks(8).await;
+        }
+        Scene::HeldSaleSoldOver => {
+            link.drop_at(1, true);
+            ask(&mut lane, "SELL", "sale-2", gateway::CASH_SALE).await;
+            link.set(link::LinkState::Refused);
+            let a = ask(&mut lane, "SELL", "sale-3", gateway::CASH_SALE).await;
+            assert!(a.done(), "{a:?}");
+            assert_eq!(mode(&lane).await, "OFFLINE", "fixture");
             link.set(link::LinkState::Up);
             link.break_answer_to(caller, fault);
             lane.ticks(8).await;
