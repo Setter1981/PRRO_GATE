@@ -168,10 +168,7 @@ pub fn of_a_raw_job(connection: Option<&Value>, host: Host) -> Result<Checked, R
 }
 
 /// The printer of a label and what it understands, by the `printer` of its request.
-pub fn of_a_label(
-    printer: Option<&Value>,
-    host: Host,
-) -> Result<(Checked, LabelProfile), Refusal> {
+pub fn of_a_label(printer: Option<&Value>, host: Host) -> Result<(Checked, LabelProfile), Refusal> {
     let Some(value @ Value::Object(object)) = printer else {
         return Err(Refusal::new(
             reason::BAD_REQUEST,
@@ -194,12 +191,7 @@ pub fn of_a_label(
 }
 
 /// The printer of `what`, which is bytes already; `at`: as of [`check`].
-fn of_bytes(
-    connection: Connection,
-    host: Host,
-    at: &str,
-    what: &str,
-) -> Result<Checked, Refusal> {
+fn of_bytes(connection: Connection, host: Host, at: &str, what: &str) -> Result<Checked, Refusal> {
     if matches!(connection, Connection::WindowsDriver(_)) {
         return Err(Refusal::new(
             reason::RAW_NEEDS_A_BYTE_CONNECTION,

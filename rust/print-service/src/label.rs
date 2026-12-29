@@ -337,7 +337,7 @@ fn sheet(
     let height = side("height_mm", label.height_mm).map_err(of_label)?;
     let media = label.media.unwrap_or_default();
     if media == Media::Continuous && label.gap_mm.is_some() {
-        return Err(bad("label.gap_mm is not for continuous media: it has no gap"));
+        return Err(bad("label.gap_mm is not for continuous media"));
     }
     let gap = label.gap_mm.unwrap_or(wire::DEFAULT_GAP_MM);
     let gap = within("gap_mm", gap, &wire::GAP_MM).and_then(|mm| tenths("gap_mm", mm));
@@ -407,11 +407,7 @@ fn sheet(
 }
 
 /// How far everything is moved, if it was said.
-fn offset(
-    label: &Label,
-    language: LabelLanguage,
-    dpi: u16,
-) -> Result<Option<(i32, i32)>, String> {
+fn offset(label: &Label, language: LabelLanguage, dpi: u16) -> Result<Option<(i32, i32)>, String> {
     if label.offset_x_mm.is_none() && label.offset_y_mm.is_none() {
         return Ok(None);
     }
@@ -656,7 +652,9 @@ impl Place<'_> {
                 }
                 self.own_signs("data", data)?;
                 if self.language == LabelLanguage::Zpl && rotate != 0 {
-                    return Err(format!("rotate {rotate} is not for zpl: it turns no QR code"));
+                    return Err(format!(
+                        "rotate {rotate} is not for zpl: it turns no QR code"
+                    ));
                 }
                 What::Qr {
                     data: data.clone(),
@@ -864,9 +862,7 @@ fn barcode_data(symbology: Symbology, data: &str) -> Result<String, String> {
             return Ok(data.to_string());
         }
         Symbology::Code39 | Symbology::Code93 => {
-            let has = |c: char| {
-                c.is_ascii_digit() || c.is_ascii_uppercase() || CODE_39.contains(c)
-            };
+            let has = |c: char| c.is_ascii_digit() || c.is_ascii_uppercase() || CODE_39.contains(c);
             if !long || !data.chars().all(has) {
                 return Err(format!(
                     "data of {name} must be {least} to {most} digits, capital Latin letters and \
@@ -933,7 +929,8 @@ pub(crate) fn datamatrix(data: &str, sign: char) -> String {
 /// 1 in turn, the last one by 3.
 pub(crate) fn check_digit(digits: &str) -> u32 {
     let digits = digits.chars().rev().filter_map(|c| c.to_digit(10));
-    let sum: u32 = digits.zip([3, 1].into_iter().cycle()).map(|(d, w)| d * w).sum();
+    let weighed = digits.zip([3, 1].into_iter().cycle()).map(|(d, w)| d * w);
+    let sum: u32 = weighed.sum();
     (10 - sum % 10) % 10
 }
 

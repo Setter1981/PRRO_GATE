@@ -195,11 +195,17 @@ fn a_label_keeps_its_words() {
         item
     };
     let items = json!([
-        item(json!({"kind": "text", "text": "a", "font": "3", "scale_x": 2, "scale_y": 1, "rotate": 90})),
-        item(json!({"kind": "text", "text": "a", "height_mm": 3.5, "width_mm": 40.0, "lines": 2,
-                    "align": "right"})),
-        item(json!({"kind": "barcode", "symbology": "code128", "data": "a", "height_mm": 8.0,
-                    "text": "none", "module": 3, "rotate": 180})),
+        item(
+            json!({"kind": "text", "text": "a", "font": "3", "scale_x": 2, "scale_y": 1, "rotate": 90})
+        ),
+        item(
+            json!({"kind": "text", "text": "a", "height_mm": 3.5, "width_mm": 40.0, "lines": 2,
+                    "align": "right"})
+        ),
+        item(
+            json!({"kind": "barcode", "symbology": "code128", "data": "a", "height_mm": 8.0,
+                    "text": "none", "module": 3, "rotate": 180})
+        ),
         item(json!({"kind": "qr", "data": "a", "cell": 6, "ecc": "Q", "rotate": 0})),
         item(json!({"kind": "datamatrix", "data": "\u{1D}01a", "module": 5, "rotate": 90})),
         item(json!({"kind": "pdf417", "data": "a", "module": 3, "height_mm": 12.0, "rotate": 0})),

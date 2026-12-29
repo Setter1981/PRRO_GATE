@@ -604,10 +604,12 @@ number is wrong.
 |---|---|
 | `POST /v2/print` | a job |
 | `POST /v2/raw` | a job in the printer's own bytes, made by the calling program: **A raw job**, below |
+| `POST /v2/label` | a label on a label printer (TSPL or ZPL): **Labels**, below |
+| `POST /v2/label/preview` | the commands such a printer would get, without printing |
 | `POST /v2/look` | how a described printer is now |
 | `POST /v2/test` | the test sheet on a described printer |
 | `POST /v2/preview` | what a job would look like on paper, without printing it: **Preview**, below |
-| `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), `target` (the platform it is built for, `x86_64-pc-windows-msvc`), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`, `unencodable`, `qr_picture`, `barcode`, `condensed`, `beep`, `density`, `preview`, `text_scale`, `underline`, `inverse`, `table`, `image`, `logo`, `raw`, `status`, `usb`, `print_area`), `ignored_settings` (keys of its settings file it does not know), `browser_origins` (how many origins of web pages may call), the session, the address |
+| `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), `target` (the platform it is built for, `x86_64-pc-windows-msvc`), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`, `unencodable`, `qr_picture`, `barcode`, `condensed`, `beep`, `density`, `preview`, `text_scale`, `underline`, `inverse`, `table`, `image`, `logo`, `raw`, `status`, `usb`, `print_area`, `label`), `ignored_settings` (keys of its settings file it does not know), `browser_origins` (how many origins of web pages may call), the session, the address |
 | `GET /v2/system/printers?wait_ms=5000` | the printers the operating system knows |
 | `GET /v2/system/serial?wait_ms=5000` | the serial ports the operating system knows |
 | `GET /v2/system/usb?wait_ms=5000` | the USB printers that are connected: **A USB printer**, below |
@@ -758,7 +760,7 @@ and the printer need not be there. The answer has `lines`, one entry for each li
 print would refuse is refused here by the same reason.
 
 **A raw job** (`POST /v2/raw`) is for a program that makes the printer's bytes itself: its own ESC/POS,
-or the language of a label printer.
+or the language of a label printer (a label the service makes itself: **Labels**, below).
 
 ```json
 {"schema_version": 2, "connection": {"kind": "tcp", "address": "192.0.2.10:9100"},
@@ -865,8 +867,107 @@ printer**, below).
 the very moment the stop began may be answered `queued` and its job dropped with the queue.
 
 **Only the named printers.** With `allow_described_printer = false` the service prints only to the
-printers of its settings: `/v2/print`, `/v2/raw`, `/v2/look` and `/v2/test` are refused
+printers of its settings: `/v2/print`, `/v2/raw`, `/v2/label`, `/v2/look` and `/v2/test` are refused
 `described_printer_off`, and `GET /v2/about` says `"described_printers": false`.
+
+### Labels
+
+`POST /v2/label` prints on a label printer: one that speaks TSPL or ZPL. A label is a list of items, each
+at its place in millimetres from the label's top left corner, and **each goes as the printer's own
+command**: the printer draws the letters and the codes, sharp at its own dots. A picture is one more item,
+sent as dots inside the same label. The label as a whole is never sent as a picture.
+
+```json
+{"schema_version": 2,
+ "printer": {"connection": {"kind": "tcp", "address": "192.0.2.10:9100"},
+             "label_profile": {"language": "tspl", "dpi": 203, "code_page": "cp1251"}},
+ "mode": "wait", "wait_ms": 15000, "job_id": "label-7",
+ "label": {"width_mm": 58, "height_mm": 40, "media": "gap", "gap_mm": 2, "copies": 1,
+   "items": [
+     {"kind": "text", "x_mm": 2, "y_mm": 2, "text": "Хліб", "font": "3"},
+     {"kind": "barcode", "x_mm": 2, "y_mm": 8, "symbology": "ean13", "data": "482000000001"},
+     {"kind": "text", "x_mm": 2, "y_mm": 24, "text": "Борошно, вода, сіль, дріжджі", "width_mm": 34},
+     {"kind": "datamatrix", "x_mm": 40, "y_mm": 8, "data": "\u001d0104820000000014215Ab7"}]}}
+```
+
+The service makes the bytes and hands them to the printer's queue as it does a raw job's: the modes, the
+outcomes and the `job_id` are those of `/v2/raw` (a repeat is the same id with the same bytes: another
+`copies` is another label). Any connection but `windows_driver` (`raw_needs_a_byte_connection`).
+`allow_raw = false` does not keep labels out: the service makes the bytes, not the caller. As before a raw
+job, the printer is not asked whether it is ready.
+
+**What the printer understands** (`label_profile`; what is wrong in it is refused `bad_printer`):
+
+| key | what |
+|---|---|
+| `language` | `tspl` or `zpl`. Required: a wrong guess prints rubbish. It is in the printer's manual, and on its self-test page |
+| `dpi` | 203 (if absent), 300 or 600. With a wrong one everything is too large or too small |
+| `code_page` | `tspl`: `cp1251` (if absent), `cp866` or `utf8`. `zpl`: always `utf8` |
+| `density`, `speed` | how dark (`tspl` 0–15, `zpl` 0–30) and how fast, inches per second (`tspl` 1–18, `zpl` 1–14). If absent, the printer's own |
+| `unencodable` | as in a receipt printer's profile: a letter the page lacks is replaced and reported (`substituted`), or the label is refused |
+
+**The label:**
+
+| key | what |
+|---|---|
+| `width_mm`, `height_mm` | 10–300, one decimal |
+| `media` | `gap` (if absent), `black_mark`, `continuous` |
+| `gap_mm` | the gap between two labels, or the height of the mark: 0–20, 2 if absent. A ZPL printer measures it itself and is not told |
+| `feed_mm` | `continuous` only: empty paper after the label, 0–100. The label is told to be longer by that; there is no other command |
+| `copies` | 1–999 |
+| `offset_x_mm`, `offset_y_mm` | everything moved to the right and down, or back: -20 to 20. TSPL: `REFERENCE` for the way right and down, `SHIFT` for the way back. ZPL: `^LH`, and `^LS` and `^LT` for the way back; up by 120 dots at most, 240 at 600 dpi (15 mm at 203 dpi, 10 at the others) |
+| `direction` | 0 or 1: 1 is upside down against 0 (`DIRECTION`; `^PON`, `^POI`) |
+| `after_print` | `tear` (it stops where the label is torn off), `peel` (it waits until the label is taken), `cut`; with `cut` also `cut_every`, 1–999 labels a cut |
+| `print_mode` | `direct_thermal`, `thermal_transfer` (with a ribbon) |
+
+What is left out is not sent, and the printer's own setting stands. **But what was sent once stays**: a
+printer keeps most of these settings for the labels after it, some of them after it is switched off too. A
+label that must not depend on the one before it says them all. `after_print` switches off the other ways of
+a TSPL printer, which would go on beside the new one.
+
+**The items.** `rotate` is 0, 90, 180 or 270, clockwise. An item must begin on the label, and a `line`, a
+`box`, an `image` and the width of a wrapped text must be on it whole; how long a line of text or a bar code
+comes out only the printer knows, and it cuts what does not fit. What is wrong in an item is refused
+`bad_request` with its `item_index`.
+
+| `kind` | what |
+|---|---|
+| `text` | one line. `font`: the printer's own name of it (TSPL `"1"` to `"8"`, or the name of one loaded into the printer; ZPL one character), `"2"` or `"0"` if absent. `scale_x`, `scale_y`: 1–10 times as wide and as high; in ZPL times 20 dots, or `height_mm` for a height of 1.5–100 mm |
+| `text` with `width_mm` | wrapped to that width **by the printer**, `lines` at the most (1–50; if absent, as many as there is place for), `align` `left`, `center` or `right`. The service wraps nothing itself. In ZPL what is beyond the last line is printed over it. `lines` must be given when it is turned, and cannot be for a TSPL font the service does not know the height of (it knows `"0"` to `"8"` and names that end in `.TTF`) |
+| `barcode` | `symbology`: `code128`, `gs1_128`, `code39`, `code93`, `ean13`, `ean8`, `upca`, `itf`, `itf14`. `height_mm` (10 if absent), `module` (the narrow bar, 1–10 dots, 2 if absent), `text` `below` or `none`. The digits of an EAN, a UPC and an ITF-14 with the check digit or without it: a wrong one is refused. No frame is drawn round an ITF-14 |
+| `qr` | `cell` 1–10 dots (4 if absent), `ecc` `L`, `M` (if absent), `Q`, `H`. ZPL cannot turn it |
+| `datamatrix` | the code of marked goods. ASCII only; `module` 1–10 dots (4 if absent) |
+| `pdf417` | ASCII only; `module` 2–9 dots (2 if absent), `height_mm` about how high the whole code is (10 if absent) |
+| `image` | a PNG in base64, 256 KiB at most: black and white, made smaller by a whole number of times to at most `width_mm`, never larger |
+| `line`, `box` | a filled bar; a frame of `thickness_mm` (0.3 if absent) |
+
+**The data of GS1** (`gs1_128`, and the `datamatrix` of marked goods) is written without the brackets: the
+identifier, the value, and after a value of no fixed length that is not the last the character GS, which in
+JSON is `\u001d`. A `gs1_128` gets its FNC1 at the beginning from the service, and one for each GS. A
+`datamatrix` is a GS1 code only when its data **begins** with `\u001d`: that one becomes FNC1, and the
+others stay the character GS. A mark that was read with a scanner is sent on as the scanner gave it, with
+that sign put before it when the scanner left it out.
+
+**Ukrainian letters depend on the printer.** The service sends them right, by the code page of the profile
+(in TSPL `CODEPAGE`, in ZPL `^CI28`); whether the font has them only the printer knows, and many built-in
+fonts do not. Print one label with `Її щастя ґанок` in every font before the printer is put to work. With
+squares, blanks or other letters in their place: another `code_page` (TSPL), another `font`, or a TrueType
+font with Cyrillic loaded into the printer by its maker's program and named in `font`. Nothing in
+`substituted` tells of it.
+
+**Preview** (`POST /v2/label/preview`): the same body; the answer has the `commands` as text, with the dots
+of a picture as `<1024 bytes>`, how many `bytes` it is and `substituted`. Nothing is printed and the printer
+need not be there. A label that a print would refuse is refused here by the same reason.
+
+Not there yet:
+
+- calibrating the printer to its labels, and measuring the gap, as an action; the printer's own buttons do it;
+- loading a font into the printer, and drawing a text as a picture for a printer without Cyrillic;
+- clearing the printer's memory, and pictures kept in it;
+- a label on a printer of the settings file, by its name;
+- the readiness of a label printer: it answers other questions than a receipt printer;
+- wrapping by the service, and a new line inside a text;
+- the other languages of label printers: EPL, EZPL, TPCL, SBPL, DPL. `POST /v2/raw` takes them all.
 
 ### Is the printer ready
 
@@ -1401,4 +1502,18 @@ real printer; write down the model and what came out.
 | a bar code with runs of digits, as `raster` | `A1234567`, `12345B`, `A12B` | it scans to the same data (which digit of an odd run stays outside the pairs is from memory of the standard's annex; the code is right either way) |
 | the length of a driver's page | a long receipt by `windows_driver` | one page or several; what is fed at the end |
 | condensed lines by `windows_driver` | a `condensed` line | legible in the font the driver gives |
+| a label in TSPL and one in ZPL | the example of **Labels**, on a printer of each language | it prints, at its size and in its place, and the next label begins where it should. No label has been printed yet: the commands are from the makers' manuals, and the lines below are what those do not say, or what other makers' printers may do in another way |
+| Ukrainian letters on a label | a `text` with `Її щастя ґанок` in each font the printer has; TSPL with `cp1251`, `cp866` and `utf8` | which of them have the letters |
+| a double quote and `^`, `~`, `_` on a label | a `text`, a `code128` and a `datamatrix` with each of them | they are printed and read as they are. TSPL's manual has the quote (`\["]`) for texts and QR codes; for bar codes, `DMATRIX` and `PDF417` it is a guess |
+| a picture on a label (TSPL `BITMAP`) | an `image` whose width is no multiple of 8 dots | black on white, and no black strip at its right edge. In the manual a dot is black when its bit is 0; a printer of another make may have it the other way |
+| a large picture on a ZPL label | an `image` of more than 99 999 bytes (at 600 dpi) | no white line where its parts meet |
+| a QR code on a label | one of Latin letters, one with Ukrainian ones, one with two lines | a phone reads the same. TSPL: `M2` in the command, without which the manual promises the old kind of code: does a printer of another make take it. ZPL: whether the bytes come out as UTF-8 beside `^CI28` |
+| a GS1 DataMatrix, and a GS (`\u001d`) in one | the example of **Labels**, and a real mark with two separators | a scanner that shows control characters has FNC1 at the beginning and GS between the values; the program that checks marks accepts it |
+| `gs1_128` | `0104820000000014` + `10A1`, and one with a separator | it is read as GS1-128. TSPL: the sets are switched by the service (`128M`), as in the manual's example |
+| `itf14`, `code93`, `pdf417` | one of each | they are read. ZPL: a `\` in a `pdf417`, which is written twice, comes out once |
+| a wrapped text | a long `text` with `width_mm`, in the three `align`, turned, with too few `lines` | where it is broken, how far apart the lines are (TSPL gets the height of the font for each line: is the last one there), and what happens to the rest; ZPL: a `\` is printed once |
+| a turned item | a `text`, a `barcode` and an `image` with each `rotate`, at one place | which corner stays at the place: TSPL seems to turn a text round it, ZPL keeps the top left one of what comes out. `pdf417` in TSPL is turned the other way round by its manual: is it clockwise here |
+| the offset, both ways | `offset_x_mm` and `offset_y_mm` of 5 and of -5, `direction` 0 and 1 | where the label goes. A TSPL printer that does not know `SHIFT`, or only with one number |
+| the settings of a label | each `after_print`, `cut_every` 2 with 6 `copies`, each `print_mode`, each `density` and `speed` | they do what they say. ZPL: `~SD` inside a label and the numbers of `^PR` are from memory |
+| a label on black marks and on a continuous tape | `media` `black_mark`, then `continuous` with `feed_mm` | it stops at the mark; the fed paper is there |
 | a program that calls version 1 from Windows PowerShell 5.1 with `-Method Post` and no body | `Invoke-RestMethod` without `-ContentType` | Windows PowerShell 5.1 sends a form type on a POST without a body: from memory, to confirm on the operator's PC (it is then refused `browser_request`) |

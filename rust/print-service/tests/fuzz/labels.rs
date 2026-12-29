@@ -24,12 +24,14 @@ fn text() -> impl Strategy<Value = String> {
 }
 
 fn ascii(most: usize) -> impl Strategy<Value = String> {
-    vec(' '..='~', 1..most).prop_map(|data| String::from_iter(data).replace('[', "("))
+    let data = vec(prop::char::range(' ', '~'), 1..most);
+    data.prop_map(|data| String::from_iter(data).replace('[', "("))
 }
 
 /// Digits, as many as one of `counts`.
 fn digits(counts: &'static [usize]) -> impl Strategy<Value = String> {
-    select(counts).prop_flat_map(|n| vec('0'..='9', n).prop_map(String::from_iter))
+    let digit = || prop::char::range('0', '9');
+    select(counts).prop_flat_map(move |n| vec(digit(), n).prop_map(String::from_iter))
 }
 
 fn tenths(range: std::ops::RangeInclusive<u32>) -> impl Strategy<Value = f64> {
@@ -62,7 +64,8 @@ fn bar_code() -> impl Strategy<Value = Value> {
 
 /// An item that is right in both languages, at a place of a label of 40 mm or more.
 fn item() -> impl Strategy<Value = Value> {
-    let lettering = (text(), 1..=10u8, 1..=10u8, of((tenths(10..=200), 1..=50u16)));
+    let block = of((tenths(10..=200), 1..=50u16));
+    let lettering = (text(), 1..=10u8, 1..=10u8, block);
     let lettering = lettering.prop_map(|(text, x, y, block)| {
         let mut item = json!({"kind": "text", "text": text, "scale_x": x, "scale_y": y});
         if let Some((width, lines)) = block {
@@ -196,7 +199,9 @@ fn read_zpl(bytes: &[u8]) -> Result<Vec<Command>, String> {
     let all = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
     let mut commands: Vec<Command> = Vec::new();
     let starts: Vec<usize> = all.match_indices(['^', '~']).map(|(at, _)| at).collect();
-    ok(starts.first() == Some(&0), || "it begins with no command".into())?;
+    ok(starts.first() == Some(&0), || {
+        "it begins with no command".into()
+    })?;
     let ends = starts.iter().skip(1).copied().chain([all.len()]);
     for (from, to) in starts.iter().copied().zip(ends) {
         let name = all.get(from..from + 3).ok_or("a command of no name")?;
@@ -207,7 +212,9 @@ fn read_zpl(bytes: &[u8]) -> Result<Vec<Command>, String> {
             let mut parts = given.split('_');
             let mut data = parts.next().unwrap_or_default().to_string();
             for part in parts {
-                let code = part.get(..2).and_then(|hex| u8::from_str_radix(hex, 16).ok());
+                let code = part
+                    .get(..2)
+                    .and_then(|hex| u8::from_str_radix(hex, 16).ok());
                 data.push(code.ok_or("a number that is none")?.into());
                 data += &part[2..];
             }
@@ -223,14 +230,24 @@ const TSPL: &[&str] = &[
 ];
 
 const TSPL_SETTINGS: &[&str] = &[
-    "SIZE", "GAP", "BLINE", "SET", "DIRECTION", "REFERENCE", "SHIFT", "CLS", "CODEPAGE", "DENSITY",
-    "SPEED", "PRINT",
+    "SIZE",
+    "GAP",
+    "BLINE",
+    "SET",
+    "DIRECTION",
+    "REFERENCE",
+    "SHIFT",
+    "CLS",
+    "CODEPAGE",
+    "DENSITY",
+    "SPEED",
+    "PRINT",
 ];
 
 const ZPL: &[&str] = &[
-    "^XA", "^CI", "^PW", "^LL", "^MN", "^MT", "^MM", "^PO", "^LH", "^LS", "^LT", "~SD", "^PR", "^FO",
-    "^A", "^FB", "^FH", "^FD", "^FS", "^BY", "^BC", "^B3", "^BA", "^BE", "^B8", "^BU", "^B2", "^BQ",
-    "^BX", "^B7", "^GF", "^GB", "^PQ", "^XZ",
+    "^XA", "^CI", "^PW", "^LL", "^MN", "^MT", "^MM", "^PO", "^LH", "^LS", "^LT", "~SD", "^PR",
+    "^FO", "^A", "^FB", "^FH", "^FD", "^FS", "^BY", "^BC", "^B3", "^BA", "^BE", "^B8", "^BU",
+    "^B2", "^BQ", "^BX", "^B7", "^GF", "^GB", "^PQ", "^XZ",
 ];
 
 /// The label on paper: its items, each once and in their order, and its texts as they were sent.
@@ -255,7 +272,9 @@ fn paper(body: &Value, bytes: &[u8]) -> Verdict {
     } else {
         named(ZPL).len()
     };
-    ok(known == commands.len(), || format!("not ours: {commands:?}"))?;
+    ok(known == commands.len(), || {
+        format!("not ours: {commands:?}")
+    })?;
     let (first, last) = (&commands[0], &commands[commands.len() - 1]);
     let printed: Vec<String> = if is_tspl {
         ok(first.0 == "SIZE" && named(&["PRINT"]).len() == 1, || {
@@ -366,7 +385,7 @@ fn a_damaged_label_is_refused_or_printed_and_nothing_else() {
                 places.push(format!("/label/items/{n}/{key}"));
             }
         }
-        *body.pointer_mut(at.get(&places)).unwrap() = odd.clone();
+        *body.pointer_mut(&places[at.index(places.len())]).unwrap() = odd.clone();
         let (code, answer, jobs) = sent(&body);
         if code == 200 {
             ok(jobs.len() == 1, || format!("{} jobs", jobs.len()))?;
