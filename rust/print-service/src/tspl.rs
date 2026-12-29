@@ -130,11 +130,7 @@ pub(crate) fn head(sheet: &Sheet, batch: bool) -> String {
     if !batch {
         head += CLEAR;
     }
-    let page = match sheet.page {
-        Page::Single(page) => page.name().trim_start_matches("cp"),
-        Page::Utf8 => "UTF-8",
-    };
-    head += &format!("CODEPAGE {page}\r\n");
+    head += &code_page(sheet.page);
     if let Some(n) = sheet.density {
         head += &format!("DENSITY {n}\r\n");
     }
@@ -142,6 +138,15 @@ pub(crate) fn head(sheet: &Sheet, batch: bool) -> String {
         head += &format!("SPEED {n}\r\n");
     }
     head
+}
+
+/// How the texts after it are read.
+pub(crate) fn code_page(page: Page) -> String {
+    let page = match page {
+        Page::Single(page) => page.name().trim_start_matches("cp"),
+        Page::Utf8 => "UTF-8",
+    };
+    format!("CODEPAGE {page}\r\n")
 }
 
 /// What comes after the items.

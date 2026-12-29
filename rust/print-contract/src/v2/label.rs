@@ -200,6 +200,31 @@
 //! flash, `R:` the ram, `B:` a card). The size is `size_pt`, 4 to 200 points of 1/72 inch, or in ZPL
 //! `height_mm`; there is no default, and the scales are refused. `size_pt` is for such a font only.
 //!
+//! ## A test label
+//!
+//! `POST /v2/label/test` prints a label that shows whether a printer is set up right:
+//!
+//! ```json
+//! {"schema_version": 2, "printer": "shelf", "mode": "wait", "job_id": "test-1",
+//!  "label": {"width_mm": 58, "height_mm": 40}, "fonts": ["SANS.TTF"]}
+//! ```
+//!
+//! `label` is the [`Stock`], without items; it may be left out for a printer whose size the service's
+//! settings say. `fonts`: TrueType fonts loaded into the printer, by the names a `text` has them by, at most
+//! 4 ([`MAX_TEST_FONTS`]). From the top down it has, as far as there is place, and nothing after what does
+//! not fit:
+//!
+//! 1. a frame a millimetre inside every edge;
+//! 2. the size, the `dpi` and the language, as the request has them;
+//! 3. four Ukrainian words in the code page of the profile; with `tspl` also in each page there is, with its
+//!    name before them;
+//! 4. the same in each of `fonts`, 10 points high;
+//! 5. a Code 128 (`TEST-128`), a DataMatrix and a QR code (`TEST`).
+//!
+//! A line that is too long has fewer of the words. A label on which not even the second fits is refused
+//! `bad_request`. It is a job like any label, and `POST /v2/label/test/preview` has its commands. What a
+//! page lacks is replaced, also with `unencodable` `refuse`; `substituted` tells of the profile's page only.
+//!
 //! ## Preview
 //!
 //! `POST /v2/label/preview` takes the same body and answers what the printer would get
@@ -281,6 +306,9 @@ pub const MAX_FONT_BYTES: usize = 4 * 1024 * 1024;
 /// The longest body of `POST /v2/label/font`: such a file in base64, and the rest of the request.
 pub const MAX_FONT_BODY_BYTES: usize = 6 * 1024 * 1024;
 
+/// How many loaded fonts a test label shows.
+pub const MAX_TEST_FONTS: usize = 4;
+
 /// What `lines` of a `text` may be.
 pub const LINES: RangeInclusive<u16> = 1..=50;
 
@@ -349,6 +377,28 @@ pub struct FontRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_id: Option<String>,
     pub font: Font,
+}
+
+/// `POST /v2/label/test` and `POST /v2/label/test/preview`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestLabelRequest {
+    pub schema_version: u32,
+    pub printer: LabelPrinterRef,
+    pub mode: Mode,
+    /// As [`super::PrintRequest::wait_ms`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+    /// As [`super::PrintRequest::job_id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    /// It may be left out for a printer whose size the service's settings say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<Stock>,
+    /// TrueType fonts loaded into the printer, by the names a `text` has them by: at most
+    /// [`MAX_TEST_FONTS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fonts: Option<Vec<String>>,
 }
 
 /// A TrueType font in the printer's memory.

@@ -22,7 +22,7 @@ use crate::image;
 use crate::label_font::is_truetype;
 use crate::render::{not_in_code_page, Refusal};
 use crate::substitute::Substituted;
-use crate::{tspl, zpl};
+use crate::{test_label, tspl, zpl};
 
 /// Millimetres in the dots of a printer: every length and place on a label comes through here.
 pub fn dots(mm: f64, dpi: u16) -> u32 {
@@ -209,6 +209,8 @@ pub(crate) struct Block {
 pub(crate) enum Piece {
     /// Commands, which are text.
     Commands(Vec<u8>),
+    /// Commands with their letters of this page, whatever the job's is.
+    Paged(Page, Vec<u8>),
     /// The dots of a picture, the file of a font.
     Data(Vec<u8>),
 }
@@ -219,7 +221,7 @@ impl Piece {
     }
 
     fn bytes(&self) -> &[u8] {
-        let (Piece::Commands(bytes) | Piece::Data(bytes)) = self;
+        let (Piece::Commands(bytes) | Piece::Paged(_, bytes) | Piece::Data(bytes)) = self;
         bytes
     }
 }
@@ -257,6 +259,7 @@ impl Ready {
         let (pieces, more) = self.shown.unwrap_or((self.pieces.len(), 0));
         let shown = self.pieces[..pieces].iter().map(|piece| match piece {
             Piece::Commands(bytes) => self.page.decode(bytes),
+            Piece::Paged(page, bytes) => page.decode(bytes),
             Piece::Data(bytes) => format!("<{} bytes>", bytes.len()),
         });
         let shown: String = shown.collect();
@@ -274,18 +277,8 @@ const SHOWN_RECORDS: usize = 2;
 /// The bytes of `label` for a printer that understands `profile` ([`check_profile`]: it is right).
 pub fn ready(label: &Label, profile: &LabelProfile) -> Result<Ready, Refusal> {
     let sheet = sheet(label, profile)?;
-    let (width_mm, height_mm) = size(label).map_err(bad)?;
+    let mut place = Place::on(label, &sheet, profile)?;
     let batch = label.records.is_some();
-    let dpi = profile.dpi.unwrap_or(wire::DEFAULT_DPI);
-    let mut place = Place {
-        size_mm: (width_mm, height_mm),
-        language: profile.language,
-        dpi,
-        size_dots: (dots(width_mm, dpi), dots(height_mm, dpi)),
-        page: sheet.page,
-        unencodable: profile.unencodable.unwrap_or_default(),
-        substituted: Substituted::default(),
-    };
     let mut out = Out::of(batch);
     // What is the same on every label is made once, and counted as it comes: a small file of a picture
     // may unpack to a large one.
@@ -355,6 +348,68 @@ pub fn ready(label: &Label, profile: &LabelProfile) -> Result<Ready, Refusal> {
         page: sheet.page,
         substituted: place.substituted,
         shown,
+    })
+}
+
+/// The bytes of a test label ([`test_label`]) of this stock, with these of the fonts loaded into the
+/// printer. A letter a page lacks is replaced whatever the profile says: that is what is looked for.
+pub fn ready_test(
+    stock: Stock,
+    profile: &LabelProfile,
+    fonts: &[String],
+) -> Result<Ready, Refusal> {
+    let label = blank(stock);
+    let sheet = sheet(&label, profile)?;
+    let mut place = Place::on(&label, &sheet, profile)?;
+    place.unencodable = Unencodable::Substitute;
+    if fonts.len() > wire::MAX_TEST_FONTS {
+        let (n, most) = (fonts.len(), wire::MAX_TEST_FONTS);
+        return Err(bad(format!("fonts: {n} of them, more than {most}")));
+    }
+    for (n, font) in fonts.iter().enumerate() {
+        let of_the_list = |e: String| bad(format!("fonts[{n}]: {e}"));
+        let font = place.font(Some(font)).map_err(of_the_list)?;
+        if !is_truetype(&font) {
+            let text = format!("{font:?} is no TrueType font (NAME.TTF)");
+            return Err(of_the_list(text));
+        }
+    }
+    let items = test_label::items(place.size_mm, place.dpi, place.language, fonts);
+    let items = items.ok_or_else(|| {
+        bad("label: it is too small for a test label: its size does not fit on it as a line of text")
+    })?;
+
+    let mut out = Out::of(false);
+    let (head, end) = match profile.language {
+        LabelLanguage::Tspl => (tspl::head(&sheet, false), tspl::print(1)),
+        LabelLanguage::Zpl => (zpl::head(&sheet), zpl::print(&sheet, 1)),
+    };
+    out.put(Piece::commands(head))?;
+    let own = sheet.page;
+    for (index, (page, item)) in items.iter().enumerate() {
+        out.turn_to(page.map_or(own, Page::of), &mut place.page)?;
+        let content = match content(item) {
+            Ok(Content::Own(content)) => content,
+            _ => "",
+        };
+        let before = place.substituted.clone();
+        let made = place.commands(index, item, content)?;
+        if page.is_some() {
+            // What the other pages lack is nothing to report.
+            place.substituted = before;
+        }
+        for piece in made {
+            out.put(match piece {
+                Piece::Commands(bytes) => Piece::Paged(place.page, bytes),
+                other => other,
+            })?;
+        }
+    }
+    out.turn_to(own, &mut place.page)?;
+    out.put(Piece::commands(end))?;
+    Ok(Ready {
+        substituted: place.substituted,
+        ..Ready::of(out.pieces, own)
     })
 }
 
@@ -440,6 +495,15 @@ impl Out {
         self.pieces.push(piece);
         Ok(())
     }
+
+    /// The texts after it are of `page`, if they were not. Only TSPL has more than one.
+    fn turn_to(&mut self, page: Page, now: &mut Page) -> Result<(), Refusal> {
+        if *now == page {
+            return Ok(());
+        }
+        *now = page;
+        self.put(Piece::commands(tspl::code_page(page)))
+    }
 }
 
 fn bad(text: impl Into<String>) -> Refusal {
@@ -515,18 +579,22 @@ fn size(label: &Label) -> Result<(f64, f64), String> {
     Ok((width, said("height_mm", label.height_mm)?))
 }
 
+/// A label of this stock with something right on it, to be checked as a whole.
+fn blank(stock: Stock) -> Label {
+    stock.label(vec![LabelItem::Line {
+        x_mm: 0.0,
+        y_mm: 0.0,
+        width_mm: 1.0,
+        height_mm: 1.0,
+    }])
+}
+
 /// What is wrong with the stock the settings say a printer has. It may leave out anything.
 pub(crate) fn check_stock(stock: &Stock, profile: &LabelProfile) -> Result<(), String> {
     let mut stock = stock.clone();
     stock.width_mm.get_or_insert(*wire::SIDE_MM.end());
     stock.height_mm.get_or_insert(*wire::SIDE_MM.end());
-    let any = LabelItem::Line {
-        x_mm: 0.0,
-        y_mm: 0.0,
-        width_mm: 1.0,
-        height_mm: 1.0,
-    };
-    let checked = sheet(&stock.label(vec![any]), profile);
+    let checked = sheet(&blank(stock), profile);
     let of_the_entry = |r: Refusal| r.text.trim_start_matches("label.").to_string();
     checked.map(|_| ()).map_err(of_the_entry)
 }
@@ -650,6 +718,21 @@ struct Place {
 const ROUNDING: u32 = 1;
 
 impl Place {
+    /// On `label`, which was measured as `sheet`.
+    fn on(label: &Label, sheet: &Sheet, profile: &LabelProfile) -> Result<Place, Refusal> {
+        let (width_mm, height_mm) = size(label).map_err(bad)?;
+        let dpi = profile.dpi.unwrap_or(wire::DEFAULT_DPI);
+        Ok(Place {
+            size_mm: (width_mm, height_mm),
+            language: profile.language,
+            dpi,
+            size_dots: (dots(width_mm, dpi), dots(height_mm, dpi)),
+            page: sheet.page,
+            unencodable: profile.unencodable.unwrap_or_default(),
+            substituted: Substituted::default(),
+        })
+    }
+
     /// The commands of `item` with this in it.
     fn commands(
         &mut self,

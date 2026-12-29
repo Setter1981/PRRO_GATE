@@ -3,8 +3,10 @@
 //! cannot become a command. A damaged one is refused by name or printed, and never more than that.
 
 use base64::prelude::{Engine, BASE64_STANDARD};
+use print_contract::v2::label::{LabelItem, LabelLanguage};
 use print_service::printers::Registry;
-use print_service::{api, Settings};
+use print_service::test_label::Shown;
+use print_service::{api, test_label, Settings};
 use proptest::collection::vec;
 use proptest::option::of;
 use proptest::prelude::*;
@@ -491,6 +493,169 @@ fn a_batch_is_its_labels_one_after_another() {
             format!("{got}\nand not\n{want}")
         })
     });
+}
+
+/// Of an item of a test label: its corner and its size, in dots. How wide a letter is TSPL's manual says;
+/// of the other fonts, a half of its height.
+fn extent(item: &LabelItem, dpi: u16) -> [f64; 4] {
+    let dots = |mm: f64| (mm * f64::from(dpi) / 25.4).round();
+    let at = |x: f64, y: f64, width: f64, height: f64| [dots(x), dots(y), width, height];
+    match item {
+        LabelItem::Text {
+            x_mm,
+            y_mm,
+            text,
+            font,
+            scale_x,
+            height_mm,
+            size_pt,
+            ..
+        } => {
+            let letters = text.as_deref().unwrap().chars().count() as f64;
+            let (across, down) = match (font.as_deref(), size_pt, height_mm) {
+                (_, Some(pt), _) => {
+                    let high = f64::from(*pt) * f64::from(dpi) / 72.0;
+                    (high / 2.0, high)
+                }
+                (_, _, Some(mm)) => (dots(*mm) / 2.0, dots(*mm)),
+                (font, ..) => {
+                    let times = f64::from(scale_x.unwrap());
+                    let two = font == Some("2");
+                    let (across, down) = if two { (12.0, 20.0) } else { (8.0, 12.0) };
+                    (across * times, down * times)
+                }
+            };
+            at(*x_mm, *y_mm, letters * across, down)
+        }
+        LabelItem::Barcode {
+            x_mm,
+            y_mm,
+            height_mm,
+            module,
+            ..
+        } => {
+            let width = 123.0 * f64::from(module.unwrap());
+            at(*x_mm, *y_mm, width, dots(height_mm.unwrap()))
+        }
+        LabelItem::Datamatrix {
+            x_mm, y_mm, module, ..
+        } => {
+            let side = 12.0 * f64::from(module.unwrap());
+            at(*x_mm, *y_mm, side, side)
+        }
+        LabelItem::Qr {
+            x_mm, y_mm, cell, ..
+        } => {
+            let side = 21.0 * f64::from(cell.unwrap());
+            at(*x_mm, *y_mm, side, side)
+        }
+        LabelItem::Box {
+            x_mm,
+            y_mm,
+            width_mm,
+            height_mm,
+            ..
+        } => at(*x_mm, *y_mm, dots(*width_mm), dots(*height_mm)),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A test label of any size: the frame a millimetre inside the edges, everything else inside the frame and
+/// nothing upon another thing; and the printer gets just that.
+#[test]
+fn a_test_label_keeps_inside_its_frame() {
+    let sides = (tenths(100..=1200), tenths(100..=1200));
+    let sides = prop_oneof![3 => sides, 1 => (tenths(100..=3000), tenths(100..=3000))];
+    let fonts = vec("[A-Z0-9_]{1,8}\\.TTF", 0..=4usize);
+    let (dpis, pages) = (&[203, 300, 600][..], &["cp1251", "cp866", "utf8"][..]);
+    let case = (sides, select(dpis), select(pages), any::<bool>(), fonts);
+    let whole = Tally::of("a test label with everything on it", 8);
+    let part = Tally::of("a test label with a part of it", 8);
+    let none = Tally::of("a label too small for a test", 64);
+    let met = [&whole, &part, &none];
+    check_met(seeds!("test_labels"), case, &met, |case| {
+        let ((width, height), dpi, page, is_tspl, fonts) = case;
+        let (language, name, drive) = match is_tspl {
+            true => (LabelLanguage::Tspl, "tspl", ""),
+            false => (LabelLanguage::Zpl, "zpl", "E:"),
+        };
+        let page = if *is_tspl { *page } else { "utf8" };
+        let fonts: Vec<String> = fonts.iter().map(|f| format!("{drive}{f}")).collect();
+        let shown = test_label::items((*width, *height), *dpi, language, &fonts);
+        let body = json!({"schema_version": 2, "mode": "wait", "job_id": "a", "fonts": fonts,
+            "label": {"width_mm": width, "height_mm": height},
+            "printer": {"connection": {"kind": "tcp", "address": "192.0.2.10:9100"},
+                "label_profile": {"language": name, "dpi": dpi, "code_page": page}}});
+        let (code, answer, jobs) = sent_to("/v2/label/test", &body);
+        let everything = 3 + if *is_tspl { 3 } else { 0 } + fonts.len() + 3;
+        let items = shown.as_ref().map_or(0, Vec::len);
+        none.when(shown.is_none());
+        whole.when(items == everything);
+        part.when((1..everything).contains(&items));
+        match shown {
+            // The longest first line there is, in the smallest letters, has place on 43 mm.
+            None => ok(code == 400 && *width < 43.0 && jobs.is_empty(), || {
+                format!("{code}: {answer}")
+            }),
+            Some(shown) => {
+                ok(code == 200 && jobs.len() == 1, || {
+                    format!("{code}: {answer}")
+                })?;
+                in_the_frame((*width, *height), *dpi, &shown)?;
+                sent_each_once(*is_tspl, page, shown.len(), &jobs[0])
+            }
+        }
+    });
+}
+
+fn in_the_frame((width, height): (f64, f64), dpi: u16, shown: &[Shown]) -> Verdict {
+    let mm = f64::from(dpi) / 25.4;
+    let at: Vec<[f64; 4]> = shown.iter().map(|(_, item)| extent(item, dpi)).collect();
+    let [x, y, w, h] = at[0];
+    let edges = [x, y, width * mm - x - w, height * mm - y - h];
+    ok(edges.iter().all(|edge| (edge - mm).abs() <= 1.5), || {
+        format!("the frame is at {edges:?} from the edges")
+    })?;
+    for (n, one) in at.iter().enumerate().skip(1) {
+        let [left, top, wide, high] = *one;
+        let inside = left > x && top > y && left + wide < x + w && top + high < y + h;
+        ok(inside, || format!("{:?} is not in the frame", shown[n]))?;
+        ok(at[1..n].iter().all(|other| are_apart(one, other)), || {
+            format!("{:?} is upon another", shown[n])
+        })?;
+    }
+    Ok(())
+}
+
+fn are_apart([x, y, w, h]: &[f64; 4], [x2, y2, w2, h2]: &[f64; 4]) -> bool {
+    x + w <= *x2 || x2 + w2 <= *x || y + h <= *y2 || y2 + h2 <= *y
+}
+
+/// The bytes have a command for each of so many items, and TSPL is left with the page it began with.
+fn sent_each_once(is_tspl: bool, page: &str, items: usize, bytes: &[u8]) -> Verdict {
+    let commands = if is_tspl {
+        read_tspl(bytes)?
+    } else {
+        read_zpl(bytes)?
+    };
+    let count = |names: &[&str]| {
+        let of = commands.iter().filter(|(name, _)| names.contains(&&**name));
+        of.count()
+    };
+    let (known, each) = match is_tspl {
+        true => (count(TSPL) + count(TSPL_SETTINGS), count(TSPL)),
+        false => (count(ZPL), count(&["^FO"])),
+    };
+    ok(known == commands.len() && each == items, || {
+        format!("{items} items: {commands:?}")
+    })?;
+    let pages = commands.iter().filter(|(name, _)| name == "CODEPAGE");
+    let pages: Vec<&str> = pages.map(|(_, page)| page.as_str()).collect();
+    let its_own = page.trim_start_matches("cp").replace("utf8", "UTF-8");
+    let ends = [pages.first(), pages.last()];
+    ok(ends.iter().flatten().all(|page| **page == its_own), || {
+        format!("{pages:?}")
+    })
 }
 
 /// How a font's file may begin: the two that are taken, and others.

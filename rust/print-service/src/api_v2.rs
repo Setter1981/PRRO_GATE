@@ -17,8 +17,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::prelude::{Engine, BASE64_STANDARD};
 use print_contract::v2::label::{
-    Font, FontRequest, Label, LabelPreview, LabelProfile, LabelRequest, Record, Stock, ITEM_KINDS,
-    MAX_FONT_BODY_BYTES,
+    Font, FontRequest, Label, LabelPreview, LabelProfile, LabelRequest, Record, Stock,
+    TestLabelRequest, ITEM_KINDS, MAX_FONT_BODY_BYTES,
 };
 use print_contract::v2::{self, reason, SCHEMA_VERSION};
 use serde_json::Value;
@@ -47,6 +47,8 @@ pub(crate) fn routes() -> Router<Arc<Registry>> {
         .route("/v2/raw", post(raw))
         .route("/v2/label", post(print_label))
         .route("/v2/label/preview", post(preview_label))
+        .route("/v2/label/test", post(print_test_label))
+        .route("/v2/label/test/preview", post(preview_test_label))
         // The inner of two limits is the one that holds: these two bring a file.
         .route("/v2/label/font", post(send_font).layer(a_font()))
         .route("/v2/label/font/preview", post(preview_font).layer(a_font()))
@@ -318,6 +320,32 @@ fn parse_label(reg: &Registry, body: &[u8]) -> Result<LabelJob, Refusal> {
     })
 }
 
+/// Read the request of a test label and make its bytes.
+fn parse_test_label(reg: &Registry, body: &[u8]) -> Result<LabelJob, Refusal> {
+    let mut request = read_body(body, SCHEMA_VERSION)?;
+    let (printer, profile, stock) = label_printer_of(reg, &request)?;
+    // What is there and is no label is left for the reading of it.
+    let asked = &mut request["label"];
+    if asked.is_null() {
+        *asked = Value::Object(serde_json::Map::new());
+    }
+    if let (Some(stock), Some(asked)) = (stock, asked.as_object_mut()) {
+        add_the_stock(asked, stock);
+    }
+    let code = reason::BAD_REQUEST;
+    let stock: Stock = described::read_object(asked, "label", None, code)?;
+    let head: TestLabelRequest = described::read_object(&request, "", None, code)?;
+    check_job_id(head.job_id.as_deref())?;
+    Ok(LabelJob {
+        ready: label::ready_test(stock, &profile, &head.fonts.unwrap_or_default())?,
+        within: None,
+        job_id: head.job_id,
+        mode: head.mode,
+        wait_ms: head.wait_ms,
+        printer,
+    })
+}
+
 /// The records of a batch, read one by one, so that a refusal names the record.
 fn read_records(list: &[Value]) -> Result<Vec<Record>, Refusal> {
     label::check_number_of_records(list.len())?;
@@ -535,6 +563,13 @@ async fn send_font(
     job_response(on_a_label_printer(&reg, body, parse_font).await)
 }
 
+async fn print_test_label(
+    State(reg): State<Arc<Registry>>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    job_response(on_a_label_printer(&reg, body, parse_test_label).await)
+}
+
 /// What is read by `parse`, through the queue of its printer.
 async fn on_a_label_printer(
     reg: &Registry,
@@ -588,6 +623,13 @@ async fn preview_font(
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     show_commands(&reg, body, parse_font)
+}
+
+async fn preview_test_label(
+    State(reg): State<Arc<Registry>>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    show_commands(&reg, body, parse_test_label)
 }
 
 /// What a label printer would get: the same reading and the same bytes, and no printer.

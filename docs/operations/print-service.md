@@ -637,6 +637,8 @@ number is wrong.
 | `POST /v2/label/preview` | the commands such a printer would get, without printing |
 | `POST /v2/label/font` | a TrueType font into the memory of such a printer, or out of it: **A font loaded into the printer**, below |
 | `POST /v2/label/font/preview` | the commands of that, without sending them |
+| `POST /v2/label/test` | a label that shows how such a printer is set up: **A test label**, below |
+| `POST /v2/label/test/preview` | the commands of that, without printing |
 | `POST /v2/look` | how a described printer is now |
 | `POST /v2/test` | the test sheet on a described printer |
 | `POST /v2/preview` | what a job would look like on paper, without printing it: **Preview**, below |
@@ -1007,6 +1009,34 @@ font with Ukrainian letters loaded into the printer, below. Nothing in `substitu
 **Preview** (`POST /v2/label/preview`): the same body; the answer has the `commands` as text, with the dots
 of a picture as `<1024 bytes>`, how many `bytes` it is and `substituted`. Nothing is printed and the printer
 need not be there. A label that a print would refuse is refused here by the same reason.
+
+**A test label** (`POST /v2/label/test`, and `POST /v2/label/test/preview` for its commands): the first thing
+to print when a label printer is set up. The size of the labels, and nothing to lay out:
+
+```json
+{"schema_version": 2, "printer": "shelf", "mode": "wait", "job_id": "test-1", "fonts": ["SANS.TTF"]}
+```
+
+`printer` is a name or a description as in a label; `label` has the keys of the stock (`width_mm`,
+`height_mm`, `media`, `gap_mm`, …; no `items`, `copies` or `feed_mm`) and may be left out when the settings
+say them; `fonts` (at most 4) are fonts loaded into the printer, by the names a `text` has them by. The label
+has, from the top down, as much of this as there is place for, and nothing after the first thing that does
+not fit:
+
+| on it | what to look at |
+|---|---|
+| a frame, a millimetre inside every edge | all four sides are there and equally far from the edges: else the size, the gap or the offset is wrong |
+| `58 x 40 mm, 203 dpi, tspl` | what the service was told. A frame much too large or too small: the `dpi` |
+| «Їжак, ґава, єдність, зʼїзд» in the profile's `code_page` | the letters, і and ґ above all |
+| TSPL only: the same after `866`, `1251` and `UTF-8`, each in the page it names | **which line can be read**: that is the `code_page` (`cp866`, `cp1251`, `utf8`) for this printer |
+| the same in each of `fonts`, 10 points | whether the font is there and has the letters |
+| Code 128 `TEST-128`, DataMatrix `TEST`, QR code `TEST` | a scanner or a telephone reads them |
+
+- A line that is too long for the label has fewer of the four words. A label of 30 × 20 mm has the lines and
+  no codes; one on which not even the second line fits (less than about 29 mm across at 203 dpi) is refused.
+- `cp866` has no і, ґ and ʼ, and `cp1251` no ʼ: in those lines i, г and ' stand for them, whatever
+  `unencodable` says. `substituted` in the answer counts the lines of the profile's page only.
+- It is a job like any label, in the printer's queue; the same `job_id` prints it once.
 
 **A batch of labels by one template** — two hundred price tags after a delivery. The items are written once;
 an item that differs from label to label says `field`, a name, instead of its `text` or `data`, and
@@ -1661,6 +1691,7 @@ real printer; write down the model and what came out.
 | a turned item | a `text`, a `barcode` and an `image` with each `rotate`, at one place | which corner stays at the place: TSPL seems to turn a text round it, ZPL keeps the top left one of what comes out. `pdf417` in TSPL is turned the other way round by its manual: is it clockwise here |
 | the offset, both ways | `offset_x_mm` and `offset_y_mm` of 5 and of -5, `direction` 0 and 1 | where the label goes. A TSPL printer that does not know `SHIFT`, or only with one number |
 | the settings of a label | each `after_print`, `cut` `full` and `partial`, `cut_every` 2 with 6 `copies`, each `print_mode`, each `density` and `speed` | they do what they say. ZPL: `~SD` inside a label and the numbers of `^PR` are from memory |
+| the test label | `POST /v2/label/test` on a large stock (100 × 60 mm) and on a small one (30 × 20 mm), in both languages, with a loaded font | everything in the table of **A test label** is on the large one and inside the frame, and nothing upon another thing; the small one has the lines whole. TSPL: whether the printer takes a `CODEPAGE` between two `TEXT` of one label: the manual's text on it was not at hand, and a printer that takes only one page for a label prints the three lines alike. ZPL: how wide the letters of font `0` are, and whether the QR code is by 10 dots lower than told, are from memory |
 | a batch of 50 labels | 50 `records` with a number in each, on the printer's usual connection; one more over the slowest one there is | all the numbers are there, each once and in their order: nothing lost, nothing doubled. How long a label takes, against `label_time_ms` |
 | a batch that is cut | `after_print` `cut` with `cut_every` 5, 20 `records` | whether the printer counts the labels from record to record or begins anew with each |
 | a label on black marks and on a continuous tape | `media` `black_mark`, then `continuous` with `feed_mm` | it stops at the mark; the fed paper is there |

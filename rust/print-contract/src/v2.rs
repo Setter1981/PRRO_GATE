@@ -35,6 +35,8 @@
 //! | `POST /v2/label/preview` | the commands a label printer would get, without printing: the same body, answer [`label::LabelPreview`] |
 //! | `POST /v2/label/font` | a TrueType font into a label printer's memory, or out of it: body [`label::FontRequest`], answer [`JobAnswer`] |
 //! | `POST /v2/label/font/preview` | the commands of that, without sending them: the same body, answer [`label::LabelPreview`] |
+//! | `POST /v2/label/test` | a label that shows how a label printer is set up: body [`label::TestLabelRequest`], answer [`JobAnswer`] |
+//! | `POST /v2/label/test/preview` | the commands of that, without printing: the same body, answer [`label::LabelPreview`] |
 //! | `POST /v2/preview` | what a job would put on paper, without printing it: body [`PrintRequest`], answer [`Preview`] |
 //! | `POST /v2/look` | a fresh look at a described printer: body [`LookRequest`], answer [`PrinterStatus`] |
 //! | `POST /v2/test` | the test sheet on a described printer: body [`LookRequest`], answer [`JobAnswer`] |
@@ -46,9 +48,9 @@
 //! A body longer than 2 MB (2 097 152 bytes) is refused `bad_request`; that of the two routes of a font
 //! may have 6 MB ([`label::MAX_FONT_BODY_BYTES`]).
 //!
-//! `/v2/preview`, the two `…/preview` routes of a label, `/v2/look` and the `/v2/system` routes answer an
-//! error with [`ErrorAnswer`]; `/v2/print`, `/v2/raw`, `/v2/label`, `/v2/label/font` and `/v2/test`
-//! answer a [`JobAnswer`] `refused`. The HTTP status mirrors the answer as in version
+//! `/v2/preview`, the three `…/preview` routes of a label, `/v2/look` and the `/v2/system` routes answer an
+//! error with [`ErrorAnswer`]; `/v2/print`, `/v2/raw`, `/v2/label`, `/v2/label/font`, `/v2/label/test` and
+//! `/v2/test` answer a [`JobAnswer`] `refused`. The HTTP status mirrors the answer as in version
 //! 1; the HTTP status of the new codes is below, with them.
 //!
 //! ## The printer

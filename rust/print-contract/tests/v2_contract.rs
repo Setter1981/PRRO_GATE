@@ -206,6 +206,7 @@ fn a_font_of_a_label_printer_keeps_its_words() {
 fn a_label_keeps_its_words() {
     use print_contract::v2::label::{
         LabelItem, LabelLanguage, LabelPrinter, LabelProfile, LabelRequest, Symbology,
+        TestLabelRequest,
     };
     let at = json!({"x_mm": 1.5, "y_mm": 2.0});
     let item = |more: Value| {
@@ -296,6 +297,18 @@ fn a_label_keeps_its_words() {
             false => serde_json::from_value::<LabelRequest>(v).unwrap_err(),
         };
         assert!(e.to_string().contains("unknown field `extra`"), "{e}");
+    }
+
+    // A test label: the stock, with no items, or none of it.
+    let printer = &good["printer"];
+    for test in [
+        json!({"schema_version": 2, "printer": printer, "mode": "wait", "job_id": "a",
+               "label": {"width_mm": 58.0, "height_mm": 40.0, "after_print": "tear"},
+               "fonts": ["SANS.TTF"]}),
+        json!({"schema_version": 2, "printer": "shelf", "mode": "queue"}),
+    ] {
+        let read: TestLabelRequest = serde_json::from_value(test.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), test);
     }
 
     // A printer by its name, with its size in the settings.
