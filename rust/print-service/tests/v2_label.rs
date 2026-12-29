@@ -818,7 +818,6 @@ async fn what_one_language_does_not_have_is_refused_in_it_alone() {
         (1, "module", json!(9), "tspl", "barcode.module 9 is outside 1..=8"),
         (0, "font", json!("TSS24.BF2"), "zpl", "one character, A to Z or 0"),
         (0, "font", json!("a"), "zpl", "one character, A to Z or 0 to 9"),
-        (0, "font", json!("A:B"), "tspl", "\"A:B\" is not a font's name"),
         (2, "rotate", json!(90), "zpl", "qr.rotate 90 is not for zpl"),
         (7, "data", json!("\\["), "tspl", part),
         (8, "data", json!("\\["), "tspl", part),
@@ -876,6 +875,7 @@ async fn a_loaded_font_without_its_size_is_refused() {
         (zpl, "SANS12345.TTF", json!({"size_pt": 10}), "is not a font's name"),
         (zpl, "SANS.FNT", json!({"size_pt": 10}), "is not a font's name"),
         (tspl, "SANS.TTF", json!({"size_pt": 10, "height_mm": 3}), "scale_y is, or size_pt"),
+        (tspl, "E:SANS.TTF", json!({"size_pt": 10}), "\"E:SANS.TTF\" is not a font's name"),
         (tspl, "X.BF2", json!({"width_mm": 20, "lines": 2}), "how high a line of this font is"),
     ];
     for (languages, font, more, part) in wrong {

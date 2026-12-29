@@ -33,7 +33,8 @@ async fn post(svc: &Service, path: &str, body: &Value) -> (u16, Value) {
 async fn refused(svc: &Service, body: &Value, code: u16, reason: &str, part: &str) {
     let (got, a) = post(svc, "/v2/label/font", body).await;
     let said = (got, a["outcome"].as_str(), a["reason_code"].as_str());
-    assert_eq!(said, (code, Some("refused"), Some(reason)), "{a} for {part}");
+    let want = (code, Some("refused"), Some(reason));
+    assert_eq!(said, want, "{a} for {part}");
     let text = a["reason_text"].as_str().unwrap();
     assert!(text.contains(part), "{text}, not {part}");
     let (got, shown) = post(svc, "/v2/label/font/preview", body).await;
@@ -229,6 +230,7 @@ async fn the_longest_font_is_taken_and_a_longer_one_is_not() {
     refused(&svc, &body, 400, "bad_request", part).await;
 
     // The body itself: as long as it may be, and a byte more.
+    let too_long = json!([400, "bad_request"]);
     let small = request(&stub.address(), "zpl", load(TRUETYPE)).to_string();
     for route in ["/v2/label/font", "/v2/label/font/preview"] {
         let mut body = small.clone();
@@ -236,12 +238,12 @@ async fn the_longest_font_is_taken_and_a_longer_one_is_not() {
         assert_eq!(svc.post_raw(route, &body).await.0, 200, "{route}");
         body.push(' ');
         let (code, a) = svc.post_raw(route, &body).await;
-        assert_eq!((code, &a["reason_code"]), (400, &json!("bad_request")), "{a}");
+        assert_eq!(json!([code, a["reason_code"]]), too_long, "{a}");
     }
     let longer = small + &" ".repeat(2 * 1024 * 1024);
     for route in ["/v2/label", "/v2/label/preview", "/v2/raw", "/v2/print"] {
         let (code, a) = svc.post_raw(route, &longer).await;
-        assert_eq!((code, &a["reason_code"]), (400, &json!("bad_request")), "{a}");
+        assert_eq!(json!([code, a["reason_code"]]), too_long, "{a}");
         let text = a["reason_text"].as_str().unwrap();
         assert!(text.contains("limit"), "{route}: {text}");
     }

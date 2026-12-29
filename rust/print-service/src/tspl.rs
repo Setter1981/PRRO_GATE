@@ -96,11 +96,9 @@ pub(crate) fn commands(sheet: &Sheet) -> Vec<Piece> {
             ("PEEL", "OFF"),
             ("TEAR", "ON"),
         ],
-        (Some(AfterPrint::Peel), _) => &[
-            ("CUTTER", "OFF"),
-            ("PARTIAL_CUTTER", "OFF"),
-            ("PEEL", "ON"),
-        ],
+        (Some(AfterPrint::Peel), _) => {
+            &[("CUTTER", "OFF"), ("PARTIAL_CUTTER", "OFF"), ("PEEL", "ON")]
+        }
         (Some(AfterPrint::Cut), LabelCut::Full) => &[
             ("PEEL", "OFF"),
             ("PARTIAL_CUTTER", "OFF"),
