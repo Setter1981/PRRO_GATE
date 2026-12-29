@@ -15,7 +15,7 @@ use crate::op::{
 };
 use crate::oracle::{self, OpClass};
 use crate::slice3::{self, S3Model, S3Op};
-use crate::{run_harness, time_checks, CrashState};
+use crate::{hand_over_replayed_row, run_harness, time_checks, CrashState};
 
 /// Every row of every table that says something of the register, but for what a refused request and
 /// a refused action may write: the request box and the journal. The trace of the sends is counted
@@ -99,6 +99,7 @@ pub async fn silent_step(
     let called = calls(ctx);
     let answer = match step {
         S3Op::Core(op) => {
+            hand_over_replayed_row(ctx, model, op);
             // The model reads the mode. It calls a crash, and a due automatic Z the mode refuses, a
             // fault ("adopt what happened"); and in a selling mode, and for a code request, it does
             // not know the suspicion. What happened is nothing in all of them, held below.

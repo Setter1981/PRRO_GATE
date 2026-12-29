@@ -6511,6 +6511,18 @@ async fn ground_the_model(ctx: &interp::FuzzCtx, model: &mut RefModel, s3: &slic
 
 // ── PRRO_GATE-91b — the time axis around every step ──
 
+/// The row a `DuplicateIdemKey` replays meets the time gate as its own document type (the
+/// interpreter's last issued row; handed over, the model keeps no rows). Due before the model
+/// judges the op, wherever it is run: the ordinary step and `deregistered::silent_step` alike — a
+/// suspicion does not take a request past the time gate.
+fn hand_over_replayed_row(ctx: &interp::FuzzCtx, model: &mut RefModel, op: &Op) {
+    if matches!(op, Op::DuplicateIdemKey) {
+        model.time.replay_doc = ctx
+            .last_row_operation_type()
+            .and_then(|t| prro::db::models::enums::DocType::from_sql_str(&t));
+    }
+}
+
 /// What [`time_after_step`] needs from before a step.
 struct TimeBefore {
     session: Option<prro::db::models::enums::OfflineSessionState>,
@@ -7580,13 +7592,7 @@ async fn harness_step(
     } else {
         None
     };
-    // PRRO_GATE-91b — the row a `DuplicateIdemKey` replays meets the time gate as its own document
-    // type (the interpreter's last issued row; handed over, the model keeps no rows).
-    if matches!(op, Op::DuplicateIdemKey) {
-        model.time.replay_doc = ctx
-            .last_row_operation_type()
-            .and_then(|t| prro::db::models::enums::DocType::from_sql_str(&t));
-    }
+    hand_over_replayed_row(ctx, model, op);
     model.current_shift_known = ctx.current_shift_known().await;
     let settled_before = ctx.codes_settled_before_a_document().await;
     let real = interp::run_op(ctx, op).await;
