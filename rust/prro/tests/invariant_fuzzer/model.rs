@@ -2178,6 +2178,27 @@ impl RefModel {
         ExpectedOutcome::NoMutation
     }
 
+    /// Does an X report asked for now answer (`None`), or which code refuses it? It reads the open
+    /// shift and nothing else: neither the node's mode, nor an age, nor a receipt that still waits
+    /// for its confirmation stands in its way.
+    ///
+    /// Two answers are kept as production gives them, on purpose:
+    /// - over a shift closed OFFLINE (`CLOSING_LOCAL_PENDING_DRAIN`) it answers: the shift is the
+    ///   register's current one until the drain delivers its Z, and its sums are read from it;
+    /// - over a shift in manual reconciliation (and in error) it is refused `NO_OPEN_SHIFT`, not
+    ///   the shift's own code: production reads "no shift this report can speak of".
+    pub fn x_report_refusal(&self) -> Option<&'static str> {
+        let answers = matches!(
+            self.shift_state,
+            ShiftState::Opening
+                | ShiftState::Opened
+                | ShiftState::OpenedLocalPendingDrain
+                | ShiftState::Closing
+                | ShiftState::ClosingLocalPendingDrain
+        );
+        (!answers || !self.current_shift_known).then_some("NO_OPEN_SHIFT")
+    }
+
     /// A POST-SIGN refusal: reality reaches `SIGNED` (the lnd IS allocated), then
     /// a dispatcher / offline-ack refusal aborts it → a non-issued `Aborted` row
     /// (mirrors the prod `terminalise_inbox` seam, migration 025).  Like the

@@ -3,6 +3,30 @@
 //! enough. The code is read out of the interpreter's answer here and held to the one the model
 //! derives from its own state.
 
+use crate::interp::{cover, RealOutcome};
+use crate::model::RefModel;
+
+/// An X report answers exactly where the model says so, and is refused with the model's code
+/// elsewhere ([`RefModel::x_report_refusal`]; it moves nothing, so the state after it is the state
+/// it was asked in).
+pub fn check_x(model: &RefModel, real: &RealOutcome) {
+    let state = model.shift_state;
+    let told = match real {
+        RealOutcome::XReport { .. } => None,
+        RealOutcome::Refused(answer) => {
+            Some(code_of_answer(answer).unwrap_or_else(|| panic!("an X report: {answer}")))
+        }
+        other => panic!("an X report over a shift {state:?} was answered {other:?}"),
+    };
+    let expected = model.x_report_refusal();
+    assert_eq!(
+        told.as_deref(),
+        expected,
+        "an X report over a shift {state:?} (left: the refusal, None — it answered; right: the model)"
+    );
+    cover(format!("X over {state:?}: {}", expected.unwrap_or("answered")));
+}
+
 /// The code the cash program is told, read out of an interpreter's `Refused` text — the write
 /// path's error printed with `Debug`, the handler's own code, or the automatic Z's outcome. A
 /// conversion's refusal reads as its variant's name (`paid_refusal` names it the same way). `None`:

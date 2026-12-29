@@ -8093,6 +8093,9 @@ async fn harness_step(
             // is a turnover-aggregation bug (or a side-effect that mutated
             // the ledger under the read).  Only the XReport RealOutcome
             // carries a snapshot; a no-open-shift Refused has none to check.
+            if matches!(op, Op::XReport) {
+                refusals::check_x(model, &real);
+            }
             if let interp::RealOutcome::XReport {
                 cash_on_hand_kop,
                 turnover_json,
