@@ -291,19 +291,19 @@ fn paper(body: &Value, bytes: &[u8]) -> Verdict {
         });
         texts.collect()
     } else {
-        ok(first.0 == "^XA" && *last == ("^XZ".into(), String::new()), || {
+        let ends = first.0 == "^XA" && *last == ("^XZ".into(), String::new());
+        ok(ends && named(&["^XA", "^XZ"]).len() == 2, || {
             format!("{commands:?}")
         })?;
-        ok(named(&["^XA", "^XZ"]).len() == 2, || format!("{commands:?}"))?;
         let quantity = named(&["^PQ"]);
-        ok(quantity.len() == 1 && quantity[0].1.trim_end() == copies, || {
-            format!("{quantity:?}")
-        })?;
+        let once = quantity.len() == 1 && quantity[0].1.trim_end() == copies;
+        ok(once, || format!("{quantity:?}"))?;
         for one in ["^FO", "^FS"] {
             let n = named(&[one]).len();
             ok(n == items.len(), || format!("{n} of {one}: {commands:?}"))?;
         }
-        let texts = commands.iter().enumerate().filter(|(_, (name, _))| name == "^A");
+        let places = commands.iter().enumerate();
+        let texts = places.filter(|(_, (name, _))| name == "^A");
         let texts = texts.map(|(at, _)| {
             let wrapped = commands[at + 1].0 == "^FB";
             let field = commands[at..].iter().find(|(name, _)| name == "^FD");
@@ -317,7 +317,8 @@ fn paper(body: &Value, bytes: &[u8]) -> Verdict {
         texts.collect()
     };
     // On a page of a byte a letter some are replaced, and none is UTF-8.
-    ok(is_tspl && profile["code_page"] != "utf8" || printed == texts, || {
+    let other_letters = is_tspl && profile["code_page"] != "utf8";
+    ok(other_letters || printed == texts, || {
         format!("the texts {texts:?} came to be {printed:?}")
     })
 }
@@ -341,8 +342,8 @@ fn a_text_of_a_label_is_no_command() {
     check_met(seeds!("labels"), request(), &[&signs, &marked], |body| {
         let items = body["label"]["items"].as_array().unwrap();
         let has = |signs: &[char]| {
-            let mut texts = items.iter().map(|i| [word(i, "text"), word(i, "data")].concat());
-            texts.any(|text| text.contains(signs))
+            let in_one = |field, i| word(i, field).contains(signs);
+            items.iter().any(|i| in_one("text", i) || in_one("data", i))
         };
         signs.when(has(&['"', '^']));
         marked.when(has(&['\u{1D}']));
@@ -380,7 +381,8 @@ fn a_damaged_label_is_refused_or_printed_and_nothing_else() {
         for key in body["label"].as_object().unwrap().keys() {
             places.push(format!("/label/{key}"));
         }
-        for (n, item) in body["label"]["items"].as_array().unwrap().iter().enumerate() {
+        let items = body["label"]["items"].as_array().unwrap();
+        for (n, item) in items.iter().enumerate() {
             for key in item.as_object().unwrap().keys() {
                 places.push(format!("/label/items/{n}/{key}"));
             }

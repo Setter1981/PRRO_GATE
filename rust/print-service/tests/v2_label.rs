@@ -42,11 +42,14 @@ fn command(language: &str, item: &Value) -> (String, Vec<u8>) {
     (shown.unwrap().to_string(), bytes)
 }
 
-const TSPL_HEAD: &str =
-    "SIZE 58 mm,40 mm\r\nGAP 2 mm,0 mm\r\nCLS\r\nCODEPAGE 1251\r\n";
+const TSPL_HEAD: &str = "SIZE 58 mm,40 mm\r\nGAP 2 mm,0 mm\r\nCLS\r\nCODEPAGE 1251\r\n";
 const TSPL_TAIL: &str = "PRINT 1,1\r\n";
 const ZPL_HEAD: &str = "^XA\n^CI28\n^PW464\n^LL320\n^MNY\n";
 const ZPL_TAIL: &str = "^PQ1\n^XZ";
+
+fn bar_code(symbology: &str, data: &str) -> Value {
+    json!({"kind": "barcode", "x_mm": 0, "y_mm": 0, "symbology": symbology, "data": data})
+}
 
 /// A PNG in base64, drawn by rows of `#` and `.`.
 fn picture(rows: &[&str]) -> String {
@@ -196,19 +199,16 @@ fn a_text_stays_a_text() {
     assert_eq!(shown, format!("^FO0,0^A0N,20,20{field}"));
     assert_eq!(bytes, shown.as_bytes());
     // Without `^FH` a `_` is a `_`.
-    assert_eq!(command("zpl", &text("a_5E")).0, "^FO0,0^A0N,20,20^FDa_5E^FS\n");
+    let (shown, _) = command("zpl", &text("a_5E"));
+    assert_eq!(shown, "^FO0,0^A0N,20,20^FDa_5E^FS\n");
 
     // The data of codes.
-    let code = |data: &str| {
-        json!({"kind": "barcode", "x_mm": 0, "y_mm": 0, "symbology": "code128", "data": data})
-    };
+    let code = |data: &str| bar_code("code128", data);
     let (shown, _) = command("zpl", &code("a>b^c~d"));
     assert_eq!(shown, "^FO0,0^BY2,3^BCN,80,Y,N,N^FDa>0b><c>=d^FS\n");
     let (shown, _) = command("tspl", &code("5\"~"));
     assert_eq!(shown, "BARCODE 0,0,\"128\",80,1,0,2,2,\"5\\[\"]~\"\r\n");
-    let qr = |data: &str| {
-        json!({"kind": "qr", "x_mm": 0, "y_mm": 0, "data": data, "cell": 5, "ecc": "H"})
-    };
+    let qr = |data: &str| json!({"kind": "qr", "x_mm": 0, "y_mm": 0, "data": data, "cell": 5, "ecc": "H"});
     let (shown, _) = command("zpl", &qr("a^\nb"));
     assert_eq!(shown, "^FO0,0^BQN,2,5^FH^FDHA,a_5E_0Ab^FS\n");
     // Not of ASCII alone: as so many bytes of UTF-8, on every code page.
@@ -242,12 +242,14 @@ fn a_datamatrix_of_marked_goods() {
 
 #[test]
 fn a_gs1_bar_code_begins_with_fnc1_and_has_one_for_each_separator() {
-    let code = |data: &str| {
-        json!({"kind": "barcode", "x_mm": 0, "y_mm": 0, "symbology": "gs1_128", "data": data})
-    };
+    let code = |data: &str| bar_code("gs1_128", data);
     for (data, tspl, zpl) in [
         // The manual's own example.
-        ("0112345678901234", "!105!1020112345678901234", ">;>80112345678901234"),
+        (
+            "0112345678901234",
+            "!105!1020112345678901234",
+            ">;>80112345678901234",
+        ),
         // An odd digit, letters, and pairs of digits again.
         (
             "10A1234567\u{1D}2112345",
@@ -282,7 +284,11 @@ fn a_text_in_a_box_is_wrapped_by_the_printer() {
     let zpl_text = "^FDa\\\\b \"c\"^FS\n";
     for (more, tspl, zpl) in [
         // All the place down to the end of the label: 160 dots, 8 lines of 20.
-        (json!({}), "16,160,400,160,\"2\",0,1,1,0,1,", "N,20,20^FB400,8,0,L"),
+        (
+            json!({}),
+            "16,160,400,160,\"2\",0,1,1,0,1,",
+            "N,20,20^FB400,8,0,L",
+        ),
         (
             json!({"lines": 3, "align": "center", "scale_y": 2}),
             "16,160,400,120,\"2\",0,1,2,0,2,",
@@ -374,11 +380,27 @@ fn what_is_said_of_the_label_as_a_whole() {
         (json!({}), "", ""),
         (json!({"direction": 0}), "DIRECTION 0", "^PON"),
         (json!({"direction": 1}), "DIRECTION 1", "^POI"),
-        (json!({"print_mode": "direct_thermal"}), "SET RIBBON OFF", "^MTD"),
-        (json!({"print_mode": "thermal_transfer"}), "SET RIBBON ON", "^MTT"),
+        (
+            json!({"print_mode": "direct_thermal"}),
+            "SET RIBBON OFF",
+            "^MTD",
+        ),
+        (
+            json!({"print_mode": "thermal_transfer"}),
+            "SET RIBBON ON",
+            "^MTT",
+        ),
         (json!({"after_print": "tear"}), tear, "^MMT"),
-        (json!({"after_print": "peel"}), "SET CUTTER OFF|SET PEEL ON", "^MMP"),
-        (json!({"after_print": "cut"}), "SET PEEL OFF|SET CUTTER 1", "^MMC"),
+        (
+            json!({"after_print": "peel"}),
+            "SET CUTTER OFF|SET PEEL ON",
+            "^MMP",
+        ),
+        (
+            json!({"after_print": "cut"}),
+            "SET PEEL OFF|SET CUTTER 1",
+            "^MMC",
+        ),
         (
             json!({"offset_x_mm": 2, "offset_y_mm": 1.5}),
             "REFERENCE 16,12|SHIFT 0,0",
@@ -389,7 +411,11 @@ fn what_is_said_of_the_label_as_a_whole() {
             "REFERENCE 0,0|SHIFT -16,-120",
             "^LH0,0|^LS16|^LT-120",
         ),
-        (json!({"offset_y_mm": -1}), "REFERENCE 0,0|SHIFT 0,-8", "^LH0,0|^LS0|^LT-8"),
+        (
+            json!({"offset_y_mm": -1}),
+            "REFERENCE 0,0|SHIFT 0,-8",
+            "^LH0,0|^LS0|^LT-8",
+        ),
         (
             json!({"direction": 1, "offset_x_mm": 0, "after_print": "tear",
                    "print_mode": "direct_thermal"}),
@@ -409,8 +435,10 @@ fn what_is_said_of_the_label_as_a_whole() {
     assert!(all.ends_with("|^PQ6,3,0,Y|^XZ"), "{all}");
     // The paper fed after the label is a part of its length.
     let fed = json!({"media": "continuous", "feed_mm": 12.5});
-    assert!(of(&fed, "tspl").1.starts_with("SIZE 58 mm,52.5 mm|GAP 0,0|CLS|"));
-    assert!(of(&fed, "zpl").1.contains("|^LL420|^MNN|"));
+    let (_, tspl) = of(&fed, "tspl");
+    assert!(tspl.starts_with("SIZE 58 mm,52.5 mm|GAP 0,0|CLS|"));
+    let (_, zpl) = of(&fed, "zpl");
+    assert!(zpl.contains("|^LL420|^MNN|"));
 }
 
 /// The bits of a picture: black is 0 in one language and 1 in the other, and what fills a row up to
@@ -673,7 +701,7 @@ async fn a_wrong_item_is_refused_by_its_number_and_its_field() {
         }
         let mut wrong = body(language);
         wrong["label"]["items"][2] = json!({"kind": "rule"});
-        let a = refused(&svc, &wrong, "unknown_item", "known: text, barcode, qr, image").await;
+        let a = refused(&svc, &wrong, "unknown_item", "known: text, barcode, qr, datamatrix").await;
         assert_eq!(a["item_index"], 2);
     }
     // A picture that is higher than what is left of the label: nothing of it is lost in silence.
