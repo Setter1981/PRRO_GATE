@@ -2628,3 +2628,165 @@ async fn pins_a_blocked_register_stays_blocked_after_the_ruling() {
     assert_eq!(node_mode(pool).await, "BLOCKED", "no action lifts it");
     senior_z_refused(&g, "SHIFT_RELEASE_NODE_MODE").await;
 }
+
+// ─── a shift never opened is closed only on the record of its own stop ──────
+
+/// The newest Critical row about the shift — what the journal says put it into manual
+/// reconciliation: `(audit_id, event, the state before)`.
+async fn put_there_by(
+    pool: &SqlitePool,
+    shift: prro::db::models::ids::ShiftId,
+) -> (i64, String, String) {
+    sqlx::query_as(
+        "SELECT audit_id, event_type, json_extract(event_payload_json, '$.current_shift_state') \
+         FROM audit_log WHERE entity_type = 'shift' AND entity_id = ? AND severity = 'CRITICAL' \
+         ORDER BY audit_id DESC LIMIT 1",
+    )
+    .bind(hex(shift))
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// All the rest of «the shift that never was» holds: the current shift in manual reconciliation,
+/// the register `GOING_ONLINE`, no other shift, nothing awaiting a ruling, its offline opening
+/// `CANCELLED` and no document of it alive.
+async fn all_but_the_record_of_the_stop(pool: &SqlitePool) {
+    let shift = current(pool).await;
+    assert_eq!(projection(pool).await.0, RMR, "fixture");
+    assert_eq!(row_state(pool, shift).await, RMR, "fixture");
+    assert_eq!(node_mode(pool).await, "GOING_ONLINE", "fixture");
+    let others = shift_rows(pool).await;
+    assert!(
+        others
+            .iter()
+            .all(|(id, state)| *id == hex(shift) || state == "CLOSED"),
+        "fixture: {others:?}"
+    );
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM delivery_reservation WHERE apply_state = 'PENDING_APPLY'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(pending, 0, "fixture: ruled");
+    assert_eq!(doc_state(pool, "offline-open").await, "CANCELLED");
+    let alive: Vec<(String, String)> = sqlx::query_as(
+        "SELECT doc_type, state FROM fiscal_documents \
+         WHERE shift_id = ? AND state NOT IN ('CANCELLED','ABORTED') \
+           AND chain_superseded_at IS NULL",
+    )
+    .bind(shift.as_bytes().as_slice())
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert!(alive.is_empty(), "fixture: {alive:?}");
+}
+
+/// Nobody closes the shift: «Продовжити передачу» is refused by name — one Warning row, the ledger
+/// as it was — and ten minutes of the drain finish the session beside it and leave it to a person.
+/// `resumes` — how many resumes there were before.
+async fn never_opened_and_not_closed(g: &Gateway, resumes: usize) {
+    let pool = g.app.db();
+    let shift = current(pool).await;
+    let before = ledger(pool).await;
+    let mark = audit_mark(pool).await;
+    let resume = ActionRequest::ResumeDelivery {
+        fiscal_number: FN.into(),
+    };
+    let report = press(g, resume).await;
+    assert_eq!(
+        (projection(pool).await, row_state(pool, shift).await),
+        ((RMR.to_string(), Some(shift)), RMR.to_string()),
+        "the shift is not closed: {report:?}"
+    );
+    assert_eq!(ledger(pool).await, before, "nothing changed");
+    assert_eq!(
+        audit_since(pool, mark).await,
+        vec![
+            (REFUSED.to_string(), "WARNING".to_string()),
+            ("OPERATOR_ACTION".to_string(), "INFO".to_string()),
+        ]
+    );
+    assert_eq!(told(g).await, Told::Support, "no step of the gateway's");
+    finished_beside_the_shift(g, "offline-open", false).await;
+    assert_eq!(current(pool).await, shift);
+    assert_eq!(audit_rows(pool, RESUMED).await.len(), resumes);
+}
+
+/// T1. Another cause put the shift into manual reconciliation. The session's BEGIN is held, the
+/// drain interrupted over it; the shift's offline Z fails at the key and is `ABORTED`, which stops
+/// the shift (its own Critical row, with the same `CLOSING_LOCAL_PENDING_DRAIN` before it). Then the
+/// BEGIN is ruled out and the opening `CANCELLED` with it. The newest record about the shift is not
+/// the drain's stop nor the ruling's escalation, so neither the ruling, nor the resume, nor the
+/// drain closes it.
+#[tokio::test]
+async fn t1_a_shift_never_opened_that_another_cause_stopped_is_not_closed() {
+    let mut g = gateway(Seam::Closed).await;
+    opened_offline(&g, false).await;
+    lost_send(&g, 0).await;
+    g.tax.last_chk_down(true);
+    HeldProbeLoopForTesting::default()
+        .tick(&g.app, &g.registry, &[FN.to_string()])
+        .await;
+    assert_eq!(node_mode(g.app.db()).await, "OFFLINE", "fixture");
+    let working = g.wp.clone();
+    g.wp = broken_key::write_path(&g).await;
+    let refused = drive(&g, CASHIER_A, "Z_REPORT", "offline-z", NO_GOODS).await;
+    assert_ne!(refused.status, 200, "fixture: {refused:?}");
+    g.wp = working;
+    g.tax.last_chk_down(false);
+    let pool = g.app.db();
+    assert_eq!(doc_state(pool, "offline-z").await, "ABORTED", "fixture");
+    assert_eq!(projection(pool).await.0, RMR, "fixture");
+    let shift = current(pool).await;
+    let stopped = put_there_by(pool, shift).await;
+    assert_eq!(
+        (stopped.1.as_str(), stopped.2.as_str()),
+        ("INLINE_OFFLINE_LIFECYCLE_ABORT_ESCALATE_MANUAL", CLPD),
+        "fixture"
+    );
+
+    let report = rule_not_accepted(&g).await;
+    assert_eq!(doc_state(pool, "offline-open").await, "CANCELLED");
+    assert_eq!(
+        projection(pool).await,
+        (RMR.to_string(), Some(shift)),
+        "the ruling does not close it: {report:?}"
+    );
+    assert!(audit_rows(pool, RESUMED).await.is_empty(), "{report:?}");
+    all_but_the_record_of_the_stop(pool).await;
+    assert_eq!(put_there_by(pool, shift).await, stopped, "still the newest");
+    never_opened_and_not_closed(&g, 0).await;
+}
+
+/// T2. The ledger state is CONSTRUCTED (`escalated_without_a_row`, as in D7). The record is the
+/// drain's stop, but it is spent: the ruling closed the shift on it, and something else put the
+/// shift into manual reconciliation again. The old stop closes it no second time.
+#[tokio::test]
+async fn t2_a_shift_never_opened_is_not_closed_on_a_spent_stop() {
+    let g = gateway(Seam::Closed).await;
+    let pool = g.app.db();
+    opened_offline(&g, false).await;
+    refused_send(&g, 0).await;
+    let shift = current(pool).await;
+    let stopped = put_there_by(pool, shift).await;
+    assert_eq!(
+        (stopped.1.as_str(), stopped.2.as_str()),
+        (HALTED, OLPD),
+        "fixture"
+    );
+    rule_not_accepted(&g).await;
+    assert_eq!(
+        projection(pool).await,
+        ("CLOSED".to_string(), Some(shift)),
+        "fixture: closed on that stop"
+    );
+    let resumed = audit_rows(pool, RESUMED).await;
+    assert_eq!(resumed.len(), 1, "fixture: {resumed:?}");
+    assert_eq!(resumed[0].1["never_opened"], true, "fixture: {resumed:?}");
+    escalated_without_a_row(pool, shift).await;
+    all_but_the_record_of_the_stop(pool).await;
+    assert_eq!(put_there_by(pool, shift).await, stopped, "still the newest");
+    never_opened_and_not_closed(&g, 1).await;
+}
