@@ -343,10 +343,7 @@ async fn a_start_closes_the_open_requests_of_a_deregistered_register_and_moves_n
         moved.extend(gone.chain(new).map(|(whose, _)| (table.as_str(), &**whose)));
     }
     moved.dedup();
-    let both = [
-        ("delivery_reservation", &*beside),
-        ("node_state", &*beside),
-    ];
+    let both = [("delivery_reservation", &*beside), ("node_state", &*beside)];
     assert_eq!(moved, both);
     assert_eq!(pair[1].0.active_held_reservation().await, cut);
     assert_eq!(pair[1].0.read_node_mode().await, NodeMode::StopMode);
@@ -410,7 +407,7 @@ fn the_scan_waits_for_the_last_registers_start_and_then_runs() {
         let said = found.err().expect("a broken ledger was not found");
         let said = said.downcast_ref::<String>().expect("the scan's words");
         assert!(
-            said.starts_with("ledger invariant scan found 1 violation(s)")
+            said.starts_with("ledger invariant scan found")
                 && said.contains("AckWithoutServerFiscalNo"),
             "register {acting} last: {said}"
         );

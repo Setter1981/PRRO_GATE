@@ -6280,10 +6280,7 @@ async fn run_harness_multi_s3(
             continue;
         }
         if matches!(op, S3Op::Core(Op::Reboot | Op::RepeatReboot)) {
-            Box::pin(start_every_register(
-                &mut pairs, &mut s3s, idx, op, &mut st,
-            ))
-            .await;
+            Box::pin(start_every_register(&mut pairs, &mut s3s, idx, op, &mut st)).await;
             continue;
         }
         let mut bystander_docs = Vec::with_capacity(pairs.len());
