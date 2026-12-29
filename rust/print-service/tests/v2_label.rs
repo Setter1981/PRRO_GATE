@@ -493,7 +493,8 @@ fn a_large_picture_goes_to_a_zpl_printer_in_parts() {
 
 #[test]
 fn a_label_is_no_longer_than_a_raw_job() {
-    let image = json!({"kind": "image", "x_mm": 0, "y_mm": 0, "data": png(2100, &vec![255; 2100 * 2100])});
+    let white = png(2100, &vec![255; 2100 * 2100]);
+    let image = json!({"kind": "image", "x_mm": 0, "y_mm": 0, "data": white});
     let refused = |language: &str, items: Value| {
         let label = json!({"width_mm": 300, "height_mm": 300, "items": items});
         let label: Label = serde_json::from_value(label).unwrap();
@@ -520,9 +521,17 @@ fn the_paper_the_copies_and_the_printers_settings() {
     let dot = json!([{"kind": "line", "x_mm": 0, "y_mm": 0, "width_mm": 1, "height_mm": 1}]);
     for (more, tspl, zpl) in [
         (json!({}), "GAP 2 mm,0 mm", "^MNY"),
-        (json!({"media": "gap", "gap_mm": 3.5}), "GAP 3.5 mm,0 mm", "^MNY"),
+        (
+            json!({"media": "gap", "gap_mm": 3.5}),
+            "GAP 3.5 mm,0 mm",
+            "^MNY",
+        ),
         (json!({"media": "black_mark"}), "BLINE 2 mm,0 mm", "^MNM"),
-        (json!({"media": "black_mark", "gap_mm": 5}), "BLINE 5 mm,0 mm", "^MNM"),
+        (
+            json!({"media": "black_mark", "gap_mm": 5}),
+            "BLINE 5 mm,0 mm",
+            "^MNM",
+        ),
         (json!({"media": "continuous"}), "GAP 0,0", "^MNN"),
     ] {
         let mut label = json!({"width_mm": 30.5, "height_mm": 20, "copies": 12, "items": dot});
@@ -636,7 +645,8 @@ async fn a_wrong_item_is_refused_by_its_number_and_its_field() {
         request(&stub.address(), &profile, &label(&right_items()))
     };
     for language in ["tspl", "zpl"] {
-        for (n, field, value, part) in [
+        #[rustfmt::skip]
+        let wrong = [
             (0, "x_mm", json!(58), "text.x_mm 58 is not on the label"),
             (0, "x_mm", json!(-0.1), "text.x_mm -0.1 is not on the label"),
             (0, "y_mm", json!(40), "text.y_mm 40 is not on the label"),
@@ -693,7 +703,8 @@ async fn a_wrong_item_is_refused_by_its_number_and_its_field() {
             (9, "data", json!("10a\u{1D}b"), "barcode.data of gs1_128 must be"),
             (9, "symbology", json!("code93"), "data of code93 must be 1 to 48 digits"),
             (9, "symbology", json!("itf14"), "data of itf14 must be 13 digits, or 14"),
-        ] {
+        ];
+        for (n, field, value, part) in wrong {
             let mut body = body(language);
             body["label"]["items"][n][field] = value;
             let a = refused(&svc, &body, "bad_request", part).await;
@@ -723,7 +734,8 @@ async fn what_one_language_does_not_have_is_refused_in_it_alone() {
     let stub = StubPrinter::recording().await;
     let svc = Service::start("").await;
     let part = "with which tspl begins its own signs";
-    for (n, field, value, with, part) in [
+    #[rustfmt::skip]
+    let wrong = [
         (0, "text", json!("a\\[R]"), "tspl", part),
         (2, "data", json!("\\["), "tspl", part),
         (0, "height_mm", json!(3), "tspl", "text.height_mm is not for tspl"),
@@ -734,7 +746,8 @@ async fn what_one_language_does_not_have_is_refused_in_it_alone() {
         (7, "data", json!("\\["), "tspl", part),
         (8, "data", json!("\\["), "tspl", part),
         (9, "data", json!("10!"), "tspl", "has \"!\", and tspl takes it"),
-    ] {
+    ];
+    for (n, field, value, with, part) in wrong {
         for language in ["tspl", "zpl"] {
             let profile = json!({"language": language});
             let mut body = request(&stub.address(), &profile, &label(&right_items()));
@@ -770,7 +783,8 @@ async fn a_wrong_label_or_printer_is_refused_by_its_field() {
         request(&stub.address(), &profile, &label(&right_items()))
     };
     let many = vec![right_items()[0].clone(); 201];
-    for (at, field, value, reason, part) in [
+    #[rustfmt::skip]
+    let wrong = [
         ("/label", "width_mm", json!(9.9), "bad_request", "label.width_mm 9.9 is outside 10..=300"),
         ("/label", "height_mm", json!(300.1), "bad_request", "label.height_mm 300.1 is outside"),
         ("/label", "width_mm", json!(58.25), "bad_request", "58.25 has more than one decimal"),
@@ -802,7 +816,8 @@ async fn a_wrong_label_or_printer_is_refused_by_its_field() {
         ("/printer/label_profile", "speed", json!(0), "bad_printer", "speed 0 is outside 1..="),
         ("/printer/label_profile", "tear", json!(1), "bad_request", "unknown field `tear`"),
         ("/printer/connection", "address", json!("x"), "bad_printer", "printer.connection: address"),
-    ] {
+    ];
+    for (at, field, value, reason, part) in wrong {
         for language in ["tspl", "zpl"] {
             let mut body = right(language);
             body.pointer_mut(at).unwrap()[field] = value.clone();
@@ -810,13 +825,15 @@ async fn a_wrong_label_or_printer_is_refused_by_its_field() {
             assert_eq!(a["item_index"], Value::Null, "{a}");
         }
     }
-    for (language, field, value, part) in [
+    #[rustfmt::skip]
+    let wrong = [
         ("tspl", "density", json!(16), "density 16 is outside 0..=15"),
         ("zpl", "density", json!(31), "density 31 is outside 0..=30"),
         ("tspl", "speed", json!(19), "speed 19 is outside 1..=18"),
         ("zpl", "speed", json!(15), "speed 15 is outside 1..=14"),
         ("zpl", "code_page", json!("cp1251"), "code_page \"cp1251\" is not for zpl"),
-    ] {
+    ];
+    for (language, field, value, part) in wrong {
         let mut body = right(language);
         body["printer"]["label_profile"][field] = value;
         refused(&svc, &body, "bad_printer", part).await;
@@ -825,10 +842,10 @@ async fn a_wrong_label_or_printer_is_refused_by_its_field() {
     body["label"]["media"] = json!("continuous");
     body["label"]["gap_mm"] = json!(0);
     refused(&svc, &body, "bad_request", "gap_mm is not for continuous").await;
-    for (feed, part) in [(json!(100.5), "is outside 0..=100"), (json!(1.25), "one decimal")] {
+    for (feed, part) in [(100.5, "is outside 0..=100"), (1.25, "one decimal")] {
         let mut body = right("zpl");
         body["label"]["media"] = json!("continuous");
-        body["label"]["feed_mm"] = feed;
+        body["label"]["feed_mm"] = json!(feed);
         refused(&svc, &body, "bad_request", part).await;
     }
     for every in [0, 1000] {

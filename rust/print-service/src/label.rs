@@ -872,7 +872,7 @@ fn barcode_data(symbology: Symbology, data: &str) -> Result<String, String> {
             return Ok(data.to_string());
         }
         Symbology::Itf => {
-            if !digits || !long || count % 2 != 0 {
+            if !digits || !long || !count.is_multiple_of(2) {
                 return Err(format!(
                     "data of itf must be an even number of digits, {most} at most"
                 ));
