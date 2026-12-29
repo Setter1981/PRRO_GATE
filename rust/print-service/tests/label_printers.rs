@@ -353,5 +353,6 @@ async fn the_list_of_version_1_knows_nothing_of_them() {
     let with = Service::start(&format!("{receipts}{DOC_EXAMPLE}{BARE}")).await;
     let list = with.text("/v1/printers").await;
     assert_eq!(list, without.text("/v1/printers").await);
-    assert!(list.starts_with(r#"{"schema_version":1,"printers":[{"#), "{list}");
+    let begins = r#"{"schema_version":1,"printers":[{"#;
+    assert!(list.starts_with(begins), "{list}");
 }
