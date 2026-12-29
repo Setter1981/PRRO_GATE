@@ -682,7 +682,6 @@ fn shape(s: &Snap) -> Shape<'_> {
 }
 
 const OLPD: &str = "OPENED_LOCAL_PENDING_DRAIN";
-const RMR: &str = "REQUIRES_MANUAL_RECONCILIATION";
 
 /// The session's content documents (everything but the END), `lnd` order: `type:state`.
 async fn content_docs(pool: &SqlitePool) -> Vec<String> {
@@ -999,15 +998,15 @@ async fn an_end_taken_whose_confirmation_was_lost_is_closed_as_issued() {
 
 // ─── 5. the END refused ──────────────────────────────────────────────────────
 
-/// A definite refusal of the END: the END `REJECTED`, the shift in manual reconciliation, the
-/// register still `GOING_ONLINE` (the drain's manual-reconciliation guard keeps it from running).
+/// A definite refusal of the END: the END `REJECTED`, the shift where it was, the register still
+/// `GOING_ONLINE` (the next END is not due yet: `session_end_refused.rs`).
 #[tokio::test]
 async fn a_refused_end_is_not_closed_over() {
     let g = gateway().await;
     offline_session_ready_to_drain(&g).await;
     g.tax.fault_in(END_SEND, WireFault::Refuse);
-    let stopped = ("DRAINING", "GOING_ONLINE", RMR, Some("REJECTED"), 1);
-    assert_held_as_it_was(&g, "5 refused", 0, stopped, 1).await;
+    let refused = ("DRAINING", "GOING_ONLINE", OLPD, Some("REJECTED"), 1);
+    assert_held_as_it_was(&g, "5 refused", 0, refused, 0).await;
 }
 
 // ─── 7. no END minted: the process died after the last content ACK ──────────

@@ -294,6 +294,12 @@ pub enum ReplenishError {
     /// post-wire refusal leaves THEIR tip advanced and OURS untouched — a fork the operator only
     /// meets when the next document earns `-12`.
     FenceActive { fiscal_number: String },
+    /// The tax service no longer holds the register (`services::deregistered`): refused BEFORE the
+    /// request is built.
+    RegisterDeregistered { fiscal_number: String },
+    /// The tax service's "not registered" stands (`registration_check::suspicion_stands`): refused
+    /// BEFORE the request is built, whoever asks — it takes the request as a link of the chain.
+    RegistrationNotConfirmed { fiscal_number: String },
     /// An earlier code request's answer was lost and whether the tax service processed it is not
     /// settled yet (its latest check could not be asked, or does not tell — `reason`): a new
     /// request would be built on a seed that may be stale, so it is refused BEFORE it is built —
@@ -357,6 +363,17 @@ impl std::fmt::Display for ReplenishError {
                  fence) — a document is in flight on this chain and its outcome is not yet \
                  applied. Nothing was sent to DPS. RESOLVE THE IN-FLIGHT DELIVERY FIRST (let it \
                  settle, or complete the held reservation), then request codes again."
+            ),
+            ReplenishError::RegisterDeregistered { fiscal_number } => write!(
+                f,
+                "replenish refused: FN {fiscal_number}: {}. Nothing was sent.",
+                crate::services::deregistered::REFUSAL
+            ),
+            ReplenishError::RegistrationNotConfirmed { fiscal_number } => write!(
+                f,
+                "{}: replenish refused: FN {fiscal_number}: the tax service says the register is \
+                 not registered, and that is not confirmed yet. Nothing was sent.",
+                crate::services::deregistered::REGISTRATION_NOT_CONFIRMED
             ),
             ReplenishError::PendingClear {
                 fiscal_number,
@@ -1034,7 +1051,7 @@ pub(crate) async fn settle_before_document(
     .await;
     match settled {
         Ok(None) => {}
-        Ok(Some(ClearOutcome::StillOutstanding(reason))) => tracing::warn!(
+        Ok(Some(ClearOutcome::StillOutstanding(reason))) => tracing::info!(
             fiscal_number,
             %reason,
             "a lost code-request answer is still not settled; the document goes on as it is"
@@ -1136,7 +1153,7 @@ pub async fn settle_with_latest_answer(
     }
     .await;
     match settled {
-        Ok(Some(ClearOutcome::Processed { .. })) => tracing::warn!(
+        Ok(Some(ClearOutcome::Processed { .. })) => tracing::info!(
             fiscal_number,
             trigger,
             "a lost code-request answer: the tax service processed the request — the chain seed \
@@ -1244,6 +1261,8 @@ impl OfflineCodeReplenishService {
         // The gate is an in-process `tokio::sync::Mutex` held OUTSIDE every
         // `with_immediate` envelope (invariant #1 / fn_gate module contract).
         let _gate = app.acquire_fn_gate(fiscal_number).await;
+        let watched = app.watch_registration(fiscal_number, dps);
+        let dps: &dyn DpsChannel = &watched;
 
         // ── Step 2: read chain tip ────────────────────────────────────────
         let pool = app.db();
@@ -1251,6 +1270,21 @@ impl OfflineCodeReplenishService {
             .await
             .map_err(ReplenishError::Db)?
             .ok_or(ReplenishError::NodeStateMissing)?;
+        if ns.mode == NodeMode::Deregistered {
+            return Err(ReplenishError::RegisterDeregistered {
+                fiscal_number: fiscal_number.to_string(),
+            });
+        }
+        // The door of every code request. Readings are recorded under the lease of Step 1, so the
+        // answer holds until the wire.
+        if crate::services::registration_check::suspicion_stands(pool, fiscal_number)
+            .await
+            .map_err(ReplenishError::Db)?
+        {
+            return Err(ReplenishError::RegistrationNotConfirmed {
+                fiscal_number: fiscal_number.to_string(),
+            });
+        }
 
         // ── Step 2b: bd PRRO_GATE-knk — refuse on a diverged chain, BEFORE the wire ──
         //

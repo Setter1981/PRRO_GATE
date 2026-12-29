@@ -42,9 +42,50 @@ use crate::db::repositories::audit_log;
 use crate::db::repositories::delivery_reservation;
 use crate::db::repositories::fiscal_documents::TransitionOutcome;
 use crate::db::repositories::offline_sessions::{self, NewOpeningSession};
-use crate::db::tx::with_immediate;
+use crate::db::tx::{with_immediate, WriteTxConn};
 use crate::services::time_budget::{Clock, SystemClock};
 use crate::services::write_path::types::hex_encode_lower as hex_lower;
+
+/// Open the offline session `session_id` of `fiscal_number` inside the caller's `BEGIN IMMEDIATE`:
+/// the row `OPENING → OPEN` and `OFFLINE_SESSION_OPENED`. The caller has judged the fence.
+pub(crate) async fn open_session_tx(
+    tx: &mut WriteTxConn<'_>,
+    session_id: OfflineSessionId,
+    fiscal_number: &str,
+    opened_at: &str,
+) -> anyhow::Result<()> {
+    offline_sessions::insert_opening(
+        tx,
+        &NewOpeningSession {
+            offline_session_id: session_id,
+            fiscal_number,
+            opened_at,
+        },
+    )
+    .await?;
+    let outcome = offline_sessions::transition_state(
+        tx,
+        session_id,
+        OfflineSessionState::Opening,
+        OfflineSessionState::Open,
+        None,
+    )
+    .await?;
+    if outcome != TransitionOutcome::Applied {
+        bail!("Opening→Open transition produced unexpected outcome: {outcome:?}");
+    }
+    audit_log::append_tx(
+        tx,
+        "offline_session",
+        &hex_lower(session_id.as_bytes()),
+        "OFFLINE_SESSION_OPENED",
+        Severity::Info,
+        None,
+        None,
+    )
+    .await?;
+    Ok(())
+}
 
 /// Coordinator for offline-session state-machine writes.
 ///
@@ -101,37 +142,7 @@ impl OfflineSessionService {
                         "open_session refused: FN {fn_owned} has an active delivery reservation (S7-2 fence)"
                     ));
                 }
-                offline_sessions::insert_opening(
-                    tx,
-                    &NewOpeningSession {
-                        offline_session_id: session_id,
-                        fiscal_number: &fn_owned,
-                        opened_at: &opened_at,
-                    },
-                )
-                .await?;
-                let outcome = offline_sessions::transition_state(
-                    tx,
-                    session_id,
-                    OfflineSessionState::Opening,
-                    OfflineSessionState::Open,
-                    None,
-                )
-                .await?;
-                if outcome != TransitionOutcome::Applied {
-                    bail!("Opening→Open transition produced unexpected outcome: {outcome:?}");
-                }
-                let id_hex = hex_lower(session_id.as_bytes());
-                audit_log::append_tx(
-                    tx,
-                    "offline_session",
-                    &id_hex,
-                    "OFFLINE_SESSION_OPENED",
-                    Severity::Info,
-                    None,
-                    None,
-                )
-                .await?;
+                open_session_tx(tx, session_id, &fn_owned, &opened_at).await?;
                 Ok::<OfflineSessionId, anyhow::Error>(session_id)
             })
         })

@@ -151,6 +151,38 @@ impl UnsettledCodesMarks {
     }
 }
 
+/// The registers the tax service answered "not registered" (`-13`) about in ANY call, to be asked
+/// about out of turn by the registration check's loop at its next pass
+/// (`runtime::registration_loop`) — one instance per [`App`](crate::App)
+/// ([`App::registration_wishes`](crate::App::registration_wishes)), filed by the channel every such
+/// call goes through (`services::registration_watch`).
+///
+/// A HINT, as [`UnsettledCodesMarks`]: a wish decides nothing, it only brings the question forward.
+/// A restart loses it — the start asks about every register.
+#[derive(Debug, Default)]
+pub struct RegistrationWishes {
+    asked: Mutex<HashSet<String>>,
+}
+
+impl RegistrationWishes {
+    pub fn ask_out_of_turn(&self, fiscal_number: &str) {
+        self.lock().insert(fiscal_number.to_string());
+    }
+
+    pub fn is_filed(&self, fiscal_number: &str) -> bool {
+        self.lock().contains(fiscal_number)
+    }
+
+    /// The wish is met: the register is about to be asked about.
+    pub fn take(&self, fiscal_number: &str) -> bool {
+        self.lock().remove(fiscal_number)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.asked.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

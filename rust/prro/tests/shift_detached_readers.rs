@@ -1,8 +1,7 @@
 //! A new shift during a long outage ("variant A", design 2026-12-20), slice 4: every reader of
 //! "the register's shift" is exact beside a DETACHED shift — a shift closed offline
 //! (`CLOSING_LOCAL_PENDING_DRAIN`, or `REQUIRES_MANUAL_RECONCILIATION` after a stop) that is not
-//! the register's current one, made here by the slice-2 detaching open behind the TEST-ONLY seam
-//! (a production build cannot open it).
+//! the register's current one, made here by the detaching open.
 //!
 //! The rule: a reader that means "the register's shift" reads the CURRENT shift; a reader that
 //! means "is the register quiet" counts EVERY not-closed row, detached ones in manual
@@ -196,7 +195,7 @@ struct Gateway {
     _dir: tempfile::TempDir,
 }
 
-/// The gateway with the slice-2 seam OPEN (the detaching open admitted offline); `carry` — FN's
+/// The gateway; `carry` — FN's
 /// cash between shifts is carried (else reset).
 async fn gateway(carry: bool) -> Gateway {
     let dir = tempfile::tempdir().unwrap();
@@ -278,8 +277,8 @@ async fn gateway(carry: bool) -> Gateway {
     let registry = BindingsRegistry::build_from_db(app.db_secure(), app.db(), dps, &FixtureLoader)
         .await
         .expect("build_from_db");
-    let binding = InlineWritePath::new(app.clone(), Arc::new(registry));
-    let wp: Arc<dyn WritePathEntry> = Arc::new(binding.with_shift_open_beside_closing());
+    let wp: Arc<dyn WritePathEntry> =
+        Arc::new(InlineWritePath::new(app.clone(), Arc::new(registry)));
     Gateway {
         cfg,
         app,

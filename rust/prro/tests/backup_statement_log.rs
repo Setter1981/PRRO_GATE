@@ -22,6 +22,51 @@ fn sqlx_warnings() -> u64 {
         .sum()
 }
 
+/// The journal takes sqlx's slow-statement WARN, at the place sqlx really logs it from, for the
+/// surroundings (a slow disk) — and that one file of the dependency only.
+#[tokio::test]
+async fn a_slow_statement_is_the_surroundings_not_our_defect() {
+    use prro::problems::{classify, safe_location, ProblemClass, Source, KIND_LOG_WARN};
+    use tracing_subscriber::layer::SubscriberExt;
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::registry().with(logs::ErrorCountLayer),
+    )
+    .expect("this test's own process");
+    let opts = SqliteConnectOptions::from_str("sqlite::memory:")
+        .unwrap()
+        .log_slow_statements("warn".parse().unwrap(), Duration::ZERO);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE t (x INTEGER)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let codes: Vec<String> = logs::snapshot()
+        .iter()
+        .filter(|s| s.target == "sqlx::query" && s.level == "WARN")
+        .map(|s| safe_location(&s.location).expect("a path token"))
+        .collect();
+    assert!(!codes.is_empty(), "the statement is logged as slow");
+    for code in &codes {
+        assert_eq!(
+            classify(Source::Log, KIND_LOG_WARN, code),
+            ProblemClass::Environment,
+            "{code}"
+        );
+    }
+    assert_eq!(
+        classify(
+            Source::Log,
+            KIND_LOG_WARN,
+            "sqlx-core/src/pool/inner.rs:300"
+        ),
+        ProblemClass::OurDefect
+    );
+}
+
 #[tokio::test]
 async fn the_backup_connection_logs_no_slow_statement_and_the_pool_still_does() {
     use tracing_subscriber::layer::SubscriberExt;

@@ -1,4 +1,5 @@
 live-dps	prro	prro	update::controller::tests::a_ban_switched_on_while_the_loop_waits_for_quiet_holds	false
+live-dps	prro	prro	update::controller::tests::a_check_without_an_answer_is_no_problem_of_the_journal	false
 live-dps	prro	prro	update::controller::tests::a_clock_set_back_starts_the_count_again	false
 live-dps	prro	prro	update::controller::tests::a_detached_controller_installs_nothing	false
 live-dps	prro	prro	update::controller::tests::a_failed_check_records_prints_and_logs_no_credentials	false

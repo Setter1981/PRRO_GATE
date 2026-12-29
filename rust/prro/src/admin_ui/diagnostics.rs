@@ -484,9 +484,20 @@ async fn register_lines(
 // ───────────────────────────── the live check in words ─────────────────────────────
 
 /// A tax-service error in words — never its text (it may name the address); the details go
-/// to the service log.
+/// to the service log — as a warning only where the fault may be ours (an answer we could not
+/// read, a request of ours that cannot be); no link and a refusal are what the check is for.
 fn dps_error_words(e: &DpsError) -> &'static str {
-    tracing::warn!(target: "prro::admin_ui", error = %e, "DPS live check: a request failed");
+    if matches!(
+        e,
+        DpsError::Decode(_)
+            | DpsError::ServerFiscalIdMismatch { .. }
+            | DpsError::QueryNotSupported(_)
+            | DpsError::Internal(_)
+    ) {
+        tracing::warn!(target: "prro::admin_ui", error = %e, "DPS live check: a request failed");
+    } else {
+        tracing::info!(target: "prro::admin_ui", error = %e, "DPS live check: a request failed");
+    }
     match e {
         DpsError::Transport(_) => "немає з'єднання з ДПС",
         DpsError::RemoteStatus { .. } | DpsError::Authorization { .. } => "ДПС відмовила в доступі",
@@ -1053,5 +1064,37 @@ mod tests {
             assert!(!words.contains("secret-host"), "{error:?}: {words}");
             assert!(seen.insert(words), "{error:?}: {words} repeats");
         }
+    }
+
+    /// No link to the tax service and its refusal, asked by a person on a page, warn of nothing
+    /// (the problem journal counts a warning as our defect); an answer that could not be read does
+    /// — for the live check and for the command API alike.
+    #[test]
+    fn only_an_answer_that_could_not_be_read_warns() {
+        use crate::admin_ui::dps_fill::not_answered;
+        use crate::transports::dps_cmd::CmdOutcome;
+        use tracing_subscriber::layer::SubscriberExt;
+        let _log = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(crate::telemetry::logs::ErrorCountLayer),
+        );
+        let warned = || {
+            crate::telemetry::logs::snapshot()
+                .iter()
+                .filter(|s| s.target == "prro::admin_ui")
+                .count()
+        };
+        dps_error_words(&DpsError::Transport("x".into()));
+        dps_error_words(&DpsError::Authorization {
+            code: -13,
+            kind: AuthorizationKind::FiscalNumberNotRegistered,
+            message: "x".into(),
+        });
+        not_answered(&CmdOutcome::<()>::Transport("x".into()));
+        not_answered(&CmdOutcome::<()>::NotFound);
+        assert_eq!(warned(), 0);
+        dps_error_words(&DpsError::Decode("x".into()));
+        assert_eq!(warned(), 1);
+        not_answered(&CmdOutcome::<()>::Decode("x".into()));
+        assert_eq!(warned(), 2);
     }
 }

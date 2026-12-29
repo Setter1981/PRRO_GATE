@@ -51,7 +51,7 @@ use prro::crypto::provider::{
     CertDer, CryptoProvider, DstuVerifyResult, SignCmsRequest, SignedCmsBytes,
 };
 use prro::crypto::session::SigningSession;
-use prro::db::models::enums::{DocState, NodeMode, ShiftState};
+use prro::db::models::enums::{DocState, DocType, NodeMode, ShiftState};
 use prro::db::repositories::cashier_roles::{self, CashierRole};
 use prro::db::repositories::operators as ops_repo;
 use prro::runtime::bindings::{BindingsRegistry, KeyLoadFailure, OperatorKeyLoader};
@@ -65,7 +65,7 @@ use crate::common::scripted_dps::{
 use crate::common::DetCrypto;
 use crate::interp::FuzzCtx;
 use crate::model::{ExpectedOutcome, RefModel};
-use crate::op::{Basket, DpsScript, Op, RoundedReceipt};
+use crate::op::{Aim, Basket, DpsScript, Op, RoundedReceipt};
 use crate::slice3::{self, S3Model, S3Op};
 
 /// The lane's cashiers: two senior, two ordinary. Every register knows all four (an `operators`
@@ -160,6 +160,10 @@ pub enum ROp {
     /// PRRO_GATE-91b — the automatic Z's tick for register `reg` (a due shift is closed by its Z,
     /// signed as the shift's opener — `auto_z.rs` recovers the signer from the SHIFT_OPEN).
     AutoZTick { reg: u8 },
+    /// bd `PRRO_GATE-ljsc` — the register comes back and the END of its session is answered `how`
+    /// (a fault on top of the server's rules, which never refuse an END). Drawn only by
+    /// `refused_end::reality_case`, after every other step.
+    EndRefused { reg: u8, how: Aim },
 }
 
 impl ROp {
@@ -172,6 +176,7 @@ impl ROp {
             ROp::Doc { reg, .. }
             | ROp::GoOffline { reg }
             | ROp::GoOnline { reg }
+            | ROp::EndRefused { reg, .. }
             | ROp::AutoZTick { reg } => *reg,
             ROp::AdvanceClock(_) => 0,
         }
@@ -235,6 +240,7 @@ pub fn case() -> impl Strategy<Value = RealityCase> {
                         ROp::Doc { reg, .. }
                         | ROp::GoOffline { reg }
                         | ROp::GoOnline { reg }
+                        | ROp::EndRefused { reg, .. }
                         | ROp::AutoZTick { reg } => reg,
                         ROp::AdvanceClock(_) => 0,
                     },
@@ -515,6 +521,8 @@ pub enum Plan {
         cohort: Vec<(i64, DocKind, String)>,
         end_signer: Option<String>,
         halt: Option<(usize, String)>,
+        /// The END's answer, when it is not taken ([`ROp::EndRefused`]).
+        end_refused: Option<Aim>,
     },
     /// Not driven (the reason names the composite the lane does not model).
     Skip(&'static str),
@@ -545,6 +553,11 @@ impl Plan {
             } => "refused: the cashier's shift is open elsewhere",
             Plan::Refused { code: Some(_), .. } => "refused: the close rule",
             Plan::Refused { code: None, .. } => "refused: Z on a held shift",
+            Plan::Drain {
+                halt: None,
+                end_refused: Some(_),
+                ..
+            } => "drain taken but for its END",
             Plan::Drain { halt: None, .. } => "drain taken whole",
             Plan::Drain {
                 halt: Some((0, _)), ..
@@ -616,7 +629,8 @@ pub fn plan(
             kind: None,
             wire: None,
         },
-        ROp::GoOnline { .. } => plan_drain(world, r, reg, model),
+        ROp::GoOnline { .. } => plan_drain(world, r, reg, model, None),
+        ROp::EndRefused { how, .. } => plan_drain(world, r, reg, model, Some(how)),
         ROp::Doc { kind, .. } => plan_doc(world, r, reg, model, s3, kind, who),
         ROp::AutoZTick { .. } => plan_auto_z(world, r, model, who),
         ROp::AdvanceClock(_) => {
@@ -731,15 +745,21 @@ fn plan_doc(
         }
         RKind::Open => {
             // Item 5b — production's offline open guard (`inline::cashier_shift_open_elsewhere`):
-            // an offline register with no active shift of its own refuses, before anything is
-            // minted, a cashier who is the opener of a shift active on another register
-            // (`model.cashier_busy_elsewhere`, set by the lane from the other registers).
+            // an offline register with no active shift of its own, or with one closing in the
+            // drain, refuses, before anything is minted, a cashier who is the opener of a shift
+            // active on another register (`model.cashier_busy_elsewhere`, set by the lane from
+            // the other registers). The code reserve and the time limits are asked before it.
             if offline
                 && model.cashier_busy_elsewhere
                 && matches!(
                     model.shift_state,
-                    ShiftState::Created | ShiftState::Closed | ShiftState::Error
+                    ShiftState::Created
+                        | ShiftState::Closed
+                        | ShiftState::Error
+                        | ShiftState::ClosingLocalPendingDrain
                 )
+                && !model.close_reserve_refuses(DocType::ShiftOpen)
+                && model.time_would_refuse(DocType::ShiftOpen).is_none()
             {
                 // The interpreter reports the refusal as the `FiscalError`'s Debug, which names
                 // this variant (its HTTP code, CASHIER_SHIFT_OPEN_ELSEWHERE, is pinned by
@@ -772,7 +792,13 @@ pub fn early_signer_refusal(reg: &RegReality, model: &RefModel, who: &str) -> bo
     locally_open(model) && reg.opener.as_deref() != Some(who)
 }
 
-fn plan_drain(world: &ServerWorld, r: usize, reg: &RegReality, model: &RefModel) -> Plan {
+fn plan_drain(
+    world: &ServerWorld,
+    r: usize,
+    reg: &RegReality,
+    model: &RefModel,
+    how: Option<Aim>,
+) -> Plan {
     let go_online = || Plan::Core {
         op: S3Op::Core(Op::GoOnline(DpsScript::ack_path())),
         kind: None,
@@ -825,6 +851,7 @@ fn plan_drain(world: &ServerWorld, r: usize, reg: &RegReality, model: &RefModel)
                 cohort,
                 end_signer: None,
                 halt: Some((i, refusal)),
+                end_refused: None,
             };
         }
         w.take(r, *kind, signer);
@@ -839,6 +866,7 @@ fn plan_drain(world: &ServerWorld, r: usize, reg: &RegReality, model: &RefModel)
     }
     Plan::Drain {
         cohort,
+        end_refused: how.filter(|_| end_signer.is_some()),
         end_signer,
         halt: None,
     }

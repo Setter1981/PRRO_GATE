@@ -276,13 +276,17 @@ async fn dies_over_the_begin(g: &mut Gateway, idem: &str, at: &[(&str, &str, Opt
 
 // ─── the automatic Z ─────────────────────────────────────────────────────────────
 
-/// The ticks land while the register is `GOING_ONLINE` / `STOP_MODE`, more of them than there are
-/// attempts: each says why, none makes a request. The first tick after the register is `ONLINE`
+/// The ticks land while the register is `GOING_ONLINE` / `STOP_MODE` (over the session's held END:
+/// it waits for the tax service), more of them than there are attempts: each says why, none makes a
+/// request. The first tick after the register is `ONLINE`
 /// again issues the Z — one, for either trigger.
 #[tokio::test]
 async fn an_automatic_z_first_due_while_the_register_is_not_serving() {
     for trigger in [Trigger::Limit, Trigger::Schedule] {
-        for (stopped, code) in [(false, "NODE_GOING_ONLINE"), (true, "NODE_STOP_MODE")] {
+        for (stopped, code) in [
+            (false, "NODE_GOING_ONLINE"),
+            (true, "NODE_WAITS_TAX_SERVICE"),
+        ] {
             eprintln!("TRACE ─── {trigger:?}, {code}");
             let g = if stopped {
                 stopped_over_the_end().await

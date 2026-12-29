@@ -29,9 +29,23 @@ test_tool = "nextest"
 # YAML); neither executes `prro/src`, which is the only thing this run mutates,
 # so neither could ever kill one of these mutants. Behavioural coverage is
 # untouched. Anything that DOES exercise `prro/src` must never be added here.
+#
+# `--max-fail 1:immediate` (2026-12-28): a mutant is caught by its FIRST failing test, and the
+# verdict needs nothing more. Without it nextest stops starting new tests at that failure but
+# WAITS for the ones already running — and those are the invariant fuzzer's long capstones.
+# Measured on the build server (legs 4 and 56 of #667): the killing test failed in about a
+# second, "Cancelling due to test failure: 15 tests still running", and the run then ended at
+# 1968-2298 s — every caught mutant cost over half an hour for a verdict known long before.
+# The unmutated baseline has no failure, so it runs whole as before; a mutant no test fails on
+# runs whole too, so MISSED means what it meant. Nothing about what is tested changes.
 additional_cargo_test_args = [
     "-E",
     "not (binary(cs1_test_provenance) or binary(cs1r4_integrity_job_coverage))",
+    "--max-fail",
+    "1:immediate",
+    # The fuzzer's long tests start last (`rust/.config/nextest.toml`, profile `mutants`).
+    "--profile",
+    "mutants",
 ]
 
 # ── FW-1 confirmed dead / deliberately-retained survivors ──
@@ -116,4 +130,14 @@ exclude_re = [
     # that stay in scope (ZTotals, shift_totals, shift_cash, number_html, tax_amounts,
     # receipt_doc_type, period_totals, backup_is_late, known_register, unhex16).
     "admin_ui/ledger\\.rs:.* (in|replace) (shifts|shift|receipt|period|shift_row|opened_closed|who|opt_money|doc_state_badge|number_note|not_found|bad_request|backup_section)( |$)",
+
+    # ── a combinatorial repeat, not a gap (operator's decision 2026-12-27) ──
+    # Three functions of the cash ledger return five sums as one tuple. For such a return the
+    # tool tries every combination of 0 / 1 / -1 over the five places: 3^5 = 243 mutants a
+    # function, 729 of the 1735 in the diff of the pull request that first touched all three.
+    # Kept in scope, 11 a function: all zeros, and each place alone as 1 and as -1 — every sum is
+    # still judged by itself. Excluded: a replacement with two or more non-zero places (after
+    # " with " the name holds only the digits 0 and 1, so two 1s are two non-zero places). The
+    # other mutants of these functions (operators, conditions) are untouched.
+    "services/cash_ledger\\.rs:.* replace (sum_shift_cash|aggregate_shift_cash|aggregate_shift_cash_tx) -> .* with .*1.*1",
 ]

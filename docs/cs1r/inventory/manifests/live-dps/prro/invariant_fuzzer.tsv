@@ -16,6 +16,8 @@ live-dps	prro	prro::invariant_fuzzer	chain_continuity_previous_hash_equals_prior
 live-dps	prro	prro::invariant_fuzzer	crash_after_offline_ack_reboot_converges_single_issue	false
 live-dps	prro	prro::invariant_fuzzer	crash_and_reboot_are_fault_without_mutation	false
 live-dps	prro	prro::invariant_fuzzer	dead_until_reboot_skips_ops_after_composition_crash	false
+live-dps	prro	prro::invariant_fuzzer	deregistered::a_register_deregistered_online_is_frozen	false
+live-dps	prro	prro::invariant_fuzzer	deregistered::a_register_deregistered_with_undelivered_documents_is_frozen	false
 live-dps	prro	prro::invariant_fuzzer	differential_catches_lnd_divergence	false
 live-dps	prro	prro::invariant_fuzzer	differential_clean_online_sell_sequence_matches_model	false
 live-dps	prro	prro::invariant_fuzzer	differential_go_online_ledger_matches_model	false
@@ -77,8 +79,17 @@ live-dps	prro	prro::invariant_fuzzer	harness_offline_operator_accepted_held_drai
 live-dps	prro	prro::invariant_fuzzer	harness_offline_seeded	false
 live-dps	prro	prro::invariant_fuzzer	harness_online_operator_accepted_after_badhashprev_hold_seed_advance	false
 live-dps	prro	prro::invariant_fuzzer	harness_online_seeded	false
+live-dps	prro	prro::invariant_fuzzer	harness_outage_days	false
+live-dps	prro	prro::invariant_fuzzer	harness_outage_days_multi_fn	false
 live-dps	prro	prro::invariant_fuzzer	harness_reality	false
 live-dps	prro	prro::invariant_fuzzer	harness_recovered_go_online_full_snapshot_verified	false
+live-dps	prro	prro::invariant_fuzzer	harness_refused_end	false
+live-dps	prro	prro::invariant_fuzzer	harness_refused_end_multi_fn	false
+live-dps	prro	prro::invariant_fuzzer	harness_refused_end_outage	false
+live-dps	prro	prro::invariant_fuzzer	harness_refused_end_reality	false
+live-dps	prro	prro::invariant_fuzzer	harness_registration	false
+live-dps	prro	prro::invariant_fuzzer	harness_registration_multi_fn	false
+live-dps	prro	prro::invariant_fuzzer	harness_registration_outage	false
 live-dps	prro	prro::invariant_fuzzer	harness_replenish_refused_while_an_offline_backlog_rests	false
 live-dps	prro	prro::invariant_fuzzer	harness_replenish_server_reject_persists_nothing	false
 live-dps	prro	prro::invariant_fuzzer	harness_replenish_survives_crash_and_reboot	false
@@ -106,7 +117,7 @@ live-dps	prro	prro::invariant_fuzzer	interp::pin_hole2_serial_return_second_refu
 live-dps	prro	prro::invariant_fuzzer	interp::sell_with_closed_shift_is_refused	false
 live-dps	prro	prro::invariant_fuzzer	interp::valid_three_op_online_sell_sequence_all_reach_ack	false
 live-dps	prro	prro::invariant_fuzzer	invalid_and_reentry_ops_do_not_mutate	false
-live-dps	prro	prro::invariant_fuzzer	knk_t112_during_backlog_must_not_strand_the_drain	true
+live-dps	prro	prro::invariant_fuzzer	knk_t112_during_backlog_must_not_strand_the_drain	false
 live-dps	prro	prro::invariant_fuzzer	l5_probe_valid_sell_converts_and_issues	false
 live-dps	prro	prro::invariant_fuzzer	l5_probe_valid_then_ordinary_sell_composes	false
 live-dps	prro	prro::invariant_fuzzer	lost_answer_and_paid_receipts_meet_their_paths	false
@@ -163,6 +174,7 @@ live-dps	prro	prro::invariant_fuzzer	oracle::tests::z_aggregation_oracle_catches
 live-dps	prro	prro::invariant_fuzzer	oracle::tests::z_numbers_rise_by_exactly_one_over_issued_reports	false
 live-dps	prro	prro::invariant_fuzzer	oracle::tests::z_turnover_is_the_receipts_totals_net_of_change	false
 live-dps	prro	prro::invariant_fuzzer	oracle::z_oracle_rounding_reproduces_webchecks_reference	false
+live-dps	prro	prro::invariant_fuzzer	outage_lanes_reach_detached_shifts	false
 live-dps	prro	prro::invariant_fuzzer	p01g_operator_accepted_after_restart_seed_advance_must_match_the_model	false
 live-dps	prro	prro::invariant_fuzzer	paid_a_z_that_closes_nothing_leaves_the_shifts_forms_to_the_next_z	false
 live-dps	prro	prro::invariant_fuzzer	paid_change_comes_from_the_largest_cash_leg_and_the_z_counts_it_net	false
@@ -242,8 +254,9 @@ live-dps	prro	prro::invariant_fuzzer	slice3_a_refused_z_gives_its_number_back_to
 live-dps	prro	prro::invariant_fuzzer	slice3_f2_going_offline_waits_for_the_delivery_in_flight	false
 live-dps	prro	prro::invariant_fuzzer	slice3_f2_no_begin_is_minted_under_the_fence	false
 live-dps	prro	prro::invariant_fuzzer	slice3_generator_emits_every_new_intent_and_scenario	false
+live-dps	prro	prro::invariant_fuzzer	slice3_offline_z_goes_over_an_unconfirmed_online_receipt_at_any_age	false
 live-dps	prro	prro::invariant_fuzzer	slice3_offline_z_over_24h_goes_over_an_unconfirmed_online_receipt	false
-live-dps	prro	prro::invariant_fuzzer	slice3_offline_z_waits_for_an_unconfirmed_online_receipt	false
+live-dps	prro	prro::invariant_fuzzer	slice3_online_z_over_24h_goes_over_an_unconfirmed_receipt	false
 live-dps	prro	prro::invariant_fuzzer	slice3_p9_after_a_restart_the_code_request_is_still_our_tip	false
 live-dps	prro	prro::invariant_fuzzer	slice3_plain_cashiers_z_after_the_ruling_is_refused	false
 live-dps	prro	prro::invariant_fuzzer	slice3_restart_mid_drain_then_the_drain_finalizes	false
@@ -320,6 +333,7 @@ live-dps	prro	prro::invariant_fuzzer	teeth_x2_single_active_session_not_flagged	
 live-dps	prro	prro::invariant_fuzzer	teeth_x_report_side_effect_free_and_snapshots_model	false
 live-dps	prro	prro::invariant_fuzzer	time_axis_a_gap_between_sessions_counts_unless_a_receipt_was_registered_online	false
 live-dps	prro	prro::invariant_fuzzer	time_axis_a_lifted_limit_admits_and_records_the_crossing_once	false
+live-dps	prro	prro::invariant_fuzzer	time_axis_a_shift_open_is_refused_past_the_offline_limits	false
 live-dps	prro	prro::invariant_fuzzer	time_axis_a_shift_past_24h_refuses_receipts_and_the_auto_z_closes_it	false
 live-dps	prro	prro::invariant_fuzzer	time_axis_a_week_offline_refuses_for_the_month	false
 live-dps	prro	prro::invariant_fuzzer	time_axis_an_offline_session_past_36h_refuses_all_but_the_close	false

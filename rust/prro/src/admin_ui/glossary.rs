@@ -38,6 +38,7 @@ pub fn node_mode(mode: &str) -> Option<(&'static str, Tone)> {
         "BLOCKED" => ("заблоковано", Tone::Bad),
         "STOP_MODE" => ("стоп — потрібна людина", Tone::Bad),
         "CRYPTO_DEGRADED" => ("проблема з ключем підпису", Tone::Bad),
+        "DEREGISTERED" => ("знято з обліку в ДПС", Tone::Bad),
         _ => return None,
     })
 }
@@ -89,7 +90,19 @@ pub fn attention(code: &str) -> Option<&'static str> {
         "NODE_STOP_MODE" => {
             "Каса зупинена (стоп): продаж неможливий, доки людина не розбереться з причиною."
         }
+        "WAITS_TAX_SERVICE" => {
+            "ДПС ще не відповіла, чи прийняла останній документ каси: щойно відповість, каса \
+             запрацює сама. Нічого робити не треба."
+        }
         "NODE_BLOCKED" => "Каса заблокована: продаж неможливий.",
+        "REGISTRATION_NOT_CONFIRMED" => {
+            "ДПС відповіла, що касу не зареєстровано, і це ще не підтверджено. Служба перепитає \
+             сама; перевірте реєстрацію каси в Електронному кабінеті."
+        }
+        "REGISTER_DEREGISTERED" => {
+            "Касу знято з обліку в ДПС: жодного документа на ній більше не буде. Зареєструйте нову \
+             касу й працюйте на її номері; непередані документи залишаються тут позначеними."
+        }
         "NODE_CRYPTO_DEGRADED" => "Не вдається підписувати документи — перевірте ключ касира.",
         "DELIVERY_HELD_SELLING_OFFLINE" => {
             "Зв'язку з ДПС немає посеред передачі офлайн-документів: каса продає офлайн, а один \
@@ -121,6 +134,10 @@ pub fn attention(code: &str) -> Option<&'static str> {
         }
         "TAX_ANSWER_BEHIND" => "ДПС відповідає із запізненням: документ чекає підтвердження.",
         "DOCUMENT_NOT_CONFIRMED" => "ДПС не підтвердила документ: потрібна перевірка.",
+        "OFFLINE_SESSION_END_REFUSED" => {
+            "ДПС відмовила завершити офлайн-сесію: каса не повернеться онлайн, доки причину не \
+             усунуто. Дія — «Передати ще раз» в обслуговуванні каси."
+        }
         "HEADER_INCOMPLETE" => {
             "У шапці чеків і звітів каси бракує обов'язкового реквізиту: назви підприємства, \
              назви точки, адреси або податкового номера. Каса працює, але документи друкуються \
@@ -295,7 +312,7 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "SHIFT_DURATION_LIMIT_EXCEEDED" => "зміна триває понад 24 години",
         "AUTO_Z_QUIESCENCE_PENDING" => "автоматичний Z-звіт чекає завершення документів",
         "Z_OVER_UNCONFIRMED_DOCUMENT" => {
-            "Z-звіт видано, не чекаючи підтвердження ДПС для чеків зміни (офлайн, зміна понад 24 години)"
+            "Z-звіт видано, не чекаючи відповіді ДПС щодо чеків зміни; ці чеки враховано у звіті"
         }
         "AUTO_Z_SCHEDULED_DUE" => "настав час Z-звіту за розкладом",
         "AUTO_Z_SCHEDULED_CLOSED" => "зміну закрито Z-звітом за розкладом",
@@ -306,13 +323,31 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "OFFLINE_BEGIN_ATTEMPTS_EXHAUSTED" => {
             "офлайн-сесію не вдалося почати після кількох спроб — офлайн-продажі неможливі"
         }
+        "OFFLINE_SESSION_END_REFUSED" => "ДПС відмовила завершити офлайн-сесію",
+        "OFFLINE_END_ATTEMPTS_EXHAUSTED" => {
+            "офлайн-сесію не вдалося завершити після кількох спроб — потрібна людина"
+        }
         "INTERNAL_REQUEST_LEFT_OPEN_CLOSED" => {
             "закрито незавершений запит самого шлюзу (службу було перервано)"
         }
         // Node / offline.
         "NODE_GOING_ONLINE" => "каса повертається онлайн",
         "NODE_STOP_MODE" => "касу зупинено (стоп)",
+        "NODE_WAITS_TAX_SERVICE" => "каса чекає відповіді ДПС про попередній документ",
         "NODE_BLOCKED" => "касу заблоковано",
+        "REGISTRATION_NOT_CONFIRMED" => "ДПС відповіла, що касу не зареєстровано: заблоковано до повторної перевірки",
+        "REGISTRATION_NOT_CONFIRMED_OVER_STOP" => {
+            "ДПС відповіла, що касу не зареєстровано (каса вже була зупинена)"
+        }
+        "REGISTRATION_CONFIRMED_BLOCK_LIFTED" => "ДПС підтвердила реєстрацію каси: блокування знято",
+        "REGISTRATION_CHECK_REGISTERED" => "перевірка реєстрації: касу зареєстровано",
+        "REGISTRATION_CHECK_NOT_REGISTERED" => "перевірка реєстрації: ДПС каси не знає",
+        "REGISTRATION_CHECK_SAYS_NOTHING" => "перевірка реєстрації: ДПС не відповіла",
+        "BOOT_LEDGER_WITHOUT_NODE_STATE_DEREGISTERED" => {
+            "запис стану каси втрачено; за журналом її знято з обліку в ДПС"
+        }
+        "REGISTER_DEREGISTERED" => "касу знято з обліку в ДПС",
+        "REGISTER_DEREGISTERED_REFUSED" => "відхилено запит: касу знято з обліку в ДПС",
         "NODE_CRYPTO_DEGRADED" => "проблема з ключем підпису",
         "ADMIN_GO_OFFLINE" => "оператор перевів касу в офлайн",
         "OFFLINE_HOLD_REPLACED" => "змінено термін офлайну за командою",
@@ -331,7 +366,8 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         // Resume delivery (bd PRRO_GATE-frt): after the Accepted ruling on the document the
         // offline drain stopped at, the shifts return to their states before the stop.
         "DELIVERY_RESUMED_AFTER_STOP" => {
-            "передачу офлайн-документів продовжено: зміни повернуто до стану перед зупинкою"
+            "передачу офлайн-документів продовжено: зміни повернуто до стану перед зупинкою (зміну, \
+             відкриття якої скасовано рішенням, закрито)"
         }
         "DELIVERY_RESUME_REFUSED" => "передачу офлайн-документів не продовжено (відмова)",
         "ACCEPTED_RULING_NOT_CONFIRMED" => {
@@ -404,6 +440,9 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "REGISTER_ADOPT_ABORTED" => "прийняття каси з ДПС перервано — нічого не записано",
         "REGISTER_ADOPT_NOTHING_TO_DO" => "звірка з ДПС: ланцюжок уже продовжує останній документ",
         "REGISTER_CHAIN_START_CONFIRMED" => "ДПС підтвердила: документів цієї каси ще немає",
+        "OFFLINE_CODES_AFTER_TAKEN_NOT_ASKED" => {
+            "касу додано чи прийнято, але офлайн-коди для неї не запитано"
+        }
         // Operators / registry.
         "OPERATOR_KEY_LOAD_FAILED" => "не вдалося завантажити ключ касира",
         "OPERATOR_KEY_EXPIRING" => "ключ касира скоро закінчується",
@@ -597,6 +636,7 @@ mod tests {
             "BLOCKED",
             "STOP_MODE",
             "CRYPTO_DEGRADED",
+            "DEREGISTERED",
         ] {
             assert!(node_mode(m).is_some(), "{m}");
         }
@@ -615,8 +655,11 @@ mod tests {
         }
         for a in [
             "NODE_STOP_MODE",
+            "WAITS_TAX_SERVICE",
             "NODE_BLOCKED",
             "NODE_CRYPTO_DEGRADED",
+            "REGISTRATION_NOT_CONFIRMED",
+            "REGISTER_DEREGISTERED",
             "SHIFT_REQUIRES_MANUAL_RECONCILIATION",
             "SHIFT_ERROR",
             "SHIFT_DURATION_LIMIT_NEAR",
@@ -629,6 +672,7 @@ mod tests {
             "CODES_REQUEST_PENDING_CHECK",
             "TAX_ANSWER_BEHIND",
             "DOCUMENT_NOT_CONFIRMED",
+            "OFFLINE_SESSION_END_REFUSED",
             "HEADER_INCOMPLETE",
         ] {
             assert!(attention(a).is_some(), "{a}");

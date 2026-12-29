@@ -149,6 +149,25 @@ fn every_code_a_command_is_answered_has_a_status_of_its_own() {
     }
 }
 
+/// The problem journal shows a refusal by its class, and a code nobody decided about reads as
+/// "possibly our defect": every code collected here is decided in the table of
+/// `problems::decisions`. `IN_PROGRESS` is no refusal and is never counted
+/// (`problems::tally::record_refusal`).
+#[test]
+fn every_code_a_command_is_refused_with_is_decided_in_the_problem_journal() {
+    let undecided: BTreeSet<String> = named()
+        .into_iter()
+        .flat_map(|(place, codes)| codes.into_iter().map(move |code| (code, place)))
+        .filter(|(code, _)| code != "IN_PROGRESS" && !NOT_AN_ANSWER.contains(&code.as_str()))
+        .filter(|(code, _)| prro::problems::decisions::refusal(code).is_none())
+        .map(|(code, place)| format!("{code} ({place})"))
+        .collect();
+    assert!(
+        undecided.is_empty(),
+        "refusal codes not in REFUSALS of src/problems/decisions.rs: {undecided:#?}"
+    );
+}
+
 /// The six codes that read `500` until 2026-12-25. A `503` promises "the same request again
 /// later": the two whose document was made and is over are a `422`.
 #[test]

@@ -59,6 +59,11 @@ pub struct AppConfig {
     #[serde(default)]
     pub clock_check: ClockCheckCfg,
 
+    /// Does the tax service still hold each register (`services::registration_check`). Optional;
+    /// it cannot be turned off, only asked less often.
+    #[serde(default)]
+    pub registration: RegistrationCfg,
+
     /// The problem journal (`problems`): what went wrong on this gateway. Optional; on by
     /// default — it only reads the ledger and writes its own table.
     #[serde(default)]
@@ -655,9 +660,9 @@ pub struct OfflineCfg {
     /// (`services::offline_sync::auto_entry`): before a request is served, a connection
     /// to `[supervisor.dps].endpoint` is tried; if it cannot be opened
     /// `auto_enter_probe_attempts` times in a row and the register may work offline, it
-    /// goes offline and the request is served offline. Default OFF: an outage then holds
-    /// the document that met it, as before.
-    #[serde(default)]
+    /// goes offline and the request is served offline. Default ON (the operator, 2026-12-27);
+    /// `false`: an outage holds the document that met it.
+    #[serde(default = "default_true")]
     pub auto_enter_on_unreachable: bool,
     /// How many failed connection attempts in a row make an outage (1..=10).
     #[serde(default = "default_auto_enter_probe_attempts")]
@@ -668,9 +673,10 @@ pub struct OfflineCfg {
 
     /// Ask the tax service for offline codes by itself when a register is running low
     /// (`services::offline_sync::auto_replenish`): ONLINE, shift OPENED, nothing of an
-    /// offline session still to send, free codes at or below the minimum. Default OFF:
-    /// codes then come only from `prro admin request-offline-codes`.
-    #[serde(default)]
+    /// offline session still to send, free codes at or below the minimum; and once right after a
+    /// register was added or adopted. Default ON (the operator, 2026-12-27); `false`: codes come
+    /// only from `prro admin request-offline-codes` and the maintenance page.
+    #[serde(default = "default_true")]
     pub auto_replenish_codes: bool,
     /// Ask when a register's free codes are at or below this (1..=2000) — unless the
     /// register has its own `min_offline_codes`.
@@ -705,10 +711,10 @@ impl Default for OfflineCfg {
             enforce_offline_month_168h: None,
             emergency_regime: false,
             collector_may_force: true,
-            auto_enter_on_unreachable: false,
+            auto_enter_on_unreachable: true,
             auto_enter_probe_attempts: default_auto_enter_probe_attempts(),
             auto_enter_probe_timeout_ms: default_auto_enter_probe_timeout_ms(),
-            auto_replenish_codes: false,
+            auto_replenish_codes: true,
             auto_replenish_min_free: default_auto_replenish_min_free(),
             auto_replenish_batch: default_auto_replenish_batch(),
             auto_replenish_check_interval_seconds: default_auto_replenish_check_interval_seconds(),
@@ -742,7 +748,7 @@ fn default_auto_replenish_backoff_seconds() -> u64 {
     3600
 }
 
-/// Shared serde default for the T3 enforcement bools (default ON, RULING 3.3).
+/// Shared serde default of every `[offline]` bool that is ON when the file does not name it.
 fn default_true() -> bool {
     true
 }
@@ -1338,6 +1344,43 @@ impl ClockCheckCfg {
     pub fn clamped_max_skew_seconds(&self) -> (u64, bool) {
         let raw = self.max_skew_seconds;
         let clamped = raw.clamp(CLOCK_MAX_SKEW_MIN_SECONDS, CLOCK_MAX_SKEW_MAX_SECONDS);
+        (clamped, clamped != raw)
+    }
+}
+
+/// `[registration]` — how often the tax service is asked whether it still holds each register
+/// (`services::registration_check`). One signed question per register: at the start, then every
+/// `check_every_secs`; more often by itself while an answer "not registered" is being confirmed.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct RegistrationCfg {
+    /// **Raw value** — read it through [`RegistrationCfg::clamped_check_every_secs`].
+    pub check_every_secs: u64,
+}
+
+/// Six hours: a register taken off the books is found on the same working day even if it issues
+/// nothing; one that issues is found at its first refused document.
+pub const DEFAULT_REGISTRATION_CHECK_EVERY_SECS: u64 = 21_600;
+pub const REGISTRATION_CHECK_EVERY_MIN_SECS: u64 = 600;
+pub const REGISTRATION_CHECK_EVERY_MAX_SECS: u64 = 86_400;
+
+impl Default for RegistrationCfg {
+    fn default() -> Self {
+        Self {
+            check_every_secs: DEFAULT_REGISTRATION_CHECK_EVERY_SECS,
+        }
+    }
+}
+
+impl RegistrationCfg {
+    /// `check_every_secs` within `[REGISTRATION_CHECK_EVERY_MIN_SECS,
+    /// REGISTRATION_CHECK_EVERY_MAX_SECS]`; `(value, was_clamped)`.
+    pub fn clamped_check_every_secs(&self) -> (u64, bool) {
+        let raw = self.check_every_secs;
+        let clamped = raw.clamp(
+            REGISTRATION_CHECK_EVERY_MIN_SECS,
+            REGISTRATION_CHECK_EVERY_MAX_SECS,
+        );
         (clamped, clamped != raw)
     }
 }

@@ -52,7 +52,8 @@ HIGH-AUDIT-01), but:
 
 The backup loop emits a WARN audit (`BACKUP_ON_SAME_DEVICE`) when `[backup] dir`
 sits on the **same physical device** as the live DB — because a single disk
-failure would then destroy the ledger **and** every snapshot at once.
+failure would then destroy the ledger **and** every snapshot at once. The problems
+page shows it as one entry for the operator to act on, not as a defect.
 
 **Strongly recommended:** point `[backup] dir` at a **second physical device**
 (a separate disk, a mounted USB, or a network path the operator manages). The

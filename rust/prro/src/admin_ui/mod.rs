@@ -84,7 +84,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
@@ -553,9 +553,11 @@ pub fn router(state: AdminUiState) -> Router {
         .with_state(state)
 }
 
-/// Host check + POST origin check, then the security headers on whatever is answered.
+/// Host check + POST origin check, then the security headers on whatever is answered. A `GET`
+/// sent to the sign-in page takes the asked address along ([`pages::keep_asked`]).
 async fn guard(State(state): State<AdminUiState>, req: Request, next: Next) -> Response {
     let origins = &state.inner.origins;
+    let asked = (req.method() == Method::GET).then(|| req.uri().clone());
     let mut resp = if !origins.host_ok(req.headers()) {
         forbidden("Невідома адреса сторінки (Host). Відкрийте адмінку за адресою 127.0.0.1 або localhost.")
     } else if !origins.post_origin_ok(req.method(), req.headers()) {
@@ -563,6 +565,9 @@ async fn guard(State(state): State<AdminUiState>, req: Request, next: Next) -> R
     } else {
         next.run(req).await
     };
+    if let Some(asked) = asked.as_ref().and_then(|u| u.path_and_query()) {
+        pages::keep_asked(&mut resp, asked.as_str());
+    }
     security::apply_headers(&mut resp);
     resp
 }

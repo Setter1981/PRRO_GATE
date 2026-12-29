@@ -20,7 +20,9 @@ use crate::db::repositories::{
     ingress_inbox, node_state, offline_sessions, shifts,
 };
 use crate::db::tx::with_immediate;
+use crate::services::registration_check;
 use crate::services::shift::transition;
+use crate::services::stopped_register;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
@@ -54,8 +56,8 @@ use super::types::{
 ///   appended.  NO fiscal_documents row, NO lnd advance.  ([`run_with`]
 ///   may free the key of a "try again later" refusal instead.)
 ///
-/// A shift open beside a shift closing in the offline drain is refused
-/// (`SHIFT_CLOSING_IN_FLIGHT`), as always: [`run_with`] with the slice-2 seam closed.
+/// [`run_with`] for a request that is no Z let through over unconfirmed receipts and keeps its row
+/// when refused.
 pub async fn run(
     pool: &SqlitePool,
     pool_secure: &SqlitePool,
@@ -69,19 +71,13 @@ pub async fn run(
         driver_id,
         request_id,
         command,
-        false,
         TryAgainKey::Recorded,
         Vec::new(),
     )
     .await
 }
 
-/// [`run`] with the answer of the slice-2 seam of the design "a new shift during a long outage"
-/// (`shift_beside_closing::shift_open_beside_closing_allowed`, read once by
-/// `inline::run_staged`): `shift_open_beside_closing` — may an OFFLINE `SHIFT_OPEN` be admitted
-/// on a register whose current shift is closing in the offline drain (the DETACHING open,
-/// Step 5′ and the offline arm of Step 8′). `false` in every production build. Temporary: slice
-/// 6 of the design removes the argument with the seam.
+/// [`run`] with what only the write path's own caller (`inline::run_staged`) knows.
 ///
 /// `try_again_key`: what a refusal "try again later" does with the request's row
 /// ([`refused_key`]); with `Freed` such a `Rejected` leaves NO inbox row, only audit rows.
@@ -89,14 +85,12 @@ pub async fn run(
 /// `over_unconfirmed`: the receipts the Z gate let this Z through over (`z_builder::z_gate`;
 /// empty for anything else). Written as ONE Warning row [`Z_OVER_UNCONFIRMED_DOCUMENT_EVENT`] in
 /// the transaction that mints the Z: no Z of that kind without the row, no row without the Z.
-#[allow(clippy::too_many_arguments)]
 pub async fn run_with(
     pool: &SqlitePool,
     pool_secure: &SqlitePool,
     driver_id: &str,
     request_id: [u8; 16],
     command: CanonicalFiscalCommand,
-    shift_open_beside_closing: bool,
     try_again_key: TryAgainKey,
     over_unconfirmed: Vec<UnconfirmedReceipt>,
 ) -> anyhow::Result<WorkerProcessResult> {
@@ -179,7 +173,7 @@ pub async fn run_with(
                         // → race lost → Noop.
                         //
                         // Piece 17 (round 4 C close): forensic audit
-                        // `c-acquire-snapshot-reload-failed` commits
+                        // `C_ACQUIRE_SNAPSHOT_RELOAD_FAILED` commits
                         // ONLY when was_new=true (we won the race).
                         // Losing workers commit no audit — thundering-
                         // herd spam guard.  Winner's audit is the
@@ -219,7 +213,7 @@ pub async fn run_with(
                                         tx,
                                         "fiscal_document",
                                         &format!("{doc_id:?}"),
-                                        "c-acquire-snapshot-reload-failed",
+                                        "C_ACQUIRE_SNAPSHOT_RELOAD_FAILED",
                                         Severity::Critical,
                                         None,
                                         Some(&forensic_payload),
@@ -256,8 +250,8 @@ pub async fn run_with(
     // `opening_for_new_shift` applies the register's cash mode (migration 052): RESET
     // (the default) → 0; CARRY → the most-recently-closed shift's `cash_balance_kop`
     // (persisted as closing balance at that shift-close; 0 for the first shift) — or, when the
-    // current shift is closing in the offline drain (the detaching open, behind the slice-2
-    // seam), THAT shift's drawer (operator's decision 1 of 2026-12-20).  The mode is recorded
+    // current shift is closing in the offline drain (the detaching open),
+    // THAT shift's drawer (operator's decision 1 of 2026-12-20).  The mode is recorded
     // on the new shift with the opening (online and offline arms below).  The read is outside
     // the transaction; it cannot go stale before it: the request holds the register's write
     // lease (`App::acquire_fn_gate`, invariant #2), the drain that could close the shift runs
@@ -344,7 +338,7 @@ pub async fn run_with(
                     RejectionReason::InvalidPayload {
                         detail: "command_source_hash_mismatch".to_string(),
                     },
-                    "command_inbox_mismatch",
+                    "COMMAND_INBOX_MISMATCH",
                     Severity::Critical,
                     None,
                 )
@@ -358,7 +352,7 @@ pub async fn run_with(
                     RejectionReason::InvalidPayload {
                         detail: "command_doc_type_mismatch".to_string(),
                     },
-                    "command_inbox_mismatch",
+                    "COMMAND_INBOX_MISMATCH",
                     Severity::Critical,
                     None,
                 )
@@ -380,6 +374,9 @@ pub async fn run_with(
             //   Blocked                     → reject (operator manual recovery)
             //   StopMode                    → reject (legal hold)
             //   CryptoDegraded              → reject (crypto subsystem degraded)
+            //   Deregistered                → reject for good (no such register any more)
+            // A register that would proceed is refused all the same while a suspicion about its
+            // registration stands (Step 3a′).
             let channel = match node_state.mode {
                 NodeMode::Online => Channel::Online,
                 NodeMode::Offline | NodeMode::GoingOffline => Channel::Offline,
@@ -424,11 +421,18 @@ pub async fn run_with(
                     .await;
                 }
                 NodeMode::StopMode => {
+                    let waits_tax_service =
+                        stopped_register::waits_for_the_tax_service(&mut *tx, &fn_id).await?;
+                    let reason = if waits_tax_service {
+                        RejectionReason::NodeWaitsTaxService
+                    } else {
+                        RejectionReason::NodeStopMode
+                    };
                     return reject(
                         tx,
                         try_again_key,
                         &request_id,
-                        RejectionReason::NodeStopMode,
+                        reason,
                         "node_stop_mode",
                         Severity::Warning,
                         Some(mode_refusal_context(
@@ -457,7 +461,44 @@ pub async fn run_with(
                     )
                     .await;
                 }
+                NodeMode::Deregistered => {
+                    return reject(
+                        tx,
+                        try_again_key,
+                        &request_id,
+                        RejectionReason::RegisterDeregistered,
+                        "register_deregistered",
+                        Severity::Warning,
+                        Some(mode_refusal_context(
+                            &fn_id,
+                            command.doc_type,
+                            node_state.mode,
+                            None,
+                        )),
+                    )
+                    .await;
+                }
             };
+
+            // [Step 3a′] The tax service said the register is not registered and has not taken it
+            // back: no document is minted, whatever let the register out of its stop or block —
+            // the answer of a register BLOCKED by that suspicion. The mode is not moved: the next
+            // reading blocks the register or ends the suspicion (`registration_check`).
+            if registration_check::suspicion_stands_on(&mut *tx, &fn_id).await? {
+                let mut context =
+                    mode_refusal_context(&fn_id, command.doc_type, node_state.mode, None);
+                context["why"] = crate::services::deregistered::REGISTRATION_NOT_CONFIRMED.into();
+                return reject(
+                    tx,
+                    try_again_key,
+                    &request_id,
+                    RejectionReason::NodeBlocked,
+                    "node_blocked",
+                    Severity::Warning,
+                    Some(context),
+                )
+                .await;
+            }
 
             // [Step 3b] Profile-binding guard — schema permits NULL,
             // submissions cannot proceed without resolved bindings.
@@ -469,27 +510,23 @@ pub async fn run_with(
                     try_again_key,
                     &request_id,
                     RejectionReason::MissingProfileBinding,
-                    "profile_binding_missing",
+                    "PROFILE_BINDING_MISSING",
                     Severity::Warning,
                     None,
                 )
                 .await;
             }
 
-            // [Step 4] Shift-state guard — channel-aware (W14a-2b Commit 4); the slice-2 seam's
-            //          answer opens its one cell (offline SHIFT_OPEN on a closing shift).
-            if let Some(reason) = check_shift_guard(
-                command.doc_type,
-                node_state.shift_state,
-                channel,
-                shift_open_beside_closing,
-            ) {
+            // [Step 4] Shift-state guard — channel-aware (W14a-2b Commit 4).
+            if let Some(reason) =
+                check_shift_guard(command.doc_type, node_state.shift_state, channel)
+            {
                 return reject(
                     tx,
                     try_again_key,
                     &request_id,
                     reason,
-                    "guard_rejected",
+                    "GUARD_REJECTED",
                     Severity::Warning,
                     Some(shift_guard_refusal_context(
                         &fn_id,
@@ -533,7 +570,7 @@ pub async fn run_with(
                                     try_again_key,
                                     &request_id,
                                     RejectionReason::ShiftInvariantViolation,
-                                    "shift_invariant_violation",
+                                    "SHIFT_INVARIANT_VIOLATION",
                                     Severity::Critical,
                                     None,
                                 )
@@ -551,7 +588,7 @@ pub async fn run_with(
                             try_again_key,
                             &request_id,
                             RejectionReason::ShiftInvariantViolation,
-                            "shift_invariant_violation",
+                            "SHIFT_INVARIANT_VIOLATION",
                             Severity::Critical,
                             None,
                         )
@@ -560,9 +597,8 @@ pub async fn run_with(
                     _ => None,
                 };
 
-            // [Step 5′] The DETACHING open (design "a new shift during a long outage", slice 2;
-            //           reachable only through the slice-2 seam — the guard above admits an
-            //           offline SHIFT_OPEN on a closing shift only when it is open): the new shift
+            // [Step 5′] The DETACHING open (design "a new shift during a long outage"; the guard
+            //           above admits an offline SHIFT_OPEN on a closing shift): the new shift
             //           is opened beside the current shift, which is closing in the offline drain
             //           and becomes detached (the offline arm of Step 8′). Its further conditions,
             //           each a refusal that mints nothing:
@@ -571,8 +607,9 @@ pub async fn run_with(
             //               confirmed);
             //             * the current shift row is of this register, CLOSING_LOCAL_PENDING_DRAIN,
             //               and is the projection's (`current_shift_id`);
-            //             * its closing document is issued offline (OFFLINE_LOCAL_ACK) in the
-            //               register's OPEN offline session — the session the new shift continues
+            //             * its closing document is issued offline in the register's OPEN offline
+            //               session, waiting for the drain or on its way and not held for a person
+            //               (`closing_issued_in_open_session_tx`) — the session the new shift continues
             //               (one session spans the shifts); its BEGIN precedes that document, so
             //               the new shift's documents are bracketed by it. (The OPEN session
             //               itself is also required by Step 6b‴.)
@@ -585,7 +622,7 @@ pub async fn run_with(
                         try_again_key,
                         &request_id,
                         RejectionReason::ShiftClosingInFlight,
-                        "guard_rejected",
+                        "GUARD_REJECTED",
                         Severity::Warning,
                         Some(shift_guard_refusal_context(
                             &fn_id,
@@ -614,7 +651,7 @@ pub async fn run_with(
                             try_again_key,
                             &request_id,
                             RejectionReason::ShiftInvariantViolation,
-                            "shift_invariant_violation",
+                            "SHIFT_INVARIANT_VIOLATION",
                             Severity::Critical,
                             None,
                         )
@@ -627,7 +664,7 @@ pub async fn run_with(
                         try_again_key,
                         &request_id,
                         RejectionReason::ShiftClosingInFlight,
-                        "guard_rejected",
+                        "GUARD_REJECTED",
                         Severity::Warning,
                         Some(shift_guard_refusal_context(
                             &fn_id,
@@ -682,7 +719,7 @@ pub async fn run_with(
                         try_again_key,
                         &request_id,
                         RejectionReason::ShiftClosingInFlight,
-                        "guard_rejected",
+                        "GUARD_REJECTED",
                         Severity::Warning,
                         Some(context),
                     )
@@ -810,7 +847,7 @@ pub async fn run_with(
                     RejectionReason::InvalidPayload {
                         detail: "terminal_document_for_request_id".to_string(),
                     },
-                    "terminal_document_for_request_id",
+                    "TERMINAL_DOCUMENT_FOR_REQUEST_ID",
                     Severity::Critical,
                     None,
                 )
@@ -971,7 +1008,7 @@ pub async fn run_with(
                     try_again_key,
                     &request_id,
                     RejectionReason::WriteGateSiblingPending,
-                    "write_gate_sibling_pending",
+                    "WRITE_GATE_SIBLING_PENDING",
                     Severity::Warning,
                     None,
                 )
@@ -1079,7 +1116,7 @@ pub async fn run_with(
                                 cash_on_hand_kop,
                                 return_cash_kop: outgoing_cash_kop,
                             },
-                            "inv21_cash_insufficient_in_lease",
+                            "INV21_CASH_INSUFFICIENT_IN_LEASE",
                             Severity::Warning,
                             Some(serde_json::json!({
                                 "fn": fn_id,
@@ -1246,7 +1283,7 @@ pub async fn run_with(
                     // `stage_offline_ack` (numbering (ii)); it drains to ACK
                     // later, driving edge 5 (`OpenedLocalPendingDrain → Opened`).
                     //
-                    // The detaching open (Step 5′, behind the slice-2 seam): the new shift is
+                    // The detaching open (Step 5′): the new shift is
                     // minted BESIDE the current one, closing in the drain, and becomes current
                     // (`create_shift_beside_closing_tx`, which audits
                     // `SHIFT_DETACHED_PENDING_DRAIN`); the old row is not written. Then the same
@@ -1433,7 +1470,7 @@ pub async fn run_with(
             .await?;
 
             // [Step 9′] A Z the gate let through over unconfirmed receipts names them, once, in
-            //           the transaction that mints it (operator's decision 2026-12-25).
+            //           the transaction that mints it (operator's decisions 2026-12-25 and -27).
             if !over_unconfirmed.is_empty() {
                 record_z_over_unconfirmed(
                     tx,
@@ -1493,8 +1530,10 @@ pub async fn run_with(
 pub const Z_OVER_UNCONFIRMED_DOCUMENT_EVENT: &str = "Z_OVER_UNCONFIRMED_DOCUMENT";
 
 /// The one Warning row of a Z let through over unconfirmed receipts, on the shift it closes: the Z
-/// and, per receipt, its id, state, local number and the tax service's number — the shift and its
-/// documents, no money and no cashier.
+/// and, per receipt, its id, state, local number, the tax service's number (`null` for a held one)
+/// and what it waits for (`UnconfirmedKind`) — the shift and its documents, no money and no cashier.
+/// From here on the shift's sums count the held receipt this row names
+/// (`fiscal_documents::counted_in_shift_sums`).
 async fn record_z_over_unconfirmed(
     tx: &mut crate::db::tx::WriteTxConn<'_>,
     shift_id: Option<ShiftId>,
@@ -1512,6 +1551,7 @@ async fn record_z_over_unconfirmed(
                 "state": d.state.as_str(),
                 "lnd": d.lnd,
                 "server_fiscal_no": d.server_fiscal_no,
+                "kind": d.kind.as_str(),
             })
         })
         .collect();
@@ -1584,14 +1624,16 @@ fn shift_guard_refusal_context(
 
 /// MED-C4-2: per-spec §3.6 audit-event names for W14a-2b variants.
 /// `None` falls back to the legacy `event_type` argument passed by the
-/// caller (`guard_rejected` for pre-existing shift refusals, etc.).
+/// caller (`GUARD_REJECTED` for pre-existing shift refusals, etc.).
 fn spec_event_for(reason: &RejectionReason) -> Option<&'static str> {
     use RejectionReason::*;
     match reason {
         NodeGoingOnlineDrainInFlight => Some("STAGE_ACQUIRE_GOING_ONLINE_REFUSED"),
         NodeBlocked => Some("STAGE_ACQUIRE_BLOCKED_REFUSED"),
         NodeStopMode => Some("STAGE_ACQUIRE_STOP_MODE_REFUSED"),
+        NodeWaitsTaxService => Some("STAGE_ACQUIRE_WAITS_TAX_SERVICE_REFUSED"),
         NodeCryptoDegraded => Some("STAGE_ACQUIRE_CRYPTO_DEGRADED_REFUSED"),
+        RegisterDeregistered => Some(crate::services::deregistered::REFUSED_EVENT),
         ShiftOpenMissingCashier => Some("SHIFT_OPEN_MISSING_CASHIER"),
         ShiftCloseByOtherCashier => Some("SHIFT_CLOSE_BY_OTHER_CASHIER"),
         ShiftOpenPendingDrainOpRefused => Some("SHIFT_OPEN_PENDING_DRAIN_OP_REFUSED"),
@@ -1601,32 +1643,53 @@ fn spec_event_for(reason: &RejectionReason) -> Option<&'static str> {
         ZReportBlockedBacklogDrainPending => Some("OFFLINE_Z_REPORT_BACKLOG_DRAIN_PENDING_REFUSED"),
         OfflineLifecycleNoActiveSession => Some("OFFLINE_LIFECYCLE_NO_ACTIVE_SESSION_REFUSED"),
         OfflineLifecycleCodePoolEmpty => Some("OFFLINE_LIFECYCLE_CODE_POOL_EMPTY_REFUSED"),
-        CashInsufficientInLease { .. } => Some("inv21_cash_insufficient_in_lease"),
+        CashInsufficientInLease { .. } => Some("INV21_CASH_INSUFFICIENT_IN_LEASE"),
         _ => None,
     }
 }
 
 /// Step 5′ — is the closing document (Z_REPORT / SHIFT_CLOSE) of `closing_shift_id` issued
-/// offline (`OFFLINE_LOCAL_ACK`) in `fiscal_number`'s OPEN offline session? The session a shift
-/// opened beside it continues. Pure SQL in the caller's envelope (invariant #1).
+/// offline in `fiscal_number`'s OPEN offline session? The session a shift opened beside it
+/// continues. Exactly one, and:
+/// * waiting for the drain (`OFFLINE_LOCAL_ACK`); or
+/// * on its way, the drain interrupted (`drain_interrupt`): taken and not confirmed yet (`SENT` /
+///   `KVT1` / `KVT2`), or `SENDING` as the very hold the offline fence lets the register sell
+///   beside (`drain_interrupt::hold_rests_offline`, the fence's own predicate) — unless the tax
+///   service has already answered about it with a verdict for a person
+///   (`held_resolution::hold_needs_a_person`).
+///
+/// Pure SQL in the caller's envelope (invariant #1).
 async fn closing_issued_in_open_session_tx(
     tx: &mut crate::db::tx::WriteTxConn<'_>,
     fiscal_number: &str,
     closing_shift_id: ShiftId,
 ) -> anyhow::Result<bool> {
-    let n: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM fiscal_documents fd \
+    let closing: Vec<(Vec<u8>, String)> = sqlx::query_as(
+        "SELECT fd.document_id, fd.state FROM fiscal_documents fd \
          JOIN offline_sessions os ON os.offline_session_id = fd.offline_session_id \
          WHERE fd.fiscal_number = ? AND fd.shift_id = ? \
            AND fd.doc_type IN ('Z_REPORT', 'SHIFT_CLOSE') \
-           AND fd.state = 'OFFLINE_LOCAL_ACK' \
+           AND fd.state IN ('OFFLINE_LOCAL_ACK', 'SENDING', 'SENT', 'KVT1', 'KVT2') \
            AND os.fiscal_number = fd.fiscal_number AND os.state = 'OPEN'",
     )
     .bind(fiscal_number)
     .bind(crate::db::types::DbShiftId(closing_shift_id))
-    .fetch_one(&mut **tx)
+    .fetch_all(&mut **tx)
     .await?;
-    Ok(n == 1)
+    let [(document_id, state)] = closing.as_slice() else {
+        return Ok(false);
+    };
+    if state != "SENDING" {
+        return Ok(true);
+    }
+    use crate::services::offline_sync::drain_interrupt::hold_rests_offline;
+    use crate::services::reconciliation::held_resolution::hold_needs_a_person;
+    match hold_rests_offline(tx, fiscal_number).await? {
+        Some((reservation_id, held)) if held == *document_id => {
+            Ok(!hold_needs_a_person(tx, reservation_id).await?)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// A′.1 piece 3 — fail-closed check that a fresh-Proceed shift edge landed
@@ -1696,13 +1759,8 @@ async fn reject(
 /// own rule ([`check_shift_guard`], the one table), for whoever must know it before the document is
 /// at the guard: the BEGIN of an offline session is minted only for a document its own guard would
 /// admit, and the close reserve is judged only for one (`inline`). Pure.
-pub fn shift_guard_admits(
-    doc_type: DocType,
-    shift_state: ShiftState,
-    channel: Channel,
-    shift_open_beside_closing: bool,
-) -> bool {
-    check_shift_guard(doc_type, shift_state, channel, shift_open_beside_closing).is_none()
+pub fn shift_guard_admits(doc_type: DocType, shift_state: ShiftState, channel: Channel) -> bool {
+    check_shift_guard(doc_type, shift_state, channel).is_none()
 }
 
 /// Stage 2 shift-state guard — W14a-2b Commit 4 channel-aware.
@@ -1728,16 +1786,13 @@ pub fn shift_guard_admits(
 ///     backlog/edge-7 logic).
 ///
 /// **`ClosingLocalPendingDrain`** is the post-local-close lockout
-/// (PR #62 §W10): every doc type is refused regardless of channel — except, when
-/// `shift_open_beside_closing` (the slice-2 seam of the design "a new shift during a long
-/// outage"; `false` in every production build), an OFFLINE `SHIFT_OPEN`: the detaching open,
-/// whose further conditions are Step 5′'s.  The function stays pure: the seam's answer is an
-/// argument.
+/// (PR #62 §W10): every doc type is refused regardless of channel — except an OFFLINE
+/// `SHIFT_OPEN`: the detaching open (design "a new shift during a long outage"), whose further
+/// conditions are Step 5′'s.
 fn check_shift_guard(
     doc_type: DocType,
     shift_state: ShiftState,
     channel: Channel,
-    shift_open_beside_closing: bool,
 ) -> Option<RejectionReason> {
     use Channel::*;
     use DocType::*;
@@ -1751,13 +1806,15 @@ fn check_shift_guard(
 
         // ── Shift-management ops ──
         (ShiftOpen, Closed, _) => None,
-        // The detaching open — behind the slice-2 seam, offline only.
-        (ShiftOpen, ClosingLocalPendingDrain, Offline) if shift_open_beside_closing => None,
+        // The detaching open — offline only.
+        (ShiftOpen, ClosingLocalPendingDrain, Offline) => None,
         // NIT-C4-1 fix: spec §3.4 matrix specifies distinct refusal
         // reason for (ShiftOpen, ClosingLocalPendingDrain).  Shift is
         // mid-close, not "already open"; ShiftClosingInFlight is the
         // forensic-accurate label.
-        (ShiftOpen, ClosingLocalPendingDrain, _) => Some(RejectionReason::ShiftClosingInFlight),
+        (ShiftOpen, ClosingLocalPendingDrain, Online) => {
+            Some(RejectionReason::ShiftClosingInFlight)
+        }
         (ShiftOpen, _, _) => Some(RejectionReason::ShiftAlreadyOpen),
         (ShiftClose, Opened, _) => None,
         (ShiftClose, ClosingLocalPendingDrain, _) => Some(RejectionReason::ShiftClosingInFlight),
@@ -2258,14 +2315,8 @@ mod channel_aware_matrix_tests {
 
     /// Independent re-implementation of the spec §3.4 matrix used as
     /// the test oracle.  Authoritative `check_shift_guard` MUST agree
-    /// with this verdict per cell.  `beside_closing` — the slice-2 seam's
-    /// answer (design "a new shift during a long outage").
-    fn expected_outcome(
-        doc: DocType,
-        state: ShiftState,
-        ch: Channel,
-        beside_closing: bool,
-    ) -> Option<RejectionReason> {
+    /// with this verdict per cell.
+    fn expected_outcome(doc: DocType, state: ShiftState, ch: Channel) -> Option<RejectionReason> {
         use Channel::*;
         use DocType::*;
         use ShiftState::*;
@@ -2280,10 +2331,8 @@ mod channel_aware_matrix_tests {
         // Shift-management surfaces.
         match (doc, state) {
             (ShiftOpen, Closed) => return None,
-            // The detaching open: offline, and only with the seam open.
-            (ShiftOpen, ClosingLocalPendingDrain) if beside_closing && ch == Offline => {
-                return None
-            }
+            // The detaching open: offline only.
+            (ShiftOpen, ClosingLocalPendingDrain) if ch == Offline => return None,
             (ShiftOpen, ClosingLocalPendingDrain) => {
                 return Some(RejectionReason::ShiftClosingInFlight)
             }
@@ -2346,82 +2395,50 @@ mod channel_aware_matrix_tests {
         }
     }
 
-    /// Both answers of the slice-2 seam: with it closed (every production build) the matrix
-    /// is today's; with it open exactly one cell more is allowed —
-    /// `(ShiftOpen, ClosingLocalPendingDrain, Offline)`, the detaching open.
     #[test]
     fn check_shift_guard_matches_oracle_for_all_162_cells() {
-        for beside_closing in [false, true] {
-            let mut total = 0usize;
-            let mut none_count = 0usize;
-            let mut some_count = 0usize;
-            for &doc in ALL_DOC_TYPES {
-                for &state in ALL_SHIFT_STATES {
-                    for &ch in ALL_CHANNELS {
-                        let actual = check_shift_guard(doc, state, ch, beside_closing);
-                        let expected = expected_outcome(doc, state, ch, beside_closing);
-                        assert_eq!(
-                            actual, expected,
-                            "cell ({doc:?}, {state:?}, {ch:?}, seam open: {beside_closing}): \
-                             actual {actual:?} != expected {expected:?}"
-                        );
-                        total += 1;
-                        match actual {
-                            Some(_) => some_count += 1,
-                            None => none_count += 1,
-                        }
+        let mut total = 0usize;
+        let mut none_count = 0usize;
+        let mut some_count = 0usize;
+        for &doc in ALL_DOC_TYPES {
+            for &state in ALL_SHIFT_STATES {
+                for &ch in ALL_CHANNELS {
+                    let actual = check_shift_guard(doc, state, ch);
+                    let expected = expected_outcome(doc, state, ch);
+                    assert_eq!(
+                        actual, expected,
+                        "cell ({doc:?}, {state:?}, {ch:?}): \
+                         actual {actual:?} != expected {expected:?}"
+                    );
+                    total += 1;
+                    match actual {
+                        Some(_) => some_count += 1,
+                        None => none_count += 1,
                     }
                 }
             }
-            assert_eq!(
-                total, 180,
-                "matrix MUST cover 10 doc_types × 9 shift_states × 2 channels = 180"
-            );
-            // Drift-guard: pin the absolute None vs Some split to catch
-            // accidental matrix widening / narrowing.
-            // Allowed (None) cells:
-            // - (ShiftOpen, Closed, _) → 2
-            // - (ShiftClose, Opened, _) → 2
-            // - (ZReport, Opened, _) → 2
-            // - (Sell|Return|ServiceIn|ServiceOut|CashWithdrawal|CashAdvanceEpz|XReport, Opened, _) → 7×2 = 14
-            // - (Sell|Return|ServiceIn|ServiceOut|CashWithdrawal|CashAdvanceEpz|XReport, OpenedLocalPendingDrain, Offline) → 7×1 = 7
-            // - (ShiftClose, OpenedLocalPendingDrain, Offline) → 1  (A′.3 PR-O3 slice 3 edge 7)
-            // - (ZReport, OpenedLocalPendingDrain, Offline) → 1     (A′.3 PR-O3 slice 3 edge 7)
-            // Total None = 29; Some = 180 - 29 = 151.
-            // With the slice-2 seam open: + (ShiftOpen, ClosingLocalPendingDrain, Offline) → 30 / 150.
-            let opened = usize::from(beside_closing);
-            assert_eq!(
-                none_count,
-                29 + opened,
-                "spec §3.4 + PR-O3 edge 7 + EPZ (+ the detaching open when the seam is open): \
-                 happy-path None cells, seam open: {beside_closing}"
-            );
-            assert_eq!(
-                some_count,
-                151 - opened,
-                "spec §3.4 + PR-O3 edge 7 + EPZ: refusal cells, seam open: {beside_closing}"
-            );
         }
         assert_eq!(
-            check_shift_guard(
-                DocType::ShiftOpen,
-                ShiftState::ClosingLocalPendingDrain,
-                Channel::Offline,
-                false
-            ),
-            Some(RejectionReason::ShiftClosingInFlight),
-            "the seam closed: today's refusal"
+            total, 180,
+            "matrix MUST cover 10 doc_types × 9 shift_states × 2 channels = 180"
         );
+        // Drift-guard: pin the absolute None vs Some split to catch
+        // accidental matrix widening / narrowing.
+        // Allowed (None) cells:
+        // - (ShiftOpen, Closed, _) → 2
+        // - (ShiftOpen, ClosingLocalPendingDrain, Offline) → 1  (the detaching open)
+        // - (ShiftClose, Opened, _) → 2
+        // - (ZReport, Opened, _) → 2
+        // - (Sell|Return|ServiceIn|ServiceOut|CashWithdrawal|CashAdvanceEpz|XReport, Opened, _) → 7×2 = 14
+        // - (Sell|Return|ServiceIn|ServiceOut|CashWithdrawal|CashAdvanceEpz|XReport, OpenedLocalPendingDrain, Offline) → 7×1 = 7
+        // - (ShiftClose, OpenedLocalPendingDrain, Offline) → 1  (A′.3 PR-O3 slice 3 edge 7)
+        // - (ZReport, OpenedLocalPendingDrain, Offline) → 1     (A′.3 PR-O3 slice 3 edge 7)
+        // Total None = 30; Some = 180 - 30 = 150.
         assert_eq!(
-            check_shift_guard(
-                DocType::ShiftOpen,
-                ShiftState::ClosingLocalPendingDrain,
-                Channel::Online,
-                true
-            ),
-            Some(RejectionReason::ShiftClosingInFlight),
-            "online: refused whatever the seam says"
+            none_count, 30,
+            "spec §3.4 + PR-O3 edge 7 + EPZ + the detaching open: happy-path None cells"
         );
+        assert_eq!(some_count, 150, "refusal cells");
     }
 
     #[test]

@@ -399,7 +399,8 @@ pub struct StatusResponse {
     pub offline_month_seconds_limit: i64,
     /// Why the register needs a person — stable codes
     /// (`services::register_health::attention`); EMPTY when it does not. Working offline
-    /// is not a reason. A monitoring script needs only `attention != []`. Additive.
+    /// is not a reason. `WAITS_TAX_SERVICE` alone needs no person: the register is stopped until
+    /// the tax service answers. A monitoring script needs only `attention != []`. Additive.
     pub attention: Vec<String>,
     /// A restart of the gateway that is waiting for its moment (a new version of the program
     /// downloaded and waiting to be installed), as the serving process publishes it through the
@@ -447,6 +448,11 @@ pub struct OfflineSessionInfo {
     pub id: String,
     /// `offline_sessions.state` (`OPEN` / `DRAINING`).
     pub state: String,
+    /// The tax service's code of its refusal to close the session — beside the attention reason
+    /// `OFFLINE_SESSION_END_REFUSED`. Additive, and an exception to the null policy as
+    /// [`StatusResponse::detached_shifts`]: OMITTED when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_refused_code: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1128,6 +1134,7 @@ mod response_tests {
             NodeMode::Blocked => "BLOCKED",
             NodeMode::StopMode => "STOP_MODE",
             NodeMode::CryptoDegraded => "CRYPTO_DEGRADED",
+            NodeMode::Deregistered => "DEREGISTERED",
         };
         for m in [
             NodeMode::Online,
@@ -1137,6 +1144,7 @@ mod response_tests {
             NodeMode::Blocked,
             NodeMode::StopMode,
             NodeMode::CryptoDegraded,
+            NodeMode::Deregistered,
         ] {
             assert_eq!(m.as_str(), node_wire(m), "node_mode wire-string drift");
         }

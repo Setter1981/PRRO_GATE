@@ -45,6 +45,8 @@ use crate::db::repositories::node_state;
 use crate::db::types::DbShiftId;
 use crate::runtime::ingress::seam::FiscalError;
 use crate::runtime::ingress::z_builder::{z_gate, ZGate};
+use crate::services::registration_check;
+use crate::services::stopped_register;
 use crate::services::time_budget::{self, Clock, EnforcementToggles, TimeBudgetGate};
 use crate::services::write_path::inline;
 use crate::services::write_path::inline_map::codes;
@@ -186,8 +188,8 @@ pub async fn run_auto_z_if_over_limit(
     // inline-finalizes the leading contiguous KVT2 run then reports): only mint
     // when the gate passes.  On `Pending`, mint NOTHING (no inbox row → no
     // poison), emit a best-effort forensic audit, and report NotDue so the NEXT
-    // tick retries cleanly once the blocker is resolved.  The gate's exemption (an
-    // offline register's shift over 24 h) holds here as there: the same function, the
+    // tick retries cleanly once the blocker is resolved.  The gate's
+    // exemptions hold here as there: the same function, the
     // same clock, the same lease — `inline::run` asks it again and records what the Z
     // was let through over.
     match z_gate(pool, clock, fiscal_number, shift_id).await {
@@ -214,7 +216,7 @@ pub async fn run_auto_z_if_over_limit(
                 Some(&payload),
             )
             .await;
-            tracing::warn!(
+            tracing::info!(
                 fiscal_number,
                 shift = %shift_hex,
                 blocking = blocking.len(),
@@ -318,7 +320,13 @@ pub async fn run_auto_z_if_over_limit(
         entity_id: shift_hex.clone(),
         exhausted_event: ATTEMPTS_EXHAUSTED_EVENT,
     };
-    let refused = refused_by_the_mode(ns.mode);
+    let refused = match refused_by_the_mode(ns.mode) {
+        Some(code) => Some(stopped_register::refusal_code(pool, fiscal_number, code).await),
+        // The tax service said the register is not registered: the guard refuses the Z in every mode.
+        None => registration_check::suspicion_stands(pool, fiscal_number)
+            .await?
+            .then_some(codes::NODE_BLOCKED),
+    };
     let (row, new) = match internal_attempts::claim(pool, purpose, entry, refused).await? {
         Claim::New(row) => {
             // The schedule, not the 24h limit, is what closes this shift: said once per shift.
@@ -421,7 +429,7 @@ pub async fn run_auto_z_if_over_limit(
             if new {
                 inline::release_refused_request(pool, &row, &e).await;
             }
-            tracing::warn!(
+            tracing::info!(
                 fiscal_number,
                 shift = %shift_hex,
                 code = %code,
@@ -439,7 +447,8 @@ pub async fn run_auto_z_if_over_limit(
 pub(crate) const ATTEMPTS_EXHAUSTED_EVENT: &str = "AUTO_Z_ATTEMPTS_EXHAUSTED";
 
 /// The code of the refusal a new document meets in this mode (`stage_acquire`'s mode guard, which
-/// stays the one that decides), `None` where it is admitted.
+/// stays the one that decides), `None` where it is admitted. A stop that only waits for the tax
+/// service is named afterwards (`stopped_register::refusal_code`).
 fn refused_by_the_mode(mode: NodeMode) -> Option<&'static str> {
     match mode {
         NodeMode::Online | NodeMode::GoingOffline | NodeMode::Offline => None,
@@ -447,6 +456,7 @@ fn refused_by_the_mode(mode: NodeMode) -> Option<&'static str> {
         NodeMode::StopMode => Some(codes::NODE_STOP_MODE),
         NodeMode::Blocked => Some(codes::NODE_BLOCKED),
         NodeMode::CryptoDegraded => Some(codes::NODE_CRYPTO_DEGRADED),
+        NodeMode::Deregistered => Some(codes::REGISTER_DEREGISTERED),
     }
 }
 

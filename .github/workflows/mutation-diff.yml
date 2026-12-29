@@ -216,9 +216,17 @@ jobs:
           # 100, not 30 (2026-12-12): PR #486 (the self-update slice) holds 462 mutants.
           # Capped at 30 legs that was ~15 mutants a leg — 19 of its legs were cancelled at
           # the time limit with no verdict, so the PR could not go green whatever tests it
-          # gained. 100 legs keeps a leg at PER_SHARD mutants up to a 600-mutant diff; the
+          # gained. 100 legs keeps a leg at PER_SHARD mutants up to a 400-mutant diff; the
           # work is the same, it only queues behind the 40 that run at once.
-          MAX_SHARDS: 100
+          # 256, not 100 (2026-12-28): the fourth combined PR of 0.2.5 (#667) holds 1038 mutants
+          # — 11 a leg at 100 legs. The baseline of a leg whose mutants sit in widely used files
+          # is now over an hour on these runners (measured: 3838 s), and a mutant that IS caught
+          # still takes 20-40 min until its killing test's turn (measured on the build server,
+          # legs 4 and 56: 7 to 42 min a mutant, none missed). Eleven of those are 6-8 h: 29 of
+          # the 100 legs were cancelled at the limit, four of them without one missed mutant —
+          # no test could have made them pass. 256 is GitHub's own limit of a matrix; at 1038
+          # mutants it is 208 legs of 5.
+          MAX_SHARDS: 256
         run: |
           set -euo pipefail
           out="$(scripts/mutation/run.sh plan)"
@@ -292,7 +300,12 @@ jobs:
     # to 1553 s), and as long again for every mutant only a late test binary kills. Six such
     # mutants are ~190 min: two legs of #605 were cancelled at 150 with no verdict, twice. The
     # work is the same; the limit only stops cutting it off (GitHub's own limit is 360).
-    timeout-minutes: 330
+    # 355, not 330 (2026-12-29, #667): the suite has grown — one mutant that only the whole
+    # suite can judge takes 70-75 min on its selected tests, and a leg of five such mutants ran
+    # 5 h before its re-run began. Accepted survivors are no longer re-run (`run.sh`), which is
+    # the real cure; the limit is raised to what GitHub allows so a slow runner does not cut a
+    # leg that has almost finished.
+    timeout-minutes: 355
     # Disk, again (2026-12-25, #659): three legs ended "cargo test failed in an unmutated tree"
     # with "Free space left: 6 MB" — after 109 GB had been freed. A leg whose mutant the selected
     # tests miss builds the WHOLE suite for the re-run: some 200 test binaries, each linking the

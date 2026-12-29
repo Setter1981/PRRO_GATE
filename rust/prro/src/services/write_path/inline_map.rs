@@ -83,10 +83,17 @@ pub(crate) mod codes {
     /// whose idempotency key starts with the gateway's re-issue prefix
     /// (`fiscal_documents::REISSUE_IDEMPOTENCY_KEY_PREFIX`) → 422, before the inbox.
     pub const IDEMPOTENCY_KEY_RESERVED: &str = "IDEMPOTENCY_KEY_RESERVED";
+    /// The register is `DEREGISTERED`: the tax service no longer holds it, for good → 422. No key
+    /// will ever be served on it again; a new register is needed.
+    pub const REGISTER_DEREGISTERED: &str = "REGISTER_DEREGISTERED";
 
     // ── OfflineRefused → 503 (node-mode refusals; GOING_ONLINE is retryable) ──
     pub const NODE_BLOCKED: &str = "NODE_BLOCKED";
     pub const NODE_STOP_MODE: &str = "NODE_STOP_MODE";
+    /// The register is stopped only until the tax service answers about a held document: the held
+    /// resolver settles it, no person is needed. Given instead of [`NODE_STOP_MODE`] by the one
+    /// question `services::stopped_register::waits_for_the_tax_service`. RETRYABLE, same key.
+    pub const NODE_WAITS_TAX_SERVICE: &str = "NODE_WAITS_TAX_SERVICE";
     pub const NODE_CRYPTO_DEGRADED: &str = "NODE_CRYPTO_DEGRADED";
     pub const NODE_GOING_ONLINE: &str = "NODE_GOING_ONLINE";
     /// A.3 PR-C (D5 gate) — an older non-issued sibling rests on the FN, so
@@ -137,7 +144,8 @@ pub(crate) mod codes {
     /// enforcement toggle is ON. Since 2026-12-20 (operator's decision) every document
     /// is refused past a limit — a sale, a return, service cash in / out, the cash
     /// advance to a card — except those that close the shift or carry the offline
-    /// session, and SHIFT_OPEN (`inline::refused_past_a_time_limit`):
+    /// session (`inline::refused_past_a_time_limit`); a SHIFT_OPEN by the two offline
+    /// limits only (since 2026-12-27; `inline::judged_by_the_shift_clock`):
     ///   - `SHIFT_DURATION_LIMIT_EXCEEDED` — the open shift has run ≥ 24h
     ///     (`now − SHIFT_OPEN.business_ts`).  Note the UNCONDITIONAL auto-Z
     ///     ticker also acts at this boundary regardless of the toggle
@@ -333,8 +341,11 @@ pub(crate) fn map_rejection(reason: &RejectionReason, request_id: [u8; 16]) -> F
         // M1 — precise node-mode codes (503).
         R::NodeBlocked => node_refused(request_id, codes::NODE_BLOCKED),
         R::NodeStopMode => node_refused(request_id, codes::NODE_STOP_MODE),
+        R::NodeWaitsTaxService => node_refused(request_id, codes::NODE_WAITS_TAX_SERVICE),
         R::NodeCryptoDegraded => node_refused(request_id, codes::NODE_CRYPTO_DEGRADED),
         R::NodeGoingOnlineDrainInFlight => node_refused(request_id, codes::NODE_GOING_ONLINE),
+        // For good, not "try again later": 422, the request is over.
+        R::RegisterDeregistered => shift_guard(request_id, codes::REGISTER_DEREGISTERED),
     }
 }
 
@@ -368,7 +379,8 @@ pub(crate) fn map_send_error(err: &StageSendError, request_id: [u8; 16]) -> Fisc
 }
 
 /// `PostSignRoute::Refused(reason)` → `FiscalError`.  Every dispatcher refusal
-/// is a node-mode refusal → 503 with the precise node code.  Exhaustive.
+/// is a node-mode refusal → 503 with the precise node code (422 on a deregistered register:
+/// that mode never ends).  Exhaustive.
 pub(crate) fn map_dispatcher_refusal(
     reason: &DispatcherRefusalReason,
     request_id: [u8; 16],
@@ -379,6 +391,7 @@ pub(crate) fn map_dispatcher_refusal(
         D::NodeStopMode => node_refused(request_id, codes::NODE_STOP_MODE),
         D::NodeCryptoDegraded => node_refused(request_id, codes::NODE_CRYPTO_DEGRADED),
         D::NodeGoingOnline => node_refused(request_id, codes::NODE_GOING_ONLINE),
+        D::RegisterDeregistered => shift_guard(request_id, codes::REGISTER_DEREGISTERED),
     }
 }
 
@@ -432,6 +445,7 @@ pub(crate) fn map_offline_refusal(
             NodeMode::Blocked => node_refused(request_id, codes::NODE_BLOCKED),
             NodeMode::StopMode => node_refused(request_id, codes::NODE_STOP_MODE),
             NodeMode::CryptoDegraded => node_refused(request_id, codes::NODE_CRYPTO_DEGRADED),
+            NodeMode::Deregistered => shift_guard(request_id, codes::REGISTER_DEREGISTERED),
             // `Online` is a genuine race (dispatch chose offline, node flipped
             // Online before offline-ack).  `GoingOffline`/`Offline` are
             // unreachable here (they ROUTE to offline-ack, never refuse it) —
@@ -546,6 +560,7 @@ mod tests {
             codes::SIGNER_CASHIER_MISMATCH,
             codes::SHIFT_OPENER_KEY_UNAVAILABLE,
             codes::IDEMPOTENCY_KEY_RESERVED,
+            codes::REGISTER_DEREGISTERED,
             codes::SHIFT_OPEN_MISSING_CASHIER,
             codes::SHIFT_CLOSE_BY_OTHER_CASHIER,
             // Carried by `OfflineRefused`, but the document was minted and is over.
@@ -557,6 +572,7 @@ mod tests {
         for c in [
             codes::NODE_BLOCKED,
             codes::NODE_STOP_MODE,
+            codes::NODE_WAITS_TAX_SERVICE,
             codes::NODE_CRYPTO_DEGRADED,
             codes::NODE_GOING_ONLINE,
             codes::WRITE_GATE_SIBLING_PENDING,
@@ -804,6 +820,19 @@ mod tests {
         ));
     }
 
+    /// The entrance refuses a deregistered register before these two guards; a register deregistered
+    /// between the entrance's look and theirs gets the same answer, never a "try again" 503.
+    #[test]
+    fn both_later_guards_refuse_a_deregistered_register_for_good() {
+        for fe in [
+            map_rejection(&RejectionReason::RegisterDeregistered, RID),
+            map_dispatcher_refusal(&DispatcherRefusalReason::RegisterDeregistered, RID),
+        ] {
+            assert_eq!(code_of(&fe), codes::REGISTER_DEREGISTERED);
+            assert_eq!(http(code_of(&fe)), 422);
+        }
+    }
+
     /// CORRECTION 4: offline-ack refusal must NOT collapse into a generic 503 —
     /// node-mode refusals keep precise NODE_* 503 codes; every other reason is a
     /// structural breach → 500 with a distinct fenced code.
@@ -823,6 +852,15 @@ mod tests {
             assert_eq!(code_of(&fe), expect);
             assert_eq!(http(code_of(&fe)), 503);
         }
+        // The mode that never ends: 422, a refusal for good.
+        let fe = map_offline_refusal(
+            &R::NodeNotOffline {
+                mode: NodeMode::Deregistered,
+            },
+            RID,
+        );
+        assert_eq!(code_of(&fe), codes::REGISTER_DEREGISTERED);
+        assert_eq!(http(code_of(&fe)), 422);
         // Online race + structural reasons → 500 (Internal), NOT 503.
         let structural = [
             R::NodeNotOffline {

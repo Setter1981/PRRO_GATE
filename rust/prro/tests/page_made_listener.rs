@@ -331,9 +331,12 @@ impl Stand {
                 .to_string()
                 .replace('\\', "/")
         };
+        // Nothing listens at the registers' address, the documents go to the test's own tax
+        // service: the automatic offline entry and the automatic code request stay off.
         let mut text = format!(
             "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{}\"\n\
-             secure_db_path = \"{}\"\n\n[admin_ui]\nenabled = true\nlisten = \"127.0.0.1:{admin}\"\n",
+             secure_db_path = \"{}\"\n\n[admin_ui]\nenabled = true\nlisten = \"127.0.0.1:{admin}\"\n\n\
+             [offline]\nauto_enter_on_unreachable = false\nauto_replenish_codes = false\n",
             path("main.db"),
             path("secure.db"),
         );

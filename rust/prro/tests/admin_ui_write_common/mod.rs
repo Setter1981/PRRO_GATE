@@ -131,6 +131,7 @@ endpoint = "https://operator:{secret}@dps.example.invalid:9443"
 test_endpoint = "https://cabinet.tax.gov.ua:9443"
 
 [offline]
+auto_enter_on_unreachable = false
 auto_replenish_codes = true
 auto_replenish_min_free = 77
 
@@ -148,8 +149,14 @@ dir = "{backups}"
 
 /// The page with settings, its clock at `now`.
 pub async fn wui_at(now: DateTime<Utc>) -> WUi {
+    wui_with(now, |_| {}).await
+}
+
+/// [`wui_at`] with its config changed by `change` first.
+pub async fn wui_with(now: DateTime<Utc>, change: impl FnOnce(&mut AppConfig)) -> WUi {
     let dir = tempfile::tempdir().expect("tempdir");
-    let cfg = AppConfig::from_toml(&config_toml(dir.path())).expect("config");
+    let mut cfg = AppConfig::from_toml(&config_toml(dir.path())).expect("config");
+    change(&mut cfg);
     let main = open_pool(&cfg.database.db_path).await.expect("main");
     let secure = open_secure_pool(&cfg.database.secure_db_path)
         .await

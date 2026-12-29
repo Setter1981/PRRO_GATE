@@ -918,7 +918,7 @@ impl FuzzCtx {
         .unwrap();
     }
 
-    fn view<'a>(&'a self, dps: &'a dyn DpsChannel) -> RuntimeView<'a> {
+    pub fn view<'a>(&'a self, dps: &'a dyn DpsChannel) -> RuntimeView<'a> {
         RuntimeView {
             dps,
             signing_ctx: &self.sign_ctx,
@@ -1037,7 +1037,7 @@ impl FuzzCtx {
     /// answer asks `lastChk` BEFORE an online document: that question is answered from the
     /// simulated service's own ledger, the document's own questions from the script. For an
     /// unmarked register the two are the same.
-    fn new_dps(&self) -> ScriptedDps {
+    pub fn new_dps(&self) -> ScriptedDps {
         let dps = self.script_only_dps();
         if self.unsettled_codes().is_set(&self.fn_id) {
             dps.answer_last_chk_before_send_from_peer();
@@ -2191,7 +2191,29 @@ pub async fn run_op(ctx: &mut FuzzCtx, op: &Op) -> RealOutcome {
         Op::AutoZTick => auto_z_tick(ctx).await,
         Op::Rounded(receipt, script) => Box::pin(rounded_receipt(ctx, receipt, script)).await,
         Op::RoundedRepeat { other } => Box::pin(rounded_repeat(ctx, *other)).await,
+        Op::Deregister => deregister(ctx).await,
     }
+}
+
+/// bd `PRRO_GATE-6ax5` — the tax service strikes the register off and the verdict is recorded by
+/// production's one mover, under the locks production takes for it. Reported as a refusal: no
+/// document is minted.
+async fn deregister(ctx: &mut FuzzCtx) -> RealOutcome {
+    use prro::services::deregistered::{deregister_tx, Deregistration};
+    ctx.peer.strike_off();
+    let (_drains, gate) = ctx.app.deregistration_gates(ctx.fn_id()).await;
+    let fiscal_number = ctx.fn_id().to_string();
+    let readings = [
+        serde_json::json!({"answered": -13}),
+        serde_json::json!({"answered": -13}),
+    ];
+    let verdict = prro::db::tx::with_immediate(&ctx.pool, move |tx| {
+        Box::pin(async move { deregister_tx(tx, &gate, &fiscal_number, &readings, None).await })
+    })
+    .await
+    .expect("the verdict is recorded");
+    assert_ne!(verdict, Deregistration::NoNodeState);
+    RealOutcome::Refused(format!("deregistered: {verdict:?}"))
 }
 
 /// PRRO_GATE-91b — the automatic Z's tick for the register: production's own entry
@@ -2545,7 +2567,7 @@ async fn crash_after_sign(ctx: &mut FuzzCtx) -> RealOutcome {
         // the BOOT resume of this crashed doc runs the stage_send signer guard
         // on the Online lane, and a NULL signer is a structural refusal
         // (`SignerIdMissing`) that would false-strand the doc at SIGNED.
-        signed_by_cashier_id: Some(CashierId::new(CASHIER).expect("fixture cashier id")),
+        signed_by_cashier_id: Some(CashierId::new(&ctx.cashier).expect("the acting cashier's id")),
         driver_id: None,
     };
     let driver_id = row
@@ -2614,7 +2636,7 @@ async fn crash_after_offline_ack(ctx: &mut FuzzCtx) -> RealOutcome {
         payload_sha256_canonical: row.payload_sha256_canonical,
         source_sha256: row.payload_sha256_canonical,
         // Signer attributed like the real inline path (see crash_after_sign).
-        signed_by_cashier_id: Some(CashierId::new(CASHIER).expect("fixture cashier id")),
+        signed_by_cashier_id: Some(CashierId::new(&ctx.cashier).expect("the acting cashier's id")),
         driver_id: None,
     };
     let driver_id = row
@@ -3702,8 +3724,9 @@ impl prro::transports::dps::channel::DpsChannel for ServerWithContent<'_> {
 }
 
 /// Does the register's resting TRANSIENT hold hold the END of its offline session being delivered
-/// (`DRAINING`), no shift of the register in manual reconciliation? Such an END is the held
-/// resolver's, and a person's "not accepted" of it is refused. Production's one definition,
+/// (`DRAINING`), no shift of the register in manual reconciliation — or the current shift there
+/// because a ruling cancelled its own document of that session, and the drain did not stop over the
+/// END? Such an END is the held resolver's, and a person's "not accepted" of it is refused. Production's one definition,
 /// `held_resolution::is_held_session_end`, written out here; the END is named by its own request id
 /// (`sha256("b10-end-<fn>-<session hex>")[..16]`, `slice3::end_request_id`, which the other
 /// binaries sharing this file do not carry).
@@ -3712,9 +3735,18 @@ pub async fn held_session_end(pool: &SqlitePool, fiscal_number: &str) -> bool {
         "SELECT fd.request_id, (SELECT lower(hex(s.offline_session_id)) FROM offline_sessions s \
                 WHERE s.fiscal_number = dr.fiscal_number AND s.state = 'DRAINING') \
          {} AND dr.fiscal_number = ? \
-           AND ns.shift_state <> 'REQUIRES_MANUAL_RECONCILIATION' \
-           AND NOT EXISTS(SELECT 1 FROM shifts sh WHERE sh.fiscal_number = dr.fiscal_number \
-                            AND sh.state = 'REQUIRES_MANUAL_RECONCILIATION')",
+           AND ((ns.shift_state <> 'REQUIRES_MANUAL_RECONCILIATION' \
+                 AND NOT EXISTS(SELECT 1 FROM shifts sh WHERE sh.fiscal_number = dr.fiscal_number \
+                                  AND sh.state = 'REQUIRES_MANUAL_RECONCILIATION')) \
+             OR (EXISTS(SELECT 1 FROM fiscal_documents own \
+                         JOIN offline_sessions s ON s.offline_session_id = own.offline_session_id \
+                        WHERE own.shift_id = ns.current_shift_id AND own.state = 'CANCELLED' \
+                          AND own.doc_type IN ('SHIFT_OPEN', 'Z_REPORT', 'SHIFT_CLOSE') \
+                          AND s.state = 'DRAINING') \
+                 AND NOT EXISTS(SELECT 1 FROM audit_log a \
+                                 WHERE a.event_type = 'OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL' \
+                                   AND json_extract(a.event_payload_json, '$.document_id') = \
+                                       lower(hex(fd.document_id)))))",
         prro::db::repositories::delivery_reservation::HELD_TRANSIENT_HOLD_FROM_WHERE
     ))
     .bind(fiscal_number)
@@ -3992,38 +4024,19 @@ async fn replenish(ctx: &mut FuzzCtx, leaf: ReplenishLeaf) -> RealOutcome {
                     u8::from_str_radix(&summary.new_seed_hex[i * 2..i * 2 + 2], 16).unwrap_or(0)
                 })
                 .collect::<Vec<u8>>();
-            // Peer-tip axis phase A — CONVERGENCE, *conditionally*.
+            // Peer-tip axis phase A — CONVERGENCE. A granted T=112 advances the
+            // chain to `sha256(request_xml)` — a NON-document seed — on BOTH
+            // sides: the peer processed the very request whose hash we adopted.
+            // Without this mover the peer falls a replenish behind and the next
+            // ordinary send looks like a divergence, which is exactly how phase A
+            // caught the omission on its first run.
             //
-            // With an EMPTY backlog a granted T=112 advances the chain to
-            // `sha256(request_xml)` — a NON-document seed — on BOTH sides: the
-            // peer processed the very request whose hash we adopted.  Without
-            // this mover the peer falls a replenish behind and the next ordinary
-            // send looks like a divergence, which is exactly how phase A caught
-            // the omission on its first run.
-            //
-            // With a NON-EMPTY undrained backlog it is NOT a convergence — it is
-            // `bd PRRO_GATE-knk` (P1): the backlog is already minted and FROZEN
-            // on the pre-T112 chain, so moving the peer forward strands it.  Our
-            // own live smoke observed a drained offline doc being rejected for a
-            // mismatched MAC (`live_dps_extended_smoke.rs:2603-2612`) and works
-            // around it by polling — but that workaround only covers the
-            // T=112-then-offline order; this is the reverse, where no poll can
-            // help.  The reference client never hits it because it RE-ANCHORS at
-            // drain (`SendingOfflineChecks.cs:40,47-48` substitutes DPS's current
-            // tip into the `mmmaaaccc` placeholder); we freeze at sign time.
-            //
-            // Phase A records it and stops asserting rather than pretending to
-            // know which side is wrong — the open node is whether DPS would even
-            // ACCEPT this T=112 (its `<MAC>` is a value DPS has never seen).  The
-            // `#[ignore]`d pin `knk_t112_during_backlog_...` reproduces it.
-            if ctx.undrained_offline_backlog().await > 0 {
-                ctx.peer_mark_diverged(
-                    "bd PRRO_GATE-knk: T=112 advanced the chain while an undrained \
-                     offline backlog rests — the backlog is frozen on the pre-T112 chain",
-                );
-            } else {
-                ctx.peer_converge_to(Some(new_seed.clone()));
-            }
+            // Never over an undrained offline backlog: the tax service refuses
+            // such a request (`-12`, live probe of 2026-08-01) and production
+            // refuses it before the wire (bd `PRRO_GATE-knk`, fixed). Were one
+            // granted, the peer would move here and the frozen backlog would show
+            // as a mismatch at the drain (`knk_t112_during_backlog_...`).
+            ctx.peer_converge_to(Some(new_seed.clone()));
             RealOutcome::Replenished {
                 inserted: summary.inserted,
                 deduped: summary.deduped,
@@ -4502,7 +4515,10 @@ pub async fn convergence_tick_holds(
 /// — the dispatcher refuses (ShiftNotOpen / ShiftGuardRefused).  No assertion of
 /// no-mutation here (that is Task 4); the bar is a typed refusal, no panic.
 async fn sell_with_closed_shift(ctx: &mut FuzzCtx) -> RealOutcome {
-    ctx.force_shift_closed().await;
+    // The fixture's hand does not touch a deregistered register either.
+    if ctx.read_node_mode().await != NodeMode::Deregistered {
+        ctx.force_shift_closed().await;
+    }
     let row = ctx.seed_inbox_sell().await;
     let dps = ctx.new_dps();
     let guard = ctx.gate.clone().lock_owned().await;
@@ -4538,7 +4554,7 @@ async fn offline_sell_during_going_online(ctx: &mut FuzzCtx) -> RealOutcome {
         .fetch_one(&ctx.pool)
         .await
         .unwrap();
-    if !matches!(mode.as_str(), "STOP_MODE" | "BLOCKED") {
+    if !matches!(mode.as_str(), "STOP_MODE" | "BLOCKED" | "DEREGISTERED") {
         ctx.force_node_mode(NodeMode::GoingOnline).await;
     }
     let row = ctx.seed_inbox_sell().await;
@@ -4684,8 +4700,15 @@ fn load_drain_script(dps: &ScriptedDps, script: &DpsScript, backlog: usize) {
                 dps.push_last(wire_to_result(WireResponse::Ack));
             }
         }
-        [WireResponse::Reject, ..] => {
-            dps.push_send(wire_to_result(WireResponse::Reject));
+        [refusal @ (WireResponse::Reject | WireResponse::NotRegistered), ..] => {
+            dps.push_send(wire_to_result(*refusal));
+        }
+        [aimed @ WireResponse::Aimed { from_end, .. }, ..] => {
+            for _ in 0..crate::op::aimed_at(*from_end, backlog) {
+                dps.push_send(wire_to_result(WireResponse::Ack));
+                dps.push_last(wire_to_result(WireResponse::Ack));
+            }
+            dps.push_send(wire_to_result(*aimed));
         }
         _ => load_script(dps, script),
     }
@@ -4714,6 +4737,11 @@ fn wire_to_result(wr: WireResponse) -> Result<CheckAck, DpsError> {
             code: -1,
             kind: AuthorizationKind::DocumentReject,
             message: "fuzz: document reject".to_string(),
+        }),
+        WireResponse::NotRegistered => Err(DpsError::Authorization {
+            code: -13,
+            kind: AuthorizationKind::FiscalNumberNotRegistered,
+            message: "ERROR_NOT_REGISTERED_RRO".to_string(),
         }),
         // Server tip superseded → ServerFiscalIdMismatch → ErrorRetryable.
         WireResponse::Superseded => Err(DpsError::ServerFiscalIdMismatch {
@@ -4770,6 +4798,19 @@ fn wire_to_result(wr: WireResponse) -> Result<CheckAck, DpsError> {
         WireResponse::LostWithPeer(_) => Err(DpsError::Transport(
             "fuzz: the answer was lost (the service is alive)".to_string(),
         )),
+        // bd `PRRO_GATE-ljsc` — as production's decode gives them (`try_decode_check_response`).
+        WireResponse::Aimed { how, .. } => match how {
+            crate::op::Aim::SignerNotRegistered => Err(DpsError::Authorization {
+                code: -14,
+                kind: AuthorizationKind::FiscalNumberNotRegistered,
+                message: "ERROR_NOT_REGISTERED_SIGNER".to_string(),
+            }),
+            crate::op::Aim::SessionRefused => Err(DpsError::Server {
+                code: -5,
+                message: "fuzz: the session's document refused".to_string(),
+            }),
+            crate::op::Aim::Unreadable => wire_to_result(WireResponse::Superseded),
+        },
     }
 }
 
@@ -4865,6 +4906,10 @@ secure_db_path = "{db_path}_secure"
 [admin_ui]
 enabled = false
 listen  = "127.0.0.1:8443"
+
+[offline]
+auto_enter_on_unreachable = false
+auto_replenish_codes = false
 "#
     );
     let cfg = prro::config::AppConfig::from_toml(&toml_text).unwrap();
@@ -5490,7 +5535,7 @@ async fn pin_hole2_serial_return_second_refused_in_lease() {
 
     // Confirm the in-lease refusal audit row was written.
     let audit_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM audit_log WHERE event_type = 'inv21_cash_insufficient_in_lease'",
+        "SELECT COUNT(*) FROM audit_log WHERE event_type = 'INV21_CASH_INSUFFICIENT_IN_LEASE'",
     )
     .fetch_one(&ctx.pool)
     .await

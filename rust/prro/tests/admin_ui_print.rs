@@ -564,7 +564,11 @@ async fn refusals_signed_out_unknown_foreign_and_not_issued() {
     ] {
         let resp = send(&s.router, get(&p, None)).await;
         assert_eq!(resp.status, StatusCode::SEE_OTHER, "{p}: {}", resp.body);
-        assert_eq!(resp.location(), Some("/login"), "{p}");
+        assert_eq!(
+            resp.location(),
+            Some(format!("/login?next={p}").as_str()),
+            "{p}"
+        );
         assert!(!resp.body.contains("data-kind"), "{p}");
     }
 

@@ -1636,6 +1636,30 @@ async fn the_review_marks_what_is_missing_and_keeps_the_draft() {
     assert!(visible_text(&r.body).contains("Офлайн-коди"), "{}", r.body);
     assert_eq!(s.state.new_register_drafts(), 1);
 
+    // A request that would not bring more than the minimum (the gateway's own 77, left as shown).
+    let r = s
+        .form(
+            "/nova-kasa/perevirka",
+            &d,
+            &[
+                ("fiscal_mode", "prod"),
+                ("cashier_name", HOLDER),
+                ("cashier_inn", TIN),
+                ("min_offline_codes", "77"),
+                ("max_offline_codes", "30"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(
+        visible_text(&r.body).contains("(30) має бути більшою за мінімум вільних (77)"),
+        "{}",
+        r.body
+    );
+    assert!(!s.registers().await.iter().any(|(f, _)| f == "4000000041"));
+    assert_eq!(s.state.new_register_drafts(), 1, "the draft is kept");
+    assert!(!s.keys_dir.join("bez-nomera.jks").exists());
+
     let mut fields = vec![
         ("fiscal_mode", "prod"),
         ("cashier_name", HOLDER),
@@ -1905,6 +1929,44 @@ async fn review_for(s: &Stand, mode: &str, fiscal_number: &str) -> (String, Resp
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
     let review = s.follow(&r).await;
     (d, review)
+}
+
+/// The review shows the gateway's own offline-code numbers (the stand's config: 77 free, 500 at
+/// a time), not zeros. Left as they are the register follows the gateway (`0`); another number is
+/// its own.
+#[tokio::test]
+async fn the_review_shows_the_gateways_code_numbers_and_stores_only_other_ones() {
+    let s = stand(CommandUrl::Stub).await;
+    for (fiscal_number, mode, min, max, stored) in [
+        ("4000000011", "prod", "77", "500", (0, 0)),
+        ("4000000012", "test", "20", "300", (20, 300)),
+    ] {
+        let (d, review) = review_for(&s, mode, fiscal_number).await;
+        for shown in [
+            "name=\"min_offline_codes\" inputmode=\"numeric\" value=\"77\"",
+            "name=\"max_offline_codes\" inputmode=\"numeric\" value=\"500\"",
+            "Типово — як у налаштуваннях шлюзу: 77 і 500.",
+        ] {
+            assert!(review.body.contains(shown), "{shown}: {}", review.body);
+        }
+        let fields = [
+            ("cashier_name", "Олена Бойова"),
+            ("offline_enabled", "1"),
+            ("min_offline_codes", min),
+            ("max_offline_codes", max),
+        ];
+        let r = s.form("/nova-kasa/perevirka", &d, &fields).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let row: (i64, i64) = sqlx::query_as(
+            "SELECT min_offline_codes, max_offline_codes FROM fiscal_number_config \
+             WHERE fiscal_number = ?",
+        )
+        .bind(fiscal_number)
+        .fetch_one(&s.main)
+        .await
+        .unwrap();
+        assert_eq!(row, stored, "{fiscal_number}");
+    }
 }
 
 /// The mode is asked once. The review shows it as a line — unless the tax service marks the

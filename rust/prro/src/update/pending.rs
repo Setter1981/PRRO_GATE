@@ -110,7 +110,7 @@ pub async fn report_waited(
             return;
         }
     }
-    tracing::warn!(
+    tracing::info!(
         target: "prro::update",
         %version,
         days = waited.num_days(),

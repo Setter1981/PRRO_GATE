@@ -45,12 +45,11 @@ use super::dto::{
     DiscountDirection, FiscalLine, PaymentKind,
 };
 use crate::db::models::enums::DocType;
-use crate::db::models::ids::{DriverId, ShiftId};
+use crate::db::models::ids::{DocumentId, DriverId, ShiftId};
 use crate::db::repositories::{
     excise_sale_settings, fiscal_documents, ingress_inbox, node_state, payment_methods,
     signing_config_snapshots, tax_groups,
 };
-use crate::db::types::DbShiftId;
 use crate::runtime::tax_snapshot::driver_mapping_of;
 use crate::services::write_path::tax_summary::{
     register_tax_group, DriverNumberMapping, Levy, ResolvedTaxGroup, TaxResolutionSnapshot,
@@ -1072,11 +1071,9 @@ fn aggregate_zreport(receipts: &[(DocType, String)]) -> Result<ZReportOut, Conve
         // shift-aggregation caller, which has the per-doc tax snapshots; the
         // pure payments aggregator leaves it empty.
         tax_summaries: Vec::new(),
-        // service_sums is populated by aggregate_z_payload_for_shift after
-        // this call (it reads service docs separately via aggregate_shift_service_io).
+        // service_sums and epz are populated by aggregate_z_payload_over after
+        // this call (`cash_ledger::sum_shift_cash` over the same receipts).
         service_sums: Vec::new(),
-        // epz is populated by aggregate_z_payload_for_shift (reads EPZ docs
-        // separately via aggregate_shift_epz).
         epz: None,
         sell_count,
         return_count,
@@ -2922,9 +2919,39 @@ pub async fn aggregate_z_payload_for_shift(
     fiscal_number: &str,
     shift_id: ShiftId,
 ) -> Result<ConvertedPayload, ConvertError> {
-    let receipts = fiscal_documents::list_shift_issued_receipts(main_pool, fiscal_number, shift_id)
+    aggregate_z_payload_over(main_pool, fiscal_number, shift_id, None).await
+}
+
+/// [`aggregate_z_payload_for_shift`] of the Z being MINTED now: `minted_over` is the held receipt
+/// the gate lets it through over (`z_builder::z_gate`), summed in although it rests `SENDING`
+/// (`fiscal_documents::counted_shift_receipts`).
+pub async fn aggregate_z_payload_over(
+    main_pool: &SqlitePool,
+    fiscal_number: &str,
+    shift_id: ShiftId,
+    minted_over: Option<DocumentId>,
+) -> Result<ConvertedPayload, ConvertError> {
+    let mut conn = main_pool
+        .acquire()
         .await
         .map_err(ConvertError::LedgerRead)?;
+    let counted =
+        fiscal_documents::counted_shift_receipts(&mut conn, fiscal_number, shift_id, minted_over)
+            .await
+            .map_err(ConvertError::LedgerRead)?;
+    drop(conn);
+    // The service cash and the cash advances, read as the drawer reads them.
+    let (_, _, svc_in_kop, svc_out_kop, epz_sum_kop) =
+        crate::services::cash_ledger::sum_shift_cash(&counted);
+    let epz_count = counted
+        .iter()
+        .filter(|r| r.doc_type == DocType::CashAdvanceEpz)
+        .count() as i64;
+    let receipts: Vec<(DocType, String, Option<i64>)> = counted
+        .into_iter()
+        .filter(|r| matches!(r.doc_type, DocType::Sell | DocType::Return))
+        .map(|r| (r.doc_type, r.payload_json, r.signing_config_snapshot_id))
+        .collect();
     // Load each receipt's pinned tax snapshot once (dedup by id).  DB reads are
     // pool-bound, OUTSIDE any write-tx — the pure aggregators do no I/O
     // (invariant #1).
@@ -2949,16 +2976,7 @@ pub async fn aggregate_z_payload_for_shift(
     let mut out = aggregate_zreport(&two)?;
     out.tax_summaries = tax_summaries;
 
-    // L3 — aggregate service-in/out docs into Z `<IO>` rows.
-    // Reads SERVICE_IN/OUT ACK docs for this shift, accumulates by name.
-    // Invariant #1: pool-bound SELECT, no write-tx, no network.
-    let (svc_in_kop, svc_out_kop) = crate::services::cash_ledger::aggregate_shift_service_io(
-        main_pool,
-        fiscal_number,
-        shift_id,
-    )
-    .await
-    .map_err(ConvertError::LedgerRead)?;
+    // L3 — the service-in/out sums as Z `<IO>` rows.
     // Only emit rows for non-zero totals (absent-when-empty, mirrors Python parity).
     if svc_in_kop > 0 {
         out.service_sums.push(ZReportServiceIoOut {
@@ -2976,36 +2994,10 @@ pub async fn aggregate_z_payload_for_shift(
     }
 
     // EPZ — aggregate card-advance docs into the Z `<EPZ EPC EPCS='0' EPSM>`
-    // section (STOP-S2).  Count the issued EPZ docs (EPC) + their total sum
-    // (EPSM); EPCS is hardcoded 0 for byte-parity (WebCheck FormDate.cs:436).
-    // Invariant #1: pool-bound SELECTs, no write-tx, no network.
-    let epz_sum_kop =
-        crate::services::cash_ledger::aggregate_shift_epz(main_pool, fiscal_number, shift_id)
-            .await
-            .map_err(ConvertError::LedgerRead)?;
+    // section (STOP-S2).  Count the counted EPZ docs (EPC) + their total sum
+    // (EPSM), both over the same receipts (bd PRRO_GATE-a6n); EPCS is hardcoded
+    // 0 for byte-parity (WebCheck FormDate.cs:436).
     if epz_sum_kop > 0 {
-        // bd PRRO_GATE-a6n: the EPC count MUST select the same turnover set as
-        // `aggregate_shift_epz` above, or the Z `<EPZ>` count and sum disagree.
-        // Both now go through the single `counted_in_turnover` predicate — the
-        // count filters in Rust for the same reason the sum does (the predicate
-        // reads three columns and reuses the `is_issued` SSOT; re-spelling it as
-        // a SQL literal is the drift this change removes).
-        let epz_rows: Vec<(String, Option<i64>, Option<String>)> = sqlx::query_as(
-            "SELECT state, offline_fiscal_no, server_fiscal_no FROM fiscal_documents \
-             WHERE fiscal_number = ? AND shift_id = ? \
-               AND doc_type = 'CASH_ADVANCE_EPZ'",
-        )
-        .bind(fiscal_number)
-        .bind(DbShiftId(shift_id))
-        .fetch_all(main_pool)
-        .await
-        .map_err(ConvertError::LedgerRead)?;
-        let epz_count: i64 = epz_rows
-            .iter()
-            .filter(|(state, ofn, sfn)| {
-                fiscal_documents::counted_in_turnover(state, *ofn, sfn.as_deref())
-            })
-            .count() as i64;
         out.epz = Some(ZReportEpzOut {
             epc: epz_count,
             epcs: 0,

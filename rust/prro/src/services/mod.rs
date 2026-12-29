@@ -8,6 +8,7 @@
 pub mod cash_ledger;
 pub mod cashier_roles;
 pub mod cert_refresher;
+pub mod deregistered;
 pub mod dps_probe;
 pub mod offline_regime;
 pub mod offline_session;
@@ -18,7 +19,10 @@ pub mod printable;
 pub mod reconciliation;
 pub mod register_header;
 pub mod register_health;
+pub mod registration_check;
+pub mod registration_watch;
 pub mod shift;
+pub mod stopped_register;
 pub mod time_budget;
 pub mod vat_number_check;
 pub mod write_path;

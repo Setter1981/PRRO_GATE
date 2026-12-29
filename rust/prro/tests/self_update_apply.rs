@@ -921,6 +921,28 @@ async fn a_new_program_that_never_confirms_is_rolled_back_after_the_cap() {
     assert_eq!(start(&stand).await, Ok(StartAction::Proceed));
 }
 
+/// The first start after an update is ordinary — no warning, which the problem journal would count
+/// as our defect; a second one means the new program did not come up, and warns.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_repeated_start_of_a_new_program_warns() {
+    use tracing_subscriber::layer::SubscriberExt;
+    let (stand, _) = swapped_stand().await;
+    let _log = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(prro::telemetry::logs::ErrorCountLayer),
+    );
+    let warned = || -> u64 {
+        prro::telemetry::logs::snapshot()
+            .iter()
+            .filter(|s| s.target == "prro::update")
+            .map(|s| s.count)
+            .sum()
+    };
+    for warnings in 0..apply::MAX_START_ATTEMPTS {
+        assert_eq!(start(&stand).await, Ok(StartAction::ConfirmAfterBoot));
+        assert_eq!(warned(), u64::from(warnings));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn after_confirmed_nothing_restores_the_old_database() {
     let (stand, _) = swapped_stand().await;

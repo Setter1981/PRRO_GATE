@@ -204,7 +204,8 @@ pub enum FiscalError {
     /// The node mode refuses fiscalization (a hard, deterministic refusal,
     /// distinct from a normal auto-offline which is success).  → `503` carrying
     /// the PRECISE node-mode `code` (RS-3 A2 M1): `NODE_BLOCKED` / `NODE_STOP_MODE`
-    /// (operator-action required) vs `NODE_GOING_ONLINE` (transient — retry after
+    /// (operator-action required) vs `NODE_WAITS_TAX_SERVICE` (stopped only until the tax
+    /// service answers — retry later) vs `NODE_GOING_ONLINE` (transient — retry after
     /// the return-online drain) vs `NODE_CRYPTO_DEGRADED` — these are distinct
     /// operational states with distinct shim/retry logic, so the external
     /// `error_code` is precise (not a single `OFFLINE_REFUSED` bucket), while

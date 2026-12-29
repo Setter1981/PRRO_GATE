@@ -804,15 +804,39 @@ async fn a_held_end_rests_through_every_answer_that_says_nothing() {
 
 // ─── 7. what still stops the register for a person ────────────────────────────
 
-/// Case 7. A definite refusal of the END, an answer whose verdict cannot be read, and an answer
-/// with another document's id (our own defect suspected; recorded as a lost answer): every shift
-/// of the register goes to manual reconciliation in that tick, one CRITICAL row each, as before;
-/// neither the resolver nor «Передати ще раз» sends anything there.
+/// A definite refusal of the END before it had a number (`-5`; `session_end_refused.rs` is about
+/// it): no shift moves, whatever shifts the session holds, and one press on the command line makes
+/// the next END, which delivers them all.
 #[tokio::test]
-async fn a_refused_end_still_escalates_every_shift() {
+async fn a_refused_end_moves_no_shift_and_the_next_one_delivers_them() {
+    for shape in SHAPES {
+        let (g, before_the_end) = ready(shape).await;
+        let pool = g.app.db();
+        g.tax.reject_send_with(before_the_end, -5);
+        assert!(!drain_tick(&g).await.unwrap().finalized());
+        assert_eq!(end_state(pool).await, "REJECTED");
+        assert_eq!(shift_states(pool).await, shape.undelivered(), "{shape:?}");
+        assert_eq!(node_mode(pool).await, "GOING_ONLINE");
+        assert!(audit_rows(pool, HALTED).await.is_empty());
+
+        let report = press(&g).await;
+        assert_eq!(report.exit_code, 0, "{shape:?}: {report:?}");
+        assert_eq!(shift_states(pool).await, shape.delivered(), "{shape:?}");
+        assert_eq!(session_states(pool).await, vec!["CLOSED".to_string()]);
+        assert_eq!(node_mode(pool).await, "ONLINE");
+        prro::db::invariant_scan::assert_clean(pool).await;
+    }
+}
+
+/// Case 7. An answer to the END that needs a person — a refusal the register cannot act on, one
+/// whose verdict cannot be read, or another document's id (our own defect suspected; recorded as a
+/// lost answer): every shift of the register goes to manual reconciliation in that tick, one
+/// CRITICAL row each, as before; neither the resolver nor «Передати ще раз» sends anything there.
+#[tokio::test]
+async fn an_end_whose_answer_needs_a_person_escalates_every_shift() {
     const ANOTHER_ID: i32 = 0;
     for shape in SHAPES {
-        for code in [-5, -6, -12, -4, ANOTHER_ID] {
+        for code in [-6, -12, -4, ANOTHER_ID] {
             let (g, before_the_end) = ready(shape).await;
             let pool = g.app.db();
             match code {
@@ -833,14 +857,7 @@ async fn a_refused_end_still_escalates_every_shift() {
                 assert_eq!(row["failure_class"], "session_end_not_sent", "{row}");
             }
             assert_eq!(session_states(pool).await, vec!["DRAINING".to_string()]);
-            assert_eq!(
-                end_state(pool).await,
-                match code {
-                    -5 => "REJECTED",
-                    _ => "SENDING",
-                },
-                "{shape:?} {code}"
-            );
+            assert_eq!(end_state(pool).await, "SENDING", "{shape:?} {code}");
 
             let_the_window_pass(pool).await;
             let (sends, before) = (g.tax.sends(), ledger(pool).await);
@@ -935,6 +952,191 @@ async fn a_not_accepted_ruling_on_a_held_end_is_refused_and_changes_nothing() {
         let h = settle(h, Fate::NotTaken, Restart::Never).await;
         the_delivery_finishes(h, Restart::Never).await;
     }
+}
+
+/// Case 9a, a KNOWN LIMIT (bd `PRRO_GATE-m76n`), pinned as it is today and to be turned when it is
+/// fixed (the fuzzer, `harness_refused_end_outage`; the twin of `session_end_refused`'s END a
+/// person ruled out). The tax service took the END and answered with a verdict that cannot be
+/// used: the shifts are in manual reconciliation. A person rules it accepted, the tax service
+/// confirming: the END rests `SENT`. Nothing moves the register from there: "resume delivery"
+/// passes over an END in `ACK` only, the drain does nothing over a shift in manual reconciliation,
+/// and the online convergence, which would confirm the END, works on a register that is `ONLINE`.
+#[tokio::test]
+async fn an_end_taken_behind_an_unusable_answer_and_ruled_accepted_rests_for_ever() {
+    for shape in SHAPES {
+        let (g, before_the_end) = ready(shape).await;
+        let pool = g.app.db();
+        g.tax.reject_send_with(before_the_end, -6);
+        let ran = drain_tick(&g).await.expect("the drain tick");
+        assert!(!ran.finalized());
+        let id = "DPS-SFN-OF-THE-END";
+        let sent = {
+            let all = g.tax.envelopes.lock().unwrap();
+            all.last().unwrap().check_sign.clone()
+        };
+        g.tax.hold(id, &sent);
+        let report = rule(&g, "accepted", Some(id.into())).await;
+        assert_eq!(report.exit_code, 0, "{shape:?}: {report:?}");
+
+        let rests = || async {
+            assert_eq!(end_state(pool).await, "SENT", "{shape:?}");
+            assert_eq!(node_mode(pool).await, "GOING_ONLINE", "{shape:?}");
+            assert_eq!(session_states(pool).await, vec!["DRAINING".to_string()]);
+            assert_eq!(
+                shift_states(pool).await,
+                vec![RMR; shape.undelivered().len()],
+                "{shape:?}"
+            );
+            prro::db::invariant_scan::assert_clean(pool).await;
+        };
+        rests().await;
+        let sends = g.tax.sends();
+        converge(&g).await;
+        assert_eq!(tick(&g).await, (0, 0, false), "{shape:?}");
+        minutes(&g, 10).await;
+        rests().await;
+
+        // Everything a person has for it, then a restart and the loops once more.
+        let answers = pressed_over_a_dead_end(&g, shape.cashier(), "z-of-the-senior").await;
+        let said: Vec<(&str, i32, &str)> = (answers.iter())
+            .map(|(action, exit, named)| (action.as_str(), *exit, named.as_str()))
+            .collect();
+        let (z, pressed) = said.split_last().unwrap();
+        assert_eq!(pressed, NO_WAY_OUT, "\nTRACE {shape:?}: {answers:?}");
+        // The shift is not released: no ruling on a document of its own, or its own Z is there.
+        assert!(
+            z.1 == 422 && z.2.starts_with("SHIFT_RELEASE_"),
+            "\nTRACE {shape:?}: {z:?}"
+        );
+        rests().await;
+        let g = g.restart().await;
+        minutes(&g, 10).await;
+        let again = pressed_over_a_dead_end(&g, shape.cashier(), "z-after-a-restart").await;
+        assert_eq!(again, answers, "{shape:?}: the same after a restart");
+        let pool = g.app.db();
+        assert_eq!(end_state(pool).await, "SENT", "{shape:?}");
+        assert_eq!(node_mode(pool).await, "GOING_ONLINE", "{shape:?}");
+        assert_eq!(session_states(pool).await, vec!["DRAINING".to_string()]);
+        assert_eq!(
+            shift_states(pool).await,
+            vec![RMR; shape.undelivered().len()],
+            "{shape:?}"
+        );
+        assert_eq!(g.tax.sends(), sends, "{shape:?}: nothing sent");
+    }
+}
+
+/// `n` minutes of every supervisor loop.
+async fn minutes(g: &Gateway, n: usize) {
+    use prro::runtime::supervisor::{
+        convergence_tick_for_testing, drain_tick_for_testing, probe_tick_for_testing,
+        HeldProbeLoopForTesting,
+    };
+    const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
+    let fns = [FN.to_string()];
+    let mut held = HeldProbeLoopForTesting::default();
+    for _ in 0..n {
+        held.advance(MINUTE);
+        let_the_window_pass(g.app.db()).await;
+        probe_tick_for_testing(&g.app, &g.registry, &fns).await;
+        g.app.advance_drain_backoff_for_testing(FN, MINUTE).await;
+        drain_tick_for_testing(&g.app, &g.registry, &fns).await;
+        held.tick(&g.app, &g.registry, &fns).await;
+        convergence_tick_for_testing(&g.app, &g.registry, &fns).await;
+    }
+}
+
+/// What each action answers: its exit code and the first code it names.
+const NO_WAY_OUT: &[(&str, i32, &str)] = &[
+    (
+        "resume-delivery",
+        64,
+        "DELIVERY_RESUME_DOCUMENT_NOT_DELIVERABLE",
+    ),
+    ("retry-delivery", 64, "DELIVERY_RETRY_NOT_A_DRAIN_HOLD"),
+    ("recheck-document", 64, "RECHECK_NOT_A_PROBE_ESCALATION"),
+    // Exit 0: nothing is held.
+    ("check-held", 0, ""),
+    // These four: the mode is not one they work in.
+    ("recheck-tip", 64, "GOING_ONLINE"),
+    ("reset-stop-mode", 64, "GOING_ONLINE"),
+    ("go-online", 64, "GOING_ONLINE"),
+    ("go-offline", 64, "GOING_ONLINE"),
+];
+
+/// What a person can press over an END that rests `SENT` with the shifts in manual
+/// reconciliation, and the senior cashier's Z: each one's exit code and the code it named.
+async fn pressed_over_a_dead_end(
+    g: &Gateway,
+    cashier: &str,
+    z_key: &str,
+) -> Vec<(String, i32, String)> {
+    use prro::db::repositories::cashier_roles::{replace_for_register, CashierRole};
+    let pool = g.app.db();
+    let fiscal_number = || FN.to_string();
+    let reason = || "test".to_string();
+    let document_id: String = sqlx::query_scalar(
+        "SELECT lower(hex(document_id)) FROM fiscal_documents \
+         WHERE fiscal_number = ? AND doc_type = 'OFFLINE_SESSION_END'",
+    )
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let mut answers = Vec::new();
+    for request in [
+        ActionRequest::ResumeDelivery {
+            fiscal_number: fiscal_number(),
+        },
+        ActionRequest::RetryDelivery {
+            fiscal_number: fiscal_number(),
+        },
+        ActionRequest::RecheckDocument {
+            fiscal_number: fiscal_number(),
+            document_id,
+        },
+        ActionRequest::CheckHeld {
+            fiscal_number: fiscal_number(),
+        },
+        ActionRequest::RecheckTip {
+            fiscal_number: fiscal_number(),
+        },
+        ActionRequest::ResetStopMode {
+            fiscal_number: fiscal_number(),
+            reason: reason(),
+        },
+        ActionRequest::GoOnline {
+            fiscal_number: fiscal_number(),
+            reason: reason(),
+        },
+        ActionRequest::GoOffline {
+            fiscal_number: fiscal_number(),
+            reason: reason(),
+            for_s: 3600,
+        },
+    ] {
+        let command = request.command();
+        let report = run(g, request, command).await;
+        let said = report.stderr.join(" ");
+        let named = said
+            .split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+            .find(|word| word.trim_matches('_').contains('_'))
+            .unwrap_or("")
+            .to_string();
+        answers.push((command.to_string(), report.exit_code, named));
+    }
+    let senior = CashierRole {
+        fiscal_number: fiscal_number(),
+        cashier_id: cashier.into(),
+        senior: true,
+        dps_status: Some(1),
+        matched_by: "SKI".into(),
+        refreshed_at: "2026-12-09T20:00:00Z".into(),
+    };
+    replace_for_register(pool, FN, &[senior]).await.unwrap();
+    let z = drive(g, cashier, "Z_REPORT", z_key, NO_GOODS).await;
+    answers.push(("the senior's Z".into(), i32::from(z.status), z.code));
+    answers
 }
 
 // ─── 10. «Передати ще раз» ─────────────────────────────────────────────────────

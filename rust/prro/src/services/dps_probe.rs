@@ -150,16 +150,18 @@ impl ProbeReport {
 }
 
 /// Run the requests and read the ledger for `fiscal_number` with its loaded `binding` and
-/// `fn_sign`. The caller holds the register's lease and has checked [`refusal`].
+/// `fn_sign`; `codes` — the gateway's offline-code numbers. The caller holds the register's lease
+/// and has checked [`refusal`].
 pub async fn run(
     pool: &SqlitePool,
+    codes: &crate::services::offline_sync::auto_replenish::Settings,
     binding: &OperatorBindings,
     fn_sign: &CheckSignBlob,
     fiscal_number: &str,
     now: DateTime<Utc>,
 ) -> ProbeReport {
     let channel = binding.dps.as_ref();
-    let facts = live::collect_live(pool, channel, fn_sign, fiscal_number).await;
+    let facts = live::collect_live(pool, codes, channel, fn_sign, fiscal_number).await;
     let operators = channel.info_rro(fn_sign).await.map(|info| info.operators);
     let primary = binding.primary_operator_id().to_string();
     let keys = binding

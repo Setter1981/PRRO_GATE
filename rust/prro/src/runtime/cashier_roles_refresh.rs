@@ -7,12 +7,12 @@
 
 use std::time::{Duration, Instant};
 
-use sqlx::SqlitePool;
 use tokio::sync::watch;
 
 use crate::runtime::bindings::BindingsRegistry;
 use crate::runtime::key_loader::build_fn_sign;
 use crate::services::cashier_roles::refresh_for_register;
+use crate::App;
 
 /// How often the roles are re-read when the tax service answers.
 pub const REFRESH_EVERY: Duration = Duration::from_secs(30 * 60);
@@ -51,11 +51,12 @@ impl RefreshSchedule {
 /// roles it had. Returns whether every register was answered; stops early (returning
 /// `false`) once `stop` is raised.
 pub async fn refresh_all(
-    pool: &SqlitePool,
+    app: &App,
     registry: &BindingsRegistry,
     fn_ids: &[String],
     stop: &watch::Receiver<bool>,
 ) -> bool {
+    let pool = app.db();
     let mut all_answered = true;
     for fn_id in fn_ids {
         if *stop.borrow() {
@@ -64,6 +65,22 @@ pub async fn refresh_all(
         let Some(binding) = registry.get(fn_id) else {
             continue;
         };
+        // A register the tax service no longer holds is not asked about; it does not keep the
+        // others' pass from being complete.
+        match crate::services::deregistered::is_deregistered(pool, fn_id).await {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(
+                    target: "prro::runtime::cashier_roles",
+                    fiscal_number = fn_id,
+                    error = %e,
+                    "cashier roles: the register's mode could not be read; register skipped"
+                );
+                all_answered = false;
+                continue;
+            }
+        }
         let fn_sign = match build_fn_sign(&binding.sign_ctx.session, fn_id) {
             Ok(blob) => blob,
             Err(e) => {
@@ -79,7 +96,7 @@ pub async fn refresh_all(
         };
         match refresh_for_register(
             pool,
-            binding.dps.as_ref(),
+            &app.watch_registration(fn_id, binding.dps.as_ref()),
             &fn_sign,
             fn_id,
             &binding.loaded_operator_certs(),

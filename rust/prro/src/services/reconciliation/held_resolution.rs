@@ -228,7 +228,9 @@ use std::time::Duration;
 
 use sqlx::{SqliteConnection, SqlitePool};
 
-use super::delivery_resume::{manual_reconciliation, resume_after_ruling};
+use super::delivery_resume::{
+    manual_reconciliation, resume_after_ruling, session_to_finish_beside_the_shift,
+};
 use super::held_evidence_probe::{self, HeldEvidence};
 use super::online_convergence;
 use super::operator_completion::{complete_operator_resolution_as, OperatorCompletionError};
@@ -244,7 +246,7 @@ use crate::db::repositories::delivery_reservation::{
 };
 use crate::db::tx::with_immediate;
 use crate::db::types::DbOfflineSessionId;
-use crate::services::offline_sync::backlog_drain::session_end_request_id;
+use crate::services::offline_sync::session_end;
 use crate::services::write_path::stage_send::{self, ResendVerdict};
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::CheckSignBlob;
@@ -405,11 +407,14 @@ pub(crate) async fn is_drain_hold(
 
 /// "THE HELD END OF THE LIVE SESSION", the one definition, beside [`is_drain_hold`] and never
 /// overlapping it: `reservation_id` is a resting TRANSIENT hold ([`HELD_TRANSIENT_HOLD_FROM_WHERE`])
-/// whose document is the END of the register's session being delivered — the row
-/// `backlog_drain::session_end_request_id` names for its `DRAINING` session (an ONLINE issuance, so
+/// whose document is the END of the register's session being delivered — the one
+/// `session_end::of_session` names for its `DRAINING` session (an ONLINE issuance, so
 /// no session on its row; an interrupt never leaves an END under an `OPEN` one) — AND the stop over
 /// it sent no shift to manual reconciliation (as for a drain hold: a drain that escalated judged the
-/// outcome one for a person). Read by this resolver's scope, by the resend permit under either
+/// outcome one for a person), or the shift was there BEFORE the END was sent: the session is finished
+/// beside a shift whose own document a ruling cancelled
+/// (`delivery_resume::session_to_finish_beside_the_shift`, which knows an END the drain stopped over
+/// by its row). Read by this resolver's scope, by the resend permit under either
 /// authority (`delivery_reservation::authorize_resend`), by «Передати ще раз»
 /// (`delivery_retry::check`) and by the refusal of a "not accepted" ruling
 /// (`operator_completion`). Reads only, on the caller's connection.
@@ -429,10 +434,97 @@ pub(crate) async fn is_held_session_end(
     let Some((fiscal_number, request_id, Some(session))) = row else {
         return Ok(false);
     };
-    if session_end_request_id(&fiscal_number, session.0).as_bytes()[..] != request_id[..] {
+    let end = session_end::of_session(conn, &fiscal_number, session.0).await?;
+    if end.is_none_or(|end| end.request_id.as_bytes()[..] != request_id[..]) {
         return Ok(false);
     }
-    Ok(manual_reconciliation(conn, &fiscal_number).await?.none())
+    Ok(manual_reconciliation(conn, &fiscal_number).await?.none()
+        || session_to_finish_beside_the_shift(conn, &fiscal_number)
+            .await?
+            .is_some())
+}
+
+/// The types of an ONLINE document over whose resting hold the register sells offline while the tax
+/// service cannot be asked (bd `PRRO_GATE-hdgz`): a sale, a return, service cash in and out, the
+/// cash advance to a card. A shift's opening or closing document is not here: the shift itself
+/// waits for it.
+const SOLD_OVER_DOC_TYPES: &[&str] = &[
+    "SELL",
+    "RETURN",
+    "SERVICE_IN",
+    "SERVICE_OUT",
+    "CASH_ADVANCE_EPZ",
+];
+
+/// Did boot rebuild the register's `node_state` around this reservation (NC-03)? Reads only.
+pub(crate) async fn is_restored_hold(
+    conn: &mut SqliteConnection,
+    fiscal_number: &str,
+    reservation_id: ReservationId,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM audit_log WHERE event_type = ? AND entity_id = ? \
+           AND json_extract(event_payload_json, '$.restored_reservation_id') = ?)",
+    )
+    .bind(NC03_RESTORED_EVENT)
+    .bind(fiscal_number)
+    .bind(hex_lower(&reservation_id))
+    .fetch_one(&mut *conn)
+    .await
+}
+
+/// A resting hold that waits for the TAX SERVICE, not for a person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WaitingHold {
+    pub(crate) reservation_id: ReservationId,
+    /// Its document's id (`fiscal_documents.document_id`).
+    pub(crate) document: Vec<u8>,
+    /// An online document the register may sell offline over ([`SOLD_OVER_DOC_TYPES`]).
+    pub(crate) sold_over: bool,
+}
+
+/// THE hold of `fiscal_number` the held resolver may still settle by itself, whatever the node's
+/// mode: the resting TRANSIENT hold ([`HELD_TRANSIENT_HOLD_FROM_WHERE`]) of a document it resolves
+/// (a drain hold — [`is_drain_hold`]; the session's held END — [`is_held_session_end`]; an online one
+/// of [`AUTO_RESOLVABLE_DOC_TYPES`] with no shift of the register in manual reconciliation), not
+/// restored by boot ([`is_restored_hold`]) and with no verdict for a person
+/// ([`hold_needs_a_person`]). `None` — no hold, or a person's. Reads only, on the caller's
+/// connection.
+pub(crate) async fn hold_waits_for_the_tax_service(
+    conn: &mut SqliteConnection,
+    fiscal_number: &str,
+) -> sqlx::Result<Option<WaitingHold>> {
+    let row: Option<(Vec<u8>, Vec<u8>, String, bool)> = sqlx::query_as(&format!(
+        "SELECT dr.reservation_id, fd.document_id, fd.doc_type, fd.offline_fiscal_no IS NULL \
+         {HELD_TRANSIENT_HOLD_FROM_WHERE} AND dr.fiscal_number = ? LIMIT 1"
+    ))
+    .bind(fiscal_number)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((reservation, document, doc_type, online)) = row else {
+        return Ok(None);
+    };
+    let Ok(reservation_id) = ReservationId::try_from(reservation.as_slice()) else {
+        return Ok(None);
+    };
+    let resolved_here = match online && AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
+        true => manual_reconciliation(conn, fiscal_number).await?.none(),
+        false => {
+            is_drain_hold(conn, reservation_id).await?
+                || is_held_session_end(conn, reservation_id).await?
+        }
+    };
+    if !resolved_here
+        || is_restored_hold(conn, fiscal_number, reservation_id).await?
+        || hold_needs_a_person(conn, reservation_id).await?
+    {
+        return Ok(None);
+    }
+    Ok(Some(WaitingHold {
+        reservation_id,
+        document,
+        sold_over: online && SOLD_OVER_DOC_TYPES.contains(&doc_type.as_str()),
+    }))
 }
 
 /// What is done with the held document on the tax service's answer.
@@ -487,6 +579,37 @@ pub enum KeepReason {
     /// E1a: the latest check was the predecessor, but the newest attempt may still be in flight;
     /// a pass after `wait_secs` may resend.
     ResendTooSoon { wait_secs: i64 },
+}
+
+/// What a person reads, in the command's language and in the maintenance page's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SaidToAPerson {
+    pub en: &'static str,
+    pub uk: &'static str,
+}
+
+/// What a person is told when the tax service's latest check is this register's own code request
+/// whose answer was lost (`None` — the hold is kept for anything else): the held document was signed
+/// on what stood before that request, so no send of it can be taken — the way out is the ruling. ONE
+/// sentence for the check of the held document (the command and the page) and for «Передати ще раз».
+pub fn own_request_stands_before(reason: &KeepReason) -> Option<SaidToAPerson> {
+    match reason {
+        KeepReason::AnotherOfOurs {
+            reading:
+                Reading::OwnRequest {
+                    state: RequestState::Outstanding,
+                },
+            ..
+        } => Some(SaidToAPerson {
+            en: "the tax service's latest check is this register's own request for offline codes \
+                 (its answer was lost), and the held document was signed without it: as it is, it \
+                 will not be taken — rule it \"not accepted\" and make the receipt again",
+            uk: "Останній у ДПС — запит офлайн-кодів цієї каси, відповідь на який загубилась, а \
+                 утриманий документ підписано без нього: у такому вигляді ДПС його не прийме. \
+                 Ухваліть рішення «не прийнято» і пробийте чек ще раз.",
+        }),
+        _ => None,
+    }
 }
 
 /// What the answer says about a held document, for this resolver and «Передати ще раз»
@@ -756,17 +879,12 @@ async fn resolve_observed(
                   shift is in manual reconciliation)",
         });
     }
-    // A hold of the delivery: a verdict for a person over it is marked.
+    // Which verdicts over it are a person's (`marks_a_person`).
     let of_the_delivery = drain_hold || held_end;
-    let nc03: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM audit_log WHERE event_type = ? AND entity_id = ? \
-           AND json_extract(event_payload_json, '$.restored_reservation_id') = ?)",
-    )
-    .bind(NC03_RESTORED_EVENT)
-    .bind(fiscal_number)
-    .bind(&evidence.reservation_id_hex)
-    .fetch_one(pool)
-    .await?;
+    let nc03 = {
+        let mut conn = pool.acquire().await?;
+        is_restored_hold(&mut conn, fiscal_number, reservation_id).await?
+    };
     if nc03 {
         return Ok(HeldOutcome::NotEligible {
             why: "node_state was rebuilt at boot around this hold (NC-03) — operator-only",
@@ -836,12 +954,15 @@ async fn resolve_observed(
 }
 
 /// The audit `event_type` (WARNING, entity `delivery_reservation`, once per reservation) of a pass
-/// over a hold of the delivery (a drain hold, the session's held END) that ended in a verdict for a
+/// over a hold of the delivery (a drain hold, the session's held END) or of an online document that
+/// ended in a verdict for a
 /// person: the tax service's latest check is neither the held document nor its predecessor — a
 /// foreign tip, or another document or code request of ours (the row's `reason` names it) (bd
 /// `PRRO_GATE-e69` step 3, review round R1). An answer that cannot be read, and one that is behind
 /// ("no document" of a register with history among them), is no verdict and marks
-/// nothing; a mark written before that rule stays. A definite refusal of a resend is already recorded
+/// nothing; a mark written before that rule stays. Over an ONLINE document (bd `PRRO_GATE-hdgz`) the
+/// resolver's attempts being spent is one too ([`marks_a_person`]): the tax service shows what stood
+/// before it after every attempt, and the resolver sends nothing more. A definite refusal of a resend is already recorded
 /// by the resend's own `HELD_RESEND_RESULT` row (verdict `Refused`) and gets no second row. Read
 /// by [`hold_needs_a_person`].
 pub const HELD_NEEDS_A_PERSON_EVENT: &str = "HELD_NEEDS_A_PERSON";
@@ -859,17 +980,26 @@ fn needs_a_person(reason: &KeepReason) -> bool {
     }
 }
 
-/// The hold stays for `reason`; over a hold of the delivery (a drain hold, the session's held END)
-/// a reason for a person is marked, once per reservation ([`HELD_NEEDS_A_PERSON_EVENT`]), in one
-/// short transaction — the mark that ends the interrupts for a drain hold
-/// (`offline_sync::drain_interrupt`, I6; under an END there are none).
+/// Is `reason` marked for a person? [`needs_a_person`], and over an online document (not
+/// `of_the_delivery`) also "the attempts are spent": the resolver will not send it again, and the
+/// register must not go on selling offline over it. Over a hold of the delivery that stays no
+/// verdict (review round R1).
+fn marks_a_person(of_the_delivery: bool, reason: &KeepReason) -> bool {
+    needs_a_person(reason)
+        || (!of_the_delivery && matches!(reason, KeepReason::ResendAttemptsSpent { .. }))
+}
+
+/// The hold stays for `reason`; a reason for a person ([`marks_a_person`]) is marked, once per
+/// reservation ([`HELD_NEEDS_A_PERSON_EVENT`]), in one short transaction — the mark after which the
+/// register no longer sells offline over the hold (`offline_sync::drain_interrupt`; under an END it
+/// never does).
 async fn kept(
     pool: &SqlitePool,
     reservation_id: ReservationId,
     of_the_delivery: bool,
     reason: KeepReason,
 ) -> anyhow::Result<HeldOutcome> {
-    if of_the_delivery && needs_a_person(&reason) {
+    if marks_a_person(of_the_delivery, &reason) {
         let entity = hex_lower(&reservation_id);
         let payload = serde_json::json!({
             "reservation_id": entity,

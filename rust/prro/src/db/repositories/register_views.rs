@@ -11,6 +11,7 @@ use sqlx::SqlitePool;
 use super::audit_log::{AuditEntry, MAX_LIST_LIMIT};
 use super::fiscal_documents::{
     issued_sql, never_owed_sql, ruled_out_sql, UNDECIDED_WITH_NUMBER_SQL,
+    UNDELIVERED_OF_DEREGISTERED_SQL,
 };
 use crate::db::models::enums::Severity;
 
@@ -390,6 +391,9 @@ pub struct DocumentView {
     /// A person ruled the document "not accepted" (`fiscal_documents::is_ruled_out`): nobody is
     /// waited for.
     pub ruled_out: bool,
+    /// Not delivered, and never will be: the tax service no longer holds the register
+    /// (`fiscal_documents::UNDELIVERED_OF_DEREGISTERED_SQL`).
+    pub undelivered_for_good: bool,
     pub business_ts: String,
     pub total_sum_kop: Option<i64>,
     /// The tax service's fiscal number (online, or once an offline document is delivered).
@@ -419,6 +423,7 @@ struct DocRow {
     doc_type: String,
     state: String,
     ruled_out: bool,
+    undelivered_for_good: bool,
     business_ts: String,
     total_sum_kop: Option<i64>,
     server_no: Option<String>,
@@ -436,6 +441,9 @@ struct DocRow {
 fn doc_select() -> String {
     format!(
         "SELECT fd.document_id, fd.lnd, fd.doc_type, fd.state, {ruled_out} AS ruled_out, \
+                EXISTS (SELECT 1 FROM fiscal_documents \
+                        WHERE document_id = fd.document_id \
+                          AND {UNDELIVERED_OF_DEREGISTERED_SQL}) AS undelivered_for_good, \
                 fd.business_ts, fd.total_sum_kop, \
                 NULLIF(fd.server_fiscal_no, '') AS server_no, {OFFLINE_CODE_SQL} AS offline_code, \
                 fd.offline_fiscal_no IS NOT NULL AS offline_origin, fd.payload_json, \
@@ -453,6 +461,7 @@ fn doc_from_row(r: DocRow) -> Option<DocumentView> {
         doc_type: r.doc_type,
         state: r.state,
         ruled_out: r.ruled_out,
+        undelivered_for_good: r.undelivered_for_good,
         business_ts: r.business_ts,
         total_sum_kop: r.total_sum_kop,
         server_fiscal_no: r.server_no,

@@ -254,7 +254,7 @@ async fn not_installed(
     severity: Severity,
     reason: String,
 ) -> InstallOutcome {
-    tracing::warn!(target: "prro::update", %reason, "update not installed");
+    tracing::info!(target: "prro::update", %reason, "update not installed");
     st.phase = Phase::NotInstalled;
     st.last_result = Some(reason.clone());
     store_or_log(layout, &st);
@@ -780,7 +780,7 @@ fn rename_patiently_with(
         match rename() {
             Ok(()) => return Ok(()),
             Err(e) if attempt < RENAME_ATTEMPTS && is_held(&e) => {
-                tracing::warn!(
+                tracing::info!(
                     target: "prro::update",
                     from = %from.display(),
                     to = %to.display(),
@@ -1157,12 +1157,23 @@ async fn awaiting(
     }
     let path = layout.state_file();
     state::store(&path, &st).map_err(|e| unreadable(&path, e))?;
-    tracing::warn!(
-        target: "prro::update",
-        to_version = %st.to_version,
-        attempt = st.attempts,
-        "this start confirms the update — or rolls it back"
-    );
+    // The first start after every update is the ordinary one; at a later attempt a start of the
+    // new program did not come up.
+    if st.attempts == 1 {
+        tracing::info!(
+            target: "prro::update",
+            to_version = %st.to_version,
+            attempt = st.attempts,
+            "this start confirms the update — or rolls it back"
+        );
+    } else {
+        tracing::warn!(
+            target: "prro::update",
+            to_version = %st.to_version,
+            attempt = st.attempts,
+            "this start confirms the update — or rolls it back"
+        );
+    }
     Ok(StartAction::ConfirmAfterBoot)
 }
 

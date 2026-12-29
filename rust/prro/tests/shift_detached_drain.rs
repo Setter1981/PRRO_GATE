@@ -1,7 +1,7 @@
 //! A new shift during a long outage ("variant A", design 2026-12-20), slice 3: the drain, the
 //! stop and the rulings know DETACHED shifts — a shift closed offline
 //! (`CLOSING_LOCAL_PENDING_DRAIN`) that is not the register's current one, made here by the
-//! slice-2 detaching open behind the TEST-ONLY seam (a production build cannot open it).
+//! detaching open.
 //!
 //! * The finalize closes every detached shift in its one transaction, oldest first (edge 13, the
 //!   closing drawer stored — under CARRY the next shift's opening); the session END stays with
@@ -193,6 +193,7 @@ impl OperatorKeyLoader for FixtureLoader {
     }
 }
 
+/// HISTORY, without effect (`drain_stop_common::Seam`): one write path, the production one.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Seam {
     Closed,
@@ -205,7 +206,7 @@ struct Gateway {
     tax: Arc<TaxService>,
 }
 
-async fn gateway(seam: Seam, carry: bool) -> Gateway {
+async fn gateway(_: Seam, carry: bool) -> Gateway {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("detached_drain.db");
     std::mem::forget(dir);
@@ -291,11 +292,8 @@ async fn gateway(seam: Seam, carry: bool) -> Gateway {
     let registry = BindingsRegistry::build_from_db(app.db_secure(), app.db(), dps, &FixtureLoader)
         .await
         .expect("build_from_db");
-    let binding = InlineWritePath::new(app.clone(), Arc::new(registry));
-    let wp: Arc<dyn WritePathEntry> = match seam {
-        Seam::Closed => Arc::new(binding),
-        Seam::Open => Arc::new(binding.with_shift_open_beside_closing()),
-    };
+    let wp: Arc<dyn WritePathEntry> =
+        Arc::new(InlineWritePath::new(app.clone(), Arc::new(registry)));
     Gateway { app, wp, tax }
 }
 

@@ -185,6 +185,85 @@ async fn case_2_wrong_password_emits_key_load_failed_audit() {
     let _ = PathBuf::from("dummy"); // suppress unused-import warning
 }
 
+/// Loader that opens every key but the first cashier's (`OP-1`).
+struct FirstCashiersKeyFails;
+
+#[async_trait]
+impl OperatorKeyLoader for FirstCashiersKeyFails {
+    async fn load(
+        &self,
+        operator_id: &str,
+        key_path: &Path,
+        _password: &[u8],
+    ) -> Result<SigningContext, KeyLoadFailure> {
+        if operator_id == "OP-1" {
+            Err(KeyLoadFailure::FileNotFound(key_path.to_path_buf()))
+        } else {
+            Ok(common::det_signing_ctx_for(operator_id))
+        }
+    }
+}
+
+/// A first cashier's key that did not load, beside another cashier's that did, is ONE problem of
+/// the journal — its audit row: the log lines of the same fault are not counted beside it.
+#[tokio::test]
+async fn a_key_that_did_not_load_is_one_problem_not_three() {
+    use prro::problems::{journal, store};
+    use tracing_subscriber::layer::SubscriberExt;
+    let _log = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(prro::telemetry::logs::ErrorCountLayer),
+    );
+    let (d_main, pool_main) = fresh_main_pool().await;
+    let (_d_secure, pool_secure) = fresh_secure_pool().await;
+    fn_cfg::insert(&pool_main, &fn_config("4000000001"))
+        .await
+        .unwrap();
+    for operator in ["OP-1", "OP-2"] {
+        ops_repo::insert(
+            &pool_secure,
+            &new_op(operator, "4000000001", "/var/keys/k.dat"),
+        )
+        .await
+        .unwrap();
+    }
+
+    let registry =
+        BindingsRegistry::build_from_db(&pool_secure, &pool_main, dps(), &FirstCashiersKeyFails)
+            .await
+            .unwrap();
+    assert!(
+        registry.is_empty(),
+        "no other cashier takes the first's place"
+    );
+    journal::Journal::new(
+        pool_main.clone(),
+        journal::Thresholds::from_cfg(&prro::config::ProblemsCfg::default()),
+        Arc::new(prro::services::time_budget::SystemClock),
+    )
+    // The log lines are read only with these.
+    .with_extra(journal::Extra {
+        crashes_dir: d_main.path().join("crashes"),
+        companions_dir: d_main.path().join("companions"),
+        db_path: d_main.path().join("main.db"),
+        memory_limit_bytes: u64::MAX,
+        memory_growth_percent: u64::MAX,
+        disk_free_min_bytes: 0,
+        db_max_bytes: u64::MAX,
+    })
+    .tick()
+    .await
+    .unwrap();
+
+    let problems: Vec<(String, i64)> = store::list(&pool_main, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.kind.starts_with("OPERATOR_") || p.code.contains("bindings.rs"))
+        .map(|p| (p.kind, p.count))
+        .collect();
+    assert_eq!(problems, vec![("OPERATOR_KEY_LOAD_FAILED".to_string(), 1)]);
+}
+
 #[tokio::test]
 async fn case_3_no_operators_row_emits_not_registered_info_audit() {
     let (_d_main, pool_main) = fresh_main_pool().await;

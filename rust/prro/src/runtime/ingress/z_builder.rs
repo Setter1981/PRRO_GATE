@@ -16,10 +16,10 @@
 //! REFUSES to aggregate while ANY other in-flight receipt remains. `SENT` /
 //! `KVT1` need the runtime KVT2-confirm / lastChk path; `SENDING` must NOT be
 //! re-pushed (duplicate risk) — those surface as `Pending`, never finalized
-//! here. One exemption stands above it, in [`z_gate`], which both the request's Z and the automatic
-//! Z ask: a shift over 24 h on an OFFLINE register closes over receipts that wait only for the tax
-//! service's confirmation. NO drain / B1 / DPS / send / sign / crypto runs inside quiescence,
-//! so invariant #1 holds and the A1Z boundary stays sharp.
+//! here. Two exemptions stand above it, in [`z_gate`], which both the request's Z and the automatic
+//! Z ask: receipts that wait only for the tax service's confirmation (offline; online over 24 h),
+//! and the held receipt an offline register sells over. NO drain / B1 / DPS / send / sign / crypto
+//! runs inside quiescence, so invariant #1 holds and the A1Z boundary stays sharp.
 
 use crate::db::models::enums::{DocState, DocType, NodeMode};
 use crate::db::models::ids::{CashierId, DocumentId, DriverId, ShiftId};
@@ -27,9 +27,12 @@ use crate::db::repositories::ingress_inbox::InboxRow;
 use crate::db::repositories::{fiscal_documents, node_state};
 use crate::runtime::ingress::canonical_builder::BuildReject;
 use crate::runtime::ingress::convert::ConvertedPayload;
+use crate::services::offline_sync::drain_interrupt;
 use crate::services::time_budget::{self, Clock};
 use crate::services::write_path::stage_finalize;
-use crate::services::write_path::types::{CanonicalFiscalCommand, UnconfirmedReceipt};
+use crate::services::write_path::types::{
+    CanonicalFiscalCommand, UnconfirmedKind, UnconfirmedReceipt,
+};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
@@ -38,9 +41,9 @@ use sqlx::SqlitePool;
 ///   - **TXS** (tax-group turnover) landed in PR-Z1 — `derive_z_report_tax_summaries`
 ///     aggregates the shift's stored items into canonical tax groups.
 ///   - **IO** (service in/out) is aggregated from the shift's `SERVICE_IN` /
-///     `SERVICE_OUT` documents (`aggregate_shift_service_io`).
+///     `SERVICE_OUT` documents (`cash_ledger::sum_shift_cash`).
 ///   - **EPZ** is the count and sum of the shift's cash advances
-///     (`aggregate_shift_epz`) — and of nothing else: WebCheck counts
+///     (the same) — and of nothing else: WebCheck counts
 ///     `DOCTYPE = '-8'` documents only (`Reports.cs:281`).
 ///   - A card SALE/RETURN whose payment carries an `acquirer_slip` is reported
 ///     where every payment is: in the per-form sums (`<M>`).  The slip's
@@ -156,7 +159,7 @@ pub async fn quiesce_shift_before_z(
 /// What [`z_gate`] answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ZGate {
-    /// The Z may aggregate. `over_unconfirmed`: the receipts it is let through over by the
+    /// The Z may aggregate. `over_unconfirmed`: the receipts it is let through over by an
     /// exemption, by local number — empty for an ordinary Z. Stage 1 records them
     /// (`Z_OVER_UNCONFIRMED_DOCUMENT`).
     Passed {
@@ -169,20 +172,28 @@ pub enum ZGate {
 }
 
 /// THE Z gate, of a requested Z / close and of the automatic Z alike: [`quiesce_shift_before_z`],
-/// with ONE exemption (operator's decision 2026-12-25 — closing the shift in time matters more than
-/// waiting for the document). A Z that would wait is let through when ALL of these hold:
-/// - the shift is over 24 h, by the function the limit and the automatic Z use
-///   ([`time_budget::Budgets::shift_over_24h`]), whatever the config's toggle says;
-/// - the register is `OFFLINE`, so the Z is issued offline: the document cannot be confirmed until
-///   the link is back, and the shift must not wait for that. In every other mode the gate is as
-///   strict as ever;
-/// - EVERY blocking document waits only for the tax service's confirmation
-///   ([`fiscal_documents::awaits_only_confirmation`]). Such a sale is in the turnover, so the Z
-///   sums it in.
+/// with an exemption (closing the shift in time matters more than waiting for the document). A Z
+/// that would wait is let through when EVERY blocking document is of one of these kinds; a mix is
+/// fine.
+/// - NUMBERED (operator's decisions 2026-12-25 and -27): it waits only for the tax service's
+///   confirmation ([`fiscal_documents::awaits_only_confirmation`]). `OFFLINE` — it cannot be
+///   confirmed until the link is back — at any age of the shift. `ONLINE` — the tax service's answer
+///   about it stays behind or does not come — only once the shift is over 24 h, by the function the
+///   limit and the automatic Z use ([`time_budget::Budgets::shift_over_24h`]), whatever the config's
+///   toggle says: there the age is all that tells such a receipt from one sent a second ago, whose
+///   confirmation an ordinary Z waits for.
+/// - HELD (operator's decision 2026-12-27, bd `PRRO_GATE-hdgz`): THE resting hold the register sells
+///   offline over ([`drain_interrupt::document_sold_over_now`], over the write path's own fence
+///   exemption) — an online receipt whose answer was lost, or an offline one whose delivery was
+///   interrupted; `OFFLINE` by that function's own condition, at any age of the shift. Not here, so
+///   it blocks as ever: a hold that waits for a person, a document on its way (`SENDING`, no resting
+///   hold), and any hold of a register that is not `OFFLINE`.
 ///
-/// The documents are settled afterwards, as any `SENT` document is. A scheduled Z of a younger
-/// shift gets no exemption. Under the caller's per-FN lease, like the strict gate: nothing moves
-/// between this answer and the mint. Reads and the strict gate's short transactions only.
+/// Such a receipt is summed in: a numbered one and an offline one are in the turnover, an online
+/// held one is counted from this Z on (`fiscal_documents::counted_in_shift_sums`) — it ends issued
+/// in nearly every case. The documents are settled afterwards, as they would have been. Under the
+/// caller's per-FN lease, like the strict gate: nothing moves between this answer and the mint.
+/// Reads and the strict gate's short transactions only.
 pub async fn z_gate(
     pool: &SqlitePool,
     clock: &dyn Clock,
@@ -197,36 +208,46 @@ pub async fn z_gate(
         }
         QuiescenceOutcome::Pending { blocking } => blocking,
     };
-    let offline = node_state::get(pool, fiscal_number)
+    let exempt = match node_state::get(pool, fiscal_number)
         .await?
-        .is_some_and(|ns| ns.mode == NodeMode::Offline);
-    if !offline {
-        return Ok(ZGate::Pending { blocking });
-    }
-    if !time_budget::compute_budgets_for_fn(pool, clock, fiscal_number)
-        .await?
-        .shift_over_24h()
+        .map(|ns| ns.mode)
     {
+        Some(NodeMode::Offline) => true,
+        Some(NodeMode::Online) => time_budget::compute_budgets_for_fn(pool, clock, fiscal_number)
+            .await?
+            .shift_over_24h(),
+        _ => false,
+    };
+    if !exempt {
         return Ok(ZGate::Pending { blocking });
     }
+    let held = drain_interrupt::document_sold_over_now(pool, fiscal_number).await?;
     let mut over_unconfirmed = Vec::with_capacity(blocking.len());
     for (document_id, state) in &blocking {
         let facts = fiscal_documents::local_number_and_fiscal_numbers(pool, *document_id).await?;
         let Some((lnd, offline_fiscal_no, server_fiscal_no)) = facts else {
             return Ok(ZGate::Pending { blocking });
         };
-        if !fiscal_documents::awaits_only_confirmation(
+        let kind = if fiscal_documents::awaits_only_confirmation(
             *state,
             offline_fiscal_no,
             server_fiscal_no.as_deref(),
         ) {
+            UnconfirmedKind::Numbered
+        } else if held.as_deref() == Some(&document_id.as_bytes()[..]) {
+            match offline_fiscal_no {
+                None => UnconfirmedKind::HeldOnline,
+                Some(_) => UnconfirmedKind::HeldOffline,
+            }
+        } else {
             return Ok(ZGate::Pending { blocking });
-        }
+        };
         over_unconfirmed.push(UnconfirmedReceipt {
             document_id: *document_id,
             state: *state,
             lnd,
-            server_fiscal_no: server_fiscal_no.unwrap_or_default(),
+            server_fiscal_no,
+            kind,
         });
     }
     Ok(ZGate::Passed { over_unconfirmed })

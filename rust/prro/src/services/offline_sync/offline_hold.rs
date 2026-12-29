@@ -538,7 +538,7 @@ pub async fn probe_unless_held(
     };
     look(
         pool,
-        dps,
+        &app.watch_registration(fiscal_number, dps),
         fiscal_number,
         fn_sign,
         Lease::Take(app),

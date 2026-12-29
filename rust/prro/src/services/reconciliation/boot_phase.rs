@@ -44,6 +44,7 @@ use crate::db::repositories::fiscal_documents::{self, TransitionOutcome};
 use crate::db::repositories::{audit_log, document_files, transport_trace};
 use crate::db::tx::{with_immediate, WriteTxConn};
 use crate::db::types::{DbDocumentId, DbProtocol, DbShiftId, DbShiftState};
+use crate::services::deregistered;
 use crate::services::shift::transition as shift_transition;
 use crate::services::write_path::signer_guard::SignerCashierMismatch as Scm;
 use crate::services::write_path::stage_send;
@@ -615,6 +616,8 @@ pub struct ReconciliationSummary {
     /// (f4) sweep SW-1 — FNs preserved at boot because shift_state==RMR
     /// (manual-recon-halted) — counted so operators see halted FNs at boot.
     pub branch_f_manual_recon: usize,
+    /// (f5) — registers the tax service no longer holds: passed by whole.
+    pub branch_f_deregistered: usize,
     /// Aggregated per-DocState dispatch outcomes across all FNs
     /// processed in this `reconcile_pending` call.  Tied to L1
     /// histogram payload — same shape, multi-FN union.
@@ -669,6 +672,7 @@ impl ReconciliationSummary {
             BranchOutcome::PreservedStopMode => self.branch_f_stop_mode += 1,
             BranchOutcome::PreservedCryptoDegraded => self.branch_f_crypto_degraded += 1,
             BranchOutcome::PreservedManualRecon => self.branch_f_manual_recon += 1,
+            BranchOutcome::PreservedDeregistered => self.branch_f_deregistered += 1,
             BranchOutcome::BlockedLedgerWithoutNodeState => {
                 self.branch_a_blocked_ledger_survived += 1
             }
@@ -1778,6 +1782,9 @@ pub enum BranchOutcome {
     /// PRESERVES it — no per-doc dispatch — until operator resolution.  No wire,
     /// no doc-state transition.  Mirrors the drain's AUD-K8-1 re-entry guard.
     PreservedManualRecon,
+    /// (f5) mode `DEREGISTERED`: the tax service no longer holds the register. Final and frozen:
+    /// no write, no wire call, no audit row.
+    PreservedDeregistered,
     /// (a-block) NC-03 (external-critic FT, adjudicated 2026-06-11): the FN's
     /// `node_state` row was absent BUT the `fiscal_documents` ledger survived
     /// (partial restore / corruption / rebaseline).  Branch (a) did NOT silently
@@ -1804,6 +1811,7 @@ impl BranchOutcome {
             BranchOutcome::PreservedStopMode => "f2",
             BranchOutcome::PreservedCryptoDegraded => "f3",
             BranchOutcome::PreservedManualRecon => "f4",
+            BranchOutcome::PreservedDeregistered => "f5",
             BranchOutcome::BlockedLedgerWithoutNodeState => "a-block",
         }
     }
@@ -2028,7 +2036,8 @@ pub async fn close_orphan_transport_traces(
 ///   `Blocked`/`StopMode`/`CryptoDegraded` are operator-recoverable
 ///   short-circuits (branch f) — resting docs there are TRANSIENT, and
 ///   flagging them would be a false alarm (the same SETTLED gate the fuzzer's
-///   scan uses).
+///   scan uses). A `Deregistered` register's documents rest for good: its own
+///   Critical row has named them.
 /// - **Detector, not repairer**: no state transition, no abort (that is
 ///   #192/P1 fix territory), no boot failure (Frozen #9 — one stuck doc must
 ///   not take the node down).  Surfaces each stuck doc as a CRITICAL
@@ -2204,6 +2213,11 @@ pub(crate) async fn reconstruct_lost_node_state(
             .await?;
             if let Some(seed) = projected_seed {
                 node_state::update_last_known_xml_sha_tx(tx, &fn_owned, &seed).await?;
+            }
+            // Deregistered before the loss: final, so neither the block nor a reservation's stop
+            // (nobody can complete it any more).
+            if deregistered::reinstall_after_loss_tx(tx, &fn_owned).await? {
+                return Ok::<(), anyhow::Error>(());
             }
             match restore {
                 None => {
@@ -2442,6 +2456,9 @@ pub async fn run_boot_reconciliation(
         // Extracted to `reconstruct_lost_node_state` (shared verbatim with the S7-1 boot-first
         // reservation pass §7.2 step 3, which invokes the SAME repair UNFENCED for a deferred FN).
         if reconstruct_lost_node_state(pool, fiscal_number, None).await? {
+            if deregistered::is_deregistered(pool, fiscal_number).await? {
+                return Ok(BranchOutcome::PreservedDeregistered);
+            }
             return Ok(BranchOutcome::BlockedLedgerWithoutNodeState);
         }
 
@@ -2455,6 +2472,14 @@ pub async fn run_boot_reconciliation(
         .await?;
         return Ok(BranchOutcome::Bootstrapped);
     };
+
+    // ── Branch (f5) — DEREGISTERED ────────────────────────────────
+    //
+    // Before EVERY other step: the mode is final and the register's ledger is frozen — nothing is
+    // undone, dispatched, swept or asked, and no row is written.
+    if row.mode == NodeMode::Deregistered {
+        return Ok(BranchOutcome::PreservedDeregistered);
+    }
 
     // ── A shift document the tax service definitely refused: undo it ──
     //
@@ -2538,7 +2563,11 @@ pub async fn run_boot_reconciliation(
             crate::db::models::enums::Severity::Warning,
             BranchOutcome::PreservedCryptoDegraded,
         )),
-        _ => None,
+        // Returned above, before anything was done.
+        NodeMode::Deregistered => return Ok(BranchOutcome::PreservedDeregistered),
+        NodeMode::Online | NodeMode::Offline | NodeMode::GoingOffline | NodeMode::GoingOnline => {
+            None
+        }
     };
     if let Some((preserved_event, preserved_severity, outcome)) = preserved {
         // N2 fix: use BranchOutcome::branch_tag() instead of inline
@@ -2956,7 +2985,10 @@ pub async fn run_boot_tip_guard(
     if let Some(row) = node_state::get(pool, fiscal_number).await? {
         if matches!(
             row.mode,
-            NodeMode::Blocked | NodeMode::StopMode | NodeMode::CryptoDegraded
+            NodeMode::Blocked
+                | NodeMode::StopMode
+                | NodeMode::CryptoDegraded
+                | NodeMode::Deregistered
         ) {
             tracing::info!(
                 fiscal_number = %fiscal_number,
@@ -3023,7 +3055,7 @@ pub async fn run_boot_tip_guard(
     if let Some(unanswered) = Unanswered::of(reading, &asked) {
         // Offline-first: do NOT block; the guard re-runs on the next boot.
         defer_probe(pool, fiscal_number, &expected, &unanswered).await?;
-        tracing::warn!(
+        tracing::info!(
             fiscal_number = %fiscal_number,
             label = unanswered.label,
             reason = %unanswered.reason,

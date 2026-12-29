@@ -69,6 +69,17 @@ mod stop_oracle;
 mod cash_line;
 #[path = "invariant_fuzzer/rounded_request.rs"]
 mod rounded_request;
+// An outage of several days: a new shift opened offline beside the closing one, every day.
+#[path = "invariant_fuzzer/outage_days.rs"]
+mod outage_days;
+// A register the tax service does not know any more: nothing of it changes, nothing is sent.
+#[path = "invariant_fuzzer/deregistered.rs"]
+mod deregistered;
+#[path = "invariant_fuzzer/registration.rs"]
+mod registration;
+// The END of an offline session (or a document before it) answered with a refusal.
+#[path = "invariant_fuzzer/refused_end.rs"]
+mod refused_end;
 
 use slice3::S3Op;
 
@@ -2670,7 +2681,8 @@ async fn phase_c2_e_crash_send_names_the_peer_instead_of_going_blind() {
 
     // And what production does about it, in BOTH branches: nothing automatic. The start's boot
     // reservation pass holds the crashed wire call (`PENDING_APPLY`, the doc resting SENDING) and
-    // STOPs the register, so the next issuance is refused outright (`NODE_STOP_MODE`) and mints
+    // STOPs the register, so the next issuance is refused outright (`NODE_WAITS_TAX_SERVICE`: the
+    // held resolver, which this lane does not run, may still settle the hold) and mints
     // nothing. Asserted here because it is the honest answer to "and then what": a `Crash(Send)`
     // does not resolve into either a resend or a fresh document — the FN stops until the operator
     // deals with the doc. The peer's truth changes WHAT the operator must decide, never whether
@@ -2678,7 +2690,7 @@ async fn phase_c2_e_crash_send_names_the_peer_instead_of_going_blind() {
     let docs_before = ctx.read_doc_states_by_lnd().await;
     let next = interp::run_op(&mut ctx, &Op::OnlineSell(DpsScript::ack_path())).await;
     assert!(
-        matches!(&next, interp::RealOutcome::Refused(r) if r.contains("NODE_STOP_MODE")),
+        matches!(&next, interp::RealOutcome::Refused(r) if r.contains("NODE_WAITS_TAX_SERVICE")),
         "the held crashed doc STOPs the register — the next issuance must be refused pre-mint, \
          not chained onto a contested tip. got {next:?} docs={:?}",
         ctx.read_doc_states_by_lnd().await
@@ -5839,7 +5851,7 @@ async fn mirrors_catch_seeded_mirror2_desync() {
 fn is_settled(mode: NodeMode, shift: ShiftState) -> bool {
     matches!(
         mode,
-        NodeMode::Online | NodeMode::Offline | NodeMode::StopMode
+        NodeMode::Online | NodeMode::Offline | NodeMode::StopMode | NodeMode::Deregistered
     ) || shift == ShiftState::RequiresManualReconciliation
 }
 
@@ -5879,12 +5891,13 @@ enum TerminalVerdict {
     /// Settled (`{Online, Offline}` or RMR) → run the quiescent scan + mirrors.
     Scan,
     /// Still un-settled with a REAL settle path that a drain should have taken
-    /// (GoingOnline + active session + non-empty cohort + drain-eligible shift)
+    /// (GoingOnline + active session + non-empty cohort + drain-eligible shift;
+    /// or + the session's END refused, an hour ago — bd `PRRO_GATE-ljsc`)
     /// → a genuine liveness failure.
     Liveness,
     /// A forced-mode GoingOnline artifact a real drain cannot progress (no
     /// session — an impossible real GoingOnline; OR empty cohort — nothing to
-    /// drain; OR ineligible shift — force-closed).  Do NOT scan (a deferred
+    /// drain, no refused END; OR ineligible shift — force-closed).  Do NOT scan (a deferred
     /// online-origin SENDING would false-flag) and do NOT liveness-panic
     /// (no real settle path exists) — assert bounded no-resend instead.
     ArtifactNoResend,
@@ -5901,12 +5914,13 @@ fn terminal_verdict(
     has_active_session: bool,
     cohort_nonempty: bool,
     shift_eligible: bool,
+    end_refused: bool,
 ) -> TerminalVerdict {
     if is_settled(mode, shift) {
         return TerminalVerdict::Scan;
     }
     if mode == NodeMode::GoingOnline {
-        if has_active_session && cohort_nonempty && shift_eligible {
+        if has_active_session && ((cohort_nonempty && shift_eligible) || end_refused) {
             TerminalVerdict::Liveness
         } else {
             TerminalVerdict::ArtifactNoResend
@@ -5974,11 +5988,21 @@ async fn settle_phase(ctx: &mut interp::FuzzCtx, pending_crash: bool) -> SettleO
             // session / empty cohort) or send pointlessly then fail at finalize
             // (ineligible / force-closed shift) — so we skip it, leaving those
             // forced-mode artifacts for the no-resend branch below.
+            //
+            // Over a refused END (bd `PRRO_GATE-ljsc`) an hour passes, and the drain makes the
+            // next one by itself.
+            let refused = refused_end::resting(&ctx.pool, ctx.fn_id()).await.is_some();
+            if refused {
+                refused_end::an_hour_passes(ctx).await;
+            }
             if let Some(sid) = ctx.active_offline_session().await {
-                if shift_drain_eligible(shift) && ctx.drain_cohort_len(sid).await > 0 {
+                if refused || (shift_drain_eligible(shift) && ctx.drain_cohort_len(sid).await > 0) {
                     let _ = interp::settle_drain_tick(ctx).await;
                     settle_drain_ran = true;
                 }
+            }
+            if refused && ctx.read_node_mode().await == NodeMode::Online {
+                interp::cover("refused end: made again an hour later".into());
             }
         }
         // Reboot resolves a committed crash transient (a crash inside the wire call →
@@ -6039,6 +6063,7 @@ async fn terminal_local_checks(
             session.is_some(),
             cohort_nonempty,
             shift_drain_eligible(shift),
+            refused_end::resting(&ctx.pool, ctx.fn_id()).await.is_some(),
         )
     };
     match verdict {
@@ -6047,7 +6072,8 @@ async fn terminal_local_checks(
             panic!(
                 "LIVENESS: node did not settle to {{Online, Offline, RMR}} within \
                  {SETTLE_BUDGET} real recovery ops despite a real settle path (active \
-                 session + non-empty drain cohort + drain-eligible shift) — \
+                 session + non-empty drain cohort + drain-eligible shift, or an END refused more \
+                 than an hour ago) — \
                  mode={mode:?} shift={shift:?}"
             );
         }
@@ -6165,7 +6191,7 @@ async fn run_harness_s3(
 ) -> interp::FuzzCtx {
     let mut st = CrashState::default();
     for step in steps {
-        let _ = s3_step(&mut ctx, &mut model, &mut s3, step, &mut st).await;
+        let _ = s3_step_by(&mut ctx, &mut model, &mut s3, step, &mut st).await;
     }
     // A2/A4: terminal liveness + scan.  The per-op scan is suppressed mid-crash
     // and mid-transition; without a terminal pass an unpaired crash or a
@@ -6246,8 +6272,9 @@ async fn run_harness_multi_s3(
         if let S3Op::Core(Op::AdvanceClock(seconds)) = op {
             // PRRO_GATE-91b — the clock is the case's (one gateway): every register's time moves.
             pairs[0].0.advance_clock(*seconds);
-            for (ctx_j, model_j) in pairs.iter_mut() {
+            for ((ctx_j, model_j), s3_j) in pairs.iter_mut().zip(&mut s3s) {
                 model_j.time.advance(*seconds);
+                s3_j.books.time_passes(ctx_j, *seconds).await;
                 time_checks(ctx_j, model_j, &format!("{op:?}")).await;
             }
             continue;
@@ -6284,20 +6311,34 @@ async fn run_harness_multi_s3(
                 bystander_docs.push((j, ctx_j.observed_doc_count().await));
             }
         }
-        // Item 5b — every register here is driven by the ONE fixture cashier, so an offline
-        // shift open is refused while another register's predicted shift is active.
+        // Item 5b — an offline shift open is refused while its cashier has a shift on another
+        // register: that register's predicted current shift, active and opened by them, or a
+        // detached one of theirs (one fixture cashier everywhere but in the outage lanes).
+        let opening = match op {
+            S3Op::OfflineShiftOpenBy(cashier) => outage_days::cashier(*cashier).to_string(),
+            _ => pairs[idx].1.cashier.clone(),
+        };
         let busy_elsewhere = pairs.iter().enumerate().any(|(j, (_, m))| {
             j != idx
-                && !matches!(
-                    m.shift_state,
-                    ShiftState::Created | ShiftState::Closed | ShiftState::Error
-                )
+                // A deregistered register's shift stays open for ever and is nobody's work.
+                && m.mode != NodeMode::Deregistered
+                && ((m.opener == opening
+                    && !matches!(
+                        m.shift_state,
+                        ShiftState::Created | ShiftState::Closed | ShiftState::Error
+                    ))
+                    || m.detached.iter().any(|shift| shift.opener == opening))
         });
         pairs[idx].1.cashier_busy_elsewhere = busy_elsewhere;
+        let docs_before = pairs[idx].0.observed_doc_count().await;
         let class = {
             let (ctx, model) = &mut pairs[idx];
-            s3_step(ctx, model, &mut s3s[idx], op, &mut st).await
+            s3_step_by(ctx, model, &mut s3s[idx], op, &mut st).await
         };
+        let neighbour_held = (0..s3s.len()).any(|j| j != idx && s3s[j].books.is_held());
+        if neighbour_held && pairs[idx].0.observed_doc_count().await > docs_before {
+            interp::cover("registration: issued beside a register that is held".into());
+        }
         for (j, before) in bystander_docs {
             let (ctx_j, _) = &mut pairs[j];
             let after = ctx_j.observed_doc_count().await;
@@ -6316,18 +6357,7 @@ async fn run_harness_multi_s3(
                 // bystander's database — but ground the bystander models anyway: adoption is
                 // cheap, and the driver's contract stays simple (any fault ⇒ every model
                 // grounded in reality before its next op).
-                let held_drawer = slice3::HeldShiftDrawer::before(ctx_j, model_j).await;
-                model_j.adopt_fault_deferred(&ctx_j.pool).await;
-                // The boundary flags per SESSION, as the acting register's re-sync reads them
-                // (seed `cc 95a1a950…4565`: the frozen read took a previous session's BEGIN).
-                slice3::resync_session_boundaries(ctx_j, model_j, &s3s[j]).await;
-                slice3::HeldShiftDrawer::keep(held_drawer, ctx_j, model_j).await;
-                let peer_now = as_model_tip(ctx_j.peer_tip_class().await);
-                let peer_saw = ctx_j.peer_has_seen(ctx_j.read_seed().await.as_deref());
-                model_j.sync_peer_tip(peer_now, peer_saw);
-                s3_hand_over_peer_identity(ctx_j, model_j).await;
-                model_j.sync_held_reservation(&ctx_j.pool).await;
-                model_j.sync_fence_active(&ctx_j.pool).await;
+                ground_the_model(ctx_j, model_j, &s3s[j]).await;
             }
         }
     }
@@ -6364,6 +6394,31 @@ async fn run_harness_multi_s3(
     pairs.into_iter().map(|(ctx, _)| ctx).collect()
 }
 
+/// [`s3_step`] by the cashier the step names: an [`S3Op::OfflineShiftOpenBy`] is an
+/// `OfflineShiftOpen` asked by that cashier, every other step the register's own cashier's.
+async fn s3_step_by(
+    ctx: &mut interp::FuzzCtx,
+    model: &mut RefModel,
+    s3: &mut slice3::S3Model,
+    step: &S3Op,
+    st: &mut CrashState,
+) -> Option<oracle::OpClass> {
+    match step {
+        S3Op::OfflineShiftOpenBy(cashier) => {
+            let cashier = outage_days::cashier(*cashier);
+            ctx.set_cashier(cashier);
+            model.cashier = cashier.to_string();
+            let open = S3Op::Core(Op::OfflineShiftOpen);
+            let class = s3_step(ctx, model, s3, &open, st).await;
+            // Opened: `opener` is the cashier just named. Refused: back to the shift's own.
+            ctx.set_cashier(&model.opener);
+            model.cashier = model.opener.clone();
+            class
+        }
+        _ => s3_step(ctx, model, s3, step, st).await,
+    }
+}
+
 /// Fuzzer slice 3 — ONE step of the slice-3 alphabet. A `Core` op runs through [`harness_step`]
 /// unchanged, then the slice-3 checks that ride on every op:
 /// - the identity oracle: every BEGIN / END row the op minted carries the request_id the model
@@ -6387,12 +6442,32 @@ async fn s3_step(
     step: &S3Op,
     st: &mut CrashState,
 ) -> Option<oracle::OpClass> {
+    match registration::instead_of_the_step(ctx, model, s3, step, st).await {
+        Some(class) => class,
+        None => Box::pin(s3_step_not_held(ctx, model, s3, step, st)).await,
+    }
+}
+
+/// [`s3_step`] of a register no suspicion holds.
+async fn s3_step_not_held(
+    ctx: &mut interp::FuzzCtx,
+    model: &mut RefModel,
+    s3: &mut slice3::S3Model,
+    step: &S3Op,
+    st: &mut CrashState,
+) -> Option<oracle::OpClass> {
     if let S3Op::Core(Op::AdvanceClock(seconds)) = step {
         ctx.advance_clock(*seconds);
         model.time.advance(*seconds);
+        s3.books.time_passes(ctx, *seconds).await;
         time_checks(ctx, model, &format!("{step:?}")).await;
         return Some(oracle::OpClass::ExpectedNoMutation);
     }
+    if model.mode == NodeMode::Deregistered {
+        return deregistered::frozen_step(ctx, model, s3, step, st).await;
+    }
+    let calls_before = registration::before_a_step(ctx, s3);
+    let end_before = refused_end::before_a_step(ctx, s3).await;
     if let S3Op::Core(Op::Crash(Stage::Sign | Stage::OfflineAck)) = step {
         if model
             .time_would_refuse(prro::db::models::enums::DocType::Sell)
@@ -6406,9 +6481,31 @@ async fn s3_step(
     let class = Box::pin(s3_step_inner(ctx, model, s3, step, st)).await;
     if class.is_some() {
         time_after_step(ctx, model, s3, &before, &format!("{step:?}")).await;
+        outage_days::check_detached(ctx, model, &format!("{step:?}")).await;
     }
     stop_oracle::watch_end(watch, ctx, stop_oracle::Step::S3(step)).await;
+    registration::after_a_step(ctx, s3, calls_before, step).await;
+    if class.is_some() {
+        refused_end::after_a_step(ctx, s3, &end_before, step).await;
+    }
     class
+}
+
+/// A register's model grounded in its ledger after something outside its own step moved it: a fault
+/// of another register of the gateway, or a block lifted.
+async fn ground_the_model(ctx: &interp::FuzzCtx, model: &mut RefModel, s3: &slice3::S3Model) {
+    let held_drawer = slice3::HeldShiftDrawer::before(ctx, model).await;
+    model.adopt_fault_deferred(&ctx.pool).await;
+    // The boundary flags per SESSION, as the acting register's re-sync reads them
+    // (seed `cc 95a1a950…4565`: the frozen read took a previous session's BEGIN).
+    slice3::resync_session_boundaries(ctx, model, s3).await;
+    slice3::HeldShiftDrawer::keep(held_drawer, ctx, model).await;
+    let peer_now = as_model_tip(ctx.peer_tip_class().await);
+    let peer_saw = ctx.peer_has_seen(ctx.read_seed().await.as_deref());
+    model.sync_peer_tip(peer_now, peer_saw);
+    s3_hand_over_peer_identity(ctx, model).await;
+    model.sync_held_reservation(&ctx.pool).await;
+    model.sync_fence_active(&ctx.pool).await;
 }
 
 // ── PRRO_GATE-91b — the time axis around every step ──
@@ -6618,6 +6715,9 @@ async fn s3_step_inner(
                 return ext_step_checked(ctx, model, s3, step, st).await;
             }
         }
+    }
+    if matches!(z_equivalent, Some(Op::OnlineZReport(_))) && !st.dead_until_reboot {
+        goes_over = s3.online_z_goes_over(model);
     }
     // S3-F2 fix 2 (#471) — the BEGIN step refuses up front under the S7-2 fence: the offline
     // register's first document mints nothing (`slice3::offline_begin_refused_under_fence`).
@@ -7206,6 +7306,8 @@ async fn ext_step(
             );
             oracle::OpClass::ExpectedNoMutation
         }
+        S3Op::OfflineShiftOpenBy(_) => unreachable!("`s3_step_by` runs it as an OfflineShiftOpen"),
+        S3Op::Registration(_) => unreachable!("`s3_step` runs it before this"),
     };
     match class {
         oracle::OpClass::ExpectedNoMutation => {
@@ -8939,6 +9041,352 @@ proptest! {
     }
 }
 
+// ── An outage of several days: a new shift beside the closing one ──
+
+/// An offline register with an open shift, `codes` offline codes and — by the
+/// case — the CARRY cash mode, ready for an [`outage_days`] story.
+async fn outage_fixture(
+    codes: i64,
+    carry: bool,
+    lifted: time_model::Lifted,
+) -> (interp::FuzzCtx, RefModel, slice3::S3Model) {
+    let mut ctx = interp::FuzzCtx::new_offline_open_shift(codes).await;
+    ctx.set_lifted(lifted);
+    let mut model = RefModel::new_offline_open_shift(codes).with_lifted(lifted);
+    if carry {
+        ctx.set_cash_carry().await;
+        model = model.with_cash_carry();
+    }
+    let mut s3 = s3_model_for(&ctx).await;
+    s3.roles = slice3::seed_roles(&ctx).await;
+    slice3::enable_tax_service_session_rule(&ctx, &mut s3);
+    (ctx, model, s3)
+}
+
+fn drive_outage(case: &outage_days::OutageCase) {
+    s3_rt().block_on(async {
+        let (ctx, model, s3) = outage_fixture(case.codes, case.carry, case.lifted).await;
+        let _ = run_harness_s3(&case.steps, ctx, model, s3).await;
+    });
+}
+
+/// Register 0 is [`outage_fixture`]'s; register 1 starts online with an open shift and codes.
+fn drive_outage_multi(case: &outage_days::TwoRegisterCase) {
+    s3_rt().block_on(async {
+        let (a, ma, sa) = outage_fixture(case.codes, case.carry, case.lifted).await;
+        let b = a.sibling_online_open_shift("4000000002").await;
+        slice3::seed_codes(&b, case.codes).await;
+        let mut mb = RefModel::new_online_open_shift()
+            .for_fn("4000000002")
+            .with_lifted(case.lifted);
+        mb.codes_issued = case.codes;
+        if case.carry {
+            b.set_cash_carry().await;
+            mb = mb.with_cash_carry();
+        }
+        let mut sb = s3_model_for(&b).await;
+        sb.roles = slice3::seed_roles(&b).await;
+        slice3::enable_tax_service_session_rule(&b, &mut sb);
+        let _ = run_harness_multi_s3(&case.steps, vec![(a, ma, sa), (b, mb, sb)]).await;
+    });
+}
+
+proptest! {
+    // Its OWN regression file: the seeds decode through `outage_case`.
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.outage_days.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    /// Days offline, a shift a day, each opened beside the last one's undelivered Z.
+    #[test]
+    fn harness_outage_days(case in outage_days::outage_case()) {
+        let _case = stop_oracle::case("harness_outage_days");
+        _case.input(format!("case = {case:?}"));
+        drive_outage(&case);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.outage_days.multi.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    /// The same beside a second register, with three cashiers between the two: one with a shift —
+    /// a detached one included — on a register opens none offline on the other.
+    #[test]
+    fn harness_outage_days_multi_fn(case in outage_days::two_register_case()) {
+        let _case = stop_oracle::case("harness_outage_days_multi_fn");
+        _case.input(format!("case = {case:?}"));
+        drive_outage_multi(&case);
+    }
+}
+
+// ── The registration question (bd PRRO_GATE-6ax5): off the books, or a mistake (`registration`) ──
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.registration.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    fn registration_cases(case in registration::s3_case(), lifted in strategy::lifted()) {
+        let _case = stop_oracle::case("harness_registration");
+        _case.input(format!("case = {case:?}, lifted = {lifted:?}"));
+        drive_s3_in_regime(case.0, &case.1, lifted);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.registration.multi.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    fn registration_multi_cases(
+        ops in registration::s3_multi_case(),
+        lifted in strategy::lifted(),
+    ) {
+        let _case = stop_oracle::case("harness_registration_multi_fn");
+        _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
+        drive_s3_multi_in_regime(&ops, lifted);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.registration.outage.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    fn registration_outage_cases(case in registration::outage_case()) {
+        let _case = stop_oracle::case("harness_registration_outage");
+        _case.input(format!("case = {case:?}"));
+        drive_outage(&case);
+    }
+}
+
+/// The run's counters are printed; what `demanded` names must be met in a run of the default size.
+fn registration_reach(lane: &str, demanded: &[&'static str]) {
+    let missing = registration::print_reach(lane, demanded);
+    assert!(
+        missing.is_empty() || fuzz_cases() < 256,
+        "{lane}: never met in {} cases: {missing:?}",
+        fuzz_cases()
+    );
+}
+
+/// One register the tax service takes off its books, or says so of by mistake, at any step of a
+/// slice-3 story.
+#[test]
+fn harness_registration() {
+    registration_cases();
+    registration_reach(
+        "harness_registration",
+        &[
+            "registration: the verdict, found in Online",
+            "registration: the verdict, found in Offline",
+            "registration: the verdict, found in GoingOnline",
+            "registration: the verdict, found in StopMode",
+            "registration: a glitch over, found in Online",
+            "registration: a glitch over, found in Offline",
+            "registration: a glitch over, found in GoingOnline",
+            "registration: a glitch over, found in StopMode",
+            "registration: the block lifted to Online",
+            "registration: the block lifted to GoingOnline",
+            "registration: a step under a suspicion in Blocked",
+        ],
+    );
+}
+
+/// The same on one of two registers of a gateway, or on both: the other one is not touched.
+#[test]
+fn harness_registration_multi_fn() {
+    registration_multi_cases();
+    registration_reach(
+        "harness_registration_multi_fn",
+        &["registration: issued beside a register that is held"],
+    );
+}
+
+/// The same in the days of an outage, a detached shift beside the current one.
+#[test]
+fn harness_registration_outage() {
+    registration_outage_cases();
+    registration_reach(
+        "harness_registration_outage",
+        &["registration: the verdict beside a detached shift"],
+    );
+}
+
+// ── The END of an offline session refused (bd PRRO_GATE-ljsc), or a document before it ──
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.refused_end.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    fn refused_end_cases(case in refused_end::s3_case(), lifted in strategy::lifted()) {
+        let _case = stop_oracle::case("harness_refused_end");
+        _case.input(format!("case = {case:?}, lifted = {lifted:?}"));
+        drive_s3_in_regime(case.0, &case.1, lifted);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.refused_end.multi.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    fn refused_end_multi_cases(
+        ops in refused_end::s3_multi_case(),
+        lifted in strategy::lifted(),
+    ) {
+        let _case = stop_oracle::case("harness_refused_end_multi_fn");
+        _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
+        drive_s3_multi_in_regime(&ops, lifted);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.refused_end.outage.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    fn refused_end_outage_cases(case in refused_end::outage_case()) {
+        let _case = stop_oracle::case("harness_refused_end_outage");
+        _case.input(format!("case = {case:?}"));
+        drive_outage(&case);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.refused_end.reality.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    fn refused_end_reality_cases(
+        case in refused_end::reality_case(),
+        lifted in strategy::lifted(),
+    ) {
+        let _case = stop_oracle::case("harness_refused_end_reality");
+        _case.input(format!("case = {case:?}, lifted = {lifted:?}"));
+        let _ = drive_reality_in_regime(&case, reality_registers(), lifted);
+    }
+}
+
+/// What every lane below must meet: each answer at the END, and the register back by itself.
+const REFUSED_END_REACH: [&str; 4] = [
+    "refused end: SignerNotRegistered",
+    "refused end: SessionRefused",
+    "refused end: an answer that cannot be used",
+    "refused end: made again an hour later",
+];
+
+/// One register, a slice-3 story, one or two deliveries refused at one place of the backlog.
+#[test]
+fn harness_refused_end() {
+    refused_end_cases();
+    registration_reach("harness_refused_end", &REFUSED_END_REACH);
+    registration_reach(
+        "harness_refused_end",
+        &[
+            "refused end: over a shift Opened",
+            "refused end: a drain before the hour makes none",
+            "refused end: a document before it answered SignerNotRegistered",
+            "refused end: a document before it answered SessionRefused",
+            "refused end: a document before it answered Unreadable",
+        ],
+    );
+}
+
+/// The same on one of two registers of a gateway, or on both.
+#[test]
+fn harness_refused_end_multi_fn() {
+    refused_end_multi_cases();
+    registration_reach("harness_refused_end_multi_fn", &REFUSED_END_REACH);
+}
+
+/// The same at the end of an outage of several days: a pending or a detached shift is closed only
+/// with the session.
+#[test]
+fn harness_refused_end_outage() {
+    refused_end_outage_cases();
+    registration_reach("harness_refused_end_outage", &REFUSED_END_REACH);
+    registration_reach(
+        "harness_refused_end_outage",
+        &["refused end: over a shift OpenedLocalPendingDrain"],
+    );
+}
+
+/// The same over the realistic tax server, on three registers.
+#[test]
+fn harness_refused_end_reality() {
+    refused_end_reality_cases();
+    registration_reach("harness_refused_end_reality", &REFUSED_END_REACH);
+}
+
+/// The lanes above reach what they are for — counted over deterministic cases, so a generator
+/// that stops making detached shifts (every oracle over them then passes on nothing) is RED.
+#[test]
+fn outage_lanes_reach_detached_shifts() {
+    let mut runner = TestRunner::deterministic();
+    let (one, two) = (outage_days::outage_case(), outage_days::two_register_case());
+    for _ in 0..12 {
+        drive_outage(&one.new_tree(&mut runner).unwrap().current());
+        drive_outage_multi(&two.new_tree(&mut runner).unwrap().current());
+    }
+    let met = interp::coverage();
+    for label in [
+        "outage: 1 detached",
+        "outage: 2 detached",
+        "outage: 3 detached",
+    ] {
+        assert!(met.contains_key(label), "never met: {label} — met {met:?}");
+    }
+}
+
 /// The generator reaches every slice-3 intent and scenario (a generator that never emits an op
 /// gives its oracle no teeth).
 #[test]
@@ -8955,7 +9403,7 @@ fn slice3_generator_emits_every_new_intent_and_scenario() {
                 S3Op::GoOffline => go_offline = true,
                 S3Op::ZBy { senior: true, .. } => senior = true,
                 S3Op::ZBy { senior: false, .. } => plain = true,
-                S3Op::Core(_) => {}
+                S3Op::Core(_) | S3Op::OfflineShiftOpenBy(_) | S3Op::Registration(_) => {}
             }
         }
     }
@@ -9607,14 +10055,13 @@ fn slice3_f2_no_begin_is_minted_under_the_fence() {
     });
 }
 
-/// S3-F3 (adjudicated 2026-12-11: production right, the model had the gap) — an online sale
-/// whose confirmation is pending (`[Ack, NotFound]`: SENT), then the register goes offline, then an
-/// offline Z: production's Z gate refuses it `Z_QUIESCENCE_PENDING` — an offline Z waits while an
-/// online receipt's fate is unknown — and mints NOTHING (the gate runs before the BEGIN hoist).
-/// Shrunk by the fuzzer in the multi-register lane: `[OnlineSell([Ack, NotFound]), GoOffline,
-/// OfflineZReport]`; the model now mirrors the gate (`S3Model::offline_z_quiescence`).
+/// S3-F3 (shrunk by the fuzzer in the multi-register lane: `[OnlineSell([Ack, NotFound]),
+/// GoOffline, OfflineZReport]`) — an online sale whose confirmation is pending (SENT), then the
+/// register goes offline, then an offline Z: production's Z gate lets it through at any age of the
+/// shift (operator's decision 2026-12-27; it refused it `Z_QUIESCENCE_PENDING` before), and the
+/// sale waits on; the model mirrors the gate (`S3Model::offline_z_quiescence`).
 #[test]
-fn slice3_offline_z_waits_for_an_unconfirmed_online_receipt() {
+fn slice3_offline_z_goes_over_an_unconfirmed_online_receipt_at_any_age() {
     s3_rt().block_on(async {
         let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
         slice3::seed_codes(&ctx, slice3::S3_CODES).await;
@@ -9624,24 +10071,23 @@ fn slice3_offline_z_waits_for_an_unconfirmed_online_receipt() {
         )
         .await;
         slice3::go_offline(&ctx).await.expect("go offline");
-        let before = s3_ledger_lines(&ctx).await;
         let z = interp::run_op(&mut ctx, &Op::OfflineZReport).await;
         let after = s3_ledger_lines(&ctx).await;
         assert!(
-            matches!(&z, interp::RealOutcome::Refused(r) if r.contains("Z_QUIESCENCE_PENDING")),
+            !matches!(&z, interp::RealOutcome::Refused(_)),
             "the offline Z over an unconfirmed online receipt: {z:?}; ledger {after:#?}"
         );
+        assert_eq!(ctx.count_doc_type("Z_REPORT").await, 1, "{after:#?}");
         assert_eq!(
-            after, before,
-            "the refused Z minted nothing (no BEGIN either)"
+            ctx.read_shift_state().await,
+            ShiftState::ClosingLocalPendingDrain
         );
-        assert_eq!(ctx.read_shift_state().await, ShiftState::Opened);
     });
 }
 
 /// The same over 24 h (bd `PRRO_GATE-tqmr`): the offline Z does not wait — asked for and automatic
 /// —, its row names the sale (`slice3::check_z_over_rows`), and the drain then closes the shift, the
-/// next one opens and sells. Under 24 h it waits.
+/// next one opens and sells. Under 24 h only the one asked for is due.
 #[test]
 fn slice3_offline_z_over_24h_goes_over_an_unconfirmed_online_receipt() {
     let lane = |hours: i64, z: Op| {
@@ -9672,10 +10118,47 @@ fn slice3_offline_z_over_24h_goes_over_an_unconfirmed_online_receipt() {
             .copied()
             .unwrap_or(0)
     };
-    assert_eq!(lane(23, Op::OfflineZReport), 0);
+    assert_eq!(lane(23, Op::OfflineZReport), 1);
+    assert_eq!(lane(23, Op::AutoZTick), 1);
+    assert_eq!(lane(25, Op::OfflineZReport), 2);
+    assert_eq!(lane(25, Op::AutoZTick), 3);
+}
+
+/// The same on a register that stays ONLINE (operator's decision 2026-12-25, item 7): over 24 h the
+/// online Z does not wait for the unconfirmed sale — asked for and automatic —, names it, closes the
+/// shift, and the next one opens and sells. Under 24 h it waits.
+#[test]
+fn slice3_online_z_over_24h_goes_over_an_unconfirmed_receipt() {
+    let lane = |hours: i64, z: Op| {
+        let steps: Vec<S3Op> = [
+            Op::OnlineZReport(DpsScript::ack_path()),
+            Op::OnlineShiftOpen(DpsScript::ack_path()),
+            Op::OnlineSell(DpsScript::send_ack_then_last_not_found()),
+            Op::AdvanceClock(hours * HOUR),
+            z,
+            Op::OnlineShiftOpen(DpsScript::ack_path()),
+            Op::OnlineSell(DpsScript::ack_path()),
+        ]
+        .into_iter()
+        .map(S3Op::Core)
+        .collect();
+        let before = z_over_seen();
+        drive_s3(slice3::Scenario::OnlinePlain, &steps);
+        z_over_seen() - before
+    };
+    let asked = || Op::OnlineZReport(DpsScript::ack_path());
+    assert_eq!(lane(23, asked()), 0);
     assert_eq!(lane(23, Op::AutoZTick), 0);
-    assert_eq!(lane(25, Op::OfflineZReport), 1);
-    assert_eq!(lane(25, Op::AutoZTick), 2);
+    assert_eq!(lane(25, asked()), 1);
+    assert_eq!(lane(25, Op::AutoZTick), 1);
+}
+
+/// How many Zs went over an unconfirmed document so far in this test's process.
+fn z_over_seen() -> usize {
+    interp::coverage()
+        .get(slice3::Z_OVER_UNCONFIRMED)
+        .copied()
+        .unwrap_or(0)
 }
 
 /// Post-sign refusal MIRROR (deterministic pin for the seed-rare divergence the
@@ -11359,11 +11842,25 @@ fn a4_terminal_verdict_decision_table() {
 
     // Settled → Scan.
     assert_eq!(
-        terminal_verdict(NodeMode::Online, ShiftState::Opened, false, false, true),
+        terminal_verdict(
+            NodeMode::Online,
+            ShiftState::Opened,
+            false,
+            false,
+            true,
+            false
+        ),
         Scan
     );
     assert_eq!(
-        terminal_verdict(NodeMode::Offline, ShiftState::Opened, true, true, true),
+        terminal_verdict(
+            NodeMode::Offline,
+            ShiftState::Opened,
+            true,
+            true,
+            true,
+            false
+        ),
         Scan
     );
     // RMR is SETTLED even at mode GoingOnline (reject-halt durable terminal).
@@ -11373,6 +11870,7 @@ fn a4_terminal_verdict_decision_table() {
             ShiftState::RequiresManualReconciliation,
             true,
             true,
+            false,
             false
         ),
         Scan
@@ -11380,7 +11878,14 @@ fn a4_terminal_verdict_decision_table() {
     // GoingOnline with a REAL settle path (active session + non-empty cohort +
     // drain-eligible shift) that did not settle → LIVENESS (a genuine failure).
     assert_eq!(
-        terminal_verdict(NodeMode::GoingOnline, ShiftState::Opened, true, true, true),
+        terminal_verdict(
+            NodeMode::GoingOnline,
+            ShiftState::Opened,
+            true,
+            true,
+            true,
+            false
+        ),
         Liveness
     );
     // Artifacts → ArtifactNoResend (no liveness false positive):
@@ -11390,21 +11895,49 @@ fn a4_terminal_verdict_decision_table() {
             ShiftState::Opened,
             false,
             false,
-            true
+            true,
+            false
         ),
         ArtifactNoResend,
         "no active session — impossible real GoingOnline"
     );
     assert_eq!(
-        terminal_verdict(NodeMode::GoingOnline, ShiftState::Opened, true, false, true),
+        terminal_verdict(
+            NodeMode::GoingOnline,
+            ShiftState::Opened,
+            true,
+            false,
+            true,
+            false
+        ),
         ArtifactNoResend,
         "empty cohort — nothing to drain"
     );
     assert_eq!(
-        terminal_verdict(NodeMode::GoingOnline, ShiftState::Closed, true, true, false),
+        terminal_verdict(
+            NodeMode::GoingOnline,
+            ShiftState::Closed,
+            true,
+            true,
+            false,
+            false
+        ),
         ArtifactNoResend,
         "ineligible (force-closed) shift — a drain cannot finalize"
     );
+    // bd `PRRO_GATE-ljsc` — everything of the session delivered but its END, which was refused: the
+    // drain owes the next one, whatever the shift (a session may have none).
+    for (shift, eligible) in [
+        (ShiftState::Opened, true),
+        (ShiftState::ClosingLocalPendingDrain, true),
+        (ShiftState::Closed, false),
+    ] {
+        assert_eq!(
+            terminal_verdict(NodeMode::GoingOnline, shift, true, false, eligible, true),
+            Liveness,
+            "a refused END over a shift {shift:?}"
+        );
+    }
 }
 
 /// A3 — the resend predicate (the bounded crash-recovery postcond wired into
@@ -12049,14 +12582,15 @@ async fn peer_axis_records_a_mismatch_when_the_peer_is_off_chain() {
     );
 }
 
-/// `bd PRRO_GATE-knk` (P1) — RED PIN, `#[ignore]`d: a granted T=112 while an
-/// UNDRAINED offline backlog rests strands that backlog on the pre-T112 chain.
+/// `bd PRRO_GATE-knk` — REGRESSION PIN (a red pin until the fix): a T=112 granted
+/// while an UNDRAINED offline backlog rests would strand that backlog on the
+/// pre-T112 chain. Production refuses such a request before the wire, so the peer
+/// and our chain still agree when the drain runs.
 ///
 /// Found generatively by the peer-tip axis (phase A); proptest shrank it to the
-/// three ops below. What it pins is the FUTURE contract — that the peer and our
-/// chain still agree when the drain runs — so it is RED today by construction.
+/// three ops below.
 ///
-/// Why the finding survives the obvious refutations (each checked, not assumed):
+/// Why it was a finding (each checked, not assumed):
 ///   - offline documents ARE chained on the wire: `emit_mac` puts the hash
 ///     INSIDE `<MAC ID='code'>previous_hash</MAC>` (`xml/mod.rs:1673-1684`);
 ///   - DPS demonstrably rejects a drained offline doc whose MAC is not its tip —
@@ -12071,16 +12605,11 @@ async fn peer_axis_records_a_mismatch_when_the_peer_is_off_chain() {
 ///     `lastChk` at SEND time (`SendingOfflineChecks.cs:40,47-48`). It
 ///     RE-ANCHORS per document; we freeze `previous_hash` at sign time.
 ///
-/// The one open node is severity, not existence: whether DPS would ACCEPT this
-/// T=112 at all (its embedded `<MAC>` is a value DPS has never seen). Accept ⇒
-/// the whole legally-issued backlog is unsendable; reject ⇒ the operator simply
-/// cannot replenish while a backlog rests, with nothing telling them to drain
-/// first. The bd carries the five-step live probe that decides it.
-///
-/// UN-IGNORE when the probe has run and a fix landed (fence the replenish, or
-/// re-anchor at drain like the reference client).
+/// The live probe of 2026-08-01 (`live_probe_knk_t112_foreign_mac.rs`) decided the
+/// rest: DPS refuses such a T=112 `-12` (its `<MAC>` is a value DPS has never seen)
+/// and its tip does not move; the refusal before the wire tells the operator to
+/// drain first (`offline_code_replenish.rs`, step 2b).
 #[tokio::test]
-#[ignore = "bd PRRO_GATE-knk: RED pin for a P1 under adjudication — pins the FUTURE contract (drain still agrees with the peer after a mid-backlog T=112); needs a live probe + fix first"]
 async fn knk_t112_during_backlog_must_not_strand_the_drain() {
     let ctx = run_harness(
         &[
@@ -12460,18 +12989,24 @@ async fn run_reality_in_regime(
             }
         }
         // Item 5b — the openers of the shifts active on the other registers: a register whose
-        // shift state is not CREATED / CLOSED / ERROR, opened by `opener`.
+        // shift state is not CREATED / CLOSED / ERROR, opened by `opener`, and its detached
+        // shifts, each by its own.
         regs[r].busy_elsewhere = regs
             .iter()
             .enumerate()
-            .filter(|(j, g)| {
-                *j != r
-                    && !matches!(
-                        g.model.shift_state,
-                        ShiftState::Created | ShiftState::Closed | ShiftState::Error
-                    )
+            .filter(|(j, _)| *j != r)
+            .flat_map(|(_, g)| {
+                let active = !matches!(
+                    g.model.shift_state,
+                    ShiftState::Created | ShiftState::Closed | ShiftState::Error
+                );
+                g.real
+                    .opener
+                    .clone()
+                    .filter(|_| active)
+                    .into_iter()
+                    .chain(g.model.detached.iter().map(|shift| shift.opener.clone()))
             })
-            .filter_map(|(_, g)| g.real.opener.clone())
             .collect();
         // Boxed, like the settle below: a reality step nests the whole per-op stack (s3_step →
         // harness_step → the write path, the held resolver, the oracles), and with the paid-receipt
@@ -12561,6 +13096,11 @@ async fn reality_step(
     // drain with the primary's (production's drain signing context — the END's key).
     reg.ctx.set_sign_ctx(reality::signing_ctx(book, &who));
     reg.model.cashier_busy_elsewhere = reg.busy_elsewhere.contains(&who);
+    // Who asks, and who opened the current shift: what a shift opened beside it leaves behind.
+    reg.model.cashier = who.clone();
+    if let Some(opener) = &reg.real.opener {
+        reg.model.opener = opener.clone();
+    }
     let plan = reality::plan(world, r, &reg.real, &reg.model, &reg.s3, op, &who);
     let label = format!("reality {op:?} on register {r} by {who} (plan {plan:?})");
     let peer = common::scripted_dps::PeerLedger::lookup(&reg.ctx.pool, reg.ctx.fn_id())
@@ -12579,6 +13119,14 @@ async fn reality_step(
         reality::Plan::Skip(_) => return plan.label(),
         reality::Plan::Refused { op, code } => {
             reality_refused(reg, op, *code, st, &label).await;
+            // The busy cashier is refused past the time gate, which has judged the open by then:
+            // the crossing of a lifted limit is recorded.
+            if *code == Some("CashierShiftOpenElsewhere") {
+                let judged = reg
+                    .model
+                    .judge_time(prro::db::models::enums::DocType::ShiftOpen);
+                assert_eq!(judged, None, "{label}: the time gate refuses first");
+            }
             Vec::new()
         }
         reality::Plan::Core {
@@ -12612,17 +13160,21 @@ async fn reality_step(
             cohort,
             end_signer,
             halt,
+            end_refused,
         } => {
             reg.ctx
                 .set_sign_ctx(reality::signing_ctx(book, reg.real.primary));
             match halt {
                 None => {
-                    let step = S3Op::Core(Op::GoOnline(DpsScript::ack_path()));
+                    let script = end_refused.map_or_else(DpsScript::ack_path, |how| {
+                        DpsScript::aimed(0, how) // the END
+                    });
+                    let step = S3Op::Core(Op::GoOnline(script));
                     let _ = s3_step(&mut reg.ctx, &mut reg.model, &mut reg.s3, &step, st).await;
                     for (_, kind, signer) in cohort {
                         world.take(r, *kind, signer);
                     }
-                    if let Some(signer) = end_signer {
+                    if let Some(signer) = end_signer.as_ref().filter(|_| end_refused.is_none()) {
                         world.take(r, reality::DocKind::End, signer);
                     }
                     Vec::new()
@@ -12656,11 +13208,14 @@ async fn reality_step(
             drain_halt: false,
             label: plan.label(),
         },
-        reality::Plan::Drain { halt, .. } => stop_oracle::Step::Reality {
+        reality::Plan::Drain {
+            halt, end_refused, ..
+        } => stop_oracle::Step::Reality {
             op: None,
             refused: false,
             drain: true,
-            drain_halt: halt.is_some(),
+            // An END refused before it has a number stops nothing.
+            drain_halt: halt.is_some() || *end_refused == Some(op::Aim::Unreadable),
             label: plan.label(),
         },
         _ => stop_oracle::Step::Reality {
@@ -12885,6 +13440,7 @@ fn reality_generator_emits_every_step_and_start() {
                 }
                 reality::ROp::GoOffline { .. } => "go offline",
                 reality::ROp::GoOnline { .. } => "go online",
+                reality::ROp::EndRefused { .. } => "not this generator's",
                 // PRRO_GATE-91b — the time steps.
                 reality::ROp::AdvanceClock(_) => "advance the clock",
                 reality::ROp::AutoZTick { .. } => "automatic Z",
@@ -14190,6 +14746,31 @@ fn time_axis_a_gap_between_sessions_counts_unless_a_receipt_was_registered_onlin
     };
     lane(false);
     lane(true);
+}
+
+/// The next shift opened offline: 25 hours into the session it opens (the last shift's 24 h clock
+/// is not its own); 37 hours in it is refused for the session; in a fresh session after a week that
+/// counts as offline, for the month (operator's decision 2026-12-27).
+#[test]
+fn time_axis_a_shift_open_is_refused_past_the_offline_limits() {
+    let closed = |rest: Vec<S3Op>| {
+        let mut steps = vec![
+            S3Op::Core(Op::OnlineZReport(DpsScript::ack_path())),
+            S3Op::Core(Op::OnlineShiftOpen(DpsScript::ack_path())),
+            S3Op::Core(Op::OnlineZReport(DpsScript::ack_path())),
+            S3Op::GoOffline,
+        ];
+        steps.extend(rest);
+        steps.push(S3Op::Core(Op::OfflineShiftOpen));
+        drive_s3(slice3::Scenario::OnlinePlain, &steps);
+    };
+    closed(vec![S3Op::Core(Op::AdvanceClock(25 * HOUR))]);
+    closed(vec![S3Op::Core(Op::AdvanceClock(37 * HOUR))]);
+    closed(vec![
+        S3Op::Core(Op::GoOnline(DpsScript::ack_path())),
+        S3Op::Core(Op::AdvanceClock(7 * DAY)),
+        S3Op::GoOffline,
+    ]);
 }
 
 /// The Kyiv month boundary (30 June 21:00 UTC): an offline session open across it counts in July

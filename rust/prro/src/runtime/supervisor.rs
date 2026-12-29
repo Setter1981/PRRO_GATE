@@ -108,7 +108,7 @@ where
     ) {
         Ok(routing) => routing,
         Err(mismatch) => {
-            tracing::error!(
+            tracing::info!(
                 target: "prro::runtime::supervisor",
                 endpoint = %endpoint,
                 error = %mismatch,
@@ -150,7 +150,7 @@ where
 
     let (timeout_secs, was_clamped) = cfg.dps.clamped_request_timeout_seconds();
     if was_clamped {
-        tracing::warn!(
+        tracing::info!(
             target: "prro::runtime::supervisor",
             raw = cfg.dps.request_timeout_seconds,
             clamped = timeout_secs,
@@ -158,13 +158,13 @@ where
         );
     }
 
-    // Deployment-invariant WARN: a DPS request timeout longer than the
+    // Deployment-invariant advice: a DPS request timeout longer than the
     // shutdown grace means an in-flight drain DPS call can be cut at shutdown
     // before its own deadline (crash-safe — the per-doc drain is idempotent —
     // but it defeats the graceful-drain intent, #9).  Flag it; don't fail.
     let (grace_secs, _) = cfg.clamped_shutdown_grace_seconds();
     if timeout_secs > grace_secs {
-        tracing::warn!(
+        tracing::info!(
             target: "prro::runtime::supervisor",
             dps_request_timeout_secs = timeout_secs,
             shutdown_grace_secs = grace_secs,
@@ -254,7 +254,8 @@ pub(crate) async fn open_dps_channel(
     };
     let lazy = GrpcDpsChannel::connect_lazy(endpoint, timeout)
         .map_err(|e| anyhow::anyhow!("supervisor: DPS connect to {endpoint} failed: {e:?}"))?;
-    tracing::error!(
+    // INFO: the audit row below is this outage's one entry in the problem journal.
+    tracing::info!(
         target: "prro::runtime::supervisor",
         endpoint = %endpoint,
         error = ?eager,
@@ -371,7 +372,7 @@ where
     // auto-Z is now UNCONDITIONAL. The config key parses but is IGNORED; if it is
     // present we emit a single boot audit so operators learn it has no effect.
     if let Some(v) = app.config().offline.shift_autoclose_enabled {
-        tracing::warn!(
+        tracing::info!(
             target: "prro::runtime::supervisor",
             value = v,
             "config key `offline.shift_autoclose_enabled` is DEPRECATED and IGNORED \
@@ -561,7 +562,7 @@ where
 
     let (drain_secs, drain_clamped) = app.config().supervisor.clamped_drain_interval_seconds();
     if drain_clamped {
-        tracing::warn!(
+        tracing::info!(
             target: "prro::runtime::supervisor",
             raw = app.config().supervisor.drain_interval_seconds,
             clamped = drain_secs,
@@ -570,7 +571,7 @@ where
     }
     let (probe_secs, probe_clamped) = app.config().offline.clamped_probe_interval_seconds();
     if probe_clamped {
-        tracing::warn!(
+        tracing::info!(
             target: "prro::runtime::supervisor",
             raw = app.config().offline.return_online_probe_interval_seconds,
             clamped = probe_secs,
@@ -582,7 +583,7 @@ where
         .supervisor
         .clamped_online_convergence_interval_seconds();
     if converge_clamped {
-        tracing::warn!(
+        tracing::info!(
             target: "prro::runtime::supervisor",
             raw = app.config().supervisor.online_convergence_interval_seconds,
             clamped = converge_secs,
@@ -591,7 +592,7 @@ where
     }
     let (auto_z_secs, auto_z_clamped) = app.config().supervisor.clamped_auto_z_interval_seconds();
     if auto_z_clamped {
-        tracing::warn!(
+        tracing::info!(
             target: "prro::runtime::supervisor",
             raw = app.config().supervisor.auto_z_interval_seconds,
             clamped = auto_z_secs,
@@ -601,7 +602,7 @@ where
     let backup_enabled = app.config().backup.enabled;
     let (backup_secs, backup_clamped) = app.config().backup.clamped_interval_seconds();
     if backup_enabled && backup_clamped {
-        tracing::warn!(
+        tracing::info!(
             target: "prro::runtime::supervisor",
             raw = app.config().backup.interval_seconds,
             clamped = backup_secs,
@@ -640,6 +641,9 @@ where
     );
     // bd 6bj step 1 — held-evidence probe loop (per-FN, fixed interval, no config knob).
     let held_probe_handle = spawn_held_probe_loop(app.clone(), live.clone(), shutdown_rx.clone());
+    // Does the tax service still hold each register (`[registration]`; bd `PRRO_GATE-6ax5`).
+    let registration_handle =
+        crate::runtime::registration_loop::spawn(app.clone(), live.clone(), shutdown_rx.clone());
     // RS-3 inbox-reaper loop — not per-FN (inbox-global), unconditional, fixed
     // interval (no config knob, D6).  Complements the boot sweep above.
     let reaper_handle = spawn_reaper_loop(
@@ -675,6 +679,7 @@ where
         SupervisedTask::runs_until_shutdown("auto-z", auto_z_handle),
         SupervisedTask::runs_until_shutdown("inbox-reaper", reaper_handle),
         SupervisedTask::runs_until_shutdown("held-evidence-probe", held_probe_handle),
+        SupervisedTask::runs_until_shutdown("registration-check", registration_handle),
     ];
     if let Some(handle) = backup_handle {
         tasks.push(SupervisedTask::runs_until_shutdown("backup", handle));
@@ -704,7 +709,7 @@ where
     if app.config().problems.enabled {
         let (interval, _, _, _, clamped) = app.config().problems.clamped();
         if clamped {
-            tracing::warn!(
+            tracing::info!(
                 target: "prro::problems",
                 "problems settings out of bounds; clamped"
             );
@@ -1065,7 +1070,9 @@ async fn bind_rest_ingress(
         // not-provisioned front (see `IngressFront`).
         let provisioned = configured_fns.contains(&l.fiscal_number);
         if !provisioned {
-            tracing::error!(
+            // INFO: a fresh installation's ordinary start; the audit row below is its one entry
+            // in the problem journal.
+            tracing::info!(
                 target: "prro::runtime::supervisor",
                 fiscal_number = %l.fiscal_number,
                 port = l.port,
@@ -1364,7 +1371,7 @@ where
 {
     let (grace_secs, grace_clamped) = app.config().supervisor.clamped_shutdown_grace_seconds();
     if grace_clamped {
-        tracing::warn!(
+        tracing::info!(
             target: "prro::runtime::supervisor",
             raw = app.config().supervisor.shutdown_grace_seconds,
             clamped = grace_secs,
@@ -1538,7 +1545,9 @@ async fn audit_loop_died(app: &App, which: &str, expected: ExpectedTerminal, out
 /// `signingTime = now()`, so this is rebuilt for EACH consuming pass (the
 /// one-shot reconcile here; per-tick by the loops in 5d) — NEVER cached for
 /// the process lifetime.  An FN whose `fn_sign` build fails is skipped
-/// (logged) so one bad key defers that FN rather than killing the pass.
+/// (logged) so one bad key defers that FN rather than killing the pass.  This line, the
+/// start's, is the WARN of such a fault: the loops' own lines of the same fault are INFO, so
+/// that it is one entry in the problem journal, not one per loop.
 fn build_fn_signs(registry: &BindingsRegistry, ctx: &str) -> HashMap<String, CheckSignBlob> {
     let mut map = HashMap::new();
     for fn_id in registry.fns() {
@@ -1619,7 +1628,7 @@ async fn drain_tick(
         if *shutdown.borrow() {
             return;
         }
-        let Some(b) = registry.get(fn_id) else {
+        let Some(b) = served(app, registry, fn_id).await else {
             continue;
         };
         drain_register(app, b, fn_id).await;
@@ -1637,7 +1646,7 @@ async fn drain_register(app: &App, b: &OperatorBindings, fn_id: &str) {
     let fn_sign = match build_fn_sign(&b.sign_ctx.session, fn_id) {
         Ok(s) => s,
         Err(e) => {
-            tracing::warn!(
+            tracing::info!(
                 target: "prro::runtime::supervisor",
                 fiscal_number = fn_id,
                 error = ?e,
@@ -1703,7 +1712,7 @@ async fn drain_register(app: &App, b: &OperatorBindings, fn_id: &str) {
 async fn interrupt_after_tick(app: &App, fn_id: &str, cause: DrainInterruptCause) {
     match app.interrupt_drain(fn_id, cause).await {
         Ok(Ok(interrupted)) => {
-            tracing::warn!(
+            tracing::info!(
                 target: "prro::runtime::supervisor",
                 fiscal_number = fn_id,
                 cause = cause.as_str(),
@@ -1768,6 +1777,14 @@ pub async fn convergence_tick_for_testing(
 ) {
     let (_keep, shutdown) = watch::channel(false);
     convergence_tick(app, registry, fn_ids, &shutdown).await;
+}
+
+/// The supervisor's automatic-Z pass ([`auto_z_tick`], the real one) over `fn_ids`, for
+/// integration tests: no shutdown pending.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn auto_z_tick_for_testing(app: &App, registry: &BindingsRegistry, fn_ids: &[String]) {
+    let (_keep, shutdown) = watch::channel(false);
+    auto_z_tick(app, registry, fn_ids, &shutdown).await;
 }
 
 /// The supervisor's held-probe loop's state across passes, for integration tests: the real
@@ -2043,14 +2060,14 @@ async fn held_probe_tick(
         if !due {
             continue;
         }
-        let Some(b) = registry.get(fn_id) else {
+        let Some(b) = served(app, registry, fn_id).await else {
             continue;
         };
         let fn_sign = match build_fn_sign(&b.sign_ctx.session, fn_id) {
             Ok(s) => s,
             Err(e) => {
                 backoff.touch(fn_id, now());
-                tracing::warn!(
+                tracing::info!(
                     target: "prro::runtime::supervisor",
                     fiscal_number = fn_id,
                     error = ?e,
@@ -2160,13 +2177,13 @@ async fn convergence_tick(
         if *shutdown.borrow() {
             return;
         }
-        let Some(b) = registry.get(fn_id) else {
+        let Some(b) = served(app, registry, fn_id).await else {
             continue;
         };
         let fn_sign = match build_fn_sign(&b.sign_ctx.session, fn_id) {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!(
+                tracing::info!(
                     target: "prro::runtime::supervisor",
                     fiscal_number = fn_id,
                     error = ?e,
@@ -2259,13 +2276,13 @@ async fn auto_z_tick(
         if *shutdown.borrow() {
             return;
         }
-        let Some(b) = registry.get(fn_id) else {
+        let Some(b) = served(app, registry, fn_id).await else {
             continue;
         };
         let fn_sign = match build_fn_sign(&b.sign_ctx.session, fn_id) {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!(
+                tracing::info!(
                     target: "prro::runtime::supervisor",
                     fiscal_number = fn_id,
                     error = ?e,
@@ -2298,7 +2315,7 @@ async fn auto_z_tick(
                         emit_auto_z_audit(app, fn_id, "AUTO_Z_SHIFT_LIMIT_CLOSED", None).await;
                     }
                     AutoZOutcome::Escalated { code } => {
-                        tracing::warn!(
+                        tracing::info!(
                             target: "prro::runtime::supervisor",
                             fiscal_number = fn_id,
                             code = %code,
@@ -2317,7 +2334,7 @@ async fn auto_z_tick(
                         emit_auto_z_audit(app, fn_id, "AUTO_Z_SCHEDULED_CLOSED", None).await;
                     }
                     AutoZOutcome::ScheduledEscalated { code } => {
-                        tracing::warn!(
+                        tracing::info!(
                             target: "prro::runtime::supervisor",
                             fiscal_number = fn_id,
                             code = %code,
@@ -2500,10 +2517,12 @@ async fn backup_tick(app: &App, first_tick: &mut bool) {
     .await;
 }
 
-/// Emit a WARN advisory (log + `BACKUP_ON_SAME_DEVICE` audit) once if
-/// `backup_dir` shares a physical device with the live main DB — a single disk
-/// failure would then lose BOTH the ledger and its backups.  Best-effort: a
-/// metadata/audit error is logged-and-swallowed, never fails the loop.
+/// Emit an advisory (a log line + a Warning `BACKUP_ON_SAME_DEVICE` audit row) once
+/// if `backup_dir` shares a physical device with the live main DB — a single disk
+/// failure would then lose BOTH the ledger and its backups.  The log line is INFO:
+/// the problem journal counts every WARN line, and the audit row already is this
+/// advice's one entry there.  Best-effort: a metadata/audit error is
+/// logged-and-swallowed, never fails the loop.
 async fn backup_same_device_advisory(app: &App, backup_dir: &std::path::Path) {
     #[cfg(unix)]
     {
@@ -2511,7 +2530,7 @@ async fn backup_same_device_advisory(app: &App, backup_dir: &std::path::Path) {
         let live = app.config().database.db_path.clone();
         if let (Ok(d), Ok(l)) = (std::fs::metadata(backup_dir), std::fs::metadata(&live)) {
             if d.dev() == l.dev() {
-                tracing::warn!(
+                tracing::info!(
                     target: "prro::runtime::supervisor",
                     backup_dir = %backup_dir.display(),
                     live_db = %live.display(),
@@ -2584,7 +2603,7 @@ fn spawn_probe_loop(
                     // delay the start), then on `RefreshSchedule`'s terms.
                     if roles.is_due(std::time::Instant::now()) {
                         let all_answered = super::cashier_roles_refresh::refresh_all(
-                            app.db(),
+                            &app,
                             &registry,
                             &fn_ids,
                             &tick_shutdown,
@@ -2634,7 +2653,7 @@ pub async fn auto_replenish_all(
         if *shutdown.borrow() {
             return;
         }
-        let Some(binding) = registry.get(fn_id) else {
+        let Some(binding) = served(app, registry, fn_id).await else {
             continue;
         };
         let own = registry
@@ -2664,6 +2683,22 @@ fn registered(registry: &BindingsRegistry) -> Vec<String> {
     registry.fns().map(str::to_string).collect()
 }
 
+/// The keys a loop works for the register with; `None` — the loop passes it by: no key is loaded,
+/// or the tax service no longer holds the register (`services::deregistered`) and no loop asks
+/// about it, sends for it or writes a row of it. A state that cannot be read is the loop's own
+/// next read to report.
+async fn served<'r>(
+    app: &App,
+    registry: &'r BindingsRegistry,
+    fn_id: &str,
+) -> Option<&'r OperatorBindings> {
+    let bindings = registry.get(fn_id)?;
+    match crate::services::deregistered::is_deregistered(app.db(), fn_id).await {
+        Ok(true) => None,
+        Ok(false) | Err(_) => Some(bindings),
+    }
+}
+
 /// One return-online probe pass over all FNs.  Rebuilds `fn_sign` FRESH per FN
 /// then delegates to [`offline_hold::probe_unless_held`] — a register held
 /// offline by a command is passed by, any other is probed (read-only over the wire — flips
@@ -2687,7 +2722,7 @@ async fn probe_tick(
         if *shutdown.borrow() {
             return;
         }
-        let Some(b) = registry.get(fn_id) else {
+        let Some(b) = served(app, registry, fn_id).await else {
             continue;
         };
         // bd `PRRO_GATE-e69` step 3, review round R3 — a register whose scheduled drain is not
@@ -2701,7 +2736,7 @@ async fn probe_tick(
         let fn_sign = match build_fn_sign(&b.sign_ctx.session, fn_id) {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!(
+                tracing::info!(
                     target: "prro::runtime::supervisor",
                     fiscal_number = fn_id,
                     error = ?e,
@@ -2983,6 +3018,131 @@ mod held_probe_backoff_tests {
         );
         assert!(b.at_pass(STOPPED, at(1319), true).0);
         assert!(!b.at_pass(STOPPED, at(1320), true).0);
+    }
+
+    /// The advice about a backup folder on the database's own disk is ONE problem — its audit
+    /// row: the log line beside it is not counted as a second one.
+    #[tokio::test]
+    async fn the_same_disk_backup_advice_is_one_problem_not_two() {
+        use crate::problems::{journal, store};
+        use tracing_subscriber::layer::SubscriberExt;
+        let _log = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(crate::telemetry::logs::ErrorCountLayer),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir
+            .path()
+            .join("advice.db")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let cfg = crate::config::AppConfig::from_toml(&format!(
+            "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{db}\"\n\
+             secure_db_path = \"{db}_secure\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:8443\"\n"
+        ))
+        .unwrap();
+        let app = crate::app::App::boot(cfg).await.unwrap();
+        let mut journal = journal::Journal::new(
+            app.db().clone(),
+            journal::Thresholds::from_cfg(&app.config().problems),
+            std::sync::Arc::new(crate::services::time_budget::SystemClock),
+        )
+        .with_extra(journal::Extra::from_cfg(app.config()));
+
+        super::backup_same_device_advisory(&app, dir.path()).await;
+        journal.tick().await.unwrap();
+
+        let of_the_advice: Vec<(String, i64)> = store::list(app.db(), None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.kind.starts_with("BACKUP_") || p.code.contains("supervisor.rs"))
+            .map(|p| (p.kind, p.count))
+            .collect();
+        // Where the system does not tell the disks apart there is no advice at all.
+        let expected = if cfg!(unix) {
+            vec![("BACKUP_ON_SAME_DEVICE".to_string(), 1)]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(of_the_advice, expected);
+    }
+
+    /// The first start of a new installation — the tax service does not answer yet, the
+    /// listener's register is not added yet — is two problems, the two audit rows, each once,
+    /// and none of them "possibly our defect": the log lines beside them are not counted.
+    #[tokio::test]
+    async fn a_first_start_without_link_and_register_is_two_rows_and_no_defect_of_ours() {
+        use crate::problems::{journal, store, ProblemClass};
+        use tracing_subscriber::layer::SubscriberExt;
+        let _log = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(crate::telemetry::logs::ErrorCountLayer),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir
+            .path()
+            .join("first.db")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let cfg = crate::config::AppConfig::from_toml(&format!(
+            "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{db}\"\n\
+             secure_db_path = \"{db}_secure\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:8443\"\n\n\
+             [[listeners]]\ntype = \"rest_http\"\nport = 0\ndriver_id = \"drv-rest\"\n\
+             fn = \"4000000101\"\nlisten_addr = \"127.0.0.1\"\n"
+        ))
+        .unwrap();
+        let app = crate::app::App::boot(cfg).await.unwrap();
+        // Nothing listens on the discard port: the eager connection fails at once.
+        let dps = super::open_dps_channel(&app, "http://127.0.0.1:9", Duration::from_secs(1))
+            .await
+            .unwrap();
+        let registry = crate::runtime::bindings::BindingsRegistry::build_from_db(
+            app.db_secure(),
+            app.db(),
+            dps,
+            &crate::runtime::key_loader::JksOperatorKeyLoader,
+        )
+        .await
+        .unwrap();
+        // The stop is asked for already: the start goes through its checks and ends before it
+        // serves.
+        super::run_with_registry(
+            app.clone(),
+            std::sync::Arc::new(registry),
+            std::future::ready(()),
+        )
+        .await
+        .unwrap();
+        journal::Journal::new(
+            app.db().clone(),
+            journal::Thresholds::from_cfg(&app.config().problems),
+            std::sync::Arc::new(crate::services::time_budget::SystemClock),
+        )
+        // The log lines are read only with these.
+        .with_extra(journal::Extra::from_cfg(app.config()))
+        .tick()
+        .await
+        .unwrap();
+
+        let problems = store::list(app.db(), None).await.unwrap();
+        for kind in [
+            "SUPERVISOR_DPS_UNREACHABLE_AT_BOOT",
+            "INGRESS_LISTENER_FN_NOT_PROVISIONED",
+        ] {
+            let counts: Vec<i64> = problems
+                .iter()
+                .filter(|p| p.kind == kind)
+                .map(|p| p.count)
+                .collect();
+            assert_eq!(counts, vec![1], "{kind}");
+        }
+        let ours: Vec<(&str, &str)> = problems
+            .iter()
+            .filter(|p| p.class() == ProblemClass::OurDefect)
+            .map(|p| (p.kind.as_str(), p.code.as_str()))
+            .collect();
+        assert_eq!(ours, Vec::<(&str, &str)>::new());
     }
 
     /// A pass over three registers reports "a register was stopped" wherever the stopped one is

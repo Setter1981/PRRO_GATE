@@ -19,14 +19,17 @@
 //! `PRRO_GATE-dv7n`), so no ruling is stored that was pressed with the link not up, and none that
 //! the server disproves; the other way round, a truthful one pressed with the link up, and up after
 //! it, is stored — but the product's own refusals of a true "not accepted": the session's END, and a
-//! document a resend of which may be on its way. What the gateway did with each untruthful one is
-//! counted.
+//! document a resend of which may be on its way. One limit is admitted by name
+//! ([`A_SHIFT_BOUNDARY`]), and only while «Передати ще раз» still moves that register. What the
+//! gateway did with each untruthful one is counted.
 //!
 //! **P7** — an action that answers a refusal changes nothing: the register's [`fingerprint`] is
 //! the same before and after. One exception, the product's own text (admin-runbook §3.5: an action
 //! that is refused or gets no answer leaves the register stopped): a refused `retry-delivery` or
 //! ruling over a hold moves the mode `OFFLINE` → `STOP_MODE`, and only that — not a ruling refused
-//! by its question ([`REFUSED_BY_THE_QUESTION`]), which is asked before the stop is put back.
+//! by its question ([`REFUSED_BY_THE_QUESTION`]), which is asked before the stop is put back. And
+//! `retry-delivery` over a refused END, which makes and sends the next one: refused again, or not
+//! answered, that attempt's own rows are there and nothing else ([`without_the_next_end`]).
 //!
 //! **P8** — `check-before-deregistration` always, `check-held` with nothing held: the same
 //! fingerprint whatever the answer. `check-held` over a hold is NOT read-only: it runs the held
@@ -140,6 +143,8 @@ pub enum Press {
     /// Not a button and never generated: the Z a SENIOR cashier sends from the POS, the way out
     /// the product names for a shift whose own Z a ruling cancelled (admin-runbook §3.3).
     SeniorCashiersZ,
+    /// `check-registration`: only the registration part's steps press it ([`super::registration`]).
+    CheckRegistration,
 }
 
 fn button() -> impl Strategy<Value = Press> {
@@ -506,7 +511,7 @@ pub async fn fingerprint(pool: &SqlitePool, fn_id: &str) -> Fingerprint {
 }
 
 /// What differs between two fingerprints: `table[row]: old → new`, one per column.
-fn differences(before: &Fingerprint, after: &Fingerprint) -> Vec<String> {
+pub fn differences(before: &Fingerprint, after: &Fingerprint) -> Vec<String> {
     let mut out = Vec::new();
     for (row, old) in before {
         match after.get(row) {
@@ -542,6 +547,57 @@ fn without_the_stop_put_back(changes: Vec<String>) -> Vec<String> {
     changes
         .into_iter()
         .filter(|c| !put_back(c) && !its_stamp(c))
+        .collect()
+}
+
+/// «Передати ще раз» over a refused END makes the next END, and its answer may be a refusal again,
+/// or none: that attempt's own rows — one document, one request, one reservation, the previous
+/// request closed, the register's counters (and its stop over an END with no answer) — are taken
+/// out of `changes`; with no such document in them nothing is.
+fn without_the_next_end(changes: Vec<String>, answered: bool) -> Vec<String> {
+    let state = if answered {
+        "\"state='REJECTED'\""
+    } else {
+        "\"state='SENDING'\""
+    };
+    let new_in = |c: &str, table: &str| c.starts_with(table) && c.contains("]: new [");
+    let its_document = |c: &str| {
+        new_in(c, "fiscal_documents[")
+            && c.contains("\"doc_type='OFFLINE_SESSION_END'\"")
+            && c.contains(state)
+    };
+    if changes.iter().filter(|c| its_document(c)).count() != 1 {
+        return changes;
+    }
+    let its_request = |c: &str| {
+        new_in(c, "ingress_inbox[") && c.contains("\"operation_type='OFFLINE_SESSION_END'\"")
+    };
+    let closed = |c: &str| {
+        c.starts_with("ingress_inbox[")
+            && (c.ends_with("]: status='PROCESSING' -> status='REJECTED'")
+                || c.contains("]: processed_at=NULL -> "))
+    };
+    let counters = |c: &str| {
+        c.starts_with("node_state[")
+            && (["next_lnd", "updated_at", "delivery_generation"]
+                .iter()
+                .any(|column| c.contains(&format!("]: {column}=")))
+                || (!answered && c.ends_with("]: mode='GOING_ONLINE' -> mode='STOP_MODE'")))
+    };
+    let mut once = [true, true, true];
+    changes
+        .into_iter()
+        .filter(|c| {
+            let single = [
+                its_document(c),
+                its_request(c),
+                new_in(c, "delivery_reservation["),
+            ];
+            match single.iter().position(|is| *is) {
+                Some(i) => !std::mem::take(&mut once[i]),
+                None => !closed(c) && !counters(c),
+            }
+        })
         .collect()
 }
 
@@ -667,55 +723,9 @@ pub const REMEDIES: &[Remedy] = &[
     },
 ];
 
-/// A finding of the person's steps, known and not fixed: its exact condition, what is admitted
-/// under it, its reproduction (an `#[ignore]`d test of `tests/invariant_fuzzer_link.rs`).
-pub struct PersonFinding {
-    pub id: &'static str,
-    pub condition: &'static str,
-    pub admitted: &'static str,
-    pub reproduction: &'static str,
-}
-
-/// The findings of this lane (their conditions: [`Case::dead_end`], [`Case::apply`]). The first
-/// two the runbook knows and says of them "none: escalate" (§3.5; bd `PRRO_GATE-1m91`). PERSON-5
-/// and PERSON-6 are fixed ("ruled out" is one mark, online and offline: bd `PRRO_GATE-4j3w`,
-/// `PRRO_GATE-p08e`); a shift in PERSON-5's case ends in PERSON-1.
-pub const PERSON_FINDINGS: &[PersonFinding] = &[
-    PersonFinding {
-        id: "PERSON-1",
-        condition: "the current shift is in manual reconciliation, its own Z was CANCELLED by a \
-                    truthful not-accepted-offline on an earlier document, and the tax service \
-                    accepted a document of that offline session",
-        admitted: "P4: refusals; P9: the settle ends for the register. P1-P3, P6-P8 go on",
-        reproduction: "person_1_a_shift_whose_z_a_ruling_cancelled_has_no_way_out",
-    },
-    PersonFinding {
-        id: "PERSON-2",
-        condition: "the current shift is in manual reconciliation and its own offline opening was \
-                    CANCELLED by a truthful not-accepted-offline on an earlier document",
-        admitted: "as PERSON-1",
-        reproduction: "person_2_a_shift_whose_opening_a_ruling_cancelled_has_no_way_out",
-    },
-    PersonFinding {
-        id: "PERSON-3",
-        condition: "the way out is the senior cashier's Z, but the ruling was given while the \
-                    drain was interrupted (the offline session OPEN, not DRAINING): the product \
-                    says DELIVERY_RESUME_NOT_A_DRAIN_STOP, \"contact support\"",
-        admitted: "P9: the remedy is pressed though the product does not name it",
-        reproduction: "person_3_after_an_interrupted_drain_the_way_out_is_not_named",
-    },
-    PersonFinding {
-        id: "PERSON-4",
-        condition: "the current shift is in manual reconciliation, its own Z was CANCELLED by a \
-                    truthful not-accepted-offline, the tax service accepted nothing of that \
-                    session, and an earlier document of the shift (its opening, a receipt, the \
-                    END of the session before) rests in SENT / KVT1 / KVT2 with the tax \
-                    service's number",
-        admitted: "as PERSON-1; P2's end: that document, whose request is answered 202 for good \
-                   (in PERSON-1 too)",
-        reproduction: "person_4_an_unconfirmed_opening_shuts_the_senior_cashiers_way_out",
-    },
-];
+// The findings of the person's steps, PERSON-1 … PERSON-8, are fixed and nothing is admitted for
+// them: every register comes back with the table above. Their reproductions are tests of
+// `tests/invariant_fuzzer_link.rs`.
 
 fn remedy(cause: Cause) -> Option<&'static Remedy> {
     REMEDIES
@@ -756,7 +766,24 @@ pub const PERSON_REACH: &[&str] = &[
     "remedy: attempts spent (G3)",
     "remedy: sent offline by the person",
     "remedy: a shift in manual reconciliation",
+    A_SHIFT_BOUNDARY,
 ];
+
+/// P16's named admission (bd `PRRO_GATE-dary`: "a ruling does not cross a shift boundary — a limit
+/// of 0.2.5, to be lifted"): a truthful "not accepted" over a drain's hold is refused while a shift
+/// closed offline is not delivered and the next one was opened. Counted when refused for it, and
+/// demanded: at zero in a long run the admission is dead (production lets such a ruling through) —
+/// take it out.
+const A_SHIFT_BOUNDARY: &str = "admitted: a ruling refused at a shift boundary (PRRO_GATE-dary)";
+
+/// What the product has against a truthful ruling ([`Case::nothing_stands_against`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stands {
+    Nothing,
+    /// The limit [`A_SHIFT_BOUNDARY`], and nothing else.
+    AShiftBoundary,
+    Something,
+}
 
 /// What the lane cannot bring about, and what is missing; printed with its count, not demanded.
 pub const PERSON_NOT_DEMANDED: &[(&str, &str)] = &[
@@ -866,6 +893,12 @@ impl Person {
                 .windows
                 .iter()
                 .any(|(after, upto)| audit_id > *after && audit_id <= *upto)
+    }
+
+    /// Something of the register waits for a person though nobody pressed anything (a document
+    /// definitely refused in the drain): P9's table is its way out.
+    pub fn needs_a_person(&mut self, reg: usize) {
+        self.pressed.insert(reg);
     }
 
     pub fn count_kills_in_a_start(&mut self, now: usize) {
@@ -1075,6 +1108,10 @@ impl Case {
                 "check-before-deregistration",
                 ActionRequest::CheckBeforeDeregistration { fiscal_number },
             ),
+            Press::CheckRegistration => plain(
+                "check-registration",
+                ActionRequest::CheckRegistration { fiscal_number },
+            ),
             Press::Rule { truthful } | Press::DeliverRest { truthful } => {
                 let rest = matches!(press, Press::DeliverRest { .. });
                 let Some(hold) = active_hold(self.lane.db(), &fiscal_number).await else {
@@ -1182,18 +1219,24 @@ impl Case {
             }
             _ => Vec::new(),
         };
-        let must_go_through = match (&action.ruled, &hold) {
-            (Some((ruling, true)), Some(h)) => {
-                up && self.reads.is_none()
+        let against = match (&action.ruled, &hold) {
+            (Some((ruling, true)), Some(h))
+                if up
+                    && self.reads.is_none()
                     && matches!(press, Press::Rule { .. })
-                    && self.nothing_stands_against(reg, *ruling, h).await
+                    && !self.may_be_refused_a_question(reg) =>
+            {
+                self.nothing_stands_against(reg, *ruling, h).await
             }
-            _ => false,
+            _ => Stands::Something,
         };
+        let must_go_through = against == Stands::Nothing;
         let mode_before = gateway::node_mode(self.lane.db(), &fn_id).await;
         let before = fingerprint(self.lane.db(), &fn_id).await;
         let mark = self.audit_max().await;
-        self.person.pressed.insert(reg);
+        if press != Press::CheckRegistration {
+            self.person.pressed.insert(reg);
+        }
 
         let pressed = self.lane.press(action.request.clone()).await;
 
@@ -1238,6 +1281,8 @@ impl Case {
                 ));
                 let after = fingerprint(self.lane.db(), &fn_id).await;
                 self.p7_p8(reg, &action, said, hold.is_some(), &before, &after);
+                let reads = pressed.as_ref().is_some_and(|p| p.reads);
+                self.d2_d4_the_press(reg, action.name, reads, said);
             }
         }
         // Did the action resolve the document held before it? (After a death: the ledger says.)
@@ -1277,19 +1322,46 @@ impl Case {
         if mode_before != mode_after && !matches!(mode_after.as_str(), "ONLINE" | "OFFLINE") {
             self.w.regs[reg].rounds_since_press = Some(0);
         }
+        if against == Stands::AShiftBoundary
+            && said == Some(Said::Refused)
+            && self.lane.link.state() == LinkState::Up
+        {
+            self.the_way_out_at_a_shift_boundary(reg).await;
+        }
         said
     }
 
     /// Is there nothing the product refuses the truthful `ruling` over `hold` for, the link up?
     /// "Accepted": the server's latest check is the document. "Not accepted": not the session's END,
     /// not the opening of a shift that was closed offline as well (`HeldShiftRefused::NotAtTheEdge`),
-    /// and no resend that may be on its way.
-    async fn nothing_stands_against(&self, reg: usize, ruling: Ruling, hold: &Hold) -> bool {
-        if ruling == Ruling::Accepted {
-            let peer = self.lane.link.peer(&self.lane.registers[reg].fn_id);
-            let latest = peer.latest_check().map(|c| c.id);
-            return latest.is_some() && latest == self.number_at_the_server(reg, &hold.document_id);
-        }
+    /// and no resend that may be on its way. [`A_SHIFT_BOUNDARY`] — nothing but that limit.
+    async fn nothing_stands_against(&self, reg: usize, ruling: Ruling, hold: &Hold) -> Stands {
+        let nothing_else = |nothing: bool| {
+            if nothing {
+                Stands::Nothing
+            } else {
+                Stands::Something
+            }
+        };
+        let peer = self.lane.link.peer(&self.lane.registers[reg].fn_id);
+        let latest = peer.latest_check().map(|c| c.id);
+        let is_the_latest =
+            latest.is_some() && latest == self.number_at_the_server(reg, &hold.document_id);
+        // The admission [`A_SHIFT_BOUNDARY`]: a shift whose own Z is issued offline and not
+        // delivered, and the opening of another shift after it.
+        let a_shift_boundary: bool = !hold.online
+            && sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM fiscal_documents z \
+                                JOIN fiscal_documents o ON o.fiscal_number = z.fiscal_number \
+                                WHERE z.fiscal_number = ? AND z.doc_type = 'Z_REPORT' \
+                                  AND z.state = 'OFFLINE_LOCAL_ACK' \
+                                  AND o.doc_type = 'SHIFT_OPEN' AND o.shift_id <> z.shift_id \
+                                  AND o.lnd > z.lnd)",
+            )
+            .bind(&self.lane.registers[reg].fn_id)
+            .fetch_one(self.lane.db())
+            .await
+            .unwrap();
         let closed_offline: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM fiscal_documents o \
                             JOIN fiscal_documents z ON z.shift_id = o.shift_id \
@@ -1300,9 +1372,34 @@ impl Case {
         .fetch_one(self.lane.db())
         .await
         .unwrap();
-        hold.doc_type != "OFFLINE_SESSION_END"
+        let nothing = hold.doc_type != "OFFLINE_SESSION_END"
             && !closed_offline
-            && !self.a_resend_may_be_on_its_way(&hold.document_id).await
+            && !self.a_resend_may_be_on_its_way(&hold.document_id).await;
+        match ruling {
+            Ruling::Accepted => nothing_else(is_the_latest),
+            _ if nothing && a_shift_boundary => Stands::AShiftBoundary,
+            _ => nothing_else(nothing),
+        }
+    }
+
+    /// The other half of [`A_SHIFT_BOUNDARY`]: the ruling just pressed on `reg` was refused for that
+    /// limit alone. Counted, and «Передати ще раз» must move the register now: refused too while
+    /// the link is up before and after it, the person has no way out, and P16 fails.
+    async fn the_way_out_at_a_shift_boundary(&mut self, reg: usize) {
+        self.person.count(A_SHIFT_BOUNDARY);
+        let ruled = self.person.last_report.clone();
+        let retried = Box::pin(self.person_presses(reg, Press::RetryDelivery)).await;
+        let up_after = self.lane.link.state() == LinkState::Up;
+        if up_after && !matches!(retried, None | Some(Said::Done)) {
+            self.fail(
+                P16,
+                format!(
+                    "neither the ruling nor «Передати ще раз» on r{reg} at a shift boundary: \
+                     {ruled}; {}",
+                    self.person.last_report
+                ),
+            );
+        }
     }
 
     /// P16 (see the module docs) on a ruling over the document held. `up`: the link at the press;
@@ -1363,15 +1460,11 @@ impl Case {
         }
     }
 
-    /// The current shift is in manual reconciliation because a truthful ruling cancelled its own
-    /// `SHIFT_OPEN` / `Z_REPORT`: that document's type, and whether the tax service accepted a
-    /// document of its offline session. Until the person's next act the register sells nothing.
-    pub(super) async fn shift_cancelled_by_a_ruling(&self, reg: usize) -> Option<(String, bool)> {
-        let rows: Vec<(String, String, bool)> = sqlx::query_as(
-            "SELECT lower(hex(fd.document_id)), fd.doc_type, \
-                    EXISTS (SELECT 1 FROM fiscal_documents o \
-                            WHERE o.offline_session_id = fd.offline_session_id \
-                              AND o.server_fiscal_no IS NOT NULL) \
+    /// Is the current shift in manual reconciliation because a truthful ruling cancelled its own
+    /// `SHIFT_OPEN` / `Z_REPORT`? Until the person's next act the register sells nothing.
+    pub(super) async fn shift_cancelled_by_a_ruling(&self, reg: usize) -> bool {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT lower(hex(fd.document_id)) \
              FROM node_state ns \
              JOIN shifts s ON s.shift_id = ns.current_shift_id \
              JOIN fiscal_documents fd ON fd.shift_id = s.shift_id \
@@ -1384,46 +1477,7 @@ impl Case {
         .fetch_all(self.lane.db())
         .await
         .unwrap();
-        rows.into_iter()
-            .find(|(id, ..)| self.person.given_up.contains(id))
-            .map(|(_, doc_type, accepted)| (doc_type, accepted))
-    }
-
-    /// Does the register stand in PERSON-1, -2 or -4 (see [`PERSON_FINDINGS`])?
-    pub(super) async fn dead_end(&self, reg: usize) -> Option<&'static str> {
-        match self.shift_cancelled_by_a_ruling(reg).await? {
-            (doc_type, _) if doc_type == "SHIFT_OPEN" => Some("PERSON-2"),
-            (_, true) => Some("PERSON-1"),
-            (_, false) => (self.unconfirmed_document(reg).await).then_some("PERSON-4"),
-        }
-    }
-
-    /// Is the document the current shift's?
-    pub(super) async fn of_the_current_shift(&self, reg: usize, document_id: &str) -> bool {
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM node_state ns \
-                            JOIN fiscal_documents fd ON fd.shift_id = ns.current_shift_id \
-                            WHERE ns.fiscal_number = ? AND lower(hex(fd.document_id)) = ?)",
-        )
-        .bind(&self.lane.registers[reg].fn_id)
-        .bind(document_id)
-        .fetch_one(self.lane.db())
-        .await
-        .unwrap()
-    }
-
-    /// A document of the current shift with the tax service's number, not confirmed.
-    async fn unconfirmed_document(&self, reg: usize) -> bool {
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM node_state ns \
-                            JOIN fiscal_documents fd ON fd.shift_id = ns.current_shift_id \
-                            WHERE ns.fiscal_number = ? AND fd.server_fiscal_no IS NOT NULL \
-                              AND fd.state IN ('SENT', 'KVT1', 'KVT2'))",
-        )
-        .bind(&self.lane.registers[reg].fn_id)
-        .fetch_one(self.lane.db())
-        .await
-        .unwrap()
+        rows.iter().any(|id| self.person.given_up.contains(id))
     }
 
     /// Was the last press a ruling refused by its question?
@@ -1460,6 +1514,14 @@ impl Case {
         let mut changes = differences(before, after);
         if stop_first {
             changes = without_the_stop_put_back(changes);
+        }
+        if action.name == "retry-delivery" && !held {
+            let report = &self.person.last_report;
+            if report.contains("DELIVERY_RETRY_END_REFUSED_AGAIN") {
+                changes = without_the_next_end(changes, true);
+            } else if report.contains("DELIVERY_RETRY_NO_ANSWER") {
+                changes = without_the_next_end(changes, false);
+            }
         }
         if !changes.is_empty() {
             self.fail(
@@ -1656,18 +1718,7 @@ impl Case {
             // The senior cashier's Z only where the product names it: the refusal before it says so.
             if *press == Press::SeniorCashiersZ {
                 let refusal = self.person.last_report.clone();
-                let fn_id = self.lane.registers[reg].fn_id.clone();
-                let open: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM offline_sessions \
-                                    WHERE fiscal_number = ? AND state = 'OPEN')",
-                )
-                .bind(&fn_id)
-                .fetch_one(self.lane.db())
-                .await
-                .unwrap();
-                if refusal.contains("DELIVERY_RESUME_NOT_A_DRAIN_STOP") && open {
-                    self.findings.insert("PERSON-3");
-                } else if !refusal.contains("a Z-report by a senior cashier releases the shift") {
+                if !refusal.contains("a Z-report by a senior cashier releases the shift") {
                     self.fail(
                         P9,
                         format!(

@@ -431,6 +431,7 @@ async fn every_settings_change_matches_the_command_line() {
                     min_offline_codes: Some(3),
                     max_offline_codes: Some(10),
                 },
+                &prro::config::OfflineCfg::default().auto_replenish(),
                 None,
             )
             .await
@@ -473,6 +474,239 @@ async fn every_settings_change_matches_the_command_line() {
     assert_eq!(
         (a.offline_enabled, a.min_offline_codes, a.max_offline_codes),
         (false, 3, 10)
+    );
+}
+
+/// The two offline-code numbers in the fields of a page's form.
+fn code_fields(body: &str) -> (&str, &str) {
+    let field = |name: &str| {
+        let marker = format!("name=\"{name}\" inputmode=\"numeric\" value=\"");
+        let (_, rest) = body.split_once(marker.as_str()).expect("the field");
+        rest.split_once('"').expect("its value").0
+    };
+    (field("min_offline_codes"), field("max_offline_codes"))
+}
+
+/// The two numbers as stored: `0` — the register follows the gateway.
+async fn stored_codes(ui: &WUi, fiscal_number: &str) -> (i64, i64) {
+    let r = fn_repo::get(&ui.main, fiscal_number)
+        .await
+        .unwrap()
+        .expect("row");
+    (r.min_offline_codes, r.max_offline_codes)
+}
+
+/// «Нова каса» shows the gateway's own numbers, never zeros — the default ones and the ones the
+/// config sets — and left as they are the register is stored following the gateway.
+#[tokio::test]
+async fn a_new_register_shows_the_gateways_code_numbers_and_follows_them() {
+    let cases: [(prro::config::OfflineCfg, &'static str, &'static str); 2] = [
+        (prro::config::OfflineCfg::default(), "50", "500"),
+        (
+            prro::config::OfflineCfg {
+                auto_replenish_min_free: 120,
+                auto_replenish_batch: 900,
+                ..Default::default()
+            },
+            "120",
+            "900",
+        ),
+    ];
+    for (offline, min, max) in cases {
+        let ui = wui_with(chrono::Utc::now(), |cfg| cfg.offline = offline).await;
+        let (cookie, csrf) = sign_in(&ui.router).await;
+        let page = send(&ui.router, get("/nova-kasa", Some(&cookie))).await;
+        assert_eq!(code_fields(&page.body), (min, max));
+        let text = visible_text(&page.body);
+        assert!(
+            text.contains(&format!(
+                "Типово — як у налаштуваннях шлюзу: {min} і {max}."
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("0 — як у шлюзі"), "{text}");
+
+        let add = |fiscal_number: &'static str, numbers: (&'static str, &'static str)| {
+            let mut form = register_form(&csrf, fiscal_number, "test");
+            for (name, value) in form.iter_mut() {
+                match *name {
+                    "min_offline_codes" => *value = numbers.0,
+                    "max_offline_codes" => *value = numbers.1,
+                    _ => {}
+                }
+            }
+            send(&ui.router, post("/nova-kasa", Some(&cookie), &form))
+        };
+        ok_page(&add(FN_A, (min, max)).await);
+        assert_eq!(stored_codes(&ui, FN_A).await, (0, 0), "left untouched");
+        // Another number is the register's own.
+        ok_page(&add(FN_B, ("7", "30")).await);
+        assert_eq!(stored_codes(&ui, FN_B).await, (7, 30));
+    }
+}
+
+/// The settings page of a register: the numbers in force, its own or the gateway's; what equals
+/// the gateway's is stored as "follow the gateway", and `0` typed still means that.
+#[tokio::test]
+async fn a_registers_settings_show_the_code_numbers_in_force() {
+    let ui = wui_with(chrono::Utc::now(), |cfg| cfg.offline = Default::default()).await;
+    let (cookie, csrf) = sign_in(&ui.router).await;
+    cli_add_register(&ui, FN_A).await;
+    let path = format!("/kasa/{FN_A}/nalashtuvannia");
+    let page = send(&ui.router, get(&path, Some(&cookie))).await;
+    assert_eq!(code_fields(&page.body), ("2", "40"), "its own");
+    assert!(
+        visible_text(&page.body).contains("Типово — як у налаштуваннях шлюзу: 50 і 500."),
+        "{}",
+        page.body
+    );
+
+    let offline = format!("{path}/oflain");
+    for (typed, stored, shown) in [
+        // The gateway's numbers, and zeros: the register follows the gateway.
+        (("50", "500"), (0, 0), ("50", "500")),
+        (("0", "0"), (0, 0), ("50", "500")),
+        (("60", "700"), (60, 700), ("60", "700")),
+        // Only the second is its own.
+        (("50", "700"), (0, 700), ("50", "700")),
+        // Only the first is: the table takes no `0` beside it, so the second is kept as itself.
+        (("60", "500"), (60, 500), ("60", "500")),
+        (("70", "0"), (70, 500), ("70", "500")),
+        // An empty field keeps the register's number.
+        (("", ""), (70, 500), ("70", "500")),
+        (("50", ""), (0, 0), ("50", "500")),
+    ] {
+        let form = [
+            ("csrf", csrf.as_str()),
+            ("offline_enabled", "1"),
+            ("min_offline_codes", typed.0),
+            ("max_offline_codes", typed.1),
+        ];
+        let r = send(&ui.router, post(&offline, Some(&cookie), &form)).await;
+        ok_page(&r);
+        assert_eq!(stored_codes(&ui, FN_A).await, stored, "typed {typed:?}");
+        assert_eq!(code_fields(&r.body), shown, "typed {typed:?}");
+    }
+
+    // More free codes wanted than a request brings: refused as before, nothing changed.
+    let form = [
+        ("csrf", csrf.as_str()),
+        ("min_offline_codes", "501"),
+        ("max_offline_codes", "500"),
+    ];
+    let r = send(&ui.router, post(&offline, Some(&cookie), &form)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_eq!(stored_codes(&ui, FN_A).await, (0, 0));
+}
+
+/// A batch not above the minimum — the numbers judged as they are in force — is refused where it is
+/// saved, at each entrance: with it the gateway would never ask for codes by itself. The numbers
+/// that pass are the ones the automatic request and a request without a size ask by.
+#[tokio::test]
+async fn a_batch_not_above_the_minimum_is_refused_at_every_entrance() {
+    const WHY: &str = "має бути більшою за мінімум вільних";
+    let ui = wui_with(chrono::Utc::now(), |cfg| cfg.offline = Default::default()).await;
+    let (cookie, csrf) = sign_in(&ui.router).await;
+
+    // «Нова каса», the flat form: nothing is added.
+    let mut form = register_form(&csrf, FN_A, "test");
+    for (name, value) in form.iter_mut() {
+        match *name {
+            "min_offline_codes" => *value = "50",
+            "max_offline_codes" => *value = "30",
+            _ => {}
+        }
+    }
+    let r = send(&ui.router, post("/nova-kasa", Some(&cookie), &form)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(visible_text(&r.body).contains(WHY), "{}", r.body);
+    assert!(fn_repo::get(&ui.main, FN_A).await.unwrap().is_none());
+
+    // The register's settings page: its numbers stay.
+    cli_add_register(&ui, FN_A).await;
+    let offline = format!("/kasa/{FN_A}/nalashtuvannia/oflain");
+    for (min, max) in [("50", "30"), ("50", "50"), ("60", "60"), ("2000", "9000")] {
+        let form = [
+            ("csrf", csrf.as_str()),
+            ("offline_enabled", "1"),
+            ("min_offline_codes", min),
+            ("max_offline_codes", max),
+        ];
+        let r = send(&ui.router, post(&offline, Some(&cookie), &form)).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{min}/{max}: {}", r.body);
+        assert!(visible_text(&r.body).contains(WHY), "{min}/{max}");
+        assert_eq!(stored_codes(&ui, FN_A).await, (2, 40), "{min}/{max}");
+    }
+
+    // The command line, on the gateway's numbers of its config file.
+    let cfg_path = ui.dir.path().join("prro.toml");
+    let cfg_text = config_toml(ui.dir.path());
+    std::fs::write(&cfg_path, &cfg_text).unwrap();
+    let general = prro::config::AppConfig::from_toml(&cfg_text)
+        .unwrap()
+        .offline
+        .auto_replenish();
+    let change = |min, max| OfflineSettings {
+        min_offline_codes: Some(min),
+        max_offline_codes: Some(max),
+        ..OfflineSettings::default()
+    };
+    for (min, max, in_force) in [
+        (0, general.min_free, (general.min_free, general.min_free)),
+        (40, 40, (40, 40)),
+    ] {
+        let err = cfg::run_set_offline_settings(&cfg_path, FN_A.into(), change(min, max))
+            .await
+            .expect_err("never above the minimum");
+        assert!(
+            matches!(
+                err,
+                cfg::CfgAdminError::OfflineBatchNotAboveMinimum { min, batch }
+                    if (min, batch) == in_force
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.exit_code(), 64);
+        assert!(err
+            .to_string()
+            .contains("OFFLINE_CODES_BATCH_NOT_ABOVE_MINIMUM"));
+        assert_eq!(stored_codes(&ui, FN_A).await, (2, 40));
+    }
+    let one_more = general.min_free + 1;
+    cfg::run_set_offline_settings(&cfg_path, FN_A.into(), change(0, one_more))
+        .await
+        .expect("one above the gateway's minimum");
+    assert_eq!(stored_codes(&ui, FN_A).await, (0, one_more));
+
+    // Numbers stored before this check existed do not stand in the way of the permission alone.
+    sqlx::query("UPDATE fiscal_number_config SET min_offline_codes = 7, max_offline_codes = 7")
+        .execute(&ui.main)
+        .await
+        .unwrap();
+    let only_the_permission = OfflineSettings {
+        offline_enabled: Some(false),
+        ..OfflineSettings::default()
+    };
+    cfg::run_set_offline_settings(&cfg_path, FN_A.into(), only_the_permission)
+        .await
+        .expect("no number is changed");
+    let a = fn_repo::get(&ui.main, FN_A).await.unwrap().unwrap();
+    assert_eq!(
+        (a.offline_enabled, a.min_offline_codes, a.max_offline_codes),
+        (false, 7, 7)
+    );
+    // The page's form carries all three: with the pair corrected they are saved in one submit.
+    let form = [
+        ("csrf", csrf.as_str()),
+        ("offline_enabled", "1"),
+        ("min_offline_codes", "7"),
+        ("max_offline_codes", "90"),
+    ];
+    ok_page(&send(&ui.router, post(&offline, Some(&cookie), &form)).await);
+    let a = fn_repo::get(&ui.main, FN_A).await.unwrap().unwrap();
+    assert_eq!(
+        (a.offline_enabled, a.min_offline_codes, a.max_offline_codes),
+        (true, 7, 90)
     );
 }
 

@@ -748,6 +748,9 @@ impl OperatorKeyLoader for FixtureLoader {
     }
 }
 
+/// HISTORY, without effect: until slice 6 of the design "a new shift during a long outage" the open
+/// of the next shift beside a closing one was behind a test-only seam, and each test said how it
+/// ran. There is one write path now, the production one; either value names it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Seam {
     Closed,
@@ -765,6 +768,11 @@ pub struct Gateway {
 }
 
 pub async fn gateway(seam: Seam) -> Gateway {
+    gateway_with(seam, "").await
+}
+
+/// [`gateway`] with more lines at the end of its config file (`extra`: whole TOML tables).
+pub async fn gateway_with(_: Seam, extra: &str) -> Gateway {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir
         .path()
@@ -775,7 +783,7 @@ pub async fn gateway(seam: Seam) -> Gateway {
     let toml_text = format!(
         "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{db_path}\"\n\
          secure_db_path = \"{db_path}_secure\"\n\n[admin_ui]\nenabled = false\n\
-         listen = \"127.0.0.1:8447\"\n"
+         listen = \"127.0.0.1:8447\"\n{extra}"
     );
     let config_path = dir.path().join("prro.toml");
     std::fs::write(&config_path, &toml_text).unwrap();
@@ -831,11 +839,7 @@ pub async fn gateway(seam: Seam) -> Gateway {
     .unwrap();
     let tax = TaxService::new();
     let registry = bindings(&app, &tax).await;
-    let binding = InlineWritePath::new(app.clone(), registry.clone());
-    let wp: Arc<dyn WritePathEntry> = match seam {
-        Seam::Closed => Arc::new(binding),
-        Seam::Open => Arc::new(binding.with_shift_open_beside_closing()),
-    };
+    let wp: Arc<dyn WritePathEntry> = Arc::new(InlineWritePath::new(app.clone(), registry.clone()));
     Gateway {
         app,
         wp,
@@ -977,6 +981,28 @@ pub async fn go_offline(g: &Gateway, codes: usize) {
     prro::admin::seed_dps_offline_codes(g.app.db(), FN, &codes)
         .await
         .expect("seed codes");
+}
+
+/// The grounds the verdict of [`deregister`] rests on: "not registered", twice.
+pub fn not_registered_twice() -> Vec<Value> {
+    vec![
+        serde_json::json!({ "at": "2026-12-27T08:00:00Z", "code": -13 }),
+        serde_json::json!({ "at": "2026-12-27T09:00:01Z", "code": -13 }),
+    ]
+}
+
+/// The verdict's step on the register: both gates, then the mover's one transaction.
+pub async fn deregister(g: &Gateway) -> prro::services::deregistered::Deregistration {
+    let (_reconcile, gate) = g.app.deregistration_gates(FN).await;
+    prro::db::tx::with_immediate(g.app.db(), move |tx| {
+        Box::pin(async move {
+            let readings = not_registered_twice();
+            prro::services::deregistered::deregister_tx(tx, &gate, FN, &readings, Some("test"))
+                .await
+        })
+    })
+    .await
+    .unwrap()
 }
 
 pub fn fn_sign() -> CheckSignBlob {
@@ -1155,6 +1181,27 @@ pub async fn let_the_window_pass(pool: &SqlitePool) {
     .execute(pool)
     .await
     .unwrap();
+}
+
+/// Every refused END of an offline session was refused `secs` seconds ago; nothing else of its row
+/// moves (the table's own trigger, away meanwhile, would write `updated_at` over).
+pub async fn end_refused_ago(pool: &SqlitePool, secs: i64) {
+    let trigger: String =
+        sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE name = 'fd_updated_at'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let aged = format!(
+        "UPDATE fiscal_documents SET updated_at = datetime('now', '-{secs} seconds') \
+         WHERE doc_type = 'OFFLINE_SESSION_END' AND state = 'REJECTED'"
+    );
+    // One transaction on one connection: another connection of the pool may still know the old
+    // schema.
+    let mut tx = pool.begin().await.unwrap();
+    for sql in ["DROP TRIGGER fd_updated_at", &aged, &trigger] {
+        sqlx::query(sql).execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
 }
 
 /// The stored signed file of the document of request `idem`.

@@ -5,7 +5,7 @@
 //! * One shift — opened online, opened offline, closed offline: back to `OPENED`,
 //!   `OPENED_LOCAL_PENDING_DRAIN`, `CLOSING_LOCAL_PENDING_DRAIN`; the drain delivers the rest and
 //!   finalizes; nothing is sent twice; the oracle is clean.
-//! * Two shifts (the test-only seam open: one detached), the refused document in either: every
+//! * Two shifts (one detached), the refused document in either: every
 //!   shift back, the drain finishes (this replaces the slice-3 characterisation that such a
 //!   register stays stopped after the ruling).
 //! * (An `Accepted` number the tax service does not confirm is refused at the ruling since part 2
@@ -94,7 +94,7 @@ const OLPD: &str = "OPENED_LOCAL_PENDING_DRAIN";
 struct TaxService {
     sends: AtomicUsize,
     last_id: Mutex<Option<String>>,
-    reject_send: Mutex<Option<usize>>,
+    reject_send: Mutex<Option<(usize, i32)>>,
     lose_answer: Mutex<Option<usize>>,
     offline_sent: Mutex<Vec<String>>,
     refused: Mutex<Vec<String>>,
@@ -116,7 +116,11 @@ impl TaxService {
     }
     /// Refuse (`-5`) the send `ahead` sends from now (0 = the next one).
     fn reject_send_in(&self, ahead: usize) {
-        *self.reject_send.lock().unwrap() = Some(self.sends() + ahead);
+        self.reject_send_with(ahead, -5);
+    }
+    /// The same with `code`.
+    fn reject_send_with(&self, ahead: usize, code: i32) {
+        *self.reject_send.lock().unwrap() = Some((self.sends() + ahead, code));
     }
     /// Take the send `ahead` sends from now, and lose its answer.
     fn lose_answer_in(&self, ahead: usize) {
@@ -160,10 +164,11 @@ impl DpsChannel for TaxService {
                 .push(envelope.id_offline.clone());
             envelope.id_offline.clone()
         };
-        if *self.reject_send.lock().unwrap() == Some(n) {
+        let rejected = *self.reject_send.lock().unwrap();
+        if let Some((_, code)) = rejected.filter(|(at, _)| *at == n) {
             self.refused.lock().unwrap().push(id);
             return Err(DpsError::Server {
-                code: -5,
+                code,
                 message: "stub: refused".into(),
             });
         }
@@ -243,6 +248,7 @@ impl OperatorKeyLoader for FixtureLoader {
     }
 }
 
+/// HISTORY, without effect (`drain_stop_common::Seam`): one write path, the production one.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Seam {
     Closed,
@@ -259,7 +265,7 @@ struct Gateway {
     _dir: tempfile::TempDir,
 }
 
-async fn gateway(seam: Seam) -> Gateway {
+async fn gateway(_: Seam) -> Gateway {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir
         .path()
@@ -331,11 +337,7 @@ async fn gateway(seam: Seam) -> Gateway {
             .await
             .expect("build_from_db"),
     );
-    let binding = InlineWritePath::new(app.clone(), registry.clone());
-    let wp: Arc<dyn WritePathEntry> = match seam {
-        Seam::Closed => Arc::new(binding),
-        Seam::Open => Arc::new(binding.with_shift_open_beside_closing()),
-    };
+    let wp: Arc<dyn WritePathEntry> = Arc::new(InlineWritePath::new(app.clone(), registry.clone()));
     Gateway {
         app,
         wp,
@@ -1088,7 +1090,7 @@ async fn one_shift_closed_offline_returns_to_closing_and_the_finalize_closes_it(
 
 // ─── 4. two shifts: every shift back, whichever held the refused document ────
 
-/// Case 4. Two shifts in one session (the seam open: shift 1 detached, shift 2 current), the refused
+/// Case 4. Two shifts in one session (shift 1 detached, shift 2 current), the refused
 /// document in shift 1 (`reject_at` 2) or in shift 2 (5). After `Accepted` every shift is back —
 /// shift 2 (current) `OPENED_LOCAL_PENDING_DRAIN`, shift 1 (detached) `CLOSING_LOCAL_PENDING_
 /// DRAIN`, in that order, both named in the one Critical row — and the drain finishes: shift 1
@@ -1447,12 +1449,13 @@ async fn d5_an_aborted_document_of_the_session_does_not_stop_the_resume() {
 }
 
 /// D5 for the session's END: every content document delivered, then the END — an online
-/// issuance, its row bound to no session — refused by the tax service; the drain escalates the
-/// register over it (`session_end_not_sent`). A resume would let the next tick's crash-recovery
-/// finalize close the session without its END: refused `DOCUMENT_NOT_DELIVERABLE`, naming it;
-/// nothing changed but the Warning row.
+/// issuance, its row bound to no session — answered with a refusal the register cannot act on
+/// (`-6`); the drain escalates the register over it (`session_end_not_sent`), and a person rules it
+/// not accepted. No resume over it, the ruling's own nor an explicit one: refused
+/// `DOCUMENT_NOT_DELIVERABLE`, naming it; nothing changed but the Warning row. (An END refused
+/// before it had a number stops no shift: `session_end_refused.rs`.)
 #[tokio::test]
-async fn d5_a_session_end_the_tax_service_refused_is_not_resumed_over() {
+async fn d5_a_session_end_ruled_not_accepted_is_not_resumed_over() {
     let g = gateway(Seam::Closed).await;
     let pool = g.app.db();
     issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
@@ -1461,8 +1464,13 @@ async fn d5_a_session_end_the_tax_service_refused_is_not_resumed_over() {
     issue(&g, CASHIER_A, "SELL", "offline-sell-1", CASH_SALE).await;
     issue(&g, CASHIER_A, "SELL", "offline-sell-2", CASH_SALE).await;
     link_back(&g).await;
-    g.tax.reject_send_in(3); // the BEGIN, the two sales, the END ← refused
+    g.tax.reject_send_with(3, -6); // the BEGIN, the two sales, the END ← answered -6
     let ran = drain_tick(&g).await;
+    assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture: a person's");
+    let rid = pending_reservation(pool).await;
+    prro::admin::resolve_operator_pending(pool, FN, rid, OperatorResolution::NotAccepted)
+        .await
+        .expect("the NotAccepted ruling");
     let end_state: String = sqlx::query_scalar(
         "SELECT state FROM fiscal_documents \
          WHERE fiscal_number = ? AND doc_type = 'OFFLINE_SESSION_END'",
@@ -1472,7 +1480,7 @@ async fn d5_a_session_end_the_tax_service_refused_is_not_resumed_over() {
     .await
     .unwrap();
     eprintln!(
-        "TRACE after the END's refusal: tick {ran:?}, END {end_state}, mode {}",
+        "TRACE after the END's ruling: tick {ran:?}, END {end_state}, mode {}",
         node_mode(pool).await
     );
     assert_eq!(
@@ -1484,7 +1492,7 @@ async fn d5_a_session_end_the_tax_service_refused_is_not_resumed_over() {
     assert_eq!(
         node_mode(pool).await,
         "GOING_ONLINE",
-        "fixture: no hold for an online END"
+        "fixture: the ruling lifts the stop"
     );
     assert_eq!(session_states(pool).await, vec!["DRAINING".to_string()]);
     let before = ledger(pool).await;

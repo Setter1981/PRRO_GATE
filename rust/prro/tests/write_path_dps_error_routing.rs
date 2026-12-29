@@ -287,27 +287,6 @@ async fn fx02_authorization_document_reject_routes_to_terminal_rejected() {
     assert!(payload.contains("\"retry_class\":\"TerminalReject\""));
 }
 
-// Fixture 3 — Authorization{FnNotRegistered, -13}
-#[tokio::test]
-async fn fx03_authorization_fn_not_registered_minus_13_routes_to_fn_config_error() {
-    let (_d, pool) = fresh_pool().await;
-    let doc = seed_signed_sell(&pool, 0x03).await;
-    let stub = StubDpsChannel::new(Err(DpsError::Authorization {
-        code: -13,
-        kind: AuthorizationKind::FiscalNumberNotRegistered,
-        message: "ERROR_NOT_REGISTERED_RRO".into(),
-    }));
-
-    stage_send::run(&pool, &stub, doc, None).await.unwrap();
-    assert_eq!(read_state(&pool, doc).await, "ERROR_RETRYABLE");
-    let trace = last_trace(&pool, doc).await;
-    assert_eq!(trace.outcome_kind.as_deref(), Some("RETRYABLE_AUTH_FN"));
-    assert_eq!(trace.retry_class.as_deref(), Some("FnConfigError"));
-    assert_eq!(trace.server_status_code, Some(-13));
-    let chain = read_audit_chain(&pool, doc).await;
-    assert_audit_event(&chain, "STAGE_SEND_FN_NOT_REGISTERED", "ERROR");
-}
-
 // Fixture 4 — Authorization{FnNotRegistered, -14}
 #[tokio::test]
 async fn fx04_authorization_fn_not_registered_minus_14_routes_to_fn_config_error() {

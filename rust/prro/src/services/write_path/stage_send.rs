@@ -670,6 +670,9 @@ enum PreOutcome {
     /// branch (no CAS, no trace, no marker, no wire); surfaced as the typed
     /// [`StageSendError::OfflineDocRoutedOnline`] after the closure returns.
     OfflineDocRoutedOnline,
+    /// The tax service's "not registered" stands (`registration_check::suspicion_stands`): nothing
+    /// is sent for the register. No CAS, no trace, no audit, no wire; the document rests.
+    RegistrationNotConfirmed,
 }
 
 /// SHA-256 over the **full** prost-encoded `gen::Check` proto bytes
@@ -968,9 +971,10 @@ fn wire_decision_from(
                     Severity::Error,
                     None,
                 ),
-                // -13/-14 ERROR_NOT_REGISTERED_* — FN-config error.
+                // -13/-14 ERROR_NOT_REGISTERED_* — FN-config error: a definite refusal like any
+                // other (the document was never numbered), with its own class and audit row.
                 DpsReject::NotRegisteredRro | DpsReject::NotRegisteredSigner => (
-                    DocState::ErrorRetryable,
+                    DocState::Rejected,
                     RetryClass::FnConfigError,
                     AuditEvent::StageSendFnNotRegistered,
                     Severity::Error,
@@ -1633,6 +1637,19 @@ async fn run_one_attempt(
                 });
             }
 
+            // The door of every first send: nothing leaves while the tax service's "not
+            // registered" stands. The write path's guard (`stage_acquire`) and the drain's
+            // (`App::drain_under_reconcile_mutex`) refuse earlier; what reaches this one is a
+            // document left `PREPARED` / `SIGNED` by a process that died, at the next start.
+            if crate::services::registration_check::suspicion_stands_on(
+                &mut *tx,
+                &inputs.fiscal_number,
+            )
+            .await?
+            {
+                return Ok(PreOutcome::RegistrationNotConfirmed);
+            }
+
             // ── STOP-O3-1 fix (v7) — wire-correctness fail-closed ────
             //
             // Refuse the online send of an OFFLINE-acquired doc that is
@@ -1920,6 +1937,12 @@ async fn run_one_attempt(
         // STOP-O3-1 fix (v7) — fail-closed: no wire, doc left untouched.
         PreOutcome::OfflineDocRoutedOnline => {
             return Err(StageSendError::OfflineDocRoutedOnline { document_id: doc })
+        }
+        PreOutcome::RegistrationNotConfirmed => {
+            return Err(StageSendError::Internal(anyhow::anyhow!(
+                "{}: the document was not sent",
+                crate::services::deregistered::REGISTRATION_NOT_CONFIRMED
+            )))
         }
         PreOutcome::StateConflict { observed } => {
             return Ok(StageSendOutcome::StateConflict { observed })
