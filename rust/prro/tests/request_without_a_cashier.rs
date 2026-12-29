@@ -21,6 +21,7 @@ mod console_stand;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use console_stand::*;
@@ -34,13 +35,18 @@ use prro::db::models::ids::DriverId;
 use prro::runtime::bindings::{BindingsRegistry, KeyLoadFailure, OperatorKeyLoader};
 use prro::runtime::ingress::dto::CanonicalCommand;
 use prro::runtime::ingress::handler::{handle_command, IngressBody};
-use prro::runtime::ingress::inline_binding::production_write_path;
+use prro::runtime::ingress::inline_binding::{production_write_path, InlineWritePath};
 use prro::runtime::ingress::seam::WritePathEntry;
+use prro::services::offline_sync::auto_entry::DpsReachability;
 use prro::services::offline_sync::return_online_probe;
 use prro::services::reconciliation::runtime::RuntimeView;
+use prro::services::time_budget::SystemClock;
 use prro::services::write_path::stage_sign::SigningContext;
 use prro::transports::dps::channel::DpsChannel;
-use prro::transports::dps::dto::CheckSignBlob;
+use prro::transports::dps::dto::{
+    CheckAck, CheckEnvelope, CheckSignBlob, OfflineCodesResponse, RroInfo, StatusSnapshot,
+};
+use prro::transports::dps::{DpsError, GrpcDpsChannel, RawSendObservation};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -155,18 +161,81 @@ async fn keys(
         signed: signed.clone(),
         missing,
     };
-    let registry = Arc::new(
-        BindingsRegistry::build_from_db(
-            s.app.db_secure(),
-            s.app.db(),
-            s.dps.clone() as Arc<dyn DpsChannel>,
-            &loader,
-        )
-        .await
-        .expect("registry"),
-    );
+    let registry = bindings(s, s.dps.clone(), &loader).await;
     let wp = production_write_path(s.app.clone(), registry.clone());
     (registry, wp)
+}
+
+async fn bindings(
+    s: &Stand,
+    dps: Arc<dyn DpsChannel>,
+    loader: &RecordingLoader,
+) -> Arc<BindingsRegistry> {
+    Arc::new(
+        BindingsRegistry::build_from_db(s.app.db_secure(), s.app.db(), dps, loader)
+            .await
+            .expect("registry"),
+    )
+}
+
+/// The stand's tax service behind a link whose sends never leave: each goes to a relay that
+/// accepts the connection and closes it, not one byte of a request written.
+struct SendsNeverLeave {
+    dps: Arc<GenDps>,
+    wire: GrpcDpsChannel,
+}
+
+impl SendsNeverLeave {
+    async fn before(dps: Arc<GenDps>) -> Self {
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = relay.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = relay.accept().await {
+                drop(stream);
+            }
+        });
+        let wire = GrpcDpsChannel::connect_lazy(&format!("https://{addr}"), Duration::from_secs(5))
+            .expect("the wire");
+        Self { dps, wire }
+    }
+}
+
+#[async_trait]
+impl DpsChannel for SendsNeverLeave {
+    async fn send_chk(&self, e: CheckEnvelope) -> Result<CheckAck, DpsError> {
+        self.wire.send_chk(e).await
+    }
+    async fn send_chk_observed(
+        &self,
+        e: CheckEnvelope,
+    ) -> (Result<CheckAck, DpsError>, RawSendObservation) {
+        self.wire.send_chk_observed(e).await
+    }
+    async fn last_chk(&self, s: &CheckSignBlob) -> Result<CheckAck, DpsError> {
+        self.dps.last_chk(s).await
+    }
+    async fn ping(&self, e: CheckEnvelope) -> Result<CheckAck, DpsError> {
+        self.dps.ping(e).await
+    }
+    async fn status_rro(&self, s: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
+        self.dps.status_rro(s).await
+    }
+    async fn info_rro(&self, s: &CheckSignBlob) -> Result<RroInfo, DpsError> {
+        self.dps.info_rro(s).await
+    }
+    async fn ask_offline_codes(&self, e: CheckEnvelope) -> Result<OfflineCodesResponse, DpsError> {
+        self.dps.ask_offline_codes(e).await
+    }
+}
+
+/// The connection probe, forced to pass: the failure hits the send itself.
+struct Up;
+
+#[async_trait]
+impl DpsReachability for Up {
+    async fn reachable(&self, _timeout: Duration) -> bool {
+        true
+    }
 }
 
 /// What the cash-register program sends; `cashier` `None` — the field is `null`.
@@ -287,11 +356,15 @@ impl Till {
         )
     }
 
-    async fn go_offline(&self) {
+    async fn seed_codes(&self) {
         let codes: Vec<String> = (0..20).map(|i| format!("cOde-{i:02}_x")).collect();
         prro::admin::seed_dps_offline_codes(self.s.db(), FN, &codes)
             .await
             .expect("offline codes");
+    }
+
+    async fn go_offline(&self) {
+        self.seed_codes().await;
         prro::admin::go_offline(self.s.db(), FN, "test: network down")
             .await
             .expect("GO_OFFLINE");
@@ -424,6 +497,36 @@ async fn offline_a_document_that_names_nobody_is_the_openers_and_is_delivered() 
     assert_eq!((begin[0].state.as_str()), "ACK");
     assert_eq!(begin[0].key.as_deref(), Some(PLAIN));
     assert_eq!(shift_state(t.s.db()).await, "OPENED");
+    prro::db::invariant_scan::assert_clean(t.s.db()).await;
+}
+
+/// The send never leaves: the sale is aborted and issued again offline — both are the opener's,
+/// and the drain delivers the second.
+#[tokio::test]
+async fn the_reissue_of_a_send_that_never_left_is_the_openers_too() {
+    let t = till().await;
+    t.issued(&command("SHIFT_OPEN", Some(PLAIN), "open"), "ACK")
+        .await;
+    t.seed_codes().await;
+    let link = Arc::new(SendsNeverLeave::before(t.s.dps.clone()).await);
+    let loader = RecordingLoader {
+        signed: t.signed.clone(),
+        missing: None,
+    };
+    let registry = bindings(&t.s, link, &loader).await;
+    let wp: Arc<dyn WritePathEntry> = Arc::new(
+        InlineWritePath::new_with_clock(t.s.app.clone(), registry, Arc::new(SystemClock))
+            .with_reachability(Arc::new(Up)),
+    );
+    let answer = t.send_by(&wp, &command("SELL", None, "sale")).await;
+    let state = answer.2.as_ref().map(|(_, state)| state.as_str());
+    assert_eq!(state, Some("OFFLINE_LOCAL_ACK"), "{answer:?}");
+    let aborted = all_by(PLAIN, "ABORTED");
+    let expected = [aborted, all_by(PLAIN, "OFFLINE_LOCAL_ACK")];
+    assert_eq!(t.documents("SELL").await, expected);
+
+    t.deliver().await;
+    assert_eq!(t.documents("SELL").await[1], all_by(PLAIN, "ACK"));
     prro::db::invariant_scan::assert_clean(t.s.db()).await;
 }
 
