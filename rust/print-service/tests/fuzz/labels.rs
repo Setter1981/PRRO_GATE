@@ -217,7 +217,8 @@ fn batch_of(body: &Value, rows: &[Row]) -> (Value, Vec<Value>) {
             if item["kind"] == "text" {
                 values[field] = json!(format!("{text}{n}"));
             }
-            item[content(item).unwrap()] = values[field].clone();
+            let own = content(item).unwrap();
+            item[own] = values[field].clone();
         }
         let mut record = json!({"values": values});
         if let Some(copies) = copies {

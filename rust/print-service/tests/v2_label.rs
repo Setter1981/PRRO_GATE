@@ -1194,7 +1194,8 @@ async fn a_wrong_batch_is_refused_by_its_record_and_its_item() {
 #[tokio::test]
 async fn a_batch_that_is_put_together_wrong_is_refused() {
     let svc = Service::start("").await;
-    let of = |change: &dyn Fn(&mut Value)| {
+    type Change<'a> = &'a dyn Fn(&mut Value);
+    let of = |change: Change| {
         let profile = json!({"language": "tspl"});
         let mut body = request("192.0.2.10:9100", &profile, &batch());
         change(&mut body["label"]);
@@ -1202,7 +1203,7 @@ async fn a_batch_that_is_put_together_wrong_is_refused() {
     };
     let one = json!({"values": {"name": "a", "code": "482000000001"}});
     #[rustfmt::skip]
-    let wrong: [(&dyn Fn(&mut Value), &str); 13] = [
+    let wrong: [(Change, &str); 13] = [
         (&|l| l["records"] = Value::Null, "item 0: text.field is for a label with records"),
         (&|l| l["records"] = json!([]), "label.records: their number 0 is outside 1..=1000"),
         (&|l| l["records"] = json!(vec![one.clone(); 1001]), "their number 1001 is outside"),
