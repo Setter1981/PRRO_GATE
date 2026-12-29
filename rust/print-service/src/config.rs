@@ -570,7 +570,8 @@ impl Settings {
             let of_a_receipt = printers.iter().map(|q| ("printer", &q.name));
             let of_labels = label_printers.iter().map(|q| ("label_printer", &q.name));
             let mut taken = of_a_receipt.enumerate().chain(of_labels.enumerate());
-            let same = |(_, (_, name)): &(usize, (&str, &String))| p.name.eq_ignore_ascii_case(name);
+            let same =
+                |(_, (_, name)): &(usize, (&str, &String))| p.name.eq_ignore_ascii_case(name);
             if let Some((j, (kind, name))) = taken.find(same) {
                 return Err(err(format!(
                     "{entry}: the name is taken by {kind} #{} ({name:?})",

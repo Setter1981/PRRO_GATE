@@ -276,13 +276,13 @@ async fn an_unknown_name_and_a_label_of_no_size_are_refused() {
             }
         }
     }
-    for (label, missing) in [(json!({}), "height_mm"), (json!({"gap_mm": 1}), "height_mm")] {
+    for label in [json!({}), json!({"gap_mm": 1})] {
         let (code, a) = post(&svc, "/v2/label", &request(&label)).await;
         let said = (code, a["reason_code"].as_str());
         assert_eq!(said, (400, Some("bad_request")), "{a}");
         let text = a["reason_text"].as_str().unwrap();
-        let part = format!("label.{missing} is missing: neither the request");
-        assert!(text.starts_with(&part), "{text}");
+        let part = "label.height_mm is missing: neither the request";
+        assert!(text.starts_with(part), "{text}");
     }
     // What of the settings and the request together cannot be is refused as in one label.
     let label = json!({"width_mm": 5, "height_mm": 40});

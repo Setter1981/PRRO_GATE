@@ -62,7 +62,8 @@ fn a_label_has_as_much_of_it_as_there_is_place_for() {
 
     // On a narrow one the codes are one under another, and a line of large letters has fewer words.
     let got = on_it((40.0, 80.0), 203, Tspl, &["A.TTF"]).unwrap();
-    assert_eq!(got[6..], ["Їжак, ґава, 10 pt", "barcode", "datamatrix", "qr"]);
+    let rest = ["Їжак, ґава, 10 pt", "barcode", "datamatrix", "qr"];
+    assert_eq!(got[6..], rest);
 
     // A small one: three words after the names of the pages, and no place for a code.
     let got = on_it((30.0, 20.0), 203, Tspl, &[]).unwrap();
@@ -202,8 +203,8 @@ async fn it_is_printed_as_any_label() {
         }
         // Of the profile's page alone, and not of those that are shown beside it.
         let lacks = json!({"count": 1, "characters": "ʼ"});
-        let want = if language == "tspl" { lacks } else { json!(null) };
-        assert_eq!(preview["substituted"], want);
+        let want = (language == "tspl").then_some(&lacks);
+        assert_eq!(preview.get("substituted"), want);
         let jobs = printer.wait_jobs(n + 1, SOON).await;
         assert_eq!(jobs.len(), n + 1);
         assert!(jobs[n] == bytes, "{}", String::from_utf8_lossy(&jobs[n]));
