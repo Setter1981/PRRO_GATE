@@ -35,11 +35,8 @@ pub fn items(
 ) -> Option<Vec<Shown>> {
     let mut paper = Paper::of(size, dpi);
     let own = letters(language, dpi);
-    let name = match language {
-        LabelLanguage::Tspl => "tspl",
-        LabelLanguage::Zpl => "zpl",
-    };
     let (width, height) = size;
+    let name = language.name();
     let about = format!("{width} x {height} mm, {dpi} dpi, {name}");
     paper.line(None, &own, &[about])?;
     // From here on what does not fit ends the label.

@@ -41,6 +41,7 @@
 //! | `POST /v2/look` | a fresh look at a described printer: body [`LookRequest`], answer [`PrinterStatus`] |
 //! | `POST /v2/test` | the test sheet on a described printer: body [`LookRequest`], answer [`JobAnswer`] |
 //! | `GET /v2/about` | what this service is: [`About`] |
+//! | `GET /v2/printers` | the printers the service's settings name, those of labels too: [`PrinterList`] |
 //! | `GET /v2/system/printers?wait_ms=N` | the printers the operating system knows: [`SystemPrinterList`] |
 //! | `GET /v2/system/serial?wait_ms=N` | the serial ports the operating system knows: [`SerialPortList`] |
 //! | `GET /v2/system/usb?wait_ms=N` | the USB printers connected to the service's computer: [`UsbPrinterList`] |
@@ -1606,7 +1607,7 @@ pub mod feature {
     pub const USB: &str = "usb";
     /// The profile's `print_area_dots`, and the same in the capabilities of a look.
     pub const PRINT_AREA: &str = "print_area";
-    /// `POST /v2/label` and the routes that begin with it.
+    /// `POST /v2/label` and the routes that begin with it, and `GET /v2/printers`.
     pub const LABEL: &str = "label";
 }
 
@@ -1675,6 +1676,32 @@ impl About {
             Ability::Feature(name) => self.features.iter().any(|f| f == name),
         }
     }
+}
+
+/// `GET /v2/printers`: the printers the service's settings name, without a fresh look at them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrinterList {
+    pub schema_version: u32,
+    /// The receipt printers, which version 1 prints on by these names: each with the fields and the
+    /// values it has in `GET /v1/printers`, its `method` among them.
+    pub printers: Vec<PrinterStatus>,
+    /// The label printers ([`label`]); empty if the settings name none.
+    pub label_printers: Vec<LabelPrinterInfo>,
+}
+
+/// A label printer the settings name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LabelPrinterInfo {
+    pub name: String,
+    /// `tspl` or `zpl`, or another one of a newer service.
+    pub language: String,
+    /// The `kind` of its connection: `tcp`, `usb`.
+    pub connection: String,
+    /// The size of the labels in it, if the settings say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_mm: Option<f64>,
 }
 
 /// `GET /v2/system/printers`: the printers the operating system knows.

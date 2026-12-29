@@ -252,10 +252,6 @@ fn an_answer_without_a_system_printer_is_byte_for_byte_what_it_was() {
     let list = format!(r#"{{"schema_version":1,"printers":[{status}]}}"#);
     let parsed: PrinterList = serde_json::from_str(&list).unwrap();
     assert_eq!(serde_json::to_string(&parsed).unwrap(), list);
-    // Only where the settings name a label printer is there more.
-    let list = r#"{"schema_version":1,"printers":[],"label_printers":[{"name":"shelf","language":"tspl","connection":"usb","width_mm":58.0,"height_mm":40.0},{"name":"box","language":"zpl","connection":"tcp"}]}"#;
-    let parsed: PrinterList = serde_json::from_str(list).unwrap();
-    assert_eq!(serde_json::to_string(&parsed).unwrap(), list);
 
     for job in [
         r#"{"schema_version":1,"outcome":"printed","job_id":"order-1042"}"#,

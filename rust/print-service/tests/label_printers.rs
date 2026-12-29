@@ -5,7 +5,7 @@ mod support;
 
 use std::time::Duration;
 
-use print_contract::PrinterList;
+use print_contract::v2::PrinterList;
 use print_service::config::Platform;
 use print_service::Settings;
 use serde_json::{json, Value};
@@ -317,20 +317,41 @@ async fn a_named_printer_may_be_a_folder() {
 async fn the_list_of_the_printers_has_them() {
     let receipts = support::tcp("front", "192.0.2.10:9100", "");
     let svc = Service::start(&format!("{receipts}{DOC_EXAMPLE}{BARE}")).await;
-    let (code, list) = svc.get("/v1/printers").await;
-    assert_eq!(code, 200);
+    let (code, list) = svc.get("/v2/printers").await;
+    assert_eq!((code, &list["schema_version"]), (200, &json!(2)));
     let want = json!([
         {"name": "shelf", "language": "tspl", "connection": "tcp", "width_mm": 58.0,
          "height_mm": 40.0},
         {"name": "box", "language": "zpl", "connection": "serial"},
     ]);
     assert_eq!(list["label_printers"], want);
-    let list: PrinterList = serde_json::from_value(list).unwrap();
-    assert_eq!(list.printers.len(), 1);
-    // It is not a printer of receipts.
+    // The printers of receipts are as version 1 has them.
+    let (_, mut first) = svc.get("/v1/printers").await;
+    assert_eq!(first["printers"].as_array().unwrap().len(), 1);
+    first["printers"][0]["schema_version"] = json!(2);
+    assert_eq!(list["printers"], first["printers"]);
+    let _: PrinterList = serde_json::from_value(list).unwrap();
+    // A label printer is none of them.
     assert_eq!(svc.get("/v1/printers/shelf/status").await.0, 404);
+}
 
-    let svc = Service::start(&receipts).await;
-    let (_, list) = svc.get("/v1/printers").await;
-    assert_eq!(list.get("label_printers"), None, "{list}");
+/// The lists are there also where they have nothing.
+#[tokio::test]
+async fn a_service_without_them_says_so() {
+    let receipts = support::tcp("front", "192.0.2.10:9100", "");
+    let (_, list) = Service::start(&receipts).await.get("/v2/printers").await;
+    assert_eq!(list["label_printers"], json!([]), "{list}");
+    let (_, list) = Service::start(BARE).await.get("/v2/printers").await;
+    assert_eq!(list["printers"], json!([]), "{list}");
+}
+
+/// A caller built from an older contract refuses a list with a key it does not know.
+#[tokio::test]
+async fn the_list_of_version_1_knows_nothing_of_them() {
+    let receipts = support::tcp("front", "192.0.2.10:9100", "");
+    let without = Service::start(&receipts).await;
+    let with = Service::start(&format!("{receipts}{DOC_EXAMPLE}{BARE}")).await;
+    let list = with.text("/v1/printers").await;
+    assert_eq!(list, without.text("/v1/printers").await);
+    assert!(list.starts_with(r#"{"schema_version":1,"printers":[{"#), "{list}");
 }

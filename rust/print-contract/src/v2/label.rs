@@ -47,8 +47,8 @@
 //! `gap_mm`, the offsets, `direction`, `after_print`, `cut`, `cut_every`, `print_mode`. The request's own
 //! `label` goes first, key by key, and the size may then be left out of it. A default goes with the one it
 //! belongs to: the request's `after_print`, if it is another, puts aside the settings' `cut` and
-//! `cut_every`, and its `media` their `gap_mm`. `GET /v1/printers` lists them
-//! ([`LabelPrinterInfo`](crate::LabelPrinterInfo)). A service that takes no described printers
+//! `cut_every`, and its `media` their `gap_mm`. `GET /v2/printers` lists them
+//! ([`LabelPrinterInfo`](super::LabelPrinterInfo)). A service that takes no described printers
 //! (`allow_described_printer`) prints on the named ones.
 //!
 //! ## The label
@@ -488,6 +488,16 @@ impl LabelProfile {
 pub enum LabelLanguage {
     Tspl,
     Zpl,
+}
+
+impl LabelLanguage {
+    /// The language as it is written in JSON and in the service's settings.
+    pub fn name(self) -> &'static str {
+        match self {
+            LabelLanguage::Tspl => "tspl",
+            LabelLanguage::Zpl => "zpl",
+        }
+    }
 }
 
 /// How the letters of a label are sent.

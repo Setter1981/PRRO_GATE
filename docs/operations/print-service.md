@@ -643,6 +643,7 @@ number is wrong.
 | `POST /v2/test` | the test sheet on a described printer |
 | `POST /v2/preview` | what a job would look like on paper, without printing it: **Preview**, below |
 | `GET /v2/about` | what this service is: its version, `build` (the version and the commit it was built from), `target` (the platform it is built for, `x86_64-pc-windows-msvc`), whether a request may describe a printer, the connections it has, `features` (what was added to version 2 since: `serial`, `unencodable`, `qr_picture`, `barcode`, `condensed`, `beep`, `density`, `preview`, `text_scale`, `underline`, `inverse`, `table`, `image`, `logo`, `raw`, `status`, `usb`, `print_area`, `label`), `ignored_settings` (keys of its settings file it does not know), `browser_origins` (how many origins of web pages may call), the session, the address |
+| `GET /v2/printers` | the printers the settings name, those of labels too: **Every printer of the settings**, below |
 | `GET /v2/system/printers?wait_ms=5000` | the printers the operating system knows |
 | `GET /v2/system/serial?wait_ms=5000` | the serial ports the operating system knows |
 | `GET /v2/system/usb?wait_ms=5000` | the USB printers that are connected: **A USB printer**, below |
@@ -945,7 +946,7 @@ settings say it and the request says the rest:
   another `after_print` than the settings' the `cut` and `cut_every` of the settings are not used, and with
   another `media` their `gap_mm` is not.
 - A label whose size neither of them says is refused by the name of the missing key. A name the settings do
-  not have is refused `unknown_printer`; `GET /v1/printers` lists those there are.
+  not have is refused `unknown_printer`; `GET /v2/printers` lists those there are.
 
 **What the printer understands** (`label_profile`; what is wrong in it is refused `bad_printer`):
 
@@ -1513,9 +1514,7 @@ What the service last saw of each printer, without asking them:
 or `unknown` (not looked at yet, or the last look / job got no answer in time). `queued` counts
 the jobs not finished yet, the one being printed included. Times are UTC.
 
-Where the settings name label printers, the answer has them beside, as the settings have them (nothing is
-seen of them): `"label_printers": [{"name": "shelf", "language": "tspl", "connection": "tcp", "width_mm":
-58.0, "height_mm": 40.0}]`. Where they name none there is no such field.
+Label printers are not in it: they are in **Every printer of the settings** — `GET /v2/printers`, below.
 
 A `windows_driver` printer's entry also shows what its driver said of its page at the last
 look or job, and the grid and font the service chose on it — and its capabilities show
@@ -1530,6 +1529,21 @@ look or job, and the grid and font the service chose on it — and its capabilit
           "dpi_x": 203, "dpi_y": 203, "cell_width_px": 12, "cell_height_px": 24,
           "font": "Consolas", "font_height_px": 22}}
 ```
+
+### Every printer of the settings — `GET /v2/printers`
+
+The same printers, and those of labels beside them:
+
+```json
+{"schema_version": 2,
+ "printers": [],
+ "label_printers": [{"name": "shelf", "language": "tspl", "connection": "tcp",
+                     "width_mm": 58.0, "height_mm": 40.0}]}
+```
+
+An entry of `printers` has the keys and the values of version 1. Of a label printer there is what the
+settings say; whether it can be reached is not known. Both lists are always there, empty where the settings
+name none. New keys may be added to this answer, as to every answer of version 2.
 
 ### One printer, looked at now — `GET /v1/printers/{name}/status?wait_ms=2000`
 

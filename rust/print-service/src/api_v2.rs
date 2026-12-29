@@ -56,6 +56,7 @@ pub(crate) fn routes() -> Router<Arc<Registry>> {
         .route("/v2/look", post(look))
         .route("/v2/test", post(test_sheet))
         .route("/v2/about", get(about))
+        .route("/v2/printers", get(printers))
         .route("/v2/system/printers", get(system_printers))
         .route("/v2/system/serial", get(system_serial))
         .route("/v2/system/usb", get(system_usb))
@@ -146,7 +147,19 @@ fn state(s: print_contract::State) -> v2::State {
 }
 
 fn capabilities(d: &Described) -> v2::Capabilities {
-    let c = wire_capabilities(d.method, &d.style.caps);
+    let caps = &d.style.caps;
+    let mut c = of_version_1(wire_capabilities(d.method, caps));
+    c.qr = match (c.qr, caps.picture) {
+        (v2::QrDrawing::Native, Some(Way::Raster)) => v2::QrDrawing::Raster,
+        (v2::QrDrawing::Native, Some(Way::BitImage)) => v2::QrDrawing::BitImage,
+        (qr, _) => qr,
+    };
+    c.print_area_dots = Some(caps.print_area_dots.unwrap_or(0));
+    c
+}
+
+/// The capabilities version 1 tells of, and no more.
+fn of_version_1(c: print_contract::Capabilities) -> v2::Capabilities {
     v2::Capabilities {
         base: match c.base {
             print_contract::Base::Mm58 => v2::PaperBase::Mm58,
@@ -160,14 +173,12 @@ fn capabilities(d: &Described) -> v2::Capabilities {
             print_contract::Cut::Partial => v2::Cutter::Partial,
             print_contract::Cut::Full => v2::Cutter::Full,
         },
-        qr: match (c.qr, d.style.caps.picture) {
-            (print_contract::Qr::None, _) => v2::QrDrawing::None,
-            (print_contract::Qr::Native, None) => v2::QrDrawing::Native,
-            (print_contract::Qr::Native, Some(Way::Raster)) => v2::QrDrawing::Raster,
-            (print_contract::Qr::Native, Some(Way::BitImage)) => v2::QrDrawing::BitImage,
+        qr: match c.qr {
+            print_contract::Qr::None => v2::QrDrawing::None,
+            print_contract::Qr::Native => v2::QrDrawing::Native,
         },
         drawer: c.drawer,
-        print_area_dots: Some(d.style.caps.print_area_dots.unwrap_or(0)),
+        print_area_dots: None,
     }
 }
 
@@ -815,6 +826,41 @@ async fn about(State(reg): State<Arc<Registry>>) -> Json<v2::About> {
         browser_origins: reg.origins.count(),
         session: reg.session,
         listen: reg.listen.to_string(),
+    })
+}
+
+/// The printers of the settings. Version 1's list cannot have those of labels: its callers refuse a
+/// field they do not know.
+async fn printers(State(reg): State<Arc<Registry>>) -> Json<v2::PrinterList> {
+    let of_labels = reg.label_printers.iter().map(|p| v2::LabelPrinterInfo {
+        name: p.name.clone(),
+        language: p.printer.label_profile.language.name().to_string(),
+        connection: p.printer.connection.kind().to_string(),
+        width_mm: p.stock.width_mm,
+        height_mm: p.stock.height_mm,
+    });
+    let of_receipts = reg.all().into_iter().map(|p| {
+        let st = p.status();
+        v2::PrinterStatus {
+            schema_version: SCHEMA_VERSION,
+            name: st.name,
+            method: st.method.name().to_string(),
+            state: state(st.state),
+            state_text: None,
+            status: None,
+            queued: st.queued,
+            capabilities: of_version_1(st.capabilities),
+            last_error: st.last_error,
+            last_error_at: st.last_error_at,
+            last_printed_at: st.last_printed_at,
+            page: st.page.map(page),
+            system_printer: st.system_printer,
+        }
+    });
+    Json(v2::PrinterList {
+        schema_version: SCHEMA_VERSION,
+        printers: of_receipts.collect(),
+        label_printers: of_labels.collect(),
     })
 }
 

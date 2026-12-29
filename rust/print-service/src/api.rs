@@ -14,9 +14,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use print_contract::{
-    reason, v2, ErrorAnswer, InlinePrinter, Item, JobAnswer, LabelPrinterInfo, Mode, Outcome,
-    PrintRequest, PrinterList, PrinterRef, SkippedItem, SystemPrinter, SystemPrinterList,
-    ITEM_KINDS, MAX_JOB_ID_CHARS, SCHEMA_VERSION,
+    reason, v2, ErrorAnswer, InlinePrinter, Item, JobAnswer, Mode, Outcome, PrintRequest,
+    PrinterList, PrinterRef, SkippedItem, SystemPrinter, SystemPrinterList, ITEM_KINDS,
+    MAX_JOB_ID_CHARS, SCHEMA_VERSION,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -537,15 +537,7 @@ async fn print_named(reg: &Registry, body: Result<Bytes, BytesRejection>) -> Job
 }
 
 async fn list(State(reg): State<Arc<Registry>>) -> Json<PrinterList> {
-    let of_labels = reg.label_printers.iter().map(|p| LabelPrinterInfo {
-        name: p.name.clone(),
-        language: p.printer.label_profile.language,
-        connection: p.printer.connection.kind().to_string(),
-        width_mm: p.stock.width_mm,
-        height_mm: p.stock.height_mm,
-    });
     Json(PrinterList {
-        label_printers: of_labels.collect(),
         schema_version: SCHEMA_VERSION,
         printers: reg.all().iter().map(|p| p.status()).collect(),
     })

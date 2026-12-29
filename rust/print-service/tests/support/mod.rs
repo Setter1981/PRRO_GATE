@@ -84,6 +84,13 @@ impl Service {
         Service::answer(r).await
     }
 
+    /// An answer as it is sent, byte for byte.
+    pub async fn text(&self, path: &str) -> String {
+        let asked = self.client.get(format!("{}{path}", self.base));
+        let answer = asked.send().await.expect("GET");
+        answer.text().await.expect("a text")
+    }
+
     pub async fn post(&self, path: &str) -> (u16, Value) {
         let r = self
             .client

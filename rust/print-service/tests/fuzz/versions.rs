@@ -5,9 +5,10 @@
 
 use print_contract::v2::{
     Ability, About, Align, Capabilities, Cutter, Double, DriverPage, ErrorAnswer, JobAnswer,
-    Outcome, PaperBase, Preview, PreviewKind, PreviewLine, PrinterStatus, QrDrawing, Ready,
-    SerialPortInfo, SerialPortList, SkippedItem, State, Status, StatusReason, StatusSource,
-    Substituted, SystemPrinter, SystemPrinterList, UsbPrinterInfo, UsbPrinterList,
+    LabelPrinterInfo, Outcome, PaperBase, Preview, PreviewKind, PreviewLine, PrinterList,
+    PrinterStatus, QrDrawing, Ready, SerialPortInfo, SerialPortList, SkippedItem, State, Status,
+    StatusReason, StatusSource, Substituted, SystemPrinter, SystemPrinterList, UsbPrinterInfo,
+    UsbPrinterList,
 };
 use print_service::config::Platform;
 use print_service::Settings;
@@ -424,11 +425,30 @@ fn lists() -> impl Strategy<Value = Lists> {
     })
 }
 
+fn named() -> impl Strategy<Value = PrinterList> {
+    let mm = || of((100..3000u32).prop_map(|n| f64::from(n) / 10.0));
+    let label = (words(), words(), words(), mm(), mm()).prop_map(
+        |(name, language, connection, width_mm, height_mm)| LabelPrinterInfo {
+            name,
+            language,
+            connection,
+            width_mm,
+            height_mm,
+        },
+    );
+    (vec(status(), 0..3), vec(label, 0..3)).prop_map(|(printers, label_printers)| PrinterList {
+        schema_version: 2,
+        printers,
+        label_printers,
+    })
+}
+
 #[test]
 fn an_answer_of_a_newer_service_is_read() {
-    let answers = (job(), preview(), status(), about(), lists());
+    let answers = (job(), preview(), status(), about(), lists(), named());
     check(seeds!("answers"), (answers, tomorrow()), |(answers, t)| {
-        let (job, preview, status, about, (printers, ports, usb, error)) = answers;
+        let (job, preview, status, about, (printers, ports, usb, error), named) = answers;
+        reads(named, t)?;
         reads(usb, t)?;
         reads(job, t)?;
         reads(preview, t)?;
