@@ -17,6 +17,8 @@ use crate::{picture, render};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Notes {
     pub substituted: Substituted,
+    /// Of a label: how many of the texts the service drew lost their end.
+    pub texts_cut: usize,
     /// The smallest size a QR code was drawn at instead of the one asked.
     pub qr_size_used: Option<u8>,
     pub qr_as_text: bool,

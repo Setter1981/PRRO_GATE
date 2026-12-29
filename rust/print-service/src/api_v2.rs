@@ -82,6 +82,11 @@ fn substituted(s: &Substituted) -> Option<v2::Substituted> {
     })
 }
 
+/// A count that is left out when there is nothing to count.
+fn some(count: usize) -> Option<usize> {
+    (count > 0).then_some(count)
+}
+
 fn skipped(items: Vec<print_contract::SkippedItem>) -> Vec<v2::SkippedItem> {
     let named = items.into_iter().map(|s| v2::SkippedItem {
         index: s.index,
@@ -117,6 +122,7 @@ pub(crate) fn job_response(done: Answered) -> Response {
         pages: a.pages,
         system_printer: a.system_printer,
         substituted: substituted(&notes.substituted),
+        texts_cut: some(notes.texts_cut),
         qr_size_used: notes.qr_size_used,
         qr_as_text: notes.qr_as_text,
         barcode_as_text: notes.barcode_as_text,
@@ -322,7 +328,7 @@ fn parse_label(reg: &Registry, body: &[u8]) -> Result<LabelJob, Refusal> {
     } = reg.limits;
     let records = head.label.records.as_deref();
     Ok(LabelJob {
-        ready: label::ready(&head.label, &profile)?,
+        ready: label::ready(&head.label, &profile, &reg.fonts)?,
         within: records.map(|r| label::time_of_a_batch(r, write_timeout, label_time)),
         job_id: head.job_id,
         mode: head.mode,
@@ -617,6 +623,7 @@ async fn on_a_label_printer(
     let bytes = ready.bytes();
     let notes = fit::Notes {
         substituted: ready.substituted,
+        texts_cut: ready.texts_cut,
         ..fit::Notes::default()
     };
     print_on(reg, printer, What::Label(bytes, notes, within), asked).await
@@ -661,6 +668,7 @@ fn show_commands(
         commands: ready.shown(),
         bytes: ready.bytes().len(),
         substituted: substituted(&ready.substituted),
+        texts_cut: some(ready.texts_cut),
     })
     .into_response()
 }
@@ -861,6 +869,7 @@ async fn printers(State(reg): State<Arc<Registry>>) -> Json<v2::PrinterList> {
         schema_version: SCHEMA_VERSION,
         printers: of_receipts.collect(),
         label_printers: of_labels.collect(),
+        fonts: reg.fonts.names(),
     })
 }
 

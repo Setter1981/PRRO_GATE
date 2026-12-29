@@ -159,6 +159,7 @@ fn job() -> impl Strategy<Value = JobAnswer> {
         pages: more.2,
         system_printer: more.3,
         substituted: more.4,
+        texts_cut: said.3,
         qr_size_used: more.5 .0,
         qr_as_text: more.5 .1[0],
         barcode_as_text: more.5 .1[1],
@@ -436,10 +437,12 @@ fn named() -> impl Strategy<Value = PrinterList> {
             height_mm,
         },
     );
-    (vec(status(), 0..3), vec(label, 0..3)).prop_map(|(printers, label_printers)| PrinterList {
+    let lists = (vec(status(), 0..3), vec(label, 0..3), vec(words(), 0..3));
+    lists.prop_map(|(printers, label_printers, fonts)| PrinterList {
         schema_version: 2,
         printers,
         label_printers,
+        fonts,
     })
 }
 

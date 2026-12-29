@@ -12,7 +12,7 @@
 //! [`fit`] and [`substitute`] (what is changed in a job so that this printer can print it),
 //! [`render`] (the layout every method prints, and its ESC/POS bytes), [`picture`] and `code128`
 //! (the codes the service draws itself), [`label`] (a label for a label printer, measured), `tspl` and
-//! `zpl` (its commands in the two languages), [`test_label`] (what is on the one that shows how a printer
+//! `zpl` (its commands in the two languages), [`drawn`] (a text the service draws itself), [`test_label`] (what is on the one that shows how a printer
 //! is set up), [`label_printers`] (those the settings name), `preview` (the layout as an answer),
 //! [`device`] (the output seam: `escpos_tcp`, `file`), [`spooler`] (`windows_raw`: the Windows print queue, everything
 //! but the Windows calls), `winspool` (those calls; Windows only), [`plan`] (`windows_driver`:
@@ -44,6 +44,7 @@ pub mod codepage;
 pub mod config;
 pub mod described;
 pub mod device;
+pub mod drawn;
 pub mod driver;
 pub mod fit;
 mod image;

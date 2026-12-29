@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use base64::prelude::{Engine, BASE64_STANDARD};
 use print_contract::v2::label::{Label, LabelProfile, Record};
+use print_service::drawn::Fonts;
 use print_service::label::{check_profile, ready, time_of_a_batch, Ready};
 use print_service::Settings;
 use serde_json::{json, Value};
@@ -20,7 +21,7 @@ fn made(label: &Value, profile: &Value) -> Ready {
     let label: Label = serde_json::from_value(label.clone()).unwrap();
     let profile: LabelProfile = serde_json::from_value(profile.clone()).unwrap();
     check_profile(&profile).unwrap();
-    ready(&label, &profile).unwrap_or_else(|r| panic!("{r:?}"))
+    ready(&label, &profile, &Fonts::default()).unwrap_or_else(|r| panic!("{r:?}"))
 }
 
 fn label(items: &Value) -> Value {
@@ -571,7 +572,8 @@ fn a_label_is_no_longer_than_a_raw_job() {
         let label = json!({"width_mm": 300, "height_mm": 300, "items": items});
         let label: Label = serde_json::from_value(label).unwrap();
         let profile = json!({"language": language, "dpi": 600});
-        ready(&label, &serde_json::from_value(profile).unwrap()).map_err(|r| (r.code, r.text))
+        let profile = serde_json::from_value(profile).unwrap();
+        ready(&label, &profile, &Fonts::default()).map_err(|r| (r.code, r.text))
     };
     assert!(refused("tspl", json!([image])).is_ok());
     for (language, items) in [("tspl", json!([image, image])), ("zpl", json!([image]))] {
@@ -721,6 +723,7 @@ async fn a_wrong_item_is_refused_by_its_number_and_its_field() {
         let wrong = [
             (0, "x_mm", json!(58), "text.x_mm 58 is not on the label"),
             (0, "x_mm", json!(-0.1), "text.x_mm -0.1 is not on the label"),
+            (6, "overflow", json!("cut"), "text.overflow is for a text the service draws"),
             (0, "y_mm", json!(40), "text.y_mm 40 is not on the label"),
             (0, "y_mm", json!("1"), "text.y_mm: invalid type"),
             (0, "rotate", json!(45), "text.rotate 45 is not one of 0, 90"),
@@ -1242,7 +1245,7 @@ fn a_batch_is_no_longer_than_it_may_be() {
     let mut of = |records: usize| {
         label["records"] = json!(vec![json!({"values": {"n": "a"}}); records]);
         let label: Label = serde_json::from_value(label.clone()).unwrap();
-        ready(&label, &profile).map(|ready| ready.bytes().len())
+        ready(&label, &profile, &Fonts::default()).map(|ready| ready.bytes().len())
     };
     assert!((3_600_000..4_194_304).contains(&of(7).unwrap()));
     let refused = of(8).unwrap_err();

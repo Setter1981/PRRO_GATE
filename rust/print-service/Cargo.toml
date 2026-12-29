@@ -13,7 +13,7 @@ path = "src/main.rs"
 name = "print_service"
 path = "src/lib.rs"
 
-# Every dependency below but `png` is already in the workspace lockfile.
+# Every dependency below but `png`, `skrifa` and `zeno` is already in the workspace lockfile.
 [dependencies]
 print-contract = { path = "../print-contract" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync", "io-util"] }
@@ -33,6 +33,10 @@ qrcode = { version = "0.14", default-features = false }
 # The `image` item: a PNG in base64. The decoder is Rust alone, no C library.
 base64 = "0.22"
 png = "0.18"
+# A text drawn by the service itself (src/drawn.rs): the reader of the font's outlines and the
+# rasterizer. Both are Rust alone and know nothing of the system's fonts.
+skrifa = { version = "0.50", default-features = false, features = ["std"] }
+zeno = { version = "0.3", default-features = false, features = ["std", "eval"] }
 
 # The Windows print spooler (method `windows_raw`, src/winspool.rs) and GDI (method
 # `windows_driver`, src/wingdi.rs). Already in the lockfile (prro_hostinfo, tokio's mio and

@@ -4,7 +4,7 @@
 //! ESC/POS of a receipt printer. A label is a list of items, each put at its place in millimetres
 //! from the label's top left corner, and each sent as **the printer's own command**: the printer
 //! draws the letters, the bar codes and the QR codes. A picture is one more item, sent as dots inside
-//! the same label. A label as a whole is never sent as a picture.
+//! the same label, and so is a text that asks for it. A label as a whole is never sent as a picture.
 //!
 //! ```json
 //! {"schema_version": 2,
@@ -82,6 +82,7 @@
 //! |---|---|---|
 //! | `text` | `text`, `font`, `scale_x`, `scale_y`, `height_mm`, `rotate` | one line, not wrapped. `font` is the printer's own name of it: in TSPL `"0"` to `"8"`, or that of a font loaded into the printer (default `"2"`); in ZPL one character, `A` to `Z` or `0` to `9` (default `"0"`). `scale_x`, `scale_y`: 1 to 10 (default 1); in ZPL that many times 20 dots. `height_mm` (ZPL only, instead of the scales): the height of the letters, 1.5 to 100 |
 //! | `text` in a TrueType font | besides: `size_pt` | "A font loaded into the printer" below |
+//! | `text` drawn by the service | besides: `render`, `overflow` | "A text drawn by the service" below |
 //! | `text` in a box | besides: `width_mm`, `lines`, `align` | with `width_mm` **the printer** wraps the text to that width. `lines`: 1 to 50 (default: as many as there is place for down to the label's end; required with a `rotate`). `align`: `left` (default), `center`, `right` |
 //! | `barcode` | `symbology`, `data`, `height_mm`, `text`, `module`, `rotate` | "Bar codes" below. `height_mm`: 1 to 300 (default 10). `text`: `below` (default), `none`. `module`: the narrow bar, 1 to 10 dots (default 2) |
 //! | `qr` | `data`, `cell`, `ecc`, `rotate` | `cell`: 1 to 10 dots a module (default 4). `ecc`: `L`, `M` (default), `Q`, `H`. ZPL cannot turn one: another `rotate` than 0 is refused |
@@ -99,8 +100,8 @@
 //!
 //! What is wrong in an item is refused `bad_request`, and the text names the item and the field; a kind
 //! that is not there is `unknown_item`. A control character in a `text` is refused
-//! `char_not_in_code_page`. In TSPL a text or a code's data with `\[` in it is refused: with these two
-//! characters the language begins its own signs.
+//! `char_not_in_code_page` (a line feed in one the service draws is not). In TSPL a text or a code's data
+//! with `\[` in it is refused: with these two characters the language begins its own signs.
 //!
 //! ### Bar codes
 //!
@@ -198,7 +199,36 @@
 //!
 //! A `text` names it: in TSPL `"font": "SANS.TTF"`, in ZPL with its memory, `"E:SANS.TTF"` (`E:` is the
 //! flash, `R:` the ram, `B:` a card). The size is `size_pt`, 4 to 200 points of 1/72 inch, or in ZPL
-//! `height_mm`; there is no default, and the scales are refused. `size_pt` is for such a font only.
+//! `height_mm`; there is no default, and the scales are refused. `size_pt` is for such a font only (and
+//! for a text drawn by the service).
+//!
+//! ## A text drawn by the service
+//!
+//! The way out for a printer on which the letters cannot be had: neither a code page of its own has them,
+//! nor does it take a font. With `"render": "service"` the service draws this one text and sends it as a
+//! picture, by the same command as an `image`; every other item stays the printer's own command. It takes
+//! more bytes and more time than a text the printer makes (`"render": "printer"`, the default).
+//!
+//! ```json
+//! {"kind": "text", "x_mm": 2, "y_mm": 2, "render": "service", "font": "sans", "size_pt": 9,
+//!  "width_mm": 54, "lines": 2, "text": "Сир «Їжак» єдиний"}
+//! ```
+//!
+//! | field | values | default |
+//! |---|---|---|
+//! | `font` | `sans`, `sans-bold` (both built in: DejaVu Sans), or the name of a TrueType file in the fonts folder of the service's settings (`fonts_dir`), `NAME.ttf`. `GET /v2/printers` lists them | `sans` |
+//! | `size_pt` | 4 to 200 points of 1/72 inch. `scale_x`, `scale_y` and `height_mm` are refused | required |
+//! | `width_mm` | the box **the service** wraps the text to: at spaces, and a word that is wider than it anywhere | none: a line for each line of the text, as wide as it is |
+//! | `lines` | with `width_mm` only: 1 to 50, the most there may be | as many as there is place for on the label |
+//! | `align` | with `width_mm` only | `left` |
+//! | `overflow` | with `width_mm` only, for a text with more lines than that: `cut` (its first lines are printed, and [`texts_cut`](super::JobAnswer::texts_cut) of the answer counts such texts), `refuse` | `cut` |
+//! | `rotate` | the picture turned clockwise | 0 |
+//!
+//! `x_mm` and `y_mm` are **the top left corner of the picture as it lies on the label**, whichever way it
+//! is turned. The picture must be on the label whole, and is as wide as the box. A line feed in the text
+//! begins a new line; another control character is refused. A letter the font lacks is replaced or
+//! refused as `unencodable` of the profile says, as one a code page lacks. A letter wider than the box is
+//! refused.
 //!
 //! ## A test label
 //!
@@ -218,8 +248,10 @@
 //! 2. the size, the `dpi` and the language, as the request has them;
 //! 3. four Ukrainian words in the code page of the profile; with `tspl` also in each page there is, with its
 //!    name before them;
-//! 4. the same in each of `fonts`, 10 points high;
-//! 5. a Code 128 (`TEST-128`), a DataMatrix and a QR code (`TEST`).
+//! 4. the same drawn by the service in `sans`, 10 points high, after the word «служба» (left out by itself
+//!    where it does not fit);
+//! 5. the same in each of `fonts`, 10 points high;
+//! 6. a Code 128 (`TEST-128`), a DataMatrix and a QR code (`TEST`).
 //!
 //! A line that is too long has fewer of the words. A label on which not even the second fits is refused
 //! `bad_request`. It is a job like any label, and `POST /v2/label/test/preview` has its commands. What a
@@ -671,7 +703,10 @@ pub enum LabelItem {
         text: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         field: Option<String>,
-        /// The printer's own name of it.
+        /// Who makes the letters (default `printer`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        render: Option<TextRender>,
+        /// The printer's own name of it; with `render` `service`, one of the service's fonts.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         font: Option<String>,
         /// One of [`SCALES`] (default 1).
@@ -682,10 +717,11 @@ pub enum LabelItem {
         /// ZPL only, instead of the scales: one of [`LETTER_MM`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         height_mm: Option<f64>,
-        /// Of a TrueType font only, instead of the scales: one of [`SIZE_PT`].
+        /// Of a TrueType font and with `render` `service` only, instead of the scales: one of
+        /// [`SIZE_PT`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         size_pt: Option<u8>,
-        /// The printer wraps the text to it.
+        /// The text is wrapped to it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         width_mm: Option<f64>,
         /// With `width_mm` only: one of [`LINES`].
@@ -694,6 +730,9 @@ pub enum LabelItem {
         /// With `width_mm` only (default `left`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         align: Option<Align>,
+        /// With `render` `service` and `width_mm` only (default `cut`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overflow: Option<Overflow>,
         /// One of [`ROTATIONS`] (default 0).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rotate: Option<u16>,
@@ -814,6 +853,28 @@ impl LabelItem {
     }
 }
 
+/// Who makes the letters of a `text`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextRender {
+    /// The printer, in a font of its own or one loaded into it.
+    #[default]
+    Printer,
+    /// The service: the text goes as a picture.
+    Service,
+}
+
+/// What becomes of a text with more lines than there is place for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Overflow {
+    /// The first lines are printed, and the answer says so ([`super::JobAnswer::texts_cut`]).
+    #[default]
+    Cut,
+    /// The label is refused.
+    Refuse,
+}
+
 /// The bar codes of a label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -870,4 +931,7 @@ pub struct LabelPreview {
     /// As [`super::JobAnswer::substituted`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub substituted: Option<Substituted>,
+    /// As [`super::JobAnswer::texts_cut`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texts_cut: Option<usize>,
 }

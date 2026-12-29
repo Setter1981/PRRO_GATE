@@ -37,6 +37,7 @@ use crate::described::{key_of, Described, Host};
 use crate::device::{
     Device, DeviceError, EscposTcp, FileDir, Handover, PortLook, QueueJob, Unavailable,
 };
+use crate::drawn::Fonts;
 use crate::driver::{Drawer, Pen, WindowsDriver};
 use crate::fit::{self, Notes, Ready};
 use crate::label_printers::LabelPrinterSettings;
@@ -847,6 +848,8 @@ pub struct Registry {
     /// The label printers of the settings. Such a one is described to the service by them instead of by
     /// the request, and has its queue among the described ones.
     pub label_printers: Vec<LabelPrinterSettings>,
+    /// The fonts the service draws with.
+    pub fonts: Fonts,
     named: Vec<Arc<Printer>>,
     inline: Mutex<Vec<Arc<Printer>>>,
     described: Arc<DescribedPrinters>,
@@ -927,6 +930,7 @@ impl Registry {
             ignored_settings: settings.ignored.clone(),
             origins: settings.allowed_origins.clone(),
             label_printers: settings.label_printers.clone(),
+            fonts: Fonts::of(settings.fonts_dir.clone()),
             named,
             inline: Mutex::new(Vec::new()),
             described: Arc::new(DescribedPrinters {

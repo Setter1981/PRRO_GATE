@@ -1,11 +1,15 @@
 //! What is on the test label (`POST /v2/label/test`): as much of it as the label has place for, from the
 //! top down. Pure: [`items`] lays out, [`crate::label`] makes the bytes.
 //!
-//! How wide a line comes out only the printer knows. Of TSPL's own fonts the width of a letter is in its
-//! manual; of ZPL's and of a loaded one it is taken here with something to spare.
+//! How wide a line comes out only the printer knows, but for the one the service draws. Of TSPL's own
+//! fonts the width of a letter is in its manual; of ZPL's and of a loaded one it is taken here with
+//! something to spare.
 
-use print_contract::v2::label::{BarcodeText, LabelCodePage, LabelItem, LabelLanguage, Symbology};
+use print_contract::v2::label::{
+    BarcodeText, LabelCodePage, LabelItem, LabelLanguage, Symbology, TextRender,
+};
 
+use crate::drawn;
 use crate::label::{dots, points};
 
 /// An item, and the code page it is printed in when it is not the printer's own.
@@ -21,7 +25,7 @@ const PAGES: &[(LabelCodePage, &str)] = &[
     (LabelCodePage::Utf8, "UTF-8"),
 ];
 
-/// The points of the lines in the loaded fonts.
+/// The points of the lines in the loaded fonts, and of the one the service draws.
 const POINTS: u8 = 10;
 
 /// A label of this size, in millimetres, for a printer of `dpi` that speaks `language` and has these fonts
@@ -154,24 +158,59 @@ impl Paper {
         let (text, of) = every
             .filter(|(_, l)| self.y + l.down <= self.bottom)
             .find(|(text, l)| text.chars().count() as f64 * l.across <= place)?;
+        self.put(page, None, of, text);
+        Some(())
+    }
+
+    /// The next line.
+    fn put(
+        &mut self,
+        page: Option<LabelCodePage>,
+        render: Option<TextRender>,
+        letters: &Letters,
+        text: &str,
+    ) {
         let line = LabelItem::Text {
             x_mm: self.mm(self.left),
             y_mm: self.mm(self.y),
-            text: Some(text.clone()),
+            text: Some(text.to_string()),
             field: None,
-            font: of.font.clone(),
-            scale_x: of.scale,
-            scale_y: of.scale,
-            height_mm: of.height_mm,
-            size_pt: of.size_pt,
+            render,
+            font: letters.font.clone(),
+            scale_x: letters.scale,
+            scale_y: letters.scale,
+            height_mm: letters.height_mm,
+            size_pt: letters.size_pt,
             width_mm: None,
             lines: None,
             align: None,
+            overflow: None,
             rotate: None,
         };
         self.items.push((page, line));
-        self.y += of.down + dots(0.5, self.dpi);
-        Some(())
+        self.y += letters.down + dots(0.5, self.dpi);
+    }
+
+    /// The line the service draws, if one of its samples fits.
+    fn drawn(&mut self) {
+        let em = points(POINTS, self.dpi);
+        let place = self.right.saturating_sub(self.left);
+        for text in samples("служба: ") {
+            let Ok(line) = drawn::lay_out(&drawn::sans(), &text, em, None) else {
+                continue;
+            };
+            if line.width <= place && self.y + line.height <= self.bottom {
+                let letters = Letters {
+                    font: Some(drawn::SANS.to_string()),
+                    scale: None,
+                    height_mm: None,
+                    size_pt: Some(POINTS),
+                    across: 0.0,
+                    down: line.height,
+                };
+                return self.put(None, Some(TextRender::Service), &letters, &text);
+            }
+        }
     }
 
     /// All after the first line; `None` where something did not fit.
@@ -182,6 +221,7 @@ impl Paper {
                 self.line(Some(*page), own, &samples(&format!("{name} ")))?;
             }
         }
+        self.drawn();
         for font in fonts {
             let high = f64::from(points(POINTS, self.dpi));
             let loaded = Letters {

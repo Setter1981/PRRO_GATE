@@ -12,15 +12,18 @@ use std::time::Duration;
 
 use print_contract::v2::label::{
     self as wire, AfterPrint, BarcodeText, Ecc, Label, LabelCodePage, LabelCut, LabelItem,
-    LabelLanguage, LabelProfile, Media, PrintMode, Record, Stock, Symbology, MAX_BATCH_BYTES,
+    LabelLanguage, LabelProfile, Media, Overflow, PrintMode, Record, Stock, Symbology, TextRender,
+    MAX_BATCH_BYTES,
 };
 use print_contract::v2::{reason, Unencodable, BARCODE_CHARS, MAX_RAW_BYTES};
 use print_contract::Align;
 
 use crate::codepage::CodePage;
+use crate::drawn::{self, Area, Fonts};
 use crate::image;
 use crate::label_font::is_truetype;
-use crate::render::{not_in_code_page, Refusal};
+use crate::picture::Picture;
+use crate::render::{cannot_be_printed, Refusal};
 use crate::substitute::Substituted;
 use crate::{test_label, tspl, zpl};
 
@@ -195,6 +198,17 @@ pub(crate) enum What {
     },
 }
 
+impl What {
+    fn image(picture: &Picture) -> What {
+        What::Image {
+            width: picture.width(),
+            across: picture.width().div_ceil(8),
+            rows: picture.height(),
+            dots: picture.packed(),
+        }
+    }
+}
+
 /// The box a text is wrapped in, in dots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Block {
@@ -232,6 +246,8 @@ pub struct Ready {
     pieces: Vec<Piece>,
     page: Page,
     pub substituted: Substituted,
+    /// How many of the texts the service drew lost their end.
+    pub texts_cut: usize,
     /// Of a batch too long to be shown whole: how many of the pieces are, and how many records are not.
     shown: Option<(usize, usize)>,
 }
@@ -243,6 +259,7 @@ impl Ready {
             pieces,
             page,
             substituted: Substituted::default(),
+            texts_cut: 0,
             shown: None,
         }
     }
@@ -275,9 +292,10 @@ impl Ready {
 const SHOWN_RECORDS: usize = 2;
 
 /// The bytes of `label` for a printer that understands `profile` ([`check_profile`]: it is right).
-pub fn ready(label: &Label, profile: &LabelProfile) -> Result<Ready, Refusal> {
+/// `fonts`: those the service has for the texts it draws.
+pub fn ready(label: &Label, profile: &LabelProfile, fonts: &Fonts) -> Result<Ready, Refusal> {
     let sheet = sheet(label, profile)?;
-    let mut place = Place::on(label, &sheet, profile)?;
+    let mut place = Place::on(label, &sheet, profile, fonts)?;
     let batch = label.records.is_some();
     let mut out = Out::of(batch);
     // What is the same on every label is made once, and counted as it comes: a small file of a picture
@@ -347,6 +365,7 @@ pub fn ready(label: &Label, profile: &LabelProfile) -> Result<Ready, Refusal> {
         pieces: out.pieces,
         page: sheet.page,
         substituted: place.substituted,
+        texts_cut: place.texts_cut,
         shown,
     })
 }
@@ -360,7 +379,8 @@ pub fn ready_test(
 ) -> Result<Ready, Refusal> {
     let label = blank(stock);
     let sheet = sheet(&label, profile)?;
-    let mut place = Place::on(&label, &sheet, profile)?;
+    let built_in = Fonts::default();
+    let mut place = Place::on(&label, &sheet, profile, &built_in)?;
     place.unencodable = Unencodable::Substitute;
     if fonts.len() > wire::MAX_TEST_FONTS {
         let (n, most) = (fonts.len(), wire::MAX_TEST_FONTS);
@@ -704,22 +724,29 @@ fn offset(label: &Label, language: LabelLanguage, dpi: u16) -> Result<Option<(i3
 }
 
 /// Where items are put, and by whom they are printed.
-struct Place {
+struct Place<'f> {
     size_mm: (f64, f64),
     language: LabelLanguage,
     dpi: u16,
     size_dots: (u32, u32),
     page: Page,
     unencodable: Unencodable,
+    fonts: &'f Fonts,
     substituted: Substituted,
+    texts_cut: usize,
 }
 
 /// The rounding of a place and of a size may add up to a dot more than the label has.
 const ROUNDING: u32 = 1;
 
-impl Place {
+impl<'f> Place<'f> {
     /// On `label`, which was measured as `sheet`.
-    fn on(label: &Label, sheet: &Sheet, profile: &LabelProfile) -> Result<Place, Refusal> {
+    fn on(
+        label: &Label,
+        sheet: &Sheet,
+        profile: &LabelProfile,
+        fonts: &'f Fonts,
+    ) -> Result<Place<'f>, Refusal> {
         let (width_mm, height_mm) = size(label).map_err(bad)?;
         let dpi = profile.dpi.unwrap_or(wire::DEFAULT_DPI);
         Ok(Place {
@@ -729,7 +756,9 @@ impl Place {
             size_dots: (dots(width_mm, dpi), dots(height_mm, dpi)),
             page: sheet.page,
             unencodable: profile.unencodable.unwrap_or_default(),
+            fonts,
             substituted: Substituted::default(),
+            texts_cut: 0,
         })
     }
 
@@ -740,35 +769,182 @@ impl Place {
         item: &LabelItem,
         content: &str,
     ) -> Result<Vec<Piece>, Refusal> {
+        let page = self.page;
         let text;
         let content = match item {
+            LabelItem::Text {
+                render: Some(TextRender::Service),
+                ..
+            } => {
+                let placed = self.drawn(index, item, content)?;
+                return Ok(self.command(&placed));
+            }
             LabelItem::Text { .. } => {
-                text = self.text(index, content)?;
+                let lacks = format!("code page {}", page.name());
+                text = self.text(index, content, &|c| page.prints(c), &lacks)?;
                 text.as_str()
             }
             _ => content,
         };
         let placed = self.placed(item, content);
         let placed = placed.map_err(|e| Refusal::item(reason::BAD_REQUEST, index, e))?;
-        Ok(match self.language {
-            LabelLanguage::Tspl => tspl::command(&placed, self.page),
-            LabelLanguage::Zpl => zpl::command(&placed),
-        })
+        Ok(self.command(&placed))
     }
 
-    /// `text` as it is printed: what the code page lacks replaced, or refused.
-    fn text(&mut self, index: usize, text: &str) -> Result<String, Refusal> {
-        let page = self.page;
-        let prints = |c: char| page.prints(c);
+    fn command(&self, placed: &Placed) -> Vec<Piece> {
+        match self.language {
+            LabelLanguage::Tspl => tspl::command(placed, self.page),
+            LabelLanguage::Zpl => zpl::command(placed),
+        }
+    }
+
+    /// `text` as it is printed: what its code page or its font has not is replaced, or refused.
+    fn text(
+        &mut self,
+        index: usize,
+        text: &str,
+        prints: &dyn Fn(char) -> bool,
+        lacks: &str,
+    ) -> Result<String, Refusal> {
         let text = match self.unencodable {
-            Unencodable::Substitute => self.substituted.text(text, &prints),
+            Unencodable::Substitute => self.substituted.text(text, prints),
             Unencodable::Refuse => text.to_string(),
         };
         // A control character is left for this.
         match text.chars().find(|c| !prints(*c)) {
-            Some(c) => Err(not_in_code_page(index, c, page.name())),
+            Some(c) => Err(cannot_be_printed(index, c, lacks)),
             None => Ok(text),
         }
+    }
+
+    /// A text the service draws, as a picture at its place.
+    fn drawn(&mut self, index: usize, item: &LabelItem, text: &str) -> Result<Placed, Refusal> {
+        let LabelItem::Text {
+            x_mm,
+            y_mm,
+            font,
+            scale_x,
+            scale_y,
+            height_mm,
+            size_pt,
+            width_mm,
+            lines,
+            align,
+            overflow,
+            rotate,
+            ..
+        } = item
+        else {
+            unreachable!("only a text is drawn")
+        };
+        let wrong = |e: String| Refusal::item(reason::BAD_REQUEST, index, e);
+        let of_the_text = |e: String| wrong(format!("text.{e}"));
+        for (field, said) in [
+            ("scale_x", scale_x.is_some()),
+            ("scale_y", scale_y.is_some()),
+            ("height_mm", height_mm.is_some()),
+        ] {
+            if said {
+                return Err(of_the_text(format!(
+                    "{field} is not for a text the service draws: size_pt is"
+                )));
+            }
+        }
+        let pt = size_pt.ok_or("size_pt must be given for a text the service draws".to_string());
+        let pt = pt.and_then(|pt| within("size_pt", pt, &wire::SIZE_PT));
+        let em = points(pt.map_err(of_the_text)?, self.dpi);
+        let name = font.as_deref().unwrap_or(drawn::SANS);
+        let face = self.fonts.face(name).map_err(of_the_text)?;
+        let corner = self.corner("text", (*x_mm, *y_mm), *rotate);
+        let (at, rotate) = corner.map_err(wrong)?;
+
+        let area = match width_mm {
+            Some(mm) => {
+                let width = self.length("width_mm", *mm).map_err(of_the_text)?;
+                let most = match lines {
+                    Some(n) => u32::from(within("lines", *n, &wire::LINES).map_err(of_the_text)?),
+                    // The lines go one after another across the way they are written.
+                    None => {
+                        let fit = face.lines_in(em, self.along(at, rotate + 90));
+                        fit.clamp(1, u32::from(*wire::LINES.end()))
+                    }
+                };
+                Some(Area {
+                    width,
+                    lines: most,
+                    align: align.unwrap_or_default(),
+                })
+            }
+            None if lines.is_some() || align.is_some() || overflow.is_some() => {
+                let text = "lines, align and overflow are for a text with width_mm";
+                return Err(of_the_text(text.into()));
+            }
+            None => None,
+        };
+
+        let text = text.replace("\r\n", "\n");
+        let prints = |c: char| c == '\n' || face.has(c);
+        let text = self.text(index, &text, &prints, &format!("font {name}"))?;
+        let drawing = drawn::lay_out(&face, &text, em, area).map_err(of_the_text)?;
+        if let (true, Some(Overflow::Refuse), Some(area)) = (drawing.cut, overflow, area) {
+            return Err(of_the_text(format!(
+                "text has more lines than {} (\"overflow\": \"refuse\")",
+                area.lines
+            )));
+        }
+        let size = match rotate {
+            90 | 270 => (drawing.height, drawing.width),
+            _ => (drawing.width, drawing.height),
+        };
+        // Before it is drawn: it may be of any size.
+        self.is_on_the_label("text", at, size).map_err(wrong)?;
+        self.texts_cut += usize::from(drawing.cut);
+        Ok(Placed {
+            x: at.0,
+            y: at.1,
+            rotate,
+            what: What::image(&drawing.picture().turned(rotate)),
+        })
+    }
+
+    /// The corner of an item of this kind in dots, and how it is turned.
+    fn corner(
+        &self,
+        kind: &str,
+        (x_mm, y_mm): (f64, f64),
+        rotate: Option<u16>,
+    ) -> Result<((u32, u32), u16), String> {
+        for (field, mm, side) in [
+            ("x_mm", x_mm, self.size_mm.0),
+            ("y_mm", y_mm, self.size_mm.1),
+        ] {
+            if !(0.0..side).contains(&mm) {
+                return Err(format!(
+                    "{kind}.{field} {mm} is not on the label: from 0 to less than {side}"
+                ));
+            }
+        }
+        let rotate = one_of("rotate", rotate.unwrap_or(0), wire::ROTATIONS);
+        let rotate = rotate.map_err(|e| format!("{kind}.{e}"))?;
+        Ok(((dots(x_mm, self.dpi), dots(y_mm, self.dpi)), rotate))
+    }
+
+    /// That what is so wide and so high from this corner does not go beyond the label.
+    fn is_on_the_label(
+        &self,
+        kind: &str,
+        (x, y): (u32, u32),
+        (width, height): (u32, u32),
+    ) -> Result<(), String> {
+        let (right, bottom) = (x.saturating_add(width), y.saturating_add(height));
+        let (most_right, lowest) = self.size_dots;
+        if right > most_right + ROUNDING || bottom > lowest + ROUNDING {
+            return Err(format!(
+                "{kind}: it ends at dot {right} across and {bottom} down, and the label at \
+                 {most_right} and {lowest}"
+            ));
+        }
+        Ok(())
     }
 
     /// `item` in dots, with this in it; a text item's is ready to be printed.
@@ -797,22 +973,11 @@ impl Place {
             }
         };
         let kind = item.kind();
-        let named = |e: String| format!("{kind}.{e}");
-        for (field, mm, side) in [
-            ("x_mm", x_mm, self.size_mm.0),
-            ("y_mm", y_mm, self.size_mm.1),
-        ] {
-            if !(0.0..side).contains(&mm) {
-                return Err(format!(
-                    "{kind}.{field} {mm} is not on the label: from 0 to less than {side}"
-                ));
-            }
-        }
-        let (x, y) = (dots(x_mm, self.dpi), dots(y_mm, self.dpi));
-        let rotate = one_of("rotate", rotate.unwrap_or(0), wire::ROTATIONS).map_err(named)?;
-        let what = self.what(item, content, (x, y), rotate).map_err(named)?;
+        let ((x, y), rotate) = self.corner(kind, (x_mm, y_mm), rotate)?;
+        let what = self.what(item, content, (x, y), rotate);
+        let what = what.map_err(|e| format!("{kind}.{e}"))?;
         // What the service knows the size of must be on the label whole.
-        let (width, height) = match &what {
+        let size = match &what {
             What::Line { width, height } | What::Box { width, height, .. } => (*width, *height),
             What::Image { width, rows, .. } => (*width, *rows),
             // The width a text is wrapped to is the caller's; how high it comes to be, the printer's.
@@ -821,14 +986,7 @@ impl Place {
             } if rotate == 0 => (block.width, 0),
             _ => (0, 0),
         };
-        let (right, bottom) = (x + width, y + height);
-        let (most_right, lowest) = self.size_dots;
-        if right > most_right + ROUNDING || bottom > lowest + ROUNDING {
-            return Err(format!(
-                "{kind}: it ends at dot {right} across and {bottom} down, and the label at \
-                 {most_right} and {lowest}"
-            ));
-        }
+        self.is_on_the_label(kind, (x, y), size)?;
         Ok(Placed { x, y, rotate, what })
     }
 
@@ -858,8 +1016,12 @@ impl Place {
                 width_mm,
                 lines,
                 align,
+                overflow,
                 ..
             } => {
+                if overflow.is_some() {
+                    return Err("overflow is for a text the service draws".into());
+                }
                 self.own_signs("text", content)?;
                 let scale = |field, n: &Option<u8>| within(field, n.unwrap_or(1), &wire::SCALES);
                 let mut scale = (scale("scale_x", scale_x)?, scale("scale_y", scale_y)?);
@@ -1045,13 +1207,7 @@ impl Place {
                     let e = e.strip_prefix("image.").unwrap_or(&e);
                     e.to_string()
                 })?;
-                let picture = picture.turned(rotate);
-                What::Image {
-                    width: picture.width(),
-                    across: picture.width().div_ceil(8),
-                    rows: picture.height(),
-                    dots: picture.packed(),
-                }
+                What::image(&picture.turned(rotate))
             }
             LabelItem::Line {
                 width_mm,

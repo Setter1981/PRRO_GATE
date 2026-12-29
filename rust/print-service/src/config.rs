@@ -165,6 +165,9 @@ pub struct Settings {
     /// The log's file (`log_file`); `None`: the console, or a Windows service's usual place
     /// ([`crate::service`]).
     pub log_file: Option<PathBuf>,
+    /// A folder of TrueType fonts for the texts the service draws (`fonts_dir`), beside the built-in
+    /// ones. It is looked into when it is asked about.
+    pub fonts_dir: Option<PathBuf>,
     pub printers: Vec<PrinterSettings>,
     pub label_printers: Vec<LabelPrinterSettings>,
     /// The keys of the file this version does not know, each once: `colour`,
@@ -295,6 +298,8 @@ struct RawSettings {
     log_level: String,
     #[serde(default)]
     log_file: Option<PathBuf>,
+    #[serde(default)]
+    fonts_dir: Option<PathBuf>,
     #[serde(default)]
     printer: Vec<toml::Value>,
     #[serde(default)]
@@ -523,14 +528,15 @@ impl Settings {
                 raw.log_level
             ))
         })?;
-        if raw
-            .log_file
-            .as_ref()
-            .is_some_and(|p| p.as_os_str().is_empty())
-        {
-            return Err(err(
-                "log_file is empty: give a file's path, or leave the key out",
-            ));
+        for (key, path, what) in [
+            ("log_file", &raw.log_file, "file"),
+            ("fonts_dir", &raw.fonts_dir, "folder"),
+        ] {
+            if path.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+                return Err(err(format!(
+                    "{key} is empty: give a {what}'s path, or leave the key out"
+                )));
+            }
         }
 
         let mut printers: Vec<PrinterSettings> = Vec::new();
@@ -600,6 +606,7 @@ impl Settings {
             windows_service: false,
             log_level,
             log_file: raw.log_file,
+            fonts_dir: raw.fonts_dir,
             printers,
             label_printers,
             ignored,

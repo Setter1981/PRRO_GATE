@@ -937,6 +937,11 @@ fn encode_into(
 
 /// The refusal of an item with `c` in its text, which the code page `page` cannot print.
 pub(crate) fn not_in_code_page(index: usize, c: char, page: &str) -> Refusal {
+    cannot_be_printed(index, c, &format!("code page {page}"))
+}
+
+/// The refusal of a character that `lacks`, a code page or a font, has not.
+pub(crate) fn cannot_be_printed(index: usize, c: char, lacks: &str) -> Refusal {
     let what = if c.is_control() {
         format!("U+{:04X} (a control character)", u32::from(c))
     } else {
@@ -945,7 +950,7 @@ pub(crate) fn not_in_code_page(index: usize, c: char, page: &str) -> Refusal {
     let mut r = Refusal::item(
         reason::CHAR_NOT_IN_CODE_PAGE,
         index,
-        format!("{what} cannot be printed in code page {page}"),
+        format!("{what} cannot be printed in {lacks}"),
     );
     r.character = Some(c);
     r

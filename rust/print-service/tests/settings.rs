@@ -213,6 +213,9 @@ fn the_defaults() {
     assert!(!s.allow_inline_printer);
     assert_eq!(s.log_level, tracing::Level::INFO);
     assert_eq!(s.log_file, None);
+    assert_eq!(s.fonts_dir, None);
+    let own = Settings::from_toml("fonts_dir = \"/srv/fonts\"").unwrap();
+    assert_eq!(own.fonts_dir, Some("/srv/fonts".into()));
     let p = &s.printers[0];
     assert_eq!(p.name, "front");
     assert_eq!(p.method, Method::EscposTcp);
@@ -351,6 +354,8 @@ fn a_log_file_is_taken_as_given_and_an_empty_one_is_refused() {
     assert_eq!(s.log_file, Some("logs/p.log".into()));
     let t = refused(&format!("log_file = \"\"\n{ONE_PRINTER}"));
     assert!(t.contains("log_file is empty"), "{t}");
+    let t = refused(&format!("fonts_dir = \"\"\n{ONE_PRINTER}"));
+    assert!(t.contains("fonts_dir is empty: give a folder's path"), "{t}");
 }
 
 #[test]

@@ -4,6 +4,8 @@
 
 use base64::prelude::{Engine, BASE64_STANDARD};
 use print_contract::v2::label::{LabelItem, LabelLanguage};
+use print_service::drawn::{lay_out, sans};
+use print_service::label::points;
 use print_service::printers::Registry;
 use print_service::test_label::Shown;
 use print_service::{api, test_label, Settings};
@@ -86,10 +88,24 @@ fn item() -> impl Strategy<Value = Value> {
         }
         item
     });
+    // Drawn by the service: in a box that is on the label wherever the item is, whatever its text.
+    let more = (of(1..=3u16), select(&["left", "center", "right"][..]));
+    let drawn = (text(), text(), select(&["sans", "sans-bold"][..]), 4..=14u8);
+    let drawn = (drawn, tenths(100..=200), more);
+    let drawn = drawn.prop_map(|((text, second, font, pt), width, (lines, align))| {
+        let mut item = json!({"kind": "text", "render": "service", "font": font, "size_pt": pt,
+                              "width_mm": width, "align": align});
+        item["text"] = json!(format!("{text}\n{second}"));
+        if let Some(lines) = lines {
+            item["lines"] = json!(lines);
+        }
+        item
+    });
     let marked = ("\u{1D}?", ascii(60), "(\u{1D}[a-z~_]{1,5})?");
     let sizes = || (tenths(1..=200), tenths(1..=200));
     let what = prop_oneof![
         3 => lettering.boxed(),
+        1 => drawn.boxed(),
         3 => bar_code().boxed(),
         1 => (text(), 1..=10u8).prop_map(|(data, cell)| {
             json!({"kind": "qr", "data": data, "cell": cell})
@@ -120,6 +136,11 @@ fn item() -> impl Strategy<Value = Value> {
     })
 }
 
+/// Whether it is a text that the service draws.
+fn is_drawn(item: &Value) -> bool {
+    item.get("render").is_some()
+}
+
 fn request() -> impl Strategy<Value = Value> {
     let side = || tenths(400..=3000);
     let media = select(&["gap", "black_mark", "continuous"][..]);
@@ -139,7 +160,8 @@ fn request() -> impl Strategy<Value = Value> {
     (label, profile).prop_map(|(label, (language, dpi, n, utf8))| {
         let (width, height, media, copies, (offset, direction, after, mode), mut items) = label;
         // In ZPL a font is named with its memory.
-        for font in items.iter_mut().filter_map(|item| item.get_mut("font")) {
+        let printed = items.iter_mut().filter(|item| !is_drawn(item));
+        for font in printed.filter_map(|item| item.get_mut("font")) {
             if language == "zpl" {
                 *font = json!(format!("E:{}", font.as_str().unwrap()));
             }
@@ -331,12 +353,31 @@ const ZPL: &[&str] = &[
     "^B2", "^BQ", "^BX", "^B7", "^GF", "^GB", "^PQ", "^XZ",
 ];
 
+/// Each picture of a label: its corner in dots, the bytes of a row and the rows.
+fn pictures(commands: &[Command]) -> Vec<[usize; 4]> {
+    let numbers = |given: &str| -> Vec<usize> { given.split(',').flat_map(str::parse).collect() };
+    let mut found = Vec::new();
+    for (at, (name, given)) in commands.iter().enumerate() {
+        let n = numbers(given);
+        match name.as_str() {
+            "BITMAP" => found.push([n[0], n[1], n[2], n[3]]),
+            "^GF" => {
+                let place = numbers(&commands[at - 1].1);
+                found.push([place[0], place[1], n[2], n[1] / n[2]]);
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
 /// The label on paper: its items, each once and in their order, and its texts as they were sent.
 fn paper(body: &Value, bytes: &[u8]) -> Verdict {
     let (label, profile) = (&body["label"], &body["printer"]["label_profile"]);
     let items = label["items"].as_array().unwrap();
     let copies = label["copies"].to_string();
     let texts = items.iter().filter(|item| item["kind"] == "text");
+    let texts = texts.filter(|item| !is_drawn(item));
     let texts: Vec<&str> = texts.map(|item| word(item, "text")).collect();
     let is_tspl = profile["language"] == "tspl";
     let commands = if is_tspl {
@@ -397,6 +438,22 @@ fn paper(body: &Value, bytes: &[u8]) -> Verdict {
         });
         texts.collect()
     };
+    let dpi = profile["dpi"].as_f64().unwrap();
+    let side = |key: &str| (label[key].as_f64().unwrap() * dpi / 25.4).round() as usize;
+    let (width, height) = (side("width_mm"), side("height_mm"));
+    let pictures = pictures(&commands);
+    let wanted = items.iter().filter(|i| is_drawn(i) || i["kind"] == "image");
+    let wanted = wanted.count();
+    ok(pictures.len() == wanted, || {
+        format!("{} pictures of {wanted}", pictures.len())
+    })?;
+    for [x, y, across, rows] in pictures {
+        // The last byte of a row may have up to seven dots more, and a millimetre is rounded.
+        let inside = x + 8 * across <= width + 1 + 7 && y + rows <= height + 1;
+        ok(inside && across > 0 && rows > 0, || {
+            format!("{across} bytes by {rows} at {x},{y} on {width}x{height}")
+        })?;
+    }
     // On a page of a byte a letter some are replaced, and none is UTF-8.
     let other_letters = is_tspl && profile["code_page"] != "utf8";
     ok(other_letters || printed == texts, || {
@@ -425,10 +482,13 @@ fn a_text_of_a_label_is_no_command() {
     let signs = Tally::of("a label with a quote or a caret in a text", 8);
     let marked = Tally::of("a label with a GS1 code", 32);
     let loaded = Tally::of("a label with a text of a loaded font", 8);
-    let met = [&signs, &marked, &loaded];
+    let drawn = Tally::of("a label with a text the service draws", 8);
+    let met = [&signs, &marked, &loaded, &drawn];
     check_met(seeds!("labels"), request(), &met, |body| {
         let items = body["label"]["items"].as_array().unwrap();
-        loaded.when(items.iter().any(|i| i.get("size_pt").is_some()));
+        let sized = |i: &Value| i.get("size_pt").is_some();
+        loaded.when(items.iter().any(|i| sized(i) && !is_drawn(i)));
+        drawn.when(items.iter().any(is_drawn));
         let has = |signs: &[char]| {
             let in_one = |field, i| word(i, field).contains(signs);
             items.iter().any(|i| in_one("text", i) || in_one("data", i))
@@ -501,6 +561,18 @@ fn extent(item: &LabelItem, dpi: u16) -> [f64; 4] {
     let dots = |mm: f64| (mm * f64::from(dpi) / 25.4).round();
     let at = |x: f64, y: f64, width: f64, height: f64| [dots(x), dots(y), width, height];
     match item {
+        LabelItem::Text {
+            x_mm,
+            y_mm,
+            text,
+            render: Some(_),
+            size_pt,
+            ..
+        } => {
+            let em = points(size_pt.unwrap(), dpi);
+            let line = lay_out(&sans(), text.as_deref().unwrap(), em, None).unwrap();
+            at(*x_mm, *y_mm, line.width.into(), line.height.into())
+        }
         LabelItem::Text {
             x_mm,
             y_mm,
@@ -587,7 +659,7 @@ fn a_test_label_keeps_inside_its_frame() {
             "printer": {"connection": {"kind": "tcp", "address": "192.0.2.10:9100"},
                 "label_profile": {"language": name, "dpi": dpi, "code_page": page}}});
         let (code, answer, jobs) = sent_to("/v2/label/test", &body);
-        let everything = 3 + if *is_tspl { 3 } else { 0 } + fonts.len() + 3;
+        let everything = 4 + if *is_tspl { 3 } else { 0 } + fonts.len() + 3;
         let items = shown.as_ref().map_or(0, Vec::len);
         none.when(shown.is_none());
         whole.when(items == everything);

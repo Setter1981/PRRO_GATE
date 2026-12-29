@@ -1310,6 +1310,10 @@ pub struct JobAnswer {
     /// What the printer could not print and was replaced; left out when nothing was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub substituted: Option<Substituted>,
+    /// How many texts of a label that the service drew had more lines than their place holds and lost
+    /// their end (each record's own in a batch); left out when none did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texts_cut: Option<usize>,
     /// A QR code the service drew was drawn at this many dots a module, not at the size asked; of
     /// several such codes, the smallest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1687,6 +1691,9 @@ pub struct PrinterList {
     pub printers: Vec<PrinterStatus>,
     /// The label printers ([`label`]); empty if the settings name none.
     pub label_printers: Vec<LabelPrinterInfo>,
+    /// What the `font` of a label's text with `"render": "service"` may be here: the built-in fonts, and
+    /// the files of the folder the settings name.
+    pub fonts: Vec<String>,
 }
 
 /// A label printer the settings name.

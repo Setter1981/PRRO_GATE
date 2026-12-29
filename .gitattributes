@@ -24,6 +24,7 @@
 # Binary fixtures — never apply EOL (or any) conversion.
 *.bin   binary
 *.cer   binary
+*.ttf   binary
 *.der   binary
 *.p7s   binary
 *.p12   binary

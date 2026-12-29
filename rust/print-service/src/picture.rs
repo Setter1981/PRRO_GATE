@@ -61,6 +61,11 @@ impl Picture {
         }
     }
 
+    /// Rows of one length, a black dot `true`.
+    pub(crate) fn of_rows(rows: Vec<Vec<bool>>) -> Picture {
+        Picture { rows }
+    }
+
     pub fn width(&self) -> u32 {
         self.rows.first().map_or(0, Vec::len) as u32
     }

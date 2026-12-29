@@ -94,16 +94,20 @@ fn file(data: &str) -> Result<Vec<u8>, String> {
             "data has {count} bytes, more than {MAX_FONT_BYTES}"
         ));
     }
+    begins_as_truetype(&file).map_err(|e| format!("data is {e}"))?;
+    Ok(file)
+}
+
+/// Whether the first four bytes of a font's file are those of a TrueType font; `Err`: what it is instead.
+pub(crate) fn begins_as_truetype(file: &[u8]) -> Result<(), &'static str> {
     match file.get(..4) {
-        Some(b"\0\x01\0\0" | b"true") => Ok(file),
+        Some(b"\0\x01\0\0" | b"true") => Ok(()),
         Some(b"OTTO") => Err(
-            "data is a font with outlines of the other kind (OTTO, usually .otf): \
-             take its TrueType version"
-                .into(),
+            "a font with outlines of the other kind (OTTO, usually .otf): take its TrueType version",
         ),
         Some(b"ttcf") => {
-            Err("data is a collection of fonts (ttcf, usually .ttc): take one font of it".into())
+            Err("a collection of fonts (ttcf, usually .ttc): take one font of it")
         }
-        _ => Err("data is not a TrueType font: it does not begin as one".into()),
+        _ => Err("not a TrueType font: it does not begin as one"),
     }
 }

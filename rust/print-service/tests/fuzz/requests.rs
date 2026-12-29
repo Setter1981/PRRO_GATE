@@ -997,6 +997,8 @@ pub fn settings() -> impl Strategy<Value = File> {
             set("allowed_origins", origins);
             set("log_level", level.map(Into::into));
             set("listen", listen.map(Into::into));
+            let fonts = log_file.as_ref().map(|_| "/fonts");
+            set("fonts_dir", fonts.map(Into::into));
             set("log_file", log_file.map(Into::into));
             if !label_printers.is_empty() {
                 let mut named = label_printers;
