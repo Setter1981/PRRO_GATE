@@ -59,6 +59,7 @@ use crate::services::write_path::internal_attempts::{self, Claim, LastAttempt};
 use crate::services::write_path::key_validity;
 use crate::services::write_path::kvt2_advance::{advance_to_ack, ConfirmError};
 use crate::services::write_path::refused_key::{self, TryAgainKey};
+use crate::services::write_path::signer_guard;
 use crate::services::write_path::stage_acquire;
 use crate::services::write_path::stage_offline_ack::OfflineAckOutcome;
 use crate::services::write_path::stage_send::{self, StageSendOutcome};
@@ -1096,6 +1097,60 @@ async fn open_shift_opener(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Resu
     .await
 }
 
+/// A client's request with its cashier named (operator's decision, bd `PRRO_GATE-52qe`): one that
+/// names nobody is the work of whoever opened the shift, and one that opens a shift — of
+/// `primary`, the register's default cashier. The ONE place a missing cashier is filled in; what
+/// it returns is the only row the request goes on with, so the key, the checks, the document and
+/// an offline re-issue all carry one cashier; the stored inbox row (still `NEW`) is given him too.
+/// `None` — the row stands as it came: a cashier is named (whoever he is: a wrong one is refused
+/// later, never replaced), nobody's shift is open (`NO_OPEN_SHIFT` stays the answer), or the
+/// document is not the opener's alone (the Z / `SHIFT_CLOSE`: signed with the primary's key and
+/// recorded with no cashier, as before).
+///
+/// The cashier is no part of the payload or its hash, so a repeat of the request — by the old
+/// version's row too — meets the same document. The caller holds the register's write lease; an
+/// opener that cannot be read, or a row that cannot be written, lets nothing through.
+pub(crate) async fn with_its_cashier(
+    pool: &SqlitePool,
+    row: &InboxRow,
+    primary: &str,
+) -> Result<Option<InboxRow>, FiscalError> {
+    if row.signed_by_cashier_id.is_some() {
+        return Ok(None);
+    }
+    let failed = |e: sqlx::Error| {
+        tracing::error!(
+            target: "prro::services::write_path",
+            fiscal_number = %row.fiscal_number,
+            error = %e,
+            "the cashier of a request that names nobody could not be filled in"
+        );
+        FiscalError::Internal {
+            request_id: row.request_id,
+            code: codes::ACQUIRE_INTERNAL,
+        }
+    };
+    let cashier = match DocType::from_sql_str(&row.operation_type) {
+        Some(DocType::ShiftOpen) => Some(primary.to_string()),
+        Some(doc_type) if signer_guard::signed_only_by_the_opener(doc_type) => {
+            open_shift_opener(pool, &row.fiscal_number)
+                .await
+                .map_err(failed)?
+        }
+        _ => None,
+    };
+    let Some(cashier) = cashier else {
+        return Ok(None);
+    };
+    ingress_inbox::name_the_cashier_of_new(pool, &row.request_id, &cashier)
+        .await
+        .map_err(failed)?;
+    Ok(Some(InboxRow {
+        signed_by_cashier_id: Some(cashier),
+        ..row.clone()
+    }))
+}
+
 /// The key an offline session BEGIN is signed with. Live E11 / E11b (the tax service's test
 /// server): inside a shift everything up to its close, the BEGIN included, must be signed by the
 /// cashier who opened the shift — a BEGIN by anybody else is refused, while a Z or END by another
@@ -1344,7 +1399,7 @@ pub async fn run(
         };
     }
 
-    // Operator decision 2026-12-13 — a sale, a return and service cash in / out are signed only
+    // Operator decision 2026-12-13 — every document inside a shift but its close is signed only
     // by the cashier who opened the shift (the tax service's test server: a sale by another
     // cashier, E9, and a senior cashier's SERVICE_IN, E39, in a shift another cashier opened →
     // `-2 "there can be only one signatory within a shift"`; only the close may be another
@@ -1353,50 +1408,47 @@ pub async fn run(
     // no local number or offline code consumed, the inbox row REJECTED with one audit row; 422
     // with the signer mismatch's own code. Offline this is the only check before the document
     // is committed locally (otherwise the drain refuses it → manual reconciliation of the
-    // session). No cashier named / no open shift → not judged here. The send stage's
-    // `signer_guard` stays as the backstop.
-    if matches!(
-        row.operation_type.as_str(),
-        "SELL" | "RETURN" | "SERVICE_IN" | "SERVICE_OUT"
-    ) {
-        if let Some(signer) = row.signed_by_cashier_id.as_deref() {
-            match open_shift_opener(pool, &row.fiscal_number).await {
-                Ok(Some(opener)) if opener != signer => {
-                    return refuse_pre_acquire(
-                        pool,
-                        row,
-                        "SIGNER_CASHIER_MISMATCH",
-                        codes::SIGNER_CASHIER_MISMATCH,
-                    )
-                    .await;
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    // Fail-closed: an opener that cannot be read lets nothing through.
-                    tracing::error!(
-                        target: "prro::services::write_path",
-                        fiscal_number = %row.fiscal_number,
-                        error = %e,
-                        "service cash: the open shift's opener could not be read"
-                    );
-                    let fe = FiscalError::Internal {
-                        request_id,
-                        code: codes::ACQUIRE_INTERNAL,
-                    };
-                    return match terminalise_inbox_pre_acquire(
-                        pool,
-                        row,
-                        "INLINE_SIGNER_CHECK_ERROR",
-                        code_of(&fe),
-                    )
-                    .await?
-                    {
-                        PreAcquireTerminalise::Terminalised => Err(fe),
-                        PreAcquireTerminalise::NotNew => {
-                            resolve_against_ledger(pool, request_id).await
-                        }
-                    };
-                }
+    // session). Which documents: `signer_guard`'s own list (the cash advance to a card too). A
+    // client's request that named nobody carries the opener by now ([`with_its_cashier`]); one
+    // that still names nobody over an open shift is refused like another cashier's. No open
+    // shift → not judged here. The send stage's `signer_guard` stays as the backstop.
+    if DocType::from_sql_str(&row.operation_type)
+        .is_some_and(signer_guard::signed_only_by_the_opener)
+    {
+        match open_shift_opener(pool, &row.fiscal_number).await {
+            Ok(Some(opener)) if row.signed_by_cashier_id.as_deref() != Some(opener.as_str()) => {
+                return refuse_pre_acquire(
+                    pool,
+                    row,
+                    "SIGNER_CASHIER_MISMATCH",
+                    codes::SIGNER_CASHIER_MISMATCH,
+                )
+                .await;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                // Fail-closed: an opener that cannot be read lets nothing through.
+                tracing::error!(
+                    target: "prro::services::write_path",
+                    fiscal_number = %row.fiscal_number,
+                    error = %e,
+                    "the open shift's opener could not be read"
+                );
+                let fe = FiscalError::Internal {
+                    request_id,
+                    code: codes::ACQUIRE_INTERNAL,
+                };
+                return match terminalise_inbox_pre_acquire(
+                    pool,
+                    row,
+                    "INLINE_SIGNER_CHECK_ERROR",
+                    code_of(&fe),
+                )
+                .await?
+                {
+                    PreAcquireTerminalise::Terminalised => Err(fe),
+                    PreAcquireTerminalise::NotNew => resolve_against_ledger(pool, request_id).await,
+                };
             }
         }
     }
@@ -1556,7 +1608,11 @@ async fn run_staged(
     // no row/lnd/code is consumed. Close-path ops bypass by doc-type inside the
     // gate (the legal close is never blocked). Tracking is always on; the auto-Z
     // ticker owns the UNCONDITIONAL 24h close (RULING 3.4), separate from here.
-    enforce_time_budgets(pool, budget_gate, row, doc_type).await?;
+    // Not judged under a suspicion about the registration, nor where the register itself refuses
+    // the document (inside the gate): a limit speaks only where nothing else refuses.
+    if !suspected {
+        enforce_time_budgets(pool, budget_gate, row, doc_type).await?;
+    }
 
     // Item 5b — an OFFLINE SHIFT_OPEN by a cashier whose shift is open on another
     // register of this gateway: refused here, row-less, BEFORE the lazy BEGIN / any
@@ -2963,6 +3019,28 @@ async fn enforce_time_budgets(
     let request_id = row.request_id;
     let fiscal_number = row.fiscal_number.as_str();
 
+    // A mode read fault → fail-CLOSED.
+    let ns = match node_state::get(pool, fiscal_number).await {
+        Ok(ns) => ns,
+        Err(e) => {
+            tracing::error!(error=%e, "enforce_time_budgets: node_state read failed");
+            return Err(FiscalError::Internal {
+                request_id,
+                code: codes::ACQUIRE_INTERNAL,
+            });
+        }
+    };
+    // bd `PRRO_GATE-s3yt` — a limit speaks only where nothing else refuses: over a shift the
+    // document's own guard refuses it in (a CLOSED one stays `current_shift_id`, its 24 h clock
+    // still running), or in a mode that issues nothing, `stage_acquire` gives its own answer and
+    // mints nothing, whatever the clock says.
+    if ns
+        .as_ref()
+        .is_some_and(|ns| stage_acquire::register_refuses(doc_type, ns.mode, ns.shift_state))
+    {
+        return Ok(());
+    }
+
     let budgets = match time_budget::compute_budgets_for_fn(pool, gate.clock, fiscal_number).await {
         Ok(b) => b,
         Err(e) => {
@@ -2979,18 +3057,8 @@ async fn enforce_time_budgets(
     // The 36 h and 168 h limits are on OFFLINE work (Law 265/95 art. 5; Order 317 V.1: "ПРРО не
     // може працювати в режимі офлайн після спливу ... строків"): an op on a register that is
     // ONLINE is issued online and is never refused for them — only the 24 h shift limit applies.
-    // Every other mode is judged as before (OFFLINE / GOING_OFFLINE issue offline; the rest are
-    // refused by the stages anyway). A mode read fault → fail-CLOSED.
-    let online = match node_state::get(pool, fiscal_number).await {
-        Ok(ns) => ns.is_some_and(|ns| ns.mode == NodeMode::Online),
-        Err(e) => {
-            tracing::error!(error=%e, "enforce_time_budgets: node_state read failed");
-            return Err(FiscalError::Internal {
-                request_id,
-                code: codes::ACQUIRE_INTERNAL,
-            });
-        }
-    };
+    // OFFLINE / GOING_OFFLINE issue offline and are judged; the other modes never get here.
+    let online = ns.is_some_and(|ns| ns.mode == NodeMode::Online);
     let budgets = if online {
         time_budget::Budgets {
             session_seconds: None,
@@ -3460,8 +3528,8 @@ async fn run_z_dispatch(
     // Resolve the FN's open shift (the one to quiesce / aggregate / close).  No
     // open shift → refuse (ShiftNotOpen 422); stage_acquire's Z@Closed guard
     // would reach the same verdict, but quiescence needs the shift_id up front.
-    let shift_id = match node_state::get(pool, &fiscal_number).await {
-        Ok(ns) => ns.and_then(|n| n.current_shift_id),
+    let ns = match node_state::get(pool, &fiscal_number).await {
+        Ok(ns) => ns,
         Err(_e) => {
             let fe = FiscalError::Internal {
                 request_id,
@@ -3480,7 +3548,40 @@ async fn run_z_dispatch(
             };
         }
     };
-    let shift_id = match shift_id {
+    // The shift's state is looked at BEFORE the gate: a shift that is closed already (its last
+    // receipts may still wait for the tax service's confirmation) has nothing to close, and the
+    // gate's "wait, then the same request" (`Z_QUIESCENCE_PENDING`) would promise a Z that never
+    // comes. The answers are the shift guard's own (`stage_acquire::check_shift_guard`). Only
+    // where the register issues documents at all: a stop, a block or a suspicion is answered by
+    // the stages as before (a suspicion that cannot be read too — `run_staged` fails closed on it).
+    let closed_already = match &ns {
+        Some(ns)
+            if matches!(
+                ns.shift_state,
+                ShiftState::Closed | ShiftState::ClosingLocalPendingDrain
+            ) && stage_acquire::works_as(ns.mode).is_some()
+                && matches!(
+                    registration_check::suspicion_stands(pool, &fiscal_number).await,
+                    Ok(false)
+                ) =>
+        {
+            Some(ns.shift_state)
+        }
+        _ => None,
+    };
+    if closed_already == Some(ShiftState::ClosingLocalPendingDrain) {
+        return refuse_pre_acquire(
+            pool,
+            row,
+            "SHIFT_CLOSING_IN_FLIGHT_OP_REFUSED",
+            codes::SHIFT_CLOSING_IN_FLIGHT,
+        )
+        .await;
+    }
+    let shift_id = match ns
+        .and_then(|n| n.current_shift_id)
+        .filter(|_| closed_already.is_none())
+    {
         Some(s) => s,
         None => {
             let fe = FiscalError::ShiftNotOpen { request_id };

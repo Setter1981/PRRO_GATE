@@ -56,10 +56,7 @@ const DAY: [&str; 13] = [
 ];
 
 /// Refusal fixtures that need the shift closed; every other one is posted into the open shift.
-const REFUSED_WITHOUT_SHIFT: [&str; 2] = [
-    "refusal-no-open-shift",
-    "refusal-shift-open-missing-cashier",
-];
+const REFUSED_WITHOUT_SHIFT: [&str; 1] = ["refusal-no-open-shift"];
 
 /// Codes the page states whose status does not come from `http_status_for_error_code`: the
 /// server's own answers (`server.rs`, `fronts.rs`).

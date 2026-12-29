@@ -151,6 +151,27 @@ pub enum SignerCashierMismatch {
     },
 }
 
+/// Must a document of `doc_type` be signed by the cashier who opened its shift? The ONE list, for
+/// this guard and for the check before anything is minted (`inline::run`), so a document the guard
+/// would refuse at the send never gets as far as an offline receipt. Every type but the bypass set
+/// (the module docs say why); a type added later is judged by default — the safe side:
+///
+/// - `ShiftClose` / `ZReport`: the §16.9 senior-cashier seam owns their validation;
+/// - `ShiftOpen`: no shift row exists yet at stage_send time — the signer becomes
+///   `opened_by_cashier_id` by construction (MED-C3-2 resolution);
+/// - `OfflineSessionBegin` / `OfflineSessionEnd` (B10): the gateway's own service receipts, which
+///   name no cashier; judged, they would fail closed with a misleading `ShiftMissingForFiscalDoc`.
+pub fn signed_only_by_the_opener(doc_type: DocType) -> bool {
+    !matches!(
+        doc_type,
+        DocType::ShiftClose
+            | DocType::ZReport
+            | DocType::ShiftOpen
+            | DocType::OfflineSessionBegin
+            | DocType::OfflineSessionEnd
+    )
+}
+
 /// W14a-2b §2.3 — sign-time signer-cashier check.
 ///
 /// Returns `Ok(())` when:
@@ -203,25 +224,7 @@ pub fn enforce_signer_cashier_match_with_role(
     shift: Option<&ShiftRow>,
     _signer_is_senior: bool,
 ) -> Result<(), SignerCashierMismatch> {
-    // Bypass set — see module-level docstring for full rationale.
-    // ShiftClose / ZReport: §16.9 senior-cashier seam owns validation.
-    // ShiftOpen: no shift row exists yet at stage_send time; signer
-    //   becomes opened_by_cashier_id post-finalize by construction
-    //   (MED-C3-2 resolution).
-    // B10 OfflineSessionBegin / OfflineSessionEnd: gateway-INTERNAL service
-    //   receipts with NO cashier attribution (minted by the drain-handshake
-    //   seam, not by a cashier).  They carry `signed_by_cashier_id = None`, so
-    //   the cashier-match check does not apply — bypass, exactly like the other
-    //   service receipts.  Without this arm they would fail-closed with a
-    //   misleading `ShiftMissingForFiscalDoc`.
-    if matches!(
-        inputs.doc_type,
-        DocType::ShiftClose
-            | DocType::ZReport
-            | DocType::ShiftOpen
-            | DocType::OfflineSessionBegin
-            | DocType::OfflineSessionEnd,
-    ) {
+    if !signed_only_by_the_opener(inputs.doc_type) {
         return Ok(());
     }
 

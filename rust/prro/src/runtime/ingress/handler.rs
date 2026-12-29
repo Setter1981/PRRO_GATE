@@ -549,6 +549,24 @@ fn mapping_error_code(e: &MappingError) -> &'static str {
     }
 }
 
+/// What the converter's refusal of a `command` request says: the error's own text, but for the
+/// drawer's floor, which three operations meet — it names the one that was asked.
+fn convert_refusal_text(command: CommandType, e: &ConvertError) -> String {
+    match e {
+        ConvertError::CashInsufficient {
+            cash_on_hand_kop,
+            return_cash_kop,
+        } => {
+            let asked = command_type_wire(command);
+            format!(
+                "INV-21: {asked} would drive cash below zero — cash_on_hand {cash_on_hand_kop} \
+                 kop < {asked} {return_cash_kop} kop (fail-closed)"
+            )
+        }
+        other => other.to_string(),
+    }
+}
+
 /// Stable error_code for a [`ConvertError`] — exhaustive.  Client payload
 /// faults map to `422`, ledger/internal faults to `500` (via
 /// [`http_status_for_error_code`]).  The Z report's sums are refused through it too
@@ -1080,7 +1098,8 @@ async fn handle_command_unobserved(
             Ok(cp) => (cp.payload_json, cp.payload_sha256_canonical),
             Err(e) => {
                 audit_excise_refusal(main_pool, listener_fn, cmd, &e).await;
-                return err(&rid_hex, convert_error_code(&e), e.to_string());
+                let text = convert_refusal_text(cmd.command_type, &e);
+                return err(&rid_hex, convert_error_code(&e), text);
             }
         }
     };
