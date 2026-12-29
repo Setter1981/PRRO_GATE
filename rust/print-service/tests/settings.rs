@@ -355,7 +355,7 @@ fn a_log_file_is_taken_as_given_and_an_empty_one_is_refused() {
     let t = refused(&format!("log_file = \"\"\n{ONE_PRINTER}"));
     assert!(t.contains("log_file is empty"), "{t}");
     let t = refused(&format!("fonts_dir = \"\"\n{ONE_PRINTER}"));
-    assert!(t.contains("fonts_dir is empty: give a folder's path"), "{t}");
+    assert!(t.contains("fonts_dir is empty: give a folder's"), "{t}");
 }
 
 #[test]

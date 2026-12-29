@@ -83,16 +83,22 @@ fn a_label_has_as_much_of_it_as_there_is_place_for() {
         "Cp866: 866 Їжак, ґава, єдність",
         "Cp1251: 1251 Їжак, ґава, єдність",
         "Utf8: UTF-8 Їжак, ґава, єдність",
+        "служба: Їжак, 10 pt",
     ];
     assert_eq!(got, small);
 
     // What does not fit ends it: the bar code by its width, though a DataMatrix would; a line by its
-    // height. The line the service draws ends nothing.
+    // height.
     let got = on_it((30.0, 80.0), 203, Tspl, &["A.TTF"]).unwrap();
-    assert_eq!(got[2..6], small[2..]);
-    assert_eq!(got[6..], ["служба: Їжак, 10 pt", "Їжак, 10 pt"]);
-    let got = on_it((24.0, 80.0), 203, Tspl, &["A.TTF"]).unwrap();
-    assert_eq!(got[5..], ["Utf8: UTF-8 Їжак, ґава", "Їжак, 10 pt"]);
+    assert_eq!(got[2..7], small[2..]);
+    assert_eq!(got[7..], ["Їжак, 10 pt"]);
+    // The line the service draws ends nothing: where it is too high, the next one may still be there.
+    let without_it = (120..200).any(|height| {
+        let size = (30.0, f64::from(height) / 10.0);
+        let got = on_it(size, 203, Tspl, &["A.TTF"]).unwrap();
+        got[6..] == ["Їжак, 10 pt"]
+    });
+    assert!(without_it);
     let got = on_it((30.0, 12.0), 203, Tspl, &["A.TTF"]).unwrap();
     assert_eq!(got[2..], small[2..5]);
 

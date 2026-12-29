@@ -240,7 +240,8 @@ impl Drawing<'_> {
             for c in text.chars() {
                 let glyph = self.letters.glyph(c);
                 let x = from + whole(end);
-                let of = dots.entry(glyph).or_insert_with(|| self.letters.dots(glyph));
+                let of = dots.entry(glyph);
+                let of = of.or_insert_with(|| self.letters.dots(glyph));
                 for (across, down) in of.iter() {
                     let at = |from: i64, by: &i32| usize::try_from(from + i64::from(*by)).ok();
                     let row = at(base.into(), down).and_then(|y| rows.get_mut(y));

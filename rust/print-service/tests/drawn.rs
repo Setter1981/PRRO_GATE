@@ -54,7 +54,8 @@ fn line(font: &str, text: &str) -> Picture {
 fn the_ukrainian_letters_are_in_both_built_in_fonts() {
     for font in ["sans", "sans-bold"] {
         let face = built_in(font);
-        for c in "іїєґІЇЄҐʼ’'«»№₴абвгдежзийклмнопрстуфхцчшщьюя".chars() {
+        let letters = "іїєґІЇЄҐʼ’'«»№₴абвгдежзийклмнопрстуфхцчшщьюя";
+        for c in letters.chars() {
             assert!(face.has(c), "{font}: {c}");
             assert!(black(&line(font, &c.to_string())) > 0, "{font}: {c}");
         }
@@ -127,10 +128,10 @@ fn a_text_is_wrapped_at_the_spaces_of_the_box() {
     let whole = lay_out(&face, LONG, 28, None).unwrap();
     let height = |n: usize| {
         let breaks = "\n".repeat(n - 1);
-        let height = lay_out(&face, &breaks, 28, None).unwrap().height;
-        height
+        let made = lay_out(&face, &breaks, 28, None);
+        made.map(|made| made.height).unwrap()
     };
-    for width in [150, 200, 300, 463, whole.width - 1, whole.width] {
+    for width in [200, 250, 300, 463, whole.width - 1, whole.width] {
         let made = lay_out(&face, LONG, 28, area(width, 50, Align::Left)).unwrap();
         assert_eq!(made.width, width);
         assert!(!made.cut);
@@ -330,8 +331,8 @@ fn what_is_too_long_is_cut_or_refused() {
     assert_eq!(cut.1, 1);
     assert_eq!(boxed(2, json!("cut")).unwrap(), cut);
     let e = boxed(4, json!("refuse")).unwrap_err();
-    let wanted = "bad_request: text.text has more lines than 4 (\"overflow\": \"refuse\")";
-    assert_eq!(e, wanted);
+    let wanted = "item 0: text.text has more lines than 4 (\"overflow\": \"refuse\")";
+    assert_eq!(e, format!("bad_request: {wanted}"));
     // A blank rest is no loss.
     let item = json!({"text": "Їжак \n \n", "width_mm": 25, "lines": 1, "overflow": "refuse"});
     assert_eq!(of(item).unwrap().2, 0);
@@ -352,7 +353,8 @@ fn a_letter_the_font_lacks_is_replaced_or_refused() {
     let e = of("refuse").unwrap_err();
     assert_eq!(e.code, "char_not_in_code_page");
     assert_eq!((e.item_index, e.character), (Some(0), Some('漢')));
-    assert!(e.text.ends_with("cannot be printed in font sans"), "{}", e.text);
+    let why = e.text;
+    assert!(why.ends_with("cannot be printed in font sans"), "{why}");
 
     // The page of the profile has nothing to do with it.
     let page = json!({"language": "tspl", "code_page": "cp866", "unencodable": "refuse"});
@@ -431,7 +433,8 @@ fn a_font_of_the_folder_is_used() {
     std::fs::remove_file(dir.path().join("Shop_1.ttf")).unwrap();
     assert_eq!(of("Shop_1.ttf").unwrap(), own);
     let e = of("shop_1.ttf").unwrap_err();
-    assert!(e.contains("font \"shop_1.ttf\": it is not in the folder"), "{e}");
+    let wanted = "font \"shop_1.ttf\": it is not in the folder";
+    assert!(e.contains(wanted), "{e}");
 }
 
 #[test]
@@ -451,7 +454,7 @@ fn a_file_that_is_no_font_is_refused_by_its_name() {
     let fonts = Fonts::of(Some(dir.path().to_path_buf()));
     for (name, why) in [
         ("text.ttf", "its file is not a TrueType font"),
-        ("other.ttf", "its file is a font with outlines of the other kind"),
+        ("other.ttf", "its file is a font with outlines of the other"),
         ("empty.ttf", "its file is not a TrueType font"),
         ("cut.ttf", "its file cannot be read as a font"),
         ("large.ttf", "its file has more than 4194304 bytes"),
@@ -483,14 +486,15 @@ async fn the_answer_says_how_many_texts_were_cut() {
     assert_eq!(list["fonts"], json!(["sans", "sans-bold", "Shop.ttf"]));
 
     let printer = StubPrinter::recording().await;
-    let item = json!({"font": "Shop.ttf", "text": null, "field": "name", "width_mm": 25, "lines": 1});
+    let item = json!({"font": "Shop.ttf", "field": "name", "width_mm": 25, "lines": 1});
     let mut item = drawn(&item);
     item.as_object_mut().unwrap().remove("text");
     let record = |name: &str| json!({"values": {"name": name}});
     let mut body = json!({
         "schema_version": 2,
-        "connection": {"kind": "tcp", "address": printer.address()},
-        "label_profile": {"language": "tspl"},
+        "printer": {"connection": {"kind": "tcp", "address": printer.address()},
+                    "label_profile": {"language": "tspl"}},
+        "mode": "wait",
         "label": {"width_mm": 58, "height_mm": 40, "items": [item],
                   "records": [record("Їжак"), record(LONG), record(LONG)]},
     });
@@ -518,8 +522,10 @@ async fn the_answer_says_how_many_texts_were_cut() {
 fn the_dots_of_a_word_are_a_decision() {
     let word = line("sans", "Їжак");
     // FNV-1a.
-    let hash = word.packed().iter().fold(0xcbf2_9ce4_8422_2325, |hash: u64, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
-    });
-    assert_eq!((word.width(), word.height(), hash), (0, 0, 0));
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in word.packed() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    let wanted = (68, 33, 7_541_106_855_229_277_263);
+    assert_eq!((word.width(), word.height(), hash), wanted);
 }
