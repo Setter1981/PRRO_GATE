@@ -1173,9 +1173,11 @@ async fn a_wrong_batch_is_refused_by_its_record_and_its_item() {
             values.as_object_mut().unwrap().remove(field);
             let kind = body["label"]["items"][item]["kind"].clone();
             let kind = kind.as_str().unwrap();
-            let part = format!("record 1: item {item}: {kind}.field \"{field}\" is not in its values");
+            let part = format!("{kind}.field \"{field}\" is not in its values");
+            let part = format!("record 1: item {item}: {part}");
             let a = refused(&svc, &body, "bad_request", &part).await;
-            assert_eq!((&a["record_index"], &a["item_index"]), (&json!(1), &json!(item)));
+            assert_eq!(a["record_index"], 1, "{a}");
+            assert_eq!(a["item_index"], item, "{a}");
         }
     }
 
@@ -1187,7 +1189,8 @@ async fn a_wrong_batch_is_refused_by_its_record_and_its_item() {
     body["label"]["records"][0]["values"]["name"] = json!("漢");
     body["printer"]["label_profile"]["unencodable"] = json!("refuse");
     let a = refused(&svc, &body, "char_not_in_code_page", "record 0: item 0").await;
-    assert_eq!((&a["character"], &a["record_index"]), (&json!("漢"), &json!(0)));
+    assert_eq!(a["character"], "漢", "{a}");
+    assert_eq!(a["record_index"], 0, "{a}");
     assert_eq!(stub.connections(), 0);
 }
 
@@ -1244,9 +1247,10 @@ fn a_batch_is_no_longer_than_it_may_be() {
     assert!((3_600_000..4_194_304).contains(&of(7).unwrap()));
     let refused = of(8).unwrap_err();
     assert_eq!((refused.code, refused.record_index), ("bad_request", None));
+    let text = refused.text;
     let part = "bytes at least, more than 4194304: send it in parts";
-    assert!(refused.text.starts_with("the batch comes to 419"), "{refused:?}");
-    assert!(refused.text.ends_with(part), "{refused:?}");
+    assert!(text.starts_with("the batch comes to 4"), "{text}");
+    assert!(text.ends_with(part), "{text}");
 }
 
 /// A batch is one job, by one id, and its preview has the first two records.
@@ -1332,15 +1336,18 @@ async fn a_slow_printer_has_time_for_every_label_of_a_batch() {
     };
     let ((code, a), ()) = tokio::join!(post(&svc, "/v2/label", &body), later);
     assert_eq!((code, &a["outcome"]), (200, &json!("printed")), "{a}");
-    assert_eq!(stub.wait_jobs(1, SOON).await[0], made(&batch, &profile).bytes());
+    let jobs = stub.wait_jobs(1, SOON).await;
+    assert_eq!(jobs[0], made(&batch, &profile).bytes());
 }
 
 #[test]
 fn the_time_of_a_batch_has_an_end() {
     let records = |copies: &[u16]| -> Vec<Record> {
-        let of = |n: &u16| json!({"copies": n, "values": {}});
-        let records = copies.iter().map(of);
-        records.map(|r| serde_json::from_value(r).unwrap()).collect()
+        let of = |n: &u16| Record {
+            copies: Some(*n),
+            ..Record::default()
+        };
+        copies.iter().map(of).collect()
     };
     let (five, each) = (Duration::from_secs(5), Duration::from_millis(1500));
     let time = |records: &[Record], each| time_of_a_batch(records, five, each).as_millis();

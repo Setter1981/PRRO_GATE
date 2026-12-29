@@ -209,7 +209,8 @@ fn batch_of(body: &Value, rows: &[Row]) -> (Value, Vec<Value>) {
     for (copies, text) in rows {
         let mut single = batch.clone();
         let mut values = own.clone();
-        for (n, item) in single["label"]["items"].as_array_mut().unwrap().iter_mut().enumerate() {
+        let items = single["label"]["items"].as_array_mut().unwrap();
+        for (n, item) in items.iter_mut().enumerate() {
             let Some(field) = item.as_object_mut().unwrap().remove("field") else {
                 continue;
             };
@@ -574,7 +575,8 @@ fn a_damaged_label_is_refused_or_printed_and_nothing_else() {
                 places.push(format!("/label/items/{n}/{key}"));
             }
         }
-        for (n, record) in body["label"]["records"].as_array().into_iter().flatten().enumerate() {
+        let records = body["label"]["records"].as_array();
+        for (n, record) in records.into_iter().flatten().enumerate() {
             places.push(format!("/label/records/{n}"));
             for key in record.as_object().unwrap().keys() {
                 places.push(format!("/label/records/{n}/{key}"));

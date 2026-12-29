@@ -396,7 +396,9 @@ fn content(item: &LabelItem) -> Result<Content<'_>, String> {
         (Some(own), None) => Ok(Content::Own(own)),
         (None, Some(field)) => Ok(Content::Field(field)),
         (Some(_), Some(_)) => Err(format!("{key} or field: give one or the other")),
-        (None, None) => Err(format!("{key} is missing (or field, in a label with records)")),
+        (None, None) => Err(format!(
+            "{key} is missing (or field, in a label with records)"
+        )),
     }
 }
 
