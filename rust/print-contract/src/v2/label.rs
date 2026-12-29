@@ -37,6 +37,8 @@
 //! | `density` | how dark: `tspl` 0 to 15, `zpl` 0 to 30 | not sent: the printer's own |
 //! | `speed` | inches per second: `tspl` 1 to 18, `zpl` 1 to 14 | not sent: the printer's own |
 //! | `unencodable` | `substitute`, `refuse`: a letter the code page lacks, as in a receipt printer's profile (its `draw` is refused here: a label's `text` says itself who draws it, by `render`) | `substitute` |
+//! | `check_before_print` | `true`: as in a receipt printer's profile, of a `windows_raw`, `serial` or `usb` connection; a `tcp` label printer is not asked | `false` |
+//! | `queue_stuck_job` | `leave`, `cancel`: as in a receipt printer's profile | `leave` |
 //!
 //! What is wrong in it is refused `bad_printer`.
 //!
@@ -268,7 +270,7 @@ use std::ops::RangeInclusive;
 use serde::{Deserialize, Serialize};
 
 pub use super::BarcodeText;
-use super::{Connection, Mode, Substituted, Unencodable};
+use super::{Connection, Mode, StuckJob, Substituted, Unencodable};
 use crate::Align;
 
 /// How many items a label may have.
@@ -497,6 +499,10 @@ pub struct LabelProfile {
     pub speed: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unencodable: Option<Unencodable>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_before_print: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_stuck_job: Option<StuckJob>,
 }
 
 impl LabelProfile {
@@ -509,6 +515,8 @@ impl LabelProfile {
             density: None,
             speed: None,
             unencodable: None,
+            check_before_print: None,
+            queue_stuck_job: None,
         }
     }
 }

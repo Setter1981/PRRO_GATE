@@ -24,16 +24,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use print_contract::v2::{Status, StuckJob};
 use print_contract::{reason, Align, Base, DriverPage, Item, Outcome, Size};
 
 use crate::caps::Capabilities;
 use crate::config::{DriverSettings, DEFAULT_PRINTER};
-use crate::device::{Device, DeviceError, DeviceFuture, Handover, QueueJob};
+use crate::device::{Device, DeviceError, DeviceFuture, Handover, LookedAtQueue, QueueJob};
 use crate::plan::{font_box, metrics, plan, px_to_mm, Grid, Metrics, PageInfo, Plan, PlanError};
 use crate::render::{ruler_tens, ruler_units, Layout, Refusal};
 use crate::spooler::{
     off_runtime, Chosen, InFlight, SpoolError, Spooler, Stopped, WindowsRaw, READS_IN_FLIGHT,
 };
+use crate::windows_queue::{Fate, Watched};
 
 /// The monospace faces tried, in order, when the settings name none: Consolas (Windows Vista
 /// on), Lucida Console and Courier New (every Windows since the 1990s).
@@ -445,7 +447,9 @@ impl WindowsDriver {
                 Ok(Handover::Drawn {
                     job: QueueJob {
                         number: done.queue_job,
+                        document: job_id.to_string(),
                         system_printer: system_printer.clone(),
+                        fate: Fate::default(),
                     },
                     pages: done.pages,
                 })
@@ -487,10 +491,9 @@ impl WindowsDriver {
         result.map_err(|e| e.of(system_printer))
     }
 
-    /// The printer's status flags (as `windows_raw`), then its driver's page and font now — of
-    /// one and the same printer: `@default` is asked once for the whole look.
-    async fn look_now(&self, pen: &Pen) -> Result<DriverPage, DeviceError> {
-        let chosen = self.queue.look_now().await?;
+    /// The driver's page and font now, of the printer whose queue was looked at just before
+    /// (`windows_raw`'s look): `@default` is asked once for the whole look.
+    async fn measure_now(&self, chosen: Chosen, pen: &Pen) -> Result<DriverPage, DeviceError> {
         let printer = chosen.shown();
         let Some(token) = self.measuring.enter() else {
             return Err(DeviceError::new(
@@ -552,7 +555,22 @@ impl Device for WindowsDriver {
         &'a self,
         pen: Option<&'a Pen>,
     ) -> DeviceFuture<'a, Result<Option<DriverPage>, DeviceError>> {
-        Box::pin(async move { self.look_now(pen.unwrap_or(&self.pen)).await.map(Some) })
+        Box::pin(async move { self.look_at_queue(pen).await.1 })
+    }
+
+    fn look_at_queue<'a>(&'a self, pen: Option<&'a Pen>) -> DeviceFuture<'a, LookedAtQueue> {
+        Box::pin(async move {
+            let (view, looked) = self.queue.look_now(self.write_timeout).await;
+            let page = match looked {
+                Ok(chosen) => self.measure_now(chosen, pen.unwrap_or(&self.pen)).await,
+                Err(e) => Err(e),
+            };
+            (view, page.map(Some))
+        })
+    }
+
+    fn queue_trouble(&self) -> DeviceFuture<'_, Option<(Status, String)>> {
+        self.queue.queue_trouble()
     }
 
     fn busy(&self) -> bool {
@@ -565,6 +583,15 @@ impl Device for WindowsDriver {
         wait: Duration,
     ) -> DeviceFuture<'a, (Outcome, Option<String>)> {
         self.queue.follow(job, wait)
+    }
+
+    fn watch<'a>(
+        &'a self,
+        job: &'a QueueJob,
+        wait: Duration,
+        stuck: StuckJob,
+    ) -> DeviceFuture<'a, Watched> {
+        self.queue.watch(job, wait, stuck)
     }
 
     fn draw<'a>(

@@ -23,7 +23,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use print_contract::v2::{Item, Status, StatusQuery, StatusReason, Unencodable};
+use print_contract::v2::{
+    Item, Status, StatusQuery, StatusReason, StatusSource, StuckJob, Unencodable,
+};
 use print_contract::{
     reason, v2, DriverPage, InlinePrinter, Method, Outcome, PrinterStatus, SkippedItem, State,
     SystemPrinter, SCHEMA_VERSION,
@@ -48,6 +50,7 @@ use crate::spooler::{InFlight, Spooler, WindowsRaw, READS_IN_FLIGHT};
 use crate::status::{by_the_connection, unknown, Ask};
 use crate::time::rfc3339;
 use crate::usb::UsbSystem;
+use crate::windows_queue::{shown_by, status_of, QueueView, Watched, NOTHING_TOLD};
 
 /// How many of a named printer's last accepted jobs a repeated `job_id` is looked for in.
 pub const RECENT_JOBS: usize = 200;
@@ -92,6 +95,9 @@ pub struct Style {
     pub unencodable: Unencodable,
     /// What the printer is asked; a serial printer's is in `line` too.
     pub ask: Ask,
+    /// What becomes of a job that stays in a Windows queue; `None`: a version 1 job, which is answered
+    /// as that version always was.
+    pub stuck: Option<StuckJob>,
 }
 
 /// A job laid out with these capabilities and nothing else (version 1).
@@ -104,6 +110,7 @@ impl From<Capabilities> for Style {
             line: None,
             unencodable: Unencodable::Refuse,
             ask: Ask::default(),
+            stuck: None,
         }
     }
 }
@@ -122,6 +129,8 @@ pub enum Payload {
     /// The job's layout, for a device that draws it (`windows_driver`), and what with (`None`:
     /// the printer's own pen).
     Drawing(Layout, Option<Pen>),
+    /// Any of them, for a printer whose Windows queue is looked at first.
+    IfQueueReady(Box<Payload>),
 }
 
 impl Payload {
@@ -142,6 +151,7 @@ impl Payload {
             | Payload::Serial(b, _)
             | Payload::Within(_, b, _) => b.len(),
             Payload::Drawing(..) => 0,
+            Payload::IfQueueReady(job) => job.len(),
         }
     }
 
@@ -162,6 +172,7 @@ impl Payload {
                 }
             }
             Payload::Drawing(layout, pen) => format!("{layout:?} {pen:?}").hash(&mut h),
+            Payload::IfQueueReady(job) => return job.mark(print_area),
         }
         h.finish()
     }
@@ -204,6 +215,14 @@ impl Prepared {
             payload,
             skipped: Vec::new(),
             notes: Notes::default(),
+        }
+    }
+
+    /// The same job, for a printer whose Windows queue is looked at first.
+    pub fn if_the_queue_is_ready(self) -> Prepared {
+        Prepared {
+            payload: Payload::IfQueueReady(Box::new(self.payload)),
+            ..self
         }
     }
 }
@@ -293,6 +312,8 @@ pub struct Looked {
     pub text: Option<String>,
     /// Whether it can print now (version 1 does not say it).
     pub status: Status,
+    /// What the printer's Windows queue shows, when it has one that was read.
+    pub windows_queue: Option<v2::WindowsQueue>,
 }
 
 impl Looked {
@@ -301,6 +322,7 @@ impl Looked {
             page: None,
             text,
             status,
+            windows_queue: None,
         }
     }
 
@@ -310,6 +332,20 @@ impl Looked {
             page,
             text: None,
             status: unknown(),
+            windows_queue: None,
+        }
+    }
+
+    /// The same, of a printer whose Windows queue showed `view`.
+    fn with_the_queue(self, view: Option<QueueView>) -> Looked {
+        match view {
+            Some(view) => Looked {
+                text: self.text.or(Some(NOTHING_TOLD.into())),
+                status: status_of(&view),
+                windows_queue: Some(shown_by(&view)),
+                ..self
+            },
+            None => self,
         }
     }
 }
@@ -344,6 +380,11 @@ impl Printer {
         self.inline_name.get().unwrap_or(&self.name)
     }
 
+    /// Its jobs go into the queue of a Windows printer.
+    pub fn has_a_windows_queue(&self) -> bool {
+        matches!(self.method, Method::WindowsRaw | Method::WindowsDriver)
+    }
+
     /// Make a job ready for this printer, laid out in `style` (the printer's own, or a
     /// described printer's): ESC/POS bytes, or — for a printer whose driver draws the page — the
     /// layout, checked against the page the driver last gave. A job that cannot be printed is
@@ -356,6 +397,7 @@ impl Printer {
             line,
             unencodable,
             ask,
+            stuck: _,
         } = style;
         let drawn = self.method == Method::WindowsDriver;
         let Ready {
@@ -367,7 +409,7 @@ impl Printer {
         let payload = if drawn {
             self.device.check(&layout, pen.as_ref())?;
             Payload::Drawing(layout, pen.clone())
-        } else if ask.before_job && line.is_none() {
+        } else if ask.before_job && line.is_none() && !self.has_a_windows_queue() {
             Payload::IfReady(bytes, ask.query)
         } else {
             Payload::of_bytes(bytes, *line)
@@ -484,17 +526,21 @@ impl Printer {
     ) -> (PrinterStatus, Looked) {
         let look = async {
             match style.and_then(|s| s.line.as_ref()) {
-                Some(line) => self.device.look_on(line).await.map(Looked::port),
+                Some(line) => (None, self.device.look_on(line).await.map(Looked::port)),
                 None if style.is_some_and(|s| s.ask.query != StatusQuery::None) => {
-                    self.device.look_asking().await.map(Looked::port)
+                    (None, self.device.look_asking().await.map(Looked::port))
                 }
                 None => {
                     let pen = style.and_then(|s| s.pen.as_ref());
-                    self.device.look(pen).await.map(Looked::page)
+                    let (view, looked) = self.device.look_at_queue(pen).await;
+                    (view, looked.map(Looked::page))
                 }
             }
         };
-        let result = tokio::time::timeout(wait, look).await;
+        let (view, result) = match tokio::time::timeout(wait, look).await {
+            Ok((view, result)) => (view, Ok(result)),
+            Err(late) => (None, Err(late)),
+        };
         let mut looked = Looked::page(None);
         {
             let mut inner = self.inner.lock().expect("printer state");
@@ -520,7 +566,7 @@ impl Printer {
                 Err(_) => inner.state = State::Unknown,
             }
         }
-        (self.status(), looked)
+        (self.status(), looked.with_the_queue(view))
     }
 
     /// Nothing is queued, in hand, held by a request or still in the system's hands.
@@ -544,6 +590,11 @@ impl Printer {
         self.device.follow(job, wait).await
     }
 
+    /// The same for a version 2 request ([`Device::watch`]).
+    pub async fn watch(&self, job: &QueueJob, wait: Duration, stuck: StuckJob) -> Watched {
+        self.device.watch(job, wait, stuck).await
+    }
+
     fn finish(&self, job: Job, result: Result<Handover, DeviceError>, ms: u64) {
         let now = SystemTime::now();
         {
@@ -551,7 +602,10 @@ impl Printer {
             inner.last_used = tokio::time::Instant::now();
             match &result {
                 Ok(Handover::NotReady { status, text }) => {
-                    inner.state = if status.reasons.contains(&StatusReason::NotConnected) {
+                    // Of a Windows queue with a trouble version 1's look says the same.
+                    inner.state = if status.reasons.contains(&StatusReason::NotConnected)
+                        || status.source == StatusSource::WindowsQueue
+                    {
                         State::Unreachable
                     } else {
                         State::Ready
@@ -718,6 +772,35 @@ async fn after(time: Option<Duration>) {
     }
 }
 
+/// Give a job to the printer's device.
+async fn hand_over(
+    device: &dyn Device,
+    id: &str,
+    payload: &Payload,
+) -> Result<Handover, DeviceError> {
+    let payload = match payload {
+        Payload::IfQueueReady(job) => {
+            if let Some((status, text)) = device.queue_trouble().await {
+                return Ok(Handover::NotReady { status, text });
+            }
+            job
+        }
+        payload => payload,
+    };
+    match payload {
+        Payload::Bytes(bytes) => device.print(id, bytes).await,
+        Payload::IfReady(bytes, query) => device.print_if_ready(id, bytes, *query).await,
+        Payload::Serial(bytes, line) => device.print_on(id, bytes, line).await,
+        Payload::Within(within, bytes, line) => {
+            let (line, within) = (line.as_ref(), *within);
+            device.print_within(id, bytes, line, within).await
+        }
+        Payload::Drawing(layout, pen) => device.draw(id, layout, pen.as_ref()).await,
+        // One look is enough: it is never made of another such.
+        Payload::IfQueueReady(_) => unreachable!("a job waits for its queue once"),
+    }
+}
+
 /// The worker of one printer: one job at a time, until the stop — or, for a printer of
 /// `described`, until it has been idle long enough or gave its place to another. On the stop it
 /// finishes the job in hand (the caller bounds how long that may take) and takes no other; what is
@@ -757,16 +840,7 @@ async fn worker(
         };
         look_again = keep;
         let started = Instant::now();
-        let result = match &job.payload {
-            Payload::Bytes(bytes) => p.device.print(&job.id, bytes).await,
-            Payload::IfReady(bytes, query) => p.device.print_if_ready(&job.id, bytes, *query).await,
-            Payload::Serial(bytes, line) => p.device.print_on(&job.id, bytes, line).await,
-            Payload::Within(within, bytes, line) => {
-                let (line, within) = (line.as_ref(), *within);
-                p.device.print_within(&job.id, bytes, line, within).await
-            }
-            Payload::Drawing(layout, pen) => p.device.draw(&job.id, layout, pen.as_ref()).await,
-        };
+        let result = hand_over(&*p.device, &job.id, &job.payload).await;
         p.finish(job, result, started.elapsed().as_millis() as u64);
     }
     rx.close();
@@ -1001,6 +1075,7 @@ impl Registry {
             (v2::feature::PRINT_AREA, true),
             (v2::feature::LABEL, true),
             (v2::feature::DRAWN_TEXT, true),
+            (v2::feature::WINDOWS_QUEUE, self.systems.spooler.is_some()),
         ]
         .into_iter()
         .filter_map(|(name, have)| have.then_some(name))

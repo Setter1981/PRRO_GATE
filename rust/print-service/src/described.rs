@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use print_contract::v2::label::{LabelPrinter, LabelProfile, TextRender};
 use print_contract::v2::{
-    self, reason, Connection, Images, Profile, Tcp, Unencodable, TEXT_SCALES,
+    self, reason, Connection, Images, Profile, StuckJob, Tcp, Unencodable, TEXT_SCALES,
 };
 use print_contract::{Base, Method};
 use serde::de::DeserializeOwned;
@@ -167,7 +167,8 @@ pub fn of_a_raw_job(connection: Option<&Value>, host: Host) -> Result<Checked, R
     };
     let connection: Connection =
         read_object(connection, "connection", Some("kind"), reason::BAD_PRINTER)?;
-    of_bytes(connection, host, "connection", "a raw job")
+    let profile = Profile::of(Base::Mm80);
+    of_bytes(connection, profile, host, "connection", "a raw job")
 }
 
 /// The printer of a label and what it understands, by the `printer` of its request.
@@ -200,11 +201,30 @@ pub fn check_label_printer(
     label::check_profile(&printer.label_profile)
         .map_err(|e| bad(format!("{at}label_profile: {e}")))?;
     let place = format!("{at}connection");
-    of_bytes(printer.connection.clone(), host, &place, "a label")
+    // Of a receipt printer's profile only what is not about laying out.
+    let profile = Profile {
+        check_before_print: printer.label_profile.check_before_print,
+        queue_stuck_job: printer.label_profile.queue_stuck_job,
+        ..Profile::of(Base::Mm80)
+    };
+    of_bytes(
+        printer.connection.clone(),
+        profile,
+        host,
+        &place,
+        "a label",
+    )
 }
 
-/// The printer of `what`, which is bytes already; `at`: as of [`check`].
-fn of_bytes(connection: Connection, host: Host, at: &str, what: &str) -> Result<Checked, Refusal> {
+/// The printer of `what`, which is bytes already: nothing is laid out with the `profile`. `at`: as of
+/// [`check`].
+fn of_bytes(
+    connection: Connection,
+    profile: Profile,
+    host: Host,
+    at: &str,
+    what: &str,
+) -> Result<Checked, Refusal> {
     if matches!(connection, Connection::WindowsDriver(_)) {
         return Err(Refusal::new(
             reason::RAW_NEEDS_A_BYTE_CONNECTION,
@@ -216,8 +236,7 @@ fn of_bytes(connection: Connection, host: Host, at: &str, what: &str) -> Result<
     }
     let printer = v2::Printer {
         connection,
-        // Nothing is laid out with it.
-        profile: Profile::of(Base::Mm80),
+        profile,
     };
     check(&printer, host, &Fonts::default(), at)
 }
@@ -233,13 +252,18 @@ fn check(printer: &v2::Printer, host: Host, fonts: &Fonts, at: &str) -> Result<C
         // A folder keeps no logos.
         caps.stored_logo = v2::StoredLogo::None;
     }
-    // The others cannot be asked.
+    let before_job = printer.profile.check_before_print.unwrap_or(false);
     let ask = match printer.connection {
         Connection::Tcp(_) | Connection::Serial(_) | Connection::Usb(_) => Ask {
             query: printer.profile.status.unwrap_or_default(),
-            before_job: printer.profile.check_before_print.unwrap_or(false),
+            before_job,
         },
-        _ => Ask::default(),
+        // Not the printer is asked but its Windows queue.
+        Connection::WindowsRaw(_) | Connection::WindowsDriver(_) => Ask {
+            before_job,
+            ..Ask::default()
+        },
+        Connection::File(_) => Ask::default(),
     };
     let line = match &printer.connection {
         Connection::Serial(s) => Some(Line::from(s)),
@@ -249,6 +273,7 @@ fn check(printer: &v2::Printer, host: Host, fonts: &Fonts, at: &str) -> Result<C
     Ok(Checked {
         by_the_settings: false,
         ask,
+        stuck: printer.profile.queue_stuck_job.unwrap_or_default(),
         kind: printer.connection.kind(),
         frame: Frame {
             feed_before: printer.profile.feed_before.unwrap_or(0),
@@ -272,6 +297,7 @@ pub struct Checked {
     /// The settings describe it, not the caller: it may be a folder.
     pub(crate) by_the_settings: bool,
     ask: Ask,
+    stuck: StuckJob,
     pub(crate) caps: Capabilities,
     pub(crate) frame: Frame,
     /// A serial or a USB printer's.
@@ -306,6 +332,7 @@ pub fn supported(checked: Checked, have: &[&str]) -> Result<Described, Refusal> 
         kind,
         by_the_settings,
         ask,
+        stuck,
         caps,
         frame,
         line,
@@ -349,6 +376,7 @@ pub fn supported(checked: Checked, have: &[&str]) -> Result<Described, Refusal> 
             line,
             unencodable,
             ask,
+            stuck: Some(stuck),
         },
     })
 }

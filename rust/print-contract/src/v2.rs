@@ -145,6 +145,7 @@
 //! | `text_font`, `text_font_bold` | the fonts the service draws them with: the names of `GET /v2/printers`, monospaced ones | `mono`, `mono-bold` |
 //! | `status` | `none`, `dle_eot` (`DLE EOT` 1 to 4): how the printer is asked whether it is ready ("Is the printer ready" below) | `none` |
 //! | `check_before_print` | `true`: a job is sent only when the printer is not known to be out of order | `false` |
+//! | `queue_stuck_job` | `leave`, `cancel`: what becomes of a job that stays in a Windows queue ("A job in a Windows queue" below) | `leave` |
 //!
 //! `feed_before`, `feed_after` and `cut_after` are **added** to the job's own `feed` and `cut`
 //! items, never instead of them. With `"cut": "none"` a `cut_after` is skipped and reported in
@@ -168,8 +169,9 @@
 //! apply. A `condensed` item is drawn in the same font, narrower: as high
 //! as the others, and `chars_per_line_condensed` characters to the line. `stored_logo` is taken and
 //! does nothing, there and for `file`: neither has such a memory, and a `logo` item is skipped.
-//! `status` and `check_before_print` are taken and do nothing for `windows_raw`, `windows_driver` and `file`: such
-//! a printer cannot be asked.
+//! `status` is taken and does nothing for `windows_raw`, `windows_driver` and `file`: such a printer
+//! cannot be asked. Of the first two `check_before_print` asks the Windows queue; for `file` it does
+//! nothing. `queue_stuck_job` does nothing but for a Windows queue.
 //!
 //! A description that is not valid is refused `bad_printer`, and the text names the field.
 //!
@@ -288,7 +290,8 @@
 //! | `usb` | is it connected | not: `no`, `not_connected`, by `port_signal`. One that another program holds, or that cannot be opened, is `unknown` |
 //! | `usb` | its port status, a byte of the USB printer class | no paper, not selected, an error: `no`, `paper_out`, `offline`, `error`, by `usb_port_status`. None of these: `yes`, by the same — some printers always say so, whatever is the matter with them |
 //! | `tcp`, `serial`, `usb` | the printer itself, when the profile's `status` is `dle_eot` | its answers: `yes` or `no`, by `printer_answer`; a USB printer's count instead of its port status. An answer that does not come within 500 ms, or is no answer to that question: `unknown`, `no_answer` (`no` if an earlier one of the four, or the port status, had said so) |
-//! | `windows_raw`, `windows_driver`, `file` | nothing | `unknown`, by `none`: the flags of a Windows queue are the driver's guess, not the printer's word |
+//! | `windows_raw`, `windows_driver` | the Windows queue: its flags, [`PrinterStatus::windows_queue`] | one that stops the paper: `no`, by `windows_queue`, with `queue_paused`, `queue_offline`, `queue_paper_out`, `queue_paper_jam`, `queue_door_open`, `queue_user_intervention`, `queue_error`. None: `unknown`, by the same, never `yes`: many drivers report nothing at all |
+//! | `file` | nothing | `unknown`, by `none` |
 //!
 //! `paper_low` is said of a printer that is ready: it still prints.
 //!
@@ -300,6 +303,29 @@
 //!
 //! The printer is never asked in the middle of a job: a look waits until the job in hand has gone,
 //! and is `unknown` when its own time is out before that.
+//!
+//! ## A job in a Windows queue
+//!
+//! Handed to a Windows queue (`windows_raw`, `windows_driver`) a job is not on paper yet. In `wait` mode
+//! the service watches it there, by its number, until the wait runs out, and the answer says in
+//! [`JobAnswer::queue`] what was seen:
+//!
+//! | `queue` | outcome | |
+//! |---|---|---|
+//! | `delivered` | `printed` | it has left the queue, or the queue marks it printed: the printer was given all of it |
+//! | `waiting` | `accepted_not_finished` | the wait ran out, and it is still there |
+//! | `stuck` | `failed`, with `queue_paper_out`, `queue_user_intervention`, `queue_offline` or `queue_error` | the queue showed that it cannot be printed, for about a second without a break: `reason_text` says how long. **The queue holds it: it may print when the printer is put right** |
+//! | `cancelled` | `failed`, with the same or, when only the wait ran out, `queue_job_cancelled` | `"queue_stuck_job": "cancel"`: the service deleted it from the queue. What the printer had taken of it may be on paper |
+//! | `deleted` | `accepted_not_finished` | somebody else deleted it there; whether it was printed is not known |
+//!
+//! With `cancel` a job that would be `stuck` or `waiting` is deleted: the service's own job, by its
+//! number and its name, never another program's. When Windows does not let it, the answer is the one
+//! of `leave` and says so. Only a job somebody waits for is watched: one asked for in `queue` mode, and
+//! one that reaches the Windows queue when the wait is over already, stay there as with `leave`.
+//!
+//! The same `job_id` asked for again is never handed over a second time: it is watched again, and one
+//! that was cancelled is answered `failed` again. To print it after all takes a new `job_id`. A raw job
+//! has no profile, and is left in the queue. Version 1 answers as it always did.
 //!
 //! ## Preview
 //!
@@ -433,6 +459,8 @@
 //! | `usb_interface_taken` | failed | 502 | the USB printer is connected, but the system has not given it to its printer driver; nothing was sent |
 //! | `usb_open_failed` | failed | 502 | the system did not let the USB printer be opened, or the printer changed while it was opened; nothing was sent |
 //! | `usb_described_twice` | failed | 502 | this service itself has the USB printer open, for requests that describe it in another way ("One queue per physical printer"), and did not give it back within the time a device has; nothing was sent |
+//! | `queue_paper_out`, `queue_user_intervention`, `queue_offline`, `queue_error` | failed | 502 | the Windows queue holds the job and shows this of it ("A job in a Windows queue"); it may still print |
+//! | `queue_job_cancelled` | failed | 502 | the wait ran out, and the service deleted the job from the Windows queue |
 //!
 //! The outcome `not_ready` has no reason code, its `status` says why; its HTTP status is 503.
 //!
@@ -533,6 +561,16 @@ pub mod reason {
     pub const USB_OPEN_FAILED: &str = "usb_open_failed";
     /// This service has the USB printer open itself, for requests that describe it in another way.
     pub const USB_DESCRIBED_TWICE: &str = "usb_described_twice";
+    /// The Windows queue holds the job, and the printer has no paper.
+    pub const QUEUE_PAPER_OUT: &str = "queue_paper_out";
+    /// The Windows queue holds the job, and the printer needs a person.
+    pub const QUEUE_USER_INTERVENTION: &str = "queue_user_intervention";
+    /// The Windows queue holds the job, and the printer is offline.
+    pub const QUEUE_OFFLINE: &str = "queue_offline";
+    /// The Windows queue holds the job, and shows an error or that it is blocked.
+    pub const QUEUE_ERROR: &str = "queue_error";
+    /// The service deleted the job from the Windows queue when the wait ran out.
+    pub const QUEUE_JOB_CANCELLED: &str = "queue_job_cancelled";
 
     /// Every reason code of version 2.
     pub const ALL: &[&str] = &[
@@ -561,6 +599,11 @@ pub mod reason {
         USB_DESCRIBED_TWICE,
         DEVICE_WRITE,
         DEVICE_TIMEOUT,
+        QUEUE_PAPER_OUT,
+        QUEUE_USER_INTERVENTION,
+        QUEUE_OFFLINE,
+        QUEUE_ERROR,
+        QUEUE_JOB_CANCELLED,
     ];
 }
 
@@ -1123,6 +1166,17 @@ pub enum StatusQuery {
     DleEot,
 }
 
+/// What becomes of a job that stays in a Windows queue ("A job in a Windows queue" in the module's docs).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StuckJob {
+    /// It stays there, and prints when the printer is put right.
+    #[default]
+    Leave,
+    /// The service deletes it when the queue shows that it cannot be printed, or the wait runs out.
+    Cancel,
+}
+
 /// What a printer can do, over a base (the table is in the module's docs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1183,6 +1237,8 @@ pub struct Profile {
     pub status: Option<StatusQuery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_before_print: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_stuck_job: Option<StuckJob>,
 }
 
 impl Profile {
@@ -1216,6 +1272,7 @@ impl Profile {
             text_font_bold: None,
             status: None,
             check_before_print: None,
+            queue_stuck_job: None,
         }
     }
 }
@@ -1281,6 +1338,16 @@ pub enum StatusReason {
     NoAnswer,
     /// It cannot be reached.
     NotConnected,
+    /// What the Windows queue shows of the printer: somebody paused it.
+    QueuePaused,
+    /// The same: offline, or set to be used offline.
+    QueueOffline,
+    QueuePaperOut,
+    QueuePaperJam,
+    QueueDoorOpen,
+    QueueUserIntervention,
+    /// Any other trouble the queue shows; [`PrinterStatus::windows_queue`] has its words.
+    QueueError,
     /// A value of a newer service that this version does not know. Never sent by this one.
     #[serde(other)]
     Unknown,
@@ -1296,6 +1363,8 @@ pub enum StatusSource {
     UsbPortStatus,
     /// What the printer itself answered, or did not.
     PrinterAnswer,
+    /// The flags of the Windows queue: what a driver told Windows, if it told anything.
+    WindowsQueue,
     /// Nobody could be asked.
     None,
     /// A value of a newer service that this version does not know. Never sent by this one.
@@ -1378,6 +1447,29 @@ pub struct JobAnswer {
     /// `not_ready` only: what the printer was found to be.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<Status>,
+    /// `wait` mode, a job handed to a Windows queue: what was seen of it there. In `queue` mode only
+    /// `cancelled`, to a repeat of a job that the service deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<QueueSeen>,
+}
+
+/// What was seen of a job in a Windows queue ("A job in a Windows queue" in the module's docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueSeen {
+    /// It left the queue, or is marked printed there.
+    Delivered,
+    /// It was still there when the wait ran out.
+    Waiting,
+    /// It is there, and the queue shows that it cannot be printed now.
+    Stuck,
+    /// The service deleted it from the queue.
+    Cancelled,
+    /// Somebody else did.
+    Deleted,
+    /// A value of a newer service that this version does not know. Never sent by this one.
+    #[serde(other)]
+    Unknown,
 }
 
 /// What a job would put on paper (`POST /v2/preview`).
@@ -1590,6 +1682,21 @@ pub struct PrinterStatus {
     /// `"@default"` only: the Windows printer that was the default one at the last look or job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_printer: Option<String>,
+    /// `windows_raw` and `windows_driver`, when this look read the Windows queue: what it shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_queue: Option<WindowsQueue>,
+}
+
+/// What a Windows queue shows of its printer. No flags is not "ready": many drivers set none, whatever
+/// is the matter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowsQueue {
+    /// The flags that are set, in words: `"paper out"`, `"printing"`. Not for parsing.
+    #[serde(default)]
+    pub flags: Vec<String>,
+    /// How many jobs are in it, any program's. `None`: it did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<u32>,
 }
 
 /// What a printer's Windows driver said of its page, and the character grid and font on it. The
@@ -1654,6 +1761,10 @@ pub mod feature {
     pub const LABEL: &str = "label";
     /// The profile's `text`, `text_font` and `text_font_bold`, and `draw` of its `unencodable`.
     pub const DRAWN_TEXT: &str = "drawn_text";
+    /// What a Windows queue says: `queue` in the answer to a job, `windows_queue` in the one to a look,
+    /// `check_before_print` for such a printer and in a label printer's profile, and
+    /// `queue_stuck_job`. Not there in a service that has no Windows printers.
+    pub const WINDOWS_QUEUE: &str = "windows_queue";
 }
 
 /// `GET /v2/about`: what this service is and what it can do.

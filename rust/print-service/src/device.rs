@@ -16,7 +16,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use print_contract::v2::{Ready, Status, StatusQuery, StatusReason};
+use print_contract::v2::{Ready, Status, StatusQuery, StatusReason, StuckJob};
 use print_contract::{reason, DriverPage, Outcome};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
@@ -25,6 +25,7 @@ use crate::driver::Pen;
 use crate::render::{Layout, Refusal};
 use crate::serial::Line;
 use crate::status::{by_the_connection, unknown, Asked, Dialogue, Doubt, Quiet, ANSWER};
+use crate::windows_queue::{Fate, QueueView, Watched};
 
 /// A boxed future, so that [`Device`] can be used as `dyn Device`.
 pub type DeviceFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -97,10 +98,17 @@ pub struct PortLook {
 pub struct QueueJob {
     /// The queue's own job number.
     pub number: u32,
+    /// The name it has there: with the number it tells our job from another program's.
+    pub document: String,
     /// For an `@default` printer: the Windows printer this job went to.
     /// The job is followed there, whatever the default printer is by then.
     pub system_printer: Option<String>,
+    /// Whether the service deleted it there.
+    pub fate: Fate,
 }
+
+/// A look at a printer with what its Windows queue showed; `None`: it has none, or it was not read.
+pub type LookedAtQueue = (Option<QueueView>, Result<Option<DriverPage>, DeviceError>);
 
 impl Handover {
     /// The job to follow in `wait` mode, if it went into a print queue.
@@ -145,6 +153,18 @@ pub trait Device: Send + Sync + 'static {
         pen: Option<&'a Pen>,
     ) -> DeviceFuture<'a, Result<Option<DriverPage>, DeviceError>>;
 
+    /// [`Device::look`] with what the printer's Windows queue shows. A device without one keeps this
+    /// default.
+    fn look_at_queue<'a>(&'a self, pen: Option<&'a Pen>) -> DeviceFuture<'a, LookedAtQueue> {
+        Box::pin(async move { (None, self.look(pen).await) })
+    }
+
+    /// Why nothing would be printed now, by the printer's Windows queue: before a job that is sent only
+    /// to a printer that is ready. `None`: it shows no trouble, it did not answer, or there is none.
+    fn queue_trouble(&self) -> DeviceFuture<'_, Option<(Status, String)>> {
+        Box::pin(async { None })
+    }
+
     /// [`Device::print`] of a job that is sent only to a printer that is ready: it is connected to,
     /// and asked by `query`, first. A device that cannot be asked prints, which is this default.
     fn print_if_ready<'a>(
@@ -180,6 +200,18 @@ pub trait Device: Send + Sync + 'static {
     ) -> DeviceFuture<'a, (Outcome, Option<String>)> {
         let _ = (job, wait);
         Box::pin(async { (Outcome::Printed, None) })
+    }
+
+    /// [`Device::follow`] for version 2: what is seen of the job in the queue; one that stays there is
+    /// left or deleted, by `stuck`. The answer to a deletion may take a little longer than `wait`.
+    fn watch<'a>(
+        &'a self,
+        job: &'a QueueJob,
+        wait: Duration,
+        stuck: StuckJob,
+    ) -> DeviceFuture<'a, Watched> {
+        let _ = (job, wait, stuck);
+        Box::pin(async { Watched::delivered() })
     }
 
     /// Draw one job's layout with `pen` (`None`: the printer's own), for a device whose driver

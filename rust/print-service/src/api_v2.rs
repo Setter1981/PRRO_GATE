@@ -101,6 +101,7 @@ pub(crate) fn job_response(done: Answered) -> Response {
         reused,
         notes,
         not_ready,
+        queue,
         record_index,
     } = done;
     let (status, outcome, reason_code) = match not_ready {
@@ -131,6 +132,7 @@ pub(crate) fn job_response(done: Answered) -> Response {
         image_skipped: notes.image_skipped,
         logo_skipped: notes.logo_skipped,
         status: not_ready,
+        queue,
     };
     (status, Json(answer)).into_response()
 }
@@ -754,12 +756,16 @@ async fn look(State(reg): State<Arc<Registry>>, body: Result<Bytes, BytesRejecti
     };
     let wait = clamp_wait(&reg, req.wait_ms);
     let (st, looked) = printer.look_with(Some(&d.style), wait).await;
+    let v2::Status { ready, source, .. } = looked.status;
+    // The Windows queue answered: the printer was looked at, whatever version 1 calls that.
+    let queue_is_not = ready == v2::Ready::No && source == v2::StatusSource::WindowsQueue;
     Json(v2::PrinterStatus {
         schema_version: SCHEMA_VERSION,
         // The key, also when the printer is one the settings name.
         name: d.key.clone(),
         method: d.kind.to_string(),
-        state: match (st.state, looked.status.ready) {
+        state: match (st.state, ready) {
+            _ if queue_is_not => v2::State::NotReady,
             (print_contract::State::Ready, v2::Ready::No) => v2::State::NotReady,
             (reached, _) => state(reached),
         },
@@ -772,6 +778,7 @@ async fn look(State(reg): State<Arc<Registry>>, body: Result<Bytes, BytesRejecti
         last_printed_at: st.last_printed_at,
         page: looked.page.map(page),
         system_printer: st.system_printer,
+        windows_queue: looked.windows_queue,
     })
     .into_response()
 }
@@ -864,6 +871,7 @@ async fn printers(State(reg): State<Arc<Registry>>) -> Json<v2::PrinterList> {
             last_printed_at: st.last_printed_at,
             page: st.page.map(page),
             system_printer: st.system_printer,
+            windows_queue: None,
         }
     });
     Json(v2::PrinterList {

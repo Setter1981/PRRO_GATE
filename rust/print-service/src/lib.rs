@@ -15,7 +15,8 @@
 //! `zpl` (its commands in the two languages), [`drawn`] (a text the service draws itself), [`test_label`] (what is on the one that shows how a printer
 //! is set up), [`label_printers`] (those the settings name), `preview` (the layout as an answer),
 //! [`device`] (the output seam: `escpos_tcp`, `file`), [`spooler`] (`windows_raw`: the Windows print queue, everything
-//! but the Windows calls), `winspool` (those calls; Windows only), [`plan`] (`windows_driver`:
+//! but the Windows calls), [`windows_queue`] (what such a queue says of its printer and of a job, as
+//! version 2 answers it), `winspool` (the calls; Windows only), [`plan`] (`windows_driver`:
 //! the layout on the driver's page as drawing commands, pure), [`driver`] (`windows_driver`:
 //! everything but the drawing calls), `wingdi` (those calls; Windows only), [`serial`] (a serial
 //! port: everything but the system's calls), `winserial` and `unixserial` (those calls, one of them
@@ -78,6 +79,7 @@ mod usblp;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod usbprint;
+pub mod windows_queue;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod wingdi;

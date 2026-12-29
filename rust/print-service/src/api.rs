@@ -261,6 +261,8 @@ pub(crate) struct Answered {
     /// The printer was not ready and got nothing; `answer`, which has no such outcome, says that it
     /// failed.
     pub not_ready: Option<v2::Status>,
+    /// What was seen of the job in a Windows queue; `None` for a version 1 request too.
+    pub queue: Option<v2::QueueSeen>,
     /// [`Refusal::record_index`].
     pub record_index: Option<usize>,
 }
@@ -273,9 +275,22 @@ impl From<JobAnswer> for Answered {
             reused: false,
             notes: Notes::default(),
             not_ready: None,
+            queue: None,
             record_index: None,
         }
     }
+}
+
+/// Version 1 has no reason code of its own for a job that a version 2 request had deleted from its
+/// Windows queue: the caller is told that the job failed, and why in words.
+const DELETED_IN_VERSION_1: &str = reason::DEVICE_CONNECT;
+
+/// How a request waits for its job.
+struct Waits {
+    mode: Mode,
+    wait: Duration,
+    /// [`Style::stuck`].
+    stuck: Option<v2::StuckJob>,
 }
 
 /// Answer an accepted job by the request's kind of waiting.
@@ -283,8 +298,7 @@ async fn follow(
     printer: &Printer,
     job_id: String,
     accepted: Accepted,
-    mode: Mode,
-    wait: Duration,
+    waits: Waits,
     skipped: Vec<SkippedItem>,
     started: Instant,
 ) -> Answered {
@@ -294,39 +308,65 @@ async fn follow(
         reused,
         notes,
     } = accepted;
+    let Waits { mode, wait, stuck } = waits;
+    // The job was handed to a Windows queue, and the service deleted it there.
+    let deleted = |s: &JobStatus| match s {
+        JobStatus::Printed(h) => h.queue_job()?.fate.cancelled(),
+        _ => None,
+    };
     // The outcome as known now; the pages of a drawn job once it was handed over.
-    let now = |s: &JobStatus| -> (Outcome, Option<(String, String)>, Option<u32>) {
+    let now = |s: &JobStatus| -> (Outcome, Option<(&'static str, String)>, Option<u32>) {
         match s {
             JobStatus::Pending => (Outcome::Queued, None, None),
-            JobStatus::Printed(h) => (Outcome::Printed, None, h.pages()),
-            JobStatus::Failed(e) => (
-                Outcome::Failed,
-                Some((e.code.to_string(), e.text.clone())),
-                None,
-            ),
+            JobStatus::Printed(h) => match deleted(s) {
+                Some(w) => {
+                    let code = w.code.filter(|_| stuck.is_some());
+                    let code = code.unwrap_or(DELETED_IN_VERSION_1);
+                    let text = w.text.clone().unwrap_or_default();
+                    (w.outcome(), Some((code, text)), h.pages())
+                }
+                None => (Outcome::Printed, None, h.pages()),
+            },
+            JobStatus::Failed(e) => (Outcome::Failed, Some((e.code, e.text.clone())), None),
             // Version 1 sees one only as the repeat of a version 2 job that had not ended yet.
             JobStatus::NotReady(_, text) => (
                 Outcome::Failed,
-                Some((reason::DEVICE_CONNECT.to_string(), text.clone())),
+                Some((reason::DEVICE_CONNECT, text.clone())),
                 None,
             ),
         }
     };
     // A wait-mode answer about a job in a print queue of the system: what the queue shows.
     let mut queue_text = None;
+    let mut queue = None;
     let (outcome, failure, pages) = match mode {
         Mode::Queue if !duplicate => (Outcome::Queued, None, None),
-        Mode::Queue => now(&status.borrow()),
+        Mode::Queue => {
+            queue = deleted(&status.borrow()).map(|w| w.queue);
+            now(&status.borrow())
+        }
         Mode::Wait => {
             let deadline = tokio::time::Instant::now() + wait;
             match wait_final(&mut status, wait).await {
                 Some(JobStatus::Printed(h)) => match h.queue_job() {
                     Some(job) => {
                         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                        let (outcome, text) = printer.follow(job, left).await;
+                        let (outcome, code, text) = match stuck {
+                            Some(stuck) => {
+                                let w = printer.watch(job, left, stuck).await;
+                                queue = Some(w.queue);
+                                (w.outcome(), w.code, w.text)
+                            }
+                            None => {
+                                let (outcome, text) = printer.follow(job, left).await;
+                                let failed = outcome == Outcome::Failed;
+                                (outcome, failed.then_some(DELETED_IN_VERSION_1), text)
+                            }
+                        };
                         tracing::debug!(printer = %printer.name, job_id = %job_id, queue_job = job.number, outcome = ?outcome, "followed in the print queue");
+                        let failure = code.map(|code| (code, text.clone().unwrap_or_default()));
                         queue_text = text;
-                        (outcome, None, h.pages())
+                        (outcome, failure, h.pages())
                     }
                     None => (Outcome::Printed, None, h.pages()),
                 },
@@ -359,7 +399,7 @@ async fn follow(
     }
     let mut a = answer(outcome, job_id);
     if let Some((code, text)) = failure {
-        a.reason_code = Some(code);
+        a.reason_code = Some(code.to_string());
         a.reason_text = Some(text);
     }
     if queue_text.is_some() {
@@ -374,6 +414,7 @@ async fn follow(
         reused,
         notes,
         not_ready,
+        queue,
         record_index: None,
     }
 }
@@ -420,12 +461,14 @@ pub(crate) async fn run(printer: &Printer, order: Order<'_>) -> Answered {
             ..Prepared::raw(bytes, style.line, within)
         }),
     };
+    let looks_first = style.ask.before_job && printer.has_a_windows_queue();
     let Prepared {
         payload,
         mark,
         skipped,
         notes,
     } = match prepared {
+        Ok(r) if looks_first => r.if_the_queue_is_ready(),
         Ok(r) => r,
         Err(r) => return refused(&printer.name, job_id, r, started).into(),
     };
@@ -436,7 +479,12 @@ pub(crate) async fn run(printer: &Printer, order: Order<'_>) -> Answered {
             return refused(&printer.name, job_id, r, started).into();
         }
     };
-    follow(printer, job_id, accepted, mode, wait, skipped, started).await
+    let waits = Waits {
+        mode,
+        wait,
+        stuck: style.stuck,
+    };
+    follow(printer, job_id, accepted, waits, skipped, started).await
 }
 
 /// The job's final status within `wait`; `None` when the wait ran out (or the job was dropped

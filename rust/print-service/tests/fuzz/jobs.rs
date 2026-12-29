@@ -5,7 +5,7 @@ use std::ops::{Range, RangeInclusive};
 
 use print_contract::v2::{
     self, Barcode, BarcodeText, Beep, Cell, Column, DensityCommand, Images, Profile, StatusQuery,
-    StoredLogo, Unencodable,
+    StoredLogo, StuckJob, Unencodable,
 };
 use print_contract::{Align, Base, Cut, Item, Size};
 use print_service::codepage::CodePage;
@@ -404,10 +404,12 @@ pub fn profile_2() -> BoxedStrategy<Profile> {
         of(select(&[StatusQuery::None, StatusQuery::DleEot][..])),
         of(any::<bool>()),
         of(prop_oneof![2 => Just(0), 1 => Just(200), 3 => 200..=1200u16]),
+        of(select(&[StuckJob::Leave, StuckJob::Cancel][..])),
     );
     let whole = (profile(), more, of_items).prop_map(|(p, more, of_items)| {
         let (qr, dots_per_line, barcode, chars_per_line_condensed, beep, density) = more;
-        let (max_text_scale, image, stored_logo, status, check_before_print, area) = of_items;
+        let (max_text_scale, image, stored_logo, status, check_before_print, area, stuck) =
+            of_items;
         Profile {
             qr,
             dots_per_line,
@@ -422,6 +424,7 @@ pub fn profile_2() -> BoxedStrategy<Profile> {
             stored_logo,
             status,
             check_before_print,
+            queue_stuck_job: stuck,
             ..p
         }
     });

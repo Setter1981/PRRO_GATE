@@ -144,7 +144,8 @@ fn a_profile_has_every_difference_and_the_raster_qr() {
         "density": -6, "max_text_scale": 2, "image": "none", "stored_logo": "gs_paren_l",
         "feed_before": 1, "feed_after": 2, "cut_after": false, "unencodable": "refuse",
         "status": "dle_eot", "check_before_print": true, "print_area_dots": 0,
-        "text": "service", "text_font": "Till.ttf", "text_font_bold": "mono-bold"
+        "text": "service", "text_font": "Till.ttf", "text_font_bold": "mono-bold",
+        "queue_stuck_job": "cancel"
     });
     let p: Profile = serde_json::from_value(v.clone()).unwrap();
     assert_eq!((p.cut, p.qr), (Some(Cut::Full), Some(Qr::Raster)));
@@ -241,7 +242,8 @@ fn a_label_keeps_its_words() {
         "schema_version": 2,
         "printer": {"connection": connections()[0],
             "label_profile": {"language": "tspl", "dpi": 300, "code_page": "utf8", "density": 8,
-                              "speed": 4, "unencodable": "refuse"}},
+                              "speed": 4, "unencodable": "refuse", "check_before_print": true,
+                              "queue_stuck_job": "leave"}},
         "mode": "wait", "wait_ms": 3000, "job_id": "label-7",
         "label": {"width_mm": 58.0, "height_mm": 40.0, "media": "black_mark", "gap_mm": 2.5,
                   "feed_mm": 1.0, "copies": 3, "offset_x_mm": -1.5, "offset_y_mm": 2.0,
@@ -424,7 +426,12 @@ fn whether_a_printer_is_ready_is_said_in_these_words_and_open_to_new_ones() {
     let read = |v: &Value| serde_json::from_value::<Status>(v.clone()).unwrap();
     let words = ["paper_out", "paper_low", "cover_open", "offline"];
     let more = ["error", "cutter_error", "no_answer", "not_connected"];
-    let words = [words, more].concat();
+    #[rustfmt::skip]
+    let of_a_queue = [
+        "queue_paused", "queue_offline", "queue_paper_out", "queue_paper_jam", "queue_door_open",
+        "queue_user_intervention", "queue_error",
+    ];
+    let words = [&words[..], &more, &of_a_queue].concat();
     let v = json!({"ready": "no", "reasons": words, "source": "printer_answer"});
     let status = read(&v);
     let want = [
@@ -436,12 +443,20 @@ fn whether_a_printer_is_ready_is_said_in_these_words_and_open_to_new_ones() {
         StatusReason::CutterError,
         StatusReason::NoAnswer,
         StatusReason::NotConnected,
+        StatusReason::QueuePaused,
+        StatusReason::QueueOffline,
+        StatusReason::QueuePaperOut,
+        StatusReason::QueuePaperJam,
+        StatusReason::QueueDoorOpen,
+        StatusReason::QueueUserIntervention,
+        StatusReason::QueueError,
     ];
     assert_eq!((status.ready, &status.reasons[..]), (Ready::No, &want[..]));
     assert_eq!(serde_json::to_value(&status).unwrap(), v);
     for (ready, source) in [
         ("yes", "usb_port_status"),
         ("unknown", "none"),
+        ("unknown", "windows_queue"),
         ("no", "port_signal"),
     ] {
         let v = json!({"ready": ready, "reasons": [], "source": source});
@@ -454,6 +469,37 @@ fn whether_a_printer_is_ready_is_said_in_these_words_and_open_to_new_ones() {
         source: StatusSource::Unknown,
     };
     assert_eq!(read(&v), want);
+}
+
+/// What was seen of a job in a Windows queue, and what the queue shows of its printer.
+#[test]
+fn what_a_windows_queue_says_keeps_its_words_and_is_open_to_new_ones() {
+    use print_contract::v2::{QueueSeen, WindowsQueue};
+    for (word, seen) in [
+        ("delivered", QueueSeen::Delivered),
+        ("waiting", QueueSeen::Waiting),
+        ("stuck", QueueSeen::Stuck),
+        ("cancelled", QueueSeen::Cancelled),
+        ("deleted", QueueSeen::Deleted),
+    ] {
+        assert_eq!(serde_json::to_value(seen).unwrap(), json!(word));
+        let answer = json!({"schema_version": 2, "outcome": "printed", "job_id": "a",
+                            "queue": word});
+        let read: JobAnswer = serde_json::from_value(answer).unwrap();
+        assert_eq!(read.queue, Some(seen));
+    }
+    let new: QueueSeen = serde_json::from_value(json!("moved")).unwrap();
+    assert_eq!(new, QueueSeen::Unknown);
+    // An answer from before it, and one that has nothing to say of a queue.
+    let old = json!({"schema_version": 2, "outcome": "printed", "job_id": "a"});
+    let old: JobAnswer = serde_json::from_value(old).unwrap();
+    assert_eq!(old.queue, None);
+    assert!(serde_json::to_value(&old).unwrap().get("queue").is_none());
+
+    let v = json!({"flags": ["paper out", "printing"], "jobs": 3});
+    let read: WindowsQueue = serde_json::from_value(v.clone()).unwrap();
+    assert_eq!((read.flags.len(), read.jobs), (2, Some(3)));
+    assert_eq!(serde_json::to_value(&read).unwrap(), v);
 }
 
 /// A paper, a cutter or a way to draw QR codes that a newer service has does not break an older
@@ -526,6 +572,11 @@ fn the_reason_codes_are_version_ones_that_still_apply_and_version_twos_own() {
             "usb_described_twice",
             "usb_interface_taken",
             "usb_open_failed",
+            "queue_error",
+            "queue_job_cancelled",
+            "queue_offline",
+            "queue_paper_out",
+            "queue_user_intervention",
         ])
         .collect();
     let mut have = reason::ALL.to_vec();

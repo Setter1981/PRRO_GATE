@@ -6,9 +6,9 @@
 use print_contract::v2::{
     Ability, About, Align, Capabilities, Cutter, Double, DriverPage, ErrorAnswer, JobAnswer,
     LabelPrinterInfo, Outcome, PaperBase, Preview, PreviewKind, PreviewLine, PrinterList,
-    PrinterStatus, QrDrawing, Ready, SerialPortInfo, SerialPortList, SkippedItem, State, Status,
-    StatusReason, StatusSource, Substituted, SystemPrinter, SystemPrinterList, UsbPrinterInfo,
-    UsbPrinterList,
+    PrinterStatus, QrDrawing, QueueSeen, Ready, SerialPortInfo, SerialPortList, SkippedItem, State,
+    Status, StatusReason, StatusSource, Substituted, SystemPrinter, SystemPrinterList,
+    UsbPrinterInfo, UsbPrinterList, WindowsQueue,
 };
 use print_service::config::Platform;
 use print_service::Settings;
@@ -67,7 +67,9 @@ impl Tomorrow {
                 let line = o.contains_key("align");
                 for (key, value) in o.iter_mut() {
                     let grows = match key.as_str() {
-                        "outcome" | "state" | "base" | "cut" | "qr" | "ready" | "source" => true,
+                        "outcome" | "state" | "base" | "cut" | "qr" | "ready" | "source" | "queue" => {
+                            true
+                        }
                         "kind" | "double" => line,
                         _ => false,
                     };
@@ -144,6 +146,7 @@ fn job() -> impl Strategy<Value = JobAnswer> {
         of(replaced),
         (of(any::<u8>()), any::<[bool; 7]>()),
         of(readiness()),
+        seen_in_the_queue(),
     );
     (select(outcomes.to_vec()), said, more).prop_map(|(outcome, said, more)| JobAnswer {
         schema_version: 2,
@@ -169,7 +172,18 @@ fn job() -> impl Strategy<Value = JobAnswer> {
         image_skipped: more.5 .1[5],
         logo_skipped: more.5 .1[6],
         status: more.6,
+        queue: more.7,
     })
+}
+
+fn seen_in_the_queue() -> impl Strategy<Value = Option<QueueSeen>> {
+    of(select(vec![
+        QueueSeen::Delivered,
+        QueueSeen::Waiting,
+        QueueSeen::Stuck,
+        QueueSeen::Cancelled,
+        QueueSeen::Deleted,
+    ]))
 }
 
 fn readiness() -> impl Strategy<Value = Status> {
@@ -182,11 +196,19 @@ fn readiness() -> impl Strategy<Value = Status> {
         StatusReason::CutterError,
         StatusReason::NoAnswer,
         StatusReason::NotConnected,
+        StatusReason::QueuePaused,
+        StatusReason::QueueOffline,
+        StatusReason::QueuePaperOut,
+        StatusReason::QueuePaperJam,
+        StatusReason::QueueDoorOpen,
+        StatusReason::QueueUserIntervention,
+        StatusReason::QueueError,
     ];
     let sources = [
         StatusSource::PortSignal,
         StatusSource::UsbPortStatus,
         StatusSource::PrinterAnswer,
+        StatusSource::WindowsQueue,
         StatusSource::None,
     ];
     let status = (
@@ -305,6 +327,7 @@ fn status() -> impl Strategy<Value = PrinterStatus> {
         of(page),
         some_words(),
         of(readiness()),
+        of((vec(words(), 0..3), of(any::<u32>()))),
     );
     (said, capabilities, more).prop_map(|(said, capabilities, more)| PrinterStatus {
         schema_version: 2,
@@ -320,6 +343,7 @@ fn status() -> impl Strategy<Value = PrinterStatus> {
         last_printed_at: more.2,
         page: more.3,
         system_printer: more.4,
+        windows_queue: more.6.map(|(flags, jobs)| WindowsQueue { flags, jobs }),
     })
 }
 

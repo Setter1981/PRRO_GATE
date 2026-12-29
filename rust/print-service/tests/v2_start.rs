@@ -285,11 +285,14 @@ fn without_a_settings_file_the_program_serves_and_says_what_it_is() {
     assert_eq!(a.platform, std::env::consts::OS);
     assert_eq!(a.service_version, env!("CARGO_PKG_VERSION"));
     #[rustfmt::skip]
-    let features = [
+    let mut features = vec![
         "serial", "unencodable", "qr_picture", "barcode", "condensed", "beep", "density", "preview",
         "text_scale", "underline", "inverse", "table", "image", "logo", "raw",
         "status", "usb", "print_area", "label", "drawn_text",
     ];
+    if cfg!(windows) {
+        features.push("windows_queue");
+    }
     assert_eq!(a.features, features);
     assert_eq!(a.ignored_settings, [""; 0]);
     // The version and the commit (`unknown` when built from no checkout).
