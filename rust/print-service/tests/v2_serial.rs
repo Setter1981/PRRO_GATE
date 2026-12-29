@@ -475,6 +475,32 @@ async fn a_slow_port_has_a_time_of_its_own_for_a_font() {
     assert_eq!(written, [b"DOWNLOAD F,\"SANS.TTF\",4,\0\x01\0\0"]);
 }
 
+/// The wire's own time comes on top of what a batch has for its labels.
+#[tokio::test]
+async fn a_slow_port_has_time_for_every_label_of_a_batch() {
+    let ports = Arc::new(FakePorts::default());
+    let settings = Settings {
+        write_timeout: SHORT,
+        label_time: SHORT / 5,
+        ..Settings::default()
+    };
+    let app = on(&ports, &settings).0;
+    ports.set(|s| s.taking = Taking::Nothing);
+    let item = json!({"kind": "text", "x_mm": 0, "y_mm": 0, "field": "n"});
+    let record = json!({"copies": 3, "values": {"n": "x"}});
+    let records = [record.clone(), record];
+    let label = json!({"width_mm": 58, "height_mm": 40, "items": [item], "records": records});
+    let label = for_labels("label", label);
+    let (_, shown) = post(&app, "/v2/label/preview", &label).await;
+    let bytes = shown["bytes"].as_u64().unwrap() as usize;
+    let (_, a) = post(&app, "/v2/label", &label).await;
+    assert_eq!(a["reason_code"], "device_timeout", "{a}");
+    let allowed = SHORT + 6 * (SHORT / 5) + wire_time(bytes, 9600);
+    let within = format!("within {} ms", allowed.as_millis());
+    let text = a["reason_text"].as_str().unwrap();
+    assert!(text.contains(&within), "{text}, not {within}");
+}
+
 /// What the port cannot take in the time a font has is not begun: 10 bits a byte, and a fifth on top.
 #[tokio::test]
 async fn a_font_that_a_port_is_too_slow_for_is_refused_before_anything_is_sent() {

@@ -56,6 +56,7 @@
 //! | `cut_every` | with `after_print` `cut` only: 1 to 999, a cut after so many labels | 1 |
 //! | `print_mode` | `direct_thermal`, `thermal_transfer` (with a ribbon) | not sent |
 //! | `items` | 1 to 200 of them | required |
+//! | `records` | "A batch of labels by one template" below | one label |
 //!
 //! What is not sent stays as the printer has it, **and what was sent once stays too**: a printer keeps
 //! these settings for the labels that come next. ZPL moves a label back up by 120 dots at most (240 at
@@ -111,6 +112,39 @@
 //! one is sent as FNC1, and every other as the character itself. Without it the code has just these
 //! characters.
 //!
+//! ## A batch of labels by one template
+//!
+//! With `records` one request prints many labels that differ in their contents alone. An item then says
+//! `field` instead of its `text` or `data`: the name of the value each record has for it.
+//!
+//! ```json
+//! {"width_mm": 58, "height_mm": 40,
+//!  "items": [
+//!    {"kind": "text", "x_mm": 2, "y_mm": 2, "field": "name"},
+//!    {"kind": "barcode", "x_mm": 2, "y_mm": 10, "symbology": "ean13", "field": "code"}],
+//!  "records": [
+//!    {"values": {"name": "Bread", "code": "482000000001"}},
+//!    {"copies": 3, "values": {"name": "Milk", "code": "482000000002"}}]}
+//! ```
+//!
+//! | field of a record | values | default |
+//! |---|---|---|
+//! | `values` | the values by their names, all of them strings; of an `image` it is the PNG in base64 | required |
+//! | `copies` | 1 to 999 | 1 |
+//!
+//! There are 1 to 1000 records ([`RECORDS`]). Refused `bad_request`: an item with both `field` and its
+//! own content, or with neither; a `field` without `records`; `records` when no item has a `field`;
+//! `label.copies` with `records`; a record without a value that an item names. A value an item cannot take
+//! is refused by the same reason as in a single label, and the answer has the
+//! [`record_index`](super::JobAnswer::record_index) beside the `item_index`, both from 0. A value that no
+//! item names is passed over: one set of data may serve several templates. All records are checked before
+//! anything is sent.
+//!
+//! A batch is **one job**: one `job_id`, one outcome, and the same batch sent again is not printed again. One
+//! that broke off in the middle is `failed`, and how many labels came out is not known. It comes to
+//! [`MAX_BATCH_BYTES`] at most. The printer has more time for it than for a single label: its paper moves
+//! while it is sent (`label_time_ms` of the service's settings for each copy).
+//!
 //! ## A font loaded into the printer
 //!
 //! The fonts a printer comes with often have no Ukrainian letters. `POST /v2/label/font` puts a
@@ -158,8 +192,10 @@
 //! ## Preview
 //!
 //! `POST /v2/label/preview` takes the same body and answers what the printer would get
-//! ([`LabelPreview`]), a picture's dots as `<1024 bytes>`. Nothing is printed, queued or remembered.
+//! ([`LabelPreview`]), a picture's dots as `<1024 bytes>`. Of a batch it has the first two records, and
+//! how many more there are. Nothing is printed, queued or remembered.
 
+use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
 use serde::{Deserialize, Serialize};
@@ -170,6 +206,12 @@ use crate::Align;
 
 /// How many items a label may have.
 pub const ITEMS: RangeInclusive<usize> = 1..=200;
+
+/// How many records a batch may have.
+pub const RECORDS: RangeInclusive<usize> = 1..=1000;
+
+/// The most bytes a batch may come to, all its labels together.
+pub const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 /// The item kinds (the `kind` of a [`LabelItem`]).
 pub const ITEM_KINDS: &[&str] = &[
@@ -426,6 +468,20 @@ pub struct Label {
     pub print_mode: Option<PrintMode>,
     /// [`ITEMS`] of them.
     pub items: Vec<LabelItem>,
+    /// [`RECORDS`] of them: a batch, with a label for each. Without `copies`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub records: Option<Vec<Record>>,
+}
+
+/// What one label of a batch has in the `field`s of the items.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Record {
+    /// One of [`COPIES`] (default 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copies: Option<u16>,
+    /// By the names the items call them by. One that no item names is passed over.
+    pub values: BTreeMap<String, String>,
 }
 
 /// How a printer sees where a label ends.
@@ -471,14 +527,18 @@ pub enum PrintMode {
     ThermalTransfer,
 }
 
-/// One thing on a label. Its corner is at `x_mm`, `y_mm`.
+/// One thing on a label. Its corner is at `x_mm`, `y_mm`. What a `line` and a `box` have not, the others
+/// have one of: their own `text` or `data`, or in a batch the `field` it is in.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LabelItem {
     Text {
         x_mm: f64,
         y_mm: f64,
-        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field: Option<String>,
         /// The printer's own name of it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         font: Option<String>,
@@ -510,7 +570,10 @@ pub enum LabelItem {
         x_mm: f64,
         y_mm: f64,
         symbology: Symbology,
-        data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field: Option<String>,
         /// One of [`BARCODE_MM`] (default [`DEFAULT_BARCODE_MM`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         height_mm: Option<f64>,
@@ -527,7 +590,10 @@ pub enum LabelItem {
         x_mm: f64,
         y_mm: f64,
         /// At most [`Ecc::max_bytes`].
-        data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field: Option<String>,
         /// One of [`CELLS`] (default [`DEFAULT_CELL`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cell: Option<u8>,
@@ -542,7 +608,10 @@ pub enum LabelItem {
         x_mm: f64,
         y_mm: f64,
         /// [`DATAMATRIX_CHARS`] of them. A [`GS`] at the beginning makes it a GS1 code.
-        data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field: Option<String>,
         /// One of [`CELLS`] (default [`DEFAULT_CELL`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         module: Option<u8>,
@@ -553,7 +622,10 @@ pub enum LabelItem {
         x_mm: f64,
         y_mm: f64,
         /// [`PDF417_CHARS`] of them.
-        data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field: Option<String>,
         /// One of [`PDF417_MODULES`] (default [`DEFAULT_MODULE`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         module: Option<u8>,
@@ -567,7 +639,10 @@ pub enum LabelItem {
         x_mm: f64,
         y_mm: f64,
         /// As [`super::Item::Image`]'s.
-        data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field: Option<String>,
         /// The widest it may be, before it is turned (default: what is left of the label).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         width_mm: Option<f64>,
@@ -655,9 +730,10 @@ impl Ecc {
 pub struct LabelPreview {
     pub schema_version: u32,
     /// The commands, with the letters as they are printed; the dots of a picture and the file of a font
-    /// are only counted: `<1024 bytes>`.
+    /// are only counted: `<1024 bytes>`. Of a batch, the first two records and a line about the others:
+    /// `… 198 more records`.
     pub commands: String,
-    /// How many bytes it is.
+    /// How many bytes it is; of a batch, the whole of it.
     pub bytes: usize,
     /// As [`super::JobAnswer::substituted`].
     #[serde(default, skip_serializing_if = "Option::is_none")]

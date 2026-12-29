@@ -151,6 +151,7 @@ fn job() -> impl Strategy<Value = JobAnswer> {
         reason_text: said.1,
         job_id: said.2,
         item_index: said.3,
+        record_index: said.3,
         character: said.4,
         skipped: more.0,
         duplicate: more.1,

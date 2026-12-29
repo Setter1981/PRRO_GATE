@@ -6,8 +6,8 @@ mod support;
 use std::time::Duration;
 
 use base64::prelude::{Engine, BASE64_STANDARD};
-use print_contract::v2::label::{Label, LabelProfile};
-use print_service::label::{check_profile, ready, Ready};
+use print_contract::v2::label::{Label, LabelProfile, Record};
+use print_service::label::{check_profile, ready, time_of_a_batch, Ready};
 use print_service::Settings;
 use serde_json::{json, Value};
 use support::{refusing_address, Service, StubPrinter};
@@ -1035,6 +1035,318 @@ async fn a_letter_that_may_not_be_replaced_refuses_the_label() {
             assert_eq!(a["character"], sign);
         }
     }
+}
+
+// ── a batch ──────────────────────────────────────────────────────────────────
+
+/// Two records of a template, one of them with a value nobody asks for.
+fn batch() -> Value {
+    let mut batch = label(&json!([
+        {"kind": "text", "x_mm": 2, "y_mm": 2, "field": "name"},
+        {"kind": "line", "x_mm": 0, "y_mm": 8, "width_mm": 58, "height_mm": 0.5},
+        {"kind": "barcode", "x_mm": 2, "y_mm": 10, "symbology": "ean13", "field": "code"},
+    ]));
+    batch["records"] = json!([
+        {"values": {"name": "Хліб", "code": "482000000001", "price": "32.50"}},
+        {"copies": 3, "values": {"name": "Молоко", "code": "4006381333931"}},
+    ]);
+    batch
+}
+
+#[test]
+fn a_batch_is_a_label_for_each_record() {
+    let mut batch = batch();
+    batch["direction"] = json!(1);
+    let tspl = made(&batch, &json!({"language": "tspl", "density": 8}));
+    let line = "BAR 0,64,464,4\r\n";
+    let want = [
+        "SIZE 58 mm,40 mm\r\nGAP 2 mm,0 mm\r\nDIRECTION 1\r\nCODEPAGE 1251\r\nDENSITY 8\r\n",
+        "CLS\r\nTEXT 16,16,\"2\",0,1,1,\"Хліб\"\r\n",
+        line,
+        "BARCODE 16,80,\"EAN13\",80,1,0,2,2,\"482000000001\"\r\nPRINT 1,1\r\n",
+        "CLS\r\nTEXT 16,16,\"2\",0,1,1,\"Молоко\"\r\n",
+        line,
+        "BARCODE 16,80,\"EAN13\",80,1,0,2,2,\"400638133393\"\r\nPRINT 1,3\r\n",
+    ];
+    assert_eq!(tspl.shown(), want.concat());
+    let bytes = tspl.bytes();
+    assert_eq!(bytes.len(), want.concat().chars().count());
+    let bread = b"\"\xD5\xEB\xB3\xE1\"";
+    assert!(bytes.windows(bread.len()).any(|w| w == bread));
+
+    let zpl = made(&batch, &json!({"language": "zpl", "speed": 4}));
+    let head = "^XA\n^CI28\n^PW464\n^LL320\n^MNY\n^POI\n^PR4\n";
+    let line = "^FO0,64^GB464,4,4^FS\n";
+    let want = [
+        head,
+        "^FO16,16^A0N,20,20^FDХліб^FS\n",
+        line,
+        "^FO16,80^BY2,3^BEN,80,Y,N^FD482000000001^FS\n^PQ1\n^XZ\n",
+        head,
+        "^FO16,16^A0N,20,20^FDМолоко^FS\n",
+        line,
+        "^FO16,80^BY2,3^BEN,80,Y,N^FD400638133393^FS\n^PQ3\n^XZ\n",
+    ];
+    assert_eq!(zpl.shown(), want.concat());
+    assert_eq!(zpl.bytes(), want.concat().as_bytes());
+}
+
+/// Every kind that has something in it takes it from a record, and prints what a single label does.
+#[test]
+fn every_item_with_a_content_may_have_a_field() {
+    for language in ["tspl", "zpl"] {
+        let profile = json!({"language": language});
+        for item in right_items().as_array().unwrap() {
+            let own = ["text", "data"];
+            let own = own.into_iter().find(|key| item[*key].is_string());
+            let mut of_a_field = item.clone();
+            let of_the_item = of_a_field.as_object_mut().unwrap();
+            let Some(content) = own.and_then(|own| of_the_item.remove(own)) else {
+                assert!(["line", "box"].contains(&item["kind"].as_str().unwrap()));
+                continue;
+            };
+            of_the_item.insert("field".into(), json!("f"));
+            let mut batch = label(&json!([of_a_field]));
+            batch["records"] = json!([{"values": {"f": content}}]);
+            let batch = made(&batch, &profile).shown();
+            let (command, _) = command(language, item);
+            assert!(batch.contains(&command), "{batch}, not {command}");
+        }
+    }
+}
+
+/// A letter of the template is one letter, however many labels it is on.
+#[test]
+fn what_is_replaced_in_a_batch_is_counted_by_the_text() {
+    let mut batch = batch();
+    let own = json!({"kind": "text", "x_mm": 2, "y_mm": 30, "text": "☺"});
+    batch["items"].as_array_mut().unwrap().push(own);
+    batch["records"][1]["values"]["name"] = json!("☺ 漢");
+    let made = made(&batch, &json!({"language": "tspl"}));
+    let names: String = made.substituted.characters.iter().collect();
+    assert_eq!((made.substituted.count, names.as_str()), (3, "☺漢"));
+}
+
+#[tokio::test]
+async fn a_wrong_batch_is_refused_by_its_record_and_its_item() {
+    let stub = StubPrinter::recording().await;
+    let svc = Service::start("").await;
+    let of = |language: &str| {
+        let mut body = request(&stub.address(), &json!({"language": language}), &batch());
+        let code = json!({"kind": "qr", "x_mm": 40, "y_mm": 20, "field": "qr"});
+        let image = json!({"kind": "image", "x_mm": 1, "y_mm": 30, "field": "logo"});
+        let items = body["label"]["items"].as_array_mut().unwrap();
+        items.extend([code, image]);
+        for record in body["label"]["records"].as_array_mut().unwrap() {
+            record["values"]["qr"] = json!("a");
+            record["values"]["logo"] = json!(picture(&["#"]));
+        }
+        body
+    };
+    let tall = json!(png(1, &[0; 200]));
+    #[rustfmt::skip]
+    let wrong = [
+        ("name", json!(null), 0, "bad_request", "values: invalid type: null, expected a string"),
+        ("price", json!(32.5), 0, "bad_request", "values: invalid type: floating point"),
+        ("name", json!("a\nb"), 0, "char_not_in_code_page", "item 0: U+000A (a control"),
+        ("code", json!("12345"), 2, "bad_request", "item 2: barcode.data of ean13 must be 12"),
+        ("code", json!("4006381333932"), 2, "bad_request", "check digit 2, and it must be 1"),
+        ("qr", json!(""), 3, "bad_request", "item 3: qr.data must be 1 to 2331"),
+        ("logo", json!("?"), 4, "bad_request", "item 4: image.data is not base64"),
+        ("logo", tall, 4, "bad_request", "item 4: image: it ends at dot 9 across"),
+    ];
+    for language in ["tspl", "zpl"] {
+        for (field, value, item, reason, part) in &wrong {
+            let mut body = of(language);
+            body["label"]["records"][1]["values"][field] = value.clone();
+            let a = refused(&svc, &body, reason, part).await;
+            let text = a["reason_text"].as_str().unwrap();
+            assert!(text.starts_with("record 1: "), "{text}");
+            assert_eq!(a["record_index"], 1, "{a}");
+            // Of a record that cannot be read no item is known.
+            let of_an_item = !part.starts_with("values");
+            assert_eq!(a["item_index"] == *item, of_an_item, "{a}");
+        }
+        for (field, item) in [("name", 0), ("code", 2), ("qr", 3), ("logo", 4)] {
+            let mut body = of(language);
+            let values = &mut body["label"]["records"][1]["values"];
+            values.as_object_mut().unwrap().remove(field);
+            let kind = body["label"]["items"][item]["kind"].clone();
+            let kind = kind.as_str().unwrap();
+            let part = format!("record 1: item {item}: {kind}.field \"{field}\" is not in its values");
+            let a = refused(&svc, &body, "bad_request", &part).await;
+            assert_eq!((&a["record_index"], &a["item_index"]), (&json!(1), &json!(item)));
+        }
+    }
+
+    // What only one language does not take, and a letter that may not be replaced.
+    let mut body = of("tspl");
+    body["label"]["records"][0]["values"]["name"] = json!("a\\[R]");
+    let part = "record 0: item 0: text.text has \"\\\\[\" in it";
+    refused(&svc, &body, "bad_request", part).await;
+    body["label"]["records"][0]["values"]["name"] = json!("漢");
+    body["printer"]["label_profile"]["unencodable"] = json!("refuse");
+    let a = refused(&svc, &body, "char_not_in_code_page", "record 0: item 0").await;
+    assert_eq!((&a["character"], &a["record_index"]), (&json!("漢"), &json!(0)));
+    assert_eq!(stub.connections(), 0);
+}
+
+#[tokio::test]
+async fn a_batch_that_is_put_together_wrong_is_refused() {
+    let svc = Service::start("").await;
+    let of = |change: &dyn Fn(&mut Value)| {
+        let profile = json!({"language": "tspl"});
+        let mut body = request("192.0.2.10:9100", &profile, &batch());
+        change(&mut body["label"]);
+        body
+    };
+    let one = json!({"values": {"name": "a", "code": "482000000001"}});
+    #[rustfmt::skip]
+    let wrong: [(&dyn Fn(&mut Value), &str); 13] = [
+        (&|l| l["records"] = Value::Null, "item 0: text.field is for a label with records"),
+        (&|l| l["records"] = json!([]), "label.records: their number 0 is outside 1..=1000"),
+        (&|l| l["records"] = json!(vec![one.clone(); 1001]), "their number 1001 is outside"),
+        (&|l| l["records"] = json!({}), "label.records: invalid type: map, expected a sequence"),
+        (&|l| l["records"][1] = json!("a"), "record 1: it must be a JSON object"),
+        (&|l| l["records"][1] = json!({"copies": 2}), "record 1: missing field `values`"),
+        (&|l| l["records"][1]["copy"] = json!(2), "record 1: unknown field `copy`"),
+        (&|l| l["records"][1]["copies"] = json!(0), "record 1: copies 0 is outside 1..=999"),
+        (&|l| l["records"][0]["copies"] = json!(1000), "record 0: copies 1000 is outside"),
+        (&|l| l["copies"] = json!(1), "label.copies is not for a label with records"),
+        (&|l| l["items"] = json!([{"kind": "text", "x_mm": 0, "y_mm": 0, "text": "a"}]),
+            "label.records: no item has a field"),
+        (&|l| l["items"][0]["text"] = json!("a"), "item 0: text.text or field: give one or"),
+        (&|l| l["items"][2]["field"] = Value::Null, "item 2: barcode.data is missing (or field"),
+    ];
+    for (change, part) in wrong {
+        refused(&svc, &of(change), "bad_request", part).await;
+    }
+    let none = of(&|l| l["items"][1]["field"] = json!("name"));
+    refused(&svc, &none, "bad_request", "unknown field `field`").await;
+}
+
+/// All of it together has a limit, whatever a record is.
+#[test]
+fn a_batch_is_no_longer_than_it_may_be() {
+    // 1 mebibyte is the most of a single label; here each has a half.
+    let white = png(2048, &vec![255; 2048 * 2048]);
+    let mut label = json!({"width_mm": 300, "height_mm": 300, "items": [
+        {"kind": "text", "x_mm": 0, "y_mm": 0, "field": "n"},
+        {"kind": "image", "x_mm": 0, "y_mm": 0, "data": white}]});
+    let profile = json!({"language": "tspl", "dpi": 600});
+    let profile: LabelProfile = serde_json::from_value(profile).unwrap();
+    let mut of = |records: usize| {
+        label["records"] = json!(vec![json!({"values": {"n": "a"}}); records]);
+        let label: Label = serde_json::from_value(label.clone()).unwrap();
+        ready(&label, &profile).map(|ready| ready.bytes().len())
+    };
+    assert!((3_600_000..4_194_304).contains(&of(7).unwrap()));
+    let refused = of(8).unwrap_err();
+    assert_eq!((refused.code, refused.record_index), ("bad_request", None));
+    let part = "bytes at least, more than 4194304: send it in parts";
+    assert!(refused.text.starts_with("the batch comes to 419"), "{refused:?}");
+    assert!(refused.text.ends_with(part), "{refused:?}");
+}
+
+/// A batch is one job, by one id, and its preview has the first two records.
+#[tokio::test]
+async fn a_batch_goes_the_way_of_a_label() {
+    let stub = StubPrinter::recording().await;
+    let svc = Service::start("").await;
+    for language in ["tspl", "zpl"] {
+        let profile = json!({"language": language});
+        let mut body = request(&stub.address(), &profile, &batch());
+        let two = made(&body["label"], &profile);
+        let (_, shown) = post(&svc, "/v2/label/preview", &body).await;
+        assert_eq!(shown["commands"], json!(two.shown()));
+        for (more, line) in [(1, "… 1 more record\n"), (198, "… 198 more records\n")] {
+            let records = body["label"]["records"].as_array_mut().unwrap();
+            records.truncate(2);
+            records.extend(vec![records[0].clone(); more]);
+            let (code, shown) = post(&svc, "/v2/label/preview", &body).await;
+            assert_eq!(code, 200, "{shown}");
+            assert_eq!(shown["commands"], json!(two.shown() + line));
+            assert_eq!(shown["bytes"], made(&body["label"], &profile).bytes().len());
+        }
+        let before = stub.connections();
+        body["job_id"] = json!(language);
+        let (code, a) = post(&svc, "/v2/label", &body).await;
+        let want = json!({"schema_version": 2, "outcome": "printed", "job_id": language});
+        assert_eq!((code, a), (200, want));
+        let jobs = stub.wait_jobs(before + 1, SOON).await;
+        assert_eq!(jobs[before], made(&body["label"], &profile).bytes());
+        let prints = match language {
+            "tspl" => "PRINT 1,",
+            _ => "^PQ",
+        };
+        assert_eq!(count(&jobs[before], prints), 200);
+        // Again, and then with one copy more of one label.
+        let (_, a) = post(&svc, "/v2/label", &body).await;
+        assert_eq!(a["duplicate"], true, "{a}");
+        body["label"]["records"][199]["copies"] = json!(2);
+        let (_, a) = post(&svc, "/v2/label", &body).await;
+        assert_eq!(a["job_id_reused"], true, "{a}");
+        stub.wait_jobs(before + 2, SOON).await;
+        assert_eq!(stub.connections(), before + 2);
+    }
+}
+
+/// How many times `what` is in `bytes`.
+fn count(bytes: &[u8], what: &str) -> usize {
+    let at = bytes.windows(what.len());
+    at.filter(|w| *w == what.as_bytes()).count()
+}
+
+/// A printer takes a batch as fast as it prints it, so its time grows with the labels; a single label
+/// has the ordinary one, whatever its copies are.
+#[tokio::test]
+async fn a_slow_printer_has_time_for_every_label_of_a_batch() {
+    let long = json!({"kind": "text", "x_mm": 0, "y_mm": 0, "text": "a".repeat(3000)});
+    let mut single = label(&json!(vec![long; 100]));
+    single["copies"] = json!(3);
+    let mut batch = single.clone();
+    batch.as_object_mut().unwrap().remove("copies");
+    batch["items"][0] = json!({"kind": "text", "x_mm": 0, "y_mm": 0, "field": "n"});
+    batch["records"] = json!([{"values": {"n": "a"}}, {"copies": 2, "values": {"n": "b"}}]);
+    let profile = json!({"language": "tspl"});
+    let settings = "write_timeout_ms = 300\nlabel_time_ms = 700";
+    let svc = Service::start(settings).await;
+
+    let stub = StubPrinter::paused().await;
+    // What did not go out by then is said to have had this long: three labels, and what every job has.
+    for (label, within) in [(&single, "within 300 ms"), (&batch, "within 2400 ms")] {
+        let body = request(&stub.address(), &profile, label);
+        let (code, a) = post(&svc, "/v2/label", &body).await;
+        let said = (code, a["reason_code"].as_str());
+        assert_eq!(said, (502, Some("device_timeout")), "{a}");
+        let text = a["reason_text"].as_str().unwrap();
+        assert!(text.contains(within), "{text}, not {within}");
+    }
+
+    let stub = StubPrinter::paused().await;
+    let body = request(&stub.address(), &profile, &batch);
+    let later = async {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        stub.release();
+    };
+    let ((code, a), ()) = tokio::join!(post(&svc, "/v2/label", &body), later);
+    assert_eq!((code, &a["outcome"]), (200, &json!("printed")), "{a}");
+    assert_eq!(stub.wait_jobs(1, SOON).await[0], made(&batch, &profile).bytes());
+}
+
+#[test]
+fn the_time_of_a_batch_has_an_end() {
+    let records = |copies: &[u16]| -> Vec<Record> {
+        let of = |n: &u16| json!({"copies": n, "values": {}});
+        let records = copies.iter().map(of);
+        records.map(|r| serde_json::from_value(r).unwrap()).collect()
+    };
+    let (five, each) = (Duration::from_secs(5), Duration::from_millis(1500));
+    let time = |records: &[Record], each| time_of_a_batch(records, five, each).as_millis();
+    assert_eq!(time(&records(&[1, 4]), each), 12_500);
+    assert_eq!(time(&records(&[999]), Duration::ZERO), 5_000);
+    let many = records(&[999; 1000]);
+    assert_eq!(time(&many, Duration::from_secs(60)), 3_600_000);
 }
 
 // ── the way through the service ──────────────────────────────────────────────

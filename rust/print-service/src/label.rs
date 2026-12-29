@@ -5,12 +5,14 @@
 //! What a language writes in another way is decided in its module; what is wrong whatever the language
 //! is refused here.
 
+use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::ops::RangeInclusive;
+use std::time::Duration;
 
 use print_contract::v2::label::{
     self as wire, AfterPrint, BarcodeText, Ecc, Label, LabelCodePage, LabelCut, LabelItem,
-    LabelLanguage, LabelProfile, Media, PrintMode, Symbology,
+    LabelLanguage, LabelProfile, Media, PrintMode, Record, Symbology, MAX_BATCH_BYTES,
 };
 use print_contract::v2::{reason, Unencodable, BARCODE_CHARS, MAX_RAW_BYTES};
 use print_contract::Align;
@@ -104,7 +106,7 @@ impl Display for Tenths {
     }
 }
 
-/// A label that is right, in the printer's dots.
+/// What is said of a label as a whole, right and in the printer's dots.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Sheet {
     /// Across and down, with the paper fed after the label.
@@ -113,7 +115,6 @@ pub(crate) struct Sheet {
     pub media: Media,
     /// The gap, or the height of the mark.
     pub gap: Tenths,
-    pub copies: u16,
     /// To the right and down, in dots.
     pub offset: Option<(i32, i32)>,
     pub direction: Option<u8>,
@@ -125,7 +126,6 @@ pub(crate) struct Sheet {
     pub page: Page,
     pub density: Option<u8>,
     pub speed: Option<u8>,
-    pub items: Vec<Placed>,
 }
 
 /// An item at its place.
@@ -213,12 +213,25 @@ pub(crate) enum Piece {
     Data(Vec<u8>),
 }
 
-/// A label made ready, or a job with a font ([`crate::label_font`]).
+impl Piece {
+    fn commands(text: String) -> Piece {
+        Piece::Commands(text.into_bytes())
+    }
+
+    fn bytes(&self) -> &[u8] {
+        let (Piece::Commands(bytes) | Piece::Data(bytes)) = self;
+        bytes
+    }
+}
+
+/// A label or a batch of them made ready, or a job with a font ([`crate::label_font`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ready {
     pieces: Vec<Piece>,
     page: Page,
     pub substituted: Substituted,
+    /// Of a batch too long to be shown whole: how many of the pieces are, and how many records are not.
+    shown: Option<(usize, usize)>,
 }
 
 impl Ready {
@@ -228,60 +241,202 @@ impl Ready {
             pieces,
             page,
             substituted: Substituted::default(),
+            shown: None,
         }
     }
 
     /// What the printer gets.
     pub fn bytes(&self) -> Vec<u8> {
-        let mut all = Vec::with_capacity(self.len());
-        for piece in &self.pieces {
-            let (Piece::Commands(bytes) | Piece::Data(bytes)) = piece;
-            all.extend(bytes);
-        }
-        all
+        let pieces: Vec<&[u8]> = self.pieces.iter().map(Piece::bytes).collect();
+        pieces.concat()
     }
 
-    fn len(&self) -> usize {
-        let bytes = self.pieces.iter().map(|piece| {
-            let (Piece::Commands(bytes) | Piece::Data(bytes)) = piece;
-            bytes.len()
-        });
-        bytes.sum()
-    }
-
-    /// The same for a person: letters as they are printed, and the bytes of pictures and fonts counted.
+    /// The same for a person: letters as they are printed, the bytes of pictures and fonts counted, and
+    /// of a batch its first [`SHOWN_RECORDS`].
     pub fn shown(&self) -> String {
-        let pieces = self.pieces.iter().map(|piece| match piece {
+        let (pieces, more) = self.shown.unwrap_or((self.pieces.len(), 0));
+        let shown = self.pieces[..pieces].iter().map(|piece| match piece {
             Piece::Commands(bytes) => self.page.decode(bytes),
             Piece::Data(bytes) => format!("<{} bytes>", bytes.len()),
         });
-        pieces.collect()
+        let shown: String = shown.collect();
+        match more {
+            0 => shown,
+            1 => shown + "… 1 more record\n",
+            n => shown + &format!("… {n} more records\n"),
+        }
     }
 }
+
+/// How many records of a batch a preview has.
+const SHOWN_RECORDS: usize = 2;
 
 /// The bytes of `label` for a printer that understands `profile` ([`check_profile`]: it is right).
 pub fn ready(label: &Label, profile: &LabelProfile) -> Result<Ready, Refusal> {
-    let mut substituted = Substituted::default();
-    let sheet = sheet(label, profile, &mut substituted)?;
-    let pieces = match profile.language {
-        LabelLanguage::Tspl => tspl::commands(&sheet),
-        LabelLanguage::Zpl => zpl::commands(&sheet),
-    };
-    let ready = Ready {
-        pieces,
+    let sheet = sheet(label, profile)?;
+    let batch = label.records.is_some();
+    let dpi = profile.dpi.unwrap_or(wire::DEFAULT_DPI);
+    let mut place = Place {
+        label,
+        language: profile.language,
+        dpi,
+        size_dots: (dots(label.width_mm, dpi), dots(label.height_mm, dpi)),
         page: sheet.page,
-        substituted,
+        unencodable: profile.unencodable.unwrap_or_default(),
+        substituted: Substituted::default(),
     };
-    match ready.len() {
-        n if n > MAX_RAW_BYTES => Err(too_long(n)),
-        _ => Ok(ready),
+    let mut out = Out::of(batch);
+    // What is the same on every label is made once, and counted as it comes: a small file of a picture
+    // may unpack to a large one.
+    let mut once = 0;
+    let mut template = Vec::with_capacity(label.items.len());
+    for (index, item) in label.items.iter().enumerate() {
+        let wrong = |e| Refusal::item(reason::BAD_REQUEST, index, format!("{}.{e}", item.kind()));
+        template.push(match content(item).map_err(wrong)? {
+            Content::Field(field) if batch => Part::Field(field, index, item),
+            Content::Field(_) => {
+                return Err(wrong("field is for a label with records".to_string()))
+            }
+            Content::Own(own) => {
+                let made = place.commands(index, item, own)?;
+                once += made.iter().map(|piece| piece.bytes().len()).sum::<usize>();
+                out.fits(once)?;
+                Part::Made(made)
+            }
+        });
+    }
+
+    let single = [Record {
+        copies: label.copies,
+        values: BTreeMap::new(),
+    }];
+    let records = label.records.as_deref().unwrap_or(&single);
+    let (head, before) = match profile.language {
+        LabelLanguage::Tspl if batch => (tspl::head(&sheet, batch), tspl::CLEAR.to_string()),
+        LabelLanguage::Tspl => (tspl::head(&sheet, batch), String::new()),
+        LabelLanguage::Zpl => (String::new(), zpl::head(&sheet)),
+    };
+    out.put(Piece::commands(head))?;
+    let mut shown = None;
+    for (n, record) in records.iter().enumerate() {
+        let of_record = |r: Refusal| if batch { r.in_record(n) } else { r };
+        let copies = within("copies", record.copies.unwrap_or(1), &wire::COPIES);
+        let copies = copies.map_err(|e| of_record(bad(e)))?;
+        out.put(Piece::commands(before.clone()))?;
+        for part in &template {
+            let made = match part {
+                Part::Made(made) => made.clone(),
+                Part::Field(field, index, item) => {
+                    let value = record.values.get(*field).ok_or_else(|| {
+                        let text = format!("{}.field {field:?} is not in its values", item.kind());
+                        Refusal::item(reason::BAD_REQUEST, *index, text)
+                    });
+                    let made = value.and_then(|value| place.commands(*index, item, value));
+                    made.map_err(of_record)?
+                }
+            };
+            for piece in made {
+                out.put(piece)?;
+            }
+        }
+        out.put(Piece::commands(match profile.language {
+            LabelLanguage::Tspl => tspl::print(copies),
+            LabelLanguage::Zpl if batch => zpl::print(&sheet, copies) + "\n",
+            LabelLanguage::Zpl => zpl::print(&sheet, copies),
+        }))?;
+        let more = records.len() - n - 1;
+        if n + 1 == SHOWN_RECORDS && more > 0 {
+            shown = Some((out.pieces.len(), more));
+        }
+    }
+    Ok(Ready {
+        pieces: out.pieces,
+        page: sheet.page,
+        substituted: place.substituted,
+        shown,
+    })
+}
+
+/// How long a printer may take over a batch: what it has for every job, and `each` for each copy, for a
+/// printer whose memory is full takes the rest no faster than it prints.
+pub fn time_of_a_batch(records: &[Record], every_job: Duration, each: Duration) -> Duration {
+    let copies = records.iter().map(|r| u32::from(r.copies.unwrap_or(1)));
+    (every_job + each * copies.sum::<u32>()).min(LONGEST_BATCH)
+}
+
+const LONGEST_BATCH: Duration = Duration::from_secs(3600);
+
+/// An item of a label that is printed for each record.
+enum Part<'a> {
+    /// The same on every one.
+    Made(Vec<Piece>),
+    /// The value by this name, for this item at its index.
+    Field(&'a str, usize, &'a LabelItem),
+}
+
+/// What is in an item.
+enum Content<'a> {
+    Own(&'a str),
+    /// The name of a record's value.
+    Field(&'a str),
+}
+
+/// What `item` has in it, or why that is not said right.
+fn content(item: &LabelItem) -> Result<Content<'_>, String> {
+    let (key, own, field) = match item {
+        LabelItem::Text { text, field, .. } => ("text", text, field),
+        LabelItem::Barcode { data, field, .. }
+        | LabelItem::Qr { data, field, .. }
+        | LabelItem::Datamatrix { data, field, .. }
+        | LabelItem::Pdf417 { data, field, .. }
+        | LabelItem::Image { data, field, .. } => ("data", data, field),
+        LabelItem::Line { .. } | LabelItem::Box { .. } => return Ok(Content::Own("")),
+    };
+    match (own, field) {
+        (Some(own), None) => Ok(Content::Own(own)),
+        (None, Some(field)) => Ok(Content::Field(field)),
+        (Some(_), Some(_)) => Err(format!("{key} or field: give one or the other")),
+        (None, None) => Err(format!("{key} is missing (or field, in a label with records)")),
     }
 }
 
-fn too_long(bytes: usize) -> Refusal {
-    bad(format!(
-        "the label comes to {bytes} bytes, more than {MAX_RAW_BYTES}: its images are too large"
-    ))
+/// The pieces of a job as they are made, and how many bytes they are.
+struct Out {
+    pieces: Vec<Piece>,
+    bytes: usize,
+    batch: bool,
+}
+
+impl Out {
+    fn of(batch: bool) -> Out {
+        Out {
+            pieces: Vec::new(),
+            bytes: 0,
+            batch,
+        }
+    }
+
+    /// Whether a job may have `bytes` of them. Of one that may not the rest is not made: how many it
+    /// would have in the end nobody counts.
+    fn fits(&self, bytes: usize) -> Result<(), Refusal> {
+        let (what, most, why) = match self.batch {
+            true => ("batch", MAX_BATCH_BYTES, "send it in parts"),
+            false => ("label", MAX_RAW_BYTES, "its images are too large"),
+        };
+        if bytes <= most {
+            return Ok(());
+        }
+        Err(bad(format!(
+            "the {what} comes to {bytes} bytes at least, more than {most}: {why}"
+        )))
+    }
+
+    fn put(&mut self, piece: Piece) -> Result<(), Refusal> {
+        self.bytes += piece.bytes().len();
+        self.fits(self.bytes)?;
+        self.pieces.push(piece);
+        Ok(())
+    }
 }
 
 fn bad(text: impl Into<String>) -> Refusal {
@@ -341,12 +496,8 @@ fn tenths(field: &str, mm: f64) -> Result<Tenths, String> {
     Ok(Tenths(tenths as u32))
 }
 
-/// `label` checked and measured.
-fn sheet(
-    label: &Label,
-    profile: &LabelProfile,
-    substituted: &mut Substituted,
-) -> Result<Sheet, Refusal> {
+/// `label` checked and measured, but for its items and its records' values.
+fn sheet(label: &Label, profile: &LabelProfile) -> Result<Sheet, Refusal> {
     let of_label = |e: String| bad(format!("label.{e}"));
     let side = |field: &str, mm: f64| tenths(field, within(field, mm, &wire::SIDE_MM)?);
     let width = side("width_mm", label.width_mm).map_err(of_label)?;
@@ -357,7 +508,7 @@ fn sheet(
     }
     let gap = label.gap_mm.unwrap_or(wire::DEFAULT_GAP_MM);
     let gap = within("gap_mm", gap, &wire::GAP_MM).and_then(|mm| tenths("gap_mm", mm));
-    let copies = within("copies", label.copies.unwrap_or(1), &wire::COPIES);
+    within("copies", label.copies.unwrap_or(1), &wire::COPIES).map_err(of_label)?;
     if media != Media::Continuous && label.feed_mm.is_some() {
         return Err(bad("label.feed_mm is for continuous media only"));
     }
@@ -386,19 +537,34 @@ fn sheet(
     }
     let count = within("items: their number", label.items.len(), &wire::ITEMS);
     count.map_err(of_label)?;
+    if let Some(records) = &label.records {
+        let count = within("records: their number", records.len(), &wire::RECORDS);
+        count.map_err(of_label)?;
+        if label.copies.is_some() {
+            return Err(bad(
+                "label.copies is not for a label with records: each has its own",
+            ));
+        }
+        let named = |item| matches!(content(item), Ok(Content::Field(_)) | Err(_));
+        if !label.items.iter().any(named) {
+            return Err(bad(
+                "label.records: no item has a field, so all the labels would be the same (that is \
+                 label.copies)",
+            ));
+        }
+    }
 
     let default_page = match profile.language {
         LabelLanguage::Tspl => LabelCodePage::Cp1251,
         LabelLanguage::Zpl => LabelCodePage::Utf8,
     };
     let dpi = profile.dpi.unwrap_or(wire::DEFAULT_DPI);
-    let (across, down) = (dots(label.width_mm, dpi), dots(label.height_mm, dpi));
-    let mut sheet = Sheet {
+    let down = dots(label.height_mm + feed_mm, dpi);
+    Ok(Sheet {
         size: (width, Tenths(height.0 + feed.0)),
-        size_dots: (across, dots(label.height_mm + feed_mm, dpi)),
+        size_dots: (dots(label.width_mm, dpi), down),
         media,
         gap: gap.map_err(of_label)?,
-        copies: copies.map_err(of_label)?,
         offset: offset(label, profile.language, dpi).map_err(of_label)?,
         direction: label.direction,
         after_print: label.after_print,
@@ -408,30 +574,7 @@ fn sheet(
         page: Page::of(profile.code_page.unwrap_or(default_page)),
         density: profile.density,
         speed: profile.speed,
-        items: Vec::with_capacity(label.items.len()),
-    };
-    let mut place = Place {
-        label,
-        language: profile.language,
-        dpi,
-        size_dots: (across, down),
-        page: sheet.page,
-        unencodable: profile.unencodable.unwrap_or_default(),
-        substituted,
-    };
-    // Pictures are counted as they come: a small file may unpack to a large one.
-    let mut picture_bytes = 0;
-    for (index, item) in label.items.iter().enumerate() {
-        let placed = place.item(index, item)?;
-        if let What::Image { dots, .. } = &placed.what {
-            picture_bytes += dots.len();
-            if picture_bytes > MAX_RAW_BYTES {
-                return Err(too_long(picture_bytes));
-            }
-        }
-        sheet.items.push(placed);
-    }
-    Ok(sheet)
+    })
 }
 
 /// How far everything is moved, if it was said.
@@ -465,20 +608,34 @@ struct Place<'a> {
     size_dots: (u32, u32),
     page: Page,
     unencodable: Unencodable,
-    substituted: &'a mut Substituted,
+    substituted: Substituted,
 }
 
 /// The rounding of a place and of a size may add up to a dot more than the label has.
 const ROUNDING: u32 = 1;
 
 impl Place<'_> {
-    fn item(&mut self, index: usize, item: &LabelItem) -> Result<Placed, Refusal> {
-        let text = match item {
-            LabelItem::Text { text, .. } => self.text(index, text)?,
-            _ => String::new(),
+    /// The commands of `item` with this in it.
+    fn commands(
+        &mut self,
+        index: usize,
+        item: &LabelItem,
+        content: &str,
+    ) -> Result<Vec<Piece>, Refusal> {
+        let text;
+        let content = match item {
+            LabelItem::Text { .. } => {
+                text = self.text(index, content)?;
+                text.as_str()
+            }
+            _ => content,
         };
-        self.placed(item, text)
-            .map_err(|e| Refusal::item(reason::BAD_REQUEST, index, e))
+        let placed = self.placed(item, content);
+        let placed = placed.map_err(|e| Refusal::item(reason::BAD_REQUEST, index, e))?;
+        Ok(match self.language {
+            LabelLanguage::Tspl => tspl::command(&placed, self.page),
+            LabelLanguage::Zpl => zpl::command(&placed),
+        })
     }
 
     /// `text` as it is printed: what the code page lacks replaced, or refused.
@@ -496,8 +653,8 @@ impl Place<'_> {
         }
     }
 
-    /// `item` in dots; `text`: a text item's, ready to be printed.
-    fn placed(&self, item: &LabelItem, text: String) -> Result<Placed, String> {
+    /// `item` in dots, with this in it; a text item's is ready to be printed.
+    fn placed(&self, item: &LabelItem, content: &str) -> Result<Placed, String> {
         let (x_mm, y_mm, rotate) = match item {
             LabelItem::Text {
                 x_mm, y_mm, rotate, ..
@@ -535,7 +692,7 @@ impl Place<'_> {
         }
         let (x, y) = (dots(x_mm, self.dpi), dots(y_mm, self.dpi));
         let rotate = one_of("rotate", rotate.unwrap_or(0), wire::ROTATIONS).map_err(named)?;
-        let what = self.what(item, text, (x, y), rotate).map_err(named)?;
+        let what = self.what(item, content, (x, y), rotate).map_err(named)?;
         // What the service knows the size of must be on the label whole.
         let (width, height) = match &what {
             What::Line { width, height } | What::Box { width, height, .. } => (*width, *height),
@@ -569,7 +726,7 @@ impl Place<'_> {
     fn what(
         &self,
         item: &LabelItem,
-        text: String,
+        content: &str,
         at: (u32, u32),
         rotate: u16,
     ) -> Result<What, String> {
@@ -585,7 +742,7 @@ impl Place<'_> {
                 align,
                 ..
             } => {
-                self.own_signs("text", &text)?;
+                self.own_signs("text", content)?;
                 let scale = |field, n: &Option<u8>| within(field, n.unwrap_or(1), &wire::SCALES);
                 let mut scale = (scale("scale_x", scale_x)?, scale("scale_y", scale_y)?);
                 let scaled = scale_x.is_some() || scale_y.is_some();
@@ -649,7 +806,7 @@ impl Place<'_> {
                     None => None,
                 };
                 What::Text {
-                    text,
+                    text: content.to_string(),
                     font,
                     scale,
                     height,
@@ -658,7 +815,6 @@ impl Place<'_> {
             }
             LabelItem::Barcode {
                 symbology,
-                data,
                 height_mm,
                 text,
                 module,
@@ -671,7 +827,7 @@ impl Place<'_> {
                 if self.language == LabelLanguage::Tspl {
                     within("module", module, &tspl::modules(*symbology))?;
                 }
-                let data = barcode_data(*symbology, data)?;
+                let data = barcode_data(*symbology, content)?;
                 self.own_signs("data", &data)?;
                 if self.language == LabelLanguage::Tspl
                     && *symbology == Symbology::Gs1128
@@ -687,9 +843,8 @@ impl Place<'_> {
                     module,
                 }
             }
-            LabelItem::Qr {
-                data, cell, ecc, ..
-            } => {
+            LabelItem::Qr { cell, ecc, .. } => {
+                let data = content;
                 let ecc = ecc.unwrap_or_default();
                 let cell = within("cell", cell.unwrap_or(wire::DEFAULT_CELL), &wire::CELLS)?;
                 if data.is_empty() || data.len() > ecc.max_bytes() {
@@ -712,12 +867,13 @@ impl Place<'_> {
                     ));
                 }
                 What::Qr {
-                    data: data.clone(),
+                    data: data.to_string(),
                     cell,
                     ecc,
                 }
             }
-            LabelItem::Datamatrix { data, module, .. } => {
+            LabelItem::Datamatrix { module, .. } => {
+                let data = content;
                 let module = module.unwrap_or(wire::DEFAULT_CELL);
                 within("module", module, &wire::CELLS)?;
                 let count = data.chars().count();
@@ -732,17 +888,15 @@ impl Place<'_> {
                 }
                 self.own_signs("data", data)?;
                 What::Datamatrix {
-                    data: data.clone(),
+                    data: data.to_string(),
                     module,
                     area: self.left(at),
                 }
             }
             LabelItem::Pdf417 {
-                data,
-                module,
-                height_mm,
-                ..
+                module, height_mm, ..
             } => {
+                let data = content;
                 let height = height_mm.unwrap_or(wire::DEFAULT_BARCODE_MM);
                 within("height_mm", height, &wire::BARCODE_MM)?;
                 let module = module.unwrap_or(wire::DEFAULT_MODULE);
@@ -756,18 +910,18 @@ impl Place<'_> {
                 }
                 self.own_signs("data", data)?;
                 What::Pdf417 {
-                    data: data.clone(),
+                    data: data.to_string(),
                     module,
                     height: dots(height, self.dpi).max(1),
                     width: self.along(at, rotate),
                 }
             }
-            LabelItem::Image { data, width_mm, .. } => {
+            LabelItem::Image { width_mm, .. } => {
                 let most = match width_mm {
                     Some(mm) => self.length("width_mm", *mm)?,
                     None => self.along(at, rotate),
                 };
-                let picture = image::picture(data, u16::try_from(most).unwrap_or(u16::MAX));
+                let picture = image::picture(content, u16::try_from(most).unwrap_or(u16::MAX));
                 // It names the field with the item: `image.data`.
                 let picture = picture.map_err(|e| {
                     let e = e.strip_prefix("image.").unwrap_or(&e);

@@ -17,7 +17,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::prelude::{Engine, BASE64_STANDARD};
 use print_contract::v2::label::{
-    Font, FontRequest, Label, LabelPreview, LabelRequest, ITEM_KINDS, MAX_FONT_BODY_BYTES,
+    Font, FontRequest, Label, LabelPreview, LabelRequest, Record, ITEM_KINDS, MAX_FONT_BODY_BYTES,
 };
 use print_contract::v2::{self, reason, SCHEMA_VERSION};
 use serde_json::Value;
@@ -33,7 +33,7 @@ use crate::label;
 use crate::label_font;
 use crate::picture::Way;
 use crate::preview::lines;
-use crate::printers::{wire_capabilities, InUse, Registry, Repeats, Style};
+use crate::printers::{wire_capabilities, InUse, Limits, Registry, Repeats, Style};
 use crate::render::Refusal;
 use crate::substitute::Substituted;
 use crate::table;
@@ -91,6 +91,7 @@ pub(crate) fn job_response(done: Answered) -> Response {
         reused,
         notes,
         not_ready,
+        record_index,
     } = done;
     let (status, outcome, reason_code) = match not_ready {
         Some(_) => (StatusCode::SERVICE_UNAVAILABLE, v2::Outcome::NotReady, None),
@@ -103,6 +104,7 @@ pub(crate) fn job_response(done: Answered) -> Response {
         reason_text: a.reason_text,
         job_id: a.job_id,
         item_index: a.item_index,
+        record_index,
         character: a.character,
         skipped: skipped(a.skipped),
         duplicate: a.duplicate,
@@ -259,22 +261,45 @@ fn parse_label(reg: &Registry, body: &[u8]) -> Result<LabelJob, Refusal> {
     let items = read_items(asked, ITEM_KINDS, |item, kind| {
         described::read_object(item, kind, Some("kind"), code)
     })?;
+    // What is no list is left for the reading of the label.
+    let records = asked.get("records").and_then(Value::as_array);
+    let records = records.map(|list| read_records(list));
+    let records = records.transpose()?;
     may_describe(reg)?;
     let (printer, profile) = described::of_a_label(request.get("printer"), reg.host())?;
     // The rest of the request, as of a print.
     request["label"]["items"] = Value::Array(Vec::new());
+    if records.is_some() {
+        request["label"]["records"] = Value::Null;
+    }
     described::read_object::<Label>(&request["label"], "label", None, code)?;
     let mut head: LabelRequest = described::read_object(&request, "", None, code)?;
     head.label.items = items;
+    head.label.records = records;
     check_job_id(head.job_id.as_deref())?;
+    let Limits {
+        write_timeout,
+        label_time,
+        ..
+    } = reg.limits;
+    let records = head.label.records.as_deref();
     Ok(LabelJob {
         ready: label::ready(&head.label, &profile)?,
-        within: None,
+        within: records.map(|r| label::time_of_a_batch(r, write_timeout, label_time)),
         job_id: head.job_id,
         mode: head.mode,
         wait_ms: head.wait_ms,
         printer,
     })
+}
+
+/// The records of a batch, read one by one, so that a refusal names the record.
+fn read_records(list: &[Value]) -> Result<Vec<Record>, Refusal> {
+    let read = list.iter().enumerate().map(|(n, record)| {
+        let read = described::read_object(record, "", None, reason::BAD_REQUEST);
+        read.map_err(|r| r.in_record(n))
+    });
+    read.collect()
 }
 
 /// Read the request of a font for a label printer's memory. Its file is the caller's bytes, as a raw
@@ -492,6 +517,10 @@ async fn on_a_label_printer(
     parse: fn(&Registry, &[u8]) -> Result<LabelJob, Refusal>,
 ) -> Answered {
     let started = Instant::now();
+    let mut record_index = None;
+    let read = read_request(reg, body, started, |b| {
+        parse(reg, b).inspect_err(|r| record_index = r.record_index)
+    });
     let LabelJob {
         job_id,
         mode,
@@ -499,9 +528,14 @@ async fn on_a_label_printer(
         ready,
         within,
         printer,
-    } = match read_request(reg, body, started, |b| parse(reg, b)) {
+    } = match read {
         Ok(job) => job,
-        Err(answer) => return (*answer).into(),
+        Err(answer) => {
+            return Answered {
+                record_index,
+                ..(*answer).into()
+            }
+        }
     };
     let asked = Asked {
         job_id,

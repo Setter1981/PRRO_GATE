@@ -72,7 +72,11 @@ pub(crate) fn line(font: &str, scale: u8, dpi: u16) -> Option<u32> {
     Some(dots * u32::from(scale))
 }
 
-pub(crate) fn commands(sheet: &Sheet) -> Vec<Piece> {
+/// Clears the memory the label is drawn in.
+pub(crate) const CLEAR: &str = "CLS\r\n";
+
+/// What comes before the items. A `batch` has it once, and [`CLEAR`] before each of its labels.
+pub(crate) fn head(sheet: &Sheet, batch: bool) -> String {
     let (width, height) = sheet.size;
     let mut head = format!("SIZE {width} mm,{height} mm\r\n");
     let gap = sheet.gap;
@@ -123,7 +127,9 @@ pub(crate) fn commands(sheet: &Sheet) -> Vec<Piece> {
         let (left, up) = (x.min(0), y.min(0));
         head += &format!("REFERENCE {right},{down}\r\nSHIFT {left},{up}\r\n");
     }
-    head += "CLS\r\n";
+    if !batch {
+        head += CLEAR;
+    }
     let page = match sheet.page {
         Page::Single(page) => page.name().trim_start_matches("cp"),
         Page::Utf8 => "UTF-8",
@@ -135,13 +141,12 @@ pub(crate) fn commands(sheet: &Sheet) -> Vec<Piece> {
     if let Some(n) = sheet.speed {
         head += &format!("SPEED {n}\r\n");
     }
-    let mut pieces = vec![Piece::Commands(head.into_bytes())];
-    for item in &sheet.items {
-        pieces.extend(command(item, sheet.page));
-    }
-    let tail = format!("PRINT 1,{}\r\n", sheet.copies);
-    pieces.push(Piece::Commands(tail.into_bytes()));
-    pieces
+    head
+}
+
+/// What comes after the items.
+pub(crate) fn print(copies: u16) -> String {
+    format!("PRINT 1,{copies}\r\n")
 }
 
 /// `F,`: the flash memory; without it, the ram.
@@ -179,7 +184,7 @@ fn gs1_128(data: &str) -> String {
     "!105".to_string() + &parts.collect::<String>()
 }
 
-fn command(item: &Placed, page: Page) -> Vec<Piece> {
+pub(crate) fn command(item: &Placed, page: Page) -> Vec<Piece> {
     let Placed { x, y, rotate, what } = item;
     let line = match what {
         What::Text {

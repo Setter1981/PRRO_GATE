@@ -418,6 +418,9 @@ queue_len = 50
 write_timeout_ms = 5000
 # The same for a font loaded into a label printer (`POST /v2/label/font`), and for nothing else.
 font_write_timeout_ms = 120000
+# What a batch of labels (`records` of `POST /v2/label`) has beside write_timeout_ms for every label of
+# it (0-60000): a printer takes a batch no faster than it prints.
+label_time_ms = 1500
 # On a stop: how long the printers may take to finish the job in hand.
 stop_grace_ms = 5000
 # May a version 1 request describe a printer itself (address and capabilities) instead of naming
@@ -921,6 +924,7 @@ job, the printer is not asked whether it is ready.
 | `gap_mm` | the gap between two labels, or the height of the mark: 0–20, 2 if absent. A ZPL printer measures it itself and is not told |
 | `feed_mm` | `continuous` only: empty paper after the label, 0–100. The label is told to be longer by that; there is no other command |
 | `copies` | 1–999 |
+| `records` | many labels that differ in their contents: **A batch of labels by one template**, below |
 | `offset_x_mm`, `offset_y_mm` | everything moved to the right and down, or back: -20 to 20. TSPL: `REFERENCE` for the way right and down, `SHIFT` for the way back. ZPL: `^LH`, and `^LS` and `^LT` for the way back; up by 120 dots at most, 240 at 600 dpi (15 mm at 203 dpi, 10 at the others) |
 | `direction` | 0 or 1: 1 is upside down against 0 (`DIRECTION`; `^PON`, `^POI`) |
 | `after_print` | `tear` (it stops where the label is torn off), `peel` (it waits until the label is taken), `cut`; with `cut` also `cut_every`, 1–999 labels a cut, and `cut`: `full` (if absent) or `partial`, which leaves the label hanging by a bit (`SET PARTIAL_CUTTER`; not for ZPL) |
@@ -963,6 +967,42 @@ font with Ukrainian letters loaded into the printer, below. Nothing in `substitu
 **Preview** (`POST /v2/label/preview`): the same body; the answer has the `commands` as text, with the dots
 of a picture as `<1024 bytes>`, how many `bytes` it is and `substituted`. Nothing is printed and the printer
 need not be there. A label that a print would refuse is refused here by the same reason.
+
+**A batch of labels by one template** — two hundred price tags after a delivery. The items are written once;
+an item that differs from label to label says `field`, a name, instead of its `text` or `data`, and
+`records` has the values, a record for each label:
+
+```json
+"label": {"width_mm": 58, "height_mm": 40,
+  "items": [
+    {"kind": "text", "x_mm": 2, "y_mm": 2, "field": "name", "font": "3"},
+    {"kind": "text", "x_mm": 2, "y_mm": 28, "field": "price", "font": "4"},
+    {"kind": "barcode", "x_mm": 2, "y_mm": 8, "symbology": "ean13", "field": "code"}],
+  "records": [
+    {"values": {"name": "Хліб", "price": "32.50", "code": "4820000000017"}},
+    {"copies": 3, "values": {"name": "Молоко", "price": "41.00", "code": "4820000000024"}}]}
+```
+
+- 1 to 1000 records, each with its `copies` (1–999, 1 if absent; `label.copies` is refused beside them). The
+  values are strings, the price too; that of an `image` is the PNG in base64. Every item but a `line` and a
+  `box` may have a `field`.
+- **Everything is checked before a byte is sent.** What is wrong in a record is refused like in a single
+  label, and the answer has its `record_index` beside the `item_index`, both from 0: `record 17: item 2:
+  barcode.data of ean13 must be 12 digits, or 13 with the check digit, …`. A record without a value that an
+  item names is refused too.
+- **A value that no item names is passed over, without a word**: one set of data may serve several templates.
+  So a name written wrong in the data is seen as the missing one, and a name too many is not seen at all.
+- **It is one job**: one `job_id`, one outcome, and the same batch sent again is not printed again. If the
+  printer stops in the middle the answer is `failed`, a part of it may be on paper, and the service does not
+  know how much. Where that must be known, send batches of up to about 100 records, each with its own
+  `job_id`.
+- All the labels together are 4 MiB for the printer at most (the request itself 2 MB, as every one).
+- The printer has `write_timeout_ms` and `label_time_ms` more for every label, copies counted, an hour at
+  the most: when its memory is full it takes the rest as fast as it prints. A printer that waits for a
+  person after each label (`peel`) may need a larger `label_time_ms`. On a stop the service gives a job in
+  hand `stop_grace_ms` and no more, a long batch too.
+- A single label (without `records`) has the ordinary time whatever its `copies`: it is sent once.
+- The preview has the commands of the first two records and `… 198 more records`; `bytes` is of them all.
 
 **A font loaded into the printer** (`POST /v2/label/font`). The printer keeps it, and any label may name it
 from then on:
@@ -1578,5 +1618,7 @@ real printer; write down the model and what came out.
 | a turned item | a `text`, a `barcode` and an `image` with each `rotate`, at one place | which corner stays at the place: TSPL seems to turn a text round it, ZPL keeps the top left one of what comes out. `pdf417` in TSPL is turned the other way round by its manual: is it clockwise here |
 | the offset, both ways | `offset_x_mm` and `offset_y_mm` of 5 and of -5, `direction` 0 and 1 | where the label goes. A TSPL printer that does not know `SHIFT`, or only with one number |
 | the settings of a label | each `after_print`, `cut` `full` and `partial`, `cut_every` 2 with 6 `copies`, each `print_mode`, each `density` and `speed` | they do what they say. ZPL: `~SD` inside a label and the numbers of `^PR` are from memory |
+| a batch of 50 labels | 50 `records` with a number in each, on the printer's usual connection; one more over the slowest one there is | all the numbers are there, each once and in their order: nothing lost, nothing doubled. How long a label takes, against `label_time_ms` |
+| a batch that is cut | `after_print` `cut` with `cut_every` 5, 20 `records` | whether the printer counts the labels from record to record or begins anew with each |
 | a label on black marks and on a continuous tape | `media` `black_mark`, then `continuous` with `feed_mm` | it stops at the mark; the fed paper is there |
 | a program that calls version 1 from Windows PowerShell 5.1 with `-Method Post` and no body | `Invoke-RestMethod` without `-ContentType` | Windows PowerShell 5.1 sends a form type on a POST without a body: from memory, to confirm on the operator's PC (it is then refused `browser_request`) |

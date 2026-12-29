@@ -258,6 +258,34 @@ fn a_label_keeps_its_words() {
     let bare = serde_json::to_value(LabelProfile::of(LabelLanguage::Zpl)).unwrap();
     assert_eq!(bare, json!({"language": "zpl"}));
 
+    // A batch: every item but the last three has its content by a name, and a record brings it.
+    let mut batch = good.clone();
+    batch["label"].as_object_mut().unwrap().remove("copies");
+    for item in batch["label"]["items"].as_array_mut().unwrap() {
+        let item = item.as_object_mut().unwrap();
+        let own = if item["kind"] == "text" {
+            "text"
+        } else {
+            "data"
+        };
+        if item.remove(own).is_some() {
+            item.insert("field".into(), json!("name"));
+        }
+    }
+    let values = json!({"name": "a", "unused": ""});
+    batch["label"]["records"] = json!([{"copies": 3, "values": values}, {"values": {}}]);
+    let read: LabelRequest = serde_json::from_value(batch.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&read).unwrap(), batch);
+    for (field, value, part) in [
+        ("extra", json!(1), "unknown field `extra`"),
+        ("values", json!({"name": 5}), "invalid type"),
+    ] {
+        let mut v = batch.clone();
+        v["label"]["records"][1][field] = value;
+        let e = serde_json::from_value::<LabelRequest>(v).unwrap_err();
+        assert!(e.to_string().contains(part), "{e}");
+    }
+
     for at in ["", "/printer", "/printer/label_profile", "/label"] {
         let mut v = good.clone();
         v.pointer_mut(at).unwrap()["extra"] = json!(1);

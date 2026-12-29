@@ -137,12 +137,7 @@ pub(crate) fn bad(code: &'static str, text: impl Into<String>) -> Refusal {
 }
 
 fn bad_item(code: &'static str, index: usize, text: impl Into<String>) -> Refusal {
-    Refusal {
-        code,
-        text: format!("item {index}: {}", text.into()),
-        item_index: Some(index),
-        character: None,
-    }
+    Refusal::item(code, index, text)
 }
 
 /// The body of a request as a JSON object of the contract's version `schema`.
@@ -266,6 +261,8 @@ pub(crate) struct Answered {
     /// The printer was not ready and got nothing; `answer`, which has no such outcome, says that it
     /// failed.
     pub not_ready: Option<v2::Status>,
+    /// [`Refusal::record_index`].
+    pub record_index: Option<usize>,
 }
 
 /// A job that was not accepted.
@@ -276,6 +273,7 @@ impl From<JobAnswer> for Answered {
             reused: false,
             notes: Notes::default(),
             not_ready: None,
+            record_index: None,
         }
     }
 }
@@ -376,6 +374,7 @@ async fn follow(
         reused,
         notes,
         not_ready,
+        record_index: None,
     }
 }
 

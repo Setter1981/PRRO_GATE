@@ -61,7 +61,10 @@ pub(crate) fn delete_font(name: &str, place: FontMemory) -> String {
     format!("^XA^ID{}{name}^FS^XZ", drive(place))
 }
 
-pub(crate) fn commands(sheet: &Sheet) -> Vec<Piece> {
+/// What comes before the items. A batch has it before each of its labels: `^XA` to `^XZ` is one label
+/// with all that is said of it, and what the printer keeps of it for the next one the guide does not say
+/// of every command.
+pub(crate) fn head(sheet: &Sheet) -> String {
     let (width, height) = sheet.size_dots;
     let media = match sheet.media {
         Media::Gap => "Y",
@@ -97,18 +100,17 @@ pub(crate) fn commands(sheet: &Sheet) -> Vec<Piece> {
     if let Some(n) = sheet.speed {
         head += &format!("^PR{n}\n");
     }
-    let mut pieces = vec![Piece::Commands(head.into_bytes())];
-    for item in &sheet.items {
-        pieces.extend(command(item));
-    }
+    head
+}
+
+/// What comes after the items.
+pub(crate) fn print(sheet: &Sheet, copies: u16) -> String {
     let cut = match sheet.cut_every {
         // `Y`: cut, and do not wait for a person.
         Some(every) => format!(",{every},0,Y"),
         None => String::new(),
     };
-    let tail = format!("^PQ{}{cut}\n^XZ", sheet.copies);
-    pieces.push(Piece::Commands(tail.into_bytes()));
-    pieces
+    format!("^PQ{copies}{cut}\n^XZ")
 }
 
 /// The data of a field. `^FH` is there only when something is written by its number.
@@ -182,7 +184,7 @@ fn turned(degrees: u16) -> char {
     }
 }
 
-fn command(item: &Placed) -> Vec<Piece> {
+pub(crate) fn command(item: &Placed) -> Vec<Piece> {
     let Placed { x, y, rotate, what } = item;
     let (at, turn) = (format!("^FO{x},{y}"), turned(*rotate));
     let line = match what {

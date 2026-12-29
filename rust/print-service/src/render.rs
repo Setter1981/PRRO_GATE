@@ -218,6 +218,8 @@ pub struct Refusal {
     pub code: &'static str,
     pub text: String,
     pub item_index: Option<usize>,
+    /// Of a batch of labels.
+    pub record_index: Option<usize>,
     pub character: Option<char>,
 }
 
@@ -227,16 +229,24 @@ impl Refusal {
             code,
             text: text.into(),
             item_index: None,
+            record_index: None,
             character: None,
         }
     }
 
     pub(crate) fn item(code: &'static str, index: usize, text: impl Into<String>) -> Refusal {
         Refusal {
-            code,
-            text: format!("item {index}: {}", text.into()),
             item_index: Some(index),
-            character: None,
+            ..Refusal::new(code, format!("item {index}: {}", text.into()))
+        }
+    }
+
+    /// This refusal, of the record `index` of a batch of labels.
+    pub(crate) fn in_record(self, index: usize) -> Refusal {
+        Refusal {
+            text: format!("record {index}: {}", self.text),
+            record_index: Some(index),
+            ..self
         }
     }
 }

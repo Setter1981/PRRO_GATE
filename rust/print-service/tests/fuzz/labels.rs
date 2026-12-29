@@ -169,6 +169,68 @@ fn request() -> impl Strategy<Value = Value> {
     })
 }
 
+/// What a record of a batch has: its copies, and what its texts are.
+type Row = (Option<u16>, String);
+
+fn rows() -> impl Strategy<Value = Vec<Row>> {
+    vec((of(1..=999u16), text()), 1..5)
+}
+
+/// Where an item has its content.
+fn content(item: &Value) -> Option<&'static str> {
+    match word(item, "kind") {
+        "text" => Some("text"),
+        "line" | "box" => None,
+        _ => Some("data"),
+    }
+}
+
+/// The label of `body`, once for each of `rows`: every second item that has something in it, the last
+/// of them for certain, takes it from the record. Then the same labels one by one.
+fn batch_of(body: &Value, rows: &[Row]) -> (Value, Vec<Value>) {
+    let mut batch = body.clone();
+    let label = batch["label"].as_object_mut().unwrap();
+    label.remove("copies");
+    let items = label["items"].as_array_mut().unwrap();
+    items.push(json!({"kind": "text", "x_mm": 0, "y_mm": 0, "text": "a"}));
+    let last = items.len() - 1;
+    let mut own = serde_json::Map::new();
+    for (n, item) in items.iter_mut().enumerate() {
+        let Some(key) = content(item).filter(|_| (last - n).is_multiple_of(2)) else {
+            continue;
+        };
+        let name = format!("item {n}");
+        let content = item.as_object_mut().unwrap().remove(key).unwrap();
+        own.insert(name.clone(), content);
+        item["field"] = json!(name);
+    }
+    let mut records = Vec::new();
+    let mut singles = Vec::new();
+    for (copies, text) in rows {
+        let mut single = batch.clone();
+        let mut values = own.clone();
+        for (n, item) in single["label"]["items"].as_array_mut().unwrap().iter_mut().enumerate() {
+            let Some(field) = item.as_object_mut().unwrap().remove("field") else {
+                continue;
+            };
+            let field = field.as_str().unwrap();
+            if item["kind"] == "text" {
+                values[field] = json!(format!("{text}{n}"));
+            }
+            item[content(item).unwrap()] = values[field].clone();
+        }
+        let mut record = json!({"values": values});
+        if let Some(copies) = copies {
+            single["label"]["copies"] = json!(copies);
+            record["copies"] = json!(copies);
+        }
+        records.push(record);
+        singles.push(single);
+    }
+    batch["label"]["records"] = json!(records);
+    (batch, singles)
+}
+
 // ── the reader ───────────────────────────────────────────────────────────────
 
 /// A command: its name, and what it was given; of a field, the data as it is meant.
@@ -378,6 +440,57 @@ fn a_text_of_a_label_is_no_command() {
     });
 }
 
+/// What a TSPL label says once in a batch, and what of it is each label's.
+fn once_and_each(bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let clear = b"CLS\r\n";
+    let at = bytes.windows(clear.len()).position(|w| w == clear).unwrap();
+    let (mut once, mut each) = (bytes[..at].to_vec(), &bytes[at + clear.len()..]);
+    for setting in ["CODEPAGE ", "DENSITY ", "SPEED "] {
+        if each.starts_with(setting.as_bytes()) {
+            let end = each.windows(2).position(|w| w == b"\r\n").unwrap() + 2;
+            once.extend(&each[..end]);
+            each = &each[end..];
+        }
+    }
+    (once, [clear, each].concat())
+}
+
+/// A batch is one job, and in it is each label as it is by itself: nothing left out, nothing twice.
+#[test]
+fn a_batch_is_its_labels_one_after_another() {
+    let several = Tally::of("a batch of several records", 4);
+    let case = (request(), rows());
+    check_met(seeds!("batches"), case, &[&several], |(body, rows)| {
+        several.when(rows.len() > 1);
+        let (batch, singles) = batch_of(body, rows);
+        let (code, answer, jobs) = sent(&batch);
+        ok(code == 200 && answer["outcome"] == "printed", || {
+            format!("{code}: {answer}")
+        })?;
+        ok(jobs.len() == 1, || format!("{} jobs", jobs.len()))?;
+        let is_tspl = body["printer"]["label_profile"]["language"] == "tspl";
+        let mut want = Vec::new();
+        for (n, single) in singles.iter().enumerate() {
+            let (code, answer, mut jobs) = sent(single);
+            ok(code == 200, || format!("label {n}: {code}: {answer}"))?;
+            let job = jobs.remove(0);
+            if is_tspl {
+                let (once, each) = once_and_each(&job);
+                want.extend(if n == 0 { once } else { Vec::new() });
+                want.extend(each);
+            } else {
+                want.extend(job);
+                want.push(b'\n');
+            }
+        }
+        ok(jobs[0] == want, || {
+            let (got, want) = (&jobs[0], &want);
+            let (got, want) = (String::from_utf8_lossy(got), String::from_utf8_lossy(want));
+            format!("{got}\nand not\n{want}")
+        })
+    });
+}
+
 /// How a font's file may begin: the two that are taken, and others.
 const STARTS: &[&[u8]] = &[b"\0\x01\0\0", b"true", b"OTTO", b"ttcf", b"\0\x01"];
 
@@ -440,9 +553,12 @@ fn a_damaged_label_is_refused_or_printed_and_nothing_else() {
         Just(json!([])),
         Just(json!({})),
     ];
-    let case = (request(), any::<prop::sample::Index>(), odd);
-    check(seeds!("labels_damaged"), case, |(body, at, odd)| {
-        let mut body = body.clone();
+    let case = (request(), of(rows()), any::<prop::sample::Index>(), odd);
+    check(seeds!("labels_damaged"), case, |(body, rows, at, odd)| {
+        let mut body = match rows {
+            Some(rows) => batch_of(body, rows).0,
+            None => body.clone(),
+        };
         // Every place of the label and of what its printer understands.
         let mut places = Vec::new();
         for key in body["printer"]["label_profile"].as_object().unwrap().keys() {
@@ -457,12 +573,22 @@ fn a_damaged_label_is_refused_or_printed_and_nothing_else() {
                 places.push(format!("/label/items/{n}/{key}"));
             }
         }
+        for (n, record) in body["label"]["records"].as_array().into_iter().flatten().enumerate() {
+            places.push(format!("/label/records/{n}"));
+            for key in record.as_object().unwrap().keys() {
+                places.push(format!("/label/records/{n}/{key}"));
+            }
+            for name in record["values"].as_object().unwrap().keys() {
+                places.push(format!("/label/records/{n}/values/{name}"));
+            }
+        }
         *body.pointer_mut(&places[at.index(places.len())]).unwrap() = odd.clone();
         let (code, answer, jobs) = sent(&body);
         if code == 200 {
             ok(jobs.len() == 1, || format!("{} jobs", jobs.len()))?;
             let begins = jobs[0].starts_with(b"SIZE ") || jobs[0].starts_with(b"^XA\n");
-            let ends = jobs[0].ends_with(b"^XZ") || jobs[0].ends_with(b"\r\n");
+            let ends = [&b"^XZ"[..], b"^XZ\n", b"\r\n"];
+            let ends = ends.iter().any(|end| jobs[0].ends_with(end));
             ok(begins && ends, || "not a label".into())
         } else {
             let said = !word(&answer, "reason_code").is_empty();

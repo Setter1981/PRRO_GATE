@@ -1278,6 +1278,9 @@ pub struct JobAnswer {
     /// The index (from 0) of the item a refusal is about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_index: Option<usize>,
+    /// The index (from 0) of the record of a batch of labels a refusal is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_index: Option<usize>,
     /// The character a `char_not_in_code_page` refusal is about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character: Option<String>,

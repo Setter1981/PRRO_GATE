@@ -130,6 +130,8 @@ pub struct Settings {
     /// The same for a font that is loaded into a label printer (`font_write_timeout_ms`): one cut off
     /// in the middle may leave the printer taking the next label for the rest of it.
     pub font_write_timeout: Duration,
+    /// What a batch of labels has beside `write_timeout` for each label of it (`label_time_ms`).
+    pub label_time: Duration,
     /// How long a stop gives the workers to finish the job in hand (`stop_grace_ms`).
     pub stop_grace: Duration,
     /// May a version 1 request describe its printer (`allow_inline_printer`)?
@@ -262,6 +264,8 @@ struct RawSettings {
     write_timeout_ms: u64,
     #[serde(default = "default_font_write_timeout_ms")]
     font_write_timeout_ms: u64,
+    #[serde(default = "default_label_time_ms")]
+    label_time_ms: u64,
     #[serde(default = "default_stop_grace_ms")]
     stop_grace_ms: u64,
     #[serde(default)]
@@ -300,6 +304,9 @@ fn default_write_timeout_ms() -> u64 {
 }
 fn default_font_write_timeout_ms() -> u64 {
     120_000
+}
+fn default_label_time_ms() -> u64 {
+    1_500
 }
 fn default_stop_grace_ms() -> u64 {
     5_000
@@ -350,6 +357,7 @@ struct RawPrinter {
 
 /// Bounds of the numeric settings.
 const MS_RANGE: std::ops::RangeInclusive<u64> = 1..=600_000;
+const LABEL_TIME_MAX: u64 = 60_000;
 const QUEUE_RANGE: std::ops::RangeInclusive<usize> = 1..=10_000;
 const IDLE_RANGE: std::ops::RangeInclusive<u64> = 10..=86_400;
 const DESCRIBED_RANGE: std::ops::RangeInclusive<usize> = 1..=1024;
@@ -468,6 +476,12 @@ impl Settings {
                 raw.stop_grace_ms
             )));
         }
+        if raw.label_time_ms > LABEL_TIME_MAX {
+            return Err(err(format!(
+                "label_time_ms = {} is outside 0..={LABEL_TIME_MAX}",
+                raw.label_time_ms
+            )));
+        }
         if !QUEUE_RANGE.contains(&raw.queue_len) {
             return Err(err(format!(
                 "queue_len = {} is outside 1..=10000",
@@ -541,6 +555,7 @@ impl Settings {
             queue_len: raw.queue_len,
             write_timeout: Duration::from_millis(raw.write_timeout_ms),
             font_write_timeout: Duration::from_millis(raw.font_write_timeout_ms),
+            label_time: Duration::from_millis(raw.label_time_ms),
             stop_grace: Duration::from_millis(raw.stop_grace_ms),
             allow_inline_printer: raw.allow_inline_printer,
             allow_described_printer: raw.allow_described_printer,
