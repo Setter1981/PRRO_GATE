@@ -27,6 +27,8 @@ write_kit_scripts() {
   done
   # For whoever puts the gateway in WebCheck's place: the kit's own messages name this file.
   with_bom_crlf "$root/docs/operations/webcheck-replacement.md" "$kit/webcheck-replacement.txt"
+  # The fonts built into print-service.exe: their licence goes wherever the program goes.
+  with_bom_crlf "$root/rust/print-service/fonts/LICENSE-DejaVu.txt" "$kit/print-service-fonts-license.txt"
   for f in setup.cmd uninstall.cmd status.cmd summary.cmd gateway-setup.cmd gateway-start.cmd \
            mirror-start.cmd autostart-on.cmd autostart-off.cmd journal.cmd reconcile.cmd rehearsal-status.cmd \
            mapping.cmd gateway-install.cmd gateway-add-register.cmd gateway-service-on.cmd gateway-service-off.cmd \
