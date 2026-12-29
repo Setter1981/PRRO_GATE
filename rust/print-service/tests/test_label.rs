@@ -81,7 +81,7 @@ fn a_label_has_as_much_of_it_as_there_is_place_for() {
     // height.
     let got = on_it((30.0, 80.0), 203, Tspl, &[]).unwrap();
     assert_eq!(got[2..], small[2..]);
-    let got = on_it((30.0, 11.5), 203, Tspl, &["A.TTF"]).unwrap();
+    let got = on_it((30.0, 12.0), 203, Tspl, &["A.TTF"]).unwrap();
     assert_eq!(got[2..], small[2..5]);
 
     // A tiny one has no place for the first line.

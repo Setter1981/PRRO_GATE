@@ -1033,7 +1033,7 @@ not fit:
 | Code 128 `TEST-128`, DataMatrix `TEST`, QR code `TEST` | a scanner or a telephone reads them |
 
 - A line that is too long for the label has fewer of the four words. A label of 30 × 20 mm has the lines and
-  no codes; one on which not even the second line fits (less than about 29 mm across at 203 dpi) is refused.
+  no codes; one on which not even the second line fits (less than about 30 mm across) is refused.
 - `cp866` has no і, ґ and ʼ, and `cp1251` no ʼ: in those lines i, г and ' stand for them, whatever
   `unencodable` says. `substituted` in the answer counts the lines of the profile's page only.
 - It is a job like any label, in the printer's queue; the same `job_id` prints it once.
