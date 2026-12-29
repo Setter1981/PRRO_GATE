@@ -6280,29 +6280,10 @@ async fn run_harness_multi_s3(
             continue;
         }
         if matches!(op, S3Op::Core(Op::Reboot | Op::RepeatReboot)) {
-            // A process reboot revives EVERY tenant: the interpreter's Reboot runs PER-FN
-            // boot reconciliation (mirroring prod, where App::boot iterates the fn set), so
-            // the reboot cascades to every pair through the SAME full-oracle step — each
-            // tenant's crashed doc resumes under its OWN differential, and each model resyncs
-            // via its own FaultOrRecovery arm rather than a driver-side shortcut.
-            //
-            // Ordering is load-bearing: every step's settled-scan reads the WHOLE database,
-            // so the crash transient may only be declared resolved once the LAST tenant's
-            // recon has run.  Bystanders reboot first, each from the SAVED pre-reboot crash
-            // state (keeping the scan suppressed while another tenant's doc still rests
-            // SENDING); the acting pair reboots LAST and its step performs the final
-            // resolve-and-scan.
-            let saved = st;
-            for (j, (ctx_j, model_j)) in pairs.iter_mut().enumerate() {
-                if j != idx {
-                    st = saved;
-                    st.defer_scan = true; // only the LAST (acting) step scans the whole DB
-                    let _ = s3_step(ctx_j, model_j, &mut s3s[j], op, &mut st).await;
-                }
-            }
-            st = saved;
-            let (ctx, model) = &mut pairs[idx];
-            let _ = s3_step(ctx, model, &mut s3s[idx], op, &mut st).await;
+            Box::pin(start_every_register(
+                &mut pairs, &mut s3s, idx, op, &mut st,
+            ))
+            .await;
             continue;
         }
         let mut bystander_docs = Vec::with_capacity(pairs.len());
@@ -6392,6 +6373,57 @@ async fn run_harness_multi_s3(
         .collect();
     stop_oracle::end_of_case(&regs, None).await;
     pairs.into_iter().map(|(ctx, _)| ctx).collect()
+}
+
+/// A process reboot revives EVERY tenant: the interpreter's Reboot runs PER-FN boot reconciliation
+/// (mirroring prod, where App::boot iterates the fn set), so the reboot cascades to every pair
+/// through the SAME full-oracle step — each tenant's crashed doc resumes under its OWN
+/// differential, and each model resyncs via its own FaultOrRecovery arm rather than a driver-side
+/// shortcut.
+///
+/// Ordering is load-bearing: every step's settled-scan reads the WHOLE database, so the crash
+/// transient may only be declared resolved once the LAST tenant's recon has run.  Bystanders reboot
+/// first, each from the SAVED pre-reboot crash state (keeping the scan suppressed while another
+/// tenant's doc still rests SENDING); the acting pair reboots LAST and its step performs the final
+/// resolve-and-scan.
+///
+/// The FIRST start already settles every register's cut send (production's reservation pass is
+/// gateway-wide), before that register's own step can look: so what a cut send becomes — that
+/// reservation the register's hold, the register stopped — is held here, after every start. A
+/// deregistered register's stays as it is (`deregistered::silent_step`).
+async fn start_every_register(
+    pairs: &mut [(interp::FuzzCtx, RefModel)],
+    s3s: &mut [slice3::S3Model],
+    acting: usize,
+    op: &S3Op,
+    st: &mut CrashState,
+) {
+    let mut cut = Vec::new();
+    for (j, (ctx, model)) in pairs.iter().enumerate() {
+        if model.mode != NodeMode::Deregistered {
+            let left = tip_guard::crash_left_reservation(&ctx.pool, ctx.fn_id()).await;
+            cut.extend(left.map(|left| (j, left)));
+        }
+    }
+    let saved = *st;
+    let bystanders = (0..pairs.len()).filter(|j| *j != acting);
+    for j in bystanders.chain([acting]) {
+        *st = saved;
+        st.defer_scan = j != acting; // only the LAST (acting) step scans the whole DB
+        let (ctx, model) = &mut pairs[j];
+        let _ = s3_step(ctx, model, &mut s3s[j], op, st).await;
+        for (of, left) in &cut {
+            let ctx = &pairs[*of].0;
+            assert_eq!(
+                (
+                    ctx.active_held_reservation().await,
+                    ctx.read_node_mode().await
+                ),
+                (Some(*left), NodeMode::StopMode),
+                "pair {of}'s cut send after the start of pair {j}: not its hold under a stop"
+            );
+        }
+    }
 }
 
 /// [`s3_step`] by the cashier the step names: an [`S3Op::OfflineShiftOpenBy`] is an

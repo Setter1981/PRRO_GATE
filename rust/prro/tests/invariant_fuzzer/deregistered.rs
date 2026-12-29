@@ -19,8 +19,8 @@ use crate::op::{
 use crate::oracle::{self, OpClass};
 use crate::slice3::{self, S3Model, S3Op};
 use crate::{
-    hand_over_replayed_row, run_harness, s3_multi_fixture, s3_step_by, time_checks, time_model,
-    tip_guard, CrashState,
+    hand_over_replayed_row, run_harness, s3_multi_fixture, s3_rt, s3_step_by, start_every_register,
+    time_checks, time_model, tip_guard, CrashState,
 };
 
 /// The tables, each with its rows: the register a row belongs to (empty: no register's, the
@@ -103,7 +103,9 @@ pub fn calls(ctx: &FuzzCtx) -> usize {
 
 /// One step on a deregistered register: run through its real seam, whatever it answers — the ledger
 /// is byte for byte what it was, the tax service heard nothing, no document was minted; the model
-/// predicts the same. A start (the one thing a dead process does) clears the crash bookkeeping.
+/// predicts the same. A start (the one thing a dead process does) clears the crash bookkeeping, but
+/// not the driver's order to leave the scan to the last register's start: the scan reads the whole
+/// database, and another register's own start may not have run yet.
 pub async fn frozen_step(
     ctx: &mut FuzzCtx,
     model: &mut RefModel,
@@ -117,9 +119,12 @@ pub async fn frozen_step(
     }
     silent_step(ctx, model, s3, step, NodeMode::Deregistered).await;
     if is_start {
-        *st = CrashState::default();
+        *st = CrashState {
+            defer_scan: st.defer_scan,
+            ..CrashState::default()
+        };
     }
-    if !st.pending_crash {
+    if !st.pending_crash && !st.defer_scan {
         oracle::assert_clean(&ctx.pool).await;
     }
     Some(OpClass::ExpectedNoMutation)
@@ -360,6 +365,67 @@ async fn a_start_closes_the_open_requests_of_a_deregistered_register_and_moves_n
         matches!(&cut_short, ReplayResolution::Failed(e) if e.error_code == "INBOX_REJECTED"),
         "{cut_short:?}"
     );
+}
+
+/// The two registers after `steps`, then a start of the gateway: the `acting` register's last. With
+/// `spoiled` the second register's accepted sale loses its number first, which no start repairs.
+async fn started_after(steps: &[(usize, Op)], spoiled: bool, acting: usize) -> Vec<FuzzCtx> {
+    let fixture = s3_multi_fixture(time_model::Lifted::default()).await;
+    let (mut pairs, mut s3s): (Vec<_>, Vec<_>) = fixture
+        .into_iter()
+        .map(|(ctx, model, s3)| ((ctx, model), s3))
+        .unzip();
+    let mut st = CrashState::default();
+    for (at, op) in steps {
+        let (ctx, model) = &mut pairs[*at];
+        let step = S3Op::Core(op.clone());
+        let ran = Box::pin(s3_step_by(ctx, model, &mut s3s[*at], &step, &mut st)).await;
+        assert!(ran.is_some(), "{op:?} was not run");
+    }
+    if spoiled {
+        pairs[1].0.corrupt_ack_drop_server_fiscal_no().await;
+    }
+    let start = S3Op::Core(Op::Reboot);
+    Box::pin(start_every_register(
+        &mut pairs, &mut s3s, acting, &start, &mut st,
+    ))
+    .await;
+    pairs.into_iter().map(|(ctx, _)| ctx).collect()
+}
+
+/// The process died over a signed document of one register, beside a deregistered one. The scan of
+/// the whole ledger waits for the start of the register that owes it, and then runs: a ledger that
+/// is really broken is found by the start itself, whichever register's start is the last.
+#[test]
+fn the_scan_waits_for_the_last_registers_start_and_then_runs() {
+    let steps = [
+        (1, Op::OnlineSell(DpsScript::ack_path())),
+        (0, Op::Deregister),
+        (1, Op::Crash(Stage::Sign)),
+    ];
+    for acting in [0, 1] {
+        s3_rt().block_on(started_after(&steps, false, acting));
+        let story = || s3_rt().block_on(started_after(&steps, true, acting));
+        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(story));
+        let said = found.err().expect("a broken ledger was not found");
+        let said = said.downcast_ref::<String>().expect("the scan's words");
+        assert!(
+            said.starts_with("ledger invariant scan found 1 violation(s)")
+                && said.contains("AckWithoutServerFiscalNo"),
+            "register {acting} last: {said}"
+        );
+    }
+}
+
+/// A send the process died in becomes its register's hold and stop at the first start of any
+/// register: `start_every_register` holds it to the reservation the crash left.
+#[tokio::test]
+async fn a_cut_send_is_a_hold_whichever_register_starts_first() {
+    let steps = [(1, Op::Crash(Stage::Send))];
+    for acting in [0, 1] {
+        let ctxs = started_after(&steps, false, acting).await;
+        assert!(ctxs[1].active_held_reservation().await.is_some());
+    }
 }
 
 type Request = (String, String, String);
