@@ -188,15 +188,6 @@ function Get-AnswerServiceLines($service, [string]$serviceName) {
     return $lines
 }
 
-# Адрес службы печати из её настроек (строка listen); по умолчанию — её обычный.
-function Get-PrintServiceUrl([string]$toml) {
-    foreach ($line in ($toml -split "`r?`n")) {
-        if ($line -match '^\s*listen\s*=\s*"([^"]+)"') { return "http://$($Matches[1])" }
-        if ($line -match '^\s*\[') { break }
-    }
-    return 'http://127.0.0.1:9120'
-}
-
 # Параметры установки службы ответов. printers: касса 1С -> имя принтера; пусто — без печати.
 function Get-AnswerServiceArguments([string]$serviceName, $mapping, [string]$printUrl, $printers, [string]$heartbeatDir) {
     $arguments = @('service', 'install', '--answer', '--name', $serviceName, '--')

@@ -8,7 +8,7 @@ use print_service::plan::{
     font_box, metrics, mm10_to_px, plan, qr_matrix, Cmd, FontBox, Grid, Metrics, PageInfo,
     PlanError, QrMatrix,
 };
-use print_service::render::{drawing_layout, layout, render, Block, Layout};
+use print_service::render::{drawing_layout, layout, render, Block, Layout, Look};
 
 /// The fixed job of the golden tests (`tests/render_bytes.rs`).
 fn fixed_job() -> Vec<Item> {
@@ -83,6 +83,7 @@ fn text(x: u32, y: u32, cell_w: u32, cell_h: u32, bold: bool, t: &str) -> Cmd {
         cell_w,
         cell_h,
         bold,
+        white: false,
         text: t.into(),
     }
 }
@@ -150,6 +151,8 @@ fn the_layout_of_the_fixed_job_is_the_grid_every_method_prints() {
                 align: Align::Center,
                 bold: true,
                 size: Size::Double,
+                condensed: None,
+                look: Look::default(),
                 lines: vec!["Чек".into()],
             },
             Block::Lines {
@@ -157,6 +160,8 @@ fn the_layout_of_the_fixed_job_is_the_grid_every_method_prints() {
                 align: Align::Left,
                 bold: false,
                 size: Size::Normal,
+                condensed: None,
+                look: Look::default(),
                 lines: vec!["Хліб".into()],
             },
             Block::Rule {
@@ -169,6 +174,8 @@ fn the_layout_of_the_fixed_job_is_the_grid_every_method_prints() {
                 align: Align::Left,
                 bold: false,
                 size: Size::Normal,
+                condensed: None,
+                look: Look::default(),
                 lines: vec![format!("Хліб{}25.00", " ".repeat(39))],
             },
             Block::Qr {

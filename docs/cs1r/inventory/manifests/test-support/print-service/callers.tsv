@@ -1,0 +1,10 @@
+test-support	print-service	print-service::callers	a_browser_is_shown_nothing_on_any_route	false
+test-support	print-service	print-service::callers	a_page_of_an_allowed_origin_prints_and_reads_its_answers	false
+test-support	print-service	print-service::callers	a_version_1_program_is_answered_unless_its_type_is_a_forms	false
+test-support	print-service	print-service::callers	a_version_2_request_must_say_it_is_json	false
+test-support	print-service	print-service::callers	a_web_page_cannot_print_in_either_version	false
+test-support	print-service	print-service::callers	an_address_typed_into_a_browser_shows_the_answer	false
+test-support	print-service	print-service::callers	an_origin_is_allowed_whole_or_not_at_all	false
+test-support	print-service	print-service::callers	any_page_may_call_when_the_settings_say_so	false
+test-support	print-service	print-service::callers	options_is_refused_on_every_route	false
+test-support	print-service	print-service::callers	the_preflight_is_answered_for_an_allowed_origin_only	false

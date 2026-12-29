@@ -338,7 +338,7 @@ SectionEnd
   !insertmacro MUI_DESCRIPTION_TEXT ${SecAnswers} "Шлюз відповідає 1С замість WebCheck. Лише кладе файли; увімкнути - з меню «Пуск», «Завершити налаштування - відповіді 1С»."
 !endif
 !ifdef HAVE_PRINT
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecPrint} "Служба друку чеків. Лише кладе файли; указати принтер і ввімкнути - з меню «Пуск», «Завершити налаштування - друк чеків»."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecPrint} "Служба друку чеків. Лише кладе файли; увімкнути - з меню «Пуск», «Завершити налаштування - друк чеків»."
 !endif
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 

@@ -1,0 +1,3 @@
+# Seeds of cases that failed once; each is tried again before the new ones.
+# After a partial write the job went from its start again.
+cc c458daf461f267724fc5c7b1f02ae799bf4d913606366927398b4e7c6d055d4a

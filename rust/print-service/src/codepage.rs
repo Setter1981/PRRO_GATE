@@ -2,7 +2,8 @@
 //!
 //! A receipt printer prints one byte per character. The lower half (0x20..=0x7E) is ASCII on
 //! every page; the upper half (0x80..=0xFF) is the page's own. A character the page does not have
-//! is **refused** by the caller of [`CodePage::encode`] — never replaced by `?`.
+//! is **refused** by the caller of [`CodePage::encode`]; for a printer that a version 2 request
+//! describes it is replaced before that ([`crate::substitute`]), unless its profile says `refuse`.
 //!
 //! Three Cyrillic pages are known. Only two of them can print Ukrainian:
 //!

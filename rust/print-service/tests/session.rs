@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use print_service::cli::{self, Cli};
+use print_service::config::Flags;
 use print_service::session;
 
 fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
@@ -23,12 +24,35 @@ fn the_session_form_takes_the_settings_and_a_base_port() {
     assert_eq!(
         cli.command,
         Some(cli::Command::Session {
-            config: PathBuf::from("s.toml"),
+            config: Some(PathBuf::from("s.toml")),
             base_port: 9200,
+            flags: Flags::default(),
         })
     );
-    let cases: [(&[&str], &str); 6] = [
-        (&["session", "--base-port", "9200"], "--config"),
+    // Without a settings file: the defaults, and the printer is described in the request.
+    assert_eq!(
+        parse(&["session", "--base-port", "9200"]).unwrap().command,
+        Some(cli::Command::Session {
+            config: None,
+            base_port: 9200,
+            flags: Flags::default(),
+        })
+    );
+    let page = ["--allow-origin", "https://till.example"];
+    let flags = [page[0], page[1], "--no-raw"];
+    let args = [&["session", "--base-port", "9200"][..], &flags].concat();
+    assert_eq!(
+        parse(&args).unwrap().command,
+        Some(cli::Command::Session {
+            config: None,
+            base_port: 9200,
+            flags: Flags {
+                allow_origin: vec![page[1].into()],
+                no_raw: true,
+            },
+        })
+    );
+    let cases: [(&[&str], &str); 5] = [
         (&["session", "--config", "s.toml"], "--base-port"),
         (
             &["session", "--config", "s.toml", "--base-port", "0"],
@@ -227,7 +251,8 @@ fn a_session_listens_on_its_own_port_and_not_on_the_settings_and_logs_in_the_per
 fn a_session_that_cannot_start_says_why_in_its_log_and_ends() {
     // The port is taken.
     let mut till = Till::new(FILE_PRINTER);
-    let taken = TcpListener::bind(("127.0.0.1", till.port)).unwrap();
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    till.port = taken.local_addr().unwrap().port();
     till.fails();
     let want = format!("cannot listen on 127.0.0.1:{}", till.port);
     assert!(till.log().contains(&want), "{}", till.log());

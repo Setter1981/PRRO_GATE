@@ -32,10 +32,14 @@
                    окна, запускается вместе с Windows, останавливается корректно. Нужны права
                    администратора (gateway-service-on.cmd просит их сам).
     GatewayServiceOff  снимает службу; базы, настройки и журналы остаются.
-    PrintServiceOn     ставит службу печати (print-service.exe) СЛУЖБОЙ Windows. В первый раз
-                   кладёт файл настроек, в котором надо указать принтер, и на этом
-                   останавливается. Нужны права администратора (print-service-on.cmd просит сам).
-    PrintServiceOff    снимает службу печати; настройки и журнал остаются.
+    PrintServiceOn     ставит службу печати (print-service.exe) СЛУЖБОЙ Windows и запускает её. Принтер
+                   в файле настроек не нужен: его описывает программа, которая печатает. Уже
+                   стоящую службу перезапускает с настройками из файла. Если она слушает не только
+                   этот компьютер (listen в настройках), разрешает входящие соединения к ней в
+                   брандмауэре Windows (правило PrroPrintService); если только этот - такое правило
+                   убирает. Правило - для сетей «Частная» и «Доменная», с -PublicNetworks - и для
+                   «Общедоступной». Нужны права администратора (print-service-on.cmd просит сам).
+    PrintServiceOff    снимает службу печати и её правило брандмауэра; настройки и журнал остаются.
     AnswerServiceOn    ставит службу ответов (prro-webcheck-mirror.exe answer) СЛУЖБОЙ Windows:
                    она отвечает 1С вместо WebCheck по данным шлюза. Кассы, кассиры и формы оплаты —
                    из соответствий комплекта, принтеры — у службы печати. Сама по себе ничего не
@@ -70,6 +74,9 @@
     mirror\state.json, journal.jsonl  где остановилось зеркало и журнал сравнения
     rehearsal.settings.json           номера касс и кассиров
     print-service\print-service.toml, print-service\logs\   настройки и журнал службы печати
+
+  Брандмауэр Windows меняют только PrintServiceOn / PrintServiceOff - одно правило, PrroPrintService
+  (что решать - в rig-print.ps1).
 
   Файлов и настроек WebCheck и 1С не меняет ни одно действие. Реестр меняют только две пары
   действий: WebCheckAnswerOn / WebCheckAnswerOff — какой класс отвечает 1С под именем
@@ -116,6 +123,10 @@ param(
     # PrintSessionOn: базовый порт; служба печати сеанса N отвечает на порту «базовый + N».
     [ValidateRange(1, 65000)]
     [int]$PrintBasePort = 9200,
+
+    # PrintServiceOn: правило брандмауэра - и для сетей, которые Windows считает «Общедоступными».
+    # Действует до следующего запуска: без этого ключа правило снова только для «Частной» и «Доменной».
+    [switch]$PublicNetworks,
 
     # Reconcile: what reconcile.cmd was given, as one string (cmd.exe splits %1 at «=», and
     # PowerShell would take «--last» for a parameter of its own). Not named «Arguments»:
@@ -164,6 +175,7 @@ $PrintRunName = 'PrroPrintSession'
 . (Join-Path $Kit 'rig-trust.ps1')
 . (Join-Path $Kit 'rig-mode.ps1')
 if ($Action -like '*Answer*') { . (Join-Path $Kit 'rig-answer.ps1') }
+if ($Action -like 'Print*' -or $Action -like '*Answer*') { . (Join-Path $Kit 'rig-print.ps1') }
 $Utf8 = New-Object System.Text.UTF8Encoding($false)
 # Файл ответов разработчика: тестовые кассы шлюза и какие кассы WebCheck на них повторять.
 $AnswersFile = Join-Path $Kit 'gateway-answers.json'
@@ -542,6 +554,35 @@ function Get-PrintSessionCommand {
     $run = Get-ItemProperty -LiteralPath $PrintRunKey -ErrorAction SilentlyContinue
     if ($run -and $run.PSObject.Properties.Name -contains $PrintRunName) { return [string]$run.$PrintRunName }
     return $null
+}
+
+# Правило брандмауэра Windows для службы печати (что в нём - rig-print.ps1). Код netsh: 0 - сделано,
+# для show - правило есть.
+function Invoke-Netsh([string[]]$arguments) {
+    $ErrorActionPreference = 'Continue'
+    $lines = @(& (Join-Path $env:SystemRoot 'System32\netsh.exe') @arguments 2>&1 | ForEach-Object { "$_" })
+    return [pscustomobject]@{ code = $LASTEXITCODE; lines = $lines }
+}
+
+# Убирает наше правило; было ли оно.
+function Remove-PrintFirewallRule {
+    if ((Invoke-Netsh (Get-PrintFirewallArguments 'show')).code -ne 0) { return $false }
+    [void](Invoke-Netsh (Get-PrintFirewallArguments 'delete'))
+    if ((Invoke-Netsh (Get-PrintFirewallArguments 'show')).code -eq 0) {
+        Fail "Правило брандмауэра Windows «$PrintFirewallRule» не удаляется. Уберите его сами: «Монитор брандмауэра Защитника Windows», «Правила для входящих подключений»."
+    }
+    return $true
+}
+
+# К каким сетям подключён компьютер и чем их считает Windows: { name, index, category }. Не узнать (до
+# Windows 8 такой команды нет) - пусто: это только подсказка, служба из-за неё не страдает.
+function Get-ConnectedNetworks {
+    try {
+        return @(Get-NetConnectionProfile -ErrorAction Stop | ForEach-Object {
+                [pscustomobject]@{ name = [string]$_.Name; index = [int]$_.InterfaceIndex; category = [string]$_.NetworkCategory }
+            })
+    }
+    catch { return @() }
 }
 
 # Причина «касса требует внимания» по-русски (коды — из ответа шлюза на запрос состояния).
@@ -1155,45 +1196,106 @@ switch ($Action) {
     'PrintServiceOn' {
         if (-not (Test-Path -LiteralPath $PrintExe)) { Fail "Нет $PrintExe — комплект неполный." }
         if (-not (Test-Administrator)) { Fail 'Нужны права администратора: запустите print-service-on.cmd (он попросит их сам).' }
-        if (Get-Service -Name $PrintServiceName -ErrorAction SilentlyContinue) {
-            Fail "Служба $PrintServiceName уже установлена. Новые настройки ($PrintConfigFile) она читает при запуске: net stop $PrintServiceName, затем net start $PrintServiceName. Снять службу - print-service-off.cmd."
-        }
+        $printLog = "$(Join-Path $PrintDir 'logs\print-service.log') (или log_file из настроек)"
         if (-not (Test-Path -LiteralPath $PrintConfigFile)) {
             New-Item -ItemType Directory -Force -Path $PrintDir | Out-Null
             Copy-Item -LiteralPath (Join-Path $Kit 'print-service.toml') -Destination $PrintConfigFile
-            Step 'Служба печати ещё НЕ установлена: укажите принтер'
-            Write-Host "Создан файл настроек: $PrintConfigFile"
-            Write-Host 'Откройте его в Блокноте, запущенном от администратора, уберите # у одного из примеров,'
-            Write-Host 'впишите свой принтер и сохраните. Затем запустите print-service-on.cmd ещё раз.'
-            exit 1
+            Write-Host "Создан файл настроек: $PrintConfigFile. Заполнять его не обязательно."
         }
 
-        Step 'Служба Windows'
-        & $PrintExe service install --config $PrintConfigFile --name $PrintServiceName | Out-Host
-        if ($LASTEXITCODE -ne 0) { Fail "Не удалось установить службу печати (код $LASTEXITCODE; причина выше). Настройки: $PrintConfigFile" }
+        $registered = @(Get-WmiObject -Class Win32_Service -Filter "Name='$PrintServiceName'")
+        if ($registered.Count -gt 0 -and -not (Test-PrintServiceIsOurs ([string]$registered[0].PathName) $PrintExe $PrintConfigFile)) {
+            Fail "Служба $PrintServiceName уже установлена, но не этим комплектом или с другими настройками: $($registered[0].PathName) Снимите её (print-service-off.cmd) и запустите это ещё раз."
+        }
+        # Прежнее правило - для прежнего порта. Новое, если нужно, добавляется ниже, когда служба ответит.
+        # До остановки службы: если правило не удаляется, работающая служба остаётся работать.
+        $hadRule = Remove-PrintFirewallRule
+
+        if ($registered.Count -gt 0) {
+            Step 'Служба уже установлена: перезапуск с настройками из файла'
+            # Что делает служба при остановке - rust/print-service/src/printers.rs, worker и join_workers.
+            Write-Host 'Задание, которое печатается прямо сейчас, служба допечатывает (ждёт до 5 секунд, если в настройках нет'
+            Write-Host 'другого stop_grace_ms). Задания, которые ждут за ним в очереди, при перезапуске ПРОПАДАЮТ: очередь -'
+            Write-Host 'в памяти. Пропавшие - в журнале, слово dropped_at_stop; такой чек напечатайте из программы ещё раз.'
+            try { Stop-Service -Name $PrintServiceName }
+            catch {
+                $lost = if ($hadRule) { ' Правило брандмауэра уже убрано: с других компьютеров печатать нельзя, пока этот скрипт не пройдёт до конца. Запустите его ещё раз.' } else { '' }
+                Fail "Не удалось остановить службу печати: $($_.Exception.Message) Она оставлена как есть, со старыми настройками.$lost"
+            }
+        }
+        else {
+            Step 'Служба Windows'
+            & $PrintExe service install --config $PrintConfigFile --name $PrintServiceName | Out-Host
+            if ($LASTEXITCODE -ne 0) { Fail "Не удалось установить службу печати (код $LASTEXITCODE; причина выше). Настройки: $PrintConfigFile" }
+        }
 
         Step 'Запуск'
         # «Запущена» служба сообщает, когда уже слушает свой адрес; не смогла - причина в журнале.
         try { Start-Service -Name $PrintServiceName }
-        catch { Fail "Служба печати установлена, но не запустилась: $($_.Exception.Message) Причина - в конце журнала: $(Join-Path $PrintDir 'logs\print-service.log') (или log_file из настроек)." }
+        catch { Fail "Служба печати установлена, но не запустилась: $($_.Exception.Message) Причина - в конце журнала: $printLog." }
+        $printUrl = Get-PrintServiceUrl ([System.IO.File]::ReadAllText($PrintConfigFile, $Utf8))
+        $about = $null
+        for ($i = 0; $i -lt 10 -and -not $about; $i++) {
+            try { $about = Invoke-RestMethod -Uri "$printUrl/v2/about" -TimeoutSec 5 } catch { Start-Sleep -Milliseconds 500 }
+        }
+        if (-not $about) { Fail "Служба печати запущена, но не отвечает: $printUrl/v2/about. Журнал: $printLog." }
+
+        Step 'Кто может печатать'
+        $noRule = ''
+        $notReached = @()
+        if (Test-PrintLoopback $about.listen) {
+            Write-Host "Служба слушает $($about.listen): печатать могут только программы этого компьютера."
+            if ($hadRule) { Write-Host "Правило брандмауэра Windows «$PrintFirewallRule» больше не нужно и убрано." }
+            if ($PublicNetworks) { Write-Host 'Ключ -PublicNetworks ничего не изменил: с этим адресом правило брандмауэра не нужно (listen в настройках).' }
+        }
+        else {
+            $printPort = (Split-PrintListen $about.listen).port
+            $said = Invoke-Netsh (Get-PrintFirewallArguments 'add' $PrintExe $printPort ([bool]$PublicNetworks))
+            Write-Host "Служба слушает $($about.listen): печатать может ЛЮБАЯ программа, которая достаёт до порта $printPort, пароля нет." -ForegroundColor Yellow
+            if ($said.code -eq 0) {
+                Write-Host "В брандмауэр Windows добавлено правило «$PrintFirewallRule»: входящие соединения TCP на порт $printPort, только"
+                if ($PublicNetworks) {
+                    Write-Host "к программе $PrintExe, во ВСЕХ сетях, и в «Общедоступной» (-PublicNetworks)." -ForegroundColor Yellow
+                    Write-Host 'Следующий запуск print-service-on.cmd без этого ключа снова оставит только «Частную» и «Доменную».'
+                }
+                else {
+                    Write-Host "к программе $PrintExe, в сетях «Частная» и «Доменная» (в «Общедоступной» - нет)."
+                    $notReached = @(Get-PublicNetworkLines @(Get-ConnectedNetworks) (Join-Path $Kit 'print-service-on.cmd'))
+                }
+                Write-Host "С другого компьютера: http://<адрес этого компьютера>:$printPort/v2/about"
+            }
+            else { $noRule = "Правило брандмауэра Windows не добавлено (netsh, код $($said.code)): $(($said.lines | Where-Object { $_.Trim() }) -join ' ')" }
+        }
 
         Step 'Готово'
+        if ($registered.Count -gt 0) { Write-Host 'Служба печати перезапущена: настройки из файла действуют.' }
         Write-Host "Служба печати работает службой Windows ($PrintServiceName): без окна, запускается вместе с Windows."
-        Write-Host "Настройки: $PrintConfigFile"
-        Write-Host "Журнал: $(Join-Path $PrintDir 'logs\print-service.log') (или log_file из настроек)"
-        Write-Host 'Проверочная страница (адрес - listen из настроек, front - имя вашего принтера в них):'
-        Write-Host '    powershell -Command "Invoke-RestMethod -Method Post http://127.0.0.1:9120/v1/printers/front/test"'
+        Write-Host "Сборка: $($about.build). Проверить, что она отвечает: откройте в браузере $printUrl/v2/about"
+        Write-Host 'Проверочная страница на ваш принтер: готовые команды - README.txt, пункт 7.'
+        Write-Host "Настройки: $PrintConfigFile (изменили - запустите print-service-on.cmd ещё раз)."
+        Write-Host "Журнал: $printLog"
         Write-Host 'Снять службу: print-service-off.cmd.'
+        if ($notReached.Count -gt 0) { Write-Host '' }
+        foreach ($line in $notReached) { Write-Host $line -ForegroundColor Yellow }
+        if ($noRule) {
+            Fail ("$noRule`n" +
+                "Что работает: служба запущена, программы ЭТОГО компьютера печатать могут ($printUrl).`n" +
+                "Что не работает: с ДРУГИХ компьютеров печатать, скорее всего, нельзя - брандмауэр их не пропустит.`n" +
+                'Устраните причину и запустите print-service-on.cmd ещё раз: он добавит правило.')
+        }
     }
 
     'PrintServiceOff' {
-        if (-not (Test-Path -LiteralPath $PrintExe)) { Fail "Нет $PrintExe — комплект неполный." }
         if (-not (Test-Administrator)) { Fail 'Нужны права администратора: запустите print-service-off.cmd (он попросит их сам).' }
-        if (-not (Get-Service -Name $PrintServiceName -ErrorAction SilentlyContinue)) { Write-Host 'Служба печати и не была установлена.'; break }
-        Step 'Остановка и снятие службы печати'
-        & $PrintExe service uninstall --name $PrintServiceName | Out-Host
-        if ($LASTEXITCODE -ne 0) { Fail "Не удалось снять службу печати (код $LASTEXITCODE; причина выше). Она оставлена как есть; ничего не удалено." }
-        Write-Host "Служба печати снята. Настройки и журнал на месте: $PrintDir"
+        if (Get-Service -Name $PrintServiceName -ErrorAction SilentlyContinue) {
+            if (-not (Test-Path -LiteralPath $PrintExe)) { Fail "Нет $PrintExe — комплект неполный." }
+            Step 'Остановка и снятие службы печати'
+            & $PrintExe service uninstall --name $PrintServiceName | Out-Host
+            if ($LASTEXITCODE -ne 0) { Fail "Не удалось снять службу печати (код $LASTEXITCODE; причина выше). Она оставлена как есть; ничего не удалено." }
+            Write-Host "Служба печати снята. Настройки и журнал на месте: $PrintDir"
+        }
+        else { Write-Host 'Служба печати и не была установлена.' }
+        if (Remove-PrintFirewallRule) { Write-Host "Правило брандмауэра Windows «$PrintFirewallRule» убрано." }
     }
 
     'AnswerServiceOn' {
@@ -1209,10 +1311,16 @@ switch ($Action) {
         Step 'Принтеры'
         $printUrl = Get-PrintServiceUrl $(if (Test-Path -LiteralPath $PrintConfigFile) { [System.IO.File]::ReadAllText($PrintConfigFile, $Utf8) } else { '' })
         $names = @()
-        try { $names = @((Invoke-RestMethod -Uri "$printUrl/v1/printers" -TimeoutSec 5).printers | ForEach-Object { [string]$_.name }) } catch { $names = @() }
+        $printAnswers = $true
+        try { $names = @((Invoke-RestMethod -Uri "$printUrl/v1/printers" -TimeoutSec 5).printers | ForEach-Object { [string]$_.name }) } catch { $printAnswers = $false }
         $printers = @{}
         if ($names.Count -eq 0) {
-            Write-Host "Служба печати на $printUrl не отвечает: чеки печататься НЕ БУДУТ. Чтобы печатались, сначала print-service-on.cmd." -ForegroundColor Yellow
+            if ($printAnswers) {
+                Write-Host "Служба печати на $printUrl работает, но в её настройках не назван ни один принтер, а служба ответов" -ForegroundColor Yellow
+                Write-Host "печатает только на принтер по имени оттуда: чеки печататься НЕ БУДУТ. Чтобы печатались, уберите # у" -ForegroundColor Yellow
+                Write-Host "одного из примеров в $PrintConfigFile, впишите принтер и запустите print-service-on.cmd." -ForegroundColor Yellow
+            }
+            else { Write-Host "Служба печати на $printUrl не отвечает: чеки печататься НЕ БУДУТ. Чтобы печатались, сначала print-service-on.cmd." -ForegroundColor Yellow }
             if (-not $Yes -and -not $DryRun) {
                 $raw = Read-Host 'Ставить службу ответов без печати? Введите yes'
                 if ($null -eq $raw -or $raw.Trim() -ne 'yes') { Fail 'Отменено, ничего не изменено.' }
@@ -1371,14 +1479,6 @@ switch ($Action) {
             New-Item -ItemType Directory -Force -Path $PrintDir | Out-Null
             Copy-Item -LiteralPath (Join-Path $Kit 'print-service.toml') -Destination $PrintConfigFile
         }
-        # Настройки без единого принтера: сеансы не запустились бы, а причину видел бы только их журнал.
-        if ([System.IO.File]::ReadAllText($PrintConfigFile, $Utf8) -notmatch '(?m)^\s*\[\[printer\]\]') {
-            Step 'Запуск в сеансах ещё НЕ включён: укажите принтер'
-            Write-Host "Файл настроек: $PrintConfigFile"
-            Write-Host 'Откройте его в Блокноте, запущенном от администратора, и уберите # у примера 4 (принтер'
-            Write-Host 'сеанса, printer = "@default"), сохраните. Затем запустите print-session-on.cmd ещё раз.'
-            exit 1
-        }
         # Программу будут запускать все пользователи: заменить её не должен мочь ни один из них.
         if (-not $Kit.StartsWith("$env:ProgramFiles\", [StringComparison]::OrdinalIgnoreCase)) {
             Fail "Программа лежит не в ${env:ProgramFiles}: $Kit. Она будет запускаться в сеансе каждого пользователя, поэтому сначала установите комплект (setup.cmd), затем запустите print-session-on.cmd из установленной папки."
@@ -1402,6 +1502,11 @@ switch ($Action) {
         Write-Host "    $command"
         Write-Host 'Где видно: диспетчер задач - «Автозагрузка» (print-service), или regedit - раздел выше.'
         Write-Host "Настройки, одни на все сеансы: $PrintConfigFile (новые читаются при следующем входе)."
+        if ([System.IO.File]::ReadAllText($PrintConfigFile, $Utf8) -notmatch '(?m)^\s*\[\[printer\]\]') {
+            Write-Host 'В них не назван ни один принтер. Программе, которая сама описывает принтер в запросе, этого и не' -ForegroundColor Yellow
+            Write-Host 'нужно (принтер сеанса - "@default"); службе, отвечающей 1С, нужен принтер по имени: уберите # у' -ForegroundColor Yellow
+            Write-Host 'примера 4 в этом файле (Блокнот от администратора) и войдите в сеанс заново.' -ForegroundColor Yellow
+        }
         Write-Host 'Журнал - у каждого пользователя свой: %LOCALAPPDATA%\print-service\logs\print-service.<номер сеанса>.log (или log_file из настроек).'
         if (Get-Service -Name $PrintServiceName -ErrorAction SilentlyContinue) {
             Write-Host "Служба Windows $PrintServiceName тоже установлена и читает этот же файл настроек: с принтером @default в нём она не запустится." -ForegroundColor Yellow

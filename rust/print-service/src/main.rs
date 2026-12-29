@@ -1,13 +1,16 @@
+//! `print-service serve [--config <settings.toml>] [--listen <ip:port>]`, or only
 //! `print-service --config <settings.toml>` — serve until Ctrl-C / SIGTERM, then stop
 //! gracefully. `print-service service install | uninstall | run` — the same as a Windows service.
-//! `print-service session --config <settings.toml> --base-port <port>` — the same in a person's
+//! `print-service session [--config <settings.toml>] --base-port <port>` — the same in a person's
 //! Windows session (a terminal server).
 
+use std::net::SocketAddr;
 use std::path::Path;
 
 use anyhow::Context;
 use clap::Parser;
 use print_service::cli::{Cli, Command, ServiceCommand};
+use print_service::config::Flags;
 use print_service::log::{self, LogFile};
 use print_service::{session, Program, Settings};
 
@@ -42,7 +45,7 @@ async fn session_stopped() {
     }
 }
 
-fn in_session(config: &Path, base_port: u16) -> anyhow::Result<()> {
+fn in_session(config: Option<&Path>, base_port: u16, flags: &Flags) -> anyhow::Result<()> {
     session::leave_own_console();
     // Without a console a panic's message has nowhere to go but the log.
     let usual = std::panic::take_hook();
@@ -50,19 +53,31 @@ fn in_session(config: &Path, base_port: u16) -> anyhow::Result<()> {
         tracing::error!("{panic}");
         usual(panic);
     }));
-    let config = std::path::absolute(config).context("the settings file's path")?;
+    let config = config
+        .map(std::path::absolute)
+        .transpose()
+        .context("the settings file's path")?;
     // The settings' relative paths start from the settings' folder: at logon Windows starts the
     // program in a folder of its own choice. A folder that cannot be entered: the settings in it
     // cannot be read either, and that is said in the log.
-    if let Some(home) = config.parent() {
+    if let Some(home) = config.as_deref().and_then(Path::parent) {
         let _ = std::env::set_current_dir(home);
     }
     let own = session::own_folder(std::env::var_os("LOCALAPPDATA"));
-    session::run(&config, base_port, session::id(), &own, session_stopped())
+    let stop = session_stopped();
+    let config = config.as_deref();
+    session::run(config, base_port, flags, session::id(), &own, stop)
 }
 
-fn console(config: &Path) -> anyhow::Result<()> {
-    let settings = Settings::load(config).context("the settings are refused")?;
+fn console(config: Option<&Path>, listen: Option<SocketAddr>, flags: &Flags) -> anyhow::Result<()> {
+    let mut settings = match config {
+        Some(config) => Settings::load(config).context("the settings are refused")?,
+        None => Settings::default(),
+    }
+    .with_flags(flags)?;
+    if let Some(listen) = listen {
+        settings.listen = listen;
+    }
     let file = match &settings.log_file {
         Some(path) => Some(
             LogFile::open(path.clone())
@@ -79,15 +94,21 @@ fn console(config: &Path) -> anyhow::Result<()> {
 fn service(command: ServiceCommand) -> anyhow::Result<()> {
     use print_service::service::{installation, windows};
     match command {
-        ServiceCommand::Install { config, name } => {
-            let installation = installation(&config)?;
+        ServiceCommand::Install { launch, name } => {
+            let installation = installation(&launch)?;
             windows::install(&name, &std::env::current_exe()?, &installation)?;
             println!(
-                "SERVICE_INSTALLED OK name={name} config={} log={}\n\
+                "SERVICE_INSTALLED OK name={name} config={} listen={} log={}\n\
                  It starts with Windows. Start it now: sc start {name}",
-                installation.config.display(),
+                installation.config(),
+                installation.listen,
                 installation.log.display()
             );
+            if let Some(line) = print_service::config::open_to_others(installation.listen) {
+                println!(
+                    "WARNING: {line}. Windows Firewall lets other computers in only by a rule."
+                );
+            }
             Ok(())
         }
         ServiceCommand::Uninstall { name, wait_seconds } => {
@@ -97,21 +118,36 @@ fn service(command: ServiceCommand) -> anyhow::Result<()> {
             );
             Ok(())
         }
-        ServiceCommand::Run { config, name } => windows::run(name, config),
+        ServiceCommand::Run { launch, name } => windows::run(name, launch),
     }
 }
 
 #[cfg(not(windows))]
 fn service(_command: ServiceCommand) -> anyhow::Result<()> {
-    anyhow::bail!("Windows services exist only on Windows; use `print-service --config` here")
+    anyhow::bail!("Windows services exist only on Windows; use `print-service serve` here")
 }
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match (cli.command, cli.config) {
         (Some(Command::Service { command }), _) => service(command),
-        (Some(Command::Session { config, base_port }), _) => in_session(&config, base_port),
-        (None, Some(config)) => console(&config),
+        (
+            Some(Command::Session {
+                config,
+                base_port,
+                flags,
+            }),
+            _,
+        ) => in_session(config.as_deref(), base_port, &flags),
+        (
+            Some(Command::Serve {
+                config,
+                listen,
+                flags,
+            }),
+            _,
+        ) => console(config.as_deref(), listen, &flags),
+        (None, Some(config)) => console(Some(&config), None, &Flags::default()),
         // The parser has already asked for one of the two.
         (None, None) => anyhow::bail!("--config <file> is required"),
     }

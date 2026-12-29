@@ -1,0 +1,5 @@
+# Seeds of cases that failed once; each is tried again before the new ones.
+# An origin compared by its beginning only (http://[::1] listed, http://[::1]:443 asks).
+cc ca7ca3a197da0a5f0eb79f8afb1b7c3d9aa1db502e872c59cc8a29a71fe65b07
+# A refused origin given the CORS header.
+cc ab28713d93541bb688fb782d87c0cf765544f1ec5aac362081dbf152084dc407

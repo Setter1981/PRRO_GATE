@@ -8,7 +8,8 @@
 //!   document, printer) — the order of Microsoft's own sample for sending RAW data to a printer.
 //!   The success path ends them itself and checks the result: `EndDocPrinter` succeeding is what
 //!   makes a job `printed`.
-//! * Nothing is ever removed from a queue: no `AbortPrinter`, no `SetJob`.
+//! * Nothing is removed from a queue but one whole job of ours that its request wants deleted when it
+//!   is stuck ([`delete_job`], the one `SetJob`): no `AbortPrinter`.
 //! * Strings to Windows are built by one helper ([`wide`]: UTF-16, NUL-terminated, a NUL inside
 //!   refused) and read by one ([`from_wide`]).
 //! * The spooler's "Get…" / "Enum…" calls fill a buffer of `u64`s ([`filled`]), so the
@@ -28,11 +29,13 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Printing::{
     ClosePrinter, EndDocPrinter, EndPagePrinter, EnumPrintersW, GetDefaultPrinterW, GetJobW,
-    GetPrinterW, OpenPrinterW, StartDocPrinterW, StartPagePrinter, WritePrinter, DOC_INFO_1W,
-    JOB_INFO_1W, PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL, PRINTER_INFO_2W,
+    GetPrinterW, OpenPrinterW, SetJobW, StartDocPrinterW, StartPagePrinter, WritePrinter,
+    DOC_INFO_1W, JOB_CONTROL_DELETE, JOB_INFO_1W, PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL,
+    PRINTER_INFO_2W,
 };
 
 use crate::spooler::{flags, HandOverError, JobView, PrinterView, SpoolError, Spooler, Step};
+use crate::windows_queue::QueueView;
 
 /// The structures read out of a `u64` buffer need no stronger alignment.
 const _: () = assert!(align_of::<PRINTER_INFO_2W>() <= align_of::<u64>());
@@ -109,7 +112,15 @@ impl Spooler for WinSpool {
     }
 
     fn printer(&self, printer: &str) -> Result<PrinterView, SpoolError> {
-        printer_view(printer)
+        queue_view(printer).map(|view| view.printer)
+    }
+
+    fn queue(&self, printer: &str) -> Result<QueueView, SpoolError> {
+        queue_view(printer)
+    }
+
+    fn delete(&self, printer: &str, job: u32) -> Result<(), SpoolError> {
+        delete_job(printer, job)
     }
 
     fn job(&self, printer: &str, job: u32) -> Result<Option<JobView>, SpoolError> {
@@ -390,7 +401,7 @@ pub(crate) unsafe fn first<'b, T>(call: &'static str, buf: &'b [u64]) -> Result<
     Ok(unsafe { &*buf.as_ptr().cast::<T>() })
 }
 
-fn printer_view(name: &str) -> Result<PrinterView, SpoolError> {
+fn queue_view(name: &str) -> Result<QueueView, SpoolError> {
     let handle = PrinterHandle::open(name)?;
     let buf = filled("GetPrinterW", |at, size, needed| {
         // SAFETY: the handle is open; `at` is null with size 0 or a buffer of `size` bytes
@@ -399,10 +410,24 @@ fn printer_view(name: &str) -> Result<PrinterView, SpoolError> {
     })?;
     // SAFETY: GetPrinterW level 2 filled `buf` with a PRINTER_INFO_2W.
     let info = unsafe { first::<PRINTER_INFO_2W>("GetPrinterW", &buf) }?;
-    Ok(PrinterView {
-        status: info.Status,
-        attributes: info.Attributes,
+    Ok(QueueView {
+        printer: PrinterView {
+            status: info.Status,
+            attributes: info.Attributes,
+        },
+        jobs: Some(info.cJobs),
     })
+}
+
+/// Delete a job from the printer's queue. The spooler lets whoever printed a job do that.
+fn delete_job(name: &str, job: u32) -> Result<(), SpoolError> {
+    let handle = PrinterHandle::open(name)?;
+    // SAFETY: the handle is open; level 0 with a null structure changes nothing of the job's
+    // settings, only the command is carried out.
+    if unsafe { SetJobW(handle.0, job, 0, ptr::null(), JOB_CONTROL_DELETE) } == 0 {
+        return Err(last_error("SetJobW"));
+    }
+    Ok(())
 }
 
 fn job_view(name: &str, job: u32) -> Result<Option<JobView>, SpoolError> {
@@ -564,5 +589,22 @@ mod tests {
         let page = start_page(&handle).expect("a page started");
         page.end().expect("the page ended");
         doc.end().expect("the document ended");
+    }
+
+    #[test]
+    fn a_job_is_deleted_by_its_number_and_the_next_one_stays() {
+        let Some(name) = held_printer() else { return };
+        let print = |document| print_raw(&name, document, b"x", &|| true).expect("handed over");
+        let (ours, other) = (print("ps-ci-deleted"), print("ps-ci-stays"));
+        let jobs = || queue_view(&name).expect("the queue").jobs.expect("a count");
+        assert!(jobs() >= 2, "both are held");
+        delete_job(&name, ours).expect("deleted");
+        // Gone at once, or marked so until the spooler has done it.
+        let left = job_view(&name, ours).expect("the queue");
+        let marked = flags::JOB_STATUS_DELETING | flags::JOB_STATUS_DELETED;
+        assert!(left.is_none_or(|job| job.status & marked != 0));
+        let stays = job_view(&name, other).expect("the queue");
+        assert_eq!(stays.expect("still there").document, "ps-ci-stays");
+        delete_job(&name, other).expect("deleted");
     }
 }

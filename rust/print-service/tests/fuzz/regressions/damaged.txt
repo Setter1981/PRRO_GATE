@@ -1,0 +1,3 @@
+# Seeds of cases that failed once; each is tried again before the new ones.
+# A field a serial connection does not have, accepted.
+cc 176e1934726b43dcaf98be7731aa9eef3a8d5d7893999bfd28accb24fd120405

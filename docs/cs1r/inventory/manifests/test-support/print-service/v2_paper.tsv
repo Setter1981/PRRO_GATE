@@ -1,0 +1,5 @@
+test-support	print-service	print-service::v2_paper	a_printer_is_told_the_width_of_its_paper_first_of_all	false
+test-support	print-service	print-service::v2_paper	a_raw_job_is_told_nothing_of_the_paper	false
+test-support	print-service	print-service::v2_paper	a_repeat_is_one_whatever_width_the_printer_is_told	false
+test-support	print-service	print-service::v2_paper	the_sheet_of_a_named_printer_has_its_own_code_page_only	false
+test-support	print-service	print-service::v2_paper	the_test_sheet_has_the_same_words_in_every_code_page_and_then_its_own_again	false

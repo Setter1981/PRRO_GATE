@@ -1,6 +1,7 @@
 //! Test scaffolding: the service on a free local port, and stub TCP printers.
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -83,6 +84,13 @@ impl Service {
         Service::answer(r).await
     }
 
+    /// An answer as it is sent, byte for byte.
+    pub async fn text(&self, path: &str) -> String {
+        let asked = self.client.get(format!("{}{path}", self.base));
+        let answer = asked.send().await.expect("GET");
+        answer.text().await.expect("a text")
+    }
+
     pub async fn post(&self, path: &str) -> (u16, Value) {
         let r = self
             .client
@@ -163,6 +171,37 @@ pub fn job(printer: &str, mode: &str, items: Value) -> Value {
     serde_json::json!({"schema_version": 1, "printer": printer, "mode": mode, "items": items})
 }
 
+/// A version 2 job for the network printer at `address`, that is waited for.
+pub fn described_job(address: &str, profile: &Value, items: &Value) -> Value {
+    serde_json::json!({
+        "schema_version": 2,
+        "printer": {"connection": {"kind": "tcp", "address": address}, "profile": profile},
+        "mode": "wait",
+        "items": items,
+    })
+}
+
+/// Print a version 2 job: the answer, and the bytes the printer got but `ESC @`, the print area of a
+/// 58 mm paper and the code page.
+pub async fn printed(stub: &StubPrinter, body: &Value) -> (Value, Vec<u8>) {
+    let svc = Service::start("").await;
+    let before = stub.jobs().len();
+    let (code, a) = svc.post_raw("/v2/print", &body.to_string()).await;
+    assert_eq!((code, a["outcome"].as_str()), (200, Some("printed")), "{a}");
+    let jobs = stub.wait_jobs(before + 1, Duration::from_secs(10)).await;
+    let bytes = jobs.last().unwrap();
+    let profile = &body["printer"]["profile"];
+    let mut init = vec![0x1B, 0x40];
+    if profile["base"] == "58mm" {
+        let dots = profile["dots_per_line"].as_u64().unwrap_or(384);
+        init.extend([0x1D, 0x57, (dots % 256) as u8, (dots / 256) as u8]);
+    }
+    assert_eq!(bytes[..init.len()], init);
+    let page = bytes.windows(2).position(|w| w == [0x1B, 0x74]).unwrap();
+    let head = bytes[init.len()..page].to_vec();
+    (a, [head, bytes[page + 3..].to_vec()].concat())
+}
+
 /// A stub network printer: it accepts connections and, once released (at once for
 /// [`StubPrinter::recording`]), reads each connection to its end and records the bytes. Its
 /// receive buffer is small, like a real printer's, so a big job fills it and the sender
@@ -170,6 +209,8 @@ pub fn job(printer: &str, mode: &str, items: Value) -> Value {
 pub struct StubPrinter {
     pub addr: SocketAddr,
     jobs: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// The same by the number of the connection each came by.
+    numbered: Arc<Mutex<BTreeMap<usize, Vec<u8>>>>,
     connections: Arc<Mutex<usize>>,
     release: watch::Sender<bool>,
     task: JoinHandle<()>,
@@ -196,24 +237,31 @@ impl StubPrinter {
         let jobs = Arc::new(Mutex::new(Vec::new()));
         let connections = Arc::new(Mutex::new(0usize));
         let (release, release_rx) = watch::channel(released);
-        let (j, c) = (jobs.clone(), connections.clone());
+        let numbered = Arc::new(Mutex::new(BTreeMap::new()));
+        let (j, c, all) = (jobs.clone(), connections.clone(), numbered.clone());
         let task = tokio::spawn(async move {
             loop {
                 let Ok((mut conn, _)) = listener.accept().await else {
                     return;
                 };
-                *c.lock().unwrap() += 1;
-                let (j, mut rel) = (j.clone(), release_rx.clone());
+                let n = {
+                    let mut c = c.lock().unwrap();
+                    *c += 1;
+                    *c
+                };
+                let (j, all, mut rel) = (j.clone(), all.clone(), release_rx.clone());
                 tokio::spawn(async move {
                     let _ = rel.wait_for(|r| *r).await;
                     let mut buf = Vec::new();
                     let _ = conn.read_to_end(&mut buf).await;
+                    all.lock().unwrap().insert(n, buf.clone());
                     j.lock().unwrap().push(buf);
                 });
             }
         });
         StubPrinter {
             addr,
+            numbered,
             jobs,
             connections,
             release,
@@ -231,6 +279,13 @@ impl StubPrinter {
 
     pub fn jobs(&self) -> Vec<Vec<u8>> {
         self.jobs.lock().unwrap().clone()
+    }
+
+    /// The recorded jobs in the order their connections came, whichever was read to its end
+    /// first; a connection that sent nothing (a look) is left out.
+    pub fn jobs_as_they_came(&self) -> Vec<Vec<u8>> {
+        let all = self.numbered.lock().unwrap();
+        all.values().filter(|j| !j.is_empty()).cloned().collect()
     }
 
     pub fn connections(&self) -> usize {
@@ -256,12 +311,31 @@ impl Drop for StubPrinter {
     }
 }
 
-/// An address where nothing listens: a connection is refused at once.
-pub fn refusing_address() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = l.local_addr().unwrap();
-    drop(l);
-    addr.to_string()
+/// An address where nobody answers for as long as this value is kept (see [`refusing_address`]).
+pub struct Refusing {
+    address: String,
+    _held: TcpSocket,
+}
+
+impl std::ops::Deref for Refusing {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.address
+    }
+}
+
+/// An address where nothing listens: a connection is refused at once (Windows asks a closed port
+/// again for about two seconds before it says so). The port is bound and not listening, so that
+/// nobody else is given it meanwhile: keep the value to the end of the test.
+pub fn refusing_address() -> Refusing {
+    let held = TcpSocket::new_v4().unwrap();
+    held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = held.local_addr().unwrap().to_string();
+    Refusing {
+        address,
+        _held: held,
+    }
 }
 
 /// A listener whose accept queue is full: a new connection gets no answer at all (the

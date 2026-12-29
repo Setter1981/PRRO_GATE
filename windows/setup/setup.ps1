@@ -79,7 +79,7 @@ $Files = @(
     'gateway-service-on.cmd', 'gateway-service-off.cmd',
     'autostart-on.cmd', 'autostart-off.cmd', 'journal.cmd', 'reconcile.cmd', 'rehearsal-status.cmd',
     'rig-trust.ps1', 'rig-mode.ps1', 'README.txt',
-    'rig-answer.ps1', 'webcheck-answer-service-on.cmd', 'webcheck-answer-service-off.cmd',
+    'rig-answer.ps1', 'rig-print.ps1', 'webcheck-answer-service-on.cmd', 'webcheck-answer-service-off.cmd',
     'webcheck-answer-on.cmd', 'webcheck-answer-off.cmd', 'webcheck-answer-status.cmd',
     'webcheck-answer-trial.ps1', 'webcheck-answer-trial.cmd', 'setup-files-only.cmd',
     'webcheck-replacement.txt'
@@ -89,7 +89,7 @@ $Files += @(@('gateway-answers.json') | Where-Object { Test-Path -LiteralPath (J
 # Служба печати - отдельная программа и отдельный шаг (print-service-on.cmd, на сервере терминалов
 # print-session-on.cmd): копируется, если она есть в комплекте.
 $Files += @(@('print-service.exe', 'print-service.toml', 'print-service-on.cmd', 'print-service-off.cmd',
-        'print-session-on.cmd', 'print-session-off.cmd') |
+        'print-session-on.cmd', 'print-session-off.cmd', 'print-service-fonts-license.txt') |
     Where-Object { Test-Path -LiteralPath (Join-Path $Source $_) })
 
 # Папки данных комплекта и запись об исключениях Defender, добавленных при установке.

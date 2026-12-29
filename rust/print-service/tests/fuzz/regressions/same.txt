@@ -1,0 +1,5 @@
+# Seeds of cases that failed once; each is tried again before the new ones.
+# A cut that only version 2 made.
+cc 63cb172b9e1a95c87209a2b0a237c4ca66bae0a28921096229b16576408d5676
+# A character the page has, replaced by version 2.
+cc f0ef3635b09c0297a21b7099cc28e08cfe04aee1082970044fcf2d18683019d7

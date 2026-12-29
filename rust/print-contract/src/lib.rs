@@ -8,6 +8,9 @@
 //! to the device. This crate is the whole wire contract: JSON over local HTTP. You do not need
 //! Rust to use it; the types below only describe the JSON.
 //!
+//! These docs are version 1. Version 2, in which a request describes its printer instead of naming
+//! one, is the module [`v2`], on routes of its own.
+//!
 //! ## Versioning
 //!
 //! Every request and every answer carries `"schema_version": 1` ([`SCHEMA_VERSION`]). A request
@@ -90,7 +93,13 @@
 //!
 //! An error that is not about a job (unknown printer on the status route, a malformed query, a
 //! system printer list that could not be read) is answered with [`ErrorAnswer`]. The HTTP status
-//! is only a coarse mirror of the answer; always read the JSON body:
+//! is only a coarse mirror of the answer; always read the JSON body.
+//!
+//! Send the body with `Content-Type: application/json`. A `POST` whose type is
+//! `application/x-www-form-urlencoded`, `multipart/form-data` or `text/plain` is refused
+//! `browser_request`, with a body or without one: a form on any web page can send those. (Some
+//! programs put the first of them by themselves: `curl -d`, PowerShell's `Invoke-RestMethod
+//! -Method Post`.) Any other type, or none, is taken.
 //!
 //! | answer | HTTP |
 //! |---|---|
@@ -98,10 +107,10 @@
 //! | `accepted_not_finished` | 202 |
 //! | `failed` | 502 |
 //! | `refused`: `unknown_printer` | 404 |
-//! | `refused`: `inline_printer_off` | 403 |
+//! | `refused`: `inline_printer_off`, `browser_request` | 403 |
 //! | `refused`: `queue_full`, `stopping` | 503 |
 //! | `refused`: any other reason | 400 |
-//! | [`ErrorAnswer`]: `unknown_printer` / `bad_request` | 404 / 400 |
+//! | [`ErrorAnswer`]: `unknown_printer` / `bad_request` / `browser_request` | 404 / 400 / 403 |
 //! | [`ErrorAnswer`] of the system printer list: `device_connect` / `device_timeout` | 502 / 504 |
 //!
 //! ## The system's printers — for a setup page
@@ -158,8 +167,10 @@
 //! ## Job ids — against a network retry only
 //!
 //! `job_id` is optional (1 to 128 characters). When the same `job_id` for the same printer comes
-//! again while it is among that printer's last 200 accepted jobs, the job is **not** printed
-//! again: the answer is the first job's outcome as known now (`duplicate: true`). In `wait` mode
+//! again while the service remembers it, the job is **not** printed again. A repeat is judged by the
+//! id alone, whatever the job carries; a deliberate reprint needs a new id. A printer of the
+//! settings has its last 200 accepted jobs remembered; the printers that requests describe share the
+//! service's last 2000 job ids. The answer is the first job's outcome as known now (`duplicate: true`). In `wait` mode
 //! the repeat waits for the first job like the first request would. This memory is **in the
 //! service's memory only**: a restart forgets it. Only accepted jobs are remembered — a refused
 //! request (for example `queue_full`) can be sent again with the same id. Without a `job_id` the
@@ -218,6 +229,7 @@
 //! | `qr_not_supported` | refused | a `qr` item on a printer without QR |
 //! | `queue_full` | refused | the printer's queue is full; try again later |
 //! | `stopping` | refused | the service is stopping and accepts nothing new |
+//! | `browser_request` | refused | the request comes from a web page (by its `Origin` or `Sec-Fetch-Site` header, or it is an `OPTIONS`) whose origin the settings do not allow (`allowed_origins`, none by default; the rules: [`v2`], "Who may call"), or its `Content-Type` is one a form sends. On every route, before anything else of the request is read |
 //! | `device_connect` | failed | could not reach the device (connection refused, folder missing; no Windows printer of that name, no default printer for `@default`, the Windows print spooler does not answer, a Windows queue that would not start the document; for `windows_driver` also: its driver gave no page or font, its page is too narrow for the grid, its port would ask for a file name) |
 //! | `device_write` | failed | the device took part of the job and then failed (for `windows_raw`: writing into the queue or ending the document failed; for `windows_driver`: drawing, a page's end or the document's end failed — the part already given may still print) |
 //! | `device_timeout` | failed | the device did not take the whole job within the device timeout |
@@ -251,7 +263,9 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The only schema version of this contract. Every request and answer carries it.
+pub mod v2;
+
+/// The schema version of version 1 (version 2 is [`v2`]). Every request and answer carries it.
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// The longest `job_id`, in characters.
@@ -284,6 +298,8 @@ pub mod reason {
     pub const QUEUE_FULL: &str = "queue_full";
     /// The service is stopping.
     pub const STOPPING: &str = "stopping";
+    /// The request comes from a web page that may not call.
+    pub const BROWSER_REQUEST: &str = "browser_request";
     /// Could not reach the device.
     pub const DEVICE_CONNECT: &str = "device_connect";
     /// The device failed while taking the job.
@@ -304,6 +320,7 @@ pub mod reason {
         QR_NOT_SUPPORTED,
         QUEUE_FULL,
         STOPPING,
+        BROWSER_REQUEST,
         DEVICE_CONNECT,
         DEVICE_WRITE,
         DEVICE_TIMEOUT,
@@ -385,6 +402,14 @@ pub enum Method {
     /// A printer of the Windows print system whose driver draws the page: the service draws the
     /// job's text and QR codes on the driver's page. Windows only.
     WindowsDriver,
+    /// ESC/POS commands over a serial port. Version 2 only ([`v2::Serial`]): the settings have no
+    /// such method, and no version 1 answer names it: the refusal of an unknown method lists the
+    /// four above, as it always did, so this one is not read either.
+    #[serde(skip_deserializing)]
+    Serial,
+    /// ESC/POS commands to a USB printer directly. Version 2 only ([`v2::Usb`]), as `Serial`.
+    #[serde(skip_deserializing)]
+    Usb,
 }
 
 impl Method {
@@ -395,6 +420,8 @@ impl Method {
             Method::File => "file",
             Method::WindowsRaw => "windows_raw",
             Method::WindowsDriver => "windows_driver",
+            Method::Serial => "serial",
+            Method::Usb => "usb",
         }
     }
 }

@@ -479,11 +479,8 @@ fn draw(
 fn execute(dc: HDC, cmds: &[Cmd], face: &str) -> Result<(), DrawError> {
     let draw_failed = failed(DrawStep::Draw);
     let face = wide("CreateFontW", face).map_err(&draw_failed)?;
-    // SAFETY: `dc` is live; these only set its text background mode and text colour (black).
-    unsafe {
-        SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, 0);
-    }
+    // SAFETY: `dc` is live; this only sets its text background mode.
+    unsafe { SetBkMode(dc, TRANSPARENT as i32) };
     // Declared before `own`, so dropped after it: the context's own font is put back first.
     let mut fonts: Vec<((bool, u32, u32), Gdi)> = Vec::new();
     let mut own: Option<Selected> = None;
@@ -495,8 +492,11 @@ fn execute(dc: HDC, cmds: &[Cmd], face: &str) -> Result<(), DrawError> {
                 cell_w,
                 cell_h,
                 bold,
+                white,
                 text,
             } => {
+                // SAFETY: `dc` is live; this only sets its text colour.
+                unsafe { SetTextColor(dc, if *white { 0x00FF_FFFF } else { 0 }) };
                 let fb = font_box(*cell_w, *cell_h);
                 let key = (*bold, fb.w, fb.h);
                 let f = match fonts.iter().find(|(k, _)| *k == key) {
@@ -697,8 +697,30 @@ mod tests {
             cell_w,
             cell_h,
             bold,
+            white: false,
             text: t.into(),
         }
+    }
+
+    #[test]
+    fn white_letters_are_left_out_of_their_black_ground() {
+        let mut letters = text(0, 0, 12, 24, false, "WMШ");
+        if let Cmd::Text { white, .. } = &mut letters {
+            *white = true;
+        }
+        let ground = Cmd::Rect {
+            x: 0,
+            y: 0,
+            w: 36,
+            h: 24,
+        };
+        // Black letters after white ones: the colour is each command's own.
+        let after = text(0, 24, 12, 24, false, "WMШ");
+        let c = Canvas::new(64, 48);
+        c.draw(&[ground, letters, after], &face());
+        let black = c.ink_count(0, 24, 64, 48);
+        assert!(black > 0);
+        assert_eq!(c.ink_count(0, 0, 64, 24), 36 * 24 - black);
     }
 
     const UKRAINIAN: &str = "АБВГҐДЕЄЖЗИІЇЙКЛМНОПРСТУФХЦЧШЩЬЮЯабвгґдеєжзиіїйклмнопрстуфхцчшщьюя";

@@ -222,7 +222,11 @@ async fn get(app: &Router, path: &str) -> (u16, Value) {
 }
 
 async fn print(app: &Router, body: &Value) -> (u16, Value) {
-    let req = Request::post("/v1/print")
+    post(app, "/v1/print", body).await
+}
+
+async fn post(app: &Router, path: &str, body: &Value) -> (u16, Value) {
+    let req = Request::post(path)
         .header("content-type", "application/json")
         .body(Body::from(serde_json::to_vec(body).unwrap()))
         .unwrap();
@@ -732,6 +736,39 @@ async fn a_failed_job_of_a_default_printer_names_the_printer_it_was() {
     let (_, a) = print(&app, &job("wait", "j2", text("x"))).await;
     assert_eq!(a["reason_code"], "device_timeout", "{a}");
     assert_eq!(a["system_printer"], THEN, "{a}");
+}
+
+/// A font for a label printer has a time of its own, and a label the ordinary one.
+#[tokio::test]
+async fn a_slow_queue_is_waited_for_longer_with_a_font() {
+    let fake = Fake::new();
+    let _release = ReleaseAtEnd(fake.clone());
+    fake.set(|s| s.hold_hand_over = true);
+    let (_reg, app) = start(&fake, "write_timeout_ms = 300");
+    let request = |key: &str, what: Value| {
+        let printer = json!({"connection": {"kind": "windows_raw", "printer": "POS-80"},
+                             "label_profile": {"language": "tspl"}});
+        json!({"schema_version": 2, "mode": "wait", "printer": printer, key: what})
+    };
+    // The four bytes such a file begins with.
+    let load = json!({"action": "load", "name": "SANS.TTF", "data": "AAEAAA=="});
+    let font = request("font", load);
+    let later = async {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        fake.release();
+    };
+    let ((_, a), ()) = tokio::join!(post(&app, "/v2/label/font", &font), later);
+    assert_eq!(a["outcome"], "printed", "{a}");
+    let bytes = fake.get(|s| s.handed[0].2.clone());
+    assert_eq!(bytes, b"DOWNLOAD F,\"SANS.TTF\",4,\0\x01\0\0");
+
+    fake.set(|s| s.hold_hand_over = true);
+    let item = json!({"kind": "text", "x_mm": 0, "y_mm": 0, "text": "x"});
+    let label = json!({"width_mm": 58, "height_mm": 40, "items": [item]});
+    let (_, a) = post(&app, "/v2/label", &request("label", label)).await;
+    assert_eq!(a["reason_code"], "device_timeout", "{a}");
+    let text = a["reason_text"].as_str().unwrap();
+    assert!(text.contains("within 300 ms"), "{text}");
 }
 
 #[tokio::test]
