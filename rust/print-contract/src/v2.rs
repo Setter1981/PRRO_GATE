@@ -33,6 +33,8 @@
 //! | `POST /v2/raw` | a job whose bytes the caller made itself ("A raw job" below): body [`RawRequest`], answer [`JobAnswer`] |
 //! | `POST /v2/label` | a label on a label printer (the module [`label`]): body [`label::LabelRequest`], answer [`JobAnswer`] |
 //! | `POST /v2/label/preview` | the commands a label printer would get, without printing: the same body, answer [`label::LabelPreview`] |
+//! | `POST /v2/label/font` | a TrueType font into a label printer's memory, or out of it: body [`label::FontRequest`], answer [`JobAnswer`] |
+//! | `POST /v2/label/font/preview` | the commands of that, without sending them: the same body, answer [`label::LabelPreview`] |
 //! | `POST /v2/preview` | what a job would put on paper, without printing it: body [`PrintRequest`], answer [`Preview`] |
 //! | `POST /v2/look` | a fresh look at a described printer: body [`LookRequest`], answer [`PrinterStatus`] |
 //! | `POST /v2/test` | the test sheet on a described printer: body [`LookRequest`], answer [`JobAnswer`] |
@@ -41,10 +43,12 @@
 //! | `GET /v2/system/serial?wait_ms=N` | the serial ports the operating system knows: [`SerialPortList`] |
 //! | `GET /v2/system/usb?wait_ms=N` | the USB printers connected to the service's computer: [`UsbPrinterList`] |
 //!
-//! A body longer than 2 MB (2 097 152 bytes) is refused `bad_request`.
+//! A body longer than 2 MB (2 097 152 bytes) is refused `bad_request`; that of the two routes of a font
+//! may have 6 MB ([`label::MAX_FONT_BODY_BYTES`]).
 //!
-//! `/v2/preview`, `/v2/label/preview`, `/v2/look` and the `/v2/system` routes answer an error with
-//! [`ErrorAnswer`]; `/v2/print`, `/v2/raw`, `/v2/label` and `/v2/test` answer a [`JobAnswer`] `refused`. The HTTP status mirrors the answer as in version
+//! `/v2/preview`, the two `…/preview` routes of a label, `/v2/look` and the `/v2/system` routes answer an
+//! error with [`ErrorAnswer`]; `/v2/print`, `/v2/raw`, `/v2/label`, `/v2/label/font` and `/v2/test`
+//! answer a [`JobAnswer`] `refused`. The HTTP status mirrors the answer as in version
 //! 1; the HTTP status of the new codes is below, with them.
 //!
 //! ## The printer
@@ -389,7 +393,7 @@
 //! |---|---|---|---|
 //! | `described_printer_off` | refused | 403 | the service's settings leave it only the printers they name (version 1): no request may describe one ([`About::described_printers`]) |
 //! | `connection_not_supported` | refused | 400 | the description is valid, but this service has no such connection (or does not allow it: `file`) |
-//! | `raw_disabled` | refused | 403 | the service's settings leave raw jobs out ("A raw job") |
+//! | `raw_disabled` | refused | 403 | the service's settings leave raw jobs out ("A raw job"), and with them the font of a label printer |
 //! | `raw_needs_a_byte_connection` | refused | 400 | a raw job or a label for a `windows_driver` connection |
 //! | `too_many_printers` | refused | 503 | the service keeps as many described printers as it may, and every one of them is busy; try again later |
 //! | `device_busy` | failed | 502 | another program holds the serial port or the USB printer, and did not give it back within the time a device has; nothing was sent |
@@ -1591,7 +1595,7 @@ pub mod feature {
     pub const USB: &str = "usb";
     /// The profile's `print_area_dots`, and the same in the capabilities of a look.
     pub const PRINT_AREA: &str = "print_area";
-    /// `POST /v2/label` and `POST /v2/label/preview`.
+    /// `POST /v2/label` and the routes that begin with it.
     pub const LABEL: &str = "label";
 }
 

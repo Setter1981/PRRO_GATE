@@ -10,13 +10,15 @@ use std::time::Instant;
 
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, QueryRejection};
-use axum::extract::{Query, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::prelude::{Engine, BASE64_STANDARD};
-use print_contract::v2::label::{Label, LabelPreview, LabelRequest, ITEM_KINDS};
+use print_contract::v2::label::{
+    Font, FontRequest, Label, LabelPreview, LabelRequest, ITEM_KINDS, MAX_FONT_BODY_BYTES,
+};
 use print_contract::v2::{self, reason, SCHEMA_VERSION};
 use serde_json::Value;
 
@@ -28,6 +30,7 @@ use crate::api::{
 use crate::described::{self, Checked, Described};
 use crate::fit;
 use crate::label;
+use crate::label_font;
 use crate::picture::Way;
 use crate::preview::lines;
 use crate::printers::{wire_capabilities, InUse, Registry, Repeats, Style};
@@ -36,11 +39,15 @@ use crate::substitute::Substituted;
 use crate::table;
 
 pub(crate) fn routes() -> Router<Arc<Registry>> {
+    let a_font = || DefaultBodyLimit::max(MAX_FONT_BODY_BYTES);
     Router::new()
         .route("/v2/print", post(print))
         .route("/v2/raw", post(raw))
         .route("/v2/label", post(print_label))
         .route("/v2/label/preview", post(preview_label))
+        // The inner of two limits is the one that holds: these two bring a file.
+        .route("/v2/label/font", post(send_font).layer(a_font()))
+        .route("/v2/label/font/preview", post(preview_font).layer(a_font()))
         .route("/v2/preview", post(preview))
         .route("/v2/look", post(look))
         .route("/v2/test", post(test_sheet))
@@ -193,14 +200,18 @@ fn printer_of(reg: &Registry, request: &Value) -> Result<Checked, Refusal> {
     described::describe(&described::read(request.get("printer"))?, reg.host())
 }
 
+fn raw_disabled() -> Refusal {
+    bad(
+        reason::RAW_DISABLED,
+        "raw jobs are not allowed by the settings (allow_raw = false, or the flag --no-raw)",
+    )
+}
+
 /// Read a raw job: its request, its bytes and its printer.
 fn parse_raw(reg: &Registry, body: &[u8]) -> Result<(v2::RawRequest, Vec<u8>, Checked), Refusal> {
     let request = read_body(body, SCHEMA_VERSION)?;
     if !reg.limits.allow_raw {
-        return Err(bad(
-            reason::RAW_DISABLED,
-            "raw jobs are not allowed by the settings (allow_raw = false, or the flag --no-raw)",
-        ));
+        return Err(raw_disabled());
     }
     may_describe(reg)?;
     let printer = described::of_a_raw_job(request.get("connection"), reg.host())?;
@@ -223,12 +234,18 @@ fn raw_bytes(data: &str) -> Result<Vec<u8>, String> {
     }
 }
 
+/// What a request asks of a label printer, read and made ready.
+struct LabelJob {
+    job_id: Option<String>,
+    mode: print_contract::Mode,
+    wait_ms: Option<u64>,
+    ready: label::Ready,
+    printer: Checked,
+}
+
 /// Read the request of a label and make the label's bytes. The checks go in the order of
 /// [`parse_print`]'s, and what the sizes of the label decide comes last.
-fn parse_label(
-    reg: &Registry,
-    body: &[u8],
-) -> Result<(LabelRequest, label::Ready, Checked), Refusal> {
+fn parse_label(reg: &Registry, body: &[u8]) -> Result<LabelJob, Refusal> {
     let mut request = read_body(body, SCHEMA_VERSION)?;
     let Some(asked) = request.get("label").filter(|label| label.is_object()) else {
         return Err(bad(
@@ -248,8 +265,43 @@ fn parse_label(
     let mut head: LabelRequest = described::read_object(&request, "", None, code)?;
     head.label.items = items;
     check_job_id(head.job_id.as_deref())?;
-    let ready = label::ready(&head.label, &profile)?;
-    Ok((head, ready, printer))
+    Ok(LabelJob {
+        ready: label::ready(&head.label, &profile)?,
+        job_id: head.job_id,
+        mode: head.mode,
+        wait_ms: head.wait_ms,
+        printer,
+    })
+}
+
+/// Read the request of a font for a label printer's memory. Its file is the caller's bytes, as a raw
+/// job is, so the settings that leave those out leave it out too.
+fn parse_font(reg: &Registry, body: &[u8]) -> Result<LabelJob, Refusal> {
+    let mut request = read_body(body, SCHEMA_VERSION)?;
+    if !reg.limits.allow_raw {
+        return Err(raw_disabled());
+    }
+    let code = reason::BAD_REQUEST;
+    let Some(asked) = request.get("font").filter(|font| font.is_object()) else {
+        return Err(bad(
+            code,
+            "font must be a font: {\"action\": \"load\", \"name\": …, \"data\": …}",
+        ));
+    };
+    let font: Font = described::read_object(asked, "font", None, code)?;
+    may_describe(reg)?;
+    let (printer, profile) = described::of_a_label(request.get("printer"), reg.host())?;
+    // The rest of the request, without the megabytes that are read already.
+    request["font"]["data"] = Value::Null;
+    let head: FontRequest = described::read_object(&request, "", None, code)?;
+    check_job_id(head.job_id.as_deref())?;
+    Ok(LabelJob {
+        ready: label_font::ready(&font, &profile)?,
+        job_id: head.job_id,
+        mode: head.mode,
+        wait_ms: head.wait_ms,
+        printer,
+    })
 }
 
 /// Read a print request. The checks go in this order, so the answer names the first real
@@ -414,19 +466,37 @@ async fn print_label(
     State(reg): State<Arc<Registry>>,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
-    job_response(print_a_label(&reg, body).await)
+    job_response(on_a_label_printer(&reg, body, parse_label).await)
 }
 
-async fn print_a_label(reg: &Registry, body: Result<Bytes, BytesRejection>) -> Answered {
+async fn send_font(
+    State(reg): State<Arc<Registry>>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    job_response(on_a_label_printer(&reg, body, parse_font).await)
+}
+
+/// What is read by `parse`, through the queue of its printer.
+async fn on_a_label_printer(
+    reg: &Registry,
+    body: Result<Bytes, BytesRejection>,
+    parse: fn(&Registry, &[u8]) -> Result<LabelJob, Refusal>,
+) -> Answered {
     let started = Instant::now();
-    let (req, ready, printer) = match read_request(reg, body, started, |b| parse_label(reg, b)) {
-        Ok(x) => x,
+    let LabelJob {
+        job_id,
+        mode,
+        wait_ms,
+        ready,
+        printer,
+    } = match read_request(reg, body, started, |b| parse(reg, b)) {
+        Ok(job) => job,
         Err(answer) => return (*answer).into(),
     };
     let asked = Asked {
-        job_id: req.job_id,
-        mode: req.mode,
-        wait_ms: req.wait_ms,
+        job_id,
+        mode,
+        wait_ms,
         started,
     };
     let bytes = ready.bytes();
@@ -437,16 +507,31 @@ async fn print_a_label(reg: &Registry, body: Result<Bytes, BytesRejection>) -> A
     print_on(reg, printer, What::Label(bytes, notes), asked).await
 }
 
-/// What a label printer would get: the same reading and the same bytes, and no printer.
 async fn preview_label(
     State(reg): State<Arc<Registry>>,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
+    show_commands(&reg, body, parse_label)
+}
+
+async fn preview_font(
+    State(reg): State<Arc<Registry>>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    show_commands(&reg, body, parse_font)
+}
+
+/// What a label printer would get: the same reading and the same bytes, and no printer.
+fn show_commands(
+    reg: &Registry,
+    body: Result<Bytes, BytesRejection>,
+    parse: fn(&Registry, &[u8]) -> Result<LabelJob, Refusal>,
+) -> Response {
     let read = body
         .map_err(|e| bad(reason::BAD_REQUEST, e.body_text()))
-        .and_then(|b| parse_label(&reg, &b));
+        .and_then(|b| parse(reg, &b));
     let ready = match read {
-        Ok((_, ready, _)) => ready,
+        Ok(job) => job.ready,
         Err(r) => return error_response(refusal_status(r.code), r.code, r.text),
     };
     Json(LabelPreview {

@@ -326,7 +326,7 @@ fn a_text_in_a_box_is_wrapped_by_the_printer() {
         assert_eq!(command("zpl", &text(more.clone())).0, want);
     }
     // Fonts measured in points, and a loaded one of a height nobody told.
-    for (font, height) in [("0", 58), ("a.TTF", 58), ("X.BF2", 160)] {
+    for (font, height) in [("0", 58), ("X.BF2", 160)] {
         let mut item = text(json!({"font": font, "scale_y": 10}));
         if height == 58 {
             item["lines"] = json!(2);
@@ -338,6 +338,53 @@ fn a_text_in_a_box_is_wrapped_by_the_printer() {
     let (shown, _) = command("zpl", &text(json!({"height_mm": 5})));
     let want = format!("^FO16,160^A0N,40,40^FB400,4,0,L{zpl_text}");
     assert_eq!(shown, want);
+}
+
+/// A font that was loaded into the printer: its size is in points, and TSPL takes them as they are.
+#[test]
+fn a_text_in_a_loaded_font() {
+    let text = |font: &str, more: Value| {
+        let mut item = json!({"kind": "text", "x_mm": 2, "y_mm": 20, "text": "Їжа, ґ і є",
+                              "font": font});
+        let more = more.as_object().unwrap().clone();
+        item.as_object_mut().unwrap().extend(more);
+        item
+    };
+    let twelve = || json!({"size_pt": 12});
+    let (shown, bytes) = command("tspl", &text("SANS.TTF", twelve()));
+    let head = "TEXT 16,160,\"SANS.TTF\",0,12,12,\"";
+    assert_eq!(shown, format!("{head}Їжа, ґ і є\"\r\n"));
+    // On the default page, and on the one that has every letter.
+    let cp1251 = b"\xAF\xE6\xE0, \xB4 \xB3 \xBA\"\r\n";
+    assert_eq!(bytes, [head.as_bytes(), cp1251].concat());
+    let utf8 = json!({"language": "tspl", "code_page": "utf8"});
+    let utf8 = made(&label(&json!([text("SANS.TTF", twelve())])), &utf8).bytes();
+    let want = format!("\r\n{shown}PRINT 1,1\r\n");
+    assert!(utf8.ends_with(want.as_bytes()));
+
+    let (shown, bytes) = command("zpl", &text("E:SANS.TTF", twelve()));
+    let want = "^FO16,160^A@N,34,34,E:SANS.TTF^FDЇжа, ґ і є^FS\n";
+    assert_eq!((shown.as_str(), &*bytes), (want, want.as_bytes()));
+    let tall = text("B:F_1.TTF", json!({"height_mm": 5, "rotate": 90}));
+    let want = "^FO16,160^A@R,40,40,B:F_1.TTF^FDЇжа, ґ і є^FS\n";
+    assert_eq!(command("zpl", &tall).0, want);
+    // 1/72 inch each: 10 points are 28.2 dots at 203 dpi and 41.7 at 300.
+    for (dpi, dots) in [(203, 28), (300, 42), (600, 83)] {
+        let ten = text("R:SANS.TTF", json!({"size_pt": 10}));
+        let profile = json!({"language": "zpl", "dpi": dpi});
+        let shown = made(&label(&json!([ten])), &profile).shown();
+        let want = format!("^A@N,{dots},{dots},R:SANS.TTF^FD");
+        assert!(shown.contains(&want), "{shown}, not {want}");
+    }
+
+    // Wrapped: two lines of 28.2 dots each, and in TSPL no line is cut short by a part of a dot.
+    let two = || json!({"size_pt": 10, "width_mm": 50, "lines": 2});
+    let (shown, bytes) = command("tspl", &text("SANS.TTF", two()));
+    let head = "BLOCK 16,160,400,58,\"SANS.TTF\",0,10,10,0,1,\"";
+    assert_eq!(shown, format!("{head}Їжа, ґ і є\"\r\n"));
+    assert_eq!(bytes, [head.as_bytes(), cp1251].concat());
+    let want = "^FO16,160^A@N,28,28,R:SANS.TTF^FB400,2,0,L^FDЇжа, ґ і є^FS\n";
+    assert_eq!(command("zpl", &text("R:SANS.TTF", two())).0, want);
 }
 
 /// A size is one dot at least, whatever the printer, and two places that differ are not one.
@@ -395,7 +442,7 @@ fn what_is_said_of_the_label_as_a_whole() {
         let own = shown[before..shown.len() - after].join("|");
         (own, shown.join("|"))
     };
-    let tear = "SET CUTTER OFF|SET PEEL OFF|SET TEAR ON";
+    let tear = "SET CUTTER OFF|SET PARTIAL_CUTTER OFF|SET PEEL OFF|SET TEAR ON";
     for (more, tspl, zpl) in [
         (json!({}), "", ""),
         (json!({"direction": 0}), "DIRECTION 0", "^PON"),
@@ -413,12 +460,12 @@ fn what_is_said_of_the_label_as_a_whole() {
         (json!({"after_print": "tear"}), tear, "^MMT"),
         (
             json!({"after_print": "peel"}),
-            "SET CUTTER OFF|SET PEEL ON",
+            "SET CUTTER OFF|SET PARTIAL_CUTTER OFF|SET PEEL ON",
             "^MMP",
         ),
         (
-            json!({"after_print": "cut"}),
-            "SET PEEL OFF|SET CUTTER 1",
+            json!({"after_print": "cut", "cut": "full"}),
+            "SET PEEL OFF|SET PARTIAL_CUTTER OFF|SET CUTTER 1",
             "^MMC",
         ),
         (
@@ -449,7 +496,12 @@ fn what_is_said_of_the_label_as_a_whole() {
         assert!(all.ends_with("|^PQ6|^XZ"), "{all}");
     }
     let cut = json!({"after_print": "cut", "cut_every": 3});
-    assert_eq!(of(&cut, "tspl").0, "SET PEEL OFF|SET CUTTER 3");
+    let want = "SET PEEL OFF|SET PARTIAL_CUTTER OFF|SET CUTTER 3";
+    assert_eq!(of(&cut, "tspl").0, want);
+    let mut partial = cut.clone();
+    partial["cut"] = json!("partial");
+    let want = "SET PEEL OFF|SET CUTTER OFF|SET PARTIAL_CUTTER 3";
+    assert_eq!(of(&partial, "tspl").0, want);
     let (own, all) = of(&cut, "zpl");
     assert_eq!(own, "^MMC");
     assert!(all.ends_with("|^PQ6,3,0,Y|^XZ"), "{all}");
@@ -677,6 +729,8 @@ async fn a_wrong_item_is_refused_by_its_number_and_its_field() {
             (0, "scale_x", json!(11), "text.scale_x 11 is outside 1..=10"),
             (0, "scale_y", json!(0), "text.scale_y 0 is outside 1..=10"),
             (0, "size", json!(2), "unknown field `size`"),
+            (0, "size_pt", json!(10), "text.size_pt is for a TrueType font (NAME.TTF), and"),
+            (0, "size_pt", json!(10.5), "text.size_pt: invalid type"),
             (1, "data", json!("12345"), "data of ean13 must be 12 digits, or 13"),
             (1, "data", json!("40063813339A"), "data of ean13 must be 12"),
             (1, "data", json!("4006381333932"), "check digit 2, and it must be 1"),
@@ -764,6 +818,7 @@ async fn what_one_language_does_not_have_is_refused_in_it_alone() {
         (1, "module", json!(9), "tspl", "barcode.module 9 is outside 1..=8"),
         (0, "font", json!("TSS24.BF2"), "zpl", "one character, A to Z or 0"),
         (0, "font", json!("a"), "zpl", "one character, A to Z or 0 to 9"),
+        (0, "font", json!("A:B"), "tspl", "\"A:B\" is not a font's name"),
         (2, "rotate", json!(90), "zpl", "qr.rotate 90 is not for zpl"),
         (7, "data", json!("\\["), "tspl", part),
         (8, "data", json!("\\["), "tspl", part),
@@ -795,6 +850,54 @@ async fn what_one_language_does_not_have_is_refused_in_it_alone() {
     let both = label(&json!([tall(json!({"scale_y": 2}))]));
     let both = request(&stub.address(), &profile, &both);
     refused(&svc, &both, "bad_request", "height_mm or the scales").await;
+    let mut body = request(&stub.address(), &profile, &label(&right_items()));
+    body["label"]["after_print"] = json!("cut");
+    body["label"]["cut"] = json!("partial");
+    let part = "label.cut \"partial\" is not for zpl";
+    refused(&svc, &body, "bad_request", part).await;
+}
+
+/// A loaded font has a size of its own kind, and none by itself.
+#[tokio::test]
+async fn a_loaded_font_without_its_size_is_refused() {
+    let svc = Service::start("").await;
+    let both = &["tspl", "zpl"][..];
+    let (tspl, zpl) = (&both[..1], &both[1..]);
+    let scales = "text.scale_x and scale_y are not for a TrueType font";
+    #[rustfmt::skip]
+    let wrong = [
+        (both, "SANS.TTF", json!({}), "text.size_pt must be given for a TrueType font"),
+        (both, "SANS.TTF", json!({"size_pt": 3}), "text.size_pt 3 is outside 4..=200"),
+        (both, "SANS.TTF", json!({"size_pt": 201}), "text.size_pt 201 is outside 4..=200"),
+        (both, "SANS.TTF", json!({"size_pt": 10, "scale_x": 1}), scales),
+        (both, "SANS.TTF", json!({"scale_y": 2}), scales),
+        (zpl, "SANS.TTF", json!({"size_pt": 10, "height_mm": 3}), "text.size_pt or height_mm"),
+        (zpl, "sans.TTF", json!({"size_pt": 10}), "is not a font's name"),
+        (zpl, "SANS12345.TTF", json!({"size_pt": 10}), "is not a font's name"),
+        (zpl, "SANS.FNT", json!({"size_pt": 10}), "is not a font's name"),
+        (tspl, "SANS.TTF", json!({"size_pt": 10, "height_mm": 3}), "scale_y is, or size_pt"),
+        (tspl, "X.BF2", json!({"width_mm": 20, "lines": 2}), "how high a line of this font is"),
+    ];
+    for (languages, font, more, part) in wrong {
+        for language in languages {
+            let drive = if *language == "zpl" { "E:" } else { "" };
+            let mut item = json!({"kind": "text", "x_mm": 0, "y_mm": 0, "text": "a",
+                                  "font": format!("{drive}{font}")});
+            let more = more.as_object().unwrap().clone();
+            item.as_object_mut().unwrap().extend(more);
+            let profile = json!({"language": language});
+            let body = request("192.0.2.10:9100", &profile, &label(&json!([item])));
+            refused(&svc, &body, "bad_request", part).await;
+        }
+    }
+    // A memory the printer has none of, or none at all.
+    for font in ["Z:SANS.TTF", "SANS.TTF", ":SANS.TTF"] {
+        let item = json!({"kind": "text", "x_mm": 0, "y_mm": 0, "text": "a", "font": font,
+                          "size_pt": 10});
+        let profile = json!({"language": "zpl"});
+        let body = request("192.0.2.10:9100", &profile, &label(&json!([item])));
+        refused(&svc, &body, "bad_request", "is not a font's name").await;
+    }
 }
 
 #[tokio::test]
@@ -822,6 +925,8 @@ async fn a_wrong_label_or_printer_is_refused_by_its_field() {
         ("/label", "after_print", json!("rewind"), "bad_request", "label.after_print: unknown variant"),
         ("/label", "print_mode", json!("ink"), "bad_request", "label.print_mode: unknown variant"),
         ("/label", "cut_every", json!(2), "bad_request", "label.cut_every is for \"after_print\": \"cut\""),
+        ("/label", "cut", json!("full"), "bad_request", "label.cut is for \"after_print\": \"cut\" only"),
+        ("/label", "cut", json!("half"), "bad_request", "label.cut: unknown variant"),
         ("/label", "feed_mm", json!(5), "bad_request", "label.feed_mm is for continuous media only"),
         ("/label", "items", json!([]), "bad_request", "items is empty"),
         ("/label", "items", json!(many), "bad_request", "201 is outside 1..=200"),

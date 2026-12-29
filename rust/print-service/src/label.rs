@@ -9,14 +9,15 @@ use std::fmt::Display;
 use std::ops::RangeInclusive;
 
 use print_contract::v2::label::{
-    self as wire, AfterPrint, BarcodeText, Ecc, Label, LabelCodePage, LabelItem, LabelLanguage,
-    LabelProfile, Media, PrintMode, Symbology,
+    self as wire, AfterPrint, BarcodeText, Ecc, Label, LabelCodePage, LabelCut, LabelItem,
+    LabelLanguage, LabelProfile, Media, PrintMode, Symbology,
 };
 use print_contract::v2::{reason, Unencodable, BARCODE_CHARS, MAX_RAW_BYTES};
 use print_contract::Align;
 
 use crate::codepage::CodePage;
 use crate::image;
+use crate::label_font::is_truetype;
 use crate::render::{not_in_code_page, Refusal};
 use crate::substitute::Substituted;
 use crate::{tspl, zpl};
@@ -24,6 +25,11 @@ use crate::{tspl, zpl};
 /// Millimetres in the dots of a printer: every length and place on a label comes through here.
 pub fn dots(mm: f64, dpi: u16) -> u32 {
     (mm * f64::from(dpi) / 25.4).round() as u32
+}
+
+/// Points, of 1/72 inch, in the dots of a printer.
+pub fn points(pt: u8, dpi: u16) -> u32 {
+    (f64::from(pt) * f64::from(dpi) / 72.0).round() as u32
 }
 
 /// How the letters go to the printer.
@@ -112,6 +118,7 @@ pub(crate) struct Sheet {
     pub offset: Option<(i32, i32)>,
     pub direction: Option<u8>,
     pub after_print: Option<AfterPrint>,
+    pub cut: LabelCut,
     /// Labels per cut, if it was said.
     pub cut_every: Option<u16>,
     pub print_mode: Option<PrintMode>,
@@ -136,9 +143,9 @@ pub(crate) enum What {
     Text {
         text: String,
         font: String,
-        /// Times across and down.
+        /// Times across and down; of a TrueType font in TSPL, its points.
         scale: (u8, u8),
-        /// The height of the letters in dots, instead of `scale`.
+        /// The height of the letters in dots, instead of `scale` (ZPL).
         height: Option<u32>,
         /// Wrapped by the printer; `None`: one line.
         block: Option<Block>,
@@ -202,11 +209,11 @@ pub(crate) struct Block {
 pub(crate) enum Piece {
     /// Commands, which are text.
     Commands(Vec<u8>),
-    /// The dots of a picture.
-    Dots(Vec<u8>),
+    /// The dots of a picture, the file of a font.
+    Data(Vec<u8>),
 }
 
-/// A label made ready.
+/// A label made ready, or a job with a font ([`crate::label_font`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ready {
     pieces: Vec<Piece>,
@@ -215,11 +222,20 @@ pub struct Ready {
 }
 
 impl Ready {
+    /// With nothing replaced in it.
+    pub(crate) fn of(pieces: Vec<Piece>, page: Page) -> Ready {
+        Ready {
+            pieces,
+            page,
+            substituted: Substituted::default(),
+        }
+    }
+
     /// What the printer gets.
     pub fn bytes(&self) -> Vec<u8> {
         let mut all = Vec::with_capacity(self.len());
         for piece in &self.pieces {
-            let (Piece::Commands(bytes) | Piece::Dots(bytes)) = piece;
+            let (Piece::Commands(bytes) | Piece::Data(bytes)) = piece;
             all.extend(bytes);
         }
         all
@@ -227,17 +243,17 @@ impl Ready {
 
     fn len(&self) -> usize {
         let bytes = self.pieces.iter().map(|piece| {
-            let (Piece::Commands(bytes) | Piece::Dots(bytes)) = piece;
+            let (Piece::Commands(bytes) | Piece::Data(bytes)) = piece;
             bytes.len()
         });
         bytes.sum()
     }
 
-    /// The same for a person: letters as they are printed, and pictures counted.
+    /// The same for a person: letters as they are printed, and the bytes of pictures and fonts counted.
     pub fn shown(&self) -> String {
         let pieces = self.pieces.iter().map(|piece| match piece {
             Piece::Commands(bytes) => self.page.decode(bytes),
-            Piece::Dots(bytes) => format!("<{} bytes>", bytes.len()),
+            Piece::Data(bytes) => format!("<{} bytes>", bytes.len()),
         });
         pieces.collect()
     }
@@ -348,8 +364,19 @@ fn sheet(
     let feed_mm = label.feed_mm.unwrap_or(0.0);
     let feed = within("feed_mm", feed_mm, &wire::FEED_MM).and_then(|mm| tenths("feed_mm", mm));
     let feed = feed.map_err(of_label)?;
-    if label.cut_every.is_some() && label.after_print != Some(AfterPrint::Cut) {
-        return Err(bad("label.cut_every is for \"after_print\": \"cut\" only"));
+    for (field, said) in [
+        ("cut", label.cut.is_some()),
+        ("cut_every", label.cut_every.is_some()),
+    ] {
+        if said && label.after_print != Some(AfterPrint::Cut) {
+            return Err(bad(format!(
+                "label.{field} is for \"after_print\": \"cut\" only"
+            )));
+        }
+    }
+    let cut = label.cut.unwrap_or_default();
+    if cut == LabelCut::Partial && profile.language == LabelLanguage::Zpl {
+        return Err(bad("label.cut \"partial\" is not for zpl"));
     }
     if let Some(n) = label.cut_every {
         within("cut_every", n, &wire::CUT_EVERY).map_err(of_label)?;
@@ -375,6 +402,7 @@ fn sheet(
         offset: offset(label, profile.language, dpi).map_err(of_label)?,
         direction: label.direction,
         after_print: label.after_print,
+        cut,
         cut_every: label.cut_every,
         print_mode: label.print_mode,
         page: Page::of(profile.code_page.unwrap_or(default_page)),
@@ -551,6 +579,7 @@ impl Place<'_> {
                 scale_x,
                 scale_y,
                 height_mm,
+                size_pt,
                 width_mm,
                 lines,
                 align,
@@ -558,14 +587,15 @@ impl Place<'_> {
             } => {
                 self.own_signs("text", &text)?;
                 let scale = |field, n: &Option<u8>| within(field, n.unwrap_or(1), &wire::SCALES);
-                let scale = (scale("scale_x", scale_x)?, scale("scale_y", scale_y)?);
+                let mut scale = (scale("scale_x", scale_x)?, scale("scale_y", scale_y)?);
+                let scaled = scale_x.is_some() || scale_y.is_some();
                 let font = self.font(font.as_deref())?;
-                let height = match height_mm {
-                    Some(_) if scale_x.is_some() || scale_y.is_some() => {
+                let mut height = match height_mm {
+                    Some(_) if scaled => {
                         return Err("height_mm or the scales: give one or the other".into())
                     }
                     Some(_) if self.language == LabelLanguage::Tspl => {
-                        return Err("height_mm is not for tspl: scale_y is".into())
+                        return Err("height_mm is not for tspl: scale_y is, or size_pt".into())
                     }
                     Some(mm) => {
                         let mm = within("height_mm", *mm, &wire::LETTER_MM)?;
@@ -573,6 +603,32 @@ impl Place<'_> {
                     }
                     None => None,
                 };
+                match size_pt {
+                    _ if !is_truetype(&font) => {
+                        if size_pt.is_some() {
+                            return Err(format!(
+                                "size_pt is for a TrueType font (NAME.TTF), and {font:?} is none"
+                            ));
+                        }
+                    }
+                    _ if scaled => {
+                        return Err("scale_x and scale_y are not for a TrueType font".into())
+                    }
+                    Some(_) if height.is_some() => {
+                        return Err("size_pt or height_mm: give one or the other".into())
+                    }
+                    Some(pt) => {
+                        let pt = within("size_pt", *pt, &wire::SIZE_PT)?;
+                        match self.language {
+                            LabelLanguage::Tspl => scale = (pt, pt),
+                            LabelLanguage::Zpl => height = Some(points(pt, self.dpi)),
+                        }
+                    }
+                    None if height.is_none() => {
+                        return Err("size_pt must be given for a TrueType font".into())
+                    }
+                    None => {}
+                }
                 let block = match width_mm {
                     Some(mm) => {
                         let line = match self.language {
@@ -998,6 +1054,20 @@ mod tests {
         ] {
             let got = [203, 300, 600].map(|dpi| dots(mm, dpi));
             assert_eq!(got, [at_203, at_300, at_600], "{mm} mm");
+        }
+    }
+
+    #[test]
+    fn a_point_is_the_seventy_second_part_of_an_inch() {
+        for (pt, at_203, at_300, at_600) in [
+            (4, 11, 17, 33),
+            (9, 25, 38, 75),
+            (12, 34, 50, 100),
+            (72, 203, 300, 600),
+            (200, 564, 833, 1667),
+        ] {
+            let got = [203, 300, 600].map(|dpi| points(pt, dpi));
+            assert_eq!(got, [at_203, at_300, at_600], "{pt} pt");
         }
     }
 

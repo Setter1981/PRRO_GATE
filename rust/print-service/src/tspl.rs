@@ -10,12 +10,13 @@
 
 use std::ops::RangeInclusive;
 
-use print_contract::v2::label::{AfterPrint, Media, PrintMode, Symbology};
+use print_contract::v2::label::{AfterPrint, FontMemory, LabelCut, Media, PrintMode, Symbology};
 use print_contract::Align;
 
 use crate::label::{
     datamatrix, gs1_parts, Block, Gs1, Page, Piece, Placed, Sheet, What, PDF417_LEVEL,
 };
+use crate::label_font::is_truetype;
 
 pub(crate) const DENSITY: RangeInclusive<u8> = 0..=15;
 
@@ -32,7 +33,8 @@ pub(crate) const FONTS: &str =
 pub(crate) const SIGN: &str = "\\[";
 
 pub(crate) fn is_font(name: &str) -> bool {
-    let plain = |c: char| ('!'..='~').contains(&c) && c != '"' && c != '\\';
+    // A colon: the name of a drive, which is ZPL's.
+    let plain = |c: char| ('!'..='~').contains(&c) && !['"', '\\', ':'].contains(&c);
     (1..=32).contains(&name.len()) && name.chars().all(plain)
 }
 
@@ -49,10 +51,9 @@ pub(crate) fn modules(symbology: Symbology) -> RangeInclusive<u8> {
     }
 }
 
-/// How high a line of `font` is, in dots: the printer's own fonts, and those measured in points. What a
+/// How high a line of `font` is, in dots, at so many times or, of the fonts measured so, points. What a
 /// loaded font of another kind is, only the printer knows.
 pub(crate) fn line(font: &str, scale: u8, dpi: u16) -> Option<u32> {
-    let scale = u32::from(scale);
     let dots = match font {
         "1" => 12,
         "2" => 20,
@@ -62,12 +63,13 @@ pub(crate) fn line(font: &str, scale: u8, dpi: u16) -> Option<u32> {
         "6" => 19,
         "7" => 27,
         "8" => 25,
-        _ if font == "0" || font.to_ascii_uppercase().ends_with(".TTF") => {
-            return Some((scale * u32::from(dpi)).div_ceil(72))
+        _ if font == "0" || is_truetype(font) => {
+            // Upwards: a line cut short by a part of a dot may be left out by the printer.
+            return Some((u32::from(scale) * u32::from(dpi)).div_ceil(72));
         }
         _ => return None,
     };
-    Some(dots * scale)
+    Some(dots * u32::from(scale))
 }
 
 pub(crate) fn commands(sheet: &Sheet) -> Vec<Piece> {
@@ -84,16 +86,36 @@ pub(crate) fn commands(sheet: &Sheet) -> Vec<Piece> {
         Some(PrintMode::ThermalTransfer) => "SET RIBBON ON\r\n",
         None => "",
     };
-    // The printer keeps each of them switched on, and another one would go on too.
-    head += &match sheet.after_print {
-        Some(AfterPrint::Tear) => "SET CUTTER OFF\r\nSET PEEL OFF\r\nSET TEAR ON\r\n".to_string(),
-        Some(AfterPrint::Peel) => "SET CUTTER OFF\r\nSET PEEL ON\r\n".to_string(),
-        Some(AfterPrint::Cut) => {
-            let every = sheet.cut_every.unwrap_or(1);
-            format!("SET PEEL OFF\r\nSET CUTTER {every}\r\n")
-        }
-        None => String::new(),
+    // The printer keeps each of them switched on, and another one would go on too: first the others off.
+    let every = sheet.cut_every.unwrap_or(1).to_string();
+    let every = every.as_str();
+    let after: &[(&str, &str)] = match (sheet.after_print, sheet.cut) {
+        (Some(AfterPrint::Tear), _) => &[
+            ("CUTTER", "OFF"),
+            ("PARTIAL_CUTTER", "OFF"),
+            ("PEEL", "OFF"),
+            ("TEAR", "ON"),
+        ],
+        (Some(AfterPrint::Peel), _) => &[
+            ("CUTTER", "OFF"),
+            ("PARTIAL_CUTTER", "OFF"),
+            ("PEEL", "ON"),
+        ],
+        (Some(AfterPrint::Cut), LabelCut::Full) => &[
+            ("PEEL", "OFF"),
+            ("PARTIAL_CUTTER", "OFF"),
+            ("CUTTER", every),
+        ],
+        (Some(AfterPrint::Cut), LabelCut::Partial) => &[
+            ("PEEL", "OFF"),
+            ("CUTTER", "OFF"),
+            ("PARTIAL_CUTTER", every),
+        ],
+        (None, _) => &[],
     };
+    for (what, how) in after {
+        head += &format!("SET {what} {how}\r\n");
+    }
     if let Some(n) = sheet.direction {
         head += &format!("DIRECTION {n}\r\n");
     }
@@ -122,6 +144,23 @@ pub(crate) fn commands(sheet: &Sheet) -> Vec<Piece> {
     let tail = format!("PRINT 1,{}\r\n", sheet.copies);
     pieces.push(Piece::Commands(tail.into_bytes()));
     pieces
+}
+
+/// `F,`: the flash memory; without it, the ram.
+fn memory(memory: FontMemory) -> &'static str {
+    match memory {
+        FontMemory::Flash => "F,",
+        FontMemory::Ram => "",
+    }
+}
+
+/// What comes before the `size` bytes of a font's file. The manual names nothing that comes after them.
+pub(crate) fn load_font(name: &str, place: FontMemory, size: usize) -> String {
+    format!("DOWNLOAD {}\"{name}\",{size},", memory(place))
+}
+
+pub(crate) fn delete_font(name: &str, place: FontMemory) -> String {
+    format!("KILL {}\"{name}\"\r\n", memory(place))
 }
 
 /// `text` in quotes.
@@ -239,7 +278,7 @@ fn command(item: &Placed, page: Page) -> Vec<Piece> {
             let head = format!("BITMAP {x},{y},{across},{rows},0,");
             return vec![
                 Piece::Commands(head.into_bytes()),
-                Piece::Dots(white_is_one),
+                Piece::Data(white_is_one),
                 Piece::Commands(b"\r\n".to_vec()),
             ];
         }

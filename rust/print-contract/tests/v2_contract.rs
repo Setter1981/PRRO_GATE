@@ -183,6 +183,26 @@ fn the_items_beyond_a_receipt_keep_their_words() {
 /// A label's request is read and written again the same, with everything there is in one; what is left
 /// out keeps being left out.
 #[test]
+fn a_font_of_a_label_printer_keeps_its_words() {
+    use print_contract::v2::label::{FontMemory, FontRequest};
+    let printer = json!({"connection": connections()[0], "label_profile": {"language": "zpl"}});
+    for font in [
+        json!({"action": "load", "name": "SANS.TTF", "memory": "ram", "data": "AAEAAA=="}),
+        json!({"action": "delete", "name": "SANS.TTF", "memory": "flash"}),
+        json!({"action": "delete", "name": "SANS.TTF"}),
+    ] {
+        let mut good = json!({"schema_version": 2, "printer": printer, "mode": "queue",
+                              "wait_ms": 60000, "job_id": "font-1", "font": font});
+        let read: FontRequest = serde_json::from_value(good.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), good);
+        good["font"]["size"] = json!(1);
+        assert!(serde_json::from_value::<FontRequest>(good).is_err());
+    }
+    assert_eq!(FontMemory::default(), FontMemory::Flash);
+}
+
+/// The same of a label.
+#[test]
 fn a_label_keeps_its_words() {
     use print_contract::v2::label::{
         LabelItem, LabelLanguage, LabelProfile, LabelRequest, Symbology,
@@ -202,6 +222,7 @@ fn a_label_keeps_its_words() {
             json!({"kind": "text", "text": "a", "height_mm": 3.5, "width_mm": 40.0, "lines": 2,
                     "align": "right"})
         ),
+        item(json!({"kind": "text", "text": "a", "font": "SANS.TTF", "size_pt": 12})),
         item(
             json!({"kind": "barcode", "symbology": "code128", "data": "a", "height_mm": 8.0,
                     "text": "none", "module": 3, "rotate": 180})
@@ -222,7 +243,7 @@ fn a_label_keeps_its_words() {
         "mode": "wait", "wait_ms": 3000, "job_id": "label-7",
         "label": {"width_mm": 58.0, "height_mm": 40.0, "media": "black_mark", "gap_mm": 2.5,
                   "feed_mm": 1.0, "copies": 3, "offset_x_mm": -1.5, "offset_y_mm": 2.0,
-                  "direction": 1, "after_print": "cut", "cut_every": 3,
+                  "direction": 1, "after_print": "cut", "cut": "partial", "cut_every": 3,
                   "print_mode": "thermal_transfer", "items": items}
     });
     let of = |name: &str| serde_json::from_value::<Symbology>(json!(name)).unwrap();

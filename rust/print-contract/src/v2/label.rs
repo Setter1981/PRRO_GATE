@@ -52,7 +52,8 @@
 //! | `offset_x_mm`, `offset_y_mm` | -20 to 20: everything moved to the right and down, or back | not sent |
 //! | `direction` | 0, 1: which end of the label comes out first; 1 is turned by 180 degrees | not sent |
 //! | `after_print` | `tear`, `peel`, `cut` | not sent |
-//! | `cut_every` | with `cut` only: 1 to 999, a cut after so many labels | 1 |
+//! | `cut` | with `after_print` `cut` only: `full`, `partial` (the label hangs on by a bit). `partial` is not for ZPL | `full` |
+//! | `cut_every` | with `after_print` `cut` only: 1 to 999, a cut after so many labels | 1 |
 //! | `print_mode` | `direct_thermal`, `thermal_transfer` (with a ribbon) | not sent |
 //! | `items` | 1 to 200 of them | required |
 //!
@@ -67,7 +68,8 @@
 //!
 //! | kind | fields | |
 //! |---|---|---|
-//! | `text` | `text`, `font`, `scale_x`, `scale_y`, `height_mm`, `rotate` | one line, not wrapped. `font` is the printer's own name of it: in TSPL `"1"` to `"8"`, or that of a font loaded into the printer (default `"2"`); in ZPL one character, `A` to `Z` or `0` to `9` (default `"0"`). `scale_x`, `scale_y`: 1 to 10 (default 1); in ZPL that many times 20 dots. `height_mm` (ZPL only, instead of the scales): the height of the letters, 1.5 to 100 |
+//! | `text` | `text`, `font`, `scale_x`, `scale_y`, `height_mm`, `rotate` | one line, not wrapped. `font` is the printer's own name of it: in TSPL `"0"` to `"8"`, or that of a font loaded into the printer (default `"2"`); in ZPL one character, `A` to `Z` or `0` to `9` (default `"0"`). `scale_x`, `scale_y`: 1 to 10 (default 1); in ZPL that many times 20 dots. `height_mm` (ZPL only, instead of the scales): the height of the letters, 1.5 to 100 |
+//! | `text` in a TrueType font | besides: `size_pt` | "A font loaded into the printer" below |
 //! | `text` in a box | besides: `width_mm`, `lines`, `align` | with `width_mm` **the printer** wraps the text to that width. `lines`: 1 to 50 (default: as many as there is place for down to the label's end; required with a `rotate`). `align`: `left` (default), `center`, `right` |
 //! | `barcode` | `symbology`, `data`, `height_mm`, `text`, `module`, `rotate` | "Bar codes" below. `height_mm`: 1 to 300 (default 10). `text`: `below` (default), `none`. `module`: the narrow bar, 1 to 10 dots (default 2) |
 //! | `qr` | `data`, `cell`, `ecc`, `rotate` | `cell`: 1 to 10 dots a module (default 4). `ecc`: `L`, `M` (default), `Q`, `H`. ZPL cannot turn one: another `rotate` than 0 is refused |
@@ -108,6 +110,41 @@
 //! service, and an FNC1 for each GS. A `datamatrix` is a GS1 one if its data **begins** with a GS: that
 //! one is sent as FNC1, and every other as the character itself. Without it the code has just these
 //! characters.
+//!
+//! ## A font loaded into the printer
+//!
+//! The fonts a printer comes with often have no Ukrainian letters. `POST /v2/label/font` puts a
+//! TrueType font into the printer's memory, or deletes one:
+//!
+//! ```json
+//! {"schema_version": 2,
+//!  "printer": {"connection": {"kind": "tcp", "address": "192.0.2.10:9100"},
+//!              "label_profile": {"language": "tspl"}},
+//!  "mode": "wait", "job_id": "font-1",
+//!  "font": {"action": "load", "name": "SANS.TTF", "memory": "flash", "data": "AAEAAAA="}}
+//! ```
+//!
+//! | field | values | default |
+//! |---|---|---|
+//! | `action` | `load`, `delete` | required |
+//! | `name` | what it is called in the printer: 1 to 8 of `A` to `Z`, `0` to `9` and `_`, and `.TTF`; capitals only. ZPL loads no name with a `_` | required |
+//! | `memory` | `flash` (it stays when the printer is switched off), `ram` | `flash` |
+//! | `data` | with `load` only, and required there: the font's file in base64, at most 4 MiB ([`MAX_FONT_BYTES`]) | |
+//!
+//! A file is taken by its first four bytes, `00 01 00 00` or `true`. A font of the other kind of outlines
+//! (`OTTO`), a collection (`ttcf`) and anything else are refused, all of it `bad_request`. No more of it
+//! is looked at.
+//!
+//! The job goes the way of a label, by the same `job_id` rule, and its answer is a
+//! [`JobAnswer`](super::JobAnswer): `printed` says that the printer's side took the bytes, **not** that
+//! the font fitted into its memory. A service whose settings leave out raw jobs refuses it
+//! [`RAW_DISABLED`](super::reason::RAW_DISABLED): the file is the caller's bytes, and the printer keeps
+//! them. The request may be longer than others, [`MAX_FONT_BODY_BYTES`]. `POST /v2/label/font/preview`
+//! takes the same body and answers as the preview below, the file as `<4096 bytes>`.
+//!
+//! A `text` names it: in TSPL `"font": "SANS.TTF"`, in ZPL with its memory, `"E:SANS.TTF"` (`E:` is the
+//! flash, `R:` the ram, `B:` a card). The size is `size_pt`, 4 to 200 points of 1/72 inch, or in ZPL
+//! `height_mm`; there is no default, and the scales are refused. `size_pt` is for such a font only.
 //!
 //! ## Preview
 //!
@@ -173,6 +210,15 @@ pub const SCALES: RangeInclusive<u8> = 1..=10;
 /// What `height_mm` of a `text` may be.
 pub const LETTER_MM: RangeInclusive<f64> = 1.5..=100.0;
 
+/// What `size_pt` of a `text` may be.
+pub const SIZE_PT: RangeInclusive<u8> = 4..=200;
+
+/// The longest file of a font that is loaded into a printer.
+pub const MAX_FONT_BYTES: usize = 4 * 1024 * 1024;
+
+/// The longest body of `POST /v2/label/font`: such a file in base64, and the rest of the request.
+pub const MAX_FONT_BODY_BYTES: usize = 6 * 1024 * 1024;
+
 /// What `lines` of a `text` may be.
 pub const LINES: RangeInclusive<u16> = 1..=50;
 
@@ -225,6 +271,54 @@ pub struct LabelRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_id: Option<String>,
     pub label: Label,
+}
+
+/// `POST /v2/label/font` and `POST /v2/label/font/preview`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FontRequest {
+    pub schema_version: u32,
+    pub printer: LabelPrinter,
+    pub mode: Mode,
+    /// As [`super::PrintRequest::wait_ms`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+    /// As [`super::PrintRequest::job_id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    pub font: Font,
+}
+
+/// A TrueType font in the printer's memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Font {
+    pub action: FontAction,
+    /// What the printer calls it: `SANS.TTF`.
+    pub name: String,
+    /// Default `flash`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<FontMemory>,
+    /// With `load` only: its file in base64, at most [`MAX_FONT_BYTES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FontAction {
+    Load,
+    Delete,
+}
+
+/// Where in the printer a font is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FontMemory {
+    /// It stays when the printer is switched off.
+    #[default]
+    Flash,
+    Ram,
 }
 
 /// A label printer, described whole.
@@ -313,7 +407,10 @@ pub struct Label {
     pub direction: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_print: Option<AfterPrint>,
-    /// With `cut` only: one of [`CUT_EVERY`] (default 1).
+    /// With `after_print` `cut` only (default `full`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<LabelCut>,
+    /// With `after_print` `cut` only: one of [`CUT_EVERY`] (default 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cut_every: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -345,6 +442,16 @@ pub enum AfterPrint {
     Cut,
 }
 
+/// How a label is cut off.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LabelCut {
+    #[default]
+    Full,
+    /// It hangs on by a bit. TSPL only.
+    Partial,
+}
+
 /// What makes the letters black.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -374,6 +481,9 @@ pub enum LabelItem {
         /// ZPL only, instead of the scales: one of [`LETTER_MM`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         height_mm: Option<f64>,
+        /// Of a TrueType font only, instead of the scales: one of [`SIZE_PT`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size_pt: Option<u8>,
         /// The printer wraps the text to it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         width_mm: Option<f64>,
@@ -531,12 +641,12 @@ impl Ecc {
 
 // ── the answer: open ─────────────────────────────────────────────────────────
 
-/// What a label printer would get (`POST /v2/label/preview`).
+/// What a label printer would get (`POST /v2/label/preview`, `POST /v2/label/font/preview`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LabelPreview {
     pub schema_version: u32,
-    /// The commands, with the letters as they are printed; the dots of a picture are only counted:
-    /// `<1024 bytes>`.
+    /// The commands, with the letters as they are printed; the dots of a picture and the file of a font
+    /// are only counted: `<1024 bytes>`.
     pub commands: String,
     /// How many bytes it is.
     pub bytes: usize,

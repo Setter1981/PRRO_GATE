@@ -9,12 +9,13 @@
 
 use std::ops::RangeInclusive;
 
-use print_contract::v2::label::{AfterPrint, Media, PrintMode, Symbology};
+use print_contract::v2::label::{AfterPrint, FontMemory, Media, PrintMode, Symbology};
 use print_contract::Align;
 
 use crate::label::{
     check_digit, datamatrix, gs1_parts, Gs1, Piece, Placed, Sheet, What, PDF417_LEVEL,
 };
+use crate::label_font::{is_font_name, is_truetype};
 
 pub(crate) const DENSITY: RangeInclusive<u8> = 0..=30;
 
@@ -24,7 +25,8 @@ pub(crate) const SPEED: RangeInclusive<u8> = 1..=14;
 /// The font of a text that names none: the one that is drawn at any size.
 pub(crate) const FONT: &str = "0";
 
-pub(crate) const FONTS: &str = "one character, A to Z or 0 to 9";
+pub(crate) const FONTS: &str =
+    "one character, A to Z or 0 to 9, or a TrueType font with its memory, \"E:NAME.TTF\"";
 
 /// The dots of a letter's height, and of its width, at scale 1.
 const LETTER: u32 = 20;
@@ -34,7 +36,29 @@ const GRAPHIC: u32 = 99_999;
 
 pub(crate) fn is_font(name: &str) -> bool {
     let one = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit();
-    name.len() == 1 && name.chars().all(one)
+    match name.split_once(':') {
+        Some((drive, name)) => ["E", "R", "B"].contains(&drive) && is_font_name(name),
+        None => name.len() == 1 && name.chars().all(one),
+    }
+}
+
+/// The drive of the flash memory, or of the ram.
+fn drive(memory: FontMemory) -> &'static str {
+    match memory {
+        FontMemory::Flash => "E:",
+        FontMemory::Ram => "R:",
+    }
+}
+
+/// What comes before the `size` bytes of a font's file: a TrueType font (`T`) as it is (`B`, binary). The
+/// guide prefers it to `~DU`, which takes hexadecimal digits of a font converted by a program of its
+/// maker's; the name is written as in the guide's example, with its ending.
+pub(crate) fn load_font(name: &str, place: FontMemory, size: usize) -> String {
+    format!("~DY{}{name},B,T,{size},,", drive(place))
+}
+
+pub(crate) fn delete_font(name: &str, place: FontMemory) -> String {
+    format!("^XA^ID{}{name}^FS^XZ", drive(place))
 }
 
 pub(crate) fn commands(sheet: &Sheet) -> Vec<Piece> {
@@ -186,7 +210,11 @@ fn command(item: &Placed) -> Vec<Piece> {
                     format!("^FB{width},{lines},0,{align}{text}")
                 }
             };
-            format!("{at}^A{font}{turn},{height},{width}{text}\n")
+            if is_truetype(font) {
+                format!("{at}^A@{turn},{height},{width},{font}{text}\n")
+            } else {
+                format!("{at}^A{font}{turn},{height},{width}{text}\n")
+            }
         }
         What::Datamatrix { data, module, .. } => {
             // The sign is named: what it is without that depends on the age of the printer.
@@ -270,7 +298,7 @@ fn graphics((x, y): (u32, u32), across: u32, rows: u32, dots: &[u8]) -> Vec<Piec
         let hex: String = band.iter().map(|byte| format!("{byte:02X}")).collect();
         pieces.extend([
             Piece::Commands(head.into_bytes()),
-            Piece::Dots(hex.into_bytes()),
+            Piece::Data(hex.into_bytes()),
             Piece::Commands(b"^FS\n".to_vec()),
         ]);
     }

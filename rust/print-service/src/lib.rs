@@ -47,6 +47,7 @@ pub mod driver;
 pub mod fit;
 mod image;
 pub mod label;
+pub mod label_font;
 pub mod log;
 pub mod origins;
 pub mod picture;

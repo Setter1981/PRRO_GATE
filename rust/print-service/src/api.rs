@@ -31,7 +31,7 @@ use crate::printers::{
 use crate::render::{self, Refusal};
 
 /// The longest body of a request, in bytes: a longer one is refused `bad_request`. A receipt has a
-/// few kilobytes.
+/// few kilobytes. The two routes of a font have their own (`print_contract::v2::label`).
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 pub fn router(reg: Arc<Registry>) -> Router {
@@ -384,7 +384,7 @@ pub(crate) enum What<'a> {
     Items(&'a [v2::Item]),
     /// The printer's bytes, made by the caller.
     Raw(Vec<u8>),
-    /// The bytes of a label, and what was replaced in it.
+    /// The bytes of a label, and what was replaced in it; or those of a font for a label printer.
     Label(Vec<u8>, Notes),
 }
 

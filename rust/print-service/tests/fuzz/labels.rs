@@ -2,6 +2,7 @@
 //! own of the two languages, has one command for each item and no other: a text or the data of a code
 //! cannot become a command. A damaged one is refused by name or printed, and never more than that.
 
+use base64::prelude::{Engine, BASE64_STANDARD};
 use print_service::printers::Registry;
 use print_service::{api, Settings};
 use proptest::collection::vec;
@@ -65,9 +66,17 @@ fn bar_code() -> impl Strategy<Value = Value> {
 /// An item that is right in both languages, at a place of a label of 40 mm or more.
 fn item() -> impl Strategy<Value = Value> {
     let block = of((tenths(10..=200), 1..=50u16));
-    let lettering = (text(), 1..=10u8, 1..=10u8, block);
-    let lettering = lettering.prop_map(|(text, x, y, block)| {
-        let mut item = json!({"kind": "text", "text": text, "scale_x": x, "scale_y": y});
+    // Of a font that was loaded, or in one of the printer's own at so many times.
+    let size = prop_oneof![
+        ("[A-Z0-9_]{1,8}\\.TTF", 4..=200u8)
+            .prop_map(|(font, pt)| json!({"font": font, "size_pt": pt})),
+        (1..=10u8, 1..=10u8).prop_map(|(x, y)| json!({"scale_x": x, "scale_y": y})),
+    ];
+    let lettering = (text(), size, block);
+    let lettering = lettering.prop_map(|(text, size, block)| {
+        let mut item = size;
+        item["kind"] = json!("text");
+        item["text"] = json!(text);
         if let Some((width, lines)) = block {
             item["width_mm"] = json!(width);
             item["lines"] = json!(lines);
@@ -126,7 +135,13 @@ fn request() -> impl Strategy<Value = Value> {
         any::<bool>(),
     );
     (label, profile).prop_map(|(label, (language, dpi, n, utf8))| {
-        let (width, height, media, copies, (offset, direction, after, mode), items) = label;
+        let (width, height, media, copies, (offset, direction, after, mode), mut items) = label;
+        // In ZPL a font is named with its memory.
+        for font in items.iter_mut().filter_map(|item| item.get_mut("font")) {
+            if language == "zpl" {
+                *font = json!(format!("E:{}", font.as_str().unwrap()));
+            }
+        }
         let mut label = json!({"width_mm": width, "height_mm": height, "media": media,
                                "copies": copies, "items": items});
         for (key, value) in [
@@ -325,11 +340,15 @@ fn paper(body: &Value, bytes: &[u8]) -> Verdict {
 
 /// The answer, and what the printer got.
 fn sent(body: &Value) -> (u16, Value, Vec<Vec<u8>>) {
+    sent_to("/v2/label", body)
+}
+
+fn sent_to(route: &str, body: &Value) -> (u16, Value, Vec<Vec<u8>>) {
     virtually(async {
         let world = World::new();
         let settings = Settings::from_toml("").unwrap();
         let app = api::router(Registry::start_on(&settings, world.systems()));
-        let (code, answer) = post_json(&app, "/v2/label", body).await;
+        let (code, answer) = post_json(&app, route, body).await;
         let jobs = world.attempts().into_iter().map(|job| job.bytes);
         (code, answer, jobs.collect())
     })
@@ -339,8 +358,11 @@ fn sent(body: &Value) -> (u16, Value, Vec<Vec<u8>>) {
 fn a_text_of_a_label_is_no_command() {
     let signs = Tally::of("a label with a quote or a caret in a text", 8);
     let marked = Tally::of("a label with a GS1 code", 32);
-    check_met(seeds!("labels"), request(), &[&signs, &marked], |body| {
+    let loaded = Tally::of("a label with a text of a loaded font", 8);
+    let met = [&signs, &marked, &loaded];
+    check_met(seeds!("labels"), request(), &met, |body| {
         let items = body["label"]["items"].as_array().unwrap();
+        loaded.when(items.iter().any(|i| i.get("size_pt").is_some()));
         let has = |signs: &[char]| {
             let in_one = |field, i| word(i, field).contains(signs);
             items.iter().any(|i| in_one("text", i) || in_one("data", i))
@@ -353,6 +375,54 @@ fn a_text_of_a_label_is_no_command() {
         })?;
         ok(jobs.len() == 1, || format!("{} jobs", jobs.len()))?;
         paper(body, &jobs[0])
+    });
+}
+
+/// How a font's file may begin: the two that are taken, and others.
+const STARTS: &[&[u8]] = &[b"\0\x01\0\0", b"true", b"OTTO", b"ttcf", b"\0\x01"];
+
+/// A font of any name and any file: the printer gets one command with that name, or nothing.
+#[test]
+fn a_font_is_one_command_or_is_refused() {
+    let name = prop_oneof![
+        "[A-Z0-9_]{1,8}\\.TTF",
+        "[A-Za-z0-9_\"^~:,. ]{0,10}(\\.TTF)?",
+    ];
+    let file = (select(STARTS), vec(any::<u8>(), 0..40));
+    let file = of(file.prop_map(|(start, rest)| [start, &rest].concat()));
+    let language = select(&["tspl", "zpl"][..]);
+    let memory = of(select(&["flash", "ram"][..]));
+    let case = (name, file, language, memory);
+    let taken = Tally::of("a font the printer got", 8);
+    check_met(seeds!("fonts"), case, &[&taken], |case| {
+        let (name, file, language, memory) = case;
+        let action = if file.is_some() { "load" } else { "delete" };
+        let data = file.as_ref().map(|file| BASE64_STANDARD.encode(file));
+        let body = json!({"schema_version": 2, "mode": "wait", "job_id": "a",
+            "font": {"action": action, "name": name, "memory": memory, "data": data},
+            "printer": {"connection": {"kind": "tcp", "address": "192.0.2.10:9100"},
+                        "label_profile": {"language": language}}});
+        let (code, answer, jobs) = sent_to("/v2/label/font", &body);
+        taken.when(code == 200);
+        let refused = code == 400 && answer["reason_code"] == "bad_request";
+        let kept = (refused && jobs.is_empty()) || (code == 200 && jobs.len() == 1);
+        ok(kept, || format!("{code}: {answer}"))?;
+        let in_ram = *memory == Some("ram");
+        let file = file.clone().unwrap_or_default();
+        let head = match (*language, action, in_ram) {
+            ("tspl", "load", false) => format!("DOWNLOAD F,\"{name}\",{},", file.len()),
+            ("tspl", "load", true) => format!("DOWNLOAD \"{name}\",{},", file.len()),
+            ("tspl", _, false) => format!("KILL F,\"{name}\"\r\n"),
+            ("tspl", _, true) => format!("KILL \"{name}\"\r\n"),
+            (_, "load", false) => format!("~DYE:{name},B,T,{},,", file.len()),
+            (_, "load", true) => format!("~DYR:{name},B,T,{},,", file.len()),
+            (_, _, false) => format!("^XA^IDE:{name}^FS^XZ"),
+            (_, _, true) => format!("^XA^IDR:{name}^FS^XZ"),
+        };
+        let want = [head.as_bytes(), &file].concat();
+        ok(jobs.iter().all(|job| *job == want), || head.clone())?;
+        let signs = name.contains(['"', '^', '~', ',', ':', ' ']);
+        ok(refused || !signs, || format!("the name {name:?}"))
     });
 }
 
