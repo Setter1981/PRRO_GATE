@@ -760,8 +760,8 @@ async fn worker(
             Payload::IfReady(bytes, query) => p.device.print_if_ready(&job.id, bytes, *query).await,
             Payload::Serial(bytes, line) => p.device.print_on(&job.id, bytes, line).await,
             Payload::Within(within, bytes, line) => {
-                let print = p.device.print_within(&job.id, bytes, line.as_ref(), *within);
-                print.await
+                let (line, within) = (line.as_ref(), *within);
+                p.device.print_within(&job.id, bytes, line, within).await
             }
             Payload::Drawing(layout, pen) => p.device.draw(&job.id, layout, pen.as_ref()).await,
         };

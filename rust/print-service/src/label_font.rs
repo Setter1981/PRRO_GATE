@@ -50,7 +50,7 @@ pub fn in_time(bytes: usize, baud: u32, limit: Duration) -> Result<(), Refusal> 
     Err(Refusal::new(reason::CONNECTION_TOO_SLOW, text))
 }
 
-fn pieces(font: &Font,language: LabelLanguage) -> Result<Vec<Piece>, String> {
+fn pieces(font: &Font, language: LabelLanguage) -> Result<Vec<Piece>, String> {
     let name = font.name.as_str();
     if !is_font_name(name) {
         return Err(format!(
