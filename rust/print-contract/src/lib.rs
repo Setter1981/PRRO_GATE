@@ -108,7 +108,7 @@
 //! | `failed` | 502 |
 //! | `refused`: `unknown_printer` | 404 |
 //! | `refused`: `inline_printer_off`, `browser_request` | 403 |
-//! | `refused`: `queue_full`, `stopping` | 503 |
+//! | `refused`: `queue_full`, `queue_bytes_full`, `stopping` | 503 |
 //! | `refused`: any other reason | 400 |
 //! | [`ErrorAnswer`]: `unknown_printer` / `bad_request` / `browser_request` | 404 / 400 / 403 |
 //! | [`ErrorAnswer`] of the system printer list: `device_connect` / `device_timeout` | 502 / 504 |
@@ -228,9 +228,11 @@
 //! | `char_not_in_code_page` | refused | a character the printer's code page does not have (for `windows_driver`: a control character or one beyond U+FFFF) |
 //! | `qr_not_supported` | refused | a `qr` item on a printer without QR |
 //! | `queue_full` | refused | the printer's queue is full; try again later |
+//! | `queue_bytes_full` | refused | with this job, the queued jobs of all printers would have more bytes than the service keeps (`max_queued_bytes`, 64 MiB by default); try again later |
 //! | `stopping` | refused | the service is stopping and accepts nothing new |
 //! | `browser_request` | refused | the request comes from a web page (by its `Origin` or `Sec-Fetch-Site` header, or it is an `OPTIONS`) whose origin the settings do not allow (`allowed_origins`, none by default; the rules: [`v2`], "Who may call"), or its `Content-Type` is one a form sends. On every route, before anything else of the request is read |
 //! | `device_connect` | failed | could not reach the device (connection refused, folder missing; no Windows printer of that name, no default printer for `@default`, the Windows print spooler does not answer, a Windows queue that would not start the document; for `windows_driver` also: its driver gave no page or font, its page is too narrow for the grid, its port would ask for a file name) |
+//! | `address_not_allowed` | failed | the network printer the request describes is the service's own computer — loopback, `0.0.0.0`, one of its addresses, a name that resolves to one — or a link-local address; nothing was sent. The settings may name such a printer |
 //! | `device_write` | failed | the device took part of the job and then failed (for `windows_raw`: writing into the queue or ending the document failed; for `windows_driver`: drawing, a page's end or the document's end failed — the part already given may still print) |
 //! | `device_timeout` | failed | the device did not take the whole job within the device timeout |
 //!
@@ -296,12 +298,16 @@ pub mod reason {
     pub const QR_NOT_SUPPORTED: &str = "qr_not_supported";
     /// The printer's queue is full.
     pub const QUEUE_FULL: &str = "queue_full";
+    /// The queued jobs of all printers have as many bytes as the service keeps.
+    pub const QUEUE_BYTES_FULL: &str = "queue_bytes_full";
     /// The service is stopping.
     pub const STOPPING: &str = "stopping";
     /// The request comes from a web page that may not call.
     pub const BROWSER_REQUEST: &str = "browser_request";
     /// Could not reach the device.
     pub const DEVICE_CONNECT: &str = "device_connect";
+    /// The network printer the request describes is the service's own computer.
+    pub const ADDRESS_NOT_ALLOWED: &str = "address_not_allowed";
     /// The device failed while taking the job.
     pub const DEVICE_WRITE: &str = "device_write";
     /// The device did not take the whole job within the device timeout.
@@ -319,9 +325,11 @@ pub mod reason {
         CHAR_NOT_IN_CODE_PAGE,
         QR_NOT_SUPPORTED,
         QUEUE_FULL,
+        QUEUE_BYTES_FULL,
         STOPPING,
         BROWSER_REQUEST,
         DEVICE_CONNECT,
+        ADDRESS_NOT_ALLOWED,
         DEVICE_WRITE,
         DEVICE_TIMEOUT,
     ];

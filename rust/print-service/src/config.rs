@@ -65,6 +65,21 @@ impl Target {
             Target::Tcp(_) | Target::Dir(_) | Target::Serial(_) | Target::Usb(_) => false,
         }
     }
+
+    /// Whether it is a Windows printer by another computer's name, `\\server\printer`.
+    pub fn is_on_another_computer(&self) -> bool {
+        match self {
+            Target::WindowsPrinter(name) => is_remote_name(name),
+            Target::WindowsDriver(d) => is_remote_name(&d.printer),
+            Target::Tcp(_) | Target::Dir(_) | Target::Serial(_) | Target::Usb(_) => false,
+        }
+    }
+}
+
+fn is_remote_name(printer: &str) -> bool {
+    let mut first = printer.trim_start().chars();
+    let mut slash = || matches!(first.next(), Some('\\' | '/'));
+    slash() && slash()
 }
 
 /// A `windows_driver` printer's own settings.
@@ -116,6 +131,9 @@ pub struct PrinterSettings {
     pub method: Method,
     pub target: Target,
     pub caps: Capabilities,
+    /// A network printer may be this computer itself: the settings name it, or allow it
+    /// (`allow_local_described_printers`).
+    pub may_be_here: bool,
 }
 
 /// The settings, checked.
@@ -128,6 +146,8 @@ pub struct Settings {
     pub max_wait: Duration,
     /// Jobs a printer's queue holds besides the one being printed (`queue_len`).
     pub queue_len: usize,
+    /// The most bytes all the queued jobs may have together (`max_queued_bytes`).
+    pub max_queued_bytes: usize,
     /// How long a device may take to take one job (`write_timeout_ms`).
     pub write_timeout: Duration,
     /// The same for a font that is loaded into a label printer (`font_write_timeout_ms`): one cut off
@@ -151,6 +171,9 @@ pub struct Settings {
     /// May a version 2 request describe a folder (connection `file`)? Off: a caller on the
     /// network must not be able to write files (`allow_file_connection`).
     pub allow_file_connection: bool,
+    /// May a request describe a network printer that is this computer itself
+    /// (`allow_local_described_printers`)? For tests.
+    pub allow_local_described_printers: bool,
     /// Are raw jobs taken, the printer's bytes made by the caller (`allow_raw`, and the flag
     /// `--no-raw`)?
     pub allow_raw: bool,
@@ -272,6 +295,8 @@ struct RawSettings {
     max_wait_ms: u64,
     #[serde(default = "default_queue_len")]
     queue_len: usize,
+    #[serde(default = "default_max_queued_bytes")]
+    max_queued_bytes: usize,
     #[serde(default = "default_write_timeout_ms")]
     write_timeout_ms: u64,
     #[serde(default = "default_font_write_timeout_ms")]
@@ -290,6 +315,8 @@ struct RawSettings {
     max_described_printers: usize,
     #[serde(default)]
     allow_file_connection: bool,
+    #[serde(default)]
+    allow_local_described_printers: bool,
     #[serde(default = "allowed")]
     allow_raw: bool,
     #[serde(default)]
@@ -314,6 +341,9 @@ fn default_max_wait_ms() -> u64 {
 }
 fn default_queue_len() -> usize {
     50
+}
+fn default_max_queued_bytes() -> usize {
+    64 * 1024 * 1024
 }
 fn default_write_timeout_ms() -> u64 {
     5_000
@@ -375,6 +405,8 @@ struct RawPrinter {
 const MS_RANGE: std::ops::RangeInclusive<u64> = 1..=600_000;
 const LABEL_TIME_MAX: u64 = 60_000;
 const QUEUE_RANGE: std::ops::RangeInclusive<usize> = 1..=10_000;
+/// From 1 MiB, the biggest raw job, to 1 GiB.
+const QUEUED_BYTES_RANGE: std::ops::RangeInclusive<usize> = 1_048_576..=1_073_741_824;
 const IDLE_RANGE: std::ops::RangeInclusive<u64> = 10..=86_400;
 const DESCRIBED_RANGE: std::ops::RangeInclusive<usize> = 1..=1024;
 const NAME_MAX: usize = 64;
@@ -507,6 +539,12 @@ impl Settings {
                 raw.queue_len
             )));
         }
+        if !QUEUED_BYTES_RANGE.contains(&raw.max_queued_bytes) {
+            return Err(err(format!(
+                "max_queued_bytes = {} is outside 1048576..=1073741824",
+                raw.max_queued_bytes
+            )));
+        }
         if !IDLE_RANGE.contains(&raw.idle_printer_secs) {
             return Err(err(format!(
                 "idle_printer_secs = {} is outside 10..=86400",
@@ -591,6 +629,7 @@ impl Settings {
             listen,
             max_wait: Duration::from_millis(raw.max_wait_ms),
             queue_len: raw.queue_len,
+            max_queued_bytes: raw.max_queued_bytes,
             write_timeout: Duration::from_millis(raw.write_timeout_ms),
             font_write_timeout: Duration::from_millis(raw.font_write_timeout_ms),
             label_time: Duration::from_millis(raw.label_time_ms),
@@ -600,6 +639,7 @@ impl Settings {
             idle_printer: Duration::from_secs(raw.idle_printer_secs),
             max_described_printers: raw.max_described_printers,
             allow_file_connection: raw.allow_file_connection,
+            allow_local_described_printers: raw.allow_local_described_printers,
             allow_raw: raw.allow_raw,
             allowed_origins,
             session: None,
@@ -877,5 +917,6 @@ fn printer(value: toml::Value, platform: Platform) -> Result<PrinterSettings, St
         method,
         target,
         caps,
+        may_be_here: true,
     })
 }

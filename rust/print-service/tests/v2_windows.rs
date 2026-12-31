@@ -10,6 +10,7 @@ use axum::http::Request;
 use axum::Router;
 use print_contract::{v2, Base, Item, SystemPrinter};
 use print_service::caps::{Capabilities, Overrides};
+use print_service::config::Platform;
 use print_service::driver::{DrawError, Drawer, Measured};
 use print_service::plan::{plan, Grid, PageInfo, Plan};
 use print_service::printers::{Registry, Systems};
@@ -231,6 +232,62 @@ async fn a_described_windows_raw_printer_gets_the_bytes_by_its_name_or_as_the_de
             "{st}"
         );
     }
+}
+
+/// `\\server\printer`: Windows would sign in to that computer as the service, for whoever asked. Only
+/// the settings may name such a printer.
+#[tokio::test]
+async fn a_request_may_not_describe_a_windows_printer_of_another_computer() {
+    let windows = Arc::new(FakeWindows::default());
+    let app = on(&windows, &Settings::default());
+    let items = json!([{"kind": "text", "text": "x"}]);
+    let profile = json!({"base": "80mm"});
+    for name in [
+        r"\\server\POS-80",
+        r"\\192.0.2.10\x",
+        r" \\server\x",
+        "//server/x",
+    ] {
+        for kind in ["windows_raw", "windows_driver"] {
+            let connection = json!({"kind": kind, "printer": name});
+            let label = json!({"connection": connection, "label_profile": {"language": "zpl"}});
+            let mut asked = vec![
+                ("/v2/print", job(&connection, &profile, "one", &items)),
+                ("/v2/look", look(&connection, &profile)),
+                ("/v2/test", look(&connection, &profile)),
+            ];
+            if kind == "windows_raw" {
+                let raw = json!({"schema_version": 2, "connection": connection, "mode": "wait",
+                                 "data": "G0BYCg=="});
+                asked.push(("/v2/raw", raw));
+                let test = json!({"schema_version": 2, "printer": label});
+                asked.push(("/v2/label/test", test));
+            }
+            for (path, body) in asked {
+                let (code, a) = post(&app, path, &body).await;
+                assert_eq!(code, 400, "{path} {kind} {name}: {a}");
+                assert_eq!(a["reason_code"], "bad_printer", "{path} {name}: {a}");
+            }
+        }
+    }
+    assert!(windows.get(|s| s.raw.is_empty() && s.drawn.is_empty()));
+
+    // Named in the settings it is printed to, by its name and described alike.
+    let toml = "[[printer]]\nname = \"far\"\nmethod = \"windows_raw\"\n\
+                printer = '\\\\server\\POS-80'\nbase = \"80mm\"\n";
+    let settings = Settings::from_toml_on(toml, Platform::Windows).unwrap();
+    let app = on(&windows, &settings);
+    let by_name = json!({"schema_version": 1, "printer": "far", "mode": "wait", "items": items});
+    let far = json!({"kind": "windows_raw", "printer": r"\\server\POS-80"});
+    for (path, body) in [
+        ("/v1/print", by_name),
+        ("/v2/print", job(&far, &profile, "two", &items)),
+    ] {
+        let (code, a) = post(&app, path, &body).await;
+        assert_eq!((code, a["outcome"].as_str()), (200, Some("printed")), "{path}: {a}");
+    }
+    let printers = windows.get(|s| s.raw.iter().map(|r| r.0.clone()).collect::<Vec<_>>());
+    assert_eq!(printers, [r"\\server\POS-80", r"\\server\POS-80"]);
 }
 
 /// Two registers on one Windows printer, each with a profile, a font and margins of its own.

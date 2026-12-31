@@ -77,9 +77,10 @@ pub(crate) fn refusal_status(code: &str) -> StatusCode {
         | reason::INLINE_PRINTER_OFF
         | v2::reason::DESCRIBED_PRINTER_OFF
         | v2::reason::RAW_DISABLED => StatusCode::FORBIDDEN,
-        reason::QUEUE_FULL | reason::STOPPING | v2::reason::TOO_MANY_PRINTERS => {
-            StatusCode::SERVICE_UNAVAILABLE
-        }
+        reason::QUEUE_FULL
+        | reason::QUEUE_BYTES_FULL
+        | reason::STOPPING
+        | v2::reason::TOO_MANY_PRINTERS => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_REQUEST,
     }
 }
@@ -504,6 +505,11 @@ fn not_accepted(n: NotAccepted, printer: &Printer) -> Refusal {
                 "the queue of printer {:?} is full; try again later",
                 printer.name
             ),
+        ),
+        NotAccepted::TooManyBytes => bad(
+            reason::QUEUE_BYTES_FULL,
+            "with this job the queued jobs of all printers would have more bytes than the service \
+             keeps (max_queued_bytes); try again later",
         ),
         NotAccepted::Stopping => bad(reason::STOPPING, "the service is stopping"),
     }

@@ -16,7 +16,7 @@
 //! The core knows a printer's device only as a [`Device`].
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -35,7 +35,7 @@ use tokio::task::JoinHandle;
 
 use crate::caps::{Capabilities, Overrides};
 use crate::config::{valid_address, Platform, PrinterSettings, Settings, Target};
-use crate::described::{key_of, Described, Host};
+use crate::described::{check_label_printer, key_of, Described, Host};
 use crate::device::{
     Device, DeviceError, EscposTcp, FileDir, Handover, PortLook, QueueJob, Unavailable,
 };
@@ -44,7 +44,7 @@ use crate::driver::{Drawer, Pen, WindowsDriver};
 use crate::fit::{self, Notes, Ready};
 use crate::label_printers::LabelPrinterSettings;
 use crate::origins::Origins;
-use crate::render::{esc, Frame, Layout, Refusal};
+use crate::render::{esc, Block, Frame, Layout, Refusal};
 use crate::serial::{Line, SerialPrinter, SerialSystem};
 use crate::spooler::{InFlight, Spooler, WindowsRaw, READS_IN_FLIGHT};
 use crate::status::{by_the_connection, unknown, Ask};
@@ -155,6 +155,24 @@ impl Payload {
         }
     }
 
+    /// The memory the job has while it is queued, near enough: a drawing's pictures are kept a byte a
+    /// dot, and the rest of it is text.
+    fn held(&self) -> usize {
+        match self {
+            Payload::Drawing(layout, _) => {
+                let blocks = layout.blocks.iter().map(|b| match b {
+                    Block::Image { picture, .. } => {
+                        picture.width() as usize * picture.height() as usize
+                    }
+                    b => format!("{b:?}").len(),
+                });
+                blocks.sum()
+            }
+            Payload::IfQueueReady(job) => job.held(),
+            _ => self.len(),
+        }
+    }
+
     /// What tells two jobs of one id apart: a hash of what goes on paper, kept in memory only. The
     /// settings of a serial port are not on it, nor whether the printer is asked first, nor the
     /// width of the paper a job of items told the printer (`print_area`): version 1 tells it none, and
@@ -227,9 +245,50 @@ impl Prepared {
     }
 }
 
+/// The bytes of the jobs in all the service's queues, those in hand included: a queue is held to a
+/// number of jobs, and one job may have megabytes.
+struct QueuedBytes {
+    held: AtomicUsize,
+    max: usize,
+}
+
+/// A job's part of [`QueuedBytes`], given back when it is dropped.
+struct Held {
+    of: Arc<QueuedBytes>,
+    bytes: usize,
+}
+
+impl QueuedBytes {
+    fn at_most(max: usize) -> Arc<QueuedBytes> {
+        Arc::new(QueuedBytes {
+            held: AtomicUsize::new(0),
+            max,
+        })
+    }
+
+    /// `None`: with so many more there would be too many.
+    fn take(self: &Arc<QueuedBytes>, bytes: usize) -> Option<Held> {
+        let fit = |held: usize| held.checked_add(bytes).filter(|all| *all <= self.max);
+        self.held
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, fit)
+            .ok()?;
+        Some(Held {
+            of: self.clone(),
+            bytes,
+        })
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.of.held.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
 struct Job {
     id: String,
     payload: Payload,
+    held: Held,
     status: watch::Sender<JobStatus>,
 }
 
@@ -299,6 +358,8 @@ pub struct Accepted {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotAccepted {
     QueueFull,
+    /// The queued jobs of all printers have as many bytes as they may (`max_queued_bytes`).
+    TooManyBytes,
     Stopping,
 }
 
@@ -366,6 +427,8 @@ pub struct Printer {
     replaced: Notify,
     device: Arc<dyn Device>,
     queue: mpsc::Sender<Job>,
+    /// Of all the service's printers.
+    queued: Arc<QueuedBytes>,
     /// Jobs accepted and not finished (the one in hand included).
     pending: AtomicUsize,
     /// Requests that hold it now ([`InUse`]; described printers only).
@@ -450,11 +513,14 @@ impl Printer {
                 notes: r.notes.clone(),
             });
         }
+        let held = self.queued.take(payload.held());
+        let held = held.ok_or(NotAccepted::TooManyBytes)?;
         let (tx, rx) = watch::channel(JobStatus::Pending);
         self.pending.fetch_add(1, Ordering::SeqCst);
         let job = Job {
             id: job_id.to_string(),
             payload,
+            held,
             status: tx,
         };
         match self.queue.try_send(job) {
@@ -558,7 +624,8 @@ impl Printer {
                         self.method,
                         Method::EscposTcp | Method::Serial | Method::Usb
                     );
-                    if asked && e.code == reason::DEVICE_CONNECT {
+                    let not_reached = [reason::DEVICE_CONNECT, reason::ADDRESS_NOT_ALLOWED];
+                    if asked && not_reached.contains(&e.code) {
                         looked.status = by_the_connection(StatusReason::NotConnected);
                     }
                     looked.text = Some(e.text);
@@ -626,6 +693,8 @@ impl Printer {
         }
         self.pending.fetch_sub(1, Ordering::SeqCst);
         let bytes = job.payload.len();
+        // Before anybody hears that the job is done: the next one has its place.
+        drop(job.held);
         match result {
             Ok(Handover::NotReady { status, text }) => {
                 tracing::warn!(printer = %self.name, job_id = %job.id, outcome = "not_ready", reasons = ?status.reasons, bytes, ms, "job");
@@ -906,6 +975,7 @@ pub struct Limits {
     pub allow_described_printer: bool,
     pub max_described_printers: usize,
     pub allow_file_connection: bool,
+    pub allow_local_described_printers: bool,
     pub allow_raw: bool,
 }
 
@@ -925,6 +995,10 @@ pub struct Registry {
     /// The fonts the service draws with.
     pub fonts: Fonts,
     named: Vec<Arc<Printer>>,
+    /// The keys of every printer the settings name, the label printers too: what is refused of a
+    /// printer that only a request describes is the installer's word here.
+    own_keys: HashSet<String>,
+    queued: Arc<QueuedBytes>,
     inline: Mutex<Vec<Arc<Printer>>>,
     described: Arc<DescribedPrinters>,
     /// The job ids of the inline and the described printers.
@@ -983,21 +1057,37 @@ impl Registry {
             allow_described_printer: settings.allow_described_printer,
             max_described_printers: settings.max_described_printers,
             allow_file_connection: settings.allow_file_connection,
+            allow_local_described_printers: settings.allow_local_described_printers,
             allow_raw: settings.allow_raw,
         };
         let (stop_tx, _) = watch::channel(false);
         let mut workers = Vec::new();
-        let named = settings
+        let queued = QueuedBytes::at_most(settings.max_queued_bytes);
+        let named: Vec<Arc<Printer>> = settings
             .printers
             .iter()
             .map(|ps| {
                 let memory = Memory::of_one_printer();
-                let (p, handle) = spawn_printer(ps, &limits, &stop_tx, &systems, memory, None);
+                let queued = queued.clone();
+                let (p, handle) =
+                    spawn_printer(ps, &limits, &stop_tx, &systems, queued, memory, None);
                 workers.push(handle);
                 p
             })
             .collect();
+        let host = Host {
+            platform: systems.platform,
+            windows_service: settings.windows_service,
+        };
+        let labels = settings.label_printers.iter();
+        let own_keys = labels
+            .filter_map(|p| check_label_printer(&p.printer, host, "").ok())
+            .map(|p| p.key().to_string())
+            .chain(named.iter().map(|p| p.key.clone()))
+            .collect();
         Arc::new(Registry {
+            own_keys,
+            queued,
             limits,
             listen: settings.listen,
             session: settings.session,
@@ -1094,6 +1184,15 @@ impl Registry {
         if let Some(p) = self.named.iter().find(|p| p.key == d.key) {
             return Ok(InUse::new(p.clone()));
         }
+        let of_the_settings = self.own_keys.contains(&d.key);
+        if !of_the_settings && d.target.is_on_another_computer() {
+            return Err(Refusal::new(
+                reason::BAD_PRINTER,
+                "printer begins with \\\\, another computer's name: Windows would sign in there \
+                 as this service; a request may describe only a printer in this computer's own \
+                 list (the settings may name any)",
+            ));
+        }
         // Held to the end: a version 1 request must not make the same printer meanwhile.
         let inline = self.inline.lock().expect("inline printers");
         if let Some(p) = inline.iter().find(|p| p.key == d.key) {
@@ -1118,12 +1217,14 @@ impl Registry {
             method: d.method,
             target: d.target.clone(),
             caps: d.style.caps.clone(),
+            may_be_here: self.limits.allow_local_described_printers || of_the_settings,
         };
         let (p, handle) = spawn_printer(
             &ps,
             &self.limits,
             &self.stop_tx,
             &self.systems,
+            self.queued.clone(),
             self.memory.clone(),
             Some(self.described.clone()),
         );
@@ -1233,11 +1334,12 @@ impl Registry {
             )));
         }
         let target = Target::Tcp(d.address.clone());
+        let key = key_of(&target, self.systems.platform);
         {
             // Version 2 may have made this printer already: its queue is taken over, and like
             // every version 1 printer it stays until the stop.
             let mut by_key = self.described.by_key.lock().expect("described printers");
-            if let Some(p) = by_key.remove(&key_of(&target, self.systems.platform)) {
+            if let Some(p) = by_key.remove(&key) {
                 let _ = p.inline_name.set(name);
                 inline.push(p.clone());
                 return Ok((p, caps));
@@ -1248,12 +1350,15 @@ impl Registry {
             method: Method::EscposTcp,
             target,
             caps: caps.clone(),
+            may_be_here: self.limits.allow_local_described_printers
+                || self.own_keys.contains(&key),
         };
         let (p, handle) = spawn_printer(
             &ps,
             &self.limits,
             &self.stop_tx,
             &self.systems,
+            self.queued.clone(),
             self.memory.clone(),
             None,
         );
@@ -1315,7 +1420,14 @@ pub fn device_of(
     write_timeout: Duration,
 ) -> Arc<dyn Device> {
     match &ps.target {
-        Target::Tcp(address) => Arc::new(EscposTcp::new(address.clone(), write_timeout)),
+        Target::Tcp(address) => {
+            let printer = EscposTcp::new(address.clone(), write_timeout);
+            Arc::new(if ps.may_be_here {
+                printer
+            } else {
+                printer.elsewhere()
+            })
+        }
         Target::Dir(dir) => Arc::new(FileDir::new(dir.clone(), write_timeout)),
         Target::Serial(port) => match &systems.serial {
             Some(s) => Arc::new(SerialPrinter::new(port.clone(), s.clone(), write_timeout)),
@@ -1358,6 +1470,7 @@ fn spawn_printer(
     limits: &Limits,
     stop_tx: &watch::Sender<bool>,
     systems: &Systems,
+    queued: Arc<QueuedBytes>,
     memory: Arc<Memory>,
     described: Option<Arc<DescribedPrinters>>,
 ) -> (Arc<Printer>, JoinHandle<()>) {
@@ -1373,6 +1486,7 @@ fn spawn_printer(
         replaced: Notify::new(),
         device,
         queue: tx,
+        queued,
         pending: AtomicUsize::new(0),
         users: AtomicUsize::new(0),
         memory,

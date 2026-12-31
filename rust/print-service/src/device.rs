@@ -10,7 +10,7 @@
 //! [`crate::serial::SerialPrinter`] — the one whose job says how the port is set up.
 
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,8 +33,9 @@ pub type DeviceFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Why a device did not take a job (or could not be looked at).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceError {
-    /// [`reason::DEVICE_CONNECT`], [`reason::DEVICE_WRITE`], [`reason::DEVICE_TIMEOUT`] or — a
-    /// serial port only — [`print_contract::v2::reason::DEVICE_BUSY`].
+    /// [`reason::DEVICE_CONNECT`], [`reason::DEVICE_WRITE`], [`reason::DEVICE_TIMEOUT`],
+    /// [`reason::ADDRESS_NOT_ALLOWED`] or — a serial port only —
+    /// [`print_contract::v2::reason::DEVICE_BUSY`].
     pub code: &'static str,
     pub text: String,
     /// For an `@default` printer: the Windows printer it was when this failed, if Windows had
@@ -358,6 +359,9 @@ pub const TCP_SEND_BUFFER: u32 = 16 * 1024;
 /// closed for writing.
 pub struct EscposTcp {
     address: String,
+    /// A request described it, not the settings: this computer itself is no printer then
+    /// ([`EscposTcp::elsewhere`]).
+    elsewhere: bool,
     write_timeout: Duration,
     /// Held while the printer gets a job, and while it is asked something: a look's question must not
     /// reach it in the middle of a job, on whatever connection.
@@ -368,14 +372,25 @@ impl EscposTcp {
     pub fn new(address: impl Into<String>, write_timeout: Duration) -> EscposTcp {
         EscposTcp {
             address: address.into(),
+            elsewhere: false,
             write_timeout,
             talking: tokio::sync::Mutex::new(None),
         }
     }
 
-    /// Resolve the address and connect.
+    /// The same, never on this computer ([`is_here`]): whoever may ask for a print would else have
+    /// the service send bytes of his own to any program that listens here for this computer only.
+    pub fn elsewhere(self) -> EscposTcp {
+        EscposTcp {
+            elsewhere: true,
+            ..self
+        }
+    }
+
+    /// Resolve the address and connect. The addresses that are looked at are the ones connected to:
+    /// the name is not resolved again.
     async fn connect(&self) -> Result<TcpStream, DeviceError> {
-        let addresses: Vec<SocketAddr> = tokio::net::lookup_host(&self.address)
+        let mut addresses: Vec<SocketAddr> = tokio::net::lookup_host(&self.address)
             .await
             .map_err(|e| {
                 DeviceError::new(
@@ -384,6 +399,20 @@ impl EscposTcp {
                 )
             })?
             .collect();
+        if self.elsewhere {
+            let found = addresses.len();
+            addresses.retain(|a| !is_here(a.ip()));
+            if addresses.is_empty() && found > 0 {
+                return Err(DeviceError::new(
+                    reason::ADDRESS_NOT_ALLOWED,
+                    format!(
+                        "{} is this computer itself (or a link-local address): a request may not \
+                         describe such a printer; name it in the service's settings",
+                        self.address
+                    ),
+                ));
+            }
+        }
         connect_any(&self.address, &addresses, self.write_timeout).await
     }
 
@@ -421,7 +450,7 @@ impl EscposTcp {
         let late = |_| Err(self.late("take the job", self.write_timeout));
         let mut stream = match connected.unwrap_or_else(late) {
             Ok(stream) => stream,
-            Err(e) if ask.is_some() => {
+            Err(e) if ask.is_some() && e.code != reason::ADDRESS_NOT_ALLOWED => {
                 return Ok(Handover::NotReady {
                     status: by_the_connection(StatusReason::NotConnected),
                     text: e.text,
@@ -468,6 +497,18 @@ impl EscposTcp {
             text: Some(asked.text),
         })
     }
+}
+
+/// Whether `ip` is this computer — loopback, "any address", one of its own — or link-local, where no
+/// printer is and the services of a cloud's computer are. Its own is the one a socket can be bound to.
+pub fn is_here(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    let (link_local, socket) = match ip {
+        IpAddr::V4(ip) => (ip.is_link_local(), TcpSocket::new_v4()),
+        IpAddr::V6(ip) => (ip.segments()[0] & 0xffc0 == 0xfe80, TcpSocket::new_v6()),
+    };
+    let own = || socket.is_ok_and(|s| s.bind(SocketAddr::new(ip, 0)).is_ok());
+    ip.is_loopback() || ip.is_unspecified() || link_local || own()
 }
 
 /// Ask the printer on its connection `DLE EOT` 1 to 4, as [`crate::serial`] does on a port. It is a new
