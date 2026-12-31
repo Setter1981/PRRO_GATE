@@ -120,6 +120,26 @@ pub async fn delete_new_by_request_id(
     Ok(res.rows_affected())
 }
 
+/// Record the cashier filled in for a request that named nobody
+/// (`services::write_path::inline::with_its_cashier`). **GUARDED** twice: only a row still `NEW`
+/// (nothing has been made of it), and only one that names nobody — a named cashier is never
+/// replaced. One autocommit statement, under the caller's per-register write lease.
+pub async fn name_the_cashier_of_new(
+    pool: &SqlitePool,
+    request_id: &[u8; 16],
+    cashier: &str,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE ingress_inbox SET signed_by_cashier_id = ? \
+         WHERE request_id = ? AND status = 'NEW' AND signed_by_cashier_id IS NULL",
+    )
+    .bind(cashier)
+    .bind(&request_id[..])
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// The tx-bound twin of [`delete_new_by_request_id`], for the release of a refused request's
 /// row recorded in the SAME transaction as its audit row
 /// (`services::write_path::inline::release_refused_request`, PRRO_GATE-91d). **GUARDED

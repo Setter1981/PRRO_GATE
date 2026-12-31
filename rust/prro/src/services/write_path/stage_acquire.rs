@@ -1763,6 +1763,33 @@ pub fn shift_guard_admits(doc_type: DocType, shift_state: ShiftState, channel: C
     check_shift_guard(doc_type, shift_state, channel).is_none()
 }
 
+/// Does the register itself — the node's mode, or its shift — refuse a document of `doc_type`
+/// here, whatever the clock says? Step 3a's modes and Step 4's guard ([`check_shift_guard`], under
+/// the channel the mode gives), for whoever must not speak before them: a time limit
+/// (`inline::enforce_time_budgets`) and the Z gate (`inline::run_z_dispatch`). The third refusal of
+/// that kind — a standing suspicion about the registration (Step 3a′) — is the caller's to ask
+/// (`registration_check::suspicion_stands`). Exhaustive over the modes: a new one is decided here
+/// too. Pure.
+pub fn register_refuses(doc_type: DocType, mode: NodeMode, shift_state: ShiftState) -> bool {
+    match works_as(mode) {
+        Some(channel) => !shift_guard_admits(doc_type, shift_state, channel),
+        None => true,
+    }
+}
+
+/// The channel a register in `mode` issues documents by; `None` — it issues none (Step 3a).
+pub fn works_as(mode: NodeMode) -> Option<Channel> {
+    match mode {
+        NodeMode::Online => Some(Channel::Online),
+        NodeMode::Offline | NodeMode::GoingOffline => Some(Channel::Offline),
+        NodeMode::GoingOnline
+        | NodeMode::Blocked
+        | NodeMode::StopMode
+        | NodeMode::CryptoDegraded
+        | NodeMode::Deregistered => None,
+    }
+}
+
 /// Stage 2 shift-state guard — W14a-2b Commit 4 channel-aware.
 /// Returns `Some(reason)` if the (doc_type, shift_state, channel)
 /// triple is forbidden, `None` if allowed.
