@@ -74,7 +74,10 @@ async fn on_and_off(page_made: bool) {
         called.push(other.to_string());
     }
     for name in called {
-        let answer = program.calling(&name).ask(here(port), STATUS, &[], "").await;
+        let answer = program
+            .calling(&name)
+            .ask(here(port), STATUS, &[], "")
+            .await;
         assert_eq!(answer.expect("trusted").status, 200, "{name}");
     }
     let body = shift_open(FN, "till1-000001", OPENER);
@@ -100,7 +103,8 @@ async fn on_and_off(page_made: bool) {
         .await
         .unwrap();
     assert_eq!(ask(here(port), STATUS, &[], "").await.unwrap().status, 200);
-    assert!(program.shake(here(port)).await.is_err(), "no HTTPS any more");
+    let still = program.shake(here(port)).await;
+    assert!(still.is_err(), "no HTTPS any more");
     assert!(audited(s.db(), FN, NOT_SERVING_EVENT).await.is_empty());
 }
 

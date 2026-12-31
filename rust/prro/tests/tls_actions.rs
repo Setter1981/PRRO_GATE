@@ -235,9 +235,7 @@ async fn a_persons_own_files_are_checked_before_they_are_taken() {
     let dir = s.dir.path();
     let own = |name: &str, from: chrono::DateTime<Utc>| {
         let files = Files::of(db, name);
-        files
-            .put(&make(name, &names(&[]), from).unwrap())
-            .unwrap();
+        files.put(&make(name, &names(&[]), from).unwrap()).unwrap();
         files
     };
     let now = Utc::now();
@@ -251,11 +249,7 @@ async fn a_persons_own_files_are_checked_before_they_are_taken() {
     };
     let absent = dir.join("absent.pem");
     let empty = file("empty.pem", "");
-    let begun: Vec<String> = text(&good.cert)
-        .lines()
-        .take(4)
-        .map(String::from)
-        .collect();
+    let begun: Vec<String> = text(&good.cert).lines().take(4).map(String::from).collect();
     let cut = format!("{}\n-----END CERTIFICATE-----\n", begun.join("\n"));
     let cut = file("cut.pem", &cut);
     let chain_cut = file(

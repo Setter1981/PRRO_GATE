@@ -151,6 +151,7 @@ fn every_code_a_command_is_answered_has_a_status_of_its_own() {
         "EMPTY_GOODS",
         "SCHEMA_VERSION_MISMATCH",
         "CALLER_KEY_REQUIRED",
+        "HTTPS_REQUIRED",
     ] {
         assert!(seen.contains(code), "{code} was not collected");
     }
