@@ -25,7 +25,8 @@
 //! said in ONE place, [`bind_address`]: every address of the computer, the same port. It holds for the
 //! config file's listeners and the page-made ones alike; every look compares it with where the
 //! listeners answer and moves what differs ([`ListenerFronts::answer_at`]). One that cannot be moved
-//! answers where it did, and that is audited like a listener that does not serve.
+//! answers where it did — or nowhere, when another program took that address too in the moment
+//! between — and that is audited like a listener that does not serve; the next look tries again.
 //!
 //! Nothing here touches the request flow: a page-made listener is served by the same front, with
 //! the same state, as one of the config file.
@@ -372,10 +373,13 @@ async fn bind_rows(app: &App, fronts: &ListenerFronts) -> sqlx::Result<HashMap<S
         };
         let to = bind_address(port.addr, l.accept_network);
         if let Err(e) = fronts.answer_at(&port, to).await {
-            let at = port.answers_at();
+            let now = match port.answers_at() {
+                Some(at) => format!("still served at {at}"),
+                None => "not served at all until the port is free".to_string(),
+            };
             not_bound
                 .entry(fiscal_number.clone())
-                .or_insert_with(|| format!("{to}: {e} (still served at {at})"));
+                .or_insert_with(|| format!("{to}: {e} ({now})"));
         }
     }
     Ok(not_bound)

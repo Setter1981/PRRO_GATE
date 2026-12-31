@@ -522,7 +522,11 @@ async fn a_refused_caller_is_written_down_once_per_reason_and_address() {
 
 /// `router` on a loopback socket with `limits`, for the life of the test.
 async fn limited(router: Router, limits: Limits) -> SocketAddr {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    limited_on("127.0.0.1:0", router, limits).await
+}
+
+async fn limited_on(bind: &str, router: Router, limits: Limits) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(accept::serve(
         listener,
@@ -605,6 +609,7 @@ async fn a_long_answer_is_not_cut_by_the_limits() {
         headers: SHORT,
         body: SHORT,
         connections: 1,
+        ..Limits::DEFAULT
     };
     let addr = limited(router, limits).await;
     let answer = ask(addr, "GET /", &[], "").await.unwrap();
@@ -638,6 +643,92 @@ async fn a_connection_over_the_cap_is_served_once_there_is_a_place() {
     assert_eq!((answer.status, answer.body), (200, true.into()));
 }
 
+/// One listener on every address of this computer: how another computer calls it, and how a program
+/// of this one does. A call made at this computer's network address comes from that address.
+async fn on_the_network(limits: Limits) -> (SocketAddr, SocketAddr) {
+    let router = Router::new().route("/", get(|| async { axum::Json(true) }));
+    let port = limited_on("0.0.0.0:0", router, limits).await.port();
+    let other = another_address();
+    assert!(
+        !other.is_loopback(),
+        "this test needs a computer with a network address"
+    );
+    (
+        SocketAddr::new(other, port),
+        SocketAddr::from(([127, 0, 0, 1], port)),
+    )
+}
+
+/// Whether a request to `addr` is served now: not closed without an answer, and no waiting.
+async fn is_served(addr: SocketAddr) -> bool {
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let mut out = Vec::new();
+    let _ = s.write_all(request).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out)).await;
+    out.starts_with(b"HTTP/1.1 200")
+}
+
+/// `n` connections to `addr` with nothing asked, all of them in their places.
+async fn held(addr: SocketAddr, n: usize) -> Vec<tokio::net::TcpStream> {
+    let mut held = Vec::new();
+    for _ in 0..n {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut first = [0u8; 12];
+        s.read_exact(&mut first).await.expect("an answer");
+        assert_eq!(&first, b"HTTP/1.1 200");
+        held.push(s);
+    }
+    held
+}
+
+/// Other computers fill their share: their next connection is closed at once, and a program of this
+/// computer is served as if they were not there. A connection that ends gives its place back.
+#[tokio::test]
+async fn other_computers_never_take_the_places_kept_for_this_one() {
+    let (other, here) = on_the_network(Limits {
+        connections: 7,
+        kept_for_this_computer: 4,
+        ..Limits::DEFAULT
+    })
+    .await;
+    let mut theirs = held(other, 3).await;
+    for _ in 0..7 {
+        let next = tokio::net::TcpStream::connect(other).await.unwrap();
+        assert!(until_closed(next).await.is_empty(), "closed, not answered");
+    }
+    let ours = held(here, 3).await;
+    assert!(is_served(here).await, "all four kept places are ours");
+
+    theirs.pop();
+    until("the place of the ended connection is given again", || {
+        is_served(other)
+    })
+    .await;
+    drop(ours);
+}
+
+/// One address of another computer holds no more than its share, long before the others' places are
+/// gone.
+#[tokio::test]
+async fn one_address_holds_no_more_than_its_share() {
+    let (other, here) = on_the_network(Limits::DEFAULT).await;
+    let mut theirs = held(other, 32).await;
+    let next = tokio::net::TcpStream::connect(other).await.unwrap();
+    assert!(until_closed(next).await.is_empty(), "the 33rd is closed");
+    // Another address, though this computer's: as many as it likes.
+    let _ours = held(here, 40).await;
+
+    theirs.pop();
+    until("the place of the ended connection is given again", || {
+        is_served(other)
+    })
+    .await;
+}
+
 /// The numbers themselves: longer than a calling program keeps a connection of its own (100 s in
 /// .NET), and one minute for a receipt of a few KB.
 #[test]
@@ -646,9 +737,12 @@ fn the_limits_in_force() {
         headers,
         body,
         connections,
+        kept_for_this_computer,
+        from_one_address,
     } = Limits::DEFAULT;
+    assert_eq!((headers.as_secs(), body.as_secs()), (120, 60));
     assert_eq!(
-        (headers.as_secs(), body.as_secs(), connections),
-        (120, 60, 128)
+        (connections, kept_for_this_computer, from_one_address),
+        (128, 16, 32)
     );
 }

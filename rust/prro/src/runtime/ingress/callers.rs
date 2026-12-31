@@ -209,10 +209,10 @@ impl Callers {
 
 /// Which refusals were written down, by reason and caller's address, and when.
 #[derive(Default)]
-struct Said(HashMap<(&'static str, Option<String>), Instant>);
+pub(super) struct Said(HashMap<(&'static str, Option<String>), Instant>);
 
 impl Said {
-    fn is_new(&mut self, code: &'static str, peer: Option<&str>, now: Instant) -> bool {
+    pub(super) fn is_new(&mut self, code: &'static str, peer: Option<&str>, now: Instant) -> bool {
         self.0
             .retain(|_, at| now.saturating_duration_since(*at) < SAID_ONCE_IN);
         let this = (code, peer.map(str::to_string));

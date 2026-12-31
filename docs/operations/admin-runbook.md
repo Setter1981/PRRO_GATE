@@ -1407,7 +1407,9 @@ network only.
 **Encryption** is a separate program in front of the gateway, on the same computer: it takes HTTPS and
 passes the requests to `127.0.0.1:<port>`. Leave the network **off** and turn
 `set-caller-key-required` **on**: through such a program every caller looks local, so the gateway
-must ask for a key. It has to pass `Authorization` on.
+must ask for a key. It has to pass `Authorization` on. For the same reason the gateway's own share for
+other computers (below) does not hold there: set that program's limits on connections, in all and per
+address, well below 128 — they are what keeps one faulty computer from taking the register's places.
 
 - **Keys.** At most 8 live per register; one per program, so that one can be revoked without the
   others. To change a key without a stop: add a new one, write it into the program, revoke the old
@@ -1422,9 +1424,15 @@ must ask for a key. It has to pass `Authorization` on.
   keys there are.
 - **If the address cannot be moved** (another program holds the port on the network's address) the
   listener goes on answering where it did, and the audit log has one `PAGE_LISTENER_NOT_SERVING`; it is
-  tried again every few seconds.
+  tried again every few seconds. If another program took the old address too in that moment, the row
+  says `not served at all until the port is free`: free the port, the listener comes back by itself.
 - Limits of every listener: 2 minutes for a request's headers (and for a connection with nothing
   asked), 1 minute for its body, 128 connections at once. The answer itself is never cut short.
+- Of the 128, 16 are kept for the programs of the gateway's own computer; one address of another
+  computer holds at most 32. A connection over that is closed at once and leaves a line in the
+  program's log (`a connection from another computer was closed: it has no place left`), one per
+  address in 10 minutes, and no audit row. A program of this computer that calls the register by the
+  computer's network address counts as another computer: write `127.0.0.1` into it.
 
 Stored in the main DB (`ingress_caller_settings`, `caller_keys`, migration 061; no row = as installed).
 Going back to a program without 061 drops both: the listeners answer this computer only and ask for no

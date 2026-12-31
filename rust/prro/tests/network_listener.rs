@@ -220,6 +220,59 @@ async fn an_address_that_cannot_be_taken_leaves_the_listener_where_it_is() {
     assert_eq!(audited(s.db(), FN, RECOVERED_EVENT).await.len(), 1);
 }
 
+/// Other programs take the port in the very moment the address is changed, the listener's old address
+/// too: the register is not served, which is said once — the gateway and the open connections go on —
+/// and a look after the port is free brings the listener back, where the setting says.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_port_lost_in_the_change_is_taken_back_by_a_later_look() {
+    for page_made in [false, true] {
+        // The other program: it holds the port beside the gateway's listener, and shares it no more
+        // from the moment `set_reuseaddr(false)` says so.
+        let holder = tokio::net::TcpSocket::new_v4().unwrap();
+        holder.set_reuseaddr(true).unwrap();
+        holder.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let other = SocketAddr::new(another_address(), port);
+        let s = stand_on(port, page_made).await;
+        let (fronts, listeners) = served(&s).await;
+        let key = key(&s).await;
+        let open = tokio::net::TcpStream::connect(here(port)).await.unwrap();
+        assert_eq!(ask(here(port), STATUS, &[], "").await.unwrap().status, 200);
+
+        holder.set_reuseaddr(false).unwrap();
+        set_network_by(&s.cfg, s.db(), FN, true, None, Some(&listeners))
+            .await
+            .unwrap();
+        let why = listeners.why_not_serving(FN).expect("said");
+        assert!(why.contains("not served at all"), "{why}");
+        let known = HashSet::from([FN.to_string()]);
+        for _look in 0..3 {
+            listeners.sync(&known).await;
+        }
+        for addr in [other, here(port)] {
+            unreachable(addr).await;
+        }
+        assert_eq!(audited(s.db(), FN, NOT_SERVING_EVENT).await.len(), 1);
+        let answer = ask_over(open, STATUS, &[("Authorization", &key)], "")
+            .await
+            .unwrap();
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        let died = tokio::time::timeout(std::time::Duration::from_millis(100), fronts.died());
+        assert!(died.await.is_err(), "the gateway must not stop for it");
+
+        holder.set_reuseaddr(true).unwrap();
+        listeners.sync(&known).await;
+        assert_eq!(listeners.why_not_serving(FN), None);
+        for addr in [other, here(port)] {
+            let answer = ask(addr, STATUS, &[("Authorization", &key)], "")
+                .await
+                .unwrap();
+            assert_eq!(answer.status, 200, "{}", answer.body);
+        }
+        assert_eq!(audited(s.db(), FN, RECOVERED_EVENT).await.len(), 1);
+    }
+}
+
 /// The real start of the service with the network on and no key: it starts, the listener answers at
 /// the other address from its first moment — and lets nobody in.
 #[tokio::test(flavor = "multi_thread")]

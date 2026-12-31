@@ -176,9 +176,8 @@ pub async fn serve(
     shutdown_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let stop = flipped(shutdown_rx);
-    accept::serve(listener, router(state), Limits::DEFAULT, stop)
-        .await
-        .map_err(|e| anyhow::anyhow!("ingress server serve error: {e}"))
+    accept::serve(listener, router(state), Limits::DEFAULT, stop).await;
+    Ok(())
 }
 
 /// Machine code every route of a not-provisioned listener answers with.
@@ -299,9 +298,8 @@ pub async fn serve_front(
     shutdown_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let stop = flipped(shutdown_rx);
-    accept::serve(listener, front_router, Limits::DEFAULT, stop)
-        .await
-        .map_err(|e| anyhow::anyhow!("ingress server serve error: {e}"))
+    accept::serve(listener, front_router, Limits::DEFAULT, stop).await;
+    Ok(())
 }
 
 /// Serve [`unprovisioned_router`] on an already-bound listener until the shutdown watch
@@ -312,9 +310,8 @@ pub async fn serve_unprovisioned(
     shutdown_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let router = unprovisioned_router(fiscal_number);
-    accept::serve(listener, router, Limits::DEFAULT, flipped(shutdown_rx))
-        .await
-        .map_err(|e| anyhow::anyhow!("ingress server (not provisioned) serve error: {e}"))
+    accept::serve(listener, router, Limits::DEFAULT, flipped(shutdown_rx)).await;
+    Ok(())
 }
 
 /// `POST /v1/ingress/:source` — deserialise the wire DTO, run the piece-5a
