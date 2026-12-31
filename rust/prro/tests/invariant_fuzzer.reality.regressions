@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc d5ee59e684ffad22698ec9c6f55dcd90cc1b84fc7256f9ed2e27d25c33cb541f # a gap of the model: a cash-out from an empty drawer on a shift over 24 h is told the limit, which the write path asks before the drawer; shrinks to a shift opened, AdvanceClock(380896), a sale and a return by others, ServiceOut by its opener
+cc 864f3e588a7191f2decc6775a260e17eadc35a68982c004fc780abb3d348f7ee # the gap of the lane in the newest case of invariant_fuzzer.refused_end.reality.regressions: a crossing of a lifted limit the model was not told of
