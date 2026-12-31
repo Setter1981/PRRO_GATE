@@ -119,6 +119,8 @@ async fn upgrade_from_060_leaves_a_register_as_it_was_and_the_tables_refuse_nons
     }
     let over_https = ingress_callers::tls_registers(&pool).await.unwrap();
     assert!(over_https.contains(FN) && over_https.len() == 1);
+    let settings = ingress_callers::settings(&pool, FN).await.unwrap();
+    assert!(settings.tls && settings.asks_for_a_key(), "HTTPS is no key");
 
     let hash = "0a".repeat(32);
     for wrong in ["", "0a", &"0A".repeat(32), &"0g".repeat(32)] {
