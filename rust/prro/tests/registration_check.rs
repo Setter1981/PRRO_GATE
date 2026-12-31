@@ -1708,10 +1708,11 @@ fn every_mint_stands_behind_the_guard_or_is_named() {
     assert_eq!(found, BTreeMap::from(expected));
 
     // Who asks: the write path's guard and what stands before it, the entry over a held document,
-    // the automatic Z, the drain.
+    // the automatic Z, the drain, and the answer to a Z over a shift already closed, which mints
+    // nothing.
     for (file, count) in [
         ("services/write_path/stage_acquire.rs", 1),
-        ("services/write_path/inline.rs", 1),
+        ("services/write_path/inline.rs", 2),
         ("services/write_path/auto_z.rs", 1),
         ("services/offline_sync/drain_interrupt.rs", 1),
         ("app.rs", 1),
