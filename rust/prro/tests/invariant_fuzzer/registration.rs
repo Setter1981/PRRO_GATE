@@ -450,12 +450,7 @@ fn held(books: &Books, model: &RefModel, step: &S3Op, st: &CrashState) -> Held {
     let dead = st.dead_until_reboot || st.pending_crash;
     if books.age.is_none() || start {
         Held::Ordinary
-    } else if ruling
-        || by_hand
-        || dead
-        || asks_first
-        || (releases && (online || returning))
-    {
+    } else if ruling || by_hand || dead || asks_first || (releases && (online || returning)) {
         Held::NotRun
     } else if returning && drain {
         Held::DrainTick
@@ -588,7 +583,10 @@ pub async fn after_a_step(ctx: &FuzzCtx, s3: &S3Model, calls: Calls, step: &S3Op
     }
     if let Some(before) = s3.books.online {
         let now = online_documents(ctx).await;
-        assert_eq!(now, before, "an online document under a suspicion, {step:?}");
+        assert_eq!(
+            now, before,
+            "an online document under a suspicion, {step:?}"
+        );
     }
     if let Some(before) = &s3.books.delivered {
         let now = delivered(ctx).await;

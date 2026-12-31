@@ -456,9 +456,7 @@ const BEFORE_THE_NODE: &[Told] = &[
         code: "SHIFT_RELEASE_TAX_SERVICE_UNAVAILABLE",
         commands: &["Z_REPORT"],
         holds: |s| {
-            s.in_manual_reconciliation
-                && s.senior
-                && ["ONLINE", "GOING_ONLINE"].contains(&&*s.mode)
+            s.in_manual_reconciliation && s.senior && ["ONLINE", "GOING_ONLINE"].contains(&&*s.mode)
         },
         over_the_verdict: false,
         counter: "registration: a senior cashier's Z whose release could not be asked about",
@@ -726,7 +724,11 @@ impl Case {
             ),
         ] {
             let done = sqlx::query(sql).bind(&fn_id).execute(&pool).await.unwrap();
-            assert_eq!(done.rows_affected(), rows, "LANE BUG: 0.2.5's ledger: {sql}");
+            assert_eq!(
+                done.rows_affected(),
+                rows,
+                "LANE BUG: 0.2.5's ledger: {sql}"
+            );
         }
         drop(pool);
         let mark = self.audit_max().await;
@@ -1040,7 +1042,9 @@ impl Case {
             if let Some(e) = its.iter().find(passes_it_by) {
                 self.fail(
                     D2,
-                    format!("r{reg}: a wire call of a loop that passes a suspected register by: {e:?}"),
+                    format!(
+                        "r{reg}: a wire call of a loop that passes a suspected register by: {e:?}"
+                    ),
                 );
             }
             if its.iter().any(|e| about_the_held(e)) {
@@ -1192,7 +1196,10 @@ impl Case {
                     let doc = (gateway::ledger(self.lane.db(), &fn_id).await)
                         .into_iter()
                         .find(|d| &d.document_id == new);
-                    self.fail(D3, format!("r{reg}: delivered after the first -13: {doc:?}"));
+                    self.fail(
+                        D3,
+                        format!("r{reg}: delivered after the first -13: {doc:?}"),
+                    );
                 }
             }
             if let Some(frozen) = &book.frozen {
@@ -1387,10 +1394,10 @@ impl Case {
                                            AND r.apply_state = 'PENDING_APPLY'))) \
                      FROM node_state n WHERE fiscal_number = ?",
                 )
-            .bind(&fn_id)
-            .fetch_one(pool)
-            .await
-            .unwrap();
+                .bind(&fn_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
             // The shift's receipts nobody knows the end of, as the Z gate counts them.
             let unsettled: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM fiscal_documents d \
