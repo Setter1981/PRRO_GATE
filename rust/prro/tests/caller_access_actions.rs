@@ -305,6 +305,9 @@ async fn prro(args: &[&str]) -> (i32, String) {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_command_line_does_what_the_runbook_says() {
     let (s, path) = stand().await;
+    // The mark a serving gateway holds: a settings command may work beside it.
+    let _serving = prro::runtime::singleton::acquire_serving(&s.cfg.database.db_path)
+        .expect("the service's mark");
     let config = path.to_str().unwrap();
     let (code, said) = prro(&["admin", "set-network", FN, "on", "--config", config]).await;
     assert_eq!(code, 0, "{said}");
