@@ -1283,9 +1283,12 @@ impl Case {
     /// unresolved; the month's hours are never spent in a case).
     async fn an_online_one_asks(&mut self, reg: usize, ans: &Ans) {
         let goes_offline = self.books.as_ref().is_some_and(|b| b.goes_offline);
-        if goes_offline && matches!(ans, Ans::Done { offline: true, .. }) {
+        let mode = gateway::node_mode(self.lane.db(), &self.fn_of(reg)).await;
+        if goes_offline && mode == "OFFLINE" {
             self.person
                 .count("registration: went offline by itself on a suspicion");
+            // From here the request is an offline register's: a shift opened twice is refused so.
+            self.an_offline_one_asks(reg, ans).await;
         } else {
             self.an_online_one_is_refused(reg, ans, goes_offline).await;
         }
