@@ -4,17 +4,25 @@
 //! A shift opening that names no cashier did, until a missing cashier was filled in (operator's
 //! decision 2026-12-29, bd `PRRO_GATE-52qe`): now it is issued. A Z that names another ordinary
 //! cashier still does: whose Z may close the shift is judged after the BEGIN is made. The shift is
-//! OPEN then; over a closed register no request is known to do it.
+//! OPEN then. With no shift open a cashier who cannot sign is refused before the BEGIN, so a BEGIN
+//! alone there is an earlier version's ledger (`an_opening_refused_after_the_begin`) or a process
+//! that died.
 
 mod admin_ui_common;
 mod common;
 mod drain_stop_common;
 
+use std::path::Path;
+use std::sync::Arc;
+
 use drain_stop_common::*;
 use prro::db::invariant_scan::assert_clean;
 use prro::db::models::enums::Protocol;
 use prro::db::models::ids::DriverId;
+use prro::runtime::bindings::{BindingsRegistry, KeyLoadFailure, OperatorKeyLoader};
 use prro::runtime::ingress::handler::handle_command;
+use prro::runtime::ingress::inline_binding::InlineWritePath;
+use prro::services::write_path::stage_sign::SigningContext;
 use sqlx::SqlitePool;
 
 /// `(type, state, cashier)` of every document of the register's offline session, oldest first.
@@ -103,4 +111,54 @@ async fn an_opening_without_a_cashier_is_issued_behind_the_begin() {
     );
     assert_eq!(projection(pool).await.0, OLPD);
     assert_clean(pool).await;
+}
+
+/// Loads every cashier's key but this one's.
+struct NoKeyOf(&'static str);
+#[async_trait::async_trait]
+impl OperatorKeyLoader for NoKeyOf {
+    async fn load(
+        &self,
+        operator_id: &str,
+        key_path: &Path,
+        _password: &[u8],
+    ) -> Result<SigningContext, KeyLoadFailure> {
+        if operator_id == self.0 {
+            Err(KeyLoadFailure::FileNotFound(key_path.to_path_buf()))
+        } else {
+            Ok(signing_ctx_for(operator_id))
+        }
+    }
+}
+
+/// With no shift open, an opening nobody can sign is refused before any BEGIN: by a cashier the
+/// register does not know, by one whose key did not load, and on a register whose primary cashier
+/// is gone (the other one's key is loaded, he is not put in his place). Not one document is made.
+#[tokio::test]
+async fn an_opening_nobody_can_sign_is_refused_before_any_begin() {
+    let mut g = gateway(Seam::Closed).await;
+    go_offline(&g, 10).await;
+    for (cashier, primary_gone, refusal) in [
+        ("cashier-unknown", false, (422, "CASHIER_NOT_REGISTERED")),
+        (CASHIER_B, false, (422, "CASHIER_KEY_UNAVAILABLE")),
+        (CASHIER_A, true, (500, "MISSING_PROFILE_BINDING")),
+    ] {
+        if primary_gone {
+            let gone = sqlx::query("UPDATE operators SET is_active = 0 WHERE is_primary = 1")
+                .execute(g.app.db_secure())
+                .await
+                .unwrap();
+            assert_eq!(gone.rows_affected(), 1, "fixture: the primary");
+        }
+        let keys = NoKeyOf(if primary_gone { "" } else { CASHIER_B });
+        let bound =
+            BindingsRegistry::build_from_db(g.app.db_secure(), g.app.db(), g.tax.clone(), &keys);
+        g.registry = Arc::new(bound.await.unwrap());
+        g.wp = Arc::new(InlineWritePath::new(g.app.clone(), g.registry.clone()));
+
+        let answer = drive(&g, cashier, "SHIFT_OPEN", cashier, NO_GOODS).await;
+        assert_eq!((answer.status, answer.code.as_str()), refusal, "{answer:?}");
+        assert_eq!(documents(g.app.db()).await, 0, "{cashier}: no document");
+    }
+    assert_clean(g.app.db()).await;
 }
