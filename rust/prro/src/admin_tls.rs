@@ -179,10 +179,7 @@ pub async fn use_files_by(
 
 /// The PUBLIC certificate of the register's listener (PEM), for the calling programs to trust. Never
 /// the key: the text is put together from the certificates alone.
-pub async fn public_cert(
-    main: &SqlitePool,
-    fn_id: &str,
-) -> Result<(String, About), CfgAdminError> {
+pub async fn public_cert(main: &SqlitePool, fn_id: &str) -> Result<(String, About), CfgAdminError> {
     ensure_fn_in_config(main, fn_id).await?;
     Ok(tls::export(&Files::of(main, fn_id))?)
 }

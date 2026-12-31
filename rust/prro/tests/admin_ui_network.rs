@@ -32,6 +32,7 @@ use prro::admin_w4_z0::{
     CALLER_KEY_ADDED_AUDIT_EVENT, FIREWALL_RULE_NOT_SET_EVENT, FIREWALL_RULE_SET_AUDIT_EVENT,
     MAX_ORIGINS,
 };
+use prro::config::AppConfig;
 use prro::db::repositories::ingress_callers::{settings, MAX_LIVE_KEYS};
 use prro::runtime::ingress::callers::key_sha256;
 use prro::runtime::ingress::firewall::{allow, command_line, forget};
@@ -41,6 +42,7 @@ use prro::runtime::page_listeners::{Cause, PageListeners};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::PrivateKeyDer;
 use serde_json::json;
+use sqlx::SqlitePool;
 
 /// A register whose listener is served, and the site beside it, signed in.
 struct Site {
@@ -123,7 +125,8 @@ impl Site {
     /// [`Self::act`], done.
     async fn done(&self, action: &str, fields: &[(&str, &str)]) -> Resp {
         let r = self.act(action, fields).await;
-        assert_eq!(r.status, StatusCode::OK, "{action}: {}", visible_text(&r.body));
+        let text = visible_text(&r.body);
+        assert_eq!(r.status, StatusCode::OK, "{action}: {text}");
         r
     }
 
@@ -198,7 +201,9 @@ async fn the_card_says_who_is_answered_and_what_is_asked_of_them() {
     assert!(keys.contains("відкликано") && keys.contains("k1"), "{keys}");
     assert_eq!(revoked.body.matches("/vidklykaty\"").count(), 1, "k1 only");
 
-    let https = site.done("https", &[("on", "1"), ("names", "till.shop.example")]).await;
+    let https = site
+        .done("https", &[("on", "1"), ("names", "till.shop.example")])
+        .await;
     let about = site.files().about().unwrap();
     let https = card(&https);
     for part in [
@@ -225,12 +230,16 @@ async fn the_card_says_what_is_in_force_and_not_what_was_asked() {
     assert!(settings(site.s.db(), FN).await.unwrap().accept_network);
     let text = visible_text(&asked.body);
     assert!(text.contains("Збережено, але ще не діє"), "{text}");
-    assert!(text.contains("Слухач каси відповідає не так, як задано"), "{text}");
+    assert!(
+        text.contains("Слухач каси відповідає не так, як задано"),
+        "{text}"
+    );
     let said = card(&asked);
     assert!(said.contains("лише цей комп"), "{said}");
     assert!(!said.contains("мережа, HTTP"), "{said}");
     assert!(!said.contains("програмам інших"), "{said}");
-    assert!(said.contains(&format!("still served at {}", here(port))), "{said}");
+    let still = format!("still served at {}", here(port));
+    assert!(said.contains(&still), "{said}");
 
     // The port is free again, and the same button is there to try at once.
     drop(busy);
@@ -256,7 +265,10 @@ async fn the_banner_names_the_cause_it_was_given() {
     }
     let said = card(&one.page().await);
     assert!(said.contains("слухач не відповідає"), "{said}");
-    assert!(said.contains("Сертифікат каси використати не можна"), "{said}");
+    assert!(
+        said.contains("Сертифікат каси використати не можна"),
+        "{said}"
+    );
 
     // Put right from the card.
     let renewed = one.done("https/onovyty", &[]).await;
@@ -292,12 +304,12 @@ fn neutral(text: &str) -> String {
 
 /// What the actions left: the settings, the keys, the audit rows but those of the firewall — and who
 /// the rows name.
-async fn left_by(s: &Stand) -> (String, Vec<String>, Vec<Option<String>>) {
-    let now = settings(s.db(), FN).await.unwrap();
+async fn left_by(db: &SqlitePool) -> (String, Vec<String>, Vec<Option<String>>) {
+    let now = settings(db, FN).await.unwrap();
     let keys: Vec<(String, String, bool)> = sqlx::query_as(
         "SELECT key_id, label, revoked_at IS NOT NULL FROM caller_keys ORDER BY rowid",
     )
-    .fetch_all(s.db())
+    .fetch_all(db)
     .await
     .unwrap();
     let rows: Vec<(String, String, String, Option<String>, String)> = sqlx::query_as(
@@ -305,7 +317,7 @@ async fn left_by(s: &Stand) -> (String, Vec<String>, Vec<Option<String>>) {
          FROM audit_log WHERE event_type LIKE 'ADMIN_FN_%' AND event_type NOT LIKE '%FIREWALL%' \
          ORDER BY audit_id",
     )
-    .fetch_all(s.db())
+    .fetch_all(db)
     .await
     .unwrap();
     let actors = rows.iter().map(|r| r.3.clone()).collect();
@@ -325,15 +337,21 @@ fn own_files(s: &Stand) -> (String, String) {
     (path(&theirs.cert), path(&theirs.key))
 }
 
+/// The gateway let go: its database is the command line's now.
+fn stopped(s: Stand) -> (tempfile::TempDir, AppConfig) {
+    (s.dir, s.cfg)
+}
+
 /// Each step by the page on one gateway and by the command line on another.
 #[tokio::test]
 async fn an_action_of_the_page_is_the_command_lines_with_its_own_name() {
     let site = site(free_port()).await;
     let (cert, key) = own_files(&site.s);
     let s = stand_on(free_port(), false).await;
-    let toml = s.dir.path().join("prro.toml");
-    std::fs::write(&toml, config(s.dir.path(), Some(s.cfg.listeners[0].port))).unwrap();
     let (own_cert, own_key) = own_files(&s);
+    let (dir, cfg) = stopped(s);
+    let toml = dir.path().join("prro.toml");
+    std::fs::write(&toml, config(dir.path(), Some(cfg.listeners[0].port))).unwrap();
     let callers = |command| run_caller_command(&toml, FN, command);
     let tls = |command| run_tls_command(&toml, FN, command);
 
@@ -359,17 +377,20 @@ async fn an_action_of_the_page_is_the_command_lines_with_its_own_name() {
     callers(CallerCommand::SetKeyRequired(false)).await.unwrap();
 
     let name = || vec!["till.shop.example".to_string()];
-    site.done("https", &[("on", "1"), ("names", "till.shop.example")]).await;
+    site.done("https", &[("on", "1"), ("names", "till.shop.example")])
+        .await;
     tls(TlsCommand::On { names: name() }).await.unwrap();
     site.done("https/onovyty", &[("names", "")]).await;
     tls(TlsCommand::Renew { names: vec![] }).await.unwrap();
-    site.done("https/svii", &[("cert", &cert), ("key", &key)]).await;
+    site.done("https/svii", &[("cert", &cert), ("key", &key)])
+        .await;
     let (cert, key) = (own_cert.into(), own_key.into());
     tls(TlsCommand::UseFiles { cert, key }).await.unwrap();
     site.done("https", &[("on", "0")]).await;
     tls(TlsCommand::Off).await.unwrap();
 
-    let (page, line) = (left_by(&site.s).await, left_by(&s).await);
+    let db = prro::db::open_pool(&cfg.database.db_path).await.unwrap();
+    let (page, line) = (left_by(site.s.db()).await, left_by(&db).await);
     assert_eq!(page.0, line.0);
     assert_eq!(page.1, line.1);
     assert_eq!(page.1.len(), 13, "{:#?}", page.1);
@@ -481,7 +502,8 @@ async fn a_deregistered_register_is_offered_only_what_takes_access_away() {
     assert_eq!(offered, 0, "it may not be taken back");
 }
 
-/// Everything the service logs while the guard lives, TRACE and up.
+/// Everything the process logs, TRACE and up — the database's own thread too, which a subscriber of
+/// one thread would not hear.
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
 
@@ -497,16 +519,15 @@ impl Write for Captured {
 
 #[tokio::test]
 async fn a_new_key_is_on_one_page_once_and_nowhere_else() {
-    let site = site(free_port()).await;
     let log = Captured::default();
     let writer = log.clone();
     let subscriber = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::TRACE)
         .with_writer(move || writer.clone())
         .finish();
-    let guard = tracing::dispatcher::set_default(&tracing::Dispatch::new(subscriber));
+    tracing::subscriber::set_global_default(subscriber).expect("nobody else sets it");
+    let site = site(free_port()).await;
     let r = site.done("kliuch", &[("label", "till 2")]).await;
-    drop(guard);
 
     let from = r.body.find("prro_").expect("the key is shown");
     let key = r.body[from..].split_whitespace().next().unwrap().to_string();
@@ -523,7 +544,7 @@ async fn a_new_key_is_on_one_page_once_and_nowhere_else() {
     }
 
     let log = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
-    assert!(!log.is_empty(), "the log was captured");
+    assert!(log.contains("INSERT INTO caller_keys"), "the log was captured");
     assert!(!log.contains(&key));
     let rows = audited(site.s.db(), FN, CALLER_KEY_ADDED_AUDIT_EVENT).await;
     assert_eq!(rows, [json!({"fn": FN, "key_id": "k1", "label": "till 2"})]);
@@ -672,8 +693,9 @@ async fn the_page_makes_the_firewalls_rule_or_shows_the_command() {
     site.netsh.now(Way::NoRights);
     let on = site.done("merezha", &[("on", "1")]).await;
     assert!(settings(site.s.db(), FN).await.unwrap().accept_network);
-    let said = card(&on).replace("&quot;", "\"");
-    assert!(said.contains(&command_line(&allow(port, PROGRAM))), "{said}");
+    let said = card(&on).replace("&quot;", "\"").replace("&#61;", "=");
+    let command = command_line(&allow(port, PROGRAM));
+    assert!(said.contains(&command), "{said}");
     assert!(said.contains("мережа, HTTP"), "{said}");
     let rows = audited(site.s.db(), FN, FIREWALL_RULE_NOT_SET_EVENT).await;
     assert_eq!(rows.len(), 1);

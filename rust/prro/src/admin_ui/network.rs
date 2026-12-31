@@ -186,9 +186,7 @@ pub(super) async fn section(
         body.push_str(&firewall_block(command, settings.accept_network));
     }
     if over {
-        body.push_str(
-            "<p>Касу знято з обліку в ДПС: доступ до неї можна лише зменшувати.</p>",
-        );
+        body.push_str("<p>Касу знято з обліку в ДПС: доступ до неї можна лише зменшувати.</p>");
     }
     if settings.accept_network {
         let label = "Відповідати лише цьому комп'ютеру";
@@ -291,10 +289,7 @@ fn key_row(base: &str, csrf: &str, key: &CallerKey) -> String {
     let id = esc(&key.key_id);
     let (state, revoke) = match &key.revoked_at {
         Some(at) => (
-            badge(
-                &format!("відкликано {}", html::kyiv_str(at)),
-                Tone::Neutral,
-            ),
+            badge(&format!("відкликано {}", html::kyiv_str(at)), Tone::Neutral),
             String::new(),
         ),
         None => (
@@ -507,9 +502,11 @@ fn wrong_text(wrong: &Wrong) -> String {
             path.display()
         ),
         Wrong::NotAPair(_) => "закритий ключ — не від цього сертифіката".into(),
-        Wrong::UnusableKey => "ключ чи сертифікат такого виду для HTTPS не підходить (підходять RSA, \
+        Wrong::UnusableKey => {
+            "ключ чи сертифікат такого виду для HTTPS не підходить (підходять RSA, \
              ECDSA P-256 / P-384 та Ed25519)"
-            .into(),
+                .into()
+        }
         Wrong::Ended(at) => format!("строк його дії скінчився {}", day(at)),
         Wrong::NotYet(at) => format!("він діє лише з {}", day(at)),
         Wrong::Name(name) => format!("«{name}» — не ім'я DNS латиницею і не адреса"),
@@ -526,7 +523,9 @@ fn wanted(form: &Fields) -> Result<bool, String> {
     match form.get("on").map(String::as_str) {
         Some("1") => Ok(true),
         Some("0") => Ok(false),
-        _ => Err("Незрозуміло, увімкнути чи вимкнути: скористайтеся кнопкою. Нічого не змінено.".into()),
+        _ => Err(
+            "Незрозуміло, увімкнути чи вимкнути: скористайтеся кнопкою. Нічого не змінено.".into(),
+        ),
     }
 }
 
@@ -571,18 +570,13 @@ pub(super) async fn network_post(
 ) -> Response {
     let run = |st: AdminUiState, s: AdminSettings, f: String, form: Fields| async move {
         let on = wanted(&form)?;
-        let access = cfg::set_network_by(
-            &s.config,
-            &st.inner.main,
-            &f,
-            on,
-            actor(),
-            service(&st),
-        )
-        .await
-        .map_err(|e| cfg_error_text(&e))?;
+        let access = cfg::set_network_by(&s.config, &st.inner.main, &f, on, actor(), service(&st))
+            .await
+            .map_err(|e| cfg_error_text(&e))?;
         if access.answers_at.is_none() {
-            return Ok("Збережено. У каси ще немає слухача: створіть його в розділі «Слухач».".into());
+            return Ok(
+                "Збережено. У каси ще немає слухача: створіть його в розділі «Слухач».".into(),
+            );
         }
         if let Some(said) = not_in_force(&st, &f) {
             return Ok(said);

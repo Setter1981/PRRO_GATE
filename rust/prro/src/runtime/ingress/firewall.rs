@@ -51,7 +51,13 @@ pub fn allow(port: u16, program: &str) -> Vec<String> {
 
 /// Take away every rule of `port`'s name.
 pub fn forget(port: u16) -> Vec<String> {
-    list(&["advfirewall", "firewall", "delete", "rule", &rule_name(port)])
+    list(&[
+        "advfirewall",
+        "firewall",
+        "delete",
+        "rule",
+        &rule_name(port),
+    ])
 }
 
 /// Is there a rule of `port`'s name: `netsh` ends with 0 when there is, with 1 when there is none.

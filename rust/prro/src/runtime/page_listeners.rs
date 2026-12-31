@@ -718,7 +718,9 @@ impl PageListeners {
     pub fn in_force(&self, fiscal_number: &str) -> Option<InForce> {
         let fronts = &self.inner.fronts;
         let port = fronts.port_for(fiscal_number).cloned();
-        let answer = port.or_else(|| fronts.page_port(fiscal_number))?.answers()?;
+        let answer = port
+            .or_else(|| fronts.page_port(fiscal_number))?
+            .answers()?;
         Some(InForce {
             at: answer.at,
             certificate: match &answer.speaks {
