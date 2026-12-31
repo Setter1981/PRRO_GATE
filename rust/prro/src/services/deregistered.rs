@@ -9,8 +9,9 @@
 //! those not final are "undelivered because the register was deregistered" — derived
 //! ([`undelivered`]), never stored.
 //!
-//! WHEN a register is deregistered is not decided here: the caller judges the tax service's
-//! readings and hands them over as the grounds.
+//! WHEN a register is deregistered is not decided here: only a person's action does it, and it
+//! judges the tax service's readings and hands them over as the grounds
+//! (`registration_check::deregister`, the one caller).
 
 use anyhow::ensure;
 use serde_json::{json, Value};
@@ -26,9 +27,11 @@ use crate::db::tx::WriteTxConn;
 pub const REGISTER_DEREGISTERED: &str =
     crate::services::write_path::inline_map::codes::REGISTER_DEREGISTERED;
 
-/// The block cause of a SUSPICION — the tax service said "not registered" once and it is not
-/// confirmed yet: the kind of the row that blocks the register (`tip_block::BLOCK_CAUSE_EVENTS`).
-/// A block, not this module's mode: it can be lifted.
+/// A SUSPICION — the tax service said "not registered" and has not taken it back
+/// (`registration_check`): the kind of the row that begins it, the attention reason of the status,
+/// the `why` of a refused online document and the name of a refused action. It moves no mode; the
+/// row an older version (0.2.5) wrote with a block is that block's cause
+/// (`tip_block::BLOCK_CAUSE_EVENTS`).
 pub const REGISTRATION_NOT_CONFIRMED: &str = "REGISTRATION_NOT_CONFIRMED";
 
 /// The row of a request refused because its register is deregistered.

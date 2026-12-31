@@ -534,6 +534,30 @@ pub enum AdminError {
     )]
     RegistrationNotConfirmed(String),
 
+    /// `go-online` while that suspicion stands (`going_online::go_online_tx`): the register goes on
+    /// offline until the tax service answers "registered", and then returns by itself.
+    #[error(
+        "admin: fiscal_number {0:?}: {}: the tax service answered that this register is not \
+         registered; it cannot return online until the tax service says it is — it goes on working \
+         offline and returns by itself then (`prro admin check-registration` asks now) (nothing \
+         was changed)",
+        crate::services::deregistered::REGISTRATION_NOT_CONFIRMED
+    )]
+    GoOnlineNotConfirmed(String),
+
+    /// `deregister`: refused (`registration_check::NotDeregistered`, its stable code, sentence and
+    /// exit code). The register is not deregistered.
+    #[error(
+        "admin: fiscal_number {:?}: deregister refused ({}): {} (the register is not deregistered)",
+        .fiscal_number,
+        .refusal.code(),
+        .refusal.message()
+    )]
+    DeregistrationRefused {
+        fiscal_number: String,
+        refusal: crate::services::registration_check::NotDeregistered,
+    },
+
     /// `resume-delivery`: a precondition failed
     /// (`services::reconciliation::delivery_resume::ResumeRefused`, its stable code and
     /// sentence). Nothing was changed but the `DELIVERY_RESUME_REFUSED` journal row.
@@ -715,6 +739,8 @@ impl AdminError {
             AdminError::AdoptNotAsked { not_asked, .. } => not_asked.exit_code(),
             // 64 a precondition, 65 the tax service's answer, 75 later (`RetryRefused`).
             AdminError::DeliveryRetryRefused { refusal, .. } => refusal.exit_code(),
+            // 65 the answer is no, 75 nobody could say (`NotDeregistered`).
+            AdminError::DeregistrationRefused { refusal, .. } => refusal.exit_code(),
             // EX_DATAERR (65): the operator's resolution is stale / invalid — nothing mutated.
             AdminError::ResolutionRefused { .. }
             | AdminError::ResolutionRefusedAcrossShifts { .. }
@@ -723,6 +749,7 @@ impl AdminError {
             | AdminError::DeliverRestRefused { .. }
             | AdminError::NotAcceptedButHeld { .. }
             | AdminError::AcceptedNotConfirmed { .. }
+            | AdminError::GoOnlineNotConfirmed(_)
             | AdminError::RegisterDeregistered(_) => 65,
             // EX_UNAVAILABLE (69): the gated offline surface is not enabled yet.
             AdminError::OfflineSurfaceNotReady => 69,
@@ -2186,6 +2213,9 @@ async fn go_online_inner(
         GoingOnline::DeliveryHeld => Err(AdminError::DeliveryHeld {
             fiscal_number: fiscal_number.to_string(),
         }),
+        GoingOnline::RegistrationNotConfirmed => Err(AdminError::GoOnlineNotConfirmed(
+            fiscal_number.to_string(),
+        )),
         GoingOnline::NotOffline => Err(AdminError::Infrastructure(format!(
             "go_online envelope: admin: race detected during go_online for \
              fn={fiscal_number} — mode CAS rows_affected=0 (concurrent state change; re-run \

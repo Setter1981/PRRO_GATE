@@ -91,10 +91,11 @@ request_timeout_seconds = 30
 
 # [registration]
 # How often the tax service is asked whether it still holds each register: at start and every
-# `check_every_secs`. "Not registered" blocks the register at once (REGISTRATION_NOT_CONFIRMED);
-# it is then asked every 10 minutes, and "not registered" again an hour or more after the first
-# answer ends the register for good (DEREGISTERED). "Registered" lifts the block. No answer, or
-# any other answer, changes nothing.
+# `check_every_secs`. After "not registered" (REGISTRATION_NOT_CONFIRMED) nothing is sent for the
+# register and no online receipt is issued, but it may work OFFLINE (`go-offline`, or see
+# `auto_enter_on_not_registered` below); it is then asked every 10 minutes. "Registered" ends
+# that by itself. No answer, or any other answer, changes nothing. The service never finishes a
+# register by itself: only a person does (`prro admin deregister`).
 # check_every_secs = 21600    # 600..86400
 
 # [offline]
@@ -110,6 +111,13 @@ request_timeout_seconds = 30
 # auto_enter_on_unreachable = false
 # auto_enter_probe_attempts = 3       # 1..10
 # auto_enter_probe_timeout_ms = 1500  # 100..10000, one attempt
+#
+# Move an ONLINE register to OFFLINE by itself also when the tax service answers that the
+# register is not registered: at the next request, by the same rules as above (without the
+# connection attempts). It returns ONLINE once the tax service says "registered".
+# Default: off - a person sends it offline (`prro admin go-offline`, the maintenance page), and
+# until then its requests are refused (503 NODE_BLOCKED) with nothing minted.
+# auto_enter_on_not_registered = true
 #
 # Ask the tax service for offline codes by itself when a register is running low: ONLINE,
 # shift OPENED, nothing of an offline session still to send, free codes at or below the

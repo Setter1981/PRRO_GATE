@@ -83,6 +83,11 @@
 //!   [`Cause::NothingMayBeSent`], the same locks, the same back-off. No document's call was started,
 //!   so there is no hold: the node is `GOING_ONLINE` (I5) and the session usually still `OPEN` (I1),
 //!   which stays as it is; a sale made meanwhile joins the tail;
+//! * the same pass over the register (`supervisor::drain_register`) — cause
+//!   [`Cause::NotRegistered`], the same locks — when the tax service says that the register is not
+//!   registered (bd `PRRO_GATE-6ax5`): a suspicion stands over a register that is `GOING_ONLINE`, so
+//!   no drain will run (looked at BEFORE the drain and its back-off), or a document the drain had
+//!   just sent was answered so (`DrainSummary::register_not_registered`) and rests as a drain hold;
 //! * the supervisor's held-probe tick, when the resolver's pass reports that the `lastChk` of a
 //!   resting hold could not be asked, or that its answer says nothing
 //!   (`HeldResolution::last_chk_not_asked`) — cause [`Cause::HeldLastChkUnreachable`], under the
@@ -174,6 +179,9 @@ pub enum Cause {
     /// A request came to a register stopped over a resting ONLINE document, and no connection to
     /// the tax service could be opened ([`sell_over_online_hold`] only).
     HeldConnectionDown,
+    /// The tax service says the register is not registered: it answered so to a document of the
+    /// drain, or a suspicion stands (`registration_check`) and no drain runs at all.
+    NotRegistered,
 }
 
 impl Cause {
@@ -185,6 +193,7 @@ impl Cause {
             Self::AnswerBehind => "answer_behind",
             Self::NothingMayBeSent => "nothing_may_be_sent",
             Self::HeldConnectionDown => "held_connection_down",
+            Self::NotRegistered => "not_registered",
         }
     }
 }

@@ -1642,7 +1642,27 @@ async fn drain_tick(
 /// boot-cached).  An `fn_sign` build failure or a drain error is logged, never propagated — one bad
 /// FN never stops the others or kills the loop.  The caller holds no lock (the drain takes the App
 /// reconcile mutex, and under it the register's lease where it needs it).
+///
+/// While the tax service's "not registered" stands no drain runs, and a register left
+/// `GOING_ONLINE` would refuse every sale: it goes back to selling offline in its own session
+/// instead, whatever the drain's back-off says.
 async fn drain_register(app: &App, b: &OperatorBindings, fn_id: &str) {
+    match returning_under_a_suspicion(app, fn_id).await {
+        Ok(false) => {}
+        Ok(true) => {
+            interrupt_after_tick(app, fn_id, DrainInterruptCause::NotRegistered).await;
+            return;
+        }
+        Err(e) => {
+            tracing::error!(
+                target: "prro::runtime::supervisor",
+                fiscal_number = fn_id,
+                error = ?e,
+                "drain tick: the register's registration readings could not be read"
+            );
+            return;
+        }
+    }
     let fn_sign = match build_fn_sign(&b.sign_ctx.session, fn_id) {
         Ok(s) => s,
         Err(e) => {
@@ -1702,6 +1722,18 @@ async fn drain_register(app: &App, b: &OperatorBindings, fn_id: &str) {
             );
         }
     }
+}
+
+/// Is the register `GOING_ONLINE` while a suspicion about its registration stands
+/// (`registration_check::suspicion_stands`)? The first "not registered" came in the middle of a
+/// return, or a start let the register out of an older version's block.
+async fn returning_under_a_suspicion(app: &App, fn_id: &str) -> sqlx::Result<bool> {
+    use crate::db::models::enums::NodeMode;
+    let node = crate::db::repositories::node_state::get(app.db(), fn_id).await?;
+    if node.map(|n| n.mode) != Some(NodeMode::GoingOnline) {
+        return Ok(false);
+    }
+    crate::services::registration_check::suspicion_stands(app.db(), fn_id).await
 }
 
 /// bd `PRRO_GATE-e69` step 3 — one of the supervisor's loops interrupts a drain

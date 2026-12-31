@@ -28,6 +28,11 @@
 //! work is enabled for it, it has the offline codes the document that asks needs, and its monthly
 //! offline limit is not used up. Otherwise it stays `ONLINE` and the request is refused as "the tax service
 //! cannot be reached" — before anything is minted.
+//!
+//! A second cause beside the outage, off by default (`[offline] auto_enter_on_not_registered`): the
+//! tax service answers, but says the register is not registered. The same rules, by the same door
+//! ([`enter`]) and no connection attempts; a register that may not work offline then answers as any
+//! online register under that suspicion.
 
 use std::time::Duration;
 
@@ -140,7 +145,8 @@ pub enum NotEntered {
     DeliveryInFlight,
     /// The tax service said the register is not registered and has not taken it back
     /// (`registration_check::suspicion_stands`): a register stopped over a held document stays
-    /// stopped. An `ONLINE` one is not asked — the write path passes the entry by.
+    /// stopped. For an `ONLINE` one it is a reason to go offline ([`Trigger::NotRegistered`]), not a
+    /// reason to stay.
     RegistrationNotConfirmed,
 }
 
@@ -271,7 +277,7 @@ pub async fn ensure_for(
     .await
 }
 
-/// What established the outage an entry acts on.
+/// What an entry acts on: how an outage was established, or the other cause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
     /// The connection probe failed every one of its attempts.
@@ -280,7 +286,16 @@ pub enum Trigger {
     /// `NoResponse{LocalHandshakeFailure}` evidence: not one byte of it was written, and its
     /// document was aborted. The write path serves the same request again offline.
     SendNeverLeft,
+    /// No outage: the tax service says the register is not registered
+    /// (`registration_check::suspicion_stands`), so nothing can be sent. Only where the config says
+    /// so (`[offline] auto_enter_on_not_registered`); asked by the write path, which holds the
+    /// lease, before a document exists.
+    NotRegistered,
 }
+
+/// The reason recorded with an entry under a suspicion about the registration.
+pub const NOT_REGISTERED_ENTRY_REASON: &str =
+    "the tax service says the register is not registered (registration not confirmed)";
 
 /// The reason recorded with an entry after a send that never left.
 pub const NEVER_LEFT_ENTRY_REASON: &str =
@@ -334,7 +349,35 @@ pub(crate) async fn may_work_offline(
     })
 }
 
-/// The register is known to be cut off (`trigger`): move it OFFLINE if it may work offline now —
+/// What [`Trigger::NotRegistered`] is called in the row of a register that stays online.
+const NOT_REGISTERED_TRIGGER: &str = crate::services::deregistered::REGISTRATION_NOT_CONFIRMED;
+
+/// Was this register's stay for `why` already recorded under the suspicion that stands now? One row
+/// per suspicion and reason: every refused request would write one otherwise.
+async fn said_under_this_suspicion(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    why: NotEntered,
+) -> sqlx::Result<bool> {
+    use crate::services::registration_check::READ_REGISTERED_EVENT;
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM audit_log \
+           WHERE entity_type = 'fn' AND entity_id = ?1 AND event_type = ?2 \
+             AND json_extract(event_payload_json, '$.trigger') = ?3 \
+             AND json_extract(event_payload_json, '$.why') = ?4 \
+             AND audit_id > COALESCE((SELECT MAX(audit_id) FROM audit_log \
+                  WHERE entity_type = 'node_state' AND entity_id = ?1 AND event_type = ?5), 0))",
+    )
+    .bind(fiscal_number)
+    .bind(NOT_ENTERED_EVENT)
+    .bind(NOT_REGISTERED_TRIGGER)
+    .bind(why.as_str())
+    .bind(READ_REGISTERED_EVENT)
+    .fetch_one(pool)
+    .await
+}
+
+/// The register can send nothing (`trigger`): move it OFFLINE if it may work offline now —
 /// shift open, offline enabled, the offline codes the document that asks (`doc_type`) needs, the
 /// monthly limit not used up, no delivery in flight — by the operator command's own machinery
 /// (`admin::go_offline_as`), or say why not (`AUTO_GO_OFFLINE_NOT_ENTERED`). A register that is not
@@ -360,7 +403,7 @@ pub async fn enter(
         return Ok(Outcome::NotNeeded);
     }
 
-    // An outage. May this register work offline now?
+    // May this register work offline now?
     let codes_needed = codes_the_next_offline_document_needs(pool, fiscal_number, doc_type).await?;
     let refusal = if let Some(why) = may_work_offline(
         pool,
@@ -393,6 +436,12 @@ pub async fn enter(
         match trigger {
             Trigger::Probe { attempts } => payload["probe_attempts"] = attempts.into(),
             Trigger::SendNeverLeft => payload["trigger"] = "SEND_NEVER_LEFT".into(),
+            Trigger::NotRegistered => {
+                if said_under_this_suspicion(pool, fiscal_number, why).await? {
+                    return Ok(Outcome::NotEntered(why));
+                }
+                payload["trigger"] = NOT_REGISTERED_TRIGGER.into();
+            }
         }
         let payload = payload.to_string();
         audit_log::append(
@@ -411,6 +460,7 @@ pub async fn enter(
     let reason = match trigger {
         Trigger::Probe { .. } => AUTO_ENTRY_REASON,
         Trigger::SendNeverLeft => NEVER_LEFT_ENTRY_REASON,
+        Trigger::NotRegistered => NOT_REGISTERED_ENTRY_REASON,
     };
     match crate::admin::go_offline_as(pool, fiscal_number, reason, AUTO_GO_OFFLINE_EVENT).await {
         Ok(entered) => Ok(Outcome::Entered {
