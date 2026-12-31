@@ -644,8 +644,8 @@ pub async fn active_session_hex(ctx: &FuzzCtx) -> Option<String> {
 /// production carries the ruled shift's accepted sales.
 ///
 /// Neither half can move inside a fault window on a held shift: `cash_balance_kop` is written
-/// only when a shift row is created and at its CLOSED edge, and nothing is issued into a held
-/// shift (asserted: the shift's document count). So the model keeps its OWN anchor and legs for
+/// only when a shift row is created and at its CLOSED edge, and nothing that carries money is issued
+/// into a held shift (asserted: the count of such documents). So the model keeps its OWN anchor and legs for
 /// it; the states that decide which legs count are still adopted from the ledger, and the drawer
 /// is still derived per read — the model mirrors production's derivation, not its number.
 ///
@@ -717,10 +717,13 @@ async fn current_shift_id(ctx: &FuzzCtx) -> Option<Vec<u8>> {
     .flatten()
 }
 
-/// How many documents of the register are bound to `shift_id`.
+/// How many documents of the register are bound to `shift_id` — but for its sessions' BEGIN and END:
+/// they carry no money, and the drain makes the END of a session it finishes beside a held shift
+/// (`delivery_resume::session_to_finish_beside_the_shift`).
 async fn shift_doc_count(ctx: &FuzzCtx, shift_id: &[u8]) -> i64 {
     sqlx::query_scalar(
-        "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ? AND shift_id = ?",
+        "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ? AND shift_id = ? \
+           AND doc_type NOT IN ('OFFLINE_SESSION_BEGIN', 'OFFLINE_SESSION_END')",
     )
     .bind(ctx.fn_id())
     .bind(shift_id)

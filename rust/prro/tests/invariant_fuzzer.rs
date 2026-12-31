@@ -9454,6 +9454,47 @@ fn a_lifted_limit_is_crossed_by_an_opening_refused_for_a_busy_cashier() {
     assert!(interp::coverage().contains_key(told));
 }
 
+/// The session finished beside a shift in manual reconciliation gets its END, and with no answer to it
+/// the step is a fault window that bound a document to the held shift: the model keeps that shift's
+/// drawer all the same — an END carries no money (`harness_refused_end_outage`: the harness took any
+/// new document for a lost cash leg).
+#[test]
+fn an_unanswered_end_beside_a_held_shift_leaves_its_drawer_alone() {
+    s3_rt().block_on(async {
+        let lifted = time_model::Lifted::default();
+        let (mut ctx, mut model, mut s3) = outage_fixture(20, false, lifted).await;
+        let mut st = CrashState::default();
+        let refused_sale = DpsScript::aimed(2, op::Aim::SignerNotRegistered);
+        let ruling = Op::OperatorComplete(OperatorResolutionKind::NotAcceptedOffline);
+        for step in [
+            Op::OfflineSell,
+            Op::OfflineZReport,
+            Op::GoOnline(refused_sale),
+            ruling,
+        ] {
+            let step = S3Op::Core(step);
+            let _ = s3_step_by(&mut ctx, &mut model, &mut s3, &step, &mut st).await;
+        }
+        let held = ShiftState::RequiresManualReconciliation;
+        assert_eq!(ctx.read_shift_state().await, held);
+        let (end, drawer) = (ctx.read_next_lnd().await, model.cash_by_lnd.clone());
+        let unanswered = S3Op::Core(Op::GoOnlineWithoutBacklog);
+        let class = s3_step_by(&mut ctx, &mut model, &mut s3, &unanswered, &mut st).await;
+        assert!(matches!(class, Some(oracle::OpClass::FaultOrRecovery)));
+        assert_eq!(ctx.read_shift_state().await, held);
+        let bound: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT d.doc_type, d.shift_id = n.current_shift_id FROM fiscal_documents d \
+             JOIN node_state n ON n.fiscal_number = d.fiscal_number WHERE d.lnd >= ?",
+        )
+        .bind(end)
+        .fetch_all(&ctx.pool)
+        .await
+        .unwrap();
+        assert_eq!(bound, [("OFFLINE_SESSION_END".to_string(), true)]);
+        assert_eq!(model.cash_by_lnd, drawer);
+    });
+}
+
 /// Whether a stopped register waits for the tax service is judged by its shifts as the request finds
 /// them: the session's END answered unusably puts the shift into manual reconciliation (a person's),
 /// and with the shift closed by hand the same hold is the gateway's own again (`harness_refused_end`,
