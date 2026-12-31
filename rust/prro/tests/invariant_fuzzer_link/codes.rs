@@ -390,6 +390,12 @@ impl Case {
         }
     }
 
+    /// The register's codes request lost its answer once: an online request may ask about it before
+    /// its document.
+    pub(super) fn may_ask_about_its_codes(&self, reg: usize) -> bool {
+        self.codes.maybe_taken.contains(&reg)
+    }
+
     /// Did the request just sent die at its question? The lane's own kill fired while it ran, the
     /// killed call was the register's latest-check question, the request made no send, and the
     /// register had a codes request with no answer: from the link's log (`before`: its length when

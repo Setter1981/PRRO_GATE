@@ -998,8 +998,9 @@ impl Case {
     /// D2, D4 — the wire calls made for a register suspected or deregistered when the look began,
     /// or after the last answer of the look made it so. Over a suspicion, in any mode, nobody
     /// sends; the probe, the drain and the codes request do not even ask, nor does a request (but a
-    /// senior cashier's Z about the release of its shift); a person's action, the held resolver and
-    /// the convergence may ask. After the verdict only a person's read-only action asks
+    /// senior cashier's Z about the release of its shift, and an online one about the register's own
+    /// code request whose answer was lost: `settle_before_document`); a person's action, the held
+    /// resolver and the convergence may ask. After the verdict only a person's read-only action asks
     /// ([`READ_ONLY_ACTION`]): the gateway itself calls nobody.
     fn d2_d4_wire_calls(&mut self, reg: usize, its: &[&LinkEvent], mine: &[&Reading]) {
         let asks = |e: &LinkEvent| {
@@ -1010,11 +1011,14 @@ impl Case {
         };
         let only_reads = |e: &LinkEvent| e.phase == READ_ONLY_ACTION && asks(e);
         let about_the_held = |e: &LinkEvent| e.phase == "held" && e.kind == CallKind::LastChk;
-        let of_a_release =
-            |e: &LinkEvent| e.phase == "pos:Z_REPORT" && e.kind == CallKind::LastChk;
+        let of_its_codes = self.may_ask_about_its_codes(reg);
+        // Of the release of a shift, or of the register's own code request.
+        let may_ask = |e: &LinkEvent| {
+            e.kind == CallKind::LastChk && (e.phase == "pos:Z_REPORT" || of_its_codes)
+        };
         let passes_it_by = |e: &&&LinkEvent| {
             matches!(e.phase, "probe" | "drain" | "codes")
-                || (e.phase.starts_with("pos:") && !of_a_release(e))
+                || (e.phase.starts_with("pos:") && !may_ask(e))
         };
         let book = self.book(reg).expect("the registration part");
         if book.frozen.is_some() {
