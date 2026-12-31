@@ -451,7 +451,8 @@ async fn past_168_hours_the_next_shift_is_not_opened_beside_a_closing_one() {
     assert_eq!(code_of(&open), MONTH_168H);
 }
 
-/// The tax service's last word is "not registered": that is the answer, whatever the clock says.
+/// The tax service's last word is "not registered": that is the answer of an online register,
+/// whatever the clock says. A register that works offline is judged as without it, limits included.
 #[tokio::test]
 async fn past_the_limits_a_standing_suspicion_answers_first() {
     let rig = opened_shift(&[], vec![]).await;
@@ -472,7 +473,11 @@ async fn past_the_limits_a_standing_suspicion_answers_first() {
             let before = rig.ledger().await;
             let key = format!("s-{}-{}", mode.as_str(), state.as_str());
             let sale = rig.drive(CLOCK_PAST_24H, "SELL", &key).await;
-            assert_eq!(code_of(&sale), "NODE_BLOCKED", "{key}");
+            let expected = match mode {
+                NodeMode::Online => "NODE_BLOCKED",
+                _ => told("SELL", state, mode),
+            };
+            assert_eq!(code_of(&sale), expected, "{key}");
             assert_eq!(rig.ledger().await, before, "{key}");
         }
     }

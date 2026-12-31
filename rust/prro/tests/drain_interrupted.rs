@@ -1661,11 +1661,17 @@ async fn u1e_no_document_after_a_restart_then_no_link_the_register_still_sells()
     }
 }
 
-/// U1c. An answer that speaks about the register or the request (its key, the request's type, the
-/// register not registered) IS an answer: the classic stop comes back, as before; no mark.
+/// U1c. An answer that speaks about the register or the request (its key, the request's type) IS an
+/// answer: the classic stop comes back, as before; no mark. Only "not registered" (`-13`) is not:
+/// it says nothing about the document, and the register goes on offline.
 #[tokio::test]
 async fn u1c_a_coded_answer_about_the_register_still_restores_the_stop() {
-    for code in [-1, -5, -13] {
+    for (code, mode, stops) in [
+        (-1, "STOP_MODE", 1),
+        (-5, "STOP_MODE", 1),
+        (-14, "STOP_MODE", 1),
+        (-13, "OFFLINE", 0),
+    ] {
         let g = gateway(Seam::Closed).await;
         let pool = g.app.db();
         held_second_sale(&g, 10, sale_lost_on_its_way).await;
@@ -1675,8 +1681,8 @@ async fn u1c_a_coded_answer_about_the_register_still_restores_the_stop() {
         let sends = g.tax.sends();
         held_pass(&g).await;
         assert_eq!(g.tax.sends(), sends, "{code}: nothing sent");
-        assert_eq!(node_mode(pool).await, "STOP_MODE", "{code}");
-        assert_eq!(audit_rows(pool, ENDED).await.len(), 1, "{code}");
+        assert_eq!(node_mode(pool).await, mode, "{code}");
+        assert_eq!(audit_rows(pool, ENDED).await.len(), stops, "{code}");
         assert_eq!(audit_rows(pool, INTERRUPTED).await.len(), 1, "{code}");
         assert!(audit_rows(pool, NEEDS_A_PERSON).await.is_empty(), "{code}");
         clean(pool).await;
