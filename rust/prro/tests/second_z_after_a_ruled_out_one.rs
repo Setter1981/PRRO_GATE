@@ -8,11 +8,8 @@
 //! The gateway runs as the link lane runs it: requests through the ingress, the supervisor's real
 //! loops, the simulated tax server.
 
-#[allow(dead_code)]
 mod admin_ui_common;
-#[allow(dead_code)]
 mod common;
-#[allow(dead_code)]
 mod drain_stop_common;
 
 #[allow(dead_code)]
