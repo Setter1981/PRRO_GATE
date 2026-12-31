@@ -491,7 +491,7 @@ pub async fn check(
             Ok(id) => held_resolution::is_held_session_end(conn, id).await?,
             Err(_) => false,
         };
-        if !the_held_end &&!AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
+        if !the_held_end && !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
             return not_a_hold(format!(
                 "the held document (lnd {lnd}, {doc_type}) was issued online, and a document of \
                  this type issued online is not sent again: rule it (resolve-operator-pending)"

@@ -586,7 +586,10 @@ async fn an_answer_that_says_nothing_changes_nothing() {
     book.says(FN, Info::Code(-13));
     asker.after(&g, 21_600).await;
     let left = confirm_in(&g).await.unwrap();
-    assert!((3_590..=3_600).contains(&left), "a first answer again: {left}");
+    assert!(
+        (3_590..=3_600).contains(&left),
+        "a first answer again: {left}"
+    );
     // Nothing between the two does not take the first one back.
     book.says(FN, Info::NoLink);
     asker.after(&g, 1_800).await;
@@ -913,7 +916,11 @@ async fn a_block_lifted_over_an_unsettled_delivery_goes_to_the_stop() {
     book.says(FN, Info::Code(-13));
     let mut asker = Asker::new();
     asker.after(&g, 0).await;
-    assert_eq!(node_mode(pool).await, "OFFLINE", "a suspicion moves nothing");
+    assert_eq!(
+        node_mode(pool).await,
+        "OFFLINE",
+        "a suspicion moves nothing"
+    );
     they_wait(&g, &pending_reservation_hex(pool).await).await;
     blocked_by_older_version(&g).await;
     assert_eq!(answer(&g, "SELL", "off-4").await, told(503, "NODE_BLOCKED"));

@@ -2213,9 +2213,9 @@ async fn go_online_inner(
         GoingOnline::DeliveryHeld => Err(AdminError::DeliveryHeld {
             fiscal_number: fiscal_number.to_string(),
         }),
-        GoingOnline::RegistrationNotConfirmed => Err(AdminError::GoOnlineNotConfirmed(
-            fiscal_number.to_string(),
-        )),
+        GoingOnline::RegistrationNotConfirmed => {
+            Err(AdminError::GoOnlineNotConfirmed(fiscal_number.to_string()))
+        }
         GoingOnline::NotOffline => Err(AdminError::Infrastructure(format!(
             "go_online envelope: admin: race detected during go_online for \
              fn={fiscal_number} — mode CAS rows_affected=0 (concurrent state change; re-run \

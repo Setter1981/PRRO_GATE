@@ -244,11 +244,15 @@ pub enum NotDeregistered {
     /// The tax service's last word is not "not registered": there is nothing to confirm.
     NoSuspicion,
     /// The first "not registered" is younger than [`DEREGISTRATION_CONFIRM_GAP_SECS`].
-    TooEarly { wait_secs: i64 },
+    TooEarly {
+        wait_secs: i64,
+    },
     /// Asked now, the tax service says the register IS registered: the suspicion is over.
     IsRegistered,
     /// The tax service did not answer the question asked now, or its answer says nothing.
-    CheckUnavailable { why: String },
+    CheckUnavailable {
+        why: String,
+    },
     AlreadyDeregistered,
     NoNodeState,
 }
@@ -280,16 +284,20 @@ impl NotDeregistered {
 
     pub fn message(&self) -> String {
         match self {
-            Self::NoSuspicion => "the tax service's last word is not \"not registered\" — there is \
-                                  nothing to confirm (`prro admin check-registration` asks now)"
-                .to_string(),
+            Self::NoSuspicion => {
+                "the tax service's last word is not \"not registered\" — there is \
+                 nothing to confirm (`prro admin check-registration` asks now)"
+                    .to_string()
+            }
             Self::TooEarly { wait_secs } => format!(
                 "the first \"not registered\" is not {DEREGISTRATION_CONFIRM_GAP_SECS} s old yet — \
                  the tax service's faults pass by themselves; wait {wait_secs} s more"
             ),
-            Self::IsRegistered => "asked now, the tax service says the register IS registered; the \
-                                   suspicion is over"
-                .to_string(),
+            Self::IsRegistered => {
+                "asked now, the tax service says the register IS registered; the \
+                 suspicion is over"
+                    .to_string()
+            }
             Self::CheckUnavailable { why } => {
                 format!("the tax service could not be asked now ({why}) — repeat the command later")
             }
@@ -467,7 +475,10 @@ async fn conclude_tx(
         return Ok((Verdict::AlreadyDeregistered, false));
     }
     // The suspicion that stood before this reading, by its first "not registered".
-    let stood = standing_readings(tx, fiscal_number).await?.into_iter().next();
+    let stood = standing_readings(tx, fiscal_number)
+        .await?
+        .into_iter()
+        .next();
     let (event, severity, answer) = match reading {
         Reading::Registered => (READ_REGISTERED_EVENT, Severity::Info, None),
         Reading::NotRegistered(words) => {
@@ -511,8 +522,7 @@ async fn conclude_tx(
                 .saturating_sub(waited);
             // Only a person's own action finishes the register; any other asker's reading is one
             // more reading, whenever it comes.
-            if asked_by == AskedBy::Deregistration
-                && since_first >= DEREGISTRATION_CONFIRM_GAP_SECS
+            if asked_by == AskedBy::Deregistration && since_first >= DEREGISTRATION_CONFIRM_GAP_SECS
             {
                 let grounds: Vec<Value> = standing_readings(tx, fiscal_number)
                     .await?

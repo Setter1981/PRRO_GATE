@@ -376,7 +376,8 @@ async fn only_a_person_finishes_a_register() {
     };
     let asked = |s: &Stand| s.says.info_asked.load(Ordering::SeqCst);
 
-    refused(&s.press(deregister()).await, "DEREGISTRATION_NOT_SUSPECTED", 65);
+    let unasked = s.press(deregister()).await;
+    refused(&unasked, "DEREGISTRATION_NOT_SUSPECTED", 65);
     assert_eq!(asked(&s), 0, "nothing to confirm: nothing asked");
     s.suspected().await;
     let before = asked(&s);
@@ -410,11 +411,12 @@ async fn only_a_person_finishes_a_register() {
     let done = s.press(deregister()).await;
     assert_eq!(done.exit_code, 0, "{done:?}");
     assert_eq!(s.mode().await, "DEREGISTERED");
-    let actor: Option<String> =
-        sqlx::query_scalar("SELECT actor FROM audit_log WHERE event_type = 'REGISTER_DEREGISTERED'")
-            .fetch_one(s.pool())
-            .await
-            .unwrap();
+    let actor: Option<String> = sqlx::query_scalar(
+        "SELECT actor FROM audit_log WHERE event_type = 'REGISTER_DEREGISTERED'",
+    )
+    .fetch_one(s.pool())
+    .await
+    .unwrap();
     assert_eq!(actor.as_deref(), Some(prro::admin_ui::AUDIT_ACTOR));
     let again = s.press(deregister()).await;
     refused(&again, "REGISTER_DEREGISTERED", 65);

@@ -284,8 +284,9 @@ async fn the_oracle_takes_only_13_and_only_offline() {
     ))
     .await;
     assert!(!stuck(pool).await);
-    // Its session not open; its shift a person's.
-    s.sql("UPDATE offline_sessions SET state = 'DRAINING'").await;
+    // Its session not open.
+    s.sql("UPDATE offline_sessions SET state = 'DRAINING'")
+        .await;
     assert!(stuck(pool).await, "its session not OPEN");
     s.sql("UPDATE offline_sessions SET state = 'OPEN'").await;
     assert!(!stuck(pool).await);
