@@ -1797,9 +1797,9 @@ fn every_mint_stands_behind_the_guard_or_is_named() {
     let expected = expected.map(|(file, way, count)| ((file.to_string(), way), count));
     assert_eq!(found, BTreeMap::from(expected));
 
-    // Who asks. May a document be minted in this mode: the write path's guard, what stands before it
-    // (a sale's and a Z's), the automatic Z. Does the suspicion stand, in any mode: the entry over a
-    // held document, the drain.
+    // Who asks. May a document be minted in this mode: the write path's guard and what stands before
+    // it, the answer to a Z over a shift already closed (which mints nothing), the automatic Z. Does
+    // the suspicion stand, in any mode: the entry over a held document, the drain.
     let mint = "registration_check::forbids_minting";
     let stands = "registration_check::suspicion_stands";
     for (file, asks, count) in [

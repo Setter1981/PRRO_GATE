@@ -10,7 +10,7 @@ use sqlx::SqlitePool;
 
 use super::audit_log::{AuditEntry, MAX_LIST_LIMIT};
 use super::fiscal_documents::{
-    issued_sql, never_owed_sql, ruled_out_sql, UNDECIDED_WITH_NUMBER_SQL,
+    issued_sql, live_shift_document_sql, never_owed_sql, ruled_out_sql, UNDECIDED_WITH_NUMBER_SQL,
     UNDELIVERED_OF_DEREGISTERED_SQL,
 };
 use crate::db::models::enums::Severity;
@@ -314,21 +314,19 @@ type ShiftRow = (
 // (`fd.shift_id = s.shift_id`), and a shift belongs to one register, so `lnd` is unique
 // within it by `ux_fd_fn_lnd(fiscal_number, lnd)` — no tie is possible.
 //
-// A Z that is not dead: the complement of what `ux_fd_fn_zrn` leaves out (migrations 050 / 057),
-// `ABORTED` with it.
+// The shift's live Z ([`live_shift_document_sql!`]): the complement of what `ux_fd_fn_zrn` leaves
+// out (migrations 050 / 057), `ABORTED` with it.
 const SHIFT_SELECT: &str = concat!(
     "SELECT s.shift_id, s.state, s.opened_by_cashier_id, s.closed_by_cashier_id, \
         (SELECT fd.business_ts FROM fiscal_documents fd WHERE fd.shift_id = s.shift_id \
            AND fd.doc_type = 'SHIFT_OPEN' ORDER BY fd.lnd ASC LIMIT 1), \
         COALESCE((SELECT fd.business_ts FROM fiscal_documents fd WHERE fd.shift_id = s.shift_id \
-           AND fd.doc_type = 'Z_REPORT' \
-           AND fd.state NOT IN ('REJECTED','ABORTED','CANCELLED') AND NOT ",
-    ruled_out_sql!("fd."),
+           AND fd.doc_type = 'Z_REPORT' AND ",
+    live_shift_document_sql!("fd."),
     " ORDER BY fd.lnd DESC LIMIT 1), s.closed_at), \
         (SELECT fd.z_report_number FROM fiscal_documents fd WHERE fd.shift_id = s.shift_id \
-           AND fd.doc_type = 'Z_REPORT' \
-           AND fd.state NOT IN ('REJECTED','ABORTED','CANCELLED') AND NOT ",
-    ruled_out_sql!("fd."),
+           AND fd.doc_type = 'Z_REPORT' AND ",
+    live_shift_document_sql!("fd."),
     " ORDER BY fd.lnd DESC LIMIT 1), \
         s.cash_balance_kop, s.opening_cash_mode \
      FROM shifts s"

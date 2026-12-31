@@ -1011,8 +1011,8 @@ async fn close_unopened_shift(
     .await
 }
 
-/// The live (not `ABORTED` / `REJECTED` / `CANCELLED`, not ruled out by a person) documents of
-/// `doc_types` bound to `shift_id`, by lnd.
+/// The live ([`fiscal_documents::LIVE_SHIFT_DOCUMENT_SQL`]) documents of `doc_types` bound to
+/// `shift_id`, by lnd.
 async fn live_docs(
     conn: &mut SqliteConnection,
     fiscal_number: &str,
@@ -1022,10 +1022,9 @@ async fn live_docs(
     // ordering-justified: `lnd` is unique per register — a total order.
     sqlx::query_as(&format!(
         "SELECT offline_session_id, state, server_fiscal_no FROM fiscal_documents \
-         WHERE fiscal_number = ? AND shift_id = ? AND doc_type IN {doc_types} \
-           AND state NOT IN ('ABORTED','REJECTED','CANCELLED') AND NOT {} \
+         WHERE fiscal_number = ? AND shift_id = ? AND doc_type IN {doc_types} AND {} \
          ORDER BY lnd",
-        fiscal_documents::RULED_OUT_SQL
+        fiscal_documents::LIVE_SHIFT_DOCUMENT_SQL
     ))
     .bind(fiscal_number)
     .bind(DbShiftId(shift_id))

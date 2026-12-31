@@ -3,7 +3,7 @@
 //! enough. The code is read out of the interpreter's answer here and held to the one the model
 //! derives from its own state.
 
-use prro::db::models::enums::{DocType, NodeMode, OfflineSessionState, ShiftState};
+use prro::db::models::enums::{DocType, NodeMode, OfflineSessionState};
 
 use crate::interp::{cover, RealOutcome};
 use crate::model::{paid_refusal, RefModel};
@@ -73,7 +73,7 @@ pub fn expected(model: &RefModel, op: &Op) -> Answer {
         // The interpreter's hand moves the state first (never of a register that is over).
         Op::SellWithClosedShift => {
             let mut forced = model.clone();
-            forced.shift_state = ShiftState::Closed;
+            forced.force_every_shift_closed();
             of_a_request(&forced, op, DocType::Sell)
         }
         Op::OfflineSellDuringGoingOnline => {
@@ -113,8 +113,8 @@ pub fn expected(model: &RefModel, op: &Op) -> Answer {
     }
 }
 
-/// A request for `doc`: the register's refusals in the model's order, the time limits last of them;
-/// then what is refused only after the document was signed.
+/// A request for `doc`: the register's refusals in the model's one order
+/// ([`RefModel::refusal_code`]); then what is refused only after the document was signed.
 fn of_a_request(model: &RefModel, op: &Op, doc: DocType) -> Answer {
     let signed_and_refused = || match model.mode {
         NodeMode::Online => {
@@ -129,8 +129,7 @@ fn of_a_request(model: &RefModel, op: &Op, doc: DocType) -> Answer {
             .then_some("OFFLINE_NO_ACTIVE_SESSION"),
     };
     model
-        .refusal_besides_the_limits(doc, model.cash_out_of(op))
-        .or_else(|| model.time_refusal_for(op))
+        .refusal_code(doc, model.cash_out_of(op))
         .or_else(signed_and_refused)
         .map_or(Answer::Taken, Answer::Code)
 }
@@ -210,9 +209,7 @@ pub fn code_of_answer(answer: &str) -> Option<String> {
         Some(first_word(after))
     } else {
         match first_word(answer).as_str() {
-            "ShiftGuardRefused" | "OfflineRefused" | "Internal" => {
-                quoted_after(answer, "code: \"")
-            }
+            "ShiftGuardRefused" | "OfflineRefused" | "Internal" => quoted_after(answer, "code: \""),
             "ShiftNotOpen" => told("NO_OPEN_SHIFT"),
             "DpsRejected" => told("FISCAL_REJECTED"),
             "CashierShiftOpenElsewhere" => told("CASHIER_SHIFT_OPEN_ELSEWHERE"),

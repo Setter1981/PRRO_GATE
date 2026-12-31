@@ -1933,6 +1933,33 @@ pub(crate) use never_owed_sql;
 /// "Never owed" of the table at [`is_ruled_out`], over the bare columns of `fiscal_documents`.
 pub(crate) const NEVER_OWED_SQL: &str = never_owed_sql!("");
 
+/// "This opening / closing document of a shift is LIVE" — the shift may stand on it — over a
+/// `fiscal_documents` row named by the alias prefix given (`""` — the bare columns): not `ABORTED`,
+/// `REJECTED` or `CANCELLED`, and not ruled out by a person ([`is_ruled_out`]). The ONE definition,
+/// for a shift's `SHIFT_OPEN`, `Z_REPORT` and `SHIFT_CLOSE` only. A document in manual
+/// reconciliation nobody ruled on is live: the tax service may have it.
+///
+/// The drain's orphan check and its finalize both ask it (`backlog_drain`). While the finalize
+/// spelled the states out by itself, without the ruled-out rule, a shift closed by its second Z
+/// after its first was ruled "not accepted" counted two closing documents, and the register stayed
+/// `GOING_ONLINE` for good. Not the complement of [`NEVER_OWED_SQL`] and [`RULED_OUT_SQL`]
+/// ([`stands_sql!`]): a document `REJECTED` with the tax service's number is not live here.
+macro_rules! live_shift_document_sql {
+    ($alias:literal) => {
+        concat!(
+            "(",
+            $alias,
+            "state NOT IN ('ABORTED','REJECTED','CANCELLED') AND NOT ",
+            crate::db::repositories::fiscal_documents::ruled_out_sql!($alias),
+            ")"
+        )
+    };
+}
+pub(crate) use live_shift_document_sql;
+
+/// [`live_shift_document_sql!`] over the bare columns of `fiscal_documents`.
+pub(crate) const LIVE_SHIFT_DOCUMENT_SQL: &str = live_shift_document_sql!("");
+
 /// "Undelivered because the register was deregistered", over the bare columns of
 /// `fiscal_documents` — the ONE definition, derived, never stored: a document that is not final, of
 /// a register whose mode is `DEREGISTERED`. Final: `ACK`, `REJECTED`, `CANCELLED`, `ABORTED`, and a
@@ -3870,6 +3897,37 @@ mod issued_sql_tests {
                         "{state:?}, offline {offline_no:?}, number {number:?}"
                     );
                 }
+            }
+        }
+    }
+
+    /// [`live_shift_document_sql!`] over every state, with the ruling's mark and without; by an
+    /// alias and bare. Only a refused, aborted or cancelled document is dead by its state, and only
+    /// one in manual reconciliation by the mark.
+    #[tokio::test]
+    async fn a_live_shift_document_is_neither_dead_by_state_nor_ruled_out() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let sql = concat!(
+            "SELECT ",
+            live_shift_document_sql!("d."),
+            ", ",
+            live_shift_document_sql!(""),
+            " FROM (SELECT ? AS state, ? AS chain_superseded_at) d"
+        );
+        for state in DocState::ALL {
+            for mark in [None, Some("2026-12-31T10:00:00Z")] {
+                let said: (bool, bool) = sqlx::query_as(sql)
+                    .bind(state.as_str())
+                    .bind(mark)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                let live = match state {
+                    DocState::Aborted | DocState::Rejected | DocState::Cancelled => false,
+                    DocState::RequiresManualReconciliation => mark.is_none(),
+                    _ => true,
+                };
+                assert_eq!(said, (live, live), "{state:?}, mark {mark:?}");
             }
         }
     }

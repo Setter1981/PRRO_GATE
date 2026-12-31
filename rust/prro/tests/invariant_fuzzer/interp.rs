@@ -38,10 +38,14 @@ use prro::db::repositories::{fiscal_documents, offline_sessions, tax_groups};
 use prro::db::repositories::{fiscal_number_config as fn_repo, fiscal_number_config::NewFnConfig};
 use prro::db::types::{DbOfflineSessionId, DbShiftId};
 use prro::db::{open_pool, open_secure_pool};
+use prro::runtime::bindings::{BindingsRegistry, OperatorKeyLoader};
 use prro::runtime::ingress::convert::convert_to_signer_payload;
 use prro::runtime::ingress::dto::CanonicalCommand;
 use prro::runtime::ingress::handler::{handle_command, IngressBody};
-use prro::runtime::ingress::seam::UnimplementedWritePath;
+use prro::runtime::ingress::inline_binding::InlineWritePath;
+use prro::runtime::ingress::seam::{
+    FiscalError, FiscalOutcome, UnimplementedWritePath, WritePathEntry,
+};
 use prro::services::offline_sync::{backlog_drain, return_online_probe};
 use prro::services::reconciliation::{online_convergence, RuntimeView};
 use prro::services::write_path::inline;
@@ -343,10 +347,13 @@ pub struct FuzzCtx {
     /// table, which is the part of the design that has to be right before an
     /// override or a model mirror is built on it.
     peer: Arc<PeerLedger>,
-    /// Fuzzer reality lane — the cashier every inbox row this ctx seeds names
-    /// (`signed_by_cashier_id`). [`CASHIER`] for every other lane; the reality lane sets the
-    /// acting cashier per op ([`FuzzCtx::set_cashier`]).
-    cashier: String,
+    /// The cashier every inbox row this ctx seeds names (`signed_by_cashier_id`; `None` — nobody).
+    /// [`CASHIER`] until a lane says otherwise ([`FuzzCtx::name_in_requests`]).
+    cashier: Option<String>,
+    /// The requests of this register enter by the production binding (`InlineWritePath`), which
+    /// names the cashier of a request that names nobody and picks the key; this loads the keys of
+    /// the register's cashiers. `None` — they enter at `inline::run`, below it.
+    pub binding: Option<Arc<dyn OperatorKeyLoader>>,
     /// Fuzzer reality lane — the registers' loaded operator keys, handed to `inline::run` as the
     /// production binding hands them (`TimeBudgetGate::register_keys`), so an offline session
     /// BEGIN is signed with the shift opener's key (`inline::begin_signer`). `None` for every
@@ -391,7 +398,8 @@ impl FuzzCtx {
             last_row: None,
             basket: Basket::Plain,
             rounding: RoundingDesk::default(),
-            cashier: CASHIER.to_string(),
+            cashier: Some(CASHIER.to_string()),
+            binding: None,
             register_keys: None,
             peer: PeerLedger::new(peer_pool, FN.to_string()),
             clock: Arc::new(FuzzClock::start()),
@@ -436,7 +444,8 @@ impl FuzzCtx {
             last_row: None,
             basket: Basket::Plain,
             rounding: RoundingDesk::default(),
-            cashier: CASHIER.to_string(),
+            cashier: Some(CASHIER.to_string()),
+            binding: None,
             register_keys: None,
             peer: PeerLedger::new(peer_pool, fn_id.to_string()),
             clock: Arc::clone(&self.clock),
@@ -480,7 +489,8 @@ impl FuzzCtx {
             last_row: None,
             basket: Basket::Plain,
             rounding: RoundingDesk::default(),
-            cashier: CASHIER.to_string(),
+            cashier: Some(CASHIER.to_string()),
+            binding: None,
             register_keys: None,
             peer: PeerLedger::new(peer_pool, fn_id.to_string()),
             clock: Arc::clone(&self.clock),
@@ -521,7 +531,8 @@ impl FuzzCtx {
             last_row: None,
             basket: Basket::Plain,
             rounding: RoundingDesk::default(),
-            cashier: CASHIER.to_string(),
+            cashier: Some(CASHIER.to_string()),
+            binding: None,
             register_keys: None,
             peer: PeerLedger::new(peer_pool, fn_id.to_string()),
             clock: Arc::clone(&self.clock),
@@ -553,7 +564,18 @@ impl FuzzCtx {
 
     /// Fuzzer reality lane — the cashier the next inbox rows name.
     pub fn set_cashier(&mut self, cashier: &str) {
-        self.cashier = cashier.to_string();
+        self.name_in_requests(Some(cashier));
+    }
+
+    /// Who the next requests name; `None` — nobody.
+    pub fn name_in_requests(&mut self, cashier: Option<&str>) {
+        self.cashier = cashier.map(str::to_string);
+    }
+
+    /// The cashier the next request names, as a document carries him.
+    fn cashier_id(&self) -> Option<CashierId> {
+        let id = |c: &String| CashierId::new(c).expect("the acting cashier's id");
+        self.cashier.as_ref().map(id)
     }
 
     /// Fuzzer reality lane — the key the next documents are signed with (the acting cashier's,
@@ -650,7 +672,8 @@ impl FuzzCtx {
             last_row: None,
             basket: Basket::Plain,
             rounding: RoundingDesk::default(),
-            cashier: CASHIER.to_string(),
+            cashier: Some(CASHIER.to_string()),
+            binding: None,
             register_keys: None,
             peer: PeerLedger::new(peer_pool, FN.to_string()),
             clock: Arc::new(FuzzClock::start()),
@@ -683,7 +706,8 @@ impl FuzzCtx {
             last_row: None,
             basket: Basket::Plain,
             rounding: RoundingDesk::default(),
-            cashier: CASHIER.to_string(),
+            cashier: Some(CASHIER.to_string()),
+            binding: None,
             register_keys: None,
             peer: PeerLedger::new(peer_pool, FN.to_string()),
             clock: Arc::new(FuzzClock::start()),
@@ -722,7 +746,8 @@ impl FuzzCtx {
             last_row: None,
             basket: Basket::Plain,
             rounding: RoundingDesk::default(),
-            cashier: CASHIER.to_string(),
+            cashier: Some(CASHIER.to_string()),
+            binding: None,
             register_keys: None,
             peer: PeerLedger::new(peer_pool, FN.to_string()),
             clock: Arc::new(FuzzClock::start()),
@@ -759,7 +784,8 @@ impl FuzzCtx {
             last_row: None,
             basket: Basket::Plain,
             rounding: RoundingDesk::default(),
-            cashier: CASHIER.to_string(),
+            cashier: Some(CASHIER.to_string()),
+            binding: None,
             register_keys: None,
             peer: PeerLedger::new(peer_pool, FN.to_string()),
             clock: Arc::new(FuzzClock::start()),
@@ -933,7 +959,7 @@ impl FuzzCtx {
         let row = seed_inbox_keyed(
             &self.pool,
             &self.fn_id,
-            &self.cashier,
+            self.cashier.as_deref(),
             idem,
             "SELL",
             &self.now_ts(),
@@ -978,7 +1004,7 @@ impl FuzzCtx {
         let row = seed_inbox_keyed(
             &self.pool,
             &self.fn_id,
-            &self.cashier,
+            self.cashier.as_deref(),
             &idem,
             "SELL",
             &self.now_ts(),
@@ -1198,7 +1224,7 @@ impl FuzzCtx {
                 seed_inbox_keyed(
                     &self.pool,
                     &self.fn_id,
-                    &self.cashier,
+                    self.cashier.as_deref(),
                     idem,
                     operation_type,
                     &now,
@@ -1209,7 +1235,7 @@ impl FuzzCtx {
                 seed_inbox_keyed_payload(
                     &self.pool,
                     &self.fn_id,
-                    &self.cashier,
+                    self.cashier.as_deref(),
                     idem,
                     operation_type,
                     basket_payload(basket),
@@ -1266,7 +1292,7 @@ impl FuzzCtx {
         seed_inbox_keyed_payload(
             &self.pool,
             &self.fn_id,
-            &self.cashier,
+            self.cashier.as_deref(),
             &idem,
             operation_type,
             TAXABLE_PAYLOAD,
@@ -1321,7 +1347,7 @@ impl FuzzCtx {
         seed_inbox_keyed_payload(
             &self.pool,
             &self.fn_id,
-            &self.cashier,
+            self.cashier.as_deref(),
             &idem,
             "SHIFT_OPEN",
             SHIFT_OPEN_PAYLOAD,
@@ -1338,7 +1364,7 @@ impl FuzzCtx {
         seed_inbox_keyed_payload(
             &self.pool,
             &self.fn_id,
-            &self.cashier,
+            self.cashier.as_deref(),
             &idem,
             "Z_REPORT",
             Z_WIRE_INTENT,
@@ -1356,7 +1382,7 @@ impl FuzzCtx {
         seed_inbox_keyed_payload(
             &self.pool,
             &self.fn_id,
-            &self.cashier,
+            self.cashier.as_deref(),
             &idem,
             "SERVICE_IN",
             SERVICE_IN_PAYLOAD,
@@ -1373,7 +1399,7 @@ impl FuzzCtx {
         seed_inbox_keyed_payload(
             &self.pool,
             &self.fn_id,
-            &self.cashier,
+            self.cashier.as_deref(),
             &idem,
             "SERVICE_OUT",
             SERVICE_OUT_PAYLOAD,
@@ -1390,7 +1416,7 @@ impl FuzzCtx {
         seed_inbox_keyed_payload(
             &self.pool,
             &self.fn_id,
-            &self.cashier,
+            self.cashier.as_deref(),
             &idem,
             "CASH_ADVANCE_EPZ",
             EPZ_PAYLOAD,
@@ -2362,19 +2388,7 @@ async fn online_sell(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome {
     let row = ctx.seed_inbox_sell().await;
     let dps = ctx.new_dps();
     load_script(&dps, script);
-    let guard = ctx.gate.clone().lock_owned().await;
-    let result = inline::run(
-        &ctx.pool,
-        &ctx.pool_secure,
-        &dps,
-        &ctx.sign_ctx,
-        &ctx.fn_sign,
-        &guard,
-        &row,
-        ctx.budget_gate(),
-    )
-    .await;
-    drop(guard);
+    let result = through_the_write_path(ctx, dps, &row).await;
     match result {
         Ok(_outcome) => {
             ctx.last_row = Some(row.clone()); // remember for DuplicateIdemKey replay
@@ -2389,6 +2403,42 @@ async fn online_sell(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome {
     }
 }
 
+/// One request's row through the write path over the tax service `dps`: by the production binding
+/// where the register has one ([`FuzzCtx::binding`]), else `inline::run` under the register's gate.
+async fn through_the_write_path(
+    ctx: &FuzzCtx,
+    dps: impl Into<Arc<ScriptedDps>>,
+    row: &InboxRow,
+) -> Result<FiscalOutcome, FiscalError> {
+    let dps: Arc<ScriptedDps> = dps.into();
+    if let Some(keys) = &ctx.binding {
+        let registry =
+            BindingsRegistry::build_from_db(&ctx.pool_secure, &ctx.pool, dps, keys.as_ref())
+                .await
+                .expect("the register's keys");
+        let binding = InlineWritePath::new_with_clock(
+            ctx.app.clone(),
+            Arc::new(registry),
+            ctx.clock_handle(),
+        );
+        return binding.fiscalize(row).await;
+    }
+    let guard = ctx.gate.clone().lock_owned().await;
+    let result = inline::run(
+        &ctx.pool,
+        &ctx.pool_secure,
+        dps.as_ref(),
+        &ctx.sign_ctx,
+        &ctx.fn_sign,
+        &guard,
+        row,
+        ctx.budget_gate(),
+    )
+    .await;
+    drop(guard);
+    result
+}
+
 async fn run_inline_row(
     ctx: &mut FuzzCtx,
     row: InboxRow,
@@ -2398,19 +2448,7 @@ async fn run_inline_row(
     if let Some(script) = script {
         load_script(&dps, script);
     }
-    let guard = ctx.gate.clone().lock_owned().await;
-    let result = inline::run(
-        &ctx.pool,
-        &ctx.pool_secure,
-        &dps,
-        &ctx.sign_ctx,
-        &ctx.fn_sign,
-        &guard,
-        &row,
-        ctx.budget_gate(),
-    )
-    .await;
-    drop(guard);
+    let result = through_the_write_path(ctx, dps, &row).await;
     match result {
         Ok(_outcome) => {
             let observed = ctx.observe_doc_by_request_id(&row.request_id).await;
@@ -2567,7 +2605,7 @@ async fn crash_after_sign(ctx: &mut FuzzCtx) -> RealOutcome {
         // the BOOT resume of this crashed doc runs the stage_send signer guard
         // on the Online lane, and a NULL signer is a structural refusal
         // (`SignerIdMissing`) that would false-strand the doc at SIGNED.
-        signed_by_cashier_id: Some(CashierId::new(&ctx.cashier).expect("the acting cashier's id")),
+        signed_by_cashier_id: ctx.cashier_id(),
         driver_id: None,
     };
     let driver_id = row
@@ -2636,7 +2674,7 @@ async fn crash_after_offline_ack(ctx: &mut FuzzCtx) -> RealOutcome {
         payload_sha256_canonical: row.payload_sha256_canonical,
         source_sha256: row.payload_sha256_canonical,
         // Signer attributed like the real inline path (see crash_after_sign).
-        signed_by_cashier_id: Some(CashierId::new(&ctx.cashier).expect("the acting cashier's id")),
+        signed_by_cashier_id: ctx.cashier_id(),
         driver_id: None,
     };
     let driver_id = row
@@ -2756,19 +2794,7 @@ async fn offline_sell(ctx: &mut FuzzCtx) -> RealOutcome {
     let begin_before = begin_doc_count(ctx).await;
     let row = ctx.seed_inbox_sell().await;
     let dps = ctx.new_dps(); // offline branch never touches the wire
-    let guard = ctx.gate.clone().lock_owned().await;
-    let result = inline::run(
-        &ctx.pool,
-        &ctx.pool_secure,
-        &dps,
-        &ctx.sign_ctx,
-        &ctx.fn_sign,
-        &guard,
-        &row,
-        ctx.budget_gate(),
-    )
-    .await;
-    drop(guard);
+    let result = through_the_write_path(ctx, dps, &row).await;
     match result {
         Ok(_) => {
             ctx.last_row = Some(row.clone()); // remember for DuplicateIdemKey replay
@@ -2796,19 +2822,7 @@ async fn online_return(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome {
     let row = ctx.seed_inbox_return().await;
     let dps = ctx.new_dps();
     load_script(&dps, script);
-    let guard = ctx.gate.clone().lock_owned().await;
-    let result = inline::run(
-        &ctx.pool,
-        &ctx.pool_secure,
-        &dps,
-        &ctx.sign_ctx,
-        &ctx.fn_sign,
-        &guard,
-        &row,
-        ctx.budget_gate(),
-    )
-    .await;
-    drop(guard);
+    let result = through_the_write_path(ctx, dps, &row).await;
     match result {
         Ok(_outcome) => {
             ctx.last_row = Some(row.clone()); // remember for DuplicateIdemKey replay
@@ -2833,19 +2847,7 @@ async fn offline_return(ctx: &mut FuzzCtx) -> RealOutcome {
     let begin_before = begin_doc_count(ctx).await;
     let row = ctx.seed_inbox_return().await;
     let dps = ctx.new_dps(); // offline branch never touches the wire
-    let guard = ctx.gate.clone().lock_owned().await;
-    let result = inline::run(
-        &ctx.pool,
-        &ctx.pool_secure,
-        &dps,
-        &ctx.sign_ctx,
-        &ctx.fn_sign,
-        &guard,
-        &row,
-        ctx.budget_gate(),
-    )
-    .await;
-    drop(guard);
+    let result = through_the_write_path(ctx, dps, &row).await;
     match result {
         Ok(_) => {
             ctx.last_row = Some(row.clone()); // remember for DuplicateIdemKey replay
@@ -2875,19 +2877,7 @@ async fn offline_service_in(ctx: &mut FuzzCtx) -> RealOutcome {
     let begin_before = begin_doc_count(ctx).await;
     let row = ctx.seed_inbox_service_in().await;
     let dps = ctx.new_dps(); // offline branch never touches the wire
-    let guard = ctx.gate.clone().lock_owned().await;
-    let result = inline::run(
-        &ctx.pool,
-        &ctx.pool_secure,
-        &dps,
-        &ctx.sign_ctx,
-        &ctx.fn_sign,
-        &guard,
-        &row,
-        ctx.budget_gate(),
-    )
-    .await;
-    drop(guard);
+    let result = through_the_write_path(ctx, dps, &row).await;
     match result {
         Ok(_) => {
             ctx.last_row = Some(row.clone());
@@ -2915,19 +2905,7 @@ async fn offline_service_out(ctx: &mut FuzzCtx) -> RealOutcome {
     let begin_before = begin_doc_count(ctx).await;
     let row = ctx.seed_inbox_service_out().await;
     let dps = ctx.new_dps(); // offline branch never touches the wire
-    let guard = ctx.gate.clone().lock_owned().await;
-    let result = inline::run(
-        &ctx.pool,
-        &ctx.pool_secure,
-        &dps,
-        &ctx.sign_ctx,
-        &ctx.fn_sign,
-        &guard,
-        &row,
-        ctx.budget_gate(),
-    )
-    .await;
-    drop(guard);
+    let result = through_the_write_path(ctx, dps, &row).await;
     match result {
         Ok(_) => {
             ctx.last_row = Some(row.clone());
@@ -2955,19 +2933,7 @@ async fn online_epz(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome {
     let row = ctx.seed_inbox_epz().await;
     let dps = ctx.new_dps();
     load_script(&dps, script);
-    let guard = ctx.gate.clone().lock_owned().await;
-    let result = inline::run(
-        &ctx.pool,
-        &ctx.pool_secure,
-        &dps,
-        &ctx.sign_ctx,
-        &ctx.fn_sign,
-        &guard,
-        &row,
-        ctx.budget_gate(),
-    )
-    .await;
-    drop(guard);
+    let result = through_the_write_path(ctx, dps, &row).await;
     match result {
         Ok(_) => {
             ctx.last_row = Some(row.clone());
@@ -2990,19 +2956,7 @@ async fn offline_epz(ctx: &mut FuzzCtx) -> RealOutcome {
     let begin_before = begin_doc_count(ctx).await;
     let row = ctx.seed_inbox_epz().await;
     let dps = ctx.new_dps(); // offline branch never touches the wire
-    let guard = ctx.gate.clone().lock_owned().await;
-    let result = inline::run(
-        &ctx.pool,
-        &ctx.pool_secure,
-        &dps,
-        &ctx.sign_ctx,
-        &ctx.fn_sign,
-        &guard,
-        &row,
-        ctx.budget_gate(),
-    )
-    .await;
-    drop(guard);
+    let result = through_the_write_path(ctx, dps, &row).await;
     match result {
         Ok(_) => {
             ctx.last_row = Some(row.clone());
@@ -3138,7 +3092,7 @@ async fn l5_probe(ctx: &mut FuzzCtx, kind: L5Kind) -> RealOutcome {
     let row = seed_inbox_keyed_payload(
         &ctx.pool,
         &ctx.fn_id,
-        &ctx.cashier,
+        ctx.cashier.as_deref(),
         &idem,
         "SELL",
         &converted.payload_json,
@@ -3148,19 +3102,7 @@ async fn l5_probe(ctx: &mut FuzzCtx, kind: L5Kind) -> RealOutcome {
     .await;
     let dps = ctx.new_dps();
     load_script(&dps, &DpsScript::ack_path());
-    let guard = ctx.gate.clone().lock_owned().await;
-    let result = inline::run(
-        &ctx.pool,
-        &ctx.pool_secure,
-        &dps,
-        &ctx.sign_ctx,
-        &ctx.fn_sign,
-        &guard,
-        &row,
-        ctx.budget_gate(),
-    )
-    .await;
-    drop(guard);
+    let result = through_the_write_path(ctx, dps, &row).await;
     match result {
         Ok(_) => {
             ctx.last_row = Some(row.clone());
@@ -3261,7 +3203,7 @@ async fn paid_receipt(
     let row = seed_inbox_keyed_payload(
         &ctx.pool,
         &ctx.fn_id,
-        &ctx.cashier,
+        ctx.cashier.as_deref(),
         &idem,
         command_type,
         &converted.payload_json,
@@ -3271,19 +3213,7 @@ async fn paid_receipt(
     .await;
     let dps = ctx.new_dps();
     load_script(&dps, &DpsScript::ack_path());
-    let guard = ctx.gate.clone().lock_owned().await;
-    let result = inline::run(
-        &ctx.pool,
-        &ctx.pool_secure,
-        &dps,
-        &ctx.sign_ctx,
-        &ctx.fn_sign,
-        &guard,
-        &row,
-        ctx.budget_gate(),
-    )
-    .await;
-    drop(guard);
+    let result = through_the_write_path(ctx, dps, &row).await;
     match result {
         Ok(_) => {
             cover(format!(
@@ -3327,7 +3257,7 @@ struct LastRounded {
 /// production binding does (`InlineWritePath::fiscalize_attached`).
 struct RoundedDoor<'a> {
     ctx: &'a FuzzCtx,
-    dps: ScriptedDps,
+    dps: Arc<ScriptedDps>,
     /// The row it was handed and what it answered (a refusal in words).
     seen: std::sync::Mutex<Option<(InboxRow, SeenOutcome)>>,
 }
@@ -3348,22 +3278,10 @@ impl prro::runtime::ingress::seam::WritePathEntry for RoundedDoor<'_> {
         let mut row = row.clone();
         row.business_ts = Some(ctx.now_ts());
         row.received_at = ctx.now_ts();
-        let guard = ctx.gate.clone().lock_owned().await;
-        let result = inline::run(
-            &ctx.pool,
-            &ctx.pool_secure,
-            &self.dps,
-            &ctx.sign_ctx,
-            &ctx.fn_sign,
-            &guard,
-            &row,
-            ctx.budget_gate(),
-        )
-        .await;
-        if let Err(refusal) = &result {
+        let result = through_the_write_path(ctx, Arc::clone(&self.dps), &row).await;
+        if let (Err(refusal), None) = (&result, &ctx.binding) {
             inline::release_refused_request(&ctx.pool, &row, refusal).await;
         }
-        drop(guard);
         let said = match &result {
             Ok(outcome) => Ok(outcome.clone()),
             Err(refusal) => Err(format!("{refusal:?}")),
@@ -3424,7 +3342,7 @@ async fn rounded_receipt(ctx: &mut FuzzCtx, r: &RoundedReceipt, script: &DpsScri
         load_script(&dps, script);
         let door = RoundedDoor {
             ctx,
-            dps,
+            dps: Arc::new(dps),
             seen: std::sync::Mutex::new(None),
         };
         let resp = Box::pin(handle_command(
@@ -3731,11 +3649,17 @@ impl prro::transports::dps::channel::DpsChannel for ServerWithContent<'_> {
 /// (`sha256("b10-end-<fn>-<session hex>")[..16]`, `slice3::end_request_id`, which the other
 /// binaries sharing this file do not carry).
 pub async fn held_session_end(pool: &SqlitePool, fiscal_number: &str) -> bool {
-    let row: Option<(Vec<u8>, Option<String>)> = sqlx::query_as(&format!(
+    held_end(pool, fiscal_number).await == Some(true)
+}
+
+/// Does the register's resting transient hold hold the END of the session being delivered, whatever
+/// its shifts are — and is it, over the shifts as they are now, the held resolver's
+/// ([`held_session_end`])? `None`: what rests is not the END.
+pub async fn held_end(pool: &SqlitePool, fiscal_number: &str) -> Option<bool> {
+    let row: Option<(Vec<u8>, Option<String>, bool)> = sqlx::query_as(&format!(
         "SELECT fd.request_id, (SELECT lower(hex(s.offline_session_id)) FROM offline_sessions s \
-                WHERE s.fiscal_number = dr.fiscal_number AND s.state = 'DRAINING') \
-         {} AND dr.fiscal_number = ? \
-           AND ((ns.shift_state <> 'REQUIRES_MANUAL_RECONCILIATION' \
+                WHERE s.fiscal_number = dr.fiscal_number AND s.state = 'DRAINING'), \
+                ((ns.shift_state <> 'REQUIRES_MANUAL_RECONCILIATION' \
                  AND NOT EXISTS(SELECT 1 FROM shifts sh WHERE sh.fiscal_number = dr.fiscal_number \
                                   AND sh.state = 'REQUIRES_MANUAL_RECONCILIATION')) \
              OR (EXISTS(SELECT 1 FROM fiscal_documents own \
@@ -3746,18 +3670,17 @@ pub async fn held_session_end(pool: &SqlitePool, fiscal_number: &str) -> bool {
                  AND NOT EXISTS(SELECT 1 FROM audit_log a \
                                  WHERE a.event_type = 'OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL' \
                                    AND json_extract(a.event_payload_json, '$.document_id') = \
-                                       lower(hex(fd.document_id)))))",
+                                       lower(hex(fd.document_id))))) \
+         {} AND dr.fiscal_number = ?",
         prro::db::repositories::delivery_reservation::HELD_TRANSIENT_HOLD_FROM_WHERE
     ))
     .bind(fiscal_number)
     .fetch_optional(pool)
     .await
     .expect("read the held END");
-    let Some((request_id, Some(session))) = row else {
-        return false;
-    };
-    let digest = Sha256::digest(format!("b10-end-{fiscal_number}-{session}").as_bytes());
-    request_id == digest[..16]
+    let (request_id, session, settled) = row?;
+    let digest = Sha256::digest(format!("b10-end-{fiscal_number}-{}", session?).as_bytes());
+    (request_id == digest[..16]).then_some(settled)
 }
 
 /// Lost answer (audit row 10, F10) — ONE pass of the held resolver, through production's own
@@ -4186,19 +4109,7 @@ async fn online_service_in(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome
     let row = ctx.seed_inbox_service_in().await;
     let dps = ctx.new_dps();
     load_script(&dps, script);
-    let guard = ctx.gate.clone().lock_owned().await;
-    let result = inline::run(
-        &ctx.pool,
-        &ctx.pool_secure,
-        &dps,
-        &ctx.sign_ctx,
-        &ctx.fn_sign,
-        &guard,
-        &row,
-        ctx.budget_gate(),
-    )
-    .await;
-    drop(guard);
+    let result = through_the_write_path(ctx, dps, &row).await;
     match result {
         Ok(_) => {
             ctx.last_row = Some(row.clone());
@@ -4221,19 +4132,7 @@ async fn online_service_out(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcom
     let row = ctx.seed_inbox_service_out().await;
     let dps = ctx.new_dps();
     load_script(&dps, script);
-    let guard = ctx.gate.clone().lock_owned().await;
-    let result = inline::run(
-        &ctx.pool,
-        &ctx.pool_secure,
-        &dps,
-        &ctx.sign_ctx,
-        &ctx.fn_sign,
-        &guard,
-        &row,
-        ctx.budget_gate(),
-    )
-    .await;
-    drop(guard);
+    let result = through_the_write_path(ctx, dps, &row).await;
     match result {
         Ok(_) => {
             ctx.last_row = Some(row.clone());
@@ -4251,19 +4150,7 @@ async fn online_shift_open(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome
     let row = ctx.seed_inbox_shift_open().await;
     let dps = ctx.new_dps();
     load_script(&dps, script);
-    let guard = ctx.gate.clone().lock_owned().await;
-    let result = inline::run(
-        &ctx.pool,
-        &ctx.pool_secure,
-        &dps,
-        &ctx.sign_ctx,
-        &ctx.fn_sign,
-        &guard,
-        &row,
-        ctx.budget_gate(),
-    )
-    .await;
-    drop(guard);
+    let result = through_the_write_path(ctx, dps, &row).await;
     match result {
         Ok(_outcome) => {
             let observed = ctx.observe_doc_by_request_id(&row.request_id).await;
@@ -4284,19 +4171,7 @@ async fn offline_shift_open(ctx: &mut FuzzCtx) -> RealOutcome {
     let begin_before = begin_doc_count(ctx).await;
     let row = ctx.seed_inbox_shift_open().await;
     let dps = ctx.new_dps(); // offline branch never touches the wire
-    let guard = ctx.gate.clone().lock_owned().await;
-    let result = inline::run(
-        &ctx.pool,
-        &ctx.pool_secure,
-        &dps,
-        &ctx.sign_ctx,
-        &ctx.fn_sign,
-        &guard,
-        &row,
-        ctx.budget_gate(),
-    )
-    .await;
-    drop(guard);
+    let result = through_the_write_path(ctx, dps, &row).await;
     match result {
         Ok(_outcome) => {
             ctx.last_row = Some(row.clone());
@@ -4320,19 +4195,7 @@ async fn online_z_report(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome {
     let row = ctx.seed_inbox_z_report().await;
     let dps = ctx.new_dps();
     load_script(&dps, script);
-    let guard = ctx.gate.clone().lock_owned().await;
-    let result = inline::run(
-        &ctx.pool,
-        &ctx.pool_secure,
-        &dps,
-        &ctx.sign_ctx,
-        &ctx.fn_sign,
-        &guard,
-        &row,
-        ctx.budget_gate(),
-    )
-    .await;
-    drop(guard);
+    let result = through_the_write_path(ctx, dps, &row).await;
     match result {
         Ok(_outcome) => {
             let observed = ctx.observe_doc_by_request_id(&row.request_id).await;
@@ -4355,19 +4218,7 @@ async fn offline_z_report(ctx: &mut FuzzCtx) -> RealOutcome {
     let begin_before = begin_doc_count(ctx).await;
     let row = ctx.seed_inbox_z_report().await;
     let dps = ctx.new_dps();
-    let guard = ctx.gate.clone().lock_owned().await;
-    let result = inline::run(
-        &ctx.pool,
-        &ctx.pool_secure,
-        &dps,
-        &ctx.sign_ctx,
-        &ctx.fn_sign,
-        &guard,
-        &row,
-        ctx.budget_gate(),
-    )
-    .await;
-    drop(guard);
+    let result = through_the_write_path(ctx, dps, &row).await;
     match result {
         Ok(_outcome) => {
             ctx.last_row = Some(row.clone());
@@ -4521,19 +4372,7 @@ async fn sell_with_closed_shift(ctx: &mut FuzzCtx) -> RealOutcome {
     }
     let row = ctx.seed_inbox_sell().await;
     let dps = ctx.new_dps();
-    let guard = ctx.gate.clone().lock_owned().await;
-    let result = inline::run(
-        &ctx.pool,
-        &ctx.pool_secure,
-        &dps,
-        &ctx.sign_ctx,
-        &ctx.fn_sign,
-        &guard,
-        &row,
-        ctx.budget_gate(),
-    )
-    .await;
-    drop(guard);
+    let result = through_the_write_path(ctx, dps, &row).await;
     match result {
         Ok(_) => RealOutcome::Doc(ctx.observe_doc_by_request_id(&row.request_id).await),
         Err(e) => RealOutcome::Refused(format!("{e:?}")),
@@ -4559,19 +4398,7 @@ async fn offline_sell_during_going_online(ctx: &mut FuzzCtx) -> RealOutcome {
     }
     let row = ctx.seed_inbox_sell().await;
     let dps = ctx.new_dps();
-    let guard = ctx.gate.clone().lock_owned().await;
-    let result = inline::run(
-        &ctx.pool,
-        &ctx.pool_secure,
-        &dps,
-        &ctx.sign_ctx,
-        &ctx.fn_sign,
-        &guard,
-        &row,
-        ctx.budget_gate(),
-    )
-    .await;
-    drop(guard);
+    let result = through_the_write_path(ctx, dps, &row).await;
     match result {
         Ok(_) => RealOutcome::Doc(ctx.observe_doc_by_request_id(&row.request_id).await),
         Err(e) => RealOutcome::Refused(format!("{e:?}")),
@@ -4592,19 +4419,7 @@ async fn duplicate_idem_key(ctx: &mut FuzzCtx) -> RealOutcome {
         );
     };
     let dps = ctx.new_dps(); // a replay resolves from the ledger — no fresh wire
-    let guard = ctx.gate.clone().lock_owned().await;
-    let result = inline::run(
-        &ctx.pool,
-        &ctx.pool_secure,
-        &dps,
-        &ctx.sign_ctx,
-        &ctx.fn_sign,
-        &guard,
-        &row,
-        ctx.budget_gate(),
-    )
-    .await;
-    drop(guard);
+    let result = through_the_write_path(ctx, dps, &row).await;
     match result {
         Ok(_) => RealOutcome::Doc(ctx.observe_doc_by_request_id(&row.request_id).await),
         Err(e) => RealOutcome::Refused(format!("{e:?}")),
@@ -5049,7 +4864,7 @@ async fn seed_offline_code(pool: &SqlitePool, fn_id: &str, code_lnd: i64) {
 async fn seed_inbox_keyed(
     pool: &SqlitePool,
     fn_id: &str,
-    cashier: &str,
+    cashier: Option<&str>,
     idem: &str,
     operation_type: &str,
     business_ts: &str,
@@ -5074,7 +4889,7 @@ async fn seed_inbox_keyed(
 async fn seed_inbox_keyed_payload(
     pool: &SqlitePool,
     fn_id: &str,
-    cashier: &str,
+    cashier: Option<&str>,
     idem: &str,
     operation_type: &str,
     payload_json: &str,
@@ -5095,7 +4910,7 @@ async fn seed_inbox_keyed_payload(
             payload_json: payload_json.into(),
             payload_sha256_canonical,
             correlation_id: None,
-            signed_by_cashier_id: Some(cashier.into()),
+            signed_by_cashier_id: cashier.map(str::to_string),
             driver_id: Some(DRIVER.into()),
             business_ts: Some(business_ts.into()),
             total_sum_kop,
@@ -5114,7 +4929,7 @@ async fn seed_inbox_keyed_payload(
         payload_sha256_canonical,
         correlation_id: None,
         received_at: business_ts.into(),
-        signed_by_cashier_id: Some(cashier.into()),
+        signed_by_cashier_id: cashier.map(str::to_string),
         driver_id: Some(DRIVER.into()),
         business_ts: Some(business_ts.into()),
         total_sum_kop,

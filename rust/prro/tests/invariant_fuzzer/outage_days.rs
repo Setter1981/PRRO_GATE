@@ -11,13 +11,14 @@
 
 use proptest::prelude::*;
 
+use prro::db::models::enums::ShiftState;
 use prro::db::repositories::shifts;
 
 use crate::interp::{self, FuzzCtx};
 use crate::model::{DetachedShift, RefModel, FIXTURE_CASHIER};
 use crate::op::{DpsScript, Op, OperatorResolutionKind, WireResponse};
 use crate::slice3::{s3_op, S3Op};
-use crate::time_model::Lifted;
+use crate::time_model::{Lifted, SHIFT_LIMIT_SECONDS};
 
 /// The cashiers a day's shift may be opened by; the first opened every fixture shift.
 pub const CASHIERS: [&str; 3] = [FIXTURE_CASHIER, "fuzz-outage-2", "fuzz-outage-3"];
@@ -201,6 +202,194 @@ pub fn outage_case() -> impl Strategy<Value = OutageCase> {
             steps,
         }
     })
+}
+
+// ─── a day and more over a shift that is closed (bd PRRO_GATE-s3yt) ───────────────
+
+/// What the cashier tries over a closed shift: a sale, an X and a Z always, in any order, and
+/// some of the rest. `online` by the register's mode.
+fn tried(online: bool) -> impl Strategy<Value = Vec<S3Op>> {
+    let ack = DpsScript::ack_path;
+    let (always, now_and_then) = if online {
+        (
+            vec![Op::OnlineSell(ack()), Op::XReport, Op::OnlineZReport(ack())],
+            vec![
+                Op::OnlineReturn(ack()),
+                Op::OnlineServiceIn(ack()),
+                Op::OnlineServiceOut(ack()),
+                Op::OnlineEpz(ack()),
+                Op::PaidSell(crate::op::PaidShape::ExactCash),
+                Op::AutoZTick,
+            ],
+        )
+    } else {
+        (
+            vec![Op::OfflineSell, Op::XReport, Op::OfflineZReport],
+            vec![
+                Op::OfflineReturn,
+                Op::OfflineServiceIn,
+                Op::OfflineServiceOut,
+                Op::OfflineEpz,
+                Op::PaidSell(crate::op::PaidShape::ExactCash),
+                Op::AutoZTick,
+            ],
+        )
+    };
+    prop::sample::subsequence(now_and_then, 0..=3).prop_flat_map(move |some| {
+        let mut steps: Vec<S3Op> = always.iter().cloned().map(core).collect();
+        steps.extend(some.into_iter().map(core));
+        Just(steps).prop_shuffle()
+    })
+}
+
+/// The night, the weekend — or an hour or two, too short for the Z gate to go over a receipt that
+/// is still unconfirmed because of the shift's age.
+fn a_while() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        3 => (86_400_i64..=259_200).prop_map(Op::AdvanceClock),
+        1 => (60_i64..=7_200).prop_map(Op::AdvanceClock),
+    ]
+}
+
+/// The register's own shift, opened in the story (the fixture's has no opening document, so no
+/// age), sold on and closed: online; offline, and the link returns before anybody opens the next;
+/// or closed offline over an online sale nobody has confirmed. It ends online, the shift CLOSED.
+fn closed_by_its_z() -> impl Strategy<Value = Vec<S3Op>> {
+    let ack = DpsScript::ack_path;
+    let start_online = move || {
+        vec![
+            core(Op::GoOnline(ack())),
+            core(Op::OnlineZReport(ack())),
+            core(Op::OnlineShiftOpen(ack())),
+        ]
+    };
+    let online = (1..=2usize).prop_map(move |sales| {
+        let mut steps = start_online();
+        steps.extend(vec![core(Op::OnlineSell(ack())); sales]);
+        steps.push(core(Op::OnlineZReport(ack())));
+        steps
+    });
+    // The link is gone with the shift closed for a while too: tried over the closing shift.
+    let still_offline = || {
+        prop::option::weighted(
+            0.5,
+            (a_while(), tried(false)).prop_map(|(clock, tried)| {
+                let mut steps = vec![core(clock)];
+                steps.extend(tried);
+                steps
+            }),
+        )
+    };
+    let offline =
+        (1..=2usize, 0..CASHIERS.len(), still_offline()).prop_map(move |(sales, opener, tried)| {
+            let mut steps = vec![
+                core(Op::OfflineZReport),
+                S3Op::OfflineShiftOpenBy(u8::try_from(opener).expect("a small index")),
+            ];
+            steps.extend(vec![core(Op::OfflineSell); sales]);
+            steps.push(core(Op::OfflineZReport));
+            steps.extend(tried.into_iter().flatten());
+            steps.push(core(Op::GoOnline(ack())));
+            steps
+        });
+    let over_an_unconfirmed_sale = still_offline().prop_map(move |tried| {
+        let mut steps = start_online();
+        steps.extend([
+            core(Op::OnlineSell(DpsScript::send_ack_then_last_not_found())),
+            S3Op::GoOffline,
+            core(Op::OfflineZReport),
+        ]);
+        steps.extend(tried.into_iter().flatten());
+        steps.push(core(Op::GoOnline(ack())));
+        steps
+    });
+    prop_oneof![2 => online, 2 => offline, 2 => over_an_unconfirmed_sale]
+}
+
+/// Open, sale, Z — then the clock moves, usually by one to three days, and only then somebody
+/// comes: a sale, an X, a Z over the closed shift, the next open, its first sale.
+pub fn closed_shift_case() -> impl Strategy<Value = OutageCase> {
+    (
+        closed_by_its_z(),
+        a_while(),
+        tried(true),
+        regime(),
+        any::<bool>(),
+        prop::collection::vec(s3_op(), 0..=2),
+    )
+        .prop_map(|(mut steps, clock, tried, lifted, carry, after)| {
+            steps.push(core(clock));
+            steps.extend(tried);
+            steps.push(core(Op::OnlineShiftOpen(DpsScript::ack_path())));
+            steps.push(core(Op::OnlineSell(DpsScript::ack_path())));
+            steps.extend(after);
+            OutageCase {
+                codes: 20,
+                carry,
+                lifted,
+                steps,
+            }
+        })
+}
+
+/// What `step` is asked over, when that is a shift that is over (`model` — before the step): closed,
+/// or closed offline and not delivered yet; a day and more after its opening; while a receipt of it
+/// still waits for its confirmation. The step's counters, for a step that ran.
+pub fn asked_over_a_closed_shift(model: &RefModel, step: &S3Op) -> Vec<String> {
+    let S3Op::Core(op) = step else {
+        return Vec::new();
+    };
+    let shift = match model.shift_state {
+        ShiftState::Closed => CLOSED,
+        ShiftState::ClosingLocalPendingDrain => CLOSING,
+        _ => return Vec::new(),
+    };
+    let opened = model.shift_open_lnds.iter().next_back();
+    let age = opened
+        .and_then(|lnd| model.time.docs.get(lnd))
+        .map(|(at, _)| (model.time.now - *at).num_seconds());
+    let kind = format!("{op:?}");
+    let kind = kind.split('(').next().unwrap_or_default();
+    let mut labels = Vec::new();
+    if age.is_some_and(|age| age >= SHIFT_LIMIT_SECONDS) {
+        labels.push(format!("{shift}{A_DAY_ON}{kind}"));
+    }
+    if !model.z_quiescence_pending().is_empty() {
+        labels.push(format!("{shift}{UNCONFIRMED}{kind}"));
+    }
+    labels
+}
+
+const CLOSED: &str = "shift over, closed, ";
+const CLOSING: &str = "shift over, closed offline, ";
+const A_DAY_ON: &str = "a day on: ";
+const UNCONFIRMED: &str = "a receipt unconfirmed: ";
+
+/// The lane is for this: each asked over a closed shift in at least a quarter of the cases a day
+/// on; the second Z over an unconfirmed receipt, and each asked over a shift closed offline on a
+/// register still offline a day on, in one of sixteen.
+pub fn hold_the_reach_over_a_closed_shift(cases: u32) {
+    let met = interp::coverage();
+    for (label, n) in met.iter().filter(|(l, _)| l.starts_with("shift over, ")) {
+        eprintln!("TRACE closed shift {n:>5}  {label}");
+    }
+    let cases = usize::try_from(cases).expect("a number of cases");
+    for (label, at_least) in [
+        (format!("{CLOSED}{A_DAY_ON}OnlineSell"), cases / 4),
+        (format!("{CLOSED}{A_DAY_ON}XReport"), cases / 4),
+        (format!("{CLOSED}{A_DAY_ON}OnlineZReport"), cases / 4),
+        (format!("{CLOSED}{A_DAY_ON}OnlineShiftOpen"), cases / 4),
+        (format!("{CLOSED}{UNCONFIRMED}OnlineZReport"), cases / 16),
+        (format!("{CLOSING}{A_DAY_ON}OfflineSell"), cases / 16),
+        (format!("{CLOSING}{A_DAY_ON}XReport"), cases / 16),
+        (format!("{CLOSING}{A_DAY_ON}OfflineZReport"), cases / 16),
+    ] {
+        let n = met.get(&label).copied().unwrap_or(0);
+        assert!(
+            n >= at_least.max(1),
+            "{label}: {n} in {cases} cases, not {at_least}"
+        );
+    }
 }
 
 /// What the second register does meanwhile: online work, its shift closed (which frees its
