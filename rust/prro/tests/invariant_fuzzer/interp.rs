@@ -2416,8 +2416,11 @@ async fn through_the_write_path(
             BindingsRegistry::build_from_db(&ctx.pool_secure, &ctx.pool, dps, keys.as_ref())
                 .await
                 .expect("the register's keys");
-        let binding =
-            InlineWritePath::new_with_clock(ctx.app.clone(), Arc::new(registry), ctx.clock_handle());
+        let binding = InlineWritePath::new_with_clock(
+            ctx.app.clone(),
+            Arc::new(registry),
+            ctx.clock_handle(),
+        );
         return binding.fiscalize(row).await;
     }
     let guard = ctx.gate.clone().lock_owned().await;

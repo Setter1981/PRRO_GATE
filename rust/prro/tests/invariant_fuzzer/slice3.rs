@@ -645,9 +645,9 @@ pub async fn active_session_hex(ctx: &FuzzCtx) -> Option<String> {
 ///
 /// Neither half can move inside a fault window on a held shift: `cash_balance_kop` is written
 /// only when a shift row is created and at its CLOSED edge, and nothing that carries money is issued
-/// into a held shift (asserted: the count of such documents). So the model keeps its OWN anchor and legs for
-/// it; the states that decide which legs count are still adopted from the ledger, and the drawer
-/// is still derived per read — the model mirrors production's derivation, not its number.
+/// into a held shift (asserted: the count of such documents). So the model keeps its OWN anchor and
+/// legs for it; the states that decide which legs count are still adopted from the ledger, and the
+/// drawer is still derived per read — the model mirrors production's derivation, not its number.
 ///
 /// The shift's Z payment forms go the same way (CI find on #541, `harness_slice3` seed
 /// `cc 00f44a40…a216`, adjudicated MODEL gap). The re-sync scopes `forms_by_lnd` by the same

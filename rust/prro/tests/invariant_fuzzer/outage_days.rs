@@ -280,8 +280,8 @@ fn closed_by_its_z() -> impl Strategy<Value = Vec<S3Op>> {
             }),
         )
     };
-    let offline = (1..=2usize, 0..CASHIERS.len(), still_offline()).prop_map(
-        move |(sales, opener, tried)| {
+    let offline =
+        (1..=2usize, 0..CASHIERS.len(), still_offline()).prop_map(move |(sales, opener, tried)| {
             let mut steps = vec![
                 core(Op::OfflineZReport),
                 S3Op::OfflineShiftOpenBy(u8::try_from(opener).expect("a small index")),
@@ -291,8 +291,7 @@ fn closed_by_its_z() -> impl Strategy<Value = Vec<S3Op>> {
             steps.extend(tried.into_iter().flatten());
             steps.push(core(Op::GoOnline(ack())));
             steps
-        },
-    );
+        });
     let over_an_unconfirmed_sale = still_offline().prop_map(move |tried| {
         let mut steps = start_online();
         steps.extend([

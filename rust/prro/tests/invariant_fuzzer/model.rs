@@ -1049,9 +1049,7 @@ impl RefModel {
             Some("SHIFT_CLOSING_IN_FLIGHT")
         } else if of_the_shift && !in_session {
             Some("OFFLINE_LIFECYCLE_NO_SESSION")
-        } else if of_the_shift
-            && self.session_has_begin
-            && self.codes_consumed >= self.codes_issued
+        } else if of_the_shift && self.session_has_begin && self.codes_consumed >= self.codes_issued
         {
             Some("OFFLINE_LIFECYCLE_POOL_EMPTY")
         } else if online && self.has_write_gate_blocker() {
