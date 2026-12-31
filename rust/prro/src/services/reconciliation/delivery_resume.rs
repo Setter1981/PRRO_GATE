@@ -927,7 +927,7 @@ async fn unopened_shift(
     let before = match newest_critical(&mut *conn, shift_id).await? {
         Some((stop, event, payload))
             if UNOPENED_SHIFT_EVIDENCE.contains(&event.as_str())
-                && !returned_after(&mut *conn, fiscal_number, stop).await? =>
+                && !returned_after(&mut *conn, fiscal_number, shift_id, stop).await? =>
         {
             payload["current_shift_state"].as_str().map(str::to_string)
         }
@@ -1123,13 +1123,15 @@ async fn newest_critical(
     }))
 }
 
-/// Whether the register's shifts were returned after the journal row `stop` (by `audit_id`, the
-/// order the rows were written in — not by time): a resume, or a ruling on the shift's own
-/// `SHIFT_OPEN` / Z, which takes the shift back itself ([`return_held_documents_shift`]) and
-/// records it as `shift_before_stop` of its own row (entity: the reservation).
+/// Whether the shift was returned after the journal row `stop` (by `audit_id`, the order the rows
+/// were written in — not by time): a resume, which returns every shift of the register, or a ruling
+/// on the shift's own `SHIFT_OPEN` / Z, which takes that shift alone back itself
+/// ([`return_held_documents_shift`]) and records it as `shift_before_stop` of its own row (entity:
+/// the reservation) — a detached shift beside it still waits for the resume.
 async fn returned_after(
     conn: &mut SqliteConnection,
     fiscal_number: &str,
+    shift_id: ShiftId,
     stop: i64,
 ) -> sqlx::Result<bool> {
     sqlx::query_scalar(
@@ -1139,7 +1141,8 @@ async fn returned_after(
              OR EXISTS(SELECT 1 FROM delivery_reservation dr \
                        JOIN audit_log a ON a.entity_type = 'delivery_reservation' \
                         AND a.entity_id = lower(hex(dr.reservation_id)) \
-                       WHERE dr.fiscal_number = ?1 AND a.audit_id > ?3 \
+                       JOIN fiscal_documents fd ON fd.document_id = dr.document_id \
+                       WHERE dr.fiscal_number = ?1 AND a.audit_id > ?3 AND fd.shift_id = ?4 \
                          AND a.event_type = 'OPERATOR_COMPLETION' \
                          AND json_extract(a.event_payload_json, '$.shift_before_stop') \
                              IS NOT NULL)",
@@ -1147,6 +1150,7 @@ async fn returned_after(
     .bind(fiscal_number)
     .bind(RESUMED_EVENT)
     .bind(stop)
+    .bind(DbShiftId(shift_id))
     .fetch_one(&mut *conn)
     .await
 }
@@ -1169,7 +1173,7 @@ async fn stop_evidence(
         Some((_, event, _)) if event != DRAIN_STOP_EVENT => {
             format!("{event} as its newest critical entry, not the drain's stop")
         }
-        Some((stop, _, _)) if returned_after(conn, fiscal_number, stop).await? => {
+        Some((stop, _, _)) if returned_after(conn, fiscal_number, shift_id, stop).await? => {
             return Ok(Err(ResumeRefused::StopAlreadyResumed {
                 shift_id: shift_hex,
             }))
@@ -1245,11 +1249,11 @@ pub async fn resume_after_ruling(
 /// The post-step of a "not accepted" ruling, repeated by the drain's next pass when the
 /// process died between the ruling's transaction and the post-step's: the start leaves a
 /// `GOING_ONLINE` register to the drain, and the drain does nothing over a shift in manual
-/// reconciliation. Only for that stop — the newest Critical row of the current shift is the
-/// drain's stop on a document that is ruled out now, and every check passes (D7: the shift
-/// was not returned from that stop already) — else a quiet `Ok(None)`, nothing written (the pass
-/// repeats every minute). A ruled-out document is never sent again, so no later stop can name it:
-/// the repair cannot loop.
+/// reconciliation. Only for that stop — the newest Critical row of the current shift (of a detached
+/// one, when the current is not there) is the drain's stop on a document that is ruled out now, and
+/// every check passes (D7: the shift was not returned from that stop already) — else a quiet
+/// `Ok(None)`, nothing written (the pass repeats every minute). A ruled-out document is never sent
+/// again, so no later stop can name it: the repair cannot loop.
 /// A stop whose document was ruled `Accepted` is not repeated here: the tax service may not show
 /// that document after all and the drain stops on it again — that is for a person
 /// (`resume-delivery`, «Продовжити передачу»).
@@ -1289,14 +1293,17 @@ pub(crate) async fn resume_ruled_out_stop(
     }
 }
 
-/// Whether the current shift's newest Critical row is the drain's stop on a document that a person
-/// ruled out since.
+/// Whether the newest Critical row of the shift in manual reconciliation is the drain's stop on a
+/// document that a person ruled out since. The current shift's; when it is not there — the ruling was
+/// on its own Z and took it back itself — the oldest detached one's: a stop writes the same document
+/// into the row of every shift it moves.
 async fn stopped_on_a_ruled_out_document(
     conn: &mut SqliteConnection,
     fiscal_number: &str,
 ) -> sqlx::Result<bool> {
     let reads = manual_reconciliation(&mut *conn, fiscal_number).await?;
-    let Some(shift_id) = reads.current.filter(|_| reads.current_rmr) else {
+    let current = reads.current.filter(|_| reads.current_rmr);
+    let Some(shift_id) = current.or(reads.detached.first().copied()) else {
         return Ok(false);
     };
     let document = match newest_critical(&mut *conn, shift_id).await? {

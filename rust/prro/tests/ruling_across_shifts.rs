@@ -686,19 +686,29 @@ async fn an_opening_and_the_sessions_begin_are_only_sent_again() {
 }
 
 /// The Z of the register's CURRENT shift, another shift standing closed beside it: given up as
-/// anywhere — the shift is open again, and its next Z carries the number.
+/// anywhere — the shift is open again, and its next Z carries the number. The ruling takes that shift
+/// back itself, the closed one comes back with the post-step — or, the process dead between the two,
+/// with the drain's next pass.
 #[tokio::test]
 async fn the_z_of_the_current_shift_is_given_up_beside_a_closed_one() {
     for mode in MODES {
-        let days = [day(CASHIER_A, None), day(CASHIER_B, None)];
-        let (g, _) = outage(mode, &days).await;
-        let pool = g.app.db();
-        refused_at(&g, "z-2").await;
-        assert_eq!(shift_states(pool).await, [RMR, RMR], "the stop");
-        ruled(&g, &[CLPD, OLPD]).await;
-        assert_eq!(doc_state(pool, "z-2").await, RMR);
-        comes_through(&g, &["CLOSED", "OPENED"]).await;
-        sells_and_closes(&g, CASHIER_B, &[1, 2]).await;
+        for whole_ruling in [true, false] {
+            let days = [day(CASHIER_A, None), day(CASHIER_B, None)];
+            let (g, _) = outage(mode, &days).await;
+            refused_at(&g, "z-2").await;
+            assert_eq!(shift_states(g.app.db()).await, [RMR, RMR], "the stop");
+            let g = if whole_ruling {
+                ruled(&g, &[CLPD, OLPD]).await;
+                g
+            } else {
+                let g = rule_and_die(g).await;
+                assert_eq!(shift_states(g.app.db()).await, [RMR, OLPD], "fixture");
+                g
+            };
+            assert_eq!(doc_state(g.app.db(), "z-2").await, RMR);
+            comes_through(&g, &["CLOSED", "OPENED"]).await;
+            sells_and_closes(&g, CASHIER_B, &[1, 2]).await;
+        }
     }
 }
 
