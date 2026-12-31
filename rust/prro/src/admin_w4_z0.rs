@@ -1999,7 +1999,7 @@ pub async fn caller_access(
 
     ensure_fn_in_config(pool_main, fn_id).await?;
     let read = async {
-        sqlx::Result::Ok(CallerAccess {
+        Ok::<_, sqlx::Error>(CallerAccess {
             settings: ingress_callers::settings(pool_main, fn_id).await?,
             answers_at: page_listeners::load(cfg, pool_main)
                 .await?

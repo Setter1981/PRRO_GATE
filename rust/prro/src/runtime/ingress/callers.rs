@@ -12,9 +12,10 @@
 //!    request to this computer. A page is known by its `Origin`, which it cannot change: only those
 //!    the register lists may call, and they get the CORS answers a page needs. What a form on any
 //!    page can send without asking first is refused by its `Content-Type`.
-//! 3. **The caller's key**, where the listener's SETTINGS ask for one ([`CallerSettings`]) or the
-//!    connection came by a socket that answers on the network — never by the caller's address: a
-//!    layer in front of the gateway makes every caller look local. No live key — nobody is served.
+//! 3. **The caller's key**, where the listener's SETTINGS ask for one
+//!    ([`ingress_callers::CallerSettings`]) or the connection came by a socket that answers on the
+//!    network — never by the caller's address: a layer in front of the gateway makes every caller
+//!    look local. No live key — nobody is served.
 //!
 //! The settings and the keys are read at every request: a revoked key ends at once.
 //!
@@ -40,7 +41,7 @@ use sqlx::SqlitePool;
 
 use crate::db::models::enums::Severity;
 use crate::db::repositories::audit_log;
-use crate::db::repositories::ingress_callers::{self, CallerSettings};
+use crate::db::repositories::ingress_callers;
 
 use super::accept::Connection;
 use super::server::adapter_error;
