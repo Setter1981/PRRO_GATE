@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand};
+use prro::admin_w4_z0::CallerCommand;
 use prro::operator_actions::ActionRequest;
 use prro::{config::AppConfig, App};
 use std::path::PathBuf;
@@ -891,6 +892,42 @@ enum AdminCmd {
         #[arg(long)]
         port: Option<u16>,
     },
+    /// Have a register's listener answer calling programs on other computers (`on`), or on this
+    /// computer only (`off`, the default). On the network EVERY request needs a caller's key
+    /// (`caller-key add`), from this computer too: give the programs their keys first. The channel
+    /// is plain HTTP. Runs beside a serving gateway, which moves the listener within seconds.
+    SetNetwork {
+        #[arg(long)]
+        config: PathBuf,
+        fiscal_number: String,
+        /// `on` or `off`.
+        state: String,
+    },
+    /// Ask every caller of a register for a key also while its listener answers on this computer
+    /// only: for a layer in front of the gateway, which makes every caller look local. `off` is
+    /// refused while the network is on. In force from the next request. Runs beside a serving
+    /// gateway.
+    SetCallerKeyRequired {
+        #[arg(long)]
+        config: PathBuf,
+        fiscal_number: String,
+        /// `on` or `off`.
+        state: String,
+    },
+    /// The keys of a register's calling programs: one per program, at most 8 live.
+    CallerKey {
+        #[command(subcommand)]
+        cmd: CallerKeyCmd,
+    },
+    /// The web pages that may call a register: exactly the origins given (`https://shop.example`,
+    /// `http://192.0.2.7:8080`), none given — no page may. In force from the next request. Runs
+    /// beside a serving gateway.
+    SetOrigins {
+        #[arg(long)]
+        config: PathBuf,
+        fiscal_number: String,
+        origins: Vec<String>,
+    },
     /// Change a register's offline settings: may it work offline, and its own minimum /
     /// batch of offline codes (0 — the gateway's `[offline]` numbers); the batch in force must be
     /// above the minimum in force. Only the values given change. Runs beside a serving gateway, which reads them at its next look.
@@ -1034,6 +1071,33 @@ enum AdminCmd {
         #[arg(long)]
         config: PathBuf,
         #[arg(long = "fn")]
+        fiscal_number: String,
+    },
+}
+
+/// The keys of a register's calling programs. Each command runs beside a serving gateway.
+#[derive(Subcommand, Debug)]
+enum CallerKeyCmd {
+    /// Make a key for one calling program. The key is printed once, here, and kept nowhere.
+    Add {
+        #[arg(long)]
+        config: PathBuf,
+        fiscal_number: String,
+        /// Which program the key is for.
+        #[arg(long)]
+        label: String,
+    },
+    /// Revoke a key by its id (`caller-key list`): its program is refused from the next request.
+    Revoke {
+        #[arg(long)]
+        config: PathBuf,
+        fiscal_number: String,
+        key_id: String,
+    },
+    /// Every key made, live and revoked: id, state, label — never the key.
+    List {
+        #[arg(long)]
+        config: PathBuf,
         fiscal_number: String,
     },
 }
@@ -2204,6 +2268,57 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     .map(|addr| println!("the register's listener: http://{addr}")),
                 "set-listener",
             ),
+            AdminCmd::SetNetwork {
+                config,
+                fiscal_number,
+                state,
+            } => {
+                let command =
+                    prro::admin_w4_z0::on_or_off(&state).map(CallerCommand::SetNetwork);
+                caller_dispatch(&config, &fiscal_number, command, "set-network").await
+            }
+            AdminCmd::SetCallerKeyRequired {
+                config,
+                fiscal_number,
+                state,
+            } => {
+                let command =
+                    prro::admin_w4_z0::on_or_off(&state).map(CallerCommand::SetKeyRequired);
+                caller_dispatch(&config, &fiscal_number, command, "set-caller-key-required").await
+            }
+            AdminCmd::CallerKey { cmd } => match cmd {
+                CallerKeyCmd::Add {
+                    config,
+                    fiscal_number,
+                    label,
+                } => {
+                    let command = Ok(CallerCommand::AddKey { label });
+                    caller_dispatch(&config, &fiscal_number, command, "caller-key add").await
+                }
+                CallerKeyCmd::Revoke {
+                    config,
+                    fiscal_number,
+                    key_id,
+                } => {
+                    let command = Ok(CallerCommand::RevokeKey { key_id });
+                    caller_dispatch(&config, &fiscal_number, command, "caller-key revoke").await
+                }
+                CallerKeyCmd::List {
+                    config,
+                    fiscal_number,
+                } => {
+                    let command = Ok(CallerCommand::ListKeys);
+                    caller_dispatch(&config, &fiscal_number, command, "caller-key list").await
+                }
+            },
+            AdminCmd::SetOrigins {
+                config,
+                fiscal_number,
+                origins,
+            } => {
+                let command = Ok(CallerCommand::SetOrigins(origins));
+                caller_dispatch(&config, &fiscal_number, command, "set-origins").await
+            }
             AdminCmd::SetOffline {
                 config,
                 fiscal_number,
@@ -2334,6 +2449,22 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             ),
         },
     }
+}
+
+/// Runs a command about who may call a register, prints what it says, then as [`w4z0_dispatch`].
+async fn caller_dispatch(
+    config: &std::path::Path,
+    fiscal_number: &str,
+    command: Result<CallerCommand, prro::admin_w4_z0::CfgAdminError>,
+    cmd_name: &str,
+) -> anyhow::Result<()> {
+    let result = match command {
+        Ok(command) => {
+            prro::admin_w4_z0::run_caller_command(config, fiscal_number, command).await
+        }
+        Err(refused) => Err(refused),
+    };
+    w4z0_dispatch(result.map(|said| print!("{said}")), cmd_name)
 }
 
 /// Common mutate-command CLI dispatch: prints "OK" on success or

@@ -1140,8 +1140,9 @@ prro admin set-listener --config <cfg> --fn <FN> [--port 18086]   # make one, or
   `PAGE_LISTENER_NOT_SERVING`. The gateway never moves to another port by itself (the cash-register
   program was given this one); it tries the same port every few seconds. Free the port, or choose
   another on the page.
-- Always 127.0.0.1: the page and the commands offer no other address, and a stored one that is not
-  a loopback address is not bound.
+- The listener's own address is always 127.0.0.1: the page and the commands offer no other, and a
+  stored one that is not a loopback address is not bound. Whether it answers other computers too is a
+  setting of the register: section 6d.10.
 
 Stored in the main DB (`register_listeners`, migration 058; no row = none made here). Going back to
 a program without 058 drops the table: such a register then needs a `[[listeners]]` entry.
@@ -1204,8 +1205,8 @@ times.
   of the lost `POST` is closed, and once more a few seconds later before the sale is given up.
 - An X report (`X_REPORT`) issues nothing and is not recorded: its key is always a `404`.
 - The key belongs to the register, whatever the source in the `POST`'s address.
-- The address answers only on this computer and has no password (decision D2): a local program that
-  knows a key can read that request's answer — the same program could repeat the `POST`.
+- Whoever may call the register (section 6d.10; as installed — any program of this computer) and knows a
+  request's key can read that request's answer: the same program could repeat the `POST`.
 
 ### 6d.7 Cash rounding, a text article code and the accepted sources (the ingress contract)
 
@@ -1373,6 +1374,69 @@ fiscal documents and updates do not depend on it.
   reports, no other update channel, no register sent offline. A term of forced offline that was
   taken before stands until it ends.
 - A collector older than this change does not know waiting: without a key it refuses.
+
+### 6d.10 Calling programs on other computers and in a browser
+
+As installed, a register answers the programs of its own computer and asks them nothing. Four settings
+per register change that. Each applies to the next request, with an open shift or not, and runs beside
+a serving gateway; a deregistered register refuses them (exit 65).
+
+```bash
+prro admin caller-key add <FN> --label "till 2, 1C" --config <cfg>   # prints the key ONCE
+prro admin set-network <FN> on --config <cfg>                        # other computers may call
+prro admin set-caller-key-required <FN> on --config <cfg>            # a key also on this computer
+prro admin set-origins <FN> https://shop.example --config <cfg>      # the web pages that may call
+prro admin caller-key list <FN> --config <cfg>
+prro admin caller-key revoke <FN> k1 --config <cfg>
+```
+
+**A calling program on another computer.** In this order:
+
+1. Make a key for every program that calls the register, those on the gateway's own computer
+   included, and write it into the program (`Authorization: Bearer <key>`). The gateway keeps only the
+   key's SHA-256: a lost key is not found again, make another one.
+2. `set-network <FN> on`. Within seconds the listener answers at every address of the computer, on the
+   same port (`0.0.0.0:<port>`), without a restart; a listener of `prro.toml` too. From this moment
+   every request needs a key, whoever sends it. With no live key nobody is served — the command says
+   so.
+3. Let the port through the computer's firewall.
+
+The channel is **plain HTTP**: receipts and keys can be read on the way. Use it inside your own closed
+network only.
+
+**Encryption** is a separate program in front of the gateway, on the same computer: it takes HTTPS and
+passes the requests to `127.0.0.1:<port>`. Leave the network **off** and turn
+`set-caller-key-required` **on**: through such a program every caller looks local, so the gateway
+must ask for a key. It has to pass `Authorization` on.
+
+- **Keys.** At most 8 live per register; one per program, so that one can be revoked without the
+  others. To change a key without a stop: add a new one, write it into the program, revoke the old
+  one. A revoked key is refused from the next request. A key works on its own register only.
+- **`set-caller-key-required off`** is refused while the network is on: there a key is always required.
+- **`set-network off`** brings the listener back to this computer only; requests being answered finish.
+  Whether a key is asked for then goes by `set-caller-key-required`.
+- **`set-origins`** replaces the whole list; no origin given — no page may call. An origin is
+  `scheme://host[:port]`, without a path. It is needed for a trading program that is a page in a
+  browser, on this computer too. Every other page is refused, on every register.
+- `prro doctor` prints one line per register: the address, whether a key is required, how many live
+  keys there are.
+- **If the address cannot be moved** (another program holds the port on the network's address) the
+  listener goes on answering where it did, and the audit log has one `PAGE_LISTENER_NOT_SERVING`; it is
+  tried again every few seconds.
+- Limits of every listener: 2 minutes for a request's headers (and for a connection with nothing
+  asked), 1 minute for its body, 128 connections at once. The answer itself is never cut short.
+
+Stored in the main DB (`ingress_caller_settings`, `caller_keys`, migration 061; no row = as installed).
+Going back to a program without 061 drops both: the listeners answer this computer only and ask for no
+key. **If a program in front of the gateway relies on the key, stop it before going back.**
+
+| Event | Severity | Meaning |
+|-------|----------|---------|
+| `ADMIN_FN_NETWORK_SET` | Info | `accept_network`, `previous`. |
+| `ADMIN_FN_CALLER_KEY_REQUIRED_SET` | Info | `key_required`, `previous`. |
+| `ADMIN_FN_CALLER_KEY_ADDED` / `ADMIN_FN_CALLER_KEY_REVOKED` | Info | `key_id`, `label` — never the key. |
+| `ADMIN_FN_ORIGINS_SET` | Info | `origins`, `previous`. |
+| `INGRESS_CALLER_REFUSED` | Warning | A caller was refused: `code` (`CALLER_KEY_REQUIRED`, `CALLER_KEY_INVALID`, `ORIGIN_NOT_ALLOWED`, `HOST_NOT_ALLOWED`, `CONTENT_TYPE_NOT_ALLOWED`), `peer` — its address, `path`, `host`, `origin`. Nothing was issued. One row per register, code and address in 10 minutes, and at most 64 of a register in that time; the program's log has every one. |
 
 ### 6e. Offline time limits and the emergency regime (`[offline]`)
 

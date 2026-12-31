@@ -81,6 +81,11 @@ pub async fn run(config_path: &Path, live_args: Option<LiveArgs>) -> anyhow::Res
         )
     );
 
+    // 5c. Where each register's listener answers and what it asks of a caller.
+    for line in register_lines(&cfg, &pool).await? {
+        println!("{line}");
+    }
+
     drop(secure_pool);
     println!("== ALL LOCAL CHECKS PASSED ==");
 
@@ -92,6 +97,36 @@ pub async fn run(config_path: &Path, live_args: Option<LiveArgs>) -> anyhow::Res
     drop(pool);
     drop(lock);
     Ok(())
+}
+
+/// One line per register: the address its listener answers at by the settings, whether a caller's
+/// key is required, and how many live keys there are.
+pub async fn register_lines(
+    cfg: &AppConfig,
+    main: &sqlx::SqlitePool,
+) -> anyhow::Result<Vec<String>> {
+    let mut lines = Vec::new();
+    for register in crate::db::repositories::fiscal_number_config::list_all(main).await? {
+        let fiscal_number = register.fiscal_number;
+        let access = crate::admin_w4_z0::caller_access(cfg, main, &fiscal_number).await?;
+        let address = match access.answers_at {
+            Some(at) => format!("answers at {at}"),
+            None => "has no listener".to_string(),
+        };
+        let asks = access.settings.asks_for_a_key();
+        let live = access.live_keys();
+        let (verdict, nobody) = if asks && live == 0 {
+            ("[WARN]", " — nobody is served until a key is made")
+        } else {
+            ("[OK] ", "")
+        };
+        let key = if asks { "required" } else { "not required" };
+        lines.push(format!(
+            "{verdict} register {fiscal_number}: {address}, a caller's key is {key}, live keys: \
+             {live}{nobody}"
+        ));
+    }
+    Ok(lines)
 }
 
 /// `prro doctor --registers`: ask DPS which registers the key in `PRRO_LIVE_DPS_JKS_PATH` may

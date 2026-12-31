@@ -98,6 +98,12 @@ fn named() -> Vec<(&'static str, BTreeSet<String>)> {
                     || l.contains("=> \"")
             }),
         ),
+        (
+            "callers.rs, who may call",
+            codes_in(&source("runtime/ingress/callers.rs"), |l| {
+                l.contains("pub const ") && !l.contains("_EVENT: ")
+            }),
+        ),
     ]
 }
 
@@ -144,6 +150,7 @@ fn every_code_a_command_is_answered_has_a_status_of_its_own() {
         "MISSING_DRIVER_ID",
         "EMPTY_GOODS",
         "SCHEMA_VERSION_MISMATCH",
+        "CALLER_KEY_REQUIRED",
     ] {
         assert!(seen.contains(code), "{code} was not collected");
     }

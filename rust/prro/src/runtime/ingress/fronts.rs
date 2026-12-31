@@ -29,6 +29,10 @@
 //! the settings page (`runtime::page_listeners`) join and change while the set serves
 //! ([`ListenerFronts::put_page_listener`]): the same front, server, refusal, in-flight count and
 //! stop — plus a stop of its own, for the one whose port was changed.
+//!
+//! Every listener is bound at its own address, a loopback one. It answers on the network too when
+//! its register's setting says so (`runtime::page_listeners`): [`ListenerFronts::answer_at`] replaces
+//! the socket on the same port, for a listener of either kind, while its connections go on.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -38,11 +42,12 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::Router;
 use tokio::net::TcpListener;
-use tokio::sync::{watch, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::task::JoinHandle;
 
 use crate::config::{IngressCfg, ListenerCfg, ListenerKind};
 
+use super::accept::{self, Limits, Order};
 use super::dto::PendingRestart;
 use super::server::{adapter_error, forward, not_provisioned, FrontActivator};
 
@@ -175,13 +180,41 @@ fn front_router(
 #[derive(Clone)]
 pub struct FrontPort {
     pub fiscal_number: String,
+    /// The listener's own address (the config file's or the table's), a loopback one.
     pub addr: SocketAddr,
     /// The supervised-task / log name of the listener (`ingress:rest:<fn>:<ip>:<port>`).
     pub name: String,
     slot: Arc<watch::Sender<Option<Router>>>,
+    /// Where it answers now ([`Self::answers_at`]).
+    at: Arc<Mutex<SocketAddr>>,
+    orders: mpsc::Sender<Order>,
 }
 
 impl FrontPort {
+    /// A listener bound at its own address `addr`, and what its server takes its orders from.
+    fn new(
+        fiscal_number: &str,
+        addr: SocketAddr,
+        slot: watch::Sender<Option<Router>>,
+    ) -> (Self, mpsc::Receiver<Order>) {
+        let (orders, taken) = mpsc::channel(1);
+        let port = Self {
+            fiscal_number: fiscal_number.to_string(),
+            addr,
+            name: listener_name(fiscal_number, addr),
+            slot: Arc::new(slot),
+            at: Arc::new(Mutex::new(addr)),
+            orders,
+        };
+        (port, taken)
+    }
+
+    /// The address the listener answers at now: its own, or every address of the computer
+    /// ([`ListenerFronts::answer_at`]).
+    pub fn answers_at(&self) -> SocketAddr {
+        *lock(&self.at)
+    }
+
     /// The side that puts a core's router in this listener's slot. The `:source` names it accepts
     /// are the gateway's (`[ingress] sources`), one list for a listener of the config file and a
     /// page-made one: neither can be activated without saying it.
@@ -197,6 +230,7 @@ struct Bound {
     name: String,
     /// A page-made listener's own stop ([`PagePort`]); `None` — it stops with the set only.
     own_stop: Option<watch::Receiver<bool>>,
+    orders: mpsc::Receiver<Order>,
 }
 
 /// A listener made on the settings page, and its own stop.
@@ -318,12 +352,13 @@ impl ListenerFronts {
         let mut waiting = Vec::with_capacity(bound.len());
         for (fiscal_number, addr, listener) in bound {
             let (slot, current) = watch::channel(None::<Router>);
-            let name = listener_name(&fiscal_number, addr);
+            let (port, orders) = FrontPort::new(&fiscal_number, addr, slot);
             waiting.push(Bound {
                 listener,
                 router: front_router(Arc::clone(&shared), current, fiscal_number.clone()),
-                name: name.clone(),
+                name: port.name.clone(),
                 own_stop: None,
+                orders,
             });
             tracing::info!(
                 target: "prro::runtime::ingress",
@@ -331,12 +366,7 @@ impl ListenerFronts {
                 %addr,
                 "RS-2 ingress listener bound"
             );
-            ports.push(FrontPort {
-                fiscal_number,
-                addr,
-                name,
-                slot: Arc::new(slot),
-            });
+            ports.push(port);
         }
         Ok(Self {
             shared,
@@ -402,7 +432,7 @@ impl ListenerFronts {
         let served_by = old.as_ref().and_then(|p| p.port.slot.borrow().clone());
         let (slot, current) = watch::channel(served_by);
         let (stop, own_stop) = watch::channel(false);
-        let name = listener_name(fiscal_number, addr);
+        let (port, orders) = FrontPort::new(fiscal_number, addr, slot);
         tracing::info!(
             target: "prro::runtime::ingress",
             %fiscal_number,
@@ -412,8 +442,9 @@ impl ListenerFronts {
         let bound = Bound {
             listener,
             router: front_router(Arc::clone(&self.shared), current, fiscal_number.to_string()),
-            name: name.clone(),
+            name: port.name.clone(),
             own_stop: Some(own_stop),
+            orders,
         };
         let now = match lock(&self.bound).as_mut() {
             Some(waiting) => {
@@ -425,20 +456,73 @@ impl ListenerFronts {
         if let Some(bound) = now {
             self.start(bound);
         }
-        pages.serving.push(PagePort {
-            port: FrontPort {
-                fiscal_number: fiscal_number.to_string(),
-                addr,
-                name,
-                slot: Arc::new(slot),
-            },
-            stop,
-        });
+        pages.serving.push(PagePort { port, stop });
         if let Some(old) = old {
             old.stop.send_replace(true);
             pages.replaced.retain(|p| !p.port.slot.is_closed());
             pages.replaced.push(old);
         }
+    }
+
+    /// Have the listener `port` of this set answer at `to` — another address on its own port —
+    /// from now on ([`accept`]: the socket is replaced with nothing awaited in between; the open
+    /// connections and the requests being answered go on). `Err` — `to` cannot be bound: the
+    /// listener answers where it did.
+    pub async fn answer_at(&self, port: &FrontPort, to: SocketAddr) -> std::io::Result<()> {
+        if port.answers_at() == to {
+            return Ok(());
+        }
+        if let Some(moved) = self.answer_at_before_it_is_served(port, to) {
+            return moved;
+        }
+        let gone = || std::io::Error::other("the listener does not serve any more");
+        let (done, moved) = oneshot::channel();
+        let order = Order {
+            to,
+            at: Arc::clone(&port.at),
+            done,
+        };
+        port.orders.send(order).await.map_err(|_| gone())?;
+        moved.await.map_err(|_| gone())?
+    }
+
+    /// [`Self::answer_at`] for a listener whose server is not started yet; `None` — it is.
+    fn answer_at_before_it_is_served(
+        &self,
+        port: &FrontPort,
+        to: SocketAddr,
+    ) -> Option<std::io::Result<()>> {
+        let mut bound = lock(&self.bound);
+        let waiting = bound.as_mut()?;
+        let at = waiting.iter().position(|b| b.name == port.name)?;
+        let Bound {
+            listener,
+            router,
+            name,
+            own_stop,
+            orders,
+        } = waiting.remove(at);
+        Some(match accept::moved(listener, to) {
+            Ok((listener, moved)) => {
+                waiting.push(Bound {
+                    listener,
+                    router,
+                    name,
+                    own_stop,
+                    orders,
+                });
+                if moved.is_ok() {
+                    *lock(&port.at) = to;
+                }
+                moved
+            }
+            // As a server that ended by itself: the round fails and is started anew.
+            Err(lost) => {
+                self.shared.lock().died = true;
+                self.shared.changed.notify_waiters();
+                Err(lost)
+            }
+        })
     }
 
     /// From now on every route of every listener answers `refusal` (module docs). A request
@@ -542,20 +626,21 @@ fn spawn_server(bound: Bound, shared: Arc<Shared>, stop: watch::Receiver<bool>) 
         router,
         name,
         own_stop,
+        orders,
     } = bound;
     tokio::spawn(async move {
         let (asked, asked_itself) = (stop.clone(), own_stop.clone());
-        let served = axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                match own_stop {
-                    Some(own_stop) => tokio::select! {
-                        () = asked_to_stop(stop) => {}
-                        () = asked_to_stop(own_stop) => {}
-                    },
-                    None => asked_to_stop(stop).await,
-                }
-            })
-            .await;
+        let stopped = async move {
+            match own_stop {
+                Some(own_stop) => tokio::select! {
+                    () = asked_to_stop(stop) => {}
+                    () = asked_to_stop(own_stop) => {}
+                },
+                None => asked_to_stop(stop).await,
+            }
+        };
+        let served =
+            accept::serve_with_orders(listener, router, Limits::DEFAULT, orders, stopped).await;
         if let Err(e) = &served {
             tracing::error!(target: "prro::runtime::ingress", listener = %name, error = %e, "ingress listener stopped with an error");
         }

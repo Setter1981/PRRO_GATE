@@ -181,7 +181,10 @@ futures = "0.3"
 axum = "0.7"
 tower = "0.5"
 tower-http = { version = "0.6", features = ["trace", "timeout"] }
-hyper-util = "0.1"
+# The ingress serves its connections itself (`runtime::ingress::accept`): axum's own `serve` has
+# neither a time limit on a request's headers nor a cap on connections. The features are those
+# axum turns on already.
+hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
 
 # Crate cross-deps (will be wired in M2+)
 prro_crypto = { path = "../prro_crypto" }

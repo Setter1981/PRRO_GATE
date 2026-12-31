@@ -19,11 +19,19 @@
 //! shown on the register's settings page, and the same port is tried again at every look. It is
 //! never swapped for another port: the cash-register program was told this one.
 //!
+//! **The network.** A listener's own address — the config file's or the table's — is always a loopback
+//! one. Whether it answers callers on other computers too is a setting of its register
+//! (`ingress_caller_settings.accept_network`, migration 061), and what that makes of the address is
+//! said in ONE place, [`bind_address`]: every address of the computer, the same port. It holds for the
+//! config file's listeners and the page-made ones alike; every look compares it with where the
+//! listeners answer and moves what differs ([`ListenerFronts::answer_at`]). One that cannot be moved
+//! answers where it did, and that is audited like a listener that does not serve.
+//!
 //! Nothing here touches the request flow: a page-made listener is served by the same front, with
 //! the same state, as one of the config file.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 use sqlx::SqlitePool;
@@ -35,6 +43,7 @@ use crate::app::App;
 use crate::config::{validate_rs2_loopback_binds, AppConfig, ListenerCfg, ListenerKind};
 use crate::db::models::enums::{Protocol, Severity};
 use crate::db::models::ids::DriverId;
+use crate::db::repositories::ingress_callers;
 use crate::db::repositories::register_listeners::{self, RegisterListener, KIND_REST_HTTP};
 use crate::runtime::bindings::RegistryHandle;
 use crate::runtime::ingress::fronts::{bind_page_listener, ListenerFronts};
@@ -95,9 +104,30 @@ pub struct Effective {
     pub cfg: ListenerCfg,
     /// Made on the settings page; otherwise it is one of the config file.
     pub page_made: bool,
+    /// Its register's setting: it answers on the network too ([`load`] reads it).
+    pub accept_network: bool,
+}
+
+/// Where a listener whose own address is `own` answers: there, or — `accept_network` — at every
+/// address of the computer, on the same port. The ONE place that widens an address.
+pub fn bind_address(own: SocketAddr, accept_network: bool) -> SocketAddr {
+    let ip: IpAddr = match own.ip() {
+        own if !accept_network => own,
+        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    SocketAddr::new(ip, own.port())
 }
 
 impl Effective {
+    /// Where the listener answers by its settings ([`bind_address`]); `None` — its own address is
+    /// not one.
+    pub fn answers_at(&self) -> Option<SocketAddr> {
+        let ip = self.cfg.bind_ip().ok()?;
+        let own = SocketAddr::new(ip, self.cfg.port);
+        Some(bind_address(own, self.accept_network))
+    }
+
     /// `address:port`, as it is written into the cash-register program after `http://`.
     pub fn address(&self) -> String {
         match self.cfg.bind_ip() {
@@ -190,6 +220,7 @@ pub fn effective(config: &AppConfig, rows: &[RegisterListener]) -> EffectiveSet 
             .map(|cfg| Effective {
                 cfg: cfg.clone(),
                 page_made: false,
+                accept_network: false,
             })
             .collect(),
         skipped: Vec::new(),
@@ -217,6 +248,7 @@ pub fn effective(config: &AppConfig, rows: &[RegisterListener]) -> EffectiveSet 
                 set.listeners.push(Effective {
                     cfg,
                     page_made: true,
+                    accept_network: false,
                 });
             }
         }
@@ -224,12 +256,15 @@ pub fn effective(config: &AppConfig, rows: &[RegisterListener]) -> EffectiveSet 
     set
 }
 
-/// [`effective`] over the rows as they are now.
+/// [`effective`] over the rows as they are now, with which of the listeners answer on the network.
 pub async fn load(config: &AppConfig, main: &SqlitePool) -> sqlx::Result<EffectiveSet> {
-    Ok(effective(
-        config,
-        &register_listeners::list_all(main).await?,
-    ))
+    let mut set = effective(config, &register_listeners::list_all(main).await?);
+    let on_network = ingress_callers::network_registers(main).await?;
+    for l in &mut set.listeners {
+        l.accept_network =
+            l.cfg.kind == ListenerKind::RestHttp && on_network.contains(&l.cfg.fiscal_number);
+    }
+    Ok(set)
 }
 
 /// A port held for a new listener: `listener` is bound to it and listening. Dropped — the port
@@ -291,7 +326,9 @@ pub fn reserve(
 }
 
 /// Make the page-made listeners bound to `fronts` those of the table: bind what is not bound,
-/// and what is bound at another port, new one first ([`ListenerFronts::put_page_listener`]).
+/// and what is bound at another port, new one first ([`ListenerFronts::put_page_listener`]); then
+/// have every listener, the config file's too, answer where its register's setting says
+/// ([`bind_address`]).
 /// Returns why a register's listener is not (or not where the table says), by register.
 async fn bind_rows(app: &App, fronts: &ListenerFronts) -> sqlx::Result<HashMap<String, String>> {
     let set = load(app.config(), app.db()).await?;
@@ -321,6 +358,24 @@ async fn bind_rows(app: &App, fronts: &ListenerFronts) -> sqlx::Result<HashMap<S
                     .unwrap_or_default();
                 not_bound.insert(fiscal_number.clone(), format!("{addr}: {e}{still}"));
             }
+        }
+    }
+    for l in &set.listeners {
+        let fiscal_number = &l.cfg.fiscal_number;
+        let port = if l.page_made {
+            fronts.page_port(fiscal_number)
+        } else {
+            fronts.port_for(fiscal_number).cloned()
+        };
+        let Some(port) = port.filter(|_| l.cfg.kind == ListenerKind::RestHttp) else {
+            continue;
+        };
+        let to = bind_address(port.addr, l.accept_network);
+        if let Err(e) = fronts.answer_at(&port, to).await {
+            let at = port.answers_at();
+            not_bound
+                .entry(fiscal_number.clone())
+                .or_insert_with(|| format!("{to}: {e} (still served at {at})"));
         }
     }
     Ok(not_bound)
@@ -389,6 +444,13 @@ impl PageListeners {
     pub async fn sync(&self, known: &HashSet<String>) {
         let mut turn = self.inner.turn.lock().await;
         turn.brought_up = known.clone();
+        self.look(&turn).await;
+    }
+
+    /// One look now, by whoever has just changed a listener's settings in this process: what was
+    /// saved is in force when it returns, or [`Self::why_not_serving`] says why not.
+    pub async fn look_now(&self) {
+        let turn = self.inner.turn.lock().await;
         self.look(&turn).await;
     }
 
