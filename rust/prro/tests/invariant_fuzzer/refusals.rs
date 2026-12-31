@@ -210,9 +210,7 @@ pub fn code_of_answer(answer: &str) -> Option<String> {
         Some(first_word(after))
     } else {
         match first_word(answer).as_str() {
-            "ShiftGuardRefused" | "OfflineRefused" | "Internal" => {
-                quoted_after(answer, "code: \"")
-            }
+            "ShiftGuardRefused" | "OfflineRefused" | "Internal" => quoted_after(answer, "code: \""),
             "ShiftNotOpen" => told("NO_OPEN_SHIFT"),
             "DpsRejected" => told("FISCAL_REJECTED"),
             "CashierShiftOpenElsewhere" => told("CASHIER_SHIFT_OPEN_ELSEWHERE"),

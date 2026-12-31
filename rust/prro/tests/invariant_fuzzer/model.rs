@@ -828,11 +828,7 @@ impl RefModel {
 
     /// The register's current shift refuses a document of `doc`: the model's own table, by the
     /// shift's state and the channel (`offline`), whatever the shift's age and its receipts.
-    pub fn shift_refusal(
-        doc: DocType,
-        shift: ShiftState,
-        offline: bool,
-    ) -> Option<&'static str> {
+    pub fn shift_refusal(doc: DocType, shift: ShiftState, offline: bool) -> Option<&'static str> {
         use DocType as D;
         use ShiftState as S;
         match (doc, shift) {
