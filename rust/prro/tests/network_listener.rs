@@ -46,7 +46,7 @@ fn config(dir: &Path, listener: Option<u16>) -> String {
         .unwrap_or_default();
     format!(
         "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{}\"\n\
-         secure_db_path = \"{}\"\n\n[offline]\nauto_enter_on_unreachable = false\n\
+         secure_db_path = \"{}\"\n\n[admin_ui]\nenabled = false\n\n[offline]\nauto_enter_on_unreachable = false\n\
          auto_replenish_codes = false\n\n{listener}",
         p("main.db"),
         p("secure.db"),
