@@ -568,26 +568,26 @@ fn without_the_lost_code_request_settled(changes: Vec<String>) -> Vec<String> {
             && c.contains("\"source='T112_CONFIRMED_LATE'\"")
     };
     let rows: Vec<&String> = changes.iter().filter(|c| its_row(c)).collect();
-    let [row] = rows.as_slice() else {
-        return changes;
+    let seed = match rows.as_slice() {
+        [row] => row
+            .split_once("\"new_seed=")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(seed, _)| format!(" -> last_known_unsigned_xml_sha256={seed}")),
+        _ => None,
     };
-    let Some(seed) = row
-        .split_once("\"new_seed=")
-        .and_then(|(_, rest)| rest.split_once('"'))
-        .map(|(seed, _)| format!(" -> last_known_unsigned_xml_sha256={seed}"))
-    else {
-        return changes;
+    let moved = |c: &String| {
+        c.starts_with("node_state[") && seed.as_ref().is_some_and(|seed| c.ends_with(seed))
     };
-    let moved = |c: &String| c.starts_with("node_state[") && c.ends_with(&seed);
-    if !changes.iter().any(moved) {
-        return changes;
-    }
     let its_stamp = |c: &String| c.starts_with("node_state[") && c.contains("]: updated_at=");
-    changes
-        .iter()
-        .filter(|c| !its_row(c) && !moved(c) && !its_stamp(c))
-        .cloned()
-        .collect()
+    if changes.iter().any(moved) {
+        changes
+            .iter()
+            .filter(|c| !its_row(c) && !moved(c) && !its_stamp(c))
+            .cloned()
+            .collect()
+    } else {
+        changes
+    }
 }
 
 /// «Передати ще раз» over a refused END makes the next END, and its answer may be a refusal again,
@@ -1452,13 +1452,24 @@ impl Case {
 
     /// The other half of [`A_SHIFT_BOUNDARY`]: the ruling just pressed on `reg` was refused for that
     /// limit alone. Counted, and «Передати ще раз» must move the register now: refused too while
-    /// the link is up before and after it, the person has no way out, and P16 fails.
+    /// the link is up before and after it, the person has no way out, and P16 fails. Not a dead end:
+    /// "wait and press again" (`DELIVERY_RETRY_TOO_SOON`), while the document's newest send is
+    /// younger than the resend's gap by the lane's own look; P9 demands the way out later.
     async fn the_way_out_at_a_shift_boundary(&mut self, reg: usize) {
         self.person.count(A_SHIFT_BOUNDARY);
         let ruled = self.person.last_report.clone();
+        let hold = active_hold(self.lane.db(), &self.lane.registers[reg].fn_id).await;
+        let to_wait = match &hold {
+            Some(h) => self.sent_within_the_gap(&h.document_id).await,
+            None => false,
+        };
         let retried = Box::pin(self.person_presses(reg, Press::RetryDelivery)).await;
-        let up_after = self.lane.link.state() == LinkState::Up;
-        if up_after && !matches!(retried, None | Some(Said::Done)) {
+        if to_wait && self.person.last_report.contains("DELIVERY_RETRY_TOO_SOON") {
+            self.person
+                .count("a shift boundary: wait, then «Передати ще раз»");
+        } else if self.lane.link.state() == LinkState::Up
+            && !matches!(retried, None | Some(Said::Done))
+        {
             self.fail(
                 P16,
                 format!(

@@ -3671,11 +3671,9 @@ impl RefModel {
         // corpus). Script consumption is identical from either start: the
         // probe feeds off the separate status queue, the script goes wholly
         // to the drain (`interp::go_online`).
-        if self.mode != NodeMode::Offline && self.mode != NodeMode::GoingOnline {
-            return ExpectedOutcome::NoMutation;
-        }
         // Nothing takes a register online whose registration is in doubt: only "registered" does.
-        if self.suspected {
+        let on_its_way = matches!(self.mode, NodeMode::Offline | NodeMode::GoingOnline);
+        if !on_its_way || self.suspected {
             return ExpectedOutcome::NoMutation;
         }
         // AUD-K8-1 mirror (same as `apply_drain`): with a GoingOnline start

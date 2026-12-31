@@ -523,7 +523,19 @@ impl Case {
     /// The document was sent again less than the resend's gap ago: the product refuses "not
     /// accepted" until the gap is over (`operator_completion`, `ResendInFlight`).
     pub(super) async fn a_resend_may_be_on_its_way(&self, document_id: &str) -> bool {
-        let (sends, age): (i64, Option<i64>) = sqlx::query_as(
+        let (sends, age) = self.sends_and_the_newest_ones_age(document_id).await;
+        sends >= 2 && age.is_some_and(|a| a < HELD_RESEND_MIN_GAP_SECS)
+    }
+
+    /// The document's newest send, the first one too, is younger than the resend's gap: «Передати
+    /// ще раз» asks the person to wait it out.
+    pub(super) async fn sent_within_the_gap(&self, document_id: &str) -> bool {
+        let (_, age) = self.sends_and_the_newest_ones_age(document_id).await;
+        age.is_some_and(|a| a < HELD_RESEND_MIN_GAP_SECS)
+    }
+
+    async fn sends_and_the_newest_ones_age(&self, document_id: &str) -> (i64, Option<i64>) {
+        sqlx::query_as(
             "SELECT COUNT(*), CAST(MIN((julianday('now') \
                       - julianday(COALESCE(wire_call_started_at, started_at))) * 86400) AS INTEGER) \
              FROM transport_trace WHERE lower(hex(document_id)) = ? AND is_probe = 0",
@@ -531,8 +543,7 @@ impl Case {
         .bind(document_id)
         .fetch_one(self.lane.db())
         .await
-        .unwrap();
-        sends >= 2 && age.is_some_and(|a| a < HELD_RESEND_MIN_GAP_SECS)
+        .unwrap()
     }
 
     /// P4's documented refusals of a pool too short for the receipt: the three codes, each only

@@ -677,30 +677,37 @@ impl Case {
             Step::Ask { reg } => {
                 self.person_presses(reg, Press::CheckRegistration).await;
             }
-            Step::ByOlderVersion { reg } => self.d9_after_the_older_version(reg).await,
+            Step::ByOlderVersion { reg } => {
+                if let Some(mode) = self.sells_under_a_suspicion(reg).await {
+                    self.d9_after_the_older_version(reg, &mode).await;
+                }
+            }
         }
     }
 
-    /// D9 — what version 0.2.5 did at the first `-13` of a register that sells: `BLOCKED`, under
-    /// the suspicion's own row. The start lets it out: online with no offline session, to the way
-    /// back with one, to the stop over a delivery nobody has resolved.
-    async fn d9_after_the_older_version(&mut self, reg: usize) {
+    /// The mode of a register that sells under a suspicion which found it selling.
+    async fn sells_under_a_suspicion(&self, reg: usize) -> Option<String> {
         let fn_id = self.fn_of(reg);
-        let pool = self.lane.db().clone();
-        let mode = gateway::node_mode(&pool, &fn_id).await;
-        let suspected = self.suspected_ones()[reg];
+        let mode = gateway::node_mode(self.lane.db(), &fn_id).await;
         let found: Option<String> = sqlx::query_scalar(
             "SELECT event_type FROM audit_log WHERE entity_id = ? \
                AND event_type LIKE 'REGISTRATION_NOT_CONFIRMED%' ORDER BY audit_id DESC LIMIT 1",
         )
         .bind(&fn_id)
-        .fetch_optional(&pool)
+        .fetch_optional(self.lane.db())
         .await
         .unwrap();
         let sold = found.as_deref() == Some("REGISTRATION_NOT_CONFIRMED");
-        if !suspected || !sold || !["ONLINE", "OFFLINE"].contains(&&*mode) {
-            return;
-        }
+        let sells = ["ONLINE", "OFFLINE"].contains(&&*mode);
+        (self.suspected_ones()[reg] && sold && sells).then_some(mode)
+    }
+
+    /// D9 — what version 0.2.5 did at the first `-13` of a register that sells: `BLOCKED`, under
+    /// the suspicion's own row. The start lets it out: online with no offline session, to the way
+    /// back with one, to the stop over a delivery nobody has resolved.
+    async fn d9_after_the_older_version(&mut self, reg: usize, mode: &str) {
+        let fn_id = self.fn_of(reg);
+        let pool = self.lane.db().clone();
         self.stood_before(reg, "SELL", gateway::CASH_SALE).await;
         let belongs = if self.stood.unresolved {
             "STOP_MODE"
@@ -774,12 +781,10 @@ impl Case {
             .unwrap()
     }
 
-    /// D8 — "registered" has ended a suspicion.
-    async fn d8_the_hold(&mut self, reg: usize) {
+    /// D8 — "registered" has ended a suspicion, and a person's hold was there (`under` — ordered
+    /// under that suspicion).
+    async fn d8_the_hold(&mut self, reg: usize, under: bool) {
         let fn_id = self.fn_of(reg);
-        let Some(under) = self.book(reg).and_then(|b| b.hold_under_a_suspicion) else {
-            return;
-        };
         let stands = self.hold_stands(&fn_id).await;
         // Why the last hold of the register was removed: it may have ended by itself meanwhile.
         let why: Option<String> = sqlx::query_scalar(
@@ -966,10 +971,16 @@ impl Case {
         ));
         let answered = (events.iter())
             .find(|e| e.kind == CallKind::Send && e.hash == hash && e.fate == Fate::Served);
-        let Some(answered) = answered.filter(|_| of_a_session && doc_type != "OFFLINE_SESSION_END")
-        else {
-            return;
-        };
+        if let Some(answered) =
+            answered.filter(|_| of_a_session && doc_type != "OFFLINE_SESSION_END")
+        {
+            self.d7_a_drained_one(fn_id, &doc_type, answered.phase, alive)
+                .await;
+        }
+    }
+
+    /// D7 — a document of an offline session was answered `-13` in `phase`.
+    async fn d7_a_drained_one(&mut self, fn_id: &str, doc_type: &str, phase: &str, alive: bool) {
         let reg = (self.lane.registers.iter())
             .position(|r| r.fn_id == fn_id)
             .expect("a register of the lane");
@@ -982,15 +993,12 @@ impl Case {
             );
         }
         // A glitch may be over by the held pass of the same round, which then goes on with the hold.
-        if struck && alive && matches!(answered.phase, "probe" | "drain") {
+        if struck && alive && matches!(phase, "probe" | "drain") {
             let mode = gateway::node_mode(self.lane.db(), fn_id).await;
             if mode != "OFFLINE" {
                 self.fail(
                     D7,
-                    format!(
-                        "r{reg}: {mode} after a {doc_type} answered -13 ({})",
-                        answered.phase
-                    ),
+                    format!("r{reg}: {mode} after a {doc_type} answered -13 ({phase})"),
                 );
             }
             self.person
@@ -1082,8 +1090,9 @@ impl Case {
             self.fail(D5, format!("r{reg}: a glitch ended in the verdict: {r:?}"));
         }
         if r.registered {
-            if self.book(reg).is_some_and(|b| b.suspected_since.is_some()) {
-                self.d8_the_hold(reg).await;
+            let suspected = self.book(reg).filter(|b| b.suspected_since.is_some());
+            if let Some(under) = suspected.and_then(|b| b.hold_under_a_suspicion) {
+                self.d8_the_hold(reg, under).await;
             }
             let book = self.book_mut(reg);
             let was_suspected = book.suspected_since.take().is_some();
@@ -1221,14 +1230,16 @@ impl Case {
     /// D2, D3, D4 — a new, well-formed request of a register that is suspected or over, by the mode
     /// it found ([`Stood`]). A process that died in the step answers nothing.
     pub(super) async fn d2_d4_the_request(&mut self, reg: usize, ans: &Ans) {
-        let Some(book) = self.book(reg) else { return };
         let died = self
             .books
             .as_ref()
             .is_some_and(|b| b.kills != self.lane.kills);
-        if book.frozen.is_some() {
+        let (over, suspected) = self.book(reg).map_or((false, false), |b| {
+            (b.frozen.is_some(), b.suspected_since.is_some())
+        });
+        if over {
             self.refused_by_name(reg, ans, D4, "REGISTER_DEREGISTERED");
-        } else if book.suspected_since.is_some() && !(died && *ans == Ans::NoAnswer) {
+        } else if suspected && !(died && *ans == Ans::NoAnswer) {
             match self.stood.mode.as_str() {
                 "ONLINE" => self.an_online_one_asks(reg, ans).await,
                 mode if WORKS_OFFLINE.contains(&mode) => self.an_offline_one_asks(reg, ans).await,
@@ -1240,15 +1251,13 @@ impl Case {
     /// Refused with `code`, or — before the node is looked at — as [`BEFORE_THE_NODE`] admits.
     fn refused_by_name(&mut self, reg: usize, ans: &Ans, property: &'static str, code: &str) {
         let told = match ans {
-            Ans::Refused(said) if said == code => {
-                self.person
-                    .count(format!("registration: a request refused {said}"));
-                return;
-            }
             Ans::Refused(said) => told_before_the_node(said, &self.stood),
             _ => None,
         };
         match told.filter(|t| property == D2 || t.over_the_verdict) {
+            _ if matches!(ans, Ans::Refused(said) if said == code) => self
+                .person
+                .count(format!("registration: a request refused {code}")),
             Some(t) => (self.person).count(format!("{} ({})", t.counter, &property[..2])),
             None => self.fail(
                 property,
@@ -1265,13 +1274,15 @@ impl Case {
     /// unresolved; the month's hours are never spent in a case).
     async fn an_online_one_asks(&mut self, reg: usize, ans: &Ans) {
         let goes_offline = self.books.as_ref().is_some_and(|b| b.goes_offline);
-        if let Ans::Done { offline: true, .. } = ans {
-            if goes_offline {
-                self.person
-                    .count("registration: went offline by itself on a suspicion");
-                return;
-            }
+        if goes_offline && matches!(ans, Ans::Done { offline: true, .. }) {
+            self.person
+                .count("registration: went offline by itself on a suspicion");
+        } else {
+            self.an_online_one_is_refused(reg, ans, goes_offline).await;
         }
+    }
+
+    async fn an_online_one_is_refused(&mut self, reg: usize, ans: &Ans, goes_offline: bool) {
         let may = goes_offline
             && self.stood.command != "SHIFT_OPEN"
             && self.stood.shift_state == "OPENED"

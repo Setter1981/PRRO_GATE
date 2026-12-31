@@ -10,3 +10,4 @@ cc 199112afdf6bd8a8b839a576c331b456205a4e2484b3f06dacb0e2dc068e8121 # a gap of t
 cc 0e14d9a2f53432d7982522fe24cb1ab59f8c626eabc65965a6c70f0d9e7112ca # the same gap in the codes' own pass (clear_ambiguity)
 cc 6d411feb274f103f0e1398452b786e0ef0801a13e426489916187936f8d816df # a gap of the lane: an online SHIFT_OPEN refused -13 by the glitch leaves its shift in ERROR, which stops nothing
 cc 8f940e15b2a2e343bfa2e2bc14e5eb1cc93dd703dae9e1dbcda264172d32d417 # a gap of the lane: a verdict refused because the register is registered ends the suspicion, and the tip guard after it settles the lost code request (P7)
+cc a7ede990a503777819311fa9ac5c21ab50a6289f67f848df07a1c7a026bd4da7 # a gap of the lane, not of the registration: «Передати ще раз» at a shift boundary asks to wait out the gap after the document's first send as well (P16)
