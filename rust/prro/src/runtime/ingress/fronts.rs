@@ -278,10 +278,11 @@ fn listener_name(fiscal_number: &str, addr: SocketAddr) -> String {
     format!("ingress:rest:{fiscal_number}:{}:{}", addr.ip(), addr.port())
 }
 
-/// Bind a listener for the settings page. The error is the system's own — a port taken by
-/// another program is a refusal the person must see. So `SO_REUSEADDR` is set only where it does
-/// not hide one: on Windows it would let this socket share a port another program listens on.
-pub fn bind_page_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
+/// The one way the gateway opens a listening port (the registers' listeners and the admin page).
+/// `SO_REUSEADDR` lets a restart that races a connection in TIME_WAIT re-bind the port — but on
+/// Windows, where that needs no option, it means another thing: two programs may listen on one
+/// port, and the calls of a cash-register program go to either. So never there.
+pub(crate) fn open_port(addr: SocketAddr, backlog: u32) -> std::io::Result<TcpListener> {
     let socket = if addr.is_ipv4() {
         tokio::net::TcpSocket::new_v4()?
     } else {
@@ -289,27 +290,18 @@ pub fn bind_page_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
     };
     socket.set_reuseaddr(cfg!(not(windows)))?;
     socket.bind(addr)?;
-    socket.listen(1024)
+    socket.listen(backlog)
 }
 
-/// Bind one `RestHttp` listener as the supervisor always did: `SO_REUSEADDR` (a restart that
-/// races a connection in TIME_WAIT must still re-bind the loopback port), then `listen`.
+/// Bind a listener for the settings page. The error is the system's own — a port taken by
+/// another program is a refusal the person must see.
+pub fn bind_page_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    open_port(addr, 1024)
+}
+
+/// Bind one `RestHttp` listener of the config file.
 pub fn bind_listener(addr: SocketAddr) -> anyhow::Result<TcpListener> {
-    let socket = if addr.is_ipv4() {
-        tokio::net::TcpSocket::new_v4()
-    } else {
-        tokio::net::TcpSocket::new_v6()
-    }
-    .map_err(|e| anyhow::anyhow!("RS-2 ingress socket {addr}: {e}"))?;
-    socket
-        .set_reuseaddr(true)
-        .map_err(|e| anyhow::anyhow!("RS-2 ingress set_reuseaddr {addr}: {e}"))?;
-    socket
-        .bind(addr)
-        .map_err(|e| anyhow::anyhow!("RS-2 ingress bind {addr}: {e}"))?;
-    socket
-        .listen(1024)
-        .map_err(|e| anyhow::anyhow!("RS-2 ingress listen {addr}: {e}"))
+    open_port(addr, 1024).map_err(|e| anyhow::anyhow!("RS-2 ingress bind {addr}: {e}"))
 }
 
 impl ListenerFronts {

@@ -42,6 +42,7 @@ use sqlx::SqlitePool;
 use crate::db::models::enums::Severity;
 use crate::db::repositories::audit_log;
 use crate::db::repositories::ingress_callers;
+use crate::runtime::seldom::Seldom;
 
 use super::accept::Connection;
 use super::server::adapter_error;
@@ -58,8 +59,10 @@ pub const REFUSED_EVENT: &str = "INGRESS_CALLER_REFUSED";
 /// One audit row per register, reason and caller's address in this time …
 pub const SAID_ONCE_IN: Duration = Duration::from_secs(600);
 /// … and no more than this many of a register's: a scan from many addresses must not fill the
-/// ledger. The program's log has them all.
+/// ledger.
 pub const SAID_AT_MOST: usize = 64;
+/// One line of the program's log per listener and reason in this time, with the count of the others.
+const LOGGED_ONCE_IN: Duration = Duration::from_secs(60);
 
 /// How a key begins, so that a person sees what the text is.
 const KEY_PREFIX: &str = "prro_";
@@ -127,6 +130,7 @@ pub(super) struct Callers {
     pool: SqlitePool,
     fiscal_number: Arc<str>,
     said: Arc<Mutex<Said>>,
+    logged: Arc<Mutex<Seldom<&'static str>>>,
 }
 
 impl Callers {
@@ -135,6 +139,7 @@ impl Callers {
             pool,
             fiscal_number: fiscal_number.into(),
             said: Arc::default(),
+            logged: Arc::new(Mutex::new(Seldom::new(LOGGED_ONCE_IN))),
         }
     }
 
@@ -168,17 +173,26 @@ impl Callers {
         let host: Option<String> = shown(HOST);
         let origin: Option<String> = shown(ORIGIN);
         let peer = peer.map(|p| p.to_string());
-        tracing::warn!(
-            target: "prro::runtime::ingress",
-            fiscal_number = %self.fiscal_number,
-            code = refusal.code,
-            peer = peer.as_deref().unwrap_or("-"),
-            "ingress: a caller was refused"
-        );
+        let now = Instant::now();
+        let logged = self
+            .logged
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .say(refusal.code, now);
+        if let Some(suppressed) = logged {
+            tracing::warn!(
+                target: "prro::runtime::ingress",
+                fiscal_number = %self.fiscal_number,
+                code = refusal.code,
+                peer = peer.as_deref().unwrap_or("-"),
+                suppressed,
+                "ingress: a caller was refused"
+            );
+        }
         let is_new = self.said.lock().unwrap_or_else(|p| p.into_inner()).is_new(
             refusal.code,
             peer.as_deref(),
-            Instant::now(),
+            now,
         );
         if !is_new {
             return;

@@ -202,6 +202,15 @@ impl Sessions {
     /// The live session for the request's cookie, touching its idle clock; an idle-expired
     /// one is removed and `None` returned.
     pub fn current(&self, headers: &HeaderMap, now: DateTime<Utc>) -> Option<Session> {
+        self.find(headers, now, true)
+    }
+
+    /// [`Self::current`] for a request the page made by itself: the idle clock goes on.
+    pub fn unattended(&self, headers: &HeaderMap, now: DateTime<Utc>) -> Option<Session> {
+        self.find(headers, now, false)
+    }
+
+    fn find(&self, headers: &HeaderMap, now: DateTime<Utc>, touch: bool) -> Option<Session> {
         let token = cookie(headers, SESSION_COOKIE)?;
         if token.len() != 64 {
             return None;
@@ -212,7 +221,9 @@ impl Sessions {
             None => return None,
             Some(s) if now - s.last_seen > Duration::minutes(IDLE_TIMEOUT_MINUTES) => true,
             Some(s) => {
-                s.last_seen = now;
+                if touch {
+                    s.last_seen = now;
+                }
                 return Some(s.clone());
             }
         };

@@ -13,6 +13,7 @@ pub mod outgress;
 pub mod page_listeners;
 pub mod registration_loop;
 pub mod registry_reload;
+mod seldom;
 pub mod service;
 pub mod singleton;
 pub mod supervisor;

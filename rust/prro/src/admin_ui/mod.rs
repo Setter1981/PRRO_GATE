@@ -189,22 +189,7 @@ pub async fn bind_if_enabled(cfg: &AdminUiCfg) -> Result<Option<TcpListener>, Ad
         return Ok(None);
     }
     let addr = loopback_addr(&cfg.listen)?;
-    let socket = if addr.is_ipv4() {
-        tokio::net::TcpSocket::new_v4()
-    } else {
-        tokio::net::TcpSocket::new_v6()
-    }
-    .map_err(|err| AdminUiBindError::Bind { addr, err })?;
-    // Same reason as the ingress listeners: a restart racing a TIME_WAIT connection must
-    // still re-bind the loopback port.
-    socket
-        .set_reuseaddr(true)
-        .map_err(|err| AdminUiBindError::Bind { addr, err })?;
-    socket
-        .bind(addr)
-        .map_err(|err| AdminUiBindError::Bind { addr, err })?;
-    let listener = socket
-        .listen(64)
+    let listener = crate::runtime::ingress::fronts::open_port(addr, 64)
         .map_err(|err| AdminUiBindError::Bind { addr, err })?;
     Ok(Some(listener))
 }
@@ -224,6 +209,7 @@ struct Inner {
     /// One PIN entry at a time — the attempt counter cannot be raced and guessing is not
     /// parallelisable.
     pin_gate: tokio::sync::Mutex<()>,
+    locked_entries: pin::LockedEntries,
     clock: Arc<dyn Clock>,
     kdf_iterations: u32,
     /// The backup settings, when the page should report on the backups.
@@ -290,6 +276,15 @@ impl AdminUiState {
             inner.clock_check = Some(check);
         }
         self
+    }
+
+    /// What [`pin::check_entry`] works with.
+    fn pin_desk(&self) -> pin::Desk<'_> {
+        pin::Desk {
+            main: &self.inner.main,
+            secure: &self.inner.secure,
+            locked: &self.inner.locked_entries,
+        }
     }
 
     pub(crate) fn updates(&self) -> Option<&Arc<crate::update::controller::UpdateController>> {
@@ -397,6 +392,7 @@ impl AdminUiState {
                 origins: security::Origins::for_bound(bound),
                 sessions: security::Sessions::default(),
                 pin_gate: tokio::sync::Mutex::new(()),
+                locked_entries: pin::LockedEntries::default(),
                 clock,
                 kdf_iterations,
                 backup: None,
