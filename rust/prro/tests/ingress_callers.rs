@@ -734,6 +734,7 @@ async fn one_address_holds_no_more_than_its_share() {
 #[test]
 fn the_limits_in_force() {
     let Limits {
+        handshake,
         headers,
         body,
         connections,
@@ -741,6 +742,7 @@ fn the_limits_in_force() {
         from_one_address,
     } = Limits::DEFAULT;
     assert_eq!((headers.as_secs(), body.as_secs()), (120, 60));
+    assert_eq!(handshake.as_secs(), 10);
     assert_eq!(
         (connections, kept_for_this_computer, from_one_address),
         (128, 16, 32)

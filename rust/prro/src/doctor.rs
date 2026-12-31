@@ -143,9 +143,13 @@ fn certificate_line(
         Err(e) => ("[WARN]", format!("the listener is not served: {e}")),
         Ok(about) => {
             let until = day(&about.valid_until);
-            let told = format!("the certificate {} is valid until {until}", about.fingerprint);
+            let told = format!(
+                "the certificate {} is valid until {until}",
+                about.fingerprint
+            );
             if about.valid_until <= now {
-                ("[WARN]", format!("{told}: it has ended, the calling programs refuse it"))
+                let refused = "it has ended, the calling programs refuse it";
+                ("[WARN]", format!("{told}: {refused}"))
             } else if about.ends_soon(now) {
                 ("[WARN]", format!("{told}: it ends soon"))
             } else {

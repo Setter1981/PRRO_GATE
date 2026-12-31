@@ -87,8 +87,8 @@ pub async fn tls_on_by(
     let about = if files.absent() {
         let pair = tls::make(fn_id, &tls::names(&given), Utc::now())?;
         let about = put(&files, &pair)?;
-        let payload = told(fn_id, &about);
-        write_down(main, fn_id, None, CERTIFICATE_MADE_AUDIT_EVENT, payload, actor).await?;
+        let (event, payload) = (CERTIFICATE_MADE_AUDIT_EVENT, told(fn_id, &about));
+        write_down(main, fn_id, None, event, payload, actor).await?;
         about
     } else {
         let identity = files.load().map_err(CfgAdminError::OwnCertificate)?;
@@ -147,7 +147,8 @@ pub async fn renew_by(
     let about = put(&files, &pair)?;
     let mut payload = told(fn_id, &about);
     payload["previous"] = before.map(|b| b.fingerprint).into();
-    write_down(main, fn_id, None, CERTIFICATE_MADE_AUDIT_EVENT, payload, actor).await?;
+    let event = CERTIFICATE_MADE_AUDIT_EVENT;
+    write_down(main, fn_id, None, event, payload, actor).await?;
     in_force(service).await;
     Ok(about)
 }
@@ -258,7 +259,8 @@ async fn tls_command(
     command: TlsCommand,
 ) -> Result<String, CfgAdminError> {
     const SOON: &str = "a running gateway takes it up within seconds, no restart is needed\n";
-    const TRUST: &str = "a calling program has to trust this certificate: give it the file of `prro \
+    const TRUST: &str =
+        "a calling program has to trust this certificate: give it the file of `prro \
                          admin tls export-cert`, or the fingerprint\n";
     let changed = match command {
         TlsCommand::Show => return Ok(state_text(&tls_state(cfg, main, fn_id).await?)),

@@ -498,7 +498,7 @@ fn addresses() -> Vec<IpAddr> {
 /// The computer's own addresses in Linux's routing tree: the leaves marked `/32 host LOCAL`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn v4_addresses(fib_trie: &str) -> Vec<Ipv4Addr> {
-    let mut leaf = None;
+    let mut leaf: Option<Ipv4Addr> = None;
     let mut found = Vec::new();
     for line in fib_trie.lines().map(str::trim) {
         if let Some(address) = line.strip_prefix("|-- ") {
@@ -528,7 +528,8 @@ mod tests {
 
     #[test]
     fn the_addresses_are_read_as_linux_writes_them() {
-        let fib_trie = "Main:\n  +-- 0.0.0.0/0 3 1 5\n        |-- 0.0.0.0\n           /0 universe UNICAST\n\
+        let fib_trie =
+            "Main:\n  +-- 0.0.0.0/0 3 1 5\n        |-- 0.0.0.0\n           /0 universe UNICAST\n\
                         \x20       |-- 192.0.2.155\n           /32 host LOCAL\n\
                         \x20          |-- 127.0.0.0\n              /8 host LOCAL\n\
                         \x20          |-- 127.0.0.1\n              /32 host LOCAL\n\

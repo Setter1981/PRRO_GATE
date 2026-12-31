@@ -512,7 +512,12 @@ async fn bind_rows(
         };
         let to = bind_address(port.addr, l.accept_network);
         let tried = trying(What::Address(to));
-        let answer = |at| Some(Answer { at, speaks: speaks.clone() });
+        let answer = |at| {
+            Some(Answer {
+                at,
+                speaks: speaks.clone(),
+            })
+        };
         // While the address waits for its time, what is spoken does not.
         let elsewhere = port.answers_at().filter(|at| *at != to);
         if let (Some(at), Some(wait)) = (elsewhere, waited.take_if(|w| w.holds(&tried, now))) {
@@ -662,7 +667,9 @@ impl PageListeners {
         crate::admin_w4_z0::save_listener(self.inner.app.db(), fiscal_number, reserved.addr, actor)
             .await?;
         let app = &self.inner.app;
-        let settings = ingress_callers::settings(app.db(), fiscal_number).await?;
+        let settings = ingress_callers::settings(app.db(), fiscal_number)
+            .await
+            .map_err(|e| CfgAdminError::Infrastructure(format!("who may call: {e}")))?;
         // It may not be served now: the look says why.
         if let Ok(speaks) = spoken(app, fiscal_number, settings.tls).await {
             let Reserved { addr, listener } = reserved;
@@ -704,15 +711,15 @@ impl PageListeners {
         }
         let about = &identity.about;
         let (until, own) = (day(&about.valid_until), about.self_made);
-        let detail = format!(
-            "the certificate of the register's HTTPS listener {} on {until}: {}",
-            if about.valid_until <= now { "ended" } else { "ends" },
-            if own {
-                "make a new one (`prro admin tls renew`) and give it to the calling programs"
-            } else {
-                "install the next one (`prro admin tls use-files`)"
-            }
-        );
+        let over = about.valid_until <= now;
+        let end = if over { "ended" } else { "ends" };
+        let next = if own {
+            "make a new one (`prro admin tls renew`) and give it to the calling programs"
+        } else {
+            "install the next one (`prro admin tls use-files`)"
+        };
+        let detail =
+            format!("the certificate of the register's HTTPS listener {end} on {until}: {next}");
         let payload = serde_json::json!({
             "fiscal_number": fiscal_number,
             "day": today,
@@ -721,11 +728,17 @@ impl PageListeners {
             "self_made": own,
             "detail": detail,
         });
-        let payload = payload.to_string();
-        let warning = Severity::Warning;
-        audit_log::append(db, "registry", fiscal_number, event, warning, None, Some(&payload))
-            .await
-            .map(drop)
+        audit_log::append(
+            db,
+            "registry",
+            fiscal_number,
+            event,
+            Severity::Warning,
+            None,
+            Some(&payload.to_string()),
+        )
+        .await
+        .map(drop)
     }
 
     /// One look, under `turn`.

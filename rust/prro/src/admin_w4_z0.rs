@@ -319,7 +319,7 @@ impl CfgAdminError {
     /// BSD sysexits-aligned process exit code.
     pub fn exit_code(&self) -> i32 {
         match self {
-            CfgAdminError::Infrastructure(_) => 66, // EX_NOINPUT
+            CfgAdminError::Infrastructure(_) => 66,   // EX_NOINPUT
             CfgAdminError::CertificateFile(..) => 73, // EX_CANTCREAT
             // EX_DATAERR, as every action on a deregistered register (`admin::AdminError`).
             CfgAdminError::RegisterDeregistered(_) => 65,
@@ -1908,7 +1908,10 @@ pub(crate) enum CallerChange {
     },
     KeyRequired(bool),
     Origins(Vec<String>),
-    AddKey { label: String, key_sha256: String },
+    AddKey {
+        label: String,
+        key_sha256: String,
+    },
     RevokeKey(String),
 }
 

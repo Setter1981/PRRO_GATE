@@ -71,14 +71,26 @@ pub async fn ask(
 }
 
 pub async fn ask_over(
-    mut s: tokio::net::TcpStream,
+    s: tokio::net::TcpStream,
+    line: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> std::io::Result<Answer> {
+    let host = s.peer_addr()?.to_string();
+    ask_on(s, &host, line, headers, body).await
+}
+
+/// One request over any open channel; `host` — the `Host`, unless `headers` say another one.
+pub async fn ask_on(
+    mut s: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    host: &str,
     line: &str,
     headers: &[(&str, &str)],
     body: &str,
 ) -> std::io::Result<Answer> {
     let mut request = format!("{line} HTTP/1.1\r\n");
     if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
-        request.push_str(&format!("Host: {}\r\n", s.peer_addr()?));
+        request.push_str(&format!("Host: {host}\r\n"));
     }
     for (name, value) in headers {
         request.push_str(&format!("{name}: {value}\r\n"));
