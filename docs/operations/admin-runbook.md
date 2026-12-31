@@ -1401,7 +1401,61 @@ prro admin caller-key revoke <FN> k1 --config <cfg>
    same port (`0.0.0.0:<port>`), without a restart; a listener of `prro.toml` too. From this moment
    every request needs a key, whoever sends it. With no live key nobody is served — the command says
    so.
-3. Let the port through the computer's firewall.
+3. The computer's firewall lets the port in: on Windows the gateway does it itself (below), on Linux
+   you do.
+
+**The same on the page.** The register's «Налаштування» page has the card «Доступ з мережі»: who is
+answered and at which port, the keys, the allowed pages, HTTPS with its certificate — and a button
+for each action above and in section 6d.11. A button does what the command does, with the same checks
+and the same audit row; its actor is `admin_ui`. Turning the entrance on, step by step:
+
+1. On the gateway's own computer (the admin page opens nowhere else): «Каси» → the register →
+   «Налаштування» → «Доступ з мережі».
+2. «Створити ключ»: name the program it is for. **The key is on the next page once** — copy it into
+   that program before leaving the page. Reloading the settings does not bring it back; a lost key is
+   revoked and another one made. Do the same for every program that calls this register, those on
+   this computer too.
+3. «Приймати запити з мережі». The page then says where the listener answers **now**, not what was
+   asked: if the port could not be taken, it stays «лише цей комп'ютер» and the reason stands above.
+4. If the card shows a line starting with `netsh`, the firewall could not be changed: run that line
+   in a command prompt opened as administrator.
+5. In the calling program write `http://<this computer's address>:<port>` and its key, and ask for
+   `GET /v1/status/<FN>` — `200` means everything is right.
+
+**The Windows firewall.** Whoever turns the network on asks the gateway to be reached, so the gateway
+adds one rule for the register's port, moves it with the port and takes it away with
+`set-network <FN> off`:
+
+```
+netsh advfirewall firewall add rule name="PRRO Gateway <port>" dir=in action=allow protocol=TCP localport=<port> remoteip=LocalSubnet profile=any program="<the path of prro.exe>"
+```
+
+- **Who may do it.** The service runs as LocalSystem, which may: from the page it is done. A command
+  typed in a command prompt may only when that was opened as administrator.
+- **When it could not be done** the setting stands all the same: the audit log has one
+  `FIREWALL_RULE_NOT_SET` with the command, and the command itself, the card and `prro doctor` show
+  it. Run it as administrator; the card stops showing it.
+- **How to check**: `prro doctor` says for each register on the network whether the rule is there;
+  `netsh advfirewall firewall show rule name="PRRO Gateway 18080"` shows it.
+- **`remoteip=LocalSubnet`** means the shop's own network only. For callers from another network (a
+  second subnet, a VPN) widen it by hand, naming that network and not everybody:
+  `netsh advfirewall firewall set rule name="PRRO Gateway 18080" new remoteip=LocalSubnet,10.8.0.0/24`.
+  The gateway writes its own rule again when the network is turned on again or the port changes:
+  repeat the line then.
+- **A port changed in `prro.toml`** moves no rule: `prro doctor` says that there is none, and
+  `set-network <FN> on` makes it. The rule of the old port is taken away by hand.
+- The rule is only for this program at its path: another program on the same port is not let in.
+- Another firewall (of an antivirus, of a router) is not the gateway's to change, nor known to it.
+- Removing the program removes the rules named `PRRO Gateway <port>`.
+
+**Linux.** The gateway changes no firewall. Where one is on, let the port in for your own network, for
+example:
+
+```bash
+sudo ufw allow from 192.168.1.0/24 to any port 18080 proto tcp
+sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="192.168.1.0/24" port port="18080" protocol="tcp" accept'
+sudo firewall-cmd --reload
+```
 
 The channel is **plain HTTP**: receipts and keys can be read on the way. Use it inside your own closed
 network only. For an encrypted one: HTTPS on the register's own listener (section 6d.11) or your own
@@ -1443,6 +1497,8 @@ key. **If a program in front of the gateway relies on the key, stop it before go
 | `ADMIN_FN_CALLER_KEY_REQUIRED_SET` | Info | `key_required`, `previous`. |
 | `ADMIN_FN_CALLER_KEY_ADDED` / `ADMIN_FN_CALLER_KEY_REVOKED` | Info | `key_id`, `label` — never the key. |
 | `ADMIN_FN_ORIGINS_SET` | Info | `origins`, `previous`. |
+| `ADMIN_FN_FIREWALL_RULE_SET` | Info | Windows only. The firewall's rule for `port` was made (`allowed: true`) or taken away. |
+| `FIREWALL_RULE_NOT_SET` | Warning | Windows only. It could not be: `port`, `allowed` — what was wanted, `why`, `command` — the line to run as administrator. The register's setting stands. |
 | `INGRESS_CALLER_REFUSED` | Warning | A caller was refused: `code` (`CALLER_KEY_REQUIRED`, `CALLER_KEY_INVALID`, `ORIGIN_NOT_ALLOWED`, `HOST_NOT_ALLOWED`, `CONTENT_TYPE_NOT_ALLOWED`), `peer` — its address, `path`, `host`, `origin`. Nothing was issued. One row per register, code and address in 10 minutes, and at most 64 of a register in that time; the program's log has every one. |
 
 ### 6d.11 HTTPS on a register's listener
@@ -1460,6 +1516,10 @@ prro admin tls renew <FN> --config <cfg>                         # a new self-ma
 prro admin tls use-files <FN> --cert my.crt --key my.key --config <cfg>   # your own
 prro admin tls off <FN> --config <cfg>                           # plain HTTP again; the files stay
 ```
+
+The card «Доступ з мережі» (section 6d.10) has all of them; your own two files are named there by their
+paths on the gateway's computer — nothing is uploaded — and only the public certificate can be
+downloaded.
 
 A serving gateway takes each of them up within seconds, without a restart: answers on their way
 finish, connections with nothing asked are closed. All of them are allowed on a deregistered register.

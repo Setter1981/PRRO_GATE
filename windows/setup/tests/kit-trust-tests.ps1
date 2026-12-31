@@ -197,6 +197,26 @@ try {
     $lines = @(Get-KitTrustStatusLines $preflight $record $null)
     Check 'status with no record says none' ($lines.Count -eq 4)
 
+    Write-Host 'The gateway''s firewall rules'
+    # Lines as netsh prints them; the labels are in the language of Windows, the names are not.
+    $label = Cyr '0418 043c 044f 0020 043f 0440 0430 0432 0438 043b 0430'   # Imya pravila
+    $listing = @('', "Rule Name:                            PRRO Gateway 18080", '----------', 'Enabled:                              Yes',
+        "$($label):                          PRRO Gateway 18081  ", "Rule Name:                            PRRO Gateway 18080",
+        'Rule Name:                            PrroPrintService', 'Rule Name:                            PRRO Gateway', 'Rule Name:                            Old PRRO Gateway 18082',
+        'Rule Name:                            PRRO Gateway 18083 copy', 'LocalPort:                            18084')
+    Check 'finds exactly the rules the gateway names' ((@(Get-GatewayRuleNames $listing) -join '|') -ceq 'PRRO Gateway 18080|PRRO Gateway 18081') (@(Get-GatewayRuleNames $listing) -join '|')
+    Check 'none there: none found' (@(Get-GatewayRuleNames @('No rules match the specified criteria.')).Count -eq 0 -and @(Get-GatewayRuleNames @()).Count -eq 0)
+    $deleted = [System.Collections.ArrayList]@()
+    $ops = [pscustomobject]@{
+        List   = { $listing }.GetNewClosure()
+        Delete = { param($name) [void]$deleted.Add($name); if ($name -like '*18081') { 1 } else { 0 } }.GetNewClosure()
+    }
+    $r = Invoke-GatewayRulesRemove $ops
+    Check 'each is deleted by its own name, once' ((@($deleted) -join '|') -ceq 'PRRO Gateway 18080|PRRO Gateway 18081') (@($deleted) -join '|')
+    Check 'a refused one is a warning with the command' (($r.removed -join '|') -ceq 'PRRO Gateway 18080' -and $r.warnings.Count -eq 1 -and $r.warnings[0].Contains('netsh advfirewall firewall delete rule name="PRRO Gateway 18081"')) ($r.warnings -join ' / ')
+    $r = Invoke-GatewayRulesRemove ([pscustomobject]@{ List = { throw 'no netsh' }; Delete = { 0 } })
+    Check 'no netsh: a warning, no failure' ($r.removed.Count -eq 0 -and $r.warnings.Count -eq 1)
+
     Write-Host 'Mark of the Web'
     $motwDir = Join-Path $work 'motw'
     New-Item -ItemType Directory -Force -Path $motwDir | Out-Null

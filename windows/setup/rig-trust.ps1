@@ -281,6 +281,42 @@ function Get-KitTrustStatusLines($preflight, [string]$recordFile, $current) {
     return $lines
 }
 
+# ── правила брандмауера ──────────────────────────────────────────────────────
+#
+# Коли каса відповідає на запити з мережі, шлюз сам додає в брандмауер Windows правило
+# «PRRO Gateway <порт>» (rust/prro/src/runtime/ingress/firewall.rs). Під час видалення вони
+# знімаються — рівно з такими іменами. Підписи у виводі netsh залежать від мови Windows, тому ім'я
+# шукається за самим значенням. Правило служби друку («PrroPrintService») сюди не підходить.
+
+function Get-GatewayRuleNames([string[]]$lines) {
+    return @(@($lines) | ForEach-Object { if ($_ -cmatch ':\s*(PRRO Gateway \d{1,5})\s*$') { $Matches[1] } } | Select-Object -Unique)
+}
+
+# Справжні операції; у перевірках комплекту підставляються свої. Код 1 від show — правил немає.
+function Get-FirewallOps {
+    $netsh = Join-Path $env:SystemRoot 'System32\netsh.exe'
+    return [pscustomobject]@{
+        List   = { @(& $netsh advfirewall firewall show rule name=all | ForEach-Object { "$_" }) }.GetNewClosure()
+        Delete = { param($name) [void]@(& $netsh advfirewall firewall delete rule "name=$name"); $LASTEXITCODE }.GetNewClosure()
+    }
+}
+
+# Невдача — попередження, видалення йде далі.
+function Invoke-GatewayRulesRemove($ops) {
+    $result = [pscustomobject]@{ removed = @(); warnings = @() }
+    try { $names = @(Get-GatewayRuleNames @(& $ops.List)) }
+    catch {
+        $result.warnings += "Не вдалося переглянути правила брандмауера Windows: $($_.Exception.Message)"
+        return $result
+    }
+    foreach ($name in $names) {
+        try { $code = & $ops.Delete $name } catch { $code = $_.Exception.Message }
+        if ($code -eq 0) { $result.removed += $name }
+        else { $result.warnings += "Не вдалося зняти правило брандмауера «$name» ($code). Команда від імені адміністратора: netsh advfirewall firewall delete rule name=`"$name`"" }
+    }
+    return $result
+}
+
 # ── права на папку шлюза ─────────────────────────────────────────────────────
 #
 # %ProgramData%\PrroWebCheckRig\gateway — база шлюза, защищённое хранилище с паролями ключей
