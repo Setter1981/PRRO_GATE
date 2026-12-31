@@ -104,6 +104,12 @@ fn named() -> Vec<(&'static str, BTreeSet<String>)> {
                 l.contains("pub const ") && !l.contains("_EVENT: ")
             }),
         ),
+        (
+            "accept.rs, plain HTTP on an HTTPS listener",
+            codes_in(&source("runtime/ingress/accept.rs"), |l| {
+                l.contains("pub const ")
+            }),
+        ),
     ]
 }
 
