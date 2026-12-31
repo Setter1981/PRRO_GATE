@@ -95,22 +95,7 @@ async fn the_end_is_next(over: Over) -> Gateway {
 
 /// The BEGIN issued, the document it was issued for refused (a shift open that names no cashier).
 async fn a_begin_alone(g: &Gateway) {
-    use prro::db::models::enums::Protocol;
-    use prro::db::models::ids::DriverId;
-    let body = format!(
-        r#"{{"schema_version":"1.0","fiscal_number":"{FN}","command_type":"SHIFT_OPEN","idempotency_key":"open-no-cashier","cashier_id":null,"department":null,"return_check_number":null,"payload":{NO_GOODS}}}"#
-    );
-    let answer = prro::runtime::ingress::handler::handle_command(
-        &serde_json::from_str(&body).unwrap(),
-        FN,
-        DriverId::new("drv-test").unwrap(),
-        Protocol::Rest,
-        g.app.db(),
-        g.app.db_secure(),
-        &*g.wp,
-    )
-    .await;
-    assert_ne!(answer.http_status, 200, "fixture: the BEGIN alone");
+    an_opening_refused_after_the_begin(g, "open-no-cashier").await;
 }
 
 /// …and refused with `code`.

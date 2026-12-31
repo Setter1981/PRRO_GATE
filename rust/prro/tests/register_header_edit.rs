@@ -407,8 +407,7 @@ async fn a_number_changes_only_between_shifts_with_everything_delivered() {
 async fn a_begin_alone(g: &Gateway) {
     let pool = g.app.db();
     go_offline(g, 10).await;
-    let answer = drive_without_a_cashier(g).await;
-    assert_ne!(answer, 200, "fixture: the opening is refused");
+    an_opening_refused_after_the_begin(g, "no-cashier").await;
     let documents: Vec<(String, String)> =
         sqlx::query_as("SELECT doc_type, state FROM fiscal_documents")
             .fetch_all(pool)
@@ -420,26 +419,6 @@ async fn a_begin_alone(g: &Gateway) {
         "fixture"
     );
     assert_eq!(shift_rows(pool).await, [], "fixture: no shift");
-}
-
-/// A `SHIFT_OPEN` that names no cashier; its HTTP status.
-async fn drive_without_a_cashier(g: &Gateway) -> u16 {
-    use prro::db::models::enums::Protocol;
-    use prro::db::models::ids::DriverId;
-    let body = format!(
-        r#"{{"schema_version":"1.0","fiscal_number":"{FN}","command_type":"SHIFT_OPEN","idempotency_key":"no-cashier","cashier_id":null,"department":null,"return_check_number":null,"payload":{NO_GOODS}}}"#
-    );
-    prro::runtime::ingress::handler::handle_command(
-        &serde_json::from_str(&body).unwrap(),
-        FN,
-        DriverId::new("drv-test").unwrap(),
-        Protocol::Rest,
-        g.app.db(),
-        g.app.db_secure(),
-        &*g.wp,
-    )
-    .await
-    .http_status
 }
 
 /// No shift, but the session's BEGIN undelivered: a number is refused, naming the document; the
