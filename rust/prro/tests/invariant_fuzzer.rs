@@ -83,6 +83,9 @@ mod refused_end;
 // The code a refused request is answered with, held to the model's.
 #[path = "invariant_fuzzer/refusals.rs"]
 mod refusals;
+// Whom a request names: nobody, the shift's opener, another cashier (bd PRRO_GATE-52qe).
+#[path = "invariant_fuzzer/cashier_named.rs"]
+mod cashier_named;
 
 use slice3::S3Op;
 
@@ -6196,6 +6199,17 @@ async fn run_harness_s3(
     for step in steps {
         let _ = s3_step_by(&mut ctx, &mut model, &mut s3, step, &mut st).await;
     }
+    finish_s3(ctx, &model, st, None).await
+}
+
+/// The end of a single-register case: the settle and what is held after it. `book` — whose key
+/// signed what, where the lane's requests entered by the production binding.
+async fn finish_s3(
+    mut ctx: interp::FuzzCtx,
+    model: &RefModel,
+    st: CrashState,
+    book: Option<&common::scripted_dps::SignatureBook>,
+) -> interp::FuzzCtx {
     // A2/A4: terminal liveness + scan.  The per-op scan is suppressed mid-crash
     // and mid-transition; without a terminal pass an unpaired crash or a
     // GoingOnline terminal would NEVER be recovered/scanned.  This drives bounded
@@ -6211,9 +6225,10 @@ async fn run_harness_s3(
     // bd PRRO_GATE-1v1 — a lane's case only: the all-clear settle, S1b, S2's end half.
     stop_oracle::end_of_case(
         &[(&ctx, stop_oracle::model_shift_open(model.shift_state))],
-        None,
+        book,
     )
     .await;
+    cashier_named::no_document_is_refused_for_its_signer(&ctx).await;
     // U3: hand the ctx back so directed pins can inspect the settled ledger
     // (e.g. the dead-until-reboot doc-count pin) — the capstones ignore it.
     ctx
@@ -6297,7 +6312,11 @@ async fn run_harness_multi_s3(
         // detached one of theirs (one fixture cashier everywhere but in the outage lanes).
         let opening = match op {
             S3Op::OfflineShiftOpenBy(cashier) => outage_days::cashier(*cashier).to_string(),
-            _ => pairs[idx].1.cashier.clone(),
+            _ => {
+                let opening = prro::db::models::enums::DocType::ShiftOpen;
+                let whose = pairs[idx].1.cashier_of(opening);
+                whose.expect("an opening is somebody's").to_string()
+            }
         };
         let busy_elsewhere = pairs.iter().enumerate().any(|(j, (_, m))| {
             j != idx
@@ -6372,6 +6391,9 @@ async fn run_harness_multi_s3(
         .map(|(ctx, model)| (ctx, stop_oracle::model_shift_open(model.shift_state)))
         .collect();
     stop_oracle::end_of_case(&regs, None).await;
+    for (ctx, _) in &pairs {
+        cashier_named::no_document_is_refused_for_its_signer(ctx).await;
+    }
     pairs.into_iter().map(|(ctx, _)| ctx).collect()
 }
 
@@ -6439,12 +6461,12 @@ async fn s3_step_by(
         S3Op::OfflineShiftOpenBy(cashier) => {
             let cashier = outage_days::cashier(*cashier);
             ctx.set_cashier(cashier);
-            model.cashier = cashier.to_string();
+            model.named = Some(cashier.to_string());
             let open = S3Op::Core(Op::OfflineShiftOpen);
             let class = s3_step(ctx, model, s3, &open, st).await;
             // Opened: `opener` is the cashier just named. Refused: back to the shift's own.
             ctx.set_cashier(&model.opener);
-            model.cashier = model.opener.clone();
+            model.named = Some(model.opener.clone());
             class
         }
         _ => s3_step(ctx, model, s3, step, st).await,
@@ -9327,6 +9349,51 @@ proptest! {
 fn harness_closed_shift() {
     closed_shift_cases();
     outage_days::hold_the_reach_over_a_closed_shift(fuzz_cases());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.cashier_named.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    fn cashier_named_cases(case in cashier_named::case()) {
+        let _case = stop_oracle::case("harness_cashier_named");
+        _case.input(format!("case = {case:?}"));
+        s3_rt().block_on(Box::pin(cashier_named::drive(&case)));
+    }
+}
+
+/// Requests that name nobody, the shift's opener or another cashier (bd PRRO_GATE-52qe), by the
+/// production binding, online and offline and through the delivery (`cashier_named`).
+#[test]
+fn harness_cashier_named() {
+    cashier_named_cases();
+    cashier_named::hold_the_reach(fuzz_cases());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.cashier_unjudged.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    /// No model: whoever asks for whatever offline, the link's return delivers every document and
+    /// the register works. The defect of PRRO_GATE-52qe as the shop saw it, at the drain.
+    #[test]
+    fn harness_offline_requests_by_anybody_are_delivered(
+        (opens, asks) in cashier_named::unjudged_case()
+    ) {
+        s3_rt().block_on(Box::pin(cashier_named::drive_unjudged(opens, &asks)));
+    }
 }
 
 /// The steps whose answer the model does not judge stay few in the core alphabet's lanes
@@ -13410,6 +13477,9 @@ async fn run_reality_in_regime(
         })
         .collect();
     Box::pin(stop_oracle::end_of_case(&ends, Some(&book))).await;
+    for reg in &regs {
+        cashier_named::no_document_is_refused_for_its_signer(&reg.ctx).await;
+    }
     RealityRun {
         regs,
         refusals,
@@ -13442,7 +13512,7 @@ async fn reality_step(
     reg.ctx.set_sign_ctx(reality::signing_ctx(book, &who));
     reg.model.cashier_busy_elsewhere = reg.busy_elsewhere.contains(&who);
     // Who asks, and who opened the current shift: what a shift opened beside it leaves behind.
-    reg.model.cashier = who.clone();
+    reg.model.named = Some(who.clone());
     if let Some(opener) = &reg.real.opener {
         reg.model.opener = opener.clone();
     }

@@ -708,10 +708,11 @@ fn plan_doc(
         RKind::Sell | RKind::Return | RKind::ServiceIn | RKind::ServiceOut | RKind::Rounded(_) => {
             // #514 — only the shift's opener signs its sales, returns and service cash: anybody
             // else is refused pre-acquire, online and offline, before anything is minted.
-            if early_signer_refusal(reg, model, who) {
+            let doc = model.time_judged_doc(&op);
+            if let Some(code) = doc.and_then(|doc| model.signer_refusal(doc)) {
                 return Plan::Refused {
                     op,
-                    code: Some("SIGNER_CASHIER_MISMATCH"),
+                    code: Some(code),
                 };
             }
         }
@@ -782,12 +783,6 @@ fn plan_doc(
         kind: Some(kind),
         wire,
     }
-}
-
-/// #514's early check, as the model predicts it: a shift is open (`OPENED` /
-/// `OPENED_LOCAL_PENDING_DRAIN`) and the request names somebody other than its opener.
-pub fn early_signer_refusal(reg: &RegReality, model: &RefModel, who: &str) -> bool {
-    locally_open(model) && reg.opener.as_deref() != Some(who)
 }
 
 fn plan_drain(

@@ -456,10 +456,9 @@ pub struct RefModel {
     /// force-close. Held to the ledger after every step (`outage_days::check_detached`).
     pub detached: Vec<DetachedShift>,
 
-    /// The cashier the next request names (`FuzzCtx::set_cashier`), and the one who opened the
-    /// current shift. The two differ only inside an `S3Op::OfflineShiftOpenBy` step: the outage
-    /// lanes' next shift may be another cashier's (operator's decision 4).
-    pub cashier: String,
+    /// Who the next request names (`FuzzCtx::name_in_requests`; `None` — nobody), and the cashier
+    /// who opened the current shift. Whose the request's document then is: [`Self::cashier_of`].
+    pub named: Option<String>,
     pub opener: String,
 
     /// W6 slice 2 — the fiscal number this model predicts for.  Every reality-adopting /
@@ -850,6 +849,54 @@ impl RefModel {
         }
     }
 
+    /// Is a document of `doc` signed by the shift's opener and nobody else? The model's own table
+    /// (operator's decision 2026-12-13; the tax service: one signatory within a shift). The close
+    /// may be a senior cashier's, the opening makes its cashier the opener, the session's BEGIN and
+    /// END name nobody.
+    fn is_the_openers_alone(doc: DocType) -> bool {
+        use DocType as D;
+        matches!(
+            doc,
+            D::Sell | D::Return | D::ServiceIn | D::ServiceOut | D::CashAdvanceEpz
+        )
+    }
+
+    /// Who opened the shift a document would be bound to; `None` — no shift is open.
+    fn open_shift_opener(&self) -> Option<&str> {
+        let open = matches!(
+            self.shift_state,
+            ShiftState::Opened | ShiftState::OpenedLocalPendingDrain
+        );
+        (open && self.current_shift_known).then_some(self.opener.as_str())
+    }
+
+    /// Whose the request for `doc` is (operator's decision 2026-12-29): whom it names, whoever that
+    /// is; naming nobody, an opening is the register's primary cashier's and the opener's documents
+    /// are the opener's. `None` — nobody's: no shift is open, or a close that names nobody.
+    pub fn cashier_of(&self, doc: DocType) -> Option<&str> {
+        match self.named.as_deref() {
+            Some(named) => Some(named),
+            None if doc == DocType::ShiftOpen => Some(FIXTURE_CASHIER),
+            None if Self::is_the_openers_alone(doc) => self.open_shift_opener(),
+            None => None,
+        }
+    }
+
+    /// The opener's document asked for by another cashier: refused before anything is made of it,
+    /// online and offline alike. With no shift open there is no opener to be another than.
+    pub fn signer_refusal(&self, doc: DocType) -> Option<&'static str> {
+        let opener = self.open_shift_opener()?;
+        (Self::is_the_openers_alone(doc) && self.cashier_of(doc) != Some(opener))
+            .then_some("SIGNER_CASHIER_MISMATCH")
+    }
+
+    /// A shift opened just now is the cashier's whose request it was.
+    fn opened_by_the_asking_cashier(&mut self) {
+        if let Some(cashier) = self.cashier_of(DocType::ShiftOpen) {
+            self.opener = cashier.to_string();
+        }
+    }
+
     /// The node refuses every document: by its mode, or — in a mode that sells — because the tax
     /// service said the register is not registered and the word is not settled yet.
     pub fn node_refusal(&self) -> Option<&'static str> {
@@ -921,6 +968,8 @@ impl RefModel {
     ///
     ///  1. a deregistered register — nothing helps, whatever else is true (the conversion's own
     ///     refusals, the empty drawer's among them, are given before any of this: `paid_refusal`);
+    ///     then another cashier's document in the opener's shift, in any mode of the node
+    ///     (`inline::run`: before the codes, the BEGIN and the mint);
     ///  2. a Z over a shift in manual reconciliation by an ordinary cashier: only a senior one can
     ///     take it (the release), whatever the node's mode;
     ///  3. a Z with no shift on record at all;
@@ -946,6 +995,8 @@ impl RefModel {
             in_session && !self.session_has_begin && by_the_shift.is_none() && !beside;
         let before_the_node = if self.mode == NodeMode::Deregistered {
             Some("REGISTER_DEREGISTERED")
+        } else if let Some(code) = self.signer_refusal(doc) {
+            Some(code)
         } else if closes && self.shift_state == ShiftState::RequiresManualReconciliation {
             Some("SHIFT_RELEASE_NEEDS_SENIOR_CASHIER")
         } else if closes && !self.current_shift_known {
@@ -1199,7 +1250,7 @@ impl RefModel {
             rounding_by_lnd: BTreeMap::new(),
             z_rounding_predicted: BTreeMap::new(),
             detached: Vec::new(),
-            cashier: FIXTURE_CASHIER.to_string(),
+            named: Some(FIXTURE_CASHIER.to_string()),
             opener: FIXTURE_CASHIER.to_string(),
             fn_id: DEFAULT_FN.to_string(),
         }
@@ -1250,7 +1301,7 @@ impl RefModel {
             rounding_by_lnd: BTreeMap::new(),
             z_rounding_predicted: BTreeMap::new(),
             detached: Vec::new(),
-            cashier: FIXTURE_CASHIER.to_string(),
+            named: Some(FIXTURE_CASHIER.to_string()),
             opener: FIXTURE_CASHIER.to_string(),
             fn_id: DEFAULT_FN.to_string(),
         }
@@ -1303,7 +1354,7 @@ impl RefModel {
             rounding_by_lnd: BTreeMap::new(),
             z_rounding_predicted: BTreeMap::new(),
             detached: Vec::new(),
-            cashier: FIXTURE_CASHIER.to_string(),
+            named: Some(FIXTURE_CASHIER.to_string()),
             opener: FIXTURE_CASHIER.to_string(),
             fn_id: DEFAULT_FN.to_string(),
         }
@@ -1354,7 +1405,7 @@ impl RefModel {
             rounding_by_lnd: BTreeMap::new(),
             z_rounding_predicted: BTreeMap::new(),
             detached: Vec::new(),
-            cashier: FIXTURE_CASHIER.to_string(),
+            named: Some(FIXTURE_CASHIER.to_string()),
             opener: FIXTURE_CASHIER.to_string(),
             fn_id: DEFAULT_FN.to_string(),
         }
@@ -1592,7 +1643,9 @@ impl RefModel {
         }
         if let Some(doc) = self.time_judged_doc(op) {
             let cash_out = self.cash_out_of(op);
-            if self.judge_request_time(doc, cash_out).is_some() {
+            if self.signer_refusal(doc).is_some()
+                || self.judge_request_time(doc, cash_out).is_some()
+            {
                 return ExpectedOutcome::NoMutation;
             }
         }
@@ -3015,6 +3068,7 @@ impl RefModel {
         self.shift_lifecycle_lnds.insert(lnd);
         self.shift_open_lnds.insert(lnd);
         self.next_lnd += 1;
+        self.opened_by_the_asking_cashier();
 
         if Self::online_origin_advances_seed(doc_state) {
             self.seed = Some(unsigned_hash);
@@ -3135,7 +3189,7 @@ impl RefModel {
             });
             self.carry_cash_kop = self.cash_on_hand();
         }
-        self.opener = self.cashier.clone();
+        self.opened_by_the_asking_cashier();
 
         let lnd = self.next_lnd;
         let previous_hash = self.seed;

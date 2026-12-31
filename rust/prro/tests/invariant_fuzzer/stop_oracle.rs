@@ -1446,9 +1446,10 @@ const LOOP_CERT_DER: &[u8] = include_bytes!("../fixtures/SELF_SIGNED_ENC_6929.ce
 
 /// The registers' keys as the supervisor's registry loads them for the settle: the lane's own
 /// signing (the deterministic provider; the reality lane's recording keys), over a session the
-/// supervisor can build its `fn_sign` from.
-struct LoopKeys {
-    book: Option<SignatureBook>,
+/// supervisor can build its `fn_sign` from. The cashier lane's write path has them too
+/// (`cashier_named::production_binding`).
+pub struct LoopKeys {
+    pub book: Option<SignatureBook>,
 }
 
 #[async_trait]
