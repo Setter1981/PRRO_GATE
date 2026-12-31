@@ -59,7 +59,7 @@ fn public_only(text: &str, secret: &[u8]) {
     assert_eq!(
         text.matches("-----BEGIN ").count(),
         text.matches("-----BEGIN CERTIFICATE-----").count(),
-        "{text}"
+        "something else than certificates"
     );
     assert!(text.starts_with("-----BEGIN CERTIFICATE-----"));
     assert!(text.ends_with("-----END CERTIFICATE-----\n"));
