@@ -294,6 +294,10 @@ switch ($Step) {
         if ($refusal) { Stop-Step $refusal }
         $refusal = Get-ProductionRunRefusal $mode @(Get-ChildItem -Path Env: | ForEach-Object { $_.Name })
         if ($refusal) { Stop-Step $refusal }
+        # Те саме перевіряє GatewayInstall, але після заміни файлів: відмовити треба, поки все працює.
+        $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $refusal = Get-DataOwnerRefusal @(@($Data, $GatewayDir, $ConfigFile) | ForEach-Object { Get-PathOwner $_ }) $me
+        if ($refusal) { Stop-Step $refusal }
         $readings = Get-KitReadings
         $preflight = Get-KitPreflight $readings.sac $readings.defender 0 0
         foreach ($line in @($preflight.lines | Select-Object -First 2)) { Write-Log "   $line" }

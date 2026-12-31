@@ -178,6 +178,16 @@ from an ordinary user refuse with "шлюз встановлено службо�
 адміністратора" (`gateway-setup` refuses as already set up). `rehearsal-status` and `status`
 print who has access.
 
+**Where the programs and the data come from.** The actions that hand a program to the system or to
+every user's session (`GatewayInstall`, `GatewayServiceOn`, `PrintServiceOn`, `AnswerServiceOn`,
+`PrintSessionOn`) refuse a kit that is not under `Program Files` (`Get-KitPlaceRefusal`): install it
+with `setup.cmd` first. `PRRO_RIG_ANY_FOLDER` skips it — tests only; `-DryRun` does not ask. And
+`GatewayInstall` (the installer already before it changes anything) refuses a data folder, its
+`gateway` or its `prro.toml` that is owned by anybody but SYSTEM, Administrators or the
+administrator who installs (`Get-DataOwnerRefusal`): any user can make a folder in `ProgramData`.
+The refusal gives the `icacls … /setowner` command. A folder that an ordinary user's
+`gateway-setup.cmd` made is refused too; `gateway-service-on` takes it as before.
+
 ## Tests
 
 `windows/setup/tests/gateway-setup-tests.ps1` and `windows/setup/tests/kit-trust-tests.ps1`:

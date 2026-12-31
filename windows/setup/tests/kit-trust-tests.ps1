@@ -267,6 +267,33 @@ try {
     $real = Get-DirAccess $plain
     Check 'a fresh temp folder reads as inherited, not closed' ($real.exists -and $real.readable -and -not $real.protected -and $real.entries.Count -gt 0 -and -not (Test-DirAccessMatchesSpec $real $spec))
 
+    Write-Host 'Where the kit lies: a service only from Program Files'
+    $places = @('C:\Program Files', 'C:\Program Files (x86)')
+    foreach ($good in @('C:\Program Files\PrroWebCheckRig', 'c:\program files\PrroWebCheckRig\', 'C:\Program Files (x86)\PrroWebCheckRig')) {
+        Check "a service may run from '$good'" ((Get-KitPlaceRefusal $good $places) -eq '')
+    }
+    foreach ($bad in @('C:\Users\cashier\Downloads\kit', 'C:\PrroWebCheckRig', 'C:\Program Files', 'C:\Program Files Copy\kit', 'C:\Program Files\..\kit', 'D:\Program Files\kit')) {
+        $refusal = Get-KitPlaceRefusal $bad $places
+        Check "refused from '$bad', naming it and setup.cmd" ($refusal.Contains($bad) -and $refusal.Contains('setup.cmd')) $refusal
+    }
+    Check 'the folders are the real ones of this Windows' (@(Get-ProgramFolders) -contains $env:ProgramFiles)
+
+    Write-Host 'Who owns the data that is already there'
+    $owner = { param($path, $sid, $exists = $true) [pscustomobject]@{ path = $path; exists = $exists; sid = $sid; name = "PC\$sid" } }
+    $admin = 'S-1-5-21-1-500'
+    $refusal = Get-DataOwnerRefusal @((& $owner 'D:\d' '' $false), (& $owner 'D:\d\gateway' '' $false)) $admin
+    Check 'nothing there yet: accepted' ($refusal -eq '') $refusal
+    $refusal = Get-DataOwnerRefusal @((& $owner 'D:\d' 'S-1-5-18'), (& $owner 'D:\d\gateway' 'S-1-5-32-544'), (& $owner 'D:\d\gateway\prro.toml' $admin)) $admin
+    Check 'SYSTEM, Administrators and the administrator who installs: accepted' ($refusal -eq '') $refusal
+    $refusal = Get-DataOwnerRefusal @((& $owner 'D:\d' 'S-1-5-32-544'), (& $owner 'D:\d\gateway' 'S-1-5-21-1-1001'), (& $owner 'D:\d\gateway\prro.toml' 'S-1-5-21-1-1001')) $admin
+    Check 'a user''s folder and file: refused, naming the owner and a command for each' ($refusal.Contains('PC\S-1-5-21-1-1001') -and $refusal.Contains('icacls "D:\d\gateway" /setowner *S-1-5-32-544') -and $refusal.Contains('icacls "D:\d\gateway\prro.toml" /setowner *S-1-5-32-544')) $refusal
+    Check 'and none for the folder that is fine' (-not $refusal.Contains('"D:\d"')) $refusal
+    Check 'an owner that cannot be read: refused' ((Get-DataOwnerRefusal @(& $owner 'D:\d' '') $admin) -ne '')
+    Check 'not an administrator (-DryRun): no owner of his own is accepted' ((Get-DataOwnerRefusal @(& $owner 'D:\d' $admin) '') -ne '')
+    $here = Get-PathOwner $plain
+    Check 'the owner of a real folder is read' ($here.exists -and $here.sid -match '^S-1-' -and $here.sid -eq (Get-DirAccess $plain).owner_sid) $here.sid
+    Check 'a folder that is not there has none' (-not (Get-PathOwner (Join-Path $work 'no-such-folder')).exists)
+
     # ---- setup.ps1 itself (-DryRun, -Status), fake kit -------------------------------------
     $files = @('PrroWebCheckTee.dll', 'install.ps1', 'uninstall.ps1', 'status.ps1', 'smoke.ps1', 'mode.ps1', 'prro-webcheck-mirror.exe',
         'setup.cmd', 'uninstall.cmd', 'status.cmd', 'summary.cmd', 'prro.exe', 'rehearsal.ps1', 'rig-mapping.ps1',
