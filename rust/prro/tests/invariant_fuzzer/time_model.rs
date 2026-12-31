@@ -24,7 +24,8 @@
 //! to be read off the register's `current_shift_id`, which production leaves on a closed shift — so
 //! the model aged a shift nobody could sell on, and agreed with a refusal that hid "no open shift".
 //!
-//! A limit speaks only where nothing else refuses the request (`RefModel::judge_time`).
+//! A limit speaks only where the register itself — its codes, its node, its shift — would take the
+//! request, and before what is asked behind it (`RefModel::refusal_code`).
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -83,6 +83,9 @@ mod refused_end;
 // The code a refused request is answered with, held to the model's.
 #[path = "invariant_fuzzer/refusals.rs"]
 mod refusals;
+// Whom a request names: nobody, the shift's opener, another cashier (bd PRRO_GATE-52qe).
+#[path = "invariant_fuzzer/cashier_named.rs"]
+mod cashier_named;
 
 use slice3::S3Op;
 
@@ -6196,6 +6199,17 @@ async fn run_harness_s3(
     for step in steps {
         let _ = s3_step_by(&mut ctx, &mut model, &mut s3, step, &mut st).await;
     }
+    finish_s3(ctx, &model, st, None).await
+}
+
+/// The end of a single-register case: the settle and what is held after it. `book` — whose key
+/// signed what, where the lane's requests entered by the production binding.
+async fn finish_s3(
+    mut ctx: interp::FuzzCtx,
+    model: &RefModel,
+    st: CrashState,
+    book: Option<&common::scripted_dps::SignatureBook>,
+) -> interp::FuzzCtx {
     // A2/A4: terminal liveness + scan.  The per-op scan is suppressed mid-crash
     // and mid-transition; without a terminal pass an unpaired crash or a
     // GoingOnline terminal would NEVER be recovered/scanned.  This drives bounded
@@ -6211,9 +6225,10 @@ async fn run_harness_s3(
     // bd PRRO_GATE-1v1 — a lane's case only: the all-clear settle, S1b, S2's end half.
     stop_oracle::end_of_case(
         &[(&ctx, stop_oracle::model_shift_open(model.shift_state))],
-        None,
+        book,
     )
     .await;
+    cashier_named::no_document_is_refused_for_its_signer(&ctx).await;
     // U3: hand the ctx back so directed pins can inspect the settled ledger
     // (e.g. the dead-until-reboot doc-count pin) — the capstones ignore it.
     ctx
@@ -6297,7 +6312,11 @@ async fn run_harness_multi_s3(
         // detached one of theirs (one fixture cashier everywhere but in the outage lanes).
         let opening = match op {
             S3Op::OfflineShiftOpenBy(cashier) => outage_days::cashier(*cashier).to_string(),
-            _ => pairs[idx].1.cashier.clone(),
+            _ => {
+                let opening = prro::db::models::enums::DocType::ShiftOpen;
+                let whose = pairs[idx].1.cashier_of(opening);
+                whose.expect("an opening is somebody's").to_string()
+            }
         };
         let busy_elsewhere = pairs.iter().enumerate().any(|(j, (_, m))| {
             j != idx
@@ -6372,6 +6391,9 @@ async fn run_harness_multi_s3(
         .map(|(ctx, model)| (ctx, stop_oracle::model_shift_open(model.shift_state)))
         .collect();
     stop_oracle::end_of_case(&regs, None).await;
+    for (ctx, _) in &pairs {
+        cashier_named::no_document_is_refused_for_its_signer(ctx).await;
+    }
     pairs.into_iter().map(|(ctx, _)| ctx).collect()
 }
 
@@ -6439,12 +6461,12 @@ async fn s3_step_by(
         S3Op::OfflineShiftOpenBy(cashier) => {
             let cashier = outage_days::cashier(*cashier);
             ctx.set_cashier(cashier);
-            model.cashier = cashier.to_string();
+            model.named = Some(cashier.to_string());
             let open = S3Op::Core(Op::OfflineShiftOpen);
             let class = s3_step(ctx, model, s3, &open, st).await;
             // Opened: `opener` is the cashier just named. Refused: back to the shift's own.
             ctx.set_cashier(&model.opener);
-            model.cashier = model.opener.clone();
+            model.named = Some(model.opener.clone());
             class
         }
         _ => s3_step(ctx, model, s3, step, st).await,
@@ -6511,8 +6533,10 @@ async fn s3_step_not_held(
     let before = TimeBefore::of(model, s3);
     let watch = stop_oracle::watch_begin(ctx).await;
     model.suspected = s3.books.is_suspected();
+    let over_a_closed_shift = outage_days::asked_over_a_closed_shift(model, step);
     let class = Box::pin(s3_step_inner(ctx, model, s3, step, st)).await;
     if class.is_some() {
+        over_a_closed_shift.into_iter().for_each(interp::cover);
         time_after_step(ctx, model, s3, &before, &format!("{step:?}")).await;
         outage_days::check_detached(ctx, model, &format!("{step:?}")).await;
     }
@@ -6767,7 +6791,7 @@ async fn s3_step_inner(
     }
     // S3-F2 fix 2 (#471) — the BEGIN step refuses up front under the S7-2 fence: the offline
     // register's first document mints nothing (`slice3::offline_begin_refused_under_fence`).
-    // (Also past a time limit: a limit speaks last.)
+    // (Past a time limit the limit is told there: it is asked before the BEGIN.)
     if slice3::offline_begin_refused_under_fence(model, z_equivalent.as_ref().unwrap_or(op))
         && !st.dead_until_reboot
     {
@@ -7357,7 +7381,12 @@ async fn ext_step(
             let code = match (z_gate, matches!(op, Op::AutoZTick)) {
                 (true, true) => "NotDue",
                 (true, false) => "Z_QUIESCENCE_PENDING",
-                (false, _) => "OFFLINE_SESSION_BEGIN_PENDING",
+                // The time gate is asked before the BEGIN: a limit is told, a lifted one recorded.
+                (false, _) => {
+                    let doc = model.time_judged_doc(op);
+                    let limit = doc.and_then(|doc| model.judge_time(doc));
+                    limit.unwrap_or("OFFLINE_SESSION_BEGIN_PENDING")
+                }
             };
             let answer = refusals::expected(model, op);
             let real = interp::run_op(ctx, op).await;
@@ -9299,6 +9328,199 @@ proptest! {
     }
 }
 
+proptest! {
+    // Its OWN regression file: the seeds decode through `closed_shift_case`.
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.closed_shift.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    fn closed_shift_cases(case in outage_days::closed_shift_case()) {
+        let _case = stop_oracle::case("harness_closed_shift");
+        _case.input(format!("case = {case:?}"));
+        drive_outage(&case);
+    }
+}
+
+/// A shift that is over, and somebody at the till all the same — a day and more after its opening,
+/// or while a receipt of it waits for its confirmation: every answer is judged by its code
+/// (`refusals`). Bd PRRO_GATE-s3yt: a sale over a shift closed yesterday was told the shift is too
+/// long, and no lane asked.
+#[test]
+fn harness_closed_shift() {
+    closed_shift_cases();
+    outage_days::hold_the_reach_over_a_closed_shift(fuzz_cases());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.cashier_named.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    fn cashier_named_cases(case in cashier_named::case()) {
+        let _case = stop_oracle::case("harness_cashier_named");
+        _case.input(format!("case = {case:?}"));
+        s3_rt().block_on(Box::pin(cashier_named::drive(&case)));
+    }
+}
+
+/// Requests that name nobody, the shift's opener or another cashier (bd PRRO_GATE-52qe), by the
+/// production binding, online and offline and through the delivery (`cashier_named`).
+#[test]
+fn harness_cashier_named() {
+    cashier_named_cases();
+    cashier_named::hold_the_reach(fuzz_cases());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.cashier_unjudged.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    /// No model: whoever asks for whatever offline, the link's return delivers every document and
+    /// the register works. The defect of PRRO_GATE-52qe as the shop saw it, at the drain.
+    #[test]
+    fn harness_offline_requests_by_anybody_are_delivered(
+        (opens, asks) in cashier_named::unjudged_case()
+    ) {
+        s3_rt().block_on(Box::pin(cashier_named::drive_unjudged(opens, &asks)));
+    }
+}
+
+/// The time limits are asked before what the write path judges in the lease — here the drawer: a
+/// cash-out from an empty one, on a shift over 24 h, is told to close the shift (`harness_reality`,
+/// `harness_refused_end_reality`: the model named the drawer).
+#[test]
+fn a_shift_over_a_day_is_told_before_an_empty_drawer() {
+    let ack = DpsScript::ack_path;
+    s3_rt().block_on(async {
+        let ctx = interp::FuzzCtx::new_online_closed_shift().await;
+        let ops = [
+            Op::OnlineShiftOpen(ack()),
+            Op::OnlineServiceOut(ack()),
+            Op::AdvanceClock(25 * 3600),
+            Op::OnlineServiceOut(ack()),
+            Op::OnlineReturn(ack()),
+        ];
+        let _ = run_harness(&ops, ctx, RefModel::new_online_closed_shift()).await;
+    });
+    let told = interp::coverage();
+    for label in [
+        "answer judged: OnlineServiceOut: CASH_INSUFFICIENT_IN_LEASE",
+        "answer judged: OnlineServiceOut: SHIFT_DURATION_LIMIT_EXCEEDED",
+        "answer judged: OnlineReturn: SHIFT_DURATION_LIMIT_EXCEEDED",
+    ] {
+        assert!(told.contains_key(label), "{label} in {told:?}");
+    }
+}
+
+/// And before the question whether the cashier has a shift on another register: past a lifted 36 h
+/// limit the crossing is recorded although the opening is refused for the cashier
+/// (`harness_outage_days_multi_fn`: the model recorded none).
+#[test]
+fn a_lifted_limit_is_crossed_by_an_opening_refused_for_a_busy_cashier() {
+    let core = S3Op::Core;
+    drive_outage_multi(&outage_days::TwoRegisterCase {
+        codes: 20,
+        carry: false,
+        lifted: time_model::Lifted {
+            session_36h: true,
+            month_168h: true,
+        },
+        steps: vec![
+            (0, core(Op::OfflineZReport)),
+            (1, core(Op::OnlineZReport(DpsScript::ack_path()))),
+            (1, S3Op::GoOffline),
+            (1, S3Op::OfflineShiftOpenBy(2)),
+            (0, core(Op::AdvanceClock(25 * 3600))),
+            (0, S3Op::OfflineShiftOpenBy(2)),
+        ],
+    });
+    let told = "answer judged: OfflineShiftOpen: CASHIER_SHIFT_OPEN_ELSEWHERE";
+    assert!(interp::coverage().contains_key(told));
+}
+
+/// The session finished beside a shift in manual reconciliation gets its END, and with no answer to it
+/// the step is a fault window that bound a document to the held shift: the model keeps that shift's
+/// drawer all the same — an END carries no money (`harness_refused_end_outage`: the harness took the
+/// END for a lost cash leg). The END is the only document admitted there; any other is still a finding.
+#[test]
+fn an_unanswered_end_beside_a_held_shift_leaves_its_drawer_alone() {
+    s3_rt().block_on(async {
+        let lifted = time_model::Lifted::default();
+        let (mut ctx, mut model, mut s3) = outage_fixture(20, false, lifted).await;
+        let mut st = CrashState::default();
+        let refused_sale = DpsScript::aimed(2, op::Aim::SignerNotRegistered);
+        let ruling = Op::OperatorComplete(OperatorResolutionKind::NotAcceptedOffline);
+        for step in [
+            Op::OfflineSell,
+            Op::OfflineZReport,
+            Op::GoOnline(refused_sale),
+            ruling,
+        ] {
+            let step = S3Op::Core(step);
+            let _ = s3_step_by(&mut ctx, &mut model, &mut s3, &step, &mut st).await;
+        }
+        let held = ShiftState::RequiresManualReconciliation;
+        assert_eq!(ctx.read_shift_state().await, held);
+        let (end, drawer) = (ctx.read_next_lnd().await, model.cash_by_lnd.clone());
+        let unanswered = S3Op::Core(Op::GoOnlineWithoutBacklog);
+        let class = s3_step_by(&mut ctx, &mut model, &mut s3, &unanswered, &mut st).await;
+        assert!(matches!(class, Some(oracle::OpClass::FaultOrRecovery)));
+        assert_eq!(ctx.read_shift_state().await, held);
+        let bound: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT d.doc_type, d.shift_id = n.current_shift_id FROM fiscal_documents d \
+             JOIN node_state n ON n.fiscal_number = d.fiscal_number WHERE d.lnd >= ?",
+        )
+        .bind(end)
+        .fetch_all(&ctx.pool)
+        .await
+        .unwrap();
+        assert_eq!(bound, [("OFFLINE_SESSION_END".to_string(), true)]);
+        assert_eq!(model.cash_by_lnd, drawer);
+    });
+}
+
+/// Whether a stopped register waits for the tax service is judged by its shifts as the request finds
+/// them: the session's END answered unusably puts the shift into manual reconciliation (a person's),
+/// and with the shift closed by hand the same hold is the gateway's own again (`harness_refused_end`,
+/// `harness_refused_end_outage`: the model kept the word read before the close).
+#[test]
+fn a_held_end_over_a_shift_closed_by_hand_waits_for_the_tax_service() {
+    s3_rt().block_on(async {
+        let (mut ctx, mut model, mut s3) = s3_fixture(slice3::Scenario::OnlinePlain).await;
+        let mut st = CrashState::default();
+        for step in [
+            S3Op::GoOffline,
+            S3Op::Core(Op::OfflineSell),
+            S3Op::Core(Op::GoOnline(DpsScript::aimed(0, op::Aim::Unreadable))),
+        ] {
+            let _ = s3_step_by(&mut ctx, &mut model, &mut s3, &step, &mut st).await;
+        }
+        let person = ShiftState::RequiresManualReconciliation;
+        assert_eq!(ctx.read_shift_state().await, person);
+        assert_eq!(model.node_refusal(), Some("NODE_STOP_MODE"));
+        let forced = S3Op::Core(Op::SellWithClosedShift);
+        let _ = s3_step_by(&mut ctx, &mut model, &mut s3, &forced, &mut st).await;
+    });
+    let told = "answer judged: SellWithClosedShift: NODE_WAITS_TAX_SERVICE";
+    assert!(interp::coverage().contains_key(told));
+}
+
 /// The steps whose answer the model does not judge stay few in the core alphabet's lanes
 /// (`refusals::EXEMPT`), counted over deterministic cases.
 #[test]
@@ -9409,10 +9631,10 @@ fn a_held_sale_is_asked_about_and_not_sent_while_a_suspicion_stands() {
 }
 
 /// The unseeded run's case (`harness_registration`), shortest form: both offline limits lifted, a
-/// register blocked by a suspicion, both limits passed. A limit speaks only where nothing else
-/// refuses (bd `PRRO_GATE-s3yt`): a request the block refuses does not meet the limits any more, so
-/// none records a lifted one it is past — a row run again, as the document it is, or a new sale.
-/// (Until then a sale recorded two and a Z none.)
+/// register blocked by a suspicion, both limits passed. A limit speaks only where the node and the
+/// shift would take the document (bd `PRRO_GATE-s3yt`): a request the block refuses does not meet
+/// the limits any more, so none records a lifted one it is past — a row run again, as the document
+/// it is, or a new sale. (Until then a sale recorded two and a Z none.)
 #[test]
 fn a_replay_under_a_suspicion_meets_the_time_limits_as_its_own_document() {
     let lifted = time_model::Lifted {
@@ -13380,6 +13602,9 @@ async fn run_reality_in_regime(
         })
         .collect();
     Box::pin(stop_oracle::end_of_case(&ends, Some(&book))).await;
+    for reg in &regs {
+        cashier_named::no_document_is_refused_for_its_signer(&reg.ctx).await;
+    }
     RealityRun {
         regs,
         refusals,
@@ -13412,10 +13637,12 @@ async fn reality_step(
     reg.ctx.set_sign_ctx(reality::signing_ctx(book, &who));
     reg.model.cashier_busy_elsewhere = reg.busy_elsewhere.contains(&who);
     // Who asks, and who opened the current shift: what a shift opened beside it leaves behind.
-    reg.model.cashier = who.clone();
+    reg.model.named = Some(who.clone());
     if let Some(opener) = &reg.real.opener {
         reg.model.opener = opener.clone();
     }
+    // The step syncs it too, but the plan asks the model before the step.
+    reg.model.current_shift_known = reg.ctx.current_shift_known().await;
     let plan = reality::plan(world, r, &reg.real, &reg.model, &reg.s3, op, &who);
     let label = format!("reality {op:?} on register {r} by {who} (plan {plan:?})");
     let peer = common::scripted_dps::PeerLedger::lookup(&reg.ctx.pool, reg.ctx.fn_id())
@@ -13586,6 +13813,13 @@ async fn reality_refused(
         "{label}: took an offline code"
     );
     assert_eq!(ctx.send_calls(), sends, "{label}: reached the tax service");
+    if code == Some("CashierShiftOpenElsewhere") {
+        // The one refusal of these behind the time gate: a lifted limit's crossing is recorded.
+        let limit = reg
+            .model
+            .judge_time(prro::db::models::enums::DocType::ShiftOpen);
+        assert_eq!(limit, None, "{label}: a limit is told before the cashier");
+    }
     ext_postlude(
         ctx,
         &mut reg.model,
