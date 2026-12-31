@@ -166,8 +166,7 @@ fn a_shifts_live_opening_or_closing_document_has_one_definition() {
 /// The gate reads the forms a new place could take: any order, an alias, a list over two lines.
 #[test]
 fn the_gate_reads_a_list_in_any_order() {
-    let code =
-        "d.stateNOTIN('REJECTED',\\'ABORTED','CANCELLED')ANDdoc_typeIN(\\'Z_REPORT','SELL')";
+    let code = "d.stateNOTIN('REJECTED',\\'ABORTED','CANCELLED')ANDdoc_typeIN(\\'Z_REPORT','SELL')";
     assert_eq!(
         lists_after(code, "stateNOTIN("),
         [["ABORTED", "CANCELLED", "REJECTED"]]
