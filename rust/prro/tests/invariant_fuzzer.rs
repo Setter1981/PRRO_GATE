@@ -80,6 +80,9 @@ mod registration;
 // The END of an offline session (or a document before it) answered with a refusal.
 #[path = "invariant_fuzzer/refused_end.rs"]
 mod refused_end;
+// The code a refused request is answered with, held to the model's.
+#[path = "invariant_fuzzer/refusals.rs"]
+mod refusals;
 
 use slice3::S3Op;
 
@@ -6575,8 +6578,8 @@ fn session_active(state: Option<prro::db::models::enums::OfflineSessionState>) -
 
 /// After a step that ran: fold it into the model's time axis — every document it minted was
 /// stamped at the clock's now (its type adopted), a session it opened opened at now, the active
-/// session it ended (closed by the drain, aborted by the release) ended at now, and the current
-/// shift's SHIFT_OPEN is adopted — then [`time_checks`].
+/// session it ended (closed by the drain, aborted by the release) ended at now, and the shift in
+/// force is timed from the model's own latest SHIFT_OPEN — then [`time_checks`].
 async fn time_after_step(
     ctx: &interp::FuzzCtx,
     model: &mut RefModel,
@@ -6617,16 +6620,12 @@ async fn time_after_step(
             ended_at: None,
         });
     }
-    model.time.shift_anchor = sqlx::query_scalar(
-        "SELECT fd.lnd FROM fiscal_documents fd \
-         JOIN node_state ns ON ns.current_shift_id = fd.shift_id \
-         WHERE ns.fiscal_number = ? AND fd.doc_type = 'SHIFT_OPEN' \
-         ORDER BY fd.lnd LIMIT 1",
-    )
-    .bind(ctx.fn_id())
-    .fetch_optional(&ctx.pool)
-    .await
-    .expect("read the current shift's SHIFT_OPEN");
+    // The model's own: the shift in force began at the latest SHIFT_OPEN, and a CLOSED shift has no
+    // age (what production's pointer still names then is nobody's business).
+    model.time.shift_anchor = match model.shift_state {
+        ShiftState::Closed => None,
+        _ => model.shift_open_lnds.iter().next_back().copied(),
+    };
     time_checks(ctx, model, label).await;
 }
 
@@ -6647,8 +6646,13 @@ async fn time_checks(ctx: &interp::FuzzCtx, model: &RefModel, label: &str) {
     let derived = model
         .time
         .derived(model.session, &model.docs, &model.offline_origin_lnds);
+    // A closed shift has no age in the model; what production reads off the shift it still points at
+    // is not held to it — what the cashier is told over a closed shift is (`refusals`).
+    let shift_seconds = real
+        .shift_seconds
+        .filter(|_| model.shift_state != ShiftState::Closed);
     assert_eq!(
-        (real.shift_seconds, real.session_seconds, real.month_seconds),
+        (shift_seconds, real.session_seconds, real.month_seconds),
         derived,
         "time axis on {label}: production's budgets (shift, session, month — left) are not the \
          model's derivation (right); now {}, sessions {:?}, shift anchor {:?}, session {:?}",
@@ -6763,10 +6767,9 @@ async fn s3_step_inner(
     }
     // S3-F2 fix 2 (#471) — the BEGIN step refuses up front under the S7-2 fence: the offline
     // register's first document mints nothing (`slice3::offline_begin_refused_under_fence`).
-    // (Unless the time limits refuse it first: the time gate runs before the BEGIN step.)
+    // (Also past a time limit: a limit speaks last.)
     if slice3::offline_begin_refused_under_fence(model, z_equivalent.as_ref().unwrap_or(op))
         && !st.dead_until_reboot
-        && model.time_refusal_for(op).is_none()
     {
         return ext_step_checked(ctx, model, s3, step, st).await;
     }
@@ -7292,11 +7295,28 @@ async fn ext_step(
                 },
             );
             if verdict != slice3::ZByVerdict::Released {
-                assert!(
-                    matches!(real, interp::RealOutcome::Refused(_)),
-                    "slice 3 {label}: the model refused ({verdict:?}) but production answered \
+                // Which precondition refused decides what the cashier is told to do: the code is
+                // compared, not only the refusal. Off manual reconciliation the interpreter
+                // submits nothing, and its words name no code.
+                let expected = match &verdict {
+                    slice3::ZByVerdict::NotSenior => Some("SHIFT_RELEASE_NEEDS_SENIOR_CASHIER"),
+                    slice3::ZByVerdict::Refused(code) => Some(*code),
+                    _ => None,
+                };
+                let told = match &real {
+                    interp::RealOutcome::Refused(answer) => refusals::code_of_answer(answer),
+                    other => panic!(
+                        "slice 3 {label}: the model refused ({verdict:?}) but production answered \
+                         {other:?}"
+                    ),
+                };
+                assert_eq!(
+                    told.as_deref(),
+                    expected,
+                    "slice 3 {label}: the refusal's code (left) is not the model's ({verdict:?}) — \
                      {real:?}"
                 );
+                interp::cover(format!("ZBy: {}", expected.unwrap_or("not asked")));
             }
             if verdict == slice3::ZByVerdict::Released {
                 let released: i64 = sqlx::query_scalar(
@@ -7339,7 +7359,9 @@ async fn ext_step(
                 (true, false) => "Z_QUIESCENCE_PENDING",
                 (false, _) => "OFFLINE_SESSION_BEGIN_PENDING",
             };
+            let answer = refusals::expected(model, op);
             let real = interp::run_op(ctx, op).await;
+            refusals::check(answer, &real, op);
             assert!(
                 matches!(&real, interp::RealOutcome::Refused(r) if r.contains(code)),
                 "slice 3 {label}: the model expects production to refuse {code} (in-flight \
@@ -7624,7 +7646,9 @@ async fn harness_step(
     hand_over_replayed_row(ctx, model, op);
     model.current_shift_known = ctx.current_shift_known().await;
     let settled_before = ctx.codes_settled_before_a_document().await;
+    let answer = refusals::expected(model, op);
     let real = interp::run_op(ctx, op).await;
+    refusals::check(answer, &real, op);
     if is_start {
         tip_guard::assert_no_block_on_agreeing_chains(ctx, tip_blocks_before, op).await;
     }
@@ -9275,6 +9299,21 @@ proptest! {
     }
 }
 
+/// The steps whose answer the model does not judge stay few in the core alphabet's lanes
+/// (`refusals::EXEMPT`), counted over deterministic cases.
+#[test]
+fn the_answers_nobody_judges_stay_few() {
+    let mut runner = TestRunner::deterministic();
+    let (core, s3) = (strategy::op_sequence(), slice3::s3_case());
+    for offline in [false, true].into_iter().cycle().take(120) {
+        let ops = core.new_tree(&mut runner).unwrap().current();
+        drive_in_regime(&ops, offline, false, time_model::Lifted::default());
+        let (scenario, steps) = s3.new_tree(&mut runner).unwrap().current();
+        drive_s3(scenario, &steps);
+    }
+    refusals::print_and_hold_the_exemptions("the core and the slice-3 alphabet");
+}
+
 // ── The registration question (bd PRRO_GATE-6ax5): off the books, or a mistake (`registration`) ──
 
 proptest! {
@@ -9370,9 +9409,10 @@ fn a_held_sale_is_asked_about_and_not_sent_while_a_suspicion_stands() {
 }
 
 /// The unseeded run's case (`harness_registration`), shortest form: both offline limits lifted, a
-/// register blocked by a suspicion, both limits passed. A request the register refuses still meets
-/// the time limits on its way, and records a lifted one it is past — a row run again as the
-/// document it is: a sale does, a Z does not (whatever was run again before it), a new sale does.
+/// register blocked by a suspicion, both limits passed. A limit speaks only where nothing else
+/// refuses (bd `PRRO_GATE-s3yt`): a request the block refuses does not meet the limits any more, so
+/// none records a lifted one it is past — a row run again, as the document it is, or a new sale.
+/// (Until then a sale recorded two and a Z none.)
 #[test]
 fn a_replay_under_a_suspicion_meets_the_time_limits_as_its_own_document() {
     let lifted = time_model::Lifted {
@@ -9386,8 +9426,8 @@ fn a_replay_under_a_suspicion_meets_the_time_limits_as_its_own_document() {
         (core(Op::OfflineSell), 0),
         (struck_off(), 0),
         (a_week(), 0),
-        (core(Op::DuplicateIdemKey), 2),
-        (core(Op::DuplicateIdemKey), 2),
+        (core(Op::DuplicateIdemKey), 0),
+        (core(Op::DuplicateIdemKey), 0),
     ];
     let a_z_again = vec![
         (core(Op::OfflineSell), 0),
@@ -9396,7 +9436,7 @@ fn a_replay_under_a_suspicion_meets_the_time_limits_as_its_own_document() {
         (struck_off(), 0),
         (a_week(), 0),
         (core(Op::DuplicateIdemKey), 0),
-        (core(Op::OfflineSell), 2),
+        (core(Op::OfflineSell), 0),
     ];
     for story in [a_sale_again, a_z_again] {
         s3_rt().block_on(async {
@@ -13394,14 +13434,6 @@ async fn reality_step(
         reality::Plan::Skip(_) => return plan.label(),
         reality::Plan::Refused { op, code } => {
             reality_refused(reg, op, *code, st, &label).await;
-            // The busy cashier is refused past the time gate, which has judged the open by then:
-            // the crossing of a lifted limit is recorded.
-            if *code == Some("CashierShiftOpenElsewhere") {
-                let judged = reg
-                    .model
-                    .judge_time(prro::db::models::enums::DocType::ShiftOpen);
-                assert_eq!(judged, None, "{label}: the time gate refuses first");
-            }
             Vec::new()
         }
         reality::Plan::Core {
