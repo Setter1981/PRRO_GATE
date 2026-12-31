@@ -5,7 +5,7 @@
 //! becomes of one that names nobody (offline: the customer's `200`, then the drain refused the
 //! document for its signer and the register stopped) or of a cash advance another cashier asks for.
 //!
-//! The requests enter by the PRODUCTION binding ([`production_binding`]): the cashier is filled in
+//! The requests enter by the PRODUCTION binding ([`FuzzCtx::binding`]): the cashier is filled in
 //! there, before the key is chosen, and not in `inline::run`, where the other lanes enter. Whose a
 //! request's document is, and which one is refused, is the model's
 //! ([`RefModel::cashier_of`], [`RefModel::signer_refusal`]); the ledger is held to it after every
@@ -17,16 +17,15 @@ use proptest::prelude::*;
 
 use prro::db::models::enums::{DocState, NodeMode};
 use prro::db::repositories::operators as ops_repo;
-use prro::runtime::bindings::BindingsRegistry;
 use prro::runtime::coding::Coding;
-use prro::runtime::ingress::inline_binding::InlineWritePath;
 
-use crate::common::scripted_dps::{ScriptedDps, SignatureBook};
+use crate::common::scripted_dps::SignatureBook;
 use crate::interp::{self, FuzzCtx};
 use crate::model::RefModel;
 use crate::op::{DpsScript, Op, RoundedReceipt, WireResponse};
 use crate::outage_days::CASHIERS;
 use crate::slice3::{self, s3_op, S3Model, S3Op};
+use crate::stop_oracle::LoopKeys;
 use crate::CrashState;
 
 /// The offline codes a register starts with: enough for every case.
@@ -279,22 +278,6 @@ pub fn unjudged_case() -> impl Strategy<Value = (Who, Vec<(Who, Asked)>)> {
 
 // ─── the register ───
 
-/// The register's write path as production builds it — `InlineWritePath` over the register's keys —
-/// with the case's clock, the scripted tax service, and keys that record whose signed what.
-pub async fn production_binding(
-    ctx: &FuzzCtx,
-    book: &SignatureBook,
-    dps: Arc<ScriptedDps>,
-) -> InlineWritePath {
-    let keys = crate::stop_oracle::LoopKeys {
-        book: Some(book.clone()),
-    };
-    let registry = BindingsRegistry::build_from_db(&ctx.pool_secure, &ctx.pool, dps, &keys)
-        .await
-        .expect("the register's keys");
-    InlineWritePath::new_with_clock(ctx.app.clone(), Arc::new(registry), ctx.clock_handle())
-}
-
 struct Till {
     ctx: FuzzCtx,
     model: RefModel,
@@ -337,7 +320,9 @@ async fn till(offline: bool) -> Till {
     }
     let book = SignatureBook::default();
     ctx.set_sign_ctx(crate::reality::signing_ctx(&book, CASHIERS[0]));
-    ctx.binding = Some(book.clone());
+    ctx.binding = Some(Arc::new(LoopKeys {
+        book: Some(book.clone()),
+    }));
     let mut s3 = crate::s3_model_for(&ctx).await;
     s3.roles = slice3::seed_roles(&ctx).await;
     slice3::enable_tax_service_session_rule(&ctx, &mut s3);

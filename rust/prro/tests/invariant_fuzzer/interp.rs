@@ -38,9 +38,11 @@ use prro::db::repositories::{fiscal_documents, offline_sessions, tax_groups};
 use prro::db::repositories::{fiscal_number_config as fn_repo, fiscal_number_config::NewFnConfig};
 use prro::db::types::{DbOfflineSessionId, DbShiftId};
 use prro::db::{open_pool, open_secure_pool};
+use prro::runtime::bindings::{BindingsRegistry, OperatorKeyLoader};
 use prro::runtime::ingress::convert::convert_to_signer_payload;
 use prro::runtime::ingress::dto::CanonicalCommand;
 use prro::runtime::ingress::handler::{handle_command, IngressBody};
+use prro::runtime::ingress::inline_binding::InlineWritePath;
 use prro::runtime::ingress::seam::{
     FiscalError, FiscalOutcome, UnimplementedWritePath, WritePathEntry,
 };
@@ -349,9 +351,9 @@ pub struct FuzzCtx {
     /// [`CASHIER`] until a lane says otherwise ([`FuzzCtx::name_in_requests`]).
     cashier: Option<String>,
     /// The requests of this register enter by the production binding (`InlineWritePath`), which
-    /// names the cashier of a request that names nobody and picks the key; the book says whose key
-    /// signed what. `None` — they enter at `inline::run`, below it.
-    pub binding: Option<crate::common::scripted_dps::SignatureBook>,
+    /// names the cashier of a request that names nobody and picks the key; this loads the keys of
+    /// the register's cashiers. `None` — they enter at `inline::run`, below it.
+    pub binding: Option<Arc<dyn OperatorKeyLoader>>,
     /// Fuzzer reality lane — the registers' loaded operator keys, handed to `inline::run` as the
     /// production binding hands them (`TimeBudgetGate::register_keys`), so an offline session
     /// BEGIN is signed with the shift opener's key (`inline::begin_signer`). `None` for every
@@ -2409,8 +2411,13 @@ async fn through_the_write_path(
     row: &InboxRow,
 ) -> Result<FiscalOutcome, FiscalError> {
     let dps: Arc<ScriptedDps> = dps.into();
-    if let Some(book) = &ctx.binding {
-        let binding = crate::cashier_named::production_binding(ctx, book, dps).await;
+    if let Some(keys) = &ctx.binding {
+        let registry =
+            BindingsRegistry::build_from_db(&ctx.pool_secure, &ctx.pool, dps, keys.as_ref())
+                .await
+                .expect("the register's keys");
+        let binding =
+            InlineWritePath::new_with_clock(ctx.app.clone(), Arc::new(registry), ctx.clock_handle());
         return binding.fiscalize(row).await;
     }
     let guard = ctx.gate.clone().lock_owned().await;
