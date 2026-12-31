@@ -5282,8 +5282,9 @@ async fn record_finalize_refused(
     }
 }
 
-/// The row of [`record_finalize_refused`].
-const FINALIZE_REFUSED_EVENT: &str = "OFFLINE_DRAIN_FINALIZE_REFUSED";
+/// The row of [`record_finalize_refused`]; a person is shown it by
+/// `register_health::offline_session_finalize_refused`.
+pub(crate) const FINALIZE_REFUSED_EVENT: &str = "OFFLINE_DRAIN_FINALIZE_REFUSED";
 
 /// The finalize's close of the register's DETACHED shifts (design "a new shift during a long
 /// outage", slice 3), inside the finalize envelope: every detached row

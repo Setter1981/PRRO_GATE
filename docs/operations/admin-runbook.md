@@ -19,6 +19,7 @@
 | An ONLINE sale, return, service cash, cash advance, shift open or Z report is held after a lost answer and the service's own three attempts are spent (the register `STOP_MODE`, no offline session) | «Передати ще раз» / `prro admin retry-delivery --config <path> --fn <FN>` — the same document sent once more after the tax service's latest document is checked; accepted, the register works on (§3.5). An online `SHIFT_CLOSE` is not sent again — its ruling |
 | The offline session's END is held after a lost answer (the register `STOP_MODE`, the whole backlog delivered, no shift in manual reconciliation) | nothing at first — the service heals it by itself once the tax service answers, and the session closes; its own three attempts spent: «Передати ще раз» (§3.5). It is never ruled `not-accepted` (exit 65, `SESSION_END_ONLY_DELIVERED`) |
 | The status says `OFFLINE_SESSION_END_REFUSED` (the tax service's code in `offline_session.end_refused_code`), the maintenance page «ДПС відмовила завершити офлайн-сесію…»: the register stays `GOING_ONLINE` and sells nothing, every offline document delivered | remove the cause (`-14` — register the cashier's key with the tax service), then «Передати ще раз» / `prro admin retry-delivery --config <path> --fn <FN>`: a NEW END is made and sent, the session closes, the register is `ONLINE`. Without the press the service makes a new one by itself an hour after each refusal, five in all; after them — `OFFLINE_END_ATTEMPTS_EXHAUSTED` — only the press does (§3.5) |
+| The status says `OFFLINE_SESSION_FINALIZE_REFUSED`, the maintenance page «Офлайн-документи передано, але офлайн-сесію не вдається закрити…»: the register stays `GOING_ONLINE` and sells nothing | nothing to press — call support. The journal's ERROR row `OFFLINE_DRAIN_FINALIZE_REFUSED` names the shift closed offline that cannot be closed (`detached_shift_id`), its closing documents and why: usually its Z waits for a person's decision (§3.7), or a second one is undecided. The service tries again on every drain pass; once the cause is gone the session closes by itself and the reason disappears |
 | A request for offline codes got no answer (`OFFLINE_CODES_REQUEST_AMBIGUOUS`; status `CODES_REQUEST_PENDING_CHECK`) | nothing — the service asks the tax service at once and before every next request whether it processed the lost one, and moves the chain accordingly (`OFFLINE_CODES_REQUEST_CLEARED`); a request made before that is settled is refused `CODES_REQUEST_PENDING_CLEAR` with nothing sent (§6e, "A code request whose answer was lost") |
 | The status says `TAX_ANSWER_BEHIND`, the maintenance page «ДПС відповідає із запізненням: документ № … чекає підтвердження з …» | nothing at first — sales go on and the service asks again every minute; a Z report is refused until a waiting receipt is confirmed; longer than an hour — support (§3.6) |
 | The status says `DOCUMENT_NOT_CONFIRMED`, the maintenance page «Документ № … шлюз не зміг підтвердити в ДПС …» | «Перевірити в ДПС ще раз» / `prro admin recheck-document --config <path> --fn <FN> --document <document id>` — the same question put to the tax service once more, nothing is sent; still not confirmed — support (§3.7) |
@@ -245,9 +246,21 @@ again; the next drain tick then closes the session and the register is back `ONL
 difference: while the tax service cannot be asked the register stays STOPPED — it does not go back
 to selling offline over a held END — until the tax service answers. A person may rule it `accepted`
 with the tax service's number, or press «Передати ще раз»; `not-accepted` is refused
-(`SESSION_END_ONLY_DELIVERED`, exit 65): a session has one END, and only its delivery closes it. A
-REFUSED END (the tax service answered with a code) still stops the register with its shifts in manual
-reconciliation and needs a ruling. If the tax service refuses a held END sent AGAIN, nothing changes:
+(`SESSION_END_ONLY_DELIVERED`, exit 65): an END that may have been taken is asked about and sent again,
+never given up. A REFUSED END (the tax service answered with a code) is made anew
+(`OFFLINE_SESSION_END_REFUSED`, the table at the top).
+
+**An END answered with something the service cannot use** (another number than the END's, a code of a
+failure of its own; bd `PRRO_GATE-m76n`, `PRRO_GATE-pp16`) stops the register with its shifts in manual
+reconciliation: a person looks in the taxpayer's cabinet and rules it. The tax service holds the END —
+`accepted` with its number: the shifts return at once, the next drain tick closes the session, the
+register is `ONLINE`. It does not — `not-accepted`: the shifts return at once, the register waits
+`GOING_ONLINE` with `OFFLINE_SESSION_END_REFUSED` in the status, and another END is made: at once by
+«Передати ще раз», else by the service itself an hour later. If the shifts did not return (the service
+died in the middle): after `accepted` — «Продовжити передачу»; after `not-accepted` the next drain pass
+returns them.
+
+If the tax service refuses a held END sent AGAIN, nothing changes:
 the register stays `STOP_MODE` with no shift in manual reconciliation, and the person sees only a
 `HELD_RESEND_RESULT` row (verdict `Refused`) or, after a press, "Податкова знову відмовила"
 (`DELIVERY_RETRY_REFUSED_AGAIN`). Press «Передати ще раз» again later; rule it `accepted` only if the
@@ -354,9 +367,22 @@ none do, and only «решту скасувати» for the session's BEGIN or a
   same way.
 - **Refused, nothing changed, exit 65**: `DELIVER_REST_OVER_SESSION_BEGIN`,
   `DELIVER_REST_OVER_SHIFT_OPEN` (rule `not-accepted-offline`), `DELIVER_REST_NOT_AN_OFFLINE_DOCUMENT`
-  (rule `not-accepted`); and, as `not-accepted-offline` is, while a shift closed offline stands before
-  the current one.
+  (rule `not-accepted`), `DELIVER_REST_OVER_DETACHED_SHIFT_CLOSE` (below).
 - With no document behind the held one the two rulings do the same.
+
+**Beside a shift closed offline** (the next shift was opened in the same outage, the first one is not
+delivered yet; bd `PRRO_GATE-dary`). The tax service refuses a receipt — of the closed shift or of the
+open one — and both shifts stand in manual reconciliation. The page offers «Не прийнято ДПС — решту
+передати» and says why the other ruling is not there: "cancel the rest" would cancel the next shift's
+opening and is refused (exit 65). Press it only when the cause cannot be removed: that receipt alone is
+given up, everything behind it goes as it was printed — the closed shift's Z, the next shift's opening,
+its receipts — the closed shift is closed, the register is `ONLINE` with the open one. The Z of the
+receipt's shift still counts it (`z_carries_ruled_out`, for the accountant), and on a register whose cash
+is carried so does the opening cash of the next shift: ring the sale again and its cash is counted twice
+— take it out by a service withdrawal of the same sum. When the refused document is the Z of the closed
+shift itself, neither ruling is possible (`DELIVER_REST_OVER_DETACHED_SHIFT_CLOSE`: that shift would be
+open again beside the next one); nor for the session's BEGIN or a shift opening there. Remove the cause
+and press «Передати ще раз»; otherwise support.
 
 **After `not-accepted-offline`** (and after `not-accepted-offline-deliver-rest`, whose kept documents
 are delivered first) the register comes back by itself. A refusal had put the shift in
@@ -1061,9 +1087,9 @@ take it out of the register's figure by a service withdrawal of the same sum; if
 before the Z was delivered and no next shift was open, the next shift opens without that cash, and
 ringing the sale again puts it right.
 
-*A held OFFLINE receipt refused by the tax service after the next shift was opened* cannot be ruled
-"not accepted": both rulings are refused while a shift closed offline stands before the current one
-(§3.5). Remove the cause and press «Передати ще раз»; if the tax service will not take it, support.
+*A held OFFLINE receipt refused by the tax service after the next shift was opened*: remove the cause and
+press «Передати ще раз»; if the tax service will not take it, «Не прийнято ДПС — решту передати» gives up
+that receipt alone (§3.5, "Beside a shift closed offline"). "Cancel the rest" is refused there.
 
 *If the tax service then does not confirm such a receipt* (it goes to manual reconciliation, §3.7), the
 Z stays as it was signed and delivered, with the receipt in it. What a person sees until it is settled:

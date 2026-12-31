@@ -791,6 +791,16 @@ async fn render(
             }
         ));
     }
+    match crate::services::register_health::offline_session_finalize_refused(pool, fiscal_number)
+        .await
+    {
+        Ok(true) => body.push_str(&format!(
+            "<p>{}</p>",
+            esc(glossary::attention("OFFLINE_SESSION_FINALIZE_REFUSED").unwrap_or_default())
+        )),
+        Ok(false) => {}
+        Err(e) => return internal_error("offline_session_finalize_refused", &e),
+    }
     let key_loaded = (st.inner.actions.as_ref()).map(|runner| runner.key_loaded(fiscal_number));
     match not_confirmed_lines(pool, fiscal_number, &base, &csrf, key_loaded).await {
         Ok(lines) => body.push_str(&lines),
