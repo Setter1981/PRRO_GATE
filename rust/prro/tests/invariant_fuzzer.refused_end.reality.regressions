@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc a03b746f3a57d54cad961236e55f7e7b27dbb90ff0bcba921167901391c2d12e # the same gap as invariant_fuzzer.reality.regressions: a return from an empty drawer on a shift over 24 h

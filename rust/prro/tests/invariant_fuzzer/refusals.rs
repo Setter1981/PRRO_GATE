@@ -113,8 +113,8 @@ pub fn expected(model: &RefModel, op: &Op) -> Answer {
     }
 }
 
-/// A request for `doc`: the register's refusals in the model's order, the time limits last of them;
-/// then what is refused only after the document was signed.
+/// A request for `doc`: the register's refusals in the model's one order
+/// ([`RefModel::refusal_code`]); then what is refused only after the document was signed.
 fn of_a_request(model: &RefModel, op: &Op, doc: DocType) -> Answer {
     let signed_and_refused = || match model.mode {
         NodeMode::Online => {
@@ -129,8 +129,7 @@ fn of_a_request(model: &RefModel, op: &Op, doc: DocType) -> Answer {
             .then_some("OFFLINE_NO_ACTIVE_SESSION"),
     };
     model
-        .refusal_besides_the_limits(doc, model.cash_out_of(op))
-        .or_else(|| model.time_refusal_for(op))
+        .refusal_code(doc, model.cash_out_of(op))
         .or_else(signed_and_refused)
         .map_or(Answer::Taken, Answer::Code)
 }

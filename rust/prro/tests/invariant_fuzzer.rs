@@ -6791,7 +6791,7 @@ async fn s3_step_inner(
     }
     // S3-F2 fix 2 (#471) — the BEGIN step refuses up front under the S7-2 fence: the offline
     // register's first document mints nothing (`slice3::offline_begin_refused_under_fence`).
-    // (Also past a time limit: a limit speaks last.)
+    // (Past a time limit the limit is told there: it is asked before the BEGIN.)
     if slice3::offline_begin_refused_under_fence(model, z_equivalent.as_ref().unwrap_or(op))
         && !st.dead_until_reboot
     {
@@ -7381,7 +7381,12 @@ async fn ext_step(
             let code = match (z_gate, matches!(op, Op::AutoZTick)) {
                 (true, true) => "NotDue",
                 (true, false) => "Z_QUIESCENCE_PENDING",
-                (false, _) => "OFFLINE_SESSION_BEGIN_PENDING",
+                // The time gate is asked before the BEGIN: a limit is told, a lifted one recorded.
+                (false, _) => {
+                    let doc = model.time_judged_doc(op);
+                    let limit = doc.and_then(|doc| model.judge_time(doc));
+                    limit.unwrap_or("OFFLINE_SESSION_BEGIN_PENDING")
+                }
             };
             let answer = refusals::expected(model, op);
             let real = interp::run_op(ctx, op).await;
@@ -9396,6 +9401,59 @@ proptest! {
     }
 }
 
+/// The time limits are asked before what the write path judges in the lease — here the drawer: a
+/// cash-out from an empty one, on a shift over 24 h, is told to close the shift (`harness_reality`,
+/// `harness_refused_end_reality`: the model named the drawer).
+#[test]
+fn a_shift_over_a_day_is_told_before_an_empty_drawer() {
+    let ack = DpsScript::ack_path;
+    s3_rt().block_on(async {
+        let ctx = interp::FuzzCtx::new_online_closed_shift().await;
+        let ops = [
+            Op::OnlineShiftOpen(ack()),
+            Op::OnlineServiceOut(ack()),
+            Op::AdvanceClock(25 * 3600),
+            Op::OnlineServiceOut(ack()),
+            Op::OnlineReturn(ack()),
+        ];
+        let _ = run_harness(&ops, ctx, RefModel::new_online_closed_shift()).await;
+    });
+    let told = interp::coverage();
+    for label in [
+        "answer judged: OnlineServiceOut: CASH_INSUFFICIENT_IN_LEASE",
+        "answer judged: OnlineServiceOut: SHIFT_DURATION_LIMIT_EXCEEDED",
+        "answer judged: OnlineReturn: SHIFT_DURATION_LIMIT_EXCEEDED",
+    ] {
+        assert!(told.contains_key(label), "{label} in {told:?}");
+    }
+}
+
+/// And before the question whether the cashier has a shift on another register: past a lifted 36 h
+/// limit the crossing is recorded although the opening is refused for the cashier
+/// (`harness_outage_days_multi_fn`: the model recorded none).
+#[test]
+fn a_lifted_limit_is_crossed_by_an_opening_refused_for_a_busy_cashier() {
+    let core = S3Op::Core;
+    drive_outage_multi(&outage_days::TwoRegisterCase {
+        codes: 20,
+        carry: false,
+        lifted: time_model::Lifted {
+            session_36h: true,
+            month_168h: true,
+        },
+        steps: vec![
+            (0, core(Op::OfflineZReport)),
+            (1, core(Op::OnlineZReport(DpsScript::ack_path()))),
+            (1, S3Op::GoOffline),
+            (1, S3Op::OfflineShiftOpenBy(2)),
+            (0, core(Op::AdvanceClock(25 * 3600))),
+            (0, S3Op::OfflineShiftOpenBy(2)),
+        ],
+    });
+    let told = "answer judged: OfflineShiftOpen: CASHIER_SHIFT_OPEN_ELSEWHERE";
+    assert!(interp::coverage().contains_key(told));
+}
+
 /// The steps whose answer the model does not judge stay few in the core alphabet's lanes
 /// (`refusals::EXEMPT`), counted over deterministic cases.
 #[test]
@@ -9506,10 +9564,10 @@ fn a_held_sale_is_asked_about_and_not_sent_while_a_suspicion_stands() {
 }
 
 /// The unseeded run's case (`harness_registration`), shortest form: both offline limits lifted, a
-/// register blocked by a suspicion, both limits passed. A limit speaks only where nothing else
-/// refuses (bd `PRRO_GATE-s3yt`): a request the block refuses does not meet the limits any more, so
-/// none records a lifted one it is past — a row run again, as the document it is, or a new sale.
-/// (Until then a sale recorded two and a Z none.)
+/// register blocked by a suspicion, both limits passed. A limit speaks only where the node and the
+/// shift would take the document (bd `PRRO_GATE-s3yt`): a request the block refuses does not meet
+/// the limits any more, so none records a lifted one it is past — a row run again, as the document
+/// it is, or a new sale. (Until then a sale recorded two and a Z none.)
 #[test]
 fn a_replay_under_a_suspicion_meets_the_time_limits_as_its_own_document() {
     let lifted = time_model::Lifted {
