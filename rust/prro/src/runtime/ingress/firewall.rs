@@ -117,11 +117,12 @@ pub struct Firewall {
 }
 
 impl Firewall {
-    /// The one of this computer, for the program that runs now.
+    /// The one of this computer, for the program that runs now. A test build has none: the tests must
+    /// not change the firewall of the computer they run on.
     pub fn of_this_system() -> Self {
-        #[cfg(windows)]
+        #[cfg(all(windows, not(feature = "test-support")))]
         let netsh: Option<Arc<dyn Netsh>> = Some(Arc::new(system::SystemNetsh));
-        #[cfg(not(windows))]
+        #[cfg(not(all(windows, not(feature = "test-support"))))]
         let netsh = None;
         // A running program always knows its path on Windows, the only place it is used.
         let program = std::env::current_exe()
@@ -214,6 +215,7 @@ fn outcome(ended: io::Result<i32>, args: &[String]) -> Outcome {
 
 /// The real `netsh`. Everything that can be tried without Windows is above.
 #[cfg(windows)]
+#[cfg_attr(feature = "test-support", allow(dead_code))]
 mod system {
     use std::io;
     use std::path::PathBuf;
