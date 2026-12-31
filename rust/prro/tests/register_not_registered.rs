@@ -741,7 +741,7 @@ async fn the_drain_stops_at_the_first_refused_document_and_never_sends_again() {
             "OFFLINE_DRAIN_PARTIAL/WARNING".into(),
             "OFFLINE_DRAIN_INTERRUPTED/WARNING".into(),
         ]));
-        assert_eq!(attention(&g).await, Vec::<String>::new());
+        assert_eq!(attention(&g).await, ["DELIVERY_HELD_SELLING_OFFLINE"]);
         let repeat = answer(&g, "SELL", "off-1").await;
         assert_eq!(repeat, told(200, "OFFLINE_LOCAL_ACK"), "as it was issued");
         issue(&g, CASHIER_A, "SELL", "next", CASH_SALE).await;

@@ -189,7 +189,7 @@ async fn a_person_may_send_it_again_after_registered() {
     let_the_window_pass(s.pool()).await;
     let done = s.press(send_again()).await;
     assert_eq!(done.exit_code, 0, "{done:?}");
-    assert_eq!(doc_state(s.pool(), "off-2").await, "ACK");
+    assert_eq!(doc_state(s.pool(), "off-2").await, "SENT");
     s.minutes(3).await;
     s.works_online_again().await;
 }
