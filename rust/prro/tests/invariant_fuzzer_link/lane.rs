@@ -2268,8 +2268,9 @@ impl Case {
         if !resting.is_empty() {
             return Err(format!("documents not delivered: {resting:?}"));
         }
-        // The "read answers" lane's WORKING is the corrected one: a shift in ERROR whose opening
-        // the tax service refused (its document REJECTED) stops nothing.
+        // Where the tax service may refuse an opening — the "read answers" lane's part and the
+        // registration part (`-13`) — a shift in ERROR whose opening it refused (its document
+        // REJECTED) stops nothing.
         let stuck: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM shifts s WHERE s.fiscal_number = ?1 \
                AND s.state IN ('REQUIRES_MANUAL_RECONCILIATION', 'ERROR') \
@@ -2278,7 +2279,7 @@ impl Case {
                        AND fd.doc_type = 'SHIFT_OPEN' AND fd.state = 'REJECTED'))",
         )
         .bind(fn_id)
-        .bind(self.reads.is_some())
+        .bind(self.reads.is_some() || self.books.is_some())
         .fetch_one(pool)
         .await
         .unwrap();
