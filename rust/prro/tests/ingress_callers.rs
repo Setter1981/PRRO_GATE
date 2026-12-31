@@ -127,7 +127,10 @@ async fn only_a_live_key_of_this_register_passes_and_a_refusal_mints_nothing() {
         }
     }
     // Two keys at once are no key, a good one among them or not.
-    let two = [("Authorization", live.as_str()), ("Authorization", &revoked)];
+    let two = [
+        ("Authorization", live.as_str()),
+        ("Authorization", &revoked),
+    ];
     call(addr, POST, &two)
         .await
         .refused(401, "CALLER_KEY_INVALID");
@@ -295,7 +298,10 @@ async fn only_a_listed_page_may_call_and_read_the_answer() {
     assert_eq!(typed.status, 200, "{}", typed.body);
     no_cors(&typed);
 
-    let listed = ["HTTPS://Shop.Example:443".into(), "http://192.0.2.7:8080".into()];
+    let listed = [
+        "HTTPS://Shop.Example:443".into(),
+        "http://192.0.2.7:8080".into(),
+    ];
     set_origins_by(s.db(), FN, &listed, None).await.unwrap();
     for origin in [SHOP, "http://192.0.2.7:8080"] {
         let answer = call(addr, STATUS, &[("Origin", origin), cross_site]).await;
@@ -503,13 +509,12 @@ async fn a_refused_caller_is_written_down_once_per_reason_and_address() {
     assert!(rows
         .iter()
         .all(|r| !r.to_string().contains("0123456789abcdef")));
-    let levels: Vec<(String, String)> = sqlx::query_as(
-        "SELECT DISTINCT severity, entity_type FROM audit_log WHERE event_type = ?",
-    )
-    .bind(REFUSED_EVENT)
-    .fetch_all(s.db())
-    .await
-    .unwrap();
+    let levels: Vec<(String, String)> =
+        sqlx::query_as("SELECT DISTINCT severity, entity_type FROM audit_log WHERE event_type = ?")
+            .bind(REFUSED_EVENT)
+            .fetch_all(s.db())
+            .await
+            .unwrap();
     assert_eq!(levels, [("WARNING".into(), "ingress_caller".into())]);
 }
 

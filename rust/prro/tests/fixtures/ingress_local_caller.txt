@@ -1,1 +1,111 @@
-not recorded yet
+== GET /v1/status/4000000055
+HTTP/1.1 200 OK
+content-type: application/json
+content-length: 518
+connection: close
+date: *
+
+{"schema_version":"1.0","fiscal_number":"4000000055","fiscal_mode":"test","node_mode":"ONLINE","shift_state":"CLOSED","current_shift_id":null,"next_local_number":1,"next_z_report_number":1,"last_server_fiscal_no":null,"offline_session":null,"key_valid_to":null,"key_expiry_warning":false,"offline_backlog":0,"manual_reconciliation":0,"offline_codes_free":0,"offline_month_seconds_used":0,"offline_month_seconds_limit":604800,"attention":["NO_SIGNING_KEY","NO_OFFLINE_CODES","HEADER_INCOMPLETE"],"pending_restart":null}
+== GET /v1/status/4000000056
+HTTP/1.1 403 Forbidden
+content-type: application/json
+content-length: 209
+connection: close
+date: *
+
+{"ok":false,"request_id":"*","schema_version":"1.0","error_code":"FN_FORBIDDEN","error_message":"this listener serves fn \"4000000055\", not \"4000000056\"","config_drift":false}
+== GET /v1/status/4000000055
+HTTP/1.1 200 OK
+content-type: application/json
+content-length: 518
+connection: close
+date: *
+
+{"schema_version":"1.0","fiscal_number":"4000000055","fiscal_mode":"test","node_mode":"ONLINE","shift_state":"CLOSED","current_shift_id":null,"next_local_number":1,"next_z_report_number":1,"last_server_fiscal_no":null,"offline_session":null,"key_valid_to":null,"key_expiry_warning":false,"offline_backlog":0,"manual_reconciliation":0,"offline_codes_free":0,"offline_month_seconds_used":0,"offline_month_seconds_limit":604800,"attention":["NO_SIGNING_KEY","NO_OFFLINE_CODES","HEADER_INCOMPLETE"],"pending_restart":null}
+== POST /v1/ingress/webcheck
+HTTP/1.1 200 OK
+content-type: application/json
+content-length: 284
+connection: close
+date: *
+
+{"ok":true,"request_id":"*","schema_version":"1.0","document_id":"*","fiscal_id":"7000000000","fiscal_ts":"*","issued_offline":false,"document_state":"ACK","sale_total_kopecks":0,"return_total_kopecks":0}
+== POST /v1/ingress/webcheck
+HTTP/1.1 200 OK
+content-type: application/json
+content-length: 284
+connection: close
+date: *
+
+{"ok":true,"request_id":"*","schema_version":"1.0","document_id":"*","fiscal_id":"7000000000","fiscal_ts":"*","issued_offline":false,"document_state":"ACK","sale_total_kopecks":0,"return_total_kopecks":0}
+== POST /v1/ingress/webcheck
+HTTP/1.1 200 OK
+content-type: application/json
+content-length: 284
+connection: close
+date: *
+
+{"ok":true,"request_id":"*","schema_version":"1.0","document_id":"*","fiscal_id":"7000000000","fiscal_ts":"*","issued_offline":false,"document_state":"ACK","sale_total_kopecks":0,"return_total_kopecks":0}
+== GET /v1/request/4000000055?key=till1-000001
+HTTP/1.1 200 OK
+content-type: application/json
+content-length: 284
+connection: close
+date: *
+
+{"ok":true,"request_id":"*","schema_version":"1.0","document_id":"*","fiscal_id":"7000000000","fiscal_ts":"*","issued_offline":false,"document_state":"ACK","sale_total_kopecks":0,"return_total_kopecks":0}
+== GET /v1/request/4000000055?key=till1-000002
+HTTP/1.1 404 Not Found
+content-type: application/json
+content-length: 266
+connection: close
+date: *
+
+{"ok":false,"request_id":"*","schema_version":"1.0","error_code":"REQUEST_NOT_FOUND","error_message":"Запиту з таким ключем немає, чек за ним не видано.","config_drift":false,"key":"till1-000002"}
+== GET /v1/print/4000000055
+HTTP/1.1 400 Bad Request
+content-type: application/json
+content-length: 227
+connection: close
+date: *
+
+{"ok":false,"request_id":"*","schema_version":"1.0","error_code":"BAD_SELECTOR","error_message":"give exactly one of number, doc, lnd, last, last_z, x, period_from+period_to","config_drift":false}
+== POST /v1/ingress/another
+HTTP/1.1 404 Not Found
+content-type: application/json
+content-length: 207
+connection: close
+date: *
+
+{"ok":false,"request_id":"*","schema_version":"1.0","error_code":"UNKNOWN_SOURCE","error_message":"unknown ingress source \"another\" (expected webcheck)","config_drift":false}
+== POST /v1/ingress/webcheck
+HTTP/1.1 400 Bad Request
+content-type: application/json
+content-length: 197
+connection: close
+date: *
+
+{"ok":false,"request_id":"*","schema_version":"1.0","error_code":"MALFORMED_JSON","error_message":"request body is not a valid CanonicalCommand","config_drift":false}
+== GET /v1/ingress/webcheck
+HTTP/1.1 405 Method Not Allowed
+allow: POST
+connection: close
+content-length: 0
+date: *
+
+
+== OPTIONS /v1/ingress/webcheck
+HTTP/1.1 405 Method Not Allowed
+allow: POST
+connection: close
+content-length: 0
+date: *
+
+
+== GET /v1/another
+HTTP/1.1 404 Not Found
+connection: close
+content-length: 0
+date: *
+
+

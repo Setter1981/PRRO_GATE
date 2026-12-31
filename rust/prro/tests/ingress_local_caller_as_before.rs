@@ -52,11 +52,7 @@ const REQUESTS: [(&str, &str, &str); 14] = [
         "Host: 127.0.0.1:18080\r\n",
         "",
     ),
-    (
-        "GET /v1/print/4000000055",
-        "Host: 127.0.0.1:18080\r\n",
-        "",
-    ),
+    ("GET /v1/print/4000000055", "Host: 127.0.0.1:18080\r\n", ""),
     (
         "POST /v1/ingress/another",
         "Host: 127.0.0.1:18080\r\nContent-Type: application/json\r\n",
@@ -67,11 +63,7 @@ const REQUESTS: [(&str, &str, &str); 14] = [
         "Host: 127.0.0.1:18080\r\nContent-Type: application/json\r\n",
         "{not json",
     ),
-    (
-        "GET /v1/ingress/webcheck",
-        "Host: 127.0.0.1:18080\r\n",
-        "",
-    ),
+    ("GET /v1/ingress/webcheck", "Host: 127.0.0.1:18080\r\n", ""),
     (
         "OPTIONS /v1/ingress/webcheck",
         "Host: 127.0.0.1:18080\r\n",
@@ -161,8 +153,12 @@ async fn a_program_of_this_computer_is_answered_byte_for_byte_as_before() {
 
     let recorded = include_str!("fixtures/ingress_local_caller.txt");
     if real != recorded {
-        let now = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("ingress_local_caller.txt");
+        let now =
+            std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("ingress_local_caller.txt");
         std::fs::write(&now, &real).unwrap();
-        panic!("the answers are not the recorded ones; now: {}", now.display());
+        panic!(
+            "the answers are not the recorded ones; now: {}",
+            now.display()
+        );
     }
 }
