@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc a03b746f3a57d54cad961236e55f7e7b27dbb90ff0bcba921167901391c2d12e # the same gap as invariant_fuzzer.reality.regressions: a return from an empty drawer on a shift over 24 h
+cc d874cd1ba5bd6d242510258625df4c30d1ed812a6d634a70cc3106204017a036 # and again: a ServiceOut from an empty drawer on a shift over 24 h
