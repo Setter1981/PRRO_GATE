@@ -32,7 +32,8 @@
 //!   looked at where that one is true ([`BEFORE_THE_NODE`]) — with the config's option on it goes
 //!   offline and sells instead, or one row says why not, once per suspicion and reason; an
 //!   `OFFLINE` one sells as ever; a register on its way back does not stay `GOING_ONLINE` for a
-//!   whole round;
+//!   whole round — but with its session's END made (nothing may follow it in the session, and the
+//!   session is not finished under a suspicion: such a register waits for the next word);
 //! - D3 — while a suspicion stands no ONLINE document of the register is minted, in any mode
 //!   (`stage_acquire`, Step 3a′; the entries before it), and from the first `-13` about a register
 //!   off the books on, none of it is delivered;
@@ -913,7 +914,8 @@ impl Case {
     /// D2 — a round was run whole over a register that was on its way back under a suspicion at its
     /// beginning (`returning`, [`Case::returning_under_a_suspicion`] before it), and the suspicion
     /// still stands: the drain's pass has put it `OFFLINE` again, its session `OPEN`
-    /// (`drain_interrupt`, cause `not_registered`). Not where the session's END exists, a shift waits
+    /// (`drain_interrupt`, cause `not_registered`). Not where the session's END exists
+    /// (an online document: it names no session, and its number is above its BEGIN's), a shift waits
     /// for a person, or no session is alive. (The held pass comes after the drain's: a document it
     /// settles sends an `OFFLINE` register on its way back, until the next round's drain.)
     pub(super) async fn d2_a_round_leaves_none_returning(&mut self, returning: &[bool]) {
@@ -926,8 +928,11 @@ impl Case {
                                         AND s.state IN ('OPEN', 'DRAINING') \
                  WHERE n.fiscal_number = ? AND n.mode = 'GOING_ONLINE' \
                    AND NOT EXISTS (SELECT 1 FROM fiscal_documents d \
-                                   WHERE d.offline_session_id = s.offline_session_id \
-                                     AND d.doc_type = 'OFFLINE_SESSION_END')",
+                                   WHERE d.fiscal_number = s.fiscal_number \
+                                     AND d.doc_type = 'OFFLINE_SESSION_END' \
+                                     AND d.lnd > (SELECT MIN(b.lnd) FROM fiscal_documents b \
+                                                  WHERE b.offline_session_id = \
+                                                        s.offline_session_id))",
             )
             .bind(&fn_id)
             .fetch_optional(self.lane.db())
@@ -967,7 +972,11 @@ impl Case {
         let (of_a_session, doc_type) = offline.unwrap_or((false, "an unknown document".into()));
         self.person.count(format!(
             "registration: a send of {doc_type} refused, of {}",
-            if of_a_session { "a drain" } else { "a request" }
+            if of_a_session || doc_type == "OFFLINE_SESSION_END" {
+                "a drain"
+            } else {
+                "a request"
+            }
         ));
         let answered = (events.iter())
             .find(|e| e.kind == CallKind::Send && e.hash == hash && e.fate == Fate::Served);
