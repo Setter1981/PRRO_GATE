@@ -454,7 +454,8 @@ async fn entries_during_a_lock_leave_one_row_and_a_count() {
     login(&ui, "2101").await;
     let rows = failed().await;
     assert_eq!(rows.len(), 7, "{rows:?}");
-    let counts: Vec<_> = rows.iter().filter_map(|r| r["suppressed"].as_u64()).collect();
+    let count = |r: &serde_json::Value| r["suppressed"].as_u64();
+    let counts: Vec<_> = rows.iter().filter_map(count).collect();
     assert_eq!(counts, [39], "{rows:?}");
 
     // Another lock is another period: its first entry has a row again.

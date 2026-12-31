@@ -1350,8 +1350,7 @@ impl Registry {
             method: Method::EscposTcp,
             target,
             caps: caps.clone(),
-            may_be_here: self.limits.allow_local_described_printers
-                || self.own_keys.contains(&key),
+            may_be_here: self.limits.allow_local_described_printers || self.own_keys.contains(&key),
         };
         let (p, handle) = spawn_printer(
             &ps,

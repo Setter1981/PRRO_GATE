@@ -260,7 +260,8 @@ async fn a_request_may_not_describe_a_windows_printer_of_another_computer() {
                 let raw = json!({"schema_version": 2, "connection": connection, "mode": "wait",
                                  "data": "G0BYCg=="});
                 asked.push(("/v2/raw", raw));
-                let test = json!({"schema_version": 2, "printer": label});
+                let test = json!({"schema_version": 2, "printer": label, "mode": "wait",
+                                  "label": {"width_mm": 58, "height_mm": 40}});
                 asked.push(("/v2/label/test", test));
             }
             for (path, body) in asked {
@@ -284,7 +285,11 @@ async fn a_request_may_not_describe_a_windows_printer_of_another_computer() {
         ("/v2/print", job(&far, &profile, "two", &items)),
     ] {
         let (code, a) = post(&app, path, &body).await;
-        assert_eq!((code, a["outcome"].as_str()), (200, Some("printed")), "{path}: {a}");
+        assert_eq!(
+            (code, a["outcome"].as_str()),
+            (200, Some("printed")),
+            "{path}: {a}"
+        );
     }
     let printers = windows.get(|s| s.raw.iter().map(|r| r.0.clone()).collect::<Vec<_>>());
     assert_eq!(printers, [r"\\server\POS-80", r"\\server\POS-80"]);

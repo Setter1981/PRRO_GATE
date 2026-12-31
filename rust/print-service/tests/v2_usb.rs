@@ -146,7 +146,11 @@ fn service(usb: Option<&Usb>) -> Router {
         usb: usb.map(|u| Arc::new(u.clone()) as Arc<dyn UsbSystem>),
         ..Systems::this()
     };
-    let reg = Registry::start_on(&Settings::default(), systems);
+    let settings = Settings {
+        allow_local_described_printers: true,
+        ..Settings::default()
+    };
+    let reg = Registry::start_on(&settings, systems);
     print_service::api::router(reg)
 }
 

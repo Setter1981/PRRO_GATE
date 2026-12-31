@@ -118,9 +118,16 @@ async fn the_settings_may_name_a_printer_on_this_computer() {
     ] {
         let svc = installed(&format!("allow_inline_printer = true\n{toml}")).await;
         let before = stub.connections();
-        for (path, body) in [("/v2/print", &described), ("/v1/print", &inline_job(&address))] {
+        for (path, body) in [
+            ("/v2/print", &described),
+            ("/v1/print", &inline_job(&address)),
+        ] {
             let (code, a) = svc.post_raw(path, &body.to_string()).await;
-            assert_eq!((code, &a["outcome"]), (200, &json!("printed")), "{path} {toml}: {a}");
+            assert_eq!(
+                (code, &a["outcome"]),
+                (200, &json!("printed")),
+                "{path} {toml}: {a}"
+            );
         }
         if toml.contains("front") {
             let (_, a) = svc.print(job("front", "wait", items())).await;
@@ -138,10 +145,12 @@ async fn the_settings_may_name_a_printer_on_this_computer() {
 
 #[test]
 fn an_address_of_another_computer_is_not_here() {
-    for ip in ["192.0.2.10", "10.255.255.1", "2001:db8::1", "::ffff:192.0.2.10"] {
+    let elsewhere = "192.0.2.10 10.255.255.1 2001:db8::1 ::ffff:192.0.2.10";
+    for ip in elsewhere.split(' ') {
         assert!(!is_here(ip.parse().unwrap()), "{ip}");
     }
-    for ip in ["127.0.0.1", "::1", "0.0.0.0", "::", "169.254.0.9", "fe80::9", "febf::9"] {
+    let here = "127.0.0.1 ::1 0.0.0.0 :: 169.254.0.9 fe80::9 febf::9";
+    for ip in here.split(' ') {
         assert!(is_here(ip.parse().unwrap()), "{ip}");
     }
 }

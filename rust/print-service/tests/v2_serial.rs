@@ -307,7 +307,11 @@ async fn looked(app: &Router, connection: &Value) -> (String, String) {
 #[tokio::test]
 async fn a_serial_printer_gets_the_bytes_a_network_one_gets() {
     let ports = Arc::new(FakePorts::default());
-    let app = service(&ports);
+    let settings = Settings {
+        allow_local_described_printers: true,
+        ..Settings::default()
+    };
+    let app = on(&ports, &settings).0;
     let stub = StubPrinter::recording().await;
     let profile = json!({"base": "80mm", "chars_per_line": 42, "code_page": "cp1251",
                          "code_page_number": 17, "cut": "full", "drawer": true, "qr_size": 4,
