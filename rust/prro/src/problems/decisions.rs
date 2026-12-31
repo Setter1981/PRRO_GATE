@@ -967,6 +967,9 @@ pub const AUDIT: &[AuditKind] = &[
     ours("AUTO_REPLENISH_FORK_SUSPECTED"),
     ours("RETURN_ONLINE_PROBE_LOOP_ERROR"),
     ours("OFFLINE_DRAIN_HALTED_NO_ESCALATABLE_SHIFT"),
+    // Everything is delivered and the session cannot be closed over a shift closed offline earlier:
+    // the register rests `GOING_ONLINE`, where it must never rest.
+    ours("OFFLINE_DRAIN_FINALIZE_REFUSED"),
     ours("SHIFT_FORCE_SEAM_TX_ISOLATION_VIOLATION"),
     ours("SHIFT_SENIOR_CLOSE_TX_ISOLATION_VIOLATION"),
     ours("SHIFT_INVARIANT_VIOLATION"),
