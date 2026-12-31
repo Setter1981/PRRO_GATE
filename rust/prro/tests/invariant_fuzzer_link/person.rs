@@ -1353,19 +1353,15 @@ impl Case {
                 }
             }
         }
-        // Did the action resolve the document held before it? (After a death: the ledger says.)
-        let resolved = hold.as_ref().filter(|_| match said {
-            Some(Said::Done) => true,
-            Some(_) => false,
-            None => true,
-        });
-        let resolved = match (resolved, said) {
-            (Some(h), None) => {
+        // Did the action resolve the document held before it? Done, or a death in it, and the ledger
+        // holds it no more: a question about the registration is done too, and resolves nothing.
+        let resolved = match hold.as_ref() {
+            Some(h) if matches!(said, None | Some(Said::Done)) => {
                 let now = active_hold(self.lane.db(), &fn_id).await;
                 let still = now.is_some_and(|n| n.reservation_hex == h.reservation_hex);
                 (!still).then(|| h.clone())
             }
-            (h, _) => h.cloned(),
+            _ => None,
         };
         if let (Some((ruling, false)), Some(h)) = (&action.ruled, &hold) {
             let stored = resolved.is_some();
