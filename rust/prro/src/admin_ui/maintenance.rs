@@ -35,6 +35,7 @@ use super::security::Session;
 use super::AdminUiState;
 use crate::admin::{AdminError, AdoptRegisterOutcome, CheckHeldOutcome, RecheckTipOutcome};
 use crate::db::models::enums::{DocType, NodeMode};
+use crate::db::repositories::delivery_reservation::waits_for_the_tax_service_sql;
 use crate::db::repositories::fiscal_documents::{
     self, AnswerBehindDocument, ProbeEscalatedDocument, ProbeEscalation, UndecidedDocument,
 };
@@ -94,6 +95,9 @@ type FormMap = Form<HashMap<String, String>>;
 pub(super) struct Pending {
     pub reservation_hex: String,
     pub routing_class: Option<String>,
+    /// The tax service is waited for, not a person (`waits_for_the_tax_service_sql!`): the answer was
+    /// lost, or was "this register is not registered".
+    pub waits_for_the_tax_service: bool,
     pub lnd: i64,
     pub doc_type: String,
     pub doc_state: String,
@@ -115,23 +119,27 @@ type PendingRow = (
     String,
     bool,
     i64,
+    bool,
 );
 
 pub(super) async fn pending(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<Vec<Pending>> {
-    let rows: Vec<PendingRow> = sqlx::query_as(
+    let rows: Vec<PendingRow> = sqlx::query_as(concat!(
         "SELECT dr.reservation_id, dr.routing_class, fd.lnd, fd.doc_type, fd.state, \
                 fd.total_sum_kop, fd.business_ts, fd.offline_fiscal_no IS NOT NULL, \
                 (SELECT COUNT(*) FROM fiscal_documents later \
                   WHERE later.fiscal_number = fd.fiscal_number \
                     AND later.offline_session_id = fd.offline_session_id \
-                    AND later.lnd > fd.lnd AND later.state = 'OFFLINE_LOCAL_ACK') \
+                    AND later.lnd > fd.lnd AND later.state = 'OFFLINE_LOCAL_ACK'), \
+                COALESCE(",
+        waits_for_the_tax_service_sql!(),
+        ", 0) \
          FROM delivery_reservation dr \
          JOIN fiscal_documents fd \
            ON fd.document_id = dr.document_id AND fd.fiscal_number = dr.fiscal_number \
          WHERE dr.fiscal_number = ? AND dr.state = 'OUTCOME_OBSERVED' \
            AND dr.apply_state = 'PENDING_APPLY' \
-         ORDER BY fd.lnd ASC",
-    )
+         ORDER BY fd.lnd ASC"
+    ))
     .bind(fiscal_number)
     .fetch_all(pool)
     .await?;
@@ -147,6 +155,7 @@ pub(super) async fn pending(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Res
             business_ts: r.6,
             offline_origin: r.7,
             undelivered_behind: r.8,
+            waits_for_the_tax_service: r.9,
         })
         .collect())
 }
@@ -422,8 +431,13 @@ fn doc_word(doc_type: &str) -> String {
 }
 
 /// What happened to a held document, in plain words.
-fn hold_word(routing_class: Option<&str>) -> &'static str {
+/// `waits` — [`Pending::waits_for_the_tax_service`].
+fn hold_word(routing_class: Option<&str>, waits: bool) -> &'static str {
     match routing_class {
+        Some("FnConfigError") if waits => {
+            "ДПС відповіла, що каса не зареєстрована, — про сам документ це нічого не каже; коли ДПС \
+             підтвердить реєстрацію, служба передасть його сама"
+        }
         Some("TransientRetry") => "відповідь ДПС загубилася — невідомо, чи ДПС прийняла документ",
         Some("TerminalReject") => "ДПС відмовила в прийнятті",
         Some("MacRecovery") => "ДПС повідомила про розрив ланцюжка підписів",
@@ -720,12 +734,15 @@ async fn render(
                 "<div class=\"card\"><p><b>{}</b></p><p>{}</p>\
                  <p class=\"small mono\">утримання {} · стан {}</p>",
                 esc(&describe(p)),
-                esc(hold_word(p.routing_class.as_deref())),
+                esc(hold_word(
+                    p.routing_class.as_deref(),
+                    p.waits_for_the_tax_service
+                )),
                 esc(&p.reservation_hex),
                 esc(&p.doc_state)
             ));
             if actions_on {
-                if p.routing_class.as_deref() == Some("TransientRetry") {
+                if p.waits_for_the_tax_service {
                     body.push_str(&format!(
                         "<form method=\"post\" action=\"{base}/check-held\" class=\"row-form\">{csrf}\
                          <div><button class=\"secondary\" type=\"submit\">Перевірити в ДПС</button></div>\
@@ -2566,8 +2583,11 @@ mod tests {
             (None, GENERIC_HOLD),
         ];
         for (class, words) in cases {
-            assert_eq!(hold_word(class), words, "{class:?}");
+            assert_eq!(hold_word(class, false), words, "{class:?}");
         }
+        // bd `PRRO_GATE-6ax5` — "not registered" to a document of the drain waits by itself.
+        let waits = hold_word(Some("FnConfigError"), true);
+        assert!(waits.contains("служба передасть його сама"), "{waits}");
     }
 
     /// A known mode or document type reads in the operator's words; an unknown one as itself

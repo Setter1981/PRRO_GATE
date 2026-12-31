@@ -544,6 +544,13 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
     // lost, of the types a register sells offline over, while the register's own `OPEN` session
     // stands.
     //
+    // bd `PRRO_GATE-6ax5` — and, with the same exclusions, a document of the drain answered `-13`,
+    // "this register is not registered" (evidence `Rejected` + `NotRegisteredRro`, offline-origin):
+    // the answer is about the register, and the document waits as after a lost answer. The
+    // production predicate it mirrors: `delivery_reservation::waits_for_the_tax_service_sql!` with
+    // `held_resolution::is_drain_hold`. Any other `Rejected` evidence (`-14` shares the class) stays
+    // a violation.
+    //
     // And a register the tax service no longer holds is frozen ([`not_deregistered`]).
     let sending: Vec<(String,)> = sqlx::query_as(&format!(
         "SELECT lower(hex(fd.document_id)) FROM fiscal_documents fd \
@@ -559,7 +566,10 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
                AND r.authorized_generation = ns.delivery_generation \
                AND (ns.mode IN ('STOP_MODE', 'BLOCKED') \
                     OR (ns.mode = 'OFFLINE' \
-                        AND r.routing_class = 'TransientRetry' \
+                        AND (r.routing_class = 'TransientRetry' \
+                             OR (r.evidence_kind = 'Rejected' \
+                                 AND r.evidence_text = 'NotRegisteredRro' \
+                                 AND fd.offline_fiscal_no IS NOT NULL)) \
                         AND ((fd.offline_fiscal_no IS NOT NULL \
                               AND EXISTS (SELECT 1 FROM offline_sessions os \
                                            WHERE os.offline_session_id = fd.offline_session_id \

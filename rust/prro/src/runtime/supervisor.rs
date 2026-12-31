@@ -1711,6 +1711,11 @@ async fn drain_register(app: &App, b: &OperatorBindings, fn_id: &str) {
                 if summary.nothing_may_be_sent() {
                     interrupt_after_tick(app, fn_id, DrainInterruptCause::NothingMayBeSent).await;
                 }
+                // "Not registered" to a document: it rests as after a lost answer, and the register
+                // goes on in its own session.
+                if summary.register_not_registered() {
+                    interrupt_after_tick(app, fn_id, DrainInterruptCause::NotRegistered).await;
+                }
             }
         }
         Err(e) => {

@@ -137,8 +137,9 @@ const PROOF_NEW_END: &str = "new_end_answer";
 ///   non-closing document). A cause outside the document can be removed; a cause inside it is
 ///   refused again, which changes nothing. `-11` (the 168-hour limit) is this class too, but its
 ///   node is `BLOCKED`: T2 refuses it.
-/// * `FnConfigError` — ALLOWED: `-13` / `-14`, the register or the cashier's key not registered at
-///   the tax service — the case this action is for once support has registered it.
+/// * `FnConfigError` — ALLOWED: `-14`, the cashier's key not registered at the tax service — the
+///   case this action is for once support has registered it; and `-13`, the register not registered,
+///   which the automatic resolver settles too once the tax service knows the register again.
 /// * `OperatorEscalation` — ALLOWED: `-6` (the previous Z report missing), a definite refusal with
 ///   no ruling or tool of its own.
 /// * `MacRecovery` — REFUSED: `-12`, the chain mismatch, has its own ruling (`MacReseed`).
@@ -157,7 +158,9 @@ pub(crate) const RETRIED_CLASSES: &[&str] = &[
 
 /// Whether this action sends a hold of `class` again (T3) — asked by the checks and by the door's
 /// permit (`delivery_reservation::authorize_resend`): a drain hold of [`RETRIED_CLASSES`]; an
-/// ONLINE document only of `TransientRetry`, the class of the automatic resolver's own holds.
+/// ONLINE document only of `TransientRetry`, the class of the automatic resolver's own holds. Not
+/// asked about the session's held END: `held_resolution::is_held_session_end` settles it (answered
+/// `-13`, its class is `FnConfigError`).
 pub(crate) fn class_sent_again(online: bool, class: Option<&str>) -> bool {
     class.is_some_and(|class| {
         if online {
@@ -480,14 +483,15 @@ pub async fn check(
         return not_a_hold("no document of the register is held for a ruling".into());
     };
     let online = !offline;
+    let mut the_held_end = false;
     if online {
         // …an ONLINE document the resolver's own resend arm takes, by its two definitions: one of
         // its types (a `SHIFT_CLOSE` is not), or the held END of the session being delivered…
-        let held_end = match <ReservationId>::try_from(reservation.as_slice()) {
+        the_held_end = match <ReservationId>::try_from(reservation.as_slice()) {
             Ok(id) => held_resolution::is_held_session_end(conn, id).await?,
             Err(_) => false,
         };
-        if !held_end && !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
+        if !the_held_end &&!AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
             return not_a_hold(format!(
                 "the held document (lnd {lnd}, {doc_type}) was issued online, and a document of \
                  this type issued online is not sent again: rule it (resolve-operator-pending)"
@@ -541,8 +545,8 @@ pub async fn check(
     if mode != "STOP_MODE" {
         return Ok(Err(RetryRefused::NodeMode { mode }));
     }
-    // T3 — a class this action sends again.
-    if !class_sent_again(online, routing_class.as_deref()) {
+    // T3 — a class this action sends again; the held END is one by its own definition.
+    if !the_held_end && !class_sent_again(online, routing_class.as_deref()) {
         return Ok(Err(RetryRefused::ClassNotRetried {
             class: routing_class,
         }));

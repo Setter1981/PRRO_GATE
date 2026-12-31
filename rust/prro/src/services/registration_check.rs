@@ -85,6 +85,11 @@ pub fn is_not_registered(e: &DpsError) -> bool {
     )
 }
 
+/// The same of an answer's code alone ([`is_not_registered`]).
+pub fn is_not_registered_code(code: Option<i32>) -> bool {
+    code == Some(NOT_REGISTERED_CODE)
+}
+
 /// What the tax service's answer says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reading {

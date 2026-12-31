@@ -125,8 +125,17 @@
 //!     check;
 //!   * anything else, or no answer → the hold stays.
 //!
-//! A hold of a DEFINITE refusal is never this resolver's: its SELECT is the transient relation. Nor
-//! is a transient one whose drain stop escalated a shift (the drain judged it one for a person — our
+//! **Answered `-13`** (bd `PRRO_GATE-6ax5`): "this register is not registered" says nothing about
+//! the document, so a document of the drain answered so — the session's END too — rests in the same
+//! relation as after a lost answer and is settled by the same rules
+//! (`delivery_reservation::held_as_not_registered`). The answer counts as an attempt that left. A
+//! resend answered `-13` got no answer (`stage_send::resend_verdict`), never a person's verdict; a
+//! `lastChk` answered `-13` is no answer either. While the suspicion stands
+//! (`registration_check::suspicion_stands`) nothing is sent again, and the register sells offline
+//! over the hold ([`nothing_may_be_sent_for`]); a document the tax service shows is accepted as ever.
+//!
+//! A hold of any other DEFINITE refusal is never this resolver's: its SELECT is the transient
+//! relation. Nor is a transient one whose drain stop escalated a shift (the drain judged it one for a person — our
 //! own defect behind an answer it could not use, the `WrapperBug` routing over a lost-answer leaf):
 //! it is resolved exactly as before slice E2 (an offline document of the types above accepted from
 //! `lastChk`, never sent again), and nothing is sent on a register with a shift in manual
@@ -214,7 +223,8 @@
 //!   convergence arms read `lastChk` and [`super::online_convergence::converge_document`] never
 //!   re-drives an `ERROR_RETRYABLE` sibling. Boot never sends.
 //! * Wire calls run under the register's lease but outside every write transaction (invariant #1).
-//! * Scope: `TransientRetry` holds only (the probe's own SELECT), and of those only sales, returns,
+//! * Scope: holds the tax service is waited for only (the probe's own SELECT,
+//!   `HELD_TRANSIENT_HOLD_FROM_WHERE`), and of those only sales, returns,
 //!   service in/out, cash advance, shift opens and Z reports — and, slice E2, a drain hold of any
 //!   type, and the held END of the session being delivered. An online `SHIFT_CLOSE`, a session's END
 //!   whose stop escalated a shift, an offline document
@@ -247,6 +257,7 @@ use crate::db::repositories::delivery_reservation::{
 use crate::db::tx::with_immediate;
 use crate::db::types::DbOfflineSessionId;
 use crate::services::offline_sync::session_end;
+use crate::services::registration_check;
 use crate::services::write_path::stage_send::{self, ResendVerdict};
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::CheckSignBlob;
@@ -707,7 +718,9 @@ pub struct HeldResolution {
     /// bd `PRRO_GATE-e69` step 3: the pass learnt nothing from its `lastChk`. Wider than its name:
     /// it could not be asked, or its answer says nothing about what the tax service holds
     /// ([`Reading::is_no_answer`] — an answer that cannot be read is treated as no answer), or is
-    /// behind what the ledger proves ([`Reading::is_behind`]). Reported only —
+    /// behind what the ledger proves ([`Reading::is_behind`]), or the tax service says it does not
+    /// know the register ([`Reading::is_not_registered`]), or said so before and nothing may be sent
+    /// ([`nothing_may_be_sent_for`]). Reported only —
     /// the supervisor's held-probe tick interrupts a drain stopped over its hold on it
     /// (`offline_sync::drain_interrupt`); the pass itself does not.
     pub last_chk_not_asked: bool,
@@ -745,7 +758,12 @@ pub async fn resolve_held_for_fn(
     // then the logic below exactly as it is: a register the tax service does not heal stays
     // stopped, as before.
     let last_chk_not_asked = match reading {
-        Some(reading) => reading.is_no_answer() || reading.is_behind(),
+        Some(reading) => {
+            reading.is_no_answer()
+                || reading.is_behind()
+                || reading.is_not_registered()
+                || nothing_may_be_sent_for(pool, fiscal_number, reading).await?
+        }
         // Nothing to read the answer against: only whether it is one.
         None => matches!(
             asked.raw,
@@ -788,6 +806,24 @@ pub async fn resolve_held_for_fn(
         last_resend_verdict,
         last_chk_not_asked,
     }))
+}
+
+/// Does `reading` lead to the resend arm alone while the tax service's "not registered" stands over
+/// the register (bd `PRRO_GATE-6ax5`)? Nothing is sent for it then
+/// (`delivery_reservation::authorize_resend`), so the pass can do nothing: the document waits, and
+/// the register sells offline over it meanwhile.
+async fn nothing_may_be_sent_for(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    reading: Reading,
+) -> sqlx::Result<bool> {
+    Ok(matches!(
+        reading,
+        Reading::Predecessor
+            | Reading::Empty {
+                nothing_before: true
+            }
+    ) && registration_check::suspicion_stands(pool, fiscal_number).await?)
 }
 
 /// The hold the answer is about, with what the verdict needs.
