@@ -275,6 +275,9 @@ pub enum Op {
         answers: usize,
         code: i32,
     },
+    /// The start variant: the config's `[offline] auto_enter_on_not_registered` is on
+    /// ([`registration`]). Taken by [`Case::new`], wherever it stands.
+    OfflineOnNotRegistered,
 }
 
 impl Op {
@@ -912,7 +915,12 @@ impl Case {
                 _ => None,
             })
             .unwrap_or(gateway::Pool::Plenty);
-        let lane = Lane::with_pool(regs, pool).await;
+        let more = if registration::goes_offline_by_itself(ops) {
+            "auto_enter_on_not_registered = true\n"
+        } else {
+            ""
+        };
+        let lane = Lane::configured(regs, pool, more).await;
         let bare = reads.as_ref().is_some_and(|r| r.bare);
         if reads.is_some() {
             lane.link.speak_as_production();
@@ -1302,7 +1310,7 @@ impl Case {
                     self.reach
                         .insert("a sale issued offline while an online hold rests");
                 }
-                self.d2_d4_the_request(reg, &ans);
+                self.d2_d4_the_request(reg, &ans).await;
                 let idx = self.w.reqs.len() - 1;
                 self.p3_answer_is_the_truth(idx, None).await;
                 if down && shift == Shift::Open {
@@ -1319,7 +1327,7 @@ impl Case {
                 };
                 let down = self.lane.link.state() != LinkState::Up;
                 let ans = self.request(reg, command, gateway::NO_GOODS).await;
-                self.d2_d4_the_request(reg, &ans);
+                self.d2_d4_the_request(reg, &ans).await;
                 let idx = self.w.reqs.len() - 1;
                 self.p3_answer_is_the_truth(idx, None).await;
                 if down {
@@ -1384,7 +1392,7 @@ impl Case {
                 let fn_id = self.lane.registers[*reg].fn_id.clone();
                 self.lane.link.refuse_ends(&fn_id, *answers, *code);
             }
-            Op::OtherProgramBefore { .. } | Op::Codes(_) => {}
+            Op::OtherProgramBefore { .. } | Op::Codes(_) | Op::OfflineOnNotRegistered => {}
         }
     }
 
@@ -1400,10 +1408,14 @@ impl Case {
                 v
             };
             let state = self.lane.link.state();
+            let suspected = self.suspected_ones();
             let alive = self.lane.ticks(1).await;
             let events = self.lane.link.take_events();
             self.look_at_events(&events).await;
             self.registration_look(&events).await;
+            if alive {
+                self.d2_a_round_leaves_none_returning(&suspected).await;
+            }
             self.e1_the_next_end().await;
             self.the_glitches_pass();
             self.p11_printed_hashes(&events).await;
@@ -1662,6 +1674,11 @@ impl Case {
                     }
                     Some("answer_behind") => {
                         self.reach.insert(ANSWER_BEHIND);
+                    }
+                    Some("not_registered") if p["mode_from"] == "GOING_ONLINE" => {
+                        self.person.count(
+                            "registration: a register on its way back put OFFLINE by a suspicion",
+                        );
                     }
                     _ => {}
                 },
@@ -2017,12 +2034,9 @@ impl Case {
             .last()
             .map(|r| r.idem.clone())
             .unwrap_or_default();
-        // Neither the registration part's: blocked by a suspicion or deregistered (D2 and D4 judge
-        // the answer), or stopped over a document the tax service definitely refused.
-        if self.the_lane_killed_it(&idem, ans)
-            || self.suspected(reg)
-            || self.refused_in_the_drain(reg)
-        {
+        // Nor the registration part's: deregistered, or suspected in any mode but the offline one
+        // (D2 and D4 judge the answer).
+        if self.the_lane_killed_it(&idem, ans) || self.may_not_sell_unregistered(reg) {
             return;
         }
         // G1: the online hold rests and the link is not up, and the register refuses
@@ -2183,6 +2197,7 @@ impl Case {
                     self.early_remedies(reg, rounds, &mut ruled).await;
                 }
             }
+            self.a_person_ends_the_struck_off(&gaps_round).await;
             self.rounds(1).await;
             self.after_step(&gaps_round).await;
             rounds += 1;

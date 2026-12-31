@@ -6337,7 +6337,7 @@ async fn run_harness_multi_s3(
         };
         let neighbour_held = (0..s3s.len()).any(|j| j != idx && s3s[j].books.is_held());
         if neighbour_held && pairs[idx].0.observed_doc_count().await > docs_before {
-            interp::cover("registration: issued beside a register that is held".into());
+            interp::cover("registration: issued beside a register in doubt or over".into());
         }
         for (j, before) in bystander_docs {
             let (ctx_j, _) = &mut pairs[j];
@@ -9548,10 +9548,15 @@ proptest! {
         ..ProptestConfig::default()
     })]
 
-    fn registration_cases(case in registration::s3_case(), lifted in strategy::lifted()) {
+    fn registration_cases(
+        case in registration::s3_case(),
+        lifted in strategy::lifted(),
+        extras in registration::extras(),
+    ) {
+        let (scenario, steps) = (case.0, registration::finished(case.1, extras));
         let _case = stop_oracle::case("harness_registration");
-        _case.input(format!("case = {case:?}, lifted = {lifted:?}"));
-        drive_s3_in_regime(case.0, &case.1, lifted);
+        _case.input(format!("case = ({scenario:?}, {steps:?}), lifted = {lifted:?}"));
+        drive_s3_in_regime(scenario, &steps, lifted);
     }
 }
 
@@ -9568,7 +9573,9 @@ proptest! {
     fn registration_multi_cases(
         ops in registration::s3_multi_case(),
         lifted in strategy::lifted(),
+        extras in registration::extras(),
     ) {
+        let ops = registration::finished_multi(ops, extras);
         let _case = stop_oracle::case("harness_registration_multi_fn");
         _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_s3_multi_in_regime(&ops, lifted);
@@ -9585,7 +9592,12 @@ proptest! {
         ..ProptestConfig::default()
     })]
 
-    fn registration_outage_cases(case in registration::outage_case()) {
+    fn registration_outage_cases(
+        case in registration::outage_case(),
+        extras in registration::extras(),
+    ) {
+        let mut case = case;
+        case.steps = registration::finished(case.steps, extras);
         let _case = stop_oracle::case("harness_registration_outage");
         _case.input(format!("case = {case:?}"));
         drive_outage(&case);
@@ -9631,10 +9643,11 @@ fn a_held_sale_is_asked_about_and_not_sent_while_a_suspicion_stands() {
 }
 
 /// The unseeded run's case (`harness_registration`), shortest form: both offline limits lifted, a
-/// register blocked by a suspicion, both limits passed. A limit speaks only where the node and the
-/// shift would take the document (bd `PRRO_GATE-s3yt`): a request the block refuses does not meet
-/// the limits any more, so none records a lifted one it is past — a row run again, as the document
-/// it is, or a new sale. (Until then a sale recorded two and a Z none.)
+/// suspicion over a register that works offline, both limits passed. The suspicion forbids it no
+/// document, so a request meets the limits as on any offline register, each lifted one recorded
+/// once: a sale's row run again, as the sale it is. A limit speaks only where the shift would take
+/// the document (bd `PRRO_GATE-s3yt`): over a shift closed offline neither the Z again nor a new
+/// sale records one.
 #[test]
 fn a_replay_under_a_suspicion_meets_the_time_limits_as_its_own_document() {
     let lifted = time_model::Lifted {
@@ -9648,8 +9661,8 @@ fn a_replay_under_a_suspicion_meets_the_time_limits_as_its_own_document() {
         (core(Op::OfflineSell), 0),
         (struck_off(), 0),
         (a_week(), 0),
-        (core(Op::DuplicateIdemKey), 0),
-        (core(Op::DuplicateIdemKey), 0),
+        (core(Op::DuplicateIdemKey), 2),
+        (core(Op::DuplicateIdemKey), 2),
     ];
     let a_z_again = vec![
         (core(Op::OfflineSell), 0),
@@ -9671,7 +9684,7 @@ fn a_replay_under_a_suspicion_meets_the_time_limits_as_its_own_document() {
                 assert!(class.is_some(), "{step:?} was not run");
                 assert_eq!(model.time.crossings.len(), *crossings, "{step:?}");
             }
-            assert_eq!(ctx.read_node_mode().await, NodeMode::Blocked);
+            assert_eq!(ctx.read_node_mode().await, NodeMode::Offline);
         });
     }
 }
@@ -9702,9 +9715,18 @@ fn harness_registration() {
             "registration: a glitch over, found in Offline",
             "registration: a glitch over, found in GoingOnline",
             "registration: a glitch over, found in StopMode",
-            "registration: the block lifted to Online",
-            "registration: the block lifted to GoingOnline",
-            "registration: a step under a suspicion in Blocked",
+            "registration: asked past the hour, and no verdict",
+            "registration: a person's word, NotSuspected",
+            "registration: a person's word, TooEarly",
+            "registration: a person's word, CannotAsk",
+            "registration: a person's word, Registered",
+            "registration: a person's word, Done",
+            "registration: a step refused under a suspicion in Online",
+            "registration: a step refused under a suspicion in Offline",
+            "registration: an ordinary step under a suspicion in Offline",
+            "registration: a register on its way back put OFFLINE",
+            "registration: a held document asked about under a suspicion",
+            "refused end: held, the register not registered",
         ],
     );
 }
@@ -9715,7 +9737,7 @@ fn harness_registration_multi_fn() {
     registration_multi_cases();
     registration_reach(
         "harness_registration_multi_fn",
-        &["registration: issued beside a register that is held"],
+        &["registration: issued beside a register in doubt or over"],
     );
 }
 

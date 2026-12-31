@@ -25,7 +25,7 @@ use crate::{
 
 /// The tables, each with its rows: the register a row belongs to (empty: no register's, the
 /// gateway's own) and the row.
-type Ledger = Vec<(String, Vec<(String, String)>)>;
+pub type Ledger = Vec<(String, Vec<(String, String)>)>;
 
 /// Every row of every table that says something of a register, but for what a refused request, a
 /// refused action and a start may write (a start closes the open requests, by their documents):
@@ -33,7 +33,7 @@ type Ledger = Vec<(String, Vec<(String, String)>)>;
 /// its keys only: the interpreter moves its times by hand (`let_the_resend_window_pass`).
 ///
 /// Whose a row is, its table's columns say: its fiscal number; without one, its document's.
-async fn whole_ledger(pool: &SqlitePool) -> Ledger {
+pub async fn whole_ledger(pool: &SqlitePool) -> Ledger {
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
          AND name NOT IN ('_sqlx_migrations', 'ingress_inbox', 'audit_log') ORDER BY name",
@@ -130,8 +130,9 @@ pub async fn frozen_step(
     Some(OpClass::ExpectedNoMutation)
 }
 
-/// One step on a register whose `mode` lets nothing through (`DEREGISTERED`, or `BLOCKED` by a
-/// suspicion — see `registration`), run through its real seam, whatever it answers.
+/// One step that must do nothing on a register in `mode` — `DEREGISTERED`, or what a suspicion lets
+/// through in no mode or not in this one (see `registration`) — run through its real seam, whatever
+/// it answers.
 pub async fn silent_step(
     ctx: &mut FuzzCtx,
     model: &mut RefModel,
@@ -146,16 +147,13 @@ pub async fn silent_step(
             hand_over_replayed_row(ctx, model, op);
             model.suspected = mode != NodeMode::Deregistered;
             let expected = refusals::expected(model, op);
-            // The model reads the mode. It calls a crash, and a due automatic Z the mode refuses, a
-            // fault ("adopt what happened"); and in a selling mode, and for a code request, it does
-            // not know the suspicion. What happened is nothing in all of them, held below — a
-            // crossing of a lifted time limit included: the request is refused for the register.
+            // The model reads the mode. Of a suspicion it knows the refusal's code and that nothing
+            // goes online; a code request, and what an online register would do without it, it does
+            // not foretell here. What happened is nothing in all of them, held below — a crossing
+            // of a lifted time limit included: the request is refused for the register.
             let adopts = match mode {
                 NodeMode::Deregistered => false,
-                NodeMode::Blocked => matches!(
-                    op,
-                    Op::Crash(_) | Op::CrashSend(_) | Op::AutoZTick | Op::Replenish(_)
-                ),
+                NodeMode::Offline | NodeMode::GoingOffline => matches!(op, Op::Replenish(_)),
                 _ => true,
             };
             if !adopts {
@@ -479,7 +477,7 @@ async fn request_without_a_document(pool: &SqlitePool, register: &str, like: &st
 }
 
 /// The verdict on a register with undelivered documents: selling offline, and stopped in the middle
-/// of the delivery by the refusal `-13`.
+/// of the delivery over a document answered `-13`, which rests with its shift where it was.
 #[tokio::test]
 async fn a_register_deregistered_with_undelivered_documents_is_frozen() {
     let refused = Op::GoOnline(DpsScript(vec![WireResponse::NotRegistered]));

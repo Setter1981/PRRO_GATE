@@ -145,6 +145,8 @@ pub enum Press {
     SeniorCashiersZ,
     /// `check-registration`: only the registration part's steps press it ([`super::registration`]).
     CheckRegistration,
+    /// `deregister`, the consent given: the same part's steps only.
+    Deregister,
 }
 
 fn button() -> impl Strategy<Value = Press> {
@@ -865,7 +867,7 @@ pub struct Person {
     /// Kills inside a start already counted.
     kills_in_a_start: usize,
     /// What the last press answered.
-    last_report: String,
+    pub last_report: String,
 }
 
 /// The Critical rows an operator action writes itself — P6 admits them inside a press, and
@@ -905,12 +907,6 @@ impl Person {
                 .windows
                 .iter()
                 .any(|(after, upto)| audit_id > *after && audit_id <= *upto)
-    }
-
-    /// Something of the register waits for a person though nobody pressed anything (a document
-    /// definitely refused in the drain): P9's table is its way out.
-    pub fn needs_a_person(&mut self, reg: usize) {
-        self.pressed.insert(reg);
     }
 
     pub fn count_kills_in_a_start(&mut self, now: usize) {
@@ -1124,6 +1120,13 @@ impl Case {
                 "check-registration",
                 ActionRequest::CheckRegistration { fiscal_number },
             ),
+            Press::Deregister => plain(
+                "deregister",
+                ActionRequest::Deregister {
+                    fiscal_number,
+                    i_am_sure: true,
+                },
+            ),
             Press::Rule { truthful } | Press::DeliverRest { truthful } => {
                 let rest = matches!(press, Press::DeliverRest { .. });
                 let Some(hold) = active_hold(self.lane.db(), &fiscal_number).await else {
@@ -1246,9 +1249,10 @@ impl Case {
         let mode_before = gateway::node_mode(self.lane.db(), &fn_id).await;
         let before = fingerprint(self.lane.db(), &fn_id).await;
         let mark = self.audit_max().await;
-        if press != Press::CheckRegistration {
+        if !matches!(press, Press::CheckRegistration | Press::Deregister) {
             self.person.pressed.insert(reg);
         }
+        let verdict = (press == Press::Deregister).then(|| self.before_a_verdict(reg));
 
         let pressed = self.lane.press(action.request.clone()).await;
 
@@ -1295,6 +1299,9 @@ impl Case {
                 self.p7_p8(reg, &action, said, hold.is_some(), &before, &after);
                 let reads = pressed.as_ref().is_some_and(|p| p.reads);
                 self.d2_d4_the_press(reg, action.name, reads, said);
+                if let Some(verdict) = verdict {
+                    self.d6_the_verdict_is_a_persons(reg, verdict, said);
+                }
             }
         }
         // Did the action resolve the document held before it? (After a death: the ledger says.)

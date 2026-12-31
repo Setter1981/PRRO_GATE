@@ -384,6 +384,11 @@ impl Lane {
 
     /// [`Lane::new`] with the registers' offline codes as `pool` says.
     pub async fn with_pool(registers: usize, pool: Pool) -> Lane {
+        Lane::configured(registers, pool, "").await
+    }
+
+    /// [`Lane::with_pool`] with `more` lines in the config's `[offline]` part.
+    pub async fn configured(registers: usize, pool: Pool, more: &str) -> Lane {
         quiet_kills();
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir
@@ -402,7 +407,7 @@ impl Lane {
              auto_enter_on_unreachable = false\nauto_enter_probe_attempts = 1\n\
              auto_enter_probe_timeout_ms = 100\nauto_replenish_codes = {}\n\
              auto_replenish_min_free = {ASK_AT}\nauto_replenish_batch = {ASK_FOR}\n\
-             auto_replenish_check_interval_seconds = {ROUND_SECS}\n",
+             auto_replenish_check_interval_seconds = {ROUND_SECS}\n{more}",
             pool != Pool::Plenty
         );
         std::fs::write(dir.path().join("prro.toml"), &toml_text).unwrap();
@@ -630,10 +635,10 @@ impl Lane {
     ) -> Option<Pressed> {
         // A read-only action has a phase of its own: it works on a register that is over too.
         let reads = action.parse().is_ok_and(|a| a.writes_nothing());
-        self.link.set_phase(if reads {
-            crate::link::READ_ONLY_ACTION
-        } else {
-            "operator"
+        self.link.set_phase(match action {
+            _ if reads => crate::link::READ_ONLY_ACTION,
+            prro::operator_actions::ActionRequest::Deregister { .. } => crate::link::DEREGISTRATION,
+            _ => "operator",
         });
         let killable = self.link.kill_armed();
         self.run(move |lane| {

@@ -131,10 +131,18 @@ pub async fn after_a_step(ctx: &FuzzCtx, s3: &S3Model, before: &Before, step: &S
     if let Some((from_end, how)) = aim_of(step) {
         match now.filter(|_| made) {
             Some((_, state)) if state == "REJECTED" => {
+                assert_ne!(how, Aim::NotRegistered, "{step:?}: no refusal of the END");
                 assert_eq!(mode, NodeMode::GoingOnline, "{step:?}: the END refused");
                 assert_eq!(shift, before.shift, "{step:?}: the END refused");
                 cover(format!("refused end: {how:?}"));
                 cover(format!("refused end: over a shift {shift:?}"));
+            }
+            // "Not registered" is said of the register: the END waits for it under the stop, and
+            // its shift is not touched.
+            Some((_, state)) if state == "SENDING" && how == Aim::NotRegistered => {
+                assert_eq!(mode, NodeMode::StopMode, "{step:?}: the END not taken");
+                assert_eq!(shift, before.shift, "{step:?}: the END not taken");
+                cover("refused end: held, the register not registered".into());
             }
             Some((_, state)) if state == "SENDING" => {
                 assert_eq!(how, Aim::Unreadable, "{step:?}: a definite refusal is held");

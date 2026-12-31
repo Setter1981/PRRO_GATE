@@ -89,6 +89,10 @@ pub enum LinkState {
 /// The phase of the calls a person's read-only action makes (`OperatorAction::writes_nothing`).
 pub const READ_ONLY_ACTION: &str = "operator, read-only";
 
+/// The phase of the calls a person's `deregister` makes: the one action whose question may end in
+/// the verdict.
+pub const DEREGISTRATION: &str = "operator, deregister";
+
 /// The kind of a wire call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CallKind {
@@ -420,6 +424,17 @@ impl LinkChannel {
     /// `secs` have passed for the lane.
     pub fn time_passes(&self, secs: u64) {
         self.passed_secs.fetch_add(secs, Ordering::SeqCst);
+    }
+
+    /// The lane's clock now, as [`Reading::at_secs`] tells it.
+    pub fn now_secs(&self) -> u64 {
+        self.passed_secs.load(Ordering::SeqCst) + self.began.elapsed().as_secs()
+    }
+
+    /// How many answers to the registration question wait to be taken, and the last of them.
+    pub fn readings_so_far(&self) -> (usize, Option<Reading>) {
+        let readings = self.readings.lock().unwrap();
+        (readings.len(), readings.last().cloned())
     }
 
     /// The answers to the registration question since the last call of this.
@@ -1098,7 +1113,7 @@ impl DpsChannel for LinkChannel {
         .await
         .map_err(|e| DpsError::Internal(format!("link: the register when it asked: {e}")))?;
         let registered = !self.not_registered(&fn_id, CallKind::Info);
-        let at_secs = self.passed_secs.load(Ordering::SeqCst) + self.began.elapsed().as_secs();
+        let at_secs = self.now_secs();
         self.readings.lock().unwrap().push(Reading {
             fn_id,
             registered,

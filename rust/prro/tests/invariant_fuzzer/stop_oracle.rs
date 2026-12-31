@@ -121,6 +121,8 @@ pub enum Leaf {
     Ack,
     NotFound,
     Reject,
+    /// `-13`: the register is not registered.
+    NotRegistered,
     Timeout,
     Superseded,
     Held,
@@ -134,7 +136,8 @@ impl From<WireResponse> for Leaf {
     fn from(w: WireResponse) -> Self {
         match w {
             WireResponse::Ack => Leaf::Ack,
-            WireResponse::Reject | WireResponse::NotRegistered => Leaf::Reject,
+            WireResponse::Reject => Leaf::Reject,
+            WireResponse::NotRegistered => Leaf::NotRegistered,
             WireResponse::Timeout => Leaf::Timeout,
             WireResponse::Superseded => Leaf::Superseded,
             WireResponse::BadHashPrev => Leaf::BadHashPrev,
@@ -144,7 +147,10 @@ impl From<WireResponse> for Leaf {
             WireResponse::LostWithPeer(t) => Leaf::Lost(t),
             WireResponse::Aimed { how, .. } => match how {
                 crate::op::Aim::Unreadable => Leaf::Superseded,
-                _ => Leaf::Reject,
+                crate::op::Aim::NotRegistered => Leaf::NotRegistered,
+                crate::op::Aim::SignerNotRegistered | crate::op::Aim::SessionRefused => {
+                    Leaf::Reject
+                }
             },
         }
     }
@@ -186,7 +192,7 @@ pub fn classify(kind: Kind, leaves: &[Leaf], rec: &RegRecord) -> (Class, u8) {
                 (Class::Person(Cause::UnknownServerCode), 7)
             } else if any(&lost) {
                 (Class::Heals, 3)
-            } else if any(&|l| l == Leaf::Reject) {
+            } else if any(&|l| matches!(l, Leaf::Reject | Leaf::NotRegistered)) {
                 (Class::Never, 2)
             } else if any(&|l| l == Leaf::NotFound) {
                 (Class::Never, 4)
@@ -207,7 +213,7 @@ pub fn classify(kind: Kind, leaves: &[Leaf], rec: &RegRecord) -> (Class, u8) {
                     )
             }) {
                 (Class::Person(Cause::ShiftDocumentUnanswered), 9)
-            } else if any(&|l| l == Leaf::Reject) {
+            } else if any(&|l| matches!(l, Leaf::Reject | Leaf::NotRegistered)) {
                 // Round 2 (the planner's ruling): a refused online shift open is `Heals` at once —
                 // production quarantines the never-opened shift and the register can open again.
                 (Class::Heals, 8)
@@ -226,6 +232,11 @@ pub fn classify(kind: Kind, leaves: &[Leaf], rec: &RegRecord) -> (Class, u8) {
                 (Class::Person(Cause::UnusableReply), 13)
             } else if any(&|l| l == Leaf::Unknown) {
                 (Class::Person(Cause::UnknownServerCode), 14)
+            } else if any(&|l| l == Leaf::NotRegistered) {
+                // The operator's decision about `-13` (`PRRO_GATE-6ax5`): it is said of the
+                // register, not of the document, which rests until the register is registered
+                // again. Row 27.
+                (Class::Heals, 27)
             } else if any(&|l| lost(l) || matches!(l, Leaf::NotFound | Leaf::Internal)) {
                 (Class::Heals, 15)
             } else {
@@ -774,7 +785,7 @@ fn consumed(
                 Some(WireResponse::Reject | WireResponse::NotRegistered)
             ) =>
         {
-            (vec![WireResponse::Reject], Vec::new())
+            (script.first().copied().into_iter().collect(), Vec::new())
         }
         Layout::HeldResolve => (script.first().copied().into_iter().collect(), Vec::new()),
         _ if matches!(script, [WireResponse::Aimed { .. }, ..]) => {
@@ -1410,7 +1421,7 @@ impl DpsChannel for Truthful {
 }
 
 /// A channel nothing reaches (every register is routed to its [`Truthful`]).
-struct Nowhere;
+pub struct Nowhere;
 
 #[async_trait]
 impl DpsChannel for Nowhere {
@@ -1520,6 +1531,13 @@ async fn settle_registry(
         registry = registry.with_route_for(&[ctx.fn_id().to_string()], service, "all-clear");
     }
     registry
+}
+
+/// One tick of the supervisor's drain over the register alone, as the settle runs it.
+pub async fn drain_tick(ctx: &FuzzCtx, open_shift: bool) {
+    let refused = [Arc::new(AtomicUsize::new(0))];
+    let registry = settle_registry(&[(ctx, open_shift)], None, &refused).await;
+    drain_tick_for_testing(&ctx.app, &registry, &[ctx.fn_id().to_string()]).await;
 }
 
 /// The wall-clock stamps the loops compare with `now` (the resend's minimum gap reads the

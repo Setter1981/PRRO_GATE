@@ -29,7 +29,8 @@ use prro::db::models::enums::{DocState, DocType, NodeMode, OfflineSessionState, 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HoldMarks {
     /// The send got no answer that can be used: the outcome is not known. (A `-12`, an unnamed
-    /// status or a definite refusal in the drain is an answer: a person's.)
+    /// status or a definite refusal in the drain is an answer: a person's — but `-13`, which says
+    /// nothing of the document.)
     pub outcome_unknown: bool,
     /// A start rebuilt the register's state around the hold.
     pub rebuilt_by_a_start: bool,
@@ -893,13 +894,13 @@ impl RefModel {
         }
     }
 
-    /// The node refuses every document: by its mode, or — in a mode that sells — because the tax
-    /// service said the register is not registered and the word is not settled yet.
+    /// The node refuses every document: by its mode, or — online — because the tax service said the
+    /// register is not registered and the word is not settled yet. Offline that word forbids no
+    /// document: nothing is sent there.
     pub fn node_refusal(&self) -> Option<&'static str> {
         match self.mode {
-            NodeMode::Online | NodeMode::GoingOffline | NodeMode::Offline => {
-                self.suspected.then_some("NODE_BLOCKED")
-            }
+            NodeMode::Online => self.suspected.then_some("NODE_BLOCKED"),
+            NodeMode::GoingOffline | NodeMode::Offline => None,
             NodeMode::GoingOnline => Some("NODE_GOING_ONLINE"),
             NodeMode::Blocked => Some("NODE_BLOCKED"),
             NodeMode::StopMode if self.the_stop_waits_for_the_tax_service() => {
@@ -998,8 +999,9 @@ impl RefModel {
             Some("NO_OPEN_SHIFT")
         } else if closes && by_the_shift.is_none() && self.has_z_quiescence_blocker() {
             Some("Z_QUIESCENCE_PENDING")
-        } else if self.suspected {
-            // The codes are not counted under a suspicion: the node refuses everything.
+        } else if self.suspected && !offline {
+            // The codes are not counted for a register the suspicion refuses everything to; one
+            // that works offline spends them as ever.
             None
         } else if !closes && self.close_reserve_refuses(doc) {
             Some(if opens {
@@ -3672,6 +3674,10 @@ impl RefModel {
         if self.mode != NodeMode::Offline && self.mode != NodeMode::GoingOnline {
             return ExpectedOutcome::NoMutation;
         }
+        // Nothing takes a register online whose registration is in doubt: only "registered" does.
+        if self.suspected {
+            return ExpectedOutcome::NoMutation;
+        }
         // AUD-K8-1 mirror (same as `apply_drain`): with a GoingOnline start
         // modeled, RMR+GoingOnline is reachable (a drain reject escalates to
         // RMR and leaves the node GoingOnline) — a GoOnline re-tick on a
@@ -3876,7 +3882,11 @@ impl RefModel {
             // cannot be used, is deferred.
             [WireResponse::Aimed { from_end, how }, ..] => {
                 let the_end = crate::op::aimed_at(*from_end, backlog.len()) == backlog.len();
-                if the_end && *how != crate::op::Aim::Unreadable && !self.session_has_end {
+                let refused = matches!(
+                    how,
+                    crate::op::Aim::SignerNotRegistered | crate::op::Aim::SessionRefused
+                );
+                if the_end && refused && !self.session_has_end {
                     self.refuse_the_end(&backlog)
                 } else {
                     ExpectedOutcome::Fault
@@ -3977,7 +3987,22 @@ impl RefModel {
                     shift_state_after: Some(self.shift_state),
                 })
             }
-            [WireResponse::Reject | WireResponse::NotRegistered, ..] => {
+            // bd `PRRO_GATE-6ax5` — "not registered" is said of the register, not of the document:
+            // the head rests as after a lost answer, under the stop, and no shift is touched.
+            [WireResponse::NotRegistered, ..] => {
+                let first = backlog[0];
+                self.docs.insert(first, DocState::Sending);
+                self.mode = NodeMode::StopMode;
+                ExpectedOutcome::Mutated(Mutation {
+                    lnd: first,
+                    doc_state: DocState::Sending,
+                    seed_after: self.seed,
+                    previous_hash,
+                    code_consumed: None,
+                    shift_state_after: Some(self.shift_state),
+                })
+            }
+            [WireResponse::Reject, ..] => {
                 let first = backlog[0];
                 // CS-3 S7-1: a drain reject of an OFFLINE_LOCAL_ACK backlog doc is a recorded HOLD
                 // — record_outcome commits PENDING_APPLY + STOP and the Sending→Rejected doc CAS is
