@@ -4,12 +4,16 @@ live-dps	prro	prro::invariant_fuzzer	a3_assert_no_resend_catches_a_resend	false
 live-dps	prro	prro::invariant_fuzzer	a4_terminal_no_session_going_online_artifact_does_not_liveness_panic	false
 live-dps	prro	prro::invariant_fuzzer	a4_terminal_settle_drains_legit_going_online_to_online	false
 live-dps	prro	prro::invariant_fuzzer	a4_terminal_verdict_decision_table	false
+live-dps	prro	prro::invariant_fuzzer	a_held_end_over_a_shift_closed_by_hand_waits_for_the_tax_service	false
 live-dps	prro	prro::invariant_fuzzer	a_held_sale_is_asked_about_and_not_sent_while_a_suspicion_stands	false
+live-dps	prro	prro::invariant_fuzzer	a_lifted_limit_is_crossed_by_an_opening_refused_for_a_busy_cashier	false
 live-dps	prro	prro::invariant_fuzzer	a_replay_under_a_suspicion_meets_the_time_limits_as_its_own_document	false
 live-dps	prro	prro::invariant_fuzzer	a_rounded_offline_shift_keeps_its_cash_rows_through_the_drain	false
 live-dps	prro	prro::invariant_fuzzer	a_rounded_shift_signs_its_cash_rows	false
 live-dps	prro	prro::invariant_fuzzer	a_sent_sale_followed_by_an_ambiguous_code_request_completes_at_the_start_and_the_z_closes	false
 live-dps	prro	prro::invariant_fuzzer	a_sent_sale_superseded_by_a_granted_code_request_completes_at_the_start_and_the_z_closes	false
+live-dps	prro	prro::invariant_fuzzer	a_shift_over_a_day_is_told_before_an_empty_drawer	false
+live-dps	prro	prro::invariant_fuzzer	an_unanswered_end_beside_a_held_shift_leaves_its_drawer_alone	false
 live-dps	prro	prro::invariant_fuzzer	aud_k8_1_admits_one_new_end_beside_the_shift_and_nothing_else	false
 live-dps	prro	prro::invariant_fuzzer	carry_a_z_settled_by_the_held_resolver_hands_its_drawer_on	false
 live-dps	prro	prro::invariant_fuzzer	cash_line::tests::a_cash_line_is_read_and_its_faults_are_seen	false
@@ -74,6 +78,8 @@ live-dps	prro	prro::invariant_fuzzer	generator_emits_unknown_status_on_sell_and_
 live-dps	prro	prro::invariant_fuzzer	go_online_over_a_z_cancelled_by_a_ruling_sends_the_end_and_nothing_else	false
 live-dps	prro	prro::invariant_fuzzer	h7b_a_granted_replenish_is_refused_on_a_tip_dps_never_accepted	false
 live-dps	prro	prro::invariant_fuzzer	harness_carry_seeded	false
+live-dps	prro	prro::invariant_fuzzer	harness_cashier_named	false
+live-dps	prro	prro::invariant_fuzzer	harness_closed_shift	false
 live-dps	prro	prro::invariant_fuzzer	harness_crash_reboot_enforces_no_resend_postcond	false
 live-dps	prro	prro::invariant_fuzzer	harness_exotic_drain_is_bounded_postcond_verified	false
 live-dps	prro	prro::invariant_fuzzer	harness_generative_not_accepted_offline_cohort_cancel_and_rewind	false
@@ -83,6 +89,7 @@ live-dps	prro	prro::invariant_fuzzer	harness_no_mutation_split_both_classes	fals
 live-dps	prro	prro::invariant_fuzzer	harness_offline_drain_reject_fires_held_witness_check	false
 live-dps	prro	prro::invariant_fuzzer	harness_offline_no_code_sell_mirrors_aborted_row	false
 live-dps	prro	prro::invariant_fuzzer	harness_offline_operator_accepted_held_drain_doc_resettles_online	false
+live-dps	prro	prro::invariant_fuzzer	harness_offline_requests_by_anybody_are_delivered	false
 live-dps	prro	prro::invariant_fuzzer	harness_offline_seeded	false
 live-dps	prro	prro::invariant_fuzzer	harness_online_operator_accepted_after_badhashprev_hold_seed_advance	false
 live-dps	prro	prro::invariant_fuzzer	harness_online_seeded	false
@@ -229,6 +236,7 @@ live-dps	prro	prro::invariant_fuzzer	reality_e40_under_the_lock_the_next_session
 live-dps	prro	prro::invariant_fuzzer	reality_generator_emits_every_step_and_start	false
 live-dps	prro	prro::invariant_fuzzer	reality_lane_meets_the_servers_refusals_and_the_gateways	false
 live-dps	prro	prro::invariant_fuzzer	reality_taxed_registers_print_what_they_signed	false
+live-dps	prro	prro::invariant_fuzzer	refusals::the_code_is_read_out_of_every_kind_of_answer	false
 live-dps	prro	prro::invariant_fuzzer	regression_6hl_operator_release_brings_the_cash_leg_into_the_drawer	false
 live-dps	prro	prro::invariant_fuzzer	regression_a_z_settled_by_the_held_resolver_carries_a_sale_less_a_return	false
 live-dps	prro	prro::invariant_fuzzer	regression_a_z_settled_by_the_held_resolver_carries_into_an_accepted_shift	false
@@ -339,6 +347,7 @@ live-dps	prro	prro::invariant_fuzzer	teeth_shortcut_excuse_is_only_for_the_shift
 live-dps	prro	prro::invariant_fuzzer	teeth_x2_multiple_active_sessions_flagged	false
 live-dps	prro	prro::invariant_fuzzer	teeth_x2_single_active_session_not_flagged	false
 live-dps	prro	prro::invariant_fuzzer	teeth_x_report_side_effect_free_and_snapshots_model	false
+live-dps	prro	prro::invariant_fuzzer	the_answers_nobody_judges_stay_few	false
 live-dps	prro	prro::invariant_fuzzer	time_axis_a_gap_between_sessions_counts_unless_a_receipt_was_registered_online	false
 live-dps	prro	prro::invariant_fuzzer	time_axis_a_lifted_limit_admits_and_records_the_crossing_once	false
 live-dps	prro	prro::invariant_fuzzer	time_axis_a_shift_open_is_refused_past_the_offline_limits	false

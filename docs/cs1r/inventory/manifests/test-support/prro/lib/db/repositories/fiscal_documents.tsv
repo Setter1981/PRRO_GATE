@@ -1,3 +1,4 @@
+test-support	prro	prro	db::repositories::fiscal_documents::issued_sql_tests::a_live_shift_document_is_neither_dead_by_state_nor_ruled_out	false
 test-support	prro	prro	db::repositories::fiscal_documents::issued_sql_tests::awaiting_confirmation_in_sql_is_the_predicate	false
 test-support	prro	prro	db::repositories::fiscal_documents::issued_sql_tests::issued_in_sql_is_is_issued	false
 test-support	prro	prro	db::repositories::fiscal_documents::reissue_identity_tests::the_reissue_key_is_the_reserved_prefix_then_the_originals_hex	false
