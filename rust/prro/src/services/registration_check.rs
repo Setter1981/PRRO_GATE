@@ -139,8 +139,9 @@ impl AskedBy {
 /// What one check came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
-    /// Registered. `lifted_to` — the mode the register is in after a block for its suspicion was
-    /// lifted; `None` — there was none.
+    /// Registered. `lifted_to` — the mode the register is in, when this answer moved it: a block for
+    /// its suspicion was lifted, or the tip guard that runs at the end of a suspicion blocked it;
+    /// `None` — the mode is as it was.
     Registered { lifted_to: Option<NodeMode> },
     /// Not registered. `mode` — the register's mode, unchanged; `confirm_in_secs` — how long until
     /// a person may confirm that the register is finished ([`deregister`]); 0 — now.
@@ -410,6 +411,11 @@ async fn conclude(
     }
     // A start under the suspicion got no answer about the tip (`-13`), or passed the guard by for a
     // blocked register, so the guard is due now — before the register sends, under the same gates.
+    let mode_now = || async {
+        let node = node_state::get(app.db(), fiscal_number).await?;
+        Ok::<_, anyhow::Error>(node.map(|n| n.mode))
+    };
+    let before_the_guard = mode_now().await?;
     if let Err(e) = boot_phase::run_boot_tip_guard(
         &reconcile,
         app.db(),
@@ -426,13 +432,15 @@ async fn conclude(
             "the tip guard failed after a suspicion about the registration ended"
         );
     }
-    if !matches!(verdict, Verdict::Registered { lifted_to: Some(_) }) {
+    let after_the_guard = mode_now().await?;
+    // The mode as it is, whoever moved it: a block lifted here, or the guard's own.
+    if after_the_guard == before_the_guard
+        && matches!(verdict, Verdict::Registered { lifted_to: None })
+    {
         return Ok(verdict);
     }
     Ok(Verdict::Registered {
-        lifted_to: node_state::get(app.db(), fiscal_number)
-            .await?
-            .map(|n| n.mode),
+        lifted_to: after_the_guard,
     })
 }
 

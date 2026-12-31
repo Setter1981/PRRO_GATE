@@ -1903,6 +1903,15 @@ fn registration_text(verdict: &crate::services::registration_check::Verdict) -> 
         Verdict::Registered { lifted_to: None } => {
             (Tone::Ok, "ДПС підтвердила: касу зареєстровано.".to_string())
         }
+        // The tip guard's: the ledger and the tax service disagree about the latest document.
+        Verdict::Registered {
+            lifted_to: Some(NodeMode::Blocked),
+        } => (
+            Tone::Bad,
+            "ДПС підтвердила: касу зареєстровано. Але касу заблоковано з іншої причини — її \
+             названо на цій сторінці."
+                .to_string(),
+        ),
         Verdict::Registered {
             lifted_to: Some(mode),
         } => (

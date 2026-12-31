@@ -1,8 +1,12 @@
 //! What the gateway does when the tax service says the register is not registered (`-13`,
-//! `ERROR_NOT_REGISTERED_RRO`) or its signer is not (`-14`): first the refusal itself, then — a
-//! cancelled registration never comes back — the end every one of these roads has, the verdict
+//! `ERROR_NOT_REGISTERED_RRO`) or its signer is not (`-14`): first the refusal itself, then the end
+//! every one of these roads has when the registration really is cancelled, a person's verdict
 //! ([`the_verdict_ends_it`]): the register `DEREGISTERED`, its documents left as they are.
 //! WHEN the verdict is given is not this file's: the readings are handed to the mover.
+//!
+//! In the drain the two part (bd `PRRO_GATE-6ax5`): `-14` is a definite refusal of the document, a
+//! person's; `-13` says nothing about it — the document waits, the register sells offline on. What
+//! follows a `-13` that ends is `tests/not_registered_drain.rs`'s.
 //!
 //! The states are written `node | sessions | shift row/projection | documents`, `RMR` for
 //! `REQUIRES_MANUAL_RECONCILIATION`, `:out` for a document ruled out of the chain; the ledger oracle
@@ -699,45 +703,76 @@ const STOPPED_AT_BEGIN: &str = "STOP_MODE | DRAINING | RMR/RMR | 1:SHIFT_OPEN:AC
 const STOPPED_AT_SALE: &str = "STOP_MODE | DRAINING | RMR/RMR | 1:SHIFT_OPEN:ACK \
      2:OFFLINE_SESSION_BEGIN:ACK 3:SELL:SENDING 4:SELL:OFFLINE_LOCAL_ACK";
 
-/// The first refused document stops the register and the shift at once; nothing is sent again.
+/// The first refused document ends the drain; nothing is sent again. `-14` stops the register and the
+/// shift at once. After `-13` the document waits as after a lost answer: no stop, no shift for a
+/// person, the register back `OFFLINE` in the same session and selling.
 #[tokio::test]
 async fn the_drain_stops_at_the_first_refused_document_and_never_sends_again() {
-    for code in [-13, -14] {
-        for (taken, stopped) in [
-            (Taken::Nothing, STOPPED_AT_BEGIN),
-            (Taken::TheBegin, STOPPED_AT_SALE),
-        ] {
-            let (g, struck) = drained(code, taken).await;
-            assert_eq!(state(&g).await, stopped);
-            assert!(rows_since(&g, 0).await.ends_with(&[
-                "STAGE_SEND_FN_NOT_REGISTERED/ERROR".into(),
-                "OFFLINE_DRAIN_DOC_FAILED/WARNING".into(),
-                "OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL/CRITICAL".into(),
-            ]));
-            let shown = ["NODE_STOP_MODE", "SHIFT_REQUIRES_MANUAL_RECONCILIATION"];
-            assert_eq!(attention(&g).await, shown);
-            let repeat = answer(&g, "SELL", "off-1").await;
-            assert_eq!(repeat, told(200, "OFFLINE_LOCAL_ACK"), "as it was issued");
-            let next = answer(&g, "SELL", "next").await;
-            assert_eq!(next, told(503, "NODE_STOP_MODE"));
+    for (taken, stopped) in [
+        (Taken::Nothing, STOPPED_AT_BEGIN),
+        (Taken::TheBegin, STOPPED_AT_SALE),
+    ] {
+        let (g, struck) = drained(-14, taken).await;
+        assert_eq!(state(&g).await, stopped);
+        assert!(rows_since(&g, 0).await.ends_with(&[
+            "STAGE_SEND_FN_NOT_REGISTERED/ERROR".into(),
+            "OFFLINE_DRAIN_DOC_FAILED/WARNING".into(),
+            "OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL/CRITICAL".into(),
+        ]));
+        let shown = ["NODE_STOP_MODE", "SHIFT_REQUIRES_MANUAL_RECONCILIATION"];
+        assert_eq!(attention(&g).await, shown);
+        let repeat = answer(&g, "SELL", "off-1").await;
+        assert_eq!(repeat, told(200, "OFFLINE_LOCAL_ACK"), "as it was issued");
+        let next = answer(&g, "SELL", "next").await;
+        assert_eq!(next, told(503, "NODE_STOP_MODE"));
 
-            minutes(&g, 10).await;
-            assert_eq!(state(&g).await, stopped, "ten minutes later");
-            assert_eq!((struck.count("send"), struck.count("lastChk")), (1, 0));
-            if code == -13 {
-                let g = the_verdict_ends_it(g, &struck).await;
-                let repeat = answer(&g, "SELL", "off-1").await;
-                assert_eq!(repeat, told(200, "OFFLINE_LOCAL_ACK"), "still as issued");
-            }
-        }
+        minutes(&g, 10).await;
+        assert_eq!(state(&g).await, stopped, "ten minutes later");
+        assert_eq!((struck.count("send"), struck.count("lastChk")), (1, 0));
+
+        let (g, struck) = drained(-13, taken).await;
+        let sells = stopped
+            .replace("STOP_MODE | DRAINING", "OFFLINE | OPEN")
+            .replace("RMR/RMR", "OPENED/OPENED");
+        assert_eq!(state(&g).await, sells);
+        assert!(rows_since(&g, 0).await.ends_with(&[
+            "STAGE_SEND_FN_NOT_REGISTERED/ERROR".into(),
+            "OFFLINE_DRAIN_DOC_FAILED/WARNING".into(),
+            "OFFLINE_DRAIN_PARTIAL/WARNING".into(),
+            "OFFLINE_DRAIN_INTERRUPTED/WARNING".into(),
+        ]));
+        assert_eq!(attention(&g).await, Vec::<String>::new());
+        let repeat = answer(&g, "SELL", "off-1").await;
+        assert_eq!(repeat, told(200, "OFFLINE_LOCAL_ACK"), "as it was issued");
+        issue(&g, CASHIER_A, "SELL", "next", CASH_SALE).await;
+
+        minutes(&g, 10).await;
+        let sells = format!("{sells} 5:SELL:OFFLINE_LOCAL_ACK");
+        assert_eq!(state(&g).await, sells, "ten minutes later");
+        assert_eq!(struck.count("send"), 1);
+        let g = the_verdict_ends_it(g, &struck).await;
+        let repeat = answer(&g, "SELL", "off-1").await;
+        assert_eq!(repeat, told(200, "OFFLINE_LOCAL_ACK"), "still as issued");
     }
 }
 
-/// The register's first BEGIN is taken and the question that confirms it is refused: the register
-/// rests `GOING_ONLINE` for hours, every sale refused, and the status says NOTHING about it.
+/// The register's first BEGIN is taken and the question that confirms it is refused. `-14`: the
+/// register rests `GOING_ONLINE` for hours, every sale refused, and the status says NOTHING about
+/// it. `-13` is no answer about the BEGIN: the drain is interrupted and the register sells offline.
 #[tokio::test]
 async fn a_begin_that_cannot_be_confirmed_rests_going_online_and_the_status_is_silent() {
     let (g, struck) = drained(-13, Taken::TheBeginUnconfirmed).await;
+    let sells = "OFFLINE | OPEN | OPENED/OPENED | 1:SHIFT_OPEN:ACK \
+                 2:OFFLINE_SESSION_BEGIN:SENT 3:SELL:OFFLINE_LOCAL_ACK 4:SELL:OFFLINE_LOCAL_ACK";
+    assert_eq!(state(&g).await, sells);
+    issue(&g, CASHIER_A, "SELL", "next", CASH_SALE).await;
+    minutes(&g, 60).await;
+    let sells = format!("{sells} 5:SELL:OFFLINE_LOCAL_ACK");
+    assert_eq!(state(&g).await, sells, "an hour later");
+    assert_eq!(struck.count("send"), 0, "nothing more is sent");
+    the_verdict_ends_it(g, &struck).await;
+
+    let (g, struck) = drained(-14, Taken::TheBeginUnconfirmed).await;
     let rests = "GOING_ONLINE | DRAINING | OPENED/OPENED | 1:SHIFT_OPEN:ACK \
                  2:OFFLINE_SESSION_BEGIN:SENT 3:SELL:OFFLINE_LOCAL_ACK 4:SELL:OFFLINE_LOCAL_ACK";
     assert_eq!(state(&g).await, rests);
@@ -767,14 +802,15 @@ async fn a_begin_that_cannot_be_confirmed_rests_going_online_and_the_status_is_s
 
 // ─── 4: what a person can do about it ─────────────────────────────────────────
 
-/// Every action but the two rulings "not accepted" is refused and changes nothing.
+/// After a stop (`-14`) every action but the two rulings "not accepted" is refused and changes
+/// nothing.
 #[tokio::test]
 async fn after_the_drains_stop_only_the_not_accepted_rulings_are_taken() {
     for (taken, stopped) in [
         (Taken::Nothing, STOPPED_AT_BEGIN),
         (Taken::TheBegin, STOPPED_AT_SALE),
     ] {
-        let (g, struck) = drained(-13, taken).await;
+        let (g, struck) = drained(-14, taken).await;
         let pool = g.app.db();
         let_the_window_pass(pool).await;
         a_senior(&g).await;
@@ -896,12 +932,12 @@ async fn rule(g: &Gateway, resolution: &str) {
     assert!(attention(g).await.is_empty());
 }
 
-/// The BEGIN ruled out: the register comes to `ONLINE`, the session closed, nothing waiting — with
+/// The BEGIN (refused `-14`) ruled out: the register comes to `ONLINE`, the session closed, nothing waiting — with
 /// the shift OPEN. Its close is the next document the tax service refuses: the Z `REJECTED`, the
 /// shift open as it was, the next Z refused the same. Only the verdict ends it.
 #[tokio::test]
 async fn a_begin_ruled_out_ends_with_a_z_nobody_can_rule_on() {
-    let (g, struck) = drained(-13, Taken::Nothing).await;
+    let (g, struck) = drained(-14, Taken::Nothing).await;
     rule(&g, "not-accepted-offline").await;
     minutes(&g, 1).await;
     let closest = "ONLINE | CLOSED | OPENED/OPENED | 1:SHIFT_OPEN:ACK \
@@ -937,7 +973,7 @@ async fn a_begin_ruled_out_ends_with_a_z_nobody_can_rule_on() {
 /// senior's release needs an answer the tax service never gives.
 #[tokio::test]
 async fn a_shift_closed_offline_after_the_ruling_waits_for_the_senior_s_release_for_ever() {
-    let (g, struck) = drained(-13, Taken::Nothing).await;
+    let (g, struck) = drained(-14, Taken::Nothing).await;
     rule(&g, "not-accepted-offline").await;
     minutes(&g, 1).await;
     assert_eq!(press(&g, go_offline_action()).await.exit_code, 0);
@@ -993,22 +1029,26 @@ async fn an_online_refusal_ends_with_documents_nobody_can_rule_on() {
 
 // ─── 5: the session's END, a code request ─────────────────────────────────────
 
-/// The BEGIN was taken, the tail ruled out: the drain sends the END, which is refused too —
-/// `REJECTED` like an END refused with any other code (`session_end_refused.rs`), the shift as it
-/// was. But `-13` is the registration's matter: the register asked about and blocked, no other END is
-/// made — not by the drain hours later, not by a person's press — until the verdict ends it.
+/// The BEGIN and the sales were taken, the END is answered `-13`: it says nothing about the END, so
+/// it is held as after a lost answer — not `REJECTED`, no other END made — and the shift is as it
+/// was. A register that is delivering its END sells nothing more in that session, so it waits
+/// stopped: hours, a person's press and a suspicion move nothing, until the tax service knows the
+/// register again (`tests/not_registered_drain.rs`) or the verdict ends it.
 #[tokio::test]
 async fn an_end_refused_13_waits_for_the_registrations_verdict() {
     use prro::runtime::registration_loop::{pass, Memory};
-    let (g, struck) = drained(-13, Taken::TheBegin).await;
-    rule(&g, "not-accepted-offline").await;
+    let (g, struck) = register().await;
+    go_offline(&g, 10).await;
+    issue(&g, CASHIER_A, "SELL", "off-1", CASH_SALE).await;
+    issue(&g, CASHIER_A, "SELL", "off-2", CASH_SALE).await;
+    link_back(&g).await;
+    struck.strike_at_send(-13, 3);
     minutes(&g, 10).await;
-    let rests = "DRAINING | OPENED/OPENED | 1:SHIFT_OPEN:ACK \
-                 2:OFFLINE_SESSION_BEGIN:ACK 3:SELL:RMR:out 4:SELL:CANCELLED \
-                 5:OFFLINE_SESSION_END:REJECTED";
-    assert_eq!(state(&g).await, format!("GOING_ONLINE | {rests}"));
-    assert_eq!(attention(&g).await, ["OFFLINE_SESSION_END_REFUSED"]);
-    assert!(rulings_awaited(g.app.db()).await.is_empty());
+    let rests = "STOP_MODE | DRAINING | OPENED/OPENED | 1:SHIFT_OPEN:ACK \
+                 2:OFFLINE_SESSION_BEGIN:ACK 3:SELL:ACK 4:SELL:ACK \
+                 5:OFFLINE_SESSION_END:SENDING";
+    assert_eq!(state(&g).await, rests);
+    let waits = attention(&g).await;
 
     let (_keep, mut shutdown) = tokio::sync::watch::channel(false);
     pass(
@@ -1021,31 +1061,27 @@ async fn an_end_refused_13_waits_for_the_registrations_verdict() {
         &mut shutdown,
     )
     .await;
-    let blocked = format!("BLOCKED | {rests}");
-    assert_eq!(state(&g).await, blocked);
-    end_refused_ago(g.app.db(), 3 * 3600).await;
+    assert_eq!(state(&g).await, rests);
     minutes(&g, 10).await;
     let fiscal_number = FN.to_string();
     let report = press(&g, ActionRequest::RetryDelivery { fiscal_number }).await;
     assert_ne!(report.exit_code, 0);
     let said = report.stderr.join("\n");
     assert!(said.contains("REGISTRATION_NOT_CONFIRMED"), "{said}");
-    assert_eq!(state(&g).await, blocked);
-    let shown = [
-        "REGISTRATION_NOT_CONFIRMED",
-        "NODE_BLOCKED",
-        "OFFLINE_SESSION_END_REFUSED",
-    ];
+    assert_eq!(state(&g).await, rests);
+    let mut shown = vec!["REGISTRATION_NOT_CONFIRMED".to_string()];
+    shown.extend(waits);
     assert_eq!(attention(&g).await, shown);
-    assert_eq!(struck.count("send"), 2, "the sale and the END, once each");
+    assert_eq!(struck.count("send"), 1, "the END, once");
     let g = the_verdict_ends_it(g, &struck).await;
     let fiscal_number = FN.to_string();
     let report = press(&g, ActionRequest::RetryDelivery { fiscal_number }).await;
     assert_ne!(report.exit_code, 0);
     let said = report.stderr.join("\n");
     assert!(said.contains("REGISTER_DEREGISTERED"), "{said}");
-    assert_eq!(state(&g).await, format!("DEREGISTERED | {rests}"));
-    assert_eq!(struck.count("send"), 2);
+    let ended = rests.replace("STOP_MODE", "DEREGISTERED");
+    assert_eq!(state(&g).await, ended);
+    assert_eq!(struck.count("send"), 1);
 }
 
 /// The other ruling keeps the second sale. Before sending it the drain looks at `lastChk`, reads the
@@ -1053,7 +1089,7 @@ async fn an_end_refused_13_waits_for_the_registrations_verdict() {
 /// and SELLS, the status silent, the probe failing every tick.
 #[tokio::test]
 async fn deliver_the_rest_puts_the_register_back_to_selling_offline() {
-    let (g, struck) = drained(-13, Taken::TheBegin).await;
+    let (g, struck) = drained(-14, Taken::TheBegin).await;
     rule(&g, "not-accepted-offline-deliver-rest").await;
     assert_eq!(
         state(&g).await,

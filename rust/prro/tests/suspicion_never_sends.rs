@@ -372,12 +372,12 @@ async fn a_held_sale_is_not_sent_again_over_a_stop() {
     s.clean().await;
 }
 
-/// Over the suspicion's own block: the drain's held sale, the drain interrupted, the first "not
-/// registered" → `BLOCKED`. After "registered" the backlog is delivered.
+/// On a register that sells offline: the drain's held sale, the drain interrupted, the first "not
+/// registered" — the register stays `OFFLINE`. After "registered" the backlog is delivered.
 #[tokio::test]
 async fn a_held_sale_of_an_interrupted_drain_is_not_sent_again_over_the_block() {
     let mut s = held_in_an_interrupted_drain(false).await;
-    s.suspected("BLOCKED").await;
+    s.suspected("OFFLINE").await;
     s.nothing_is_sent_over_the_hold().await;
     s.refuses(send_again()).await;
 
@@ -393,14 +393,15 @@ async fn a_held_sale_of_an_interrupted_drain_is_not_sent_again_over_the_block() 
 }
 
 /// The tax service DID take the held sale: the question settles it while the suspicion stands, and
-/// nothing is sent.
+/// nothing is sent. The register that was selling offline goes on in its session: the settled hold
+/// would have the drain go on, and it does not run.
 #[tokio::test]
 async fn a_held_sale_the_tax_service_took_is_settled_by_the_question() {
     let mut online = held_online(true).await;
     online.suspected("STOP_MODE").await;
     let mut offline = held_in_an_interrupted_drain(true).await;
-    offline.suspected("BLOCKED").await;
-    for (s, mode) in [(online, "ONLINE"), (offline, "BLOCKED")] {
+    offline.suspected("OFFLINE").await;
+    for (s, mode) in [(online, "ONLINE"), (offline, "OFFLINE")] {
         let sent = s.sent().await;
         s.minutes(3).await;
         assert_eq!(s.sent().await, sent, "{mode}");
@@ -412,16 +413,22 @@ async fn a_held_sale_the_tax_service_took_is_settled_by_the_question() {
     }
 }
 
-/// The second "not registered" an hour later ends the register: the loops send nothing and write
-/// nothing over its held sale.
+/// A person ends the register an hour later: the loops send nothing and write nothing over its held
+/// sale.
 #[tokio::test]
 async fn after_the_verdict_nothing_is_sent_and_nothing_changes() {
     for (mut s, mode) in [
         (held_online(false).await, "STOP_MODE"),
-        (held_in_an_interrupted_drain(false).await, "BLOCKED"),
+        (held_in_an_interrupted_drain(false).await, "OFFLINE"),
     ] {
         s.suspected(mode).await;
         s.asks_after(3_601).await;
+        assert_eq!(node_mode(s.pool()).await, mode, "the answer alone ends nothing");
+        let ended = ActionRequest::Deregister {
+            fiscal_number: FN.into(),
+            i_am_sure: true,
+        };
+        assert_eq!(s.press(ended).await.exit_code, 0);
         assert_eq!(node_mode(s.pool()).await, "DEREGISTERED");
         let now = |s: &Stand| (s.g.tax.sends(), s.g.tax.last_chks());
         let (asked, before) = (now(&s), ledger(s.pool()).await);

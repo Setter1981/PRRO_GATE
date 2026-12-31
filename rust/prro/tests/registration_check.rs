@@ -1,7 +1,9 @@
 //! Does the tax service still hold this register (`services::registration_check`, bd
-//! `PRRO_GATE-6ax5`): one `-13` blocks, `registered` lifts, a second `-13` an hour later finishes the
-//! register; the loop, a wish filed by any refused call, and a person's button ask the same
-//! question. And the automatic offline entry's number of codes (`PRRO_GATE-66oy`).
+//! `PRRO_GATE-6ax5`): a `-13` begins a suspicion that moves no mode, `registered` ends it, and no
+//! number of `-13` finishes the register — a person does; the loop, a wish filed by any refused
+//! call, and a person's button ask the same question. What a suspected register may do meanwhile:
+//! `tests/not_registered_*.rs`. And the automatic offline entry's number of codes
+//! (`PRRO_GATE-66oy`).
 //!
 //! The tax service is the drain tests' stub behind [`Book`], which answers `infoRro` and refuses
 //! chosen calls with a code. Time: [`Asker::after`] moves the loop's clock and the rows of the
@@ -350,6 +352,34 @@ fn check_registration() -> ActionRequest {
     }
 }
 
+/// A person's "the register is finished".
+fn deregister() -> ActionRequest {
+    ActionRequest::Deregister {
+        fiscal_number: FN.into(),
+        i_am_sure: true,
+    }
+}
+
+/// How long until a person may finish the register; `None` — no suspicion.
+async fn confirm_in(g: &Gateway) -> Option<i64> {
+    prro::services::registration_check::person_may_confirm_in_secs(g.app.db(), FN)
+        .await
+        .unwrap()
+}
+
+/// What version 0.2.5 did at the first "not registered": `BLOCKED`, under the suspicion's own row.
+async fn blocked_by_older_version(g: &Gateway) {
+    put_in_mode(g, "BLOCKED").await;
+    let row = sqlx::query(
+        "UPDATE audit_log SET event_payload_json = json_set(event_payload_json, '$.mode_after', 'BLOCKED') \
+         WHERE event_type = 'REGISTRATION_NOT_CONFIRMED'",
+    )
+    .execute(g.app.db())
+    .await
+    .unwrap();
+    assert_eq!(row.rows_affected(), 1, "fixture: one suspicion");
+}
+
 fn words(report: &ActionReport) -> String {
     format!("{:?}{:?}", report.stdout, report.stderr)
 }
@@ -362,8 +392,8 @@ const AGAIN: [&str; 1] = ["REGISTRATION_CHECK_NOT_REGISTERED/WARNING"];
 
 // ─── the verdict ──────────────────────────────────────────────────────────────
 
-/// One wrong "not registered": the register is blocked, the next answer lifts the block, the tip is
-/// compared with the tax service's before it sells, and it sells.
+/// One wrong "not registered": the register stays `ONLINE` and issues nothing online; the next answer
+/// ends the suspicion, the tip is compared with the tax service's before it sells, and it sells.
 #[tokio::test]
 async fn a_glitch_blocks_and_the_next_answer_lets_the_register_sell_again() {
     let (g, book) = register().await;
@@ -379,9 +409,8 @@ async fn a_glitch_blocks_and_the_next_answer_lets_the_register_sell_again() {
     let mark = audit_mark(pool).await;
     asker.after(&g, 1).await;
     assert_eq!(rows_since(&g, mark).await, FIRST);
-    assert_eq!(node_mode(pool).await, "BLOCKED");
-    let shown = ["REGISTRATION_NOT_CONFIRMED", "NODE_BLOCKED"];
-    assert_eq!(attention(&g).await, shown);
+    assert_eq!(node_mode(pool).await, "ONLINE", "no mode is moved");
+    assert_eq!(attention(&g).await, ["REGISTRATION_NOT_CONFIRMED"]);
     assert_eq!(answer(&g, "SELL", "a").await, told(503, "NODE_BLOCKED"));
 
     book.says(FN, Info::Holds);
@@ -390,11 +419,9 @@ async fn a_glitch_blocks_and_the_next_answer_lets_the_register_sell_again() {
     assert_eq!(book.asked_about(FN), 2, "every ten minutes while suspected");
     asker.after(&g, 1).await;
     let rows = rows_since(&g, mark).await;
-    let lifted = [
-        "REGISTRATION_CHECK_REGISTERED/INFO",
-        "REGISTRATION_CONFIRMED_BLOCK_LIFTED/INFO",
-    ];
-    assert_eq!(rows[..2], lifted, "{rows:?}");
+    assert_eq!(rows[0], "REGISTRATION_CHECK_REGISTERED/INFO", "{rows:?}");
+    let lifted = rows.iter().any(|r| r.contains("BLOCK_LIFTED"));
+    assert!(!lifted, "there was no block: {rows:?}");
     assert_eq!(node_mode(pool).await, "ONLINE");
     assert_eq!(g.tax.last_chks(), looked + 1, "the tip guard looked");
     assert!(attention(&g).await.is_empty());
@@ -404,8 +431,8 @@ async fn a_glitch_blocks_and_the_next_answer_lets_the_register_sell_again() {
     clean(&g).await;
 }
 
-/// A blocked register with no current shift (its refused opening was undone): a sale is told the
-/// node's refusal, a Z that there is no shift — `422`, its key spent. No document is made; what is
+/// A suspected register with no current shift (its refused opening was undone): a sale is told the
+/// suspicion's refusal, a Z that there is no shift — `422`, its key spent. No document is made; what is
 /// told first is bd `PRRO_GATE-7yp9`. Once the register is known again, the Z is told the same.
 #[tokio::test]
 async fn a_z_with_no_shift_on_a_blocked_register_is_told_there_is_no_shift() {
@@ -420,7 +447,8 @@ async fn a_z_with_no_shift_on_a_blocked_register_is_told_there_is_no_shift() {
     let open = answer(&g, "SHIFT_OPEN", "open-2").await;
     assert_eq!(open, told(422, "FISCAL_REJECTED"));
     asker.after(&g, 30).await;
-    assert_eq!(node_mode(pool).await, "BLOCKED");
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(attention(&g).await, ["REGISTRATION_NOT_CONFIRMED"]);
     assert_eq!(projection(pool).await, ("CLOSED".to_string(), None));
 
     let count = "SELECT COUNT(*) FROM fiscal_documents";
@@ -432,7 +460,7 @@ async fn a_z_with_no_shift_on_a_blocked_register_is_told_there_is_no_shift() {
     assert_eq!(repeat, told(422, "INBOX_REJECTED"));
     let now: i64 = sqlx::query_scalar(count).fetch_one(pool).await.unwrap();
     assert_eq!(now, documents, "no document of any of them");
-    assert_eq!(node_mode(pool).await, "BLOCKED");
+    assert_eq!(node_mode(pool).await, "ONLINE");
 
     book.refuse_nothing();
     book.says(FN, Info::Holds);
@@ -443,8 +471,9 @@ async fn a_z_with_no_shift_on_a_blocked_register_is_told_there_is_no_shift() {
     clean(&g).await;
 }
 
-/// The gap is an hour between the first answer and another one, counted on the ledger's rows:
-/// 59 minutes do not finish the register, 61 do. Nobody shortens it, a person included.
+/// The gap is an hour from the first answer, counted on the ledger's rows: at 59 minutes a person's
+/// deregistration is refused and asks nothing, at 61 it finishes the register. A check alone never
+/// does, and nobody shortens the hour.
 #[tokio::test]
 async fn fifty_nine_minutes_do_not_finish_the_register_and_sixty_one_do() {
     let (g, book) = register().await;
@@ -458,15 +487,23 @@ async fn fifty_nine_minutes_do_not_finish_the_register_and_sixty_one_do() {
     }
     let blocks = rows_since(&g, mark).await;
     let blocks = blocks.iter().filter(|r| **r == FIRST[1]).count();
-    assert_eq!(blocks, 1, "blocked once");
+    assert_eq!(blocks, 1, "said once");
     readings_age(pool, 59 * 60).await;
-    let report = press(&g, check_registration()).await;
-    assert!(words(&report).contains("NOT_CONFIRMED"), "{report:?}");
-    assert_eq!(node_mode(pool).await, "BLOCKED", "59 minutes");
+    let asked = book.asked_about(FN);
+    let report = press(&g, deregister()).await;
+    assert_eq!(report.exit_code, 65);
+    let said = words(&report);
+    assert!(said.contains("DEREGISTRATION_TOO_EARLY"), "{said}");
+    assert_eq!(book.asked_about(FN), asked, "too early: nothing is asked");
+    assert_eq!(node_mode(pool).await, "ONLINE", "59 minutes");
     readings_age(pool, 2 * 60).await;
     let report = press(&g, check_registration()).await;
     assert_eq!(report.exit_code, 65);
-    assert!(words(&report).contains("ADMIN_CHECK_REGISTRATION DEREGISTERED"));
+    assert!(words(&report).contains("ADMIN_CHECK_REGISTRATION NOT_CONFIRMED"));
+    assert!(words(&report).contains("confirm_in_secs=0"), "{report:?}");
+    assert_eq!(node_mode(pool).await, "ONLINE", "61 minutes: a check only");
+    let report = press(&g, deregister()).await;
+    assert_eq!(report.exit_code, 0, "{report:?}");
     assert_eq!(node_mode(pool).await, "DEREGISTERED", "61 minutes");
     let rows = audit_rows(pool, "REGISTER_DEREGISTERED").await;
     assert_eq!(rows.len(), 1);
@@ -484,7 +521,8 @@ async fn fifty_nine_minutes_do_not_finish_the_register_and_sixty_one_do() {
     clean(&g).await;
 }
 
-/// The loop by itself: "not registered" every ten minutes for an hour.
+/// The loop by itself: "not registered" every ten minutes for an hour, and again two hours later. It
+/// is one more reading each time; nobody is finished.
 #[tokio::test]
 async fn the_loop_finishes_a_register_after_an_hour_of_the_same_answer() {
     let (g, book) = register().await;
@@ -493,11 +531,15 @@ async fn the_loop_finishes_a_register_after_an_hour_of_the_same_answer() {
     asker.after(&g, 0).await;
     for tenth in 1..=5 {
         asker.after(&g, 600).await;
-        assert_eq!(node_mode(g.app.db()).await, "BLOCKED", "{tenth}0 minutes");
+        assert_eq!(node_mode(g.app.db()).await, "ONLINE", "{tenth}0 minutes");
     }
     asker.after(&g, 600).await;
-    assert_eq!(node_mode(g.app.db()).await, "DEREGISTERED");
-    assert_eq!(book.asked_about(FN), 7);
+    asker.after(&g, 7_200).await;
+    assert_eq!(book.asked_about(FN), 8);
+    assert_eq!(node_mode(g.app.db()).await, "ONLINE", "three hours");
+    assert_eq!(attention(&g).await, ["REGISTRATION_NOT_CONFIRMED"]);
+    let finished = audit_rows(g.app.db(), "REGISTER_DEREGISTERED").await;
+    assert!(finished.is_empty(), "{finished:?}");
     clean(&g).await;
 }
 
@@ -526,11 +568,12 @@ async fn an_answer_that_says_nothing_changes_nothing() {
 
     book.says(FN, Info::Code(-13));
     asker.after(&g, 21_600).await;
-    assert_eq!(node_mode(pool).await, "BLOCKED");
+    let suspected = ["REGISTRATION_NOT_CONFIRMED"];
+    assert_eq!(attention(&g).await, suspected);
     for info in nothing {
         book.says(FN, info);
         asker.after(&g, 1_200).await;
-        assert_eq!(node_mode(pool).await, "BLOCKED", "80 minutes of nothing");
+        assert_eq!(attention(&g).await, suspected, "80 minutes of nothing");
     }
     let report = press(&g, check_registration()).await;
     assert_eq!(report.exit_code, 75, "{report:?}");
@@ -539,16 +582,18 @@ async fn an_answer_that_says_nothing_changes_nothing() {
     // The hour starts anew after "registered".
     book.says(FN, Info::Holds);
     asker.after(&g, 600).await;
-    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert!(attention(&g).await.is_empty());
     book.says(FN, Info::Code(-13));
     asker.after(&g, 21_600).await;
-    assert_eq!(node_mode(pool).await, "BLOCKED", "a first answer again");
+    let left = confirm_in(&g).await.unwrap();
+    assert!((3_590..=3_600).contains(&left), "a first answer again: {left}");
     // Nothing between the two does not take the first one back.
     book.says(FN, Info::NoLink);
     asker.after(&g, 1_800).await;
     book.says(FN, Info::Code(-13));
     asker.after(&g, 1_860).await;
-    assert_eq!(node_mode(pool).await, "DEREGISTERED", "61 minutes");
+    assert_eq!(confirm_in(&g).await, Some(0), "61 minutes");
+    assert_eq!(node_mode(pool).await, "ONLINE");
     clean(&g).await;
 }
 
@@ -560,12 +605,13 @@ async fn a_restart_between_the_two_answers_forgets_nothing() {
     Asker::new().after(&g, 0).await;
     let mut g = g.restart().await;
     behind(&mut g, &book).await;
-    assert_eq!(node_mode(g.app.db()).await, "BLOCKED", "blocked over it");
+    assert_eq!(node_mode(g.app.db()).await, "ONLINE");
     assert_eq!(attention(&g).await[0], "REGISTRATION_NOT_CONFIRMED");
     let mut asker = Asker::new();
     asker.after(&g, 3_660).await;
     assert_eq!(book.asked_about(FN), 2, "the start asks at once");
-    assert_eq!(node_mode(g.app.db()).await, "DEREGISTERED");
+    assert_eq!(confirm_in(&g).await, Some(0), "counted from before it");
+    assert_eq!(node_mode(g.app.db()).await, "ONLINE");
     clean(&g).await;
 }
 
@@ -638,8 +684,8 @@ async fn open_the_other(g: &Gateway) -> (u16, String) {
     }
 }
 
-/// One of the gateway's registers is finished; the other works and is asked about as before, the
-/// finished one never again.
+/// One of the gateway's registers is finished by a person; the other works and is asked about as
+/// before, the finished one never again.
 #[tokio::test]
 async fn one_finished_register_leaves_the_others_working_and_checked() {
     let (mut g, book) = register().await;
@@ -649,11 +695,12 @@ async fn one_finished_register_leaves_the_others_working_and_checked() {
     let mut asker = Asker::new();
     asker.after(&g, 0).await;
     let modes = (mode_of(&g, FN).await, mode_of(&g, OTHER).await);
-    assert_eq!(modes, ("BLOCKED".into(), "ONLINE".into()));
+    assert_eq!(modes, ("ONLINE".into(), "ONLINE".into()));
     asker.after(&g, 3_660).await;
+    assert_eq!(press(&g, deregister()).await.exit_code, 0);
     let modes = (mode_of(&g, FN).await, mode_of(&g, OTHER).await);
     assert_eq!(modes, ("DEREGISTERED".into(), "ONLINE".into()));
-    assert_eq!((book.asked_about(FN), book.asked_about(OTHER)), (2, 1));
+    assert_eq!((book.asked_about(FN), book.asked_about(OTHER)), (3, 1));
     assert_eq!(open_the_other(&g).await, told(200, "ACK"));
 
     g.app.registration_wishes().ask_out_of_turn(FN);
@@ -661,7 +708,7 @@ async fn one_finished_register_leaves_the_others_working_and_checked() {
     asker.after(&g, 21_600).await;
     assert_eq!(
         (book.asked_about(FN), book.asked_about(OTHER)),
-        (2, 3),
+        (3, 3),
         "the finished one never, the other on schedule"
     );
     assert_eq!(mode_of(&g, OTHER).await, "ONLINE");
@@ -824,7 +871,8 @@ async fn a_suspicion_over_a_stop_moves_nothing_and_holds_the_rulings() {
     clean(&g).await;
 }
 
-/// The verdict rules from a stop as well.
+/// The verdict rules from a stop as well: the second answer moves nothing, a person finishes the
+/// register.
 #[tokio::test]
 async fn a_stopped_register_is_finished_by_the_second_answer() {
     let (g, book) = register().await;
@@ -836,13 +884,15 @@ async fn a_stopped_register_is_finished_by_the_second_answer() {
     let mut asker = Asker::new();
     asker.after(&g, 0).await;
     asker.after(&g, 3_660).await;
+    assert_eq!(node_mode(g.app.db()).await, "STOP_MODE");
+    assert_eq!(press(&g, deregister()).await.exit_code, 0);
     assert_eq!(node_mode(g.app.db()).await, "DEREGISTERED");
     clean(&g).await;
 }
 
-/// The register sells offline over a document whose delivery is not settled (an interrupted drain);
-/// a suspicion, then "registered": it goes to the stop that document belongs to, never back to
-/// selling, and the service settles it from there.
+/// A register version 0.2.5 blocked while it sold offline over a document whose delivery is not
+/// settled (an interrupted drain); then "registered": it goes to the stop that document belongs to,
+/// never back to selling, and the service settles it from there. Until then the rulings wait.
 #[tokio::test]
 async fn a_block_lifted_over_an_unsettled_delivery_goes_to_the_stop() {
     let (g, book) = register().await;
@@ -863,9 +913,10 @@ async fn a_block_lifted_over_an_unsettled_delivery_goes_to_the_stop() {
     book.says(FN, Info::Code(-13));
     let mut asker = Asker::new();
     asker.after(&g, 0).await;
-    assert_eq!(node_mode(pool).await, "BLOCKED");
-    assert_eq!(answer(&g, "SELL", "off-4").await, told(503, "NODE_BLOCKED"));
+    assert_eq!(node_mode(pool).await, "OFFLINE", "a suspicion moves nothing");
     they_wait(&g, &pending_reservation_hex(pool).await).await;
+    blocked_by_older_version(&g).await;
+    assert_eq!(answer(&g, "SELL", "off-4").await, told(503, "NODE_BLOCKED"));
 
     book.says(FN, Info::Holds);
     asker.after(&g, 600).await;
@@ -900,7 +951,7 @@ async fn a_block_lifted_over_a_lost_z_goes_to_the_stop_too() {
     book.says(FN, Info::Code(-13));
     let mut asker = Asker::new();
     asker.after(&g, 0).await;
-    assert_eq!(node_mode(pool).await, "BLOCKED");
+    blocked_by_older_version(&g).await;
 
     book.says(FN, Info::Holds);
     asker.after(&g, 600).await;
@@ -944,8 +995,8 @@ async fn the_row_of_a_reading_keeps_the_tax_services_words() {
     }
 }
 
-/// How long until another "not registered" may finish the register: the hour less what has passed
-/// since the first one.
+/// How long until a person may finish the register: the hour less what has passed since the first
+/// "not registered".
 #[tokio::test]
 async fn the_time_left_to_the_confirmation_is_counted_from_the_first_answer() {
     let (g, book) = register().await;
@@ -986,21 +1037,17 @@ async fn a_wish_outlives_an_answer_that_says_nothing() {
     assert_eq!(book.asked_about(FN), 3, "the schedule again");
 }
 
-/// The block is lifted, and the tax service's latest check is not ours: the tip guard, which a start
-/// passes by for a blocked register, blocks it at once under its own cause.
+/// The suspicion ends, and the tax service's latest check is not ours: the tip guard, which could
+/// learn nothing while every call was answered "not registered", blocks the register at once under
+/// its own cause.
 #[tokio::test]
 async fn the_tip_guard_runs_at_the_lift() {
     let (g, book) = register().await;
     book.says(FN, Info::Code(-13));
     Asker::new().after(&g, 0).await;
     g.tax.show_a_foreign_check();
-    let mut g = g.restart().await;
-    behind(&mut g, &book).await;
     let pool = g.app.db();
-    assert!(
-        audit_rows(pool, "TIP_GUARD_STALE_LEDGER").await.is_empty(),
-        "the start passes a blocked register by"
-    );
+    assert_eq!(node_mode(pool).await, "ONLINE");
     book.says(FN, Info::Holds);
     let report = press(&g, check_registration()).await;
     assert_eq!(report.exit_code, 0);
@@ -1021,11 +1068,11 @@ async fn the_tip_guard_runs_at_the_lift() {
 
 // ─── the wish: any call answered -13 ──────────────────────────────────────────
 
-/// The return probe meets `-13`: it fails as ever and the register sells offline until the loop's
-/// next look, which asks and blocks. `-14` changes nothing.
+/// The return probe meets `-13`: it fails as ever, the loop's next look asks, and the register sells
+/// offline on — until "registered", when the ordinary probe returns it. `-14` changes nothing.
 #[tokio::test]
 async fn the_return_probe_refused_13_brings_the_question_forward() {
-    for (code, asked, mode) in [(-13, 2, "BLOCKED"), (-14, 1, "OFFLINE")] {
+    for (code, asked) in [(-13, 2), (-14, 1)] {
         let (g, book) = register().await;
         let pool = g.app.db();
         let mut asker = Asker::new();
@@ -1043,16 +1090,18 @@ async fn the_return_probe_refused_13_brings_the_question_forward() {
             asked,
             "{code}: asked in half a minute"
         );
-        assert_eq!(node_mode(pool).await, mode, "{code}");
+        assert_eq!(node_mode(pool).await, "OFFLINE", "{code}");
         if code == -13 {
             let reading = audit_rows(pool, "REGISTRATION_CHECK_NOT_REGISTERED").await;
             assert_eq!(reading[0].1["asked_by"], "out_of_turn");
             assert!(!g.app.registration_wishes().is_filed(FN), "used up");
-            assert_eq!(answer(&g, "SELL", "off-3").await, told(503, "NODE_BLOCKED"));
+            issue(&g, CASHIER_A, "SELL", "off-3", CASH_SALE).await;
             book.refuse_nothing();
+            minutes(&g, 1).await;
+            assert_eq!(node_mode(pool).await, "OFFLINE", "the probe passes it by");
             book.says(FN, Info::Holds);
             asker.after(&g, 600).await;
-            assert_eq!(node_mode(pool).await, "GOING_ONLINE", "a session to give");
+            assert_eq!(node_mode(pool).await, "OFFLINE", "the answer moves nothing");
             minutes(&g, 1).await;
             assert_eq!(node_mode(pool).await, "ONLINE");
         }
@@ -1077,8 +1126,8 @@ async fn an_online_send_refused_13_files_the_wish_and_14_does_not() {
         book.says(FN, Info::Code(code));
         asker.after(&g, 30).await;
         assert_eq!(book.asked_about(FN), if filed { 2 } else { 1 }, "{code}");
-        let mode = if filed { "BLOCKED" } else { "ONLINE" };
-        assert_eq!(node_mode(pool).await, mode, "{code}");
+        assert_eq!(node_mode(pool).await, "ONLINE", "{code}");
+        assert_eq!(confirm_in(&g).await.is_some(), filed, "{code}: suspected");
         clean(&g).await;
     }
 }
@@ -1254,7 +1303,7 @@ async fn the_page_asks_and_says_what_the_tax_service_answered() {
     let (cookie, csrf) = operator_actions_common::sign_in(&router).await;
     let path = format!("/kasa/{FN}/obsluhovuvannia");
     let action = format!("{path}/check-registration");
-    let suspected = "касу не зареєстровано, і це ще не підтверджено";
+    let suspected = "Іноді це помилка самої ДПС";
     let ask = || async {
         let form = [("csrf", csrf.as_str()), ("confirm", "1")];
         let done = send(&router, post(&action, Some(&cookie), &form)).await;
@@ -1268,9 +1317,7 @@ async fn the_page_asks_and_says_what_the_tax_service_answered() {
     let form = [("csrf", csrf.as_str())];
     let confirm = send(&router, post(&action, Some(&cookie), &form)).await;
     assert!(
-        confirm
-            .body
-            .contains("Частіші запити цю годину не скорочують"),
+        confirm.body.contains("Касу з обліку ця перевірка не знімає"),
         "{}",
         confirm.body
     );
@@ -1284,18 +1331,40 @@ async fn the_page_asks_and_says_what_the_tax_service_answered() {
     book.says(FN, Info::Code(-13));
     let page = ask().await;
     assert!(
-        page.contains("остаточний висновок можливий не раніше ніж через 60 хв"),
+        page.contains("підтвердити це тут можна буде через 60 хв"),
         "{page}"
     );
-    assert_eq!(node_mode(g.app.db()).await, "BLOCKED");
+    assert_eq!(node_mode(g.app.db()).await, "ONLINE");
     let page = send(&router, get(&path, Some(&cookie))).await.body;
     assert!(page.contains(suspected), "{page}");
+    assert!(!page.contains("/deregister\""), "too early: {page}");
     readings_age(g.app.db(), 3_660).await;
     let page = ask().await;
-    assert!(
-        page.contains("касу знято з обліку, і це остаточно"),
-        "{page}"
-    );
+    assert!(page.contains("можна вже зараз"), "{page}");
+    assert_eq!(node_mode(g.app.db()).await, "ONLINE", "a check only");
+
+    // A person finishes the register: the number typed, the consequences read.
+    let page = send(&router, get(&path, Some(&cookie))).await.body;
+    assert!(page.contains("/deregister\""), "{page}");
+    let action = format!("{path}/deregister");
+    let sent = |fields: Vec<(&'static str, &'static str)>| {
+        let mut form = vec![("csrf", csrf.as_str())];
+        form.extend(fields);
+        post(&action, Some(&cookie), &form)
+    };
+    let wrong = send(&router, sent(vec![("typed_number", "123"), ("confirm", "1")])).await;
+    assert!(wrong.body.contains("введіть її номер"), "{}", wrong.body);
+    let read = send(&router, sent(vec![("typed_number", FN)])).await.body;
+    for said in ["НАЗАВЖДИ", "ДПС іноді помиляється", "Скасувати це не можна"]
+    {
+        assert!(read.contains(said), "{said}: {read}");
+    }
+    assert_eq!(node_mode(g.app.db()).await, "ONLINE", "nothing done yet");
+    let done = send(&router, sent(vec![("typed_number", FN), ("confirm", "1")])).await;
+    assert_eq!(done.status.as_u16(), 200, "{}", done.body);
+    assert_eq!(node_mode(g.app.db()).await, "DEREGISTERED");
+    let row = &audit_rows(g.app.db(), "REGISTER_DEREGISTERED").await[0];
+    eprintln!("TRACE {row:?}");
     let page = send(&router, get(&path, Some(&cookie))).await.body;
     assert!(!page.contains("/check-registration\""), "{page}");
 }
@@ -1472,7 +1541,8 @@ async fn a_suspected_register_sells_nothing_once_its_held_document_is_settled() 
 }
 
 /// The same for a register that leaves another stop under a suspicion: `CRYPTO_DEGRADED` has ended,
-/// into `ONLINE` or into an offline session with nothing issued in it yet — no BEGIN either.
+/// into `ONLINE` — nothing until "registered" — or into an offline session with nothing issued in it
+/// yet, where it sells as without the suspicion, the BEGIN first.
 #[tokio::test]
 async fn a_suspected_register_sells_nothing_after_the_crypto_stop_ends() {
     for offline in [false, true] {
@@ -1484,16 +1554,20 @@ async fn a_suspected_register_sells_nothing_after_the_crypto_stop_ends() {
         }
         let mode = if offline { "OFFLINE" } else { "ONLINE" };
         suspected_in(&g, &book, &mut asker, mode).await;
+        if offline {
+            let before = minted(&g).await;
+            issue(&g, CASHIER_A, "SELL", "first", CASH_SALE).await;
+            let after = minted(&g).await;
+            assert_eq!(after[0], before[0] + 2, "the BEGIN and the sale");
+            assert_eq!(node_mode(g.app.db()).await, "OFFLINE");
+            clean(&g).await;
+            continue;
+        }
         nothing_is_issued(&g).await;
 
         book.says(FN, Info::Holds);
         asker.after(&g, 600).await;
-        let key = format!("{mode}-SELL");
-        if offline {
-            issue(&g, CASHIER_A, "SELL", &key, CASH_SALE).await;
-        } else {
-            issue_online(&g, CASHIER_A, "SELL", &key, CASH_SALE).await;
-        }
+        issue_online(&g, CASHIER_A, "SELL", "ONLINE-SELL", CASH_SALE).await;
         clean(&g).await;
     }
 }
@@ -1586,8 +1660,10 @@ async fn the_automatic_entry_passes_a_suspected_register_by() {
     clean(&g).await;
 }
 
-/// The drain mints the session's END past the write path's guard, so it does not run under a
-/// suspicion: nothing is delivered and nothing minted until "registered"; then the session closes.
+/// The drain sends, and mints the session's END past the write path's guard, so it does not run under
+/// a suspicion: nothing is delivered and nothing minted until "registered". The register does not
+/// rest where every sale is refused either: it is back `OFFLINE` in the same session at the drain's
+/// first tick. After "registered" the probe returns it and the session closes.
 #[tokio::test]
 async fn the_drain_waits_for_the_end_of_a_suspicion() {
     let (g, book) = register().await;
@@ -1603,7 +1679,8 @@ async fn the_drain_waits_for_the_end_of_a_suspicion() {
     let by_hand = drain_tick(&g).await.unwrap();
     assert_eq!(by_hand.backlog_size_before(), 0, "the explicit entry too");
     assert_eq!((minted(&g).await, g.tax.sends()), (before, sent));
-    assert_eq!(node_mode(pool).await, "GOING_ONLINE");
+    assert_eq!(node_mode(pool).await, "OFFLINE");
+    assert_eq!(session_states(pool).await, ["OPEN"]);
     assert_eq!(doc_state(pool, "off-1").await, "OFFLINE_LOCAL_ACK");
     clean(&g).await;
 
@@ -1707,18 +1784,21 @@ fn every_mint_stands_behind_the_guard_or_is_named() {
     let expected = expected.map(|(file, way, count)| ((file.to_string(), way), count));
     assert_eq!(found, BTreeMap::from(expected));
 
-    // Who asks: the write path's guard and what stands before it, the entry over a held document,
-    // the automatic Z, the drain.
-    for (file, count) in [
-        ("services/write_path/stage_acquire.rs", 1),
-        ("services/write_path/inline.rs", 1),
-        ("services/write_path/auto_z.rs", 1),
-        ("services/offline_sync/drain_interrupt.rs", 1),
-        ("app.rs", 1),
+    // Who asks. May a document be minted in this mode: the write path's guard, what stands before it
+    // (a sale's and a Z's), the automatic Z. Does the suspicion stand, in any mode: the entry over a
+    // held document, the drain.
+    let mint = "registration_check::forbids_minting";
+    let stands = "registration_check::suspicion_stands";
+    for (file, asks, count) in [
+        ("services/write_path/stage_acquire.rs", mint, 1),
+        ("services/write_path/inline.rs", mint, 2),
+        ("services/write_path/auto_z.rs", mint, 1),
+        ("services/offline_sync/drain_interrupt.rs", stands, 1),
+        ("app.rs", stands, 1),
     ] {
         let text = source(file);
         let code = text.lines().filter(|l| !l.trim_start().starts_with("//"));
-        let asked = code.filter(|l| l.contains("registration_check::suspicion_stands"));
+        let asked = code.filter(|l| l.contains(asks));
         assert_eq!(asked.count(), count, "{file}");
     }
 }
