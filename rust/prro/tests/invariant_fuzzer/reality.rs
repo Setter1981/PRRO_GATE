@@ -747,20 +747,8 @@ fn plan_doc(
             // an offline register with no active shift of its own, or with one closing in the
             // drain, refuses, before anything is minted, a cashier who is the opener of a shift
             // active on another register (`model.cashier_busy_elsewhere`, set by the lane from
-            // the other registers). The code reserve and the time limits are asked before it
-            // (`RefModel::refusal_code`).
-            if offline
-                && model.cashier_busy_elsewhere
-                && matches!(
-                    model.shift_state,
-                    ShiftState::Created
-                        | ShiftState::Closed
-                        | ShiftState::Error
-                        | ShiftState::ClosingLocalPendingDrain
-                )
-                && !model.close_reserve_refuses(DocType::ShiftOpen)
-                && model.time_would_refuse(DocType::ShiftOpen).is_none()
-            {
+            // the other registers). When it is this question that refuses is the model's order.
+            if model.refusal_code(DocType::ShiftOpen, 0) == Some("CASHIER_SHIFT_OPEN_ELSEWHERE") {
                 // The interpreter reports the refusal as the `FiscalError`'s Debug, which names
                 // this variant (its HTTP code, CASHIER_SHIFT_OPEN_ELSEWHERE, is pinned by
                 // `tests/offline_open_cashier_busy_elsewhere.rs`).

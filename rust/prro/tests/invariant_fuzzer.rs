@@ -13772,6 +13772,13 @@ async fn reality_refused(
         "{label}: took an offline code"
     );
     assert_eq!(ctx.send_calls(), sends, "{label}: reached the tax service");
+    if code == Some("CashierShiftOpenElsewhere") {
+        // The one refusal of these behind the time gate: a lifted limit's crossing is recorded.
+        let limit = reg
+            .model
+            .judge_time(prro::db::models::enums::DocType::ShiftOpen);
+        assert_eq!(limit, None, "{label}: a limit is told before the cashier");
+    }
     ext_postlude(
         ctx,
         &mut reg.model,
