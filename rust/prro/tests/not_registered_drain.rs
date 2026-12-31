@@ -186,6 +186,7 @@ async fn a_person_may_send_it_again_after_registered() {
     assert_eq!(refused.exit_code, 75, "{refused:?}");
     assert!(words(&refused).contains(REASON), "{refused:?}");
     s.confirmed().await;
+    let_the_window_pass(s.pool()).await;
     let done = s.press(send_again()).await;
     assert_eq!(done.exit_code, 0, "{done:?}");
     assert_eq!(doc_state(s.pool(), "off-2").await, "ACK");
@@ -205,22 +206,36 @@ async fn an_end_answered_13_closes_the_session_after_registered() {
         assert_eq!(waiting[0].0, "OFFLINE_SESSION_END");
         assert_eq!(shift_states(&s).await.1, ["OPENED"]);
         s.asks_after(30).await;
+        assert!(s.shows_the_reason().await);
+        let sends = s.g.tax.sends();
         s.minutes(3).await;
+        assert_eq!(s.g.tax.sends(), sends, "under the suspicion");
         assert_eq!(held(&pool).await, waiting);
         assert!(audit_rows(&pool, "HELD_NEEDS_A_PERSON").await.is_empty());
 
-        let number = waiting[0].1.clone();
+        // The END goes with no offline number of its own: it is told by its bytes.
+        let bytes: Vec<u8> = sqlx::query_scalar(
+            "SELECT df.content FROM document_files df \
+             JOIN fiscal_documents fd ON fd.document_id = df.document_id \
+             WHERE fd.doc_type = 'OFFLINE_SESSION_END' AND df.kind = 'SIGNED_XML'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let sent = |s: &Stand| {
+            let envelopes = s.g.tax.envelopes.lock().unwrap();
+            envelopes.iter().filter(|e| e.check_sign == bytes).count()
+        };
+        assert_eq!(sent(&s), 1);
         if taken {
-            let bytes = signed_bytes(&pool, &number).await;
-            s.g.tax.hold(&number, &bytes);
+            s.g.tax.hold("DPS-SFN-END", &bytes);
         }
         s.confirmed().await;
         s.minutes(4).await;
         s.works_online_again().await;
         let ends = "SELECT COUNT(*) FROM fiscal_documents WHERE doc_type = 'OFFLINE_SESSION_END'";
         assert_eq!(s.count(ends).await, 1, "no other END");
-        let sent = s.g.tax.sent_with(&number).len();
-        assert_eq!(sent, if taken { 1 } else { 2 });
+        assert_eq!(sent(&s), if taken { 1 } else { 2 });
     }
 }
 

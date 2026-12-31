@@ -409,6 +409,12 @@ async fn conclude(
     if !suspicion_ended {
         return Ok(verdict);
     }
+    // Over a resting hold the guard does not judge (a start restores the stop first and passes it by
+    // too): the tax service's latest check may be the held document itself. The held resolver asks
+    // the same `lastChk` before anything else of the register is sent.
+    if drain_interrupt::hold_rests_offline_now(app.db(), fiscal_number).await? {
+        return Ok(verdict);
+    }
     // A start under the suspicion got no answer about the tip (`-13`), or passed the guard by for a
     // blocked register, so the guard is due now — before the register sends, under the same gates.
     let mode_now = || async {
