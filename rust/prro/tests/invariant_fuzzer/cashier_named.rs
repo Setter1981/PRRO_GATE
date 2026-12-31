@@ -387,6 +387,8 @@ impl Till {
     /// signed with are all of the cashier the model names.
     async fn ask(&mut self, who: Who, what: Asked, wire: &DpsScript) {
         self.name(who);
+        // The step syncs it too, but the model is asked before the step here.
+        self.model.current_shift_known = self.ctx.current_shift_known().await;
         let mode = self.model.mode;
         let op = what.op(mode, wire);
         let doc = self.model.time_judged_doc(&op);

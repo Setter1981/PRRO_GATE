@@ -13516,6 +13516,8 @@ async fn reality_step(
     if let Some(opener) = &reg.real.opener {
         reg.model.opener = opener.clone();
     }
+    // The step syncs it too, but the plan asks the model before the step.
+    reg.model.current_shift_known = reg.ctx.current_shift_known().await;
     let plan = reality::plan(world, r, &reg.real, &reg.model, &reg.s3, op, &who);
     let label = format!("reality {op:?} on register {r} by {who} (plan {plan:?})");
     let peer = common::scripted_dps::PeerLedger::lookup(&reg.ctx.pool, reg.ctx.fn_id())
