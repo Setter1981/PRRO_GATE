@@ -24,8 +24,20 @@ use crate::op::{
     ReturnShape, RoundedReceipt, WireResponse, WrongRounding, DPS_RECOVERY_TIP,
 };
 use prro::db::models::enums::{DocState, DocType, NodeMode, OfflineSessionState, ShiftState};
-use prro::services::write_path::stage_acquire::shift_guard_admits;
-use prro::services::write_path::types::Channel;
+
+/// What the rows of the resting hold say of it (re-read with it, `sync_held_reservation`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HoldMarks {
+    /// The send got no answer that can be used: the outcome is not known. (A `-12`, an unnamed
+    /// status or a definite refusal in the drain is an answer: a person's.)
+    pub outcome_unknown: bool,
+    /// A start rebuilt the register's state around the hold.
+    pub rebuilt_by_a_start: bool,
+    /// A pass over the hold read an answer it leaves to a person, or its resend was refused.
+    pub left_to_a_person: bool,
+    /// What rests is the END of the session being delivered — whatever the shifts are.
+    pub is_the_sessions_end: bool,
+}
 
 /// The refused END of the session a register (`?1`) is delivering, when it is that session's last
 /// one (bd `PRRO_GATE-ljsc`): its local number. The harness's own words, not production's.
@@ -213,6 +225,15 @@ pub struct RefModel {
     /// from an online-ER (non-issued, a blocker) — the `docs` map stores only
     /// `DocState`, which loses the origin the D5 predicate needs.
     pub offline_origin_lnds: BTreeSet<i64>,
+    /// lnds of the offline sessions' BEGIN / END documents: no receipts, so no Z waits for one
+    /// (the END of a delivered session may rest `SENT` on an `ONLINE` register). Recorded by the
+    /// slice-3 half after every step, each row checked by the identity oracle
+    /// (`S3Model::note_boundaries`).
+    pub boundary_lnds: BTreeSet<i64>,
+    /// lnds that reached the tax service — a server fiscal number was stamped (observed at
+    /// `SENT` / `KVT1` / `KVT2` / `ACK`, `S3Model::observe`; the number stays when a document
+    /// moves on).
+    pub numbered_lnds: BTreeSet<i64>,
     /// B10 — whether this offline session has already minted its DocType=9
     /// OFFLINE_SESSION_BEGIN.  The model predicts the BEGIN INDEPENDENTLY (from
     /// first principles, NOT by mirroring the impl) as the FIRST offline doc of a
@@ -378,6 +399,11 @@ pub struct RefModel {
     /// write path's staged lane, so before the step that settles a lost code-request answer.
     pub current_shift_known: bool,
 
+    /// Does a suspicion stand over the register — the tax service said it does not know it
+    /// (`registration::Books`)? Told by the registration lanes before a step; the gateway may ask
+    /// then, and sends nothing.
+    pub suspected: bool,
+
     /// CS-3 S7-2 — is the FN's **active-reservation fence** raised?  This is a STRICTLY WIDER
     /// predicate than `held_reservation.is_some()` and the two must not be conflated:
     /// `held_reservation` is only the `OUTCOME_OBSERVED` + `PENDING_APPLY` window (an
@@ -394,6 +420,9 @@ pub struct RefModel {
     /// fence state, the fenced op behaves correctly* — it does NOT independently verify that the fence
     /// rises in the right circumstances.  That is the job of `tests/fn_fence_active.rs`.
     pub fence_active: bool,
+
+    /// The marks of the hold in [`Self::held_reservation`] (all `false` with none).
+    pub hold_marks: HoldMarks,
 
     /// Item 5b — the fixture cashier (one for every register of the multi-register lane) has a
     /// shift active on ANOTHER register.  Set by the multi-register driver before each op from
@@ -429,10 +458,9 @@ pub struct RefModel {
     /// force-close. Held to the ledger after every step (`outage_days::check_detached`).
     pub detached: Vec<DetachedShift>,
 
-    /// The cashier the next request names (`FuzzCtx::set_cashier`), and the one who opened the
-    /// current shift. The two differ only inside an `S3Op::OfflineShiftOpenBy` step: the outage
-    /// lanes' next shift may be another cashier's (operator's decision 4).
-    pub cashier: String,
+    /// Who the next request names (`FuzzCtx::name_in_requests`; `None` — nobody), and the cashier
+    /// who opened the current shift. Whose the request's document then is: [`Self::cashier_of`].
+    pub named: Option<String>,
     pub opener: String,
 
     /// W6 slice 2 — the fiscal number this model predicts for.  Every reality-adopting /
@@ -767,13 +795,15 @@ impl RefModel {
         self
     }
 
-    /// PRRO_GATE-91b — the write path's pre-mint lane for a request of document `doc`, from the
-    /// offline close reserve on (`inline::run_staged`: the automatic entry — off in the fuzzer —,
-    /// the close reserve, then the time limits): `Some(code)` when the time limits refuse it.
+    /// PRRO_GATE-91b — the time gate for a request of document `doc`: `Some(code)` when the time
+    /// limits refuse it.
     ///
     /// - only the documents a passed limit stops reach the gate
     ///   (`time_model::refused_past_a_limit`, the model's own table);
-    /// - the close reserve refuses first, with its own code — not the time gate's;
+    /// - what refuses before the gate ([`Self::refusal_before_the_limits`], bd `PRRO_GATE-s3yt`)
+    ///   has its own code: no limit is judged, no crossing of a lifted one recorded;
+    /// - what refuses only behind the gate ([`Self::refusal_after_the_limits`]) changes neither:
+    ///   the limit is told, a lifted one's crossing recorded;
     /// - an ONLINE register is judged by the 24 h limit only (Law 265/95 art. 5: the 36 h and
     ///   168 h limits are on offline work);
     /// - the shift, then the session, then the month (`time_model::verdict`); a lifted limit
@@ -784,10 +814,258 @@ impl RefModel {
     /// The refusal is kept in `time.refusal` for the harness, which holds production's answer to
     /// it.
     pub fn judge_time(&mut self, doc: DocType) -> Option<&'static str> {
+        if self.refusal_before_the_limits(doc).is_some() {
+            None
+        } else {
+            self.judge_limits(doc)
+        }
+    }
+
+    /// The register's current shift refuses a document of `doc`: the model's own table, by the
+    /// shift's state and the channel (`offline`), whatever the shift's age and its receipts.
+    pub fn shift_refusal(doc: DocType, shift: ShiftState, offline: bool) -> Option<&'static str> {
+        use DocType as D;
+        use ShiftState as S;
+        match (doc, shift) {
+            // A state nobody leaves without a person: before the kind of the document.
+            (_, S::Error) => Some("SHIFT_IN_ERROR"),
+            (_, S::RequiresManualReconciliation) => Some("SHIFT_MANUAL_RECON"),
+            (D::ShiftOpen, S::Closed) => None,
+            (D::ShiftOpen, S::ClosingLocalPendingDrain) => {
+                (!offline).then_some("SHIFT_CLOSING_IN_FLIGHT")
+            }
+            (D::ShiftOpen, _) => Some("SHIFT_ALREADY_OPEN"),
+            (_, S::Opened) => None,
+            (_, S::OpenedLocalPendingDrain) => (!offline).then_some("SHIFT_OPEN_PENDING_DRAIN"),
+            (D::ZReport | D::ShiftClose, S::ClosingLocalPendingDrain) => {
+                Some("SHIFT_CLOSING_IN_FLIGHT")
+            }
+            (_, S::ClosingLocalPendingDrain) => Some("POST_LOCAL_CLOSE_SALE_REFUSED"),
+            (_, S::Created | S::Opening | S::Closing | S::Closed) => Some("NO_OPEN_SHIFT"),
+        }
+    }
+
+    /// Is a document of `doc` signed by the shift's opener and nobody else? The model's own table
+    /// (operator's decision 2026-12-13; the tax service: one signatory within a shift). The close
+    /// may be a senior cashier's, the opening makes its cashier the opener, the session's BEGIN and
+    /// END name nobody.
+    fn is_the_openers_alone(doc: DocType) -> bool {
+        use DocType as D;
+        matches!(
+            doc,
+            D::Sell | D::Return | D::ServiceIn | D::ServiceOut | D::CashAdvanceEpz
+        )
+    }
+
+    /// Who opened the shift a document would be bound to; `None` — no shift is open.
+    fn open_shift_opener(&self) -> Option<&str> {
+        let open = matches!(
+            self.shift_state,
+            ShiftState::Opened | ShiftState::OpenedLocalPendingDrain
+        );
+        (open && self.current_shift_known).then_some(self.opener.as_str())
+    }
+
+    /// Whose the request for `doc` is (operator's decision 2026-12-29): whom it names, whoever that
+    /// is; naming nobody, an opening is the register's primary cashier's and the opener's documents
+    /// are the opener's. `None` — nobody's: no shift is open, or a close that names nobody.
+    pub fn cashier_of(&self, doc: DocType) -> Option<&str> {
+        match self.named.as_deref() {
+            Some(named) => Some(named),
+            None if doc == DocType::ShiftOpen => Some(FIXTURE_CASHIER),
+            None if Self::is_the_openers_alone(doc) => self.open_shift_opener(),
+            None => None,
+        }
+    }
+
+    /// The opener's document asked for by another cashier: refused before anything is made of it,
+    /// online and offline alike. With no shift open there is no opener to be another than.
+    pub fn signer_refusal(&self, doc: DocType) -> Option<&'static str> {
+        let opener = self.open_shift_opener()?;
+        (Self::is_the_openers_alone(doc) && self.cashier_of(doc) != Some(opener))
+            .then_some("SIGNER_CASHIER_MISMATCH")
+    }
+
+    /// A shift opened just now is the cashier's whose request it was.
+    fn opened_by_the_asking_cashier(&mut self) {
+        if let Some(cashier) = self.cashier_of(DocType::ShiftOpen) {
+            self.opener = cashier.to_string();
+        }
+    }
+
+    /// The node refuses every document: by its mode, or — in a mode that sells — because the tax
+    /// service said the register is not registered and the word is not settled yet.
+    pub fn node_refusal(&self) -> Option<&'static str> {
+        match self.mode {
+            NodeMode::Online | NodeMode::GoingOffline | NodeMode::Offline => {
+                self.suspected.then_some("NODE_BLOCKED")
+            }
+            NodeMode::GoingOnline => Some("NODE_GOING_ONLINE"),
+            NodeMode::Blocked => Some("NODE_BLOCKED"),
+            NodeMode::StopMode if self.the_stop_waits_for_the_tax_service() => {
+                Some("NODE_WAITS_TAX_SERVICE")
+            }
+            NodeMode::StopMode => Some("NODE_STOP_MODE"),
+            NodeMode::CryptoDegraded => Some("NODE_CRYPTO_DEGRADED"),
+            NodeMode::Deregistered => Some("REGISTER_DEREGISTERED"),
+        }
+    }
+
+    /// Is a stopped register's only want the tax service's answer (the same key later, no person)?
+    /// A hold rests whose outcome is simply not known, on a document the gateway settles by itself:
+    /// an online receipt, shift open or Z, or a document (or the END) of the offline session being
+    /// delivered; no shift of the register, a detached one included, is in manual reconciliation
+    /// (the END also beside a shift whose own document of that session a ruling cancelled); no
+    /// start rebuilt the register around the hold, and no pass has left it to a person.
+    ///
+    /// What rests and its marks are ADOPTED ([`HoldMarks`], [`Self::held_reservation`]); that these
+    /// and no others make the difference is the model's.
+    fn the_stop_waits_for_the_tax_service(&self) -> bool {
+        use DocType as D;
+        let to_a_person = self.shift_state == ShiftState::RequiresManualReconciliation
+            || self
+                .detached
+                .iter()
+                .any(|shift| shift.state == ShiftState::RequiresManualReconciliation);
+        let marks = self.hold_marks;
+        let settled_by_the_gateway =
+            self.held_reservation
+                .is_some_and(|(lnd, online, doc, end_beside_the_shift)| {
+                    let own = if online {
+                        matches!(
+                            doc,
+                            D::Sell
+                                | D::Return
+                                | D::ServiceIn
+                                | D::ServiceOut
+                                | D::CashAdvanceEpz
+                                | D::ShiftOpen
+                                | D::ZReport
+                        )
+                    } else {
+                        self.of_the_session(lnd)
+                            && matches!(
+                                self.session,
+                                Some(OfflineSessionState::Open | OfflineSessionState::Draining)
+                            )
+                    };
+                    end_beside_the_shift || ((own || marks.is_the_sessions_end) && !to_a_person)
+                });
+        settled_by_the_gateway
+            && marks.outcome_unknown
+            && !marks.rebuilt_by_a_start
+            && !marks.left_to_a_person
+    }
+
+    /// Which code refuses a request for `doc` (`cash_out` leaves the drawer); `None`: the write path
+    /// takes it. The ORDER is what the cashier is told first when several refuse at once, and it is
+    /// written out here, from `docs/integration/external-register-contract.md` §7.3 / §8 (the codes
+    /// and what the program does with each), `inline::run_staged` and `stage_acquire.rs`: the numbers
+    /// of [`Self::refusal_before_the_limits`], the time limits ([`Self::judge_time`]), then those of
+    /// [`Self::refusal_after_the_limits`].
+    pub fn refusal_code(&self, doc: DocType, cash_out: i64) -> Option<&'static str> {
+        self.refusal_before_the_limits(doc)
+            .or_else(|| self.time_would_refuse(doc))
+            .or_else(|| self.refusal_after_the_limits(doc, cash_out))
+    }
+
+    /// What refuses a request for `doc` whatever the clock says. The node and the shift are asked
+    /// again by the write path's own transaction, but the time gate stands aside for them:
+    ///
+    ///  1. a deregistered register — nothing helps, whatever else is true (the conversion's own
+    ///     refusals, the empty drawer's among them, are given before any of this: `paid_refusal`);
+    ///     then another cashier's document in the opener's shift, in any mode of the node
+    ///     (`inline::run`: before the codes, the BEGIN and the mint);
+    ///  2. a Z over a shift in manual reconciliation by an ordinary cashier: only a senior one can
+    ///     take it (the release), whatever the node's mode;
+    ///  3. a Z with no shift on record at all;
+    ///  4. a Z the shift would take, while a receipt of the shift is not settled. A Z over a CLOSED
+    ///     (or closing) shift is refused by the shift: waiting for its receipts leads nowhere;
+    ///  5. the offline codes the shift's close needs, for every document but the close itself;
+    ///  6. the node, 7. the shift.
+    pub fn refusal_before_the_limits(&self, doc: DocType) -> Option<&'static str> {
+        let opens = doc == DocType::ShiftOpen;
+        let closes = matches!(doc, DocType::ZReport | DocType::ShiftClose);
+        let offline = matches!(self.mode, NodeMode::Offline | NodeMode::GoingOffline);
+        let by_the_shift = Self::shift_refusal(doc, self.shift_state, offline);
+        let before_the_node = if self.mode == NodeMode::Deregistered {
+            Some("REGISTER_DEREGISTERED")
+        } else if let Some(code) = self.signer_refusal(doc) {
+            Some(code)
+        } else if closes && self.shift_state == ShiftState::RequiresManualReconciliation {
+            Some("SHIFT_RELEASE_NEEDS_SENIOR_CASHIER")
+        } else if closes && !self.current_shift_known {
+            Some("NO_OPEN_SHIFT")
+        } else if closes && by_the_shift.is_none() && self.has_z_quiescence_blocker() {
+            Some("Z_QUIESCENCE_PENDING")
+        } else if self.suspected {
+            // The codes are not counted under a suspicion: the node refuses everything.
+            None
+        } else if !closes && self.close_reserve_refuses(doc) {
+            Some(if opens {
+                "OFFLINE_CODES_TOO_FEW_FOR_SHIFT"
+            } else {
+                "OFFLINE_CODE_RESERVE_HELD"
+            })
+        } else {
+            None
+        };
+        before_the_node
+            .or_else(|| self.node_refusal())
+            .or(by_the_shift)
+    }
+
+    /// What refuses a request for `doc` that the register's node and shift would take and no time
+    /// limit stopped:
+    ///
+    ///  8. an offline open by a cashier whose shift is open on another register;
+    ///  9. the codes for the session's BEGIN and the document behind it (a delivery in flight
+    ///     stands in the BEGIN's way too);
+    /// 10. an open beside a closing shift that is not this session's own;
+    /// 11. an offline shift document with no session, or no code left;
+    /// 12. an online document while an earlier one is not issued, 13. the cash it takes out.
+    fn refusal_after_the_limits(&self, doc: DocType, cash_out: i64) -> Option<&'static str> {
+        let opens = doc == DocType::ShiftOpen;
+        let closes = matches!(doc, DocType::ZReport | DocType::ShiftClose);
+        let offline = matches!(self.mode, NodeMode::Offline | NodeMode::GoingOffline);
+        let online = self.mode == NodeMode::Online;
+        let in_session = offline && self.session == Some(OfflineSessionState::Open);
+        let beside = opens && self.shift_state == ShiftState::ClosingLocalPendingDrain;
+        let brings_the_begin = in_session && !self.session_has_begin && !beside;
+        let not_this_sessions_close = beside && self.undelivered_close_in_open_session().is_none()
+            || opens && !beside && !self.detached.is_empty();
+        let of_the_shift = offline && (opens || closes);
+        if opens && offline && self.cashier_busy_elsewhere {
+            Some("CASHIER_SHIFT_OPEN_ELSEWHERE")
+        } else if brings_the_begin && self.fence_active {
+            Some("OFFLINE_SESSION_BEGIN_PENDING")
+        } else if brings_the_begin && self.codes_too_few_for_a_begin() {
+            Some(if closes {
+                "OFFLINE_CODES_TOO_FEW_TO_CLOSE"
+            } else {
+                "OFFLINE_SESSION_BEGIN_PENDING"
+            })
+        } else if not_this_sessions_close {
+            Some("SHIFT_CLOSING_IN_FLIGHT")
+        } else if of_the_shift && !in_session {
+            Some("OFFLINE_LIFECYCLE_NO_SESSION")
+        } else if of_the_shift && self.session_has_begin && self.codes_consumed >= self.codes_issued
+        {
+            Some("OFFLINE_LIFECYCLE_POOL_EMPTY")
+        } else if online && self.has_write_gate_blocker() {
+            Some("WRITE_GATE_SIBLING_PENDING")
+        } else if online && cash_out > 0 && self.cash_on_hand() < cash_out {
+            Some("CASH_INSUFFICIENT_IN_LEASE")
+        } else {
+            None
+        }
+    }
+
+    fn judge_limits(&mut self, doc: DocType) -> Option<&'static str> {
         use crate::time_model::{
             kyiv_month_key, verdict, Crossing, MONTH_LIMIT_SECONDS, SESSION_LIMIT_SECONDS,
         };
-        if !crate::time_model::refused_past_a_limit(doc) || self.close_reserve_refuses(doc) {
+        if !crate::time_model::refused_past_a_limit(doc) {
             return None;
         }
         let shift = self
@@ -826,10 +1104,20 @@ impl RefModel {
         self.clone().judge_time(doc)
     }
 
-    /// Would the time limits refuse `op`'s request now (see [`Self::time_would_refuse`])?
-    pub fn time_refusal_for(&self, op: &Op) -> Option<&'static str> {
-        self.time_judged_doc(op)
-            .and_then(|doc| self.time_would_refuse(doc))
+    /// The cash a request of `op` takes out of the drawer (what the drawer floor is judged by).
+    pub fn cash_out_of(&self, op: &Op) -> i64 {
+        let of = |money: Result<ReceiptMoney, &'static str>| money.map_or(0, |m| m.cash_out());
+        match op {
+            Op::OnlineReturn(_)
+            | Op::OfflineReturn
+            | Op::OnlineServiceOut(_)
+            | Op::OfflineServiceOut
+            | Op::OnlineEpz(_)
+            | Op::OfflineEpz => CASH_AMOUNT_KOP,
+            Op::PaidReturn(shape) => of(paid_return_money(*shape)),
+            Op::Rounded(r, _) if r.is_return => of(rounded_money(r, self.drawer_as_read())),
+            _ => 0,
+        }
     }
 
     /// The offline close reserve's refusal of a document (`inline::
@@ -838,7 +1126,7 @@ impl RefModel {
     /// codes ([`Self::offline_close_reserve_held`]).
     pub fn close_reserve_refuses(&self, doc: DocType) -> bool {
         let owes_a_z = if doc == DocType::ShiftOpen {
-            shift_guard_admits(doc, self.shift_state, Channel::Offline)
+            Self::shift_refusal(doc, self.shift_state, true).is_none()
         } else {
             matches!(
                 self.shift_state,
@@ -855,7 +1143,7 @@ impl RefModel {
     /// (`None`: it reaches no time gate, or an earlier refusal the model predicts stops it). The
     /// ops whose interpreter arm forces a state first (`SellWithClosedShift`,
     /// `OfflineSellDuringGoingOnline`) judge in their own arms, after the force.
-    fn time_judged_doc(&self, op: &Op) -> Option<DocType> {
+    pub fn time_judged_doc(&self, op: &Op) -> Option<DocType> {
         use crate::op::Stage;
         match op {
             Op::OnlineSell(_)
@@ -937,6 +1225,8 @@ impl RefModel {
             shift_lifecycle_lnds: BTreeSet::new(),
             shift_open_lnds: BTreeSet::new(),
             offline_origin_lnds: BTreeSet::new(),
+            boundary_lnds: BTreeSet::new(),
+            numbered_lnds: BTreeSet::new(),
             session_has_begin: false,
             session_has_end: false,
             end_refused: false,
@@ -950,7 +1240,9 @@ impl RefModel {
             pending_t112: None,
             settled_before_document: None,
             current_shift_known: true,
+            suspected: false,
             fence_active: false,
+            hold_marks: HoldMarks::default(),
             cashier_busy_elsewhere: false,
             drain_stop_from: None,
             ruled_out_lnds: BTreeSet::new(),
@@ -960,7 +1252,7 @@ impl RefModel {
             rounding_by_lnd: BTreeMap::new(),
             z_rounding_predicted: BTreeMap::new(),
             detached: Vec::new(),
-            cashier: FIXTURE_CASHIER.to_string(),
+            named: Some(FIXTURE_CASHIER.to_string()),
             opener: FIXTURE_CASHIER.to_string(),
             fn_id: DEFAULT_FN.to_string(),
         }
@@ -984,6 +1276,8 @@ impl RefModel {
             shift_lifecycle_lnds: BTreeSet::new(),
             shift_open_lnds: BTreeSet::new(),
             offline_origin_lnds: BTreeSet::new(),
+            boundary_lnds: BTreeSet::new(),
+            numbered_lnds: BTreeSet::new(),
             session_has_begin: false,
             session_has_end: false,
             end_refused: false,
@@ -997,7 +1291,9 @@ impl RefModel {
             pending_t112: None,
             settled_before_document: None,
             current_shift_known: true,
+            suspected: false,
             fence_active: false,
+            hold_marks: HoldMarks::default(),
             cashier_busy_elsewhere: false,
             drain_stop_from: None,
             ruled_out_lnds: BTreeSet::new(),
@@ -1007,7 +1303,7 @@ impl RefModel {
             rounding_by_lnd: BTreeMap::new(),
             z_rounding_predicted: BTreeMap::new(),
             detached: Vec::new(),
-            cashier: FIXTURE_CASHIER.to_string(),
+            named: Some(FIXTURE_CASHIER.to_string()),
             opener: FIXTURE_CASHIER.to_string(),
             fn_id: DEFAULT_FN.to_string(),
         }
@@ -1033,6 +1329,8 @@ impl RefModel {
             shift_lifecycle_lnds: BTreeSet::new(),
             shift_open_lnds: BTreeSet::new(),
             offline_origin_lnds: BTreeSet::new(),
+            boundary_lnds: BTreeSet::new(),
+            numbered_lnds: BTreeSet::new(),
             session_has_begin: false,
             session_has_end: false,
             end_refused: false,
@@ -1046,7 +1344,9 @@ impl RefModel {
             pending_t112: None,
             settled_before_document: None,
             current_shift_known: true,
+            suspected: false,
             fence_active: false,
+            hold_marks: HoldMarks::default(),
             cashier_busy_elsewhere: false,
             drain_stop_from: None,
             ruled_out_lnds: BTreeSet::new(),
@@ -1056,7 +1356,7 @@ impl RefModel {
             rounding_by_lnd: BTreeMap::new(),
             z_rounding_predicted: BTreeMap::new(),
             detached: Vec::new(),
-            cashier: FIXTURE_CASHIER.to_string(),
+            named: Some(FIXTURE_CASHIER.to_string()),
             opener: FIXTURE_CASHIER.to_string(),
             fn_id: DEFAULT_FN.to_string(),
         }
@@ -1080,6 +1380,8 @@ impl RefModel {
             shift_lifecycle_lnds: BTreeSet::new(),
             shift_open_lnds: BTreeSet::new(),
             offline_origin_lnds: BTreeSet::new(),
+            boundary_lnds: BTreeSet::new(),
+            numbered_lnds: BTreeSet::new(),
             session_has_begin: false,
             session_has_end: false,
             end_refused: false,
@@ -1093,7 +1395,9 @@ impl RefModel {
             pending_t112: None,
             settled_before_document: None,
             current_shift_known: true,
+            suspected: false,
             fence_active: false,
+            hold_marks: HoldMarks::default(),
             cashier_busy_elsewhere: false,
             drain_stop_from: None,
             ruled_out_lnds: BTreeSet::new(),
@@ -1103,7 +1407,7 @@ impl RefModel {
             rounding_by_lnd: BTreeMap::new(),
             z_rounding_predicted: BTreeMap::new(),
             detached: Vec::new(),
-            cashier: FIXTURE_CASHIER.to_string(),
+            named: Some(FIXTURE_CASHIER.to_string()),
             opener: FIXTURE_CASHIER.to_string(),
             fn_id: DEFAULT_FN.to_string(),
         }
@@ -1340,7 +1644,7 @@ impl RefModel {
             return ExpectedOutcome::NoMutation;
         }
         if let Some(doc) = self.time_judged_doc(op) {
-            if self.judge_time(doc).is_some() {
+            if self.signer_refusal(doc).is_some() || self.judge_time(doc).is_some() {
                 return ExpectedOutcome::NoMutation;
             }
         }
@@ -1487,22 +1791,15 @@ impl RefModel {
                 if !matches!(self.mode, NodeMode::StopMode | NodeMode::Blocked) {
                     self.mode = NodeMode::GoingOnline;
                 }
-                // The sale then meets the time gate on the forced mode (before the dispatcher's
-                // refusal) — judged for the refusal code and the crossings it records.
-                self.judge_time(DocType::Sell);
+                // The node refuses the sale: no time limit is judged, no crossing recorded.
                 ExpectedOutcome::NoMutation
             }
             Op::SellWithClosedShift => {
-                self.shift_state = ShiftState::Closed;
-                self.detached.clear(); // the interpreter force-closes every shift row
-
-                // The time gate runs before the shift guard: judged on the closed shift (its
-                // SHIFT_OPEN still anchors `node_state.current_shift_id`).
-                if self.judge_time(DocType::Sell).is_none() {
-                    // The shift guard is the acquire's: past the time gate the sale still meets
-                    // the step that settles a lost code-request answer.
-                    self.settle_before_online_document();
-                }
+                self.force_every_shift_closed();
+                // Refused for the shift, whatever its age (no limit is judged). The shift guard is
+                // the acquire's: before it the sale still meets the step that settles a lost
+                // code-request answer.
+                self.settle_before_online_document();
                 ExpectedOutcome::NoMutation
             }
             // A true replay (re-runs an already-DONE row) — no fiscal mutation.
@@ -1521,6 +1818,13 @@ impl RefModel {
                 ExpectedOutcome::NoMutation
             }
         }
+    }
+
+    /// The interpreter's hand before a `SellWithClosedShift`: every shift row of the register is
+    /// closed, a detached one too.
+    pub fn force_every_shift_closed(&mut self) {
+        self.shift_state = ShiftState::Closed;
+        self.detached.clear();
     }
 
     /// CS-3 operator-completion (1b) — predict + apply a completion against the model's HELD doc.
@@ -2135,6 +2439,27 @@ impl RefModel {
         ExpectedOutcome::NoMutation
     }
 
+    /// Does an X report asked for now answer (`None`), or which code refuses it? It reads the open
+    /// shift and nothing else: neither the node's mode, nor an age, nor a receipt that still waits
+    /// for its confirmation stands in its way.
+    ///
+    /// Two answers are kept as production gives them, on purpose:
+    /// - over a shift closed OFFLINE (`CLOSING_LOCAL_PENDING_DRAIN`) it answers: the shift is the
+    ///   register's current one until the drain delivers its Z, and its sums are read from it;
+    /// - over a shift in manual reconciliation (and in error) it is refused `NO_OPEN_SHIFT`, not
+    ///   the shift's own code: production reads "no shift this report can speak of".
+    pub fn x_report_refusal(&self) -> Option<&'static str> {
+        let answers = matches!(
+            self.shift_state,
+            ShiftState::Opening
+                | ShiftState::Opened
+                | ShiftState::OpenedLocalPendingDrain
+                | ShiftState::Closing
+                | ShiftState::ClosingLocalPendingDrain
+        );
+        (!answers || !self.current_shift_known).then_some("NO_OPEN_SHIFT")
+    }
+
     /// A POST-SIGN refusal: reality reaches `SIGNED` (the lnd IS allocated), then
     /// a dispatcher / offline-ack refusal aborts it → a non-issued `Aborted` row
     /// (mirrors the prod `terminalise_inbox` seam, migration 025).  Like the
@@ -2187,57 +2512,98 @@ impl RefModel {
         })
     }
 
-    /// Z quiescence is stricter than the ordinary D5 write gate for RECEIPTS: a
-    /// Z must not aggregate/close the shift while any receipt is still in-flight,
-    /// including retryable or issued-but-not-final `ERROR_RETRYABLE`/`SENT`/
-    /// `KVT1`/`KVT2` docs.  Shift-lifecycle docs are excluded; they advance the
-    /// shift at SEND and are not part of receipt aggregation.  One exemption:
-    /// [`Self::online_z_goes_over`].
-    fn has_z_quiescence_blocker(&self) -> bool {
-        self.docs.iter().any(|(lnd, st)| {
-            !self.shift_lifecycle_lnds.contains(lnd)
-                && matches!(
+    /// The first lnd of the register's CURRENT shift, as the model reads `shift_id = current
+    /// shift`: the current shift began at the latest SHIFT_OPEN (read the same way in
+    /// `escalate_orphaned_pending_drain_shift`); with none, the fixture's seeded shift is current
+    /// and every document is its own.
+    fn current_shift_from(&self) -> i64 {
+        self.shift_open_lnds
+            .iter()
+            .next_back()
+            .copied()
+            .unwrap_or(i64::MIN)
+    }
+
+    /// THE Z-quiescence set, of an online and an offline Z alike: production's
+    /// `fiscal_documents::list_shift_pending_receipts_for_z_quiescence` over the CURRENT shift, in
+    /// lnd order, every clause mirrored:
+    /// - the shift: `shift_id` = the node's current shift ([`Self::current_shift_from`]) — an
+    ///   unconfirmed sale of an EARLIER shift holds no Z of this one (fuzzer find 2026-12-13, seed
+    ///   `cc e90495b2…`: a Z reports its own shift);
+    /// - the doc type: SELL / RETURN / SERVICE_IN / SERVICE_OUT / CASH_ADVANCE_EPZ — every
+    ///   document of the alphabet that is neither a shift-lifecycle document nor a session
+    ///   boundary (fuzzer find 2026-12-28, seed `cc 1d668484…`: the END of a delivered session
+    ///   resting `SENT` held the model's online Z, not production's);
+    /// - the state: PREPARED / SIGNED / ENCRYPTED / SENDING / SENT / KVT1 / KVT2 /
+    ///   ERROR_RETRYABLE, OR manual reconciliation of a document that got a server number, online or
+    ///   offline, and that nobody ruled out (`UNDECIDED_WITH_NUMBER_SQL`).
+    ///
+    /// No production constant carries the set (it is a SQL literal); this is the model's own fork
+    /// of it, like `MODEL_OFFLINE_ISSUED_STATES`.
+    pub fn z_quiescence_pending(&self) -> Vec<(i64, DocState)> {
+        self.docs
+            .range(self.current_shift_from()..)
+            .filter(|(lnd, _)| {
+                !self.shift_lifecycle_lnds.contains(lnd) && !self.boundary_lnds.contains(lnd)
+            })
+            .filter(|(lnd, st)| {
+                matches!(
                     st,
                     DocState::Prepared
                         | DocState::Signed
                         | DocState::Encrypted
                         | DocState::Sending
-                        | DocState::ErrorRetryable
                         | DocState::Sent
                         | DocState::Kvt1
                         | DocState::Kvt2
-                )
-        }) && !self.online_z_goes_over()
+                        | DocState::ErrorRetryable
+                ) || (**st == DocState::RequiresManualReconciliation
+                    && !self.ruled_out_lnds.contains(lnd)
+                    && self.numbered_lnds.contains(lnd))
+            })
+            .map(|(lnd, st)| (*lnd, *st))
+            .collect()
     }
 
-    /// Production's `z_builder::z_gate` exemption on an ONLINE register (operator's decision
-    /// 2026-12-25, item 7), every clause mirrored: the node ONLINE; the shift over 24 h (a shift
-    /// with no SHIFT_OPEN has no age); and every receipt the Z would wait for born online and
-    /// `SENT` / `KVT1` / `KVT2` — with the tax service's number, which such a document always has
-    /// here.  A document in manual reconciliation nobody ruled on is one the Z waits for too.  (The
-    /// offline half is `S3Model::offline_z_quiescence`.)
-    fn online_z_goes_over(&self) -> bool {
-        self.mode == NodeMode::Online
-            && self
-                .time
-                .shift_seconds()
-                .is_some_and(|s| s >= crate::time_model::SHIFT_LIMIT_SECONDS)
-            && self
-                .docs
-                .iter()
-                .filter(|(lnd, _)| !self.shift_lifecycle_lnds.contains(lnd))
-                .all(|(lnd, st)| match st {
-                    DocState::Sent | DocState::Kvt1 | DocState::Kvt2 => {
-                        !self.offline_origin_lnds.contains(lnd)
-                    }
-                    DocState::Prepared
-                    | DocState::Signed
-                    | DocState::Encrypted
-                    | DocState::Sending
-                    | DocState::ErrorRetryable => false,
-                    DocState::RequiresManualReconciliation => self.ruled_out_lnds.contains(lnd),
-                    _ => true,
-                })
+    /// The gate's strict pass (`z_builder::quiesce_shift_before_z`) over that set: the leading
+    /// contiguous KVT2 run, which it finalizes to ACK first, and what still pends after it.
+    pub fn z_strict_pass(&self) -> (Vec<i64>, Vec<(i64, DocState)>) {
+        let mut finalized = self.z_quiescence_pending();
+        let leading = finalized
+            .iter()
+            .take_while(|(_, st)| *st == DocState::Kvt2)
+            .count();
+        let rest = finalized.split_off(leading);
+        (finalized.into_iter().map(|(lnd, _)| lnd).collect(), rest)
+    }
+
+    /// Production's `z_builder::z_gate` over what is still pending after its strict pass (bd
+    /// `PRRO_GATE-tqmr`), every clause mirrored: the node OFFLINE, or ONLINE with the shift over
+    /// 24 h (`Budgets::shift_over_24h`, whatever the lifted limits — `None`: a shift without a
+    /// SHIFT_OPEN has no age); and EVERY document pending of the kind
+    /// `fiscal_documents::awaits_only_confirmation` names — born online, numbered by the tax
+    /// service, `SENT` / `KVT1` / `KVT2`. The gate's other kind, the resting hold an OFFLINE register
+    /// sells over, has no clause: no lane of this model leaves a hold on an OFFLINE register
+    /// (the model's fence); the link lane reaches it (`lane::REACH`, "a Z over a held receipt").
+    pub fn z_goes_over(&self, rest: &[(i64, DocState)]) -> bool {
+        (self.mode == NodeMode::Offline
+            || self.mode == NodeMode::Online
+                && self
+                    .time
+                    .shift_seconds()
+                    .is_some_and(|s| s >= crate::time_model::SHIFT_LIMIT_SECONDS))
+            && rest.iter().all(|(lnd, st)| {
+                matches!(st, DocState::Sent | DocState::Kvt1 | DocState::Kvt2)
+                    && !self.offline_origin_lnds.contains(lnd)
+                    && self.numbered_lnds.contains(lnd)
+            })
+    }
+
+    /// Does the gate hold a Z asked for now (`Z_QUIESCENCE_PENDING`)? Something still pends after
+    /// the strict pass, and the Z is not let through over it.
+    pub fn has_z_quiescence_blocker(&self) -> bool {
+        let (_, rest) = self.z_strict_pass();
+        !rest.is_empty() && !self.z_goes_over(&rest)
     }
 
     /// A RETURN — chain-wise IDENTICAL to a SELL at the model level for lnd/seed/
@@ -2706,6 +3072,7 @@ impl RefModel {
         self.shift_lifecycle_lnds.insert(lnd);
         self.shift_open_lnds.insert(lnd);
         self.next_lnd += 1;
+        self.opened_by_the_asking_cashier();
 
         if Self::online_origin_advances_seed(doc_state) {
             self.seed = Some(unsigned_hash);
@@ -2767,10 +3134,10 @@ impl RefModel {
         // offline doc-type (HOLE-A fix), SHIFT_OPEN included, and it runs
         // BEFORE the business doc's acquire guards — but only for a doc its own
         // shift guard would admit (PRRO_GATE-12fx).  The same rule here, by the
-        // guard's own function: a SHIFT_OPEN over an open shift is refused
+        // model's own table: a SHIFT_OPEN over an open shift is refused
         // `SHIFT_ALREADY_OPEN` with no BEGIN, no code and no seed move.
         // Directed pin: `offline_shift_open_refused_after_lazy_begin_mints_begin_row`.
-        if !shift_guard_admits(DocType::ShiftOpen, self.shift_state, Channel::Offline) {
+        if Self::shift_refusal(DocType::ShiftOpen, self.shift_state, true).is_some() {
             return ExpectedOutcome::NoMutation;
         }
         // A shift opened beside the closing one: the guard admitted it over CLPD.
@@ -2826,7 +3193,7 @@ impl RefModel {
             });
             self.carry_cash_kop = self.cash_on_hand();
         }
-        self.opener = self.cashier.clone();
+        self.opened_by_the_asking_cashier();
 
         let lnd = self.next_lnd;
         let previous_hash = self.seed;
@@ -2877,8 +3244,12 @@ impl RefModel {
         if self.mode != NodeMode::Online || self.shift_state != ShiftState::Opened {
             return ExpectedOutcome::NoMutation;
         }
-        // A live Z first quiesces the shift.  If the model sees a non-terminal
-        // online blocker, reality refuses before minting a Z row.
+        // A live Z first quiesces the shift: the gate's strict pass finalizes the leading KVT2
+        // run, refused or not.  If a receipt still holds the Z, reality refuses before minting a
+        // Z row.
+        for lnd in self.z_strict_pass().0 {
+            self.docs.insert(lnd, DocState::Ack);
+        }
         if self.has_z_quiescence_blocker() {
             return ExpectedOutcome::NoMutation;
         }
@@ -2949,7 +3320,7 @@ impl RefModel {
         // session (the `run_staged` hoist), the offline Z included — but only
         // where the Z's own shift guard would admit it (see
         // `apply_offline_shift_open`): refused, it brings no BEGIN.
-        if !shift_guard_admits(DocType::ZReport, self.shift_state, Channel::Offline) {
+        if Self::shift_refusal(DocType::ZReport, self.shift_state, true).is_some() {
             return ExpectedOutcome::NoMutation;
         }
         if !self.session_has_begin {
@@ -3326,6 +3697,18 @@ impl RefModel {
     /// the shift not moved. An END already there is deferred (Fault): whose it is — on its way, or
     /// refused — the model does not hold.
     fn drain_beside_the_shift(&mut self, script: &DpsScript) -> ExpectedOutcome {
+        if !self.session_is_finished_beside_the_shift() {
+            return ExpectedOutcome::NoMutation;
+        }
+        if self.session_has_end || self.end_refused {
+            return ExpectedOutcome::Fault;
+        }
+        self.mode = NodeMode::GoingOnline;
+        self.drain_backlog(script)
+    }
+
+    /// The condition of [`Self::drain_beside_the_shift`]; the shift is in manual reconciliation.
+    pub fn session_is_finished_beside_the_shift(&self) -> bool {
         let opened_at = self.shift_open_lnds.iter().next_back().copied();
         let of_the_session = |lnd: &&i64| self.of_the_session(**lnd);
         let own_cancelled = self
@@ -3349,18 +3732,7 @@ impl RefModel {
             self.session,
             Some(OfflineSessionState::Open | OfflineSessionState::Draining)
         );
-        if !(live
-            && own_cancelled
-            && done
-            && self.ruled_out_lnds.iter().any(|l| self.of_the_session(*l)))
-        {
-            return ExpectedOutcome::NoMutation;
-        }
-        if self.session_has_end || self.end_refused {
-            return ExpectedOutcome::Fault;
-        }
-        self.mode = NodeMode::GoingOnline;
-        self.drain_backlog(script)
+        live && own_cancelled && done && self.ruled_out_lnds.iter().any(|l| self.of_the_session(*l))
     }
 
     /// The post-step of a ruling over a shift the tax service never opened
@@ -4201,7 +4573,7 @@ impl RefModel {
     /// calls this after EVERY op so `held_reservation` reflects reality entering the next op (a drain
     /// can create a hold the pure model does not predict); the release OUTCOME stays independent.
     pub async fn sync_held_reservation(&mut self, pool: &SqlitePool) {
-        let held_session_end = crate::interp::held_session_end(pool, &self.fn_id).await;
+        let held_end = crate::interp::held_end(pool, &self.fn_id).await;
         self.held_reservation =
             sqlx::query_as::<_, (i64, Option<i64>, prro::db::types::DbDocType)>(
                 "SELECT fd.lnd, fd.offline_fiscal_no, fd.doc_type FROM delivery_reservation dr \
@@ -4218,9 +4590,41 @@ impl RefModel {
                     lnd,
                     offline_fiscal_no.is_none(),
                     doc_type.0,
-                    held_session_end,
+                    held_end == Some(true),
                 )
             });
+        let marked = |what: &str| {
+            format!(
+                "EXISTS(SELECT 1 FROM audit_log a WHERE {what} \
+                 AND a.entity_type = 'delivery_reservation' \
+                 AND a.entity_id = lower(hex(dr.reservation_id)))"
+            )
+        };
+        let marks: Option<(bool, bool, bool)> = sqlx::query_as(&format!(
+            "SELECT 1, \
+                    EXISTS(SELECT 1 FROM audit_log a \
+                     WHERE a.event_type = 'BOOT_LEDGER_WITHOUT_NODE_STATE_RESERVATION_RESTORED' \
+                       AND a.entity_id = dr.fiscal_number \
+                       AND json_extract(a.event_payload_json, '$.restored_reservation_id') = \
+                           lower(hex(dr.reservation_id))), \
+                    {} OR {} {} AND dr.fiscal_number = ? LIMIT 1",
+            marked("a.event_type = 'HELD_NEEDS_A_PERSON'"),
+            marked(
+                "a.event_type = 'HELD_RESEND_RESULT' \
+                 AND json_extract(a.event_payload_json, '$.verdict') = 'Refused'"
+            ),
+            prro::db::repositories::delivery_reservation::HELD_TRANSIENT_HOLD_FROM_WHERE,
+        ))
+        .bind(&self.fn_id)
+        .fetch_optional(pool)
+        .await
+        .expect("read the resting hold's marks");
+        self.hold_marks = marks.map_or_else(HoldMarks::default, |(_, rebuilt, person)| HoldMarks {
+            outcome_unknown: true,
+            rebuilt_by_a_start: rebuilt,
+            left_to_a_person: person,
+            is_the_sessions_end: held_end.is_some(),
+        });
     }
 
     /// CS-3 S7-2 — RE-SYNC `fence_active` from the real `delivery_reservation` table, using

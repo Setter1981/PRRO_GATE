@@ -282,6 +282,11 @@ impl InlineWritePath {
             request_id: row.request_id,
             code: codes::MISSING_PROFILE_BINDING,
         })?;
+        // A request that names no cashier is the shift opener's work, or — a shift's opening —
+        // the primary's: named HERE, before the key is chosen, and one row from here on.
+        let named = inline::with_its_cashier(self.app.db(), row, binding.primary_operator_id());
+        let named = named.await?;
+        let row = named.as_ref().unwrap_or(row);
         // A FRESH per-request `fn_sign` (stamps `signingTime = now()`), same as
         // the supervisor's reconcile / convergence passes build per tick.
         let fn_sign =

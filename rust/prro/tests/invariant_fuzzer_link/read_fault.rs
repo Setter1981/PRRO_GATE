@@ -270,6 +270,11 @@ const CALLERS: &[(&[&str], &str)] = &[
         &["dispatch_sent_via_probe"],
         "start: SENT probe (dispatch_sent_via_probe)",
     ),
+    // Asked only where the undelivered tail may have to be re-chained first.
+    (
+        &["backlog_drain::look_before_the_first_send"],
+        "drain: its look before the first send (look_before_the_first_send)",
+    ),
     (
         &["backlog_drain::drain_session_end_doc"],
         "drain: confirm fresh, the session END (drain_session_end_doc)",

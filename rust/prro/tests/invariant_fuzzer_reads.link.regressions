@@ -4,6 +4,9 @@
 #
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
+cc fa0acf2f1dbf51e85489c7417d94b9bd45f91fae226636489ee3fb0629ad5498 # no seed on main daba08077
+cc 1577889da4dd54afb214cc7d45e8f55caf501a125a35065f075d87927f415611 # no seed on main daba08077
 cc 977c5575e165f756b30b0c1f8f16e6d728e9d90f1d962c51210771fa8a972036 # 1024 cases on 3ca3b3e7: P12 over READ-5, a printed offline sale refused on its replay
 cc ada04ba711abd2b72f83750e9bb823efb3430111b164e7290600d86a35e0f2ce # 1024 cases on b88ef7dc: P12 over READ-3, a shift open whose process died
 cc 5e487b099d536d47a77e8d9644720146e954d2e5d55178fd81f0d993cf373326 # seed 20261224 on aa87df98: P15 under a Z over a held receipt, the sums without the receipt the Z names
+cc 65406284523e270ced3c63f87a0513f454bb9c03d62959818809e270abfd24cd # no seed on dd6625a1b: the drain's look before the first send was not in the lane's list of askers

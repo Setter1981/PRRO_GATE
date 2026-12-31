@@ -973,6 +973,70 @@ pub async fn issue_online(g: &Gateway, cashier: &str, command: &str, idem: &str,
     );
 }
 
+/// The write path as the service's binding runs it, in the caller's own task: dropped with it. A
+/// request that names no cashier goes on as it came: the binding's step that names him is not run.
+pub struct InThisTask<'g>(pub &'g Gateway);
+#[async_trait]
+impl WritePathEntry for InThisTask<'_> {
+    async fn fiscalize(
+        &self,
+        row: &prro::db::repositories::ingress_inbox::InboxRow,
+    ) -> Result<
+        prro::runtime::ingress::seam::FiscalOutcome,
+        prro::runtime::ingress::seam::FiscalError,
+    > {
+        use prro::services::time_budget::TimeBudgetGate;
+        let app = &self.0.app;
+        let binding = self.0.registry.get(FN).expect("the register's binding");
+        let sign_ctx = binding
+            .signer_for(row.signed_by_cashier_id.as_deref())
+            .expect("the cashier's key");
+        let gate = app.acquire_fn_gate(FN).await;
+        let toggles = app.config().offline.enforcement_toggles();
+        prro::services::write_path::inline::run(
+            app.db(),
+            app.db_secure(),
+            binding.dps.as_ref(),
+            sign_ctx,
+            &fn_sign(),
+            &gate,
+            row,
+            TimeBudgetGate::new(&SystemClock, toggles).with_register_keys(binding),
+        )
+        .await
+    }
+}
+
+/// The ledger an earlier version (up to 0.2.5) left: an offline shift opening that names no cashier
+/// refused after the session's BEGIN was issued for it. A cash program's request can no longer
+/// leave it (`tests/begin_alone_still_reachable.rs`); a register updated over it still holds it.
+pub async fn an_opening_refused_after_the_begin(g: &Gateway, idem: &str) {
+    let body = format!(
+        r#"{{"schema_version":"1.0","fiscal_number":"{FN}","command_type":"SHIFT_OPEN","idempotency_key":"{idem}","payload":{NO_GOODS}}}"#
+    );
+    let answer = handle_command(
+        &serde_json::from_str(&body).expect("parse wire command"),
+        FN,
+        DriverId::new("drv-test").unwrap(),
+        Protocol::Rest,
+        g.app.db(),
+        g.app.db_secure(),
+        &InThisTask(g),
+    )
+    .await;
+    let IngressBody::Error(refusal) = answer.body else {
+        panic!(
+            "fixture: the opening is refused, not {}",
+            answer.http_status
+        );
+    };
+    assert_eq!(
+        (answer.http_status, refusal.error_code.as_str()),
+        (422, "SHIFT_OPEN_MISSING_CASHIER"),
+        "fixture: the opening is refused"
+    );
+}
+
 pub async fn go_offline(g: &Gateway, codes: usize) {
     prro::admin::go_offline(g.app.db(), FN, "the link is lost")
         .await

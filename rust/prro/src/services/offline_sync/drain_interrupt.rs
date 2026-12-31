@@ -139,7 +139,7 @@ use crate::db::tx::{with_immediate, WriteTxConn};
 use crate::db::types::{DbOfflineSessionId, DbOfflineSessionState};
 use crate::services::offline_session::open_session_tx;
 use crate::services::offline_sync::auto_entry::{
-    may_work_offline, NotEntered, AUTO_GO_OFFLINE_EVENT, NOT_ENTERED_EVENT,
+    may_work_offline, EntryInto, NotEntered, AUTO_GO_OFFLINE_EVENT, NOT_ENTERED_EVENT,
 };
 use crate::services::offline_sync::session_end;
 use crate::services::reconciliation::delivery_resume::manual_reconciliation;
@@ -208,7 +208,8 @@ pub enum NotInterrupted {
     Mode { mode: String },
     /// [`sell_over_online_hold`] — no online document rests that the register may sell over.
     NoOnlineHold,
-    /// [`sell_over_online_hold`] — the live offline session is not `OPEN`.
+    /// [`sell_over_online_hold`] — the live offline session is not `OPEN`, or it is not the one the
+    /// entry was judged for.
     SessionNotOpen,
     /// [`sell_over_online_hold`] — the register may not work offline now: the stop stays.
     MayNotWorkOffline(NotEntered),
@@ -278,6 +279,29 @@ async fn node_mode(
         .bind(fiscal_number)
         .fetch_optional(&mut *conn)
         .await
+}
+
+/// The refusal of a register in the mode [`node_mode`] read.
+fn wrong_mode(mode: Option<String>) -> NotInterrupted {
+    NotInterrupted::Mode {
+        mode: mode.unwrap_or_else(|| "<no node_state row>".to_string()),
+    }
+}
+
+/// The register's live offline session (`ux_offline_active` allows one) and its state, on the
+/// caller's connection: what [`sell_over_online_hold`] judges by and then moves.
+async fn live_session(
+    conn: &mut SqliteConnection,
+    fiscal_number: &str,
+) -> sqlx::Result<Option<(OfflineSessionId, OfflineSessionState)>> {
+    let live: Option<(DbOfflineSessionId, DbOfflineSessionState)> = sqlx::query_as(
+        "SELECT offline_session_id, state FROM offline_sessions \
+         WHERE fiscal_number = ? AND state IN ('OPENING', 'OPEN', 'DRAINING') LIMIT 1",
+    )
+    .bind(fiscal_number)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(live.map(|(id, state)| (id.0, state.0)))
 }
 
 /// The resting ONLINE document `fiscal_number` may sell offline over (bd `PRRO_GATE-hdgz`): the
@@ -457,10 +481,15 @@ pub async fn interrupt(
 /// the resting document. The document is not touched, nor is the chain seed: what is issued from
 /// here chains from what stood before it.
 ///
-/// First: may the register work offline now (`auto_entry::may_work_offline`, with the codes the
-/// write path asks of its next offline sale)? No — the stop stays, one Warning
-/// `AUTO_GO_OFFLINE_NOT_ENTERED` per hold and reason. Then, in the transaction, the hold is read
-/// AGAIN: the answers above were read outside it.
+/// First the mode: only a stopped register is judged — one that sells offline over the hold already
+/// is asked about on every pass, and nothing is refused to it. Then: may it work offline now
+/// (`auto_entry::may_work_offline`, with the codes the write path asks of its next offline sale)?
+/// The shift is judged only for a new session; back in its own `OPEN` one (it was selling there
+/// before the stop was put back, and may have closed or opened a shift there) each document meets
+/// the write path's guards, as over a drain's hold ([`interrupt`]). No — the stop stays, one Warning
+/// `AUTO_GO_OFFLINE_NOT_ENTERED` per hold and reason. Then, in the transaction, the hold and the
+/// session are read AGAIN: the answers above were read outside it, and a session that is not the one
+/// they were given for moves nothing.
 ///
 /// The caller holds the register's write lease (`App::interrupt_drain`; the request's,
 /// `auto_entry::ensure`). No wire call.
@@ -471,6 +500,16 @@ pub async fn sell_over_online_hold(
     fiscal_number: &str,
     cause: Cause,
 ) -> anyhow::Result<Result<Interrupted, NotInterrupted>> {
+    let (mode, session) = {
+        let mut conn = pool.acquire().await?;
+        (
+            node_mode(&mut conn, fiscal_number).await?,
+            live_session(&mut conn, fiscal_number).await?,
+        )
+    };
+    if mode.as_deref() != Some(NodeMode::StopMode.as_str()) {
+        return Ok(Err(wrong_mode(mode)));
+    }
     // The tax service said the register is not registered: it sells nowhere, the stop stays. No row
     // of its own — the suspicion has its own; none is recorded without the caller's lease.
     if crate::services::registration_check::suspicion_stands(pool, fiscal_number).await? {
@@ -478,8 +517,14 @@ pub async fn sell_over_online_hold(
             NotEntered::RegistrationNotConfirmed,
         )));
     }
+    let entry = match session {
+        Some((_, OfflineSessionState::Open)) => EntryInto::ItsOpenSession,
+        _ => EntryInto::NewSession,
+    };
     let codes_needed = codes_the_next_offline_sale_needs(pool, fiscal_number).await?;
-    if let Some(why) = may_work_offline(pool, clock, toggles, fiscal_number, codes_needed).await? {
+    if let Some(why) =
+        may_work_offline(pool, clock, toggles, fiscal_number, entry, codes_needed).await?
+    {
         say_the_stop_stays(pool, fiscal_number, why, cause).await?;
         return Ok(Err(NotInterrupted::MayNotWorkOffline(why)));
     }
@@ -493,16 +538,12 @@ pub async fn sell_over_online_hold(
             else {
                 return Ok(Err(NotInterrupted::NoOnlineHold));
             };
-            let live: Option<(DbOfflineSessionId, DbOfflineSessionState)> = sqlx::query_as(
-                "SELECT offline_session_id, state FROM offline_sessions \
-                 WHERE fiscal_number = ? AND state IN ('OPENING', 'OPEN', 'DRAINING') LIMIT 1",
-            )
-            .bind(fiscal_number)
-            .fetch_optional(&mut **tx)
-            .await?;
-            let (session_id, session_from) = match live {
+            if live_session(tx, fiscal_number).await? != session {
+                return Ok(Err(NotInterrupted::SessionNotOpen));
+            }
+            let (session_id, session_from) = match session {
                 None => (new_session, OfflineSessionState::Opening),
-                Some((id, state)) if state.0 == OfflineSessionState::Open => (id.0, state.0),
+                Some((id, OfflineSessionState::Open)) => (id, OfflineSessionState::Open),
                 Some(_) => return Ok(Err(NotInterrupted::SessionNotOpen)),
             };
             let moved = sqlx::query(
@@ -514,10 +555,7 @@ pub async fn sell_over_online_hold(
             .await?
             .rows_affected();
             if moved != 1 {
-                let mode = node_mode(tx, fiscal_number)
-                    .await?
-                    .unwrap_or_else(|| "<no node_state row>".to_string());
-                return Ok(Err(NotInterrupted::Mode { mode }));
+                return Ok(Err(wrong_mode(node_mode(tx, fiscal_number).await?)));
             }
             let opened_now = session_from == OfflineSessionState::Opening;
             if opened_now {

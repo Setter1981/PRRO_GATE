@@ -552,8 +552,8 @@ fn without_the_stop_put_back(changes: Vec<String>) -> Vec<String> {
 
 /// «Передати ще раз» over a refused END makes the next END, and its answer may be a refusal again,
 /// or none: that attempt's own rows — one document, one request, one reservation, the previous
-/// request closed, the register's counters (and its stop over an END with no answer) — are taken
-/// out of `changes`; with no such document in them nothing is.
+/// request closed, the register's counters (and its stop and hold over an END with no answer) —
+/// are taken out of `changes`; with no such document in them nothing is.
 fn without_the_next_end(changes: Vec<String>, answered: bool) -> Vec<String> {
     let state = if answered {
         "\"state='REJECTED'\""
@@ -584,6 +584,18 @@ fn without_the_next_end(changes: Vec<String>, answered: bool) -> Vec<String> {
                 .any(|column| c.contains(&format!("]: {column}=")))
                 || (!answered && c.ends_with("]: mode='GOING_ONLINE' -> mode='STOP_MODE'")))
     };
+    // An END with no answer is a hold: the register's active delivery is this attempt's own.
+    let its_hold: Option<String> = changes
+        .iter()
+        .filter(|c| !answered && new_in(c, "delivery_reservation["))
+        .find_map(|c| c.strip_prefix("delivery_reservation[")?.split_once("]: "))
+        .map(|(id, _)| {
+            let column = "active_delivery_reservation_id";
+            format!("]: {column}=NULL -> {column}={id}")
+        });
+    let held = |c: &str| {
+        c.starts_with("node_state[") && its_hold.as_ref().is_some_and(|hold| c.ends_with(hold))
+    };
     let mut once = [true, true, true];
     changes
         .into_iter()
@@ -595,7 +607,7 @@ fn without_the_next_end(changes: Vec<String>, answered: bool) -> Vec<String> {
             ];
             match single.iter().position(|is| *is) {
                 Some(i) => !std::mem::take(&mut once[i]),
-                None => !closed(c) && !counters(c),
+                None => !closed(c) && !counters(c) && !held(c),
             }
         })
         .collect()

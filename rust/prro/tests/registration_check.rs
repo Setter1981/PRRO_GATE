@@ -404,6 +404,45 @@ async fn a_glitch_blocks_and_the_next_answer_lets_the_register_sell_again() {
     clean(&g).await;
 }
 
+/// A blocked register with no current shift (its refused opening was undone): a sale is told the
+/// node's refusal, a Z that there is no shift — `422`, its key spent. No document is made; what is
+/// told first is bd `PRRO_GATE-7yp9`. Once the register is known again, the Z is told the same.
+#[tokio::test]
+async fn a_z_with_no_shift_on_a_blocked_register_is_told_there_is_no_shift() {
+    let (g, book) = register().await;
+    let pool = g.app.db();
+    issue_online(&g, CASHIER_A, "Z_REPORT", "close", NO_GOODS).await;
+    let mut asker = Asker::new();
+    asker.after(&g, 0).await;
+
+    book.refuse("send", -13);
+    book.says(FN, Info::Code(-13));
+    let open = answer(&g, "SHIFT_OPEN", "open-2").await;
+    assert_eq!(open, told(422, "FISCAL_REJECTED"));
+    asker.after(&g, 30).await;
+    assert_eq!(node_mode(pool).await, "BLOCKED");
+    assert_eq!(projection(pool).await, ("CLOSED".to_string(), None));
+
+    let count = "SELECT COUNT(*) FROM fiscal_documents";
+    let documents: i64 = sqlx::query_scalar(count).fetch_one(pool).await.unwrap();
+    assert_eq!(answer(&g, "SELL", "a").await, told(503, "NODE_BLOCKED"));
+    let no_shift = told(422, "NO_OPEN_SHIFT");
+    assert_eq!(answer(&g, "Z_REPORT", "z").await, no_shift);
+    let repeat = answer(&g, "Z_REPORT", "z").await;
+    assert_eq!(repeat, told(422, "INBOX_REJECTED"));
+    let now: i64 = sqlx::query_scalar(count).fetch_one(pool).await.unwrap();
+    assert_eq!(now, documents, "no document of any of them");
+    assert_eq!(node_mode(pool).await, "BLOCKED");
+
+    book.refuse_nothing();
+    book.says(FN, Info::Holds);
+    asker.after(&g, 600).await;
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(answer(&g, "Z_REPORT", "z-2").await, no_shift);
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open-3", NO_GOODS).await;
+    clean(&g).await;
+}
+
 /// The gap is an hour between the first answer and another one, counted on the ledger's rows:
 /// 59 minutes do not finish the register, 61 do. Nobody shortens it, a person included.
 #[tokio::test]
@@ -1669,10 +1708,11 @@ fn every_mint_stands_behind_the_guard_or_is_named() {
     assert_eq!(found, BTreeMap::from(expected));
 
     // Who asks: the write path's guard and what stands before it, the entry over a held document,
-    // the automatic Z, the drain.
+    // the automatic Z, the drain, and the answer to a Z over a shift already closed, which mints
+    // nothing.
     for (file, count) in [
         ("services/write_path/stage_acquire.rs", 1),
-        ("services/write_path/inline.rs", 1),
+        ("services/write_path/inline.rs", 2),
         ("services/write_path/auto_z.rs", 1),
         ("services/offline_sync/drain_interrupt.rs", 1),
         ("app.rs", 1),

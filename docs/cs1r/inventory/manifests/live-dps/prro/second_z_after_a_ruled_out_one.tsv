@@ -1,0 +1,7 @@
+live-dps	prro	prro::second_z_after_a_ruled_out_one	a_finalize_refused_on_every_tick_is_recorded_once	false
+live-dps	prro	prro::second_z_after_a_ruled_out_one	a_shift_closed_offline_by_its_second_z_is_closed	false
+live-dps	prro	prro::second_z_after_a_ruled_out_one	a_shift_closed_offline_by_its_second_z_is_closed_beside_the_next_shift	false
+live-dps	prro	prro::second_z_after_a_ruled_out_one	cash_line::tests::a_cash_line_is_read_and_its_faults_are_seen	false
+live-dps	prro	prro::second_z_after_a_ruled_out_one	cash_line::tests::a_z_row_is_the_sum_of_its_receipts	false
+live-dps	prro	prro::second_z_after_a_ruled_out_one	lane::registration::d2_admits_a_refusal_before_the_node_only_where_it_is_true	false
+live-dps	prro	prro::second_z_after_a_ruled_out_one	the_drain_closes_the_shift_over_its_second_z	false

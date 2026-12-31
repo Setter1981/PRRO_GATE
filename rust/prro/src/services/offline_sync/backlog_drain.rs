@@ -3752,12 +3752,11 @@ async fn orphaned_current_shift_anchor(
     dead_anchor_of(pool, fiscal_number, shift_id, anchor_types).await
 }
 
-/// `None` when `shift_id` has a live document of `anchor_types` (not `ABORTED` / `REJECTED` /
-/// `CANCELLED`, and not ruled out by a person — `fiscal_documents::is_ruled_out`, bd
-/// `PRRO_GATE-4j3w`: an online Z ruled "not accepted" earlier in the shift passed for its live
-/// closing document, and the drain closed the shift with no Z at the tax service). A document in
-/// manual reconciliation nobody ruled out is live: the tax service may have it. Otherwise
-/// `Some(the latest dead one, or the zero id when there is none)`.
+/// `None` when `shift_id` has a live document of `anchor_types`
+/// ([`fiscal_documents::LIVE_SHIFT_DOCUMENT_SQL`]; bd `PRRO_GATE-4j3w`: an online Z ruled "not
+/// accepted" earlier in the shift passed for its live closing document, and the drain closed the
+/// shift with no Z at the tax service). Otherwise `Some(the latest dead one, or the zero id when
+/// there is none)`.
 async fn dead_anchor_of(
     pool: &SqlitePool,
     fiscal_number: &str,
@@ -3767,9 +3766,8 @@ async fn dead_anchor_of(
     let live_anchor_count: i64 = sqlx::query_scalar(&format!(
         "SELECT COUNT(*) FROM fiscal_documents \
          WHERE fiscal_number = ? AND shift_id = ? \
-           AND doc_type IN {anchor_types} \
-           AND state NOT IN ('ABORTED','REJECTED','CANCELLED') AND NOT {}",
-        fiscal_documents::RULED_OUT_SQL
+           AND doc_type IN {anchor_types} AND {}",
+        fiscal_documents::LIVE_SHIFT_DOCUMENT_SQL
     ))
     .bind(fiscal_number)
     .bind(crate::db::types::DbShiftId(shift_id))
@@ -4852,7 +4850,8 @@ where
 /// of the register is checked and closed by edge 13 ([`close_detached_shifts_tx`]); their ids
 /// (oldest first) go into the completion row's payload as `detached_shifts_closed` — the key
 /// is absent when there are none, so that row is byte-for-byte what it was. A detached shift
-/// that cannot be closed rolls the whole envelope back (`BootError::Internal`).
+/// that cannot be closed rolls the whole envelope back (`BootError::Internal`) and is recorded
+/// once per session and reason ([`record_finalize_refused`]).
 ///
 /// `summary.mark_finalized()` runs **after** the envelope commits
 /// (defensive double-check); the COMPLETED audit payload encodes
@@ -4992,7 +4991,7 @@ async fn commit_finalize_envelope_at(
     });
     let session_closed_payload_owned = session_closed_payload.to_string();
     let session_id_hex_owned = session_id_hex.clone();
-    with_immediate(pool, move |tx| {
+    let committed = with_immediate(pool, move |tx| {
         Box::pin(async move {
             // (0) EMPTY session only: the "no documents" fact is re-read
             // under this transaction's write lock (the caller's read was
@@ -5144,18 +5143,22 @@ async fn commit_finalize_envelope_at(
             Ok::<(), anyhow::Error>(())
         })
     })
-    .await
-    .map_err(
-        |source| match source.downcast::<DetachedShiftNotClosable>() {
+    .await;
+    if let Err(source) = committed {
+        return Err(match source.downcast::<DetachedShiftNotClosable>() {
             // A detached shift the finalize cannot close: structural drift, the same class of
-            // answer as an unexpected state of the current shift; nothing was changed.
-            Ok(refused) => BootError::Internal(refused.0),
+            // answer as an unexpected state of the current shift; nothing was changed, and the
+            // refusal is on record.
+            Ok(refused) => {
+                record_finalize_refused(pool, fiscal_number, session_id, &refused).await;
+                BootError::Internal(refused.why)
+            }
             Err(source) => BootError::ReconciliationFailed {
                 fiscal_number: fiscal_number.to_string(),
                 source,
             },
-        },
-    )?;
+        });
+    }
     // (4) Mark summary finalized AFTER envelope commits.  The typed
     // `mark_finalized()` guard re-runs `finalize_eligibility()` and
     // would Err if anything changed mid-envelope — but we already
@@ -5170,11 +5173,85 @@ async fn commit_finalize_envelope_at(
     Ok(())
 }
 
-/// A detached shift the finalize cannot close (its text says why): the finalize envelope rolls
-/// back and the drain answers `BootError::Internal` — nothing was changed.
+/// A detached shift the finalize cannot close (`why` says why): the finalize envelope rolls back
+/// and the drain answers `BootError::Internal` — nothing was changed but the one row
+/// [`record_finalize_refused`] writes after the rollback.
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-struct DetachedShiftNotClosable(String);
+#[error("{why}")]
+struct DetachedShiftNotClosable {
+    why: String,
+    /// The detached shift, lower-case hex.
+    shift_id: String,
+    /// The states of its live closing documents, by `lnd`.
+    closing: Vec<String>,
+}
+
+/// The finalize of `session_id` was refused: one Error row per offline session and reason. The
+/// drain comes back to the register every minute and is refused every time, so a reason already on
+/// record is not written again; another one is. Its own short transaction, after the refused
+/// envelope has rolled back. A row that cannot be written does not hide the refusal: the caller
+/// returns that whatever happens here.
+///
+/// Written here, where the refusal is made, not in the supervisor: the drain a person orders is
+/// refused by the same envelope.
+async fn record_finalize_refused(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    session_id: OfflineSessionId,
+    refused: &DetachedShiftNotClosable,
+) {
+    let fn_id = fiscal_number.to_string();
+    let session = hex_lower(session_id.as_bytes());
+    let why = refused.why.clone();
+    let payload = serde_json::json!({
+        "session_id": session,
+        "detached_shift_id": refused.shift_id,
+        "closing_documents": refused.closing,
+        "why": why,
+    })
+    .to_string();
+    let written = with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            let on_record: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM audit_log \
+                   WHERE entity_type = ? AND entity_id = ? AND event_type = ? \
+                     AND json_extract(event_payload_json, '$.session_id') = ? \
+                     AND json_extract(event_payload_json, '$.why') = ?)",
+            )
+            .bind(AUDIT_ENTITY_DRAIN_FN)
+            .bind(&fn_id)
+            .bind(FINALIZE_REFUSED_EVENT)
+            .bind(&session)
+            .bind(&why)
+            .fetch_one(&mut **tx)
+            .await?;
+            if !on_record {
+                audit_log::append_tx(
+                    tx,
+                    AUDIT_ENTITY_DRAIN_FN,
+                    &fn_id,
+                    FINALIZE_REFUSED_EVENT,
+                    Severity::Error,
+                    None,
+                    Some(&payload),
+                )
+                .await?;
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+    })
+    .await;
+    if let Err(e) = written {
+        tracing::error!(
+            fiscal_number,
+            error = ?e,
+            "{FINALIZE_REFUSED_EVENT}: the refused finalize could not be recorded"
+        );
+    }
+}
+
+/// The row of [`record_finalize_refused`].
+const FINALIZE_REFUSED_EVENT: &str = "OFFLINE_DRAIN_FINALIZE_REFUSED";
 
 /// The finalize's close of the register's DETACHED shifts (design "a new shift during a long
 /// outage", slice 3), inside the finalize envelope: every detached row
@@ -5185,11 +5262,13 @@ struct DetachedShiftNotClosable(String);
 /// detached shift the key is not added (one read, no write: the row is what it always was).
 ///
 /// Each row must be `CLOSING_LOCAL_PENDING_DRAIN` (a detached shift in manual reconciliation
-/// at a finalize is a contradiction — the drain does nothing for such a register), and its
-/// closing document (`Z_REPORT` / `SHIFT_CLOSE` bound to it, not `ABORTED` / `REJECTED` /
-/// `CANCELLED`) must exist, be exactly one, and be `ACK`: "closed" means the tax service has
-/// the Z. A row that fails → [`DetachedShiftNotClosable`]: the whole finalize rolls back, the
-/// session stays as it was, nothing is half-closed. Pure SQL (invariant #1).
+/// at a finalize is a contradiction — the drain does nothing for such a register), and it must
+/// have exactly one LIVE closing document (`Z_REPORT` / `SHIFT_CLOSE` bound to it,
+/// [`fiscal_documents::LIVE_SHIFT_DOCUMENT_SQL`] — the orphan check's own question,
+/// [`dead_anchor_of`]), and that one `ACK`: "closed" means the tax service has the Z. A Z ruled
+/// "not accepted" before the shift's next one is dead and does not count. A row that fails →
+/// [`DetachedShiftNotClosable`]: the whole finalize rolls back, the session stays as it was,
+/// nothing is half-closed. Pure SQL (invariant #1).
 async fn close_detached_shifts_tx(
     tx: &mut crate::db::tx::WriteTxConn<'_>,
     fiscal_number: &str,
@@ -5198,33 +5277,41 @@ async fn close_detached_shifts_tx(
     let detached = shifts::detached_for_fn_tx(tx, fiscal_number).await?;
     for row in &detached {
         let shift_hex = hex_lower(row.shift_id.as_bytes());
-        if row.state != ShiftState::ClosingLocalPendingDrain {
-            return Err(DetachedShiftNotClosable(format!(
-                "backlog_drain({fiscal_number}): finalize refused — detached shift {shift_hex} \
-                 is {state}, not CLOSING_LOCAL_PENDING_DRAIN: a detached shift in manual \
-                 reconciliation is not closed by the drain; nothing was changed",
-                state = row.state.as_str(),
-            ))
-            .into());
-        }
-        let closing: Vec<String> = sqlx::query_scalar(
+        // ordering-justified: `lnd` is unique per register — a total order, so the refusal reads
+        // the same on every tick.
+        let closing: Vec<String> = sqlx::query_scalar(&format!(
             "SELECT state FROM fiscal_documents \
              WHERE fiscal_number = ? AND shift_id = ? \
-               AND doc_type IN ('Z_REPORT','SHIFT_CLOSE') \
-               AND state NOT IN ('ABORTED','REJECTED','CANCELLED')",
-        )
+               AND doc_type IN ('Z_REPORT','SHIFT_CLOSE') AND {} \
+             ORDER BY lnd",
+            fiscal_documents::LIVE_SHIFT_DOCUMENT_SQL
+        ))
         .bind(fiscal_number)
         .bind(crate::db::types::DbShiftId(row.shift_id))
         .fetch_all(&mut **tx)
         .await?;
-        if closing.len() != 1 || closing[0] != DocState::Ack.as_str() {
-            return Err(DetachedShiftNotClosable(format!(
+        let why = if row.state != ShiftState::ClosingLocalPendingDrain {
+            format!(
                 "backlog_drain({fiscal_number}): finalize refused — detached shift {shift_hex} \
-                 has closing document(s) {closing:?}, not exactly one ACK: the tax service does \
-                 not have its Z; nothing was changed"
-            ))
-            .into());
+                 is {state}, not CLOSING_LOCAL_PENDING_DRAIN: a detached shift in manual \
+                 reconciliation is not closed by the drain; nothing was changed",
+                state = row.state.as_str(),
+            )
+        } else if closing != [DocState::Ack.as_str()] {
+            format!(
+                "backlog_drain({fiscal_number}): finalize refused — detached shift {shift_hex} \
+                 has live closing document(s) {closing:?}, not exactly one ACK: the tax service \
+                 does not have its Z; nothing was changed"
+            )
+        } else {
+            continue;
+        };
+        return Err(DetachedShiftNotClosable {
+            why,
+            shift_id: shift_hex,
+            closing,
         }
+        .into());
     }
     let mut closed = Vec::with_capacity(detached.len());
     for row in detached {
@@ -5237,11 +5324,16 @@ async fn close_detached_shifts_tx(
         )
         .await?;
         if !matches!(outcome, shifts::TransitionOutcome::Applied) {
-            return Err(DetachedShiftNotClosable(format!(
-                "backlog_drain({fiscal_number}): finalize refused — detached shift {shift_hex} \
-                 CLOSING_LOCAL_PENDING_DRAIN → CLOSED produced {outcome:?}; nothing was changed",
-                shift_hex = hex_lower(row.shift_id.as_bytes()),
-            ))
+            let shift_hex = hex_lower(row.shift_id.as_bytes());
+            return Err(DetachedShiftNotClosable {
+                why: format!(
+                    "backlog_drain({fiscal_number}): finalize refused — detached shift {shift_hex} \
+                     CLOSING_LOCAL_PENDING_DRAIN → CLOSED produced {outcome:?}; nothing was changed"
+                ),
+                shift_id: shift_hex,
+                // Checked above: exactly this one.
+                closing: vec![DocState::Ack.as_str().to_string()],
+            }
             .into());
         }
         let id_hex = hex_lower(row.shift_id.as_bytes());
@@ -6361,7 +6453,8 @@ mod detached_shift_tests {
         session_id
     }
 
-    /// A closing document (`doc_type`) of `shift` in `state`, outside any offline session.
+    /// A closing document (`doc_type`) of `shift` in `state` ([`RULED_OUT`] — in manual
+    /// reconciliation with the ruling's mark), outside any offline session.
     async fn seed_closing_doc(
         pool: &sqlx::SqlitePool,
         lnd: i64,
@@ -6369,11 +6462,19 @@ mod detached_shift_tests {
         doc_type: &str,
         state: &str,
     ) {
+        let (state, mark) = if state == RULED_OUT {
+            (
+                "REQUIRES_MANUAL_RECONCILIATION",
+                Some("2026-12-21T00:00:02Z"),
+            )
+        } else {
+            (state, None)
+        };
         sqlx::query(
             "INSERT INTO fiscal_documents(document_id, request_id, fiscal_number, lnd, doc_type, \
                 state, backend_profile_id, transport_profile_id, fs_mode, business_ts, \
-                payload_json, payload_sha256_canonical, shift_id) \
-             VALUES (?, ?, ?, ?, ?, ?, 'b1', 't1', 'OFFLINE', '2026-12-21T00:00:00Z', '{}', ?, ?)",
+                payload_json, payload_sha256_canonical, shift_id, chain_superseded_at) \
+             VALUES (?, ?, ?, ?, ?, ?, 'b1', 't1', 'OFFLINE', '2026-12-21T00:00:00Z', '{}', ?, ?, ?)",
         )
         .bind(DocumentId::new().as_bytes().to_vec())
         .bind(DocumentId::new().as_bytes().to_vec())
@@ -6383,6 +6484,7 @@ mod detached_shift_tests {
         .bind(state)
         .bind(vec![0u8; 32])
         .bind(DbShiftId(shift))
+        .bind(mark)
         .execute(pool)
         .await
         .unwrap();
@@ -6483,8 +6585,12 @@ mod detached_shift_tests {
         (ns, session, first, second)
     }
 
-    /// A finalize that must fail: nothing is written — the session DRAINING, the node
-    /// GOING_ONLINE, no shift moved, no audit row — and the answer is `Internal` naming why.
+    /// A closing document a person ruled "not accepted": the state and the ruling's mark.
+    const RULED_OUT: &str = "ruled out";
+
+    /// A finalize that must fail: nothing is changed — the session DRAINING, the node
+    /// GOING_ONLINE, no shift moved — and the answer is `Internal` naming why; the refusal's own
+    /// row is the only one written.
     async fn assert_finalize_refused(
         detached_state: &str,
         closing: &[(&str, &str)],
@@ -6518,7 +6624,19 @@ mod detached_shift_tests {
             shift_state(&pool, second).await,
             "OPENED_LOCAL_PENDING_DRAIN"
         );
-        assert!(audit(&pool).await.is_empty(), "{:?}", audit(&pool).await);
+        assert_eq!(
+            audit(&pool).await,
+            [(FINALIZE_REFUSED_EVENT.to_string(), FN.to_string())]
+        );
+        let row = payload_of(&pool, FINALIZE_REFUSED_EVENT).await;
+        assert_eq!(row["session_id"], hex_lower(session.as_bytes()), "{row}");
+        assert_eq!(row["detached_shift_id"], hex(first), "{row}");
+        let live: Vec<&str> = (closing.iter())
+            .map(|(_, state)| *state)
+            .filter(|state| !matches!(*state, "CANCELLED" | "ABORTED" | "REJECTED" | RULED_OUT))
+            .collect();
+        assert_eq!(row["closing_documents"], serde_json::json!(live), "{row}");
+        assert!(row["why"].as_str().unwrap().contains(expected), "{row}");
         assert!(!summary.finalized());
     }
 
@@ -6535,7 +6653,8 @@ mod detached_shift_tests {
     }
 
     /// "Closed" means the tax service has the Z: a detached shift whose Z is not `ACK`, has no
-    /// live Z, or has two closing documents is not closed — the whole finalize refused.
+    /// live Z, or has two live closing documents is not closed — the whole finalize refused. A Z in
+    /// manual reconciliation nobody ruled on is live: the tax service may have it.
     #[tokio::test]
     async fn a_finalize_over_a_detached_shift_whose_z_is_not_one_ack_fails_and_changes_nothing() {
         let not_exactly_one_ack = "not exactly one ACK";
@@ -6545,27 +6664,82 @@ mod detached_shift_tests {
             &[][..],
             &[("Z_REPORT", "CANCELLED")][..],
             &[("Z_REPORT", "ACK"), ("SHIFT_CLOSE", "ACK")][..],
+            &[("Z_REPORT", RULED_OUT)][..],
+            &[("Z_REPORT", "REQUIRES_MANUAL_RECONCILIATION")][..],
+            &[
+                ("Z_REPORT", "REQUIRES_MANUAL_RECONCILIATION"),
+                ("Z_REPORT", "ACK"),
+            ][..],
         ] {
             assert_finalize_refused("CLOSING_LOCAL_PENDING_DRAIN", closing, not_exactly_one_ack)
                 .await;
         }
     }
 
+    /// The refusal is recorded once per session and reason: ten ticks over a detached shift whose
+    /// only closing document waits for a person write one row; the reason changed, one more; the
+    /// first reason again, none.
+    #[tokio::test]
+    async fn a_refused_finalize_is_recorded_once_per_reason() {
+        let (_dir, pool) = fresh_pool().await;
+        let (ns, session, first, _) = finalize_fixture(
+            &pool,
+            "CLOSING_LOCAL_PENDING_DRAIN",
+            &[("Z_REPORT", "REQUIRES_MANUAL_RECONCILIATION")],
+        )
+        .await;
+        for (state, rows) in [
+            ("REQUIRES_MANUAL_RECONCILIATION", 1),
+            ("SENT", 2),
+            ("REQUIRES_MANUAL_RECONCILIATION", 2),
+        ] {
+            sqlx::query("UPDATE fiscal_documents SET state = ? WHERE shift_id = ?")
+                .bind(state)
+                .bind(DbShiftId(first))
+                .execute(&pool)
+                .await
+                .unwrap();
+            for tick in 1..=10 {
+                let ran = commit_finalize_envelope(
+                    &pool,
+                    FN,
+                    session,
+                    &ns,
+                    &mut acked(1),
+                    FinalizeEntry::NormalEligible,
+                )
+                .await;
+                assert!(ran.is_err(), "{state}, tick {tick}");
+                assert_eq!(audit(&pool).await.len(), rows, "{state}, tick {tick}");
+            }
+        }
+        let severities: Vec<String> = sqlx::query_scalar("SELECT severity FROM audit_log")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(severities, ["ERROR", "ERROR"]);
+        let newest = payload_of(&pool, FINALIZE_REFUSED_EVENT).await;
+        assert_eq!(newest["closing_documents"], serde_json::json!(["SENT"]));
+    }
+
     /// Every entry of the finalize closes a detached shift whose one live Z is `ACK` (a dead Z
-    /// beside it does not count): edge 13 with its closing drawer stored, the id named in the
-    /// entry's completion row, the current shift's own edge as before.
+    /// beside it — cancelled, or ruled "not accepted" — does not count): edge 13 with its closing
+    /// drawer stored, the id named in the entry's completion row, the current shift's own edge as
+    /// before.
     #[tokio::test]
     async fn every_finalize_entry_closes_a_detached_shift_whose_z_is_ack() {
-        for entry in [
-            FinalizeEntry::NormalEligible,
-            FinalizeEntry::CrashRecovery,
-            FinalizeEntry::EmptySession,
+        for (entry, dead) in [
+            (FinalizeEntry::NormalEligible, "CANCELLED"),
+            (FinalizeEntry::CrashRecovery, "CANCELLED"),
+            (FinalizeEntry::EmptySession, "CANCELLED"),
+            (FinalizeEntry::NormalEligible, RULED_OUT),
+            (FinalizeEntry::CrashRecovery, RULED_OUT),
         ] {
             let (_dir, pool) = fresh_pool().await;
             let (ns, session, first, second) = finalize_fixture(
                 &pool,
                 "CLOSING_LOCAL_PENDING_DRAIN",
-                &[("Z_REPORT", "CANCELLED"), ("Z_REPORT", "ACK")],
+                &[("Z_REPORT", dead), ("Z_REPORT", "ACK")],
             )
             .await;
             let mut summary = acked(if matches!(entry, FinalizeEntry::NormalEligible) {

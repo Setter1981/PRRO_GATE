@@ -35,7 +35,9 @@ use std::sync::Arc;
 use proptest::prelude::*;
 use sha2::{Digest, Sha256};
 
-use prro::db::models::enums::{DocState, NodeMode, OfflineSessionState, Protocol, ShiftState};
+use prro::db::models::enums::{
+    DocState, DocType, NodeMode, OfflineSessionState, Protocol, ShiftState,
+};
 use prro::db::models::ids::RequestId;
 use prro::db::repositories::cashier_roles::{self, CashierRole};
 use prro::db::repositories::ingress_inbox::{self as inbox, InboxRow, NewInboxEntry};
@@ -202,9 +204,6 @@ pub struct S3Model {
     /// lnd → the session it was minted in, for every offline-origin document (the BEGIN included —
     /// it consumes the session's first code).
     session_of: BTreeMap<i64, String>,
-    /// lnds that reached the tax service — a server fiscal number was stamped (observed at
-    /// `SENT` / `KVT1` / `KVT2` / `ACK`; the number stays when a document moves on).
-    sfn_lnds: BTreeSet<i64>,
     /// lnds the operator's "not accepted" ruling (`NotAccepted` online, `NotAcceptedOffline`
     /// offline) marked chain-superseded: the held document itself, and only it
     /// (`delivery_reservation.rs` `mark_ruled_out`, the sole writer of `chain_superseded_at`).
@@ -220,10 +219,6 @@ pub struct S3Model {
     /// the request, so a send cut off with the service still running is no longer reachable —
     /// a client leaving mid-send no longer cancels it.
     pub wire_crash_is_process_death: bool,
-    /// lnds of the register's BEGIN / END documents — the identity oracle reads every one a step
-    /// mints and checks it against the model's per-session derivation, then records it here, so
-    /// the model can tell a session boundary from a receipt (the frozen model keeps no doc type).
-    boundary_lnds: BTreeSet<i64>,
     known: BTreeSet<i64>,
     z_seq: u64,
     /// What the tax service's answers about the registration leave of the register.
@@ -281,55 +276,6 @@ pub fn skips_unreachable_crash(s3: &S3Model, model: &RefModel, op: &Op) -> bool 
         && !model.session_has_begin
 }
 
-/// The first lnd of the register's CURRENT shift, as the model reads `shift_id = current shift`:
-/// the current shift began at the latest SHIFT_OPEN (the frozen model reads it the same way,
-/// `escalate_orphaned_pending_drain_shift`); with none, the fixture's seeded shift is current and
-/// every document is its own.
-fn current_shift_from(model: &RefModel) -> i64 {
-    model
-        .shift_open_lnds
-        .iter()
-        .next_back()
-        .copied()
-        .unwrap_or(i64::MIN)
-}
-
-/// Fuzzer find 2026-12-13 (seed `cc e90495b2…` in `invariant_fuzzer.multi.regressions`;
-/// adjudicated: production right) — the ONLINE Z's quiescence is the CURRENT shift's.
-///
-/// Production's Z gate (`inline::run_z_dispatch` → `z_builder::z_gate` →
-/// `fiscal_documents::list_shift_pending_receipts_for_z_quiescence`) reads the receipts of the
-/// node's `current_shift_id` only. The frozen online-Z arm (`RefModel::has_z_quiescence_blocker`)
-/// reads every receipt of the register, so an unconfirmed sale of an EARLIER shift refused a Z
-/// that production issues — and rightly: a Z reports its own shift, and the earlier sale is that
-/// shift's (`[OnlineSell([Ack, NotFound]), SellWithClosedShift, OnlineShiftOpen, OnlineZReport]`:
-/// the sale rests SENT in the force-closed shift, the new shift's Z carries no sale).
-///
-/// The frozen check's one exclusion set is `shift_lifecycle_lnds`, so for the Z's step the
-/// receipts of earlier shifts are lent to it — exactly the documents before
-/// [`current_shift_from`], the scope [`S3Model::z_quiescence_pending`] reads — and
-/// [`give_back_earlier_shift_receipts`] takes back what was lent. Returns the lent lnds.
-pub fn lend_earlier_shift_receipts(model: &mut RefModel, op: &Op) -> Vec<i64> {
-    if !matches!(op, Op::OnlineZReport(_)) {
-        return Vec::new();
-    }
-    let lent: Vec<i64> = model
-        .docs
-        .range(..current_shift_from(model))
-        .map(|(lnd, _)| *lnd)
-        .filter(|lnd| !model.shift_lifecycle_lnds.contains(lnd))
-        .collect();
-    model.shift_lifecycle_lnds.extend(lent.iter().copied());
-    lent
-}
-
-/// Undo [`lend_earlier_shift_receipts`] after the step.
-pub fn give_back_earlier_shift_receipts(model: &mut RefModel, lent: &[i64]) {
-    for lnd in lent {
-        model.shift_lifecycle_lnds.remove(lnd);
-    }
-}
-
 impl S3Model {
     /// The model's slice-3 half for a register whose active offline session is `session_hex`
     /// (an offline fixture seeds one), with no cached cashier roles.
@@ -342,13 +288,13 @@ impl S3Model {
 
     /// Fold the model's documents after a step: new documents join the active session (if
     /// offline-origin) and every document seen at a submitted state has a server number.
-    pub fn observe(&mut self, model: &RefModel) {
+    pub fn observe(&mut self, model: &mut RefModel) {
         for (lnd, st) in &model.docs {
             if matches!(
                 st,
                 DocState::Sent | DocState::Kvt1 | DocState::Kvt2 | DocState::Ack
             ) {
-                self.sfn_lnds.insert(*lnd);
+                model.numbered_lnds.insert(*lnd);
             }
             if self.known.insert(*lnd) && model.offline_origin_lnds.contains(lnd) {
                 if let Some(h) = &self.session_hex {
@@ -364,101 +310,32 @@ impl S3Model {
         self.superseded.insert(lnd);
     }
 
-    /// Record the BEGIN / END rows (already checked by the identity oracle).
-    pub fn note_boundaries(&mut self, rows: &BoundaryRows) {
-        self.boundary_lnds
-            .extend(rows.iter().map(|(_, _, lnd)| *lnd));
-    }
-
-    /// Production's Z-quiescence set over the CURRENT shift
-    /// (`fiscal_documents::list_shift_pending_receipts_for_z_quiescence`), in lnd order, every
-    /// clause mirrored:
-    /// - the shift: `shift_id` = the node's current shift — the model's documents from the latest
-    ///   SHIFT_OPEN on (all of them while the fixture's seeded shift is current);
-    /// - the doc type: SELL / RETURN / SERVICE_IN / SERVICE_OUT / CASH_ADVANCE_EPZ — every
-    ///   document of the alphabet that is neither a shift-lifecycle document nor a session
-    ///   boundary;
-    /// - the state: PREPARED / SIGNED / ENCRYPTED / SENDING / SENT / KVT1 / KVT2 /
-    ///   ERROR_RETRYABLE, OR manual reconciliation of a document that got a server number, online or
-    ///   offline, and that nobody ruled out (`UNDECIDED_WITH_NUMBER_SQL`).
-    ///
-    /// No production constant carries the set (it is a SQL literal); this is the model's own fork
-    /// of it, like `MODEL_OFFLINE_ISSUED_STATES`.
-    pub fn z_quiescence_pending(&self, model: &RefModel) -> Vec<(i64, DocState)> {
+    /// Record the BEGIN / END rows (already checked by the identity oracle), so the model tells a
+    /// session boundary from a receipt (it keeps no doc type of its own).
+    pub fn note_boundaries(&mut self, model: &mut RefModel, rows: &BoundaryRows) {
         model
-            .docs
-            .range(current_shift_from(model)..)
-            .filter(|(lnd, _)| {
-                !model.shift_lifecycle_lnds.contains(lnd) && !self.boundary_lnds.contains(lnd)
-            })
-            .filter(|(lnd, st)| {
-                matches!(
-                    st,
-                    DocState::Prepared
-                        | DocState::Signed
-                        | DocState::Encrypted
-                        | DocState::Sending
-                        | DocState::Sent
-                        | DocState::Kvt1
-                        | DocState::Kvt2
-                        | DocState::ErrorRetryable
-                ) || (**st == DocState::RequiresManualReconciliation
-                    && !model.ruled_out_lnds.contains(lnd)
-                    && self.sfn_lnds.contains(lnd))
-            })
-            .map(|(lnd, st)| (*lnd, *st))
-            .collect()
+            .boundary_lnds
+            .extend(rows.iter().map(|(_, _, lnd)| *lnd));
     }
 
     /// An offline `Z_REPORT` at production's Z gate (`inline::run_z_dispatch` →
     /// `z_builder::z_gate`), which runs BEFORE the BEGIN hoist and every acquire
     /// guard: `None` when the Z never reaches the gate (the interpreter's offline-Z arm needs the
     /// node OFFLINE; the Z surface flag; a shift in manual reconciliation takes the senior
-    /// pre-step; a CLOSED shift has no current shift — `ShiftNotOpen` first). Otherwise
+    /// pre-step; a shift no Z may be taken on — CLOSED, or closed offline and waiting for the
+    /// drain — is refused by its state, whatever its receipts wait for). Otherwise
     /// `Some((finalized, blocked))`: the leading contiguous KVT2 run the gate finalizes to ACK
     /// first (pass 1), and whether anything still pending after it (pass 2) holds the Z
-    /// ([`Self::z_goes_over`]) — then it is refused `Z_QUIESCENCE_PENDING`, minting nothing.
+    /// (`RefModel::has_z_quiescence_blocker`, the online Z's too) — then it is refused
+    /// `Z_QUIESCENCE_PENDING`, minting nothing.
     pub fn offline_z_quiescence(&self, model: &RefModel) -> Option<(Vec<i64>, bool)> {
         if !prro::runtime::ingress::z_builder::FULL_Z_SURFACE_READY
             || model.mode != NodeMode::Offline
-            || matches!(
-                model.shift_state,
-                ShiftState::RequiresManualReconciliation | ShiftState::Closed
-            )
+            || RefModel::shift_refusal(DocType::ZReport, model.shift_state, true).is_some()
         {
             return None;
         }
-        let pending = self.z_quiescence_pending(model);
-        let finalized: Vec<i64> = pending
-            .iter()
-            .take_while(|(_, st)| *st == DocState::Kvt2)
-            .map(|(lnd, _)| *lnd)
-            .collect();
-        let rest = &pending[finalized.len()..];
-        let blocked = !rest.is_empty() && !self.z_goes_over(model, rest);
-        Some((finalized, blocked))
-    }
-
-    /// Production's `z_builder::z_gate` over what is still pending after its strict pass (bd
-    /// `PRRO_GATE-tqmr`), every clause mirrored: the node OFFLINE, or ONLINE with the shift over
-    /// 24 h (`Budgets::shift_over_24h`, whatever the lifted limits — `None`: a shift without a
-    /// SHIFT_OPEN has no age); and EVERY document pending of the kind
-    /// `fiscal_documents::awaits_only_confirmation` names — born online, numbered by the tax
-    /// service, `SENT` / `KVT1` / `KVT2`. The gate's other kind, the resting hold an OFFLINE register
-    /// sells over, has no clause: no lane of this model leaves a hold on an OFFLINE register
-    /// (`RefModel`'s fence); the link lane reaches it (`lane::REACH`, "a Z over a held receipt").
-    fn z_goes_over(&self, model: &RefModel, rest: &[(i64, DocState)]) -> bool {
-        (model.mode == NodeMode::Offline
-            || model.mode == NodeMode::Online
-                && model
-                    .time
-                    .shift_seconds()
-                    .is_some_and(|s| s >= crate::time_model::SHIFT_LIMIT_SECONDS))
-            && rest.iter().all(|(lnd, st)| {
-                matches!(st, DocState::Sent | DocState::Kvt1 | DocState::Kvt2)
-                    && !model.offline_origin_lnds.contains(lnd)
-                    && self.sfn_lnds.contains(lnd)
-            })
+        Some((model.z_strict_pass().0, model.has_z_quiescence_blocker()))
     }
 
     /// The local numbers of the documents an offline Z asked for NOW is let through over — what its
@@ -466,10 +343,10 @@ impl S3Model {
     /// Z waits, or never reaches the gate.
     pub fn offline_z_goes_over(&self, model: &RefModel) -> Vec<i64> {
         match self.offline_z_quiescence(model) {
-            Some((finalized, false)) => self.z_quiescence_pending(model)[finalized.len()..]
-                .iter()
-                .map(|(lnd, _)| *lnd)
-                .collect(),
+            Some((_, false)) => {
+                let (_, rest) = model.z_strict_pass();
+                rest.into_iter().map(|(lnd, _)| lnd).collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -480,12 +357,8 @@ impl S3Model {
         let reaches = prro::runtime::ingress::z_builder::FULL_Z_SURFACE_READY
             && model.mode == NodeMode::Online
             && model.shift_state == ShiftState::Opened;
-        let rest: Vec<(i64, DocState)> = self
-            .z_quiescence_pending(model)
-            .into_iter()
-            .skip_while(|(_, st)| *st == DocState::Kvt2)
-            .collect();
-        if reaches && self.z_goes_over(model, &rest) {
+        let (_, rest) = model.z_strict_pass();
+        if reaches && model.z_goes_over(&rest) {
             rest.into_iter().map(|(lnd, _)| lnd).collect()
         } else {
             Vec::new()
@@ -591,7 +464,7 @@ impl S3Model {
             st == DocState::Ack
                 || (matches!(st, DocState::Sent | DocState::Kvt1 | DocState::Kvt2)
                     && !model.offline_origin_lnds.contains(&lnd)
-                    && self.sfn_lnds.contains(&lnd))
+                    && model.numbered_lnds.contains(&lnd))
         };
         if !(model.docs.get(&open_lnd)).is_some_and(|st| accepted(open_lnd, *st)) {
             return ZByVerdict::Refused("SHIFT_RELEASE_SHIFT_OPEN_NOT_ACCEPTED");
@@ -676,7 +549,7 @@ impl S3Model {
         );
         if let (true, Some(hex)) = (session_active, &self.session_hex) {
             for (lnd, _) in self.session_of.iter().filter(|(_, h)| *h == hex) {
-                if self.sfn_lnds.contains(lnd) {
+                if model.numbered_lnds.contains(lnd) {
                     return ZByVerdict::Refused("SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE");
                 }
                 let st = model.docs.get(lnd).copied().unwrap_or(DocState::Prepared);
@@ -771,10 +644,10 @@ pub async fn active_session_hex(ctx: &FuzzCtx) -> Option<String> {
 /// production carries the ruled shift's accepted sales.
 ///
 /// Neither half can move inside a fault window on a held shift: `cash_balance_kop` is written
-/// only when a shift row is created and at its CLOSED edge, and nothing is issued into a held
-/// shift (asserted: the shift's document count). So the model keeps its OWN anchor and legs for
-/// it; the states that decide which legs count are still adopted from the ledger, and the drawer
-/// is still derived per read — the model mirrors production's derivation, not its number.
+/// only when a shift row is created and at its CLOSED edge, and nothing but a session's END is issued
+/// into a held shift (asserted: the count of its other documents). So the model keeps its OWN anchor
+/// and legs for it; the states that decide which legs count are still adopted from the ledger, and the
+/// drawer is still derived per read — the model mirrors production's derivation, not its number.
 ///
 /// The shift's Z payment forms go the same way (CI find on #541, `harness_slice3` seed
 /// `cc 00f44a40…a216`, adjudicated MODEL gap). The re-sync scopes `forms_by_lnd` by the same
@@ -823,8 +696,8 @@ impl HeldShiftDrawer {
         assert_eq!(
             shift_doc_count(ctx, &held.shift_id).await,
             held.shift_docs,
-            "slice 3: a fault window bound a document to a shift held in manual reconciliation — \
-             the model's kept drawer has no leg for it (extend `HeldShiftDrawer`)"
+            "slice 3: a fault window bound a document (not a session's END) to a shift held in \
+             manual reconciliation — the model's kept drawer has no leg for it (extend `HeldShiftDrawer`)"
         );
         model.opening_cash_kop = held.opening_cash_kop;
         model.cash_by_lnd = held.cash_by_lnd;
@@ -844,10 +717,14 @@ async fn current_shift_id(ctx: &FuzzCtx) -> Option<Vec<u8>> {
     .flatten()
 }
 
-/// How many documents of the register are bound to `shift_id`.
+/// How many documents of the register are bound to `shift_id` — but for the END of an offline session:
+/// it carries no money, and the drain makes it for a session it finishes beside a held shift
+/// (`delivery_resume::session_to_finish_beside_the_shift`). A BEGIN is counted: it is issued only for
+/// a document the shift guard admits, so one bound to a held shift is a finding.
 async fn shift_doc_count(ctx: &FuzzCtx, shift_id: &[u8]) -> i64 {
     sqlx::query_scalar(
-        "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ? AND shift_id = ?",
+        "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ? AND shift_id = ? \
+           AND doc_type <> 'OFFLINE_SESSION_END'",
     )
     .bind(ctx.fn_id())
     .bind(shift_id)

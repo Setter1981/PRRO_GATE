@@ -637,11 +637,7 @@ async fn a_begin_alone(g: &Gateway, earlier_shift: bool) {
         issue_online(g, CASHIER_A, "Z_REPORT", "first-z", NO_GOODS).await;
     }
     go_offline(g, 10).await;
-    assert_ne!(
-        ask_to_open(g, &*g.wp, None, "open-no-cashier").await,
-        200,
-        "fixture: the opening is refused"
-    );
+    an_opening_refused_after_the_begin(g, "open-no-cashier").await;
     assert_eq!(
         of_the_session(pool).await,
         begin_alone("OFFLINE_LOCAL_ACK"),
@@ -771,39 +767,6 @@ async fn r13_the_same_session_whose_end_lost_its_answer_comes_back() {
     }
 }
 
-/// The write path as the service's binding runs it, in the caller's own task: dropped with it.
-struct InThisTask<'g>(&'g Gateway);
-#[async_trait::async_trait]
-impl prro::runtime::ingress::seam::WritePathEntry for InThisTask<'_> {
-    async fn fiscalize(
-        &self,
-        row: &prro::db::repositories::ingress_inbox::InboxRow,
-    ) -> Result<
-        prro::runtime::ingress::seam::FiscalOutcome,
-        prro::runtime::ingress::seam::FiscalError,
-    > {
-        use prro::services::time_budget::{SystemClock, TimeBudgetGate};
-        let app = &self.0.app;
-        let binding = self.0.registry.get(FN).expect("the register's binding");
-        let sign_ctx = binding
-            .signer_for(row.signed_by_cashier_id.as_deref())
-            .expect("the cashier's key");
-        let gate = app.acquire_fn_gate(FN).await;
-        let toggles = app.config().offline.enforcement_toggles();
-        prro::services::write_path::inline::run(
-            app.db(),
-            app.db_secure(),
-            binding.dps.as_ref(),
-            sign_ctx,
-            &fn_sign(),
-            &gate,
-            row,
-            TimeBudgetGate::new(&SystemClock, toggles).with_register_keys(binding),
-        )
-        .await
-    }
-}
-
 /// R14. The process dies between the BEGIN and the opening it was issued for: the request is
 /// advanced one step at a time and dropped the moment the BEGIN is issued, nothing of the opening
 /// made. The service starts again, the link comes back — and so does the register.
@@ -919,7 +882,7 @@ async fn r16_the_same_session_after_a_refused_online_opening() {
         assert_eq!(projection(pool).await, ("CLOSED".into(), None), "fixture");
 
         go_offline(&g, 10).await;
-        assert_ne!(ask_to_open(&g, &*g.wp, None, "open-no-cashier").await, 200);
+        an_opening_refused_after_the_begin(&g, "open-no-cashier").await;
         assert_eq!(
             of_the_session(pool).await,
             begin_alone("OFFLINE_LOCAL_ACK"),

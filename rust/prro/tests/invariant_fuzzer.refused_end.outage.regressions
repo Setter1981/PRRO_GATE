@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 2aa4b690119fe68ec0242e4984ba148a3eceb90c13c09a016516286f5c122ef1 # no seed on main daba08077
+cc ddff001d95fdd999f37a2e89c5ad31c4eb689424b232e7e5f0e75a447002418e # no seed on main daba08077
+cc db23ad47bb84d4cb25e7a6d5c613d69e8c79080222da3dbe99f4b4d1f9984a90 # too strict an assertion of the harness: the drain made the END beside a shift in manual reconciliation, no answer came, and the END was taken for a document with money; shrinks to case = OutageCase { codes: 20, carry: false, lifted: Lifted { session_36h: false, month_168h: false }, steps: [Core(OfflineSell), Core(AdvanceClock(44287)), Core(OfflineZReport), Core(AdvanceClock(42113)), OfflineShiftOpenBy(0), Core(GoOnline(DpsScript([Aimed { from_end: 2, how: SignerNotRegistered }]))), Core(GoOnline(DpsScript([Ack, Ack]))), GoOffline, Core(OfflineSell), Core(GoOnline(DpsScript([Aimed { from_end: 0, how: SignerNotRegistered }]))), Core(OperatorComplete(NotAcceptedOffline)), Core(Basket(Excise)), Core(GoOnlineWithoutBacklog)] }

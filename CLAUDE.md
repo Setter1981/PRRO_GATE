@@ -256,6 +256,9 @@ tax service cannot be reached: `drain_interrupt::sell_over_online_hold` moves `S
 in one transaction and touches neither the document nor the seed. It is called on the held-probe
 tick and before a request (`auto_entry::ensure_for`), under the write lease; where the register may
 not work offline it stays stopped, with one `AUTO_GO_OFFLINE_NOT_ENTERED` per hold and reason.
+Only a stopped register is judged. For a new session its shift must be `OPENED`; back into its own
+session, still `OPEN` (a restart put the stop back), the shift is not judged — it may have been
+closed or opened offline there (`auto_entry::EntryInto`, bd `PRRO_GATE-9dvx`).
 After the return the held document is settled FIRST. Taken: the seed stays at the tail's last hash
 and the drain re-chains the tail onto it (cause `held_online_accepted`). It may be resent although
 the seed has moved only while no byte of that tail has left (`only_an_undelivered_tail_stands_over`).
@@ -344,6 +347,12 @@ a new place that decides one of these calls the function, it does not restate th
   (before the start's orphan branch, in any node mode, the mode left alone); an older undecided
   document does not stop it; a document of an offline session is not this case — its refusal is
   the drain's.
+- Is a shift's opening / closing document alive (not `ABORTED` / `REJECTED` / `CANCELLED`, not
+  ruled out): `fiscal_documents::live_shift_document_sql!` — the orphan check, the close of a
+  detached shift, the return after a ruling and the shift's view (bd `PRRO_GATE-ipiu`: a ruled-out Z
+  once kept the shift's second Z from closing it, and the register rested `GOING_ONLINE`). A finalize
+  of an offline session that is refused writes one Error row `OFFLINE_DRAIN_FINALIZE_REFUSED` per
+  session and reason. Open: a detached shift whose closing Z is undecided still refuses, with the row.
 - Would the shift guard admit a document of this type over a shift in this state:
   `stage_acquire::shift_guard_admits` — the guard, the offline session's BEGIN and the close
   reserve; a repeated SHIFT_OPEN over an open shift issues no BEGIN and spends no code.
@@ -483,6 +492,26 @@ requests keep their rows); a `503` decided after the document was made and `ABOR
 key refused, and the repeat answers `422 INBOX_REJECTED`. A blank key is `400 BAD_REQUEST_KEY` on
 the POST and the GET. Every refusal code has a status of its own
 (`tests/every_refusal_code_has_a_status.rs`).
+
+**A request that names no cashier, and which refusal speaks** (operator's decision 2026-12-29, bd
+`PRRO_GATE-52qe` / `s3yt` / `k485`). A request without a cashier is not refused for that: a
+`SHIFT_OPEN` is given the register's primary cashier, a document of the types of
+`signer_guard::signed_only_by_the_opener` (a sale, a return, service cash, the cash advance) — the
+cashier who opened the shift. ONE place, `inline::with_its_cashier`, called by the binding before
+the key is chosen, writes the name into the request's row (`ingress_inbox::name_the_cashier_of_new`,
+only while `NEW` and unnamed). With no shift the answer is the shift's as before; another cashier
+named on such a document is refused before anything is minted, `SIGNER_CASHIER_MISMATCH`, the cash
+advance included. An unknown cashier, a cashier without a key and a register with no primary
+cashier are refused before the session's BEGIN, so a cash program's request can no longer leave a
+BEGIN alone over no shift (`tests/begin_alone_still_reachable.rs`; the ledger an earlier version
+left, and a process that died, still can). A time limit speaks LAST: where the register refuses the
+document anyway (`stage_acquire::register_refuses` — no open shift, a closing one) the answer is
+that refusal, not `SHIFT_DURATION_LIMIT_EXCEEDED`; under a suspicion the limits are not judged. A
+Z / `SHIFT_CLOSE` over a shift already `CLOSED` answers `NO_OPEN_SHIFT`, over one closing offline
+`SHIFT_CLOSING_IN_FLIGHT` — never the Z gate's `Z_QUIESCENCE_PENDING` — where the register issues
+documents at all (`stage_acquire::works_as`). The cash floor's refusal names the operation asked.
+The fuzzer holds these by a table of its own (`invariant_fuzzer/refusals.rs`; lanes
+`harness_closed_shift`, `harness_cashier_named`).
 
 **The register's header** (what the signed bytes do not carry; migration `056`'s snapshot is cut
 from it): ONE action, `admin_w4_z0::set_register_header_by` — `prro admin set-header` and the

@@ -606,11 +606,9 @@ fn refused_op(op: Op) -> Op {
 }
 
 /// Does the core model expect `op` to mint (the request reaches the shift-close role check / the
-/// wire)? A dry run on a copy, with the slice-3 lending of the online Z's earlier-shift receipts.
+/// wire)? A dry run on a copy.
 fn mints(model: &RefModel, op: &Op) -> bool {
-    let mut probe = model.clone();
-    let _lent = slice3::lend_earlier_shift_receipts(&mut probe, op);
-    matches!(probe.apply(op), ExpectedOutcome::Mutated(_))
+    matches!(model.clone().apply(op), ExpectedOutcome::Mutated(_))
 }
 
 /// Predict one step.
@@ -710,10 +708,11 @@ fn plan_doc(
         RKind::Sell | RKind::Return | RKind::ServiceIn | RKind::ServiceOut | RKind::Rounded(_) => {
             // #514 — only the shift's opener signs its sales, returns and service cash: anybody
             // else is refused pre-acquire, online and offline, before anything is minted.
-            if early_signer_refusal(reg, model, who) {
+            let doc = model.time_judged_doc(&op);
+            if let Some(code) = doc.and_then(|doc| model.signer_refusal(doc)) {
                 return Plan::Refused {
                     op,
-                    code: Some("SIGNER_CASHIER_MISMATCH"),
+                    code: Some(code),
                 };
             }
         }
@@ -748,19 +747,8 @@ fn plan_doc(
             // an offline register with no active shift of its own, or with one closing in the
             // drain, refuses, before anything is minted, a cashier who is the opener of a shift
             // active on another register (`model.cashier_busy_elsewhere`, set by the lane from
-            // the other registers). The code reserve and the time limits are asked before it.
-            if offline
-                && model.cashier_busy_elsewhere
-                && matches!(
-                    model.shift_state,
-                    ShiftState::Created
-                        | ShiftState::Closed
-                        | ShiftState::Error
-                        | ShiftState::ClosingLocalPendingDrain
-                )
-                && !model.close_reserve_refuses(DocType::ShiftOpen)
-                && model.time_would_refuse(DocType::ShiftOpen).is_none()
-            {
+            // the other registers). When it is this question that refuses is the model's order.
+            if model.refusal_code(DocType::ShiftOpen, 0) == Some("CASHIER_SHIFT_OPEN_ELSEWHERE") {
                 // The interpreter reports the refusal as the `FiscalError`'s Debug, which names
                 // this variant (its HTTP code, CASHIER_SHIFT_OPEN_ELSEWHERE, is pinned by
                 // `tests/offline_open_cashier_busy_elsewhere.rs`).
@@ -784,12 +772,6 @@ fn plan_doc(
         kind: Some(kind),
         wire,
     }
-}
-
-/// #514's early check, as the model predicts it: a shift is open (`OPENED` /
-/// `OPENED_LOCAL_PENDING_DRAIN`) and the request names somebody other than its opener.
-pub fn early_signer_refusal(reg: &RegReality, model: &RefModel, who: &str) -> bool {
-    locally_open(model) && reg.opener.as_deref() != Some(who)
 }
 
 fn plan_drain(

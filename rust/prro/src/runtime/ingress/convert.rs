@@ -325,14 +325,16 @@ pub enum ConvertError {
     #[error("return_check_number is not a fiscal number: {reason}")]
     ReturnCheckNumberInvalid { reason: &'static str },
 
-    /// **INV-21** — RETURN would drive cash-on-hand below zero.
+    /// **INV-21** — a RETURN, a SERVICE_OUT or a cash advance to a card would drive cash-on-hand
+    /// below zero.
     /// Fail-closed before inbox insert (row-less), HTTP 422, code CASH_INSUFFICIENT.
     ///
     /// `cash_on_hand_kop` = current cash-on-hand for the FN's open shift;
-    /// `return_cash_kop`  = cash leg of the RETURN being attempted.
+    /// `return_cash_kop`  = the cash the operation would hand out. Which operation it is the
+    /// caller knows: the ingress's answer names it (`handler::convert_refusal_text`).
     #[error(
-        "INV-21: RETURN would drive cash below zero — \
-         cash_on_hand {cash_on_hand_kop} kop < return {return_cash_kop} kop (fail-closed)"
+        "INV-21: the cash handed out would drive cash below zero — \
+         cash_on_hand {cash_on_hand_kop} kop < {return_cash_kop} kop (fail-closed)"
     )]
     CashInsufficient {
         cash_on_hand_kop: i64,

@@ -1020,20 +1020,21 @@ async fn a_refusal_that_terminalised_its_row_keeps_it() {
     reg.stop().await;
 }
 
-/// A refusal the caller must act on (`422`): a shift open that names no cashier, a Z by a cashier
-/// who neither opened the shift nor is a senior one. Refused, nothing issued — both used to read
-/// `500`, "unknown" — and recorded: the same key is answered the recorded refusal.
+/// A refusal the caller must act on (`422`): a shift open by a cashier the register does not have
+/// (one that names nobody is the primary's, `request_without_a_cashier.rs`), a Z by a cashier who
+/// neither opened the shift nor is a senior one. Refused, nothing issued, and recorded: the same
+/// key is answered the recorded refusal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refusal_over_the_cashier_is_a_422_and_keeps_its_row() {
     let reg = Register::start(Arc::new(SystemClock), Keys::Loaded, false).await;
     let nobody = command_body("SHIFT_OPEN", "idem-nobody").replace(
         &format!("\"cashier_id\":\"{CASHIER}\""),
-        "\"cashier_id\":null",
+        "\"cashier_id\":\"nobody-here\"",
     );
     let first = reg.post(&nobody).await;
     assert_eq!(
         first.status_and_code(),
-        (422, "SHIFT_OPEN_MISSING_CASHIER"),
+        (422, "CASHIER_NOT_REGISTERED"),
         "{first:?}"
     );
     assert_eq!(reg.docs("SHIFT_OPEN").await, 0);

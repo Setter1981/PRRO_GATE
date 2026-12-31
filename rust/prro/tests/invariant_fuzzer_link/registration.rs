@@ -27,10 +27,11 @@
 //! **The properties**, after every answer, every round and every step:
 //! - D1 — the mode is the table's;
 //! - D2 — a register blocked by a suspicion stays `BLOCKED` until the tax service answers about it;
-//!   a request of it is refused `NODE_BLOCKED`; no wire call but the registration question is made
-//!   for it (a person's own press and the held resolver may ask); while a suspicion stands nothing
-//!   is sent for the register in any mode, and the rulings and the actions that let it go on are
-//!   refused;
+//!   a request of it is refused `NODE_BLOCKED`, or by one of the refusals given before the node is
+//!   looked at where that one is true ([`BEFORE_THE_NODE`]); no wire call but the registration
+//!   question is made for it (a person's own press and the held resolver may ask); while a
+//!   suspicion stands nothing is sent for the register in any mode, and the rulings and the
+//!   actions that let it go on are refused;
 //! - D3 — while a suspicion stands no document of the register is minted, in any mode
 //!   (`stage_acquire`, Step 3a′; the entries before it and the drain), and from the first `-13`
 //!   about a register off the books on, none of it is issued;
@@ -227,6 +228,193 @@ impl Book {
     }
 }
 
+// ─── what is told before the node is looked at ────────────────────────────────────
+
+/// What a request asked and what it found in the register's own ledger.
+#[derive(Debug, Clone, Default)]
+pub struct Stood {
+    command: &'static str,
+    /// The cash it takes out of the drawer.
+    cash_asked_kop: i64,
+    /// The current shift's drawer; 0 with no shift at work.
+    drawer_kop: i64,
+    has_shift: bool,
+    in_manual_reconciliation: bool,
+    /// The current shift's receipts whose outcome is not known.
+    unsettled: i64,
+    /// The request's cashier is a senior one.
+    senior: bool,
+    mode: String,
+}
+
+/// The cash a request takes out of the drawer.
+fn cash_asked(command: &str, payload: &str) -> i64 {
+    let payload: serde_json::Value = serde_json::from_str(payload).expect("a wire payload");
+    let legs = |cash_only: bool| -> i64 {
+        (payload["payments"].as_array().into_iter().flatten())
+            .filter(|leg| !cash_only || leg["type"] == "CASH")
+            .filter_map(|leg| leg["amount_kopecks"].as_i64())
+            .sum()
+    };
+    match command {
+        "RETURN" => legs(true),
+        "SERVICE_OUT" => payload["totals"]["return_kopecks"].as_i64().unwrap_or(0),
+        "CASH_ADVANCE_EPZ" => legs(false),
+        _ => 0,
+    }
+}
+
+/// One refusal given before the acquire looks at the node (`stage_acquire`, Step 3a).
+struct Told {
+    code: &'static str,
+    commands: &'static [&'static str],
+    /// The ledger under which it is the true answer.
+    holds: fn(&Stood) -> bool,
+    /// Given before the look at a deregistered register too (`inline::run`'s first line).
+    over_the_verdict: bool,
+    counter: &'static str,
+}
+
+const Z_CLASS: &[&str] = &["Z_REPORT", "SHIFT_CLOSE"];
+
+/// EVERY refusal a lane's request may get before the acquire looks at the node, for D2: nothing is
+/// issued and no call is made under any of them, only the reason told is not the node's. Which one
+/// answers first is bd `PRRO_GATE-7yp9`. Not here, so a finding if the lane ever meets one: the
+/// payload's own refusals, a cashier the register does not know or another than the opener, a key
+/// about to end, the time limits (a case is shorter than a day) and every fault.
+const BEFORE_THE_NODE: &[Told] = &[
+    // `ingress/convert.rs`, INV-21's three guards: no row is written, the key stays free. The lane
+    // itself lets it through only over a shift that is not open (`Case::send`).
+    Told {
+        code: "CASH_INSUFFICIENT",
+        commands: &["RETURN", "SERVICE_OUT", "CASH_ADVANCE_EPZ"],
+        holds: |s| s.drawer_kop < s.cash_asked_kop,
+        over_the_verdict: true,
+        counter: "registration: a request refused by the cash floor before the node",
+    },
+    // `inline::run_z_dispatch`: there is nothing to close, whatever the node is.
+    Told {
+        code: "NO_OPEN_SHIFT",
+        commands: Z_CLASS,
+        holds: |s| !s.has_shift,
+        over_the_verdict: false,
+        counter: "registration: a Z refused with no shift before the node",
+    },
+    // `inline::run_z_dispatch`, the Z gate: it exempts nothing in the modes that refuse. `503` as
+    // the block is.
+    Told {
+        code: "Z_QUIESCENCE_PENDING",
+        commands: Z_CLASS,
+        holds: |s| s.unsettled > 0,
+        over_the_verdict: false,
+        counter: "registration: KNOWN LIMIT 7yp9, a Z refused by its gate before the node",
+    },
+    // `inline::release_for_senior_z`: the true answer over such a shift in every mode.
+    Told {
+        code: "SHIFT_RELEASE_NEEDS_SENIOR_CASHIER",
+        commands: &["Z_REPORT"],
+        holds: |s| s.in_manual_reconciliation && !s.senior,
+        over_the_verdict: false,
+        counter: "registration: a Z that needs a senior cashier, refused before the node",
+    },
+    // The same, `shift_release::check`: a `422` for a reason that passes (bd `PRRO_GATE-7yp9`).
+    Told {
+        code: "SHIFT_RELEASE_NODE_MODE",
+        commands: &["Z_REPORT"],
+        holds: |s| {
+            s.in_manual_reconciliation
+                && s.senior
+                && !["ONLINE", "GOING_ONLINE"].contains(&&*s.mode)
+        },
+        over_the_verdict: false,
+        counter: "registration: KNOWN LIMIT 7yp9, a senior cashier's Z refused 422 for the mode",
+    },
+];
+
+/// The entry of [`BEFORE_THE_NODE`] by which `said` is the true answer to the request.
+fn told_before_the_node(said: &str, stood: &Stood) -> Option<&'static Told> {
+    (BEFORE_THE_NODE.iter())
+        .find(|t| t.code == said && t.commands.contains(&stood.command) && (t.holds)(stood))
+}
+
+/// Each refusal is admitted for its own requests, over its own ledger, and for nothing else.
+#[test]
+fn d2_admits_a_refusal_before_the_node_only_where_it_is_true() {
+    let blocked = |command| Stood {
+        command,
+        has_shift: true,
+        mode: "BLOCKED".into(),
+        ..Stood::default()
+    };
+    let cash = |command, drawer_kop| Stood {
+        cash_asked_kop: 1_000,
+        drawer_kop,
+        ..blocked(command)
+    };
+    let no_shift = |command| Stood {
+        has_shift: false,
+        ..blocked(command)
+    };
+    let waits = |command| Stood {
+        unsettled: 1,
+        ..blocked(command)
+    };
+    let manual = |command, senior| Stood {
+        in_manual_reconciliation: true,
+        senior,
+        ..blocked(command)
+    };
+    let in_mode = |mode: &str| Stood {
+        mode: mode.into(),
+        ..manual("Z_REPORT", true)
+    };
+    let senior_at_an_open_shift = Stood {
+        senior: true,
+        ..blocked("Z_REPORT")
+    };
+    let needs_senior = "SHIFT_RELEASE_NEEDS_SENIOR_CASHIER";
+    let node_mode = "SHIFT_RELEASE_NODE_MODE";
+    let table = [
+        ("CASH_INSUFFICIENT", cash("RETURN", 999), true),
+        ("CASH_INSUFFICIENT", cash("SERVICE_OUT", 0), true),
+        ("CASH_INSUFFICIENT", cash("CASH_ADVANCE_EPZ", 0), true),
+        ("CASH_INSUFFICIENT", cash("RETURN", 1_000), false),
+        ("CASH_INSUFFICIENT", cash("SELL", 0), false),
+        ("CASH_INSUFFICIENT_IN_LEASE", cash("RETURN", 0), false),
+        ("NO_OPEN_SHIFT", no_shift("Z_REPORT"), true),
+        ("NO_OPEN_SHIFT", no_shift("SHIFT_CLOSE"), true),
+        ("NO_OPEN_SHIFT", blocked("Z_REPORT"), false),
+        ("NO_OPEN_SHIFT", no_shift("SELL"), false),
+        ("Z_QUIESCENCE_PENDING", waits("Z_REPORT"), true),
+        ("Z_QUIESCENCE_PENDING", waits("SHIFT_CLOSE"), true),
+        ("Z_QUIESCENCE_PENDING", blocked("Z_REPORT"), false),
+        ("Z_QUIESCENCE_PENDING", waits("SELL"), false),
+        (needs_senior, manual("Z_REPORT", false), true),
+        (needs_senior, manual("Z_REPORT", true), false),
+        (needs_senior, blocked("Z_REPORT"), false),
+        (needs_senior, manual("SHIFT_CLOSE", false), false),
+        (node_mode, in_mode("BLOCKED"), true),
+        (node_mode, in_mode("STOP_MODE"), true),
+        (node_mode, in_mode("ONLINE"), false),
+        (node_mode, in_mode("GOING_ONLINE"), false),
+        (node_mode, manual("Z_REPORT", false), false),
+        (node_mode, senior_at_an_open_shift, false),
+        (node_mode, manual("SHIFT_CLOSE", true), false),
+        ("SHIFT_RELEASE_NO_RULING", manual("Z_REPORT", true), false),
+        ("INBOX_REJECTED", no_shift("Z_REPORT"), false),
+        ("ACQUIRE_INTERNAL", blocked("SELL"), false),
+    ];
+    for (said, stood, admitted) in table {
+        let told = told_before_the_node(said, &stood);
+        assert_eq!(told.is_some(), admitted, "{said} over {stood:?}");
+    }
+    let over_the_verdict: Vec<&str> = (BEFORE_THE_NODE.iter())
+        .filter(|t| t.over_the_verdict)
+        .map(|t| t.code)
+        .collect();
+    assert_eq!(over_the_verdict, ["CASH_INSUFFICIENT"]);
+}
+
 /// The registration part's state of a case.
 pub struct Books {
     regs: Vec<Book>,
@@ -313,7 +501,9 @@ impl Case {
         }
     }
 
-    /// WORKING, or — a register off the books — over.
+    /// WORKING, or — a register off the books — over. A register that a glitch found stopped is
+    /// `ONLINE` when its stop ends and mints nothing until the next answer about its registration:
+    /// not WORKING yet.
     pub(super) async fn working_or_over(&self, reg: usize) -> Result<(), String> {
         if self.off_the_books(reg) {
             let mode = gateway::node_mode(self.lane.db(), &self.fn_of(reg)).await;
@@ -321,6 +511,8 @@ impl Case {
                 "DEREGISTERED" => Ok(()),
                 _ => Err(format!("the node is {mode}")),
             }
+        } else if self.suspected(reg) {
+            Err("a suspicion of its registration stands".into())
         } else {
             self.working(reg).await
         }
@@ -670,18 +862,74 @@ impl Case {
                 self.person
                     .count(format!("registration: a request refused {said}"));
             }
-            // The drawer is looked at before the node. The lane has let the floor's refusal through
-            // only over a shift that is not open (`Case::send`): nothing is issued either way.
-            (Some((property, _)), Ans::Refused(said)) if said.starts_with("CASH_INSUFFICIENT") => {
-                self.person.count(format!(
-                    "registration: a request refused by the cash floor before the node ({})",
-                    &property[..2]
-                ))
+            (Some((property, code)), other) => {
+                let told = match other {
+                    Ans::Refused(said) => told_before_the_node(said, &self.stood),
+                    _ => None,
+                };
+                match told.filter(|t| property == D2 || t.over_the_verdict) {
+                    Some(t) => (self.person).count(format!("{} ({})", t.counter, &property[..2])),
+                    None => self.fail(
+                        property,
+                        format!(
+                            "r{reg}: a request answered {other:?}, not refused {code}; it found {:?}",
+                            self.stood
+                        ),
+                    ),
+                }
             }
-            (Some((property, code)), other) => self.fail(
-                property,
-                format!("r{reg}: a request answered {other:?}, not refused {code}"),
-            ),
+        }
+    }
+
+    /// What a fresh request finds in the register's own ledger ([`BEFORE_THE_NODE`]).
+    pub(super) async fn stood_before(&mut self, reg: usize, command: &'static str, payload: &str) {
+        if self.books.is_none() {
+            self.stood = Stood::default();
+        } else {
+            let fn_id = self.fn_of(reg);
+            let pool = self.lane.db();
+            let (mode, shift_state, has_shift): (String, String, bool) = sqlx::query_as(
+                "SELECT mode, shift_state, current_shift_id IS NOT NULL FROM node_state \
+                 WHERE fiscal_number = ?",
+            )
+            .bind(&fn_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            // The shift's receipts nobody knows the end of, as the Z gate counts them.
+            let unsettled: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM fiscal_documents d \
+                 JOIN node_state n ON n.fiscal_number = d.fiscal_number \
+                                  AND n.current_shift_id = d.shift_id \
+                 WHERE d.fiscal_number = ? \
+                   AND d.doc_type IN ('SELL', 'RETURN', 'SERVICE_IN', 'SERVICE_OUT', \
+                                      'CASH_ADVANCE_EPZ') \
+                   AND (d.state NOT IN ('ACK', 'OFFLINE_LOCAL_ACK', 'REJECTED', 'CANCELLED', \
+                                        'ABORTED', 'REQUIRES_MANUAL_RECONCILIATION') \
+                        OR (d.state = 'REQUIRES_MANUAL_RECONCILIATION' \
+                            AND d.chain_superseded_at IS NULL \
+                            AND COALESCE(d.server_fiscal_no, '') != ''))",
+            )
+            .bind(&fn_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            let drawer_kop = prro::services::cash_ledger::cash_on_hand_for_fn(pool, &fn_id)
+                .await
+                .unwrap();
+            let cashier = &self.lane.registers[reg].cashier;
+            let senior =
+                prro::db::repositories::cashier_roles::is_senior(pool, &fn_id, cashier).await;
+            self.stood = Stood {
+                command,
+                cash_asked_kop: cash_asked(command, payload),
+                drawer_kop,
+                has_shift,
+                in_manual_reconciliation: shift_state == "REQUIRES_MANUAL_RECONCILIATION",
+                unsettled,
+                senior: senior.unwrap(),
+                mode,
+            };
         }
     }
 
@@ -717,6 +965,8 @@ impl Case {
     pub(super) async fn d5_everybody_else_sells(&mut self) {
         let regs = self.books.as_ref().map_or(0, |b| b.regs.len());
         let gone = (0..regs).any(|reg| self.off_the_books(reg));
+        // A kill whose call the case never reached is over with the case.
+        self.lane.link.disarm_kill();
         for reg in 0..regs {
             // A glitch nobody met is over by now.
             self.lane.link.glitch(&self.fn_of(reg), 0, false);
