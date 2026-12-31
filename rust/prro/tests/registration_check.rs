@@ -1324,7 +1324,9 @@ async fn the_page_asks_and_says_what_the_tax_service_answered() {
     let form = [("csrf", csrf.as_str())];
     let confirm = send(&router, post(&action, Some(&cookie), &form)).await;
     assert!(
-        confirm.body.contains("Касу з обліку ця перевірка не знімає"),
+        confirm
+            .body
+            .contains("Касу з обліку ця перевірка не знімає"),
         "{}",
         confirm.body
     );
@@ -1359,7 +1361,11 @@ async fn the_page_asks_and_says_what_the_tax_service_answered() {
         form.extend(fields);
         post(&action, Some(&cookie), &form)
     };
-    let wrong = send(&router, sent(vec![("typed_number", "123"), ("confirm", "1")])).await;
+    let wrong = send(
+        &router,
+        sent(vec![("typed_number", "123"), ("confirm", "1")]),
+    )
+    .await;
     assert!(wrong.body.contains("введіть її номер"), "{}", wrong.body);
     let read = send(&router, sent(vec![("typed_number", FN)])).await.body;
     for said in ["НАЗАВЖДИ", "ДПС іноді помиляється", "Скасувати це не можна"]

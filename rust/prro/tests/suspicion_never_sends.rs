@@ -423,7 +423,11 @@ async fn after_the_verdict_nothing_is_sent_and_nothing_changes() {
     ] {
         s.suspected(mode).await;
         s.asks_after(3_601).await;
-        assert_eq!(node_mode(s.pool()).await, mode, "the answer alone ends nothing");
+        assert_eq!(
+            node_mode(s.pool()).await,
+            mode,
+            "the answer alone ends nothing"
+        );
         let ended = ActionRequest::Deregister {
             fiscal_number: FN.into(),
             i_am_sure: true,
