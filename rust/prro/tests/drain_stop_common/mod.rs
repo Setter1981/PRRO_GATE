@@ -1025,7 +1025,10 @@ pub async fn an_opening_refused_after_the_begin(g: &Gateway, idem: &str) {
     )
     .await;
     let IngressBody::Error(refusal) = answer.body else {
-        panic!("fixture: the opening is refused, not {}", answer.http_status);
+        panic!(
+            "fixture: the opening is refused, not {}",
+            answer.http_status
+        );
     };
     assert_eq!(
         (answer.http_status, refusal.error_code.as_str()),
