@@ -108,6 +108,17 @@ async fn upgrade_from_060_leaves_a_register_as_it_was_and_the_tables_refuse_nons
     let settings = ingress_callers::settings(&pool, FN).await.unwrap();
     assert!(settings.asks_for_a_key(), "on the network always");
     assert_eq!(settings.allowed_origins, ["https://shop.example"]);
+    // HTTPS is off until somebody turns it on.
+    assert!(!settings.tls);
+    for (tls, taken) in [(2, false), (-1, false), (1, true)] {
+        let set = sqlx::query("UPDATE ingress_caller_settings SET tls = ?")
+            .bind(tls)
+            .execute(&pool)
+            .await;
+        assert_eq!(set.is_ok(), taken, "{tls}");
+    }
+    let over_https = ingress_callers::tls_registers(&pool).await.unwrap();
+    assert!(over_https.contains(FN) && over_https.len() == 1);
 
     let hash = "0a".repeat(32);
     for wrong in ["", "0a", &"0A".repeat(32), &"0g".repeat(32)] {
