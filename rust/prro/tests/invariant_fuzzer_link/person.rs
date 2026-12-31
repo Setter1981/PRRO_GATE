@@ -147,6 +147,8 @@ pub enum Press {
     CheckRegistration,
     /// `deregister`, the consent given: the same part's steps only.
     Deregister,
+    /// `go-offline` with a term (two hours): the same part's steps only.
+    HoldOffline,
 }
 
 fn button() -> impl Strategy<Value = Press> {
@@ -1085,6 +1087,14 @@ impl Case {
                     for_s: 0,
                 },
             ),
+            Press::HoldOffline => plain(
+                "go-offline",
+                ActionRequest::GoOffline {
+                    fiscal_number,
+                    reason,
+                    for_s: 7_200,
+                },
+            ),
             Press::GoOnline => plain(
                 "go-online",
                 ActionRequest::GoOnline {
@@ -1301,6 +1311,9 @@ impl Case {
                 self.d2_d4_the_press(reg, action.name, reads, said);
                 if let Some(verdict) = verdict {
                     self.d6_the_verdict_is_a_persons(reg, verdict, said);
+                }
+                if press == Press::HoldOffline && said == Said::Done {
+                    self.a_hold_is_ordered(reg);
                 }
             }
         }

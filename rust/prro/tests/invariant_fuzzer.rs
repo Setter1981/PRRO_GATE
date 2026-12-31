@@ -9642,6 +9642,45 @@ fn a_held_sale_is_asked_about_and_not_sent_while_a_suspicion_stands() {
     });
 }
 
+/// The delivery of an outage is answered `-13` at its last receipt, and at the END of the session:
+/// the document rests under the stop and its shift stays open. While the suspicion stands the
+/// resolver sends nothing; once the register is registered the same document goes, and the rest of
+/// the delivery after it.
+#[test]
+fn a_delivery_refused_for_the_registration_waits_and_goes_on() {
+    use registration::Step::{Ask, Glitch, Over};
+    for (from_end, sent_until_refused) in [(1, 2), (0, 3)] {
+        s3_rt().block_on(async {
+            let (mut ctx, mut model, mut s3) = s3_fixture(slice3::Scenario::OnlinePlain).await;
+            let mut st = CrashState::default();
+            let refused = DpsScript::aimed(from_end, op::Aim::NotRegistered);
+            let pass = || S3Op::Core(Op::HeldResolve(DpsScript::ack_path()));
+            let shift = model.shift_state;
+            let mut modes = Vec::new();
+            for step in [
+                S3Op::GoOffline,
+                S3Op::Core(Op::OfflineSell),
+                S3Op::Core(Op::GoOnline(refused)),
+                S3Op::Registration(Glitch),
+                pass(),
+                S3Op::Registration(Ask),
+                pass(),
+                S3Op::Core(Op::Drain(DpsScript::ack_path())),
+                S3Op::Registration(Over),
+            ] {
+                let class = s3_step_by(&mut ctx, &mut model, &mut s3, &step, &mut st).await;
+                assert!(class.is_some(), "{step:?} was not run");
+                assert_eq!(model.shift_state, shift, "{from_end}: {step:?}");
+                modes.push((ctx.send_calls(), ctx.read_node_mode().await));
+            }
+            let resting = (sent_until_refused, NodeMode::StopMode);
+            assert_eq!(modes[2..6], [resting; 4], "{from_end}: {modes:?}");
+            let last = *modes.last().expect("the steps");
+            assert_eq!(last, (4, NodeMode::Online), "{from_end}: {modes:?}");
+        });
+    }
+}
+
 /// The unseeded run's case (`harness_registration`), shortest form: both offline limits lifted, a
 /// suspicion over a register that works offline, both limits passed. The suspicion forbids it no
 /// document, so a request meets the limits as on any offline register, each lifted one recorded

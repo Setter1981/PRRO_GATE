@@ -45,7 +45,11 @@
 //!   rounds of the link up, whatever it rested in, and not before the service's own check was
 //!   answered `-13` once more past the hour and left the register as it was;
 //! - D7 — a document of a drain answered `-13` waits: its shift is as it was, and the register is
-//!   `OFFLINE` after the same round (but for the session's END, which leaves `STOP_MODE`).
+//!   `OFFLINE` after the same round (but for the session's END, which leaves `STOP_MODE`);
+//! - D8 — a hold of an ordered offline ([`Press::HoldOffline`]) that was ordered while the suspicion
+//!   stood goes with it at "registered"; one ordered before stays;
+//! - D9 — a register that version 0.2.5 blocked for a suspicion ([`Step::ByOlderVersion`]) is let out
+//!   at the start of this one, to where it belongs, and the suspicion stands.
 //!
 //! The lane's own properties stay in force; what they do not demand of a register is said at each
 //! of them ([`Case::off_the_books`], [`Case::suspected`], [`Case::may_not_sell_unregistered`]).
@@ -87,6 +91,8 @@ const D4: &str = "D4 (a deregistered register is frozen)";
 const D5: &str = "D5 (a glitch ends, and everybody else sells)";
 const D6: &str = "D6 (the verdict is a person's, and a register off the books reaches it)";
 const D7: &str = "D7 (a drained document answered -13 waits, and the register goes on offline)";
+const D8: &str = "D8 (registered ends a hold ordered under the suspicion, and no other)";
+const D9: &str = "D9 (a register blocked by 0.2.5 is let out at the start)";
 
 // ─── the steps ────────────────────────────────────────────────────────────────────
 
@@ -102,6 +108,11 @@ pub enum Step {
         questions: bool,
     },
     Ask {
+        reg: usize,
+    },
+    /// The gateway was version 0.2.5 when the suspicion came, and is updated now: a start over the
+    /// ledger it left (nothing with no suspicion, or over a register that was not selling).
+    ByOlderVersion {
         reg: usize,
     },
 }
@@ -198,6 +209,8 @@ fn verdict_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
         });
         let refused = Op::LinkDown(Down::Refused);
         let offline = press(reg, Press::GoOffline);
+        let held = press(reg, Press::HoldOffline);
+        let older = Op::Registration(Step::ByOlderVersion { reg });
         prop_oneof![
             // Not suspected.
             1 => Just(vec![over.clone()]),
@@ -223,9 +236,27 @@ fn verdict_block(regs: usize) -> BoxedStrategy<Vec<Op>> {
                 sale(reg),
             ]),
             1 => Just(vec![
-                Op::LinkUp, Op::Ticks(3), glitch, ask, offline, sale(reg), Op::ZReport { reg },
-                Op::ShiftOpen { reg }, Op::Ticks(15), sale(reg),
+                Op::LinkUp, Op::Ticks(3), glitch.clone(), ask.clone(), offline, sale(reg),
+                Op::ZReport { reg }, Op::ShiftOpen { reg }, Op::Ticks(15), sale(reg),
             ]),
+            // With a hold: ordered under the suspicion, and before it.
+            1 => Just(vec![
+                Op::LinkUp, Op::Ticks(3), glitch.clone(), ask.clone(), held.clone(), sale(reg),
+                Op::Ticks(12), sale(reg),
+            ]),
+            1 => Just(vec![
+                Op::LinkUp, Op::Ticks(3), held, sale(reg), glitch.clone(), ask.clone(),
+                Op::Ticks(12), sale(reg),
+            ]),
+            // The suspicion came to version 0.2.5, online and offline.
+            1 => any::<bool>().prop_map(move |sells_offline| {
+                let mut ops = vec![Op::LinkUp, Op::Ticks(3)];
+                if sells_offline {
+                    ops.extend([press(reg, Press::GoOffline), sale(reg)]);
+                }
+                ops.extend([glitch.clone(), ask.clone(), older.clone(), sale(reg), Op::Ticks(2)]);
+                ops
+            }),
         ]
     };
     (0..regs).prop_flat_map(block).boxed()
@@ -288,6 +319,10 @@ struct Book {
     minted: Option<BTreeSet<String>>,
     /// A shift of it was in manual reconciliation at the last look.
     in_manual: bool,
+    /// The hold a person ordered, standing at the last look: was a suspicion standing then?
+    hold_under_a_suspicion: Option<bool>,
+    /// The audit's end when the standing suspicion was first seen.
+    rows_before: i64,
 }
 
 /// What the lane's books say a press of `deregister` is answered, taken before it (D6).
@@ -643,6 +678,138 @@ impl Case {
             Step::Ask { reg } => {
                 self.person_presses(reg, Press::CheckRegistration).await;
             }
+            Step::ByOlderVersion { reg } => self.d9_after_the_older_version(reg).await,
+        }
+    }
+
+    /// D9 — what version 0.2.5 did at the first `-13` of a register that sells: `BLOCKED`, under
+    /// the suspicion's own row. The start lets it out: online with no offline session, to the way
+    /// back with one, to the stop over a delivery nobody has resolved.
+    async fn d9_after_the_older_version(&mut self, reg: usize) {
+        let fn_id = self.fn_of(reg);
+        let pool = self.lane.db().clone();
+        let mode = gateway::node_mode(&pool, &fn_id).await;
+        let suspected = self.suspected_ones()[reg];
+        let found: Option<String> = sqlx::query_scalar(
+            "SELECT event_type FROM audit_log WHERE entity_id = ? \
+               AND event_type LIKE 'REGISTRATION_NOT_CONFIRMED%' ORDER BY audit_id DESC LIMIT 1",
+        )
+        .bind(&fn_id)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        let sold = found.as_deref() == Some("REGISTRATION_NOT_CONFIRMED");
+        if !suspected || !sold || !["ONLINE", "OFFLINE"].contains(&&*mode) {
+            return;
+        }
+        self.stood_before(reg, "SELL", gateway::CASH_SALE).await;
+        let belongs = if self.stood.unresolved {
+            "STOP_MODE"
+        } else if super::live_sessions(&pool, &fn_id).await > 0 {
+            "GOING_ONLINE"
+        } else {
+            "ONLINE"
+        };
+        for (sql, rows) in [
+            (
+                "UPDATE node_state SET mode = 'BLOCKED' WHERE fiscal_number = ?",
+                1,
+            ),
+            (
+                "UPDATE audit_log SET event_payload_json = \
+                     json_set(event_payload_json, '$.mode_after', 'BLOCKED') \
+                 WHERE audit_id = (SELECT MAX(audit_id) FROM audit_log \
+                                   WHERE entity_id = ? \
+                                     AND event_type = 'REGISTRATION_NOT_CONFIRMED')",
+                1,
+            ),
+        ] {
+            let done = sqlx::query(sql).bind(&fn_id).execute(&pool).await.unwrap();
+            assert_eq!(done.rows_affected(), rows, "LANE BUG: 0.2.5's ledger: {sql}");
+        }
+        drop(pool);
+        let mark = self.audit_max().await;
+        self.lane.reboot().await;
+        let let_out: Option<String> = sqlx::query_scalar(
+            "SELECT json_extract(event_payload_json, '$.mode_after') FROM audit_log \
+             WHERE audit_id > ? AND entity_id = ? \
+               AND event_type = 'REGISTRATION_BLOCK_OF_OLDER_VERSION_LIFTED'",
+        )
+        .bind(mark)
+        .bind(&fn_id)
+        .fetch_optional(self.lane.db())
+        .await
+        .unwrap();
+        let now = gateway::node_mode(self.lane.db(), &fn_id).await;
+        self.note(format!(
+            "r{reg}: blocked by 0.2.5 in {mode}; the start let it out to {let_out:?}, now {now}"
+        ));
+        if let_out.as_deref() != Some(belongs) || now == "BLOCKED" {
+            self.fail(
+                D9,
+                format!("r{reg}: found in {mode}, belongs in {belongs}; let out to {let_out:?}, now {now}"),
+            );
+        }
+        self.person.count(format!(
+            "registration: blocked by 0.2.5 in {mode}, let out at the start"
+        ));
+    }
+
+    /// D8 — a person has ordered a hold.
+    pub(super) fn a_hold_is_ordered(&mut self, reg: usize) {
+        let suspected = self.suspected(reg);
+        if self.books.is_some() {
+            self.book_mut(reg).hold_under_a_suspicion = Some(suspected);
+        }
+    }
+
+    async fn hold_stands(&self, fn_id: &str) -> bool {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM gateway_meta WHERE key = ?)")
+            .bind(format!("offline.hold.{fn_id}"))
+            .fetch_one(self.lane.db())
+            .await
+            .unwrap()
+    }
+
+    /// D8 — "registered" has ended a suspicion.
+    async fn d8_the_hold(&mut self, reg: usize) {
+        let fn_id = self.fn_of(reg);
+        let Some(under) = self.book(reg).and_then(|b| b.hold_under_a_suspicion) else {
+            return;
+        };
+        let stands = self.hold_stands(&fn_id).await;
+        // Why the last hold of the register was removed: it may have ended by itself meanwhile.
+        let why: Option<String> = sqlx::query_scalar(
+            "SELECT json_extract(event_payload_json, '$.why') FROM audit_log \
+             WHERE entity_id = ? AND event_type = 'OFFLINE_HOLD_REMOVED' AND audit_id > ? \
+             ORDER BY audit_id DESC LIMIT 1",
+        )
+        .bind(&fn_id)
+        .bind(self.book(reg).expect("the registration part").rows_before)
+        .fetch_optional(self.lane.db())
+        .await
+        .unwrap();
+        let by_the_answer = why.as_deref() == Some("REGISTRATION_CONFIRMED");
+        let as_ordered = if under {
+            !stands
+        } else {
+            !by_the_answer && (stands || why.is_some())
+        };
+        if !as_ordered {
+            self.fail(
+                D8,
+                format!(
+                    "r{reg}: ordered under the suspicion: {under}; the hold stands: {stands}, \
+                     removed: {why:?}"
+                ),
+            );
+        }
+        if by_the_answer {
+            self.person
+                .count("registration: a hold ordered under a suspicion ends with it");
+        } else if stands {
+            self.person
+                .count("registration: a hold ordered before a suspicion outlives it");
         }
     }
 
@@ -701,6 +868,9 @@ impl Case {
             let mode = gateway::node_mode(self.lane.db(), &fn_id).await;
             let in_manual = self.in_manual(&fn_id).await;
             self.book_mut(reg).in_manual = in_manual;
+            if !self.hold_stands(&fn_id).await {
+                self.book_mut(reg).hold_under_a_suspicion = None;
+            }
             let over = self.book(reg).is_some_and(|b| b.frozen.is_some());
             if over != (mode == "DEREGISTERED") {
                 self.fail(
@@ -722,13 +892,25 @@ impl Case {
         .unwrap()
     }
 
-    /// D2 — a round was run whole over a suspicion that stood at its beginning and still stands
-    /// (`suspected`, [`Case::suspected_ones`] before it): the drain's pass has put a register on its
-    /// way back `OFFLINE` again, its session `OPEN` (`drain_interrupt`, cause `not_registered`). Not
-    /// where the session's END exists, a shift waits for a person, or no session is alive.
-    pub(super) async fn d2_a_round_leaves_none_returning(&mut self, suspected: &[bool]) {
+    /// Which registers are on their way back under a suspicion now, one entry per register.
+    pub(super) async fn returning_under_a_suspicion(&self) -> Vec<bool> {
+        let mut returning = self.suspected_ones();
+        for (reg, it) in returning.iter_mut().enumerate() {
+            let mode = gateway::node_mode(self.lane.db(), &self.fn_of(reg)).await;
+            *it = *it && mode == "GOING_ONLINE";
+        }
+        returning
+    }
+
+    /// D2 — a round was run whole over a register that was on its way back under a suspicion at its
+    /// beginning (`returning`, [`Case::returning_under_a_suspicion`] before it), and the suspicion
+    /// still stands: the drain's pass has put it `OFFLINE` again, its session `OPEN`
+    /// (`drain_interrupt`, cause `not_registered`). Not where the session's END exists, a shift waits
+    /// for a person, or no session is alive. (The held pass comes after the drain's: a document it
+    /// settles sends an `OFFLINE` register on its way back, until the next round's drain.)
+    pub(super) async fn d2_a_round_leaves_none_returning(&mut self, returning: &[bool]) {
         let now = self.suspected_ones();
-        for reg in (0..now.len()).filter(|&reg| suspected[reg] && now[reg]) {
+        for reg in (0..now.len()).filter(|&reg| returning[reg] && now[reg]) {
             let fn_id = self.fn_of(reg);
             let returning: Option<String> = sqlx::query_scalar(
                 "SELECT s.state FROM node_state n \
@@ -891,6 +1073,9 @@ impl Case {
             self.fail(D5, format!("r{reg}: a glitch ended in the verdict: {r:?}"));
         }
         if r.registered {
+            if self.book(reg).is_some_and(|b| b.suspected_since.is_some()) {
+                self.d8_the_hold(reg).await;
+            }
             let book = self.book_mut(reg);
             let was_suspected = book.suspected_since.take().is_some();
             book.asked_past_the_hour = false;
@@ -923,7 +1108,10 @@ impl Case {
         }
         if first {
             let minted = self.minted_online(&fn_id).await;
-            self.book_mut(reg).minted = Some(minted);
+            let rows = self.audit_max().await;
+            let book = self.book_mut(reg);
+            book.minted = Some(minted);
+            book.rows_before = rows;
         }
         let book = self.book_mut(reg);
         let since = *book.suspected_since.get_or_insert(r.at_secs);
@@ -1088,10 +1276,39 @@ impl Case {
             );
         }
         if goes_offline && refused {
-            self.person
-                .count("registration: could not go offline by itself on a suspicion");
+            self.not_entered_is_told_once(reg, ans).await;
         }
         self.refused_by_name(reg, ans, D2, "NODE_BLOCKED");
+    }
+
+    /// D2 — the option is on and the register could not go offline: one row says why, once per
+    /// suspicion and reason.
+    async fn not_entered_is_told_once(&mut self, reg: usize, ans: &Ans) {
+        let told: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT COALESCE(json_extract(event_payload_json, '$.why'), '?'), COUNT(*) \
+             FROM audit_log \
+             WHERE entity_id = ? AND audit_id > ? \
+               AND event_type = 'AUTO_GO_OFFLINE_NOT_ENTERED' \
+               AND json_extract(event_payload_json, '$.trigger') = 'REGISTRATION_NOT_CONFIRMED' \
+             GROUP BY 1",
+        )
+        .bind(self.fn_of(reg))
+        .bind(self.book(reg).expect("the registration part").rows_before)
+        .fetch_all(self.lane.db())
+        .await
+        .unwrap();
+        if told.is_empty() || told.iter().any(|(_, rows)| *rows != 1) {
+            self.fail(
+                D2,
+                format!(
+                    "r{reg}: auto_enter_on_not_registered is on, a request answered {ans:?}, and \
+                     why it did not go offline is told {told:?} (once per reason); it found {:?}",
+                    self.stood
+                ),
+            );
+        }
+        self.person
+            .count("registration: could not go offline by itself on a suspicion");
     }
 
     /// An `OFFLINE` register works as if nothing were suspected: its receipts are issued offline
@@ -1392,6 +1609,10 @@ pub const REGISTRATION_REACH: &[&str] = &[
     "registration: could not go offline by itself on a suspicion",
     "registration: OFFLINE again over a drained document answered -13",
     "registration: a register on its way back put OFFLINE by a suspicion",
+    "registration: a hold ordered under a suspicion ends with it",
+    "registration: a hold ordered before a suspicion outlives it",
+    "registration: blocked by 0.2.5 in ONLINE, let out at the start",
+    "registration: blocked by 0.2.5 in OFFLINE, let out at the start",
     "registration: go-online refused",
     "registration: a request refused NODE_BLOCKED",
     "registration: a request refused REGISTER_DEREGISTERED",

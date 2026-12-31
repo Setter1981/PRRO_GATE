@@ -1408,13 +1408,13 @@ impl Case {
                 v
             };
             let state = self.lane.link.state();
-            let suspected = self.suspected_ones();
+            let returning = self.returning_under_a_suspicion().await;
             let alive = self.lane.ticks(1).await;
             let events = self.lane.link.take_events();
             self.look_at_events(&events).await;
             self.registration_look(&events).await;
             if alive {
-                self.d2_a_round_leaves_none_returning(&suspected).await;
+                self.d2_a_round_leaves_none_returning(&returning).await;
             }
             self.e1_the_next_end().await;
             self.the_glitches_pass();
