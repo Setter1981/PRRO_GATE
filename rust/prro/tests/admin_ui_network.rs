@@ -403,7 +403,9 @@ async fn a_refusal_is_said_in_words_and_changes_nothing() {
     let site = site(free_port()).await;
     let db = site.s.db();
     let (cert, key) = own_files(&site.s);
-    let refused = |action: &'static str, fields: Vec<(&'static str, String)>, words: &'static str| {
+    let refused = |action: &'static str,
+                   fields: Vec<(&'static str, String)>,
+                   words: &'static str| {
         let site = &site;
         async move {
             let before = all(&site.s).await;
@@ -418,35 +420,74 @@ async fn a_refusal_is_said_in_words_and_changes_nothing() {
     let on = |on: &str| vec![("on", on.to_string())];
 
     refused("merezha", vec![], "Незрозуміло, увімкнути чи вимкнути").await;
-    refused("kliuch", vec![("label", " ".into())], "для якої програми ключ").await;
-    refused("kliuch/k9/vidklykaty", vec![], "Діючого ключа k9 у каси немає").await;
+    refused(
+        "kliuch",
+        vec![("label", " ".into())],
+        "для якої програми ключ",
+    )
+    .await;
+    refused(
+        "kliuch/k9/vidklykaty",
+        vec![],
+        "Діючого ключа k9 у каси немає",
+    )
+    .await;
     let page = "https://shop.example/till".to_string();
     refused("storinky", vec![("origins", page)], "не адреса сторінки").await;
-    let many: Vec<String> = (0..=MAX_ORIGINS).map(|n| format!("https://s{n}.example")).collect();
-    refused("storinky", vec![("origins", many.join("\n"))], "не більше 16").await;
+    let many: Vec<String> = (0..=MAX_ORIGINS)
+        .map(|n| format!("https://s{n}.example"))
+        .collect();
+    refused(
+        "storinky",
+        vec![("origins", many.join("\n"))],
+        "не більше 16",
+    )
+    .await;
 
     // On the network the key is always asked for: the core's own rule.
     set_network_by(&site.s.cfg, db, FN, true, None, Some(&site.listeners))
         .await
         .unwrap();
-    refused("kliuch-oboviazkovyi", on("0"), "ключ обов&#39;язковий завжди").await;
+    refused(
+        "kliuch-oboviazkovyi",
+        on("0"),
+        "ключ обов&#39;язковий завжди",
+    )
+    .await;
     for _ in 0..MAX_LIVE_KEYS {
         add_caller_key_by(db, FN, "till", None).await.unwrap();
     }
-    refused("kliuch", vec![("label", "ще".into())], "Діючих ключів уже 8").await;
+    refused(
+        "kliuch",
+        vec![("label", "ще".into())],
+        "Діючих ключів уже 8",
+    )
+    .await;
 
     let mut named = on("1");
     named.push(("names", "каса".into()));
     refused("https", named, "DNS латиницею").await;
     let files = |cert: &str, key: &str| vec![("cert", cert.to_string()), ("key", key.to_string())];
     refused("https/svii", files("", &key), "Вкажіть обидва файли").await;
-    refused("https/svii", files("/nowhere/a.crt", &key), "файлу /nowhere/a.crt немає").await;
+    refused(
+        "https/svii",
+        files("/nowhere/a.crt", &key),
+        "файлу /nowhere/a.crt немає",
+    )
+    .await;
     refused("https/svii", files(&key, &key), "немає сертифіката").await;
     refused("https/svii", files(&cert, &cert), "немає закритого ключа").await;
 
-    tls_on_by(db, FN, &[], None, Some(&site.listeners)).await.unwrap();
+    tls_on_by(db, FN, &[], None, Some(&site.listeners))
+        .await
+        .unwrap();
     let registers = site.files().key.display().to_string();
-    refused("https/svii", files(&cert, &registers), "не від цього сертифіката").await;
+    refused(
+        "https/svii",
+        files(&cert, &registers),
+        "не від цього сертифіката",
+    )
+    .await;
     let mut named = on("1");
     named.push(("names", "till.shop.example".into()));
     refused("https", named, "не для till.shop.example").await;
@@ -462,7 +503,11 @@ async fn a_deregistered_register_is_offered_only_what_takes_access_away() {
     let action = |action: &str| format!("action=\"{}\"", page_of(&format!("/dostup/{action}")));
     site.done("merezha", &[("on", "1")]).await;
     site.done("kliuch", &[("label", "till")]).await;
-    site.done("storinky", &[("origins", "https://a.example https://b.example")]).await;
+    site.done(
+        "storinky",
+        &[("origins", "https://a.example https://b.example")],
+    )
+    .await;
     let before = site.page().await.body;
     assert!(before.contains(&action("kliuch")));
     sqlx::query("UPDATE node_state SET mode = 'DEREGISTERED' WHERE fiscal_number = ?")
@@ -487,19 +532,23 @@ async fn a_deregistered_register_is_offered_only_what_takes_access_away() {
         let r = site.act(action, &fields).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{action}");
         let text = visible_text(&r.body);
-        assert!(text.contains("знято з обліку в ДПС, і це остаточно"), "{text}");
+        assert!(
+            text.contains("знято з обліку в ДПС, і це остаточно"),
+            "{text}"
+        );
     }
     assert_eq!(all(&site.s).await, state);
 
-    site.done("storinky", &[("origins", "https://a.example")]).await;
+    site.done("storinky", &[("origins", "https://a.example")])
+        .await;
     site.done("kliuch/k1/vidklykaty", &[]).await;
     let off = site.done("merezha", &[("on", "0")]).await;
     assert!(card(&off).contains("лише цей комп"));
     assert!(before.contains("Відповідати лише"));
     assert!(!off.body.contains("Приймати запити з мережі"));
     let required = site.done("kliuch-oboviazkovyi", &[("on", "1")]).await;
-    let offered = required.body.matches(&action("kliuch-oboviazkovyi")).count();
-    assert_eq!(offered, 0, "it may not be taken back");
+    let offered = required.body.contains(&action("kliuch-oboviazkovyi"));
+    assert!(!offered, "it may not be taken back");
 }
 
 /// Everything the process logs, TRACE and up — the database's own thread too, which a subscriber of
@@ -530,7 +579,8 @@ async fn a_new_key_is_on_one_page_once_and_nowhere_else() {
     let r = site.done("kliuch", &[("label", "till 2")]).await;
 
     let from = r.body.find("prro_").expect("the key is shown");
-    let key = r.body[from..].split_whitespace().next().unwrap().to_string();
+    let key = r.body[from..].split_whitespace().next().unwrap();
+    let key = key.to_string();
     assert_eq!(key.len(), "prro_".len() + 64, "{key}");
     let live = prro::db::repositories::ingress_callers::live_key_hashes(site.s.db(), FN).await;
     assert_eq!(live.unwrap(), [key_sha256(&key)], "it is the key");
@@ -544,7 +594,7 @@ async fn a_new_key_is_on_one_page_once_and_nowhere_else() {
     }
 
     let log = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
-    assert!(log.contains("INSERT INTO caller_keys"), "the log was captured");
+    assert!(log.contains("INSERT INTO caller_keys"), "nothing captured");
     assert!(!log.contains(&key));
     let rows = audited(site.s.db(), FN, CALLER_KEY_ADDED_AUDIT_EVENT).await;
     assert_eq!(rows, [json!({"fn": FN, "key_id": "k1", "label": "till 2"})]);
@@ -570,7 +620,8 @@ fn routes() -> Vec<String> {
     let router = &source[from..];
     let router = &router[..router.find(".fallback(").unwrap()];
     let paths = router.split('"').skip(1).step_by(2);
-    let paths: Vec<String> = paths.filter(|p| p.starts_with('/')).map(String::from).collect();
+    let paths = paths.filter(|p| p.starts_with('/')).map(String::from);
+    let paths: Vec<String> = paths.collect();
     assert!(paths.len() > 50, "{}", paths.len());
     assert!(paths.iter().any(|p| p.ends_with("/dostup/sertyfikat")));
     paths
@@ -649,7 +700,11 @@ async fn nothing_is_done_without_the_session_and_the_forms_token() {
         "https/onovyty",
         "https/svii",
     ];
-    let fields = [("on", "1"), ("label", "x"), ("origins", "https://a.example")];
+    let fields = [
+        ("on", "1"),
+        ("label", "x"),
+        ("origins", "https://a.example"),
+    ];
     for action in posts {
         let path = page_of(&format!("/dostup/{action}"));
         let mut form = fields.to_vec();

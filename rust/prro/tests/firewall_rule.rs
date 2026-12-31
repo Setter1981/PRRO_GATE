@@ -172,7 +172,8 @@ async fn the_rule_moves_with_the_port_of_a_register_on_the_network_only() {
     let netsh = FakeNetsh::new(Way::Obeys);
     let listeners = listeners.with_firewall(netsh.firewall());
     let (main, secure) = (s.db(), s.app.db_secure());
-    let move_to = |port| set_listener_by(&s.cfg, main, secure, FN, Some(port), None, Some(&listeners));
+    let service = Some(&listeners);
+    let move_to = |port| set_listener_by(&s.cfg, main, secure, FN, Some(port), None, service);
 
     move_to(second).await.unwrap();
     assert!(netsh.changes().is_empty(), "this computer only: no rule");
