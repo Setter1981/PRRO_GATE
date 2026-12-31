@@ -27,9 +27,10 @@
 //! - D1 — the mode is the table's;
 //! - D2 — while a suspicion stands nothing is sent for the register in any mode, the probe and the
 //!   drain make no call at all (the codes' pass only asks about a request whose answer was lost),
-//!   the rulings and the actions that let it go on or bring it online are refused; an `ONLINE` register's request is refused `NODE_BLOCKED`, or by
-//!   one of the refusals given before the node is looked at where that one is true
-//!   ([`BEFORE_THE_NODE`]) — with the config's option on it goes offline and sells instead; an
+//!   the rulings and the actions that let it go on or bring it online are refused; an `ONLINE`
+//!   register's request is refused `NODE_BLOCKED`, or by one of the refusals given before the node is
+//!   looked at where that one is true ([`BEFORE_THE_NODE`]) — with the config's option on it goes
+//!   offline and sells instead, or one row says why not, once per suspicion and reason; an
 //!   `OFFLINE` one sells as ever; a register on its way back does not stay `GOING_ONLINE` for a
 //!   whole round;
 //! - D3 — while a suspicion stands no ONLINE document of the register is minted, in any mode
