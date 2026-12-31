@@ -121,15 +121,11 @@ async fn both_versions_and_http_1_1_only() {
     let s = stand_on(port, false).await;
     let (_fronts, listeners) = served(&s).await;
     let program = turned_on(&s, &listeners).await;
+    static OLD: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS12];
+    static NEW: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS13];
     for (versions, spoken) in [
-        (
-            &[&rustls::version::TLS12][..],
-            rustls::ProtocolVersion::TLSv1_2,
-        ),
-        (
-            &[&rustls::version::TLS13][..],
-            rustls::ProtocolVersion::TLSv1_3,
-        ),
+        (&OLD, rustls::ProtocolVersion::TLSv1_2),
+        (&NEW, rustls::ProtocolVersion::TLSv1_3),
     ] {
         let program = Program {
             versions,

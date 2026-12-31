@@ -1404,14 +1404,8 @@ prro admin caller-key revoke <FN> k1 --config <cfg>
 3. Let the port through the computer's firewall.
 
 The channel is **plain HTTP**: receipts and keys can be read on the way. Use it inside your own closed
-network only.
-
-**Encryption** is a separate program in front of the gateway, on the same computer: it takes HTTPS and
-passes the requests to `127.0.0.1:<port>`. Leave the network **off** and turn
-`set-caller-key-required` **on**: through such a program every caller looks local, so the gateway
-must ask for a key. It has to pass `Authorization` on. For the same reason the gateway's own share for
-other computers (below) does not hold there: set that program's limits on connections, in all and per
-address, well below 128 — they are what keeps one faulty computer from taking the register's places.
+network only. For an encrypted one: HTTPS on the register's own listener (section 6d.11) or your own
+reverse proxy (section 6d.12).
 
 - **Keys.** At most 8 live per register; one per program, so that one can be revoked without the
   others. To change a key without a stop: add a new one, write it into the program, revoke the old
@@ -1450,6 +1444,102 @@ key. **If a program in front of the gateway relies on the key, stop it before go
 | `ADMIN_FN_CALLER_KEY_ADDED` / `ADMIN_FN_CALLER_KEY_REVOKED` | Info | `key_id`, `label` — never the key. |
 | `ADMIN_FN_ORIGINS_SET` | Info | `origins`, `previous`. |
 | `INGRESS_CALLER_REFUSED` | Warning | A caller was refused: `code` (`CALLER_KEY_REQUIRED`, `CALLER_KEY_INVALID`, `ORIGIN_NOT_ALLOWED`, `HOST_NOT_ALLOWED`, `CONTENT_TYPE_NOT_ALLOWED`), `peer` — its address, `path`, `host`, `origin`. Nothing was issued. One row per register, code and address in 10 minutes, and at most 64 of a register in that time; the program's log has every one. |
+
+### 6d.11 HTTPS on a register's listener
+
+Off as installed, and nothing changes while it is off. Turned on, the register's one listener speaks
+HTTPS on its one port **instead of** HTTP — on this computer only or on the network, as `set-network`
+says. The caller's key is asked for exactly as before: HTTPS hides the request, it does not say who
+sends it.
+
+```bash
+prro admin tls on <FN> --name till.shop.example --config <cfg>   # makes a certificate if there is none
+prro admin tls show <FN> --config <cfg>                          # fingerprint, names, end, whose it is
+prro admin tls export-cert <FN> --out till.pem --config <cfg>    # the PUBLIC certificate, for the callers
+prro admin tls renew <FN> --config <cfg>                         # a new self-made one
+prro admin tls use-files <FN> --cert my.crt --key my.key --config <cfg>   # your own
+prro admin tls off <FN> --config <cfg>                           # plain HTTP again; the files stay
+```
+
+A serving gateway takes each of them up within seconds, without a restart: answers on their way
+finish, connections with nothing asked are closed. All of them are allowed on a deregistered register.
+
+**Turning it on.**
+
+1. `tls on`. The certificate made is ECDSA P-256, valid 10 years, for `localhost`, `127.0.0.1`, `::1`,
+   the computer's name, its network addresses of this moment and every `--name` given (a DNS name or an
+   address; repeat it for more). Give the name the calling programs use. A certificate that is there
+   already is used as it is.
+2. `tls export-cert`, and give the file to every calling program to trust — or the SHA-256
+   fingerprint, if the program compares it. Checking is the program's own duty: one that checks
+   nothing gives its key to whoever answers in the register's place.
+3. In every calling program change the address to `https://…`, those on this computer included. A
+   program left with `http://` is answered `400 HTTPS_REQUIRED`: nothing was read or issued; the
+   program's log has a line with its address, one in 10 minutes.
+
+**The files.** `tls/<FN>.crt` and `tls/<FN>.key` (PEM) in the database's folder — not in the database, so
+a copy of the database carries no private key. The key is never printed, logged, audited or sent. On
+Linux the folder is 0700 and the key 0600; both belong to the database's owner, also when the command
+is run by root. On Windows they inherit the rights of the data folder, which the installation gives
+to the system and the administrators only; a data folder made by hand has to be closed by hand.
+
+**Restored on another computer** from a copy of the database, the register has HTTPS on and no
+certificate: its listener is not served. `tls renew` makes one; the callers have to trust it.
+
+**With HTTPS on the listener never falls back to plain HTTP.** If the certificate or the key is
+missing, damaged, or not a pair, the listener is not served, and the audit log has a
+`PAGE_LISTENER_NOT_SERVING` with the reason. The files are read again after 5 seconds, 30 seconds
+more, then every 5 minutes; `tls on`, `renew` or `use-files` is taken up within seconds.
+
+**The end of a certificate.** From 60 days before it, and after it, the audit log has one
+`TLS_CERTIFICATE_EXPIRES` a day, the register's status has the reason of the same name, `prro doctor`
+and `tls show` say the date. A certificate that has ended is still served; it is the calling
+programs that refuse it.
+
+- *Self-made*: `tls renew`. With no `--name` the new one is for the names of the old one and the
+  computer's addresses of today — do it too when the computer's address changed. The old pair is
+  kept beside as `.old`, one generation. The callers have to trust the new one **before** they can
+  call: export it and hand it out at once.
+- *Your own*: `tls use-files` with the next one.
+
+**Your own files** are checked and copied; the ones you name are not touched. The certificate file may
+hold the chain after the certificate. Refused, with nothing changed (`TLS_CERTIFICATE_REFUSED`, exit 64):
+a file missing or without a certificate or key, a damaged certificate, a key protected by a password
+(save it without one), a key of another certificate, a certificate that has ended or is not valid yet.
+
+**Going back** to a program without migration 061 makes the listener plain HTTP on this computer only,
+with no key. Stop whatever exposes it first.
+
+| Event | Severity | Meaning |
+|-------|----------|---------|
+| `ADMIN_FN_TLS_SET` | Info | `on`, `fingerprint`. |
+| `ADMIN_FN_TLS_CERT_MADE` | Info | The gateway made a certificate: `fingerprint`, `names`, `valid_until`, `previous`. Never the key. |
+| `ADMIN_FN_TLS_CERT_INSTALLED` | Info | Your own was installed: the same fields. |
+| `TLS_CERTIFICATE_EXPIRES` | Warning | One a day: `valid_until`, `fingerprint`, `self_made`. |
+
+### 6d.12 The gateway behind your own reverse proxy
+
+If you have a reverse proxy already (nginx, Caddy, IIS and others), it can take HTTPS in place of the
+gateway. We ship none and set none up. On the gateway's own computer:
+
+- **The register's network stays off** (`set-network <FN> off`): its listener answers at `127.0.0.1` only,
+  and the proxy passes the requests to `http://127.0.0.1:<port>`. The register's `tls` stays off too.
+- **`set-caller-key-required <FN> on`.** Through a proxy every caller looks local, so without this
+  whoever reaches the proxy sells on the register.
+- The key comes in the header `Authorization: Bearer <key>`: the proxy has to pass it on unchanged and
+  must not use that header for a login of its own. It must not add the key itself either — then
+  everybody has it.
+- **The proxy's limits protect the register, the gateway's own do not**: to the gateway all these
+  connections are this computer's, so neither the 32 per address nor the 16 kept places hold. Limit
+  the proxy's connections, in all and per address, well below 128.
+- An answer takes as long as the tax service does: let the proxy wait for minutes, not for its
+  usual seconds. An answer the proxy cut short is a lost answer — the program repeats the same request with the
+  same operation key.
+- One port of the gateway is one register: every register has its own address in the proxy. Pass on
+  `/v1/` only, never the admin page or the control channel.
+- For a program that is a page in a browser the proxy has to pass `Origin` on, and `set-origins` names the
+  page as before.
+- Going back to a program without migration 061 drops the key requirement: stop the proxy first.
 
 ### 6e. Offline time limits and the emergency regime (`[offline]`)
 
