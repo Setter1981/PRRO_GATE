@@ -29,7 +29,10 @@
 //! ruling over a hold moves the mode `OFFLINE` → `STOP_MODE`, and only that — not a ruling refused
 //! by its question ([`REFUSED_BY_THE_QUESTION`]), which is asked before the stop is put back. And
 //! `retry-delivery` over a refused END, which makes and sends the next one: refused again, or not
-//! answered, that attempt's own rows are there and nothing else ([`without_the_next_end`]).
+//! answered, that attempt's own rows are there and nothing else ([`without_the_next_end`]). And
+//! `deregister` refused because the register IS registered: the suspicion is over, and a code
+//! request whose answer was lost may be settled with it
+//! ([`without_the_lost_code_request_settled`]).
 //!
 //! **P8** — `check-before-deregistration` always, `check-held` with nothing held: the same
 //! fingerprint whatever the answer. `check-held` over a hold is NOT read-only: it runs the held
@@ -551,6 +554,39 @@ fn without_the_stop_put_back(changes: Vec<String>) -> Vec<String> {
     changes
         .into_iter()
         .filter(|c| !put_back(c) && !its_stamp(c))
+        .collect()
+}
+
+/// "Registered", heard by a person who came to confirm the opposite, ends the suspicion, and the
+/// register's tip is looked at: the latest check there may be its own code request whose answer was
+/// lost. Taken out of `changes`: the one new row that says so and the seed's move to the hash that
+/// row names; with no such row, or a seed gone elsewhere, nothing is.
+fn without_the_lost_code_request_settled(changes: Vec<String>) -> Vec<String> {
+    let its_row = |c: &String| {
+        c.starts_with("chain_seed_transitions[")
+            && c.contains("]: new [")
+            && c.contains("\"source='T112_CONFIRMED_LATE'\"")
+    };
+    let rows: Vec<&String> = changes.iter().filter(|c| its_row(c)).collect();
+    let [row] = rows.as_slice() else {
+        return changes;
+    };
+    let Some(seed) = row
+        .split_once("\"new_seed=")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(seed, _)| format!(" -> last_known_unsigned_xml_sha256={seed}"))
+    else {
+        return changes;
+    };
+    let moved = |c: &String| c.starts_with("node_state[") && c.ends_with(&seed);
+    if !changes.iter().any(moved) {
+        return changes;
+    }
+    let its_stamp = |c: &String| c.starts_with("node_state[") && c.contains("]: updated_at=");
+    changes
+        .iter()
+        .filter(|c| !its_row(c) && !moved(c) && !its_stamp(c))
+        .cloned()
         .collect()
 }
 
@@ -1554,6 +1590,12 @@ impl Case {
             } else if report.contains("DELIVERY_RETRY_NO_ANSWER") {
                 changes = without_the_next_end(changes, false);
             }
+        }
+        if action.name == "deregister"
+            && self.person.last_report.contains("REGISTER_IS_REGISTERED")
+            && self.may_ask_about_its_codes(reg)
+        {
+            changes = without_the_lost_code_request_settled(changes);
         }
         if !changes.is_empty() {
             self.fail(

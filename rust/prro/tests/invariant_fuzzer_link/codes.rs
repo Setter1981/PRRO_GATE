@@ -391,7 +391,7 @@ impl Case {
     }
 
     /// The register's codes request lost its answer once: an online request may ask about it before
-    /// its document.
+    /// its document, and "registered" after a suspicion may settle it.
     pub(super) fn may_ask_about_its_codes(&self, reg: usize) -> bool {
         self.codes.maybe_taken.contains(&reg)
     }

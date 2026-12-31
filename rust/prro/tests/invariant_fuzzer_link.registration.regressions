@@ -8,3 +8,5 @@ cc 1fcd499e652854000a1d264f81229c1de0dcb8ab9f38a5e483eb499fbec6185a # the model 
 cc 54416aa25413327fd998a04a74ffa93c6d19c28d38165cb3227c06eb7364d228 # a gap of the lane: the held pass, which comes after the drain's, settled a held document under a suspicion, and the register was on its way back until the next round's drain
 cc 199112afdf6bd8a8b839a576c331b456205a4e2484b3f06dacb0e2dc068e8121 # a gap of the lane: an online request asks about the register's own lost code request (settle_before_document) before it is refused for the suspicion
 cc 0e14d9a2f53432d7982522fe24cb1ab59f8c626eabc65965a6c70f0d9e7112ca # the same gap in the codes' own pass (clear_ambiguity)
+cc 6d411feb274f103f0e1398452b786e0ef0801a13e426489916187936f8d816df # a gap of the lane: an online SHIFT_OPEN refused -13 by the glitch leaves its shift in ERROR, which stops nothing
+cc 8f940e15b2a2e343bfa2e2bc14e5eb1cc93dd703dae9e1dbcda264172d32d417 # a gap of the lane: a verdict refused because the register is registered ends the suspicion, and the tip guard after it settles the lost code request (P7)
