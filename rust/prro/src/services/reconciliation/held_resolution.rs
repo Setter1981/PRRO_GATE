@@ -156,7 +156,7 @@
 //! goes `STOP_MODE → GOING_ONLINE`; the drain's next tick finalizes over the issued END (its
 //! crash-recovery path: session `CLOSED`, the shifts moved, node `ONLINE`), and the online
 //! convergence takes the END to `ACK`. A person's `NotAccepted` of such an END is refused
-//! (`operator_completion`): a session has one END, and only its delivery closes it. An END whose
+//! (`operator_completion`): the tax service may have taken it, and it is sent again. An END whose
 //! stop DID escalate a shift (a definite refusal; the `WrapperBug` routing) stays the operator's.
 //!
 //! ## While the tax service cannot be asked (bd `PRRO_GATE-e69` step 3)
@@ -239,7 +239,7 @@ use std::time::Duration;
 use sqlx::{SqliteConnection, SqlitePool};
 
 use super::delivery_resume::{
-    manual_reconciliation, resume_after_ruling, session_to_finish_beside_the_shift,
+    manual_reconciliation, resume_after_ruling, shifts_let_the_session_finish,
 };
 use super::held_evidence_probe::{self, HeldEvidence};
 use super::online_convergence;
@@ -449,10 +449,7 @@ pub(crate) async fn is_held_session_end(
     if end.is_none_or(|end| end.request_id.as_bytes()[..] != request_id[..]) {
         return Ok(false);
     }
-    Ok(manual_reconciliation(conn, &fiscal_number).await?.none()
-        || session_to_finish_beside_the_shift(conn, &fiscal_number)
-            .await?
-            .is_some())
+    shifts_let_the_session_finish(conn, &fiscal_number).await
 }
 
 /// The types of an ONLINE document over whose resting hold the register sells offline while the tax

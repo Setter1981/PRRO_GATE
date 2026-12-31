@@ -46,6 +46,7 @@ use crate::services::offline_sync::offline_hold;
 use crate::services::reconciliation::delivery_resume::{
     DeliveryResumeOutcome, ResumeRefused, WayOut,
 };
+use crate::services::reconciliation::delivery_retry;
 use crate::services::reconciliation::document_recheck::{
     self, NotYet, RecheckRefused, RecheckVerdict,
 };
@@ -700,16 +701,35 @@ async fn render(
             Ok(refused) => refused,
             Err(e) => return internal_error("offline_session_end_refused", &e),
         };
+    // Whether the next END can be made now: the press's own answer.
+    let end_can_be_made = {
+        let mut conn = match pool.acquire().await {
+            Ok(c) => c,
+            Err(e) => return internal_error("end_to_make_again", &e),
+        };
+        match delivery_retry::end_to_make_again(&mut conn, fiscal_number).await {
+            Ok(answer) => matches!(answer, Some(Ok(_))),
+            Err(e) => return internal_error("end_to_make_again", &e),
+        }
+    };
     if let Some(refused) = &end_refused {
         body.push_str(&format!(
             "<p>ДПС відмовила завершити офлайн-сесію{}: усі офлайн-документи передано, але каса не \
-             повернеться онлайн, доки ДПС не прийме завершення. Усуньте причину (наприклад, \
-             зареєструйте ключ касира) і натисніть «{RETRY_ACTION}»; служба пробує й сама, не \
-             частіше ніж раз на годину.</p>",
+             повернеться онлайн, доки ДПС не прийме завершення. {}</p>",
             refused
                 .code
                 .map(|c| format!(" (код {c})"))
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            if end_can_be_made {
+                format!(
+                    "Усуньте причину (наприклад, зареєструйте ключ касира) і натисніть \
+                     «{RETRY_ACTION}»; служба пробує й сама, не частіше ніж раз на годину."
+                )
+            } else {
+                "Нове завершення буде надіслано, коли касу не зупинено і її зміна не на ручній \
+                 звірці."
+                    .to_string()
+            }
         ));
     }
     let key_loaded = (st.inner.actions.as_ref()).map(|runner| runner.key_loaded(fiscal_number));
@@ -929,7 +949,7 @@ async fn render(
             ));
         }
         // The same button over the refused END of the session being delivered — a new END.
-        if end_refused.is_some() && mode_s == "GOING_ONLINE" && !suspected {
+        if end_can_be_made && !suspected {
             any = true;
             body.push_str(&format!(
                 "<div class=\"card\"><h3>{RETRY_ACTION}</h3><form method=\"post\" \

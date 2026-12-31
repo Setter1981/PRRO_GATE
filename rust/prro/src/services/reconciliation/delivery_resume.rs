@@ -26,13 +26,13 @@
 //! * D3 `NODE_MODE` — the node is not `GOING_ONLINE`;
 //! * D4 `DELIVERY_PENDING` — a reservation in flight or awaiting the ruling (the shift release's
 //!   P3, [`shift_release::delivery_pending`]);
-//! * D5 `DOCUMENT_NOT_DELIVERABLE` — a document of the session (or the session's END, found by
-//!   its per-session request id: its row carries no session) is neither `ACK` nor in the drain's
+//! * D5 `DOCUMENT_NOT_DELIVERABLE` — a document of the session is neither `ACK` nor in the drain's
 //!   own cohort ([`fiscal_documents::list_drain_candidates_for_fn_ordered_by_lnd`] — the one list
-//!   of the states the drain carries on from; the END, an online issuance, is never in it) nor
-//!   passed over by the drain: never owed to the tax service (`ABORTED`, `CANCELLED` —
-//!   `PASSED_OVER`) or ruled out by a person (in manual reconciliation with
-//!   `chain_superseded_at`);
+//!   of the states the drain carries on from) nor passed over by the drain: never owed to the tax
+//!   service (`ABORTED`, `CANCELLED` — `PASSED_OVER`) or ruled out by a person (in manual
+//!   reconciliation with `chain_superseded_at`); or the session's END (an online issuance, its row
+//!   carries no session: `session_end::of_session`) is undecided
+//!   (`session_end::SessionEnd::undecided`) — a taken one is finalized over, a dead one made again;
 //! * D6 `SHIFT_NOT_RESTORABLE` — for every shift in manual reconciliation the state before the
 //!   stop is DERIVED from the ledger and must be derivable: a detached shift →
 //!   `CLOSING_LOCAL_PENDING_DRAIN` (exactly one live closing document, a document of the draining
@@ -55,8 +55,8 @@
 //!
 //! [`resume_delivery`] (an explicit call: `prro admin resume-delivery`, the maintenance page)
 //! and [`resume_after_ruling`] (the post-step of `admin::resolve_operator_pending_by` once an
-//! `Accepted` / `NotAcceptedOffline` ruling committed; D1 there is a quiet no-op) are ONE
-//! implementation: the checks on
+//! `Accepted` / `NotAcceptedOffline` ruling — or a `NotAccepted` one on the END of the session being
+//! delivered — committed; D1 there is a quiet no-op) are ONE implementation: the checks on
 //! a pool connection, then ONE `with_immediate` that repeats every check and applies — the
 //! current shift to its derived state, row and projection
 //! ([`transition::resume_current_shift_after_stop`], operator-only seam #4), then every detached
@@ -76,7 +76,7 @@
 //!   senior's Z is refused (P10).
 //!
 //! Two more callers of the same checks:
-//! * [`resume_ruled_out_stop`] — the drain's next pass repeats the post-step a `NotAcceptedOffline`
+//! * [`resume_ruled_out_stop`] — the drain's next pass repeats the post-step a "not accepted"
 //!   ruling lost (the process died between the two transactions);
 //! * [`return_held_documents_shift`] — inside a `NotAcceptedOffline` ruling's transaction, when
 //!   the held document is the shift's own `SHIFT_OPEN` / Z: the shift first takes its state
@@ -558,10 +558,11 @@ pub async fn check(
         }
     }
     // …and the session's END, which its row does not bind to the session (an online issuance,
-    // `offline_session_id` NULL): `session_end::of_session`. It is never in the cohort, so by the
-    // same rule only `ACK` passes — a refused or held END must not be resumed over.
+    // `offline_session_id` NULL): `session_end::of_session`. Only an undecided one must not be
+    // resumed over. One the tax service took is finalized over by the drain, whatever is left of
+    // its confirmation; for a dead one the drain, or a person, makes the next.
     let end = session_end::of_session(&mut *conn, fiscal_number, session_id).await?;
-    if let Some(end) = end.filter(|end| end.state != DocState::Ack) {
+    if let Some(end) = end.filter(session_end::SessionEnd::undecided) {
         return Ok(Err(ResumeRefused::DocumentNotDeliverable {
             lnd: end.lnd,
             doc_type: DocType::OfflineSessionEnd.as_str().to_string(),
@@ -814,6 +815,22 @@ pub(crate) async fn session_to_finish_beside_the_shift(
         return Ok(None);
     }
     Ok(Some(session_id))
+}
+
+/// Do the register's shifts let the drain finish its session: none is in manual reconciliation, or
+/// the session is finished beside the one that is ([`session_to_finish_beside_the_shift`]). Asked of
+/// the session's END: is a held one a hold like any other (`held_resolution::is_held_session_end`),
+/// may a person order the next one (`delivery_retry::end_to_make_again`). Reads only.
+pub(crate) async fn shifts_let_the_session_finish(
+    conn: &mut SqliteConnection,
+    fiscal_number: &str,
+) -> sqlx::Result<bool> {
+    Ok(manual_reconciliation(&mut *conn, fiscal_number)
+        .await?
+        .none()
+        || session_to_finish_beside_the_shift(&mut *conn, fiscal_number)
+            .await?
+            .is_some())
 }
 
 /// Whether the END of `session_id` exists and is a person's: standing, not issued, and one the drain
@@ -1211,7 +1228,8 @@ pub async fn resume_delivery(
     }
 }
 
-/// "Resume delivery" as the post-step of an `Accepted` / `NotAcceptedOffline` ruling that committed
+/// "Resume delivery" as the post-step of an `Accepted` / `NotAcceptedOffline` ruling, or of a
+/// `NotAccepted` one on the END of the session being delivered, that committed
 /// (`admin::resolve_operator_pending_by`): the same as [`resume_delivery`], except that D1 —
 /// no shift in manual reconciliation, e.g. a lost answer, which never escalates a shift — is a
 /// quiet `Ok(None)` with no row. The caller holds the register's write lease.
@@ -1224,7 +1242,7 @@ pub async fn resume_after_ruling(
     run(pool, fiscal_number, actor, clock, Call::AfterRuling).await
 }
 
-/// The post-step of a `NotAcceptedOffline` ruling, repeated by the drain's next pass when the
+/// The post-step of a "not accepted" ruling, repeated by the drain's next pass when the
 /// process died between the ruling's transaction and the post-step's: the start leaves a
 /// `GOING_ONLINE` register to the drain, and the drain does nothing over a shift in manual
 /// reconciliation. Only for that stop — the newest Critical row of the current shift is the

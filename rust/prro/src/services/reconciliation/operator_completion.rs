@@ -112,14 +112,15 @@ pub enum OperatorCompletionError {
     )]
     NotAcceptedOfflineAcrossShifts { detached: usize },
     /// A `NotAccepted` ruling on the held END of the offline session being delivered
-    /// (`held_resolution::is_held_session_end`). A session has ONE END (its request id is unique) and
-    /// only its delivery closes the session: a rejected one would leave the register `DRAINING` for
-    /// good. Its bytes do not go stale — «Передати ще раз» delivers it. Refused before anything is
-    /// written; `Accepted` is not restricted.
+    /// (`held_resolution::is_held_session_end`): a lost answer. Its bytes do not go stale and
+    /// «Передати ще раз» delivers them, so there is nothing to rule out: another END would be made
+    /// in its place (`offline_sync::session_end`) and might meet the one the tax service took after
+    /// all. (An END whose answer could not be used is no such hold: it may be ruled out, and then the
+    /// next one is made.) Refused before anything is written; `Accepted` is not restricted.
     #[error(
         "SESSION_END_ONLY_DELIVERED: the held document is the END of the offline session being \
-         delivered; a session has one END and only its delivery closes the session, so it is never \
-         ruled not accepted — send it again (retry-delivery, «Передати ще раз»)"
+         delivered; only the delivery of an END closes the session, so one that waits for an \
+         answer is never ruled not accepted — send it again (retry-delivery, «Передати ще раз»)"
     )]
     NotAcceptedOverSessionEnd,
     /// A `NotAcceptedOfflineDeliverRest` ruling on a document whose rest cannot be delivered.
@@ -228,8 +229,8 @@ pub(crate) async fn refuse_by_the_ledger(
         }
     }
 
-    // 1a'. No `NotAccepted` of the held END of the session being delivered: only its delivery
-    //      closes the session, and there is no second END. `Accepted` is not restricted.
+    // 1a'. No `NotAccepted` of the held END of the session being delivered: it is sent again
+    //      instead. `Accepted` is not restricted.
     if matches!(resolution, OperatorResolution::NotAccepted)
         && is_held_session_end(tx, reservation_id)
             .await

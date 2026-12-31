@@ -93,7 +93,9 @@
 
 use sqlx::{SqliteConnection, SqlitePool};
 
-use super::delivery_resume::{resume_after_ruling, DeliveryResumeOutcome, ResumeError};
+use super::delivery_resume::{
+    resume_after_ruling, shifts_let_the_session_finish, DeliveryResumeOutcome, ResumeError,
+};
 use super::held_resolution::{
     self, decide, own_request_stands_before, read_about_the_held, Decision, KeepReason,
     AUTO_RESOLVABLE_DOC_TYPES, NC03_RESTORED_EVENT, PROOF_LAST_CHK,
@@ -675,6 +677,36 @@ pub async fn retry_delivery(
     Err(refuse(pool, fiscal_number, actor, refusal).await)
 }
 
+/// "May a person order the next END of the session being delivered now" — the ONE answer, read by the
+/// press ([`make_the_end_again`]) and by the maintenance page, which offers the button only on it.
+/// `None` — no END of the register is refused; `Err` — one is, but the drain that makes the next
+/// would not run: the register is not `GOING_ONLINE`, or a shift in manual reconciliation stops it.
+/// Reads only. A suspicion about the register's registration is the caller's to refuse.
+pub(crate) async fn end_to_make_again(
+    conn: &mut SqliteConnection,
+    fiscal_number: &str,
+) -> sqlx::Result<Option<Result<session_end::RefusedEnd, RetryRefused>>> {
+    let Some(refused) = session_end::refused_end(&mut *conn, fiscal_number).await? else {
+        return Ok(None);
+    };
+    let mode: String = sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")
+        .bind(fiscal_number)
+        .fetch_one(&mut *conn)
+        .await?;
+    if mode != NodeMode::GoingOnline.as_str() {
+        return Ok(Some(Err(RetryRefused::EndNotNow { mode })));
+    }
+    if !shifts_let_the_session_finish(&mut *conn, fiscal_number).await? {
+        return Ok(Some(Err(RetryRefused::NotPermitted {
+            why: format!("{NO_NEW_END}: a shift of the register is in manual reconciliation"),
+        })));
+    }
+    Ok(Some(Ok(refused)))
+}
+
+/// What a press that made no END says.
+const NO_NEW_END: &str = "no new END of the offline session could be made";
+
 /// «Передати ще раз» over the refused END of the session being delivered (module docs): one drain
 /// that makes the session's next END now, however soon after the refusal and however many were made
 /// before. `None` — no END of the register is refused: the press is judged by [`check`].
@@ -689,21 +721,15 @@ pub(crate) async fn make_the_end_again(
     actor: Option<&str>,
     clock: &dyn Clock,
 ) -> Result<Option<Retried>, RetryError> {
-    let refused = {
+    let permitted = {
         let mut conn = pool.acquire().await?;
-        session_end::refused_end(&mut conn, fiscal_number).await?
+        end_to_make_again(&mut conn, fiscal_number).await?
     };
-    let Some(refused) = refused else {
-        return Ok(None);
+    let refused = match permitted {
+        None => return Ok(None),
+        Some(Ok(refused)) => refused,
+        Some(Err(refusal)) => return Err(refuse(pool, fiscal_number, actor, refusal).await),
     };
-    let mode: String = sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")
-        .bind(fiscal_number)
-        .fetch_one(pool)
-        .await?;
-    if mode != NodeMode::GoingOnline.as_str() {
-        let refusal = RetryRefused::EndNotNow { mode };
-        return Err(refuse(pool, fiscal_number, actor, refusal).await);
-    }
     // Who ordered the attempt: before it is made, so that no crash leaves an END without its row.
     let payload = serde_json::json!({
         "fiscal_number": fiscal_number,
@@ -736,7 +762,7 @@ pub(crate) async fn make_the_end_again(
         .filter(|end| end.attempt > refused.end.attempt);
     let refusal = match made {
         None => RetryRefused::NotPermitted {
-            why: "no new END of the offline session could be made".to_string(),
+            why: NO_NEW_END.to_string(),
         },
         Some(end) if end.issued => {
             let (reservation, server_fiscal_no): (Vec<u8>, String) = sqlx::query_as(
