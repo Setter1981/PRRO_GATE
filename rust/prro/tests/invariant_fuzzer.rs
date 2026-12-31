@@ -6511,8 +6511,10 @@ async fn s3_step_not_held(
     let before = TimeBefore::of(model, s3);
     let watch = stop_oracle::watch_begin(ctx).await;
     model.suspected = s3.books.is_suspected();
+    let over_a_closed_shift = outage_days::asked_over_a_closed_shift(model, step);
     let class = Box::pin(s3_step_inner(ctx, model, s3, step, st)).await;
     if class.is_some() {
+        over_a_closed_shift.into_iter().for_each(interp::cover);
         time_after_step(ctx, model, s3, &before, &format!("{step:?}")).await;
         outage_days::check_detached(ctx, model, &format!("{step:?}")).await;
     }
@@ -9297,6 +9299,34 @@ proptest! {
         _case.input(format!("case = {case:?}"));
         drive_outage_multi(&case);
     }
+}
+
+proptest! {
+    // Its OWN regression file: the seeds decode through `closed_shift_case`.
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.closed_shift.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    fn closed_shift_cases(case in outage_days::closed_shift_case()) {
+        let _case = stop_oracle::case("harness_closed_shift");
+        _case.input(format!("case = {case:?}"));
+        drive_outage(&case);
+    }
+}
+
+/// A shift that is over, and somebody at the till all the same — a day and more after its opening,
+/// or while a receipt of it waits for its confirmation: every answer is judged by its code
+/// (`refusals`). Bd PRRO_GATE-s3yt: a sale over a shift closed yesterday was told the shift is too
+/// long, and no lane asked.
+#[test]
+fn harness_closed_shift() {
+    closed_shift_cases();
+    outage_days::hold_the_reach_over_a_closed_shift(fuzz_cases());
 }
 
 /// The steps whose answer the model does not judge stay few in the core alphabet's lanes
