@@ -57,11 +57,12 @@ use crate::db::repositories::register_listeners::{self, RegisterListener, KIND_R
 use crate::db::repositories::{audit_log, ingress_callers};
 use crate::runtime::bindings::RegistryHandle;
 use crate::runtime::ingress::accept::{Answer, Speaks};
+use crate::runtime::ingress::firewall::Firewall;
 use crate::runtime::ingress::fronts::{bind_page_listener, ListenerFronts};
 use crate::runtime::ingress::preflight::preflight_d1_slots;
 use crate::runtime::ingress::seam::WritePathEntry;
 use crate::runtime::ingress::server::IngressState;
-use crate::runtime::ingress::tls::{day, Files, Identity};
+use crate::runtime::ingress::tls::{day, About, Files, Identity};
 use crate::runtime::registry_reload::note;
 
 /// The port of the first listener on a gateway that has none (the installation kit's first
@@ -415,6 +416,51 @@ impl Wait {
     }
 }
 
+/// Why a register's listener does not serve, or does not answer where its settings say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotServing {
+    pub cause: Cause,
+    /// In the system's own words.
+    pub why: String,
+}
+
+/// What a person has to put right for it to serve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    /// Its port: somebody else has it, here or on the network's address.
+    Port,
+    /// The certificate or the key it is to speak HTTPS with.
+    Certificate,
+    /// Something else: `why` says what.
+    Other,
+}
+
+impl Cause {
+    fn because(self, why: impl std::fmt::Display) -> NotServing {
+        NotServing {
+            cause: self,
+            why: why.to_string(),
+        }
+    }
+
+    fn of(clash: &Clash) -> Self {
+        match clash {
+            Clash::PortOfRegister { .. } | Clash::PortOfGateway(_) => Cause::Port,
+            Clash::ServedByConfigFile(_) | Clash::NotLoopback(_) | Clash::UnknownKind(_) => {
+                Cause::Other
+            }
+        }
+    }
+}
+
+/// How a register's listener answers now, whatever its settings say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InForce {
+    pub at: SocketAddr,
+    /// The certificate it speaks HTTPS with; `None` — it speaks plain HTTP.
+    pub certificate: Option<About>,
+}
+
 /// What the listener of `fiscal_number` is to speak: `tls` — its register's setting. `Err` — HTTPS,
 /// and there is nothing it could be spoken with: the listener may not be served.
 async fn spoken(app: &App, fiscal_number: &str, tls: bool) -> Result<Speaks, String> {
@@ -437,13 +483,13 @@ async fn bind_rows(
     fronts: &ListenerFronts,
     waiting: &mut Waiting,
     now: Instant,
-) -> sqlx::Result<HashMap<String, String>> {
+) -> sqlx::Result<HashMap<String, NotServing>> {
     let set = load(app.config(), app.db()).await?;
     let mut written_at = ingress_callers::written_at(app.db()).await?;
-    let mut not_bound: HashMap<String, String> = set
+    let mut not_bound: HashMap<String, NotServing> = set
         .skipped
         .into_iter()
-        .map(|(row, why)| (row.fiscal_number, why.to_string()))
+        .map(|(row, why)| (row.fiscal_number, Cause::of(&why).because(why)))
         .collect();
     let rest = |l: &&Effective| l.cfg.kind == ListenerKind::RestHttp;
     for l in set.listeners.iter().filter(rest) {
@@ -477,7 +523,8 @@ async fn bind_rows(
                     // A socket is closed, nothing is bound: there is nothing that could fail.
                     let _ = fronts.answer_as(&port, None).await;
                 }
-                not_bound.insert(fiscal_number.clone(), wait.why.clone());
+                let why = Cause::Certificate.because(&wait.why);
+                not_bound.insert(fiscal_number.clone(), why);
                 waiting.insert(fiscal_number.clone(), wait);
                 continue;
             }
@@ -487,7 +534,7 @@ async fn bind_rows(
             let addr = match l.cfg.bind_ip() {
                 Ok(ip) => SocketAddr::new(ip, l.cfg.port),
                 Err(e) => {
-                    not_bound.insert(fiscal_number.clone(), e.to_string());
+                    not_bound.insert(fiscal_number.clone(), Cause::Other.because(e));
                     continue;
                 }
             };
@@ -501,7 +548,8 @@ async fn bind_rows(
                         let still = now_at
                             .map(|at| format!(" (still served at {at})"))
                             .unwrap_or_default();
-                        not_bound.insert(fiscal_number.clone(), format!("{addr}: {e}{still}"));
+                        let why = Cause::Port.because(format!("{addr}: {e}{still}"));
+                        not_bound.insert(fiscal_number.clone(), why);
                     }
                 }
             }
@@ -523,7 +571,7 @@ async fn bind_rows(
         if let (Some(at), Some(wait)) = (elsewhere, waited.take_if(|w| w.holds(&tried, now))) {
             let _ = fronts.answer_as(&port, answer(at)).await;
             let why = not_bound.entry(fiscal_number.clone());
-            why.or_insert(wait.why.clone());
+            why.or_insert(Cause::Port.because(&wait.why));
             waiting.insert(fiscal_number.clone(), wait);
             continue;
         }
@@ -543,7 +591,8 @@ async fn bind_rows(
                 "{to}: {e} (not served at all until the port is free; tried every few seconds)"
             ),
         };
-        not_bound.entry(fiscal_number.clone()).or_insert(why);
+        let not_there = not_bound.entry(fiscal_number.clone());
+        not_there.or_insert(Cause::Port.because(why));
     }
     Ok(not_bound)
 }
@@ -563,6 +612,7 @@ pub async fn bind_before_the_core(app: &App, fronts: &ListenerFronts) {
 #[derive(Clone)]
 pub struct PageListeners {
     inner: Arc<Inner>,
+    firewall: Firewall,
 }
 
 struct Inner {
@@ -576,7 +626,7 @@ struct Inner {
     /// has just reserved.
     turn: tokio::sync::Mutex<Turn>,
     /// Why a register's listener does not serve, for the settings page.
-    not_serving: Mutex<HashMap<String, String>>,
+    not_serving: Mutex<HashMap<String, NotServing>>,
 }
 
 #[derive(Default)]
@@ -606,7 +656,18 @@ impl PageListeners {
                 turn: tokio::sync::Mutex::default(),
                 not_serving: Mutex::default(),
             }),
+            firewall: Firewall::of_this_system(),
         }
+    }
+
+    /// The same listeners behind another firewall.
+    pub fn with_firewall(self, firewall: Firewall) -> Self {
+        Self { firewall, ..self }
+    }
+
+    /// The firewall of the computer they answer on.
+    pub fn firewall(&self) -> &Firewall {
+        &self.firewall
     }
 
     /// Compare the table with what is bound and serve what is not served yet. `known` — the
@@ -644,10 +705,30 @@ impl PageListeners {
     /// Why the page-made listener of `fiscal_number` does not serve, in the system's own words;
     /// `None` — it serves, or there is none.
     pub fn why_not_serving(&self, fiscal_number: &str) -> Option<String> {
+        self.trouble(fiscal_number).map(|t| t.why)
+    }
+
+    /// [`Self::why_not_serving`] with what has to be put right.
+    pub fn trouble(&self, fiscal_number: &str) -> Option<NotServing> {
         self.not_serving().get(fiscal_number).cloned()
     }
 
-    fn not_serving(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+    /// How the listener of `fiscal_number`, of the config file or page-made, answers now; `None` — it
+    /// does not answer at all.
+    pub fn in_force(&self, fiscal_number: &str) -> Option<InForce> {
+        let fronts = &self.inner.fronts;
+        let port = fronts.port_for(fiscal_number).cloned();
+        let answer = port.or_else(|| fronts.page_port(fiscal_number))?.answers()?;
+        Some(InForce {
+            at: answer.at,
+            certificate: match &answer.speaks {
+                Speaks::Http => None,
+                Speaks::Https(identity) => Some(identity.about.clone()),
+            },
+        })
+    }
+
+    fn not_serving(&self) -> std::sync::MutexGuard<'_, HashMap<String, NotServing>> {
         self.inner
             .not_serving
             .lock()
@@ -759,7 +840,7 @@ impl PageListeners {
     /// the start, or brought up and with its binding in the registry in force. Its payment slots
     /// are checked first, as a config-file listener's are at the start — but here a register
     /// whose slots are wrong only goes without its listener.
-    async fn serve_the_ready(&self, turn: &Turn, not_serving: &mut HashMap<String, String>) {
+    async fn serve_the_ready(&self, turn: &Turn, not_serving: &mut HashMap<String, NotServing>) {
         let inner = self.inner.as_ref();
         let in_force = inner.live.current();
         let served = inner.served_at_start.iter().chain(
@@ -783,7 +864,7 @@ impl PageListeners {
             let driver_id = match ready {
                 Ok(driver_id) => driver_id,
                 Err(e) => {
-                    not_serving.insert(fiscal_number.clone(), e.to_string());
+                    not_serving.insert(fiscal_number.clone(), Cause::Other.because(e));
                     continue;
                 }
             };
@@ -815,12 +896,13 @@ impl PageListeners {
     /// Keep what does not serve for the settings page, and audit what changed since the last
     /// look — so a port that stays busy is written about once, an address that cannot be taken once
     /// per pause of [`RETRY_AFTER`].
-    async fn say_changes(&self, now: HashMap<String, String>) {
+    async fn say_changes(&self, now: HashMap<String, NotServing>) {
         let before = std::mem::replace(&mut *self.not_serving(), now.clone());
         let app = &self.inner.app;
-        for (fiscal_number, why) in &now {
-            if before.get(fiscal_number) != Some(why) {
-                note(app, fiscal_number, NOT_SERVING_EVENT, Severity::Error, why).await;
+        for (fiscal_number, not_serving) in &now {
+            if before.get(fiscal_number) != Some(not_serving) {
+                let (event, why) = (NOT_SERVING_EVENT, &not_serving.why);
+                note(app, fiscal_number, event, Severity::Error, why).await;
             }
         }
         for fiscal_number in before.keys().filter(|f| !now.contains_key(*f)) {

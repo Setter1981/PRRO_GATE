@@ -235,6 +235,20 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "ADMIN_FN_CASH_CARRY_SET" => "змінено залишок готівки між змінами",
         "ADMIN_FN_CASH_ROUNDING_SET" => "змінено заокруглення готівки в касі-консолі",
         "ADMIN_FN_HEADER_SET" => "змінено шапку чеків і звітів каси",
+        // «Доступ з мережі».
+        "ADMIN_FN_NETWORK_SET" => "змінено, чи приймає каса запити з мережі",
+        "ADMIN_FN_CALLER_KEY_REQUIRED_SET" => "змінено, чи потрібен ключ касової програми",
+        "ADMIN_FN_CALLER_KEY_ADDED" => "створено ключ касової програми",
+        "ADMIN_FN_CALLER_KEY_REVOKED" => "відкликано ключ касової програми",
+        "ADMIN_FN_ORIGINS_SET" => "змінено перелік сторінок, яким дозволено звертатися до каси",
+        "ADMIN_FN_TLS_SET" => "увімкнено або вимкнено HTTPS каси",
+        "ADMIN_FN_TLS_CERT_MADE" => "створено сертифікат HTTPS каси",
+        "ADMIN_FN_TLS_CERT_INSTALLED" => "встановлено власний сертифікат HTTPS каси",
+        "ADMIN_FN_FIREWALL_RULE_SET" => "змінено правило брандмауера Windows для слухача каси",
+        "FIREWALL_RULE_NOT_SET" => {
+            "правило брандмауера Windows для слухача каси не змінено — команда для адміністратора \
+             на сторінці «Налаштування», розділ «Доступ з мережі»"
+        }
         // The register's permission to sell excisable goods (operator decision 2026-12-16; Law
         // № 3817-IX art. 34 — the licensees' register lists the registers' fiscal numbers,
         // art. 73 part 2 point 23 — the fine for a sale through a register not in it).

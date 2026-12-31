@@ -177,8 +177,17 @@ pub async fn use_files_by(
     Ok(about)
 }
 
-/// Write the PUBLIC certificate of the register's listener into the new file `out`, for the calling
-/// programs to trust. Never the key: what is written is put together from the certificates alone.
+/// The PUBLIC certificate of the register's listener (PEM), for the calling programs to trust. Never
+/// the key: the text is put together from the certificates alone.
+pub async fn public_cert(
+    main: &SqlitePool,
+    fn_id: &str,
+) -> Result<(String, About), CfgAdminError> {
+    ensure_fn_in_config(main, fn_id).await?;
+    Ok(tls::export(&Files::of(main, fn_id))?)
+}
+
+/// Write [`public_cert`] into the new file `out`.
 pub async fn export_cert(
     main: &SqlitePool,
     fn_id: &str,
@@ -186,8 +195,7 @@ pub async fn export_cert(
 ) -> Result<About, CfgAdminError> {
     use std::io::Write;
 
-    ensure_fn_in_config(main, fn_id).await?;
-    let (text, about) = tls::export(&Files::of(main, fn_id))?;
+    let (text, about) = public_cert(main, fn_id).await?;
     std::fs::File::create_new(out)
         .and_then(|mut file| file.write_all(text.as_bytes()))
         .map_err(|e| CfgAdminError::CertificateFile(out.to_path_buf(), e))?;

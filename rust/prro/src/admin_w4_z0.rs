@@ -49,6 +49,7 @@ use crate::db::repositories::payment_methods::{
 use crate::db::repositories::tax_groups::{
     self as tg_repo, NewTaxGroup, TaxGroup, TaxGroupsRepoError,
 };
+use crate::runtime::ingress::firewall::{Firewall, Outcome};
 use crate::runtime::page_listeners::{self, NoPort, PageListeners, Reserved};
 use crate::services::offline_sync::auto_replenish::{codes_in_force, Settings as CodeSettings};
 use crate::services::write_path::tax_summary::{ResolvedTaxGroupBps, SnapshotBuildError};
@@ -1738,7 +1739,8 @@ async fn listener_rows(
         .map_err(|e| CfgAdminError::Infrastructure(format!("listeners read: {e}")))
 }
 
-/// Save a reserved listener and have it served ([`add_fn_with_listener_by`] says by whom).
+/// Save a reserved listener and have it served ([`add_fn_with_listener_by`] says by whom). When its
+/// register accepts callers from the network, the firewall's rule moves to the new port with it.
 async fn put_listener(
     pool_main: &SqlitePool,
     fn_id: &str,
@@ -1746,14 +1748,95 @@ async fn put_listener(
     actor: Option<&str>,
     service: Option<&PageListeners>,
 ) -> Result<(), CfgAdminError> {
+    let port = reserved.addr.port();
+    let mut rows = listener_rows(pool_main).await?.into_iter();
+    let previous = rows.find(|r| r.fiscal_number == fn_id).map(|r| r.port);
+    let settings = crate::db::repositories::ingress_callers::settings(pool_main, fn_id)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(format!("who may call: {e}")))?;
     match service {
-        Some(service) => service.save_and_serve(fn_id, reserved, actor).await,
+        Some(service) => service.save_and_serve(fn_id, reserved, actor).await?,
         None => {
             let addr = reserved.addr;
             drop(reserved);
-            save_listener(pool_main, fn_id, addr, actor).await
+            save_listener(pool_main, fn_id, addr, actor).await?;
         }
     }
+    if settings.accept_network && previous != Some(port) {
+        if let Some(previous) = previous {
+            put_firewall_rule(pool_main, fn_id, previous, false, actor, service).await;
+        }
+        put_firewall_rule(pool_main, fn_id, port, true, actor, service).await;
+    }
+    Ok(())
+}
+
+/// The audit events of the Windows firewall's rule for a register's network listener.
+pub const FIREWALL_RULE_SET_AUDIT_EVENT: &str = "ADMIN_FN_FIREWALL_RULE_SET";
+pub const FIREWALL_RULE_NOT_SET_EVENT: &str = "FIREWALL_RULE_NOT_SET";
+
+/// The firewall of the computer `service` runs on, or of this one: they are the same computer.
+pub(crate) fn firewall_of(service: Option<&PageListeners>) -> Firewall {
+    service.map_or_else(Firewall::of_this_system, |s| s.firewall().clone())
+}
+
+/// Let the shop's network in to `port` (`allowed`), or take that back, and write down what came of it.
+/// The register's setting is saved by then and stands whatever the firewall says: what was not done is
+/// one Warning row with the command that does it. Not Windows — nothing is done and nothing written.
+async fn put_firewall_rule(
+    pool_main: &SqlitePool,
+    fn_id: &str,
+    port: u16,
+    allowed: bool,
+    actor: Option<&str>,
+    service: Option<&PageListeners>,
+) {
+    use crate::db::models::enums::Severity;
+
+    let firewall = firewall_of(service);
+    let outcome = if allowed {
+        firewall.allow(port).await
+    } else {
+        firewall.forget(port).await
+    };
+    let mut payload = serde_json::json!({ "fn": fn_id, "port": port, "allowed": allowed });
+    let (event, severity) = match outcome {
+        Outcome::NotWindows => return,
+        Outcome::Done => (FIREWALL_RULE_SET_AUDIT_EVENT, Severity::Info),
+        Outcome::Failed { why, command } => {
+            payload["why"] = why.into();
+            payload["command"] = command.into();
+            (FIREWALL_RULE_NOT_SET_EVENT, Severity::Warning)
+        }
+    };
+    let payload = payload.to_string();
+    let written = crate::db::repositories::audit_log::append(
+        pool_main,
+        "operator",
+        fn_id,
+        event,
+        severity,
+        actor,
+        Some(&payload),
+    )
+    .await;
+    if let Err(e) = written {
+        tracing::warn!(target: "prro::admin", error = %e, %payload, "the firewall's row was not written");
+    }
+}
+
+/// What is left to do by hand in this computer's firewall for a register's `port`, as the command line
+/// says it; empty — nothing.
+async fn firewall_hint(port: u16, accepts: bool) -> String {
+    let left = Firewall::of_this_system().left_to_do(port, accepts).await;
+    left.map_or_else(String::new, |command| {
+        let state = if accepts {
+            "Windows Firewall has no rule that lets other computers in to the port"
+        } else {
+            "the rule of Windows Firewall for the port is still there"
+        };
+        format!("{state}; run as administrator:\n  {command}\n")
+    })
 }
 
 /// The audit event of a register's page-made listener made or moved to another port.
@@ -1875,6 +1958,10 @@ pub async fn run_set_listener(
     if let Ok(addr) = &result {
         let url = listener_url(&pools.main, &fn_id, *addr).await;
         println!("the register's listener: {}", url?);
+        let access = caller_access(&cfg, &pools.main, &fn_id).await?;
+        if access.settings.accept_network {
+            print!("{}", firewall_hint(addr.port(), true).await);
+        }
     }
     pools.secure.close().await;
     pools.main.close().await;
@@ -2102,7 +2189,8 @@ pub async fn caller_access(
 /// settings page. On the network every request needs a caller's key; with no live key nobody is
 /// served. `service` — the running service's listeners, when the action runs inside it: the listener
 /// is moved before this returns ([`PageListeners::why_not_serving`] says if it could not be);
-/// without it the running service does it at its next look, within seconds.
+/// without it the running service does it at its next look, within seconds. On Windows the firewall's
+/// rule for the port is made or taken away with it ([`put_firewall_rule`]).
 pub async fn set_network_by(
     cfg: &crate::config::AppConfig,
     pool_main: &SqlitePool,
@@ -2115,7 +2203,11 @@ pub async fn set_network_by(
     if let Some(service) = service {
         service.look_now().await;
     }
-    caller_access(cfg, pool_main, fn_id).await
+    let access = caller_access(cfg, pool_main, fn_id).await?;
+    if let Some(at) = access.answers_at {
+        put_firewall_rule(pool_main, fn_id, at.port(), on, actor, service).await;
+    }
+    Ok(access)
 }
 
 /// Ask every caller of a register for a key also where its listener answers on this computer only —
@@ -2264,6 +2356,9 @@ async fn caller_command(
                         "there is no live key, so nobody is served: `prro admin caller-key add`\n",
                     );
                 }
+            }
+            if let Some(at) = access.answers_at {
+                said.push_str(&firewall_hint(at.port(), on).await);
             }
             said
         }

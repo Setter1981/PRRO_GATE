@@ -38,7 +38,9 @@
 //! Each change holds the settings lock (`<db>.admin.lock`) so it never interleaves with a
 //! settings command run beside the service. A cashier's key password and an uploaded key
 //! file pass through once: never logged, never in an audit payload, never put back on a
-//! page. The gateway's own config is shown, never changed ([`gateway`]).
+//! page. The gateway's own config is shown, never changed ([`gateway`]). Who may call a register's
+//! listener — «Доступ з мережі» ([`network`]) — is changed the same way; a caller's new key is shown
+//! once, on the answer to the form that made it.
 //!
 //! **Printing (receipt printing slice B1)** — "Друк" ([`print`]): a document, the X report or a
 //! period report as a standalone print-ready page, laid out by the print block's own mapping
@@ -69,6 +71,7 @@ pub mod glossary;
 pub mod html;
 mod ledger;
 mod maintenance;
+mod network;
 mod new_register;
 mod pages;
 mod paging;
@@ -500,6 +503,42 @@ pub fn router(state: AdminUiState) -> Router {
         .route(
             "/kasa/:fn/nalashtuvannia/slukhach",
             post(settings::listener_post),
+        )
+        .route(
+            "/kasa/:fn/nalashtuvannia/dostup/merezha",
+            post(network::network_post),
+        )
+        .route(
+            "/kasa/:fn/nalashtuvannia/dostup/kliuch",
+            post(network::key_add_post),
+        )
+        .route(
+            "/kasa/:fn/nalashtuvannia/dostup/kliuch/:key/vidklykaty",
+            post(network::key_revoke_post),
+        )
+        .route(
+            "/kasa/:fn/nalashtuvannia/dostup/kliuch-oboviazkovyi",
+            post(network::key_required_post),
+        )
+        .route(
+            "/kasa/:fn/nalashtuvannia/dostup/storinky",
+            post(network::origins_post),
+        )
+        .route(
+            "/kasa/:fn/nalashtuvannia/dostup/https",
+            post(network::https_post),
+        )
+        .route(
+            "/kasa/:fn/nalashtuvannia/dostup/https/onovyty",
+            post(network::certificate_renew_post),
+        )
+        .route(
+            "/kasa/:fn/nalashtuvannia/dostup/https/svii",
+            post(network::certificate_files_post),
+        )
+        .route(
+            "/kasa/:fn/nalashtuvannia/dostup/sertyfikat",
+            get(network::certificate_file),
         )
         .route("/kasa/:fn/nalashtuvannia/podatky", post(settings::tax_add))
         .route(

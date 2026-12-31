@@ -17,6 +17,7 @@ pub mod callers;
 pub mod canonical_builder;
 pub mod convert;
 pub mod dto;
+pub mod firewall;
 pub mod fronts;
 pub mod handler;
 pub mod inline_binding;
