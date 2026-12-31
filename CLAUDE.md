@@ -347,6 +347,12 @@ a new place that decides one of these calls the function, it does not restate th
   (before the start's orphan branch, in any node mode, the mode left alone); an older undecided
   document does not stop it; a document of an offline session is not this case — its refusal is
   the drain's.
+- Is a shift's opening / closing document alive (not `ABORTED` / `REJECTED` / `CANCELLED`, not
+  ruled out): `fiscal_documents::live_shift_document_sql!` — the orphan check, the close of a
+  detached shift, the return after a ruling and the shift's view (bd `PRRO_GATE-ipiu`: a ruled-out Z
+  once kept the shift's second Z from closing it, and the register rested `GOING_ONLINE`). A finalize
+  of an offline session that is refused writes one Error row `OFFLINE_DRAIN_FINALIZE_REFUSED` per
+  session and reason. Open: a detached shift whose closing Z is undecided still refuses, with the row.
 - Would the shift guard admit a document of this type over a shift in this state:
   `stage_acquire::shift_guard_admits` — the guard, the offline session's BEGIN and the close
   reserve; a repeated SHIFT_OPEN over an open shift issues no BEGIN and spends no code.
