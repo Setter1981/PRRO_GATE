@@ -1158,8 +1158,9 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
             crate::services::cash_ledger::reconcile_opening_anchor(pool, &fiscal_number).await?
         {
             // The one difference that is not drift: receipts named beside a Z that counts them
-            // (`Z_OVER_UNCONFIRMED_DOCUMENT`, `z_carries_ruled_out`) that the stored drawer counted the other way than
-            // the journal counts them today — exactly their cash, with its sign.
+            // (`Z_OVER_UNCONFIRMED_DOCUMENT`, `z_carries_ruled_out`) that the stored drawer
+            // counted the other way than the journal counts them today — exactly their cash, with
+            // its sign.
             if re_derived != stored
                 && stored - re_derived
                     != recounted_receipts_under_a_z_kop(pool, &fiscal_number).await?
@@ -1560,9 +1561,9 @@ async fn recounted_receipts_under_a_z_kop(
 /// One shift's part of [`recounted_receipts_under_a_z_kop`]: the signed cash of the shift's receipts
 /// that are NAMED beside its Z — in its `Z_OVER_UNCONFIRMED_DOCUMENT` row, or in the
 /// `z_carries_ruled_out` of the ruling that gave the receipt up — each once, however often it is
-/// named, times (counted when the drawer was handed on − counted now). Only of the Z that closed the shift (issued offline: delivered, `ACK`; issued
-/// online: taken by the tax service, not dead), or, of a shift the next one was opened beside, the Z
-/// it waits for (not dead).
+/// named, times (counted when the drawer was handed on − counted now). Only of the Z that closed the
+/// shift (issued offline: delivered, `ACK`; issued online: taken by the tax service, not dead), or,
+/// of a shift the next one was opened beside, the Z it waits for (not dead).
 ///
 /// Everything it asks is on record already. WHEN the drawer was handed on: at the open of the next
 /// shift beside this one, its `SHIFT_DETACHED_PENDING_DRAIN` row — that shift's opening was fixed
