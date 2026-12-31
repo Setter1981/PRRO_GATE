@@ -25,9 +25,9 @@
 //!
 //! **The properties**, after every answer, every round and every step:
 //! - D1 — the mode is the table's;
-//! - D2 — while a suspicion stands nothing is sent for the register in any mode, the probe, the
-//!   drain and the codes request make no call at all, the rulings and the actions that let it go on
-//!   or bring it online are refused; an `ONLINE` register's request is refused `NODE_BLOCKED`, or by
+//! - D2 — while a suspicion stands nothing is sent for the register in any mode, the probe and the
+//!   drain make no call at all (the codes' pass only asks about a request whose answer was lost),
+//!   the rulings and the actions that let it go on or bring it online are refused; an `ONLINE` register's request is refused `NODE_BLOCKED`, or by
 //!   one of the refusals given before the node is looked at where that one is true
 //!   ([`BEFORE_THE_NODE`]) — with the config's option on it goes offline and sells instead; an
 //!   `OFFLINE` one sells as ever; a register on its way back does not stay `GOING_ONLINE` for a
@@ -997,11 +997,11 @@ impl Case {
 
     /// D2, D4 — the wire calls made for a register suspected or deregistered when the look began,
     /// or after the last answer of the look made it so. Over a suspicion, in any mode, nobody
-    /// sends; the probe, the drain and the codes request do not even ask, nor does a request (but a
-    /// senior cashier's Z about the release of its shift, and an online one about the register's own
-    /// code request whose answer was lost: `settle_before_document`); a person's action, the held
-    /// resolver and the convergence may ask. After the verdict only a person's read-only action asks
-    /// ([`READ_ONLY_ACTION`]): the gateway itself calls nobody.
+    /// sends; the probe and the drain do not even ask, nor do a request and the codes' pass (but a
+    /// senior cashier's Z about the release of its shift, and both of them about the register's own
+    /// code request whose answer was lost: `settle_before_document`, `clear_ambiguity`); a person's
+    /// action, the held resolver and the convergence may ask. After the verdict only a person's
+    /// read-only action asks ([`READ_ONLY_ACTION`]): the gateway itself calls nobody.
     fn d2_d4_wire_calls(&mut self, reg: usize, its: &[&LinkEvent], mine: &[&Reading]) {
         let asks = |e: &LinkEvent| {
             matches!(
@@ -1017,8 +1017,8 @@ impl Case {
             e.kind == CallKind::LastChk && (e.phase == "pos:Z_REPORT" || of_its_codes)
         };
         let passes_it_by = |e: &&&LinkEvent| {
-            matches!(e.phase, "probe" | "drain" | "codes")
-                || (e.phase.starts_with("pos:") && !may_ask(e))
+            matches!(e.phase, "probe" | "drain")
+                || ((e.phase == "codes" || e.phase.starts_with("pos:")) && !may_ask(e))
         };
         let book = self.book(reg).expect("the registration part");
         if book.frozen.is_some() {
