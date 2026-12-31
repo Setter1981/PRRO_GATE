@@ -644,7 +644,10 @@ async fn the_z_of_the_closed_shift_is_never_given_up() {
         for button in [PAGE_DELIVER, PAGE_CANCEL, PAGE_PLAIN] {
             assert!(!html.contains(button), "{button}: {html}");
         }
-        assert!(html.contains("він закриває зміну, після якої вже"), "{html}");
+        assert!(
+            html.contains("він закриває зміну, після якої вже"),
+            "{html}"
+        );
         assert!(html.contains("Усуньте причину відмови"), "{html}");
 
         assert_eq!(retry(&g).await.exit_code, 0);

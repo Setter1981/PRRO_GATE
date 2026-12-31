@@ -367,7 +367,10 @@ async fn an_end_ruled_out_is_made_again_at_once_by_a_person() {
         let on_page = page(&g).await;
         assert!(on_page.contains("(код -6)"), "{on_page}");
         assert!(on_page.contains("Передати ще раз…"), "{on_page}");
-        assert!(on_page.contains("не частіше ніж раз на годину"), "{on_page}");
+        assert!(
+            on_page.contains("не частіше ніж раз на годину"),
+            "{on_page}"
+        );
 
         let sends = g.tax.sends();
         let report = press(&g).await;
@@ -461,8 +464,14 @@ async fn the_page_offers_the_next_end_only_where_a_press_would_make_it() {
 #[tokio::test]
 async fn the_delivery_is_not_resumed_over_an_end_nobody_decided() {
     const UNDECIDED: [(&str, &str); 3] = [
-        ("signed, never sent", "state = 'SIGNED', server_fiscal_no = NULL"),
-        ("sent, not issued", "state = 'SENDING', server_fiscal_no = NULL"),
+        (
+            "signed, never sent",
+            "state = 'SIGNED', server_fiscal_no = NULL",
+        ),
+        (
+            "sent, not issued",
+            "state = 'SENDING', server_fiscal_no = NULL",
+        ),
         ("undecided", "state = 'REQUIRES_MANUAL_RECONCILIATION'"),
     ];
     for shape in SHAPES {
@@ -471,9 +480,8 @@ async fn the_delivery_is_not_resumed_over_an_end_nobody_decided() {
         let g = rule_and_die(g, true).await;
         let pool = g.app.db();
         for (what, set) in UNDECIDED {
-            let crafted = format!(
-                "UPDATE fiscal_documents SET {set} WHERE doc_type = 'OFFLINE_SESSION_END'"
-            );
+            let crafted =
+                format!("UPDATE fiscal_documents SET {set} WHERE doc_type = 'OFFLINE_SESSION_END'");
             sqlx::query(&crafted).execute(pool).await.unwrap();
             let before = ledger(pool).await;
             let report = resume(&g).await;
