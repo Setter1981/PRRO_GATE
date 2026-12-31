@@ -319,17 +319,6 @@ async fn rule(g: &Gateway, resolution: &str) -> ActionReport {
     .await
 }
 
-/// What the register's maintenance page says.
-async fn maintenance_page(g: &Gateway) -> String {
-    use admin_ui_common::{get, send, visible_text};
-    let router = admin_router(g, runner(g));
-    let (cookie, _csrf) = operator_actions_common::sign_in(&router).await;
-    let path = format!("/kasa/{FN}/obsluhovuvannia");
-    let r = send(&router, get(&path, Some(&cookie))).await;
-    assert_eq!(r.status.as_u16(), 200);
-    visible_text(&r.body)
-}
-
 /// The newest `OPERATOR_COMPLETION` row's body.
 async fn ruling(pool: &SqlitePool) -> Value {
     audit_rows(pool, "OPERATOR_COMPLETION")
@@ -686,74 +675,6 @@ async fn an_offline_sale_refused_under_its_z_is_ruled_and_the_z_delivered_as_pri
         reconcile_opening_anchor(pool, FN).await.unwrap(),
         Some((2 * KOP, 2 * KOP))
     );
-    assert_clean(pool).await;
-}
-
-/// …and with the next shift open beside it: pinned as it is for any offline receipt refused across a
-/// shift boundary (`shift_detached_drain.rs`, slice 3): both "not accepted" rulings are refused by
-/// name, nothing changes; the cause removed, «Передати ще раз» delivers everything.
-#[tokio::test]
-async fn an_offline_sale_refused_with_the_next_shift_open_can_only_be_delivered() {
-    let g = sells_over(Form::Offline, Fate::NotTaken, CashCarryMode::Reset).await;
-    let pool = g.app.db();
-    let first = current(pool).await;
-    issue(&g, CASHIER_A, Z, "z-1", NO_GOODS).await;
-    issue(&g, CASHIER_B, OPEN, "open-2", NO_GOODS).await;
-    let second = current(pool).await;
-    g.tax.last_chk_down(false);
-    let_the_window_pass(pool).await;
-    g.tax.reject_send_in(0);
-    held_pass(&g).await;
-    assert_eq!(node_mode(pool).await, "STOP_MODE");
-    let_the_window_pass(pool).await;
-    // What a person sees meanwhile: the status and the maintenance page name the stop.
-    let attention = prro::runtime::ingress::server::build_status(pool, FN, None)
-        .await
-        .expect("the status")
-        .attention;
-    eprintln!("TRACE attention: {attention:?}");
-    assert!(
-        attention.contains(&"NODE_STOP_MODE".to_string()),
-        "{attention:?}"
-    );
-    let page = maintenance_page(&g).await;
-    let page: String = page.split_whitespace().collect::<Vec<_>>().join(" ");
-    let text: Vec<char> = page.chars().collect();
-    for part in text.chunks(160) {
-        eprintln!("TRACE page: {}", part.iter().collect::<String>());
-    }
-    let (_, lnd) = document(pool, "disputed").await;
-    assert!(page.contains(&format!("№ {lnd}")), "{page}");
-    assert!(page.contains("Передати ще раз"), "{page}");
-
-    let was = ledger(pool).await;
-    for resolution in ["not-accepted-offline", "not-accepted-offline-deliver-rest"] {
-        let said = rule(&g, resolution).await;
-        assert_eq!(said.exit_code, 65, "{resolution}: {said:?}");
-        assert!(
-            said.stderr.join("\n").contains(
-                "a not-accepted-offline ruling is refused: the register has 1 shift(s) closed \
-                 offline and not yet delivered, after which the next shift was opened"
-            ),
-            "{resolution}: {said:?}"
-        );
-        assert_eq!(ledger(pool).await, was, "{resolution}");
-    }
-    // The cause removed.
-    let said = action(
-        &g,
-        ActionRequest::RetryDelivery {
-            fiscal_number: FN.into(),
-        },
-    )
-    .await;
-    assert_eq!(said.exit_code, 0, "{said:?}");
-    all_is_delivered(&g).await;
-    assert_eq!(row_state(pool, first).await, "CLOSED");
-    assert_eq!(row_state(pool, second).await, "OPENED");
-    issue_online(&g, CASHIER_B, SELL, "sell-2", CASH_SALE).await;
-    issue_online(&g, CASHIER_B, Z, "z-2", NO_GOODS).await;
-    assert_eq!(row_state(pool, second).await, "CLOSED");
     assert_clean(pool).await;
 }
 

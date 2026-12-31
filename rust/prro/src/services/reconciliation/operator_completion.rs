@@ -45,7 +45,7 @@
 
 use super::held_resolution::{is_held_session_end, resolution_severity};
 use crate::db::models::enums::{DocType, Severity, ShiftState};
-use crate::db::models::ids::DocumentId;
+use crate::db::models::ids::{DocumentId, ShiftId};
 use crate::db::repositories::delivery_reservation::{
     complete_operator_pending, CompletionResult, OperatorResolution, ReservationId,
 };
@@ -104,11 +104,14 @@ pub enum OperatorCompletionError {
     /// and rewinds the chain across the shift boundary, and the edges 17 / 18 it applies need
     /// the document's shift to be the current one — none of that is built across a boundary,
     /// whichever shift the held document is in. Refused before anything is written; nothing
-    /// changed.
+    /// changed. The ruling that keeps the rest cancels nothing and is allowed there
+    /// (`NotAcceptedOfflineDeliverRest`, bd `PRRO_GATE-dary`; where not — [`DeliverRestRefused`]).
     #[error(
         "a not-accepted-offline ruling is refused: the register has {detached} shift(s) closed \
          offline and not yet delivered, after which the next shift was opened — the rollback is \
-         not built across a shift boundary; contact support"
+         not built across a shift boundary; rule not-accepted-offline-deliver-rest, or remove the \
+         cause and send the document again (retry-delivery, «Передати ще раз»); otherwise contact \
+         support"
     )]
     NotAcceptedOfflineAcrossShifts { detached: usize },
     /// A `NotAccepted` ruling on the held END of the offline session being delivered
@@ -137,7 +140,8 @@ pub enum OperatorCompletionError {
 
 /// Why the documents behind a held one cannot be delivered without it (operator's decision
 /// 2026-12-22): the ruling "not accepted — deliver the rest" is refused, "cancel the rest"
-/// (`NotAcceptedOffline`) is the one offered.
+/// (`NotAcceptedOffline`) is the one offered — but beside a detached shift, where that one is
+/// refused too and the document is only sent again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum DeliverRestRefused {
     /// The held document is the offline session's BEGIN.
@@ -160,17 +164,61 @@ pub enum DeliverRestRefused {
          waits to be delivered behind it; rule not-accepted"
     )]
     NotAnOfflineDocument,
+    /// The held document is the Z / `SHIFT_CLOSE` of a DETACHED shift: ruled out, it would open
+    /// that shift again beside the register's working one.
+    #[error(
+        "DELIVER_REST_OVER_DETACHED_SHIFT_CLOSE: the held document closes a shift after which the \
+         next one was opened — ruled out, it would open that shift again beside the next one; \
+         remove the cause and send the document again (retry-delivery, «Передати ще раз»); \
+         otherwise contact support"
+    )]
+    DetachedShiftClose,
 }
 
 impl DeliverRestRefused {
     /// `None` — the rest behind a held document of this type and origin can be delivered.
-    pub fn of(doc_type: DocType, offline: bool) -> Option<Self> {
+    /// `of_a_detached_shift`: the document's shift is one of `shifts::detached_for_fn`.
+    fn of(doc_type: DocType, offline: bool, of_a_detached_shift: bool) -> Option<Self> {
         match doc_type {
             _ if !offline => Some(Self::NotAnOfflineDocument),
             DocType::OfflineSessionBegin => Some(Self::SessionBegin),
             DocType::ShiftOpen => Some(Self::OfflineShiftOpen),
+            DocType::ZReport | DocType::ShiftClose if of_a_detached_shift => {
+                Some(Self::DetachedShiftClose)
+            }
             _ => None,
         }
+    }
+}
+
+/// Why the ledger refuses `resolution`, one of the two "not accepted" rulings on an OFFLINE
+/// document, over the held document of `doc_type` and `shift_id`; `detached` — the register's
+/// detached shifts (`shifts::detached_for_fn`). `None` — not refused here (any other resolution
+/// too). Pure, and the one answer: the ruling asks it ([`refuse_by_the_ledger`]), and the
+/// maintenance page asks it which of the two to offer.
+///
+/// * "Cancel the rest" — never while the register has a detached shift, whichever shift the
+///   document is in: it would cancel the next shift's opening.
+/// * "Deliver the rest" — anywhere the rest can be delivered without the document
+///   ([`DeliverRestRefused`]).
+pub(crate) fn offline_ruling_refused(
+    resolution: &OperatorResolution,
+    doc_type: DocType,
+    offline: bool,
+    shift_id: Option<ShiftId>,
+    detached: &[ShiftId],
+) -> Option<OperatorCompletionError> {
+    match resolution {
+        OperatorResolution::NotAcceptedOffline if !detached.is_empty() => {
+            Some(OperatorCompletionError::NotAcceptedOfflineAcrossShifts {
+                detached: detached.len(),
+            })
+        }
+        OperatorResolution::NotAcceptedOfflineDeliverRest => {
+            let of_a_detached_shift = shift_id.is_some_and(|id| detached.contains(&id));
+            DeliverRestRefused::of(doc_type, offline, of_a_detached_shift).map(Into::into)
+        }
+        _ => None,
     }
 }
 
@@ -188,7 +236,7 @@ pub(crate) fn rules_not_accepted(resolution: &OperatorResolution) -> bool {
     matches!(resolution, OperatorResolution::NotAccepted) || resolution.rules_out_offline()
 }
 
-/// Steps 1 – 2a: the reservation's document, and the refusals of `resolution` that the ledger alone
+/// Steps 1 – 1b: the reservation's document, and the refusals of `resolution` that the ledger alone
 /// decides. Read twice for a person's ruling: before the tax service is asked about it
 /// (`accepted_check`: a ruling the ledger refuses asks nothing), and in the ruling's own
 /// transaction. Reads only.
@@ -213,19 +261,31 @@ pub(crate) async fn refuse_by_the_ledger(
         .map_err(|_| OperatorCompletionError::Db("document_id != 16 bytes".into()))?;
     let doc_id = DocumentId::from_bytes(doc_id_arr);
 
-    // 1a. Design "a new shift during a long outage", slice 3 (operator's decision 3): no
-    //     `NotAcceptedOffline` while the register has a detached shift — its rollback (the whole
-    //     session's later documents cancelled, the chain rewound, edge 17 / 18 on the document's
-    //     shift as the current one) is not built across a shift boundary; nor is the ruling that
-    //     keeps those documents. `Accepted` is not restricted.
+    // 1a. The document family + origin + shift, and what they and the register's detached shifts
+    //     refuse of a "not accepted" ruling on an offline document. `Accepted` is not restricted.
+    let doc: Option<(DbDocType, Option<DbShiftId>, Option<i64>)> = sqlx::query_as(
+        "SELECT doc_type, shift_id, offline_fiscal_no FROM fiscal_documents WHERE document_id = ?",
+    )
+    .bind(DbDocumentId(doc_id))
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| OperatorCompletionError::Db(e.to_string()))?;
+    let (doc_type, shift_id, offline_fiscal_no) =
+        doc.ok_or(OperatorCompletionError::DocumentMissing)?;
+    let doc_type = doc_type.0;
+    let online = offline_fiscal_no.is_none();
     if resolution.rules_out_offline() {
-        let detached = shifts::detached_for_fn_tx(tx, &fiscal_number)
+        let detached: Vec<ShiftId> = shifts::detached_for_fn_tx(tx, &fiscal_number)
             .await
-            .map_err(|e| OperatorCompletionError::Db(e.to_string()))?;
-        if !detached.is_empty() {
-            return Err(OperatorCompletionError::NotAcceptedOfflineAcrossShifts {
-                detached: detached.len(),
-            });
+            .map_err(|e| OperatorCompletionError::Db(e.to_string()))?
+            .into_iter()
+            .map(|shift| shift.shift_id)
+            .collect();
+        let shift_id = shift_id.as_ref().map(|id| id.0);
+        if let Some(refusal) =
+            offline_ruling_refused(resolution, doc_type, !online, shift_id, &detached)
+        {
+            return Err(refusal);
         }
     }
 
@@ -268,29 +328,6 @@ pub(crate) async fn refuse_by_the_ledger(
         }
     }
 
-    // 2. The document family + origin + shift.
-    let doc: Option<(DbDocType, Option<DbShiftId>, Option<i64>)> = sqlx::query_as(
-        "SELECT doc_type, shift_id, offline_fiscal_no FROM fiscal_documents WHERE document_id = ?",
-    )
-    .bind(DbDocumentId(doc_id))
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|e| OperatorCompletionError::Db(e.to_string()))?;
-    let (doc_type, shift_id, offline_fiscal_no) =
-        doc.ok_or(OperatorCompletionError::DocumentMissing)?;
-    let doc_type = doc_type.0;
-    let online = offline_fiscal_no.is_none();
-
-    // 2a. «Deliver the rest» only where the rest can be delivered without the held document.
-    let deliver_rest = matches!(
-        resolution,
-        OperatorResolution::NotAcceptedOfflineDeliverRest
-    );
-    if deliver_rest {
-        if let Some(refusal) = DeliverRestRefused::of(doc_type, !online) {
-            return Err(refusal.into());
-        }
-    }
     Ok(RuledDocument {
         fiscal_number,
         document_id: doc_id,
@@ -474,11 +511,11 @@ pub async fn complete_operator_resolution_as(
 }
 
 /// The fields only a `NotAcceptedOfflineDeliverRest` ruling's row carries: `kept_tail` — every
-/// document left to be delivered; `z_carries_ruled_out` — every Z among them that closes the
-/// ruled-out document's shift. Such a Z is delivered as it was printed: its sums still count the
-/// ruled-out document (operator's decision 2026-12-22), so the difference is NAMED here, never
-/// recomputed. `ruled_out_total_kop` is what the document added to that Z
-/// (`cash_ledger::z_contribution_kop`; `null` — a document a Z sums nothing of).
+/// document left to be delivered; `z_carries_ruled_out` — every Z among them (a `SHIFT_CLOSE` is
+/// one) that closes the ruled-out document's shift, detached or current. Such a Z is delivered as
+/// it was printed: its sums still count the ruled-out document (operator's decision 2026-12-22), so
+/// the difference is NAMED here, never recomputed. `ruled_out_total_kop` is what the document added
+/// to that Z (`cash_ledger::z_contribution_kop`; `null` — a document a Z sums nothing of).
 async fn kept_tail_fields(
     tx: &mut WriteTxConn<'_>,
     ruled_out: DocumentId,
@@ -503,7 +540,8 @@ async fn kept_tail_fields(
             "lnd": lnd,
             "doc_type": doc_type.0.as_str(),
         }));
-        if doc_type.0 == DocType::ZReport && shift_id.is_some() && shift_id == ruled_out_shift {
+        let closes_a_shift = matches!(doc_type.0, DocType::ZReport | DocType::ShiftClose);
+        if closes_a_shift && shift_id.is_some() && shift_id == ruled_out_shift {
             z_reports.push((doc, z_report_number));
         }
     }
