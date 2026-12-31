@@ -35,6 +35,8 @@ pub struct HoldMarks {
     pub rebuilt_by_a_start: bool,
     /// A pass over the hold read an answer it leaves to a person, or its resend was refused.
     pub left_to_a_person: bool,
+    /// What rests is the END of the session being delivered — whatever the shifts are.
+    pub is_the_sessions_end: bool,
 }
 
 /// The refused END of the session a register (`?1`) is delivering, when it is that session's last
@@ -912,8 +914,9 @@ impl RefModel {
     /// Is a stopped register's only want the tax service's answer (the same key later, no person)?
     /// A hold rests whose outcome is simply not known, on a document the gateway settles by itself:
     /// an online receipt, shift open or Z, or a document (or the END) of the offline session being
-    /// delivered; no shift of the register, a detached one included, is in manual reconciliation;
-    /// no start rebuilt the register around the hold, and no pass has left it to a person.
+    /// delivered; no shift of the register, a detached one included, is in manual reconciliation
+    /// (the END also beside a shift whose own document of that session a ruling cancelled); no
+    /// start rebuilt the register around the hold, and no pass has left it to a person.
     ///
     /// What rests and its marks are ADOPTED ([`HoldMarks`], [`Self::held_reservation`]); that these
     /// and no others make the difference is the model's.
@@ -924,9 +927,10 @@ impl RefModel {
                 .detached
                 .iter()
                 .any(|shift| shift.state == ShiftState::RequiresManualReconciliation);
+        let marks = self.hold_marks;
         let settled_by_the_gateway =
             self.held_reservation
-                .is_some_and(|(lnd, online, doc, held_end)| {
+                .is_some_and(|(lnd, online, doc, end_beside_the_shift)| {
                     let own = if online {
                         matches!(
                             doc,
@@ -945,9 +949,8 @@ impl RefModel {
                                 Some(OfflineSessionState::Open | OfflineSessionState::Draining)
                             )
                     };
-                    held_end || (own && !to_a_person)
+                    end_beside_the_shift || ((own || marks.is_the_sessions_end) && !to_a_person)
                 });
-        let marks = self.hold_marks;
         settled_by_the_gateway
             && marks.outcome_unknown
             && !marks.rebuilt_by_a_start
@@ -1794,9 +1797,7 @@ impl RefModel {
                 ExpectedOutcome::NoMutation
             }
             Op::SellWithClosedShift => {
-                self.shift_state = ShiftState::Closed;
-                self.detached.clear(); // the interpreter force-closes every shift row
-
+                self.force_every_shift_closed();
                 // Refused for the shift, whatever its age (no limit is judged). The shift guard is
                 // the acquire's: before it the sale still meets the step that settles a lost
                 // code-request answer.
@@ -1819,6 +1820,13 @@ impl RefModel {
                 ExpectedOutcome::NoMutation
             }
         }
+    }
+
+    /// The interpreter's hand before a `SellWithClosedShift`: every shift row of the register is
+    /// closed, a detached one too.
+    pub fn force_every_shift_closed(&mut self) {
+        self.shift_state = ShiftState::Closed;
+        self.detached.clear();
     }
 
     /// CS-3 operator-completion (1b) — predict + apply a completion against the model's HELD doc.
@@ -4567,7 +4575,7 @@ impl RefModel {
     /// calls this after EVERY op so `held_reservation` reflects reality entering the next op (a drain
     /// can create a hold the pure model does not predict); the release OUTCOME stays independent.
     pub async fn sync_held_reservation(&mut self, pool: &SqlitePool) {
-        let held_session_end = crate::interp::held_session_end(pool, &self.fn_id).await;
+        let held_end = crate::interp::held_end(pool, &self.fn_id).await;
         self.held_reservation =
             sqlx::query_as::<_, (i64, Option<i64>, prro::db::types::DbDocType)>(
                 "SELECT fd.lnd, fd.offline_fiscal_no, fd.doc_type FROM delivery_reservation dr \
@@ -4584,7 +4592,7 @@ impl RefModel {
                     lnd,
                     offline_fiscal_no.is_none(),
                     doc_type.0,
-                    held_session_end,
+                    held_end == Some(true),
                 )
             });
         let marked = |what: &str| {
@@ -4617,6 +4625,7 @@ impl RefModel {
             outcome_unknown: true,
             rebuilt_by_a_start: rebuilt,
             left_to_a_person: person,
+            is_the_sessions_end: held_end.is_some(),
         });
     }
 

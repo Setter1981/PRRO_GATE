@@ -9454,6 +9454,32 @@ fn a_lifted_limit_is_crossed_by_an_opening_refused_for_a_busy_cashier() {
     assert!(interp::coverage().contains_key(told));
 }
 
+/// Whether a stopped register waits for the tax service is judged by its shifts as the request finds
+/// them: the session's END answered unusably puts the shift into manual reconciliation (a person's),
+/// and with the shift closed by hand the same hold is the gateway's own again (`harness_refused_end`,
+/// `harness_refused_end_outage`: the model kept the word read before the close).
+#[test]
+fn a_held_end_over_a_shift_closed_by_hand_waits_for_the_tax_service() {
+    s3_rt().block_on(async {
+        let (mut ctx, mut model, mut s3) = s3_fixture(slice3::Scenario::OnlinePlain).await;
+        let mut st = CrashState::default();
+        for step in [
+            S3Op::GoOffline,
+            S3Op::Core(Op::OfflineSell),
+            S3Op::Core(Op::GoOnline(DpsScript::aimed(0, op::Aim::Unreadable))),
+        ] {
+            let _ = s3_step_by(&mut ctx, &mut model, &mut s3, &step, &mut st).await;
+        }
+        let person = ShiftState::RequiresManualReconciliation;
+        assert_eq!(ctx.read_shift_state().await, person);
+        assert_eq!(model.node_refusal(), Some("NODE_STOP_MODE"));
+        let forced = S3Op::Core(Op::SellWithClosedShift);
+        let _ = s3_step_by(&mut ctx, &mut model, &mut s3, &forced, &mut st).await;
+    });
+    let told = "answer judged: SellWithClosedShift: NODE_WAITS_TAX_SERVICE";
+    assert!(interp::coverage().contains_key(told));
+}
+
 /// The steps whose answer the model does not judge stay few in the core alphabet's lanes
 /// (`refusals::EXEMPT`), counted over deterministic cases.
 #[test]

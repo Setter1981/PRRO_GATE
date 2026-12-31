@@ -3,7 +3,7 @@
 //! enough. The code is read out of the interpreter's answer here and held to the one the model
 //! derives from its own state.
 
-use prro::db::models::enums::{DocType, NodeMode, OfflineSessionState, ShiftState};
+use prro::db::models::enums::{DocType, NodeMode, OfflineSessionState};
 
 use crate::interp::{cover, RealOutcome};
 use crate::model::{paid_refusal, RefModel};
@@ -73,7 +73,7 @@ pub fn expected(model: &RefModel, op: &Op) -> Answer {
         // The interpreter's hand moves the state first (never of a register that is over).
         Op::SellWithClosedShift => {
             let mut forced = model.clone();
-            forced.shift_state = ShiftState::Closed;
+            forced.force_every_shift_closed();
             of_a_request(&forced, op, DocType::Sell)
         }
         Op::OfflineSellDuringGoingOnline => {
