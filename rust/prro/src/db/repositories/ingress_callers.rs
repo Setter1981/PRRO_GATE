@@ -24,6 +24,8 @@ pub struct CallerSettings {
     pub key_required: bool,
     /// The origins of the web pages that may call, in the form `callers::origin_form` gives.
     pub allowed_origins: Vec<String>,
+    /// The listener speaks HTTPS (`runtime::ingress::tls`); never instead of a key.
+    pub tls: bool,
 }
 
 impl CallerSettings {
@@ -40,8 +42,8 @@ pub async fn settings<'e, E>(executor: E, fiscal_number: &str) -> sqlx::Result<C
 where
     E: sqlx::Executor<'e, Database = Sqlite>,
 {
-    let row: Option<(bool, bool, String)> = sqlx::query_as(
-        "SELECT accept_network, key_required, allowed_origins FROM ingress_caller_settings \
+    let row: Option<(bool, bool, String, bool)> = sqlx::query_as(
+        "SELECT accept_network, key_required, allowed_origins, tls FROM ingress_caller_settings \
          WHERE fiscal_number = ?",
     )
     .bind(fiscal_number)
@@ -49,10 +51,11 @@ where
     .await?;
     Ok(row
         .map(
-            |(accept_network, key_required, allowed_origins)| CallerSettings {
+            |(accept_network, key_required, allowed_origins, tls)| CallerSettings {
                 accept_network,
                 key_required,
                 allowed_origins: serde_json::from_str(&allowed_origins).unwrap_or_default(),
+                tls,
             },
         )
         .unwrap_or_default())
@@ -65,6 +68,15 @@ pub async fn network_registers(pool: &SqlitePool) -> sqlx::Result<HashSet<String
     )
     .fetch_all(pool)
     .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// The registers whose listener speaks HTTPS.
+pub async fn tls_registers(pool: &SqlitePool) -> sqlx::Result<HashSet<String>> {
+    let rows: Vec<String> =
+        sqlx::query_scalar("SELECT fiscal_number FROM ingress_caller_settings WHERE tls = 1")
+            .fetch_all(pool)
+            .await?;
     Ok(rows.into_iter().collect())
 }
 
@@ -86,16 +98,17 @@ pub async fn upsert_settings(
 ) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO ingress_caller_settings \
-         (fiscal_number, accept_network, key_required, allowed_origins, updated_at) \
-         VALUES (?, ?, ?, ?, ?) \
+         (fiscal_number, accept_network, key_required, allowed_origins, tls, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?) \
          ON CONFLICT (fiscal_number) DO UPDATE SET accept_network = excluded.accept_network, \
          key_required = excluded.key_required, allowed_origins = excluded.allowed_origins, \
-         updated_at = excluded.updated_at",
+         tls = excluded.tls, updated_at = excluded.updated_at",
     )
     .bind(fiscal_number)
     .bind(settings.accept_network)
     .bind(settings.key_required)
     .bind(serde_json::json!(settings.allowed_origins).to_string())
+    .bind(settings.tls)
     .bind(updated_at)
     .execute(&mut **tx)
     .await?;

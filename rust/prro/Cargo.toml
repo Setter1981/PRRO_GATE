@@ -186,6 +186,16 @@ tower-http = { version = "0.6", features = ["trace", "timeout"] }
 # axum turns on already.
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
 
+# HTTPS on a register's own listener (`runtime::ingress::tls`, off by default): the TLS stack and the
+# `ring` provider the tax service's channel uses already, named explicitly by the listener. `rcgen`
+# (the version the Windows bridge has) makes the listener's own certificate; without its default
+# `pem` feature it and `yasna` are the only crates new to the lockfile.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+time = "0.3"
+x509-cert = "0.2"
+
 # Crate cross-deps (will be wired in M2+)
 prro_crypto = { path = "../prro_crypto" }
 

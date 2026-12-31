@@ -786,17 +786,17 @@ fn listener_section(base: &str, csrf: &str, listener: Option<&Effective>) -> Str
     let now = listener.map_or("немає".to_string(), Effective::address);
     let body = match listener {
         Some(l) if !l.page_made => format!(
-            "<p>Адреса для касової програми: <span class=\"mono\">http://{}</span></p>\
+            "<p>Адреса для касової програми: <span class=\"mono\">{}</span></p>\
              <p class=\"small\">Слухача задано у файлі prro.toml (розділ [[listeners]]): його \
              змінюють там, з перезапуском служби.</p>",
-            esc(&now)
+            esc(&l.url())
         ),
         _ => {
             let (about, port, button) = match listener {
                 Some(l) => (
                     format!(
-                        "<p>Адреса для касової програми: <span class=\"mono\">http://{}</span></p>",
-                        esc(&now)
+                        "<p>Адреса для касової програми: <span class=\"mono\">{}</span></p>",
+                        esc(&l.url())
                     ),
                     l.cfg.port.to_string(),
                     "Змінити порт",
@@ -852,8 +852,11 @@ pub(super) async fn listener_post(
             )
             .await
             .map_err(|e| cfg_error_text(&e))?;
+            let url = cfg::listener_url(&st.inner.main, &f, addr)
+                .await
+                .map_err(|e| cfg_error_text(&e))?;
             Ok(format!(
-                "Слухач каси: http://{addr} — цю адресу впишіть у касову програму."
+                "Слухач каси: {url} — цю адресу впишіть у касову програму."
             ))
         },
     )
@@ -1754,11 +1757,11 @@ pub(super) async fn listener_note(
         );
     };
     format!(
-        "{}<p>Адреса для касової програми: <span class=\"mono\">http://{}</span> (слухач каси{}). \
+        "{}<p>Адреса для касової програми: <span class=\"mono\">{}</span> (слухач каси{}). \
          Він почне приймати запити, щойно шлюз підніме касу. Порт можна змінити в \
          <a href=\"/kasa/{f}/nalashtuvannia#slukhach\">налаштуваннях каси</a>.</p>",
         listener_trouble(st, fiscal_number),
-        esc(&l.address()),
+        esc(&l.url()),
         if l.page_made { "" } else { " з prro.toml" },
     )
 }

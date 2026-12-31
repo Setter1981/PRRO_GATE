@@ -1,5 +1,5 @@
 //! A register's listener answers calling programs on other computers when its setting says so
-//! (`runtime::page_listeners`, `ListenerFronts::answer_at`): the socket is replaced on the same port
+//! (`runtime::page_listeners`, `ListenerFronts::answer_as`): the socket is replaced on the same port
 //! while the gateway runs — for a listener of the config file and for a page-made one alike — and
 //! back; without the setting nobody but this computer reaches it. "Another computer" here is another
 //! address of this one (`caller_stand::another_address`): a listener bound to 127.0.0.1 does not
@@ -243,7 +243,7 @@ async fn an_address_somebody_keeps_is_tried_less_and_less_often() {
         let (listeners, known) = (&listeners, &known);
         async move {
             let now = start + Duration::from_millis(at);
-            listeners.sync_at(known, now).await;
+            listeners.sync_at(known, now, chrono::Utc::now()).await;
             listeners.why_not_serving(FN).unwrap_or_default()
         }
     };

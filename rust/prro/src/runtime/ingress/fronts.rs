@@ -31,8 +31,9 @@
 //! stop — plus a stop of its own, for the one whose port was changed.
 //!
 //! Every listener is bound at its own address, a loopback one. It answers on the network too when
-//! its register's setting says so (`runtime::page_listeners`): [`ListenerFronts::answer_at`] replaces
-//! the socket on the same port, for a listener of either kind, while its connections go on.
+//! its register's setting says so (`runtime::page_listeners`): [`ListenerFronts::answer_as`] replaces
+//! the socket on the same port, for a listener of either kind, while its connections go on. The same
+//! call turns it to HTTPS and back, and silences one that must not speak at all.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -47,9 +48,10 @@ use tokio::task::JoinHandle;
 
 use crate::config::{IngressCfg, ListenerCfg, ListenerKind};
 
-use super::accept::{self, Limits, Order};
+use super::accept::{self, Answer, Limits, Order, Socket, Speaks};
 use super::dto::PendingRestart;
 use super::server::{adapter_error, forward, not_provisioned, FrontActivator};
+use super::tls::Identity;
 
 /// A refusal every route answers while it is in force ([`ListenerFronts::refuse`]): HTTP `503`,
 /// `code` as the error envelope's `error_code`, `message` as its `error_message`, and
@@ -185,8 +187,8 @@ pub struct FrontPort {
     /// The supervised-task / log name of the listener (`ingress:rest:<fn>:<ip>:<port>`).
     pub name: String,
     slot: Arc<watch::Sender<Option<Router>>>,
-    /// Where it answers now ([`Self::answers_at`]).
-    at: Arc<Mutex<Option<SocketAddr>>>,
+    /// How it answers now ([`Self::answers`]).
+    answers: Arc<Mutex<Option<Answer>>>,
     orders: mpsc::Sender<Order>,
 }
 
@@ -195,6 +197,7 @@ impl FrontPort {
     fn new(
         fiscal_number: &str,
         addr: SocketAddr,
+        speaks: Speaks,
         slot: watch::Sender<Option<Router>>,
     ) -> (Self, mpsc::Receiver<Order>) {
         let (orders, taken) = mpsc::channel(1);
@@ -203,16 +206,22 @@ impl FrontPort {
             addr,
             name: listener_name(fiscal_number, addr),
             slot: Arc::new(slot),
-            at: Arc::new(Mutex::new(Some(addr))),
+            answers: Arc::new(Mutex::new(Some(Answer { at: addr, speaks }))),
             orders,
         };
         (port, taken)
     }
 
-    /// The address the listener answers at now: its own, or every address of the computer
-    /// ([`ListenerFronts::answer_at`]). `None` — nowhere: other programs hold the port.
+    /// How the listener answers now ([`ListenerFronts::answer_as`]): at its own address or at every
+    /// address of the computer, in HTTP or HTTPS. `None` — nowhere: it was told to, or other programs
+    /// hold the port.
+    pub fn answers(&self) -> Option<Answer> {
+        lock(&self.answers).clone()
+    }
+
+    /// The address of [`Self::answers`].
     pub fn answers_at(&self) -> Option<SocketAddr> {
-        *lock(&self.at)
+        lock(&self.answers).as_ref().map(|a| a.at)
     }
 
     /// The side that puts a core's router in this listener's slot. The `:source` names it accepts
@@ -225,8 +234,7 @@ impl FrontPort {
 
 /// A bound listener with its front's router, not served yet.
 struct Bound {
-    /// `None` — its port was lost to other programs ([`ListenerFronts::answer_at`]).
-    listener: Option<TcpListener>,
+    socket: Socket,
     router: Router,
     name: String,
     /// A page-made listener's own stop ([`PagePort`]); `None` — it stops with the set only.
@@ -353,9 +361,12 @@ impl ListenerFronts {
         let mut waiting = Vec::with_capacity(bound.len());
         for (fiscal_number, addr, listener) in bound {
             let (slot, current) = watch::channel(None::<Router>);
-            let (port, orders) = FrontPort::new(&fiscal_number, addr, slot);
+            let (port, orders) = FrontPort::new(&fiscal_number, addr, Speaks::Http, slot);
             waiting.push(Bound {
-                listener: Some(listener),
+                socket: Socket {
+                    listener: Some(listener),
+                    speaks: Speaks::Http,
+                },
                 router: front_router(Arc::clone(&shared), current, fiscal_number.clone()),
                 name: port.name.clone(),
                 own_stop: None,
@@ -417,13 +428,34 @@ impl ListenerFronts {
             .map(|p| p.port.clone())
     }
 
-    /// Take `listener`, bound at `addr`, as the page-made listener of `fiscal_number`; it serves
-    /// at once when the set is open. One the register had before is replaced in this order: the
+    /// The certificates the listeners speak HTTPS with now, by register.
+    pub fn identities(&self) -> Vec<(String, Arc<Identity>)> {
+        let pages = lock(&self.pages);
+        let page_made = pages.serving.iter().map(|p| &p.port);
+        let https = |port: &FrontPort| match port.answers()?.speaks {
+            Speaks::Https(identity) => Some((port.fiscal_number.clone(), identity)),
+            Speaks::Http => None,
+        };
+        self.ports
+            .iter()
+            .chain(page_made)
+            .filter_map(https)
+            .collect()
+    }
+
+    /// Take `listener`, bound at `addr`, as the page-made listener of `fiscal_number`, speaking
+    /// `speaks`; it serves at once when the set is open. One the register had before is replaced in this order: the
     /// new one answers — through the router the old one answers with — and only then the old one
     /// is asked to stop: no new connection there, an idle one closed, a request being answered
     /// finishes (axum's graceful shutdown), and the set's stop still waits for it
     /// ([`Self::quiesced`] — one in-flight count for all).
-    pub fn put_page_listener(&self, fiscal_number: &str, addr: SocketAddr, listener: TcpListener) {
+    pub fn put_page_listener(
+        &self,
+        fiscal_number: &str,
+        addr: SocketAddr,
+        listener: TcpListener,
+        speaks: Speaks,
+    ) {
         let mut pages = lock(&self.pages);
         let old = pages
             .serving
@@ -433,7 +465,7 @@ impl ListenerFronts {
         let served_by = old.as_ref().and_then(|p| p.port.slot.borrow().clone());
         let (slot, current) = watch::channel(served_by);
         let (stop, own_stop) = watch::channel(false);
-        let (port, orders) = FrontPort::new(fiscal_number, addr, slot);
+        let (port, orders) = FrontPort::new(fiscal_number, addr, speaks.clone(), slot);
         tracing::info!(
             target: "prro::runtime::ingress",
             %fiscal_number,
@@ -441,7 +473,10 @@ impl ListenerFronts {
             "the register's page-made listener is bound"
         );
         let bound = Bound {
-            listener: Some(listener),
+            socket: Socket {
+                listener: Some(listener),
+                speaks,
+            },
             router: front_router(Arc::clone(&self.shared), current, fiscal_number.to_string()),
             name: port.name.clone(),
             own_stop: Some(own_stop),
@@ -465,42 +500,47 @@ impl ListenerFronts {
         }
     }
 
-    /// Have the listener `port` of this set answer at `to` — another address on its own port —
-    /// from now on ([`accept`]: the socket is replaced with nothing awaited in between; the open
-    /// connections and the requests being answered go on). `Err` — `to` cannot be bound: the
-    /// listener answers where it did, or nowhere when that address was lost meanwhile
-    /// ([`FrontPort::answers_at`]); asked again, it is bound as soon as the port is free.
-    pub async fn answer_at(&self, port: &FrontPort, to: SocketAddr) -> std::io::Result<()> {
-        if port.answers_at() == Some(to) {
+    /// Have the listener `port` of this set answer as `to` says — at another address on its own port,
+    /// or speaking HTTPS instead of HTTP — from now on ([`accept`]: the socket is replaced with nothing
+    /// awaited in between; the requests being answered go on). `Err` — the address cannot be bound:
+    /// the listener answers where it did, or nowhere when that address was lost meanwhile
+    /// ([`FrontPort::answers`]), and speaks what `to` says in any case; asked again, it is bound as
+    /// soon as the port is free. `None` — nowhere: the socket is closed.
+    pub async fn answer_as(&self, port: &FrontPort, to: Option<Answer>) -> std::io::Result<()> {
+        if port.answers() == to {
             return Ok(());
         }
-        if let Some(moved) = self.answer_at_before_it_is_served(port, to) {
-            return moved;
-        }
+        let to = match self.answer_before_it_is_served(port, to) {
+            Ok(done) => return done,
+            Err(to) => to,
+        };
         let gone = || std::io::Error::other("the listener does not serve any more");
         let (done, moved) = oneshot::channel();
         let order = Order {
             to,
             own: port.addr,
-            at: Arc::clone(&port.at),
+            answers: Arc::clone(&port.answers),
             done,
         };
         port.orders.send(order).await.map_err(|_| gone())?;
         moved.await.map_err(|_| gone())?
     }
 
-    /// [`Self::answer_at`] for a listener whose server is not started yet; `None` — it is.
-    fn answer_at_before_it_is_served(
+    /// [`Self::answer_as`] for a listener whose server is not started yet; `Err` — it is, and `to` is
+    /// given back.
+    fn answer_before_it_is_served(
         &self,
         port: &FrontPort,
-        to: SocketAddr,
-    ) -> Option<std::io::Result<()>> {
+        to: Option<Answer>,
+    ) -> Result<std::io::Result<()>, Option<Answer>> {
         let mut bound = lock(&self.bound);
-        let waiting = bound.as_mut()?.iter_mut().find(|b| b.name == port.name)?;
-        let (now, moved) = accept::moved(waiting.listener.take(), to, port.addr);
-        waiting.listener = now;
-        *lock(&port.at) = accept::address_of(&waiting.listener);
-        Some(moved)
+        let mut waiting = bound.iter_mut().flatten();
+        let Some(waiting) = waiting.find(|b| b.name == port.name) else {
+            return Err(to);
+        };
+        let done = waiting.socket.obey(to, port.addr);
+        *lock(&port.answers) = waiting.socket.answers();
+        Ok(done)
     }
 
     /// From now on every route of every listener answers `refusal` (module docs). A request
@@ -600,7 +640,7 @@ async fn asked_to_stop(mut stop: watch::Receiver<bool>) {
 
 fn spawn_server(bound: Bound, shared: Arc<Shared>, stop: watch::Receiver<bool>) -> JoinHandle<()> {
     let Bound {
-        listener,
+        socket,
         router,
         name,
         own_stop,
@@ -617,7 +657,7 @@ fn spawn_server(bound: Bound, shared: Arc<Shared>, stop: watch::Receiver<bool>) 
                 None => asked_to_stop(stop).await,
             }
         };
-        accept::serve_with_orders(listener, router, Limits::DEFAULT, orders, stopped).await;
+        accept::serve_with_orders(socket, router, Limits::DEFAULT, orders, stopped).await;
         {
             let mut st = shared.lock();
             st.servers_live = st.servers_live.saturating_sub(1);
@@ -639,7 +679,7 @@ mod tests {
     fn put(fronts: &ListenerFronts) {
         let listener = bind_page_listener("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
-        fronts.put_page_listener(FN, addr, listener);
+        fronts.put_page_listener(FN, addr, listener, Speaks::Http);
         let port = fronts.page_port(FN).unwrap();
         assert_eq!(port.addr, addr);
         port.slot.send_replace(Some(Router::new()));

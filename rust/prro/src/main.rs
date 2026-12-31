@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand};
+use prro::admin_tls::TlsCommand;
 use prro::admin_w4_z0::CallerCommand;
 use prro::operator_actions::ActionRequest;
 use prro::{config::AppConfig, App};
@@ -928,6 +929,13 @@ enum AdminCmd {
         fiscal_number: String,
         origins: Vec<String>,
     },
+    /// HTTPS on a register's listener (off by default): turn it on or off, see, make, install and
+    /// export its certificate. The callers' keys stay as they are. Each command runs beside a serving
+    /// gateway.
+    Tls {
+        #[command(subcommand)]
+        cmd: TlsCmd,
+    },
     /// Change a register's offline settings: may it work offline, and its own minimum /
     /// batch of offline codes (0 — the gateway's `[offline]` numbers); the batch in force must be
     /// above the minimum in force. Only the values given change. Runs beside a serving gateway, which reads them at its next look.
@@ -1099,6 +1107,64 @@ enum CallerKeyCmd {
         #[arg(long)]
         config: PathBuf,
         fiscal_number: String,
+    },
+}
+
+/// HTTPS on a register's listener. The certificate and its key are files beside the database, in
+/// `tls/`.
+#[derive(Subcommand, Debug)]
+enum TlsCmd {
+    /// Speak HTTPS on the listener's port, and no plain HTTP any more. Without a certificate one is
+    /// made, for this computer's names and addresses.
+    On {
+        #[arg(long)]
+        config: PathBuf,
+        fiscal_number: String,
+        /// One more name or address the calling programs use; may be given several times.
+        #[arg(long = "name")]
+        names: Vec<String>,
+    },
+    /// Speak plain HTTP again. The certificate stays.
+    Off {
+        #[arg(long)]
+        config: PathBuf,
+        fiscal_number: String,
+    },
+    /// The certificate: its fingerprint, names, end, and whose it is.
+    Show {
+        #[arg(long)]
+        config: PathBuf,
+        fiscal_number: String,
+    },
+    /// Install your own certificate and its private key (PEM); both are checked and copied.
+    UseFiles {
+        #[arg(long)]
+        config: PathBuf,
+        fiscal_number: String,
+        /// The certificate, its chain after it.
+        #[arg(long)]
+        cert: PathBuf,
+        /// Its private key, without a password.
+        #[arg(long)]
+        key: PathBuf,
+    },
+    /// Make a new certificate; the calling programs then have to trust the new one. The old one is
+    /// kept beside it once.
+    Renew {
+        #[arg(long)]
+        config: PathBuf,
+        fiscal_number: String,
+        /// One more name or address; none given — the names of the certificate it replaces.
+        #[arg(long = "name")]
+        names: Vec<String>,
+    },
+    /// Write the public certificate into a new file, for the calling programs to trust. Never the key.
+    ExportCert {
+        #[arg(long)]
+        config: PathBuf,
+        fiscal_number: String,
+        #[arg(long)]
+        out: PathBuf,
     },
 }
 
@@ -2265,7 +2331,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             } => w4z0_dispatch(
                 prro::admin_w4_z0::run_set_listener(&config, fiscal_number, port)
                     .await
-                    .map(|addr| println!("the register's listener: http://{addr}")),
+                    .map(drop),
                 "set-listener",
             ),
             AdminCmd::SetNetwork {
@@ -2318,6 +2384,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 let command = Ok(CallerCommand::SetOrigins(origins));
                 caller_dispatch(&config, &fiscal_number, command, "set-origins").await
             }
+            AdminCmd::Tls { cmd } => tls_dispatch(cmd).await,
             AdminCmd::SetOffline {
                 config,
                 fiscal_number,
@@ -2462,6 +2529,52 @@ async fn caller_dispatch(
         Err(refused) => Err(refused),
     };
     w4z0_dispatch(result.map(|said| print!("{said}")), cmd_name)
+}
+
+/// Runs a command about HTTPS on a register's listener, as [`caller_dispatch`].
+async fn tls_dispatch(cmd: TlsCmd) -> anyhow::Result<()> {
+    let (config, fiscal_number, command, name) = match cmd {
+        TlsCmd::On {
+            config,
+            fiscal_number,
+            names,
+        } => (config, fiscal_number, TlsCommand::On { names }, "tls on"),
+        TlsCmd::Off {
+            config,
+            fiscal_number,
+        } => (config, fiscal_number, TlsCommand::Off, "tls off"),
+        TlsCmd::Show {
+            config,
+            fiscal_number,
+        } => (config, fiscal_number, TlsCommand::Show, "tls show"),
+        TlsCmd::UseFiles {
+            config,
+            fiscal_number,
+            cert,
+            key,
+        } => {
+            let command = TlsCommand::UseFiles { cert, key };
+            (config, fiscal_number, command, "tls use-files")
+        }
+        TlsCmd::Renew {
+            config,
+            fiscal_number,
+            names,
+        } => {
+            let command = TlsCommand::Renew { names };
+            (config, fiscal_number, command, "tls renew")
+        }
+        TlsCmd::ExportCert {
+            config,
+            fiscal_number,
+            out,
+        } => {
+            let command = TlsCommand::ExportCert { out };
+            (config, fiscal_number, command, "tls export-cert")
+        }
+    };
+    let result = prro::admin_tls::run_tls_command(&config, &fiscal_number, command).await;
+    w4z0_dispatch(result.map(|said| print!("{said}")), name)
 }
 
 /// Common mutate-command CLI dispatch: prints "OK" on success or

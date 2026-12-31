@@ -100,7 +100,7 @@ pub async fn run(config_path: &Path, live_args: Option<LiveArgs>) -> anyhow::Res
 }
 
 /// One line per register: the address its listener answers at by the settings, whether a caller's
-/// key is required, and how many live keys there are.
+/// key is required, and how many live keys there are; one that speaks HTTPS has a line more.
 pub async fn register_lines(
     cfg: &AppConfig,
     main: &sqlx::SqlitePool,
@@ -125,8 +125,35 @@ pub async fn register_lines(
             "{verdict} register {fiscal_number}: {address}, a caller's key is {key}, live keys: \
              {live}{nobody}"
         ));
+        if access.settings.tls {
+            lines.push(certificate_line(main, &fiscal_number, chrono::Utc::now()));
+        }
     }
     Ok(lines)
+}
+
+/// The line of a register whose listener speaks HTTPS: whether its certificate can be, and its end.
+fn certificate_line(
+    main: &sqlx::SqlitePool,
+    fiscal_number: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    use crate::runtime::ingress::tls::{day, Files};
+    let (verdict, said) = match Files::of(main, fiscal_number).load().map(|i| i.about) {
+        Err(e) => ("[WARN]", format!("the listener is not served: {e}")),
+        Ok(about) => {
+            let until = day(&about.valid_until);
+            let told = format!("the certificate {} is valid until {until}", about.fingerprint);
+            if about.valid_until <= now {
+                ("[WARN]", format!("{told}: it has ended, the calling programs refuse it"))
+            } else if about.ends_soon(now) {
+                ("[WARN]", format!("{told}: it ends soon"))
+            } else {
+                ("[OK] ", told)
+            }
+        }
+    };
+    format!("{verdict} register {fiscal_number}: speaks HTTPS, {said}")
 }
 
 /// `prro doctor --registers`: ask DPS which registers the key in `PRRO_LIVE_DPS_JKS_PATH` may

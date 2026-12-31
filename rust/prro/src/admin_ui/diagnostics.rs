@@ -216,8 +216,9 @@ async fn listener_lines(st: &AdminUiState) -> Result<Vec<String>, Response> {
         return Ok(out);
     }
     out.push("Слухачі:".into());
-    for l in set.listeners.iter().map(|l| &l.cfg) {
+    for (l, tls) in set.listeners.iter().map(|l| (&l.cfg, l.tls)) {
         let kind = match l.kind {
+            ListenerKind::RestHttp if tls => "REST (HTTPS)",
             ListenerKind::RestHttp => "REST (HTTP)",
             ListenerKind::Maria304Tcp => "maria304 (служба його не запускає)",
             ListenerKind::WebcheckXmlrpc => "WebCheck XML-RPC (служба його не запускає)",

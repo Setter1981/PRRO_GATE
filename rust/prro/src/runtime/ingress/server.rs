@@ -1125,6 +1125,19 @@ pub async fn build_status_at(
         attention,
         end_refused.is_some(),
     );
+    let over_https = crate::db::repositories::ingress_callers::settings(main_pool, fiscal_number)
+        .await
+        .map_err(read("ingress_caller_settings"))?
+        .tls;
+    // A certificate that cannot be read is no reason here: with it the listener is not served.
+    let certificate_ends = over_https
+        && super::tls::Files::of(main_pool, fiscal_number)
+            .about()
+            .is_ok_and(|about| about.ends_soon(clock.now_utc()));
+    attention = crate::services::register_health::attention_naming_the_certificate(
+        attention,
+        certificate_ends,
+    );
     if config
         .as_ref()
         .is_some_and(crate::services::register_health::header_incomplete)

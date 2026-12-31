@@ -131,6 +131,26 @@ pub async fn exists_tx(
     .await
 }
 
+/// Whether the register has a row of `event_type` written for the day `day` (the payload's `day`,
+/// `YYYY-MM-DD`): what is said once a day is said once, also after a start.
+pub async fn said_on(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    event_type: &str,
+    day: &str,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM audit_log \
+         WHERE entity_type = 'registry' AND entity_id = ? AND event_type = ? \
+         AND json_extract(event_payload_json, '$.day') = ?)",
+    )
+    .bind(fiscal_number)
+    .bind(event_type)
+    .bind(day)
+    .fetch_one(pool)
+    .await
+}
+
 pub async fn list_for_entity(
     pool: &SqlitePool,
     entity_type: &str,

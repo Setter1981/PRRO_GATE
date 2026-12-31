@@ -790,12 +790,19 @@ pub const AUDIT: &[AuditKind] = &[
          адресу в налаштуваннях каси.",
     ),
     // A page-made listener's port is taken by another program, or clashes with the file; or a
-    // listener of either kind could not be moved to the network's address.
+    // listener of either kind could not be moved to the network's address, or speaks HTTPS and has
+    // no certificate it could be spoken with.
     operator(
         crate::runtime::page_listeners::NOT_SERVING_EVENT,
         "Адреса каси для касової програми не працює (або не працює з інших комп'ютерів): порт \
-         зайнято іншою програмою або його вже названо у файлі налаштувань. Звільніть порт або \
-         вкажіть інший.",
+         зайнято іншою програмою, його вже названо у файлі налаштувань або немає придатного \
+         сертифіката HTTPS. Звільніть порт чи вкажіть інший; для сертифіката — prro admin tls show.",
+    ),
+    operator(
+        crate::runtime::page_listeners::CERTIFICATE_EXPIRES_EVENT,
+        "Строк дії сертифіката HTTPS адреси каси закінчується або вже минув: касові програми \
+         перестануть йому довіряти. Зробіть новий (prro admin tls renew) або встановіть свій і \
+         передайте його касовим програмам.",
     ),
     operator(
         "CONFIG_KEY_DEPRECATED_IGNORED",
@@ -1147,6 +1154,7 @@ pub const REFUSALS: &[(&str, Decision)] = &[
     ("CALLER_KEY_INVALID", Decision::OperatorAction),
     ("ORIGIN_NOT_ALLOWED", Decision::OperatorAction),
     ("HOST_NOT_ALLOWED", Decision::OperatorAction),
+    ("HTTPS_REQUIRED", Decision::OperatorAction),
     // The caller's link.
     ("REQUEST_BODY_TIMEOUT", Decision::Environment),
     // The calling program's request does not meet the contract.

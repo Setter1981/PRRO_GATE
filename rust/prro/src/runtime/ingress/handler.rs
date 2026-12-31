@@ -258,6 +258,8 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         "CALLER_KEY_REQUIRED" | "CALLER_KEY_INVALID" => 401,
         "ORIGIN_NOT_ALLOWED" | "HOST_NOT_ALLOWED" => 403,
         "CONTENT_TYPE_NOT_ALLOWED" => 415,
+        // Plain HTTP to an HTTPS listener (accept.rs): not even a request was read.
+        "HTTPS_REQUIRED" => 400,
         // RS-3 A2 — a live Z was submitted while the full Z surface is not yet
         // implemented (z_builder::FULL_Z_SURFACE_READY == false, until W4-Z2):
         // capability-not-yet-implemented → 501, like NOT_IMPLEMENTED but

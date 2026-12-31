@@ -25,4 +25,5 @@ pub mod preflight;
 pub mod replay;
 pub mod seam;
 pub mod server;
+pub mod tls;
 pub mod z_builder;

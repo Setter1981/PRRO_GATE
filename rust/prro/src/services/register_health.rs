@@ -392,6 +392,20 @@ pub fn attention_naming_the_refused_end(
     reasons
 }
 
+/// `attention` for a register whose listener speaks HTTPS with a certificate near its end or past it
+/// (`certificate_ends`, `runtime::ingress::tls::About::ends_soon`): the calling programs stop trusting
+/// it on that day. It is still served.
+pub fn attention_naming_the_certificate(
+    attention: Vec<&'static str>,
+    certificate_ends: bool,
+) -> Vec<&'static str> {
+    let mut reasons = attention;
+    if certificate_ends {
+        reasons.push("TLS_CERTIFICATE_EXPIRES");
+    }
+    reasons
+}
+
 /// [`attention_with_detached`] for a register that may sell offline with a document held for
 /// its delivery (`held_selling_offline`, [`delivery_held_selling_offline`]): the register sells,
 /// but the held document waits for the tax service, and if it does not heal by itself it needs

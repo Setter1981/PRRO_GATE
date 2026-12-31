@@ -24,10 +24,16 @@
 //! (`ingress_caller_settings.accept_network`, migration 061), and what that makes of the address is
 //! said in ONE place, [`bind_address`]: every address of the computer, the same port. It holds for the
 //! config file's listeners and the page-made ones alike; every look compares it with where the
-//! listeners answer and moves what differs ([`ListenerFronts::answer_at`]). One that cannot be moved
+//! listeners answer and moves what differs ([`ListenerFronts::answer_as`]). One that cannot be moved
 //! answers where it did — or nowhere, when another program took that address too in the moment
 //! between — and that is audited like a listener that does not serve. It is tried again after
-//! [`RETRY_AFTER`]; one that answers nowhere, at every look.
+//! [`RETRY_AFTER`]; one whose port is lost, at every look.
+//!
+//! **HTTPS** is one more setting of the register (`tls`; the certificate — `runtime::ingress::tls`),
+//! held by the same looks. With it on, a listener speaks HTTPS or nothing: while its certificate or key
+//! is missing, unreadable or not a pair it is not served at all — never in plain HTTP — and the files
+//! are read again after [`RETRY_AFTER`]. A certificate near its end or past it is served, and one
+//! Warning row a day says so ([`CERTIFICATE_EXPIRES_EVENT`]).
 //!
 //! Nothing here touches the request flow: a page-made listener is served by the same front, with
 //! the same state, as one of the config file.
@@ -37,6 +43,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, NaiveDate, Utc};
 use sqlx::SqlitePool;
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -46,13 +53,15 @@ use crate::app::App;
 use crate::config::{validate_rs2_loopback_binds, AppConfig, ListenerCfg, ListenerKind};
 use crate::db::models::enums::{Protocol, Severity};
 use crate::db::models::ids::DriverId;
-use crate::db::repositories::ingress_callers;
 use crate::db::repositories::register_listeners::{self, RegisterListener, KIND_REST_HTTP};
+use crate::db::repositories::{audit_log, ingress_callers};
 use crate::runtime::bindings::RegistryHandle;
+use crate::runtime::ingress::accept::{Answer, Speaks};
 use crate::runtime::ingress::fronts::{bind_page_listener, ListenerFronts};
 use crate::runtime::ingress::preflight::preflight_d1_slots;
 use crate::runtime::ingress::seam::WritePathEntry;
 use crate::runtime::ingress::server::IngressState;
+use crate::runtime::ingress::tls::{day, Files, Identity};
 use crate::runtime::registry_reload::note;
 
 /// The port of the first listener on a gateway that has none (the installation kit's first
@@ -67,12 +76,17 @@ pub const CANDIDATES: usize = 20;
 pub const NOT_SERVING_EVENT: &str = "PAGE_LISTENER_NOT_SERVING";
 pub const RECOVERED_EVENT: &str = "PAGE_LISTENER_RECOVERED";
 
-/// How long a listener that could not be moved to its new address is left alone before the next try:
-/// after the first failure, the second, and every later one. A try closes the socket it answers with
-/// for a moment ([`ListenerFronts::answer_at`]), so a program that holds the new address for days must
-/// not cost this computer's cash program a refused connection every few seconds. The first two are
-/// short because the usual cause — a program being closed — is over by then. A person's `set-network`
-/// and a start begin again from the first.
+/// The daily row of a listener whose certificate is near its end, or past it: a person renews it
+/// (`prro admin tls renew`, or files of their own).
+pub const CERTIFICATE_EXPIRES_EVENT: &str = "TLS_CERTIFICATE_EXPIRES";
+
+/// How long a listener that could not be moved to its new address, or whose certificate cannot be
+/// used, is left alone before the next try: after the first failure, the second, and every later one.
+/// A try to move closes the socket it answers with for a moment ([`ListenerFronts::answer_as`]), so a
+/// program that holds the new address for days must not cost this computer's cash program a refused
+/// connection every few seconds. The first two are short because the usual cause — a program being
+/// closed, a file being replaced — is over by then. A person's `set-network` and `tls` commands and a
+/// start begin again from the first.
 pub const RETRY_AFTER: [Duration; 3] = [
     Duration::from_secs(5),
     Duration::from_secs(30),
@@ -121,6 +135,8 @@ pub struct Effective {
     pub page_made: bool,
     /// Its register's setting: it answers on the network too ([`load`] reads it).
     pub accept_network: bool,
+    /// Its register's setting: it speaks HTTPS ([`load`] reads it).
+    pub tls: bool,
 }
 
 /// Where a listener whose own address is `own` answers: there, or — `accept_network` — at every
@@ -134,6 +150,11 @@ pub fn bind_address(own: SocketAddr, accept_network: bool) -> SocketAddr {
     SocketAddr::new(ip, own.port())
 }
 
+/// The address of a listener with what it speaks.
+pub fn url(tls: bool, address: impl std::fmt::Display) -> String {
+    format!("{}://{address}", if tls { "https" } else { "http" })
+}
+
 impl Effective {
     /// Where the listener answers by its settings ([`bind_address`]); `None` — its own address is
     /// not one.
@@ -143,12 +164,17 @@ impl Effective {
         Some(bind_address(own, self.accept_network))
     }
 
-    /// `address:port`, as it is written into the cash-register program after `http://`.
+    /// `address:port`.
     pub fn address(&self) -> String {
         match self.cfg.bind_ip() {
             Ok(ip) => SocketAddr::new(ip, self.cfg.port).to_string(),
             Err(_) => format!("{}:{}", self.cfg.listen_addr, self.cfg.port),
         }
+    }
+
+    /// The address as it is written into the cash-register program.
+    pub fn url(&self) -> String {
+        url(self.tls, self.address())
     }
 }
 
@@ -236,6 +262,7 @@ pub fn effective(config: &AppConfig, rows: &[RegisterListener]) -> EffectiveSet 
                 cfg: cfg.clone(),
                 page_made: false,
                 accept_network: false,
+                tls: false,
             })
             .collect(),
         skipped: Vec::new(),
@@ -264,6 +291,7 @@ pub fn effective(config: &AppConfig, rows: &[RegisterListener]) -> EffectiveSet 
                     cfg,
                     page_made: true,
                     accept_network: false,
+                    tls: false,
                 });
             }
         }
@@ -271,13 +299,16 @@ pub fn effective(config: &AppConfig, rows: &[RegisterListener]) -> EffectiveSet 
     set
 }
 
-/// [`effective`] over the rows as they are now, with which of the listeners answer on the network.
+/// [`effective`] over the rows as they are now, with which of the listeners answer on the network and
+/// which speak HTTPS.
 pub async fn load(config: &AppConfig, main: &SqlitePool) -> sqlx::Result<EffectiveSet> {
     let mut set = effective(config, &register_listeners::list_all(main).await?);
     let on_network = ingress_callers::network_registers(main).await?;
-    for l in &mut set.listeners {
-        l.accept_network =
-            l.cfg.kind == ListenerKind::RestHttp && on_network.contains(&l.cfg.fiscal_number);
+    let over_https = ingress_callers::tls_registers(main).await?;
+    let rest = |l: &&mut Effective| l.cfg.kind == ListenerKind::RestHttp;
+    for l in set.listeners.iter_mut().filter(rest) {
+        l.accept_network = on_network.contains(&l.cfg.fiscal_number);
+        l.tls = over_https.contains(&l.cfg.fiscal_number);
     }
     Ok(set)
 }
@@ -340,23 +371,66 @@ pub fn reserve(
     Err(NoPort::NoneFree { first, last, why })
 }
 
-/// A listener that could not be moved, by register, while it answers where it did ([`RETRY_AFTER`]).
+/// The listeners whose next try has its time ([`RETRY_AFTER`]), by register: one whose certificate
+/// cannot be used, and one that could not be moved, while it answers where it did.
 type Waiting = HashMap<String, Wait>;
 
-struct Wait {
-    /// What it was tried for: another address, or the register's settings written again
-    /// ([`ingress_callers::written_at`]) — a person's word — end the wait.
-    to: SocketAddr,
+/// What a listener was tried for: anything else, or the register's settings written again
+/// ([`ingress_callers::written_at`]) — a person's word — ends the wait.
+#[derive(Clone, PartialEq)]
+struct Tried {
+    what: What,
     written_at: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum What {
+    Certificate,
+    Address(SocketAddr),
+}
+
+struct Wait {
+    tried: Tried,
     failures: usize,
     next: Instant,
     why: String,
 }
 
+impl Wait {
+    /// One more failure at `now`; `why` — with when the next try is.
+    fn after(before: Option<Wait>, tried: Tried, now: Instant, why: String) -> Wait {
+        let same = before.filter(|w| w.tried == tried);
+        let failures = same.map_or(0, |w| w.failures) + 1;
+        let pause = RETRY_AFTER[failures.min(RETRY_AFTER.len()) - 1];
+        Wait {
+            tried,
+            failures,
+            next: now + pause,
+            why: format!("{why}; the next try in {} s", pause.as_secs()),
+        }
+    }
+
+    fn holds(&self, tried: &Tried, now: Instant) -> bool {
+        self.tried == *tried && now < self.next
+    }
+}
+
+/// What the listener of `fiscal_number` is to speak: `tls` — its register's setting. `Err` — HTTPS,
+/// and there is nothing it could be spoken with: the listener may not be served.
+async fn spoken(app: &App, fiscal_number: &str, tls: bool) -> Result<Speaks, String> {
+    if !tls {
+        return Ok(Speaks::Http);
+    }
+    match Files::of(app.db(), fiscal_number).load_patiently().await {
+        Ok(identity) => Ok(Speaks::Https(Arc::new(identity))),
+        Err(e) => Err(format!("HTTPS is on, and the listener is not served: {e}")),
+    }
+}
+
 /// Make the page-made listeners bound to `fronts` those of the table: bind what is not bound,
-/// and what is bound at another port, new one first ([`ListenerFronts::put_page_listener`]); then
-/// have every listener, the config file's too, answer where its register's setting says
-/// ([`bind_address`]), those of `waiting` when their time has come.
+/// and what is bound at another port, new one first ([`ListenerFronts::put_page_listener`]); and have
+/// every listener, the config file's too, answer where its register's setting says
+/// ([`bind_address`]) and speak what it says ([`spoken`]), those of `waiting` when their time has come.
 /// Returns why a register's listener is not (or not where the table says), by register.
 async fn bind_rows(
     app: &App,
@@ -371,79 +445,98 @@ async fn bind_rows(
         .into_iter()
         .map(|(row, why)| (row.fiscal_number, why.to_string()))
         .collect();
-    for l in set.listeners.iter().filter(|l| l.page_made) {
+    let rest = |l: &&Effective| l.cfg.kind == ListenerKind::RestHttp;
+    for l in set.listeners.iter().filter(rest) {
         let fiscal_number = &l.cfg.fiscal_number;
-        let addr = match l.cfg.bind_ip() {
-            Ok(ip) => SocketAddr::new(ip, l.cfg.port),
-            Err(e) => {
-                not_bound.insert(fiscal_number.clone(), e.to_string());
+        let port = || {
+            if l.page_made {
+                fronts.page_port(fiscal_number)
+            } else {
+                fronts.port_for(fiscal_number).cloned()
+            }
+        };
+        let written_at = written_at.remove(fiscal_number);
+        let mut waited = waiting.remove(fiscal_number);
+        let trying = |what| Tried {
+            what,
+            written_at: written_at.clone(),
+        };
+
+        let tried = trying(What::Certificate);
+        let still = waited.take_if(|w| w.holds(&tried, now));
+        let speaks = match still {
+            Some(wait) => Err(wait),
+            None => spoken(app, fiscal_number, l.tls)
+                .await
+                .map_err(|why| Wait::after(waited.take(), tried, now, why)),
+        };
+        let speaks = match speaks {
+            Ok(speaks) => speaks,
+            Err(wait) => {
+                if let Some(port) = port() {
+                    // A socket is closed, nothing is bound: there is nothing that could fail.
+                    let _ = fronts.answer_as(&port, None).await;
+                }
+                not_bound.insert(fiscal_number.clone(), wait.why.clone());
+                waiting.insert(fiscal_number.clone(), wait);
                 continue;
             }
         };
-        let now_at = fronts.page_port(fiscal_number).map(|p| p.addr);
-        if now_at == Some(addr) {
-            continue;
-        }
-        match bind_page_listener(addr) {
-            Ok(listener) => fronts.put_page_listener(fiscal_number, addr, listener),
-            Err(e) => {
-                let still = now_at
-                    .map(|at| format!(" (still served at {at})"))
-                    .unwrap_or_default();
-                not_bound.insert(fiscal_number.clone(), format!("{addr}: {e}{still}"));
+
+        if l.page_made {
+            let addr = match l.cfg.bind_ip() {
+                Ok(ip) => SocketAddr::new(ip, l.cfg.port),
+                Err(e) => {
+                    not_bound.insert(fiscal_number.clone(), e.to_string());
+                    continue;
+                }
+            };
+            let now_at = fronts.page_port(fiscal_number).map(|p| p.addr);
+            if now_at != Some(addr) {
+                match bind_page_listener(addr) {
+                    Ok(listener) => {
+                        fronts.put_page_listener(fiscal_number, addr, listener, speaks.clone());
+                    }
+                    Err(e) => {
+                        let still = now_at
+                            .map(|at| format!(" (still served at {at})"))
+                            .unwrap_or_default();
+                        not_bound.insert(fiscal_number.clone(), format!("{addr}: {e}{still}"));
+                    }
+                }
             }
         }
-    }
-    for l in &set.listeners {
-        let fiscal_number = &l.cfg.fiscal_number;
-        let port = if l.page_made {
-            fronts.page_port(fiscal_number)
-        } else {
-            fronts.port_for(fiscal_number).cloned()
-        };
-        let Some(port) = port.filter(|_| l.cfg.kind == ListenerKind::RestHttp) else {
+
+        let Some(port) = port() else {
             continue;
         };
         let to = bind_address(port.addr, l.accept_network);
-        let written_at = written_at.remove(fiscal_number);
-        let waited = waiting
-            .remove(fiscal_number)
-            .filter(|w| w.to == to && w.written_at == written_at);
-        let at = port.answers_at();
-        let why = match waited {
-            Some(wait) if at.is_some() && at != Some(to) && now < wait.next => {
+        let tried = trying(What::Address(to));
+        let answer = |at| Some(Answer { at, speaks: speaks.clone() });
+        // While the address waits for its time, what is spoken does not.
+        let elsewhere = port.answers_at().filter(|at| *at != to);
+        if let (Some(at), Some(wait)) = (elsewhere, waited.take_if(|w| w.holds(&tried, now))) {
+            let _ = fronts.answer_as(&port, answer(at)).await;
+            let why = not_bound.entry(fiscal_number.clone());
+            why.or_insert(wait.why.clone());
+            waiting.insert(fiscal_number.clone(), wait);
+            continue;
+        }
+        let Err(e) = fronts.answer_as(&port, answer(to)).await else {
+            continue;
+        };
+        let why = match port.answers_at() {
+            Some(at) => {
+                let why = format!("{to}: {e} (still served at {at})");
+                let wait = Wait::after(waited, tried, now, why);
                 let why = wait.why.clone();
                 waiting.insert(fiscal_number.clone(), wait);
                 why
             }
-            waited => {
-                let Err(e) = fronts.answer_at(&port, to).await else {
-                    continue;
-                };
-                match port.answers_at() {
-                    Some(at) => {
-                        let failures = waited.map_or(0, |w| w.failures) + 1;
-                        let pause = RETRY_AFTER[failures.min(RETRY_AFTER.len()) - 1];
-                        let why = format!(
-                            "{to}: {e} (still served at {at}; the next try in {} s)",
-                            pause.as_secs()
-                        );
-                        let wait = Wait {
-                            to,
-                            written_at,
-                            failures,
-                            next: now + pause,
-                            why: why.clone(),
-                        };
-                        waiting.insert(fiscal_number.clone(), wait);
-                        why
-                    }
-                    // A try costs nobody anything: there is no socket to close.
-                    None => format!(
-                        "{to}: {e} (not served at all until the port is free; tried every few seconds)"
-                    ),
-                }
-            }
+            // A try costs nobody anything: there is no socket to close.
+            None => format!(
+                "{to}: {e} (not served at all until the port is free; tried every few seconds)"
+            ),
         };
         not_bound.entry(fiscal_number.clone()).or_insert(why);
     }
@@ -486,6 +579,8 @@ struct Turn {
     /// The registers brought up since the start (the watch loop's word, [`PageListeners::sync`]).
     brought_up: HashSet<String>,
     waiting: Waiting,
+    /// The day a register's [`CERTIFICATE_EXPIRES_EVENT`] was last written for.
+    told: HashMap<String, NaiveDate>,
 }
 
 impl PageListeners {
@@ -513,14 +608,16 @@ impl PageListeners {
     /// registers the service serves now. Never an error: what fails is logged, and looked at
     /// again at the next call.
     pub async fn sync(&self, known: &HashSet<String>) {
-        self.sync_at(known, Instant::now()).await;
+        self.sync_at(known, Instant::now(), Utc::now()).await;
     }
 
-    /// [`Self::sync`] at the moment `now` of the monotonic clock ([`RETRY_AFTER`] is judged by it).
-    pub async fn sync_at(&self, known: &HashSet<String>, now: Instant) {
+    /// [`Self::sync`] at the moment `now` of the monotonic clock ([`RETRY_AFTER`] is judged by it) and
+    /// `today` of the calendar (a certificate's end is).
+    pub async fn sync_at(&self, known: &HashSet<String>, now: Instant, today: DateTime<Utc>) {
         let mut turn = self.inner.turn.lock().await;
         turn.brought_up = known.clone();
         self.look(&mut turn, now).await;
+        self.tell_of_ends(&mut turn.told, today).await;
     }
 
     /// One look now, by whoever has just changed a listener's settings in this process: what was
@@ -564,11 +661,71 @@ impl PageListeners {
         let mut turn = self.inner.turn.lock().await;
         crate::admin_w4_z0::save_listener(self.inner.app.db(), fiscal_number, reserved.addr, actor)
             .await?;
-        self.inner
-            .fronts
-            .put_page_listener(fiscal_number, reserved.addr, reserved.listener);
+        let app = &self.inner.app;
+        let settings = ingress_callers::settings(app.db(), fiscal_number).await?;
+        // It may not be served now: the look says why.
+        if let Ok(speaks) = spoken(app, fiscal_number, settings.tls).await {
+            let Reserved { addr, listener } = reserved;
+            self.inner
+                .fronts
+                .put_page_listener(fiscal_number, addr, listener, speaks);
+        }
         self.look(&mut turn, Instant::now()).await;
         Ok(())
+    }
+
+    /// Write the day's row of every served certificate a person must be told of: once a day, also
+    /// after a start.
+    async fn tell_of_ends(&self, told: &mut HashMap<String, NaiveDate>, now: DateTime<Utc>) {
+        let today = now.date_naive();
+        for (fiscal_number, identity) in self.inner.fronts.identities() {
+            if !identity.about.ends_soon(now) || told.get(&fiscal_number) == Some(&today) {
+                continue;
+            }
+            match self.tell_of_end(&fiscal_number, &identity, now).await {
+                Ok(()) => drop(told.insert(fiscal_number, today)),
+                Err(e) => {
+                    tracing::warn!(target: "prro::runtime::page_listeners", error = %e, %fiscal_number, "a certificate's end was not written down; tried again at the next look");
+                }
+            }
+        }
+    }
+
+    async fn tell_of_end(
+        &self,
+        fiscal_number: &str,
+        identity: &Identity,
+        now: DateTime<Utc>,
+    ) -> sqlx::Result<()> {
+        let db = self.inner.app.db();
+        let (event, today) = (CERTIFICATE_EXPIRES_EVENT, day(&now));
+        if audit_log::said_on(db, fiscal_number, event, &today).await? {
+            return Ok(());
+        }
+        let about = &identity.about;
+        let (until, own) = (day(&about.valid_until), about.self_made);
+        let detail = format!(
+            "the certificate of the register's HTTPS listener {} on {until}: {}",
+            if about.valid_until <= now { "ended" } else { "ends" },
+            if own {
+                "make a new one (`prro admin tls renew`) and give it to the calling programs"
+            } else {
+                "install the next one (`prro admin tls use-files`)"
+            }
+        );
+        let payload = serde_json::json!({
+            "fiscal_number": fiscal_number,
+            "day": today,
+            "valid_until": until,
+            "fingerprint": about.fingerprint,
+            "self_made": own,
+            "detail": detail,
+        });
+        let payload = payload.to_string();
+        let warning = Severity::Warning;
+        audit_log::append(db, "registry", fiscal_number, event, warning, None, Some(&payload))
+            .await
+            .map(drop)
     }
 
     /// One look, under `turn`.

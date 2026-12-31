@@ -274,6 +274,27 @@ pub enum CfgAdminError {
     #[error("admin: `on` or `off`, got {0:?}")]
     NotOnOrOff(String),
 
+    /// A certificate or a key that HTTPS could not be spoken with, or a name none can be made for.
+    #[error("admin: TLS_CERTIFICATE_REFUSED: {0}. Nothing was changed")]
+    Certificate(#[from] crate::runtime::ingress::tls::Wrong),
+
+    /// The register's own certificate is there and cannot be used; it is never overwritten unasked.
+    #[error(
+        "admin: TLS_CERTIFICATE_REFUSED: the certificate the register has cannot be used: {0}. \
+         `prro admin tls renew` makes a new one, `prro admin tls use-files` installs yours. Nothing \
+         was changed"
+    )]
+    OwnCertificate(#[source] crate::runtime::ingress::tls::Wrong),
+
+    #[error(
+        "admin: TLS_CERTIFICATE_REFUSED: the certificate the register has is not for {0} — make one \
+         that is (`prro admin tls renew … --name …`) or install your own. Nothing was changed"
+    )]
+    CertificateLacksNames(String),
+
+    #[error("admin: {}: {1}", .0.display())]
+    CertificateFile(std::path::PathBuf, std::io::Error),
+
     #[error("admin(w4-z0): infrastructure: {0}")]
     Infrastructure(String),
 }
@@ -299,6 +320,7 @@ impl CfgAdminError {
     pub fn exit_code(&self) -> i32 {
         match self {
             CfgAdminError::Infrastructure(_) => 66, // EX_NOINPUT
+            CfgAdminError::CertificateFile(..) => 73, // EX_CANTCREAT
             // EX_DATAERR, as every action on a deregistered register (`admin::AdminError`).
             CfgAdminError::RegisterDeregistered(_) => 65,
             _ => 64, // EX_USAGE
@@ -384,7 +406,10 @@ async fn change_with_shift_closed<T: Send + 'static>(
     })
 }
 
-async fn ensure_fn_in_config(pool_main: &SqlitePool, fn_id: &str) -> Result<(), CfgAdminError> {
+pub(crate) async fn ensure_fn_in_config(
+    pool_main: &SqlitePool,
+    fn_id: &str,
+) -> Result<(), CfgAdminError> {
     let row: Option<(String,)> =
         sqlx::query_as("SELECT fiscal_number FROM fiscal_number_config WHERE fiscal_number = ?")
             .bind(fn_id)
@@ -1770,6 +1795,18 @@ pub async fn set_listener_by(
     Ok(addr)
 }
 
+/// The address of a register's listener at `addr` as it is written into the cash-register program.
+pub async fn listener_url(
+    pool_main: &SqlitePool,
+    fn_id: &str,
+    addr: std::net::SocketAddr,
+) -> Result<String, CfgAdminError> {
+    crate::db::repositories::ingress_callers::settings(pool_main, fn_id)
+        .await
+        .map(|settings| page_listeners::url(settings.tls, addr))
+        .map_err(|e| CfgAdminError::Infrastructure(format!("who may call: {e}")))
+}
+
 /// Write a register's page-made listener and its audit row (`ADMIN_FN_LISTENER_SET`, with the
 /// previous address) in ONE short `BEGIN IMMEDIATE` transaction. The port was bound before.
 pub(crate) async fn save_listener(
@@ -1835,6 +1872,10 @@ pub async fn run_set_listener(
         .await
         .map_err(|e| CfgAdminError::Infrastructure(e.to_string()))?;
     let result = set_listener_by(&cfg, &pools.main, &pools.secure, &fn_id, port, None, None).await;
+    if let Ok(addr) = &result {
+        let url = listener_url(&pools.main, &fn_id, *addr).await;
+        println!("the register's listener: {}", url?);
+    }
     pools.secure.close().await;
     pools.main.close().await;
     drop(pools);
@@ -1855,8 +1896,16 @@ pub const MAX_LABEL_CHARS: usize = 100;
 pub const MAX_ORIGINS: usize = 16;
 
 /// One change of who may call a register.
-enum CallerChange {
+pub(crate) enum CallerChange {
     Network(bool),
+    /// HTTPS on the listener (`crate::admin_tls`): turned on or off, or — `on` is `None` — only its
+    /// certificate's files changed. `event` with `payload` is the audit row; `payload` tells of the
+    /// certificate what may be told.
+    Https {
+        on: Option<bool>,
+        event: &'static str,
+        payload: serde_json::Value,
+    },
     KeyRequired(bool),
     Origins(Vec<String>),
     AddKey { label: String, key_sha256: String },
@@ -1873,6 +1922,8 @@ impl CallerChange {
     ) -> bool {
         match self {
             CallerChange::Network(on) => !on,
+            // The same callers with the same keys, over an encrypted channel or a plain one.
+            CallerChange::Https { .. } => true,
             CallerChange::KeyRequired(on) => *on,
             CallerChange::Origins(origins) => {
                 origins.iter().all(|o| before.allowed_origins.contains(o))
@@ -1888,7 +1939,7 @@ impl CallerChange {
 /// ([`CallerChange::only_reduces`]). Returns the id of the key added, or the label of the key revoked
 /// (an empty text for the rest). The next request is judged by what was written
 /// (`runtime::ingress::callers`).
-async fn change_callers(
+pub(crate) async fn change_callers(
     pool_main: &SqlitePool,
     fn_id: &str,
     change: CallerChange,
@@ -1910,7 +1961,10 @@ async fn change_callers(
             }
             // Written also when nothing differs: the running service, another process than the
             // command line, sees by the row's time that the listener is to be tried again at once.
-            let of_the_listener = matches!(change, CallerChange::Network(_));
+            let of_the_listener = matches!(
+                change,
+                CallerChange::Network(_) | CallerChange::Https { .. }
+            );
             let mut after = before.clone();
             let (event, payload, told) = match change {
                 CallerChange::Network(on) => {
@@ -1921,6 +1975,10 @@ async fn change_callers(
                         "previous": before.accept_network,
                     });
                     (NETWORK_AUDIT_EVENT, payload, String::new())
+                }
+                CallerChange::Https { on, event, payload } => {
+                    after.tls = on.unwrap_or(before.tls);
+                    (event, payload, String::new())
                 }
                 CallerChange::KeyRequired(on) => {
                     if !on && before.accept_network {
