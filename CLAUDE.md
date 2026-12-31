@@ -487,6 +487,26 @@ key refused, and the repeat answers `422 INBOX_REJECTED`. A blank key is `400 BA
 the POST and the GET. Every refusal code has a status of its own
 (`tests/every_refusal_code_has_a_status.rs`).
 
+**A request that names no cashier, and which refusal speaks** (operator's decision 2026-12-29, bd
+`PRRO_GATE-52qe` / `s3yt` / `k485`). A request without a cashier is not refused for that: a
+`SHIFT_OPEN` is given the register's primary cashier, a document of the types of
+`signer_guard::signed_only_by_the_opener` (a sale, a return, service cash, the cash advance) — the
+cashier who opened the shift. ONE place, `inline::with_its_cashier`, called by the binding before
+the key is chosen, writes the name into the request's row (`ingress_inbox::name_the_cashier_of_new`,
+only while `NEW` and unnamed). With no shift the answer is the shift's as before; another cashier
+named on such a document is refused before anything is minted, `SIGNER_CASHIER_MISMATCH`, the cash
+advance included. An unknown cashier, a cashier without a key and a register with no primary
+cashier are refused before the session's BEGIN, so a cash program's request can no longer leave a
+BEGIN alone over no shift (`tests/begin_alone_still_reachable.rs`; the ledger an earlier version
+left, and a process that died, still can). A time limit speaks LAST: where the register refuses the
+document anyway (`stage_acquire::register_refuses` — no open shift, a closing one) the answer is
+that refusal, not `SHIFT_DURATION_LIMIT_EXCEEDED`; under a suspicion the limits are not judged. A
+Z / `SHIFT_CLOSE` over a shift already `CLOSED` answers `NO_OPEN_SHIFT`, over one closing offline
+`SHIFT_CLOSING_IN_FLIGHT` — never the Z gate's `Z_QUIESCENCE_PENDING` — where the register issues
+documents at all (`stage_acquire::works_as`). The cash floor's refusal names the operation asked.
+The fuzzer holds these by a table of its own (`invariant_fuzzer/refusals.rs`; lanes
+`harness_closed_shift`, `harness_cashier_named`).
+
 **The register's header** (what the signed bytes do not carry; migration `056`'s snapshot is cut
 from it): ONE action, `admin_w4_z0::set_register_header_by` — `prro admin set-header` and the
 settings card «Шапка чека» — audited `ADMIN_FN_HEADER_SET`, judged by one predicate
