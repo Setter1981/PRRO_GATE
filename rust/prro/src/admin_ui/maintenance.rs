@@ -838,7 +838,7 @@ async fn render(
                     rid = hidden("reservation_id", &p.reservation_hex),
                     res = hidden("resolution", "accepted"),
                 ));
-                let (choices, why_only_one) = not_accepted_choices(p);
+                let (choices, why_not_both) = not_accepted_choices(p);
                 for (resolution, button) in choices {
                     body.push_str(&format!(
                         "<form method=\"post\" action=\"{base}/resolve-operator-pending\" \
@@ -848,8 +848,8 @@ async fn render(
                         nres = hidden("resolution", resolution),
                     ));
                 }
-                if let Some(why) = why_only_one {
-                    body.push_str(&format!("<p class=\"small\">{}</p>", esc(why)));
+                if let Some(why) = why_not_both {
+                    body.push_str(&format!("<p class=\"small\">{}</p>", esc(&why)));
                 }
             }
             body.push_str("</div>");
