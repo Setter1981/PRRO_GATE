@@ -416,8 +416,9 @@ pub struct ListenerCfg {
     /// ([`validate_rs2_loopback_binds`]): it must parse as a
     /// [`std::net::IpAddr`] (hostnames like `localhost` are rejected)
     /// and be a loopback address.  `0.0.0.0` / `::` are
-    /// `UNSPECIFIED` (all-interfaces), NOT loopback, and are refused
-    /// until the LAN bearer/token-resolver lands (RS-2 §0.4 D2).
+    /// `UNSPECIFIED` (all-interfaces), NOT loopback, and are refused:
+    /// a register's setting widens the bind
+    /// (`runtime::page_listeners::bind_address`), not this address.
     #[serde(default = "default_listen_addr")]
     pub listen_addr: String,
 }
@@ -499,11 +500,13 @@ pub enum ListenerBindError {
     },
 
     /// The bind address parses but is not loopback (`0.0.0.0`, `::`,
-    /// or any routable IP).  The loopback-only pilot refuses it until
-    /// the LAN token-resolver lands.
+    /// or any routable IP).  Whether a listener answers other computers is
+    /// a setting of its register, which goes with the callers' keys
+    /// (`runtime::page_listeners::bind_address`), never an address here.
     #[error(
-        "RS-2 RestHttp listener for fn {fiscal_number}: bind {ip} is non-loopback; the \
-         loopback-only pilot refuses it until the LAN token-resolver lands (RS-2 §0.4 D2)"
+        "RS-2 RestHttp listener for fn {fiscal_number}: bind {ip} is non-loopback; write \
+         127.0.0.1 — answering other computers is turned on per register, with callers' keys: \
+         `prro admin set-network`"
     )]
     NonLoopbackBind {
         fiscal_number: String,
