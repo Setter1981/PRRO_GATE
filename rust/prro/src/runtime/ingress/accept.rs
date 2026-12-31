@@ -175,10 +175,7 @@ async fn take_connections(
 }
 
 /// The next connection that has a place. Without a socket there is none.
-async fn next(
-    listener: Option<&TcpListener>,
-    places: &Places,
-) -> (Place, TcpStream, SocketAddr) {
+async fn next(listener: Option<&TcpListener>, places: &Places) -> (Place, TcpStream, SocketAddr) {
     let Some(listener) = listener else {
         return std::future::pending().await;
     };
