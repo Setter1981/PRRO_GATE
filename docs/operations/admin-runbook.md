@@ -1379,7 +1379,9 @@ fiscal documents and updates do not depend on it.
 
 As installed, a register answers the programs of its own computer and asks them nothing. Four settings
 per register change that. Each applies to the next request, with an open shift or not, and runs beside
-a serving gateway; a deregistered register refuses them (exit 65).
+a serving gateway. On a deregistered register — it still answers its status and prints its receipts —
+only what takes access away is done: `set-network off`, `caller-key revoke`, `set-caller-key-required
+on`, `set-origins` with a shorter or empty list; the rest is refused (`REGISTER_DEREGISTERED`, exit 65).
 
 ```bash
 prro admin caller-key add <FN> --label "till 2, 1C" --config <cfg>   # prints the key ONCE
@@ -1423,9 +1425,12 @@ address, well below 128 — they are what keeps one faulty computer from taking 
 - `prro doctor` prints one line per register: the address, whether a key is required, how many live
   keys there are.
 - **If the address cannot be moved** (another program holds the port on the network's address) the
-  listener goes on answering where it did, and the audit log has one `PAGE_LISTENER_NOT_SERVING`; it is
-  tried again every few seconds. If another program took the old address too in that moment, the row
-  says `not served at all until the port is free`: free the port, the listener comes back by itself.
+  listener goes on answering where it did, and the audit log has a `PAGE_LISTENER_NOT_SERVING`. It is
+  tried again after 5 seconds, after 30 seconds more, and then every 5 minutes — a try closes the
+  listener for a moment, and this computer's program must not feel it all day; each of the three has
+  its row, `the next try in … s`. After freeing the port repeat `set-network <FN> on`: it is tried
+  within seconds. If another program took the old address too in that moment, the row says `not served
+  at all until the port is free`: free the port, the listener comes back by itself within seconds.
 - Limits of every listener: 2 minutes for a request's headers (and for a connection with nothing
   asked), 1 minute for its body, 128 connections at once. The answer itself is never cut short.
 - Of the 128, 16 are kept for the programs of the gateway's own computer; one address of another

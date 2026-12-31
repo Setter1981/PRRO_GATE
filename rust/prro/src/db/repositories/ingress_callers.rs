@@ -5,7 +5,7 @@
 //! answers — in `runtime::page_listeners`. Written by the actions of `admin_w4_z0` only, inside their
 //! `BEGIN IMMEDIATE` transaction with the audit row.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use sqlx::{Sqlite, SqlitePool};
 
@@ -65,6 +65,15 @@ pub async fn network_registers(pool: &SqlitePool) -> sqlx::Result<HashSet<String
     )
     .fetch_all(pool)
     .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// When each register's settings were last written.
+pub async fn written_at(pool: &SqlitePool) -> sqlx::Result<HashMap<String, String>> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT fiscal_number, updated_at FROM ingress_caller_settings")
+            .fetch_all(pool)
+            .await?;
     Ok(rows.into_iter().collect())
 }
 

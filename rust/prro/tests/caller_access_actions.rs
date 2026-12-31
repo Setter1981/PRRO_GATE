@@ -238,54 +238,96 @@ async fn the_list_of_pages_is_replaced_whole_and_kept_as_browsers_write_it() {
     );
 }
 
-/// A register the tax service no longer holds: nothing about it is changed any more.
+/// One action on [`FN`], as the command line and the settings page call it.
+#[derive(Debug)]
+enum Do {
+    Network(bool),
+    KeyRequired(bool),
+    Origins(&'static [&'static str]),
+    AddKey,
+    RevokeKey,
+}
+
+async fn done(s: &Stand, action: &Do) -> Result<(), CfgAdminError> {
+    let db = s.db();
+    match action {
+        Do::Network(on) => set_network_by(&s.cfg, db, FN, *on, None, None)
+            .await
+            .map(drop),
+        Do::KeyRequired(on) => set_caller_key_required_by(db, FN, *on, None).await,
+        Do::Origins(listed) => {
+            let listed: Vec<String> = listed.iter().map(|o| o.to_string()).collect();
+            set_origins_by(db, FN, &listed, None).await.map(drop)
+        }
+        Do::AddKey => add_caller_key_by(db, FN, "next", None).await.map(drop),
+        Do::RevokeKey => revoke_caller_key_by(db, FN, "k1", None).await.map(drop),
+    }
+}
+
+/// A register the tax service no longer holds still answers its status and prints its receipts: what
+/// lets more callers in is refused with nothing written, what takes access away is done.
 #[tokio::test]
-async fn a_deregistered_register_refuses_every_change_and_still_shows_them() {
+async fn on_a_deregistered_register_access_is_only_taken_away() {
+    const A: &str = "https://a.example";
+    const B: &str = "https://b.example";
+    const C: &str = "https://c.example";
     let (s, _) = stand().await;
     let db = s.db();
     add_caller_key_by(db, FN, "till", None).await.unwrap();
+    done(&s, &Do::Network(true)).await.unwrap();
+    done(&s, &Do::Origins(&[A, B])).await.unwrap();
     sqlx::query("UPDATE node_state SET mode = 'DEREGISTERED' WHERE fiscal_number = ?")
         .bind(FN)
         .execute(db)
         .await
         .unwrap();
-    let before = caller_access(&s.cfg, db, FN).await.unwrap();
-    let events = all_events(&s).await;
-    let shop = ["https://shop.example".to_string()];
-    for (what, refused) in [
-        (
-            "network",
-            set_network_by(&s.cfg, db, FN, true, None, None)
-                .await
-                .map(drop),
-        ),
-        (
-            "key required",
-            set_caller_key_required_by(db, FN, true, None).await,
-        ),
-        (
-            "origins",
-            set_origins_by(db, FN, &shop, None).await.map(drop),
-        ),
-        (
-            "add",
-            add_caller_key_by(db, FN, "next", None).await.map(drop),
-        ),
-        (
-            "revoke",
-            revoke_caller_key_by(db, FN, "k1", None).await.map(drop),
-        ),
+    // In this order: what is refused is asked for before and after the access was taken away.
+    for (action, allowed) in [
+        (Do::Network(true), false),
+        (Do::KeyRequired(false), false),
+        (Do::AddKey, false),
+        (Do::Origins(&[A, B, C]), false),
+        (Do::Origins(&[A, C]), false),
+        (Do::Origins(&[C]), false),
+        (Do::Origins(&[B, A]), true),
+        (Do::Origins(&[B]), true),
+        (Do::Origins(&[A]), false),
+        (Do::Origins(&[]), true),
+        (Do::KeyRequired(true), true),
+        (Do::Network(false), true),
+        (Do::KeyRequired(false), false),
+        (Do::Network(true), false),
+        (Do::RevokeKey, true),
+        (Do::AddKey, false),
     ] {
-        let refused = refused.expect_err(what);
+        let before = caller_access(&s.cfg, db, FN).await.unwrap();
+        let events = all_events(&s).await;
+        let result = done(&s, &action).await;
+        if allowed {
+            result.unwrap_or_else(|e| panic!("{action:?} only takes away: {e}"));
+            assert_eq!(all_events(&s).await, events + 1, "{action:?}");
+            continue;
+        }
+        let refused = result.expect_err("it lets more callers in");
         assert!(
             matches!(refused, CfgAdminError::RegisterDeregistered(_)),
-            "{what}: {refused}"
+            "{action:?}: {refused}"
         );
-        assert_eq!(refused.exit_code(), 65, "{what}");
+        assert_eq!(refused.exit_code(), 65, "{action:?}");
         assert!(refused.to_string().contains("REGISTER_DEREGISTERED"));
+        let after = caller_access(&s.cfg, db, FN).await.unwrap();
+        assert_eq!(after, before, "{action:?}");
+        assert_eq!(all_events(&s).await, events, "{action:?}");
     }
-    assert_eq!(caller_access(&s.cfg, db, FN).await.unwrap(), before);
-    assert_eq!(all_events(&s).await, events);
+    let last = caller_access(&s.cfg, db, FN).await.unwrap();
+    assert_eq!(
+        last.settings,
+        CallerSettings {
+            key_required: true,
+            ..CallerSettings::default()
+        }
+    );
+    assert_eq!(last.live_keys(), 0);
 }
 
 /// `prro <args>` beside the running gateway: the exit code and what it printed.

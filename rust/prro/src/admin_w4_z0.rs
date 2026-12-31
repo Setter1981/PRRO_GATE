@@ -1863,9 +1863,30 @@ enum CallerChange {
     RevokeKey(String),
 }
 
+impl CallerChange {
+    /// Whether the change lets nobody in who was not let in `before`. Such a change is made on a
+    /// deregistered register too: it still answers its status and prints its receipts, so a key that
+    /// leaked must be taken back there as well.
+    fn only_reduces(
+        &self,
+        before: &crate::db::repositories::ingress_callers::CallerSettings,
+    ) -> bool {
+        match self {
+            CallerChange::Network(on) => !on,
+            CallerChange::KeyRequired(on) => *on,
+            CallerChange::Origins(origins) => {
+                origins.iter().all(|o| before.allowed_origins.contains(o))
+            }
+            CallerChange::AddKey { .. } => false,
+            CallerChange::RevokeKey(_) => true,
+        }
+    }
+}
+
 /// Make one [`CallerChange`] and write its audit row, in ONE short `BEGIN IMMEDIATE` transaction;
-/// refused inside it for a deregistered register. Returns the id of the key added, or the label of
-/// the key revoked (an empty text for the rest). The next request is judged by what was written
+/// refused inside it for a deregistered register unless it only reduces who may call
+/// ([`CallerChange::only_reduces`]). Returns the id of the key added, or the label of the key revoked
+/// (an empty text for the rest). The next request is judged by what was written
 /// (`runtime::ingress::callers`).
 async fn change_callers(
     pool_main: &SqlitePool,
@@ -1881,10 +1902,15 @@ async fn change_callers(
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     crate::db::tx::with_immediate(pool_main, move |tx| {
         Box::pin(async move {
-            if crate::services::deregistered::is_deregistered_on(tx, &fiscal_number).await? {
+            let before = ingress_callers::settings(&mut **tx, &fiscal_number).await?;
+            if !change.only_reduces(&before)
+                && crate::services::deregistered::is_deregistered_on(tx, &fiscal_number).await?
+            {
                 return Err(CfgAdminError::RegisterDeregistered(fiscal_number).into());
             }
-            let before = ingress_callers::settings(&mut **tx, &fiscal_number).await?;
+            // Written also when nothing differs: the running service, another process than the
+            // command line, sees by the row's time that the listener is to be tried again at once.
+            let of_the_listener = matches!(change, CallerChange::Network(_));
             let mut after = before.clone();
             let (event, payload, told) = match change {
                 CallerChange::Network(on) => {
@@ -1948,7 +1974,7 @@ async fn change_callers(
                     (CALLER_KEY_REVOKED_AUDIT_EVENT, payload, label)
                 }
             };
-            if after != before {
+            if after != before || of_the_listener {
                 ingress_callers::upsert_settings(tx, &fiscal_number, &after, &now).await?;
             }
             audit_log::append_tx(

@@ -26,7 +26,8 @@
 //! config file's listeners and the page-made ones alike; every look compares it with where the
 //! listeners answer and moves what differs ([`ListenerFronts::answer_at`]). One that cannot be moved
 //! answers where it did — or nowhere, when another program took that address too in the moment
-//! between — and that is audited like a listener that does not serve; the next look tries again.
+//! between — and that is audited like a listener that does not serve. It is tried again after
+//! [`RETRY_AFTER`]; one that answers nowhere, at every look.
 //!
 //! Nothing here touches the request flow: a page-made listener is served by the same front, with
 //! the same state, as one of the config file.
@@ -34,6 +35,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use sqlx::SqlitePool;
 use thiserror::Error;
@@ -64,6 +66,18 @@ pub const CANDIDATES: usize = 20;
 /// The registry audit rows about a page-made listener.
 pub const NOT_SERVING_EVENT: &str = "PAGE_LISTENER_NOT_SERVING";
 pub const RECOVERED_EVENT: &str = "PAGE_LISTENER_RECOVERED";
+
+/// How long a listener that could not be moved to its new address is left alone before the next try:
+/// after the first failure, the second, and every later one. A try closes the socket it answers with
+/// for a moment ([`ListenerFronts::answer_at`]), so a program that holds the new address for days must
+/// not cost this computer's cash program a refused connection every few seconds. The first two are
+/// short because the usual cause — a program being closed — is over by then. A person's `set-network`
+/// and a start begin again from the first.
+pub const RETRY_AFTER: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(5 * 60),
+];
 
 /// Why a page-made listener cannot be what it says beside the others.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -326,13 +340,32 @@ pub fn reserve(
     Err(NoPort::NoneFree { first, last, why })
 }
 
+/// A listener that could not be moved, by register, while it answers where it did ([`RETRY_AFTER`]).
+type Waiting = HashMap<String, Wait>;
+
+struct Wait {
+    /// What it was tried for: another address, or the register's settings written again
+    /// ([`ingress_callers::written_at`]) — a person's word — end the wait.
+    to: SocketAddr,
+    written_at: Option<String>,
+    failures: usize,
+    next: Instant,
+    why: String,
+}
+
 /// Make the page-made listeners bound to `fronts` those of the table: bind what is not bound,
 /// and what is bound at another port, new one first ([`ListenerFronts::put_page_listener`]); then
 /// have every listener, the config file's too, answer where its register's setting says
-/// ([`bind_address`]).
+/// ([`bind_address`]), those of `waiting` when their time has come.
 /// Returns why a register's listener is not (or not where the table says), by register.
-async fn bind_rows(app: &App, fronts: &ListenerFronts) -> sqlx::Result<HashMap<String, String>> {
+async fn bind_rows(
+    app: &App,
+    fronts: &ListenerFronts,
+    waiting: &mut Waiting,
+    now: Instant,
+) -> sqlx::Result<HashMap<String, String>> {
     let set = load(app.config(), app.db()).await?;
+    let mut written_at = ingress_callers::written_at(app.db()).await?;
     let mut not_bound: HashMap<String, String> = set
         .skipped
         .into_iter()
@@ -372,15 +405,47 @@ async fn bind_rows(app: &App, fronts: &ListenerFronts) -> sqlx::Result<HashMap<S
             continue;
         };
         let to = bind_address(port.addr, l.accept_network);
-        if let Err(e) = fronts.answer_at(&port, to).await {
-            let now = match port.answers_at() {
-                Some(at) => format!("still served at {at}"),
-                None => "not served at all until the port is free".to_string(),
-            };
-            not_bound
-                .entry(fiscal_number.clone())
-                .or_insert_with(|| format!("{to}: {e} ({now})"));
-        }
+        let written_at = written_at.remove(fiscal_number);
+        let waited = waiting
+            .remove(fiscal_number)
+            .filter(|w| w.to == to && w.written_at == written_at);
+        let at = port.answers_at();
+        let why = match waited {
+            Some(wait) if at.is_some() && at != Some(to) && now < wait.next => {
+                let why = wait.why.clone();
+                waiting.insert(fiscal_number.clone(), wait);
+                why
+            }
+            waited => {
+                let Err(e) = fronts.answer_at(&port, to).await else {
+                    continue;
+                };
+                match port.answers_at() {
+                    Some(at) => {
+                        let failures = waited.map_or(0, |w| w.failures) + 1;
+                        let pause = RETRY_AFTER[failures.min(RETRY_AFTER.len()) - 1];
+                        let why = format!(
+                            "{to}: {e} (still served at {at}; the next try in {} s)",
+                            pause.as_secs()
+                        );
+                        let wait = Wait {
+                            to,
+                            written_at,
+                            failures,
+                            next: now + pause,
+                            why: why.clone(),
+                        };
+                        waiting.insert(fiscal_number.clone(), wait);
+                        why
+                    }
+                    // A try costs nobody anything: there is no socket to close.
+                    None => format!(
+                        "{to}: {e} (not served at all until the port is free; tried every few seconds)"
+                    ),
+                }
+            }
+        };
+        not_bound.entry(fiscal_number.clone()).or_insert(why);
     }
     Ok(not_bound)
 }
@@ -390,7 +455,8 @@ async fn bind_rows(app: &App, fronts: &ListenerFronts) -> sqlx::Result<HashMap<S
 /// force, like the config file's. Nothing is said here about one that cannot be bound — the
 /// supervisor looks again before it serves, and says it.
 pub async fn bind_before_the_core(app: &App, fronts: &ListenerFronts) {
-    if let Err(e) = bind_rows(app, fronts).await {
+    let bound = bind_rows(app, fronts, &mut Waiting::new(), Instant::now()).await;
+    if let Err(e) = bound {
         tracing::warn!(target: "prro::runtime::page_listeners", error = %e, "the page-made listeners were not read");
     }
 }
@@ -419,6 +485,7 @@ struct Inner {
 struct Turn {
     /// The registers brought up since the start (the watch loop's word, [`PageListeners::sync`]).
     brought_up: HashSet<String>,
+    waiting: Waiting,
 }
 
 impl PageListeners {
@@ -446,16 +513,23 @@ impl PageListeners {
     /// registers the service serves now. Never an error: what fails is logged, and looked at
     /// again at the next call.
     pub async fn sync(&self, known: &HashSet<String>) {
+        self.sync_at(known, Instant::now()).await;
+    }
+
+    /// [`Self::sync`] at the moment `now` of the monotonic clock ([`RETRY_AFTER`] is judged by it).
+    pub async fn sync_at(&self, known: &HashSet<String>, now: Instant) {
         let mut turn = self.inner.turn.lock().await;
         turn.brought_up = known.clone();
-        self.look(&turn).await;
+        self.look(&mut turn, now).await;
     }
 
     /// One look now, by whoever has just changed a listener's settings in this process: what was
-    /// saved is in force when it returns, or [`Self::why_not_serving`] says why not.
+    /// saved is in force when it returns, or [`Self::why_not_serving`] says why not. Nothing waits
+    /// for its next try.
     pub async fn look_now(&self) {
-        let turn = self.inner.turn.lock().await;
-        self.look(&turn).await;
+        let mut turn = self.inner.turn.lock().await;
+        turn.waiting.clear();
+        self.look(&mut turn, Instant::now()).await;
     }
 
     /// Whether `fiscal_number` has a page-made listener — also one that cannot be bound now
@@ -487,20 +561,20 @@ impl PageListeners {
         reserved: Reserved,
         actor: Option<&str>,
     ) -> Result<(), CfgAdminError> {
-        let turn = self.inner.turn.lock().await;
+        let mut turn = self.inner.turn.lock().await;
         crate::admin_w4_z0::save_listener(self.inner.app.db(), fiscal_number, reserved.addr, actor)
             .await?;
         self.inner
             .fronts
             .put_page_listener(fiscal_number, reserved.addr, reserved.listener);
-        self.look(&turn).await;
+        self.look(&mut turn, Instant::now()).await;
         Ok(())
     }
 
     /// One look, under `turn`.
-    async fn look(&self, turn: &Turn) {
+    async fn look(&self, turn: &mut Turn, now: Instant) {
         let Inner { app, fronts, .. } = self.inner.as_ref();
-        let mut not_serving = match bind_rows(app, fronts).await {
+        let mut not_serving = match bind_rows(app, fronts, &mut turn.waiting, now).await {
             Ok(not_bound) => not_bound,
             Err(e) => {
                 tracing::warn!(target: "prro::runtime::page_listeners", error = %e, "the page-made listeners were not read; looked at again");
@@ -569,7 +643,8 @@ impl PageListeners {
     }
 
     /// Keep what does not serve for the settings page, and audit what changed since the last
-    /// look — so a port that stays busy is written about once.
+    /// look — so a port that stays busy is written about once, an address that cannot be taken once
+    /// per pause of [`RETRY_AFTER`].
     async fn say_changes(&self, now: HashMap<String, String>) {
         let before = std::mem::replace(&mut *self.not_serving(), now.clone());
         let app = &self.inner.app;

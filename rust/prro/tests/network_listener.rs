@@ -15,6 +15,7 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use caller_stand::*;
 use console_stand::{stand_from, Stand, FN, OPENER};
@@ -213,6 +214,68 @@ async fn an_address_that_cannot_be_taken_leaves_the_listener_where_it_is() {
     drop(busy);
     listeners.look_now().await;
     assert_eq!(listeners.why_not_serving(FN), None);
+    ask(other, STATUS, &[], "")
+        .await
+        .expect("answered at the other address")
+        .refused(401, "CALLER_KEY_REQUIRED");
+    assert_eq!(audited(s.db(), FN, RECOVERED_EVENT).await.len(), 1);
+}
+
+/// A try closes the socket this computer's program calls, so an address another program keeps is tried
+/// less and less often: after 5 s, after 30 s more, then every 5 minutes. A person's `set-network` —
+/// also one that says what is already said, from the command line — begins again from the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_somebody_keeps_is_tried_less_and_less_often() {
+    let port = free_port();
+    let other = SocketAddr::new(another_address(), port);
+    let s = stand_on(port, false).await;
+    let (_fronts, listeners) = served(&s).await;
+    let known = HashSet::from([FN.to_string()]);
+    let busy = std::net::TcpListener::bind(other).expect("the port is free there");
+    let from_the_command_line = || async {
+        set_network_by(&s.cfg, s.db(), FN, true, None, None)
+            .await
+            .unwrap();
+    };
+    // What the register's page says after a look at `at` ms.
+    let start = Instant::now();
+    let look = |at: u64| {
+        let (listeners, known) = (&listeners, &known);
+        async move {
+            let now = start + Duration::from_millis(at);
+            listeners.sync_at(known, now).await;
+            listeners.why_not_serving(FN).unwrap_or_default()
+        }
+    };
+    from_the_command_line().await;
+    for (at, next_try) in [
+        (0, "the next try in 5 s"),
+        (4_999, "the next try in 5 s"),
+        (5_000, "the next try in 30 s"),
+        (34_999, "the next try in 30 s"),
+        (35_000, "the next try in 300 s"),
+        (334_999, "the next try in 300 s"),
+        (335_000, "the next try in 300 s"),
+    ] {
+        let why = look(at).await;
+        assert!(why.contains(next_try), "{at}: {why}");
+        assert!(why.contains(&format!("still served at {}", here(port))));
+    }
+    assert_eq!(audited(s.db(), FN, NOT_SERVING_EVENT).await.len(), 3);
+
+    // The settings' time is kept in seconds.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    from_the_command_line().await;
+    let why = look(335_001).await;
+    assert!(why.contains("the next try in 5 s"), "started over: {why}");
+
+    // Free now, and taken when its time comes: until then no try was made.
+    look(340_001).await;
+    drop(busy);
+    let why = look(370_000).await;
+    assert!(why.contains("the next try in 30 s"), "{why}");
+    unreachable(other).await;
+    assert_eq!(look(370_001).await, "");
     ask(other, STATUS, &[], "")
         .await
         .expect("answered at the other address")
