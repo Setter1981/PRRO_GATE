@@ -175,7 +175,8 @@ pub async fn serve(
     state: IngressState,
     shutdown_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    accept::serve(listener, router(state), Limits::DEFAULT, flipped(shutdown_rx))
+    let stop = flipped(shutdown_rx);
+    accept::serve(listener, router(state), Limits::DEFAULT, stop)
         .await
         .map_err(|e| anyhow::anyhow!("ingress server serve error: {e}"))
 }
@@ -297,7 +298,8 @@ pub async fn serve_front(
     front_router: Router,
     shutdown_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    accept::serve(listener, front_router, Limits::DEFAULT, flipped(shutdown_rx))
+    let stop = flipped(shutdown_rx);
+    accept::serve(listener, front_router, Limits::DEFAULT, stop)
         .await
         .map_err(|e| anyhow::anyhow!("ingress server serve error: {e}"))
 }

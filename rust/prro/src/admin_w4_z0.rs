@@ -1938,9 +1938,7 @@ async fn change_callers(
                     let revoked =
                         ingress_callers::revoke_key(tx, &fiscal_number, &key_id, &now).await?;
                     let Some(label) = revoked else {
-                        return Err(
-                            CfgAdminError::CallerKeyNotFound(fiscal_number, key_id).into()
-                        );
+                        return Err(CfgAdminError::CallerKeyNotFound(fiscal_number, key_id).into());
                     };
                     let payload = serde_json::json!({
                         "fn": fiscal_number,
@@ -2193,9 +2191,11 @@ async fn caller_command(
             }
         }
         CallerCommand::SetOrigins(origins) => {
-            match set_origins_by(main, fn_id, &origins, None).await?.as_slice() {
-                [] => "no web page may call the register\n".into(),
-                listed => format!("web pages that may call: {}\n", listed.join(", ")),
+            let listed = set_origins_by(main, fn_id, &origins, None).await?;
+            if listed.is_empty() {
+                "no web page may call the register\n".into()
+            } else {
+                format!("web pages that may call: {}\n", listed.join(", "))
             }
         }
         CallerCommand::AddKey { label } => {
@@ -2223,7 +2223,10 @@ async fn caller_command(
                         Some(at) => format!("revoked {at}"),
                         None => "live".to_string(),
                     };
-                    format!("{}\t{state}\tmade {}\t{}\n", k.key_id, k.created_at, k.label)
+                    format!(
+                        "{}\t{state}\tmade {}\t{}\n",
+                        k.key_id, k.created_at, k.label
+                    )
                 })
                 .collect()
         }

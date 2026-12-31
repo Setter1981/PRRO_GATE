@@ -158,9 +158,12 @@ impl Callers {
     /// One audit row, unless it was said already ([`Said`]). The key a caller sent is never in it.
     async fn say(&self, refusal: Refusal, peer: Option<IpAddr>, headers: &HeaderMap, path: &str) {
         let shown = |name: HeaderName| {
-            headers
-                .get(name)
-                .map(|v| String::from_utf8_lossy(v.as_bytes()).chars().take(200).collect())
+            headers.get(name).map(|v| {
+                String::from_utf8_lossy(v.as_bytes())
+                    .chars()
+                    .take(200)
+                    .collect()
+            })
         };
         let host: Option<String> = shown(HOST);
         let origin: Option<String> = shown(ORIGIN);
@@ -172,11 +175,11 @@ impl Callers {
             peer = peer.as_deref().unwrap_or("-"),
             "ingress: a caller was refused"
         );
-        let is_new = self
-            .said
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_new(refusal.code, peer.as_deref(), Instant::now());
+        let is_new = self.said.lock().unwrap_or_else(|p| p.into_inner()).is_new(
+            refusal.code,
+            peer.as_deref(),
+            Instant::now(),
+        );
         if !is_new {
             return;
         }
@@ -253,9 +256,7 @@ pub(super) async fn check(
         Verdict::Refuse(refusal) => {
             let peer = connection.map(|c| c.peer.ip());
             let path = request.uri().path();
-            callers
-                .say(refusal, peer, request.headers(), path)
-                .await;
+            callers.say(refusal, peer, request.headers(), path).await;
             refused(refusal, request).await
         }
     };
@@ -438,6 +439,8 @@ async fn refused(refusal: Refusal, request: Request) -> Response {
 /// service's `origins.rs`, but for its `*`: here every page is listed by itself.)
 pub fn origin_form(origin: &str) -> Result<String, &'static str> {
     const SHAPE: &str = "it must be scheme://host or scheme://host:port";
+    const HOST: &str = "its host must be a name or an address (a name with other than Latin \
+                        letters: as the browser sends it, \"xn--…\")";
     let (scheme, rest) = origin.split_once("://").ok_or(SHAPE)?;
     let scheme = scheme.to_ascii_lowercase();
     let mut letters = scheme.chars();
@@ -464,12 +467,7 @@ pub fn origin_form(origin: &str) -> Result<String, &'static str> {
             format!("[{v6}]")
         }
         None if !host.is_empty() && host.chars().all(of_a_name) => host.to_ascii_lowercase(),
-        None => {
-            return Err(
-                "its host must be a name or an address (a name with other than Latin letters: as \
-                 the browser sends it, \"xn--…\")",
-            )
-        }
+        None => return Err(HOST),
     };
     let port = match port {
         Some(p) => match p.parse::<u16>() {
@@ -512,7 +510,8 @@ mod tests {
             .filter(|n| said.is_new(CALLER_KEY_REQUIRED, Some(&format!("198.51.100.{n}")), later))
             .count();
         assert_eq!(written, SAID_AT_MOST - 1);
-        assert!(said.is_new(CALLER_KEY_REQUIRED, Some("203.0.113.1"), later + SAID_ONCE_IN));
+        let again = later + SAID_ONCE_IN;
+        assert!(said.is_new(CALLER_KEY_REQUIRED, Some("203.0.113.1"), again));
     }
 
     #[test]

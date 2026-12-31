@@ -2273,8 +2273,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 fiscal_number,
                 state,
             } => {
-                let command =
-                    prro::admin_w4_z0::on_or_off(&state).map(CallerCommand::SetNetwork);
+                let command = prro::admin_w4_z0::on_or_off(&state).map(CallerCommand::SetNetwork);
                 caller_dispatch(&config, &fiscal_number, command, "set-network").await
             }
             AdminCmd::SetCallerKeyRequired {
@@ -2459,9 +2458,7 @@ async fn caller_dispatch(
     cmd_name: &str,
 ) -> anyhow::Result<()> {
     let result = match command {
-        Ok(command) => {
-            prro::admin_w4_z0::run_caller_command(config, fiscal_number, command).await
-        }
+        Ok(command) => prro::admin_w4_z0::run_caller_command(config, fiscal_number, command).await,
         Err(refused) => Err(refused),
     };
     w4z0_dispatch(result.map(|said| print!("{said}")), cmd_name)
