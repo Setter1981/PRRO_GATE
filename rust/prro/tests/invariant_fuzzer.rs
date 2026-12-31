@@ -9456,8 +9456,8 @@ fn a_lifted_limit_is_crossed_by_an_opening_refused_for_a_busy_cashier() {
 
 /// The session finished beside a shift in manual reconciliation gets its END, and with no answer to it
 /// the step is a fault window that bound a document to the held shift: the model keeps that shift's
-/// drawer all the same — an END carries no money (`harness_refused_end_outage`: the harness took any
-/// new document for a lost cash leg).
+/// drawer all the same — an END carries no money (`harness_refused_end_outage`: the harness took the
+/// END for a lost cash leg). The END is the only document admitted there; any other is still a finding.
 #[test]
 fn an_unanswered_end_beside_a_held_shift_leaves_its_drawer_alone() {
     s3_rt().block_on(async {
