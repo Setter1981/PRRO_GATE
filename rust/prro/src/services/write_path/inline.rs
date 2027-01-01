@@ -31,7 +31,7 @@ use crate::db::repositories::ingress_inbox::{self, InboxRow};
 use crate::db::repositories::node_state;
 use crate::db::repositories::offline_sessions;
 use crate::db::tx::with_immediate;
-use crate::db::types::{DbDocState, DbDocType};
+use crate::db::types::DbDocState;
 use crate::runtime::ingress::canonical_builder::build_canonical;
 use crate::runtime::ingress::convert::aggregate_z_payload_over;
 use crate::runtime::ingress::handler::convert_error_code;
