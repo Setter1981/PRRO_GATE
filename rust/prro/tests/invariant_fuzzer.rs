@@ -11964,7 +11964,7 @@ fn teeth_o5_artifact_flags_non_stuck_sending() {
     );
 }
 
-/// `oracle::scan`'s one excuse is keyed by the shift: of two registers whose shift rests CLOSED
+/// `oracle::scan`'s first excuse is keyed by the shift: of two registers whose shift rests CLOSED
 /// over a Z a person ruled out, the one the fuzzer's shortcut closed is excused, and the one
 /// closed otherwise (bd PRRO_GATE-4j3w) stays reported — also once the shortcut has run over it.
 #[tokio::test]
@@ -12000,6 +12000,81 @@ async fn teeth_shortcut_excuse_is_only_for_the_shifts_it_closed() {
     }
     assert!(oracle::check_mirrors(&b.pool).await.is_err());
     assert_eq!(oracle::take_shortcut_excused(), 1, "counted once a shift");
+}
+
+/// A `CARRY` register's days: a sale, an offline Z, `between`, the next shift opened before the
+/// delivery, and the delivery. The register, and its shifts `(state, stored drawer)` in order.
+async fn the_next_shift_before_the_delivery(
+    between: &[S3Op],
+) -> (interp::FuzzCtx, Vec<(String, i64)>) {
+    let lifted = time_model::Lifted::default();
+    let (mut ctx, mut model, mut s3) = outage_fixture(20, true, lifted).await;
+    let mut st = CrashState::default();
+    let mut steps = vec![S3Op::Core(Op::OfflineSell), S3Op::Core(Op::OfflineZReport)];
+    steps.extend_from_slice(between);
+    steps.push(S3Op::OfflineShiftOpenBy(0));
+    for step in &steps {
+        let class = s3_step_by(&mut ctx, &mut model, &mut s3, step, &mut st).await;
+        assert!(class.is_some(), "{step:?} was not run");
+    }
+    let _ = interp::run_op(&mut ctx, &Op::GoOnline(DpsScript::ack_path())).await;
+    let shifts = sqlx::query_as(
+        "SELECT state, cash_balance_kop FROM shifts WHERE fiscal_number = ? ORDER BY rowid",
+    )
+    .bind(ctx.fn_id())
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    (ctx, shifts)
+}
+
+/// `oracle::scan`'s second excuse (`harness_outage_days_multi_fn`, `cc dafd75c9…`): the shortcut
+/// closes a shift over its undelivered offline Z and stores no drawer; the next shift of a `CARRY`
+/// register opens without its cash, and once the Z is delivered the scan's own skip does not know
+/// the shift any more. Excused there and counted.
+#[test]
+fn a_drawer_the_shortcut_did_not_hand_on_is_excused() {
+    use prro::db::invariant_scan::Violation::CashAnchorDrift as Drift;
+    s3_rt().block_on(async {
+        let hand = [S3Op::Core(Op::SellWithClosedShift)];
+        let (ctx, shifts) = the_next_shift_before_the_delivery(&hand).await;
+        let expected = [("CLOSED".to_string(), 0), ("OPENED".to_string(), 0)];
+        assert_eq!(shifts, expected);
+        let all = prro::db::invariant_scan::scan(&ctx.pool).await.unwrap();
+        assert!(
+            matches!(&all[..], [Drift { stored: 0, re_derived, .. }]
+                if *re_derived == model::CASH_AMOUNT_KOP),
+            "to the scanner itself: {all:?}"
+        );
+        let _ = oracle::take_shortcut_excused();
+        oracle::assert_clean(&ctx.pool).await;
+        assert_eq!(oracle::take_shortcut_excused(), 1);
+    });
+}
+
+/// And nowhere else: production opens the next shift beside the closing one with its drawer, and a
+/// drawer that differs on such a register is reported.
+#[test]
+fn a_drawer_production_did_not_hand_on_is_not_excused() {
+    use prro::db::invariant_scan::Violation::CashAnchorDrift as Drift;
+    s3_rt().block_on(async {
+        let (ctx, shifts) = the_next_shift_before_the_delivery(&[]).await;
+        let kop = model::CASH_AMOUNT_KOP;
+        let expected = [("CLOSED".to_string(), kop), ("OPENED".to_string(), kop)];
+        assert_eq!(shifts, expected);
+        oracle::assert_clean(&ctx.pool).await;
+        sqlx::query("UPDATE shifts SET cash_balance_kop = 0 WHERE state = 'OPENED'")
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+        let _ = oracle::take_shortcut_excused();
+        let reported = oracle::scan(&ctx.pool).await.unwrap();
+        assert!(
+            matches!(&reported[..], [Drift { stored: 0, .. }]),
+            "{reported:?}"
+        );
+        assert_eq!(oracle::take_shortcut_excused(), 0);
+    });
 }
 
 /// Found by `harness_slice3` (`cc f32eedde…5e97`) with the scan's check of a shift CLOSED over dead

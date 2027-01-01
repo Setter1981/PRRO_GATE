@@ -442,7 +442,7 @@ impl LaneTotals {
              an unscripted send stopped a register (forced by the interpreter, not judged) {} \
              ({:.1}%); person causes [{}]; TODAY percentages are shares of the lane's GENERATED \
              cases, not of real life — no field rate; known stops {:?}; \
-             shifts the shortcut closed over dead closing documents (scan excused) {}; \
+             shifts the shortcut closed (scan excused) {}; \
              documents issued past an unresolved send {}; \
              settle rounds max {} — 0: {zero}, ≤2: {}, ≤8: {}, ≤30: {}, ≤90: {}, not reached: {}",
             self.cases,
