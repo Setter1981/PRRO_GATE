@@ -765,16 +765,28 @@ pub mod broken_key {
         CertDer, CryptoProvider, DstuVerifyResult, SignCmsRequest, SignedCmsBytes,
     };
 
-    struct OnlyTheBegin;
+    /// What the key signs.
+    type Signs = fn(&[u8]) -> bool;
+
+    fn holds(content: &[u8], mark: &[u8]) -> bool {
+        content.windows(mark.len()).any(|w| w == mark)
+    }
+    fn only_the_begin(content: &[u8]) -> bool {
+        holds(content, br#"<C T="109">"#)
+    }
+    fn all_but_the_end(content: &[u8]) -> bool {
+        !holds(content, br#"<C T="110">"#)
+    }
+
+    struct SignsOnly(Signs);
     #[async_trait]
-    impl CryptoProvider for OnlyTheBegin {
+    impl CryptoProvider for SignsOnly {
         async fn sign_cms_detached(
             &self,
             request: SignCmsRequest<'_>,
         ) -> Result<SignedCmsBytes, CryptoError> {
-            let begin = br#"<C T="109">"#;
             let xml = request.canonical_xml;
-            if xml.windows(begin.len()).any(|w| w == begin) {
+            if (self.0)(xml) {
                 Ok(SignedCmsBytes(attached_cms(xml)))
             } else {
                 Err(CryptoError::CmsSign {
@@ -810,12 +822,16 @@ pub mod broken_key {
 
     /// The cashier's signing with that key.
     pub fn signing(operator_id: &str) -> SigningContext {
+        signing_with(operator_id, only_the_begin)
+    }
+
+    fn signing_with(operator_id: &str, signs: Signs) -> SigningContext {
         let mut ctx = signing_ctx_for(operator_id);
-        ctx.provider = Arc::new(OnlyTheBegin);
+        ctx.provider = Arc::new(SignsOnly(signs));
         ctx
     }
 
-    struct Loader;
+    struct Loader(Signs);
     #[async_trait]
     impl OperatorKeyLoader for Loader {
         async fn load(
@@ -824,15 +840,25 @@ pub mod broken_key {
             _: &Path,
             _: &[u8],
         ) -> Result<SigningContext, KeyLoadFailure> {
-            Ok(signing(operator_id))
+            Ok(signing_with(operator_id, self.0))
         }
     }
 
     /// The register's keys, that one in place of every cashier's: what the supervisor's loops and
     /// the service's actions sign with.
     pub async fn registry(g: &Gateway) -> Arc<BindingsRegistry> {
+        registry_with(g, only_the_begin).await
+    }
+
+    /// The same with a key that signs everything but the END of an offline session.
+    pub async fn registry_failing_the_end(g: &Gateway) -> Arc<BindingsRegistry> {
+        registry_with(g, all_but_the_end).await
+    }
+
+    async fn registry_with(g: &Gateway, signs: Signs) -> Arc<BindingsRegistry> {
         let dps: Arc<dyn DpsChannel> = g.tax.clone();
-        let registry = BindingsRegistry::build_from_db(g.app.db_secure(), g.app.db(), dps, &Loader)
+        let loader = Loader(signs);
+        let registry = BindingsRegistry::build_from_db(g.app.db_secure(), g.app.db(), dps, &loader)
             .await
             .expect("build_from_db");
         Arc::new(registry)

@@ -1652,8 +1652,8 @@ async fn drain_recording<'a>(
                     end_by,
                 )
                 .await?;
-                // Refused, the next attempt not due: every tick until then ends here, having only
-                // read.
+                // Refused or never signed, the next attempt not due: every tick until then ends
+                // here, having written nothing.
                 if end == EndStep::RefusedNotDue {
                     return Ok(recovery_summary);
                 }
@@ -3895,8 +3895,8 @@ async fn escalate_drain_to_manual(
 ///   - **ADOPT** — `session_end::of_session`; ACK → done; a standing END →
 ///     route by state (skip mint; sign/OLA/send as needed); absent → mint
 ///     (STEP A); refused or never signed → a new one is minted when it is due
-///     or a person orders it (`end_by`), else nothing is done
-///     ([`EndStep::RefusedNotDue`]).
+///     ([`the_drain_may_make_the_next_end`]) or a person orders it (`end_by`),
+///     else nothing is done ([`EndStep::RefusedNotDue`]).
 ///   - **STEP A** — direct `insert_prepared_tx` (NOT `stage_acquire`, which
 ///     rejects under `GoingOnline`): `fs_mode='OFFLINE'`, `doc_type=END`,
 ///     bound to the register's current shift (to none, when the session's BEGIN
@@ -3956,12 +3956,14 @@ async fn ensure_and_drain_session_end(
         // minted, sent or written.
         Some(end)
             if end_by == EndBy::Drain
-                && !session_end::due(pool, fiscal_number, session_id, &end)
-                    .await
-                    .map_err(|source| BootError::ReconciliationFailed {
-                        fiscal_number: fiscal_number.to_string(),
-                        source,
-                    })? =>
+                && !the_drain_may_make_the_next_end(
+                    pool,
+                    deps,
+                    fiscal_number,
+                    session_id,
+                    &end,
+                )
+                .await? =>
         {
             return Ok(EndStep::RefusedNotDue);
         }
@@ -4032,7 +4034,32 @@ async fn ensure_and_drain_session_end(
     Ok(EndStep::Driven)
 }
 
-/// Who orders this drain, for the END made after a refused one (`session_end`).
+/// May the drain make the END after the dead `end` by itself now: [`session_end::due`]'s answer, and
+/// where that is "if the key signs", the key's own, with the key the END would be signed with. While
+/// the key does not sign, no number is spent and no row is written.
+async fn the_drain_may_make_the_next_end(
+    pool: &SqlitePool,
+    deps: &RuntimeView<'_>,
+    fiscal_number: &str,
+    session_id: OfflineSessionId,
+    end: &SessionEnd,
+) -> Result<bool, BootError> {
+    use crate::services::write_path::stage_sign;
+
+    let due = session_end::due(pool, fiscal_number, session_id, end)
+        .await
+        .map_err(|source| BootError::ReconciliationFailed {
+            fiscal_number: fiscal_number.to_string(),
+            source,
+        })?;
+    Ok(match due {
+        session_end::Due::Now => true,
+        session_end::Due::IfTheKeySigns => stage_sign::key_signs(deps.signing_ctx).await,
+        session_end::Due::NotYet => false,
+    })
+}
+
+/// Who orders this drain, for the END made after a dead one (`session_end`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EndBy {
     /// The drain itself: when it is due.
@@ -4046,7 +4073,8 @@ enum EndBy {
 enum EndStep {
     /// The END was driven as far as it went (a failure is in the summary), or none is owed.
     Driven,
-    /// The last END was refused, or never signed, and the next one is not due: nothing was done.
+    /// The last END was refused, or never signed, and the next one is not due (the key still does not
+    /// sign): nothing was done.
     RefusedNotDue,
 }
 

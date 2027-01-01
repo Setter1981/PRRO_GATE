@@ -4,7 +4,8 @@
 //! as it was — shown to a person from the first refusal, with a shift or without one — and the next
 //! END, a NEW document on the chain's tip, is made by a person's «Передати ще раз» at once or by the
 //! drain an hour later, five in all. The same for an END the cashier's key did not sign (`ABORTED`,
-//! never sent), shown under a reason of its own.
+//! never sent), shown under a reason of its own — but the drain makes the next one without the hour,
+//! on its first tick over a key that signs.
 //!
 //! The states are written as in `register_not_registered.rs`; the ledger oracle is clean in every
 //! one of them ([`state`] asks it), and the tax service checks the chain of everything it is sent.
@@ -626,11 +627,11 @@ async fn end_not_signed(over: Over) -> (Gateway, Arc<BindingsRegistry>) {
 
 /// The END the key does not sign is over at once: the document `ABORTED`, its request closed, one
 /// row that says why, nothing sent, nothing else moved — the session, the shift, the mode ([`state`]),
-/// the chain's seed — and it is shown as what it is, not as a refusal of the tax service. Half an hour
-/// of every loop then does nothing; an hour after it the drain makes the next END, which the healthy
-/// key signs, and the session closes.
+/// the chain's seed — and it is shown as what it is, not as a refusal of the tax service. The key
+/// works a moment later: the very next drain tick, with no clock moved, makes the next END, which it
+/// signs, and closes the session.
 #[tokio::test]
-async fn an_end_the_key_does_not_sign_is_over_and_the_next_is_made_an_hour_later() {
+async fn an_end_the_key_does_not_sign_is_over_and_the_next_tick_over_a_working_key_makes_another() {
     for (over, backlog) in [(Over::AShift, 2), (Over::NoShift, 1)] {
         let (mut g, healthy) = the_key_fails(the_end_is_next(over).await).await;
         let pool = g.app.db().clone();
@@ -676,15 +677,9 @@ async fn an_end_the_key_does_not_sign_is_over_and_the_next_is_made_an_hour_later
         assert!(on_page.contains("Передати ще раз…"), "{on_page}");
         assert!(!on_page.contains("ДПС відмовила"), "{on_page}");
 
-        g.registry = healthy;
-        let quiet = spent(&g).await;
-        minutes(&g, 30).await;
-        end_refused_ago(&pool, HOUR - 60).await;
-        one_drain(&g).await;
-        assert_eq!(state(&g).await, unsigned(over, 1), "{over:?}: too early");
-        assert_eq!(spent(&g).await, quiet, "{over:?}: nothing meanwhile");
+        assert!(!on_page.contains("раз на годину"), "{on_page}");
 
-        end_refused_ago(&pool, HOUR).await;
+        g.registry = healthy;
         one_drain(&g).await;
         let closed = finished(over, 2).replace("REJECTED", "ABORTED");
         assert_eq!(state(&g).await, closed, "{over:?}");
@@ -695,16 +690,74 @@ async fn an_end_the_key_does_not_sign_is_over_and_the_next_is_made_an_hour_later
     }
 }
 
-/// The key never works: five ENDs in all, an hour apart, then one row that says so and nothing more.
+/// The key goes on failing — half an hour of every loop, and a day after the END died: no other END,
+/// no number spent, nothing asked or sent, no row, the reason shown as it was. It works again: the next
+/// tick closes the session over END 2.
+#[tokio::test]
+async fn while_the_key_keeps_failing_no_end_is_made_and_no_row_is_written() {
+    for over in BOTH {
+        let (mut g, healthy) = end_not_signed(over).await;
+        let pool = g.app.db().clone();
+        let before = spent(&g).await;
+        minutes(&g, 30).await;
+        end_refused_ago(&pool, 25 * HOUR).await;
+        one_drain(&g).await;
+        assert_eq!(state(&g).await, unsigned(over, 1), "{over:?}");
+        assert_eq!(spent(&g).await, before, "{over:?}: nothing was spent");
+        assert_eq!(audit_rows(&pool, NOT_SIGNED).await.len(), 1, "{over:?}");
+        assert_eq!(shown(&g).await, (vec![NOT_SIGNED.to_string()], None));
+
+        g.registry = healthy;
+        one_drain(&g).await;
+        let closed = finished(over, 2).replace("REJECTED", "ABORTED");
+        assert_eq!(state(&g).await, closed, "{over:?}");
+        it_works(&g, over).await;
+    }
+}
+
+/// A key that signs shortens nothing for an END the TAX SERVICE refused, also after one nobody signed:
+/// it waits its hour.
+#[tokio::test]
+async fn a_refused_end_waits_its_hour_over_a_key_that_signs() {
+    for over in BOTH {
+        let (mut g, healthy) = end_not_signed(over).await;
+        g.registry = healthy;
+        g.tax.reject_send_with(0, -14);
+        one_drain(&g).await;
+        let waits = unsigned(over, 1) + " 5:OFFLINE_SESSION_END:REJECTED";
+        assert_eq!(state(&g).await, waits, "{over:?}: the second is refused");
+
+        let before = spent(&g).await;
+        minutes(&g, 30).await;
+        end_refused_ago(g.app.db(), HOUR - 60).await;
+        one_drain(&g).await;
+        assert_eq!(state(&g).await, waits, "{over:?}: too early");
+        assert_eq!(spent(&g).await, before, "{over:?}: nothing meanwhile");
+
+        end_refused_ago(g.app.db(), HOUR).await;
+        one_drain(&g).await;
+        let closed = with_ends(over, "ONLINE", "CLOSED", 1, "ABORTED")
+            + " 5:OFFLINE_SESSION_END:REJECTED 6:OFFLINE_SESSION_END:ACK";
+        assert_eq!(state(&g).await, closed, "{over:?}");
+        it_works(&g, over).await;
+    }
+}
+
+/// The key signs whatever it is asked but the END: five ENDs in all, one a tick, then one row that says
+/// so and nothing more — also once the key signs the END — and a person's press closes the session.
 #[tokio::test]
 async fn five_ends_the_key_does_not_sign_are_all_the_drain_makes() {
     let over = Over::AShift;
-    let (g, _) = end_not_signed(over).await;
-    let pool = g.app.db();
+    let mut g = the_end_is_next(over).await;
+    let healthy = g.registry.clone();
+    g.registry = broken_key::registry_failing_the_end(&g).await;
+    let pool = g.app.db().clone();
+    let pool = &pool;
+    one_drain(&g).await;
+    assert_eq!(state(&g).await, unsigned(over, 1));
     let sends = g.tax.sends();
     for ends in 2..=5 {
         assert!(audit_rows(pool, EXHAUSTED).await.is_empty(), "{ends}");
-        end_refused_ago(pool, HOUR).await;
         one_drain(&g).await;
         assert_eq!(state(&g).await, unsigned(over, ends));
     }
@@ -714,14 +767,19 @@ async fn five_ends_the_key_does_not_sign_are_all_the_drain_makes() {
         .map(|(_, row)| row["attempt"].as_i64().unwrap())
         .collect();
     assert_eq!(attempts, [1, 2, 3, 4, 5]);
-    for _ in 0..3 {
+    for keys in [g.registry.clone(), healthy] {
+        g.registry = keys;
         end_refused_ago(pool, 25 * HOUR).await;
-        minutes(&g, 2).await;
+        minutes(&g, 3).await;
     }
     assert_eq!(state(&g).await, unsigned(over, 5));
     assert_eq!(audit_rows(pool, EXHAUSTED).await.len(), 1, "said once");
     assert_eq!(g.tax.sends(), sends, "no END was sent");
     assert_eq!(shown(&g).await.0, [NOT_SIGNED]);
+
+    assert_eq!(press(&g).await.exit_code, 0);
+    let closed = finished(over, 6).replace("REJECTED", "ABORTED");
+    assert_eq!(state(&g).await, closed);
 }
 
 /// A person presses while the key does not sign: said by name, as often as it is pressed, the new END

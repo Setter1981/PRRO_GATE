@@ -967,6 +967,23 @@ pub(crate) async fn build_canonical_and_sign_no_tx(
     Ok((unsigned_xml, unsigned_xml_sha256, signed_payload))
 }
 
+/// What [`key_signs`] has signed: no document and no request, so the signature is of no use to anyone.
+const KEY_PROBE_CONTENT: &[u8] = b"prro: does the cashier's key sign?";
+
+/// Does the key of `ctx` sign NOW? Asked with what a document is signed with (the same provider,
+/// session and profile), over a fixed constant; the signature is thrown away. The signer's error is
+/// "no". Never called inside a transaction.
+pub(crate) async fn key_signs(ctx: &SigningContext) -> bool {
+    ctx.provider
+        .sign_cms_detached(SignCmsRequest {
+            session: &ctx.session,
+            canonical_xml: KEY_PROBE_CONTENT,
+            profile: ctx.profile,
+        })
+        .await
+        .is_ok()
+}
+
 // ─── Private helpers ──────────────────────────────────────────────────
 
 #[derive(Debug)]

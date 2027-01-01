@@ -20,7 +20,7 @@
 //! * `PREPARED` (the process died signing it) → the next tick signs and sends it, then the
 //!   crash-recovery finalize closes the session;
 //! * `ABORTED` (its signing failed) → nothing is sent and the session stays `DRAINING`; the next END
-//!   is made an hour later or by a person's press (`session_end_refused.rs`);
+//!   is made once the key signs, or by a person's press (`session_end_refused.rs`);
 //! * `SENDING` (the process died during its call) → the next tick sends nothing and changes
 //!   nothing (skipped: a hold rests); a restart holds the crashed call (`STOP_MODE`);
 //! * the link dropped / the answer lost → the END's own tick holds the call (`STOP_MODE`), no
@@ -598,6 +598,7 @@ struct Snap {
     mode: String,
     shift_state: String,
     shift_row: String,
+    /// The last END made (`end_*` are all its own).
     end_state: Option<String>,
     /// The END carries a server fiscal number: issued (online document, D3).
     end_issued: bool,
@@ -636,7 +637,7 @@ async fn snap(g: &Gateway, when: &str) -> Snap {
     };
     let end: Option<(i64, String, Option<String>)> = sqlx::query_as(
         "SELECT lnd, state, server_fiscal_no FROM fiscal_documents \
-         WHERE fiscal_number = ? AND doc_type = 'OFFLINE_SESSION_END'",
+         WHERE fiscal_number = ? AND doc_type = 'OFFLINE_SESSION_END' ORDER BY lnd DESC LIMIT 1",
     )
     .bind(FN)
     .fetch_optional(pool)
@@ -802,8 +803,9 @@ async fn assert_a_prepared_end_is_sent_then_closed(g: &Gateway, case: &str) {
 }
 
 /// The END is minted but its signing fails: the END is over at once (`ABORTED`), nothing is sent,
-/// the session rests `DRAINING`; the next tick and the restart, inside the hour, change nothing (the
-/// next END an hour later: `session_end_refused.rs`).
+/// the session rests `DRAINING`. A tick over the key that still does not sign changes nothing; the
+/// next one over a healthy key makes, signs and sends another END and closes the session over it. The
+/// restart changes nothing.
 #[tokio::test]
 async fn an_end_whose_signing_failed_is_not_closed_over() {
     let g = gateway().await;
@@ -826,9 +828,18 @@ async fn an_end_whose_signing_failed_is_not_closed_over() {
         ("DRAINING", "GOING_ONLINE", OLPD, Some("ABORTED"), 0),
         "the END minted, not signed, over"
     );
+    drain_tick_with(&g, Signer::Fails)
+        .await
+        .expect("the tick ends in order");
+    let still = snap(&g, &format!("{case}, the key still fails")).await;
+    assert_eq!(still, s, "a tick over the failing key changes nothing");
     let (after_tick, after_restart) = follow(&g, case).await;
-    assert_eq!(after_tick, s, "the next tick changes nothing");
-    assert_eq!(after_restart, s, "the restart changes nothing");
+    assert_eq!(
+        shape(&after_tick),
+        ("CLOSED", "ONLINE", "OPENED", Some("ACK"), 1),
+        "the key signs: the next END is made, sent and closed over"
+    );
+    assert_eq!(after_restart, after_tick, "the restart changes nothing");
 }
 
 /// The process dies while the END is signed: the END rests `PREPARED`, the session `DRAINING`.

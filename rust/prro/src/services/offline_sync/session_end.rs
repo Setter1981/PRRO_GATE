@@ -15,11 +15,14 @@
 //! Who makes the next attempt:
 //! * a person, at once and as often as they like — «Передати ще раз»
 //!   (`reconciliation::delivery_retry`);
-//! * the drain by itself — not sooner than [`RETRY_GAP_SECS`] after the refusal (or the failed
-//!   signing), and only while fewer than [`internal_attempts::MAX_ATTEMPTS`] were made in all
-//!   ([`due`]).
+//! * the drain by itself, only while fewer than [`internal_attempts::MAX_ATTEMPTS`] were made in all
+//!   ([`due`]): after an END the tax service refused (or a person ruled out) not sooner than
+//!   [`RETRY_GAP_SECS`]; after one nobody signed as soon as the cashier's key signs again — the
+//!   register sells nothing meanwhile, and there is nothing to wait for but the key.
 //!
-//! Between a dead END and the next attempt a drain tick reads and writes nothing.
+//! Between a dead END and the next attempt a drain tick writes nothing. After a refused one it only
+//! reads; after one nobody signed it also asks the key, outside any transaction
+//! (`stage_sign::key_signs`).
 
 use sqlx::{SqliteConnection, SqlitePool};
 
@@ -31,7 +34,7 @@ use crate::db::types::{DbDocState, DbDocumentId, DbOfflineSessionId};
 use crate::services::write_path::internal_attempts::{self, LastAttempt, Purpose};
 use crate::services::write_path::types::hex_encode_lower;
 
-/// How long the drain waits after a dead END before it makes the next one by itself.
+/// How long the drain waits after a refused END before it makes the next one by itself.
 pub(crate) const RETRY_GAP_SECS: i64 = 3600;
 
 /// One row per refused END (entity `offline_session`): the attempt, the document, the tax
@@ -170,17 +173,26 @@ pub(crate) async fn claim_tx(
     })
 }
 
-/// May the drain make the attempt after the dead `end` by itself now? Not sooner than
-/// [`RETRY_GAP_SECS`] after it died, by SQLite's clock on the dead row's `updated_at` (its last write
-/// is the refusal, or the abort of the END nobody signed: a dead document is not written again, and a
-/// restart does not touch it).
-/// Once the attempts are used up: never, with one [`ATTEMPTS_EXHAUSTED_EVENT`] row.
+/// May the drain make the attempt after a dead END by itself? [`due`]'s answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Due {
+    Now,
+    /// Now, if the cashier's key signs (`stage_sign::key_signs`, the caller's to ask: it is crypto).
+    IfTheKeySigns,
+    NotYet,
+}
+
+/// May the drain make the attempt after the dead `end` by itself now? Once the attempts are used up:
+/// never, with one [`ATTEMPTS_EXHAUSTED_EVENT`] row. After an END nobody signed: as soon as the key
+/// signs. After any other: not sooner than [`RETRY_GAP_SECS`] after it died, by SQLite's clock on the
+/// dead row's `updated_at` (its last write is the refusal or the ruling: a dead document is not
+/// written again, and a restart does not touch it).
 pub(crate) async fn due(
     pool: &SqlitePool,
     fiscal_number: &str,
     session: OfflineSessionId,
     end: &SessionEnd,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Due> {
     if end.attempt >= internal_attempts::MAX_ATTEMPTS {
         let session_hex = hex_encode_lower(session.as_bytes());
         // Read first: a tick after the row was written opens no write transaction.
@@ -207,9 +219,12 @@ pub(crate) async fn due(
             })
             .await?;
         }
-        return Ok(false);
+        return Ok(Due::NotYet);
     }
-    Ok(sqlx::query_scalar(
+    if end.never_signed() {
+        return Ok(Due::IfTheKeySigns);
+    }
+    let waited: bool = sqlx::query_scalar(
         "SELECT COALESCE(CAST(strftime('%s', 'now') AS INTEGER) \
                          - CAST(strftime('%s', updated_at) AS INTEGER) >= ?, 0) \
          FROM fiscal_documents WHERE document_id = ?",
@@ -217,7 +232,8 @@ pub(crate) async fn due(
     .bind(RETRY_GAP_SECS)
     .bind(DbDocumentId(end.document_id))
     .fetch_one(pool)
-    .await?)
+    .await?;
+    Ok(if waited { Due::Now } else { Due::NotYet })
 }
 
 /// The dead END of the session being delivered, and no other in its place.
