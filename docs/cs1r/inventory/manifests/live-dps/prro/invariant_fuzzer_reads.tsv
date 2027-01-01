@@ -13,6 +13,7 @@ live-dps	prro	prro::invariant_fuzzer_reads	harness_reads_only	false
 live-dps	prro	prro::invariant_fuzzer_reads	how_long_a_finding_lasts	false
 live-dps	prro	prro::invariant_fuzzer_reads	how_long_a_finding_over_a_drained_document_lasts	false
 live-dps	prro	prro::invariant_fuzzer_reads	lane::registration::d2_admits_a_refusal_before_the_node_only_where_it_is_true	false
+live-dps	prro	prro::invariant_fuzzer_reads	lane::registration::the_cash_floor_speaks_to_a_request_for_cash_and_to_no_sale	false
 live-dps	prro	prro::invariant_fuzzer_reads	no_document_the_two_shapes_and_what_each_caller_does	false
 live-dps	prro	prro::invariant_fuzzer_reads	p12_a_printed_offline_sale_is_not_refused_after_no_document_was_told_to_the_drain	false
 live-dps	prro	prro::invariant_fuzzer_reads	p12_a_sale_answered_in_progress_is_not_refused_after_a_late_answer_to_a_start	false
