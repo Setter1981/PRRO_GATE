@@ -92,7 +92,7 @@ fn what(xml: &[u8]) -> &'static str {
         ("<C T=\"108\"", "SHIFT_OPEN"),
         ("<C T=\"109\"", BEGIN),
         ("<C T=\"110\"", END),
-        ("<C T=\"112\"", "a request for codes"),
+        ("<C T='112'", "a request for codes"),
         ("<Z ", "Z_REPORT"),
         ("prro: does the cashier's key sign?", PROBE),
     ]
@@ -307,12 +307,12 @@ fn moment(reg: usize, moment: Moment, signs: u8) -> Vec<Op> {
                 Op::LinkUp,
                 Op::Ticks(1),
                 again,
-                sale(reg),
             ];
             if gone {
                 ops.push(down);
             }
-            ops.extend([Op::Ticks(2), sale(reg), Op::Ticks(10), sale(reg)]);
+            ops.extend([sale(reg), Op::Ticks(2), sale(reg)]);
+            ops.extend([Op::Ticks(10), sale(reg)]);
             ops
         }
     });
