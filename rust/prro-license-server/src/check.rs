@@ -230,9 +230,8 @@ impl Asking<'_> {
                 .bind(&self.asked.fiscal_number)
                 .execute(&mut *conn)
                 .await?;
-            notices.push(
-                "Каса записана за іншим податковим номером. Зверніться до нас.".to_string(),
-            );
+            notices
+                .push("Каса записана за іншим податковим номером. Зверніться до нас.".to_string());
         }
         let reg = one_register(conn, &self.asked.fiscal_number)
             .await?

@@ -261,7 +261,7 @@ fn take_attempt(st: &AppState, ip: Option<IpAddr>) -> bool {
         Some(until) => until > now,
         None => now - a.first_at <= window,
     });
-    let locked = |of: &LoginsOf|logins.get(of).is_some_and(|a| a.locked_until.is_some());
+    let locked = |of: &LoginsOf| logins.get(of).is_some_and(|a| a.locked_until.is_some());
     if allowed.iter().any(|(of, _)| locked(of)) {
         return false;
     }

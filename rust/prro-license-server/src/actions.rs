@@ -435,15 +435,7 @@ pub async fn set_tax_number(
         .await?;
     let was = reg.tax_number.unwrap_or_default();
     let detail = format!("{was} -> {tax_number}; {note}");
-    audit(
-        &mut tx,
-        now,
-        who,
-        "tax_number",
-        &reg.fiscal_number,
-        &detail,
-    )
-    .await?;
+    audit(&mut tx, now, who, "tax_number", &reg.fiscal_number, &detail).await?;
     tx.commit().await?;
     Ok(())
 }

@@ -543,7 +543,11 @@ async fn a_check_never_changes_whose_a_register_is() {
     test.production = false;
     h.ask(test).await;
     let trial = h.ask(reg(REG)).await;
-    assert_eq!(h.licence(&trial).tax_number, TAX, "a test register has none");
+    assert_eq!(
+        h.licence(&trial).tax_number,
+        TAX,
+        "a test register has none"
+    );
     let strangers = CheckRegister {
         dealer_named: Some("20000001".into()),
         ..of_another(REG)

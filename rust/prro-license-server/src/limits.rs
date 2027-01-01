@@ -94,7 +94,8 @@ pub fn sender(st: &AppState, peer: Option<SocketAddr>, headers: &HeaderMap) -> O
     let peer = peer.map(|p| p.ip());
     match &st.cfg.client_ip_header {
         Some(named)
-            if st.cfg.trust_proxy_headers && peer.is_none_or(|ip| ip.to_canonical().is_loopback()) =>
+            if st.cfg.trust_proxy_headers
+                && peer.is_none_or(|ip| ip.to_canonical().is_loopback()) =>
         {
             headers
                 .get_all(named)

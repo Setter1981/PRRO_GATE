@@ -112,8 +112,7 @@ async fn right_passwords_lock_nobody_out() {
     }
 }
 
-const BEHIND_A_PROXY: &str =
-    "trust_proxy_headers = true\nclient_ip_header = \"CF-Connecting-IP\"";
+const BEHIND_A_PROXY: &str = "trust_proxy_headers = true\nclient_ip_header = \"CF-Connecting-IP\"";
 
 /// The proxy's requests without the named header are one sender: for the login, the new registers
 /// and the requests alike. The ones with it are not touched by that.

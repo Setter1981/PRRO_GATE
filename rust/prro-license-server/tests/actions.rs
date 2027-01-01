@@ -680,7 +680,11 @@ async fn nobody_else_can_read_the_database() {
     use std::os::unix::fs::PermissionsExt;
     let h = harness().await;
     h.ask(reg(REG)).await;
-    for name in ["licenses.sqlite", "licenses.sqlite-wal", "licenses.sqlite-shm"] {
+    for name in [
+        "licenses.sqlite",
+        "licenses.sqlite-wal",
+        "licenses.sqlite-shm",
+    ] {
         let file = std::fs::metadata(h.dir.path().join(name)).unwrap();
         assert_eq!(file.permissions().mode() & 0o777, 0o600, "{name}");
     }
