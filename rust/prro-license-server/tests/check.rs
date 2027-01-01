@@ -1,0 +1,514 @@
+//! The rules L1-L8 of the licence check, through the router.
+
+mod common;
+
+use axum::http::StatusCode;
+use chrono::Duration;
+use common::*;
+use prro_license_contract::*;
+use prro_license_server::actions::{change_term, trial_again, Basis, Change};
+use prro_license_server::limits::{
+    CHECKS_PER_INSTALL_PER_HOUR, NEW_REGISTERS_PER_ADDRESS_PER_DAY, REQUESTS_PER_ADDRESS_PER_HOUR,
+};
+use serde_json::json;
+
+async fn extend(h: &H, months: u32) {
+    change_term(&h.st, "test", REG, Change::Months(months), Basis::Paid, "")
+        .await
+        .unwrap();
+}
+
+async fn until(h: &H, day: &str) {
+    let change = Change::Until(day.parse().unwrap());
+    change_term(&h.st, "test", REG, change, Basis::Manual, "")
+        .await
+        .unwrap();
+}
+
+// ---------------------------------------------------------------- L1
+
+#[tokio::test]
+async fn l1_a_new_production_register_gets_one_trial_of_14_days() {
+    let h = harness().await;
+    let a = h.ask(reg(REG)).await;
+    assert_eq!(a.state, RegisterState::Trial);
+    let l = h.licence(&a);
+    assert_eq!(l.kind, LicenceKind::Trial);
+    assert_eq!(l.valid_from, t(START));
+    assert_eq!(l.valid_to, t(START) + Duration::days(14));
+    assert_eq!(a.trial_until, Some(l.valid_to));
+    assert_eq!((l.tax_number.as_str(), l.dealer.as_str()), (TAX, ""));
+    assert_eq!(a.paid_until, None);
+    // The same licence to its last moment, then nothing, for good.
+    h.clock.set(l.valid_to);
+    let again = h.ask(reg(REG)).await;
+    assert_eq!((again.state, &again.licence), (RegisterState::Trial, &a.licence));
+    for later in [Duration::seconds(1), Duration::days(1), Duration::days(200)] {
+        h.clock.set(l.valid_to + later);
+        let a = h.ask(reg(REG)).await;
+        assert_eq!((a.state, a.licence), (RegisterState::None, None), "{later}");
+    }
+    assert_eq!(h.count("SELECT COUNT(*) FROM trials").await, 1);
+    assert_eq!(h.count("SELECT COUNT(*) FROM licences").await, 1);
+}
+
+#[tokio::test]
+async fn l1_a_trial_a_person_gives_again_begins_with_the_next_check() {
+    let h = harness().await;
+    h.ask(reg(REG)).await;
+    assert!(trial_again(&h.st, "test", REG, "").await.is_err(), "it runs");
+    h.clock.advance(Duration::days(15));
+    trial_again(&h.st, "test", REG, "").await.unwrap();
+    assert!(
+        trial_again(&h.st, "test", REG, "").await.is_err(),
+        "given already"
+    );
+    h.clock.advance(Duration::days(3));
+    let l = h.licence(&h.ask(reg(REG)).await);
+    assert_eq!((l.kind, l.valid_from), (LicenceKind::Trial, h.now()));
+    assert_eq!(l.valid_to, h.now() + Duration::days(14));
+    h.clock.advance(Duration::days(15));
+    assert_eq!(h.ask(reg(REG)).await.state, RegisterState::None);
+}
+
+#[tokio::test]
+async fn l1_a_test_register_is_only_seen() {
+    let h = harness().await;
+    let mut test = reg(REG);
+    test.production = false;
+    let a = h.ask(test.clone()).await;
+    assert_eq!((a.state, &a.licence), (RegisterState::NotNeeded, &None));
+    assert_eq!(a.trial_until, None);
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM registers WHERE production = 0 AND tax_number IS NULL")
+            .await,
+        1
+    );
+    for table in ["clients", "trials", "terms", "licences"] {
+        let n = h.count(&format!("SELECT COUNT(*) FROM {table}")).await;
+        assert_eq!(n, 0, "{table}");
+    }
+    // Said to be a production one later: a new production register.
+    assert_eq!(h.ask(reg(REG)).await.state, RegisterState::Trial);
+    // And it does not become a test one again because somebody says so.
+    assert_eq!(h.ask(test).await.state, RegisterState::NotNeeded);
+    assert_eq!(h.ask(reg(REG)).await.state, RegisterState::Trial);
+}
+
+// ---------------------------------------------------------------- L2, L4
+
+#[tokio::test]
+async fn l2_a_long_term_is_licensed_40_days_at_a_time() {
+    let h = harness().await;
+    h.ask(reg(REG)).await;
+    extend(&h, 12).await;
+    let a = h.ask(reg(REG)).await;
+    assert_eq!(a.state, RegisterState::Licensed);
+    assert_eq!(a.paid_until.unwrap().to_string(), "2028-03-10");
+    let first = h.licence(&a);
+    assert_eq!(first.kind, LicenceKind::Paid);
+    assert_eq!(first.valid_to, t(START) + Duration::days(40));
+    // More than 20 days left: the same text again.
+    h.clock.set(t(START) + Duration::days(20) - Duration::seconds(1));
+    assert_eq!(h.ask(reg(REG)).await.licence, a.licence);
+    // 20 days left: the next one.
+    h.clock.set(t(START) + Duration::days(20));
+    let next = h.licence(&h.ask(reg(REG)).await);
+    assert_eq!(next.serial, first.serial + 1);
+    assert_eq!(next.issued_at, h.now());
+    assert_eq!(next.valid_to, h.now() + Duration::days(40));
+}
+
+#[tokio::test]
+async fn l2_l4_a_licence_reaches_three_days_past_the_term_and_then_there_is_none() {
+    let h = harness().await;
+    h.ask(reg(REG)).await;
+    extend(&h, 1).await;
+    let a = h.ask(reg(REG)).await;
+    let l = h.licence(&a);
+    // Paid until 2027-04-10; the end of 2027-04-13 in Kyiv.
+    assert_eq!(a.paid_until.unwrap().to_string(), "2027-04-10");
+    assert_eq!(l.valid_to, t("2027-04-13T21:00:00Z"));
+    // It reaches the term's end: no other is issued, however little is left.
+    h.clock.set(l.valid_to);
+    let last = h.ask(reg(REG)).await;
+    assert_eq!(
+        (last.state, &last.licence),
+        (RegisterState::Licensed, &a.licence)
+    );
+    h.clock.advance(Duration::seconds(1));
+    let over = h.ask(reg(REG)).await;
+    assert_eq!((over.state, over.licence), (RegisterState::None, None));
+    assert_eq!(over.paid_until, a.paid_until, "the client sees since when");
+}
+
+#[tokio::test]
+async fn l2_a_term_cut_short_ends_by_itself() {
+    let h = harness().await;
+    h.ask(reg(REG)).await;
+    extend(&h, 12).await;
+    let a = h.ask(reg(REG)).await;
+    // Cut to five days from now: nothing is revoked, and nothing new is issued.
+    until(&h, "2027-03-15").await;
+    h.clock.advance(Duration::days(6));
+    assert_eq!(h.ask(reg(REG)).await.licence, a.licence);
+    // Past the cut term nothing is answered; the old one is over 40 days after it was issued.
+    h.clock.set(t("2027-03-19T00:00:00Z"));
+    let over = h.ask(reg(REG)).await;
+    assert_eq!((over.state, over.licence), (RegisterState::None, None));
+    assert_eq!(h.count("SELECT COUNT(*) FROM licences").await, 2);
+}
+
+#[tokio::test]
+async fn l2_a_licence_never_outlives_the_delegation() {
+    let h = harness_without_delegation("").await;
+    h.delegate(30).await;
+    h.ask(reg(REG)).await;
+    extend(&h, 12).await;
+    let end = t(START) + Duration::days(30);
+    let a = h.ask(reg(REG)).await;
+    assert_eq!(h.licence(&a).valid_to, end);
+    // Under 20 days are left, and a new one could last no longer: the same one, not one a check.
+    h.clock.advance(Duration::days(15));
+    assert_eq!(h.ask(reg(REG)).await.licence, a.licence);
+    assert_eq!(h.ask(reg(REG)).await.licence, a.licence);
+    // A new delegation: the next licence under it.
+    h.delegate(365).await;
+    let next = h.licence(&h.ask(reg(REG)).await);
+    assert_eq!(next.valid_to, h.now() + Duration::days(40));
+}
+
+#[tokio::test]
+async fn a_benefit_is_named_in_the_licence() {
+    let h = harness().await;
+    h.ask(reg(REG)).await;
+    change_term(&h.st, "test", REG, Change::Months(2), Basis::Benefit, "")
+        .await
+        .unwrap();
+    assert_eq!(
+        h.licence(&h.ask(reg(REG)).await).kind,
+        LicenceKind::Benefit
+    );
+}
+
+// ---------------------------------------------------------------- L5
+
+#[tokio::test]
+async fn l5_nothing_is_issued_without_a_delegation_in_force() {
+    let h = harness_without_delegation("").await;
+    let a = h.ask(reg(REG)).await;
+    assert_eq!((a.state, a.licence), (RegisterState::None, None));
+    assert!(a.notice.unwrap().contains("не видає"));
+    assert_eq!(h.count("SELECT COUNT(*) FROM trials").await, 0);
+    // The trial was not spent: it begins, whole, with the first licence.
+    h.clock.advance(Duration::days(5));
+    h.delegate(10).await;
+    let l = h.licence(&h.ask(reg(REG)).await);
+    assert_eq!((l.kind, l.valid_from), (LicenceKind::Trial, h.now()));
+    // Paid, and the delegation is over: the state says paid, and there is no licence.
+    extend(&h, 12).await;
+    h.clock.advance(Duration::days(10) + Duration::seconds(1));
+    let a = h.ask(reg(REG)).await;
+    assert_eq!((a.state, a.licence), (RegisterState::Licensed, None));
+    assert!(a.notice.is_some());
+    h.delegate(365).await;
+    assert_eq!(h.licence(&h.ask(reg(REG)).await).kind, LicenceKind::Paid);
+}
+
+/// A delegation that is not in force yet, and one of a root this program does not know any more.
+#[tokio::test]
+async fn l5_only_a_believed_delegation_in_its_term_counts() {
+    let h = harness_without_delegation("").await;
+    h.clock.advance(Duration::days(3));
+    h.delegate(100).await;
+    h.clock.advance(Duration::days(-3));
+    assert_eq!(h.ask(reg(REG)).await.licence, None, "it begins in 3 days");
+    h.clock.advance(Duration::days(3));
+    h.licence(&h.ask(reg(REG)).await);
+    let other_roots = prro_license_server::state::open(h.st.cfg.clone(), h.clock.clone(), vec![])
+        .await
+        .unwrap();
+    let request = h.request(&[reg(REG2)]);
+    let a = prro_license_server::check::check(&other_roots, &request, None)
+        .await
+        .unwrap();
+    assert_eq!(a.registers[0].licence, None);
+}
+
+// ---------------------------------------------------------------- L6
+
+fn names(dealer: &str) -> CheckRegister {
+    CheckRegister {
+        dealer_named: Some(dealer.into()),
+        ..reg(REG)
+    }
+}
+
+fn said(a: &RegisterAnswer) -> (String, AttachmentState) {
+    let d = a.dealer.clone().expect("a dealer");
+    (d.edrpou, d.state)
+}
+
+#[tokio::test]
+async fn l6_a_named_dealer_waits_for_a_person() {
+    use prro_license_server::actions::{add_dealer, answer_dealer};
+    let (a, b) = ("20000001", "20000002");
+    let h = harness().await;
+    assert_eq!(h.ask(reg(REG)).await.dealer, None);
+    let waits = h.ask(names(a)).await;
+    assert_eq!(said(&waits), (a.into(), AttachmentState::Requested));
+    assert_eq!(h.licence(&waits).dealer, "", "only a confirmed one");
+    // Nothing said changes nothing.
+    assert_eq!(
+        said(&h.ask(reg(REG)).await),
+        (a.into(), AttachmentState::Requested)
+    );
+    assert!(
+        answer_dealer(&h.st, "test", REG, a, true).await.is_err(),
+        "no such dealer yet"
+    );
+    add_dealer(&h.st, "test", a, "Дилер А").await.unwrap();
+    add_dealer(&h.st, "test", b, "Дилер Б").await.unwrap();
+    assert!(
+        answer_dealer(&h.st, "test", REG, b, true).await.is_err(),
+        "not the one that is asked"
+    );
+    answer_dealer(&h.st, "test", REG, a, true).await.unwrap();
+    let now_his = h.ask(names(a)).await;
+    assert_eq!(said(&now_his), (a.into(), AttachmentState::Confirmed));
+    assert_eq!(h.licence(&now_his).dealer, a, "a licence that says so");
+
+    // Another one over the confirmed: nothing changes until it is approved.
+    let change = h.ask(names(b)).await;
+    assert_eq!(said(&change), (b.into(), AttachmentState::ChangeRequested));
+    assert_eq!(h.licence(&change).dealer, a);
+    answer_dealer(&h.st, "test", REG, b, false).await.unwrap();
+    // The gateway goes on naming it: refused, and not asked again.
+    let refused = h.ask(names(b)).await;
+    assert_eq!(said(&refused), (b.into(), AttachmentState::Refused));
+    assert_eq!(h.licence(&refused).dealer, a);
+    // The client names his own dealer again: nothing waits.
+    assert_eq!(
+        said(&h.ask(names(a)).await),
+        (a.into(), AttachmentState::Confirmed)
+    );
+    h.ask(names(b)).await;
+    answer_dealer(&h.st, "test", REG, b, true).await.unwrap();
+    let moved = h.ask(names(b)).await;
+    assert_eq!(said(&moved), (b.into(), AttachmentState::Confirmed));
+    assert_eq!(h.licence(&moved).dealer, b);
+}
+
+#[tokio::test]
+async fn a_mistyped_dealer_costs_nobody_the_licence() {
+    let h = harness().await;
+    let a = h.ask(names("2000-01")).await;
+    h.licence(&a);
+    assert_eq!(a.dealer, None);
+    assert!(a.notice.unwrap().contains("ЄДРПОУ"));
+}
+
+// ---------------------------------------------------------------- L7
+
+#[tokio::test]
+async fn l7_an_installation_and_an_address_have_an_allowance_per_hour() {
+    let h = harness().await;
+    let body = serde_json::to_string(&h.request(&[reg(REG)])).unwrap();
+    for _ in 0..CHECKS_PER_INSTALL_PER_HOUR {
+        assert_eq!(h.post_check(body.clone()).await.status, StatusCode::OK);
+    }
+    let r = h.post_check(body.clone()).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    let e: ErrorAnswer = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(e.reason_code, reason::TOO_MANY_REQUESTS);
+    h.ask(reg(REG)).await; // another installation at the same address
+    let spent = CHECKS_PER_INSTALL_PER_HOUR + 2;
+    for _ in spent..REQUESTS_PER_ADDRESS_PER_HOUR {
+        assert_eq!(h.post_check("x").await.status, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(
+        h.post_check("x").await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    *h.ip.lock().unwrap() = [192, 0, 2, 2];
+    h.ask(reg(REG)).await;
+    *h.ip.lock().unwrap() = [192, 0, 2, 1];
+    h.clock.advance(Duration::hours(1));
+    assert_eq!(h.post_check(body).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn l7_an_address_begins_so_many_new_registers_a_day() {
+    let h = harness().await;
+    h.ask(reg(REG)).await;
+    let many = |from: u32, n: u32| -> Vec<CheckRegister> {
+        (from..from + n)
+            .map(|i| reg(&format!("41{i:08}")))
+            .collect()
+    };
+    h.check(&many(0, 64)).await;
+    let left = NEW_REGISTERS_PER_ADDRESS_PER_DAY - 65;
+    let mut asked = many(64, 63);
+    asked.push(reg(REG));
+    let a = h.check(&asked).await;
+    let trials = a
+        .registers
+        .iter()
+        .filter(|r| r.state == RegisterState::Trial)
+        .count() as u32;
+    assert_eq!(trials, left + 1, "the allowance, and the one known before");
+    let over = &a.registers[left as usize];
+    assert_eq!((over.state, &over.licence), (RegisterState::None, &None));
+    assert!(over.notice.as_ref().unwrap().contains("завтра"));
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM registers").await,
+        i64::from(NEW_REGISTERS_PER_ADDRESS_PER_DAY),
+        "no row, so its trial is not spent"
+    );
+    *h.ip.lock().unwrap() = [192, 0, 2, 2];
+    let elsewhere = h.ask(reg(&over.fiscal_number)).await;
+    assert_eq!(elsewhere.state, RegisterState::Trial);
+}
+
+/// The sender's address is used for the limits and written nowhere.
+#[tokio::test]
+async fn l7_the_address_is_not_stored() {
+    let h = harness().await;
+    *h.ip.lock().unwrap() = [203, 0, 113, 77];
+    h.ask(reg(REG)).await;
+    let all = prro_license_server::export::everything(&h.st, "test")
+        .await
+        .unwrap()
+        .to_string();
+    assert!(all.contains(REG) && !all.contains("203.0.113.77"), "{all}");
+}
+
+// ---------------------------------------------------------------- L8, the request
+
+#[tokio::test]
+async fn l8_the_answer_carries_the_servers_time_in_utc() {
+    let h = harness().await;
+    let r = h
+        .post_check(serde_json::to_string(&h.request(&[reg(REG)])).unwrap())
+        .await;
+    let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(v["server_time"], START);
+    let text = v["registers"][0]["licence"]["licence"].as_str().unwrap();
+    let licence: serde_json::Value = serde_json::from_str(text).unwrap();
+    for field in ["valid_from", "valid_to", "issued_at"] {
+        assert!(licence[field].as_str().unwrap().ends_with('Z'), "{field}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_is_not_the_contracts_is_refused_and_records_nothing() {
+    let h = harness().await;
+    let good = serde_json::to_value(h.request(&[reg(REG)])).unwrap();
+    let change = |f: &dyn Fn(&mut serde_json::Value)| {
+        let mut v = good.clone();
+        f(&mut v);
+        v.to_string()
+    };
+    let register = |n: usize| {
+        let mut r = good["registers"][0].clone();
+        r["fiscal_number"] = json!(format!("42{n:08}"));
+        r
+    };
+    for (what, body, code) in [
+        ("not JSON", "{".to_string(), reason::BAD_REQUEST),
+        ("no schema", "{}".to_string(), reason::BAD_SCHEMA),
+        (
+            "another schema",
+            change(&|v| v["schema"] = json!(2)),
+            reason::BAD_SCHEMA,
+        ),
+        (
+            "an unknown field",
+            change(&|v| v["colour"] = json!("green")),
+            reason::BAD_REQUEST,
+        ),
+        (
+            "a bad install id",
+            change(&|v| v["install_id"] = json!("../x")),
+            reason::BAD_REQUEST,
+        ),
+        (
+            "no registers",
+            change(&|v| v["registers"] = json!([])),
+            reason::BAD_REQUEST,
+        ),
+        (
+            "65 registers",
+            change(&|v| v["registers"] = (0..65).map(register).collect()),
+            reason::BAD_REQUEST,
+        ),
+        (
+            "nine digits",
+            change(&|v| v["registers"][0]["fiscal_number"] = json!("400000001")),
+            reason::BAD_REQUEST,
+        ),
+        (
+            "one register twice",
+            change(&|v| v["registers"] = json!([register(1), register(1)])),
+            reason::BAD_REQUEST,
+        ),
+        (
+            "no tax number",
+            change(&|v| v["registers"][0]["tax_number"] = json!("")),
+            reason::BAD_REQUEST,
+        ),
+    ] {
+        let r = h.post_check(body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{what}");
+        let e: ErrorAnswer = serde_json::from_str(&r.body).unwrap();
+        assert_eq!(e.reason_code, code, "{what}: {}", e.reason_text);
+    }
+    let r = h.post_check(" ".repeat(MAX_BODY_BYTES + 1)).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+    let e: ErrorAnswer = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(e.reason_code, reason::TOO_LARGE);
+    assert_eq!(h.count("SELECT COUNT(*) FROM registers").await, 0);
+    h.check(&(0..64).map(|n| reg(&format!("42{n:08}"))).collect::<Vec<_>>())
+        .await;
+}
+
+// ---------------------------------------------------------------- whose register it is
+
+/// A stranger who was first with a false tax number does not spoil the owner's trial; once a
+/// person gave the register a term, what was paid for counts.
+#[tokio::test]
+async fn the_register_follows_the_newest_check_until_a_person_gave_a_term() {
+    let h = harness().await;
+    let strangers = CheckRegister {
+        tax_number: "99999999".into(),
+        ..reg(REG)
+    };
+    assert_eq!(h.licence(&h.ask(strangers.clone()).await).tax_number, "99999999");
+    let owner = h.licence(&h.ask(reg(REG)).await);
+    assert_eq!(owner.tax_number, TAX);
+    assert_eq!(owner.valid_to, t(START) + Duration::days(14), "one trial");
+    extend(&h, 12).await;
+    let paid = h.ask(reg(REG)).await;
+    assert_eq!(paid.notice, None);
+    let a = h.ask(strangers).await;
+    assert_eq!(a.licence, paid.licence, "nothing changed");
+    assert!(a.notice.unwrap().contains("іншого податкового номера"));
+}
+
+#[tokio::test]
+async fn the_logs_are_append_only_in_the_database_itself() {
+    let h = harness().await;
+    h.ask(reg(REG)).await;
+    h.done(&format!("/register/{REG}"), "action=extend&months=1&basis=paid")
+        .await;
+    for table in ["terms", "licences", "audit"] {
+        let column = if table == "audit" { "action" } else { "fiscal_number" };
+        for sql in [
+            format!("UPDATE {table} SET {column} = 'x'"),
+            format!("DELETE FROM {table}"),
+        ] {
+            let e = sqlx::query(&sql).execute(&h.st.pool).await.unwrap_err();
+            assert!(e.to_string().contains("append-only"), "{sql}: {e}");
+        }
+    }
+}

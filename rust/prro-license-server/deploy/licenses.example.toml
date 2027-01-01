@@ -1,0 +1,33 @@
+# The licensing server's configuration. Every value below is made up or the default.
+
+# Behind the web server that holds the certificate.
+listen = "127.0.0.1:8480"
+# A sub-path the web server forwards ("/licenses"), or empty for a host name of its own.
+base_path = ""
+# This program's own SQLite file (never the collector's).
+database = "/var/lib/prro-licenses/licenses.sqlite"
+# The ISSUING private key, made on this machine by `prro-licenses key new`. Without the file the
+# server runs and issues nothing. The ROOT key is never on this machine.
+issuing_key = "/var/lib/prro-licenses/issuing.key"
+# A paid day ends at midnight of this zone.
+time_zone = "Europe/Kyiv"
+# The sender's address for the limits, from the local web server's header.
+trust_proxy_headers = true
+# Behind a Cloudflare tunnel:
+# client_ip_header = "CF-Connecting-IP"
+
+# Dealer 0: we ourselves (direct sales).
+[us]
+edrpou = "00000000"
+name = "Приклад: прямі продажі"
+
+[ui]
+# The line `prro-licenses hash-password` prints. Without it the pages are closed.
+# password_hash = "pbkdf2-sha256$310000$…$…"
+session_hours = 12
+lockout_failures = 5
+lockout_minutes = 15
+cookie_secure = true
+
+[log]
+level = "info"
