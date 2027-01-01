@@ -235,8 +235,8 @@ impl ProblemsCfg {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct TelemetryCfg {
-    /// The collector's base address (`https://…`); reports go to `{url}/v1/reports`. None — the
-    /// consent cannot be turned on.
+    /// The collector's base address (`https://…`, else refused — [`Self::refuse_plain_http`]);
+    /// reports go to `{url}/v1/reports`. None — the consent cannot be turned on.
     pub url: Option<String>,
     /// How often a report is made (seconds), 300..=86400.
     pub interval_seconds: u64,
@@ -287,6 +287,32 @@ impl TelemetryCfg {
     /// The address, when one is configured (blank counts as none).
     pub fn url(&self) -> Option<&str> {
         self.url.as_deref().map(str::trim).filter(|u| !u.is_empty())
+    }
+
+    /// Refuse a collector's address that is not `https://…`: the reports, the enrollment key and
+    /// the collector's answer would pass the network in the open, for anybody to read and to
+    /// change. Plain `http://` only to this computer. The error does not repeat the address.
+    pub fn refuse_plain_http(&self) -> anyhow::Result<()> {
+        let Some(url) = self.url() else {
+            return Ok(());
+        };
+        let uri = url.parse::<axum::http::Uri>().ok();
+        let host = uri.as_ref().and_then(|u| u.host()).unwrap_or_default();
+        let ip = host.trim_start_matches('[').trim_end_matches(']');
+        let this_computer = host.eq_ignore_ascii_case("localhost")
+            || ip
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        match uri.as_ref().and_then(|u| u.scheme_str()) {
+            Some("https") if !host.is_empty() => Ok(()),
+            Some("http") if this_computer => Ok(()),
+            _ => anyhow::bail!(
+                "[telemetry] url is not an https address: the reports and the collector's answers \
+                 would pass the network unprotected — write it as `https://<the collector's \
+                 host>` (plain `http://` is accepted only for a collector on this computer), or \
+                 remove the line"
+            ),
+        }
     }
 
     pub fn clamped_interval_seconds(&self) -> u64 {
@@ -416,8 +442,9 @@ pub struct ListenerCfg {
     /// ([`validate_rs2_loopback_binds`]): it must parse as a
     /// [`std::net::IpAddr`] (hostnames like `localhost` are rejected)
     /// and be a loopback address.  `0.0.0.0` / `::` are
-    /// `UNSPECIFIED` (all-interfaces), NOT loopback, and are refused
-    /// until the LAN bearer/token-resolver lands (RS-2 §0.4 D2).
+    /// `UNSPECIFIED` (all-interfaces), NOT loopback, and are refused:
+    /// a register's setting widens the bind
+    /// (`runtime::page_listeners::bind_address`), not this address.
     #[serde(default = "default_listen_addr")]
     pub listen_addr: String,
 }
@@ -499,11 +526,13 @@ pub enum ListenerBindError {
     },
 
     /// The bind address parses but is not loopback (`0.0.0.0`, `::`,
-    /// or any routable IP).  The loopback-only pilot refuses it until
-    /// the LAN token-resolver lands.
+    /// or any routable IP).  Whether a listener answers other computers is
+    /// a setting of its register, which goes with the callers' keys
+    /// (`runtime::page_listeners::bind_address`), never an address here.
     #[error(
-        "RS-2 RestHttp listener for fn {fiscal_number}: bind {ip} is non-loopback; the \
-         loopback-only pilot refuses it until the LAN token-resolver lands (RS-2 §0.4 D2)"
+        "RS-2 RestHttp listener for fn {fiscal_number}: bind {ip} is non-loopback; write \
+         127.0.0.1 — answering other computers is turned on per register, with callers' keys: \
+         `prro admin set-network`"
     )]
     NonLoopbackBind {
         fiscal_number: String,
@@ -1389,6 +1418,7 @@ impl AppConfig {
     pub fn from_toml(s: &str) -> anyhow::Result<Self> {
         let cfg: Self = toml::from_str(s)?;
         cfg.updates.refuse_credentials()?;
+        cfg.telemetry.refuse_plain_http()?;
         cfg.offline.refuse_contradictory_limits()?;
         cfg.ingress.refuse_bad_sources()?;
         Ok(cfg)
@@ -1446,6 +1476,49 @@ mod tests {
             let cfg = AppConfig::from_toml(&with(url)).expect(url);
             assert_eq!(cfg.updates.manifest_url.as_deref(), Some(url));
         }
+    }
+
+    /// The collector's address is https, or this computer's own: anything else is refused when the
+    /// config is read, with an error that names the setting, says what to write and does not
+    /// repeat the address.
+    #[test]
+    fn a_collector_reached_in_the_open_is_refused_at_load() {
+        let with = |url: &str| {
+            format!(
+                "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"var/m.db\"\n\
+                 secure_db_path = \"var/s.db\"\n\n[admin_ui]\nenabled = false\n\
+                 listen = \"127.0.0.1:0\"\n\n[telemetry]\nurl = \"{url}\"\n"
+            )
+        };
+        for url in [
+            "http://collector.example",
+            "HTTP://collector.example/base",
+            "http://127.0.0.1@collector.example",
+            "http://localhost.collector.example",
+            "http://127.0.0.1.collector.example",
+            "http://192.0.2.7:8080",
+            "http://[2001:db8::1]",
+            "ftp://collector.example",
+            "collector.example",
+            "https://",
+        ] {
+            let e = format!("{:#}", AppConfig::from_toml(&with(url)).expect_err(url));
+            assert!(e.contains("[telemetry] url"), "{url}: {e}");
+            assert!(e.contains("write it as `https://"), "{url}: {e}");
+            assert!(!e.contains("collector.example"), "{url}: {e}");
+        }
+        for url in [
+            "https://collector.example",
+            "HTTPS://collector.example/base",
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ] {
+            let cfg = AppConfig::from_toml(&with(url)).expect(url);
+            assert_eq!(cfg.telemetry.url(), Some(url));
+        }
+        let none = AppConfig::from_toml(&with(" ")).expect("a blank address is none");
+        assert_eq!(none.telemetry.url(), None);
     }
 
     /// The emergency regime (owner's ruling 2026-12-16): `[offline] emergency_regime = true`

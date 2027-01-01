@@ -1145,8 +1145,9 @@ prro admin set-listener --config <cfg> --fn <FN> [--port 18086]   # make one, or
   `PAGE_LISTENER_NOT_SERVING`. The gateway never moves to another port by itself (the cash-register
   program was given this one); it tries the same port every few seconds. Free the port, or choose
   another on the page.
-- Always 127.0.0.1: the page and the commands offer no other address, and a stored one that is not
-  a loopback address is not bound.
+- The listener's own address is always 127.0.0.1: the page and the commands offer no other, and a
+  stored one that is not a loopback address is not bound. Whether it answers other computers too is a
+  setting of the register: section 6d.10.
 
 Stored in the main DB (`register_listeners`, migration 058; no row = none made here). Going back to
 a program without 058 drops the table: such a register then needs a `[[listeners]]` entry.
@@ -1209,8 +1210,8 @@ times.
   of the lost `POST` is closed, and once more a few seconds later before the sale is given up.
 - An X report (`X_REPORT`) issues nothing and is not recorded: its key is always a `404`.
 - The key belongs to the register, whatever the source in the `POST`'s address.
-- The address answers only on this computer and has no password (decision D2): a local program that
-  knows a key can read that request's answer — the same program could repeat the `POST`.
+- Whoever may call the register (section 6d.10; as installed — any program of this computer) and knows a
+  request's key can read that request's answer: the same program could repeat the `POST`.
 
 ### 6d.7 Cash rounding, a text article code and the accepted sources (the ingress contract)
 
@@ -1378,6 +1379,232 @@ fiscal documents and updates do not depend on it.
   reports, no other update channel, no register sent offline. A term of forced offline that was
   taken before stands until it ends.
 - A collector older than this change does not know waiting: without a key it refuses.
+
+### 6d.10 Calling programs on other computers and in a browser
+
+As installed, a register answers the programs of its own computer and asks them nothing. Four settings
+per register change that. Each applies to the next request, with an open shift or not, and runs beside
+a serving gateway. On a deregistered register — it still answers its status and prints its receipts —
+only what takes access away is done: `set-network off`, `caller-key revoke`, `set-caller-key-required
+on`, `set-origins` with a shorter or empty list; the rest is refused (`REGISTER_DEREGISTERED`, exit 65).
+
+```bash
+prro admin caller-key add <FN> --label "till 2, 1C" --config <cfg>   # prints the key ONCE
+prro admin set-network <FN> on --config <cfg>                        # other computers may call
+prro admin set-caller-key-required <FN> on --config <cfg>            # a key also on this computer
+prro admin set-origins <FN> https://shop.example --config <cfg>      # the web pages that may call
+prro admin caller-key list <FN> --config <cfg>
+prro admin caller-key revoke <FN> k1 --config <cfg>
+```
+
+**A calling program on another computer.** In this order:
+
+1. Make a key for every program that calls the register, those on the gateway's own computer
+   included, and write it into the program (`Authorization: Bearer <key>`). The gateway keeps only the
+   key's SHA-256: a lost key is not found again, make another one.
+2. `set-network <FN> on`. Within seconds the listener answers at every address of the computer, on the
+   same port (`0.0.0.0:<port>`), without a restart; a listener of `prro.toml` too. From this moment
+   every request needs a key, whoever sends it. With no live key nobody is served — the command says
+   so.
+3. The computer's firewall lets the port in: on Windows the gateway does it itself (below), on Linux
+   you do.
+
+**The same on the page.** The register's «Налаштування» page has the card «Доступ з мережі»: who is
+answered and at which port, the keys, the allowed pages, HTTPS with its certificate — and a button
+for each action above and in section 6d.11. A button does what the command does, with the same checks
+and the same audit row; its actor is `admin_ui`. Turning the entrance on, step by step:
+
+1. On the gateway's own computer (the admin page opens nowhere else): «Каси» → the register →
+   «Налаштування» → «Доступ з мережі».
+2. «Створити ключ»: name the program it is for. **The key is on the next page once** — copy it into
+   that program before leaving the page. Reloading the settings does not bring it back; a lost key is
+   revoked and another one made. Do the same for every program that calls this register, those on
+   this computer too.
+3. «Приймати запити з мережі». The page then says where the listener answers **now**, not what was
+   asked: if the port could not be taken, it stays «лише цей комп'ютер» and the reason stands above.
+4. If the card shows a line starting with `netsh`, the firewall could not be changed: run that line
+   in a command prompt opened as administrator.
+5. In the calling program write `http://<this computer's address>:<port>` and its key, and ask for
+   `GET /v1/status/<FN>` — `200` means everything is right.
+
+**The Windows firewall.** Whoever turns the network on asks the gateway to be reached, so the gateway
+adds one rule for the register's port, moves it with the port and takes it away with
+`set-network <FN> off`:
+
+```
+netsh advfirewall firewall add rule name="PRRO Gateway <port>" dir=in action=allow protocol=TCP localport=<port> remoteip=LocalSubnet profile=any program="<the path of prro.exe>"
+```
+
+- **Who may do it.** The service runs as LocalSystem, which may: from the page it is done. A command
+  typed in a command prompt may only when that was opened as administrator.
+- **When it could not be done** the setting stands all the same: the audit log has one
+  `FIREWALL_RULE_NOT_SET` with the command, and the command itself, the card and `prro doctor` show
+  it. Run it as administrator; the card stops showing it.
+- **How to check**: `prro doctor` says for each register on the network whether the rule is there;
+  `netsh advfirewall firewall show rule name="PRRO Gateway 18080"` shows it.
+- **`remoteip=LocalSubnet`** means the shop's own network only. For callers from another network (a
+  second subnet, a VPN) widen it by hand, naming that network and not everybody:
+  `netsh advfirewall firewall set rule name="PRRO Gateway 18080" new remoteip=LocalSubnet,10.8.0.0/24`.
+  The gateway writes its own rule again when the network is turned on again or the port changes:
+  repeat the line then.
+- **A port changed in `prro.toml`** moves no rule: `prro doctor` says that there is none, and
+  `set-network <FN> on` makes it. The rule of the old port is taken away by hand.
+- The rule is only for this program at its path: another program on the same port is not let in.
+- Another firewall (of an antivirus, of a router) is not the gateway's to change, nor known to it.
+- Removing the program removes the rules named `PRRO Gateway <port>`.
+
+**Linux.** The gateway changes no firewall. Where one is on, let the port in for your own network, for
+example:
+
+```bash
+sudo ufw allow from 192.168.1.0/24 to any port 18080 proto tcp
+sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="192.168.1.0/24" port port="18080" protocol="tcp" accept'
+sudo firewall-cmd --reload
+```
+
+The channel is **plain HTTP**: receipts and keys can be read on the way. Use it inside your own closed
+network only. For an encrypted one: HTTPS on the register's own listener (section 6d.11) or your own
+reverse proxy (section 6d.12).
+
+- **Keys.** At most 8 live per register; one per program, so that one can be revoked without the
+  others. To change a key without a stop: add a new one, write it into the program, revoke the old
+  one. A revoked key is refused from the next request. A key works on its own register only.
+- **`set-caller-key-required off`** is refused while the network is on: there a key is always required.
+- **`set-network off`** brings the listener back to this computer only; requests being answered finish.
+  Whether a key is asked for then goes by `set-caller-key-required`.
+- **`set-origins`** replaces the whole list; no origin given — no page may call. An origin is
+  `scheme://host[:port]`, without a path. It is needed for a trading program that is a page in a
+  browser, on this computer too. Every other page is refused, on every register.
+- `prro doctor` prints one line per register: the address, whether a key is required, how many live
+  keys there are.
+- **If the address cannot be moved** (another program holds the port on the network's address) the
+  listener goes on answering where it did, and the audit log has a `PAGE_LISTENER_NOT_SERVING`. It is
+  tried again after 5 seconds, after 30 seconds more, and then every 5 minutes — a try closes the
+  listener for a moment, and this computer's program must not feel it all day; each of the three has
+  its row, `the next try in … s`. After freeing the port repeat `set-network <FN> on`: it is tried
+  within seconds. If another program took the old address too in that moment, the row says `not served
+  at all until the port is free`: free the port, the listener comes back by itself within seconds.
+- Limits of every listener: 2 minutes for a request's headers (and for a connection with nothing
+  asked), 1 minute for its body, 128 connections at once. The answer itself is never cut short.
+- Of the 128, 16 are kept for the programs of the gateway's own computer; one address of another
+  computer holds at most 32. A connection over that is closed at once and leaves a line in the
+  program's log (`a connection from another computer was closed: it has no place left`), one per
+  address in 10 minutes, and no audit row. A program of this computer that calls the register by the
+  computer's network address counts as another computer: write `127.0.0.1` into it.
+
+Stored in the main DB (`ingress_caller_settings`, `caller_keys`, migration 061; no row = as installed).
+Going back to a program without 061 drops both: the listeners answer this computer only and ask for no
+key. **If a program in front of the gateway relies on the key, stop it before going back.**
+
+| Event | Severity | Meaning |
+|-------|----------|---------|
+| `ADMIN_FN_NETWORK_SET` | Info | `accept_network`, `previous`. |
+| `ADMIN_FN_CALLER_KEY_REQUIRED_SET` | Info | `key_required`, `previous`. |
+| `ADMIN_FN_CALLER_KEY_ADDED` / `ADMIN_FN_CALLER_KEY_REVOKED` | Info | `key_id`, `label` — never the key. |
+| `ADMIN_FN_ORIGINS_SET` | Info | `origins`, `previous`. |
+| `ADMIN_FN_FIREWALL_RULE_SET` | Info | Windows only. The firewall's rule for `port` was made (`allowed: true`) or taken away. |
+| `FIREWALL_RULE_NOT_SET` | Warning | Windows only. It could not be: `port`, `allowed` — what was wanted, `why`, `command` — the line to run as administrator. The register's setting stands. |
+| `INGRESS_CALLER_REFUSED` | Warning | A caller was refused: `code` (`CALLER_KEY_REQUIRED`, `CALLER_KEY_INVALID`, `ORIGIN_NOT_ALLOWED`, `HOST_NOT_ALLOWED`, `CONTENT_TYPE_NOT_ALLOWED`), `peer` — its address, `path`, `host`, `origin`. Nothing was issued. One row per register, code and address in 10 minutes, and at most 64 of a register in that time; the program's log has every one. |
+
+### 6d.11 HTTPS on a register's listener
+
+Off as installed, and nothing changes while it is off. Turned on, the register's one listener speaks
+HTTPS on its one port **instead of** HTTP — on this computer only or on the network, as `set-network`
+says. The caller's key is asked for exactly as before: HTTPS hides the request, it does not say who
+sends it.
+
+```bash
+prro admin tls on <FN> --name till.shop.example --config <cfg>   # makes a certificate if there is none
+prro admin tls show <FN> --config <cfg>                          # fingerprint, names, end, whose it is
+prro admin tls export-cert <FN> --out till.pem --config <cfg>    # the PUBLIC certificate, for the callers
+prro admin tls renew <FN> --config <cfg>                         # a new self-made one
+prro admin tls use-files <FN> --cert my.crt --key my.key --config <cfg>   # your own
+prro admin tls off <FN> --config <cfg>                           # plain HTTP again; the files stay
+```
+
+The card «Доступ з мережі» (section 6d.10) has all of them; your own two files are named there by their
+paths on the gateway's computer — nothing is uploaded — and only the public certificate can be
+downloaded.
+
+A serving gateway takes each of them up within seconds, without a restart: answers on their way
+finish, connections with nothing asked are closed. All of them are allowed on a deregistered register.
+
+**Turning it on.**
+
+1. `tls on`. The certificate made is ECDSA P-256, valid 10 years, for `localhost`, `127.0.0.1`, `::1`,
+   the computer's name, its network addresses of this moment and every `--name` given (a DNS name or an
+   address; repeat it for more). Give the name the calling programs use. A certificate that is there
+   already is used as it is.
+2. `tls export-cert`, and give the file to every calling program to trust — or the SHA-256
+   fingerprint, if the program compares it. Checking is the program's own duty: one that checks
+   nothing gives its key to whoever answers in the register's place.
+3. In every calling program change the address to `https://…`, those on this computer included. A
+   program left with `http://` is answered `400 HTTPS_REQUIRED`: nothing was read or issued; the
+   program's log has a line with its address, one in 10 minutes.
+
+**The files.** `tls/<FN>.crt` and `tls/<FN>.key` (PEM) in the database's folder — not in the database, so
+a copy of the database carries no private key. The key is never printed, logged, audited or sent. On
+Linux the folder is 0700 and the key 0600; both belong to the database's owner, also when the command
+is run by root. On Windows they inherit the rights of the data folder, which the installation gives
+to the system and the administrators only; a data folder made by hand has to be closed by hand.
+
+**Restored on another computer** from a copy of the database, the register has HTTPS on and no
+certificate: its listener is not served. `tls renew` makes one; the callers have to trust it.
+
+**With HTTPS on the listener never falls back to plain HTTP.** If the certificate or the key is
+missing, damaged, or not a pair, the listener is not served, and the audit log has a
+`PAGE_LISTENER_NOT_SERVING` with the reason. The files are read again after 5 seconds, 30 seconds
+more, then every 5 minutes; `tls on`, `renew` or `use-files` is taken up within seconds.
+
+**The end of a certificate.** From 60 days before it, and after it, the audit log has one
+`TLS_CERTIFICATE_EXPIRES` a day, the register's status has the reason of the same name, `prro doctor`
+and `tls show` say the date. A certificate that has ended is still served; it is the calling
+programs that refuse it.
+
+- *Self-made*: `tls renew`. With no `--name` the new one is for the names of the old one and the
+  computer's addresses of today — do it too when the computer's address changed. The old pair is
+  kept beside as `.old`, one generation. The callers have to trust the new one **before** they can
+  call: export it and hand it out at once.
+- *Your own*: `tls use-files` with the next one.
+
+**Your own files** are checked and copied; the ones you name are not touched. The certificate file may
+hold the chain after the certificate. Refused, with nothing changed (`TLS_CERTIFICATE_REFUSED`, exit 64):
+a file missing or without a certificate or key, a damaged certificate, a key protected by a password
+(save it without one), a key of another certificate, a certificate that has ended or is not valid yet.
+
+**Going back** to a program without migration 061 makes the listener plain HTTP on this computer only,
+with no key. Stop whatever exposes it first.
+
+| Event | Severity | Meaning |
+|-------|----------|---------|
+| `ADMIN_FN_TLS_SET` | Info | `on`, `fingerprint`. |
+| `ADMIN_FN_TLS_CERT_MADE` | Info | The gateway made a certificate: `fingerprint`, `names`, `valid_until`, `previous`. Never the key. |
+| `ADMIN_FN_TLS_CERT_INSTALLED` | Info | Your own was installed: the same fields. |
+| `TLS_CERTIFICATE_EXPIRES` | Warning | One a day: `valid_until`, `fingerprint`, `self_made`. |
+
+### 6d.12 The gateway behind your own reverse proxy
+
+If you have a reverse proxy already (nginx, Caddy, IIS and others), it can take HTTPS in place of the
+gateway. We ship none and set none up. On the gateway's own computer:
+
+- **The register's network stays off** (`set-network <FN> off`): its listener answers at `127.0.0.1` only,
+  and the proxy passes the requests to `http://127.0.0.1:<port>`. The register's `tls` stays off too.
+- **`set-caller-key-required <FN> on`.** Through a proxy every caller looks local, so without this
+  whoever reaches the proxy sells on the register.
+- The key comes in the header `Authorization: Bearer <key>`: the proxy has to pass it on unchanged and
+  must not use that header for a login of its own. It must not add the key itself either — then
+  everybody has it.
+- **The proxy's limits protect the register, the gateway's own do not**: to the gateway all these
+  connections are this computer's, so neither the 32 per address nor the 16 kept places hold. Limit
+  the proxy's connections, in all and per address, well below 128.
+- An answer takes as long as the tax service does: let the proxy wait for minutes, not for its
+  usual seconds. An answer the proxy cut short is a lost answer — the program repeats the same request with the
+  same operation key.
+- One port of the gateway is one register: every register has its own address in the proxy. Pass on
+  `/v1/` only, never the admin page or the control channel.
+- For a program that is a page in a browser the proxy has to pass `Origin` on, and `set-origins` names the
+  page as before.
+- Going back to a program without migration 061 drops the key requirement: stop the proxy first.
 
 ### 6e. Offline time limits and the emergency regime (`[offline]`)
 

@@ -72,6 +72,16 @@ async fn open_secure_pool_chmods_file_to_owner_only() {
         mode, 0o600,
         "secure.db must be chmod 0o600 (owner-only), got {mode:o}"
     );
+
+    // The ledger's own database and its sidecars: the same posture.
+    let ledger = dir.path().join("main.db");
+    let _pool = prro::db::open_pool(&ledger).await.expect("open_pool");
+    for suffix in ["", "-wal", "-shm"] {
+        let file = std::path::PathBuf::from(format!("{}{suffix}", ledger.display()));
+        let meta = std::fs::metadata(&file).expect("stat the ledger's file");
+        let mode = meta.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{file:?} is owner-only, got {mode:o}");
+    }
 }
 
 /// HIGH-AUDIT-01 — `-wal` and `-shm` sidecars must also be 0o600.

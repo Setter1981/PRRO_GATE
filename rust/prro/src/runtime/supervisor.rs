@@ -999,7 +999,7 @@ enum IngressFront {
 ///
 /// Preflight order (fail-closed):
 ///   1. D2 loopback-only guard over ALL listeners (a non-loopback `RestHttp`
-///      bind refuses to boot until the LAN token-resolver lands);
+///      address in the config refuses to boot; a register's setting widens the bind);
 ///   2. main-DB FN existence. A `RestHttp` listener whose FN is NOT in
 ///      `fiscal_number_config` no longer fails the boot (operator ruling 2026-12-05: the
 ///      gateway starts first, the register is added afterwards). It is bound as

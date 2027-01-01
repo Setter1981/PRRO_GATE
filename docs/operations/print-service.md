@@ -414,6 +414,9 @@ listen = "127.0.0.1:9120"
 max_wait_ms = 10000
 # Jobs a printer's queue holds besides the one being printed; one more is refused "queue_full".
 queue_len = 50
+# The bytes all the queued jobs of all printers may have together (1048576-1073741824); a job over it is
+# refused "queue_bytes_full".
+max_queued_bytes = 67108864
 # How long a printer may take to take one job before it is reported failed.
 write_timeout_ms = 5000
 # The same for a font loaded into a label printer (`POST /v2/label/font`), and for nothing else.
@@ -439,6 +442,9 @@ max_described_printers = 64
 # Version 2: may a request describe a folder to write jobs into? (Any program that can reach the
 # port could then write files; for tests only.)
 allow_file_connection = false
+# Both versions: may a request describe a network printer that is this computer itself? For tests
+# only: leave it false (see "Not every address", below).
+allow_local_described_printers = false
 # Version 2: may a program send the printer's bytes as it made them (`POST /v2/raw`)? false, or the
 # flag --no-raw of every form: refused "raw_disabled".
 allow_raw = true
@@ -683,6 +689,20 @@ too, but for the same id with something else to print (**No double prints**, abo
 
 A connection this service does not have is refused `connection_not_supported`; `GET /v2/about` lists
 those it has.
+
+**Not every address.** Whoever may print has the service send bytes of his own to the address he
+describes, so some are not for a request, of either version:
+
+- A network printer that is the service's own computer — `127.0.0.1`, `localhost`, `0.0.0.0`, any of
+  the computer's own addresses, a name that resolves to one — or a link-local address (`169.254.…`,
+  `fe80:…`). Programs listen there for this computer only. The address is judged after the name is
+  resolved, and that very address is connected to. Nothing is sent: the job is `failed`,
+  `address_not_allowed` (HTTP 502; in the mode `queue` the caller has heard `queued` first).
+- A Windows printer whose name begins with `\\`, another computer's: Windows would sign in there as
+  the service. Refused `bad_printer`. Add the printer to this computer's own list and give its name there.
+
+The settings may name any of them: such a printer is printed to by its name, and by a request that
+describes the same connection, written the same way.
 
 **The profile** — what the printer is: `base` and, over it, the keys of a `[[printer]]` entry
 (`chars_per_line`, `code_page`, `code_page_number`, `cut`, `qr`, `drawer`), and more:
@@ -1672,7 +1692,8 @@ The answer about a job on an `@default` printer also names the Windows printer i
 
 The reason codes (`reason_code`): `bad_request`, `bad_schema_version`, `unknown_printer`,
 `inline_printer_off`, `bad_printer`, `unknown_item`, `bad_item`, `char_not_in_code_page`,
-`qr_not_supported`, `queue_full`, `stopping`, `browser_request` (all `refused`); `device_connect`,
+`qr_not_supported`, `queue_full`, `queue_bytes_full`, `stopping`, `browser_request` (all `refused`);
+`device_connect`, `address_not_allowed`,
 `device_write`, `device_timeout` (all `failed`). Their meaning is in the `print-contract` crate.
 
 ### Every printer — `GET /v1/printers`

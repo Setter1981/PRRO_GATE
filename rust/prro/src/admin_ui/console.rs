@@ -1560,8 +1560,7 @@ pub(super) async fn post(
     let outcome = {
         let _one_at_a_time = st.inner.pin_gate.lock().await;
         pin::check_entry(
-            &st.inner.main,
-            &st.inner.secure,
+            st.pin_desk(),
             UiRole::Cashier,
             &cashier_id,
             entered,
@@ -2062,8 +2061,7 @@ async fn pin_change(
     }
     let _one_at_a_time = st.inner.pin_gate.lock().await;
     let checked = pin::check_entry(
-        &st.inner.main,
-        &st.inner.secure,
+        st.pin_desk(),
         UiRole::Cashier,
         &cashier_id,
         current,

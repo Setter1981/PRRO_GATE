@@ -202,11 +202,6 @@ pub fn host(data_path: &Path, with_hostname: bool) -> Host {
                     .map(|s| s.trim().to_string()),
             );
         }
-        if with_hostname {
-            h.hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
-                .ok()
-                .map(|s| s.trim().chars().take(64).collect());
-        }
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -221,13 +216,20 @@ pub fn host(data_path: &Path, with_hostname: bool) -> Host {
             h.ram_available_bytes = Some(m.available);
         }
         h.machine_uptime_s = prro_hostinfo::uptime_secs();
-        if with_hostname {
-            h.hostname = std::env::var("COMPUTERNAME")
-                .ok()
-                .map(|s| s.chars().take(64).collect());
-        }
+    }
+    if with_hostname {
+        h.hostname = host_name();
     }
     h
+}
+
+/// This computer's name as the system gives it, at most 64 characters.
+pub fn host_name() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").ok();
+    #[cfg(not(target_os = "linux"))]
+    let name = std::env::var("COMPUTERNAME").ok();
+    name.map(|s| s.trim().chars().take(64).collect())
 }
 
 /// A zone or locale name as the environment or `/etc/timezone` gives it (the deciding part of

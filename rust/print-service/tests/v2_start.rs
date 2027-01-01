@@ -132,6 +132,8 @@ fn the_settings_of_described_printers_have_defaults_and_bounds() {
     assert_eq!(s.max_described_printers, 64);
     assert!(!s.allow_file_connection && !s.allow_inline_printer);
     assert!(s.allow_described_printer);
+    assert!(!s.allow_local_described_printers);
+    assert_eq!(s.max_queued_bytes, 64 * 1024 * 1024);
     // What the log says when no printer is named, by what a request may describe.
     for (inline, described, want) in [
         (false, true, "described in the request (version 2) can"),
@@ -170,6 +172,8 @@ fn the_settings_of_described_printers_have_defaults_and_bounds() {
         "idle_printer_secs = 86401",
         "max_described_printers = 0",
         "max_described_printers = 1025",
+        "max_queued_bytes = 1048575",
+        "max_queued_bytes = 1073741825",
     ] {
         let e = Settings::from_toml(text).unwrap_err().0;
         assert!(e.contains(text), "{text}: {e}");

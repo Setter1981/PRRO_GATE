@@ -38,7 +38,9 @@
 //! Each change holds the settings lock (`<db>.admin.lock`) so it never interleaves with a
 //! settings command run beside the service. A cashier's key password and an uploaded key
 //! file pass through once: never logged, never in an audit payload, never put back on a
-//! page. The gateway's own config is shown, never changed ([`gateway`]).
+//! page. The gateway's own config is shown, never changed ([`gateway`]). Who may call a register's
+//! listener — «Доступ з мережі» ([`network`]) — is changed the same way; a caller's new key is shown
+//! once, on the answer to the form that made it.
 //!
 //! **Printing (receipt printing slice B1)** — "Друк" ([`print`]): a document, the X report or a
 //! period report as a standalone print-ready page, laid out by the print block's own mapping
@@ -69,6 +71,7 @@ pub mod glossary;
 pub mod html;
 mod ledger;
 mod maintenance;
+mod network;
 mod new_register;
 mod pages;
 mod paging;
@@ -186,22 +189,7 @@ pub async fn bind_if_enabled(cfg: &AdminUiCfg) -> Result<Option<TcpListener>, Ad
         return Ok(None);
     }
     let addr = loopback_addr(&cfg.listen)?;
-    let socket = if addr.is_ipv4() {
-        tokio::net::TcpSocket::new_v4()
-    } else {
-        tokio::net::TcpSocket::new_v6()
-    }
-    .map_err(|err| AdminUiBindError::Bind { addr, err })?;
-    // Same reason as the ingress listeners: a restart racing a TIME_WAIT connection must
-    // still re-bind the loopback port.
-    socket
-        .set_reuseaddr(true)
-        .map_err(|err| AdminUiBindError::Bind { addr, err })?;
-    socket
-        .bind(addr)
-        .map_err(|err| AdminUiBindError::Bind { addr, err })?;
-    let listener = socket
-        .listen(64)
+    let listener = crate::runtime::ingress::fronts::open_port(addr, 64)
         .map_err(|err| AdminUiBindError::Bind { addr, err })?;
     Ok(Some(listener))
 }
@@ -221,6 +209,7 @@ struct Inner {
     /// One PIN entry at a time — the attempt counter cannot be raced and guessing is not
     /// parallelisable.
     pin_gate: tokio::sync::Mutex<()>,
+    locked_entries: pin::LockedEntries,
     clock: Arc<dyn Clock>,
     kdf_iterations: u32,
     /// The backup settings, when the page should report on the backups.
@@ -287,6 +276,15 @@ impl AdminUiState {
             inner.clock_check = Some(check);
         }
         self
+    }
+
+    /// What [`pin::check_entry`] works with.
+    fn pin_desk(&self) -> pin::Desk<'_> {
+        pin::Desk {
+            main: &self.inner.main,
+            secure: &self.inner.secure,
+            locked: &self.inner.locked_entries,
+        }
     }
 
     pub(crate) fn updates(&self) -> Option<&Arc<crate::update::controller::UpdateController>> {
@@ -394,6 +392,7 @@ impl AdminUiState {
                 origins: security::Origins::for_bound(bound),
                 sessions: security::Sessions::default(),
                 pin_gate: tokio::sync::Mutex::new(()),
+                locked_entries: pin::LockedEntries::default(),
                 clock,
                 kdf_iterations,
                 backup: None,
@@ -500,6 +499,42 @@ pub fn router(state: AdminUiState) -> Router {
         .route(
             "/kasa/:fn/nalashtuvannia/slukhach",
             post(settings::listener_post),
+        )
+        .route(
+            "/kasa/:fn/nalashtuvannia/dostup/merezha",
+            post(network::network_post),
+        )
+        .route(
+            "/kasa/:fn/nalashtuvannia/dostup/kliuch",
+            post(network::key_add_post),
+        )
+        .route(
+            "/kasa/:fn/nalashtuvannia/dostup/kliuch/:key/vidklykaty",
+            post(network::key_revoke_post),
+        )
+        .route(
+            "/kasa/:fn/nalashtuvannia/dostup/kliuch-oboviazkovyi",
+            post(network::key_required_post),
+        )
+        .route(
+            "/kasa/:fn/nalashtuvannia/dostup/storinky",
+            post(network::origins_post),
+        )
+        .route(
+            "/kasa/:fn/nalashtuvannia/dostup/https",
+            post(network::https_post),
+        )
+        .route(
+            "/kasa/:fn/nalashtuvannia/dostup/https/onovyty",
+            post(network::certificate_renew_post),
+        )
+        .route(
+            "/kasa/:fn/nalashtuvannia/dostup/https/svii",
+            post(network::certificate_files_post),
+        )
+        .route(
+            "/kasa/:fn/nalashtuvannia/dostup/sertyfikat",
+            get(network::certificate_file),
         )
         .route("/kasa/:fn/nalashtuvannia/podatky", post(settings::tax_add))
         .route(

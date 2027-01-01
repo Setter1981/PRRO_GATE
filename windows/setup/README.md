@@ -16,7 +16,7 @@ GATEWAY_EXE=… PRINT_SERVICE_EXE=/path/to/print-service.exe windows/setup/build
 | In the kit | |
 |---|---|
 | `setup.cmd` → `setup.ps1` | Windows pre-flight (below) → 1C closed? → `smoke.ps1` → Defender exclusions → copy to `%ProgramFiles%\PrroWebCheckRig` → `Unblock-File` there → `install.ps1` → `status.ps1`. `setup.ps1 -DryRun` looks only. |
-| `uninstall.cmd`, `status.cmd` | `setup.ps1 -Uninstall` (elevated: the tee's `uninstall.ps1`, then exactly the recorded Defender exclusions — kept if the tee could not be removed) and `setup.ps1 -Status` (the tee's `status.ps1`, the pre-flight lines, the recorded exclusions, who has access to the gateway folder) |
+| `uninstall.cmd`, `status.cmd` | `setup.ps1 -Uninstall` (elevated: the tee's `uninstall.ps1`, then exactly the recorded Defender exclusions — kept if the tee could not be removed — and, once the gateway is no longer a service, its firewall rules `PRRO Gateway <port>`) and `setup.ps1 -Status` (the tee's `status.ps1`, the pre-flight lines, the recorded exclusions, who has access to the gateway folder) |
 | `summary.cmd PROD=TEST` | `prro-webcheck-mirror translate --summary` over every recorded day — counts only |
 | `gateway-setup.cmd` | `rehearsal.ps1 -Action GatewaySetup [-DryRun]`: reads WebCheck's `settings.ini` and the answers file (below), prints one summary, asks one `Y`, writes `prro.toml` (demo DPS, a listener per register) and `rehearsal.settings.json` (the mapping, pre-filled), then `prro.exe migrate`, `admin add-fn --fiscal-mode test` (offline codes from WebCheck; a placeholder header — «Тестове підприємство», «Репетиція», «Тестова адреса»: the gateway adds no register without one, `admin set-header` changes it), `prro-webcheck-import.exe` per chosen register (it calls `prro.exe admin add-operator` per cashier; fallback: `admin add-operator`, the gateway prompts for the key password). Refuses to run over an existing setup. |
 | `gateway-install.cmd` | `rehearsal.ps1 -Action GatewayInstall`: the gateway with **no registers**, straight as a Windows service (test DPS; updates on, channel `stable`); it waits until the settings page answers. Asks nothing; `-Reports 0\|1\|2` and `-UpdatesByButton` set the consent to reports and "updates only by the button" on a new one. Settings and databases already there are left as they are. What the installer calls (`../installer`, `docs/operations/windows-installer.md`). After it `gateway-setup.cmd` refuses: the gateway is set up. |
@@ -177,6 +177,16 @@ leave the data and its rights as they are. Afterwards `gateway-start` and `gatew
 from an ordinary user refuse with "шлюз встановлено службою; консольний запуск — лише від
 адміністратора" (`gateway-setup` refuses as already set up). `rehearsal-status` and `status`
 print who has access.
+
+**Where the programs and the data come from.** The actions that hand a program to the system or to
+every user's session (`GatewayInstall`, `GatewayServiceOn`, `PrintServiceOn`, `AnswerServiceOn`,
+`PrintSessionOn`) refuse a kit that is not under `Program Files` (`Get-KitPlaceRefusal`): install it
+with `setup.cmd` first. `PRRO_RIG_ANY_FOLDER` skips it — tests only; `-DryRun` does not ask. And
+`GatewayInstall` (the installer already before it changes anything) refuses a data folder, its
+`gateway` or its `prro.toml` that is owned by anybody but SYSTEM, Administrators or the
+administrator who installs (`Get-DataOwnerRefusal`): any user can make a folder in `ProgramData`.
+The refusal gives the `icacls … /setowner` command. A folder that an ordinary user's
+`gateway-setup.cmd` made is refused too; `gateway-service-on` takes it as before.
 
 ## Tests
 

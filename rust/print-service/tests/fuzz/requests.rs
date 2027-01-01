@@ -964,9 +964,10 @@ pub fn settings() -> impl Strategy<Value = File> {
         of(1..=1024i64),
         of(ms()),
         of(0..=60_000i64),
+        of(1_048_576..=1_073_741_824i64),
     );
     let flag = || of(any::<bool>());
-    let flags = (flag(), flag(), flag(), flag());
+    let flags = (flag(), flag(), flag(), flag(), flag());
     let level = of(select(&["error", "warn", "info", "debug", "trace"][..]));
     let listen = of(select(&["127.0.0.1:9120", "0.0.0.0:0", "[::1]:80"][..]));
     let log_file = of("[a-z]{1,8}\\.log");
@@ -989,6 +990,8 @@ pub fn settings() -> impl Strategy<Value = File> {
             set("max_described_printers", numbers.5.map(Into::into));
             set("font_write_timeout_ms", numbers.6.map(Into::into));
             set("label_time_ms", numbers.7.map(Into::into));
+            set("max_queued_bytes", numbers.8.map(Into::into));
+            set("allow_local_described_printers", flags.4.map(Into::into));
             set("allow_inline_printer", flags.0.map(Into::into));
             set("allow_described_printer", flags.1.map(Into::into));
             set("allow_file_connection", flags.2.map(Into::into));
@@ -1120,6 +1123,7 @@ fn wrong() -> impl Strategy<Value = Wrong> {
             ("max_described_printers", 0), ("max_described_printers", 1025),
             ("font_write_timeout_ms", 0), ("font_write_timeout_ms", 600_001),
             ("label_time_ms", 60_001), ("label_time_ms", -1),
+            ("max_queued_bytes", 1_048_575), ("max_queued_bytes", 1_073_741_825),
         ][..]).prop_map(|(key, n)| Wrong::Number(key, n)),
         1 => select(&["listen", "log_level", "allowed_origins"][..]).prop_map(Wrong::Word),
         3 => (at(), select(&["method", "base", "cut", "qr", "code_page"][..]))

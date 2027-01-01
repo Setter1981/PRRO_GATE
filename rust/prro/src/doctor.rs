@@ -11,6 +11,7 @@ pub mod live;
 pub use live::LiveArgs;
 
 use crate::config::AppConfig;
+use crate::runtime::ingress::firewall::{Firewall, Rule};
 use std::path::Path;
 
 pub async fn run(config_path: &Path, live_args: Option<LiveArgs>) -> anyhow::Result<()> {
@@ -81,6 +82,11 @@ pub async fn run(config_path: &Path, live_args: Option<LiveArgs>) -> anyhow::Res
         )
     );
 
+    // 5c. Where each register's listener answers and what it asks of a caller.
+    for line in register_lines(&cfg, &pool).await? {
+        println!("{line}");
+    }
+
     drop(secure_pool);
     println!("== ALL LOCAL CHECKS PASSED ==");
 
@@ -92,6 +98,104 @@ pub async fn run(config_path: &Path, live_args: Option<LiveArgs>) -> anyhow::Res
     drop(pool);
     drop(lock);
     Ok(())
+}
+
+/// One line per register: the address its listener answers at by the settings, whether a caller's
+/// key is required, and how many live keys there are; one that speaks HTTPS has a line more, and on
+/// Windows one that answers on the network too.
+pub async fn register_lines(
+    cfg: &AppConfig,
+    main: &sqlx::SqlitePool,
+) -> anyhow::Result<Vec<String>> {
+    register_lines_behind(cfg, main, &Firewall::of_this_system()).await
+}
+
+/// [`register_lines`] on a computer with this firewall. It is asked, never changed.
+pub async fn register_lines_behind(
+    cfg: &AppConfig,
+    main: &sqlx::SqlitePool,
+    firewall: &Firewall,
+) -> anyhow::Result<Vec<String>> {
+    let mut lines = Vec::new();
+    for register in crate::db::repositories::fiscal_number_config::list_all(main).await? {
+        let fiscal_number = register.fiscal_number;
+        let access = crate::admin_w4_z0::caller_access(cfg, main, &fiscal_number).await?;
+        let address = match access.answers_at {
+            Some(at) => format!("answers at {at}"),
+            None => "has no listener".to_string(),
+        };
+        let asks = access.settings.asks_for_a_key();
+        let live = access.live_keys();
+        let (verdict, nobody) = if asks && live == 0 {
+            ("[WARN]", " — nobody is served until a key is made")
+        } else {
+            ("[OK] ", "")
+        };
+        let key = if asks { "required" } else { "not required" };
+        lines.push(format!(
+            "{verdict} register {fiscal_number}: {address}, a caller's key is {key}, live keys: \
+             {live}{nobody}"
+        ));
+        if access.settings.tls {
+            lines.push(certificate_line(main, &fiscal_number, chrono::Utc::now()));
+        }
+        let network = access.answers_at.filter(|_| access.settings.accept_network);
+        if let Some(at) = network {
+            let rule = firewall.look(at.port()).await;
+            lines.extend(rule.map(|rule| firewall_line(&fiscal_number, at.port(), &rule)));
+        }
+    }
+    Ok(lines)
+}
+
+/// The line of a register whose listener answers on the network of a Windows computer.
+fn firewall_line(fiscal_number: &str, port: u16, rule: &Rule) -> String {
+    let (verdict, said) = match rule {
+        Rule::There => ("[OK] ", format!("has the rule for port {port}")),
+        Rule::Missing { command } => (
+            "[WARN]",
+            format!(
+                "has no rule for port {port}, other computers may not get through; as \
+                 administrator: {command}"
+            ),
+        ),
+        Rule::NotKnown { why, command } => (
+            "[WARN]",
+            format!(
+                "could not be asked about port {port} ({why}); the rule is made, as \
+                 administrator, by: {command}"
+            ),
+        ),
+    };
+    format!("{verdict} register {fiscal_number}: Windows Firewall {said}")
+}
+
+/// The line of a register whose listener speaks HTTPS: whether its certificate can be, and its end.
+fn certificate_line(
+    main: &sqlx::SqlitePool,
+    fiscal_number: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    use crate::runtime::ingress::tls::{day, Files};
+    let (verdict, said) = match Files::of(main, fiscal_number).load().map(|i| i.about) {
+        Err(e) => ("[WARN]", format!("the listener is not served: {e}")),
+        Ok(about) => {
+            let until = day(&about.valid_until);
+            let told = format!(
+                "the certificate {} is valid until {until}",
+                about.fingerprint
+            );
+            if about.valid_until <= now {
+                let refused = "it has ended, the calling programs refuse it";
+                ("[WARN]", format!("{told}: {refused}"))
+            } else if about.ends_soon(now) {
+                ("[WARN]", format!("{told}: it ends soon"))
+            } else {
+                ("[OK] ", told)
+            }
+        }
+    };
+    format!("{verdict} register {fiscal_number}: speaks HTTPS, {said}")
 }
 
 /// `prro doctor --registers`: ask DPS which registers the key in `PRRO_LIVE_DPS_JKS_PATH` may

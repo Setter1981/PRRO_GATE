@@ -26,7 +26,7 @@ use crate::db::repositories::cash_rounding_settings::{self, CashRoundingMode};
 use crate::db::repositories::{
     audit_log, excise_sale_settings, fiscal_number_config, print_settings,
 };
-use crate::runtime::page_listeners::{self, Clash, Effective, NoPort};
+use crate::runtime::page_listeners::{self, Cause, Clash, Effective, NoPort};
 use crate::runtime::singleton::{self, PidLock, SettingsRefused};
 use crate::services::offline_sync::auto_replenish;
 use crate::services::register_header::{HeaderRefusal, HeaderValues};
@@ -164,7 +164,7 @@ pub(super) fn cfg_error_text(e: &CfgAdminError) -> String {
             tracing::error!(target: "prro::admin_ui", error = %detail, "settings change failed");
             "Не вдалося зберегти — подробиці в журналі служби.".to_string()
         }
-        other => other.to_string(),
+        other => super::network::refusal_text(other).unwrap_or_else(|| other.to_string()),
     }
 }
 
@@ -290,7 +290,8 @@ fn not_found_page(sess: &Session, fiscal_number: &str) -> Response {
 /// The list of a register's settings groups, each a link to its card on the page.
 const SETTINGS_SECTIONS: &str = "<nav class=\"toc\" aria-label=\"Розділи налаштувань\">\
      <a href=\"#shapka\">Шапка чека</a>\
-     <a href=\"#slukhach\">Слухач</a><a href=\"#oflain\">Офлайн</a><a href=\"#z-rozklad\">Z-звіт за розкладом</a>\
+     <a href=\"#slukhach\">Слухач</a><a href=\"#dostup\">Доступ з мережі</a>\
+     <a href=\"#oflain\">Офлайн</a><a href=\"#z-rozklad\">Z-звіт за розкладом</a>\
      <a href=\"#zalyshok\">Залишок готівки</a><a href=\"#zaokruhlennia\">Заокруглення готівки</a>\
      <a href=\"#druk\">Друк</a>\
      <a href=\"#podatky\">Податкові групи</a><a href=\"#oplaty\">Форми оплати</a>\
@@ -315,7 +316,7 @@ pub(super) async fn page(
     render(&st, &sess, &fiscal_number, None).await
 }
 
-async fn render(
+pub(super) async fn render(
     st: &AdminUiState,
     sess: &Session,
     fiscal_number: &str,
@@ -371,6 +372,10 @@ async fn render(
     body.push_str(SETTINGS_SECTIONS);
     body.push_str(&header_section(&base, &csrf, &register));
     body.push_str(&listener_section(&base, &csrf, listener));
+    match super::network::section(st, s, fiscal_number, &base, &csrf).await {
+        Ok(card) => body.push_str(&card),
+        Err(e) => return internal_error("caller_access", &e),
+    }
     // Offline.
     let codes = s.config.offline.auto_replenish();
     let shown = auto_replenish::codes_in_force(
@@ -616,7 +621,7 @@ async fn render(
 }
 
 /// Run one change of a register's settings and show the settings page with its outcome.
-async fn change<F, Fut>(
+pub(super) async fn change<F, Fut>(
     st: AdminUiState,
     fiscal_number: String,
     headers: HeaderMap,
@@ -641,7 +646,7 @@ where
     render(&st, &sess, &fiscal_number, Some(outcome)).await
 }
 
-fn actor() -> Option<&'static str> {
+pub(super) fn actor() -> Option<&'static str> {
     Some(AUDIT_ACTOR)
 }
 
@@ -764,19 +769,35 @@ pub(super) async fn scheduled_z_post(
     .await
 }
 
-/// The banner of a register whose page-made listener does not serve (its port is taken by
-/// another program, for one), with the system's own words; empty — there is nothing to say.
+/// The banner of a register whose listener does not serve, or not where its settings say: why, in the
+/// system's own words, and what to put right — the port, the certificate, or what the words say;
+/// empty — there is nothing to say.
 pub(super) fn listener_trouble(st: &AdminUiState, fiscal_number: &str) -> String {
     let service = st.inner.page_listeners.as_ref();
-    let Some(why) = service.and_then(|p| p.why_not_serving(fiscal_number)) else {
+    let Some(trouble) = service.and_then(|p| p.trouble(fiscal_number)) else {
         return String::new();
     };
+    let in_force = service.and_then(|p| p.in_force(fiscal_number));
+    let state = if in_force.is_some() {
+        "Слухач каси відповідає не так, як задано"
+    } else {
+        "Слухач каси не приймає запитів"
+    };
+    let page = format!("/kasa/{}/nalashtuvannia", esc(fiscal_number));
+    let advice = match trouble.cause {
+        Cause::Port => format!(
+            "Звільніть порт — шлюз пробує його знову сам — або \
+             <a href=\"{page}#slukhach\">оберіть інший порт</a>."
+        ),
+        Cause::Certificate => format!(
+            "Причина — сертифікат HTTPS: <a href=\"{page}#dostup\">створіть новий, вкажіть свої \
+             файли або вимкніть HTTPS</a>."
+        ),
+        Cause::Other => "Усуньте причину — шлюз перевіряє її знову сам.".to_string(),
+    };
     format!(
-        "<p class=\"banner warn\" role=\"alert\">Слухач каси не приймає запитів: {}. Сама каса \
-         працює. Звільніть порт — шлюз пробує його кожні кілька секунд — або \
-         <a href=\"/kasa/{f}/nalashtuvannia#slukhach\">оберіть інший порт</a>.</p>",
-        esc(&why),
-        f = esc(fiscal_number)
+        "<p class=\"banner warn\" role=\"alert\">{state}: {}. Сама каса працює. {advice}</p>",
+        esc(&trouble.why),
     )
 }
 
@@ -786,17 +807,17 @@ fn listener_section(base: &str, csrf: &str, listener: Option<&Effective>) -> Str
     let now = listener.map_or("немає".to_string(), Effective::address);
     let body = match listener {
         Some(l) if !l.page_made => format!(
-            "<p>Адреса для касової програми: <span class=\"mono\">http://{}</span></p>\
+            "<p>Адреса для касової програми: <span class=\"mono\">{}</span></p>\
              <p class=\"small\">Слухача задано у файлі prro.toml (розділ [[listeners]]): його \
              змінюють там, з перезапуском служби.</p>",
-            esc(&now)
+            esc(&l.url())
         ),
         _ => {
             let (about, port, button) = match listener {
                 Some(l) => (
                     format!(
-                        "<p>Адреса для касової програми: <span class=\"mono\">http://{}</span></p>",
-                        esc(&now)
+                        "<p>Адреса для касової програми: <span class=\"mono\">{}</span></p>",
+                        esc(&l.url())
                     ),
                     l.cfg.port.to_string(),
                     "Змінити порт",
@@ -852,8 +873,11 @@ pub(super) async fn listener_post(
             )
             .await
             .map_err(|e| cfg_error_text(&e))?;
+            let url = cfg::listener_url(&st.inner.main, &f, addr)
+                .await
+                .map_err(|e| cfg_error_text(&e))?;
             Ok(format!(
-                "Слухач каси: http://{addr} — цю адресу впишіть у касову програму."
+                "Слухач каси: {url} — цю адресу впишіть у касову програму."
             ))
         },
     )
@@ -1754,11 +1778,11 @@ pub(super) async fn listener_note(
         );
     };
     format!(
-        "{}<p>Адреса для касової програми: <span class=\"mono\">http://{}</span> (слухач каси{}). \
+        "{}<p>Адреса для касової програми: <span class=\"mono\">{}</span> (слухач каси{}). \
          Він почне приймати запити, щойно шлюз підніме касу. Порт можна змінити в \
          <a href=\"/kasa/{f}/nalashtuvannia#slukhach\">налаштуваннях каси</a>.</p>",
         listener_trouble(st, fiscal_number),
-        esc(&l.address()),
+        esc(&l.url()),
         if l.page_made { "" } else { " з prro.toml" },
     )
 }

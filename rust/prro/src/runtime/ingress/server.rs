@@ -29,30 +29,30 @@
 //! value cannot override which FN a receipt fiscalizes.  An unknown `:source`
 //! is `404` and the handler is never invoked.
 //!
-//! **D2 loopback-only pilot:** there is NO auth/bearer middleware here — the
-//! bind address is the trust boundary, enforced fail-closed at supervisor
-//! startup by `config::validate_rs2_loopback_binds` (a non-loopback `RestHttp`
-//! listener refuses to boot).  The LAN bearer / token-resolver is a separate
-//! post-pilot security piece.
+//! **Who may call** is decided by one layer in front of all four routes, before the
+//! body is looked at ([`super::callers`]): a listener's own address is a loopback one
+//! (`config::validate_rs2_loopback_binds`; a non-loopback `RestHttp` listener refuses
+//! to boot), a register's setting widens it to the network
+//! (`runtime::page_listeners`), and then — or where the register asks for it on this
+//! computer too — every request needs a caller's key. The channel is plain HTTP:
+//! encryption is a separate layer in front of the gateway. The web pages that may
+//! call are listed per register, on every listener.
 //!
 //! This module is the axum SHELL only: it deserialises the wire DTO, calls the
 //! piece-5a core, and renders [`IngressResponse`] as an HTTP response.  All
 //! fiscal logic lives behind the `handle_command` seam.
 //!
-//! **Pilot-hardening gap (review M-1, TRACKED — not wired here):** there is no
-//! per-request / per-connection timeout or connection cap (the `tower-http`
-//! `timeout` feature is a declared dep but unused).  Under D2 loopback-only the
-//! blast radius is a local buggy/wedged shim holding connections (bounded at
-//! shutdown by the supervisor's shared grace), NOT a remote attacker.  Before
-//! the bind boundary moves off loopback, wire a
-//! `tower_http::timeout::TimeoutLayer` (aligned to the DPS deadline once RS-3
-//! adds wire calls) + a hyper header-read timeout + a connection cap.
+//! **Limits** ([`super::accept::Limits`]): the time a request's headers and its body
+//! may take and the connections of a listener are bounded; the handler is NOT — a
+//! document's answer may take as long as the tax service does, and an answer cut
+//! short is a lost answer for the cash-register program.
 
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Extension, FromRequest, Path, Query, Request, State};
 use axum::http::{StatusCode, Uri};
+use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -72,6 +72,8 @@ use crate::runtime::bindings::RegistryHandle;
 use crate::services::print_view::{NotPrintable, PrintViewError, Selector};
 use crate::services::printable::{self, PrintBlock, PrintBlockError, PrintSource, ZReportFigures};
 
+use super::accept::{self, Connection, Limits};
+use super::callers::{self, Callers};
 use super::dto::{
     request_id_to_string, CanonicalCommand, CanonicalErrorResponse, OfflineSessionInfo,
     PrintResponse, RequestNotFound, StatusResponse, WithPrint, SCHEMA_VERSION,
@@ -137,7 +139,10 @@ pub fn router(state: IngressState) -> Router {
 /// into an explicit boundary error.  List it only once the `maria304_driver`
 /// mirror is made `Option<fiscal_id>` (see the `dto.rs` maria304-parity note) —
 /// the same holds for any other consumer ([`IngressCfg::sources`]).
+///
+/// Every request — an unknown path's too — passes [`callers::check`] first.
 pub fn router_accepting(state: IngressState, accepted: Arc<IngressCfg>) -> Router {
+    let callers = Callers::of(state.main_pool.clone(), &state.listener_fn);
     Router::new()
         .route("/v1/ingress/:source", post(ingress_post))
         .route("/v1/status/:fn", get(status_get))
@@ -145,7 +150,17 @@ pub fn router_accepting(state: IngressState, accepted: Arc<IngressCfg>) -> Route
         .route("/v1/request/:fn", get(request_get))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(Extension(accepted))
+        .layer(from_fn_with_state(callers, callers::check))
         .with_state(state)
+}
+
+/// Resolves when the watch is flipped true (or its sender drops).
+async fn flipped(mut shutdown_rx: watch::Receiver<bool>) {
+    while !*shutdown_rx.borrow() {
+        if shutdown_rx.changed().await.is_err() {
+            break;
+        }
+    }
 }
 
 /// Serve the ingress router on an ALREADY-BOUND listener until the shutdown
@@ -158,19 +173,11 @@ pub fn router_accepting(state: IngressState, accepted: Arc<IngressCfg>) -> Route
 pub async fn serve(
     listener: TcpListener,
     state: IngressState,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(async move {
-            // Resolve when the watch is flipped true (or the sender drops).
-            while !*shutdown_rx.borrow() {
-                if shutdown_rx.changed().await.is_err() {
-                    break;
-                }
-            }
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("ingress server serve error: {e}"))
+    let stop = flipped(shutdown_rx);
+    accept::serve(listener, router(state), Limits::DEFAULT, stop).await;
+    Ok(())
 }
 
 /// Machine code every route of a not-provisioned listener answers with.
@@ -288,18 +295,11 @@ pub(super) async fn forward(mut inner: Router, request: axum::extract::Request) 
 pub async fn serve_front(
     listener: TcpListener,
     front_router: Router,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    axum::serve(listener, front_router)
-        .with_graceful_shutdown(async move {
-            while !*shutdown_rx.borrow() {
-                if shutdown_rx.changed().await.is_err() {
-                    break;
-                }
-            }
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("ingress server serve error: {e}"))
+    let stop = flipped(shutdown_rx);
+    accept::serve(listener, front_router, Limits::DEFAULT, stop).await;
+    Ok(())
 }
 
 /// Serve [`unprovisioned_router`] on an already-bound listener until the shutdown watch
@@ -307,18 +307,11 @@ pub async fn serve_front(
 pub async fn serve_unprovisioned(
     listener: TcpListener,
     fiscal_number: String,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    axum::serve(listener, unprovisioned_router(fiscal_number))
-        .with_graceful_shutdown(async move {
-            while !*shutdown_rx.borrow() {
-                if shutdown_rx.changed().await.is_err() {
-                    break;
-                }
-            }
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("ingress server (not provisioned) serve error: {e}"))
+    let router = unprovisioned_router(fiscal_number);
+    accept::serve(listener, router, Limits::DEFAULT, flipped(shutdown_rx)).await;
+    Ok(())
 }
 
 /// `POST /v1/ingress/:source` — deserialise the wire DTO, run the piece-5a
@@ -331,8 +324,12 @@ async fn ingress_post(
     Extension(accepted): Extension<Arc<IngressCfg>>,
     Path(source): Path<String>,
     uri: Uri,
-    body: Bytes,
+    request: Request,
 ) -> Response {
+    let body = match body_in_time(request, &state).await {
+        Ok(body) => body,
+        Err(refused) => return refused,
+    };
     if !accepted.accepts(&source) {
         // review L-2: shell-level rejections are pre-fiscal (no ledger
         // effect) so they are NOT audited, but a burst (a misconfigured
@@ -388,6 +385,31 @@ async fn ingress_post(
     // Slice A: the print block only when `print=1` was asked — and only now, after the
     // command has been answered (committed, the register's lease released).
     rendered(&state, resp, &uri).await
+}
+
+/// The request's body, read whole within [`Limits::body`]; otherwise the answer: axum's own for a body
+/// that is too long or broken off, `408 REQUEST_BODY_TIMEOUT` for one that did not come in time.
+/// Nothing of the request was taken in either case.
+async fn body_in_time(request: Request, state: &IngressState) -> Result<Bytes, Response> {
+    let limits = request
+        .extensions()
+        .get::<Connection>()
+        .map_or(Limits::DEFAULT, |c| c.limits);
+    match tokio::time::timeout(limits.body, Bytes::from_request(request, state)).await {
+        Ok(read) => read.map_err(IntoResponse::into_response),
+        Err(_) => {
+            tracing::warn!(
+                target: "prro::runtime::ingress",
+                fiscal_number = %state.listener_fn,
+                "ingress: a request's body did not come in time"
+            );
+            Err(adapter_error(
+                StatusCode::REQUEST_TIMEOUT,
+                "REQUEST_BODY_TIMEOUT",
+                "the request's body did not come in time; nothing was done".to_string(),
+            ))
+        }
+    }
 }
 
 /// The HTTP answer: with the print block when the query asks for it ([`print_asked`]).
@@ -572,9 +594,8 @@ async fn z_xml(state: &IngressState, document_id_hex: &str) -> Option<String> {
 /// write-path side effects, all reads pool-bound outside any tx.
 ///
 /// **CF1 FN-enforce:** this listener serves ONE `(driver_id, fn)`; reading a
-/// DIFFERENT `:fn` through it is cross-FN data access (acute under D2
-/// loopback / no-token) → `403`.  A configured FN with no `node_state` row
-/// yet → `404` (no runtime state).
+/// DIFFERENT `:fn` through it is cross-FN data access → `403`.  A configured FN
+/// with no `node_state` row yet → `404` (no runtime state).
 async fn status_get(
     State(state): State<IngressState>,
     Path(requested_fn): Path<String>,
@@ -582,13 +603,9 @@ async fn status_get(
 ) -> Response {
     // CF1 — only the listener's own FN is readable here.
     //
-    // post-pilot LAN (review-r1 A-Low, deferred under D2 loopback-only): the
-    // 403 (cross-FN) vs 404 (own-FN-not-initialized) split + echoing the
-    // configured FN here is an FN-existence oracle, and `offline_session.id` /
-    // `current_shift_id` expose internal uuids.  Harmless under loopback (the
-    // caller is the local trusted shim + the FN is in the local config), but
-    // when the LAN bearer/token-resolver lands, collapse 403/404 to one opaque
-    // code, stop echoing the FN, and re-confirm the shim needs the ids.
+    // The 403 names the listener's own register, and the answer below carries internal
+    // ids: told only to a caller that `callers::check` let in — a program of this
+    // computer, or one with a key of this very register.
     if requested_fn != state.listener_fn {
         return fn_forbidden(&state.listener_fn, &requested_fn);
     }
@@ -641,8 +658,8 @@ async fn status_get(
 /// nothing sent anywhere; a refusal it repeats is NOT counted for the problem journal
 /// (`problems::tally` — the POST's answers are).
 ///
-/// Trust (D2): the listener is loopback-only and has no token. Knowing a key lets a local program
-/// read that request's answer — the same program could repeat the POST.
+/// Trust: whoever may call the register at all ([`callers`]) and knows a request's key reads that
+/// request's answer — the same program could repeat the POST.
 async fn request_get(
     State(state): State<IngressState>,
     Path(requested_fn): Path<String>,
@@ -1107,6 +1124,19 @@ pub async fn build_status_at(
     attention = crate::services::register_health::attention_naming_the_refused_end(
         attention,
         end_refused.is_some(),
+    );
+    let over_https = crate::db::repositories::ingress_callers::settings(main_pool, fiscal_number)
+        .await
+        .map_err(read("ingress_caller_settings"))?
+        .tls;
+    // A certificate that cannot be read is no reason here: with it the listener is not served.
+    let certificate_ends = over_https
+        && super::tls::Files::of(main_pool, fiscal_number)
+            .about()
+            .is_ok_and(|about| about.ends_soon(clock.now_utc()));
+    attention = crate::services::register_health::attention_naming_the_certificate(
+        attention,
+        certificate_ends,
     );
     if config
         .as_ref()

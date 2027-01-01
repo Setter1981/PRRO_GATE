@@ -306,6 +306,11 @@ impl Checked {
         self.kind == "windows_driver"
     }
 
+    /// [`Described::key`] of it.
+    pub(crate) fn key(&self) -> &str {
+        &self.place.key
+    }
+
     /// The speed of a serial printer's port; `None` for every other printer.
     pub(crate) fn baud(&self) -> Option<u32> {
         Some(self.line?.settings?.baud)

@@ -281,6 +281,42 @@ function Get-KitTrustStatusLines($preflight, [string]$recordFile, $current) {
     return $lines
 }
 
+# ── правила брандмауера ──────────────────────────────────────────────────────
+#
+# Коли каса відповідає на запити з мережі, шлюз сам додає в брандмауер Windows правило
+# «PRRO Gateway <порт>» (rust/prro/src/runtime/ingress/firewall.rs). Під час видалення вони
+# знімаються — рівно з такими іменами. Підписи у виводі netsh залежать від мови Windows, тому ім'я
+# шукається за самим значенням. Правило служби друку («PrroPrintService») сюди не підходить.
+
+function Get-GatewayRuleNames([string[]]$lines) {
+    return @(@($lines) | ForEach-Object { if ($_ -cmatch ':\s*(PRRO Gateway \d{1,5})\s*$') { $Matches[1] } } | Select-Object -Unique)
+}
+
+# Справжні операції; у перевірках комплекту підставляються свої. Код 1 від show — правил немає.
+function Get-FirewallOps {
+    $netsh = Join-Path $env:SystemRoot 'System32\netsh.exe'
+    return [pscustomobject]@{
+        List   = { @(& $netsh advfirewall firewall show rule name=all | ForEach-Object { "$_" }) }.GetNewClosure()
+        Delete = { param($name) [void]@(& $netsh advfirewall firewall delete rule "name=$name"); $LASTEXITCODE }.GetNewClosure()
+    }
+}
+
+# Невдача — попередження, видалення йде далі.
+function Invoke-GatewayRulesRemove($ops) {
+    $result = [pscustomobject]@{ removed = @(); warnings = @() }
+    try { $names = @(Get-GatewayRuleNames @(& $ops.List)) }
+    catch {
+        $result.warnings += "Не вдалося переглянути правила брандмауера Windows: $($_.Exception.Message)"
+        return $result
+    }
+    foreach ($name in $names) {
+        try { $code = & $ops.Delete $name } catch { $code = $_.Exception.Message }
+        if ($code -eq 0) { $result.removed += $name }
+        else { $result.warnings += "Не вдалося зняти правило брандмауера «$name» ($code). Команда від імені адміністратора: netsh advfirewall firewall delete rule name=`"$name`"" }
+    }
+    return $result
+}
+
 # ── права на папку шлюза ─────────────────────────────────────────────────────
 #
 # %ProgramData%\PrroWebCheckRig\gateway — база шлюза, защищённое хранилище с паролями ключей
@@ -370,6 +406,44 @@ function Test-DirAccessMatchesSpec($access, $spec) {
     $expected = @($spec.rules | ForEach-Object { "$($_.sid)|$($_.rights)|$($_.type)|False|$($_.inheritance)" } | Sort-Object)
     $actual = @($access.entries | ForEach-Object { "$($_.sid)|$($_.rights)|$($_.type)|$($_.inherited)|$($_.inheritance)" } | Sort-Object)
     return (($expected -join ';') -eq ($actual -join ';'))
+}
+
+# Где лежит программа, которую будет запускать система (служба) или сеанс каждого пользователя:
+# только в Program Files, где менять файлы может лишь администратор. '' — место годится.
+function Get-ProgramFolders { return @(@($env:ProgramFiles, $env:ProgramW6432, ${env:ProgramFiles(x86)}) | Where-Object { $_ } | Select-Object -Unique) }
+
+function Get-KitPlaceRefusal([string]$folder, [string[]]$programFolders) {
+    $full = Get-NormalPath $folder
+    foreach ($place in $programFolders) {
+        if ($full.StartsWith((Get-NormalPath $place) + '\', [System.StringComparison]::OrdinalIgnoreCase)) { return '' }
+    }
+    return "Програма лежить не в Program Files: $folder. Її запускатиме система або сеанс кожного користувача, тож змінити її файли не повинен могти ніхто, крім адміністратора. Спершу встановіть комплект (setup.cmd), потім запустіть це з установленої папки. Нічого не змінено."
+}
+
+# Владелец папки или файла: { path, exists, sid, name }; sid '' — не прочитался.
+function Get-PathOwner([string]$path) {
+    $result = [pscustomobject]@{ path = $path; exists = (Test-Path -LiteralPath $path); sid = ''; name = '?' }
+    if (-not $result.exists) { return $result }
+    try {
+        $sid = (Get-Acl -LiteralPath $path -ErrorAction Stop).GetOwner([System.Security.Principal.SecurityIdentifier])
+        $result.sid = [string]$sid.Value
+        $result.name = $result.sid
+        $result.name = [string]$sid.Translate([System.Security.Principal.NTAccount]).Value
+    }
+    catch { }
+    return $result
+}
+
+# Папку данных в ProgramData может заранее создать любой пользователь, со своим prro.toml внутри.
+# Поэтому то, что уже есть, принимается только от SYSTEM, Администраторов и того администратора,
+# который ставит сейчас ($installerSid: владелец того, что создал он сам, — не всегда группа).
+function Get-DataOwnerRefusal($owners, [string]$installerSid) {
+    $trusted = @(@('S-1-5-18', 'S-1-5-32-544', $installerSid) | Where-Object { $_ })
+    $foreign = @(@($owners) | Where-Object { $_.exists -and $trusted -notcontains $_.sid })
+    if ($foreign.Count -eq 0) { return '' }
+    $list = @($foreign | ForEach-Object { "$($_.path): власник $($_.name)" }) -join "`n  "
+    $commands = @($foreign | ForEach-Object { "icacls `"$($_.path)`" /setowner *S-1-5-32-544" }) -join "`n  "
+    return "Дані шлюзу вже є, але створив їх не адміністратор:`n  $list`nВласник може підмінити налаштування і бази. Якщо це ваш шлюз, перевірте prro.toml і віддайте їх адміністраторам (у вікні адміністратора), потім повторіть:`n  $commands`nЯкщо папка вам невідома, перейменуйте її. Нічого не змінено."
 }
 
 # Строки для состояния: кто имеет доступ к папке шлюза.

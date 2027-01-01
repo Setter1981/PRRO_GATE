@@ -555,7 +555,7 @@ async fn the_running_service_reports_the_loaded_keys_end_date() {
         }
         let mut sock = sock.expect("the listener must accept connections");
         sock.write_all(
-            format!("GET /v1/status/{FN} HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\n\r\n")
+            format!("GET /v1/status/{FN} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
                 .as_bytes(),
         )
         .await

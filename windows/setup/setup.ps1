@@ -28,7 +28,8 @@
   ответы шлюза (webcheck-answer-on.cmd), без прослойки.
 
   Откат — uninstall.cmd (setup.ps1 -Uninstall: uninstall.ps1 прослойки, затем ровно те
-  исключения Defender, что записаны при установке).
+  исключения Defender, что записаны при установке, и, если шлюз уже не служба, его правила
+  брандмауэра Windows «PRRO Gateway <порт>»).
 
   Запускать от администратора; setup.cmd делает это сам.
 
@@ -153,6 +154,18 @@ if ($Uninstall) {
     if ($removal.removed.Count -eq 0 -and $removal.failed.Count -eq 0) { Write-Host '  комплект исключений не добавлял.' }
     foreach ($path in $removal.removed) { Write-Host "  снято исключение: $path" }
     foreach ($warning in $removal.warnings) { Write-Host "  ВНИМАНИЕ: $warning" -ForegroundColor Yellow }
+    Step '3. Правила брандмауэра Windows, добавленные шлюзом («PRRO Gateway <порт>»)'
+    # Пока шлюз стоит службой, они ему нужны: установщик и gateway-service-off.cmd снимают её раньше.
+    $gatewayService = if ($env:PRRO_RIG_SERVICE_NAME) { $env:PRRO_RIG_SERVICE_NAME } else { 'PrroRehearsalGateway' }
+    if (Get-Service -Name $gatewayService -ErrorAction SilentlyContinue) {
+        Write-Host '  оставлены: шлюз ещё установлен службой (снять её — gateway-service-off.cmd, затем uninstall.cmd ещё раз).'
+    }
+    else {
+        $rules = Invoke-GatewayRulesRemove (Get-FirewallOps)
+        if ($rules.removed.Count -eq 0 -and $rules.warnings.Count -eq 0) { Write-Host '  таких правил нет.' }
+        foreach ($name in $rules.removed) { Write-Host "  снято правило: $name" }
+        foreach ($warning in $rules.warnings) { Write-Host "  ВНИМАНИЕ: $warning" -ForegroundColor Yellow }
+    }
     Write-Host ''
     Write-Host 'Готово. Запись вызовов и резервные копии реестра остаются в %ProgramData%\PrroWebCheckTee.' -ForegroundColor Green
     Write-Host "Данные репетиции ($($RigData) - базы шлюза, настройки, журналы) и права на них оставлены как есть."

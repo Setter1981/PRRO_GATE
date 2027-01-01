@@ -12,9 +12,12 @@
 //!     (RS-2 piece-5b-ii).
 //!   - [`preflight`] — D1 frozen-slot startup validation (RS-2 piece-5b-ii).
 
+pub mod accept;
+pub mod callers;
 pub mod canonical_builder;
 pub mod convert;
 pub mod dto;
+pub mod firewall;
 pub mod fronts;
 pub mod handler;
 pub mod inline_binding;
@@ -23,4 +26,5 @@ pub mod preflight;
 pub mod replay;
 pub mod seam;
 pub mod server;
+pub mod tls;
 pub mod z_builder;

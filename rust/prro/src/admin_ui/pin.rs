@@ -4,6 +4,9 @@
 //! The PIN itself is never stored, logged, audited or echoed: it lives in the request body,
 //! is hashed on a blocking thread and dropped.
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+
 use chrono::{DateTime, Duration, Utc};
 use rand_core::{OsRng, RngCore};
 use sha2::Sha256;
@@ -107,18 +110,72 @@ pub async fn default_in_force(
         .is_none_or(|c| c.hash.is_none()))
 }
 
+/// The entries made during a lock, per subject. They are not checked, so whoever makes them can make
+/// thousands: the first one of a lock gets its audit row, the others are counted, and the count is
+/// written at the subject's first entry after the lock. In memory: a restart forgets it.
+#[derive(Debug, Default)]
+pub struct LockedEntries(Mutex<HashMap<(&'static str, String), Locked>>);
+
+#[derive(Debug)]
+struct Locked {
+    until: DateTime<Utc>,
+    suppressed: u64,
+}
+
+impl LockedEntries {
+    fn inner(&self) -> std::sync::MutexGuard<'_, HashMap<(&'static str, String), Locked>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether this entry is the first one of the lock that ends at `until`.
+    fn is_first(&self, role: UiRole, subject: &str, until: DateTime<Utc>) -> bool {
+        let mut inner = self.inner();
+        match inner.get_mut(&(role.as_str(), subject.to_string())) {
+            Some(lock) if lock.until == until => {
+                lock.suppressed += 1;
+                false
+            }
+            _ => {
+                let lock = Locked {
+                    until,
+                    suppressed: 0,
+                };
+                inner.insert((role.as_str(), subject.to_string()), lock);
+                true
+            }
+        }
+    }
+
+    /// The lock that is over, if entries of it were left out of the audit.
+    fn take(&self, role: UiRole, subject: &str) -> Option<Locked> {
+        let lock = self.inner().remove(&(role.as_str(), subject.to_string()));
+        lock.filter(|lock| lock.suppressed > 0)
+    }
+}
+
+/// What a PIN entry is checked against and audited in.
+pub struct Desk<'a> {
+    pub main: &'a SqlitePool,
+    pub secure: &'a SqlitePool,
+    pub locked: &'a LockedEntries,
+}
+
 /// Check one PIN entry: lock, counter, audit. `purpose` goes into the audit payload
 /// (`"login"` / `"pin_change"`). The caller serialises entries (one at a time), so the
 /// counter cannot be raced.
 pub async fn check_entry(
-    main: &SqlitePool,
-    secure: &SqlitePool,
+    desk: Desk<'_>,
     role: UiRole,
     subject: &str,
     pin: String,
     now: DateTime<Utc>,
     purpose: &str,
 ) -> anyhow::Result<CheckOutcome> {
+    let Desk {
+        main,
+        secure,
+        locked,
+    } = desk;
     let cred = ui_credentials::get(secure, role, subject).await?;
     if let Some(until) = cred
         .as_ref()
@@ -127,16 +184,30 @@ pub async fn check_entry(
         .map(|t| t.with_timezone(&Utc))
         .filter(|until| *until > now)
     {
+        if locked.is_first(role, subject, until) {
+            audit(
+                main,
+                "ADMIN_UI_LOGIN_FAILED",
+                Severity::Warning,
+                subject,
+                serde_json::json!({ "role": role.as_str(), "purpose": purpose, "reason": "locked",
+                                    "locked_until": until.to_rfc3339() }),
+            )
+            .await;
+        }
+        return Ok(CheckOutcome::Locked { until });
+    }
+    if let Some(over) = locked.take(role, subject) {
         audit(
             main,
             "ADMIN_UI_LOGIN_FAILED",
             Severity::Warning,
             subject,
-            serde_json::json!({ "role": role.as_str(), "purpose": purpose, "reason": "locked",
-                                "locked_until": until.to_rfc3339() }),
+            serde_json::json!({ "role": role.as_str(), "reason": "locked",
+                                "locked_until": over.until.to_rfc3339(),
+                                "suppressed": over.suppressed }),
         )
         .await;
-        return Ok(CheckOutcome::Locked { until });
     }
     let stored = cred.and_then(|c| c.hash);
     if matches(pin, stored).await? {

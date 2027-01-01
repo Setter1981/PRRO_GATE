@@ -407,14 +407,14 @@ pub fn program_version() -> String {
 /// The full page: `title` and `body_html` (already built from escaped parts).
 /// `nav_csrf` = `Some(token)` for a signed-in page (the sidebar with the sections and the
 /// sign-out form, the "Каси" section marked), `None` for the sign-in page (no sidebar).
-/// `refresh_secs` adds a meta refresh.
+/// `refresh` adds a meta refresh: after so many seconds the browser asks for that address of ours.
 pub fn page(
     title: &str,
     nav_csrf: Option<&str>,
-    refresh_secs: Option<u32>,
+    refresh: Option<(u32, &str)>,
     body_html: &str,
 ) -> String {
-    page_in(Section::Registers, title, nav_csrf, refresh_secs, body_html)
+    page_in(Section::Registers, title, nav_csrf, refresh, body_html)
 }
 
 /// [`page`] with `section` marked in the sidebar (a signed-in page only).
@@ -422,11 +422,14 @@ pub fn page_in(
     section: Section,
     title: &str,
     nav_csrf: Option<&str>,
-    refresh_secs: Option<u32>,
+    refresh: Option<(u32, &str)>,
     body_html: &str,
 ) -> String {
-    let refresh = refresh_secs
-        .map(|s| format!("<meta http-equiv=\"refresh\" content=\"{s}\">"))
+    let refresh = refresh
+        .map(|(secs, address)| {
+            let address = esc(address);
+            format!("<meta http-equiv=\"refresh\" content=\"{secs};url={address}\">")
+        })
         .unwrap_or_default();
     let version = esc(&program_version());
     let frame = match nav_csrf {
@@ -657,7 +660,7 @@ mod tests {
     fn a_page_without_a_session_has_no_sidebar() {
         for p in [
             page("Вхід", None, None, "<p>x</p>"),
-            page_in(Section::Gateway, "Вхід", None, Some(5), "<p>x</p>"),
+            page_in(Section::Gateway, "Вхід", None, Some((5, "/x")), "<p>x</p>"),
         ] {
             for absent in [
                 "<aside",
@@ -673,8 +676,8 @@ mod tests {
                 "{p}"
             );
         }
-        assert!(page_in(Section::Gateway, "T", None, Some(5), "")
-            .contains("<meta http-equiv=\"refresh\" content=\"5\">"));
+        assert!(page_in(Section::Gateway, "T", None, Some((5, "/x")), "")
+            .contains("<meta http-equiv=\"refresh\" content=\"5;url=/x\">"));
     }
 
     #[test]

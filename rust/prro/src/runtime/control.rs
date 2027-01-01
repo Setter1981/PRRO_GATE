@@ -27,13 +27,14 @@
 //! - the body is capped and must arrive within [`BODY_TIMEOUT`]; the whole request is bounded by
 //!   [`REQUEST_TIMEOUT`] — the action itself runs in its own task and is never cut short;
 //! - every call is audited: a run action as `OPERATOR_ACTION` (actor: the command line's —
-//!   none), every refusal as `CONTROL_CHANNEL_REFUSED` (never the key that was sent).
+//!   none), a refusal as `CONTROL_CHANNEL_REFUSED` (never the key that was sent) — one row per
+//!   reason in [`REFUSED_ONCE_IN`], `suppressed` counting the others.
 
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
@@ -50,6 +51,8 @@ use tokio::sync::watch;
 use crate::config::ControlCfg;
 use crate::operator_actions::{self, ActionReport, ActionRequest, ActionRunner, Entry};
 
+use super::seldom::Seldom;
+
 /// The header that carries the key.
 pub const KEY_HEADER: &str = "x-prro-control-key";
 /// The one route.
@@ -63,6 +66,9 @@ pub const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 /// The audit event of a refused call.
 pub const REFUSED_EVENT: &str = "CONTROL_CHANNEL_REFUSED";
+/// One audit row per reason of a refusal in this time: any program of this computer can call the
+/// channel without the key, as often as it likes.
+pub const REFUSED_ONCE_IN: Duration = Duration::from_secs(60);
 
 const KEY_FILE_SUFFIX: &str = ".control";
 
@@ -208,6 +214,7 @@ pub struct ControlState {
     key: Arc<str>,
     pool: SqlitePool,
     updates: Option<Arc<crate::update::controller::UpdateController>>,
+    refusals: Arc<Mutex<Seldom<&'static str>>>,
 }
 
 impl ControlState {
@@ -218,6 +225,7 @@ impl ControlState {
             key: Arc::from(key),
             pool,
             updates: None,
+            refusals: Arc::new(Mutex::new(Seldom::new(REFUSED_ONCE_IN))),
         }
     }
 
@@ -276,9 +284,23 @@ fn plain(status: StatusCode, text: &str) -> Response {
     (status, text.to_string()).into_response()
 }
 
-/// Refuse and audit (never the key that was sent).
-async fn refuse(st: &ControlState, status: StatusCode, reason: &str, path: &str) -> Response {
-    let payload = serde_json::json!({ "reason": reason, "path": path, "status": status.as_u16() });
+/// Refuse and audit (never the key that was sent), once in [`REFUSED_ONCE_IN`] per reason.
+async fn refuse(
+    st: &ControlState,
+    status: StatusCode,
+    reason: &'static str,
+    path: &str,
+) -> Response {
+    let said = st
+        .refusals
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .say(reason, Instant::now());
+    let Some(suppressed) = said else {
+        return plain(status, reason);
+    };
+    let payload = serde_json::json!({ "reason": reason, "path": path, "status": status.as_u16(),
+                                      "suppressed": suppressed });
     if let Err(e) = crate::db::repositories::audit_log::append(
         &st.pool,
         "control_channel",

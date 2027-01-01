@@ -162,6 +162,11 @@ pub const AUDIT: &[AuditKind] = &[
          Windows.",
     ),
     environment(
+        "FIREWALL_RULE_NOT_SET",
+        "Правило брандмауера Windows для порту слухача не змінено. Команду, яку адміністратор \
+         виконує вручну, показано на сторінці «Налаштування» каси, розділ «Доступ з мережі».",
+    ),
+    environment(
         "RETURN_ONLINE_PROBE_FAILED",
         "Податкова недоступна з цього комп'ютера (мережа).",
     ),
@@ -505,6 +510,13 @@ pub const AUDIT: &[AuditKind] = &[
         "Відхилено запит до службового каналу керування: неправильний ключ, адреса або вміст. Якщо \
          команду давали не ви, з'ясуйте, яка програма звертається до шлюзу.",
     ),
+    // A program without a key, a web page that is not listed, or a scan of the network.
+    operator(
+        crate::runtime::ingress::callers::REFUSED_EVENT,
+        "Каса відхилила запит: програма не має ключа доступу або її ключ не діє, чи запит надіслала \
+         вебсторінка, якої немає в списку дозволених. Чек не видано. Якщо це ваша програма, дайте їй \
+         ключ каси; якщо ні, з'ясуйте, хто звертається до шлюзу (адресу вказано).",
+    ),
     operator(
         "RETURN_ONLINE_PROBE_INTERVAL_CLAMPED",
         "Параметр «як часто перевіряти повернення онлайн» поза дозволеними межами:шлюз узяв \
@@ -782,11 +794,20 @@ pub const AUDIT: &[AuditKind] = &[
         "Каса не має адреси для касової програми, тому документи через неї не видати. Додайте \
          адресу в налаштуваннях каси.",
     ),
-    // A page-made listener's port is taken by another program, or clashes with the file.
+    // A page-made listener's port is taken by another program, or clashes with the file; or a
+    // listener of either kind could not be moved to the network's address, or speaks HTTPS and has
+    // no certificate it could be spoken with.
     operator(
         crate::runtime::page_listeners::NOT_SERVING_EVENT,
-        "Адреса каси для касової програми не працює: порт зайнято іншою програмою або його вже \
-         названо у файлі налаштувань. Звільніть порт або вкажіть інший.",
+        "Адреса каси для касової програми не працює (або не працює з інших комп'ютерів): порт \
+         зайнято іншою програмою, його вже названо у файлі налаштувань або немає придатного \
+         сертифіката HTTPS. Звільніть порт чи вкажіть інший; для сертифіката — prro admin tls show.",
+    ),
+    operator(
+        crate::runtime::page_listeners::CERTIFICATE_EXPIRES_EVENT,
+        "Строк дії сертифіката HTTPS адреси каси закінчується або вже минув: касові програми \
+         перестануть йому довіряти. Зробіть новий (prro admin tls renew) або встановіть свій і \
+         передайте його касовим програмам.",
     ),
     operator(
         "CONFIG_KEY_DEPRECATED_IGNORED",
@@ -1135,7 +1156,17 @@ pub const REFUSALS: &[(&str, Decision)] = &[
     ("NODE_WAITS_TAX_SERVICE", Decision::TaxService),
     ("REGISTER_DEREGISTERED", Decision::TaxService),
     ("FISCAL_REJECTED", Decision::TaxService),
+    // Who may call (`runtime::ingress::callers`): the program needs its key, or the page its
+    // origin listed.
+    ("CALLER_KEY_REQUIRED", Decision::OperatorAction),
+    ("CALLER_KEY_INVALID", Decision::OperatorAction),
+    ("ORIGIN_NOT_ALLOWED", Decision::OperatorAction),
+    ("HOST_NOT_ALLOWED", Decision::OperatorAction),
+    ("HTTPS_REQUIRED", Decision::OperatorAction),
+    // The caller's link.
+    ("REQUEST_BODY_TIMEOUT", Decision::Environment),
     // The calling program's request does not meet the contract.
+    ("CONTENT_TYPE_NOT_ALLOWED", Decision::KnownDifference),
     ("ARTICLE_CODE_INVALID", Decision::KnownDifference),
     ("DOCUMENT_TEXT_INVALID", Decision::KnownDifference),
     ("IDEMPOTENCY_KEY_RESERVED", Decision::KnownDifference),

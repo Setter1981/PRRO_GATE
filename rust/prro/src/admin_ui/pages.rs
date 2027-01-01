@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use axum::extract::{Form, Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use chrono::{DateTime, Utc};
 
@@ -28,8 +28,11 @@ use crate::services::time_budget::{self, OFFLINE_MONTH_MAX_SECONDS, OFFLINE_SESS
 
 /// Journal rows per page.
 pub const JOURNAL_PAGE_SIZE: u32 = 50;
-/// Overview auto-refresh.
-const REFRESH_SECS: u32 = 15;
+/// Overview auto-refresh: how often, and the address it asks for. The address tells the page's own
+/// request from a person's, so that a page left open does not keep its session alive. Whoever writes
+/// it by hand only shortens his own session.
+const REFRESH: (u32, &str) = (15, "/?auto");
+const REFRESH_QUERY: &str = "auto";
 
 type FormMap = Form<HashMap<String, String>>;
 
@@ -162,7 +165,7 @@ pub(super) async fn signed_in_page_in(
         ));
     }
     out.push_str(body);
-    let refresh = (want_refresh && !default_pin).then_some(REFRESH_SECS);
+    let refresh = (want_refresh && !default_pin).then_some(REFRESH);
     Html(html::page_in(
         section,
         title,
@@ -918,8 +921,17 @@ pub(super) fn active_names(rows: &[operators::OperatorRow]) -> HashMap<String, S
 // ───────────────────────────── pages ─────────────────────────────
 
 /// `GET /` — Каси.
-pub(super) async fn overview(State(st): State<AdminUiState>, headers: HeaderMap) -> Response {
-    let Some(sess) = session(&st, &headers) else {
+pub(super) async fn overview(
+    State(st): State<AdminUiState>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let sess = if uri.query() == Some(REFRESH_QUERY) {
+        st.inner.sessions.unattended(&headers, now(&st))
+    } else {
+        session(&st, &headers)
+    };
+    let Some(sess) = sess else {
         return to_login();
     };
     let registers = match fiscal_number_config::list_all(&st.inner.main).await {
@@ -1462,8 +1474,7 @@ pub(super) async fn login_post(
     let outcome = {
         let _one_at_a_time = st.inner.pin_gate.lock().await;
         pin::check_entry(
-            &st.inner.main,
-            &st.inner.secure,
+            st.pin_desk(),
             UiRole::Admin,
             ADMIN_SUBJECT,
             entered,
@@ -1615,8 +1626,7 @@ pub(super) async fn pin_post(
     }
     let _one_at_a_time = st.inner.pin_gate.lock().await;
     let outcome = pin::check_entry(
-        &st.inner.main,
-        &st.inner.secure,
+        st.pin_desk(),
         UiRole::Admin,
         ADMIN_SUBJECT,
         current,

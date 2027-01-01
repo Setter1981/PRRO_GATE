@@ -1293,6 +1293,7 @@ async fn every_reverse_script_above_the_floor_round_trips() {
             assert!(covered.contains(&57), "057 is round-tripped: {covered:?}");
             assert!(covered.contains(&58), "058 is round-tripped: {covered:?}");
             assert!(covered.contains(&59), "059 is round-tripped: {covered:?}");
+            assert!(covered.contains(&61), "061 is round-tripped: {covered:?}");
         }
     }
 }
