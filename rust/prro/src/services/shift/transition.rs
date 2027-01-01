@@ -431,8 +431,11 @@ pub async fn undo_aborted_shift_document(
 /// opening or closing document, its move of the shift is undone here and now
 /// ([`undo_aborted_shift_document`]). Every place that aborts a document which may be a shift's
 /// calls this (`stage_sign`'s deterministic defect is a sale's or a return's only).
-/// A shift document whose shift is not where the document had moved it (a ledger that disagrees
-/// with itself) leaves the shift as it is, with an error in the log.
+/// A shift document whose shift is not where the document had moved it leaves the shift as it is,
+/// with an error in the log. No live request comes to that: the register's write lease is held from
+/// the mint to the abort, and a closing document is minted only on a shift whose opening is alive.
+/// At a start it takes a broken chain: an earlier document of the same pass that sends the shift to
+/// manual reconciliation (`BOOT_KVT2_CHAIN_SEED_MISMATCH_ESCALATE_MANUAL`) — a person's already.
 pub async fn undo_after_abort(
     tx: &mut WriteTxConn<'_>,
     document_id: DocumentId,

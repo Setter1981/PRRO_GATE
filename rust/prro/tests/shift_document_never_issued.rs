@@ -672,10 +672,21 @@ async fn the_drawer_after_an_opening_taken_back(opened_before: bool) {
 // ─── the automatic Z ─────────────────────────────────────────────────────────
 
 /// T6. The automatic Z of a shift over its limit: the attempt whose signing failed is over, and the
-/// next tick makes the next attempt, which is issued with the same number and closes the shift.
+/// next tick makes the next attempt, which is issued with the same number and closes the shift —
+/// online and offline alike.
 #[tokio::test]
 async fn the_automatic_z_makes_its_next_attempt_after_one_that_was_not_signed() {
-    let g = trading().await;
+    for offline in [false, true] {
+        the_automatic_zs_second_attempt(offline).await;
+    }
+}
+
+async fn the_automatic_zs_second_attempt(offline: bool) {
+    let (g, issued, closing) = if offline {
+        (trading_offline().await, "OFFLINE_LOCAL_ACK", CLPD)
+    } else {
+        (trading().await, "ACK", CLOSED)
+    };
     let pool = g.app.db();
     let before = place(pool).await;
     let over = chrono::Utc::now() + chrono::Duration::hours(24);
@@ -722,10 +733,12 @@ async fn the_automatic_z_makes_its_next_attempt_after_one_that_was_not_signed() 
     assert_eq!(attempts[0], (first_key.clone(), "ABORTED".into(), None));
     assert_eq!(
         attempts[1],
-        (format!("{first_key}#2"), "ACK".into(), Some(before.next_z))
+        (format!("{first_key}#2"), issued.into(), Some(before.next_z))
     );
-    assert_eq!(projection(pool).await.0, CLOSED);
+    assert_eq!(projection(pool).await.0, closing);
     assert_clean(pool).await;
+    all_is_delivered(&g).await;
+    assert_eq!(projection(pool).await.0, CLOSED);
 }
 
 // ─── the start: a ledger an older version left ───────────────────────────────
