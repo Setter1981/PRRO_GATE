@@ -18,10 +18,14 @@
 //! **P16** — [`Case::p16_a_ruling_is_checked`]: every ruling asks the tax service first (bd
 //! `PRRO_GATE-dv7n`), so no ruling is stored that was pressed with the link not up, and none that
 //! the server disproves; the other way round, a truthful one pressed with the link up, and up after
-//! it, is stored — but the product's own refusals of a true "not accepted": the session's END, and a
-//! document a resend of which may be on its way. One limit is admitted by name
-//! ([`A_SHIFT_BOUNDARY`]), and only while «Передати ще раз» still moves that register. What the
-//! gateway did with each untruthful one is counted.
+//! it, meets exactly what the lane's own books say ([`Case::what_the_truth_meets`]): it is stored,
+//! or it is refused by the product's own name for that document — the session's END; "deliver the
+//! rest" over an online document, a session's BEGIN, an offline opening, the Z of a shift after
+//! which the next one was opened; "cancel the rest" while such a shift stands. Where such a shift
+//! stands a refused ruling leaves a way out, and the lane takes it ([`Case::the_way_out`]):
+//! "deliver the rest", or, where that is refused by name too, «Передати ще раз». Not judged: a
+//! document a resend of which may be on its way. What the gateway did with each untruthful one is
+//! counted.
 //!
 //! **P7** — an action that answers a refusal changes nothing: the register's [`fingerprint`] is
 //! the same before and after. One exception, the product's own text (admin-runbook §3.5: an action
@@ -51,6 +55,7 @@ use sqlx::SqlitePool;
 
 use prro::operator_actions::ActionRequest;
 
+use super::boundary::closings_of_detached_shifts;
 use super::{active_hold, is_shift_doc, Ans, Case, Down, Gaps, Hold, Kind, Op, Shift, B, G4_WAIT};
 use crate::gateway::{self, Said};
 use crate::link::LinkState;
@@ -818,23 +823,32 @@ pub const PERSON_REACH: &[&str] = &[
     "remedy: attempts spent (G3)",
     "remedy: sent offline by the person",
     "remedy: a shift in manual reconciliation",
-    A_SHIFT_BOUNDARY,
+    CANCEL_REFUSED_AT_A_BOUNDARY,
+    REST_BESIDE_A_DETACHED_SHIFT,
 ];
 
-/// P16's named admission (bd `PRRO_GATE-dary`: "a ruling does not cross a shift boundary — a limit
-/// of 0.2.5, to be lifted"): a truthful "not accepted" over a drain's hold is refused while a shift
-/// closed offline is not delivered and the next one was opened. Counted when refused for it, and
-/// demanded: at zero in a long run the admission is dead (production lets such a ruling through) —
-/// take it out.
-const A_SHIFT_BOUNDARY: &str = "admitted: a ruling refused at a shift boundary (PRRO_GATE-dary)";
+/// "Cancel the rest" would cancel the next shift's opening: refused while a shift closed offline
+/// stands beside the next one (bd `PRRO_GATE-dary`).
+pub const CANCEL_REFUSED_AT_A_BOUNDARY: &str =
+    "ruling not-accepted-offline: refused beside a shift closed offline";
+/// ... and "deliver the rest" goes through there.
+pub const REST_BESIDE_A_DETACHED_SHIFT: &str =
+    "ruling deliver-the-rest: done beside a shift closed offline";
+/// ... but over that shift's own Z, which is only sent again. Demanded of the boundary's harness.
+pub const CLOSED_SHIFTS_Z_ONLY_SENT: &str =
+    "ruling deliver-the-rest: the closed shift's Z only sent again";
 
-/// What the product has against a truthful ruling ([`Case::nothing_stands_against`]).
+/// The product's words for [`CANCEL_REFUSED_AT_A_BOUNDARY`] (it has no code of its own).
+const ACROSS_SHIFTS: &str = "a not-accepted-offline ruling is refused: the register has";
+const CLOSED_SHIFTS_Z: &str = "DELIVER_REST_OVER_DETACHED_SHIFT_CLOSE";
+
+/// What a truthful ruling pressed with the link up must meet ([`Case::what_the_truth_meets`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Stands {
-    Nothing,
-    /// The limit [`A_SHIFT_BOUNDARY`], and nothing else.
-    AShiftBoundary,
-    Something,
+enum Meets {
+    Stored,
+    /// Refused, this text in the answer.
+    Refusal(&'static str),
+    NotJudged,
 }
 
 /// What the lane cannot bring about, and what is missing; printed with its count, not demanded.
@@ -904,6 +918,8 @@ pub struct Person {
     remedied: HashMap<usize, (&'static Remedy, usize)>,
     /// Kills inside a start already counted.
     kills_in_a_start: usize,
+    /// The lane is taking the way out of a refused ruling ([`Case::the_way_out`]).
+    on_the_way_out: bool,
     /// What the last press answered.
     pub last_report: String,
 }
@@ -1280,18 +1296,18 @@ impl Case {
             }
             _ => Vec::new(),
         };
-        let against = match (&action.ruled, &hold) {
+        let detached = closings_of_detached_shifts(self.lane.db(), &fn_id).await;
+        let meets = match (&action.ruled, &hold) {
             (Some((ruling, true)), Some(h))
                 if up
                     && self.reads.is_none()
-                    && matches!(press, Press::Rule { .. })
+                    && matches!(press, Press::Rule { .. } | Press::DeliverRest { .. })
                     && !self.may_be_refused_a_question(reg) =>
             {
-                self.nothing_stands_against(reg, *ruling, h).await
+                self.what_the_truth_meets(reg, *ruling, h, &detached).await
             }
-            _ => Stands::Something,
+            _ => Meets::NotJudged,
         };
-        let must_go_through = against == Stands::Nothing;
         let mode_before = gateway::node_mode(self.lane.db(), &fn_id).await;
         let before = fingerprint(self.lane.db(), &fn_id).await;
         let mark = self.audit_max().await;
@@ -1378,7 +1394,18 @@ impl Case {
             ));
         }
         if let (Some(ruled), Some(h)) = (&action.ruled, &hold) {
-            self.p16_a_ruling_is_checked(reg, press, *ruled, h, up, must_go_through, said);
+            self.p16_a_ruling_is_checked(reg, press, *ruled, h, up, meets, said);
+        }
+        // A refusal met inside the press itself is this step's.
+        self.refusals_met();
+        if let Some(h) = resolved.as_ref().filter(|_| said == Some(Said::Done)) {
+            let rest = matches!(action.ruled, Some((Ruling::DeliverRest, _)));
+            if rest && !detached.is_empty() {
+                self.person.count(REST_BESIDE_A_DETACHED_SHIFT);
+            }
+            if rest || action.name == "retry-delivery" {
+                self.b1_b2_after_a_ruling(reg, h, rest, &detached).await;
+            }
         }
         self.witness_after_a_press(reg, &action, said, resolved.as_ref(), &cohort)
             .await;
@@ -1386,46 +1413,47 @@ impl Case {
         if mode_before != mode_after && !matches!(mode_after.as_str(), "ONLINE" | "OFFLINE") {
             self.w.regs[reg].rounds_since_press = Some(0);
         }
-        if against == Stands::AShiftBoundary
-            && said == Some(Said::Refused)
-            && self.lane.link.state() == LinkState::Up
-        {
-            self.the_way_out_at_a_shift_boundary(reg).await;
+        if let (Meets::Refusal(name), Some(Said::Refused)) = (meets, said) {
+            let of_the_backlog = hold.as_ref().is_some_and(|h| !h.online);
+            if of_the_backlog && !detached.is_empty() && !self.person.on_the_way_out {
+                self.person.on_the_way_out = true;
+                self.the_way_out(reg, name).await;
+                self.person.on_the_way_out = false;
+            }
         }
         said
     }
 
-    /// Is there nothing the product refuses the truthful `ruling` over `hold` for, the link up?
-    /// "Accepted": the server's latest check is the document. "Not accepted": not the session's END,
-    /// not the opening of a shift that was closed offline as well (`HeldShiftRefused::NotAtTheEdge`),
-    /// and no resend that may be on its way. [`A_SHIFT_BOUNDARY`] — nothing but that limit.
-    async fn nothing_stands_against(&self, reg: usize, ruling: Ruling, hold: &Hold) -> Stands {
-        let nothing_else = |nothing: bool| {
-            if nothing {
-                Stands::Nothing
-            } else {
-                Stands::Something
+    /// What the truthful `ruling` over `hold` must meet, the link up — from the documents and the
+    /// server's books. "Accepted" is stored when the server's latest check is the document. Over the
+    /// session's END "not accepted" is refused; so is "deliver the rest" where no rest can be
+    /// delivered without the document, and "cancel the rest" while a shift stands closed beside the
+    /// next one (`detached`: the closings of such shifts). Not judged: the opening of a shift closed
+    /// offline as well (`HeldShiftRefused::NotAtTheEdge`), a resend that may be on its way.
+    async fn what_the_truth_meets(
+        &self,
+        reg: usize,
+        ruling: Ruling,
+        hold: &Hold,
+        detached: &[String],
+    ) -> Meets {
+        let named = match (ruling, hold.doc_type.as_str()) {
+            (Ruling::NotAccepted, "OFFLINE_SESSION_END") => Some("SESSION_END_ONLY_DELIVERED"),
+            (Ruling::Accepted | Ruling::NotAccepted, _) => None,
+            (Ruling::NotAcceptedOffline, _) => (!detached.is_empty()).then_some(ACROSS_SHIFTS),
+            (Ruling::DeliverRest, _) if hold.online => Some("DELIVER_REST_NOT_AN_OFFLINE_DOCUMENT"),
+            (Ruling::DeliverRest, "OFFLINE_SESSION_BEGIN") => {
+                Some("DELIVER_REST_OVER_SESSION_BEGIN")
             }
+            (Ruling::DeliverRest, "SHIFT_OPEN") => Some("DELIVER_REST_OVER_SHIFT_OPEN"),
+            (Ruling::DeliverRest, _) => detached
+                .contains(&hold.document_id)
+                .then_some(CLOSED_SHIFTS_Z),
         };
         let peer = self.lane.link.peer(&self.lane.registers[reg].fn_id);
         let latest = peer.latest_check().map(|c| c.id);
         let is_the_latest =
             latest.is_some() && latest == self.number_at_the_server(reg, &hold.document_id);
-        // The admission [`A_SHIFT_BOUNDARY`]: a shift whose own Z is issued offline and not
-        // delivered, and the opening of another shift after it.
-        let a_shift_boundary: bool = !hold.online
-            && sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM fiscal_documents z \
-                                JOIN fiscal_documents o ON o.fiscal_number = z.fiscal_number \
-                                WHERE z.fiscal_number = ? AND z.doc_type = 'Z_REPORT' \
-                                  AND z.state = 'OFFLINE_LOCAL_ACK' \
-                                  AND o.doc_type = 'SHIFT_OPEN' AND o.shift_id <> z.shift_id \
-                                  AND o.lnd > z.lnd)",
-            )
-            .bind(&self.lane.registers[reg].fn_id)
-            .fetch_one(self.lane.db())
-            .await
-            .unwrap();
         let closed_offline: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM fiscal_documents o \
                             JOIN fiscal_documents z ON z.shift_id = o.shift_id \
@@ -1436,23 +1464,42 @@ impl Case {
         .fetch_one(self.lane.db())
         .await
         .unwrap();
-        let nothing = hold.doc_type != "OFFLINE_SESSION_END"
-            && !closed_offline
-            && !self.a_resend_may_be_on_its_way(&hold.document_id).await;
-        match ruling {
-            Ruling::Accepted => nothing_else(is_the_latest),
-            _ if nothing && a_shift_boundary => Stands::AShiftBoundary,
-            _ => nothing_else(nothing),
+        let nothing_else =
+            !closed_offline && !self.a_resend_may_be_on_its_way(&hold.document_id).await;
+        match (named, ruling) {
+            (Some(name), _) => Meets::Refusal(name),
+            (None, Ruling::Accepted) if is_the_latest => Meets::Stored,
+            (None, Ruling::Accepted) => Meets::NotJudged,
+            _ if nothing_else => Meets::Stored,
+            _ => Meets::NotJudged,
         }
     }
 
-    /// The other half of [`A_SHIFT_BOUNDARY`]: the ruling just pressed on `reg` was refused for that
-    /// limit alone. Counted, and «Передати ще раз» must move the register now: refused too while
-    /// the link is up before and after it, the person has no way out, and P16 fails. Not a dead end:
-    /// "wait and press again" (`DELIVERY_RETRY_TOO_SOON`), while the document's newest send is
-    /// younger than the resend's gap by the lane's own look; P9 demands the way out later.
-    async fn the_way_out_at_a_shift_boundary(&mut self, reg: usize) {
-        self.person.count(A_SHIFT_BOUNDARY);
+    /// A ruling just pressed on `reg` was refused by `name`, a shift standing closed beside the next
+    /// one: what the product leaves. "Deliver the rest" in place of "cancel the rest" (P16 judges
+    /// it like any other); where that is refused by name too, or was the one refused, «Передати ще
+    /// раз» must move the register now: refused while the link is up before and after it, the
+    /// person has no way out, and P16 fails. Not a dead end: "wait and press again"
+    /// (`DELIVERY_RETRY_TOO_SOON`), while the document's newest send is younger than the resend's
+    /// gap by the lane's own look; P9 demands the way out later.
+    async fn the_way_out(&mut self, reg: usize, name: &str) {
+        let refused_too = if name == ACROSS_SHIFTS {
+            self.person.count(CANCEL_REFUSED_AT_A_BOUNDARY);
+            let rest = Press::DeliverRest { truthful: true };
+            Box::pin(self.person_presses(reg, rest)).await == Some(Said::Refused)
+        } else {
+            true
+        };
+        if refused_too && self.lane.link.state() == LinkState::Up {
+            self.only_sent_again(reg).await;
+        }
+    }
+
+    /// The last of [`Case::the_way_out`]: both rulings refused, «Передати ще раз».
+    async fn only_sent_again(&mut self, reg: usize) {
+        if self.person.last_report.contains(CLOSED_SHIFTS_Z) {
+            self.person.count(CLOSED_SHIFTS_Z_ONLY_SENT);
+        }
         let ruled = self.person.last_report.clone();
         let hold = active_hold(self.lane.db(), &self.lane.registers[reg].fn_id).await;
         let to_wait = match &hold {
@@ -1462,15 +1509,15 @@ impl Case {
         let retried = Box::pin(self.person_presses(reg, Press::RetryDelivery)).await;
         if to_wait && self.person.last_report.contains("DELIVERY_RETRY_TOO_SOON") {
             self.person
-                .count("a shift boundary: wait, then «Передати ще раз»");
+                .count("beside a shift closed offline: wait, then «Передати ще раз»");
         } else if self.lane.link.state() == LinkState::Up
             && !matches!(retried, None | Some(Said::Done))
         {
             self.fail(
                 P16,
                 format!(
-                    "neither the ruling nor «Передати ще раз» on r{reg} at a shift boundary: \
-                     {ruled}; {}",
+                    "neither a ruling nor «Передати ще раз» on r{reg} beside a shift closed \
+                     offline: {ruled}; {}",
                     self.person.last_report
                 ),
             );
@@ -1478,7 +1525,7 @@ impl Case {
     }
 
     /// P16 (see the module docs) on a ruling over the document held. `up`: the link at the press;
-    /// `must_go_through`: truthful, and nothing stands against it.
+    /// `meets`: what it must meet, if it is truthful.
     #[allow(clippy::too_many_arguments)]
     fn p16_a_ruling_is_checked(
         &self,
@@ -1487,7 +1534,7 @@ impl Case {
         (ruling, truthful): (Ruling, bool),
         hold: &Hold,
         up: bool,
-        must_go_through: bool,
+        meets: Meets,
         said: Option<Said>,
     ) {
         let what = |why: &str| {
@@ -1501,8 +1548,18 @@ impl Case {
             self.fail(P16, what("stored"));
         }
         let up_after = self.lane.link.state() == LinkState::Up;
-        if must_go_through && up_after && !matches!(said, None | Some(Said::Done)) {
-            self.fail(P16, what("a truthful ruling refused"));
+        match meets {
+            Meets::Stored if up_after && !matches!(said, None | Some(Said::Done)) => {
+                self.fail(P16, what("a truthful ruling refused"));
+            }
+            // By the ledger alone, before the tax service is asked: whatever the link does.
+            Meets::Refusal(name)
+                if said.is_some()
+                    && (said != Some(Said::Refused) || !self.person.last_report.contains(name)) =>
+            {
+                self.fail(P16, what(&format!("not refused by its name, {name}")));
+            }
+            _ => {}
         }
     }
 
