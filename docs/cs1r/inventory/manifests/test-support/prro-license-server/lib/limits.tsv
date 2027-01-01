@@ -1,2 +1,3 @@
 test-support	prro-license-server	prro-license-server	limits::tests::a_bucket_empties_and_refills_evenly	false
 test-support	prro-license-server	prro-license-server	limits::tests::an_ipv6_network_is_one_sender	false
+test-support	prro-license-server	prro-license-server	limits::tests::idle_keys_are_forgotten_at_most_once_a_minute	false

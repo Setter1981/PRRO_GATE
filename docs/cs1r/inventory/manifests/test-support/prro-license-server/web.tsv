@@ -1,7 +1,11 @@
+test-support	prro-license-server	prro-license-server::web	a_path_that_is_no_fiscal_number_is_not_found	false
 test-support	prro-license-server	prro-license-server::web	a_session_ends_by_itself	false
 test-support	prro-license-server	prro-license-server::web	every_post_needs_the_sessions_csrf_token	false
 test-support	prro-license-server	prro-license-server::web	everything_works_under_a_sub_path	false
 test-support	prro-license-server	prro-license-server::web	failures_from_many_addresses_lock_everyone_out	false
 test-support	prro-license-server	prro-license-server::web	pages_need_a_login_and_lock_out_after_repeated_failures	false
+test-support	prro-license-server	prro-license-server::web	right_passwords_lock_nobody_out	false
 test-support	prro-license-server	prro-license-server::web	script_planted_in_every_text_field_is_escaped_on_every_page	false
+test-support	prro-license-server	prro-license-server::web	senders_without_the_named_header_share_one_allowance	false
 test-support	prro-license-server	prro-license-server::web	the_senders_address_comes_from_the_named_header_only	false
+test-support	prro-license-server	prro-license-server::web	wrong_passwords_sent_at_once_are_judged_no_more_than_allowed	false

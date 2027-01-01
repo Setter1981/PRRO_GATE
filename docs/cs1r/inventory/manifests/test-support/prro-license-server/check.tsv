@@ -1,7 +1,11 @@
 test-support	prro-license-server	prro-license-server::check	a_benefit_is_named_in_the_licence	false
+test-support	prro-license-server	prro-license-server::check	a_check_never_changes_whose_a_register_is	false
+test-support	prro-license-server	prro-license-server::check	a_check_with_another_tax_number_begins_no_trial	false
 test-support	prro-license-server	prro-license-server::check	a_fresh_licence_is_in_force_for_a_clock_a_day_slow	false
 test-support	prro-license-server	prro-license-server::check	a_mistyped_dealer_costs_nobody_the_licence	false
+test-support	prro-license-server	prro-license-server::check	a_reinstalled_gateway_is_charged_once	false
 test-support	prro-license-server	prro-license-server::check	a_request_that_is_not_the_contracts_is_refused_and_records_nothing	false
+test-support	prro-license-server	prro-license-server::check	a_thousand_checks_with_two_tax_numbers_leave_one_licence	false
 test-support	prro-license-server	prro-license-server::check	checks_at_once_get_serials_of_their_own	false
 test-support	prro-license-server	prro-license-server::check	l1_a_new_production_register_gets_one_trial_of_14_days	false
 test-support	prro-license-server	prro-license-server::check	l1_a_test_register_is_only_seen	false
@@ -18,4 +22,4 @@ test-support	prro-license-server	prro-license-server::check	l7_an_installation_a
 test-support	prro-license-server	prro-license-server::check	l7_the_address_is_not_stored	false
 test-support	prro-license-server	prro-license-server::check	l8_the_answer_carries_the_servers_time_in_utc	false
 test-support	prro-license-server	prro-license-server::check	the_logs_are_append_only_in_the_database_itself	false
-test-support	prro-license-server	prro-license-server::check	the_register_follows_the_newest_check_until_a_person_gave_a_term	false
+test-support	prro-license-server	prro-license-server::check	without_the_allowance_a_known_register_is_answered_as_an_unknown_one	false
