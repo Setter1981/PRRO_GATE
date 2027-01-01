@@ -2732,6 +2732,11 @@ async fn t1_a_shift_never_opened_that_another_cause_stopped_is_not_closed() {
     let pool = g.app.db();
     assert_eq!(doc_state(pool, "offline-z").await, "ABORTED", "fixture");
     assert_eq!(projection(pool).await.0, OLPD, "fixture: taken back");
+    let stop_mode = sqlx::query("UPDATE node_state SET mode = 'STOP_MODE' WHERE mode = 'OFFLINE'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(stop_mode.rows_affected(), 1, "fixture: crafted");
     stopped_over_the_aborted_close_by_an_older_version(pool, "offline-z").await;
     assert_eq!(projection(pool).await.0, RMR, "fixture");
     let shift = current(pool).await;
@@ -2741,11 +2746,6 @@ async fn t1_a_shift_never_opened_that_another_cause_stopped_is_not_closed() {
         ("INLINE_OFFLINE_LIFECYCLE_ABORT_ESCALATE_MANUAL", CLPD),
         "fixture"
     );
-    let stop_mode = sqlx::query("UPDATE node_state SET mode = 'STOP_MODE' WHERE mode = 'OFFLINE'")
-        .execute(pool)
-        .await
-        .unwrap();
-    assert_eq!(stop_mode.rows_affected(), 1, "fixture: crafted");
 
     let report = rule_not_accepted(&g).await;
     assert_eq!(doc_state(pool, "offline-open").await, "CANCELLED");

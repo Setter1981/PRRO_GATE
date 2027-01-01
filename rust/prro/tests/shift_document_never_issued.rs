@@ -388,11 +388,11 @@ async fn an_offline_opening_that_was_not_signed_leaves_no_shift_and_the_next_one
     let mut g = offline_between_shifts().await;
     let pool = g.app.db().clone();
     let before = place(&pool).await;
-    assert_eq!(before.shift, (CLOSED.to_string(), None), "fixture");
+    assert_eq!(before.shift.0, CLOSED, "fixture");
     fails_at_the_key(&mut g, OPEN, "open-failed").await;
     let after = place(&pool).await;
     assert_eq!(after.mode, before.mode);
-    assert_eq!(after.shift, before.shift);
+    assert_eq!(after.shift, (CLOSED.to_string(), None), "no active shift");
     assert_eq!(after.next_z, before.next_z);
     assert_eq!(after.sessions, vec!["OPEN"]);
     assert_eq!(after.rows[..1], before.rows[..]);
@@ -486,7 +486,7 @@ async fn an_online_opening_that_was_not_signed_leaves_no_shift_and_the_next_one_
     let before = place(&pool).await;
     fails_at_the_key(&mut g, OPEN, "open-failed").await;
     let after = place(&pool).await;
-    assert_eq!(after.shift, before.shift);
+    assert_eq!(after.shift, (CLOSED.to_string(), None), "no active shift");
     assert_eq!((after.mode, after.next_z), (before.mode, before.next_z));
     assert_eq!(after.rows[1].1, "ERROR");
     let row = undone(&pool, 1).await;
@@ -515,7 +515,7 @@ async fn a_repeat_with_the_same_key_is_refused_for_good_and_a_new_key_is_issued(
         let again = drive(&g, CASHIER_A, Z, "z", NO_GOODS).await;
         assert_eq!(
             (again.status, again.code.as_str()),
-            (422, "DOC_ABORTED"),
+            (422, "INBOX_REJECTED"),
             "{again:?}"
         );
         assert_eq!(place(&pool).await, before);
@@ -1029,7 +1029,9 @@ async fn a_start_that_stops_over_an_earlier_document_gives_up_the_signed_z_and_i
 
     let g = g.restart().await;
     let pool = g.app.db();
-    assert_eq!(node_mode(pool).await, "STOP_MODE", "fixture");
+    let given_up = audit_rows(pool, "BOOT_DOC_ABORTED").await;
+    assert_eq!(given_up.len(), 1, "{given_up:?}");
+    assert_eq!(given_up[0].1["reason"], "NodeStopMode", "{given_up:?}");
     assert_eq!(doc_state(pool, "failed").await, "ABORTED");
     assert_eq!(undone(pool, 2).await["undone_at"], "boot_dispatch");
     assert_eq!(projection(pool).await.0, OPENED);

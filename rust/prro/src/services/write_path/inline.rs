@@ -656,15 +656,14 @@ async fn terminalise_inbox(
             // arms (INLINE_SEND_*) no-op here; this fires for the post-sign refusal
             // arms (dispatch-internal / dispatch-refused / offline-refused) and a
             // pre-sign sign-failure (PREPARED) alike — one place fixes the class.
-            let dangling: Option<(Vec<u8>, DocState)> =
-                sqlx::query_as::<_, (Vec<u8>, DbDocState)>(
-                    "SELECT document_id, state FROM fiscal_documents \
+            let dangling: Option<(Vec<u8>, DocState)> = sqlx::query_as::<_, (Vec<u8>, DbDocState)>(
+                "SELECT document_id, state FROM fiscal_documents \
                      WHERE request_id = ? AND state IN ('PREPARED','SIGNED') LIMIT 1",
-                )
-                .bind(&request_id[..])
-                .fetch_optional(&mut **tx)
-                .await?
-                .map(|(id, state)| (id, state.0));
+            )
+            .bind(&request_id[..])
+            .fetch_optional(&mut **tx)
+            .await?
+            .map(|(id, state)| (id, state.0));
             if let Some((doc_bytes, from_state)) = dangling {
                 let doc_id = <[u8; 16]>::try_from(doc_bytes.as_slice())
                     .map(DocumentId::from_bytes)

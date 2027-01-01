@@ -2529,7 +2529,9 @@ pub async fn run_boot_reconciliation(
         || undo_aborted_shift_document(pool, fiscal_number).await?);
     let row = if shift_document_undone {
         node_state::get(pool, fiscal_number).await?.ok_or_else(|| {
-            anyhow::anyhow!("node_state({fiscal_number}) vanished after the undo of a shift document")
+            anyhow::anyhow!(
+                "node_state({fiscal_number}) vanished after the undo of a shift document"
+            )
         })?
     } else {
         row
