@@ -514,15 +514,22 @@ fn closed_session_month_seconds(
     end: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> i64 {
-    let month_start = Utc
-        .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
-        .unwrap();
+    // The month is the calendar month in Kyiv, as the gateway counts the limit (bd `PRRO_GATE-6g5m`:
+    // a month taken by UTC is another month on the last evening of every month).
+    let kyiv = chrono_tz::Europe::Kiev;
+    let now = now.with_timezone(&kyiv);
+    let first_of = |year: i32, month: u32| {
+        kyiv.with_ymd_and_hms(year, month, 1, 0, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc)
+    };
+    let month_start = first_of(now.year(), now.month());
     let (ny, nm) = if now.month() == 12 {
         (now.year() + 1, 1)
     } else {
         (now.year(), now.month() + 1)
     };
-    let next_month = Utc.with_ymd_and_hms(ny, nm, 1, 0, 0, 0).unwrap();
+    let next_month = first_of(ny, nm);
     (end.min(next_month) - start.max(month_start))
         .num_seconds()
         .max(0)

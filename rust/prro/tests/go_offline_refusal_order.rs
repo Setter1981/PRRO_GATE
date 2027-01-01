@@ -52,13 +52,18 @@ async fn stand_with(extra: &str) -> Stand {
     }
 }
 
-/// 168 h of offline work this calendar month (UTC): one CLOSED session from the 1st, 00:00.
+/// 168 h of offline work this calendar month: one CLOSED session from the 1st, 00:00. The month is
+/// the one the gateway counts the limit by — the calendar month in Kyiv. Taken by UTC, the session
+/// fell into the month before on the last evening of every month (from 22:00 UTC, 21:00 in summer):
+/// nothing was spent, the register went offline and this file's test failed (bd `PRRO_GATE-6g5m`).
 async fn spend_the_month(pool: &SqlitePool) {
-    let now = Utc::now();
-    let first = Utc
+    let kyiv = chrono_tz::Europe::Kiev;
+    let now = Utc::now().with_timezone(&kyiv);
+    let first = kyiv
         .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
         .single()
-        .expect("first of the month");
+        .expect("first of the month")
+        .with_timezone(&Utc);
     sqlx::query(
         "INSERT INTO offline_sessions (offline_session_id, fiscal_number, state, opened_at, closed_at) \
          VALUES (randomblob(16), ?, 'CLOSED', ?, ?)",
