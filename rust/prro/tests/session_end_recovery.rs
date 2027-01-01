@@ -62,6 +62,7 @@ use prro::runtime::ingress::dto::CanonicalCommand;
 use prro::runtime::ingress::handler::{handle_command, IngressBody};
 use prro::runtime::ingress::inline_binding::InlineWritePath;
 use prro::runtime::ingress::seam::WritePathEntry;
+use prro::services::offline_sync::backlog_drain::DrainSummary;
 use prro::services::offline_sync::return_online_probe;
 use prro::services::reconciliation::{ReconciliationRuntime, RuntimeView};
 use prro::services::write_path::stage_sign::SigningContext;
@@ -504,7 +505,7 @@ async fn offline_session_ready_to_drain(g: &Gateway) {
 }
 
 /// One drain tick, as the supervisor's drain runs it, with the drain's signer `signer`.
-async fn drain_tick_with(g: &Gateway, signer: Signer) -> Result<(), String> {
+async fn drain_tick_with(g: &Gateway, signer: Signer) -> Result<DrainSummary, String> {
     let ctx = drain_ctx(signer);
     let sign = fn_sign();
     let view = RuntimeView {
@@ -514,11 +515,11 @@ async fn drain_tick_with(g: &Gateway, signer: Signer) -> Result<(), String> {
     };
     let ran = g.app.drain_offline_backlog_with(FN, &view).await;
     eprintln!("TRACE drain tick: {ran:?}");
-    ran.map(|_| ()).map_err(|e| format!("{e:?}"))
+    ran.map_err(|e| format!("{e:?}"))
 }
 
 async fn drain_tick(g: &Gateway) -> Result<(), String> {
-    drain_tick_with(g, Signer::Works).await
+    drain_tick_with(g, Signer::Works).await.map(|_| ())
 }
 
 /// A drain tick during which the process dies (the panic of the signer or of the tax service's
