@@ -470,6 +470,27 @@ fn told_before_the_node(said: &str, stood: &Stood) -> Option<&'static Told> {
         .find(|t| t.code == said && t.commands.contains(&stood.command) && (t.holds)(stood))
 }
 
+/// Is `said` the cash floor's refusal of a request that takes cash out of the drawer? (P4's
+/// admission too: a register stopped over a refused document.)
+pub(super) fn is_the_cash_floors(command: &str, said: &str) -> bool {
+    (BEFORE_THE_NODE.iter())
+        .any(|t| said == "CASH_INSUFFICIENT" && t.code == said && t.commands.contains(&command))
+}
+
+/// A sale is never told of an empty drawer, and nothing but the drawer is the cash floor's.
+#[test]
+fn the_cash_floor_speaks_to_a_request_for_cash_and_to_no_sale() {
+    let asked = ["SELL", "RETURN", "SERVICE_IN", "SERVICE_OUT", "Z_REPORT"];
+    let told: Vec<&str> = (asked.into_iter())
+        .filter(|command| is_the_cash_floors(command, "CASH_INSUFFICIENT"))
+        .collect();
+    assert_eq!(told, ["RETURN", "SERVICE_OUT"]);
+    for said in ["NODE_STOP_MODE", "NO_OPEN_SHIFT", "Z_QUIESCENCE_PENDING"] {
+        assert!(!is_the_cash_floors("RETURN", said), "{said}");
+        assert!(!is_the_cash_floors("Z_REPORT", said), "{said}");
+    }
+}
+
 /// Each refusal is admitted for its own requests, over its own ledger, and for nothing else.
 #[test]
 fn d2_admits_a_refusal_before_the_node_only_where_it_is_true() {

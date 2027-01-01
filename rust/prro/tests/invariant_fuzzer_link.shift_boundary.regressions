@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 99c3bd20c6b69c5830681bb8675b4104857866e1502730b20cedb6f8ea14486d # a gap of the lane: P4 knew only NODE_STOP_MODE of a register stopped over a refused document; a return there is told CASH_INSUFFICIENT, the cash floor before the node
