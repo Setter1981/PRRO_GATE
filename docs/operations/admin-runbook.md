@@ -1380,6 +1380,12 @@ fiscal documents and updates do not depend on it.
   taken before stands until it ends.
 - A collector older than this change does not know waiting: without a key it refuses.
 
+**The contents of receipts are not sent — with one accepted exception, level 2** («Розширена
+діагностика»): it sends every document with a problem whole (goods, prices, payments, the cashier's name
+and tax number) and, for some problems, the register's previous document too, even a good one. The
+gateway's own default is level 0, nothing is sent; level 2 is on only where it was turned on: on the page
+«Шлюз», by `--level 2`, or by the installer's box, which starts ticked (`windows-installer.md`).
+
 ### 6d.10 Calling programs on other computers and in a browser
 
 As installed, a register answers the programs of its own computer and asks them nothing. Four settings
@@ -1493,8 +1499,12 @@ reverse proxy (section 6d.12).
   computer's network address counts as another computer: write `127.0.0.1` into it.
 
 Stored in the main DB (`ingress_caller_settings`, `caller_keys`, migration 061; no row = as installed).
-Going back to a program without 061 drops both: the listeners answer this computer only and ask for no
-key. **If a program in front of the gateway relies on the key, stop it before going back.**
+**Going back to a program without 061 is refused** while any register has one of three on: the network,
+the key on this computer, HTTPS. First, for every register: `set-network <FN> off`, then
+`set-caller-key-required <FN> off` (**stop what stands in front of the gateway and relies on the key
+before this one**), then `tls off <FN>`. Going back then still loses the keys and the list of pages.
+On a deregistered register the second command is refused, and not needed: its key requirement does not
+close the way back; its network and its HTTPS do, and can be turned off.
 
 | Event | Severity | Meaning |
 |-------|----------|---------|
@@ -1572,8 +1582,8 @@ hold the chain after the certificate. Refused, with nothing changed (`TLS_CERTIF
 a file missing or without a certificate or key, a damaged certificate, a key protected by a password
 (save it without one), a key of another certificate, a certificate that has ended or is not valid yet.
 
-**Going back** to a program without migration 061 makes the listener plain HTTP on this computer only,
-with no key. Stop whatever exposes it first.
+**Going back** to a program without migration 061 is refused while HTTPS is on for any register: `tls off`
+first (section 6d.10 has all three). The listener is then plain HTTP: stop whatever exposes it before.
 
 | Event | Severity | Meaning |
 |-------|----------|---------|
@@ -1604,7 +1614,8 @@ gateway. We ship none and set none up. On the gateway's own computer:
   `/v1/` only, never the admin page or the control channel.
 - For a program that is a page in a browser the proxy has to pass `Origin` on, and `set-origins` names the
   page as before.
-- Going back to a program without migration 061 drops the key requirement: stop the proxy first.
+- Going back to a program without migration 061 is refused until the key requirement is off: stop the
+  proxy, then `set-caller-key-required <FN> off` (section 6d.10).
 
 ### 6e. Offline time limits and the emergency regime (`[offline]`)
 
