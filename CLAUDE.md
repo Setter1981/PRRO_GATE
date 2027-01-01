@@ -156,11 +156,12 @@ by **sqlx** with checksum enforcement (`db/mod.rs`): the live set is `001_baseli
 - Node: `ONLINE / GOING_OFFLINE / OFFLINE / GOING_ONLINE / BLOCKED / STOP_MODE / CRYPTO_DEGRADED /
   DEREGISTERED` (the last one is final)
 
-**Persistence model** (M3b architectural pin): `fiscal_documents` holds issued receipts **plus their non-issued terminal artifacts** — the real pin is **"no doc rests in a non-terminal state (`PREPARED`/`SIGNED`/`ENCRYPTED`) at a quiescent boundary"** (this is what bug #192 and the boot-resume twin P1 violated), NOT a literal "issued-only" table. Two refusal classes differ: **pre-acquire / invalid-ingress** refusals are rejected before any row is minted → `audit_log` only, never `fiscal_documents`; **DPS terminal rejects** act on an already-minted doc, and A.3 splits them by the SEND boundary — **advance-at-SEND**: the online chain seed advances atomically with the `server_fiscal_no` stamp at the `Sending→Sent` CAS (that CAS IS the online-issuance moment, not ACK). A **pre-SENT reject** (before the seed advance / sfn stamp) → `Sending → Rejected` CAS, so a **non-issued `Rejected` row legitimately rests** (lnd consumed, seed NOT advanced — **D2 pin survives verbatim**). An online document refused `-13` / `-14` before it was numbered is one of these (`REJECTED`, class `FnConfigError`, `STAGE_SEND_FN_NOT_REGISTERED`; it used to rest `ERROR_RETRYABLE`); the refusal does not itself change the node mode — only the registration check does. In the drain the same codes are an ordinary definite refusal: the document held, `STOP_MODE`, the shift in manual reconciliation. A **post-SENT reject** is issued-but-unconfirmed (lnd consumed, sfn stamped, seed advanced) → it escalates to `RequiresManualReconciliation`, **never** `Rejected` (seed NOT rolled back — **D2 pin expanded**; the `(Sent, Rejected)` transition edge was removed in A.3 PR-B). Transport-class failures persist as `Sending` / `ErrorRetryable` for crash-recovery. Manual recon **confirmed trigger families** (per spec §16.7): (1) **any W9b drain reject of an `OFFLINE_LOCAL_ACK` backlog doc on `OpenedLocalPendingDrain` / `ClosingLocalPendingDrain`** — this is the primary surface per §6.3 universal EscalateManual + edges 6/14 (FN deregistered-while-offline is the observed real-world subtype). A held END of the offline session (a lost answer, `-3`, a send that never left) is NOT a drain reject: no shift is escalated, the held resolver settles it, the drain's next tick finalizes over the issued END, and a "not accepted" ruling on it is refused (`SESSION_END_ONLY_DELIVERED`); a definite refusal of the END before it was numbered escalates nothing either (another END is made — see the offline session above); an answer that cannot be used still escalates (`session_end_not_sent`). **Corrected 2026-07-30 (bd `PRRO_GATE-2nk`, merged `a049e8b5`):** the earlier wording "drain has crossed the local-commit threshold so rollback semantics don't apply" is now WRONG for this case. `NotAcceptedOffline` performs a real rollback in ONE tx before escalating: it cancels every later `OFFLINE_LOCAL_ACK` successor in the session, **rewinds the node MAC seed to the held doc's own immutable `previous_hash`**, and stamps `chain_superseded_at` (migration `039`) so NC-03 boot / MacReseed guard-B / `invariant_scan` all recover the rewound tip through the shared `fiscal_documents::active_chain_tip_unsigned_xml_sha256` projection. Only then does the held doc go to `RequiresManualReconciliation`. The Z numbers of the Z reports the ruling took out of the chain go back to the counter in the same tx (migration `057`). After the ruling the same action returns the shift to its state before the stop (`delivery_resume`; the drain repeats it after a restart); a ruling on the shift's own Z leaves the shift open, on its offline opening closed. When the shift's own Z or opening was cancelled behind the held document it stays in manual reconciliation, `DELIVERY_RESUME_SHIFTS_DOCUMENT_CANCELLED`. A stop is spent once anything has returned the shift from it (a later `DELIVERY_RESUMED_AFTER_STOP` row, or a later ruling's row that carries `shift_before_stop`): the drain's repair does nothing on it and the operator's action is refused `DELIVERY_RESUME_STOP_ALREADY_RESUMED`. The operator has a second explicit ruling, `NotAcceptedOfflineDeliverRest` ("not accepted — deliver the rest", operator's decision 2026-12-22): the held document goes to `RequiresManualReconciliation` with `chain_superseded_at` as above, but its `OFFLINE_LOCAL_ACK` successors are kept (named in `kept_tail` of the `OPERATOR_COMPLETION` row) and the seed is NOT rewound; the next drain re-chains them onto what the tax service last took (`look_before_the_first_send`, cause `ruling_not_accepted`) and delivers them, a kept Z as printed. A refused re-chain cancels nothing and every drain tries again. Refused by name for a held session BEGIN, an offline SHIFT_OPEN or a document that is not offline (`DELIVER_REST_OVER_SESSION_BEGIN` / `DELIVER_REST_OVER_SHIFT_OPEN` / `DELIVER_REST_NOT_AN_OFFLINE_DOCUMENT`, exit 65); the held resolver never uses it. What the tax service last took before a document is asked in ONE place, `fiscal_documents::last_taken_before`: a bounded walk back over superseded documents, except one whose own hash a later `chain_seed_transitions` row names (`MAC_RESEED` / `ADOPTED` — the tax service's word beats a person's ruling). The delivered tip, the drain's look and the rewind of both rulings use it. `invariant_scan` exempts from its chain walk only two links: a document named in a ruling's `kept_tail`, linked to the superseded hash and still `OFFLINE_LOCAL_ACK`; and the first document of the `kept_tail` of an online document's `Accepted` row, while exactly the named documents are still undelivered behind it; (2) **not a trigger in the code (corrected 2026-12-22):** a lost answer (or `-3`, or a send that never left) of an online SHIFT_OPEN / Z_REPORT (edges 4 + 12) is a HOLD — the document `SENDING`, the node `STOP_MODE`, the shift still `OPENING` / `CLOSING` — which the held resolver settles by `lastChk` like a sale's. A person's are a foreign tip the answer names readably, a refused resend (after `-2` / `-15` it asks `lastChk` once more first), and `-2` / `-15` on a first-sent Z; (3) operator-driven force seam.
+**Persistence model** (M3b architectural pin): `fiscal_documents` holds issued receipts **plus their non-issued terminal artifacts** — the real pin is **"no doc rests in a non-terminal state (`PREPARED`/`SIGNED`/`ENCRYPTED`) at a quiescent boundary"** (this is what bug #192 and the boot-resume twin P1 violated), NOT a literal "issued-only" table. Two refusal classes differ: **pre-acquire / invalid-ingress** refusals are rejected before any row is minted → `audit_log` only, never `fiscal_documents`; **DPS terminal rejects** act on an already-minted doc, and A.3 splits them by the SEND boundary — **advance-at-SEND**: the online chain seed advances atomically with the `server_fiscal_no` stamp at the `Sending→Sent` CAS (that CAS IS the online-issuance moment, not ACK). A **pre-SENT reject** (before the seed advance / sfn stamp) → `Sending → Rejected` CAS, so a **non-issued `Rejected` row legitimately rests** (lnd consumed, seed NOT advanced — **D2 pin survives verbatim**). An online document refused `-13` / `-14` before it was numbered is one of these (`REJECTED`, class `FnConfigError`, `STAGE_SEND_FN_NOT_REGISTERED`; it used to rest `ERROR_RETRYABLE`); the refusal does not itself change the node mode, and since 0.2.6 neither does the registration check. In the drain `-14` is an ordinary definite refusal (the document held, `STOP_MODE`, the shift in manual reconciliation); `-13` is not — it is about the register and says nothing of the document: the document is held as after a lost answer (`delivery_reservation::held_as_not_registered`), no shift is escalated, the drain is interrupted and the register sells offline in the same session (`DrainInterruptCause::NotRegistered`). A **post-SENT reject** is issued-but-unconfirmed (lnd consumed, sfn stamped, seed advanced) → it escalates to `RequiresManualReconciliation`, **never** `Rejected` (seed NOT rolled back — **D2 pin expanded**; the `(Sent, Rejected)` transition edge was removed in A.3 PR-B). Transport-class failures persist as `Sending` / `ErrorRetryable` for crash-recovery. Manual recon **confirmed trigger families** (per spec §16.7): (1) **any W9b drain reject of an `OFFLINE_LOCAL_ACK` backlog doc on `OpenedLocalPendingDrain` / `ClosingLocalPendingDrain`** — this is the primary surface per §6.3 universal EscalateManual + edges 6/14 (FN deregistered-while-offline is the observed real-world subtype). A held END of the offline session (a lost answer, `-3`, a send that never left) is NOT a drain reject: no shift is escalated, the held resolver settles it, the drain's next tick finalizes over the issued END, and a "not accepted" ruling on it is refused (`SESSION_END_ONLY_DELIVERED`); a definite refusal of the END before it was numbered escalates nothing either (another END is made — see the offline session above); an answer that cannot be used still escalates (`session_end_not_sent`) — and that END may be ruled "not accepted" (bd `PRRO_GATE-m76n` / `pp16`, 0.2.6): the ruling returns the shift from the stop like any other (`admin.rs::rules_on_the_sessions_end`), the next END is made, and the return is blocked only by an END that is undecided (`session_end::SessionEnd::undecided`: not dead, and not issued or in manual reconciliation); whether an END may be made again is one predicate for «Передати ще раз» and the maintenance page (`delivery_retry::end_to_make_again`: the register `GOING_ONLINE` and `delivery_resume::shifts_let_the_session_finish`). **Corrected 2026-07-30 (bd `PRRO_GATE-2nk`, merged `a049e8b5`):** the earlier wording "drain has crossed the local-commit threshold so rollback semantics don't apply" is now WRONG for this case. `NotAcceptedOffline` performs a real rollback in ONE tx before escalating: it cancels every later `OFFLINE_LOCAL_ACK` successor in the session, **rewinds the node MAC seed to the held doc's own immutable `previous_hash`**, and stamps `chain_superseded_at` (migration `039`) so NC-03 boot / MacReseed guard-B / `invariant_scan` all recover the rewound tip through the shared `fiscal_documents::active_chain_tip_unsigned_xml_sha256` projection. Only then does the held doc go to `RequiresManualReconciliation`. The Z numbers of the Z reports the ruling took out of the chain go back to the counter in the same tx (migration `057`). After the ruling the same action returns the shift to its state before the stop (`delivery_resume`; the drain repeats it after a restart); a ruling on the shift's own Z leaves the shift open, on its offline opening closed. When the shift's own Z or opening was cancelled behind the held document it stays in manual reconciliation, `DELIVERY_RESUME_SHIFTS_DOCUMENT_CANCELLED`. A stop is spent once anything has returned the shift from it (a later `DELIVERY_RESUMED_AFTER_STOP` row, or a later ruling's row that carries `shift_before_stop`): the drain's repair does nothing on it and the operator's action is refused `DELIVERY_RESUME_STOP_ALREADY_RESUMED`. The operator has a second explicit ruling, `NotAcceptedOfflineDeliverRest` ("not accepted — deliver the rest", operator's decision 2026-12-22): the held document goes to `RequiresManualReconciliation` with `chain_superseded_at` as above, but its `OFFLINE_LOCAL_ACK` successors are kept (named in `kept_tail` of the `OPERATOR_COMPLETION` row) and the seed is NOT rewound; the next drain re-chains them onto what the tax service last took (`look_before_the_first_send`, cause `ruling_not_accepted`) and delivers them, a kept Z as printed. A refused re-chain cancels nothing and every drain tries again. Refused by name for a held session BEGIN, an offline SHIFT_OPEN or a document that is not offline (`DELIVER_REST_OVER_SESSION_BEGIN` / `DELIVER_REST_OVER_SHIFT_OPEN` / `DELIVER_REST_NOT_AN_OFFLINE_DOCUMENT`, exit 65); the held resolver never uses it. What the tax service last took before a document is asked in ONE place, `fiscal_documents::last_taken_before`: a bounded walk back over superseded documents, except one whose own hash a later `chain_seed_transitions` row names (`MAC_RESEED` / `ADOPTED` — the tax service's word beats a person's ruling). The delivered tip, the drain's look and the rewind of both rulings use it. `invariant_scan` exempts from its chain walk only two links: a document named in a ruling's `kept_tail`, linked to the superseded hash and still `OFFLINE_LOCAL_ACK`; and the first document of the `kept_tail` of an online document's `Accepted` row, while exactly the named documents are still undelivered behind it; (2) **not a trigger in the code (corrected 2026-12-22):** a lost answer (or `-3`, or a send that never left) of an online SHIFT_OPEN / Z_REPORT (edges 4 + 12) is a HOLD — the document `SENDING`, the node `STOP_MODE`, the shift still `OPENING` / `CLOSING` — which the held resolver settles by `lastChk` like a sale's. A person's are a foreign tip the answer names readably, a refused resend (after `-2` / `-15` it asks `lastChk` once more first), and `-2` / `-15` on a first-sent Z; (3) operator-driven force seam.
 
 **A register the tax service no longer holds** (`services/deregistered.rs`, bd `PRRO_GATE-6ax5`,
 operator's decision 2026-12-27) is `DEREGISTERED` for good. `deregister_tx` is the one way in, from
-any mode: it changes the mode ONLY and writes one Critical row naming every undelivered document;
+any mode, and since 0.2.6 only a person's verdict calls it (the registration check below): it
+changes the mode ONLY and writes one Critical row naming every undelivered document;
 shift, session, documents, reservations, seed and counters stay as they were. Every request is
 refused `422 REGISTER_DEREGISTERED` before anything is minted, and a new key does not help (one
 answer comes earlier: a cash-out over an empty drawer is `CASH_INSUFFICIENT` — the cash floor is
@@ -172,26 +173,42 @@ after a lost `node_state` row. `invariant_scan` exempts it from the checks that 
 
 **Does the tax service still hold the register** (`services/registration_check.rs`): one question,
 `infoRro`; only the code `-13` means "not registered" (never `-14`, a key matter); every reading is
-a ledger row. The first `-13` is a SUSPICION: a register that may sell goes `BLOCKED`
-(`REGISTRATION_NOT_CONFIRMED`); over `BLOCKED` / `STOP_MODE` / `CRYPTO_DEGRADED` the mode stays. A
-second one at least an hour later (`DEREGISTRATION_CONFIRM_GAP_SECS`, SQLite's clock) with no
-"registered" between deregisters. "Registered" ends the suspicion and lifts only the block it
-caused — to `STOP_MODE` when a delivery is unresolved — and the tip guard then runs. An answer that
-says nothing changes nothing. The loop (`runtime/registration_loop.rs`) asks at the start, every
-`[registration] check_every_secs` (6 h by default; it cannot be turned off), every 10 minutes under
-a suspicion, and out of turn after a `-13` to ANY call (`services/registration_watch.rs`); a
-person: `prro admin check-registration`.
-While a suspicion stands (`registration_check::suspicion_stands`, derived, never stored), in every
-node mode: (i) no document is minted and no drain runs (`stage_acquire` answers `503 NODE_BLOCKED`
-with `why = REGISTRATION_NOT_CONFIRMED`; a stopped register does not go offline; the automatic Z
-waits and spends no attempt); (ii) the gateway may ASK but sends nothing — the first send
+a ledger row. **Reworked in 0.2.6 (on 2026-12-28 the production server answered `-13` to EVERY
+register for hours; the operator's decision on the setting's default: 2026-12-31):** the tax service's word alone never finishes a
+register and never moves a node mode. A `-13`, however many times and however far apart, is a
+SUSPICION (`registration_check::suspicion_stands`, derived from the readings, never stored; the
+status's `REGISTRATION_NOT_CONFIRMED`). "Registered" ends it — and with it the hold of an offline
+that was ordered under it — and the tip guard then runs. An answer that says nothing changes
+nothing. Only a PERSON deregisters: `registration_check::deregister` (`prro admin deregister <FN>
+--i-am-sure` and the maintenance page, one implementation) asks the tax service once more and is
+refused by name with nothing changed — `DEREGISTRATION_NOT_SUSPECTED`, `DEREGISTRATION_TOO_EARLY`
+(less than `DEREGISTRATION_CONFIRM_GAP_SECS`, an hour by SQLite's clock, since the suspicion began),
+`REGISTER_IS_REGISTERED` (the answer ended the suspicion), `DEREGISTRATION_CHECK_UNAVAILABLE`. The
+loop (`runtime/registration_loop.rs`) asks at the start, every `[registration] check_every_secs`
+(6 h by default; it cannot be turned off), every 10 minutes under a suspicion, and out of turn
+after a `-13` to ANY call (`services/registration_watch.rs`); a person: `prro admin
+check-registration`.
+While a suspicion stands: (i) the gateway may ASK but sends nothing — the first send
 (`stage_send`), the resend permit (`delivery_reservation::authorize_resend`, the held resolver and
-«Передати ще раз» alike) and every code request (`offline_code_replenish`) each ask it first; a
-held document the answer proves taken is still settled. A new way to the wire fails
-`every_way_to_the_wire_goes_through_a_door_that_asks` until it is listed. Known leftovers, at a
-start only, for a document a dead process left `SIGNED`: in `OFFLINE` it may be finished as
-`OFFLINE_LOCAL_ACK` (minted before the gate; nothing is sent); in `ONLINE` it stays `SIGNED`
-(`BOOT_DISPATCH_ERROR`) until a start after the lift.
+«Передати ще раз» alike), every code request (`offline_code_replenish`) and the drain each ask it
+first; a held document the answer proves taken is still settled. A new way to the wire fails
+`every_way_to_the_wire_goes_through_a_door_that_asks` until it is listed. (ii) An ONLINE document
+is not minted: `registration_check::forbids_minting_on` (a suspicion over a register that is not
+working offline) makes `stage_acquire` answer `503 NODE_BLOCKED` with `why =
+REGISTRATION_NOT_CONFIRMED`. (iii) The register may work OFFLINE — an offline document is minted
+and the ordinary offline limits judge it — but it goes there by a person's order («Перейти в
+офлайн» / `prro admin go-offline`); by itself only with `[offline] auto_enter_on_not_registered =
+true` (default `false`, operator's decision 2026-12-31), and then as after a dropped link, with one
+`AUTO_GO_OFFLINE_NOT_ENTERED` per suspicion and reason where it may not. (iv) It does not return
+online (`going_online::go_online_tx` → `GoingOnline::RegistrationNotConfirmed`); a register that
+is `GOING_ONLINE`, and a drain whose document was answered `-13`, are moved back `OFFLINE` into the
+same session (`DrainInterruptCause::NotRegistered`). A register that 0.2.5 left `BLOCKED` for a
+suspicion is let out at the start (`lift_block_of_older_version`) or when the tax service says
+"registered". Known limits: the session's END answered `-13` leaves the register `STOP_MODE`, and
+an END found taken under a suspicion (or a `GOING_ONLINE` register whose END already exists) rests
+`GOING_ONLINE`, until the tax service says "registered" or a person's verdict; a document a dead
+process left `SIGNED` on an `ONLINE` register stays `SIGNED` (`BOOT_DISPATCH_ERROR`) until a start
+after the suspicion ends.
 
 **Chain seed** (`node_state.last_known_unsigned_xml_sha256`) moves at exactly **eight** recorded
 points (corrected 2026-12-21: the list used to say four and left out the offline issuance and the
@@ -352,7 +369,10 @@ a new place that decides one of these calls the function, it does not restate th
   detached shift, the return after a ruling and the shift's view (bd `PRRO_GATE-ipiu`: a ruled-out Z
   once kept the shift's second Z from closing it, and the register rested `GOING_ONLINE`). A finalize
   of an offline session that is refused writes one Error row `OFFLINE_DRAIN_FINALIZE_REFUSED` per
-  session and reason. Open: a detached shift whose closing Z is undecided still refuses, with the row.
+  session and reason, and while the register's `DRAINING` session has that row the status says
+  `OFFLINE_SESSION_FINALIZE_REFUSED` and the maintenance page names it
+  (`register_health::offline_session_finalize_refused`). Open: a detached shift whose closing Z is
+  undecided still refuses, with the row.
 - Would the shift guard admit a document of this type over a shift in this state:
   `stage_acquire::shift_guard_admits` — the guard, the offline session's BEGIN and the close
   reserve; a repeated SHIFT_OPEN over an open shift issues no BEGIN and spends no code.
@@ -506,7 +526,9 @@ cashier are refused before the session's BEGIN, so a cash program's request can 
 BEGIN alone over no shift (`tests/begin_alone_still_reachable.rs`; the ledger an earlier version
 left, and a process that died, still can). A time limit speaks LAST: where the register refuses the
 document anyway (`stage_acquire::register_refuses` — no open shift, a closing one) the answer is
-that refusal, not `SHIFT_DURATION_LIMIT_EXCEEDED`; under a suspicion the limits are not judged. A
+that refusal, not `SHIFT_DURATION_LIMIT_EXCEEDED`; under a suspicion the limits are not judged
+on a register that is not working offline (it mints nothing); one that works offline is judged as
+any offline register. A
 Z / `SHIFT_CLOSE` over a shift already `CLOSED` answers `NO_OPEN_SHIFT`, over one closing offline
 `SHIFT_CLOSING_IN_FLIGHT` — never the Z gate's `Z_QUIESCENCE_PENDING` — where the register issues
 documents at all (`stage_acquire::works_as`). The cash floor's refusal names the operation asked.
@@ -540,9 +562,17 @@ the ruling's `OPERATOR_COMPLETION` row names that Z in `z_carries_ruled_out`.
 `invariant_scan` check 16 accepts, in `carry` mode, exactly the cash of a receipt named there that
 was counted the other way when the drawer was stored; the stored drawer is never rewritten (a
 receipt escalated before the drawer was stored and confirmed later is not in the next shift's
-opening cash — the runbook's remedy is a service deposit). Not covered: a "not accepted" ruling on
-an offline document while a detached shift stands is refused (`NotAcceptedOfflineAcrossShifts`, bd
-`PRRO_GATE-dary`: remove the cause and press «Передати ще раз»), and whether a numbered document
+opening cash — the runbook's remedy is a service deposit). Beside a detached shift (bd
+`PRRO_GATE-dary`, 0.2.6) the two rulings on an offline document differ, by one pure function the
+ruling and the page both ask (`operator_completion::offline_ruling_refused`): "not accepted — cancel
+the rest" is still refused (`NotAcceptedOfflineAcrossShifts`: it would cancel documents of another
+shift); "not accepted — deliver the rest" is allowed, except over the Z / `SHIFT_CLOSE` of a
+detached shift (`DELIVER_REST_OVER_DETACHED_SHIFT_CLOSE`, exit 65). Such a ruling's row names in
+`z_carries_ruled_out` the Z or `SHIFT_CLOSE` that carries the receipt, the return after it is
+judged per shift (`delivery_resume::returned_after`), and `invariant_scan`'s recount of a shift's
+cash takes a named receipt once, by the Z of that receipt's own shift. Open: in `carry` mode a
+given-up sale rung again has its cash counted twice (the runbook's remedy is a service
+withdrawal), and whether a numbered document
 that ends in manual reconciliation stays in the shift's totals is the operator's open question.
 
 **What the problem journal says of a row** is ONE table, `problems/decisions.rs` (`AUDIT` by audit

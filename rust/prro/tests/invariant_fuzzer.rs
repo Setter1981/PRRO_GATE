@@ -3299,6 +3299,34 @@ async fn phase_d_an_unanswered_question_is_settled_before_the_next_document() {
     );
 }
 
+/// Fuzzer find 2027-01-01 (`harness_refused_end`, `cc 3ee3259a…` in
+/// `invariant_fuzzer.refused_end.regressions`; a gap of the model): a Z over a shift closed already
+/// is answered before the step that settles a lost code-request answer, so the answer stays lost
+/// and the next document — the shift's opening — settles it.
+#[tokio::test]
+async fn phase_d_a_z_over_a_closed_shift_leaves_the_question_to_the_next_document() {
+    let z = || Op::OnlineZReport(DpsScript::ack_path());
+    let lost = || Op::Replenish(ReplenishLeaf::AmbiguousUnasked);
+    for (after, settled) in [
+        (vec![], 0),
+        (vec![Op::OnlineShiftOpen(DpsScript::ack_path())], 1),
+    ] {
+        let mut ops = vec![z(), lost(), z()];
+        ops.extend(after);
+        let ctx = run_harness(
+            &ops,
+            interp::FuzzCtx::new_online_open_shift().await,
+            RefModel::new_online_open_shift(),
+        )
+        .await;
+        assert_eq!(
+            ctx.codes_settled_before_a_document().await,
+            settled,
+            "{ops:?}"
+        );
+    }
+}
+
 /// 2026-12-22 — with the derived `-12` armed (a tax service that remembers its chain) the document
 /// after an unanswered question is accepted: no hold, no person.
 #[tokio::test]
@@ -5898,12 +5926,13 @@ enum TerminalVerdict {
     Scan,
     /// Still un-settled with a REAL settle path that a drain should have taken
     /// (GoingOnline + active session + non-empty cohort + drain-eligible shift;
-    /// or + the session's END refused, an hour ago — bd `PRRO_GATE-ljsc`)
+    /// or + the session's END decided: taken, or refused / ruled "not accepted" an hour ago —
+    /// bd `PRRO_GATE-ljsc`, `PRRO_GATE-pp16`, `PRRO_GATE-m76n`)
     /// → a genuine liveness failure.
     Liveness,
     /// A forced-mode GoingOnline artifact a real drain cannot progress (no
     /// session — an impossible real GoingOnline; OR empty cohort — nothing to
-    /// drain, no refused END; OR ineligible shift — force-closed).  Do NOT scan (a deferred
+    /// drain, no decided END; OR ineligible shift — force-closed).  Do NOT scan (a deferred
     /// online-origin SENDING would false-flag) and do NOT liveness-panic
     /// (no real settle path exists) — assert bounded no-resend instead.
     ArtifactNoResend,
@@ -5920,13 +5949,13 @@ fn terminal_verdict(
     has_active_session: bool,
     cohort_nonempty: bool,
     shift_eligible: bool,
-    end_refused: bool,
+    end_decided: bool,
 ) -> TerminalVerdict {
     if is_settled(mode, shift) {
         return TerminalVerdict::Scan;
     }
     if mode == NodeMode::GoingOnline {
-        if has_active_session && ((cohort_nonempty && shift_eligible) || end_refused) {
+        if has_active_session && ((cohort_nonempty && shift_eligible) || end_decided) {
             TerminalVerdict::Liveness
         } else {
             TerminalVerdict::ArtifactNoResend
@@ -5995,20 +6024,22 @@ async fn settle_phase(ctx: &mut interp::FuzzCtx, pending_crash: bool) -> SettleO
             // (ineligible / force-closed shift) — so we skip it, leaving those
             // forced-mode artifacts for the no-resend branch below.
             //
-            // Over a refused END (bd `PRRO_GATE-ljsc`) an hour passes, and the drain makes the
-            // next one by itself.
-            let refused = refused_end::resting(&ctx.pool, ctx.fn_id()).await.is_some();
-            if refused {
+            // Over an END that is over — refused (bd `PRRO_GATE-ljsc`), or ruled "not accepted" —
+            // an hour passes, and the drain makes the next one by itself; over a taken one it
+            // closes the session.
+            let end = refused_end::at_settle(ctx).await;
+            let decided = end != refused_end::EndAtSettle::Open;
+            if decided {
                 refused_end::an_hour_passes(ctx).await;
             }
             if let Some(sid) = ctx.active_offline_session().await {
-                if refused || (shift_drain_eligible(shift) && ctx.drain_cohort_len(sid).await > 0) {
+                if decided || (shift_drain_eligible(shift) && ctx.drain_cohort_len(sid).await > 0) {
                     let _ = interp::settle_drain_tick(ctx).await;
                     settle_drain_ran = true;
                 }
             }
-            if refused && ctx.read_node_mode().await == NodeMode::Online {
-                interp::cover("refused end: made again an hour later".into());
+            if ctx.read_node_mode().await == NodeMode::Online {
+                refused_end::settled_over(end);
             }
         }
         // Reboot resolves a committed crash transient (a crash inside the wire call →
@@ -6069,7 +6100,7 @@ async fn terminal_local_checks(
             session.is_some(),
             cohort_nonempty,
             shift_drain_eligible(shift),
-            refused_end::resting(&ctx.pool, ctx.fn_id()).await.is_some(),
+            refused_end::at_settle(ctx).await != refused_end::EndAtSettle::Open,
         )
     };
     match verdict {
@@ -6078,8 +6109,8 @@ async fn terminal_local_checks(
             panic!(
                 "LIVENESS: node did not settle to {{Online, Offline, RMR}} within \
                  {SETTLE_BUDGET} real recovery ops despite a real settle path (active \
-                 session + non-empty drain cohort + drain-eligible shift, or an END refused more \
-                 than an hour ago) — \
+                 session + non-empty drain cohort + drain-eligible shift, or an END taken, or \
+                 one refused or ruled out more than an hour ago) — \
                  mode={mode:?} shift={shift:?}"
             );
         }
@@ -6337,7 +6368,7 @@ async fn run_harness_multi_s3(
         };
         let neighbour_held = (0..s3s.len()).any(|j| j != idx && s3s[j].books.is_held());
         if neighbour_held && pairs[idx].0.observed_doc_count().await > docs_before {
-            interp::cover("registration: issued beside a register that is held".into());
+            interp::cover("registration: issued beside a register in doubt or over".into());
         }
         for (j, before) in bystander_docs {
             let (ctx_j, _) = &mut pairs[j];
@@ -9548,10 +9579,15 @@ proptest! {
         ..ProptestConfig::default()
     })]
 
-    fn registration_cases(case in registration::s3_case(), lifted in strategy::lifted()) {
+    fn registration_cases(
+        case in registration::s3_case(),
+        lifted in strategy::lifted(),
+        extras in registration::extras(),
+    ) {
+        let (scenario, steps) = (case.0, registration::finished(case.1, extras));
         let _case = stop_oracle::case("harness_registration");
-        _case.input(format!("case = {case:?}, lifted = {lifted:?}"));
-        drive_s3_in_regime(case.0, &case.1, lifted);
+        _case.input(format!("case = ({scenario:?}, {steps:?}), lifted = {lifted:?}"));
+        drive_s3_in_regime(scenario, &steps, lifted);
     }
 }
 
@@ -9568,7 +9604,9 @@ proptest! {
     fn registration_multi_cases(
         ops in registration::s3_multi_case(),
         lifted in strategy::lifted(),
+        extras in registration::extras(),
     ) {
+        let ops = registration::finished_multi(ops, extras);
         let _case = stop_oracle::case("harness_registration_multi_fn");
         _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_s3_multi_in_regime(&ops, lifted);
@@ -9585,7 +9623,12 @@ proptest! {
         ..ProptestConfig::default()
     })]
 
-    fn registration_outage_cases(case in registration::outage_case()) {
+    fn registration_outage_cases(
+        case in registration::outage_case(),
+        extras in registration::extras(),
+    ) {
+        let mut case = case;
+        case.steps = registration::finished(case.steps, extras);
         let _case = stop_oracle::case("harness_registration_outage");
         _case.input(format!("case = {case:?}"));
         drive_outage(&case);
@@ -9630,11 +9673,51 @@ fn a_held_sale_is_asked_about_and_not_sent_while_a_suspicion_stands() {
     });
 }
 
+/// The delivery of an outage is answered `-13` at its last receipt, and at the END of the session:
+/// the document rests under the stop and its shift stays open. While the suspicion stands the
+/// resolver sends nothing; once the register is registered the same document goes, and the rest of
+/// the delivery after it.
+#[test]
+fn a_delivery_refused_for_the_registration_waits_and_goes_on() {
+    use registration::Step::{Ask, Glitch, Over};
+    for (from_end, sent_until_refused) in [(1, 2), (0, 3)] {
+        s3_rt().block_on(async {
+            let (mut ctx, mut model, mut s3) = s3_fixture(slice3::Scenario::OnlinePlain).await;
+            let mut st = CrashState::default();
+            let refused = DpsScript::aimed(from_end, op::Aim::NotRegistered);
+            let pass = || S3Op::Core(Op::HeldResolve(DpsScript::ack_path()));
+            let shift = model.shift_state;
+            let mut modes = Vec::new();
+            for step in [
+                S3Op::GoOffline,
+                S3Op::Core(Op::OfflineSell),
+                S3Op::Core(Op::GoOnline(refused)),
+                S3Op::Registration(Glitch),
+                pass(),
+                S3Op::Registration(Ask),
+                pass(),
+                S3Op::Core(Op::Drain(DpsScript::ack_path())),
+                S3Op::Registration(Over),
+            ] {
+                let class = s3_step_by(&mut ctx, &mut model, &mut s3, &step, &mut st).await;
+                assert!(class.is_some(), "{step:?} was not run");
+                assert_eq!(model.shift_state, shift, "{from_end}: {step:?}");
+                modes.push((ctx.send_calls(), ctx.read_node_mode().await));
+            }
+            let resting = (sent_until_refused, NodeMode::StopMode);
+            assert_eq!(modes[2..6], [resting; 4], "{from_end}: {modes:?}");
+            let last = *modes.last().expect("the steps");
+            assert_eq!(last, (4, NodeMode::Online), "{from_end}: {modes:?}");
+        });
+    }
+}
+
 /// The unseeded run's case (`harness_registration`), shortest form: both offline limits lifted, a
-/// register blocked by a suspicion, both limits passed. A limit speaks only where the node and the
-/// shift would take the document (bd `PRRO_GATE-s3yt`): a request the block refuses does not meet
-/// the limits any more, so none records a lifted one it is past — a row run again, as the document
-/// it is, or a new sale. (Until then a sale recorded two and a Z none.)
+/// suspicion over a register that works offline, both limits passed. The suspicion forbids it no
+/// document, so a request meets the limits as on any offline register, each lifted one recorded
+/// once: a sale's row run again, as the sale it is. A limit speaks only where the shift would take
+/// the document (bd `PRRO_GATE-s3yt`): over a shift closed offline neither the Z again nor a new
+/// sale records one.
 #[test]
 fn a_replay_under_a_suspicion_meets_the_time_limits_as_its_own_document() {
     let lifted = time_model::Lifted {
@@ -9648,8 +9731,8 @@ fn a_replay_under_a_suspicion_meets_the_time_limits_as_its_own_document() {
         (core(Op::OfflineSell), 0),
         (struck_off(), 0),
         (a_week(), 0),
-        (core(Op::DuplicateIdemKey), 0),
-        (core(Op::DuplicateIdemKey), 0),
+        (core(Op::DuplicateIdemKey), 2),
+        (core(Op::DuplicateIdemKey), 2),
     ];
     let a_z_again = vec![
         (core(Op::OfflineSell), 0),
@@ -9671,7 +9754,7 @@ fn a_replay_under_a_suspicion_meets_the_time_limits_as_its_own_document() {
                 assert!(class.is_some(), "{step:?} was not run");
                 assert_eq!(model.time.crossings.len(), *crossings, "{step:?}");
             }
-            assert_eq!(ctx.read_node_mode().await, NodeMode::Blocked);
+            assert_eq!(ctx.read_node_mode().await, NodeMode::Offline);
         });
     }
 }
@@ -9702,9 +9785,18 @@ fn harness_registration() {
             "registration: a glitch over, found in Offline",
             "registration: a glitch over, found in GoingOnline",
             "registration: a glitch over, found in StopMode",
-            "registration: the block lifted to Online",
-            "registration: the block lifted to GoingOnline",
-            "registration: a step under a suspicion in Blocked",
+            "registration: asked past the hour, and no verdict",
+            "registration: a person's word, NotSuspected",
+            "registration: a person's word, TooEarly",
+            "registration: a person's word, CannotAsk",
+            "registration: a person's word, Registered",
+            "registration: a person's word, Done",
+            "registration: a step refused under a suspicion in Online",
+            "registration: a step refused under a suspicion in Offline",
+            "registration: an ordinary step under a suspicion in Offline",
+            "registration: a register on its way back put OFFLINE",
+            "registration: a held document asked about under a suspicion",
+            "refused end: held, the register not registered",
         ],
     );
 }
@@ -9715,7 +9807,7 @@ fn harness_registration_multi_fn() {
     registration_multi_cases();
     registration_reach(
         "harness_registration_multi_fn",
-        &["registration: issued beside a register that is held"],
+        &["registration: issued beside a register in doubt or over"],
     );
 }
 
@@ -9741,10 +9833,16 @@ proptest! {
         ..ProptestConfig::default()
     })]
 
-    fn refused_end_cases(case in refused_end::s3_case(), lifted in strategy::lifted()) {
+    fn refused_end_cases(
+        case in refused_end::s3_case(),
+        lifted in strategy::lifted(),
+        ruled in refused_end::ruled_end(),
+    ) {
+        let (scenario, steps) = case;
+        let steps = refused_end::then_a_ruled_end(steps, ruled);
         let _case = stop_oracle::case("harness_refused_end");
-        _case.input(format!("case = {case:?}, lifted = {lifted:?}"));
-        drive_s3_in_regime(case.0, &case.1, lifted);
+        _case.input(format!("case = {:?}, lifted = {lifted:?}", (scenario, &steps)));
+        drive_s3_in_regime(scenario, &steps, lifted);
     }
 }
 
@@ -9761,7 +9859,11 @@ proptest! {
     fn refused_end_multi_cases(
         ops in refused_end::s3_multi_case(),
         lifted in strategy::lifted(),
+        ruled in refused_end::ruled_end(),
     ) {
+        let mut ops = ops;
+        let at_the_end = refused_end::then_a_ruled_end(Vec::new(), ruled);
+        ops.extend(at_the_end.into_iter().map(|step| (0, step)));
         let _case = stop_oracle::case("harness_refused_end_multi_fn");
         _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_s3_multi_in_regime(&ops, lifted);
@@ -9826,15 +9928,25 @@ fn harness_refused_end() {
             "refused end: a document before it answered SignerNotRegistered",
             "refused end: a document before it answered SessionRefused",
             "refused end: a document before it answered Unreadable",
+            refused_end::MADE_AGAIN_AFTER_A_RULING,
+            refused_end::FINALIZED_OVER_A_RULED_END,
         ],
     );
+    registration_reach("harness_refused_end", &RULED_END_REACH);
 }
+
+/// A person's ruling over the session's END, and the shift it returned, both ways.
+const RULED_END_REACH: [&str; 2] = [
+    refused_end::ACCEPTED_SHIFT_BACK,
+    refused_end::NOT_ACCEPTED_SHIFT_BACK,
+];
 
 /// The same on one of two registers of a gateway, or on both.
 #[test]
 fn harness_refused_end_multi_fn() {
     refused_end_multi_cases();
     registration_reach("harness_refused_end_multi_fn", &REFUSED_END_REACH);
+    registration_reach("harness_refused_end_multi_fn", &RULED_END_REACH);
 }
 
 /// The same at the end of an outage of several days: a pending or a detached shift is closed only
@@ -9845,8 +9957,12 @@ fn harness_refused_end_outage() {
     registration_reach("harness_refused_end_outage", &REFUSED_END_REACH);
     registration_reach(
         "harness_refused_end_outage",
-        &["refused end: over a shift OpenedLocalPendingDrain"],
+        &[
+            "refused end: over a shift OpenedLocalPendingDrain",
+            refused_end::DETACHED_BACK_TOO,
+        ],
     );
+    registration_reach("harness_refused_end_outage", &RULED_END_REACH);
 }
 
 /// The same over the realistic tax server, on three registers.

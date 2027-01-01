@@ -117,8 +117,15 @@
 //!   `STOP_MODE`). The held resolver (`reconciliation::held_resolution`, slice E2) accepts it
 //!   from `lastChk` or sends the same bytes again; the supervisor's held-probe tick interrupts
 //!   the drain while that `lastChk` cannot be asked (`drain_interrupt`).
+//! - **A send answered `-13`**, "this register is not registered" (bd `PRRO_GATE-6ax5`): the answer
+//!   is about the register and says nothing of the document. The document is held exactly as after a
+//!   lost answer (`delivery_reservation::held_as_not_registered`), no shift is escalated
+//!   ([`answer_is_for_a_person`]), and the summary says so
+//!   ([`DrainSummary::register_not_registered`]): the supervisor interrupts the drain, the register
+//!   sells offline in the same session, and the held resolver settles the document once the tax
+//!   service knows the register again. `-14` stays a definite refusal.
 //! - **A `SENT` / `KVT1` head whose `lastChk` said nothing about what the tax service holds** (no
-//!   answer, an error status, `-3` / `-4`, a body that does not decode, a check that cannot be
+//!   answer, an error status, `-3` / `-4`, `-13`, a body that does not decode, a check that cannot be
 //!   opened under a number that is not ours):
 //!   held as before (`HoldFnDrain`, the `consecutive_holds` counter, Tier 1 / Tier 2), and
 //!   REPORTED in the summary (`DrainSummary::held_because_lastchk_not_asked`). The drain decides
@@ -198,6 +205,7 @@ use crate::services::offline_sync::session_end::{self, SessionEnd};
 use crate::services::reconciliation::delivery_resume;
 use crate::services::reconciliation::guard::ReconcileGuard;
 use crate::services::reconciliation::runtime::RuntimeView;
+use crate::services::registration_check::is_not_registered_code;
 use crate::services::shift::transition as shift_transition;
 use crate::services::time_budget::{Clock, SystemClock};
 use crate::services::write_path::error_routing::RetryClass;
@@ -299,6 +307,9 @@ pub struct DrainSummary {
     /// The look before the first send ended in "nothing may be sent" (module docs, "The drain looks
     /// before it sends"). Reported only, like the field above.
     nothing_may_be_sent: bool,
+    /// bd `PRRO_GATE-6ax5` — the tax service answered a document of this run `-13` (module docs).
+    /// Reported only, like the fields above.
+    register_not_registered: bool,
     /// The mode gate: the register is not `GOING_ONLINE`, so no drain ran.
     not_going_online: bool,
 }
@@ -321,6 +332,7 @@ impl DrainSummary {
             held_because_lastchk_not_asked: false,
             held_because_answer_behind: false,
             nothing_may_be_sent: false,
+            register_not_registered: false,
             not_going_online: false,
         }
     }
@@ -383,6 +395,13 @@ impl DrainSummary {
     /// not.
     pub fn held_because_answer_behind(&self) -> bool {
         self.held_because_answer_behind
+    }
+
+    /// bd `PRRO_GATE-6ax5` — a document this run sent was answered "this register is not registered"
+    /// and rests as a hold, as after a lost answer. The supervisor interrupts the drain on it
+    /// (`drain_interrupt`); the drain itself does not.
+    pub fn register_not_registered(&self) -> bool {
+        self.register_not_registered
     }
 
     /// Count a held document by the state it waits in (a [`DocVerdict::HoldFnDrain`] or a
@@ -2192,6 +2211,15 @@ fn is_manual_recon_retry_class(retry: RetryClass) -> bool {
     }
 }
 
+/// Is the answer to a document the drain sent one for a person: its shift goes to manual
+/// reconciliation ([`is_manual_recon_retry_class`])? Not `-13`, "this register is not registered"
+/// (bd `PRRO_GATE-6ax5`): it says nothing about the document, which rests as after a lost answer
+/// (`delivery_reservation::held_as_not_registered`). `-14`, a matter of the key, has the same class
+/// and stays a person's. THE one place of the drain that decides it.
+fn answer_is_for_a_person(class: RetryClass, code: Option<i32>) -> bool {
+    !is_not_registered_code(code) && is_manual_recon_retry_class(class)
+}
+
 /// Dispatch one doc by its persisted `state` (spec amendment
 /// 2026-05-21 cohort dispatch contract; post MED-C5-4 KVT2 deferral;
 /// M3b W9b ER-class-guard 2026-05-22 ER split):
@@ -2372,9 +2400,11 @@ async fn process_via_stage_send(
             wire_error_message,
         }) => {
             let class = failure_class_for_retry(decision.retry_class);
-            let manual_recon = is_manual_recon_retry_class(decision.retry_class);
+            let not_registered = is_not_registered_code(wire_status_code);
+            let manual_recon = answer_is_for_a_person(decision.retry_class, wire_status_code);
             let class_str = failure_class_for(class);
             summary.record_doc_failure(doc.document_id, class_str.to_string());
+            summary.register_not_registered |= not_registered;
             let payload = serde_json::json!({
                 "document_id": id_hex,
                 "failure_class": class_str,
@@ -4423,18 +4453,20 @@ async fn drain_session_end_doc(
             ))
         }
         // The END's send ended as a HOLD (`TransientRetry`: a lost answer, `-3`, a send that never
-        // left): `record_outcome` left it `SENDING` under a `PENDING_APPLY` reservation of that
-        // class and stopped the register. The tick ends as for a held backlog document
-        // ([`process_via_stage_send`]): its WARNING row, no shift escalated, nobody called — the
-        // held resolver asks the tax service (`held_resolution::is_held_session_end`), and once the
-        // END is accepted the next tick finalizes over it. An answer routed otherwise is not this,
+        // left; or `-13`, which says nothing about the END): `record_outcome` left it `SENDING`
+        // under a `PENDING_APPLY` reservation and stopped the register. The tick ends as for a held
+        // backlog document ([`process_via_stage_send`]): its WARNING row, no shift escalated, nobody
+        // called — the held resolver asks the tax service (`held_resolution::is_held_session_end`),
+        // and once the END is accepted the next tick finalizes over it. An answer routed otherwise is not this,
         // even one the reservation stores under that class (`WrapperBug`): the stop below.
         Ok(StageSendOutcome::Routed {
             decision,
             attempt_no,
             wire_status_code,
             wire_error_message,
-        }) if decision.retry_class == RetryClass::TransientRetry => {
+        }) if decision.retry_class == RetryClass::TransientRetry
+            || is_not_registered_code(wire_status_code) =>
+        {
             let id_hex = hex_lower(doc.document_id.as_bytes());
             let payload = serde_json::json!({
                 "document_id": id_hex,
@@ -5250,8 +5282,9 @@ async fn record_finalize_refused(
     }
 }
 
-/// The row of [`record_finalize_refused`].
-const FINALIZE_REFUSED_EVENT: &str = "OFFLINE_DRAIN_FINALIZE_REFUSED";
+/// The row of [`record_finalize_refused`]; a person is shown it by
+/// `register_health::offline_session_finalize_refused`.
+pub(crate) const FINALIZE_REFUSED_EVENT: &str = "OFFLINE_DRAIN_FINALIZE_REFUSED";
 
 /// The finalize's close of the register's DETACHED shifts (design "a new shift during a long
 /// outage", slice 3), inside the finalize envelope: every detached row

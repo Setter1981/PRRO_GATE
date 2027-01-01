@@ -973,16 +973,17 @@ async fn t3b_an_answer_that_says_nothing_counts_as_not_asked() {
         (Ok(ack("SFN-1", vec![0x5A; 96])), true),
         (Ok(ack("SFN-1", vec![])), true),
         (Ok(ack("", vec![0x5A; 96])), true),
-        // Answers about the register or the request.
-        (
-            Err(authorization(-1, AuthorizationKind::DocumentReject)),
-            false,
-        ),
+        // "Not registered" says nothing about the document.
         (
             Err(authorization(
                 -13,
                 AuthorizationKind::FiscalNumberNotRegistered,
             )),
+            true,
+        ),
+        // Answers about the register or the request.
+        (
+            Err(authorization(-1, AuthorizationKind::DocumentReject)),
             false,
         ),
         (

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 264592c46f2a689e4f66ce4698f798c827e6e5d5accdc605be660b5a624be473 # a Z refused 503 was taken on its replay and answered 202; the lane kept «a SHIFT_OPEN is pending» and called the next NO_OPEN_SHIFT a wrong refusal

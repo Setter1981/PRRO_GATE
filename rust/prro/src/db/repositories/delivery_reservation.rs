@@ -618,28 +618,48 @@ pub async fn authorize_submission(
     })
 }
 
+/// THE clause that tells a hold the TAX SERVICE is waited for from a hold it already answered for a
+/// person, over a reservation `dr` and its document `fd`: the answer was lost (`TransientRetry`), or
+/// a document of the drain was answered `-13`, "this register is not registered" — which says
+/// nothing about the document ([`held_as_not_registered`]). Whoever tells the two apart reads this
+/// text: the relation below, and the maintenance page over its own rows. `db::invariant_scan`
+/// states the same by itself.
+macro_rules! waits_for_the_tax_service_sql {
+    () => {
+        "(dr.routing_class = 'TransientRetry' \
+          OR (dr.evidence_kind = 'Rejected' AND dr.evidence_text = 'NotRegisteredRro' \
+              AND (fd.offline_fiscal_no IS NOT NULL OR fd.doc_type = 'OFFLINE_SESSION_END')))"
+    };
+}
+pub(crate) use waits_for_the_tax_service_sql;
+
 /// The resting TRANSIENT hold, as one relation: the reservation is `OUTCOME_OBSERVED` +
-/// `PENDING_APPLY` with `routing_class = 'TransientRetry'`, it is the node's active reservation at
-/// the node's current delivery generation, and its document rests `SENDING`. Aliases: `dr`
-/// (`delivery_reservation`), `fd` (`fiscal_documents`), `ns` (`node_state`).
+/// `PENDING_APPLY`, the tax service is waited for ([`waits_for_the_tax_service_sql!`]), it is the
+/// node's active reservation at the node's current delivery generation, and its document rests
+/// `SENDING`. Aliases: `dr` (`delivery_reservation`), `fd` (`fiscal_documents`), `ns` (`node_state`).
 ///
-/// Shared, verbatim, by the held resolver's re-read of the hold
-/// (`services::reconciliation::held_resolution`) and by [`authorize_resend`], so the hold the
-/// resolver reasons about and the hold a resend is permitted for are the same rows. Callers append
-/// `AND …` for their key. Only ever interpolated as this compile-time constant (no user input).
-pub const HELD_TRANSIENT_HOLD_FROM_WHERE: &str = "FROM delivery_reservation dr \
+/// Shared, verbatim, by everything that reasons about such a hold: the held-evidence probe's
+/// question, the held resolver's re-read of it (`services::reconciliation::held_resolution`), the
+/// interrupted drain and [`authorize_resend`] — so the hold the resolver reasons about and the hold a
+/// resend is permitted for are the same rows. Callers append `AND …` for their key. Only ever
+/// interpolated as this compile-time constant (no user input).
+pub const HELD_TRANSIENT_HOLD_FROM_WHERE: &str = concat!(
+    "FROM delivery_reservation dr \
      JOIN fiscal_documents fd \
        ON fd.document_id = dr.document_id AND fd.fiscal_number = dr.fiscal_number \
      JOIN node_state ns ON ns.fiscal_number = dr.fiscal_number \
      WHERE dr.state = 'OUTCOME_OBSERVED' \
        AND dr.apply_state = 'PENDING_APPLY' \
-       AND dr.routing_class = 'TransientRetry' \
-       AND dr.reservation_id = ns.active_delivery_reservation_id \
+       AND ",
+    waits_for_the_tax_service_sql!(),
+    " AND dr.reservation_id = ns.active_delivery_reservation_id \
        AND dr.authorized_generation = ns.delivery_generation \
-       AND fd.state = 'SENDING'";
+       AND fd.state = 'SENDING'"
+);
 
-/// The resting hold WHATEVER its routing class: [`HELD_TRANSIENT_HOLD_FROM_WHERE`] without its
-/// `routing_class` clause (a unit test pins the two together), the same aliases. The operator's
+/// The resting hold WHATEVER its class: [`HELD_TRANSIENT_HOLD_FROM_WHERE`] without its
+/// `waits_for_the_tax_service_sql!` clause (a unit test pins the two together), the same aliases.
+/// The operator's
 /// "send it again" ([`ResendAuthority::Operator`], bd `PRRO_GATE-frt` part 3) is permitted for the
 /// hold of a definite refusal too, so its permit and its checks
 /// (`services::reconciliation::delivery_retry`) read this relation and judge the class
@@ -685,7 +705,7 @@ pub enum ResendAuthority {
     /// held document's predecessor (for the register's first document: no check at all): a resting
     /// hold ([`RESTING_HOLD_FROM_WHERE`]) whose routing class is one that action sends again
     /// (`delivery_retry::class_sent_again`): OFFLINE origin, or an ONLINE `TransientRetry` hold of
-    /// one of the resolver's document types or of the session's held END; not a hold boot restored,
+    /// one of the resolver's document types; or the session's held END; not a hold boot restored,
     /// the bytes equal to the first send's. For an offline document NO seed check (its
     /// predecessor is proven on the wire, by that `lastChk`); an online one keeps the resolver's.
     /// NO cap (every operator re-send is a person's recorded decision; the cap guards the automatic
@@ -816,9 +836,10 @@ impl ResendPermit {
 /// Why [`authorize_resend`] refused. Nothing is written by the refusal itself; no wire I/O follows.
 #[derive(Debug, thiserror::Error)]
 pub enum ResendRefused {
-    /// Not a resting transient hold: the reservation is not `OUTCOME_OBSERVED` + `PENDING_APPLY` +
-    /// `TransientRetry`, or not the node's active reservation at the current generation (a ruling
-    /// applied it, a newer send superseded it), or its document no longer rests `SENDING`.
+    /// Not a resting transient hold: the reservation is not `OUTCOME_OBSERVED` + `PENDING_APPLY`
+    /// with the tax service waited for ([`waits_for_the_tax_service_sql!`]), or not the node's active
+    /// reservation at the current generation (a ruling applied it, a newer send superseded it), or
+    /// its document no longer rests `SENDING`.
     #[error(
         "not a resting transient hold (applied, superseded, other routing class, or not SENDING)"
     )]
@@ -872,8 +893,8 @@ pub enum ResendRefused {
 ///      gateway may ask about the register and sends nothing for it
 ///      ([`ResendRefused::RegistrationNotConfirmed`]);
 ///   1. the reservation is a resting transient hold ([`HELD_TRANSIENT_HOLD_FROM_WHERE`]) —
-///      `OUTCOME_OBSERVED` + `PENDING_APPLY` + `TransientRetry`, the node's active reservation at the
-///      current generation, its document `SENDING` ([`ResendRefused::NotHeld`]);
+///      `OUTCOME_OBSERVED` + `PENDING_APPLY`, the tax service waited for, the node's active reservation
+///      at the current generation, its document `SENDING` ([`ResendRefused::NotHeld`]);
 ///   2. scope: a document type the held resolver resolves
 ///      (`held_resolution::AUTO_RESOLVABLE_DOC_TYPES`, [`ResendRefused::NotResendableType`]); online
 ///      origin ([`ResendRefused::OfflineOrigin`]); not a hold that boot restored around a lost
@@ -905,7 +926,8 @@ pub enum ResendRefused {
 /// an online document only of the types of step 2 or the session's held END
 /// ([`ResendRefused::NotResendableType`]), its class
 /// one the operator's action sends again (`delivery_retry::class_sent_again` — online only
-/// `TransientRetry`, [`ResendRefused::ClassNotRetried`]), not a hold boot restored; step 3 the same;
+/// `TransientRetry`, and the held END, whatever its class; [`ResendRefused::ClassNotRetried`]), not
+/// a hold boot restored; step 3 the same;
 /// step 4 for an online document only (an offline one's predecessor the `lastChk` proved); step 5
 /// does not apply (no cap); step 6 the same, without the never-left exception.
 ///
@@ -1027,7 +1049,7 @@ pub(crate) async fn authorize_resend(
             if online && !held_end && !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
                 return Err(ResendRefused::NotResendableType { doc_type });
             }
-            if !class_sent_again(online, routing_class.as_deref()) {
+            if !held_end && !class_sent_again(online, routing_class.as_deref()) {
                 return Err(ResendRefused::ClassNotRetried {
                     class: routing_class,
                 });
@@ -1289,6 +1311,7 @@ pub async fn record_outcome(
     let node_effect = outcome.node_effect();
     let reservation_id = obs.reservation_id();
     let never_left_evidence = is_never_left_evidence(Some(cols.kind), cols.text.as_deref());
+    let not_registered = is_not_registered_evidence(Some(cols.kind), cols.text.as_deref());
 
     // Record-then-apply commit under the full authority CAS + the CALL_STARTED predicate.
     let updated = sqlx::query(
@@ -1353,17 +1376,21 @@ pub async fn record_outcome(
     //       node is STOP_MODE|BLOCKED) recognises this as a legitimate hold, not an orphan.
     // `NodeBlocked` (-11 offline) is handled by the BLOCKED branch below and already satisfies the
     // exemption; the query short-circuits on non-reject leaves (no read for Accepted/Unknown).
+    // The session's END answered `-13` is held the same way (`held_as_not_registered`).
     let offline_reject_hold =
         cols.kind == "Rejected" && node_effect != NodeEffect::NodeBlocked && {
-            let offline_fiscal_no: Option<Option<i64>> = sqlx::query_scalar(
-                "SELECT offline_fiscal_no FROM fiscal_documents WHERE document_id = ?",
+            let doc: Option<(String, Option<i64>)> = sqlx::query_as(
+                "SELECT doc_type, offline_fiscal_no FROM fiscal_documents WHERE document_id = ?",
             )
             .bind(DbDocumentId(obs.document_id()))
             .fetch_optional(&mut **tx)
             .await
             .map_err(RecordError::Db)?;
             // offline-origin ⟺ offline_fiscal_no IS NOT NULL (mirrors apply_outcome's `online`).
-            matches!(offline_fiscal_no, Some(Some(_)))
+            doc.is_some_and(|(doc_type, offline_fiscal_no)| {
+                let online = offline_fiscal_no.is_none();
+                !online || (not_registered && held_as_not_registered(&doc_type, online))
+            })
         };
 
     // A send that never left (see `is_never_left_evidence`) of a document `apply_outcome` aborts:
@@ -1431,6 +1458,21 @@ pub fn is_never_left_evidence(kind: Option<&str>, text: Option<&str>) -> bool {
 /// document of a drain, already issued offline).
 pub fn never_left_abortable(doc_type: &str, online: bool) -> bool {
     online && matches!(doc_type, "SELL" | "RETURN" | "SERVICE_IN" | "SERVICE_OUT")
+}
+
+/// The recorded evidence of the answer `-13`, "this register is not registered" (bd
+/// `PRRO_GATE-6ax5`). Never `-14` (`NotRegisteredSigner`), which shares its class.
+pub fn is_not_registered_evidence(kind: Option<&str>, text: Option<&str>) -> bool {
+    kind == Some("Rejected") && text == Some("NotRegisteredRro")
+}
+
+/// Does a document answered `-13` ([`is_not_registered_evidence`]) rest as a hold that waits for the
+/// tax service, as after a lost answer? A document of the DRAIN does — the answer is about the
+/// register and says nothing of a document that was issued already: every offline-issued one, and the
+/// session's END, which only the drain sends. Any other online document is refused by it, unnumbered:
+/// `REJECTED`. [`waits_for_the_tax_service_sql!`] says the same of the rows.
+pub fn held_as_not_registered(doc_type: &str, online: bool) -> bool {
+    !online || doc_type == "OFFLINE_SESSION_END"
 }
 
 /// The audit event of a never-left document's `Sending → Aborted` move ([`apply_outcome`]).
@@ -1647,8 +1689,12 @@ pub async fn apply_outcome(
             stamped_sfn = Some(sfn);
         }
         Some("Rejected") => {
-            // Offline-origin reject is an operator HOLD (§3.2 row 5).
-            if !online {
+            // Offline-origin reject is an operator HOLD (§3.2 row 5); the session's END answered
+            // `-13` waits for the tax service.
+            if !online
+                || (is_not_registered_evidence(Some("Rejected"), evidence_text.as_deref())
+                    && held_as_not_registered(&doc_type, online))
+            {
                 return Err(ApplyError::HeldNotAutoRelease);
             }
             // Online-origin: `-12` (MacReseedPending) and `-6` (OperatorEscalation) are held
@@ -2672,7 +2718,7 @@ mod tests {
     /// class clause, word for word: the two relations cannot drift apart.
     #[test]
     fn the_resting_hold_is_the_transient_hold_without_its_class() {
-        let class_clause = "AND dr.routing_class = 'TransientRetry' ";
+        let class_clause = concat!("AND ", waits_for_the_tax_service_sql!(), " ");
         assert_eq!(
             HELD_TRANSIENT_HOLD_FROM_WHERE.matches(class_clause).count(),
             1

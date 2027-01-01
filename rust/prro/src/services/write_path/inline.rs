@@ -1498,6 +1498,28 @@ pub async fn run(
     .await
 }
 
+/// Does a suspicion about the registration forbid the request's register, in the mode it is in now,
+/// to mint a document (`registration_check::forbids_minting`)? Cannot be read — the request is
+/// refused, nothing minted.
+async fn minting_forbidden(pool: &SqlitePool, row: &InboxRow) -> Result<bool, FiscalError> {
+    let asked = async {
+        match node_state::get(pool, &row.fiscal_number).await? {
+            Some(node) => {
+                registration_check::forbids_minting(pool, &row.fiscal_number, node.mode).await
+            }
+            // No state row: the acquire refuses it by its own reason.
+            None => Ok(false),
+        }
+    };
+    asked.await.map_err(|e: sqlx::Error| {
+        tracing::error!(error = %e, "the register's registration readings could not be read");
+        FiscalError::Internal {
+            request_id: row.request_id,
+            code: codes::ACQUIRE_INTERNAL,
+        }
+    })
+}
+
 /// The shared staged pipeline (acquire → sign → dispatch → send → confirm →
 /// advance → finalize) for an ALREADY-BUILT `command`.  Both the
 /// SELL/RETURN/SHIFT_OPEN path (via `build_canonical`) and the live Z path
@@ -1528,20 +1550,36 @@ async fn run_staged(
         .as_deref()
         .expect("build_canonical/build_z_canonical guarantees driver_id present");
 
-    // While the tax service's "not registered" stands, the acquire's guard refuses every document
-    // (`stage_acquire`, Step 3a′). The request goes to it as a BLOCKED register's does: no move
-    // offline, no count of offline codes with an answer of its own, no session BEGIN (each would be
-    // a spent attempt). Nothing changes on the way: a reading is recorded only under the caller's
-    // per-FN lease.
-    let suspected = registration_check::suspicion_stands(pool, &row.fiscal_number)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "the register's registration readings could not be read");
-            FiscalError::Internal {
+    // While the tax service's "not registered" stands, the acquire's guard refuses a document of a
+    // register that is not offline (`stage_acquire`, Step 3a′). The request goes to it as a BLOCKED
+    // register's does: no look at the connection, no count of offline codes with an answer of its
+    // own, no session BEGIN (each would be a spent attempt). A register that works offline is not
+    // the subject: everything below is as without the suspicion. Nothing changes on the way: a
+    // reading is recorded only under the caller's per-FN lease.
+    let mut suspected = minting_forbidden(pool, row).await?;
+    // Where the config says so, that register goes offline now, by the outage's own door and rules
+    // (`auto_entry::enter`); where it may not, it is refused as without the setting. The request's
+    // own document is what the codes are counted for. Boxed: this future must not grow by it.
+    if suspected && budget_gate.enter_on_not_registered {
+        use crate::services::offline_sync::auto_entry::{enter, Trigger};
+        let entered = Box::pin(enter(
+            pool,
+            budget_gate.clock,
+            budget_gate.toggles,
+            &row.fiscal_number,
+            Trigger::NotRegistered,
+            doc_type,
+        ))
+        .await;
+        if let Err(e) = entered {
+            tracing::error!(error = %e, "automatic offline entry (not registered): decision failed");
+            return Err(FiscalError::Internal {
                 request_id,
                 code: codes::ACQUIRE_INTERNAL,
-            }
-        })?;
+            });
+        }
+        suspected = minting_forbidden(pool, row).await?;
+    }
 
     // Automatic entry into OFFLINE on an outage (`offline_sync::auto_entry`).  FIRST in
     // the pre-mint lane: it may change the register's mode, and every gate below reads
@@ -3561,7 +3599,7 @@ async fn run_z_dispatch(
                 ShiftState::Closed | ShiftState::ClosingLocalPendingDrain
             ) && stage_acquire::works_as(ns.mode).is_some()
                 && matches!(
-                    registration_check::suspicion_stands(pool, &fiscal_number).await,
+                    registration_check::forbids_minting(pool, &fiscal_number, ns.mode).await,
                     Ok(false)
                 ) =>
         {

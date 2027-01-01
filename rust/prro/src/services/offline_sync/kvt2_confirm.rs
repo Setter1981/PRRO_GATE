@@ -564,7 +564,8 @@ pub(crate) async fn confirm_drain_doc(
             },
         },
         Reading::NoAnswer | Reading::SaysNothing(_) | Reading::Refused { .. } => {
-            unanswered = !matches!(about.reading, Reading::Refused { .. });
+            unanswered = !matches!(about.reading, Reading::Refused { .. })
+                || about.reading.is_not_registered();
             let words = asked.reason();
             Kvt2ConfirmOutcome::Hold {
                 reason: match asked.reply {

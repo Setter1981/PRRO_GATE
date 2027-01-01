@@ -19,10 +19,11 @@
 | An ONLINE sale, return, service cash, cash advance, shift open or Z report is held after a lost answer and the service's own three attempts are spent (the register `STOP_MODE`, no offline session) | «Передати ще раз» / `prro admin retry-delivery --config <path> --fn <FN>` — the same document sent once more after the tax service's latest document is checked; accepted, the register works on (§3.5). An online `SHIFT_CLOSE` is not sent again — its ruling |
 | The offline session's END is held after a lost answer (the register `STOP_MODE`, the whole backlog delivered, no shift in manual reconciliation) | nothing at first — the service heals it by itself once the tax service answers, and the session closes; its own three attempts spent: «Передати ще раз» (§3.5). It is never ruled `not-accepted` (exit 65, `SESSION_END_ONLY_DELIVERED`) |
 | The status says `OFFLINE_SESSION_END_REFUSED` (the tax service's code in `offline_session.end_refused_code`), the maintenance page «ДПС відмовила завершити офлайн-сесію…»: the register stays `GOING_ONLINE` and sells nothing, every offline document delivered | remove the cause (`-14` — register the cashier's key with the tax service), then «Передати ще раз» / `prro admin retry-delivery --config <path> --fn <FN>`: a NEW END is made and sent, the session closes, the register is `ONLINE`. Without the press the service makes a new one by itself an hour after each refusal, five in all; after them — `OFFLINE_END_ATTEMPTS_EXHAUSTED` — only the press does (§3.5) |
+| The status says `OFFLINE_SESSION_FINALIZE_REFUSED`, the maintenance page «Офлайн-документи передано, але офлайн-сесію не вдається закрити…»: the register stays `GOING_ONLINE` and sells nothing | nothing to press — call support. The journal's ERROR row `OFFLINE_DRAIN_FINALIZE_REFUSED` names the shift closed offline that cannot be closed (`detached_shift_id`), its closing documents and why: usually its Z waits for a person's decision (§3.7), or a second one is undecided. The service tries again on every drain pass; once the cause is gone the session closes by itself and the reason disappears |
 | A request for offline codes got no answer (`OFFLINE_CODES_REQUEST_AMBIGUOUS`; status `CODES_REQUEST_PENDING_CHECK`) | nothing — the service asks the tax service at once and before every next request whether it processed the lost one, and moves the chain accordingly (`OFFLINE_CODES_REQUEST_CLEARED`); a request made before that is settled is refused `CODES_REQUEST_PENDING_CLEAR` with nothing sent (§6e, "A code request whose answer was lost") |
 | The status says `TAX_ANSWER_BEHIND`, the maintenance page «ДПС відповідає із запізненням: документ № … чекає підтвердження з …» | nothing at first — sales go on and the service asks again every minute; a Z report is refused until a waiting receipt is confirmed; longer than an hour — support (§3.6) |
 | The status says `DOCUMENT_NOT_CONFIRMED`, the maintenance page «Документ № … шлюз не зміг підтвердити в ДПС …» | «Перевірити в ДПС ще раз» / `prro admin recheck-document --config <path> --fn <FN> --document <document id>` — the same question put to the tax service once more, nothing is sent; still not confirmed — support (§3.7) |
-| The status says `REGISTRATION_NOT_CONFIRMED`, the maintenance page «ДПС відповіла, що касу не зареєстровано, і це ще не підтверджено» | look the register up in the taxpayer's cabinet; the service asks again by itself every 10 minutes — registered: the block is lifted by itself; the same answer an hour or more later: the register is finished, `DEREGISTERED` (§3.8) |
+| The status says `REGISTRATION_NOT_CONFIRMED`, the maintenance page «ДПС відповіла, що касу не зареєстровано. Іноді це помилка самої ДПС…» | the shop goes on OFFLINE: «Перейти в офлайн» / `prro admin go-offline`; look the register up in the taxpayer's cabinet. The service asks again by itself every 10 minutes and returns the register online once the tax service says "registered". It never ends the register by itself; a person does, only when the cancellation is real: `prro admin deregister` (§3.8) |
 | FN seeing repeated Tier 1 warnings (>= 10 holds) | Investigate DPS / cert / network; intervene preventively if pattern persists |
 | `TRANSPORT_TRACE_ORPHAN_CLOSED` audit spike | Investigate host stability (OOM / SIGKILL / power events) |
 | Pre-pilot deployment | Run `prro doctor --config <path>` preflight checks |
@@ -245,9 +246,21 @@ again; the next drain tick then closes the session and the register is back `ONL
 difference: while the tax service cannot be asked the register stays STOPPED — it does not go back
 to selling offline over a held END — until the tax service answers. A person may rule it `accepted`
 with the tax service's number, or press «Передати ще раз»; `not-accepted` is refused
-(`SESSION_END_ONLY_DELIVERED`, exit 65): a session has one END, and only its delivery closes it. A
-REFUSED END (the tax service answered with a code) still stops the register with its shifts in manual
-reconciliation and needs a ruling. If the tax service refuses a held END sent AGAIN, nothing changes:
+(`SESSION_END_ONLY_DELIVERED`, exit 65): an END that may have been taken is asked about and sent again,
+never given up. A REFUSED END (the tax service answered with a code) is made anew
+(`OFFLINE_SESSION_END_REFUSED`, the table at the top).
+
+**An END answered with something the service cannot use** (another number than the END's, a code of a
+failure of its own; bd `PRRO_GATE-m76n`, `PRRO_GATE-pp16`) stops the register with its shifts in manual
+reconciliation: a person looks in the taxpayer's cabinet and rules it. The tax service holds the END —
+`accepted` with its number: the shifts return at once, the next drain tick closes the session, the
+register is `ONLINE`. It does not — `not-accepted`: the shifts return at once, the register waits
+`GOING_ONLINE` with `OFFLINE_SESSION_END_REFUSED` in the status, and another END is made: at once by
+«Передати ще раз», else by the service itself an hour later. If the shifts did not return (the service
+died in the middle): after `accepted` — «Продовжити передачу»; after `not-accepted` the next drain pass
+returns them.
+
+If the tax service refuses a held END sent AGAIN, nothing changes:
 the register stays `STOP_MODE` with no shift in manual reconciliation, and the person sees only a
 `HELD_RESEND_RESULT` row (verdict `Refused`) or, after a press, "Податкова знову відмовила"
 (`DELIVERY_RETRY_REFUSED_AGAIN`). Press «Передати ще раз» again later; rule it `accepted` only if the
@@ -354,9 +367,22 @@ none do, and only «решту скасувати» for the session's BEGIN or a
   same way.
 - **Refused, nothing changed, exit 65**: `DELIVER_REST_OVER_SESSION_BEGIN`,
   `DELIVER_REST_OVER_SHIFT_OPEN` (rule `not-accepted-offline`), `DELIVER_REST_NOT_AN_OFFLINE_DOCUMENT`
-  (rule `not-accepted`); and, as `not-accepted-offline` is, while a shift closed offline stands before
-  the current one.
+  (rule `not-accepted`), `DELIVER_REST_OVER_DETACHED_SHIFT_CLOSE` (below).
 - With no document behind the held one the two rulings do the same.
+
+**Beside a shift closed offline** (the next shift was opened in the same outage, the first one is not
+delivered yet; bd `PRRO_GATE-dary`). The tax service refuses a receipt — of the closed shift or of the
+open one — and both shifts stand in manual reconciliation. The page offers «Не прийнято ДПС — решту
+передати» and says why the other ruling is not there: "cancel the rest" would cancel the next shift's
+opening and is refused (exit 65). Press it only when the cause cannot be removed: that receipt alone is
+given up, everything behind it goes as it was printed — the closed shift's Z, the next shift's opening,
+its receipts — the closed shift is closed, the register is `ONLINE` with the open one. The Z of the
+receipt's shift still counts it (`z_carries_ruled_out`, for the accountant), and on a register whose cash
+is carried so does the opening cash of the next shift: ring the sale again and its cash is counted twice
+— take it out by a service withdrawal of the same sum. When the refused document is the Z of the closed
+shift itself, neither ruling is possible (`DELIVER_REST_OVER_DETACHED_SHIFT_CLOSE`: that shift would be
+open again beside the next one); nor for the session's BEGIN or a shift opening there. Remove the cause
+and press «Передати ще раз»; otherwise support.
 
 **After `not-accepted-offline`** (and after `not-accepted-offline-deliver-rest`, whose kept documents
 are delivered first) the register comes back by itself. A refusal had put the shift in
@@ -567,7 +593,31 @@ Every press that is not refused leaves an Info row `OPERATOR_DOCUMENT_RECHECK_RE
 document, before the question is put; `request_reopened` says whether its request had been closed, and
 `request_id` names it then.
 
-### 3.8 Is the register still registered? (`REGISTRATION_NOT_CONFIRMED`, `check-registration`)
+### 3.8 Is the register still registered? (`REGISTRATION_NOT_CONFIRMED`, `check-registration`, `deregister`)
+
+**When the tax service says "the register is not registered".** It may be its own fault: on 2026-12-28 its
+production server said so about EVERY register, for hours. So the gateway only marks the register and
+ends nothing.
+
+1. The shop goes on **offline**: «Перейти в офлайн» on the maintenance page, or
+   `prro admin go-offline --config <path> --fn <FN> --reason "…"`. Receipts, returns and the Z report are
+   issued as in any offline, within the usual limits (36 h in a row, 168 h a month) and with the offline
+   codes the register has: no new ones are requested meanwhile. Online the register refuses every document
+   `503 NODE_BLOCKED`. A register that was offline already just goes on.
+2. Look the register up in the taxpayer's cabinet.
+3. **Registered there** — wait. The service asks every 10 minutes; at "registered" the register returns
+   online by itself and delivers what it issued. Do not press «Повернутися онлайн»: it is refused until
+   then.
+4. **Really cancelled** — an hour or more after the first such answer: «Зняти касу з обліку назавжди» /
+   `prro admin deregister` (below). It cannot be undone. Register a new one.
+
+A gateway that should go offline for this cause without a person: `[offline]
+auto_enter_on_not_registered = true` (default `false`). The next document of an `ONLINE` register then
+takes it offline (`AUTO_GO_OFFLINE`, its `reason` names the cause), where its shift is open and the limits
+and the codes allow it; where they do not, it stays `ONLINE` and refuses, with one
+`AUTO_GO_OFFLINE_NOT_ENTERED` row (`trigger` `REGISTRATION_NOT_CONFIRMED`) per reason.
+
+**How the service asks.**
 
 The service asks the tax service whether it still holds each register (`infoRro`): at the start, then
 every `[registration] check_every_secs` (default 21600 — 6 h; 600..86400), and at once — within half a
@@ -576,23 +626,30 @@ the audit log:
 
 | Row | The tax service said | What follows |
 |---|---|---|
-| `REGISTRATION_CHECK_REGISTERED` (Info) | the register is registered | a suspicion ends; the block it caused is lifted (`REGISTRATION_CONFIRMED_BLOCK_LIFTED`) |
-| `REGISTRATION_CHECK_NOT_REGISTERED` (Warning) | `-13`, not registered | the first: a **suspicion** — a register that may sell is `BLOCKED` (`REGISTRATION_NOT_CONFIRMED`); one that was stopped or blocked already stays as it is (`REGISTRATION_NOT_CONFIRMED_OVER_STOP`). The same answer an hour or more after the first, with no "registered" between: the register is `DEREGISTERED`, for good |
+| `REGISTRATION_CHECK_REGISTERED` (Info) | the register is registered | a suspicion ends; the term of an offline ordered while it stood is dropped, so the ordinary probe returns the register (one ordered before it runs to its end) |
+| `REGISTRATION_CHECK_NOT_REGISTERED` (Warning) | `-13`, not registered | the first: a **suspicion** — one Error row `REGISTRATION_NOT_CONFIRMED` (`REGISTRATION_NOT_CONFIRMED_OVER_STOP` on a register that was stopped or blocked anyway). No node mode is changed, however often and however long the answer repeats |
 | `REGISTRATION_CHECK_SAYS_NOTHING` (Info) | no answer, or any other code (`-14` "not this signer's" included) | nothing |
 
-**While the suspicion stands** no document of the register is issued, whatever its node mode: a register
-that has left its stop meanwhile (the held document settled, a tip block lifted) answers `503
-NODE_BLOCKED` as a blocked one, the automatic Z waits, a stopped register does not start selling
-offline, and the offline backlog is not delivered. The gateway still asks the tax service about the
-register (its latest check settles a held document that was taken) and sends nothing for it: a held
-document is not sent again, and offline codes are not requested, by the service or by a person
-(`request-offline-codes` is refused `REGISTRATION_NOT_CONFIRMED`, exit 75). The status carries `REGISTRATION_NOT_CONFIRMED` in
-every node mode, the service asks every 10 minutes, and `reset-stop-mode`, `resolve-operator-pending`, `resume-delivery` and
-`retry-delivery` (the same buttons of the page too) are refused `REGISTRATION_NOT_CONFIRMED`, exit 75,
-with nothing changed: repeat after the suspicion has ended.
+**While the suspicion stands** nothing is sent for the register:
 
-**What to do**: look the register up in the taxpayer's cabinet. Registered there — wait, the next answer
-lifts the block. To ask now: «Перевірити реєстрацію каси» on the maintenance page, or
+- `ONLINE`: every document is refused `503 NODE_BLOCKED` (the same key later), the automatic Z waits.
+- `OFFLINE` (and `GOING_OFFLINE`): the register works as in any offline, the automatic Z too. It does not
+  return online: the probe passes it by, `go-online` is refused `REGISTRATION_NOT_CONFIRMED`, exit 65.
+- `GOING_ONLINE`: the offline backlog is not delivered; within a minute the register is back `OFFLINE` in
+  the same session (`OFFLINE_DRAIN_INTERRUPTED`, `cause` `not_registered`). The same when a document of
+  the backlog is itself answered `-13`: it is held as after a lost answer (§3.5), nobody has to rule on
+  it, and the service settles it once the tax service knows the register again. One exception: the
+  offline session's END is already made — the register waits as it is.
+- `STOP_MODE`: the register stays stopped, also when the link drops.
+
+The gateway still asks the tax service about the register (its latest check settles a held document that
+was taken). A held document is not sent again, and offline codes are not requested, by the service or by a
+person (`request-offline-codes` is refused `REGISTRATION_NOT_CONFIRMED`, exit 75). The status carries
+`REGISTRATION_NOT_CONFIRMED` in every node mode, the service asks every 10 minutes, and `reset-stop-mode`,
+`resolve-operator-pending`, `resume-delivery` and `retry-delivery` (the same buttons of the page too) are
+refused `REGISTRATION_NOT_CONFIRMED`, exit 75, with nothing changed: repeat after the suspicion has ended.
+
+**To ask now**: «Перевірити реєстрацію каси» on the maintenance page, or
 
 ```bash
 prro admin check-registration --config <path> --fn <FN>
@@ -600,15 +657,34 @@ prro admin check-registration --config <path> --fn <FN>
 
 | Command prints | Exit | Meaning |
 |---|---|---|
-| `REGISTERED … mode_after=…` | 0 | registered; `mode_after` — the mode after the block was lifted, `unchanged` when there was none |
-| `NOT_CONFIRMED … confirm_in_secs=…` | 65 | not registered; another such answer finishes the register no earlier than after this time. Asking more often does not shorten it |
-| `DEREGISTERED … undelivered_documents=…` | 65 | confirmed: the register is finished; register a new one |
+| `REGISTERED … mode_after=…` | 0 | registered; `mode_after` — the mode, when the answer changed it, else `unchanged`. `BLOCKED` — the register's latest document was compared with the tax service's, as at a start, and they differ (`TIP_GUARD_STALE_LEDGER`, §1) |
+| `NOT_CONFIRMED … confirm_in_secs=…` | 65 | not registered; after this time a person MAY confirm that the register is finished (`deregister`). Asking more often does not shorten it |
 | `NO_ANSWER …` | 75 | nothing was concluded; ask later |
 
-**After the block is lifted** a register that was blocked over a document whose delivery is not settled
-goes to `STOP_MODE`, not back to selling: the service settles the document as usual (§3.5), and only
-then the register works. Any other register returns to `ONLINE` (to `GOING_ONLINE` with an offline
-session still to deliver), its latest document compared with the tax service's first, as at a start.
+**The register is finished** — a person's word only: «Зняти касу з обліку назавжди» on the maintenance
+page (the register's number has to be typed), or
+
+```bash
+prro admin deregister --config <path> <FN> --i-am-sure
+```
+
+It asks the tax service once more and finishes the register only if the answer is "not registered" again.
+`DEREGISTERED` is final: no more documents, and what was not delivered never will be (the command names how
+many; the Critical row `REGISTER_DEREGISTERED` names each document and who pressed). Refused, nothing
+changed:
+
+| Code | Exit | Meaning | Action |
+|---|---|---|---|
+| `DEREGISTRATION_NOT_SUSPECTED` | 65 | the tax service's last word is not "not registered" | nothing to confirm; `check-registration` asks now |
+| `DEREGISTRATION_TOO_EARLY` | 65 | the first such answer is less than an hour old | wait the seconds it names |
+| `REGISTER_IS_REGISTERED` | 65 | asked just now, the tax service says the register IS registered | nothing: the suspicion is over |
+| `DEREGISTRATION_CHECK_UNAVAILABLE` | 75 | the tax service gave no answer that says | repeat later |
+
+**A register blocked or finished by version 0.2.5.** That version blocked a register at the first such
+answer: the first start of this one lets it out (`REGISTRATION_BLOCK_OF_OLDER_VERSION_LIFTED`; over a
+document whose delivery is not settled it goes to `STOP_MODE` and the service settles the document,
+§3.5), the suspicion itself stays until the tax service answers. A register that version made
+`DEREGISTERED` stays so: the mode is final.
 
 ---
 
@@ -1011,9 +1087,9 @@ take it out of the register's figure by a service withdrawal of the same sum; if
 before the Z was delivered and no next shift was open, the next shift opens without that cash, and
 ringing the sale again puts it right.
 
-*A held OFFLINE receipt refused by the tax service after the next shift was opened* cannot be ruled
-"not accepted": both rulings are refused while a shift closed offline stands before the current one
-(§3.5). Remove the cause and press «Передати ще раз»; if the tax service will not take it, support.
+*A held OFFLINE receipt refused by the tax service after the next shift was opened*: remove the cause and
+press «Передати ще раз»; if the tax service will not take it, «Не прийнято ДПС — решту передати» gives up
+that receipt alone (§3.5, "Beside a shift closed offline"). "Cancel the rest" is refused there.
 
 *If the tax service then does not confirm such a receipt* (it goes to manual reconciliation, §3.7), the
 Z stays as it was signed and delivered, with the receipt in it. What a person sees until it is settled:

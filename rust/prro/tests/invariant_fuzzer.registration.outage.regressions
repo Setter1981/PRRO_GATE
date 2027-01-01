@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 15cbce9cf5d6427346ce4d504b0b3682caf8d3dc3b0266f60dac1510cf29fb9a # the model before "not registered" stopped blocking a register: an outage's register struck off first, then a Z, a new shift, receipts and a return online under the suspicion

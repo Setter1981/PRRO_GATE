@@ -305,7 +305,8 @@ impl InlineWritePath {
             self.clock.as_ref(),
             self.app.config().offline.enforcement_toggles(),
         )
-        .with_lifted_limits(self.app.config().offline.lifted_limits());
+        .with_lifted_limits(self.app.config().offline.lifted_limits())
+        .entering_on_not_registered(self.app.config().offline.auto_enter_on_not_registered);
         let own_probe = self.endpoint_probe(registry, fn_id);
         let probe: Option<&dyn DpsReachability> = match self.reachability.as_deref() {
             Some(injected) => Some(injected),

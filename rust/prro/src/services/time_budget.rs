@@ -538,6 +538,10 @@ pub struct TimeBudgetGate<'a> {
     /// (`services::offline_sync::auto_entry`). `None` — off: nothing probes, nothing
     /// changes. Only the production binding turns it on, from config.
     pub auto_entry: Option<crate::services::offline_sync::auto_entry::AutoEntry<'a>>,
+    /// The automatic entry into OFFLINE while the tax service says "not registered"
+    /// (`[offline] auto_enter_on_not_registered`), independent of `auto_entry`. Only the
+    /// production binding sets it, from config.
+    pub enter_on_not_registered: bool,
     /// The register's loaded operator keys, so an offline session BEGIN that opens a session
     /// inside an open shift is signed with the SHIFT OPENER's key, whoever's document opens
     /// the session (E11 / E11b — `inline::begin_signer`). `None`: the BEGIN is signed with
@@ -565,6 +569,7 @@ impl<'a> TimeBudgetGate<'a> {
             clock,
             toggles,
             auto_entry: None,
+            enter_on_not_registered: false,
             register_keys: None,
             unsettled_codes: None,
             lifted: Default::default(),
@@ -620,6 +625,13 @@ impl<'a> TimeBudgetGate<'a> {
         auto_entry: crate::services::offline_sync::auto_entry::AutoEntry<'a>,
     ) -> Self {
         self.auto_entry = Some(auto_entry);
+        self
+    }
+
+    /// The same gate entering offline under "not registered" when `on` (see
+    /// `enter_on_not_registered`).
+    pub fn entering_on_not_registered(mut self, on: bool) -> Self {
+        self.enter_on_not_registered = on;
         self
     }
 }

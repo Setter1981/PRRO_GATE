@@ -196,8 +196,9 @@ pub const AUDIT: &[AuditKind] = &[
     ),
     environment(
         "AUTO_GO_OFFLINE",
-        "Зв'язку з податковою немає: каса сама перейшла в офлайн і продає далі. Коли зв'язок \
-         з'явиться, шлюз поверне її онлайн сам; нічого робити не треба.",
+        "Зв'язку з податковою немає або вона каже, що касу не зареєстровано: каса сама перейшла в \
+         офлайн і продає далі. Коли податкова відповість як слід, шлюз поверне її онлайн сам; \
+         нічого робити не треба.",
     ),
     environment(
         "SEND_NEVER_LEFT_ABORTED",
@@ -206,8 +207,9 @@ pub const AUDIT: &[AuditKind] = &[
     ),
     environment(
         "OFFLINE_DRAIN_INTERRUPTED",
-        "Зв'язок пропав під час передачі офлайн-документів. Каса знову продає офлайн, передача \
-         продовжиться сама; нічого робити не треба.",
+        "Під час передачі офлайн-документів зв'язок пропав або податкова відповіла, що касу не \
+         зареєстровано. Каса знову продає офлайн, передача продовжиться сама; нічого робити не \
+         треба.",
     ),
     environment(
         "OFFLINE_DRAIN_SKIPPED_TIP_NOT_READ",
@@ -308,11 +310,12 @@ pub const AUDIT: &[AuditKind] = &[
         "Запит відхилено: податкова ще не відповіла про попередній документ каси. Щойно відповість, \
          каса запрацює сама; нічого робити не треба.",
     ),
-    // It said once that it does not hold the register: blocked until it says so again, or not.
+    // It says that it does not hold the register: online nothing is issued until it says it does.
     tax_service(
         deregistered::REGISTRATION_NOT_CONFIRMED,
-        "Податкова відповіла, що касу не зареєстровано. Касу заблоковано до повторної перевірки; \
-         перевірте реєстрацію каси в Електронному кабінеті.",
+        "Податкова відповіла, що касу не зареєстровано. Онлайн каса поки не видає чеків, але може \
+         працювати офлайн; служба перепитує податкову сама. Перевірте реєстрацію каси в \
+         Електронному кабінеті.",
     ),
     // The same answer about a register that was not selling anyway.
     tax_service(
@@ -320,12 +323,12 @@ pub const AUDIT: &[AuditKind] = &[
         "Податкова відповіла, що касу не зареєстровано; каса вже була зупинена. Служба перепитає \
          сама; перевірте реєстрацію каси в Електронному кабінеті.",
     ),
-    // The reading itself: the block, the row above or the end of the register carries the event.
+    // The reading itself: one of the two rows above or the end of the register carries the event.
     not_a_problem(registration_check::READ_NOT_REGISTERED_EVENT),
-    // The tax service no longer holds the register; the mode is final.
+    // The tax service no longer holds the register and a person confirmed it; the mode is final.
     tax_service(
         deregistered::REGISTER_DEREGISTERED,
-        "Касу знято з обліку в податковій (підтверджено двічі): жодного документа на ній більше не \
+        "Касу знято з обліку в податковій (підтвердила людина): жодного документа на ній більше не \
          буде. Зареєструйте нову касу; непередані документи цієї каси позначені на її сторінці.",
     ),
     tax_service(
@@ -467,8 +470,9 @@ pub const AUDIT: &[AuditKind] = &[
     // ── a person ─────────────────────────────────────────────────────────────────────────────
     operator(
         "AUTO_GO_OFFLINE_NOT_ENTERED",
-        "Зв'язку з податковою немає, а перейти в офлайн каса не може. Перевірте, чи відкрито \
-         зміну, чи дозволено офлайн, чи є офлайн-коди і чи не вичерпано ліміт.",
+        "Зв'язку з податковою немає або вона каже, що касу не зареєстровано, а перейти в офлайн \
+         каса не може. Перевірте, чи відкрито зміну, чи дозволено офлайн, чи є офлайн-коди і чи \
+         не вичерпано ліміт.",
     ),
     operator(
         "UPDATE_INSTALL_REFUSED_SECOND_SIGNATURE",

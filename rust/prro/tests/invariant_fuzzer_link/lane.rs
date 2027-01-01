@@ -61,7 +61,10 @@
 //!   one arithmetic with what was asked, answered, and counted in the shift's Z, and no later
 //!   signature changes it: [`rounding`], `cash_line`;
 //! - P16 (a ruling is stored only when the tax service was asked and did not disprove it), after
-//!   every ruling pressed: [`person`].
+//!   every ruling pressed: [`person`];
+//! - B1, B2 (a ruling over a refused document of the backlog gives every shift back and names the Z
+//!   that still counts the document), demanded where a shift closed offline stands beside the next
+//!   one: [`boundary`].
 //!
 //! The numbers are the planner's: [`K`] = 8 rounds, [`B`] = 90 rounds, G4's wait 8 rounds, G3's
 //! count 3. P3's "issued" is production's one definition (`fiscal_documents::is_issued`); P2's is
@@ -99,6 +102,8 @@ use super::link::{CallKind, CodesFault, Fate, LinkState};
 use super::read_fault::FaultKind;
 use super::reads::Reads;
 
+#[path = "boundary.rs"]
+pub mod boundary;
 #[path = "codes.rs"]
 pub mod codes;
 #[path = "person.rs"]
@@ -275,6 +280,15 @@ pub enum Op {
         answers: usize,
         code: i32,
     },
+    /// The `nth` (modulo) undelivered document of the register's backlog is definitely refused the
+    /// next time it is sent ([`boundary`]).
+    DocRefused {
+        reg: usize,
+        nth: usize,
+    },
+    /// The start variant: the config's `[offline] auto_enter_on_not_registered` is on
+    /// ([`registration`]). Taken by [`Case::new`], wherever it stands.
+    OfflineOnNotRegistered,
 }
 
 impl Op {
@@ -889,6 +903,13 @@ pub struct Case {
     had_a_refused_end: HashSet<String>,
     /// The ENDs refused `-5` in this step: the send stage writes one Critical row for each.
     refused_in_this_step: usize,
+    /// A register's shifts before the round in which a document of its backlog may be refused
+    /// ([`boundary`]).
+    before_the_stop: HashMap<String, Vec<(String, String)>>,
+    /// The registers stopped over a refused document, until a person settles it.
+    stops: HashMap<String, boundary::Stop>,
+    /// The documents refused in this step.
+    documents_refused_now: usize,
     /// The command of the step's last request (the fault counters').
     asked: &'static str,
     /// Every answer given, for P12 ([`terminal`]).
@@ -912,7 +933,12 @@ impl Case {
                 _ => None,
             })
             .unwrap_or(gateway::Pool::Plenty);
-        let lane = Lane::with_pool(regs, pool).await;
+        let more = if registration::goes_offline_by_itself(ops) {
+            "auto_enter_on_not_registered = true\n"
+        } else {
+            ""
+        };
+        let lane = Lane::configured(regs, pool, more).await;
         let bare = reads.as_ref().is_some_and(|r| r.bare);
         if reads.is_some() {
             lane.link.speak_as_production();
@@ -957,6 +983,9 @@ impl Case {
             refused_ends: HashMap::new(),
             had_a_refused_end: HashSet::new(),
             refused_in_this_step: 0,
+            before_the_stop: HashMap::new(),
+            stops: HashMap::new(),
+            documents_refused_now: 0,
             asked: "",
             given: Vec::new(),
             key_was_free: false,
@@ -1302,7 +1331,7 @@ impl Case {
                     self.reach
                         .insert("a sale issued offline while an online hold rests");
                 }
-                self.d2_d4_the_request(reg, &ans);
+                self.d2_d4_the_request(reg, &ans).await;
                 let idx = self.w.reqs.len() - 1;
                 self.p3_answer_is_the_truth(idx, None).await;
                 if down && shift == Shift::Open {
@@ -1319,7 +1348,7 @@ impl Case {
                 };
                 let down = self.lane.link.state() != LinkState::Up;
                 let ans = self.request(reg, command, gateway::NO_GOODS).await;
-                self.d2_d4_the_request(reg, &ans);
+                self.d2_d4_the_request(reg, &ans).await;
                 let idx = self.w.reqs.len() - 1;
                 self.p3_answer_is_the_truth(idx, None).await;
                 if down {
@@ -1384,7 +1413,8 @@ impl Case {
                 let fn_id = self.lane.registers[*reg].fn_id.clone();
                 self.lane.link.refuse_ends(&fn_id, *answers, *code);
             }
-            Op::OtherProgramBefore { .. } | Op::Codes(_) => {}
+            Op::DocRefused { reg, nth } => self.a_document_will_be_refused(*reg, *nth).await,
+            Op::OtherProgramBefore { .. } | Op::Codes(_) | Op::OfflineOnNotRegistered => {}
         }
     }
 
@@ -1400,10 +1430,16 @@ impl Case {
                 v
             };
             let state = self.lane.link.state();
+            let returning = self.returning_under_a_suspicion().await;
+            self.before_a_refusal().await;
             let alive = self.lane.ticks(1).await;
+            self.refusals_met();
             let events = self.lane.link.take_events();
             self.look_at_events(&events).await;
             self.registration_look(&events).await;
+            if alive {
+                self.d2_a_round_leaves_none_returning(&returning).await;
+            }
             self.e1_the_next_end().await;
             self.the_glitches_pass();
             self.p11_printed_hashes(&events).await;
@@ -1535,6 +1571,7 @@ impl Case {
                 // finish it by itself, as a fresh request's.
                 Ans::NoAnswer if taken_now => {
                     self.witness_after_answer(reg, command, &ans, false);
+                    self.reads_not_confirmed(idx).await;
                 }
                 // Carried out as a new request and refused again: what a refusal leaves behind (a
                 // session's BEGIN) it leaves here too.
@@ -1663,6 +1700,11 @@ impl Case {
                     Some("answer_behind") => {
                         self.reach.insert(ANSWER_BEHIND);
                     }
+                    Some("not_registered") if p["mode_from"] == "GOING_ONLINE" => {
+                        self.person.count(
+                            "registration: a register on its way back put OFFLINE by a suspicion",
+                        );
+                    }
                     _ => {}
                 },
                 "OFFLINE_DRAIN_INTERRUPT_ENDED" => {
@@ -1702,6 +1744,9 @@ impl Case {
         self.p10_codes(&rows, &calls).await;
         let mut admitted = self.codes_rows_admitted(&rows, &calls).await;
         admitted.extend(self.rows_of_a_refused_end(&rows));
+        // (A start's drain may meet the refusal too.)
+        self.refusals_met();
+        admitted.extend(self.rows_of_a_refused_document(&rows));
         self.p6_no_critical_row(&rows, gaps_before, &gaps_after, &admitted);
         if let Some((last, ..)) = rows.last() {
             self.audit_mark = *last;
@@ -2017,12 +2062,9 @@ impl Case {
             .last()
             .map(|r| r.idem.clone())
             .unwrap_or_default();
-        // Neither the registration part's: blocked by a suspicion or deregistered (D2 and D4 judge
-        // the answer), or stopped over a document the tax service definitely refused.
-        if self.the_lane_killed_it(&idem, ans)
-            || self.suspected(reg)
-            || self.refused_in_the_drain(reg)
-        {
+        // Nor the registration part's: deregistered, or suspected in any mode but the offline one
+        // (D2 and D4 judge the answer).
+        if self.the_lane_killed_it(&idem, ans) || self.may_not_sell_unregistered(reg) {
             return;
         }
         // G1: the online hold rests and the link is not up, and the register refuses
@@ -2065,13 +2107,22 @@ impl Case {
                 return;
             }
         }
+        // Stopped over a document the tax service refused: a person's ([`boundary`]).
+        let a_persons =
+            refused_code == Some("NODE_STOP_MODE") && self.waits_for_a_ruling(reg, &now);
         // A truthful ruling cancelled the shift's own Z or opening: the product stops the shift
         // for the person's next act (admin-runbook §3.5).
-        if refused_code.is_some() && self.shift_cancelled_by_a_ruling(reg).await {
+        if a_persons || (refused_code.is_some() && self.shift_cancelled_by_a_ruling(reg).await) {
             return;
         }
         // The next END of its session waits for its hour (bd `PRRO_GATE-ljsc`).
         let waits = refused_code.is_some() && self.waits_for_the_next_end(reg).await;
+        // Stopped over a document the tax service refused and asked for cash out of the drawer: the
+        // cash floor is looked at before the node, and with no shift at work the drawer reads 0.
+        let drawer_first = refused_code
+            .is_some_and(|code| registration::is_the_cash_floors(self.asked, code))
+            && self.waits_for_a_ruling(reg, &now);
+        let waits = waits || drawer_first;
         let r = &self.w.regs[reg];
         let demanded = !waits
             && (self.w.rounds_since_change >= K || !r.in_delivery_at_change)
@@ -2121,6 +2172,7 @@ impl Case {
         self.reads_all_clear();
         for r in &self.lane.registers {
             self.lane.link.refuse_ends(&r.fn_id, 0, 0);
+            self.lane.link.refuse_document(&r.fn_id, None);
         }
         let mut ruled: HashSet<String> = HashSet::new();
         let mut rounds = 0;
@@ -2183,6 +2235,7 @@ impl Case {
                     self.early_remedies(reg, rounds, &mut ruled).await;
                 }
             }
+            self.a_person_ends_the_struck_off(&gaps_round).await;
             self.rounds(1).await;
             self.after_step(&gaps_round).await;
             rounds += 1;
@@ -2253,8 +2306,9 @@ impl Case {
         if !resting.is_empty() {
             return Err(format!("documents not delivered: {resting:?}"));
         }
-        // The "read answers" lane's WORKING is the corrected one: a shift in ERROR whose opening
-        // the tax service refused (its document REJECTED) stops nothing.
+        // Where the tax service may refuse an opening — the "read answers" lane's part and the
+        // registration part (`-13`) — a shift in ERROR whose opening it refused (its document
+        // REJECTED) stops nothing.
         let stuck: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM shifts s WHERE s.fiscal_number = ?1 \
                AND s.state IN ('REQUIRES_MANUAL_RECONCILIATION', 'ERROR') \
@@ -2263,7 +2317,7 @@ impl Case {
                        AND fd.doc_type = 'SHIFT_OPEN' AND fd.state = 'REJECTED'))",
         )
         .bind(fn_id)
-        .bind(self.reads.is_some())
+        .bind(self.reads.is_some() || self.books.is_some())
         .fetch_one(pool)
         .await
         .unwrap();
@@ -2381,7 +2435,8 @@ impl Case {
 
     /// P6 — no Critical row outside an open gap (G2, G3, G4), a READ finding's window, a person's
     /// own action, a codes finding ([`codes::CODES_FINDINGS`]) or the tax service's refusal of an
-    /// END ([`session_end`]) — the last two in `admitted`, by `audit_id`.
+    /// END ([`session_end`]) or of a document of the backlog ([`boundary`]) — the last three in
+    /// `admitted`, by `audit_id`.
     fn p6_no_critical_row(
         &self,
         rows: &[AuditRow],

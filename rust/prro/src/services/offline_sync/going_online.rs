@@ -17,6 +17,7 @@
 use crate::db::models::enums::{NodeMode, Severity};
 use crate::db::repositories::{audit_log, delivery_reservation, node_state};
 use crate::db::tx::WriteTxConn;
+use crate::services::registration_check;
 
 use super::offline_hold;
 
@@ -38,6 +39,9 @@ pub(crate) enum GoingOnline {
     /// An unresolved delivery reservation rests (bd `PRRO_GATE-e69` step 3, the S7-2 fence): only
     /// that hold's completion takes the register to `GOING_ONLINE`.
     DeliveryHeld,
+    /// The tax service says the register is not registered (`registration_check`): nothing could be
+    /// sent there, so it goes on offline until "registered".
+    RegistrationNotConfirmed,
     /// Its mode is not one this entrance moves (or it has no `node_state` row).
     NotOffline,
 }
@@ -48,6 +52,10 @@ pub(crate) async fn go_online_tx(
     fiscal_number: &str,
     entrance: Entrance<'_>,
 ) -> anyhow::Result<GoingOnline> {
+    // First: over a document held for the same answer, this is what a person can do something about.
+    if registration_check::suspicion_stands_on(&mut *tx, fiscal_number).await? {
+        return Ok(GoingOnline::RegistrationNotConfirmed);
+    }
     if delivery_reservation::fn_fence_active_tx(tx, fiscal_number).await? {
         return Ok(GoingOnline::DeliveryHeld);
     }

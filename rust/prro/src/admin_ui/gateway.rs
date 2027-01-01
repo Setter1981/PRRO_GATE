@@ -271,6 +271,10 @@ pub(super) async fn page(State(st): State<AdminUiState>, headers: HeaderMap) -> 
         &o.auto_enter_probe_timeout_ms.to_string(),
     ));
     body.push_str(&row(
+        "Сам переходити в офлайн, коли ДПС каже, що касу не зареєстровано",
+        &yes_no(o.auto_enter_on_not_registered),
+    ));
+    body.push_str(&row(
         "Перевірка повернення в онлайн, с",
         &o.return_online_probe_interval_seconds.to_string(),
     ));

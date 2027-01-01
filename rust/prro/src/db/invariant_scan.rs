@@ -544,6 +544,13 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
     // lost, of the types a register sells offline over, while the register's own `OPEN` session
     // stands.
     //
+    // bd `PRRO_GATE-6ax5` — and, with the same exclusions, a document of the drain answered `-13`,
+    // "this register is not registered" (evidence `Rejected` + `NotRegisteredRro`, offline-origin):
+    // the answer is about the register, and the document waits as after a lost answer. The
+    // production predicate it mirrors: `delivery_reservation::waits_for_the_tax_service_sql!` with
+    // `held_resolution::is_drain_hold`. Any other `Rejected` evidence (`-14` shares the class) stays
+    // a violation.
+    //
     // And a register the tax service no longer holds is frozen ([`not_deregistered`]).
     let sending: Vec<(String,)> = sqlx::query_as(&format!(
         "SELECT lower(hex(fd.document_id)) FROM fiscal_documents fd \
@@ -559,7 +566,10 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
                AND r.authorized_generation = ns.delivery_generation \
                AND (ns.mode IN ('STOP_MODE', 'BLOCKED') \
                     OR (ns.mode = 'OFFLINE' \
-                        AND r.routing_class = 'TransientRetry' \
+                        AND (r.routing_class = 'TransientRetry' \
+                             OR (r.evidence_kind = 'Rejected' \
+                                 AND r.evidence_text = 'NotRegisteredRro' \
+                                 AND fd.offline_fiscal_no IS NOT NULL)) \
                         AND ((fd.offline_fiscal_no IS NOT NULL \
                               AND EXISTS (SELECT 1 FROM offline_sessions os \
                                            WHERE os.offline_session_id = fd.offline_session_id \
@@ -1147,9 +1157,10 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
         if let Some((re_derived, stored)) =
             crate::services::cash_ledger::reconcile_opening_anchor(pool, &fiscal_number).await?
         {
-            // The one difference that is not drift: receipts a Z was let through over
-            // (`Z_OVER_UNCONFIRMED_DOCUMENT`) that the stored drawer counted the other way than
-            // the journal counts them today — exactly their cash, with its sign.
+            // The one difference that is not drift: receipts named beside a Z that counts them
+            // (`Z_OVER_UNCONFIRMED_DOCUMENT`, `z_carries_ruled_out`) that the stored drawer
+            // counted the other way than the journal counts them today — exactly their cash, with
+            // its sign.
             if re_derived != stored
                 && stored - re_derived
                     != recounted_receipts_under_a_z_kop(pool, &fiscal_number).await?
@@ -1491,8 +1502,9 @@ async fn closed_by_seam_with_cash(pool: &SqlitePool, fiscal_number: &str) -> sql
 
 /// Check 16's one tolerance: by how much (`stored − re-derived`, kopecks) the checked shift's
 /// stored opening MUST differ from the re-derived one because of receipts an earlier shift's Z was
-/// let through over (`z_builder::z_gate`, operator's decisions 2026-12-25 and -27). `0` — by
-/// nothing.
+/// let through over (`z_builder::z_gate`, operator's decisions 2026-12-25 and -27), or that a person
+/// gave up while that Z, which counts them, was kept ("deliver the rest", bd `PRRO_GATE-dary`).
+/// `0` — by nothing.
 ///
 /// Such a receipt may be settled after the Z, and a shift's drawer is handed on once — at the open
 /// of the shift beside it, or stored when the offline drain closes it (edge 13) — so the drawer may
@@ -1546,11 +1558,12 @@ async fn recounted_receipts_under_a_z_kop(
     Ok(carried(&checked_mode, difference))
 }
 
-/// One shift's part of [`recounted_receipts_under_a_z_kop`]: the signed cash of the receipts its
-/// `Z_OVER_UNCONFIRMED_DOCUMENT` row names, each times (counted when the drawer was handed on −
-/// counted now). Only of the Z that closed the shift (issued offline: delivered, `ACK`; issued
-/// online: taken by the tax service, not dead), or, of a shift the next one was opened beside, the Z
-/// it waits for (not dead).
+/// One shift's part of [`recounted_receipts_under_a_z_kop`]: the signed cash of the shift's receipts
+/// that are NAMED beside its Z — in its `Z_OVER_UNCONFIRMED_DOCUMENT` row, or in the
+/// `z_carries_ruled_out` of the ruling that gave the receipt up — each once, however often it is
+/// named, times (counted when the drawer was handed on − counted now). Only of the Z that closed the
+/// shift (issued offline: delivered, `ACK`; issued online: taken by the tax service, not dead), or,
+/// of a shift the next one was opened beside, the Z it waits for (not dead).
 ///
 /// Everything it asks is on record already. WHEN the drawer was handed on: at the open of the next
 /// shift beside this one, its `SHIFT_DETACHED_PENDING_DRAIN` row — that shift's opening was fixed
@@ -1576,13 +1589,26 @@ async fn recounted_in_shift_kop(pool: &SqlitePool, shift_id_hex: &str) -> sqlx::
         i64,
     );
     let named: Vec<Named> = sqlx::query_as(concat!(
-        "SELECT lower(hex(d.document_id)), d.doc_type, d.payload_json, d.state, \
+        "WITH named(z_document, document) AS ( \
+             SELECT json_extract(a.event_payload_json, '$.z_document_id'), \
+                    json_extract(n.value, '$.document_id') \
+             FROM audit_log a JOIN json_each(a.event_payload_json, '$.documents') n \
+             WHERE a.entity_type = 'shift' AND a.entity_id = ?1 \
+               AND a.event_type = 'Z_OVER_UNCONFIRMED_DOCUMENT' \
+             UNION \
+             SELECT json_extract(n.value, '$.z_document_id'), \
+                    json_extract(n.value, '$.ruled_out_document_id') \
+             FROM audit_log a JOIN json_each(a.event_payload_json, '$.z_carries_ruled_out') n \
+             WHERE a.entity_type = 'delivery_reservation' \
+               AND a.event_type = 'OPERATOR_COMPLETION') \
+         SELECT lower(hex(d.document_id)), d.doc_type, d.payload_json, d.state, \
                 d.offline_fiscal_no, d.server_fiscal_no, \
                 COALESCE(o.audit_id, c.audit_id, t.audit_id) \
-         FROM audit_log a \
-         JOIN fiscal_documents z \
-           ON lower(hex(z.document_id)) = json_extract(a.event_payload_json, '$.z_document_id') \
-         LEFT JOIN audit_log o ON o.entity_type = 'shift' AND o.entity_id = a.entity_id \
+         FROM named n \
+         JOIN fiscal_documents z ON lower(hex(z.document_id)) = n.z_document \
+         JOIN fiscal_documents d ON lower(hex(d.document_id)) = n.document \
+                                AND d.shift_id = z.shift_id \
+         LEFT JOIN audit_log o ON o.entity_type = 'shift' AND o.entity_id = ?1 \
                          AND o.event_type = 'SHIFT_DETACHED_PENDING_DRAIN' \
          LEFT JOIN audit_log c ON c.entity_type = 'offline_session' \
                          AND c.entity_id = lower(hex(z.offline_session_id)) \
@@ -1598,11 +1624,7 @@ async fn recounted_in_shift_kop(pool: &SqlitePool, shift_id_hex: &str) -> sqlx::
                                         WHERE document_id = z.document_id) \
                     AND x.event_type = 'OPERATOR_COMPLETION' \
                     AND json_extract(x.event_payload_json, '$.resolution') = 'Accepted')) \
-         JOIN json_each(a.event_payload_json, '$.documents') n \
-         JOIN fiscal_documents d \
-           ON lower(hex(d.document_id)) = json_extract(n.value, '$.document_id') \
-         WHERE a.entity_type = 'shift' AND a.entity_id = ?1 \
-           AND a.event_type = 'Z_OVER_UNCONFIRMED_DOCUMENT' \
+         WHERE lower(hex(z.shift_id)) = ?1 \
            AND ((z.state = 'ACK' AND c.audit_id IS NOT NULL) \
                 OR (COALESCE(o.audit_id, t.audit_id) IS NOT NULL AND ",
         stands_sql!("z."),

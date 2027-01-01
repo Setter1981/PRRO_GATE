@@ -259,6 +259,10 @@ pub enum SkipReason {
     /// rests (a drain hold under an interrupted drain): only the completion of that hold takes
     /// the register to `GoingOnline`. Skipped BEFORE the wire call, no audit row.
     DeliveryHeld,
+    /// The tax service says the register is not registered
+    /// (`registration_check::suspicion_stands`): only "registered" lets it return, and that is
+    /// asked by the registration check. Skipped BEFORE the wire call, no audit row.
+    RegistrationNotConfirmed,
 }
 
 /// Why a register in `mode` is passed by BEFORE the wire call (hard lines 4 and 5); `None` —
@@ -367,6 +371,14 @@ pub(crate) async fn look(
         return Ok(TickOutcome::Skipped {
             fiscal_number: fiscal_number.to_string(),
             reason: SkipReason::DeliveryHeld,
+        });
+    }
+    // A suspicion about the registration stands: the register works offline until the tax service
+    // says "registered", whatever this probe would be answered.
+    if crate::services::registration_check::suspicion_stands(pool, fiscal_number).await? {
+        return Ok(TickOutcome::Skipped {
+            fiscal_number: fiscal_number.to_string(),
+            reason: SkipReason::RegistrationNotConfirmed,
         });
     }
 
@@ -507,6 +519,12 @@ pub(crate) async fn look(
             return Ok(TickOutcome::Skipped {
                 fiscal_number: fiscal_number.to_string(),
                 reason: SkipReason::DeliveryHeld,
+            });
+        }
+        GoingOnline::RegistrationNotConfirmed => {
+            return Ok(TickOutcome::Skipped {
+                fiscal_number: fiscal_number.to_string(),
+                reason: SkipReason::RegistrationNotConfirmed,
             });
         }
         GoingOnline::NotOffline => {}

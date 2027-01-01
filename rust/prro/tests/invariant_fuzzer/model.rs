@@ -29,7 +29,8 @@ use prro::db::models::enums::{DocState, DocType, NodeMode, OfflineSessionState, 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HoldMarks {
     /// The send got no answer that can be used: the outcome is not known. (A `-12`, an unnamed
-    /// status or a definite refusal in the drain is an answer: a person's.)
+    /// status or a definite refusal in the drain is an answer: a person's — but `-13`, which says
+    /// nothing of the document.)
     pub outcome_unknown: bool,
     /// A start rebuilt the register's state around the hold.
     pub rebuilt_by_a_start: bool,
@@ -39,10 +40,14 @@ pub struct HoldMarks {
     pub is_the_sessions_end: bool,
 }
 
-/// The refused END of the session a register (`?1`) is delivering, when it is that session's last
-/// one (bd `PRRO_GATE-ljsc`): its local number. The harness's own words, not production's.
+/// The END of the session a register (`?1`) is delivering that will never be that session's END,
+/// when it is the last one — refused before it had a number (bd `PRRO_GATE-ljsc`) or ruled "not
+/// accepted" by a person (bd `PRRO_GATE-pp16`): its local number. Another one is made over it. The
+/// harness's own words, not production's.
 pub const REFUSED_END: &str = "SELECT d.lnd FROM fiscal_documents d \
-     WHERE d.fiscal_number = ?1 AND d.doc_type = 'OFFLINE_SESSION_END' AND d.state = 'REJECTED' \
+     WHERE d.fiscal_number = ?1 AND d.doc_type = 'OFFLINE_SESSION_END' \
+       AND (d.state = 'REJECTED' OR (d.state = 'REQUIRES_MANUAL_RECONCILIATION' \
+                                     AND d.chain_superseded_at IS NOT NULL)) \
        AND NOT EXISTS (SELECT 1 FROM fiscal_documents l \
                        WHERE l.fiscal_number = ?1 AND l.lnd > d.lnd \
                          AND l.doc_type IN ('OFFLINE_SESSION_BEGIN', 'OFFLINE_SESSION_END')) \
@@ -243,9 +248,9 @@ pub struct RefModel {
     /// B10 — whether this session has already minted its DocType=10
     /// OFFLINE_SESSION_END (at drain finalize).  Once-only, like the BEGIN.
     pub session_has_end: bool,
-    /// bd `PRRO_GATE-ljsc` — the session's last END was refused before it had a number: the next
-    /// one is a new document, the drain's an hour later. No hour passes for it inside a story, so
-    /// until the settle a drain makes none.
+    /// bd `PRRO_GATE-ljsc` — the session's last END was refused before it had a number, or a person
+    /// ruled it "not accepted": the next one is a new document, the drain's an hour later. No hour
+    /// passes for it inside a story, so until the settle a drain makes none.
     pub end_refused: bool,
 
     // ── L0 cash-on-hand (INV-21) — DERIVED, never accumulated ─────────────
@@ -893,13 +898,13 @@ impl RefModel {
         }
     }
 
-    /// The node refuses every document: by its mode, or — in a mode that sells — because the tax
-    /// service said the register is not registered and the word is not settled yet.
+    /// The node refuses every document: by its mode, or — online — because the tax service said the
+    /// register is not registered and the word is not settled yet. Offline that word forbids no
+    /// document: nothing is sent there.
     pub fn node_refusal(&self) -> Option<&'static str> {
         match self.mode {
-            NodeMode::Online | NodeMode::GoingOffline | NodeMode::Offline => {
-                self.suspected.then_some("NODE_BLOCKED")
-            }
+            NodeMode::Online => self.suspected.then_some("NODE_BLOCKED"),
+            NodeMode::GoingOffline | NodeMode::Offline => None,
             NodeMode::GoingOnline => Some("NODE_GOING_ONLINE"),
             NodeMode::Blocked => Some("NODE_BLOCKED"),
             NodeMode::StopMode if self.the_stop_waits_for_the_tax_service() => {
@@ -998,8 +1003,9 @@ impl RefModel {
             Some("NO_OPEN_SHIFT")
         } else if closes && by_the_shift.is_none() && self.has_z_quiescence_blocker() {
             Some("Z_QUIESCENCE_PENDING")
-        } else if self.suspected {
-            // The codes are not counted under a suspicion: the node refuses everything.
+        } else if self.suspected && !offline {
+            // The codes are not counted for a register the suspicion refuses everything to; one
+            // that works offline spends them as ever.
             None
         } else if !closes && self.close_reserve_refuses(doc) {
             Some(if opens {
@@ -2162,12 +2168,21 @@ impl RefModel {
         self.escalate_orphaned_pending_drain_shift();
         // frt: after an `Accepted` ruling prod's post-step resumes delivery (the shift back to its
         // state before a drain's stop); with nothing to resume it is a quiet no-op. The session's
-        // END ruled accepted rests `SENT`, and D5 passes over an END in `ACK` only: refused, the
-        // shift stays (`held_session_end`'s test of the END a person confirmed).
-        if matches!(kind, OperatorResolutionKind::Accepted)
-            && held_doc_type != DocType::OfflineSessionEnd
-        {
-            self.resume_delivery_after_ruling();
+        // END ruled accepted rests `SENT` and the next drain finalizes over it; ruled "not
+        // accepted" it is over like a refused one, another is made, and delivery resumes the same
+        // way (bd `PRRO_GATE-m76n`, `PRRO_GATE-pp16`). A "not accepted" of any other online
+        // document resumes nothing.
+        let over_the_end = held_doc_type == DocType::OfflineSessionEnd;
+        match kind {
+            OperatorResolutionKind::Accepted => {
+                self.session_has_end |= over_the_end;
+                self.resume_delivery_after_ruling();
+            }
+            OperatorResolutionKind::NotAccepted if over_the_end => {
+                self.end_refused = true;
+                self.resume_delivery_after_ruling();
+            }
+            _ => {}
         }
         // Seed advance mirrors prod completion: Accepted advances ONLY for an ONLINE-origin doc
         // (delivery_reservation.rs:1374 `if online`) — an OFFLINE-origin doc already advanced the
@@ -2378,11 +2393,16 @@ impl RefModel {
     }
 
     /// Does the Z's dispatch let a Z through to the staged lane (`inline::run_z_dispatch`): a
-    /// shift to close, not in manual reconciliation (a senior's Z releases it — `ZBy`'s own), and
-    /// quiescent?
+    /// shift to close (one closed already, offline too, is answered before the gate), not in manual
+    /// reconciliation (a senior's Z releases it — `ZBy`'s own), and quiescent?
     fn z_dispatch_passes(&self) -> bool {
         self.current_shift_known
-            && self.shift_state != ShiftState::RequiresManualReconciliation
+            && !matches!(
+                self.shift_state,
+                ShiftState::Closed
+                    | ShiftState::ClosingLocalPendingDrain
+                    | ShiftState::RequiresManualReconciliation
+            )
             && !self.has_z_quiescence_blocker()
     }
 
@@ -2900,14 +2920,16 @@ impl RefModel {
     }
 
     /// bd `PRRO_GATE-frt` — "resume delivery", the post-step of an `Accepted` /
-    /// `NotAcceptedOffline` ruling (`admin::resolve_operator_pending_by` →
-    /// `services::reconciliation::delivery_resume`), its rule written out in the model's own terms:
+    /// `NotAcceptedOffline` ruling, and of a `NotAccepted` one on the session's END
+    /// (`admin::resolve_operator_pending_by` → `services::reconciliation::delivery_resume`), its
+    /// rule written out in the model's own terms:
     /// D1 the shift in manual reconciliation; D2, D6, D7 [`Self::state_before_the_stop`];
     /// D3 the node `GOING_ONLINE` after the ruling; D4 nothing pending (the ruling just
     /// discharged the one hold the fence allows); D5 every document of the session `ACK`, in the
     /// drain's cohort states, or passed over by the drain — `ABORTED` / `CANCELLED` (never owed),
-    /// or ruled out (in manual reconciliation, out of the chain). Then the shift returns to that
-    /// state; nothing else moves.
+    /// or ruled out (in manual reconciliation, out of the chain); the session's END is not among
+    /// them (an online issuance), and a ruling on it has just decided it. Then the shift returns to
+    /// that state; nothing else moves.
     fn resume_delivery_after_ruling(&mut self) {
         if self.shift_state != ShiftState::RequiresManualReconciliation
             || self.mode != NodeMode::GoingOnline
@@ -3669,7 +3691,9 @@ impl RefModel {
         // corpus). Script consumption is identical from either start: the
         // probe feeds off the separate status queue, the script goes wholly
         // to the drain (`interp::go_online`).
-        if self.mode != NodeMode::Offline && self.mode != NodeMode::GoingOnline {
+        // Nothing takes a register online whose registration is in doubt: only "registered" does.
+        let on_its_way = matches!(self.mode, NodeMode::Offline | NodeMode::GoingOnline);
+        if !on_its_way || self.suspected {
             return ExpectedOutcome::NoMutation;
         }
         // AUD-K8-1 mirror (same as `apply_drain`): with a GoingOnline start
@@ -3876,7 +3900,11 @@ impl RefModel {
             // cannot be used, is deferred.
             [WireResponse::Aimed { from_end, how }, ..] => {
                 let the_end = crate::op::aimed_at(*from_end, backlog.len()) == backlog.len();
-                if the_end && *how != crate::op::Aim::Unreadable && !self.session_has_end {
+                let refused = matches!(
+                    how,
+                    crate::op::Aim::SignerNotRegistered | crate::op::Aim::SessionRefused
+                );
+                if the_end && refused && !self.session_has_end {
                     self.refuse_the_end(&backlog)
                 } else {
                     ExpectedOutcome::Fault
@@ -3977,7 +4005,22 @@ impl RefModel {
                     shift_state_after: Some(self.shift_state),
                 })
             }
-            [WireResponse::Reject | WireResponse::NotRegistered, ..] => {
+            // bd `PRRO_GATE-6ax5` — "not registered" is said of the register, not of the document:
+            // the head rests as after a lost answer, under the stop, and no shift is touched.
+            [WireResponse::NotRegistered, ..] => {
+                let first = backlog[0];
+                self.docs.insert(first, DocState::Sending);
+                self.mode = NodeMode::StopMode;
+                ExpectedOutcome::Mutated(Mutation {
+                    lnd: first,
+                    doc_state: DocState::Sending,
+                    seed_after: self.seed,
+                    previous_hash,
+                    code_consumed: None,
+                    shift_state_after: Some(self.shift_state),
+                })
+            }
+            [WireResponse::Reject, ..] => {
                 let first = backlog[0];
                 // CS-3 S7-1: a drain reject of an OFFLINE_LOCAL_ACK backlog doc is a recorded HOLD
                 // — record_outcome commits PENDING_APPLY + STOP and the Sending→Rejected doc CAS is

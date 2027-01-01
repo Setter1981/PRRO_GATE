@@ -48,9 +48,11 @@ use crate::transports::dps::dto::CheckSignBlob;
 ///   `delivery_reservation::record_outcome` blocks, `apply_outcome` re-applies the same
 ///   block; the audit is written by `stage_send` in the record transaction, entity
 ///   `fiscal_document` / `format!("{doc:?}")` of the document (its payload has no register).
-/// - `REGISTRATION_NOT_CONFIRMED` — the tax service said the register is not registered, and it is
-///   not confirmed yet (`services::registration_check`, which also lifts it); entity
-///   `node_state` / the register.
+/// - `REGISTRATION_NOT_CONFIRMED` — version 0.2.5 blocked a register the tax service had once
+///   called not registered. No writer any more: a suspicion moves no mode now
+///   (`services::registration_check`, which lifts such a block at the start), and its row is a
+///   block's cause only where it says so (payload `mode_after` = `BLOCKED`); entity `node_state` /
+///   the register.
 ///
 /// `tests/admin_recheck_tip.rs` counts the writers in the source: a new writer of
 /// `BLOCKED` fails it until its event is added here.
@@ -236,14 +238,25 @@ async fn newest_block_cause(
     .await?;
     Ok(rows
         .into_iter()
-        .find(|(event, entity_type, entity_id, _)| {
+        .find(|(event, entity_type, entity_id, payload)| {
             if event == "STAGE_SEND_NODE_BLOCKED" {
                 entity_type == "fiscal_document" && doc_entities.contains(entity_id)
+            } else if event == crate::services::deregistered::REGISTRATION_NOT_CONFIRMED
+                && !moved_to_blocked(payload.as_deref())
+            {
+                false
             } else {
                 entity_type == "node_state" && entity_id == fiscal_number
             }
         })
         .map(|(event, _, _, payload)| (event, payload)))
+}
+
+/// Does a `REGISTRATION_NOT_CONFIRMED` row's payload say it blocked the register?
+fn moved_to_blocked(payload: Option<&str>) -> bool {
+    payload
+        .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
+        .is_some_and(|v| v["mode_after"] == "BLOCKED")
 }
 
 /// Recheck a `BLOCKED` register's tip with the tax service and lift the block when the
@@ -442,7 +455,8 @@ pub async fn recheck_as(
 /// nothing is changed. The caller writes the row.
 ///
 /// Called over no unresolved delivery reservation: a resting hold is not what a lifted block may
-/// let go of ([`recheck`]'s step 3; `registration_check` stops the register over it instead).
+/// let go of ([`recheck`]'s step 3; `registration_check::lift_tx` stops the register over it
+/// instead).
 pub(crate) async fn lift_block_tx(
     tx: &mut WriteTxConn<'_>,
     fiscal_number: &str,
