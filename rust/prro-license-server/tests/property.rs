@@ -3,6 +3,9 @@
 //!
 //! `LICENCE_FUZZ_CASES` (256 by default) is the number of sequences. The model below computes the
 //! terms by its own arithmetic, not by the server's functions.
+//!
+//! A rule's message begins as a standard one does ("assertion failed"): the build server's log
+//! filter keeps only such lines, and a red run must say which rule was broken.
 
 mod common;
 
@@ -152,7 +155,7 @@ async fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
                 if r == TEST_REGISTER {
                     prop_assert!(
                         a.state == RegisterState::NotNeeded && a.licence.is_none(),
-                        "a test register got {a:?}"
+                        "assertion failed: a test register got {a:?}"
                     );
                     continue;
                 }
@@ -167,40 +170,50 @@ async fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
                 let Some(signed) = a.licence else {
                     prop_assert!(
                         !(can_issue && paid_ends.is_some_and(|e| now < e)),
-                        "a paid register got no licence: {a:?}"
+                        "assertion failed: a paid register got no licence: {a:?}"
                     );
                     continue;
                 };
                 let l = verify(&signed, &[h.root], now);
-                prop_assert!(l.is_ok(), "the contract refuses it: {l:?}");
+                prop_assert!(
+                    l.is_ok(),
+                    "assertion failed: the contract refuses it: {l:?}"
+                );
                 let l = l.unwrap();
-                prop_assert!(in_force(&l, now), "handed out, not in force: {l:?}");
+                prop_assert!(
+                    in_force(&l, now),
+                    "assertion failed: handed out, not in force: {l:?}"
+                );
                 prop_assert_eq!(&l.fiscal_number, REGISTERS[r]);
                 if l.kind == LicenceKind::Trial {
                     m.trials.insert(l.valid_from);
                 }
                 prop_assert!(
                     m.trials.len() <= 1 + m.given_again,
-                    "trials {:?}, given again {}",
+                    "assertion failed: trials {:?}, given again {}",
                     m.trials,
                     m.given_again
                 );
                 let trial_runs = m.trials.iter().any(|t| now <= *t + Duration::days(14));
                 prop_assert!(
                     trial_runs || paid_ends.is_some_and(|e| now <= e),
-                    "no term and no trial, and a licence: {l:?}"
+                    "assertion failed: no term and no trial, and a licence: {l:?}"
                 );
                 if let Some(text) = handed.get(&l.serial) {
                     prop_assert_eq!(text, &signed.licence, "a serial means one text");
                     continue;
                 }
                 let last = handed.keys().next_back().copied().unwrap_or(0);
-                prop_assert!(l.serial > last, "serial {} after {last}", l.serial);
+                prop_assert!(
+                    l.serial > last,
+                    "assertion failed: serial {} after {last}",
+                    l.serial
+                );
                 handed.insert(l.serial, signed.licence.clone());
                 prop_assert_eq!(l.issued_at, now);
                 prop_assert!(
                     l.valid_to <= l.issued_at + Duration::days(40),
-                    "longer than 40 days: {l:?}"
+                    "assertion failed: longer than 40 days: {l:?}"
                 );
                 let ends = match l.kind {
                     LicenceKind::Trial => l.valid_from + Duration::days(14),
@@ -208,7 +221,7 @@ async fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
                 };
                 prop_assert!(
                     l.valid_to <= ends,
-                    "it outlives the term's end {ends}: {l:?}"
+                    "assertion failed: it outlives the term's end {ends}: {l:?}"
                 );
             }
         }
