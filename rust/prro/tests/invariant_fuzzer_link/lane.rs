@@ -906,10 +906,11 @@ pub struct Case {
     books: Option<registration::Books>,
     /// What the last fresh request found, for D2 (the registration part's cases only).
     stood: registration::Stood,
-    /// A register's last END, when it was refused: its hash and when ([`session_end`]).
-    refused_ends: HashMap<String, ([u8; 32], u64)>,
-    /// The registers an END of which was refused.
-    had_a_refused_end: HashSet<String>,
+    /// A register's last END, when it is dead: its hash — none: nobody signed it — and since when
+    /// ([`session_end`]).
+    dead_ends: HashMap<String, (Option<[u8; 32]>, u64)>,
+    /// The registers an END of which was refused, or not signed.
+    had_a_dead_end: HashSet<String>,
     /// The ENDs refused `-5` in this step: the send stage writes one Critical row for each.
     refused_in_this_step: usize,
     /// A register's shifts before the round in which a document of its backlog may be refused
@@ -933,8 +934,6 @@ pub struct Case {
     /// The last request was refused because the key did not sign its document ([`signing`]): an
     /// offline one, or not.
     nobody_signed_it: Option<bool>,
-    /// The registers whose session's END the key did not sign ([`signing::FINDING_END`]).
-    an_end_unsigned: HashSet<String>,
 }
 
 impl Case {
@@ -994,8 +993,8 @@ impl Case {
             rounding: rounding::Desk::default(),
             books: None,
             stood: registration::Stood::default(),
-            refused_ends: HashMap::new(),
-            had_a_refused_end: HashSet::new(),
+            dead_ends: HashMap::new(),
+            had_a_dead_end: HashSet::new(),
             refused_in_this_step: 0,
             before_the_stop: HashMap::new(),
             stops: HashMap::new(),
@@ -1006,7 +1005,6 @@ impl Case {
             unmasked: false,
             p12_seen: Vec::new(),
             nobody_signed_it: None,
-            an_end_unsigned: HashSet::new(),
         };
         signing::every_key_works();
         let elsewhere: BTreeSet<usize> = ops
@@ -1461,6 +1459,7 @@ impl Case {
                 self.d2_a_round_leaves_none_returning(&returning).await;
             }
             self.e1_the_next_end().await;
+            self.unsigned_by_the_gateway_itself().await;
             self.the_glitches_pass();
             self.p11_printed_hashes(&events).await;
             for (reg, hold) in holds.iter().enumerate() {
@@ -1676,7 +1675,7 @@ impl Case {
         self.look_at_events(&events).await;
         self.registration_look(&events).await;
         self.e1_the_next_end().await;
-        self.unsigned_by_the_gateway_itself();
+        self.unsigned_by_the_gateway_itself().await;
         self.d3_d4_the_ledger().await;
         self.p11_printed_hashes(&events).await;
         let calls = self.lane.link.take_codes_calls();
@@ -1779,7 +1778,6 @@ impl Case {
     /// P1 — the ledger oracle is clean.
     async fn p1_ledger(&mut self, at: &str) {
         let violations = gateway::scan(self.lane.db()).await;
-        let violations = self.but_for_an_end_nobody_signed(violations).await;
         if !violations.is_empty() {
             self.fail(
                 "P1 (the ledger)",

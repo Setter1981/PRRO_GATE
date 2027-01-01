@@ -595,16 +595,16 @@ fn without_the_lost_code_request_settled(changes: Vec<String>) -> Vec<String> {
     }
 }
 
-/// «Передати ще раз» over a refused END makes the next END, and its answer may be a refusal again,
-/// or none: that attempt's own rows — one document, one request, one reservation, the previous
-/// request closed, the register's counters (and its stop and hold over an END with no answer) —
-/// are taken out of `changes`; with no such document in them nothing is.
-fn without_the_next_end(changes: Vec<String>, answered: bool) -> Vec<String> {
-    let state = if answered {
-        "\"state='REJECTED'\""
-    } else {
-        "\"state='SENDING'\""
-    };
+/// «Передати ще раз» over a dead END makes the next END, and its answer may be a refusal again,
+/// or none, or the key did not sign it — it is left `REJECTED`, `SENDING`, `ABORTED` (`left`): that
+/// attempt's own rows — one document, one request, one reservation (none of an END not signed), the
+/// previous request closed, the register's counters (and its stop and hold over an END with no
+/// answer) — are taken out of `changes`; with no such document in them nothing is.
+fn without_the_next_end(changes: Vec<String>, left: &str) -> Vec<String> {
+    let answered = left != "SENDING";
+    let signed = left != "ABORTED";
+    let state = format!("\"state='{left}'\"");
+    let state = state.as_str();
     let new_in = |c: &str, table: &str| c.starts_with(table) && c.contains("]: new [");
     let its_document = |c: &str| {
         new_in(c, "fiscal_documents[")
@@ -615,7 +615,9 @@ fn without_the_next_end(changes: Vec<String>, answered: bool) -> Vec<String> {
         return changes;
     }
     let its_request = |c: &str| {
-        new_in(c, "ingress_inbox[") && c.contains("\"operation_type='OFFLINE_SESSION_END'\"")
+        new_in(c, "ingress_inbox[")
+            && c.contains("\"operation_type='OFFLINE_SESSION_END'\"")
+            && (signed || c.contains("\"status='REJECTED'\""))
     };
     let closed = |c: &str| {
         c.starts_with("ingress_inbox[")
@@ -648,7 +650,7 @@ fn without_the_next_end(changes: Vec<String>, answered: bool) -> Vec<String> {
             let single = [
                 its_document(c),
                 its_request(c),
-                new_in(c, "delivery_reservation["),
+                signed && new_in(c, "delivery_reservation["),
             ];
             match single.iter().position(|is| *is) {
                 Some(i) => !std::mem::take(&mut once[i]),
@@ -1333,6 +1335,10 @@ impl Case {
                 .as_ref()
                 .map_or("the process died".to_string(), |p| p.report.clone())
         ));
+        if action.name == "retry-delivery" && hold.is_none() {
+            let told = pressed.as_ref().map(|p| (p.exit_code, p.report.clone()));
+            self.s4_the_persons_end(reg, told).await;
+        }
         for name in super::codes::CODES_REACH {
             let refusal = name.strip_prefix("deliver the rest refused: ");
             // Over the document held now, not over a reservation resolved long ago.
@@ -1650,9 +1656,11 @@ impl Case {
         if action.name == "retry-delivery" && !held {
             let report = &self.person.last_report;
             if report.contains("DELIVERY_RETRY_END_REFUSED_AGAIN") {
-                changes = without_the_next_end(changes, true);
+                changes = without_the_next_end(changes, "REJECTED");
             } else if report.contains("DELIVERY_RETRY_NO_ANSWER") {
-                changes = without_the_next_end(changes, false);
+                changes = without_the_next_end(changes, "SENDING");
+            } else if report.contains(super::signing::END_NOT_SIGNED) {
+                changes = without_the_next_end(changes, "ABORTED");
             }
         }
         if action.name == "deregister"
@@ -1660,9 +1668,6 @@ impl Case {
             && self.may_ask_about_its_codes(reg)
         {
             changes = without_the_lost_code_request_settled(changes);
-        }
-        if self.nobody_signed_an_end(reg) {
-            changes = super::signing::without_the_end_nobody_signed(changes);
         }
         if !changes.is_empty() {
             self.fail(

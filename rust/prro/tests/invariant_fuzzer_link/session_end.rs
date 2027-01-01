@@ -3,10 +3,10 @@
 //!
 //! The tax service answers the next one or two ENDs of a register `-14` or `-5` (an END sent for
 //! the first time, and whose answer comes back; a held END's second send is answered truly).
-//! Judged:
+//! An END the cashier's key did not sign ([`super::signing`]) is as dead as a refused one. Judged:
 //!
-//! * E1 — the gateway by itself makes the next END not sooner than an hour after the refusal; a
-//!   person's «Передати ще раз» is not bound by it;
+//! * E1 — the gateway by itself makes the next END not sooner than an hour after the refusal, or the
+//!   failed signing; a person's «Передати ще раз» is not bound by it;
 //! * P5 — the register is WORKING by itself: the settle has an hour more for it, no person's
 //!   remedy taken ([`Case::settle_rounds_of`]);
 //! * P4 — while the next END waits for its hour the register refuses sales, with the link down too:
@@ -43,12 +43,12 @@ pub struct EndSend {
     pub refused: Option<i32>,
 }
 
-/// The refused END of the register's session being delivered.
+/// The dead END — refused, or not signed — of the register's session being delivered.
 pub async fn resting(pool: &SqlitePool, fn_id: &str) -> bool {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM offline_sessions s \
                         WHERE s.fiscal_number = ?1 AND s.state = 'DRAINING') \
-            AND COALESCE((SELECT d.state = 'REJECTED' FROM fiscal_documents d \
+            AND COALESCE((SELECT d.state IN ('REJECTED', 'ABORTED') FROM fiscal_documents d \
                           WHERE d.fiscal_number = ?1 AND d.doc_type = 'OFFLINE_SESSION_END' \
                           ORDER BY d.lnd DESC LIMIT 1), 0)",
     )
@@ -58,17 +58,18 @@ pub async fn resting(pool: &SqlitePool, fn_id: &str) -> bool {
     .unwrap()
 }
 
-/// A round passes for the refused ENDs: production measures the hour by the row's own time, which
+/// A round passes for the dead ENDs: production measures the hour by the row's own time, which
 /// a trigger keeps, so the trigger is away for the one transaction.
 pub async fn time_passes(pool: &SqlitePool, secs: u64) {
-    let refused: bool = sqlx::query_scalar(
+    let dead: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM fiscal_documents \
-                        WHERE doc_type = 'OFFLINE_SESSION_END' AND state = 'REJECTED')",
+                        WHERE doc_type = 'OFFLINE_SESSION_END' \
+                          AND state IN ('REJECTED', 'ABORTED'))",
     )
     .fetch_one(pool)
     .await
     .unwrap();
-    if refused {
+    if dead {
         let trigger: String =
             sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE name = 'fd_updated_at'")
                 .fetch_one(pool)
@@ -76,7 +77,7 @@ pub async fn time_passes(pool: &SqlitePool, secs: u64) {
                 .unwrap();
         let aged = format!(
             "UPDATE fiscal_documents SET updated_at = datetime(updated_at, '-{secs} seconds') \
-             WHERE doc_type = 'OFFLINE_SESSION_END' AND state = 'REJECTED'"
+             WHERE doc_type = 'OFFLINE_SESSION_END' AND state IN ('REJECTED', 'ABORTED')"
         );
         let mut tx = pool.begin().await.unwrap();
         for sql in ["DROP TRIGGER fd_updated_at", &aged, &trigger] {
@@ -145,13 +146,10 @@ impl Case {
     pub(super) async fn e1_the_next_end(&mut self) {
         for sent in self.lane.link.take_ends() {
             let own = matches!(sent.phase, "drain" | "probe" | "boot");
-            let earlier = self.refused_ends.remove(&sent.fn_id);
-            if let Some((_, since)) = earlier.filter(|(hash, _)| *hash != sent.hash) {
-                if own && sent.at_secs + SLACK < since + HOUR {
-                    self.fail(
-                        E1,
-                        format!("refused at {since} s, the next one made in {sent:?}"),
-                    );
+            let earlier = self.dead_ends.remove(&sent.fn_id);
+            if let Some((_, since)) = earlier.filter(|(hash, _)| *hash != Some(sent.hash)) {
+                if own {
+                    self.e1_not_sooner(since, sent.at_secs, &format!("{sent:?}"));
                 }
                 self.person.count(if own {
                     "session end: made again an hour later"
@@ -162,11 +160,31 @@ impl Case {
             if let Some(code) = sent.refused {
                 self.person.count(format!("session end: refused {code}"));
                 self.refused_in_this_step += usize::from(code == -5);
-                self.had_a_refused_end.insert(sent.fn_id.clone());
-                self.refused_ends
-                    .insert(sent.fn_id, (sent.hash, sent.at_secs));
+                self.had_a_dead_end.insert(sent.fn_id.clone());
+                self.dead_ends
+                    .insert(sent.fn_id, (Some(sent.hash), sent.at_secs));
             }
         }
+    }
+
+    fn e1_not_sooner(&self, since: u64, at_secs: u64, next: &str) {
+        if at_secs + SLACK < since + HOUR {
+            self.fail(
+                E1,
+                format!("the last one died at {since} s, the next one made at {at_secs} s: {next}"),
+            );
+        }
+    }
+
+    /// The key did not sign an END of the register just now: E1 for the one before it, and the hour
+    /// counts from this one. `by_the_person`: «Передати ще раз» made it.
+    pub(super) fn e1_an_end_nobody_signed(&mut self, fn_id: &str, by_the_person: bool) {
+        let now = self.lane.link.now_secs();
+        let earlier = self.dead_ends.insert(fn_id.to_string(), (None, now));
+        if let Some((_, since)) = earlier.filter(|_| !by_the_person) {
+            self.e1_not_sooner(since, now, "nobody signed it");
+        }
+        self.had_a_dead_end.insert(fn_id.to_string());
     }
 
     /// The Critical rows P6 admits: the send stage's own, one for each END refused `-5` in this

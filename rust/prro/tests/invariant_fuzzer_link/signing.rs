@@ -10,6 +10,11 @@
 //!   BEGIN nobody signed, `503 OFFLINE_SESSION_BEGIN_PENDING`; the document is `ABORTED`;
 //! * S2 — the register's shift is where it was before the request, and the next Z carries the number
 //!   this one would have;
+//! * S3 — an END of the offline session nobody signed is over at once: `ABORTED`, one Warning row, the
+//!   session still `DRAINING` and the register `GOING_ONLINE`; the next END is a new one, an hour
+//!   later or at a person's press (E1, [`super::session_end`]);
+//! * S4 — «Передати ще раз» whose END nobody signed is refused `SESSION_END_NOT_SIGNED`, exit 75, and
+//!   only it; P7 — it changes nothing but what that one attempt is;
 //! * P3 — nothing of a refused request is issued; P1 — the chain's seed is the last issued
 //!   document's;
 //! * P4 — that one request may go unsold with the link down, the next one sells;
@@ -29,22 +34,23 @@ use prro::crypto::provider::{
     CertDer, CryptoProvider, DstuVerifyResult, SignCmsRequest, SignedCmsBytes,
 };
 use prro::crypto::session::SigningSession;
-use prro::db::invariant_scan::Violation;
 use prro::services::write_path::stage_sign::SigningContext;
 
-use super::{active_hold, gateway, person, Answer, Case, Down, Kind, Op};
+use super::person::Press;
+use super::{active_hold, gateway, person, session_end, Answer, Case, Down, Kind, Op};
 use crate::rounded_request::Bits;
 
 const S1: &str = "S1 (what nobody signed is told so, and aborted)";
 const S2: &str = "S2 (a shift document nobody signed leaves the shift where it was)";
+const S3: &str = "S3 (an END nobody signed is over at once, its session and the register wait)";
+const S4: &str = "S4 (a person's END nobody signed is refused by its name)";
+
+/// The name S4 demands.
+pub(super) const END_NOT_SIGNED: &str = "SESSION_END_NOT_SIGNED";
 
 const BEGIN: &str = "OFFLINE_SESSION_BEGIN";
 const END: &str = "OFFLINE_SESSION_END";
 const RECEIPT: &str = "a receipt";
-
-/// The gateway leaves an END its key did not sign `PREPARED` until the next drain signs it, where
-/// the ledger's rule is that no document rests so (`StuckNonTerminalDoc`). Masked in P1 alone.
-pub const FINDING_END: &str = "SIGNING-1: an END nobody signed rests PREPARED until the next drain";
 
 /// [`Case::nobody_signed_it`]: the document was an offline one.
 pub(super) const OFFLINE: bool = true;
@@ -218,6 +224,11 @@ enum Moment {
     },
     /// The link comes back: the session's END, then the request for codes (a small pool).
     Return,
+    /// Nobody signs the session's END, and the person makes the next one: nobody signs it either,
+    /// or the key works by then.
+    EndMadeAgain {
+        signed: bool,
+    },
 }
 
 fn sale(reg: usize) -> Op {
@@ -257,6 +268,19 @@ fn moment(reg: usize, moment: Moment, signs: u8) -> Vec<Op> {
             z,
         ],
         Moment::Return => vec![down, sale(reg), fails, Op::LinkUp, Op::Ticks(10)],
+        Moment::EndMadeAgain { signed } => {
+            let again = Op::Person {
+                reg,
+                press: Press::RetryDelivery,
+            };
+            let fails = Op::KeyFails { reg, signs: 0 };
+            let mut ops = vec![down, sale(reg), fails.clone(), Op::LinkUp, Op::Ticks(3)];
+            if !signed {
+                ops.push(fails);
+            }
+            ops.extend([again, sale(reg), Op::Ticks(63)]);
+            ops
+        }
     });
     ops
 }
@@ -271,6 +295,7 @@ fn block(regs: usize) -> impl Strategy<Value = Vec<Op>> {
         3 => (2..=6_usize, any::<bool>())
             .prop_map(|(n, took)| Moment::ZOverAnInterruptedDrain { n, took }),
         2 => Just(Moment::Return),
+        3 => any::<bool>().prop_map(|signed| Moment::EndMadeAgain { signed }),
     ];
     (0..regs, met, 0..=1_u8, 0..6_u8).prop_map(|(reg, met, signs, after)| {
         let mut ops = moment(reg, met, signs);
@@ -335,25 +360,75 @@ impl Case {
     }
 
     /// What the rounds and the starts did not sign: they come to it again by themselves (P5).
-    pub(super) fn unsigned_by_the_gateway_itself(&mut self) {
+    pub(super) async fn unsigned_by_the_gateway_itself(&mut self) {
         for reg in 0..self.lane.registers.len() {
             for what in self.unsigned(reg) {
                 self.note(format!("nobody signed {what} of r{reg} (not a request's)"));
                 self.person.count(format!("signing: in a round, {what}"));
                 if what == END {
-                    let fn_id = self.lane.registers[reg].fn_id.clone();
-                    // Made by a person's press: the hour does not bind it, whoever sends it (E1).
-                    if matches!(self.ops.get(self.step), Some(Op::Person { .. })) {
-                        self.refused_ends.remove(&fn_id);
-                    }
-                    self.an_end_unsigned.insert(fn_id);
+                    self.s3_an_end_nobody_signed(reg, false).await;
                 }
             }
         }
     }
 
+    /// S4 and S3, after «Передати ще раз» on `reg` with nothing held: the only END it can make is
+    /// the one after a dead END, by the person's order. `said`: its exit code and report (none: the
+    /// process died; whose an END nobody signed then is, the lane cannot tell).
+    pub(super) async fn s4_the_persons_end(&mut self, reg: usize, said: Option<(i32, String)>) {
+        let unsigned = self.unsigned(reg);
+        let an_end = unsigned.contains(&END);
+        if let Some((exit_code, report)) = &said {
+            let by_name = *exit_code == 75 && report.contains(END_NOT_SIGNED);
+            if an_end != by_name {
+                self.fail(
+                    S4,
+                    format!("r{reg}: an END nobody signed: {an_end}; told {report}"),
+                );
+            }
+        }
+        for what in unsigned {
+            self.note(format!("nobody signed {what} of r{reg} (the person's press)"));
+            self.person.count(format!("signing: in a press, {what}"));
+        }
+        if an_end {
+            self.s3_an_end_nobody_signed(reg, true).await;
+        }
+    }
+
+    /// S3, and the hour of E1 from now on, right after the pass that made the END.
+    async fn s3_an_end_nobody_signed(&mut self, reg: usize, by_the_person: bool) {
+        let fn_id = self.lane.registers[reg].fn_id.clone();
+        let pool = self.lane.db();
+        let docs = gateway::ledger(pool, &fn_id).await;
+        let end = docs.into_iter().rfind(|d| d.doc_type == END);
+        let end = end.expect("the END nobody signed");
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE event_type = 'OFFLINE_SESSION_END_NOT_SIGNED' \
+               AND severity = 'WARNING' \
+               AND json_extract(event_payload_json, '$.document_id') = ?",
+        )
+        .bind(&end.document_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let mode = gateway::node_mode(pool, &fn_id).await;
+        let waits = session_end::resting(pool, &fn_id).await;
+        if end.state != "ABORTED" || rows != 1 || mode != "GOING_ONLINE" || !waits {
+            self.note_the_last_rows().await;
+            self.fail(
+                S3,
+                format!(
+                    "r{reg}: {end:?}; its Warning rows: {rows}; the node {mode}; its session \
+                     DRAINING behind a dead END: {waits}"
+                ),
+            );
+        }
+        self.e1_an_end_nobody_signed(&fn_id, by_the_person);
+    }
+
     pub(super) async fn before_the_signature(&mut self, reg: usize) -> Before {
-        self.unsigned_by_the_gateway_itself();
+        self.unsigned_by_the_gateway_itself().await;
         self.nobody_signed_it = None;
         let (shift, next_z) = self.shift_and_next_z(reg).await;
         let fn_id = self.lane.registers[reg].fn_id.clone();
@@ -417,43 +492,6 @@ impl Case {
         }
     }
 
-    /// Was it the session's END that the key did not sign in this step?
-    pub(super) fn nobody_signed_an_end(&self, reg: usize) -> bool {
-        with_key(&self.lane.registers[reg].cashier, |key| {
-            key.unsigned.contains(&END)
-        })
-    }
-
-    /// [`FINDING_END`], on a register whose END the key did not sign and only while that END rests.
-    pub(super) async fn but_for_an_end_nobody_signed(
-        &mut self,
-        violations: Vec<Violation>,
-    ) -> Vec<Violation> {
-        let mut resting: Vec<String> = Vec::new();
-        for fn_id in self.an_end_unsigned.clone() {
-            let docs = gateway::ledger(self.lane.db(), &fn_id).await;
-            let its = docs
-                .into_iter()
-                .filter(|d| d.doc_type == END && d.state == "PREPARED")
-                .map(|d| d.document_id);
-            let before = resting.len();
-            resting.extend(its);
-            if resting.len() == before {
-                self.an_end_unsigned.remove(&fn_id);
-            }
-        }
-        let known = |v: &Violation| {
-            matches!(v, Violation::StuckNonTerminalDoc { document_id_hex, .. }
-                     if resting.contains(document_id_hex))
-        };
-        let found = violations.len();
-        let others: Vec<Violation> = violations.into_iter().filter(|v| !known(v)).collect();
-        if others.len() != found {
-            self.findings.insert(FINDING_END);
-        }
-        others
-    }
-
     /// The register's shifts in `ERROR` whose opening nobody signed: nothing waits for them.
     pub(super) async fn openings_nobody_signed(&self, fn_id: &str) -> i64 {
         sqlx::query_scalar(
@@ -466,34 +504,6 @@ impl Case {
         .await
         .unwrap()
     }
-}
-
-/// «Передати ще раз» makes the session's next END, and nobody signed it: the press says it failed,
-/// and the END stays `PREPARED` for the next drain, which signs it. Its own rows — the document, its
-/// request, the previous request closed, the register's counter — are taken out of `changes` (P7).
-pub(super) fn without_the_end_nobody_signed(changes: Vec<String>) -> Vec<String> {
-    let new_in = |c: &str, table: &str| c.starts_with(table) && c.contains("]: new [");
-    let its_document = |c: &str| {
-        new_in(c, "fiscal_documents[")
-            && c.contains("\"doc_type='OFFLINE_SESSION_END'\"")
-            && c.contains("\"state='PREPARED'\"")
-    };
-    let its_request = |c: &str| {
-        new_in(c, "ingress_inbox[") && c.contains("\"operation_type='OFFLINE_SESSION_END'\"")
-    };
-    let closed = |c: &str| {
-        c.starts_with("ingress_inbox[")
-            && (c.ends_with("]: status='PROCESSING' -> status='REJECTED'")
-                || c.contains("]: processed_at=NULL -> "))
-    };
-    let counter = |c: &str| {
-        c.starts_with("node_state[") && (c.contains("]: next_lnd=") || c.contains("]: updated_at="))
-    };
-    let made = changes.iter().filter(|c| its_document(c)).count() == 1;
-    changes
-        .into_iter()
-        .filter(|c| !(made && (its_document(c) || its_request(c) || closed(c) || counter(c))))
-        .collect()
 }
 
 /// Demanded of `harness_link_signing`.
@@ -509,6 +519,10 @@ const SIGNING_REACH: &[&str] = &[
     "signing: OFFLINE_SESSION_BEGIN offline",
     "signing: in a round, OFFLINE_SESSION_END",
     "signing: in a round, a request for codes",
+    "signing: in a press, OFFLINE_SESSION_END",
+    "session end: made again an hour later",
+    "session end: made again by the person",
+    "session end: no sale while the next one waits",
 ];
 
 /// The counters above; gives the ones not reached.
