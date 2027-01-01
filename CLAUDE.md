@@ -291,6 +291,29 @@ status's reason `WAITS_TAX_SERVICE`, in place of `NODE_STOP_MODE` (`services/sto
 the same key later, no person. The automatic entry counts the codes the ASKING document needs
 (`inline::codes_the_next_offline_document_needs`), not a sale's.
 
+**A receipt held behind our own lost code request** (bd `PRRO_GATE-7xpb`, 0.2.6, the narrowed
+variant; operator's decision 2027-01-01 — the automatic re-issue is a later release, bd
+`PRRO_GATE-9e20`). When `lastChk` shows the register's OUTSTANDING code request
+(`Reading::OwnRequest { Outstanding }`) and a held online sale, return, service cash or cash advance
+(`SOLD_OVER_DOC_TYPES`; never a `SHIFT_OPEN` / Z) was signed on the same previous hash after that
+request left (`held_resolution::signed_before_the_request`, by the ledger's order of rows), the held
+resolver sends the same bytes once more through the ordinary resend door (permit, gap, cap of
+three), the seed untouched. No standing Z may name the receipt — its money is in that Z, so it is
+a person's. Taken → accepted as after any resend. A `-12` whose `store` is the request AND whose
+`chk` is the receipt's `previous_hash` (`refused_behind`, each hash read by its own tag) is the
+receipt's definite refusal: ONE transaction (`refuse_behind_own_request`) makes it `SENDING →
+REJECTED` (`delivery_reservation::refuse_held_tx`, callable from nowhere else), closes the hold,
+returns the register from the stop, closes the key (`422`, as after a first-send refusal) and
+settles the request by mover 4's core (`offline_code_replenish::confirm_late_tx`, trigger
+`held_document`) — unless offline documents stand over the receipt: then the drain's re-chain
+settles it; Warning `HELD_REFUSED_BEHIND_OWN_REQUEST` (the tax service's). Any other answer is a
+person's, with no second automatic send; no answer is no verdict; the answer is on record
+(`HELD_RESEND_RESULT`) before anything acts on it, and a pass after a crash acts on the record and
+sends nothing. The gateway does not re-issue the receipt: the cash program rings it under a new
+key. Known limits: a start settles the request by itself first (mover 4), and the held receipt is
+then a person's; a first send that already got this `-12` rests as before; a register with nothing
+before both the request and the receipt is a person's.
+
 The supervisor's return-online probe drains the register it moved to `GOING_ONLINE` in the same
 pass (`supervisor::drain_register`, shared with the drain tick), so an ordinary return has no
 minute of refused sales; a drain tick skipped by the mode gate leaves the back-off as it is.
