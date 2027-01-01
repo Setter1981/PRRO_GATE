@@ -724,7 +724,8 @@ pub const REMEDIES: &[Remedy] = &[
         name: "remedy: five ENDs of the session spent",
         when: When::EveryRound,
         press: &[Press::RetryDelivery],
-        told: "admin-runbook §1 (\"five in all; after them only the press does\"); the maintenance \
+        told:
+            "admin-runbook §1 (\"five in all; after them only the press does\"); the maintenance \
                page's «Передати ще раз»",
     },
     Remedy {

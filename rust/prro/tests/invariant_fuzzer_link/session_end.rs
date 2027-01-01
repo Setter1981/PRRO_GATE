@@ -272,8 +272,8 @@ impl Case {
             Some(NOT_SIGNED) if !self.ends_spent(reg).await => {
                 let now = self.lane.link.now_secs();
                 let for_the_key = super::K as u64 * gateway::ROUND_SECS;
-                let waits = (self.unsigned_ends.get(&fn_id))
-                    .is_some_and(|(_, at)| now < at + for_the_key);
+                let waits =
+                    (self.unsigned_ends.get(&fn_id)).is_some_and(|(_, at)| now < at + for_the_key);
                 if waits {
                     self.person
                         .count("session end: no sale while the next one waits for the key");

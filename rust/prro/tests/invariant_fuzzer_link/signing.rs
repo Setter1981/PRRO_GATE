@@ -292,7 +292,14 @@ fn moment(reg: usize, moment: Moment, signs: u8) -> Vec<Op> {
         Moment::KeyStillFails { signs, down: gone } => {
             let first = Op::KeyFails { reg, signs: 0 };
             let again = Op::KeyFails { reg, signs };
-            let mut ops = vec![down.clone(), sale(reg), first, Op::LinkUp, Op::Ticks(1), again];
+            let mut ops = vec![
+                down.clone(),
+                sale(reg),
+                first,
+                Op::LinkUp,
+                Op::Ticks(1),
+                again,
+            ];
             if gone {
                 ops.push(down);
             }
@@ -410,7 +417,9 @@ impl Case {
             }
         }
         for what in unsigned {
-            self.note(format!("nobody signed {what} of r{reg} (the person's press)"));
+            self.note(format!(
+                "nobody signed {what} of r{reg} (the person's press)"
+            ));
             self.person.count(format!("signing: in a press, {what}"));
         }
         if an_end {
