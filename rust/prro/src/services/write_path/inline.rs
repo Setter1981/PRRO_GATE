@@ -30,7 +30,7 @@ use crate::db::repositories::fiscal_documents::{self, TerminalOutcome};
 use crate::db::repositories::ingress_inbox::{self, InboxRow};
 use crate::db::repositories::node_state;
 use crate::db::repositories::offline_sessions;
-use crate::db::tx::with_immediate;
+use crate::db::tx::{with_immediate, WriteTxConn};
 use crate::db::types::DbDocState;
 use crate::runtime::ingress::canonical_builder::build_canonical;
 use crate::runtime::ingress::convert::aggregate_z_payload_over;
@@ -623,6 +623,76 @@ async fn undo_refused_shift_document(
     .await
 }
 
+/// THE definition of "a minted document whose stage failed before it was issued", in the caller's
+/// transaction: its request row `PROCESSING → REJECTED` (any other status is an error), its document
+/// resting `PREPARED` / `SIGNED`, if there is one, `→ ABORTED` with its own audit row (`payload`),
+/// and a shift document's move of the shift taken back. Returns the document aborted. The row that
+/// says what failed is the caller's: [`terminalise_inbox`] for a request of the write path, the drain
+/// for an offline session's END nobody signed (`backlog_drain`).
+pub(crate) async fn close_never_issued_tx(
+    tx: &mut WriteTxConn<'_>,
+    request_id: &[u8; 16],
+    payload: &str,
+) -> anyhow::Result<Option<DocumentId>> {
+    let id_hex = hex_encode_lower(request_id);
+    let marked = ingress_inbox::mark_rejected_if_processing_tx(tx, request_id).await?;
+    if !marked {
+        return Err(anyhow::anyhow!(
+            "close_never_issued: inbox row {id_hex} was not PROCESSING — cannot \
+             terminalise a non-leased / already-terminal row"
+        ));
+    }
+    // Ledger-only pin (post-sign refusal orphan fix): a refused-before-
+    // issuance op must NOT leave a non-terminal doc orphaned.  In the SAME
+    // envelope as the inbox CAS (a crash between would re-orphan), abort any
+    // dangling {PREPARED, SIGNED} doc for this request_id → the non-issued
+    // terminal `Aborted`.  Online in-flight states (SENDING/SENT/…) and
+    // already-terminal rows are EXCLUDED by the WHERE, so the send-path
+    // arms (INLINE_SEND_*) no-op here; this fires for the post-sign refusal
+    // arms (dispatch-internal / dispatch-refused / offline-refused) and a
+    // pre-sign sign-failure (PREPARED) alike — one place fixes the class.
+    let dangling: Option<(Vec<u8>, DocState)> = sqlx::query_as::<_, (Vec<u8>, DbDocState)>(
+        "SELECT document_id, state FROM fiscal_documents \
+             WHERE request_id = ? AND state IN ('PREPARED','SIGNED') LIMIT 1",
+    )
+    .bind(&request_id[..])
+    .fetch_optional(&mut **tx)
+    .await?
+    .map(|(id, state)| (id, state.0));
+    let Some((doc_bytes, from_state)) = dangling else {
+        return Ok(None);
+    };
+    let doc_id = <[u8; 16]>::try_from(doc_bytes.as_slice())
+        .map(DocumentId::from_bytes)
+        .map_err(|_| anyhow::anyhow!("close_never_issued: malformed document_id for {id_hex}"))?;
+    match fiscal_documents::transition_state(tx, doc_id, from_state, DocState::Aborted).await? {
+        fiscal_documents::TransitionOutcome::Applied => {}
+        other => {
+            return Err(anyhow::anyhow!(
+                "close_never_issued: {from_state:?}→Aborted CAS not Applied \
+                 ({other:?}) for the doc of {id_hex}"
+            ))
+        }
+    }
+    // Distinct audit for the doc-abort (NOT the caller's event).
+    audit_log::append_tx(
+        tx,
+        "fiscal_document",
+        &hex_encode_lower(doc_id.as_bytes()),
+        "INLINE_REFUSED_DOC_ABORTED",
+        Severity::Warning,
+        None,
+        Some(payload),
+    )
+    .await?;
+    // `stage_acquire` moved the shift in the transaction that minted a SHIFT_OPEN /
+    // Z_REPORT / SHIFT_CLOSE; never issued, it takes that move back here.
+    shift_transition::undo_after_abort(tx, doc_id, "refused_before_issuance").await?;
+    Ok(Some(doc_id))
+}
+
+/// A request of the write path that came to nothing: [`close_never_issued_tx`] and the row
+/// `event_type` (`code`) on it, in one transaction.
 async fn terminalise_inbox(
     pool: &SqlitePool,
     row: &InboxRow,
@@ -640,62 +710,7 @@ async fn terminalise_inbox(
     with_immediate(pool, move |tx| {
         Box::pin(async move {
             let id_hex = hex_encode_lower(&request_id);
-            let marked = ingress_inbox::mark_rejected_if_processing_tx(tx, &request_id).await?;
-            if !marked {
-                return Err(anyhow::anyhow!(
-                    "terminalise_inbox: inbox row {id_hex} was not PROCESSING — cannot \
-                     terminalise a non-leased / already-terminal row"
-                ));
-            }
-            // Ledger-only pin (post-sign refusal orphan fix): a refused-before-
-            // issuance op must NOT leave a non-terminal doc orphaned.  In the SAME
-            // envelope as the inbox CAS (a crash between would re-orphan), abort any
-            // dangling {PREPARED, SIGNED} doc for this request_id → the non-issued
-            // terminal `Aborted`.  Online in-flight states (SENDING/SENT/…) and
-            // already-terminal rows are EXCLUDED by the WHERE, so the send-path
-            // arms (INLINE_SEND_*) no-op here; this fires for the post-sign refusal
-            // arms (dispatch-internal / dispatch-refused / offline-refused) and a
-            // pre-sign sign-failure (PREPARED) alike — one place fixes the class.
-            let dangling: Option<(Vec<u8>, DocState)> = sqlx::query_as::<_, (Vec<u8>, DbDocState)>(
-                "SELECT document_id, state FROM fiscal_documents \
-                     WHERE request_id = ? AND state IN ('PREPARED','SIGNED') LIMIT 1",
-            )
-            .bind(&request_id[..])
-            .fetch_optional(&mut **tx)
-            .await?
-            .map(|(id, state)| (id, state.0));
-            if let Some((doc_bytes, from_state)) = dangling {
-                let doc_id = <[u8; 16]>::try_from(doc_bytes.as_slice())
-                    .map(DocumentId::from_bytes)
-                    .map_err(|_| {
-                        anyhow::anyhow!("terminalise_inbox: malformed document_id for {id_hex}")
-                    })?;
-                match fiscal_documents::transition_state(tx, doc_id, from_state, DocState::Aborted)
-                    .await?
-                {
-                    fiscal_documents::TransitionOutcome::Applied => {}
-                    other => {
-                        return Err(anyhow::anyhow!(
-                            "terminalise_inbox: {from_state:?}→Aborted CAS not Applied \
-                             ({other:?}) for the doc of {id_hex}"
-                        ))
-                    }
-                }
-                // Distinct audit for the doc-abort (NOT the generic inbox event).
-                audit_log::append_tx(
-                    tx,
-                    "fiscal_document",
-                    &hex_encode_lower(doc_id.as_bytes()),
-                    "INLINE_REFUSED_DOC_ABORTED",
-                    Severity::Warning,
-                    None,
-                    Some(&payload),
-                )
-                .await?;
-                // `stage_acquire` moved the shift in the transaction that minted a SHIFT_OPEN /
-                // Z_REPORT / SHIFT_CLOSE; never issued, it takes that move back here.
-                shift_transition::undo_after_abort(tx, doc_id, "refused_before_issuance").await?;
-            }
+            close_never_issued_tx(tx, &request_id, &payload).await?;
             audit_log::append_tx(
                 tx,
                 "ingress_inbox",
@@ -2455,7 +2470,7 @@ fn begin_idempotency_key(fiscal_number: &str, session_id: OfflineSessionId) -> S
 /// probes (`ensure_offline_session_begin`, `enforce_offline_close_reserve`), and read by the
 /// drain's crash-recovery finalize (`backlog_drain`: does a session without an END owe one).
 pub(crate) async fn session_begin_state_tx(
-    tx: &mut crate::db::tx::WriteTxConn<'_>,
+    tx: &mut WriteTxConn<'_>,
     fiscal_number: &str,
     session_id: OfflineSessionId,
 ) -> sqlx::Result<Option<DocState>> {

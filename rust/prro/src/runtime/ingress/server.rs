@@ -1123,7 +1123,7 @@ pub async fn build_status_at(
     );
     attention = crate::services::register_health::attention_naming_the_refused_end(
         attention,
-        end_refused.is_some(),
+        end_refused.as_ref(),
     );
     let finalize_refused = crate::services::register_health::offline_session_finalize_refused(
         main_pool,

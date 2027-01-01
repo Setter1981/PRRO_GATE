@@ -3,7 +3,8 @@
 //! rests `REJECTED` for good, the session waits `DRAINING`, the register `GOING_ONLINE`, the shift
 //! as it was — shown to a person from the first refusal, with a shift or without one — and the next
 //! END, a NEW document on the chain's tip, is made by a person's «Передати ще раз» at once or by the
-//! drain an hour later, five in all.
+//! drain an hour later, five in all. The same for an END the cashier's key did not sign (`ABORTED`,
+//! never sent), shown under a reason of its own.
 //!
 //! The states are written as in `register_not_registered.rs`; the ledger oracle is clean in every
 //! one of them ([`state`] asks it), and the tax service checks the chain of everything it is sent.
@@ -14,12 +15,14 @@ mod drain_stop_common;
 mod operator_actions_common;
 
 use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
 use std::time::Duration;
 
 use drain_stop_common::*;
 use futures::FutureExt;
 use prro::db::invariant_scan::{scan, Violation};
 use prro::operator_actions::{self, ActionReport, ActionRequest, Entry};
+use prro::runtime::bindings::BindingsRegistry;
 use prro::runtime::supervisor::{
     convergence_tick_for_testing, drain_tick_for_testing, probe_tick_for_testing,
     HeldProbeLoopForTesting,
@@ -593,6 +596,221 @@ async fn a_later_sessions_end_is_not_confused_with_the_firsts_attempts() {
         state(&g).await,
         format!("ONLINE | CLOSED CLOSED | {again} {ended}")
     );
+}
+
+// ─── the END the cashier's key did not sign ───────────────────────────────────
+
+const NOT_SIGNED: &str = "OFFLINE_SESSION_END_NOT_SIGNED";
+const NOT_SIGNED_LINE: &str = "Ключ касира не підписав завершення офлайн-сесії";
+
+fn unsigned(over: Over, ends: usize) -> String {
+    refused(over, ends).replace("REJECTED", "ABORTED")
+}
+
+/// The session's END about to be sent, the cashier's key not signing any more; the healthy keys are
+/// given back with it.
+async fn the_key_fails(mut g: Gateway) -> (Gateway, Arc<BindingsRegistry>) {
+    let healthy = g.registry.clone();
+    g.registry = broken_key::registry(&g).await;
+    (g, healthy)
+}
+
+/// …and one drain has met it: the END minted, not signed.
+async fn end_not_signed(over: Over) -> (Gateway, Arc<BindingsRegistry>) {
+    let (g, healthy) = the_key_fails(the_end_is_next(over).await).await;
+    one_drain(&g).await;
+    assert_eq!(state(&g).await, unsigned(over, 1), "{over:?}: not signed");
+    (g, healthy)
+}
+
+/// The END the key does not sign is over at once: the document `ABORTED`, its request closed, one
+/// row that says why, nothing sent, nothing else moved — the session, the shift, the mode ([`state`]),
+/// the chain's seed — and it is shown as what it is, not as a refusal of the tax service. Half an hour
+/// of every loop then does nothing; an hour after it the drain makes the next END, which the healthy
+/// key signs, and the session closes.
+#[tokio::test]
+async fn an_end_the_key_does_not_sign_is_over_and_the_next_is_made_an_hour_later() {
+    for (over, backlog) in [(Over::AShift, 2), (Over::NoShift, 1)] {
+        let (mut g, healthy) = the_key_fails(the_end_is_next(over).await).await;
+        let pool = g.app.db().clone();
+        let before = spent(&g).await;
+        one_drain(&g).await;
+        assert_eq!(state(&g).await, unsigned(over, 1), "{over:?}");
+        let after = spent(&g).await;
+        assert_eq!(after.0, before.0 + 1, "{over:?}: the number is spent");
+        assert_eq!(after.1, before.1 + backlog, "{over:?}: no END was sent");
+        assert_eq!(after.4, before.4, "{over:?}: the seed");
+        assert!(audit_rows(&pool, HALTED).await.is_empty(), "{over:?}");
+        assert!(audit_rows(&pool, REASON).await.is_empty(), "{over:?}");
+        let (document, request): (String, String) = sqlx::query_as(
+            "SELECT lower(hex(d.document_id)), i.status FROM fiscal_documents d \
+             JOIN ingress_inbox i ON i.request_id = d.request_id \
+             WHERE d.doc_type = 'OFFLINE_SESSION_END'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(request, "REJECTED", "{over:?}: the END's request is closed");
+        let session: String = sqlx::query_scalar(
+            "SELECT lower(hex(offline_session_id)) FROM offline_sessions",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let rows = audit_rows(&pool, NOT_SIGNED).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let (entity, said) = &rows[0];
+        assert_eq!(entity, &session);
+        assert_eq!(said["offline_session_id"], session.as_str(), "{said}");
+        assert_eq!(said["document_id"], document.as_str(), "{said}");
+        assert_eq!(
+            (said["attempt"].as_i64(), said["lnd"].as_i64()),
+            (Some(1), Some(4)),
+            "{said}"
+        );
+        let error = said["error"].as_str().unwrap_or_default();
+        assert!(!error.is_empty(), "the signer's own words: {said}");
+        assert_eq!(shown(&g).await, (vec![NOT_SIGNED.to_string()], None));
+        let on_page = page(&g).await;
+        assert!(on_page.contains(NOT_SIGNED_LINE), "{on_page}");
+        assert!(on_page.contains("Передати ще раз…"), "{on_page}");
+        assert!(!on_page.contains("ДПС відмовила"), "{on_page}");
+
+        g.registry = healthy;
+        let quiet = spent(&g).await;
+        minutes(&g, 30).await;
+        end_refused_ago(&pool, HOUR - 60).await;
+        one_drain(&g).await;
+        assert_eq!(state(&g).await, unsigned(over, 1), "{over:?}: too early");
+        assert_eq!(spent(&g).await, quiet, "{over:?}: nothing meanwhile");
+
+        end_refused_ago(&pool, HOUR).await;
+        one_drain(&g).await;
+        let closed = finished(over, 2).replace("REJECTED", "ABORTED");
+        assert_eq!(state(&g).await, closed, "{over:?}");
+        assert_eq!(shown(&g).await, (vec![], None), "{over:?}");
+        assert!(!page(&g).await.contains(NOT_SIGNED_LINE), "{over:?}");
+        it_works(&g, over).await;
+        g.tax.assert_nothing_registered_twice();
+    }
+}
+
+/// The key never works: five ENDs in all, an hour apart, then one row that says so and nothing more.
+#[tokio::test]
+async fn five_ends_the_key_does_not_sign_are_all_the_drain_makes() {
+    let over = Over::AShift;
+    let (g, _) = end_not_signed(over).await;
+    let pool = g.app.db();
+    let sends = g.tax.sends();
+    for ends in 2..=5 {
+        assert!(audit_rows(pool, EXHAUSTED).await.is_empty(), "{ends}");
+        end_refused_ago(pool, HOUR).await;
+        one_drain(&g).await;
+        assert_eq!(state(&g).await, unsigned(over, ends));
+    }
+    let attempts: Vec<i64> = audit_rows(pool, NOT_SIGNED)
+        .await
+        .iter()
+        .map(|(_, row)| row["attempt"].as_i64().unwrap())
+        .collect();
+    assert_eq!(attempts, [1, 2, 3, 4, 5]);
+    for _ in 0..3 {
+        end_refused_ago(pool, 25 * HOUR).await;
+        minutes(&g, 2).await;
+    }
+    assert_eq!(state(&g).await, unsigned(over, 5));
+    assert_eq!(audit_rows(pool, EXHAUSTED).await.len(), 1, "said once");
+    assert_eq!(g.tax.sends(), sends, "no END was sent");
+    assert_eq!(shown(&g).await.0, [NOT_SIGNED]);
+}
+
+/// A person presses while the key does not sign: said by name, as often as it is pressed, the new END
+/// over like the first — and, the key in order, the press makes the END the tax service takes.
+#[tokio::test]
+async fn a_press_over_a_key_that_does_not_sign_says_so_and_works_once_it_does() {
+    for over in BOTH {
+        let (mut g, healthy) = end_not_signed(over).await;
+        let sends = g.tax.sends();
+        for ends in 2..=7 {
+            let report = press(&g).await;
+            assert_refused(&report, 75, "SESSION_END_NOT_SIGNED");
+            let said = report.stderr.join("\n");
+            assert!(said.contains("press again once it works"), "{said}");
+            assert!(!said.contains("ensure_end"), "{said}");
+            assert_eq!(state(&g).await, unsigned(over, ends), "{over:?}");
+        }
+        assert_eq!(g.tax.sends(), sends, "{over:?}: nothing left");
+        let ordered = audit_rows(g.app.db(), "OPERATOR_DELIVERY_RETRY").await;
+        assert_eq!(ordered.len(), 6, "{ordered:?}");
+        for (_, row) in &ordered {
+            assert!(row["wire_status_code"].is_null(), "no code: {row}");
+        }
+
+        g.registry = healthy;
+        assert_eq!(press(&g).await.exit_code, 0, "{over:?}");
+        let closed = finished(over, 8).replace("REJECTED", "ABORTED");
+        assert_eq!(state(&g).await, closed, "{over:?}");
+        it_works(&g, over).await;
+    }
+}
+
+/// The reason named is the LAST END's: refused by the tax service, then not signed, then refused
+/// again; none once an END stands.
+#[tokio::test]
+async fn the_reason_shown_is_the_last_ends() {
+    let (mut g, healthy) = the_key_fails(end_refused(Over::AShift, -14).await).await;
+    assert_eq!(shown(&g).await, (vec![REASON.to_string()], Some(-14)));
+
+    assert_refused(&press(&g).await, 75, "SESSION_END_NOT_SIGNED");
+    assert_eq!(shown(&g).await, (vec![NOT_SIGNED.to_string()], None));
+    assert!(page(&g).await.contains(NOT_SIGNED_LINE));
+
+    g.registry = healthy;
+    g.tax.reject_send_with(0, -14);
+    assert_refused(&press(&g).await, 65, "DELIVERY_RETRY_END_REFUSED_AGAIN");
+    assert_eq!(shown(&g).await, (vec![REASON.to_string()], Some(-14)));
+    assert!(page(&g).await.contains(&page_line(-14)));
+
+    assert_eq!(press(&g).await.exit_code, 0);
+    assert_eq!(shown(&g).await, (vec![], None));
+    let ends = "4:OFFLINE_SESSION_END:REJECTED 5:OFFLINE_SESSION_END:ABORTED \
+                6:OFFLINE_SESSION_END:REJECTED 7:OFFLINE_SESSION_END:ACK";
+    let stands = state(&g).await;
+    assert!(stands.ends_with(ends), "{stands}");
+}
+
+/// The process died signing the END: a start does nothing to it (`PREPARED` stands), and the drain's
+/// next tick goes on with the SAME attempt — over a key that does not sign it is over too, it does not
+/// rest `PREPARED` for good.
+#[tokio::test]
+async fn an_end_left_unsigned_by_a_dead_process_is_over_once_the_key_fails_it() {
+    const DIES: &str = "CREATE TRIGGER test_the_process_dies \
+         BEFORE UPDATE ON fiscal_documents \
+         WHEN NEW.doc_type = 'OFFLINE_SESSION_END' AND NEW.state = 'SIGNED' \
+         BEGIN SELECT RAISE(ABORT, 'test: the process dies here'); END";
+    let over = Over::AShift;
+    let g = the_end_is_next(over).await;
+    sqlx::query(DIES).execute(g.app.db()).await.unwrap();
+    one_drain(&g).await;
+    sqlx::query("DROP TRIGGER test_the_process_dies")
+        .execute(g.app.db())
+        .await
+        .unwrap();
+    let g = g.restart().await;
+    let left = with_ends(over, "GOING_ONLINE", "DRAINING", 1, "PREPARED");
+    assert_eq!(state(&g).await, left, "the start leaves it");
+    assert_eq!(shown(&g).await.0, [] as [&str; 0], "it stands");
+
+    let (mut g, healthy) = the_key_fails(g).await;
+    one_drain(&g).await;
+    assert_eq!(state(&g).await, unsigned(over, 1));
+    let rows = audit_rows(g.app.db(), NOT_SIGNED).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1["attempt"], 1, "{rows:?}");
+    g.registry = healthy;
+    assert_eq!(press(&g).await.exit_code, 0);
+    let closed = finished(over, 2).replace("REJECTED", "ABORTED");
+    assert_eq!(state(&g).await, closed);
 }
 
 // ─── the oracle ───────────────────────────────────────────────────────────────

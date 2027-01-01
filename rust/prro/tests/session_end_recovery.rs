@@ -17,8 +17,10 @@
 //! Made-up register and cashier.
 //!
 //! What each case does (the END's state → what follows):
-//! * `PREPARED` (its signing failed; the process died in it) → the next tick signs and sends it,
-//!   then the crash-recovery finalize closes the session;
+//! * `PREPARED` (the process died signing it) → the next tick signs and sends it, then the
+//!   crash-recovery finalize closes the session;
+//! * `ABORTED` (its signing failed) → nothing is sent and the session stays `DRAINING`; the next END
+//!   is made an hour later or by a person's press (`session_end_refused.rs`);
 //! * `SENDING` (the process died during its call) → the next tick sends nothing and changes
 //!   nothing (skipped: a hold rests); a restart holds the crashed call (`STOP_MODE`);
 //! * the link dropped / the answer lost → the END's own tick holds the call (`STOP_MODE`), no
@@ -798,16 +800,26 @@ async fn assert_a_prepared_end_is_sent_then_closed(g: &Gateway, case: &str) {
     assert_eq!(after_restart, after_tick, "the restart changes nothing");
 }
 
-/// The END is minted but its signing fails (the drain returns the error): the END rests
-/// `PREPARED`, the session `DRAINING`.
+/// The END is minted but its signing fails: the END is over at once (`ABORTED`), nothing is sent,
+/// the session rests `DRAINING`; the next tick and the restart, inside the hour, change nothing (the
+/// next END an hour later: `session_end_refused.rs`).
 #[tokio::test]
 async fn an_end_whose_signing_failed_is_not_closed_over() {
     let g = gateway().await;
     offline_session_ready_to_drain(&g).await;
+    let case = "1a signing failed";
     let first = drain_tick_with(&g, Signer::Fails).await;
-    assert!(first.is_err(), "the tick reports the failed signing");
+    assert!(first.is_ok(), "the tick ends in order: {first:?}");
     assert_content_delivered(&g).await;
-    assert_a_prepared_end_is_sent_then_closed(&g, "1a signing failed").await;
+    let s = snap(&g, &format!("{case}, the END's tick")).await;
+    assert_eq!(
+        shape(&s),
+        ("DRAINING", "GOING_ONLINE", OLPD, Some("ABORTED"), 0),
+        "the END minted, not signed, over"
+    );
+    let (after_tick, after_restart) = follow(&g, case).await;
+    assert_eq!(after_tick, s, "the next tick changes nothing");
+    assert_eq!(after_restart, s, "the restart changes nothing");
 }
 
 /// The process dies while the END is signed: the END rests `PREPARED`, the session `DRAINING`.

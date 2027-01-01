@@ -83,7 +83,7 @@ const RETRY_EXPLAINED: &str = "Податкова не має цього док�
 const RETRY_ONLINE_EXPLAINED: &str = "Податкова не має цього документа. Каса надішле той самий \
      документ ще раз; якщо податкова прийме — каса знову прийматиме чеки.";
 /// …and for the refused END of the offline session: a new document.
-const RETRY_END_EXPLAINED: &str = "Податкова відмовила завершити офлайн-сесію. Каса надішле нове \
+const RETRY_END_EXPLAINED: &str = "Офлайн-сесію не завершено. Каса надішле нове \
      завершення сесії; якщо податкова прийме — каса повернеться онлайн.";
 
 fn retry_explained(online: bool) -> &'static str {
@@ -772,16 +772,29 @@ async fn render(
         }
     };
     if let Some(refused) = &end_refused {
+        let never_signed = refused.end.never_signed();
+        let why = if never_signed {
+            "Ключ касира не підписав завершення офлайн-сесії".to_string()
+        } else {
+            format!(
+                "ДПС відмовила завершити офлайн-сесію{}",
+                refused
+                    .code
+                    .map(|c| format!(" (код {c})"))
+                    .unwrap_or_default()
+            )
+        };
         body.push_str(&format!(
-            "<p>ДПС відмовила завершити офлайн-сесію{}: усі офлайн-документи передано, але каса не \
+            "<p>{why}: усі офлайн-документи передано, але каса не \
              повернеться онлайн, доки ДПС не прийме завершення. {}</p>",
-            refused
-                .code
-                .map(|c| format!(" (код {c})"))
-                .unwrap_or_default(),
             if end_can_be_made {
+                let cause = if never_signed {
+                    "Перевірте ключ касира"
+                } else {
+                    "Усуньте причину (наприклад, зареєструйте ключ касира)"
+                };
                 format!(
-                    "Усуньте причину (наприклад, зареєструйте ключ касира) і натисніть \
+                    "{cause} і натисніть \
                      «{RETRY_ACTION}»; служба пробує й сама, не частіше ніж раз на годину."
                 )
             } else {
@@ -2594,6 +2607,9 @@ fn retry_refusal_text(
              раз.",
             code.map(|c| format!(" (код {c})")).unwrap_or_default()
         ),
+        R::EndNotSigned => "Ключ касира не підписав завершення офлайн-сесії. Нічого не надіслано. \
+             Перевірте ключ касира і натисніть ще раз, коли він запрацює."
+            .to_string(),
     }
 }
 

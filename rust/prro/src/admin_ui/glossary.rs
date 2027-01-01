@@ -139,6 +139,11 @@ pub fn attention(code: &str) -> Option<&'static str> {
             "ДПС відмовила завершити офлайн-сесію: каса не повернеться онлайн, доки причину не \
              усунуто. Дія — «Передати ще раз» в обслуговуванні каси."
         }
+        "OFFLINE_SESSION_END_NOT_SIGNED" => {
+            "Ключ касира не підписав завершення офлайн-сесії: каса не повернеться онлайн, доки \
+             ключ не запрацює. Перевірте ключ касира; дія — «Передати ще раз» в обслуговуванні \
+             каси."
+        }
         "OFFLINE_SESSION_FINALIZE_REFUSED" => {
             "Офлайн-документи передано, але офлайн-сесію не вдається закрити: каса не повернеться \
              онлайн і не продаватиме, доки не розібрано зміну, закриту офлайн. Зверніться до \
@@ -349,6 +354,7 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
             "офлайн-сесію не вдалося почати після кількох спроб — офлайн-продажі неможливі"
         }
         "OFFLINE_SESSION_END_REFUSED" => "ДПС відмовила завершити офлайн-сесію",
+        "OFFLINE_SESSION_END_NOT_SIGNED" => "ключ касира не підписав завершення офлайн-сесії",
         "OFFLINE_DRAIN_FINALIZE_REFUSED" => {
             "офлайн-сесію не вдалося закрити після передачі документів — потрібна людина"
         }
@@ -706,6 +712,7 @@ mod tests {
             "TAX_ANSWER_BEHIND",
             "DOCUMENT_NOT_CONFIRMED",
             "OFFLINE_SESSION_END_REFUSED",
+            "OFFLINE_SESSION_END_NOT_SIGNED",
             "OFFLINE_SESSION_FINALIZE_REFUSED",
             "TLS_CERTIFICATE_EXPIRES",
             "HEADER_INCOMPLETE",

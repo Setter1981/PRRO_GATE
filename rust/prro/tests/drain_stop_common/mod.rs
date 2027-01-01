@@ -748,6 +748,94 @@ impl OperatorKeyLoader for FixtureLoader {
     }
 }
 
+/// A cashier's key that signs nothing but the BEGIN of an offline session (so that the document the
+/// session was begun for is reached).
+pub mod broken_key {
+    use super::*;
+    use prro::crypto::errors::{CryptoError, SignKind};
+    use prro::crypto::provider::{
+        CertDer, CryptoProvider, DstuVerifyResult, SignCmsRequest, SignedCmsBytes,
+    };
+
+    struct OnlyTheBegin;
+    #[async_trait]
+    impl CryptoProvider for OnlyTheBegin {
+        async fn sign_cms_detached(
+            &self,
+            request: SignCmsRequest<'_>,
+        ) -> Result<SignedCmsBytes, CryptoError> {
+            let begin = br#"<C T="109">"#;
+            let xml = request.canonical_xml;
+            if xml.windows(begin.len()).any(|w| w == begin) {
+                Ok(SignedCmsBytes(attached_cms(xml)))
+            } else {
+                Err(CryptoError::CmsSign {
+                    reason: SignKind::BackendError,
+                })
+            }
+        }
+        async fn verify_dstu(
+            &self,
+            _: &[u8],
+            _: &[u8],
+            _: &[u8],
+        ) -> Result<DstuVerifyResult, CryptoError> {
+            unreachable!("not exercised")
+        }
+        async fn unwrap_envelope(
+            &self,
+            _: &[u8],
+            _: &[u8],
+            _: &SigningSession,
+        ) -> Result<Vec<u8>, CryptoError> {
+            unreachable!("not exercised")
+        }
+        async fn fetch_cert_by_ski(
+            &self,
+            _: &[String],
+            _: &[u8; 32],
+            _: std::time::Duration,
+        ) -> Result<CertDer, CryptoError> {
+            unreachable!("not exercised")
+        }
+    }
+
+    /// The cashier's signing with that key.
+    pub fn signing(operator_id: &str) -> SigningContext {
+        let mut ctx = signing_ctx_for(operator_id);
+        ctx.provider = Arc::new(OnlyTheBegin);
+        ctx
+    }
+
+    struct Loader;
+    #[async_trait]
+    impl OperatorKeyLoader for Loader {
+        async fn load(
+            &self,
+            operator_id: &str,
+            _: &Path,
+            _: &[u8],
+        ) -> Result<SigningContext, KeyLoadFailure> {
+            Ok(signing(operator_id))
+        }
+    }
+
+    /// The register's keys, that one in place of every cashier's: what the supervisor's loops and
+    /// the service's actions sign with.
+    pub async fn registry(g: &Gateway) -> Arc<BindingsRegistry> {
+        let dps: Arc<dyn DpsChannel> = g.tax.clone();
+        let registry = BindingsRegistry::build_from_db(g.app.db_secure(), g.app.db(), dps, &Loader)
+            .await
+            .expect("build_from_db");
+        Arc::new(registry)
+    }
+
+    /// The register's write path with that key.
+    pub async fn write_path(g: &Gateway) -> Arc<dyn WritePathEntry> {
+        Arc::new(InlineWritePath::new(g.app.clone(), registry(g).await))
+    }
+}
+
 /// HISTORY, without effect: until slice 6 of the design "a new shift during a long outage" the open
 /// of the next shift beside a closing one was behind a test-only seam, and each test said how it
 /// ran. There is one write path now, the production one; either value names it.
@@ -1247,8 +1335,9 @@ pub async fn let_the_window_pass(pool: &SqlitePool) {
     .unwrap();
 }
 
-/// Every refused END of an offline session was refused `secs` seconds ago; nothing else of its row
-/// moves (the table's own trigger, away meanwhile, would write `updated_at` over).
+/// Every dead END of an offline session (refused, never signed, ruled out) died `secs` seconds ago;
+/// nothing else of its row moves (the table's own trigger, away meanwhile, would write `updated_at`
+/// over).
 pub async fn end_refused_ago(pool: &SqlitePool, secs: i64) {
     let trigger: String =
         sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE name = 'fd_updated_at'")
@@ -1258,7 +1347,7 @@ pub async fn end_refused_ago(pool: &SqlitePool, secs: i64) {
     let aged = format!(
         "UPDATE fiscal_documents SET updated_at = datetime('now', '-{secs} seconds') \
          WHERE doc_type = 'OFFLINE_SESSION_END' \
-           AND (state = 'REJECTED' OR chain_superseded_at IS NOT NULL)"
+           AND (state IN ('REJECTED', 'ABORTED') OR chain_superseded_at IS NOT NULL)"
     );
     // One transaction on one connection: another connection of the pool may still know the old
     // schema.
