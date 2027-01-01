@@ -2303,6 +2303,16 @@ async fn auto_z_tick(ctx: &mut FuzzCtx) -> RealOutcome {
             let digest = Sha256::digest(key.as_bytes());
             let mut rid = [0u8; 16];
             rid.copy_from_slice(&digest[..16]);
+            // After an attempt that made no Z (bd `PRRO_GATE-yeue`: nobody signed it) the gateway's
+            // next one has the ordinal behind the key (`internal_attempts`): the newest is issued.
+            for ordinal in 2..=5 {
+                let digest = Sha256::digest(format!("{key}#{ordinal}").as_bytes());
+                let mut later = [0u8; 16];
+                later.copy_from_slice(&digest[..16]);
+                if ctx.observe_doc_state_by_request_id(&later).await.is_some() {
+                    rid = later;
+                }
+            }
             RealOutcome::Doc(ctx.observe_doc_by_request_id(&rid).await)
         }
         Ok(other) => RealOutcome::Refused(format!("auto-Z: {other:?}")),
