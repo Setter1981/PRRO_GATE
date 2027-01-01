@@ -3,14 +3,18 @@
 //!
 //! The tax service answers the next one or two ENDs of a register `-14` or `-5` (an END sent for
 //! the first time, and whose answer comes back; a held END's second send is answered truly).
-//! An END the cashier's key did not sign ([`super::signing`]) is as dead as a refused one. Judged:
+//! An END the cashier's key did not sign ([`super::signing`]) is as dead as a refused one, and waits
+//! for the key, not for an hour. Judged:
 //!
-//! * E1 — the gateway by itself makes the next END not sooner than an hour after the refusal, or the
-//!   failed signing; a person's «Передати ще раз» is not bound by it;
-//! * P5 — the register is WORKING by itself: the settle has an hour more for it, no person's
-//!   remedy taken ([`Case::settle_rounds_of`]);
-//! * P4 — while the next END waits for its hour the register refuses sales, with the link down too:
-//!   named, counted;
+//! * E1 — the gateway by itself makes the next END not sooner than an hour after the refusal; a
+//!   person's «Передати ще раз» is not bound by it;
+//! * E2 — at most five ENDs of one session are made by the gateway itself; then a person's press
+//!   ([`person::REMEDIES`]);
+//! * P5 — the register is WORKING by itself: the settle has an hour more after a refusal and nothing
+//!   more after an END nobody signed (every key signs there), no person's remedy taken
+//!   ([`Case::settle_rounds_of`]);
+//! * P4 — while the next END waits for its hour, or for the key, the register refuses sales, with the
+//!   link down too: named, counted; the key signs — [`super::K`] rounds, as after any change;
 //! * P6 — an END refused `-5` writes the send stage's one Critical row, and no other; `-14` none.
 //!
 //! An END answered with a code that cannot be used calls a person; it is the main fuzzer's
@@ -30,7 +34,11 @@ const SLACK: u64 = 5;
 /// The rounds an hour is, and one drain more.
 pub const HOUR_ROUNDS: usize = 62;
 
+/// `internal_attempts::MAX_ATTEMPTS`.
+const BY_ITSELF: i64 = 5;
+
 const E1: &str = "E1 (the gateway makes the next END not sooner than an hour after a refusal)";
+const E2: &str = "E2 (the gateway makes at most five ENDs of a session by itself)";
 
 /// One call with an END, whatever became of it: an END whose answer was lost, or whose process
 /// died at the call, is the next one all the same.
@@ -43,14 +51,37 @@ pub struct EndSend {
     pub refused: Option<i32>,
 }
 
-/// The dead END — refused, or not signed — of the register's session being delivered.
-pub async fn resting(pool: &SqlitePool, fn_id: &str) -> bool {
+/// What a dead END is left.
+pub const REFUSED: &str = "REJECTED";
+pub const NOT_SIGNED: &str = "ABORTED";
+
+/// The state of the last END of the register's session being delivered, when that END is dead.
+pub async fn dead_end(pool: &SqlitePool, fn_id: &str) -> Option<String> {
+    let last: Option<String> = sqlx::query_scalar(
+        "SELECT d.state FROM fiscal_documents d \
+         WHERE d.fiscal_number = ?1 AND d.doc_type = 'OFFLINE_SESSION_END' \
+           AND EXISTS (SELECT 1 FROM offline_sessions s \
+                       WHERE s.fiscal_number = ?1 AND s.state = 'DRAINING') \
+         ORDER BY d.lnd DESC LIMIT 1",
+    )
+    .bind(fn_id)
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    last.filter(|state| [REFUSED, NOT_SIGNED].contains(&state.as_str()))
+}
+
+/// How many ENDs of the session of the register's last END were made: requests of one purpose, by
+/// the key before its `#`.
+pub async fn attempts(pool: &SqlitePool, fn_id: &str) -> i64 {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM offline_sessions s \
-                        WHERE s.fiscal_number = ?1 AND s.state = 'DRAINING') \
-            AND COALESCE((SELECT d.state IN ('REJECTED', 'ABORTED') FROM fiscal_documents d \
-                          WHERE d.fiscal_number = ?1 AND d.doc_type = 'OFFLINE_SESSION_END' \
-                          ORDER BY d.lnd DESC LIMIT 1), 0)",
+        "WITH ends AS ( \
+           SELECT d.lnd, substr(i.idempotency_key, 1, instr(i.idempotency_key || '#', '#') - 1) \
+                         AS purpose \
+           FROM fiscal_documents d JOIN ingress_inbox i ON i.request_id = d.request_id \
+           WHERE d.fiscal_number = ? AND d.doc_type = 'OFFLINE_SESSION_END') \
+         SELECT COUNT(*) FROM ends \
+         WHERE purpose = (SELECT purpose FROM ends ORDER BY lnd DESC LIMIT 1)",
     )
     .bind(fn_id)
     .fetch_one(pool)
@@ -58,18 +89,17 @@ pub async fn resting(pool: &SqlitePool, fn_id: &str) -> bool {
     .unwrap()
 }
 
-/// A round passes for the dead ENDs: production measures the hour by the row's own time, which
+/// A round passes for the refused ENDs: production measures the hour by the row's own time, which
 /// a trigger keeps, so the trigger is away for the one transaction.
 pub async fn time_passes(pool: &SqlitePool, secs: u64) {
-    let dead: bool = sqlx::query_scalar(
+    let refused: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM fiscal_documents \
-                        WHERE doc_type = 'OFFLINE_SESSION_END' \
-                          AND state IN ('REJECTED', 'ABORTED'))",
+                        WHERE doc_type = 'OFFLINE_SESSION_END' AND state = 'REJECTED')",
     )
     .fetch_one(pool)
     .await
     .unwrap();
-    if dead {
+    if refused {
         let trigger: String =
             sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE name = 'fd_updated_at'")
                 .fetch_one(pool)
@@ -77,7 +107,7 @@ pub async fn time_passes(pool: &SqlitePool, secs: u64) {
                 .unwrap();
         let aged = format!(
             "UPDATE fiscal_documents SET updated_at = datetime(updated_at, '-{secs} seconds') \
-             WHERE doc_type = 'OFFLINE_SESSION_END' AND state IN ('REJECTED', 'ABORTED')"
+             WHERE doc_type = 'OFFLINE_SESSION_END' AND state = 'REJECTED'"
         );
         let mut tx = pool.begin().await.unwrap();
         for sql in ["DROP TRIGGER fd_updated_at", &aged, &trigger] {
@@ -142,14 +172,26 @@ pub fn case(regs: usize) -> impl Strategy<Value = Vec<Op>> {
 // ─── what is judged ───────────────────────────────────────────────────────────────
 
 impl Case {
-    /// After every step and every round: E1, and what was met.
+    /// After every step and every round: E1, E2, and what was met.
     pub(super) async fn e1_the_next_end(&mut self) {
         for sent in self.lane.link.take_ends() {
             let own = matches!(sent.phase, "drain" | "probe" | "boot");
-            let earlier = self.dead_ends.remove(&sent.fn_id);
-            if let Some((_, since)) = earlier.filter(|(hash, _)| *hash != Some(sent.hash)) {
+            let what = format!("{sent:?}");
+            if self.unsigned_ends.remove(&sent.fn_id).is_some() {
                 if own {
-                    self.e1_not_sooner(since, sent.at_secs, &format!("{sent:?}"));
+                    self.e2_not_more(&sent.fn_id, &what).await;
+                }
+                self.person.count(if own {
+                    "session end: made again once the key signs"
+                } else {
+                    "session end: made again by the person over one nobody signed"
+                });
+            }
+            let earlier = self.refused_ends.remove(&sent.fn_id);
+            if let Some((_, since)) = earlier.filter(|(hash, _)| *hash != sent.hash) {
+                if own {
+                    self.e1_not_sooner(since, sent.at_secs, &what);
+                    self.e2_not_more(&sent.fn_id, &what).await;
                 }
                 self.person.count(if own {
                     "session end: made again an hour later"
@@ -160,9 +202,9 @@ impl Case {
             if let Some(code) = sent.refused {
                 self.person.count(format!("session end: refused {code}"));
                 self.refused_in_this_step += usize::from(code == -5);
-                self.had_a_dead_end.insert(sent.fn_id.clone());
-                self.dead_ends
-                    .insert(sent.fn_id, (Some(sent.hash), sent.at_secs));
+                self.had_a_refused_end.insert(sent.fn_id.clone());
+                self.refused_ends
+                    .insert(sent.fn_id, (sent.hash, sent.at_secs));
             }
         }
     }
@@ -171,20 +213,38 @@ impl Case {
         if at_secs + SLACK < since + HOUR {
             self.fail(
                 E1,
-                format!("the last one died at {since} s, the next one made at {at_secs} s: {next}"),
+                format!("refused at {since} s, the next one made at {at_secs} s: {next}"),
             );
         }
     }
 
-    /// The key did not sign an END of the register just now: E1 for the one before it, and the hour
-    /// counts from this one. `by_the_person`: «Передати ще раз» made it.
-    pub(super) fn e1_an_end_nobody_signed(&mut self, fn_id: &str, by_the_person: bool) {
-        let now = self.lane.link.now_secs();
-        let earlier = self.dead_ends.insert(fn_id.to_string(), (None, now));
-        if let Some((_, since)) = earlier.filter(|_| !by_the_person) {
-            self.e1_not_sooner(since, now, "nobody signed it");
+    async fn e2_not_more(&self, fn_id: &str, last: &str) {
+        let made = attempts(self.lane.db(), fn_id).await;
+        if made > BY_ITSELF {
+            self.fail(E2, format!("{made} made, the last by itself: {last}"));
         }
-        self.had_a_dead_end.insert(fn_id.to_string());
+    }
+
+    /// The key did not sign an END of the register just now: E1 and E2 for the one before it, and
+    /// this one waits for the key. `by_the_person`: «Передати ще раз» made it.
+    pub(super) async fn e1_an_end_nobody_signed(&mut self, fn_id: &str, by_the_person: bool) {
+        let now = self.lane.link.now_secs();
+        let earlier = self.refused_ends.remove(fn_id);
+        if !by_the_person {
+            if let Some((_, since)) = earlier {
+                self.e1_not_sooner(since, now, "nobody signed it");
+            }
+            self.e2_not_more(fn_id, "nobody signed it").await;
+        }
+        let made = attempts(self.lane.db(), fn_id).await;
+        self.unsigned_ends.insert(fn_id.to_string(), (made, now));
+    }
+
+    /// Every END the gateway makes by itself is made, and the last one is dead: a person's press.
+    pub(super) async fn ends_spent(&self, reg: usize) -> bool {
+        let fn_id = self.lane.registers[reg].fn_id.as_str();
+        dead_end(self.lane.db(), fn_id).await.is_some()
+            && attempts(self.lane.db(), fn_id).await >= BY_ITSELF
     }
 
     /// The Critical rows P6 admits: the send stage's own, one for each END refused `-5` in this
@@ -199,11 +259,29 @@ impl Case {
             .collect()
     }
 
-    /// The register refuses sales because the next END waits for its hour (P4's admission).
+    /// The register refuses sales because the next END waits (P4's admission): for its hour; after
+    /// one nobody signed, [`super::K`] rounds from the last time the key did not sign; with the
+    /// gateway's own attempts spent, for the person.
     pub(super) async fn waits_for_the_next_end(&mut self, reg: usize) -> bool {
         let fn_id = self.lane.registers[reg].fn_id.clone();
-        let waits = gateway::node_mode(self.lane.db(), &fn_id).await == "GOING_ONLINE"
-            && resting(self.lane.db(), &fn_id).await;
+        if gateway::node_mode(self.lane.db(), &fn_id).await != "GOING_ONLINE" {
+            return false;
+        }
+        let waits = match dead_end(self.lane.db(), &fn_id).await.as_deref() {
+            None => false,
+            Some(NOT_SIGNED) if !self.ends_spent(reg).await => {
+                let now = self.lane.link.now_secs();
+                let for_the_key = super::K as u64 * gateway::ROUND_SECS;
+                let waits = (self.unsigned_ends.get(&fn_id))
+                    .is_some_and(|(_, at)| now < at + for_the_key);
+                if waits {
+                    self.person
+                        .count("session end: no sale while the next one waits for the key");
+                }
+                waits
+            }
+            Some(_) => true,
+        };
         if waits {
             self.person
                 .count("session end: no sale while the next one waits");

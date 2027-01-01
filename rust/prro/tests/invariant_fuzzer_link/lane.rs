@@ -906,11 +906,13 @@ pub struct Case {
     books: Option<registration::Books>,
     /// What the last fresh request found, for D2 (the registration part's cases only).
     stood: registration::Stood,
-    /// A register's last END, when it is dead: its hash — none: nobody signed it — and since when
-    /// ([`session_end`]).
-    dead_ends: HashMap<String, (Option<[u8; 32]>, u64)>,
-    /// The registers an END of which was refused, or not signed.
-    had_a_dead_end: HashSet<String>,
+    /// A register's last END, when it was refused: its hash and when ([`session_end`]).
+    refused_ends: HashMap<String, ([u8; 32], u64)>,
+    /// The registers an END of which was refused.
+    had_a_refused_end: HashSet<String>,
+    /// A register's last END, when nobody signed it: how many were made, and when the key last did
+    /// not sign.
+    unsigned_ends: HashMap<String, (i64, u64)>,
     /// The ENDs refused `-5` in this step: the send stage writes one Critical row for each.
     refused_in_this_step: usize,
     /// A register's shifts before the round in which a document of its backlog may be refused
@@ -993,8 +995,9 @@ impl Case {
             rounding: rounding::Desk::default(),
             books: None,
             stood: registration::Stood::default(),
-            dead_ends: HashMap::new(),
-            had_a_dead_end: HashSet::new(),
+            refused_ends: HashMap::new(),
+            had_a_refused_end: HashSet::new(),
+            unsigned_ends: HashMap::new(),
             refused_in_this_step: 0,
             before_the_stop: HashMap::new(),
             stops: HashMap::new(),
@@ -2135,7 +2138,7 @@ impl Case {
         if a_persons || (refused_code.is_some() && self.shift_cancelled_by_a_ruling(reg).await) {
             return;
         }
-        // The next END of its session waits for its hour (bd `PRRO_GATE-ljsc`).
+        // The next END of its session waits for its hour (bd `PRRO_GATE-ljsc`), or for the key.
         let waits = refused_code.is_some() && self.waits_for_the_next_end(reg).await;
         // Stopped over a document the tax service refused and asked for cash out of the drawer: the
         // cash floor is looked at before the node, and with no shift at work the drawer reads 0.

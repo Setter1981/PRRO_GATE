@@ -667,6 +667,8 @@ fn without_the_next_end(changes: Vec<String>, left: &str) -> Vec<String> {
 pub enum Cause {
     /// G3: the held document's wire attempts are spent.
     AttemptsSpent,
+    /// The ENDs the gateway makes by itself are spent, the last one dead ([`super::session_end`]).
+    EndsSpent,
     /// G4: an online shift open or Z whose send got no answer rests.
     ShiftDocumentHeld,
     /// The person sent the register offline and nobody has brought it back.
@@ -716,6 +718,14 @@ pub const REMEDIES: &[Remedy] = &[
         press: &[Press::RetryDelivery],
         told: "admin-runbook §1 and §3.5 (\"the service's own three attempts are spent: «Передати \
                ще раз»\", \"press again later\"); the maintenance page's «Передати ще раз»",
+    },
+    Remedy {
+        cause: Cause::EndsSpent,
+        name: "remedy: five ENDs of the session spent",
+        when: When::EveryRound,
+        press: &[Press::RetryDelivery],
+        told: "admin-runbook §1 (\"five in all; after them only the press does\"); the maintenance \
+               page's «Передати ще раз»",
     },
     Remedy {
         cause: Cause::ShiftDocumentHeld,
@@ -1769,6 +1779,10 @@ impl Case {
         let gaps = self.gaps(reg).await;
         if gaps.g3 {
             self.early_remedy(reg, Cause::AttemptsSpent, rounds, &gaps, ruled)
+                .await;
+        }
+        if self.ends_spent(reg).await {
+            self.early_remedy(reg, Cause::EndsSpent, rounds, &gaps, ruled)
                 .await;
         }
         let gaps = self.gaps(reg).await;

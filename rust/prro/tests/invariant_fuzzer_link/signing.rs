@@ -11,8 +11,9 @@
 //! * S2 — the register's shift is where it was before the request, and the next Z carries the number
 //!   this one would have;
 //! * S3 — an END of the offline session nobody signed is over at once: `ABORTED`, one Warning row, the
-//!   session still `DRAINING` and the register `GOING_ONLINE`; the next END is a new one, an hour
-//!   later or at a person's press (E1, [`super::session_end`]);
+//!   session still `DRAINING` and the register `GOING_ONLINE`; the next END is a new one, made by the
+//!   drain once the key signs or at a person's press (E2, [`super::session_end`]);
+//! * S5 — the drain asks the key before it makes that next END: while it does not sign, no END is made;
 //! * S4 — «Передати ще раз» whose END nobody signed is refused `SESSION_END_NOT_SIGNED`, exit 75, and
 //!   only it; P7 — it changes nothing but what that one attempt is;
 //! * P3 — nothing of a refused request is issued; P1 — the chain's seed is the last issued
@@ -44,6 +45,7 @@ const S1: &str = "S1 (what nobody signed is told so, and aborted)";
 const S2: &str = "S2 (a shift document nobody signed leaves the shift where it was)";
 const S3: &str = "S3 (an END nobody signed is over at once, its session and the register wait)";
 const S4: &str = "S4 (a person's END nobody signed is refused by its name)";
+const S5: &str = "S5 (while the key does not sign, the drain makes no END after one nobody signed)";
 
 /// The name S4 demands.
 pub(super) const END_NOT_SIGNED: &str = "SESSION_END_NOT_SIGNED";
@@ -229,6 +231,12 @@ enum Moment {
     EndMadeAgain {
         signed: bool,
     },
+    /// Nobody signs the session's END, and after `signs` more signatures the key does not sign
+    /// again: what the drain asks it before the next END, or that END; `down` — with the link gone.
+    KeyStillFails {
+        signs: u8,
+        down: bool,
+    },
 }
 
 fn sale(reg: usize) -> Op {
@@ -274,11 +282,21 @@ fn moment(reg: usize, moment: Moment, signs: u8) -> Vec<Op> {
                 press: Press::RetryDelivery,
             };
             let fails = Op::KeyFails { reg, signs: 0 };
-            let mut ops = vec![down, sale(reg), fails.clone(), Op::LinkUp, Op::Ticks(3)];
+            let mut ops = vec![down, sale(reg), fails.clone(), Op::LinkUp, Op::Ticks(1)];
             if !signed {
                 ops.push(fails);
             }
-            ops.extend([again, sale(reg), Op::Ticks(63)]);
+            ops.extend([again, sale(reg), Op::Ticks(3)]);
+            ops
+        }
+        Moment::KeyStillFails { signs, down: gone } => {
+            let first = Op::KeyFails { reg, signs: 0 };
+            let again = Op::KeyFails { reg, signs };
+            let mut ops = vec![down.clone(), sale(reg), first, Op::LinkUp, Op::Ticks(1), again];
+            if gone {
+                ops.push(down);
+            }
+            ops.extend([Op::Ticks(2), sale(reg), Op::Ticks(10), sale(reg)]);
             ops
         }
     });
@@ -296,6 +314,8 @@ fn block(regs: usize) -> impl Strategy<Value = Vec<Op>> {
             .prop_map(|(n, took)| Moment::ZOverAnInterruptedDrain { n, took }),
         2 => Just(Moment::Return),
         3 => any::<bool>().prop_map(|signed| Moment::EndMadeAgain { signed }),
+        3 => (0..=1_u8, any::<bool>())
+            .prop_map(|(signs, down)| Moment::KeyStillFails { signs, down }),
     ];
     (0..regs, met, 0..=1_u8, 0..6_u8).prop_map(|(reg, met, signs, after)| {
         let mut ops = moment(reg, met, signs);
@@ -367,6 +387,8 @@ impl Case {
                 self.person.count(format!("signing: in a round, {what}"));
                 if what == END {
                     self.s3_an_end_nobody_signed(reg, false).await;
+                } else {
+                    self.s5_the_key_was_asked(reg).await;
                 }
             }
         }
@@ -396,13 +418,41 @@ impl Case {
         }
     }
 
-    /// S3, and the hour of E1 from now on, right after the pass that made the END.
+    /// S5: behind an END nobody signed, still the last one, the key did not sign something else. The
+    /// next END waits for it from now on.
+    async fn s5_the_key_was_asked(&mut self, reg: usize) {
+        let fn_id = self.lane.registers[reg].fn_id.clone();
+        let Some((made, _)) = self.unsigned_ends.get(&fn_id).copied() else {
+            return;
+        };
+        let pool = self.lane.db();
+        if session_end::dead_end(pool, &fn_id).await.as_deref() != Some(session_end::NOT_SIGNED) {
+            return;
+        }
+        let now = session_end::attempts(pool, &fn_id).await;
+        if now != made {
+            self.note_the_last_rows().await;
+            self.fail(S5, format!("r{reg}: {made} ENDs before, {now} now"));
+        }
+        self.person
+            .count("signing: the key asked before the next END does not sign");
+        let at = self.lane.link.now_secs();
+        self.unsigned_ends.insert(fn_id, (made, at));
+    }
+
+    /// S3, E1 and E2, right after the pass that made the END.
     async fn s3_an_end_nobody_signed(&mut self, reg: usize, by_the_person: bool) {
         let fn_id = self.lane.registers[reg].fn_id.clone();
         let pool = self.lane.db();
-        let docs = gateway::ledger(pool, &fn_id).await;
-        let end = docs.into_iter().rfind(|d| d.doc_type == END);
-        let end = end.expect("the END nobody signed");
+        let mut ends = gateway::ledger(pool, &fn_id).await;
+        ends.retain(|d| d.doc_type == END);
+        // A round drains a register more than once: the next END may be there already.
+        let made = ends.pop_if(|d| !by_the_person && d.state != session_end::NOT_SIGNED);
+        let end = ends.pop().filter(|d| d.state == session_end::NOT_SIGNED);
+        let Some(end) = end else {
+            self.note_the_last_rows().await;
+            self.fail(S3, format!("r{reg}: its last END is {made:?}"));
+        };
         let rows: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM audit_log WHERE event_type = 'OFFLINE_SESSION_END_NOT_SIGNED' \
                AND severity = 'WARNING' \
@@ -413,18 +463,21 @@ impl Case {
         .await
         .unwrap();
         let mode = gateway::node_mode(pool, &fn_id).await;
-        let waits = session_end::resting(pool, &fn_id).await;
-        if end.state != "ABORTED" || rows != 1 || mode != "GOING_ONLINE" || !waits {
+        let dead = session_end::dead_end(pool, &fn_id).await;
+        let waits = dead.as_deref() == Some(session_end::NOT_SIGNED);
+        if rows != 1 || made.is_none() && (mode != "GOING_ONLINE" || !waits) {
             self.note_the_last_rows().await;
             self.fail(
                 S3,
                 format!(
                     "r{reg}: {end:?}; its Warning rows: {rows}; the node {mode}; its session \
-                     DRAINING behind a dead END: {waits}"
+                     DRAINING behind a dead END: {dead:?}"
                 ),
             );
         }
-        self.e1_an_end_nobody_signed(&fn_id, by_the_person);
+        if made.is_none() {
+            self.e1_an_end_nobody_signed(&fn_id, by_the_person).await;
+        }
     }
 
     pub(super) async fn before_the_signature(&mut self, reg: usize) -> Before {
@@ -520,9 +573,10 @@ const SIGNING_REACH: &[&str] = &[
     "signing: in a round, OFFLINE_SESSION_END",
     "signing: in a round, a request for codes",
     "signing: in a press, OFFLINE_SESSION_END",
-    "session end: made again an hour later",
-    "session end: made again by the person",
-    "session end: no sale while the next one waits",
+    "signing: the key asked before the next END does not sign",
+    "session end: made again once the key signs",
+    "session end: made again by the person over one nobody signed",
+    "session end: no sale while the next one waits for the key",
 ];
 
 /// The counters above; gives the ones not reached.
