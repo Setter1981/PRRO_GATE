@@ -239,6 +239,48 @@ async fn an_end_answered_13_closes_the_session_after_registered() {
     }
 }
 
+/// A person's «Передати ще раз» on the session's END answered `-13`: the END is issued online, and
+/// for no other online document this class is sent again — the held END is, whatever its class. The
+/// same bytes go once more and the session closes.
+#[tokio::test]
+async fn a_person_may_send_an_end_answered_13_again_after_registered() {
+    let mut s = answered_13(3).await;
+    let pool = s.pool().clone();
+    s.asks_after(30).await;
+    s.confirmed().await;
+    let waiting = held(&pool).await;
+    assert_eq!(waiting.len(), 1, "fixture: {waiting:?}");
+    assert_eq!(waiting[0].0, "OFFLINE_SESSION_END", "fixture");
+    let class: Option<String> = sqlx::query_scalar(
+        "SELECT routing_class FROM delivery_reservation \
+         WHERE fiscal_number = ? AND apply_state = 'PENDING_APPLY'",
+    )
+    .bind(FN)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(class.as_deref(), Some("FnConfigError"), "fixture");
+    let_the_window_pass(&pool).await;
+    let first = s.g.tax.envelopes.lock().unwrap().last().unwrap().clone();
+    let sends = s.g.tax.sends();
+
+    let done = s
+        .press(ActionRequest::RetryDelivery {
+            fiscal_number: FN.into(),
+        })
+        .await;
+    assert_eq!(done.exit_code, 0, "the held END goes: {done:?}");
+    assert!(words(&done).contains("sent=wire_attempt_2"), "{done:?}");
+    assert_eq!(s.g.tax.sends(), sends + 1, "sent once");
+    let again = s.g.tax.envelopes.lock().unwrap().last().unwrap().clone();
+    assert_eq!(again.check_sign, first.check_sign, "the same bytes");
+
+    s.minutes(3).await;
+    s.works_online_again().await;
+    let ends = "SELECT COUNT(*) FROM fiscal_documents WHERE doc_type = 'OFFLINE_SESSION_END'";
+    assert_eq!(s.count(ends).await, 1, "no other END");
+}
+
 // ─── the ledger's oracle ──────────────────────────────────────────────────────
 
 async fn stuck(pool: &SqlitePool) -> bool {
