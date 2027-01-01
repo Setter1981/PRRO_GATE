@@ -1,0 +1,6 @@
+test-support	prro	prro::not_registered_drain	a_13_that_has_passed_needs_nothing	false
+test-support	prro	prro::not_registered_drain	a_document_answered_13_waits_and_is_settled_after_registered	false
+test-support	prro	prro::not_registered_drain	a_person_may_send_it_again_after_registered	false
+test-support	prro	prro::not_registered_drain	a_resend_answered_13_waits_again	false
+test-support	prro	prro::not_registered_drain	an_end_answered_13_closes_the_session_after_registered	false
+test-support	prro	prro::not_registered_drain	the_oracle_takes_only_13_and_only_offline	false

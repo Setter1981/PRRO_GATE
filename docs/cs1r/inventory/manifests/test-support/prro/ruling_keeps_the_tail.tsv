@@ -2,7 +2,6 @@ test-support	prro	prro::ruling_keeps_the_tail	a_document_the_tax_service_later_n
 test-support	prro	prro::ruling_keeps_the_tail	a_later_ruling_rewinds_to_the_document_the_tax_service_named	false
 test-support	prro	prro::ruling_keeps_the_tail	c1_deliver_the_rest_keeps_the_receipts_and_the_drain_delivers_them	false
 test-support	prro	prro::ruling_keeps_the_tail	c2_cancel_the_rest_is_as_it_was	false
-test-support	prro	prro::ruling_keeps_the_tail	c3_a_detached_shift_refuses_both_rulings	false
 test-support	prro	prro::ruling_keeps_the_tail	c3_an_offline_shift_opening_only_with_the_rest_cancelled	false
 test-support	prro	prro::ruling_keeps_the_tail	c3_an_online_document_has_no_rest	false
 test-support	prro	prro::ruling_keeps_the_tail	c3_the_sessions_begin_only_with_the_rest_cancelled	false
