@@ -86,6 +86,9 @@ mod refusals;
 // Whom a request names: nobody, the shift's opener, another cashier (bd PRRO_GATE-52qe).
 #[path = "invariant_fuzzer/cashier_named.rs"]
 mod cashier_named;
+// A key that signs nothing for one document, then works again (bd PRRO_GATE-yeue).
+#[path = "invariant_fuzzer/signing.rs"]
+mod signing;
 
 use slice3::S3Op;
 
@@ -6566,6 +6569,10 @@ async fn s3_step_not_held(
     model.suspected = s3.books.is_suspected();
     let over_a_closed_shift = outage_days::asked_over_a_closed_shift(model, step);
     let class = Box::pin(s3_step_inner(ctx, model, s3, step, st)).await;
+    // The key fails at the next step or not at all, whatever became of that step.
+    if !matches!(step, S3Op::Core(Op::KeyFails { .. })) {
+        ctx.key.end();
+    }
     if class.is_some() {
         over_a_closed_shift.into_iter().for_each(interp::cover);
         time_after_step(ctx, model, s3, &before, &format!("{step:?}")).await;
@@ -7707,7 +7714,11 @@ async fn harness_step(
     model.current_shift_known = ctx.current_shift_known().await;
     let settled_before = ctx.codes_settled_before_a_document().await;
     let answer = refusals::expected(model, op);
+    // Bd PRRO_GATE-yeue — the document of this step nobody signs, if its key fails.
+    let unsigned = signing::Failing::before_a_step(ctx, model, op).await;
+    let answer = unsigned.as_ref().map_or(answer, signing::Failing::answer);
     let real = interp::run_op(ctx, op).await;
+    signing::after_the_request(ctx, unsigned.as_ref(), op, &real);
     refusals::check(answer, &real, op);
     if is_start {
         tip_guard::assert_no_block_on_agreeing_chains(ctx, tip_blocks_before, op).await;
@@ -7765,6 +7776,10 @@ async fn harness_step(
             }
             _ => model.apply(op),
         };
+    let expected = match &unsigned {
+        Some(unsigned) => unsigned.outcome(model),
+        None => expected,
+    };
     // PRRO_GATE-91b — the time gate's answer is exactly the model's (refused for the predicted
     // limit, or not refused for any limit).
     time_refusal_check(&real, model.time.refusal, &format!("{op:?}"));
@@ -8533,6 +8548,10 @@ async fn harness_step(
         }
     }
 
+    if let Some(unsigned) = &unsigned {
+        unsigned.check_after(ctx, op).await;
+    }
+
     // Paid receipts (audit row 20) — the conversion's refusal, the drawer net of change and the
     // Z's payment forms, each against the model's own derivation.
     paid_receipt_checks(
@@ -8961,6 +8980,7 @@ proptest! {
     #[test]
     fn harness_online_seeded(ops in strategy::op_sequence(), lifted in strategy::lifted()) {
         let _case = stop_oracle::case("harness_online_seeded");
+        let ops = signing::with_a_failing_key(ops);
         _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_in_regime(&ops, false, false, lifted);
     }
@@ -8970,6 +8990,7 @@ proptest! {
     #[test]
     fn harness_offline_seeded(ops in strategy::op_sequence(), lifted in strategy::lifted()) {
         let _case = stop_oracle::case("harness_offline_seeded");
+        let ops = signing::with_a_failing_key(ops);
         _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_in_regime(&ops, true, false, lifted);
     }
@@ -8985,6 +9006,7 @@ proptest! {
         lifted in strategy::lifted(),
     ) {
         let _case = stop_oracle::case("harness_carry_seeded");
+        let ops = signing::with_a_failing_key(ops);
         _case.input(format!("ops = {ops:?}, offline = {offline}, lifted = {lifted:?}"));
         drive_in_regime(&ops, offline, true, lifted);
     }
@@ -9010,6 +9032,7 @@ proptest! {
         lifted in strategy::lifted(),
     ) {
         let _case = stop_oracle::case("harness_multi_fn_online_seeded");
+        let ops = signing::with_a_failing_key(ops);
         _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_multi_in_regime(&ops, false, lifted);
     }
@@ -9022,6 +9045,7 @@ proptest! {
         lifted in strategy::lifted(),
     ) {
         let _case = stop_oracle::case("harness_multi_fn_mixed_seeded");
+        let ops = signing::with_a_failing_key(ops);
         _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_multi_in_regime(&ops, true, lifted);
     }
@@ -9157,6 +9181,7 @@ proptest! {
     #[test]
     fn harness_slice3(case in slice3::s3_case(), lifted in strategy::lifted()) {
         let _case = stop_oracle::case("harness_slice3");
+        let case = (case.0, signing::with_a_failing_key(case.1));
         _case.input(format!("case = {case:?}, lifted = {lifted:?}"));
         drive_s3_in_regime(case.0, &case.1, lifted);
     }
@@ -9180,6 +9205,7 @@ proptest! {
         lifted in strategy::lifted(),
     ) {
         let _case = stop_oracle::case("harness_slice3_multi_fn");
+        let ops = signing::with_a_failing_key(ops);
         _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_s3_multi_in_regime(&ops, lifted);
     }
@@ -9334,6 +9360,8 @@ proptest! {
     #[test]
     fn harness_outage_days(case in outage_days::outage_case()) {
         let _case = stop_oracle::case("harness_outage_days");
+        let steps = signing::with_a_failing_key(case.steps.clone());
+        let case = outage_days::OutageCase { steps, ..case };
         _case.input(format!("case = {case:?}"));
         drive_outage(&case);
     }
@@ -9354,6 +9382,8 @@ proptest! {
     #[test]
     fn harness_outage_days_multi_fn(case in outage_days::two_register_case()) {
         let _case = stop_oracle::case("harness_outage_days_multi_fn");
+        let steps = signing::with_a_failing_key(case.steps.clone());
+        let case = outage_days::TwoRegisterCase { steps, ..case };
         _case.input(format!("case = {case:?}"));
         drive_outage_multi(&case);
     }

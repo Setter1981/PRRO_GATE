@@ -174,6 +174,22 @@ pub fn end_request_id(fiscal_number: &str, session_hex: &str) -> [u8; 16] {
     ))
 }
 
+/// The identity of the session's BEGIN made over the rows in `before`: the gateway's own requests
+/// are made in attempts (`internal_attempts`), and after a BEGIN nobody signed (bd
+/// `PRRO_GATE-yeue`) the next one is the second — the first key with the ordinal behind it. The
+/// lowest attempt without a row; that the earlier ones are dead is the model's, which predicts
+/// another BEGIN only then.
+fn begin_made_over(fiscal_number: &str, session_hex: &str, before: &BoundaryRows) -> [u8; 16] {
+    let of_the_attempt = |ordinal: u32| match ordinal {
+        1 => begin_request_id(fiscal_number, session_hex),
+        _ => begin_request_id(fiscal_number, &format!("{session_hex}#{ordinal}")),
+    };
+    (1..)
+        .map(of_the_attempt)
+        .find(|id| !before.iter().any(|(rid, _, _)| rid.as_slice() == &id[..]))
+        .expect("an attempt with no row")
+}
+
 fn hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1011,6 +1027,11 @@ pub async fn boundary_issued(ctx: &FuzzCtx, session_hex: &str, end: bool) -> boo
 pub async fn resync_session_boundaries(ctx: &FuzzCtx, model: &mut RefModel, s3: &S3Model) {
     if let Some(hex) = s3.session_hex.as_deref() {
         model.session_has_begin = boundary_issued(ctx, hex, false).await;
+        // Or a later attempt's, after one nobody signed.
+        for ordinal in 2..=5 {
+            let attempt = format!("{hex}#{ordinal}");
+            model.session_has_begin |= boundary_issued(ctx, &attempt, false).await;
+        }
         model.session_has_end = boundary_issued(ctx, hex, true).await;
     }
 }
@@ -1032,6 +1053,11 @@ pub fn check_new_boundaries(
             begin_request_id(fiscal_number, hex)
         } else {
             end_request_id(fiscal_number, hex)
+        };
+        let expected = if doc_type == "OFFLINE_SESSION_BEGIN" {
+            begin_made_over(fiscal_number, hex, before)
+        } else {
+            expected
         };
         assert_eq!(
             rid.as_slice(),

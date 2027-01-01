@@ -431,6 +431,14 @@ pub enum Op {
     /// `DEREGISTERED`. From there on every op is refused or does nothing. No arm of
     /// `strategy::op()`. **Appended LAST**.
     Deregister,
+    /// Bd `PRRO_GATE-yeue` — the cashier's key signs nothing for ONE document of this register's
+    /// next step, then works again: the step's first `signs` signatures succeed (an offline
+    /// session's BEGIN is one of its own), the next one fails. Nothing reaches the gateway by
+    /// this step itself. Like the baskets no arm of `strategy::op()`: put before a drawn step by a
+    /// pure function of the case (`signing::with_a_failing_key`). **Appended LAST**.
+    KeyFails {
+        signs: u8,
+    },
 }
 
 /// The request of an [`Op::Rounded`] (shared with the link lanes). The model makes its legs
