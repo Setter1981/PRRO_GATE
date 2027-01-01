@@ -174,6 +174,8 @@ pub struct TaxService {
     /// The `lastChk` with this number (0-based, every one counted) lags, once.
     lag_at: Mutex<Option<usize>>,
     reject_send: Mutex<Option<(usize, i32)>>,
+    /// The text of a refusal [`Self::reject_send_with`] orders.
+    reject_text: Mutex<String>,
     lose_answer: Mutex<Option<usize>>,
     drop_send: Mutex<Option<usize>>,
     other_id: Mutex<Option<usize>>,
@@ -228,6 +230,7 @@ impl TaxService {
             lag_once: AtomicBool::new(false),
             lag_at: Mutex::new(None),
             reject_send: Mutex::new(None),
+            reject_text: Mutex::new("stub: refused".into()),
             lose_answer: Mutex::new(None),
             drop_send: Mutex::new(None),
             other_id: Mutex::new(None),
@@ -417,6 +420,11 @@ impl TaxService {
     pub fn reject_send_with(&self, ahead: usize, code: i32) {
         *self.reject_send.lock().unwrap() = Some((self.sends() + ahead, code));
     }
+    /// The same, its refusal saying `text`.
+    pub fn reject_send_saying(&self, ahead: usize, code: i32, text: &str) {
+        *self.reject_text.lock().unwrap() = text.to_string();
+        self.reject_send_with(ahead, code);
+    }
     /// Take the send `ahead` sends from now, and lose its answer.
     pub fn lose_answer_in(&self, ahead: usize) {
         *self.lose_answer.lock().unwrap() = Some(self.sends() + ahead);
@@ -495,7 +503,7 @@ impl DpsChannel for TaxService {
                 self.refused.lock().unwrap().push(id);
                 return Err(DpsError::Server {
                     code,
-                    message: "stub: refused".into(),
+                    message: self.reject_text.lock().unwrap().clone(),
                 });
             }
         }

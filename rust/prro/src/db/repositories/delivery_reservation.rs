@@ -1948,7 +1948,7 @@ pub enum ModeTarget {
 }
 
 impl ModeTarget {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Online => "ONLINE",
             Self::GoingOnline => "GOING_ONLINE",
@@ -2102,48 +2102,11 @@ pub async fn complete_operator_pending(
     reservation_id: ReservationId,
     resolution: OperatorResolution,
 ) -> Result<CompletionResult, CompletionError> {
-    #[allow(clippy::type_complexity)]
-    let row: Option<(
-        String,
-        Option<String>,
-        Option<i64>,
-        String,
-        Vec<u8>,
-        Option<String>,
-    )> = sqlx::query_as(
-        "SELECT state, apply_state, authorized_generation, fiscal_number, document_id, \
-             node_effect FROM delivery_reservation WHERE reservation_id = ?",
-    )
-    .bind(&reservation_id[..])
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(CompletionError::Db)?;
-    let (state, apply_state, authed_gen, fiscal_number, doc_id_blob, node_effect) =
-        row.ok_or(CompletionError::ReservationNotFound)?;
-    if state != "OUTCOME_OBSERVED" || apply_state.as_deref() != Some("PENDING_APPLY") {
-        return Err(CompletionError::NotPendingApply);
-    }
-
-    // Full authority CAS (design §3.4): generation + active pointer must still name this row.
-    let ns: Option<(i64, Option<Vec<u8>>, String)> = sqlx::query_as(
-        "SELECT delivery_generation, active_delivery_reservation_id, mode FROM node_state \
-         WHERE fiscal_number = ?",
-    )
-    .bind(&fiscal_number)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(CompletionError::Db)?;
-    let (cur_gen, active_ptr, cur_mode) = ns.ok_or(CompletionError::NodeStateMissing)?;
-    if authed_gen != Some(cur_gen) || active_ptr.as_deref() != Some(&reservation_id[..]) {
-        return Err(CompletionError::StaleAuthority);
-    }
+    let held = held_authority(tx, reservation_id).await?;
+    let fiscal_number = held.fiscal_number.clone();
+    let doc_id = held.doc_id;
 
     // Immutable document origin + family.
-    let doc_id_arr: [u8; 16] = doc_id_blob
-        .as_slice()
-        .try_into()
-        .map_err(|_| CompletionError::Db(sqlx::Error::Decode("document_id != 16 bytes".into())))?;
-    let doc_id = DocumentId::from_bytes(doc_id_arr);
     #[allow(clippy::type_complexity)]
     let doc: Option<(
         Option<i64>,     // offline_fiscal_no
@@ -2187,7 +2150,7 @@ pub async fn complete_operator_pending(
         // (A) hold-type gate — MacReseed is defined ONLY for a `-12` MacReseedPending hold (§3.2).
         // A hold that never asked for a reseed (a NoResponse / SubmittedUnknown crash hold, etc.)
         // carries no reseed warrant: refuse rather than install an operator seed it did not request.
-        if node_effect.as_deref() != Some("MacReseedPending") {
+        if held.node_effect.as_deref() != Some("MacReseedPending") {
             return Err(CompletionError::MacReseedHoldMismatch);
         }
         // (B) expected-tip gate — the corrected seed must equal the ACTIVE chain tip (bd
@@ -2419,6 +2382,92 @@ pub async fn complete_operator_pending(
         }
     }
 
+    let mode_target = release_held(tx, reservation_id, held).await?;
+    Ok(CompletionResult {
+        applied: true,
+        mode_target,
+        seed_advanced,
+        server_fiscal_no: stamped_sfn,
+        cancelled_cohort,
+        rewound_predecessor_seed,
+        kept_tail,
+    })
+}
+
+/// A resting hold whose authority holds ([`held_authority`]).
+struct HeldAuthority {
+    fiscal_number: String,
+    doc_id: DocumentId,
+    node_effect: Option<String>,
+    /// The mode the register is held in.
+    cur_mode: String,
+}
+
+/// The first step of every completion of a hold: the reservation rests `OUTCOME_OBSERVED` +
+/// `PENDING_APPLY`, and the full authority CAS (design §3.4) names it. Reads only.
+async fn held_authority(
+    tx: &mut WriteTxConn<'_>,
+    reservation_id: ReservationId,
+) -> Result<HeldAuthority, CompletionError> {
+    #[allow(clippy::type_complexity)]
+    let row: Option<(
+        String,
+        Option<String>,
+        Option<i64>,
+        String,
+        Vec<u8>,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT state, apply_state, authorized_generation, fiscal_number, document_id, \
+             node_effect FROM delivery_reservation WHERE reservation_id = ?",
+    )
+    .bind(&reservation_id[..])
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(CompletionError::Db)?;
+    let (state, apply_state, authed_gen, fiscal_number, doc_id_blob, node_effect) =
+        row.ok_or(CompletionError::ReservationNotFound)?;
+    if state != "OUTCOME_OBSERVED" || apply_state.as_deref() != Some("PENDING_APPLY") {
+        return Err(CompletionError::NotPendingApply);
+    }
+
+    // Full authority CAS (design §3.4): generation + active pointer must still name this row.
+    let ns: Option<(i64, Option<Vec<u8>>, String)> = sqlx::query_as(
+        "SELECT delivery_generation, active_delivery_reservation_id, mode FROM node_state \
+         WHERE fiscal_number = ?",
+    )
+    .bind(&fiscal_number)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(CompletionError::Db)?;
+    let (cur_gen, active_ptr, cur_mode) = ns.ok_or(CompletionError::NodeStateMissing)?;
+    if authed_gen != Some(cur_gen) || active_ptr.as_deref() != Some(&reservation_id[..]) {
+        return Err(CompletionError::StaleAuthority);
+    }
+    let doc_id_arr: [u8; 16] = doc_id_blob
+        .as_slice()
+        .try_into()
+        .map_err(|_| CompletionError::Db(sqlx::Error::Decode("document_id != 16 bytes".into())))?;
+    Ok(HeldAuthority {
+        fiscal_number,
+        doc_id: DocumentId::from_bytes(doc_id_arr),
+        node_effect,
+        cur_mode,
+    })
+}
+
+/// The last step of every completion of a hold, its document already out of `Sending`: the
+/// reservation `APPLIED`, the active pointer cleared, the register out of the stop.
+async fn release_held(
+    tx: &mut WriteTxConn<'_>,
+    reservation_id: ReservationId,
+    held: HeldAuthority,
+) -> Result<ModeTarget, CompletionError> {
+    let HeldAuthority {
+        fiscal_number,
+        cur_mode,
+        ..
+    } = held;
     // Mark APPLIED + clear the active pointer (the sole pointer-clearing branch).
     let applied_rows = sqlx::query(
         "UPDATE delivery_reservation SET apply_state = 'APPLIED' \
@@ -2483,15 +2532,48 @@ pub async fn complete_operator_pending(
     if mode_rows != 1 {
         return Err(CompletionError::NodeNotStopMode);
     }
+    Ok(mode_target)
+}
 
-    Ok(CompletionResult {
-        applied: true,
-        mode_target,
-        seed_advanced,
-        server_fiscal_no: stamped_sfn,
-        cancelled_cohort,
-        rewound_predecessor_seed,
-        kept_tail,
+/// What [`refuse_held_tx`] left behind.
+pub(crate) struct HeldRefused {
+    pub(crate) mode_target: ModeTarget,
+    /// The offline documents the register sold over the refused one, still undelivered
+    /// (`(document_id, lnd)`, in `lnd` order).
+    pub(crate) undelivered_tail: Vec<(DocumentId, i64)>,
+}
+
+/// A held ONLINE document the tax service has definitely refused, before it was numbered, on the
+/// resolver's own resend: `Sending -> Rejected` by [`doc_from_sending`], the same move a definite
+/// refusal of a FIRST send makes ([`apply_outcome`]), and the register released as by any
+/// completion of a hold. The seed is not touched: the document never moved it.
+///
+/// [`apply_outcome`] itself cannot run here: it routes the EVIDENCE of the reservation, which is the
+/// first send's lost answer, immutable (migration 036), and holds. The verdict is the caller's
+/// (`held_resolution`, a receipt refused behind our own code request); nothing else may call this.
+pub(crate) async fn refuse_held_tx(
+    tx: &mut WriteTxConn<'_>,
+    reservation_id: ReservationId,
+) -> Result<HeldRefused, CompletionError> {
+    let held = held_authority(tx, reservation_id).await?;
+    let (online, lnd): (bool, i64) = sqlx::query_as(
+        "SELECT offline_fiscal_no IS NULL, lnd FROM fiscal_documents WHERE document_id = ?",
+    )
+    .bind(DbDocumentId(held.doc_id))
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(CompletionError::Db)?
+    .ok_or(CompletionError::DocumentMissing)?;
+    if !online {
+        return Err(CompletionError::OriginMismatch);
+    }
+    let undelivered_tail = undelivered_tail_over(tx, &held.fiscal_number, lnd).await?;
+    doc_from_sending(tx, held.doc_id, DocState::Rejected)
+        .await
+        .map_err(completion_from_apply)?;
+    Ok(HeldRefused {
+        mode_target: release_held(tx, reservation_id, held).await?,
+        undelivered_tail,
     })
 }
 

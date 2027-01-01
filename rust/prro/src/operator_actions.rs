@@ -706,6 +706,13 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
                  document_state={document_state}",
                 resolution.evidence.lnd
             )]),
+            HeldOutcome::RefusedBehindOwnRequest => ok(vec![format!(
+                "ADMIN_CHECK_HELD REFUSED fiscal_number={fiscal_number} lnd={} \
+                 document_state=REJECTED — the tax service did not register it: it holds this \
+                 register's own request for offline codes (its answer was lost) before it; the \
+                 register is out of the stop, make the receipt again",
+                resolution.evidence.lnd
+            )]),
             other => ActionReport {
                 exit_code: 65,
                 stdout: vec![format!(

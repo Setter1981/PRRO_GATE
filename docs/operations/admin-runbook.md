@@ -1848,6 +1848,13 @@ while the register's chain is not, and the next document would earn `-12`. Nobod
   tip too soon after the loss, the document goes out as it is — and earns `-12` only if the tax
   service did process the request (or processes it in between). A document issued offline does not
   ask;
+- that document's own answer lost as well: the register stops over it, and the tax service's latest
+  check is the request. For a sale, a return, service cash or a cash advance nobody has to act: the
+  service sends it once more, and when the tax service refuses it naming exactly that request, the
+  document is `REJECTED` (never registered), the register works again, and the cash program rings the
+  receipt again under a new key — its old key answers `422`, as after any refusal (journal
+  `HELD_REFUSED_BEHIND_OWN_REQUEST`, a WARNING). Any other refusal, a shift opening or a Z held so,
+  and a receipt a Z has already counted are a person's: rule them "not accepted";
 - `"outcome": "already_there"`: the register's chain seed had got to the request's hash another way
   (an operator's reseed to the tip the tax service named) — settled, nothing asked, nothing moved;
 - what still refuses it: an undelivered offline backlog (drain first) and a document in flight —

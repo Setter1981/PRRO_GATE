@@ -160,6 +160,9 @@ const TRIGGER_BEFORE_DOCUMENT: &str = "before_document";
 /// … by the drain, before its first undelivered document goes on the wire: the undelivered tail is
 /// re-chained onto the request in the same transaction (`rechain`).
 pub(crate) const TRIGGER_BEFORE_DRAIN: &str = "before_drain";
+/// … by the held resolver, in the transaction that takes out a receipt the tax service refused
+/// because it stands on the request (`reconciliation::held_resolution`).
+pub(crate) const TRIGGER_HELD_DOCUMENT: &str = "held_document";
 
 /// How [`clear_locked`] learns the tax service's latest check.
 enum Question<'a> {
@@ -773,6 +776,51 @@ pub(crate) async fn record_confirmed_late_tx(
     Ok(())
 }
 
+/// The write of a request confirmed late, inside the caller's transaction: the seed advances to the
+/// request by a compare-and-set on the seed it was built on, and [`record_confirmed_late_tx`] writes
+/// the witness and the Info row (`row`, from [`cleared_row`]). `false`: the seed is another one —
+/// nothing written. Refused over a document in flight (the S7-2 fence). Two callers hold the proof
+/// that the tax service took the request: [`clear_locked`] (its latest check) and the held resolver
+/// (its latest check, and its refusal of the receipt held behind the request).
+pub(crate) async fn confirm_late_tx(
+    tx: &mut crate::db::tx::WriteTxConn<'_>,
+    fiscal_number: &str,
+    ambiguity: &Ambiguity,
+    row: serde_json::Value,
+) -> anyhow::Result<bool> {
+    // The fail-closed fence of the success path, in this envelope too.
+    if delivery_reservation::fn_fence_active_tx(tx, fiscal_number)
+        .await
+        .map_err(anyhow::Error::from)?
+    {
+        return Err(anyhow::anyhow!(
+            "code request clear refused: FN {fiscal_number} has an active delivery \
+             reservation (S7-2 fence)"
+        ));
+    }
+    let new_seed = &ambiguity.request_sha256;
+    if !node_state::cas_last_known_xml_sha_tx(
+        tx,
+        fiscal_number,
+        ambiguity.built_on.as_ref(),
+        new_seed,
+    )
+    .await
+    .map_err(anyhow::Error::from)?
+    {
+        return Ok(false);
+    }
+    // The witness exactly as the success path writes it: the ordinal the NEXT
+    // document takes, read in this transaction under the caller's lease.
+    let next_lnd = node_state::get_tx(tx, fiscal_number)
+        .await
+        .map_err(anyhow::Error::from)?
+        .ok_or_else(|| anyhow::anyhow!("node_state row missing for {fiscal_number}"))?
+        .next_lnd;
+    record_confirmed_late_tx(tx, fiscal_number, next_lnd, new_seed, row).await?;
+    Ok(true)
+}
+
 /// Settle `ambiguity` by asking the tax service. The CALLER holds the register's write lease and
 /// has applied [`refuse_before_the_wire`]; `seed_now` is the chain seed it read under that lease.
 ///
@@ -862,37 +910,11 @@ async fn clear_locked(
     let last_chk_id = asked.shown_id();
     if reading == Reading::This {
         let new_seed = ambiguity.request_sha256;
-        let expected = ambiguity.built_on;
+        let request = ambiguity.clone();
         let fn_id = fiscal_number.to_string();
         let row = payload("processed", last_chk_id);
         let applied = with_immediate(pool, move |tx| {
-            Box::pin(async move {
-                // The fail-closed fence of the success path, in this envelope too.
-                if delivery_reservation::fn_fence_active_tx(tx, &fn_id)
-                    .await
-                    .map_err(anyhow::Error::from)?
-                {
-                    return Err(anyhow::anyhow!(
-                        "code request clear refused: FN {fn_id} has an active delivery \
-                         reservation (S7-2 fence)"
-                    ));
-                }
-                if !node_state::cas_last_known_xml_sha_tx(tx, &fn_id, expected.as_ref(), &new_seed)
-                    .await
-                    .map_err(anyhow::Error::from)?
-                {
-                    return Ok(false);
-                }
-                // The witness exactly as the success path writes it: the ordinal the NEXT
-                // document takes, read in this transaction under the caller's lease.
-                let next_lnd = node_state::get_tx(tx, &fn_id)
-                    .await
-                    .map_err(anyhow::Error::from)?
-                    .ok_or_else(|| anyhow::anyhow!("node_state row missing for {fn_id}"))?
-                    .next_lnd;
-                record_confirmed_late_tx(tx, &fn_id, next_lnd, &new_seed, row).await?;
-                Ok(true)
-            })
+            Box::pin(async move { confirm_late_tx(tx, &fn_id, &request, row).await })
         })
         .await
         .map_err(ReplenishError::Internal)?;

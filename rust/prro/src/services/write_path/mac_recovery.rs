@@ -134,10 +134,21 @@ pub enum MacRecoveryOutcome {
 /// regex compile cost; the pattern is anchored at one substring and
 /// never needs alternation / anchoring / capture groups.
 pub fn regex_extract_store_hash(message: &str) -> Option<[u8; 32]> {
-    const TAG: &str = "store ";
+    extract_hash_after("store ", message)
+}
+
+/// The same of the message's `"chk "` field: the previous hash the refused document itself carries
+/// in its `<MAC>`, as the tax service read it (`ERROR_BAD_HASH_PREV  store <64hex> chk <64hex>`).
+pub fn regex_extract_chk_hash(message: &str) -> Option<[u8; 32]> {
+    extract_hash_after("chk ", message)
+}
+
+/// The 64 hex characters right after the FIRST `tag` of `message`, decoded — the one parser of a
+/// `-12`'s fields.
+fn extract_hash_after(tag: &str, message: &str) -> Option<[u8; 32]> {
     let bytes = message.as_bytes();
-    let tag = TAG.as_bytes();
-    // Find "store " (case-sensitive — DPS wire format documented
+    let tag = tag.as_bytes();
+    // Find the tag (case-sensitive — DPS wire format documented
     // lowercase in Python; if DPS ever ships uppercase, this returns
     // None and the orchestrator routes to HashNotExtractable, which
     // is the fail-loud behaviour we want for protocol drift).
@@ -752,6 +763,40 @@ mod tests {
         assert_eq!(h[15], 0xff);
         assert_eq!(h[16], 0x00);
         assert_eq!(h[31], 0xff);
+    }
+
+    /// Each field of a real `-12` text is read by its own tag, never the other's.
+    #[test]
+    fn store_and_chk_are_read_each_by_its_own_tag() {
+        let (store, chk) = ("ab".repeat(32), "0C".repeat(32));
+        let message = format!("ERROR_BAD_HASH_PREV  store {store} chk {chk}");
+        assert_eq!(regex_extract_store_hash(&message), Some([0xab; 32]));
+        assert_eq!(regex_extract_chk_hash(&message), Some([0x0c; 32]));
+        let turned = format!("ERROR_BAD_HASH_PREV  chk {chk} store {store}");
+        assert_eq!(regex_extract_store_hash(&turned), Some([0xab; 32]));
+        assert_eq!(regex_extract_chk_hash(&turned), Some([0x0c; 32]));
+    }
+
+    /// No `chk`, a short one and one that is not hex are all "not readable"; the `store` beside it
+    /// is read all the same.
+    #[test]
+    fn a_chk_that_is_missing_short_or_not_hex_is_not_read() {
+        let store = "ab".repeat(32);
+        for chk in [
+            String::new(),
+            " chk".to_string(),
+            " chk ".to_string(),
+            format!(" chk {}", "0c".repeat(31)),
+            format!(" chk {}zz", "0c".repeat(31)),
+        ] {
+            let message = format!("ERROR_BAD_HASH_PREV  store {store}{chk}");
+            assert_eq!(regex_extract_chk_hash(&message), None, "{message}");
+            assert_eq!(
+                regex_extract_store_hash(&message),
+                Some([0xab; 32]),
+                "{message}"
+            );
+        }
     }
 
     #[test]

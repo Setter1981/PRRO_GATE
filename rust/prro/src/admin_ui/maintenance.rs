@@ -1767,6 +1767,15 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
                         resolution.evidence.lnd
                     ),
                 ),
+                HeldOutcome::RefusedBehindOwnRequest => (
+                    Tone::Warn,
+                    format!(
+                        "ДПС не зареєструвала документ № {}: перед ним вона прийняла запит \
+                         офлайн-кодів цієї каси, відповідь на який загубилася. Каса знову працює — \
+                         пробийте чек ще раз.",
+                        resolution.evidence.lnd
+                    ),
+                ),
                 _ => (
                     Tone::Warn,
                     format!(
@@ -2817,6 +2826,28 @@ mod tests {
         assert!(
             text.ends_with("Спроб відправки: 2 з 3; остання повторна відправка: Unanswered."),
             "the hold shows its attempts and the last resend's verdict: {text}"
+        );
+    }
+
+    /// A receipt the tax service refused behind this register's own code request: not registered,
+    /// to be rung again — never "the hold stays, the decision is yours".
+    #[test]
+    fn a_receipt_refused_behind_our_own_request_is_to_be_rung_again() {
+        let outcome = held_checked(HeldOutcome::RefusedBehindOwnRequest);
+        let (tone, text) = outcome_text(&outcome);
+        assert_eq!(tone, Tone::Warn);
+        assert!(
+            text.starts_with("ДПС не зареєструвала документ № 17")
+                && text.ends_with("пробийте чек ще раз."),
+            "{text}"
+        );
+        let command = operator_actions::report("check-held", &Ok(outcome));
+        assert_eq!(command.exit_code, 0);
+        let said = command.stdout.join("\n");
+        assert!(
+            said.starts_with("ADMIN_CHECK_HELD REFUSED fiscal_number=4000000001 lnd=17")
+                && said.contains("make the receipt again"),
+            "{said}"
         );
     }
 

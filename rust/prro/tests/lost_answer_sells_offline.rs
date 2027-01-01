@@ -1512,3 +1512,311 @@ async fn s2_the_oracle_exempts_only_the_tail_the_acceptance_named() {
         .unwrap();
     assert!(broken(pool).await);
 }
+
+// ─── S9: the disputed receipt stands behind our own lost code request (bd `PRRO_GATE-7xpb`) ───
+
+const REFUSED_BEHIND: &str = "HELD_REFUSED_BEHIND_OWN_REQUEST";
+const LOST_REQUEST: &str = "OFFLINE_CODES_REQUEST_AMBIGUOUS";
+const REQUEST_CLEARED: &str = "OFFLINE_CODES_REQUEST_CLEARED";
+const RESEND_RESULT: &str = "HELD_RESEND_RESULT";
+
+/// A code request whose answer is lost; the tax service processes it right after it was asked.
+async fn lose_a_code_request(g: &Gateway) {
+    use prro::services::offline_sync::offline_code_replenish::OfflineCodeReplenishService;
+    let dps: Arc<dyn prro::transports::dps::channel::DpsChannel> = g.tax.clone();
+    let asked =
+        OfflineCodeReplenishService::new(g.app.clone(), dps, Arc::new(signing_ctx_for(CASHIER_A)))
+            .replenish(FN, "12345678", 1, 1)
+            .await;
+    assert!(asked.is_err(), "the answer is lost: {asked:?}");
+    g.tax.process_code_request();
+}
+
+/// Two answers lost in a row: the code request's, which the tax service processed, and the one of
+/// `command` signed on what stood before it — never taken. The link is gone.
+async fn behind_our_own_request(command: &str, payload: &str) -> Gateway {
+    let g = shift_with_codes(12).await;
+    lose_a_code_request(&g).await;
+    g.tax.last_chk_down(true);
+    lose(&g, command, payload, Fate::NotTaken).await;
+    g
+}
+
+/// The lost request's own hash and the seed it was built on, lower hex.
+async fn the_request(pool: &SqlitePool) -> (String, String) {
+    let rows = audit_rows(pool, LOST_REQUEST).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let field = |name: &str| rows[0].1[name].as_str().unwrap().to_string();
+    (field("request_sha256"), field("built_on_seed"))
+}
+
+fn hex_of(bytes: Option<Vec<u8>>) -> String {
+    let bytes = bytes.expect("a hash");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The disputed receipt is out: never registered, its request closed, one row that says so.
+async fn taken_out(g: &Gateway, settled: bool, behind: i64) {
+    let pool = g.app.db();
+    assert_eq!(doc_state(pool, "disputed").await, "REJECTED");
+    assert!(server_number(pool, "disputed").await.is_none());
+    let rows = audit_rows(pool, REFUSED_BEHIND).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1["request_settled"], settled);
+    assert_eq!(rows[0].1["undelivered_behind_it"], behind);
+    assert_eq!(rows[0].1["request_sha256"], the_request(pool).await.0);
+    assert!(audit_rows(pool, NEEDS_A_PERSON).await.is_empty());
+    clean(pool).await;
+}
+
+/// The disputed receipt still rests, the register stopped over it, and it is a person's.
+async fn left_to_a_person(g: &Gateway, what: &str) {
+    let pool = g.app.db();
+    assert_eq!(doc_state(pool, "disputed").await, "SENDING", "{what}");
+    assert_eq!(node_mode(pool).await, "STOP_MODE", "{what}");
+    assert_eq!(audit_rows(pool, NEEDS_A_PERSON).await.len(), 1, "{what}");
+    assert!(audit_rows(pool, REFUSED_BEHIND).await.is_empty(), "{what}");
+    clean(pool).await;
+}
+
+/// The plain case, every type: the receipt is sent once more, refused as standing behind the
+/// request, and taken out; the register sells again on the request. The same key is told what a
+/// receipt refused on its first send is told; a new key is issued.
+#[tokio::test]
+async fn s9_a_receipt_behind_our_own_request_is_refused_and_the_register_sells_again() {
+    let control = shift_with_codes(2).await;
+    control.tax.reject_send_in(0);
+    drive(&control, CASHIER_A, "SELL", "refused", CASH_SALE).await;
+    assert_eq!(doc_state(control.app.db(), "refused").await, "REJECTED");
+    let told = drive(&control, CASHIER_A, "SELL", "refused", CASH_SALE).await;
+    assert_eq!(told.status, 422, "{told:?}");
+
+    for (command, payload) in DISPUTED {
+        let g = behind_our_own_request(command, payload).await;
+        let pool = g.app.db();
+        let sends = g.tax.sends();
+        link_is_back(&g).await;
+        held_pass(&g).await;
+        assert_eq!(g.tax.sends(), sends + 1, "{command}: sent once more");
+        taken_out(&g, true, 0).await;
+        assert_eq!(node_mode(pool).await, "ONLINE", "{command}");
+        let (request, _) = the_request(pool).await;
+        assert_eq!(hex_of(seed(pool).await), request, "{command}");
+        let cleared = audit_rows(pool, REQUEST_CLEARED).await;
+        assert_eq!(cleared.len(), 1, "{cleared:?}");
+        assert_eq!(cleared[0].1["trigger"], "held_document");
+        assert_eq!(cleared[0].1["outcome"], "processed");
+
+        let again = drive(&g, CASHIER_A, command, "disputed", payload).await;
+        assert_eq!(
+            (again.status, again.code.as_str()),
+            (told.status, told.code.as_str()),
+            "{command}: as after a first send's refusal"
+        );
+        issue_online(&g, CASHIER_A, command, "again", payload).await;
+        assert_eq!(
+            hex_of(chain_of(pool, "again").await.1),
+            request,
+            "{command}"
+        );
+        assert_eq!(documents_of(pool, "disputed").await, 1, "{command}");
+        g.tax.assert_nothing_registered_twice();
+        clean(pool).await;
+    }
+}
+
+/// The register sold offline over the receipt: it is taken out alone, and the drain puts the
+/// offline documents onto the request and delivers them.
+#[tokio::test]
+async fn s9_with_offline_documents_over_it_the_drain_puts_them_onto_the_request() {
+    let g = behind_our_own_request("SELL", CASH_SALE).await;
+    moved_offline(&g).await;
+    sales_offline(&g, 1, 2).await;
+    let pool = g.app.db();
+    let tail = seed(pool).await;
+    link_is_back(&g).await;
+    held_pass(&g).await;
+    taken_out(&g, false, 3).await;
+    assert_eq!(node_mode(pool).await, "GOING_ONLINE");
+    assert_eq!(seed(pool).await, tail, "the chain is the offline documents'");
+    assert!(audit_rows(pool, REQUEST_CLEARED).await.is_empty());
+
+    the_drain_finishes(&g, &["off-1", "off-2"]).await;
+    assert_eq!(doc_state(pool, "disputed").await, "REJECTED");
+    let rows = audit_rows(pool, RECHAINED).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1["cause"], "codes_request_confirmed_late");
+    let (request, _) = the_request(pool).await;
+    assert_eq!(hex_of(chain_of_begin(pool).await.1), request);
+    sells_online_again(&g).await;
+}
+
+/// The transaction fails at its last step, and the service goes down: nothing of it stays, and the
+/// answer on record settles the receipt after the start — nothing is sent again.
+#[tokio::test]
+async fn s9_a_death_between_the_answer_and_the_settle_sends_nothing_again() {
+    let g = behind_our_own_request("SELL", CASH_SALE).await;
+    let before = seed(g.app.db()).await;
+    sqlx::query(&format!(
+        "CREATE TRIGGER dies_here BEFORE INSERT ON audit_log \
+         WHEN NEW.event_type = '{REFUSED_BEHIND}' BEGIN SELECT RAISE(ABORT, 'died'); END"
+    ))
+    .execute(g.app.db())
+    .await
+    .unwrap();
+    link_is_back(&g).await;
+    held_pass(&g).await;
+    let pool = g.app.db();
+    assert_eq!(audit_rows(pool, RESEND_RESULT).await.len(), 1);
+    assert_eq!(doc_state(pool, "disputed").await, "SENDING");
+    assert_eq!(node_mode(pool).await, "STOP_MODE");
+    assert_eq!(seed(pool).await, before);
+    assert!(audit_rows(pool, REQUEST_CLEARED).await.is_empty());
+    clean(pool).await;
+    sqlx::query("DROP TRIGGER dies_here")
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let g = g.restart().await;
+    let sends = g.tax.sends();
+    link_is_back(&g).await;
+    held_pass(&g).await;
+    assert_eq!(g.tax.sends(), sends, "nothing is sent again");
+    taken_out(&g, true, 0).await;
+    sells_online_again(&g).await;
+}
+
+/// A refusal that says anything else — another tip, another previous hash, none, another code — is
+/// a person's: the receipt was sent once, and is not sent again.
+#[tokio::test]
+async fn s9_any_other_refusal_is_a_persons_after_one_send() {
+    for what in ["store", "chk", "no chk", "code"] {
+        let g = behind_our_own_request("SELL", CASH_SALE).await;
+        let pool = g.app.db();
+        let (request, built_on) = the_request(pool).await;
+        let other = "ab".repeat(32);
+        let says = |store: &str, chk: &str| format!("ERROR_BAD_HASH_PREV  store {store}{chk}");
+        let right = format!(" chk {built_on}");
+        let (code, text) = match what {
+            "store" => (-12, says(&other, &right)),
+            "chk" => (-12, says(&request, &format!(" chk {other}"))),
+            "no chk" => (-12, says(&request, "")),
+            _ => (-5, says(&request, &right)),
+        };
+        let (sends, before) = (g.tax.sends(), seed(pool).await);
+        link_is_back(&g).await;
+        g.tax.reject_send_saying(0, code, &text);
+        held_pass(&g).await;
+        assert_eq!(g.tax.sends(), sends + 1, "{what}");
+        link_is_back(&g).await;
+        held_pass(&g).await;
+        assert_eq!(g.tax.sends(), sends + 1, "{what}: never by itself again");
+        left_to_a_person(&g, what).await;
+        assert_eq!(seed(pool).await, before, "{what}");
+    }
+}
+
+/// No answer to the resend is no verdict: another attempt after the gap, three in all; then a
+/// person's.
+#[tokio::test]
+async fn s9_a_resend_without_an_answer_may_be_repeated_within_the_cap() {
+    for answered in [true, false] {
+        let g = behind_our_own_request("SELL", CASH_SALE).await;
+        let pool = g.app.db();
+        let sends = g.tax.sends();
+        link_is_back(&g).await;
+        g.tax.drop_send_in(0);
+        held_pass(&g).await;
+        held_pass(&g).await;
+        assert_eq!(g.tax.sends(), sends + 1, "not inside the gap");
+        assert_eq!(doc_state(pool, "disputed").await, "SENDING");
+        assert!(audit_rows(pool, NEEDS_A_PERSON).await.is_empty());
+        link_is_back(&g).await;
+        if !answered {
+            g.tax.drop_send_in(0);
+        }
+        held_pass(&g).await;
+        assert_eq!(g.tax.sends(), sends + 2);
+        if answered {
+            taken_out(&g, true, 0).await;
+            sells_online_again(&g).await;
+        } else {
+            link_is_back(&g).await;
+            held_pass(&g).await;
+            assert_eq!(g.tax.sends(), sends + 2, "three in all, the first one included");
+            left_to_a_person(&g, "the attempts are spent").await;
+        }
+    }
+}
+
+/// The tax service takes the resend after all: accepted, as after any resend.
+#[tokio::test]
+async fn s9_taken_after_all_it_is_accepted() {
+    let g = gateway(Seam::Closed).await; // a tax service that does not check its chain
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "open", NO_GOODS).await;
+    lose_a_code_request(&g).await;
+    g.tax.last_chk_down(true);
+    lose(&g, "SELL", CASH_SALE, Fate::NotTaken).await;
+    link_is_back(&g).await;
+    held_pass(&g).await;
+    let pool = g.app.db();
+    assert!(server_number(pool, "disputed").await.is_some());
+    assert_eq!(doc_state(pool, "disputed").await, "ACK");
+    assert_eq!(node_mode(pool).await, "ONLINE");
+    assert_eq!(seed(pool).await, chain_of(pool, "disputed").await.0);
+    assert!(audit_rows(pool, REFUSED_BEHIND).await.is_empty());
+    clean(pool).await;
+}
+
+/// A Z that stands has the receipt's money in it: taking the receipt out is a person's to decide,
+/// and nothing is sent.
+#[tokio::test]
+async fn s9_a_receipt_a_standing_z_counted_is_left_to_a_person() {
+    let g = behind_our_own_request("SELL", CASH_SALE).await;
+    moved_offline(&g).await;
+    issue(&g, CASHIER_A, "Z_REPORT", "z", NO_GOODS).await;
+    clean(g.app.db()).await;
+    let sends = g.tax.sends();
+    link_is_back(&g).await;
+    held_pass(&g).await;
+    assert_eq!(g.tax.sends(), sends, "nothing is sent");
+    left_to_a_person(&g, "a Z over it").await;
+}
+
+/// A Z held behind the request is a person's as before; so is a receipt the request does not stand
+/// before: one built on another tip, or made after the receipt. Nothing is sent.
+#[tokio::test]
+async fn s9_a_shift_document_or_a_request_that_is_not_before_it_is_left_to_a_person() {
+    for (what, doctored) in [
+        ("a Z", None),
+        (
+            "another tip",
+            Some(
+                "UPDATE audit_log SET event_payload_json = json_set(event_payload_json, \
+                     '$.built_on_seed', lower(hex(zeroblob(32)))) \
+                 WHERE event_type = 'OFFLINE_CODES_REQUEST_AMBIGUOUS'",
+            ),
+        ),
+        (
+            "made after it",
+            Some(
+                "UPDATE audit_log SET audit_id = audit_id + 1000000 WHERE event_type IN \
+                     ('OFFLINE_CODES_REQUEST_INTENT', 'OFFLINE_CODES_REQUEST_AMBIGUOUS')",
+            ),
+        ),
+    ] {
+        let g = match doctored {
+            None => behind_our_own_request("Z_REPORT", NO_GOODS).await,
+            Some(_) => behind_our_own_request("SELL", CASH_SALE).await,
+        };
+        if let Some(sql) = doctored {
+            sqlx::query(sql).execute(g.app.db()).await.unwrap();
+        }
+        let sends = g.tax.sends();
+        link_is_back(&g).await;
+        held_pass(&g).await;
+        assert_eq!(g.tax.sends(), sends, "{what}: nothing is sent");
+        left_to_a_person(&g, what).await;
+    }
+}
