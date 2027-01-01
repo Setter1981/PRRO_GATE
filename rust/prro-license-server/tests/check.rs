@@ -209,20 +209,15 @@ async fn a_fresh_licence_is_in_force_for_a_clock_a_day_slow() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn checks_at_once_get_serials_of_their_own() {
     let h = harness().await;
-    let other = prro_license_server::state::open(
-        h.st.cfg.clone(),
-        h.clock.clone(),
-        h.st.roots.clone(),
-    )
-    .await
-    .unwrap();
+    let other =
+        prro_license_server::state::open(h.st.cfg.clone(), h.clock.clone(), h.st.roots.clone())
+            .await
+            .unwrap();
     let mut asking = tokio::task::JoinSet::new();
     for n in 0..16 {
         let st = if n % 2 == 0 { &h.st } else { &other }.clone();
         let request = h.request(&[reg(&format!("43{n:08}"))]);
-        asking.spawn(async move {
-            prro_license_server::check::check(&st, &request, None).await
-        });
+        asking.spawn(async move { prro_license_server::check::check(&st, &request, None).await });
     }
     let mut serials = Vec::new();
     while let Some(answered) = asking.join_next().await {
