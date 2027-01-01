@@ -7,6 +7,11 @@
 //! itself. An hour passes for it only in the settle at the end of a case, where the drain must make
 //! the next END by itself: a register left `GOING_ONLINE` over a refused END is a liveness failure
 //! there (`terminal_verdict`).
+//!
+//! An END whose answer cannot be used stops the register for a person ([`ruled_end`] draws the
+//! story whole). Ruled "accepted" it is the session's END, ruled "not accepted" it is over like a
+//! refused one and another is made; both ways the model predicts the shifts back at once
+//! (`RefModel::resume_delivery_after_ruling`), and the settle must see the session finished.
 
 use sqlx::SqlitePool;
 
@@ -22,7 +27,8 @@ use crate::slice3::{self, S3Model, S3Op, Scenario};
 /// `session_end::RETRY_GAP_SECS`.
 const HOUR: i64 = 3_600;
 
-/// The local number of the refused END of the session being delivered, if that is its last one.
+/// The local number of the END of the session being delivered that is over — refused, or ruled "not
+/// accepted" — if that is its last one.
 pub async fn resting(pool: &SqlitePool, fiscal_number: &str) -> Option<i64> {
     sqlx::query_scalar(crate::model::REFUSED_END)
         .bind(fiscal_number)
@@ -43,7 +49,77 @@ async fn newest(ctx: &FuzzCtx) -> Option<(i64, String)> {
     .expect("the newest END")
 }
 
-/// An hour passes for the refused END: production measures it by the row's own time, which a
+/// What the settle finds of the END of the session being delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndAtSettle {
+    /// None yet, or its outcome is not known.
+    Open,
+    /// The tax service took it: the drain owes only the session's close.
+    Taken,
+    /// Refused before it had a number: the drain owes another one an hour later.
+    Refused,
+    /// Ruled "not accepted" by a person: the same.
+    RuledOut,
+}
+
+pub async fn at_settle(ctx: &FuzzCtx) -> EndAtSettle {
+    // The register's last boundary document, when it is an END and the session is being delivered.
+    let last: Option<(String, String, bool)> = sqlx::query_as(
+        "SELECT d.doc_type, d.state, d.chain_superseded_at IS NOT NULL FROM fiscal_documents d \
+         WHERE d.fiscal_number = ?1 \
+           AND d.doc_type IN ('OFFLINE_SESSION_BEGIN', 'OFFLINE_SESSION_END') \
+           AND EXISTS (SELECT 1 FROM offline_sessions s \
+                       WHERE s.fiscal_number = ?1 AND s.state = 'DRAINING') \
+         ORDER BY d.lnd DESC LIMIT 1",
+    )
+    .bind(ctx.fn_id())
+    .fetch_optional(&ctx.pool)
+    .await
+    .expect("the session's END");
+    match last {
+        Some((doc_type, state, ruled_out)) if doc_type == "OFFLINE_SESSION_END" => {
+            match state.as_str() {
+                "REJECTED" => EndAtSettle::Refused,
+                "REQUIRES_MANUAL_RECONCILIATION" if ruled_out => EndAtSettle::RuledOut,
+                "SENT" | "KVT1" | "KVT2" | "ACK" => EndAtSettle::Taken,
+                _ => EndAtSettle::Open,
+            }
+        }
+        _ => EndAtSettle::Open,
+    }
+}
+
+/// The settle's rounds are over and the register is `ONLINE`: what its END was before the last one.
+pub fn settled_over(end: EndAtSettle) {
+    match end {
+        EndAtSettle::Refused => cover("refused end: made again an hour later".into()),
+        EndAtSettle::RuledOut => cover(MADE_AGAIN_AFTER_A_RULING.into()),
+        EndAtSettle::Taken => cover(FINALIZED_OVER_A_RULED_END.into()),
+        EndAtSettle::Open => {}
+    }
+}
+
+pub const MADE_AGAIN_AFTER_A_RULING: &str = "refused end: made again an hour after a ruling";
+pub const FINALIZED_OVER_A_RULED_END: &str = "refused end: the session closed over a taken END";
+/// A person's ruling over an END whose answer could not be used, the shift returned by it.
+pub const ACCEPTED_SHIFT_BACK: &str = "refused end: ruled accepted, the shift back";
+pub const NOT_ACCEPTED_SHIFT_BACK: &str = "refused end: ruled not accepted, the shift back";
+pub const DETACHED_BACK_TOO: &str = "refused end: ruled, a detached shift back with the current one";
+
+/// Does a shift closed offline stand beside the register's current one, waiting for its delivery?
+async fn detached_closing(ctx: &FuzzCtx) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM shifts s JOIN node_state n USING (fiscal_number) \
+                        WHERE s.fiscal_number = ? AND s.state = 'CLOSING_LOCAL_PENDING_DRAIN' \
+                          AND s.shift_id IS NOT n.current_shift_id)",
+    )
+    .bind(ctx.fn_id())
+    .fetch_one(&ctx.pool)
+    .await
+    .expect("the detached shifts")
+}
+
+/// An hour passes for the END that is over: production measures it by the row's own time, which a
 /// trigger keeps, so the trigger is away for the one transaction.
 pub async fn an_hour_passes(ctx: &FuzzCtx) {
     let trigger: String =
@@ -53,7 +129,8 @@ pub async fn an_hour_passes(ctx: &FuzzCtx) {
             .expect("the trigger");
     let aged = format!(
         "UPDATE fiscal_documents SET updated_at = datetime(updated_at, '-{HOUR} seconds') \
-         WHERE doc_type = 'OFFLINE_SESSION_END' AND state = 'REJECTED' \
+         WHERE doc_type = 'OFFLINE_SESSION_END' \
+           AND (state = 'REJECTED' OR chain_superseded_at IS NOT NULL) \
            AND fiscal_number = '{}'",
         ctx.fn_id()
     );
@@ -117,16 +194,29 @@ pub async fn after_a_step(ctx: &FuzzCtx, s3: &S3Model, before: &Before, step: &S
     let made = now != before.newest;
     let mode = ctx.read_node_mode().await;
     let shift = ctx.read_shift_state().await;
-    // A known limit (bd `PRRO_GATE-m76n`), admitted (a shift in manual reconciliation is a
-    // person's, `is_settled`):
-    // `held_session_end::an_end_taken_behind_an_unusable_answer_and_ruled_accepted_rests_for_ever`.
-    let accepted = OperatorResolutionKind::Accepted;
-    if matches!(step, S3Op::Core(Op::OperatorComplete(kind)) if *kind == accepted)
-        && shift == ShiftState::RequiresManualReconciliation
-        && before.newest.as_ref().is_some_and(|end| end.1 == "SENDING")
-        && now.as_ref().is_some_and(|end| end.1 == "SENT")
+    // A person's ruling over the END: where it left the shift is the model's prediction (D2).
+    let held = before.newest.as_ref().filter(|(_, was)| was == "SENDING");
+    if let (S3Op::Core(Op::OperatorComplete(kind)), Some((_, is)), Some(_)) =
+        (step, now.as_ref(), held)
     {
-        cover("refused end: KNOWN LIMIT m76n, ruled accepted and at rest for ever".into());
+        let stopped = ShiftState::RequiresManualReconciliation;
+        let returned = before.shift == stopped && shift != stopped;
+        match (kind, is.as_str()) {
+            (OperatorResolutionKind::Accepted, "SENT") if returned => {
+                cover(ACCEPTED_SHIFT_BACK.into());
+            }
+            (OperatorResolutionKind::NotAccepted, "REQUIRES_MANUAL_RECONCILIATION") => {
+                assert_eq!(mode, NodeMode::GoingOnline, "{step:?}: the END ruled out");
+                if returned {
+                    cover(NOT_ACCEPTED_SHIFT_BACK.into());
+                }
+            }
+            (_, "SENDING") => cover(format!("refused end: {kind:?} refused over the END")),
+            _ => {}
+        }
+        if returned && detached_closing(ctx).await {
+            cover(DETACHED_BACK_TOO.into());
+        }
     }
     if let Some((from_end, how)) = aim_of(step) {
         match now.filter(|_| made) {
@@ -204,6 +294,48 @@ fn placed() -> impl Strategy<Value = (prop::sample::Index, Vec<S3Op>)> {
     (any::<prop::sample::Index>(), block())
 }
 
+/// The END answered so that it cannot be used — the register stops with every shift in manual
+/// reconciliation — a person's ruling over it, and what comes next. Drawn after everything else of
+/// a case, in a third of the cases, so that a stored seed's own steps stay what they were.
+pub fn ruled_end() -> impl Strategy<Value = Option<Vec<S3Op>>> {
+    let ruling = prop_oneof![
+        3 => Just(OperatorResolutionKind::NotAccepted),
+        2 => Just(OperatorResolutionKind::Accepted),
+        1 => Just(OperatorResolutionKind::NotAcceptedOffline),
+    ];
+    let next = prop_oneof![
+        3 => Just(vec![]),
+        1 => Just(vec![core(Op::Drain(DpsScript::ack_path()))]),
+        1 => Just(vec![core(Op::Reboot), core(Op::GoOnline(DpsScript::ack_path()))]),
+    ];
+    let story = (ruling, next).prop_map(|(ruling, next)| {
+        let mut steps = vec![
+            core(Op::GoOnline(DpsScript::aimed(0, Aim::Unreadable))),
+            core(Op::OperatorComplete(ruling)),
+        ];
+        steps.extend(next);
+        steps
+    });
+    prop::option::weighted(0.34, story)
+}
+
+/// [`ruled_end`] at the end of a slice-3 case, over a shift the register itself opened: a fixture's
+/// has no opening document, so its state before the stop cannot be derived and it stays.
+pub fn then_a_ruled_end(mut steps: Vec<S3Op>, ruled: Option<Vec<S3Op>>) -> Vec<S3Op> {
+    let ack = DpsScript::ack_path;
+    if let Some(ruled) = ruled {
+        steps.extend([
+            core(Op::GoOnline(ack())),
+            core(Op::OnlineZReport(ack())),
+            core(Op::OnlineShiftOpen(ack())),
+            S3Op::GoOffline,
+            core(Op::OfflineSell),
+        ]);
+        steps.extend(ruled);
+    }
+    steps
+}
+
 /// A slice-3 case with one or two such deliveries in it.
 pub fn s3_case() -> impl Strategy<Value = (Scenario, Vec<S3Op>)> {
     (slice3::s3_case(), prop::collection::vec(placed(), 1..=2)).prop_map(
@@ -230,10 +362,17 @@ pub fn s3_multi_case() -> impl Strategy<Value = Vec<(usize, S3Op)>> {
 }
 
 /// The end of an outage of several days: the story's own way back put off until the aimed
-/// delivery, so detached shifts stand beside the current one.
+/// delivery, so detached shifts stand beside the current one. Before it, in a third of the cases, a
+/// [`ruled_end`]: the ruling returns the detached shifts with the current one.
 pub fn outage_case() -> impl Strategy<Value = OutageCase> {
-    (outage_days::outage_case(), 0..=2_u8, aim(), placed()).prop_map(
-        |(mut case, from_end, how, (at, block))| {
+    (
+        outage_days::outage_case(),
+        0..=2_u8,
+        aim(),
+        placed(),
+        ruled_end(),
+    )
+        .prop_map(|(mut case, from_end, how, (at, block), ruled)| {
             let back = case
                 .steps
                 .iter()
@@ -243,9 +382,9 @@ pub fn outage_case() -> impl Strategy<Value = OutageCase> {
             case.steps.insert(back, aimed);
             let after = back + 1 + at.index(case.steps.len() - back);
             case.steps.splice(after..after, block);
+            case.steps.splice(back..back, ruled.into_iter().flatten());
             case
-        },
-    )
+        })
 }
 
 /// A reality case, and then on every register an outage whose END is refused: the server's own

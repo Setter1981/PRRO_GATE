@@ -5898,12 +5898,13 @@ enum TerminalVerdict {
     Scan,
     /// Still un-settled with a REAL settle path that a drain should have taken
     /// (GoingOnline + active session + non-empty cohort + drain-eligible shift;
-    /// or + the session's END refused, an hour ago — bd `PRRO_GATE-ljsc`)
+    /// or + the session's END decided: taken, or refused / ruled "not accepted" an hour ago —
+    /// bd `PRRO_GATE-ljsc`, `PRRO_GATE-pp16`, `PRRO_GATE-m76n`)
     /// → a genuine liveness failure.
     Liveness,
     /// A forced-mode GoingOnline artifact a real drain cannot progress (no
     /// session — an impossible real GoingOnline; OR empty cohort — nothing to
-    /// drain, no refused END; OR ineligible shift — force-closed).  Do NOT scan (a deferred
+    /// drain, no decided END; OR ineligible shift — force-closed).  Do NOT scan (a deferred
     /// online-origin SENDING would false-flag) and do NOT liveness-panic
     /// (no real settle path exists) — assert bounded no-resend instead.
     ArtifactNoResend,
@@ -5920,13 +5921,13 @@ fn terminal_verdict(
     has_active_session: bool,
     cohort_nonempty: bool,
     shift_eligible: bool,
-    end_refused: bool,
+    end_decided: bool,
 ) -> TerminalVerdict {
     if is_settled(mode, shift) {
         return TerminalVerdict::Scan;
     }
     if mode == NodeMode::GoingOnline {
-        if has_active_session && ((cohort_nonempty && shift_eligible) || end_refused) {
+        if has_active_session && ((cohort_nonempty && shift_eligible) || end_decided) {
             TerminalVerdict::Liveness
         } else {
             TerminalVerdict::ArtifactNoResend
@@ -5995,20 +5996,22 @@ async fn settle_phase(ctx: &mut interp::FuzzCtx, pending_crash: bool) -> SettleO
             // (ineligible / force-closed shift) — so we skip it, leaving those
             // forced-mode artifacts for the no-resend branch below.
             //
-            // Over a refused END (bd `PRRO_GATE-ljsc`) an hour passes, and the drain makes the
-            // next one by itself.
-            let refused = refused_end::resting(&ctx.pool, ctx.fn_id()).await.is_some();
-            if refused {
+            // Over an END that is over — refused (bd `PRRO_GATE-ljsc`), or ruled "not accepted" —
+            // an hour passes, and the drain makes the next one by itself; over a taken one it
+            // closes the session.
+            let end = refused_end::at_settle(ctx).await;
+            let decided = end != refused_end::EndAtSettle::Open;
+            if decided {
                 refused_end::an_hour_passes(ctx).await;
             }
             if let Some(sid) = ctx.active_offline_session().await {
-                if refused || (shift_drain_eligible(shift) && ctx.drain_cohort_len(sid).await > 0) {
+                if decided || (shift_drain_eligible(shift) && ctx.drain_cohort_len(sid).await > 0) {
                     let _ = interp::settle_drain_tick(ctx).await;
                     settle_drain_ran = true;
                 }
             }
-            if refused && ctx.read_node_mode().await == NodeMode::Online {
-                interp::cover("refused end: made again an hour later".into());
+            if ctx.read_node_mode().await == NodeMode::Online {
+                refused_end::settled_over(end);
             }
         }
         // Reboot resolves a committed crash transient (a crash inside the wire call →
@@ -6069,7 +6072,7 @@ async fn terminal_local_checks(
             session.is_some(),
             cohort_nonempty,
             shift_drain_eligible(shift),
-            refused_end::resting(&ctx.pool, ctx.fn_id()).await.is_some(),
+            refused_end::at_settle(ctx).await != refused_end::EndAtSettle::Open,
         )
     };
     match verdict {
@@ -6078,8 +6081,8 @@ async fn terminal_local_checks(
             panic!(
                 "LIVENESS: node did not settle to {{Online, Offline, RMR}} within \
                  {SETTLE_BUDGET} real recovery ops despite a real settle path (active \
-                 session + non-empty drain cohort + drain-eligible shift, or an END refused more \
-                 than an hour ago) — \
+                 session + non-empty drain cohort + drain-eligible shift, or an END taken, or \
+                 one refused or ruled out more than an hour ago) — \
                  mode={mode:?} shift={shift:?}"
             );
         }
@@ -9802,10 +9805,16 @@ proptest! {
         ..ProptestConfig::default()
     })]
 
-    fn refused_end_cases(case in refused_end::s3_case(), lifted in strategy::lifted()) {
+    fn refused_end_cases(
+        case in refused_end::s3_case(),
+        lifted in strategy::lifted(),
+        ruled in refused_end::ruled_end(),
+    ) {
+        let (scenario, steps) = case;
+        let steps = refused_end::then_a_ruled_end(steps, ruled);
         let _case = stop_oracle::case("harness_refused_end");
-        _case.input(format!("case = {case:?}, lifted = {lifted:?}"));
-        drive_s3_in_regime(case.0, &case.1, lifted);
+        _case.input(format!("case = {:?}, lifted = {lifted:?}", (scenario, &steps)));
+        drive_s3_in_regime(scenario, &steps, lifted);
     }
 }
 
@@ -9822,7 +9831,11 @@ proptest! {
     fn refused_end_multi_cases(
         ops in refused_end::s3_multi_case(),
         lifted in strategy::lifted(),
+        ruled in refused_end::ruled_end(),
     ) {
+        let mut ops = ops;
+        let at_the_end = refused_end::then_a_ruled_end(Vec::new(), ruled);
+        ops.extend(at_the_end.into_iter().map(|step| (0, step)));
         let _case = stop_oracle::case("harness_refused_end_multi_fn");
         _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_s3_multi_in_regime(&ops, lifted);
@@ -9887,15 +9900,25 @@ fn harness_refused_end() {
             "refused end: a document before it answered SignerNotRegistered",
             "refused end: a document before it answered SessionRefused",
             "refused end: a document before it answered Unreadable",
+            refused_end::MADE_AGAIN_AFTER_A_RULING,
+            refused_end::FINALIZED_OVER_A_RULED_END,
         ],
     );
+    registration_reach("harness_refused_end", &RULED_END_REACH);
 }
+
+/// A person's ruling over the session's END, and the shift it returned, both ways.
+const RULED_END_REACH: [&str; 2] = [
+    refused_end::ACCEPTED_SHIFT_BACK,
+    refused_end::NOT_ACCEPTED_SHIFT_BACK,
+];
 
 /// The same on one of two registers of a gateway, or on both.
 #[test]
 fn harness_refused_end_multi_fn() {
     refused_end_multi_cases();
     registration_reach("harness_refused_end_multi_fn", &REFUSED_END_REACH);
+    registration_reach("harness_refused_end_multi_fn", &RULED_END_REACH);
 }
 
 /// The same at the end of an outage of several days: a pending or a detached shift is closed only
@@ -9906,8 +9929,12 @@ fn harness_refused_end_outage() {
     registration_reach("harness_refused_end_outage", &REFUSED_END_REACH);
     registration_reach(
         "harness_refused_end_outage",
-        &["refused end: over a shift OpenedLocalPendingDrain"],
+        &[
+            "refused end: over a shift OpenedLocalPendingDrain",
+            refused_end::DETACHED_BACK_TOO,
+        ],
     );
+    registration_reach("harness_refused_end_outage", &RULED_END_REACH);
 }
 
 /// The same over the realistic tax server, on three registers.

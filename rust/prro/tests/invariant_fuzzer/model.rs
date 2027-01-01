@@ -40,10 +40,14 @@ pub struct HoldMarks {
     pub is_the_sessions_end: bool,
 }
 
-/// The refused END of the session a register (`?1`) is delivering, when it is that session's last
-/// one (bd `PRRO_GATE-ljsc`): its local number. The harness's own words, not production's.
+/// The END of the session a register (`?1`) is delivering that will never be that session's END,
+/// when it is the last one — refused before it had a number (bd `PRRO_GATE-ljsc`) or ruled "not
+/// accepted" by a person (bd `PRRO_GATE-pp16`): its local number. Another one is made over it. The
+/// harness's own words, not production's.
 pub const REFUSED_END: &str = "SELECT d.lnd FROM fiscal_documents d \
-     WHERE d.fiscal_number = ?1 AND d.doc_type = 'OFFLINE_SESSION_END' AND d.state = 'REJECTED' \
+     WHERE d.fiscal_number = ?1 AND d.doc_type = 'OFFLINE_SESSION_END' \
+       AND (d.state = 'REJECTED' OR (d.state = 'REQUIRES_MANUAL_RECONCILIATION' \
+                                     AND d.chain_superseded_at IS NOT NULL)) \
        AND NOT EXISTS (SELECT 1 FROM fiscal_documents l \
                        WHERE l.fiscal_number = ?1 AND l.lnd > d.lnd \
                          AND l.doc_type IN ('OFFLINE_SESSION_BEGIN', 'OFFLINE_SESSION_END')) \
@@ -244,9 +248,9 @@ pub struct RefModel {
     /// B10 — whether this session has already minted its DocType=10
     /// OFFLINE_SESSION_END (at drain finalize).  Once-only, like the BEGIN.
     pub session_has_end: bool,
-    /// bd `PRRO_GATE-ljsc` — the session's last END was refused before it had a number: the next
-    /// one is a new document, the drain's an hour later. No hour passes for it inside a story, so
-    /// until the settle a drain makes none.
+    /// bd `PRRO_GATE-ljsc` — the session's last END was refused before it had a number, or a person
+    /// ruled it "not accepted": the next one is a new document, the drain's an hour later. No hour
+    /// passes for it inside a story, so until the settle a drain makes none.
     pub end_refused: bool,
 
     // ── L0 cash-on-hand (INV-21) — DERIVED, never accumulated ─────────────
@@ -2164,12 +2168,21 @@ impl RefModel {
         self.escalate_orphaned_pending_drain_shift();
         // frt: after an `Accepted` ruling prod's post-step resumes delivery (the shift back to its
         // state before a drain's stop); with nothing to resume it is a quiet no-op. The session's
-        // END ruled accepted rests `SENT`, and D5 passes over an END in `ACK` only: refused, the
-        // shift stays (`held_session_end`'s test of the END a person confirmed).
-        if matches!(kind, OperatorResolutionKind::Accepted)
-            && held_doc_type != DocType::OfflineSessionEnd
-        {
-            self.resume_delivery_after_ruling();
+        // END ruled accepted rests `SENT` and the next drain finalizes over it; ruled "not
+        // accepted" it is over like a refused one, another is made, and delivery resumes the same
+        // way (bd `PRRO_GATE-m76n`, `PRRO_GATE-pp16`). A "not accepted" of any other online
+        // document resumes nothing.
+        let over_the_end = held_doc_type == DocType::OfflineSessionEnd;
+        match kind {
+            OperatorResolutionKind::Accepted => {
+                self.session_has_end |= over_the_end;
+                self.resume_delivery_after_ruling();
+            }
+            OperatorResolutionKind::NotAccepted if over_the_end => {
+                self.end_refused = true;
+                self.resume_delivery_after_ruling();
+            }
+            _ => {}
         }
         // Seed advance mirrors prod completion: Accepted advances ONLY for an ONLINE-origin doc
         // (delivery_reservation.rs:1374 `if online`) — an OFFLINE-origin doc already advanced the
@@ -2902,14 +2915,16 @@ impl RefModel {
     }
 
     /// bd `PRRO_GATE-frt` — "resume delivery", the post-step of an `Accepted` /
-    /// `NotAcceptedOffline` ruling (`admin::resolve_operator_pending_by` →
-    /// `services::reconciliation::delivery_resume`), its rule written out in the model's own terms:
+    /// `NotAcceptedOffline` ruling, and of a `NotAccepted` one on the session's END
+    /// (`admin::resolve_operator_pending_by` → `services::reconciliation::delivery_resume`), its
+    /// rule written out in the model's own terms:
     /// D1 the shift in manual reconciliation; D2, D6, D7 [`Self::state_before_the_stop`];
     /// D3 the node `GOING_ONLINE` after the ruling; D4 nothing pending (the ruling just
     /// discharged the one hold the fence allows); D5 every document of the session `ACK`, in the
     /// drain's cohort states, or passed over by the drain — `ABORTED` / `CANCELLED` (never owed),
-    /// or ruled out (in manual reconciliation, out of the chain). Then the shift returns to that
-    /// state; nothing else moves.
+    /// or ruled out (in manual reconciliation, out of the chain); the session's END is not among
+    /// them (an online issuance), and a ruling on it has just decided it. Then the shift returns to
+    /// that state; nothing else moves.
     fn resume_delivery_after_ruling(&mut self) {
         if self.shift_state != ShiftState::RequiresManualReconciliation
             || self.mode != NodeMode::GoingOnline
