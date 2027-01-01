@@ -342,6 +342,10 @@ impl Case {
                 self.person.count(format!("signing: in a round, {what}"));
                 if what == END {
                     let fn_id = self.lane.registers[reg].fn_id.clone();
+                    // Made by a person's press: the hour does not bind it, whoever sends it (E1).
+                    if matches!(self.ops.get(self.step), Some(Op::Person { .. })) {
+                        self.refused_ends.remove(&fn_id);
+                    }
                     self.an_end_unsigned.insert(fn_id);
                 }
             }
