@@ -1,0 +1,8 @@
+live-dps	prro-license-contract	prro-license-contract::contract	a_licence_serialised_again_does_not_verify	false
+live-dps	prro-license-contract	prro-license-contract::contract	a_licence_survives_the_answer_byte_for_byte	false
+live-dps	prro-license-contract	prro-license-contract::contract	an_answer_of_a_newer_server_is_read	false
+live-dps	prro-license-contract	prro-license-contract::contract	an_empty_root_list_verifies_nothing	false
+live-dps	prro-license-contract	prro-license-contract::contract	an_unknown_field_of_a_request_is_refused	false
+live-dps	prro-license-contract	prro-license-contract::contract	in_force_is_another_question	false
+live-dps	prro-license-contract	prro-license-contract::contract	the_states_words_and_the_limits	false
+live-dps	prro-license-contract	prro-license-contract::contract	the_verify_table	false

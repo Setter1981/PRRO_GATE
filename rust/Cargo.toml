@@ -48,6 +48,11 @@ members = [
     # `prro_escpos` / `prro_escpos_daemon` crates were removed 2026-12-20.)
     "print-contract",
     "print-service",
+    # Licensing: what the gateway and the licensing server agree on (the licence, the delegation,
+    # the one verification, the check), and the server itself. The contract has no I/O; neither
+    # depends on `prro`.
+    "prro-license-contract",
+    "prro-license-server",
 ]
 
 # Profiles apply ONLY from the workspace root — the [profile.release]

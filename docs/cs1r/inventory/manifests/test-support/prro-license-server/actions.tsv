@@ -1,0 +1,15 @@
+test-support	prro-license-server	prro-license-server::actions	a_client_is_named_and_found	false
+test-support	prro-license-server	prro-license-server::actions	a_delegation_by_the_page_and_the_ones_that_are_refused	false
+test-support	prro-license-server	prro-license-server::actions	a_person_corrects_whose_a_register_is	false
+test-support	prro-license-server	prro-license-server::actions	a_register_changes_its_owner_only_with_a_note	false
+test-support	prro-license-server	prro-license-server::actions	a_semicolon_in_a_value_begins_no_formula_in_the_csv	false
+test-support	prro-license-server	prro-license-server::actions	a_trial_again_by_the_command_and_by_the_page	false
+test-support	prro-license-server	prro-license-server::actions	an_issuing_key_open_to_others_is_refused	false
+test-support	prro-license-server	prro-license-server::actions	dealers_by_the_command_and_by_the_page	false
+test-support	prro-license-server	prro-license-server::actions	l3_a_renewal_counts_from_the_paid_date_or_from_today	false
+test-support	prro-license-server	prro-license-server::actions	nobody_else_can_read_the_database	false
+test-support	prro-license-server	prro-license-server::actions	refused_actions_write_nothing	false
+test-support	prro-license-server	prro-license-server::actions	terms_by_the_command_and_by_the_page	false
+test-support	prro-license-server	prro-license-server::actions	the_attention_page	false
+test-support	prro-license-server	prro-license-server::actions	the_exports_by_the_command_and_by_the_page	false
+test-support	prro-license-server	prro-license-server::actions	the_keys_road_by_the_commands	false

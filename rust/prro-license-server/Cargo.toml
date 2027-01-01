@@ -1,0 +1,38 @@
+[package]
+name = "prro-license-server"
+version = "0.1.0"
+edition = "2021"
+description = "The licensing server: who paid for which register until when, the short rolling licences signed with the delegated issuing key, the gateways' licence check, and the pages and commands a person works with. Its own program and its own SQLite file."
+publish = false
+
+[[bin]]
+name = "prro-licenses"
+path = "src/main.rs"
+
+# Every dependency below is already in the workspace lockfile (no network at build time).
+[dependencies]
+prro-license-contract = { path = "../prro-license-contract" }
+prro-release-trust = { path = "../prro-release-trust" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync"] }
+axum = "0.7"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+chrono = "0.4"
+chrono-tz = "0.10"
+clap = { version = "4.5", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+anyhow = "1"
+thiserror = "1"
+sha2 = "0.10"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+subtle = "2"
+getrandom = "0.2"
+hex = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+proptest = "1"
