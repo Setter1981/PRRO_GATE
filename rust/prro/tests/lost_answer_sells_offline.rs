@@ -1235,11 +1235,11 @@ mod broken_key {
 }
 
 /// A shift of its own trouble under a ruling on an online document. The register sold offline over
-/// the disputed sale; the key signed nothing for the offline Z, so the Z was aborted. The ledger is
-/// an older version's (put back by hand, today the shift is open again with the abort): there the
-/// process died before the shift, left without its Z, went to manual reconciliation. The start puts
-/// the stop back and passes a stopped register by; the ruling "not accepted" on the disputed sale
-/// then sends that shift there (the step after the ruling's transaction). "Resume delivery" is not
+/// the disputed sale; the key signed nothing for the offline Z, so the Z was aborted. The start puts
+/// the stop back. Then the shift is left without its Z by hand (CRAFTED: today it is open again with
+/// the abort, and a start heals the one an older version left); the ruling "not accepted" on the
+/// disputed sale sends that shift to manual reconciliation (the step after the ruling's
+/// transaction). "Resume delivery" is not
 /// asked about it: the drain never stopped over this shift. No outcome, no row, the shift stays.
 #[tokio::test]
 async fn s2_a_not_accepted_ruling_does_not_ask_to_resume_a_shift_stopped_by_something_else() {
@@ -1249,23 +1249,19 @@ async fn s2_a_not_accepted_ruling_does_not_ask_to_resume_a_shift_stopped_by_some
     let z = drive(&g, CASHIER_A, "Z_REPORT", "z", NO_GOODS).await;
     assert_eq!((z.status, z.code.as_str()), (500, "SIGN_FAILED"), "{z:?}");
     assert_eq!(doc_state(g.app.db(), "z").await, "ABORTED");
-    for left_closing in [
-        "UPDATE shifts SET state = 'CLOSING_LOCAL_PENDING_DRAIN' WHERE state = 'OPENED'",
-        "UPDATE node_state SET shift_state = 'CLOSING_LOCAL_PENDING_DRAIN' \
-         WHERE shift_state = 'OPENED'",
-    ] {
-        let put = sqlx::query(left_closing).execute(g.app.db()).await.unwrap();
-        assert_eq!(put.rows_affected(), 1, "{left_closing}");
-    }
-    assert_eq!(
-        projection(g.app.db()).await,
-        (CLPD.to_string(), Some(shift))
-    );
 
     let g = g.restart().await;
     let pool = g.app.db();
     assert_eq!(node_mode(pool).await, "STOP_MODE", "the start stops it");
     assert_eq!(doc_state(pool, "disputed").await, "SENDING", "it waits");
+    for left_closing in [
+        "UPDATE shifts SET state = 'CLOSING_LOCAL_PENDING_DRAIN' WHERE state = 'OPENED'",
+        "UPDATE node_state SET shift_state = 'CLOSING_LOCAL_PENDING_DRAIN' \
+         WHERE shift_state = 'OPENED'",
+    ] {
+        let put = sqlx::query(left_closing).execute(pool).await.unwrap();
+        assert_eq!(put.rows_affected(), 1, "{left_closing}");
+    }
     assert_eq!(projection(pool).await, (CLPD.to_string(), Some(shift)));
 
     link_is_back(&g).await;
