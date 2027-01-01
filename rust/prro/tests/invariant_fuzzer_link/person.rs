@@ -1661,6 +1661,9 @@ impl Case {
         {
             changes = without_the_lost_code_request_settled(changes);
         }
+        if self.nobody_signed_an_end(reg) {
+            changes = super::signing::without_the_end_nobody_signed(changes);
+        }
         if !changes.is_empty() {
             self.fail(
                 if read_only {

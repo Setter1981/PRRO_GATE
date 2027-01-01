@@ -930,8 +930,9 @@ pub struct Case {
     pub unmasked: bool,
     /// The violations P12 judged at the end of the case.
     pub p12_seen: Vec<terminal::Hit>,
-    /// The last request was refused because the key signed nothing ([`signing`]).
-    nobody_signed_it: bool,
+    /// The last request was refused because the key did not sign its document ([`signing`]): an
+    /// offline one, or not.
+    nobody_signed_it: Option<bool>,
 }
 
 impl Case {
@@ -1002,7 +1003,7 @@ impl Case {
             key_was_free: false,
             unmasked: false,
             p12_seen: Vec::new(),
-            nobody_signed_it: false,
+            nobody_signed_it: None,
         };
         signing::every_key_works();
         let elsewhere: BTreeSet<usize> = ops
@@ -2141,7 +2142,7 @@ impl Case {
             && self.waits_for_a_ruling(reg, &now);
         let waits = waits || drawer_first;
         // Nobody signed this very document (its answer and its state are S1's).
-        let waits = waits || self.nobody_signed_it;
+        let waits = waits || self.nobody_signed_it.is_some();
         let r = &self.w.regs[reg];
         let demanded = !waits
             && (self.w.rounds_since_change >= K || !r.in_delivery_at_change)

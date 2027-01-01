@@ -38,7 +38,11 @@ const S1: &str = "S1 (what nobody signed is told so, and aborted)";
 const S2: &str = "S2 (a shift document nobody signed leaves the shift where it was)";
 
 const BEGIN: &str = "OFFLINE_SESSION_BEGIN";
+const END: &str = "OFFLINE_SESSION_END";
 const RECEIPT: &str = "a receipt";
+
+/// [`Case::nobody_signed_it`]: the document was an offline one.
+pub(super) const OFFLINE: bool = true;
 
 // ─── the key ──────────────────────────────────────────────────────────────────────
 
@@ -72,7 +76,7 @@ fn what(xml: &[u8]) -> &'static str {
     [
         ("<C T=\"108\"", "SHIFT_OPEN"),
         ("<C T=\"109\"", BEGIN),
-        ("<C T=\"110\"", "OFFLINE_SESSION_END"),
+        ("<C T=\"110\"", END),
         ("<C T=\"112\"", "a request for codes"),
         ("<Z ", "Z_REPORT"),
     ]
@@ -337,7 +341,7 @@ impl Case {
 
     pub(super) async fn before_the_signature(&mut self, reg: usize) -> Before {
         self.unsigned_by_the_gateway_itself();
-        self.nobody_signed_it = false;
+        self.nobody_signed_it = None;
         let (shift, next_z) = self.shift_and_next_z(reg).await;
         let fn_id = self.lane.registers[reg].fn_id.clone();
         Before {
@@ -356,7 +360,6 @@ impl Case {
     ) {
         let unsigned = self.unsigned(reg).first().copied();
         if let Some((what, answer)) = unsigned.zip(answer) {
-            self.nobody_signed_it = true;
             // The session it was for may be open with a BEGIN in it.
             self.w.regs[reg].in_delivery = true;
             let told = if what == BEGIN {
@@ -367,6 +370,7 @@ impl Case {
             let fn_id = self.lane.registers[reg].fn_id.clone();
             let newest = gateway::ledger(self.lane.db(), &fn_id).await.pop();
             let newest = newest.expect("the document nobody signed");
+            self.nobody_signed_it = Some(newest.offline_code.is_some());
             let of_it = match what {
                 RECEIPT => !super::is_shift_doc(&newest.doc_type),
                 _ => newest.doc_type == what,
@@ -400,6 +404,13 @@ impl Case {
         }
     }
 
+    /// Was it the session's END that the key did not sign in this step?
+    pub(super) fn nobody_signed_an_end(&self, reg: usize) -> bool {
+        with_key(&self.lane.registers[reg].cashier, |key| {
+            key.unsigned.contains(&END)
+        })
+    }
+
     /// The register's shifts in `ERROR` whose opening nobody signed: nothing waits for them.
     pub(super) async fn openings_nobody_signed(&self, fn_id: &str) -> i64 {
         sqlx::query_scalar(
@@ -412,6 +423,35 @@ impl Case {
         .await
         .unwrap()
     }
+}
+
+/// «Передати ще раз» makes the session's next END, and nobody signed it: the press says it failed,
+/// and the END stays `PREPARED` for the next drain, which signs it. Its own rows — the document, its
+/// request, the previous request closed, the register's counter — are taken out of `changes` (P7).
+pub(super) fn without_the_end_nobody_signed(changes: Vec<String>) -> Vec<String> {
+    let new_in = |c: &str, table: &str| c.starts_with(table) && c.contains("]: new [");
+    let its_document = |c: &str| {
+        new_in(c, "fiscal_documents[")
+            && c.contains("\"doc_type='OFFLINE_SESSION_END'\"")
+            && c.contains("\"state='PREPARED'\"")
+    };
+    let its_request = |c: &str| {
+        new_in(c, "ingress_inbox[") && c.contains("\"operation_type='OFFLINE_SESSION_END'\"")
+    };
+    let closed = |c: &str| {
+        c.starts_with("ingress_inbox[")
+            && (c.ends_with("]: status='PROCESSING' -> status='REJECTED'")
+                || c.contains("]: processed_at=NULL -> "))
+    };
+    let counter = |c: &str| {
+        c.starts_with("node_state[")
+            && (c.contains("]: next_lnd=") || c.contains("]: updated_at="))
+    };
+    let made = changes.iter().filter(|c| its_document(c)).count() == 1;
+    changes
+        .into_iter()
+        .filter(|c| !(made && (its_document(c) || its_request(c) || closed(c) || counter(c))))
+        .collect()
 }
 
 /// Demanded of `harness_link_signing`.
