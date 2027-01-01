@@ -487,8 +487,7 @@ pub(super) fn without_the_end_nobody_signed(changes: Vec<String>) -> Vec<String>
                 || c.contains("]: processed_at=NULL -> "))
     };
     let counter = |c: &str| {
-        c.starts_with("node_state[")
-            && (c.contains("]: next_lnd=") || c.contains("]: updated_at="))
+        c.starts_with("node_state[") && (c.contains("]: next_lnd=") || c.contains("]: updated_at="))
     };
     let made = changes.iter().filter(|c| its_document(c)).count() == 1;
     changes
