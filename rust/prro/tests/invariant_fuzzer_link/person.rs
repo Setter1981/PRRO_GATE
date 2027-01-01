@@ -903,8 +903,8 @@ pub const FAULT_COUNTERS: &[&str] = &[
 /// The person's part of a case's state.
 #[derive(Default)]
 pub struct Person {
-    /// Registers a person pressed anything on.
-    pressed: HashSet<usize>,
+    /// Registers a person pressed anything on, or must.
+    pub pressed: HashSet<usize>,
     /// Registers a person sent offline, not seen `ONLINE` since.
     pub sent_offline: HashSet<usize>,
     /// Documents a truthful `not-accepted-offline` gave up: never at the server, never a receipt

@@ -104,7 +104,8 @@ pub const FINALIZED_OVER_A_RULED_END: &str = "refused end: the session closed ov
 /// A person's ruling over an END whose answer could not be used, the shift returned by it.
 pub const ACCEPTED_SHIFT_BACK: &str = "refused end: ruled accepted, the shift back";
 pub const NOT_ACCEPTED_SHIFT_BACK: &str = "refused end: ruled not accepted, the shift back";
-pub const DETACHED_BACK_TOO: &str = "refused end: ruled, a detached shift back with the current one";
+pub const DETACHED_BACK_TOO: &str =
+    "refused end: ruled, a detached shift back with the current one";
 
 /// Does a shift closed offline stand beside the register's current one, waiting for its delivery?
 async fn detached_closing(ctx: &FuzzCtx) -> bool {

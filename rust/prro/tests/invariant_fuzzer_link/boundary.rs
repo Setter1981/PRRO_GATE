@@ -32,7 +32,10 @@ const B2: &str = "B2 (the ruling names every Z that still counts the document gi
 pub const REFUSED: i32 = -5;
 
 /// The Critical rows of such a refusal: the send's, and the drain's stop, one per shift.
-const ROWS_OF_A_REFUSAL: &[&str] = &["STAGE_SEND_REJECTED", "OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL"];
+const ROWS_OF_A_REFUSAL: &[&str] = &[
+    "STAGE_SEND_REJECTED",
+    "OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL",
+];
 
 /// The document of alias `$d` stands: not one that was never owed, nor ruled out by a person.
 macro_rules! alive {
@@ -215,7 +218,8 @@ impl Case {
     /// The refusals met since the last look.
     pub(super) fn refusals_met(&mut self) {
         for (fn_id, document_id) in self.lane.link.take_refused_documents() {
-            self.person.count("boundary: a document of the backlog refused");
+            self.person
+                .count("boundary: a document of the backlog refused");
             self.documents_refused_now += 1;
             let shifts = self.before_the_stop.remove(&fn_id).unwrap_or_default();
             // It waits for a person, whoever pressed what on the register before.
@@ -235,9 +239,7 @@ impl Case {
     pub(super) fn rows_of_a_refused_document(&mut self, rows: &[AuditRow]) -> Vec<i64> {
         let met = std::mem::take(&mut self.documents_refused_now) > 0;
         rows.iter()
-            .filter(|row| {
-                met && row.2 == "CRITICAL" && ROWS_OF_A_REFUSAL.contains(&row.1.as_str())
-            })
+            .filter(|row| met && row.2 == "CRITICAL" && ROWS_OF_A_REFUSAL.contains(&row.1.as_str()))
             .map(|row| row.0)
             .collect()
     }
