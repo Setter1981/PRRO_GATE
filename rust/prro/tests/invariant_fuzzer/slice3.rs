@@ -432,7 +432,7 @@ impl S3Model {
     /// undelivered backlog or a fence, which also stop the settling, are refused before it
     /// (P3, P6). The model's seed moves where the Z's own arm settles it
     /// (`RefModel::settle_before_online_document`): the end state is the same.
-    fn settles_a_lost_request(&self, model: &RefModel) -> bool {
+    pub fn settles_a_lost_request(&self, model: &RefModel) -> bool {
         let accepted = model.docs.iter().rev().find(|(_, s)| {
             matches!(
                 s,

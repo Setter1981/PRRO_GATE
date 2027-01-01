@@ -19,8 +19,8 @@ use crate::op::{
 use crate::oracle::{self, OpClass};
 use crate::slice3::{self, S3Model, S3Op};
 use crate::{
-    hand_over_replayed_row, refusals, run_harness, s3_multi_fixture, s3_rt, s3_step_by,
-    start_every_register, time_checks, time_model, tip_guard, CrashState,
+    ground_the_model, hand_over_replayed_row, refusals, run_harness, s3_multi_fixture, s3_rt,
+    s3_step_by, start_every_register, time_checks, time_model, tip_guard, CrashState,
 };
 
 /// The tables, each with its rows: the register a row belongs to (empty: no register's, the
@@ -133,6 +133,11 @@ pub async fn frozen_step(
 /// One step that must do nothing on a register in `mode` — `DEREGISTERED`, or what a suspicion lets
 /// through in no mode or not in this one (see `registration`) — run through its real seam, whatever
 /// it answers.
+///
+/// But for one question: under a suspicion the gateway may ask, and a register trading online asks
+/// about its own lost code request before a document (`offline_code_replenish::
+/// settle_before_document`), whatever becomes of the document. It asks once; an answer that names
+/// the request moves the seed to it, and nothing else of the ledger.
 pub async fn silent_step(
     ctx: &mut FuzzCtx,
     model: &mut RefModel,
@@ -141,7 +146,12 @@ pub async fn silent_step(
     mode: NodeMode,
 ) {
     let before = held_still(whole_ledger(&ctx.pool).await, ctx.fn_id(), step);
-    let called = calls(ctx);
+    let (called, asked) = (calls(ctx), ctx.last_calls());
+    let may_ask = mode == NodeMode::Online && ctx.unsettled_codes().is_set(ctx.fn_id());
+    let struck_off = PeerLedger::lookup(&ctx.pool, ctx.fn_id())
+        .is_some_and(|peer| peer.calls_since_struck_off().is_some());
+    let names_the_request = !struck_off && s3.settles_a_lost_request(model);
+    let settled = ctx.codes_settled_before_a_document().await;
     let answer = match step {
         S3Op::Core(op) => {
             hand_over_replayed_row(ctx, model, op);
@@ -182,16 +192,44 @@ pub async fn silent_step(
         S3Op::OfflineShiftOpenBy(_) => unreachable!("s3_step_by runs it as an OfflineShiftOpen"),
         S3Op::Registration(_) => unreachable!("s3_step runs it before this"),
     };
-    let after = held_still(whole_ledger(&ctx.pool).await, ctx.fn_id(), step);
-    for (was, is) in before.iter().zip(&after) {
-        assert_eq!(was, is, "{mode:?}, {step:?} changed the ledger ({answer})");
-    }
+    let asked = ctx.last_calls() - asked;
+    assert!(
+        asked <= usize::from(may_ask),
+        "{mode:?}, {step:?} asked the tax service {asked} times ({answer})"
+    );
+    // A question to a tax service that struck the register off is counted twice in `calls`.
+    let heard = asked * (1 + usize::from(struck_off));
     assert_eq!(
         calls(ctx),
-        called,
+        called + heard,
         "{mode:?}, {step:?} called the tax service ({answer})"
     );
+    let moves_the_seed = asked == 1 && names_the_request;
+    if asked == 1 {
+        assert_eq!(
+            ctx.codes_settled_before_a_document().await - settled,
+            i64::from(moves_the_seed),
+            "{mode:?}, {step:?}: the lost code request ({answer})"
+        );
+        interp::cover(format!(
+            "registration: a lost code request asked about, settled: {moves_the_seed}"
+        ));
+    }
+    let after = held_still(whole_ledger(&ctx.pool).await, ctx.fn_id(), step);
+    for (was, is) in before.iter().zip(&after) {
+        if moves_the_seed && matches!(&*was.0, "node_state" | "chain_seed_transitions") {
+            continue;
+        }
+        assert_eq!(was, is, "{mode:?}, {step:?} changed the ledger ({answer})");
+    }
+    if moves_the_seed {
+        let request = ctx.newest_confirmed_late_seed().await;
+        assert_eq!(ctx.read_seed().await, request, "{step:?}: the seed");
+    }
     assert_eq!(ctx.read_node_mode().await, mode);
+    if may_ask && !ctx.unsettled_codes().is_set(ctx.fn_id()) {
+        ground_the_model(ctx, model, s3).await;
+    }
     time_checks(ctx, model, &format!("{step:?}")).await;
 }
 

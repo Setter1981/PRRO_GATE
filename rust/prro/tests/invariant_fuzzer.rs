@@ -9703,6 +9703,39 @@ fn a_held_sale_is_asked_about_and_not_sent_while_a_suspicion_stands() {
     });
 }
 
+/// The unseeded run's case (`harness_registration_multi_fn`, `cc 6dd12c16…`), shortest form: a code
+/// request whose answer was lost, then a suspicion over the online register. A sale is refused for
+/// the suspicion, but the question before it — about the lost request — is asked: a tax service
+/// that struck the register off says nothing and the request stays lost; one that answered `-13` by
+/// mistake names it, the seed moves to it, and the sale after the suspicion stands on it.
+#[test]
+fn a_lost_code_request_is_asked_about_under_a_suspicion() {
+    use registration::Step::{Ask, Glitch, OffTheBooks};
+    let sale = || S3Op::Core(Op::OnlineSell(DpsScript::ack_path()));
+    for (first, settled) in [(OffTheBooks, 0), (Glitch, 1)] {
+        s3_rt().block_on(async {
+            let (mut ctx, mut model, mut s3) = s3_fixture(slice3::Scenario::OnlinePlain).await;
+            let mut st = CrashState::default();
+            let lost = S3Op::Core(Op::Replenish(ReplenishLeaf::AmbiguousUnasked));
+            for step in [lost, S3Op::Registration(first), sale()] {
+                let class = s3_step_by(&mut ctx, &mut model, &mut s3, &step, &mut st).await;
+                assert!(class.is_some(), "{step:?} was not run");
+            }
+            assert_eq!(ctx.codes_settled_before_a_document().await, settled);
+            assert_eq!(ctx.unsettled_codes().is_set(ctx.fn_id()), settled == 0);
+            assert_eq!(model.pending_t112.is_some(), settled == 0);
+            if first == Glitch {
+                let docs = ctx.read_ledger().await.len();
+                for step in [S3Op::Registration(Ask), sale()] {
+                    let class = s3_step_by(&mut ctx, &mut model, &mut s3, &step, &mut st).await;
+                    assert!(class.is_some(), "{step:?} was not run");
+                }
+                assert_eq!(ctx.read_ledger().await.len(), docs + 1, "the sale");
+            }
+        });
+    }
+}
+
 /// The delivery of an outage is answered `-13` at its last receipt, and at the END of the session:
 /// the document rests under the stop and its shift stays open. While the suspicion stands the
 /// resolver sends nothing; once the register is registered the same document goes, and the rest of
