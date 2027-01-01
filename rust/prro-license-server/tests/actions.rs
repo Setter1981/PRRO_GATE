@@ -252,24 +252,24 @@ async fn refused_actions_write_nothing() {
             "такого дилера немає",
         ),
         (
-            "set-tax-number 4999999999 87654321",
+            "set-tax-number 4999999999 87654321 --note x",
             "no such register",
             "/register/4999999999",
-            "action=tax_number&tax_number=87654321",
+            "action=tax_number&tax_number=87654321&note=x",
             "такої каси немає",
         ),
         (
-            "set-tax-number 4000000009 87654321",
+            "set-tax-number 4000000009 87654321 --note x",
             "a test register",
             "/register/4000000009",
-            "action=tax_number&tax_number=87654321",
+            "action=tax_number&tax_number=87654321&note=x",
             "тестовій касі",
         ),
         (
-            "set-tax-number 4000000001 8765/4321",
+            "set-tax-number 4000000001 8765/4321 --note x",
             "a tax number is",
             "/register/4000000001",
-            "action=tax_number&tax_number=8765%2F4321",
+            "action=tax_number&tax_number=8765%2F4321&note=x",
             "від 1 до 20 літер",
         ),
     ] {
@@ -377,6 +377,37 @@ async fn a_person_corrects_whose_a_register_is() {
         row("cli", REG, "99999999 -> 12345678; довідка 5")
     );
     assert_eq!(audited[3], row("page", REG2, "12345678 -> 87654321; x"));
+}
+
+/// The page offers the number a stranger's check named: without a note it is not one click.
+#[tokio::test]
+async fn a_register_changes_its_owner_only_with_a_note() {
+    let h = harness().await;
+    h.ask(reg(REG)).await;
+    let other = "99999999";
+    h.ask(CheckRegister {
+        tax_number: other.into(),
+        ..reg(REG)
+    })
+    .await;
+    let before = h.audit().await;
+    for note in ["", " "] {
+        let e = h.cli(&["set-tax-number", REG, other, "--note", note]).await;
+        let e = e.map_or_else(|e| e.to_string(), |_| "done".into());
+        assert!(e.contains("needs a note"), "assertion failed: {e}");
+        let form = format!("action=tax_number&tax_number={other}&note={note}");
+        let r = h.act(&of(REG), &form.replace(' ', "+")).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert!(r.body.contains("потрібна примітка"), "{}", r.body);
+    }
+    assert_eq!(h.audit().await, before);
+    assert_eq!(h.count("SELECT COUNT(*) FROM clients").await, 1);
+    let owned = format!("SELECT COUNT(*) FROM registers WHERE tax_number = '{other}'");
+    assert_eq!(h.count(&owned).await, 0);
+    h.cli(&["set-tax-number", REG, other, "--note", "лист"])
+        .await
+        .unwrap();
+    assert_eq!(h.count(&owned).await, 1);
 }
 
 #[tokio::test]

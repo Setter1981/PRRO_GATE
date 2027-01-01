@@ -56,8 +56,7 @@ fn words(e: &NotDone) -> String {
         NotDone::BadDate => "дата — у вигляді РРРР-ММ-ДД, не надто далека".into(),
         NotDone::BadBasis => "невідома підстава".into(),
         NotDone::NoteNeeded => {
-            "для строку, сплаченого за інший продукт, потрібна примітка: за чий і на якій підставі"
-                .into()
+            "потрібна примітка: чий це строк або чия каса і на якій підставі".into()
         }
         NotDone::WouldShorten => "пільга закінчилась би раніше за чинний строк".into(),
         NotDone::TermInForce => "строк діє: пробний період не потрібен".into(),
@@ -134,10 +133,16 @@ fn dealer_words(r: &Register) -> String {
     let asked = opt(r.dealer_asked.as_deref());
     match r.attachment {
         Some(AttachmentState::Requested) => {
-            format!("{} {asked}", badge("y", "названо перевіркою, не підтверджено"))
+            format!(
+                "{} {asked}",
+                badge("y", "названо перевіркою, не підтверджено")
+            )
         }
         Some(AttachmentState::ChangeRequested) => {
-            format!("{own}<br>{} {asked}", badge("y", "перевірка називає іншого"))
+            format!(
+                "{own}<br>{} {asked}",
+                badge("y", "перевірка називає іншого")
+            )
         }
         Some(AttachmentState::Refused) => format!("{own}<br>{} {asked}", badge("n", "відмовлено")),
         _ => own,

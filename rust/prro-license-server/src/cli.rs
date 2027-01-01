@@ -128,7 +128,7 @@ pub enum Cmd {
         register: String,
         /// The owner's tax number.
         tax_number: String,
-        /// Kept in the log: who asked, and on what evidence.
+        /// Required, and kept in the log: who asked, and on what evidence.
         #[arg(long, default_value = "")]
         note: String,
     },

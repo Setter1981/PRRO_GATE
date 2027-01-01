@@ -160,7 +160,7 @@ async fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
                 }
             }
             Op::Correct(r, t) => {
-                let done = set_tax_number(&h.st, "fuzz", REGISTERS[r], TAXES[t], "").await;
+                let done = set_tax_number(&h.st, "fuzz", REGISTERS[r], TAXES[t], "x").await;
                 prop_assert_eq!(done.is_ok(), model[r].owner.is_some());
                 if done.is_ok() {
                     model[r].owner = Some(TAXES[t]);

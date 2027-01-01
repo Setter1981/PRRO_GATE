@@ -31,7 +31,8 @@ pub enum NotDone {
     BadDate,
     #[error("the basis is paid, benefit, other_product or manual")]
     BadBasis,
-    #[error("a term of another product needs a note: whose, and on what evidence")]
+    /// For a term of another product, and for a register's owner.
+    #[error("this needs a note: whose the term or the register is, and on what evidence")]
     NoteNeeded,
     #[error("the benefit would end before the term that is in force")]
     WouldShorten,
@@ -424,6 +425,10 @@ pub async fn set_tax_number(
     let (tax_number, note, now) = (tax_number.trim(), clean(note, MAX_NOTE), st.now());
     if !tax_number_ok(tax_number) {
         return Err(NotDone::BadTaxNumber.into());
+    }
+    // The page offers the number a check named, and a stranger may have named it.
+    if note.is_empty() {
+        return Err(NotDone::NoteNeeded.into());
     }
     let mut tx = st.write().await?;
     let reg = production(&mut tx, fiscal_number).await?;
