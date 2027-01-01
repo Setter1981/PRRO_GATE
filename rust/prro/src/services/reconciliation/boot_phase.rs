@@ -214,7 +214,12 @@ async fn abort_signed_at_boot(
                 },
             )
             .await?;
-            Ok::<bool, anyhow::Error>(matches!(outcome, TransitionOutcome::Applied))
+            let aborted = matches!(outcome, TransitionOutcome::Applied);
+            // A shift document never issued takes back the shift's move.
+            if aborted {
+                shift_transition::undo_after_abort(tx, doc_id, "boot_dispatch").await?;
+            }
+            Ok::<bool, anyhow::Error>(aborted)
         })
     })
     .await
@@ -2408,6 +2413,34 @@ async fn undo_refused_shift_document(
     .await
 }
 
+/// The start's side of the undo of a shift document the gateway ABORTED before it was issued (bd
+/// `PRRO_GATE-yeue`) — [`shift_transition::undo_aborted_shift_document`], which the write path runs
+/// in the abort's own transaction — for the shift an older version left `OPENING` / `CLOSING`, or
+/// escalated over that abort. `false` — nothing to undo, nothing written.
+///
+/// Out of manual reconciliation a register may be selling offline over a resting hold again. The
+/// start gives every such register its classic stop back (`App::reconcile_pending_inner`), before
+/// this; for this one it is done here, or the pass below would dispatch the held document
+/// (`SENDING → ERROR_RETRYABLE`) under its hold.
+async fn undo_aborted_shift_document(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> anyhow::Result<bool> {
+    let fn_owned = fiscal_number.to_string();
+    let undone = with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            shift_transition::undo_aborted_shift_document(tx, &fn_owned, "boot").await
+        })
+    })
+    .await?
+    .is_some();
+    if undone {
+        crate::services::offline_sync::drain_interrupt::restore_stop(pool, fiscal_number, "boot")
+            .await?;
+    }
+    Ok(undone)
+}
+
 /// bd `PRRO_GATE-e69` step 3, review round R6 — the first step of boot's order for a register
 /// that sells offline over a resting drain hold (an interrupted drain): its documents not issued
 /// yet (`PREPARED` / `SIGNED`: a sale the process died in the middle of) are settled while the
@@ -2481,20 +2514,22 @@ pub async fn run_boot_reconciliation(
         return Ok(BranchOutcome::PreservedDeregistered);
     }
 
-    // ── A shift document the tax service definitely refused: undo it ──
+    // ── A shift document never issued: undo it ────────────────────
     //
-    // Before every branch: neither the node's mode (d, f) nor another document of the register
-    // (c, e1) changes that THIS document was refused, and the mover of branch (e2) — every
-    // OPENING / CLOSING shift → ERROR — must not meet such a shift: the tax service still holds
-    // a not-closed one open. The mode is not touched; the branches below judge the register as
-    // it is after the undo.
-    let refused_document_undone = matches!(
+    // The tax service definitely refused it, or the gateway aborted it. Before every branch:
+    // neither the node's mode (d, f) nor another document of the register (c, e1) changes that
+    // THIS document was never issued, and the mover of branch (e2) — every OPENING / CLOSING
+    // shift → ERROR — must not meet such a shift: the tax service still holds a not-closed one
+    // open. The undo does not touch the mode; the branches below judge the register as it is
+    // after it.
+    let shift_document_undone = matches!(
         row.shift_state,
         ShiftState::Opening | ShiftState::Closing | ShiftState::RequiresManualReconciliation
-    ) && undo_refused_shift_document(pool, fiscal_number).await?;
-    let row = if refused_document_undone {
+    ) && (undo_refused_shift_document(pool, fiscal_number).await?
+        || undo_aborted_shift_document(pool, fiscal_number).await?);
+    let row = if shift_document_undone {
         node_state::get(pool, fiscal_number).await?.ok_or_else(|| {
-            anyhow::anyhow!("node_state({fiscal_number}) vanished after the undo of a refusal")
+            anyhow::anyhow!("node_state({fiscal_number}) vanished after the undo of a shift document")
         })?
     } else {
         row
@@ -2599,8 +2634,8 @@ pub async fn run_boot_reconciliation(
     // docs (per-doc dispatch → real DPS wire on a halted FN).  Mirror the
     // drain() entry guard (backlog_drain.rs): preserve + one Info audit, no
     // dispatch.  Placed BEFORE the pending SELECT + per-doc loop.
-    // The one RMR shape boot recovers by itself — a shift whose own online document the tax
-    // service definitively refused — was undone above and is not in RMR any more.
+    // The one RMR shape boot recovers by itself — a shift whose own document was never issued
+    // (refused by the tax service, or aborted here) — was undone above and is not in RMR any more.
     if row.shift_state == ShiftState::RequiresManualReconciliation {
         let payload = serde_json::json!({
             "fiscal_number": fiscal_number,
@@ -2621,16 +2656,17 @@ pub async fn run_boot_reconciliation(
     }
 
     // ── sweep SW-2 — orphaned pending-drain shift (STOP-O3-1 fix (b), boot
-    //    half — the #196 re-run pattern).  A shift resting in
+    //    half).  A shift resting in
     //    `OpenedLocalPendingDrain` / `ClosingLocalPendingDrain` whose ANCHOR
     //    lifecycle doc is dead (offline SHIFT_OPEN for OLPD; offline
     //    SHIFT_CLOSE / Z_REPORT for CLPD — every one ABORTED / REJECTED /
     //    CANCELLED, none in flight and none locally issued) can never fire its
-    //    only exit (edge 5 / 13): the runtime half of the fix escalates at
-    //    abort time, and this sweep closes the crash/error gap between the
-    //    committed abort and that escalation, idempotently re-running the same
+    //    only exit (edge 5 / 13) and is escalated through the
     //    `escalate_fn_to_manual_recon` seam (edges 6/14 → RMR, spec §16.7
-    //    family 1).  A LIVE anchor doc (PREPARED/SIGNED — the per-doc loop
+    //    family 1).  An ABORTED anchor comes here only from an older version
+    //    (this one takes the shift back in the abort's own transaction,
+    //    `transition::undo_after_abort`): its process died between the abort
+    //    and its escalation.  A LIVE anchor doc (PREPARED/SIGNED — the per-doc loop
     //    below re-drives it; OFFLINE_LOCAL_ACK — the drain owns it) means the
     //    shift is NOT orphaned → fall through untouched.
     // The check and the escalation are shared with the operator-completion
@@ -2661,7 +2697,7 @@ pub async fn run_boot_reconciliation(
     // W7b's `dispatch_post_sign`.)
     // Decision: pending docs?  shift_state ∈ {Opening, Closing}?
     let pending = fiscal_documents::list_pending_for_fn(pool, fiscal_number).await?;
-    if refused_document_undone && pending.is_empty() {
+    if shift_document_undone && pending.is_empty() {
         return Ok(BranchOutcome::OrphanShiftResolved {
             orphans_resolved: 1,
         });
@@ -2669,8 +2705,8 @@ pub async fn run_boot_reconciliation(
 
     // ── Branch (e2) — mid-transition shift orphan (no pending) ───
     //
-    // A shift whose own document the tax service definitely refused is not an orphan and never
-    // comes here: it was undone above.
+    // A shift whose own document was never issued is not an orphan and never comes here: it was
+    // undone above.
     //
     // M3b W7b operator PR #57 Round 2 HIGH fix (2026-05-16):
     // gated on `row.mode == NodeMode::Online`.  Branch (e2)

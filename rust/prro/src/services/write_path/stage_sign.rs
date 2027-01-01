@@ -531,8 +531,8 @@ pub async fn run(
             // Shift-class safety: `TaxSummary` is reachable ONLY from
             // `check_payload_from`, i.e. SELL / RETURN.  SHIFT_OPEN and Z carry
             // no `CalcTaxError` path (the Z's `<TXS>` arrives pre-aggregated),
-            // so aborting here can never pre-empt `terminalise_inbox`'s
-            // `aborted_shift_class` RMR escalation (spec §16.7 family 1).
+            // so aborting here never needs to take back a shift's move
+            // (`transition::undo_after_abort`, as the other abort places do).
             Err(err) => {
                 if let SignError::TaxSummary(cause) = &err {
                     abort_deterministic_defect(pool, doc_id, &fn_id, cause).await;

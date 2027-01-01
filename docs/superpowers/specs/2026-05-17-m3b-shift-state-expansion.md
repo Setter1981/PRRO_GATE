@@ -187,6 +187,11 @@ Total: ~~**14 edges**~~ → **18 edges as shipped** (CORRECTED 2026-07-30 agains
 **16** `Opening → Closed`,
 **17** `OpenedLocalPendingDrain → Closed` (CS-3 gap 4b — offline SHIFT_OPEN not-accepted rollback),
 **18** `ClosingLocalPendingDrain → OpenedLocalPendingDrain`.
+A nineteenth since (bd `PRRO_GATE-yeue`): **19** `ClosingLocalPendingDrain → Opened` — the offline
+`Z_REPORT` / `SHIFT_CLOSE` was `ABORTED` before it was issued (its signing failed, or its offline
+acknowledgement was refused), so edge 9 is taken back in the transaction of the abort; for a shift
+whose offline opening is not delivered yet edge 18 takes edge 7 back the same way. One function:
+`services::shift::transition::undo_aborted_shift_document`.
 (The original note stands: the earlier "Opening → Opened on DocumentReject + retry" line was a
 duplicate; retry is doc-state-machine territory, not a separate shift edge.)
 
@@ -198,7 +203,7 @@ duplicate; retry is doc-state-machine territory, not a separate shift edge.)
 2. Every backlog doc with `shift_id == this_shift.shift_id` AND `lnd <= z_report.lnd` has also reached `Ack` (no `OFFLINE_LOCAL_ACK` / `Sent` / `Kvt1` / `Kvt2` doc remains on the shift).
 3. If the shift entered `ClosingLocalPendingDrain` via edge 7 (offline `Z_REPORT` issued while `SHIFT_OPEN` still locally-pending), the offline `SHIFT_OPEN` doc is one of the docs counted in (2) and must also be `Ack` — its earlier-`lnd` position in strict ASC ordering means W9b drains it first regardless.
 
-**Drain-ACK-of-SHIFT_OPEN-from-ClosingLocalPendingDrain semantics**: when shift is in `ClosingLocalPendingDrain` and drain processes the offline `SHIFT_OPEN` doc to `Ack`, this records the open confirmation **on the doc**, but does NOT transition the shift back to `Opened` (the shift is past `Opened`; rollback would re-enable ordinary fiscal ops on a shift that operator already locally closed — invariant breach).  The shift state machine has no edge "ClosingLocalPendingDrain → Opened" by design (per §4.4 forbidden list below).  The W9b drain orchestrator must NOT mistake "first-doc-of-shift acked" for "shift opened"; the close-down sequence is doc-by-doc until predicate (1)+(2)+(3) holds, at which point edge 13 fires once.
+**Drain-ACK-of-SHIFT_OPEN-from-ClosingLocalPendingDrain semantics**: when shift is in `ClosingLocalPendingDrain` and drain processes the offline `SHIFT_OPEN` doc to `Ack`, this records the open confirmation **on the doc**, but does NOT transition the shift back to `Opened` (the shift is past `Opened`; rollback would re-enable ordinary fiscal ops on a shift that operator already locally closed — invariant breach).  The drain has no edge "ClosingLocalPendingDrain → Opened" by design (per §4.4 below; edge 19 concerns only a closing document that was never issued).  The W9b drain orchestrator must NOT mistake "first-doc-of-shift acked" for "shift opened"; the close-down sequence is doc-by-doc until predicate (1)+(2)+(3) holds, at which point edge 13 fires once.
 
 **Drain-REJECT-of-SHIFT_OPEN-from-ClosingLocalPendingDrain semantics**: if drain rejects the offline `SHIFT_OPEN` doc while shift is in `ClosingLocalPendingDrain`, edge 14 fires immediately — shift → `RequiresManualReconciliation`, same operator-action shape as a reject from `OpenedLocalPendingDrain`.  The doc rejection cascades through the shift state regardless of subsequent doc states.  W9b drain MUST halt as soon as any backlog doc on the shift rejects (per W9b ordering rule — don't continue draining doc N+1 if doc N has just rejected; the rejection invalidates the shift's close path).
 
@@ -209,7 +214,7 @@ duplicate; retry is doc-state-machine territory, not a separate shift edge.)
   2. **System-context boot recovery** — `boot_phase.rs` branch e2 (orphan shift in `OPENING` / `CLOSING` with no pending doc) marks `Error` via raw UPDATE inside its own `with_immediate` envelope; no operator identity available at boot.  Emits `SHIFT_BOOT_ORPHAN_ERROR` Critical audit (spec §8) carrying observed pre-state + branch context.  Audit shape distinct from operator-driven seam so forensic queries can separate operator escalation from system recovery.
   Unexpected transitions outside these 2 paths surface as `TransitionOutcome::Forbidden` (typed error to caller) so the bug is observable, not silently swept into `Error`.
 - **No blanket `Closing → Opened`**: see §6 — only `Authorization::DocumentReject` warrants rollback.  Hard rejects + drain rejects route to `RequiresManualReconciliation`.
-- **No `ClosingLocalPendingDrain → Opened`**: once an offline `Z_REPORT` lands `OFFLINE_LOCAL_ACK`, the shift cannot rollback to `Opened` automatically.  Local Pattern C commitment + post-local-close lockout are durable; only operator-driven `force_*` seam can undo, with full audit trail.
+- **No `ClosingLocalPendingDrain → Opened` over an ISSUED closing document** (edge 19 exists only for one `ABORTED` before it was issued, bd `PRRO_GATE-yeue`): once an offline `Z_REPORT` lands `OFFLINE_LOCAL_ACK`, the shift cannot rollback to `Opened` automatically.  Local Pattern C commitment + post-local-close lockout are durable; only operator-driven `force_*` seam can undo, with full audit trail.
 - ~~**No `OpenedLocalPendingDrain → Closed` directly**~~ — **NO LONGER FORBIDDEN (corrected 2026-07-30).**
   It is whitelisted as **edge 17** (`shift_state_whitelist_matrix.rs`, comment "CS-3 gap 4b: offline
   SHIFT_OPEN not-accepted rollback") and is driven ONLY by the operator-completion seam

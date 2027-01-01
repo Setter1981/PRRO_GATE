@@ -637,7 +637,7 @@ async fn terminalise_inbox(
         "code": code,
     })
     .to_string();
-    let aborted_shift_class = with_immediate(pool, move |tx| {
+    with_immediate(pool, move |tx| {
         Box::pin(async move {
             let id_hex = hex_encode_lower(&request_id);
             let marked = ingress_inbox::mark_rejected_if_processing_tx(tx, &request_id).await?;
@@ -656,22 +656,16 @@ async fn terminalise_inbox(
             // arms (INLINE_SEND_*) no-op here; this fires for the post-sign refusal
             // arms (dispatch-internal / dispatch-refused / offline-refused) and a
             // pre-sign sign-failure (PREPARED) alike — one place fixes the class.
-            let dangling: Option<(Vec<u8>, DocState, DocType)> =
-                sqlx::query_as::<_, (Vec<u8>, DbDocState, DbDocType)>(
-                    "SELECT document_id, state, doc_type FROM fiscal_documents \
+            let dangling: Option<(Vec<u8>, DocState)> =
+                sqlx::query_as::<_, (Vec<u8>, DbDocState)>(
+                    "SELECT document_id, state FROM fiscal_documents \
                      WHERE request_id = ? AND state IN ('PREPARED','SIGNED') LIMIT 1",
                 )
                 .bind(&request_id[..])
                 .fetch_optional(&mut **tx)
                 .await?
-                .map(|(id, state, doc_type)| (id, state.0, doc_type.0));
-            // A′.3 PR-O3 STOP-O3-1 fix (b): report the aborted doc back to the
-            // caller when it is SHIFT-CLASS — the offline lifecycle edges
-            // (2/9/7) commit the shift transition in stage_acquire's envelope,
-            // so aborting the lifecycle doc orphans a pending-drain shift that
-            // then needs the RMR escalation (spec §16.7 family 1).
-            let mut aborted_shift_class: Option<DocumentId> = None;
-            if let Some((doc_bytes, from_state, doc_type)) = dangling {
+                .map(|(id, state)| (id, state.0));
+            if let Some((doc_bytes, from_state)) = dangling {
                 let doc_id = <[u8; 16]>::try_from(doc_bytes.as_slice())
                     .map(DocumentId::from_bytes)
                     .map_err(|_| {
@@ -699,9 +693,9 @@ async fn terminalise_inbox(
                     Some(&payload),
                 )
                 .await?;
-                if is_shift_class(doc_type) {
-                    aborted_shift_class = Some(doc_id);
-                }
+                // `stage_acquire` moved the shift in the transaction that minted a SHIFT_OPEN /
+                // Z_REPORT / SHIFT_CLOSE; never issued, it takes that move back here.
+                shift_transition::undo_after_abort(tx, doc_id, "refused_before_issuance").await?;
             }
             audit_log::append_tx(
                 tx,
@@ -713,7 +707,7 @@ async fn terminalise_inbox(
                 Some(&payload),
             )
             .await?;
-            Ok::<Option<DocumentId>, anyhow::Error>(aborted_shift_class)
+            Ok::<(), anyhow::Error>(())
         })
     })
     .await
@@ -731,75 +725,7 @@ async fn terminalise_inbox(
             request_id,
             code: codes::INBOX_TERMINALISE_FAILED,
         }
-    })?;
-    // STOP-O3-1 fix (b), runtime half — OUTSIDE the abort envelope (the
-    // escalation seam owns its own CAS+mirror envelope, RS-3 C1); the
-    // crash/error gap between the committed abort and this escalation is
-    // closed by the boot half (sweep SW-2, the #196 re-run pattern).
-    if let Some(doc_id) = aborted_shift_class {
-        escalate_orphaned_pending_drain_shift(pool, &row.fiscal_number, doc_id, request_id).await;
-    }
-    Ok(())
-}
-
-/// STOP-O3-1 fix (b) — after a SHIFT-CLASS doc was aborted by
-/// [`terminalise_inbox`], escalate the pending-drain shift it orphaned
-/// (`OpenedLocalPendingDrain` / `ClosingLocalPendingDrain`, whose only exit —
-/// edge 5/13 — needs the now-dead anchor doc) to
-/// `RequiresManualReconciliation` via the shared idempotent seam (edges 6/14).
-/// Any other shift state is left untouched (online lifecycle rejects own their
-/// paths; a Closed/Opened shift is not orphaned by this abort).
-///
-/// BEST-EFFORT by design: the abort is already durably committed, and the
-/// caller is an error-arm — a failure here must not mask the client's typed
-/// refusal.  On an escalation error we emit the Critical audit and rely on the
-/// boot half (sweep SW-2) to re-run the same compensation idempotently.
-async fn escalate_orphaned_pending_drain_shift(
-    pool: &SqlitePool,
-    fiscal_number: &str,
-    doc_id: DocumentId,
-    request_id: [u8; 16],
-) {
-    let ns = match node_state::get(pool, fiscal_number).await {
-        Ok(Some(ns)) => ns,
-        Ok(None) => return,
-        Err(e) => {
-            tracing::error!(
-                request_id = %hex_encode_lower(&request_id),
-                error = %format!("{e:#}"),
-                "fix (b): node_state read failed — boot SW-2 will re-run the escalation"
-            );
-            return;
-        }
-    };
-    use crate::db::models::enums::ShiftState;
-    if !matches!(
-        ns.shift_state,
-        ShiftState::OpenedLocalPendingDrain | ShiftState::ClosingLocalPendingDrain
-    ) {
-        return;
-    }
-    match crate::services::offline_sync::backlog_drain::escalate_fn_to_manual_recon(
-        pool,
-        fiscal_number,
-        &ns,
-        doc_id,
-        "offline_lifecycle_doc_aborted",
-        0,
-        "INLINE_OFFLINE_LIFECYCLE_ABORT_ESCALATE_MANUAL",
-        "INLINE_OFFLINE_LIFECYCLE_ABORT_NO_SHIFT",
-    )
-    .await
-    {
-        Ok(_outcome) => {}
-        // Best-effort: the wedge stays observable (scan tripwire, fix (c)) and
-        // the boot half re-runs the compensation; do NOT mask the client error.
-        Err(e) => tracing::error!(
-            request_id = %hex_encode_lower(&request_id),
-            error = %format!("{e:?}"),
-            "fix (b): orphaned pending-drain shift escalation failed — boot SW-2 re-runs it"
-        ),
-    }
+    })
 }
 
 /// The pre-step of a `Z_REPORT` (operator decision 2026-12-09): on a register whose shift is
@@ -4367,12 +4293,12 @@ mod tests {
         );
     }
 
-    // ── STOP-O3-1 fix (b) runtime half — terminalise_inbox escalates the
-    //    orphaned pending-drain shift when the ABORTED dangling doc is
-    //    shift-class.  (The only remaining PRODUCTION trigger after fix (a) is
-    //    the GO_ONLINE mode-race: session+pool present at acquire → edge 2/9/7
-    //    commits + doc SIGNED → mode flips GoingOnline → dispatch_post_sign
-    //    returns Refused → this terminalise arm.  Tested directly here.) ──────
+    // ── bd PRRO_GATE-yeue — terminalise_inbox aborts a shift document that was
+    //    never issued and takes its move of the shift back in the same
+    //    transaction.  (A signing that fails: tests/shift_document_never_issued.rs,
+    //    through the real write path; here the GO_ONLINE mode race: session+pool
+    //    present at acquire → edge 2/9/7 commits + doc SIGNED → mode flips
+    //    GoingOnline → dispatch_post_sign returns Refused.) ──────
 
     async fn seed_pending_drain_shift(pool: &sqlx::SqlitePool, shift_state: &str) -> ShiftId {
         let shift_id = ShiftId::new();
@@ -4541,8 +4467,27 @@ mod tests {
         }
     }
 
+    /// The register's shift projection: its state, and whether a shift is named.
+    async fn shift_projection(pool: &sqlx::SqlitePool) -> (String, bool) {
+        sqlx::query_as("SELECT shift_state, current_shift_id IS NOT NULL FROM node_state")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// The rows of the undo: how many, and how many escalations beside them.
+    async fn undone_and_escalated(pool: &sqlx::SqlitePool) -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT COALESCE(SUM(event_type = 'SHIFT_ABORTED_DOCUMENT_UNDONE'), 0), \
+                    COALESCE(SUM(event_type LIKE '%ESCALATE_MANUAL'), 0) FROM audit_log",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
     #[tokio::test]
-    async fn terminalise_aborts_shift_open_and_escalates_olpd_orphan_to_rmr() {
+    async fn terminalise_takes_back_the_shift_an_unissued_offline_open_had_opened() {
         let pool = sw4_pool().await;
         let shift = seed_pending_drain_shift(&pool, "OPENED_LOCAL_PENDING_DRAIN").await;
         let request_id = [0x61u8; 16];
@@ -4557,25 +4502,18 @@ mod tests {
         .await
         .unwrap();
 
-        // The dangling doc aborted (#192) AND the orphaned OLPD shift escalated.
         assert_eq!(doc_state_by_request(&pool, &request_id).await, "ABORTED");
         assert_eq!(
             read_shift_state(&pool, shift).await,
-            "REQUIRES_MANUAL_RECONCILIATION",
-            "fix (b): the SHIFT_OPEN abort escalates its orphaned OLPD shift (edge 6)"
+            "ERROR",
+            "the shift was never opened"
         );
-        let n: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM audit_log \
-             WHERE event_type = 'INLINE_OFFLINE_LIFECYCLE_ABORT_ESCALATE_MANUAL'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(n, 1, "one forensic escalation audit");
+        assert_eq!(shift_projection(&pool).await, ("CLOSED".into(), false));
+        assert_eq!(undone_and_escalated(&pool).await, (1, 0));
     }
 
     #[tokio::test]
-    async fn terminalise_aborts_z_report_and_escalates_clpd_orphan_to_rmr() {
+    async fn terminalise_takes_back_the_close_of_an_unissued_offline_z() {
         let pool = sw4_pool().await;
         let shift = seed_pending_drain_shift(&pool, "CLOSING_LOCAL_PENDING_DRAIN").await;
         let request_id = [0x62u8; 16];
@@ -4593,9 +4531,11 @@ mod tests {
         assert_eq!(doc_state_by_request(&pool, &request_id).await, "ABORTED");
         assert_eq!(
             read_shift_state(&pool, shift).await,
-            "REQUIRES_MANUAL_RECONCILIATION",
-            "fix (b): the Z abort escalates its orphaned CLPD shift (edge 14)"
+            "OPENED",
+            "the shift was not closed: open as before the request (edge 19)"
         );
+        assert_eq!(shift_projection(&pool).await, ("OPENED".into(), true));
+        assert_eq!(undone_and_escalated(&pool).await, (1, 0));
     }
 
     /// Doc-type gate: a REGULAR fiscal doc (SELL) aborted on an OLPD shift does

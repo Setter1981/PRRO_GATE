@@ -936,8 +936,9 @@ async fn boot_gives_nothing_back_when_the_refused_document_has_no_number() {
     assert!(recovered[0].1.contains("\"z_number_given_back\":false"));
 }
 
-/// A `CLOSING` orphan whose newest document is NOT a refused Z (here the Z was aborted
-/// before the wire) keeps the orphan branch exactly as before.
+/// A `CLOSING` orphan whose newest document is NOT a refused Z (here the Z was cancelled) keeps the
+/// orphan branch exactly as before. (A Z aborted before the wire is undone too:
+/// `shift_document_never_issued.rs`.)
 #[tokio::test]
 async fn closing_orphan_without_a_refused_z_is_quarantined_as_before() {
     let s = refused("Z_REPORT", -16).await;
@@ -953,7 +954,7 @@ async fn closing_orphan_without_a_refused_z_is_quarantined_as_before() {
     )
     .await;
     sqlx::query(
-        "UPDATE fiscal_documents SET state = 'ABORTED' WHERE fiscal_number = ? AND lnd = ?",
+        "UPDATE fiscal_documents SET state = 'CANCELLED' WHERE fiscal_number = ? AND lnd = ?",
     )
     .bind(FN)
     .bind(s.lnd)

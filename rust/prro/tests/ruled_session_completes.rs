@@ -2683,9 +2683,32 @@ async fn never_opened_and_not_closed(g: &Gateway, resumes: usize) {
     assert_eq!(audit_rows(pool, RESUMED).await.len(), resumes);
 }
 
+/// What an older version did with the register's shift over its closing document `idem` it had
+/// aborted: the shift to manual reconciliation and one Critical row with the state before it. (Today
+/// the shift is back where it was before the request, in the abort's own transaction.)
+async fn stopped_over_the_aborted_close_by_an_older_version(pool: &SqlitePool, idem: &str) {
+    let shift = current(pool).await;
+    escalated_without_a_row(pool, shift).await;
+    sqlx::query(
+        "INSERT INTO audit_log(entity_type, entity_id, event_type, severity, event_payload_json) \
+         SELECT 'shift', ?1, 'INLINE_OFFLINE_LIFECYCLE_ABORT_ESCALATE_MANUAL', 'CRITICAL', \
+                json_object('document_id', lower(hex(fd.document_id)), \
+                            'current_shift_state', 'CLOSING_LOCAL_PENDING_DRAIN') \
+         FROM fiscal_documents fd JOIN ingress_inbox i ON i.request_id = fd.request_id \
+         WHERE i.idempotency_key = ?2",
+    )
+    .bind(hex(shift))
+    .bind(idem)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 /// T1. Another cause put the shift into manual reconciliation. The session's BEGIN is held, the
-/// drain interrupted over it; the shift's offline Z fails at the key and is `ABORTED`, which stops
-/// the shift (its own Critical row, with the same `CLOSING_LOCAL_PENDING_DRAIN` before it). Then the
+/// drain interrupted over it; the shift's offline Z fails at the key and is `ABORTED`, over which an
+/// older version stopped the shift
+/// ([`stopped_over_the_aborted_close_by_an_older_version`], its own Critical row, with the same
+/// `CLOSING_LOCAL_PENDING_DRAIN` before it). Then the
 /// BEGIN is ruled out and the opening `CANCELLED` with it. The newest record about the shift is not
 /// the drain's stop nor the ruling's escalation, so neither the ruling, nor the resume, nor the
 /// drain closes it. One step is CRAFTED: the stop over the hold, `OFFLINE` → `STOP_MODE` (a ruling
@@ -2708,6 +2731,8 @@ async fn t1_a_shift_never_opened_that_another_cause_stopped_is_not_closed() {
     g.tax.last_chk_down(false);
     let pool = g.app.db();
     assert_eq!(doc_state(pool, "offline-z").await, "ABORTED", "fixture");
+    assert_eq!(projection(pool).await.0, OLPD, "fixture: taken back");
+    stopped_over_the_aborted_close_by_an_older_version(pool, "offline-z").await;
     assert_eq!(projection(pool).await.0, RMR, "fixture");
     let shift = current(pool).await;
     let stopped = put_there_by(pool, shift).await;

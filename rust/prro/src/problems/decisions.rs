@@ -937,6 +937,9 @@ pub const AUDIT: &[AuditKind] = &[
     not_a_problem("ADMIN_GO_OFFLINE"),
     // Beside the row that names the refusal.
     not_a_problem("INLINE_REFUSED_DOC_ABORTED"),
+    // The shift is back where it was before a document never issued; the refusal, or the abort, has
+    // a row of its own.
+    not_a_problem(crate::services::shift::transition::ABORTED_SHIFT_DOCUMENT_UNDONE_EVENT),
     // The second row of a lost or refused answer to a code request: the request's own row
     // (`OFFLINE_CODES_REQUEST_AMBIGUOUS` / `_REFUSED`) is written before every one of them.
     not_a_problem("AUTO_REPLENISH_AMBIGUOUS"),
@@ -1042,6 +1045,7 @@ pub const AUDIT: &[AuditKind] = &[
     undecided("OFFLINE_LIFECYCLE_NO_ACTIVE_SESSION_REFUSED"),
     undecided("INLINE_OFFLINE_REFUSED"),
     undecided("OFFLINE_ACK_REFUSED"),
+    // These two: written by older versions; today the shift is taken back with the abort.
     undecided("INLINE_OFFLINE_LIFECYCLE_ABORT_ESCALATE_MANUAL"),
     undecided("INLINE_OFFLINE_LIFECYCLE_ABORT_NO_SHIFT"),
     undecided("INLINE_Z_SHIFT_REJECT"),

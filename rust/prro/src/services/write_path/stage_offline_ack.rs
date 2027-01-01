@@ -448,6 +448,15 @@ pub async fn run(
                         Some(&payload.to_string()),
                     )
                     .await?;
+                    // A shift document never issued takes back the shift's move.
+                    if aborted == TransitionOutcome::Applied {
+                        crate::services::shift::transition::undo_after_abort(
+                            tx,
+                            doc_id,
+                            "offline_ack",
+                        )
+                        .await?;
+                    }
                     return Ok(OfflineAckOutcome::Refused(
                         RefusalReason::UnstampedBareMacAbort,
                     ));
