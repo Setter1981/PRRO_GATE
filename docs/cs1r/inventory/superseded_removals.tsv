@@ -336,3 +336,8 @@ prro::ruling_keeps_the_tail	c3_a_detached_shift_refuses_both_rulings	prro::rulin
 # the removed tests pinned the escalation of that shift to manual reconciliation.
 prro	services::write_path::inline::tests::terminalise_aborts_shift_open_and_escalates_olpd_orphan_to_rmr	prro	services::write_path::inline::tests::terminalise_takes_back_the_shift_an_unissued_offline_open_had_opened	bd PRRO_GATE-yeue is fixed: the same aborted offline SHIFT_OPEN; the shift was never opened (ERROR, no active shift), nothing is escalated
 prro	services::write_path::inline::tests::terminalise_aborts_z_report_and_escalates_clpd_orphan_to_rmr	prro	services::write_path::inline::tests::terminalise_takes_back_the_close_of_an_unissued_offline_z	bd PRRO_GATE-yeue is fixed: the same aborted offline Z; the shift is open as before the request, nothing is escalated
+# 2027-01-01 — an `#[ignore]` taken off (a flag flip; the test replaces itself). The link lane's
+# CODES-4 reproduction was red until the held resolver's rule for a receipt held behind our own
+# lost code request (bd `PRRO_GATE-7xpb`, the narrowed variant): the register now comes back by
+# itself, and the test runs.
+prro::invariant_fuzzer_link	codes_4_a_receipt_held_behind_our_own_lost_codes_request	prro::invariant_fuzzer_link	codes_4_a_receipt_held_behind_our_own_lost_codes_request	un-ignored: bd PRRO_GATE-7xpb is fixed (the resolver sends the held receipt once more, the exact -12 takes it out and the register leaves the stop), the test runs
