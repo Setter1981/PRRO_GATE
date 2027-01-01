@@ -85,8 +85,15 @@ async fn a_described_printer_is_never_this_computer() {
             let (code, a) = svc.post_raw(path, &body.to_string()).await;
             assert_eq!(code, 502, "{path} {address}: {a}");
             assert_eq!(a["outcome"], "failed", "{path} {address}: {a}");
-            assert_eq!(
-                a["reason_code"], "address_not_allowed",
+            // A spelling only the system's resolver makes an address of: where the resolver makes
+            // none (Windows), nothing is connected to either, and the refusal is the resolver's.
+            let unresolved = (address.starts_with("127.1:") || address.starts_with("2130706433:"))
+                && a["reason_code"] == "device_connect"
+                && a["reason_text"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("cannot resolve"));
+            assert!(
+                a["reason_code"] == "address_not_allowed" || unresolved,
                 "{path} {address}: {a}"
             );
         }
