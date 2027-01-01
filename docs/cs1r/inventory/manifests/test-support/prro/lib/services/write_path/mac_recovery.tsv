@@ -1,3 +1,4 @@
+test-support	prro	prro	services::write_path::mac_recovery::tests::a_chk_that_is_missing_short_or_not_hex_is_not_read	false
 test-support	prro	prro	services::write_path::mac_recovery::tests::hex_lower_round_trips	false
 test-support	prro	prro	services::write_path::mac_recovery::tests::outcome_variants_are_distinct	false
 test-support	prro	prro	services::write_path::mac_recovery::tests::regex_extract_decodes_byte_order_correctly	false
@@ -9,3 +10,4 @@ test-support	prro	prro	services::write_path::mac_recovery::tests::regex_extract_
 test-support	prro	prro	services::write_path::mac_recovery::tests::regex_extract_no_store_substring_returns_none	false
 test-support	prro	prro	services::write_path::mac_recovery::tests::regex_extract_non_hex_in_payload_returns_none	false
 test-support	prro	prro	services::write_path::mac_recovery::tests::regex_extract_short_hex_after_store_returns_none	false
+test-support	prro	prro	services::write_path::mac_recovery::tests::store_and_chk_are_read_each_by_its_own_tag	false

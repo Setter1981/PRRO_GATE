@@ -1,0 +1,4 @@
+test-support	print-service	print-service::local_printers	a_described_printer_is_never_this_computer	false
+test-support	print-service	print-service::local_printers	an_address_of_another_computer_is_not_here	false
+test-support	print-service	print-service::local_printers	the_queued_jobs_of_all_printers_are_held_to_so_many_bytes	false
+test-support	print-service	print-service::local_printers	the_settings_may_name_a_printer_on_this_computer	false

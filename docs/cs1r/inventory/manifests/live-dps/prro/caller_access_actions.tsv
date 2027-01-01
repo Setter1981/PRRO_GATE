@@ -1,0 +1,9 @@
+live-dps	prro	prro::caller_access_actions	a_key_is_told_once_and_its_id_is_never_given_again	false
+live-dps	prro	prro::caller_access_actions	an_address_is_widened_only_by_the_setting	false
+live-dps	prro	prro::caller_access_actions	doctor_says_where_a_register_answers_and_what_it_asks	false
+live-dps	prro	prro::caller_access_actions	each_change_is_in_force_and_written_down_with_what_was_before	false
+live-dps	prro	prro::caller_access_actions	on_a_deregistered_register_access_is_only_taken_away	false
+live-dps	prro	prro::caller_access_actions	on_and_off_and_nothing_else	false
+live-dps	prro	prro::caller_access_actions	the_command_line_does_what_the_runbook_says	false
+live-dps	prro	prro::caller_access_actions	the_list_of_pages_is_replaced_whole_and_kept_as_browsers_write_it	false
+live-dps	prro	prro::caller_access_actions	what_is_refused_changes_nothing	false

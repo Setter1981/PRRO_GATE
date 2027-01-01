@@ -5,9 +5,13 @@ test-support	prro	prro::invariant_fuzzer	a4_terminal_no_session_going_online_art
 test-support	prro	prro::invariant_fuzzer	a4_terminal_settle_drains_legit_going_online_to_online	false
 test-support	prro	prro::invariant_fuzzer	a4_terminal_verdict_decision_table	false
 test-support	prro	prro::invariant_fuzzer	a_delivery_refused_for_the_registration_waits_and_goes_on	false
+test-support	prro	prro::invariant_fuzzer	a_drain_tick_under_a_suspicion_with_the_session_over_changes_nothing	false
+test-support	prro	prro::invariant_fuzzer	a_drawer_production_did_not_hand_on_is_not_excused	false
+test-support	prro	prro::invariant_fuzzer	a_drawer_the_shortcut_did_not_hand_on_is_excused	false
 test-support	prro	prro::invariant_fuzzer	a_held_end_over_a_shift_closed_by_hand_waits_for_the_tax_service	false
 test-support	prro	prro::invariant_fuzzer	a_held_sale_is_asked_about_and_not_sent_while_a_suspicion_stands	false
 test-support	prro	prro::invariant_fuzzer	a_lifted_limit_is_crossed_by_an_opening_refused_for_a_busy_cashier	false
+test-support	prro	prro::invariant_fuzzer	a_lost_code_request_is_asked_about_under_a_suspicion	false
 test-support	prro	prro::invariant_fuzzer	a_replay_under_a_suspicion_meets_the_time_limits_as_its_own_document	false
 test-support	prro	prro::invariant_fuzzer	a_rounded_offline_shift_keeps_its_cash_rows_through_the_drain	false
 test-support	prro	prro::invariant_fuzzer	a_rounded_shift_signs_its_cash_rows	false
@@ -267,6 +271,13 @@ test-support	prro	prro::invariant_fuzzer	scan_skips_mid_crash_sending_transient	
 test-support	prro	prro::invariant_fuzzer	seed_97c93c05_sent_sale_then_ambiguous_code_request_then_start_then_z	false
 test-support	prro	prro::invariant_fuzzer	seed_efcfbe82_sent_sale_then_code_request_then_start_then_z	false
 test-support	prro	prro::invariant_fuzzer	shrinking_reduces_a_forced_failure_to_minimal	false
+test-support	prro	prro::invariant_fuzzer	signing::a_receipt_nobody_signed_offline_is_seen	false
+test-support	prro	prro::invariant_fuzzer	signing::a_receipt_nobody_signed_online_is_seen	false
+test-support	prro	prro::invariant_fuzzer	signing::a_session_begin_nobody_signed_is_seen	false
+test-support	prro	prro::invariant_fuzzer	signing::a_z_nobody_signed_offline_is_seen	false
+test-support	prro	prro::invariant_fuzzer	signing::a_z_nobody_signed_online_is_seen	false
+test-support	prro	prro::invariant_fuzzer	signing::an_opening_nobody_signed_offline_is_seen	false
+test-support	prro	prro::invariant_fuzzer	signing::an_opening_nobody_signed_online_is_seen	false
 test-support	prro	prro::invariant_fuzzer	slice3_a_refused_z_gives_its_number_back_to_the_retry	false
 test-support	prro	prro::invariant_fuzzer	slice3_f2_going_offline_waits_for_the_delivery_in_flight	false
 test-support	prro	prro::invariant_fuzzer	slice3_f2_no_begin_is_minted_under_the_fence	false

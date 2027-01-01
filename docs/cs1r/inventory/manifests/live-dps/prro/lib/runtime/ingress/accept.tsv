@@ -1,0 +1,2 @@
+live-dps	prro	prro	runtime::ingress::accept::tests::plain_http_is_told_by_its_first_bytes	false
+live-dps	prro	prro	runtime::ingress::accept::tests::the_places_of_other_computers	false
