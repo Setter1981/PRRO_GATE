@@ -527,28 +527,76 @@ async fn a_request_that_is_not_the_contracts_is_refused_and_records_nothing() {
 
 // ---------------------------------------------------------------- whose register it is
 
-/// A stranger who was first with a false tax number does not spoil the owner's trial; once a
-/// person gave the register a term, what was paid for counts.
-#[tokio::test]
-async fn the_register_follows_the_newest_check_until_a_person_gave_a_term() {
-    let h = harness().await;
-    let strangers = CheckRegister {
+fn of_another(fiscal_number: &str) -> CheckRegister {
+    CheckRegister {
         tax_number: "99999999".into(),
-        ..reg(REG)
+        ..reg(fiscal_number)
+    }
+}
+
+/// Whose a register is is said by its first check as a production one. A later check that names
+/// another number changes nothing of it, in a trial and in a term, and is told so.
+#[tokio::test]
+async fn a_check_never_changes_whose_a_register_is() {
+    let h = harness().await;
+    let mut test = of_another(REG);
+    test.production = false;
+    h.ask(test).await;
+    let trial = h.ask(reg(REG)).await;
+    assert_eq!(h.licence(&trial).tax_number, TAX, "a test register has none");
+    let strangers = CheckRegister {
+        dealer_named: Some("20000001".into()),
+        ..of_another(REG)
     };
-    assert_eq!(
-        h.licence(&h.ask(strangers.clone()).await).tax_number,
-        "99999999"
-    );
-    let owner = h.licence(&h.ask(reg(REG)).await);
-    assert_eq!(owner.tax_number, TAX);
-    assert_eq!(owner.valid_to, t(START) + Duration::days(14), "one trial");
-    extend(&h, 12).await;
-    let paid = h.ask(reg(REG)).await;
-    assert_eq!(paid.notice, None);
-    let a = h.ask(strangers).await;
-    assert_eq!(a.licence, paid.licence, "nothing changed");
-    assert!(a.notice.unwrap().contains("іншого податкового номера"));
+    for paid in [false, true] {
+        if paid {
+            extend(&h, 12).await;
+        }
+        let owners = h.ask(reg(REG)).await;
+        assert_eq!(owners.notice, None);
+        h.clock.advance(Duration::hours(1));
+        let a = h.ask(strangers.clone()).await;
+        assert_eq!((&a.licence, &a.dealer), (&owners.licence, &None), "{paid}");
+        assert!(a.notice.unwrap().contains("іншим податковим номером"));
+        let beside = h
+            .count(
+                "SELECT COUNT(*) FROM registers WHERE tax_number = '12345678' AND \
+                 tax_number_asked = '99999999'",
+            )
+            .await;
+        assert_eq!(beside, 1, "the number named is kept beside");
+    }
+    assert_eq!(h.count("SELECT COUNT(*) FROM clients").await, 1);
+}
+
+/// A trial a person gave again is begun by the owner's check, not by a stranger's.
+#[tokio::test]
+async fn a_check_with_another_tax_number_begins_no_trial() {
+    let h = harness().await;
+    h.ask(reg(REG)).await;
+    h.clock.advance(Duration::days(15));
+    trial_again(&h.st, "test", REG, "").await.unwrap();
+    let a = h.ask(of_another(REG)).await;
+    assert_eq!((a.state, a.licence), (RegisterState::None, None));
+    assert_eq!(h.ask(reg(REG)).await.state, RegisterState::Trial);
+}
+
+#[tokio::test]
+async fn a_thousand_checks_with_two_tax_numbers_leave_one_licence() {
+    let h = harness().await;
+    for n in 0..1000 {
+        let asked = if n % 2 == 0 {
+            reg(REG)
+        } else {
+            of_another(REG)
+        };
+        prro_license_server::check::check(&h.st, &h.request(&[asked]), None)
+            .await
+            .unwrap();
+        h.clock.advance(Duration::minutes(1));
+    }
+    assert_eq!(h.count("SELECT COUNT(*) FROM licences").await, 1);
+    assert_eq!(h.count("SELECT COUNT(*) FROM clients").await, 1);
 }
 
 #[tokio::test]

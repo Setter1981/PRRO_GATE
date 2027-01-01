@@ -8,7 +8,7 @@ use sqlx::SqliteConnection;
 use crate::state::AppState;
 use crate::store::{one_register, Register};
 use crate::term::{renew, standing, Standing};
-use crate::util::{clean, edrpou_ok, ts};
+use crate::util::{clean, edrpou_ok, tax_number_ok, ts};
 
 /// The most months one extension or benefit gives.
 pub const MAX_MONTHS: u32 = 36;
@@ -57,6 +57,8 @@ pub enum NotDone {
     EmptyName,
     #[error("no such client")]
     NoSuchClient,
+    #[error("a tax number is 1 to 20 letters, digits and `-`")]
+    BadTaxNumber,
     #[error("the server has no issuing key (`key new`), or was not restarted after it was made")]
     NoIssuingKey,
     #[error("not a file of `delegation make`")]
@@ -395,6 +397,56 @@ pub async fn change_dealer(
 }
 
 // ---------------------------------------------------------------- clients
+
+/// The client of this tax number has a row.
+pub async fn add_client(
+    conn: &mut SqliteConnection,
+    tax_number: &str,
+    now: DateTime<Utc>,
+) -> sqlx::Result<()> {
+    sqlx::query("INSERT OR IGNORE INTO clients (tax_number, first_seen_at) VALUES (?, ?)")
+        .bind(tax_number)
+        .bind(ts(now))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Correct whose a register is: the ONE way its tax number changes after its first check. Its term
+/// and trial stay; the next check gets a licence with this number.
+pub async fn set_tax_number(
+    st: &AppState,
+    who: &str,
+    fiscal_number: &str,
+    tax_number: &str,
+    note: &str,
+) -> Done<()> {
+    let (tax_number, note, now) = (tax_number.trim(), clean(note, MAX_NOTE), st.now());
+    if !tax_number_ok(tax_number) {
+        return Err(NotDone::BadTaxNumber.into());
+    }
+    let mut tx = st.write().await?;
+    let reg = production(&mut tx, fiscal_number).await?;
+    add_client(&mut tx, tax_number, now).await?;
+    sqlx::query("UPDATE registers SET tax_number = ? WHERE fiscal_number = ?")
+        .bind(tax_number)
+        .bind(&reg.fiscal_number)
+        .execute(&mut *tx)
+        .await?;
+    let was = reg.tax_number.unwrap_or_default();
+    let detail = format!("{was} -> {tax_number}; {note}");
+    audit(
+        &mut tx,
+        now,
+        who,
+        "tax_number",
+        &reg.fiscal_number,
+        &detail,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
 
 /// Name a client (by the tax number), or clear the name with an empty one.
 pub async fn name_client(st: &AppState, who: &str, tax_number: &str, name: &str) -> Done<()> {

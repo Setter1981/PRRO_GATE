@@ -33,6 +33,8 @@ pub struct Attention {
     pub terms_ending: Vec<Register>,
     /// An attachment or a change of the dealer waits for a person.
     pub dealers_asked: Vec<Register>,
+    /// The last check named a tax number that is not the owner's.
+    pub owner_disputed: Vec<Register>,
     /// A term is in force and the register is silent.
     pub not_seen: Vec<Register>,
 }
@@ -74,6 +76,7 @@ pub async fn attention(st: &AppState) -> sqlx::Result<Attention> {
         trials_ending: Vec::new(),
         terms_ending: Vec::new(),
         dealers_asked: Vec::new(),
+        owner_disputed: Vec::new(),
         not_seen: Vec::new(),
     };
     for r in registers {
@@ -94,6 +97,9 @@ pub async fn attention(st: &AppState) -> sqlx::Result<Attention> {
                 }
             }
             Standing::Nothing => {}
+        }
+        if r.another_tax_number().is_some() {
+            a.owner_disputed.push(r.clone());
         }
         if matches!(
             r.attachment,

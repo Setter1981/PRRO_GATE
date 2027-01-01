@@ -2,10 +2,16 @@
 
 mod common;
 
-use axum::http::StatusCode;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
 use chrono::Duration;
 use common::*;
-use prro_license_contract::CheckRegister;
+use prro_license_contract::{CheckRegister, CHECK_PATH};
+use prro_license_server::limits::{
+    NEW_REGISTERS_PER_ADDRESS_PER_DAY, REQUESTS_PER_ADDRESS_PER_HOUR,
+};
 
 const PAGES: [&str; 5] = [
     "/",
@@ -73,6 +79,95 @@ async fn failures_from_many_addresses_lock_everyone_out() {
         h.post_form("/login", &right, None).await.status,
         StatusCode::TOO_MANY_REQUESTS
     );
+}
+
+/// Passwords sent at once are counted before any of them is judged: no more than the allowed ones
+/// are judged (answered 401), and the others lock nobody else out.
+#[tokio::test]
+async fn wrong_passwords_sent_at_once_are_judged_no_more_than_allowed() {
+    let h = Arc::new(harness().await);
+    let mut sent = tokio::task::JoinSet::new();
+    for _ in 0..40 {
+        let h = h.clone();
+        sent.spawn(async move { h.post_form("/login", "password=wrong", None).await.status });
+    }
+    let mut judged = 0;
+    while let Some(status) = sent.join_next().await {
+        match status.unwrap() {
+            StatusCode::UNAUTHORIZED => judged += 1,
+            other => assert_eq!(other, StatusCode::TOO_MANY_REQUESTS),
+        }
+    }
+    assert_eq!(judged, 5, "passwords judged");
+    *h.ip.lock().unwrap() = [192, 0, 2, 9];
+    h.login().await;
+}
+
+/// A right password costs no attempt: neither its sender's nor everyone's.
+#[tokio::test]
+async fn right_passwords_lock_nobody_out() {
+    let h = harness().await;
+    for _ in 0..25 {
+        h.login().await;
+    }
+}
+
+const BEHIND_A_PROXY: &str =
+    "trust_proxy_headers = true\nclient_ip_header = \"CF-Connecting-IP\"";
+
+/// The proxy's requests without the named header are one sender: for the login, the new registers
+/// and the requests alike. The ones with it are not touched by that.
+#[tokio::test]
+async fn senders_without_the_named_header_share_one_allowance() {
+    let h = harness_without_delegation(BEHIND_A_PROXY).await;
+    *h.ip.lock().unwrap() = [127, 0, 0, 1];
+    let post = |path: &'static str, body: String, from: Option<&'static str>| {
+        let kind = match path {
+            "/login" => "application/x-www-form-urlencoded",
+            _ => "application/json",
+        };
+        let mut b = Request::post(path).header("content-type", kind);
+        if let Some(ip) = from {
+            b = b.header("cf-connecting-ip", ip);
+        }
+        h.send(b.body(Body::from(body)).unwrap())
+    };
+    let known = Some("198.51.100.7");
+
+    let wrong = || "password=wrong".to_string();
+    let right = || format!("password={}", PASSWORD.replace(' ', "+"));
+    for _ in 0..5 {
+        let r = post("/login", wrong(), None).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    }
+    let r = post("/login", right(), None).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "the login");
+    let r = post("/login", right(), known).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+
+    let new = |from: u32, n: u32| {
+        let registers: Vec<_> = (from..from + n)
+            .map(|i| reg(&format!("44{i:08}")))
+            .collect();
+        serde_json::to_string(&h.request(&registers)).unwrap()
+    };
+    let recorded = || h.count("SELECT COUNT(*) FROM registers");
+    let allowed = NEW_REGISTERS_PER_ADDRESS_PER_DAY;
+    post(CHECK_PATH, new(0, 64), None).await;
+    post(CHECK_PATH, new(64, 64), None).await;
+    assert_eq!(recorded().await, i64::from(allowed), "the new registers");
+    post(CHECK_PATH, new(200, 1), known).await;
+    assert_eq!(recorded().await, i64::from(allowed) + 1);
+
+    // 6 logins and 2 checks are counted already.
+    for _ in 8..REQUESTS_PER_ADDRESS_PER_HOUR {
+        let r = post(CHECK_PATH, "x".into(), None).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    }
+    let r = post(CHECK_PATH, "x".into(), None).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "the requests");
+    let r = post(CHECK_PATH, "x".into(), known).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -186,7 +281,7 @@ async fn everything_works_under_a_sub_path() {
 async fn the_senders_address_comes_from_the_named_header_only() {
     use axum::http::HeaderMap;
     use prro_license_server::limits::sender;
-    let named = harness_without_delegation("client_ip_header = \"CF-Connecting-IP\"").await;
+    let named = harness_without_delegation(BEHIND_A_PROXY).await;
     let plain = harness_without_delegation("").await;
     let local = Some("127.0.0.1:5000".parse().unwrap());
     let mut headers = HeaderMap::new();
@@ -194,12 +289,14 @@ async fn the_senders_address_comes_from_the_named_header_only() {
         "x-forwarded-for",
         "198.51.100.1, 198.51.100.2".parse().unwrap(),
     );
+    headers.insert("x-real-ip", "198.51.100.3".parse().unwrap());
     assert_eq!(sender(&named.st, local, &headers), None);
+    headers.insert("cf-connecting-ip", "198.51.100.7".parse().unwrap());
+    // Not told to trust any: the peer itself.
     assert_eq!(
         sender(&plain.st, local, &headers),
-        Some("198.51.100.2".parse().unwrap())
+        Some("127.0.0.1".parse().unwrap())
     );
-    headers.insert("cf-connecting-ip", "198.51.100.7".parse().unwrap());
     assert_eq!(
         sender(&named.st, local, &headers),
         Some("198.51.100.7".parse().unwrap())

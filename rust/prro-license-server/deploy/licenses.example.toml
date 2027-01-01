@@ -11,8 +11,12 @@ database = "/var/lib/prro-licenses/licenses.sqlite"
 issuing_key = "/var/lib/prro-licenses/issuing.key"
 # A paid day ends at midnight of this zone.
 time_zone = "Europe/Kyiv"
-# The sender's address for the limits, from the local web server's header.
-trust_proxy_headers = true
+# The sender's address for the limits is the direct peer's. Behind a local web server that is the
+# web server itself, and all the gateways share one allowance: turn this on and name the ONE header
+# in which the web server puts the address — one it always sets itself, over whatever the sender
+# wrote. Without the name the server does not start; a request without the header is counted
+# together with every other such request.
+trust_proxy_headers = false
 # Behind a Cloudflare tunnel:
 # client_ip_header = "CF-Connecting-IP"
 

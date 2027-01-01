@@ -23,7 +23,11 @@ CREATE TABLE registers (
     fiscal_number    TEXT PRIMARY KEY CHECK (length(fiscal_number) = 10),
     -- 0: a register of the tax service's test server; only "seen", never a term or a licence.
     production       INTEGER NOT NULL CHECK (production IN (0, 1)),
+    -- Whose it is: the number of its first check as a production register. After that only a person
+    -- changes it, never a check.
     tax_number       TEXT REFERENCES clients (tax_number),
+    -- The number the last check named. Not the owner's: a person is shown it.
+    tax_number_asked TEXT,
     -- The confirmed dealer, or none.
     dealer_id        INTEGER REFERENCES dealers (id),
     -- Where the attachment stands; NULL: no dealer was ever named.

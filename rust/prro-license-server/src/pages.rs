@@ -73,6 +73,7 @@ fn words(e: &NotDone) -> String {
         NotDone::BadEdrpou => "ЄДРПОУ — 8 цифр (номер ФОП — 10)".into(),
         NotDone::EmptyName => "назва порожня".into(),
         NotDone::NoSuchClient => "такого клієнта немає".into(),
+        NotDone::BadTaxNumber => "податковий номер — від 1 до 20 літер, цифр і «-»".into(),
         NotDone::NoIssuingKey => {
             "на сервері немає ключа видачі або після його створення сервер не перезапускали".into()
         }
@@ -169,9 +170,17 @@ fn register_rows(st: &AppState, list: &[Register], now: DateTime<Utc>) -> Vec<Ve
     list.iter()
         .map(|r| {
             let [state, paid, left] = state_cells(st, r, now);
+            let mut client = format!("{}<br>{}", opt(r.tax_number.as_deref()), esc(&r.client));
+            if let Some(other) = r.another_tax_number() {
+                client.push_str(&format!(
+                    "<br>{} {}",
+                    badge("y", "перевірка називає"),
+                    esc(other)
+                ));
+            }
             vec![
                 register_link(st, &r.fiscal_number),
-                format!("{}<br>{}", opt(r.tax_number.as_deref()), esc(&r.client)),
+                client,
                 state,
                 paid,
                 left,
@@ -445,6 +454,12 @@ fn forms(st: &AppState, r: &Register, csrf: &str) -> String {
             esc(asked)
         ));
     }
+    b.push_str(&format!(
+        "{open}<label>Податковий номер власника <input name=\"tax_number\" size=\"20\" \
+         value=\"{}\"></label> {note} \
+         <button name=\"action\" value=\"tax_number\">Виправити</button></form>",
+        esc(r.another_tax_number().unwrap_or_default())
+    ));
     if r.tax_number.is_some() {
         b.push_str(&format!(
             "{open}<label>Назва клієнта <input name=\"name\" size=\"40\" value=\"{}\"></label> \
@@ -466,6 +481,7 @@ struct RegisterForm {
     note: String,
     dealer: String,
     name: String,
+    tax_number: String,
 }
 
 async fn register_post(
@@ -525,6 +541,9 @@ async fn register_action(
         "trial" => actions::trial_again(st, WHO, fiscal_number, &f.note).await,
         "dealer_confirm" => actions::answer_dealer(st, WHO, fiscal_number, &f.dealer, true).await,
         "dealer_refuse" => actions::answer_dealer(st, WHO, fiscal_number, &f.dealer, false).await,
+        "tax_number" => {
+            actions::set_tax_number(st, WHO, fiscal_number, &f.tax_number, &f.note).await
+        }
         "client_name" => {
             let tax_number =
                 async { one_register(&mut *st.pool.acquire().await?, fiscal_number).await }.await;
@@ -723,6 +742,10 @@ async fn attention_page(State(st): State<Shared>, headers: HeaderMap) -> Respons
             &a.terms_ending,
         ),
         ("Дилер чекає на відповідь", &a.dealers_asked),
+        (
+            "Остання перевірка назвала інший податковий номер",
+            &a.owner_disputed,
+        ),
         ("Не було на зв'язку 30 днів, а строк діє", &a.not_seen),
     ] {
         b.push_str(&format!("<h2>{}</h2>", esc(title)));

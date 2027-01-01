@@ -14,7 +14,7 @@ use sqlx::sqlite::{
 use sqlx::{Sqlite, Transaction};
 
 use crate::config::Config;
-use crate::keys::IssuingKey;
+use crate::keys::{write_new_file, IssuingKey};
 use crate::limits::Limits;
 use crate::util::whole_second;
 
@@ -57,10 +57,18 @@ pub struct Session {
     pub expires: DateTime<Utc>,
 }
 
-#[derive(Default)]
-pub struct LoginFailures {
+/// Whose password attempts are counted together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LoginsOf {
+    Everyone,
+    /// One address; every sender whose address is not known is one.
+    Sender(Option<IpAddr>),
+}
+
+/// The attempts that failed or are being judged now.
+pub struct LoginAttempts {
     pub count: u32,
-    pub first_at: Option<DateTime<Utc>>,
+    pub first_at: DateTime<Utc>,
     pub locked_until: Option<DateTime<Utc>>,
 }
 
@@ -75,7 +83,7 @@ pub struct AppState {
     pub roots: Vec<[u8; 32]>,
     pub limits: Limits,
     pub sessions: Mutex<HashMap<String, Session>>,
-    pub logins: Mutex<HashMap<Option<IpAddr>, LoginFailures>>,
+    pub logins: Mutex<HashMap<LoginsOf, LoginAttempts>>,
 }
 
 pub type Shared = Arc<AppState>;
@@ -98,6 +106,14 @@ impl AppState {
 }
 
 async fn open_db(path: &Path) -> anyhow::Result<SqlitePool> {
+    // A new file is its owner's alone to read; SQLite gives the `-wal` and the `-shm` the file's
+    // own mode. One that is there is left as it is.
+    match write_new_file(path, b"", true) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            anyhow::bail!("the database {}: {e}", path.display())
+        }
+        _ => {}
+    }
     let opts = SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(true)

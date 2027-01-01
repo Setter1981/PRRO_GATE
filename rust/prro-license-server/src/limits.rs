@@ -60,7 +60,8 @@ impl<K: Eq + Hash> Buckets<K> {
 
 pub struct Limits {
     pub installs: Buckets<String>,
-    pub addresses: Buckets<IpAddr>,
+    /// `None`: every sender whose address is not known, together (here and below).
+    pub addresses: Buckets<Option<IpAddr>>,
     pub new_registers: Buckets<Option<IpAddr>>,
 }
 
@@ -86,31 +87,31 @@ fn one_sender(ip: IpAddr) -> IpAddr {
 }
 
 /// The sender's address: the direct peer, or — when that is the local web server and the config
-/// trusts it — the header named by `client_ip_header`, or, with none named, `X-Real-IP` / the
-/// last `X-Forwarded-For` entry. `None` — not known: a named header that is missing or no address
-/// (the others are never read instead: the sender may have written them).
+/// trusts it — the one header the config names, and no other (the sender may have written those).
+/// Of a list, its last entry: the web server's own. `None` — not known: the named header is
+/// missing or is no address.
 pub fn sender(st: &AppState, peer: Option<SocketAddr>, headers: &HeaderMap) -> Option<IpAddr> {
     let peer = peer.map(|p| p.ip());
-    if st.cfg.trust_proxy_headers && peer.is_none_or(|ip| ip.is_loopback()) {
-        let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-        let ip = |v: &str| v.trim().parse::<IpAddr>().ok();
-        if let Some(named) = &st.cfg.client_ip_header {
-            return header(named).and_then(ip).map(one_sender);
-        }
-        if let Some(found) = header("x-real-ip").and_then(ip).or_else(|| {
-            header("x-forwarded-for")
+    match &st.cfg.client_ip_header {
+        Some(named)
+            if st.cfg.trust_proxy_headers && peer.is_none_or(|ip| ip.to_canonical().is_loopback()) =>
+        {
+            headers
+                .get_all(named)
+                .iter()
+                .next_back()
+                .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.rsplit(',').next())
-                .and_then(ip)
-        }) {
-            return Some(one_sender(found));
+                .and_then(|v| v.trim().parse().ok())
+                .map(one_sender)
         }
+        _ => peer.map(one_sender),
     }
-    peer.map(one_sender)
 }
 
-/// One request from this address (an unknown one is held by the other limits only).
+/// One request from this address; the senders whose address is not known share one allowance.
 pub fn address_allowed(st: &AppState, ip: Option<IpAddr>) -> bool {
-    ip.is_none_or(|ip| st.limits.addresses.take(ip, st.now()))
+    st.limits.addresses.take(ip, st.now())
 }
 
 #[cfg(test)]

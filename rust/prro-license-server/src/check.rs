@@ -19,6 +19,7 @@ use prro_license_contract::{
 };
 use sqlx::SqliteConnection;
 
+use crate::actions::add_client;
 use crate::keys::{delegation_in_force, InForce};
 use crate::limits::{address_allowed, sender};
 use crate::state::{AppState, Shared};
@@ -212,25 +213,32 @@ impl Asking<'_> {
                 Some("Забагато нових кас з цієї адреси за добу. Спробуйте завтра."),
             ));
         }
-        sqlx::query("INSERT OR IGNORE INTO clients (tax_number, first_seen_at) VALUES (?, ?)")
-            .bind(&self.asked.tax_number)
-            .bind(ts(self.now))
-            .execute(&mut *conn)
-            .await?;
-        self.seen(conn, Some(&self.asked.tax_number)).await?;
         let mut notices = Vec::new();
-        self.dealer(conn, &mut notices).await?;
-        self.begin_trial(conn).await?;
+        let asked = self.asked.tax_number.as_str();
+        let owner = known.and_then(|r| r.tax_number);
+        if owner.is_none_or(|owner| owner == asked) {
+            add_client(conn, asked, self.now).await?;
+            self.seen(conn, Some(asked)).await?;
+            self.dealer(conn, &mut notices).await?;
+            self.begin_trial(conn).await?;
+        } else {
+            // Somebody who says the register is another's. The number is kept for a person to see;
+            // nothing else of the register changes (no trial begins either), and the answer is the
+            // owner's licence.
+            sqlx::query("UPDATE registers SET tax_number_asked = ? WHERE fiscal_number = ?")
+                .bind(asked)
+                .bind(&self.asked.fiscal_number)
+                .execute(&mut *conn)
+                .await?;
+            notices.push(
+                "Каса записана за іншим податковим номером. Зверніться до нас.".to_string(),
+            );
+        }
         let reg = one_register(conn, &self.asked.fiscal_number)
             .await?
             .ok_or(sqlx::Error::RowNotFound)?;
         let standing = standing(reg.paid_until, reg.trial_started_at, self.now, self.st.tz);
         let licence = self.licence(conn, &reg, standing).await?;
-        if reg.tax_number.as_deref() != Some(self.asked.tax_number.as_str()) {
-            notices.push(
-                "Каса оплачена для іншого податкового номера. Зверніться до нас.".to_string(),
-            );
-        }
         if self.delegation.is_none() && licence.is_none() {
             notices.push("Сервер ліцензій тимчасово не видає ліцензій.".to_string());
         }
@@ -249,21 +257,20 @@ impl Asking<'_> {
         })
     }
 
-    /// The register's row: made, or "seen again". Whose it is follows the newest check until a
-    /// person has given it a term; after that only what was paid for counts, and a check with
-    /// another tax number changes nothing.
+    /// The register's row: made, or "seen again". Whose it is is written once, by its first check
+    /// as a production register.
     async fn seen(
         &self,
         conn: &mut SqliteConnection,
         tax_number: Option<&str>,
     ) -> sqlx::Result<()> {
         sqlx::query(
-            "INSERT INTO registers (fiscal_number, production, tax_number, first_seen_at, \
-             last_seen_at, gateway_version, install_id) VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6) \
+            "INSERT INTO registers (fiscal_number, production, tax_number, tax_number_asked, \
+             first_seen_at, last_seen_at, gateway_version, install_id) \
+             VALUES (?1, ?2, ?3, ?3, ?4, ?4, ?5, ?6) \
              ON CONFLICT (fiscal_number) DO UPDATE SET production = excluded.production, \
-             tax_number = CASE WHEN EXISTS (SELECT 1 FROM terms t \
-                 WHERE t.fiscal_number = excluded.fiscal_number) \
-                 THEN registers.tax_number ELSE excluded.tax_number END, \
+             tax_number = COALESCE(registers.tax_number, excluded.tax_number), \
+             tax_number_asked = excluded.tax_number_asked, \
              last_seen_at = excluded.last_seen_at, gateway_version = excluded.gateway_version, \
              install_id = excluded.install_id",
         )
