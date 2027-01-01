@@ -1776,6 +1776,7 @@ impl Case {
         self.p10_codes(&rows, &calls).await;
         let mut admitted = self.codes_rows_admitted(&rows, &calls).await;
         admitted.extend(self.rows_of_a_refused_end(&rows));
+        admitted.extend(self.rows_of_the_spent_ends(&rows).await);
         // (A start's drain may meet the refusal too.)
         self.refusals_met();
         admitted.extend(self.rows_of_a_refused_document(&rows));

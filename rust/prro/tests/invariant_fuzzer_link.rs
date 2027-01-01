@@ -2270,12 +2270,12 @@ fn a_receipt_behind_our_lost_request_is_taken_out_by_the_resolver() {
     assert_eq!(taken_out_and_ruled(), (1, 0));
 }
 
-/// Its first limit: a restart with the link up settles the request before the resolver looks, and
-/// the receipt is a person's.
+/// A restart with the link up changes nothing: the register is stopped over the receipt, the boot tip
+/// guard passes a stopped register by, so the request is still the resolver's to settle.
 #[test]
-fn a_receipt_behind_our_lost_request_settled_by_a_start_is_a_persons() {
+fn a_receipt_behind_our_lost_request_is_taken_out_after_a_start() {
     a_receipt_behind_our_lost_request(&[lane::Op::LinkUp, lane::Op::Reboot]);
-    assert_eq!(taken_out_and_ruled(), (0, 1));
+    assert_eq!(taken_out_and_ruled(), (1, 0));
 }
 
 /// A Z sold offline over the receipt counted it: the receipt is a person's, whatever the server's

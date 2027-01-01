@@ -15,7 +15,8 @@
 //!   ([`Case::settle_rounds_of`]);
 //! * P4 — while the next END waits for its hour, or for the key, the register refuses sales, with the
 //!   link down too: named, counted; the key signs — [`super::K`] rounds, as after any change;
-//! * P6 — an END refused `-5` writes the send stage's one Critical row, and no other; `-14` none.
+//! * P6 — an END refused `-5` writes the send stage's one Critical row, and no other; `-14` none; the
+//!   fifth dead END of a session, one more row, once.
 //!
 //! An END answered with a code that cannot be used calls a person; it is the main fuzzer's
 //! (`invariant_fuzzer/refused_end.rs`).
@@ -257,6 +258,41 @@ impl Case {
             .take(std::mem::take(&mut self.refused_in_this_step))
             .map(|row| row.0)
             .collect()
+    }
+
+    /// The Critical row P6 admits once the gateway's own attempts are used up: one for a session, whose
+    /// first five ENDs were all refused or signed by nobody — by this lane's answers and keys.
+    pub(super) async fn rows_of_the_spent_ends(&mut self, rows: &[super::AuditRow]) -> Vec<i64> {
+        let mut admitted = Vec::new();
+        for (id, event, severity, ..) in rows {
+            if severity != "CRITICAL" || event != "OFFLINE_END_ATTEMPTS_EXHAUSTED" {
+                continue;
+            }
+            let (dead, earlier): (i64, i64) = sqlx::query_as(
+                "SELECT (SELECT COUNT(*) FROM ( \
+                           SELECT d.state FROM fiscal_documents d \
+                           JOIN ingress_inbox i ON i.request_id = d.request_id \
+                           WHERE d.doc_type = 'OFFLINE_SESSION_END' \
+                             AND instr(i.idempotency_key, a.entity_id) > 0 \
+                           ORDER BY d.lnd LIMIT ?2) \
+                         WHERE state IN ('REJECTED', 'ABORTED')), \
+                        (SELECT COUNT(*) FROM audit_log b \
+                         WHERE b.event_type = a.event_type AND b.entity_id = a.entity_id \
+                           AND b.audit_id < a.audit_id) \
+                 FROM audit_log a WHERE a.audit_id = ?1",
+            )
+            .bind(id)
+            .bind(BY_ITSELF)
+            .fetch_one(self.lane.db())
+            .await
+            .unwrap();
+            if dead == BY_ITSELF && earlier == 0 {
+                admitted.push(*id);
+                self.person
+                    .count("session end: the gateway's own attempts are used up");
+            }
+        }
+        admitted
     }
 
     /// The register refuses sales because the next END waits (P4's admission): for its hour; after
