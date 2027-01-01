@@ -649,7 +649,7 @@ async fn seam_close_over_an_unaccepted_offline_z_is_skipped_by_the_scan() {
     assert!(violations(&ctx.pool).await.is_empty());
 }
 
-/// The seam itself, edge by edge: of the 18 whitelisted shift edges exactly the two closes by a
+/// The seam itself, edge by edge: of the 19 whitelisted shift edges exactly the two closes by a
 /// closing document — 10 `Closing → Closed` and 13 `ClosingLocalPendingDrain → Closed` — store the
 /// closing drawer (opening 10 000 + a counted 15 000 cash sale). Every other edge leaves the stored
 /// opening alone; in particular the operator's rollback moves to CLOSED (16 `Opening → Closed`,
@@ -769,5 +769,5 @@ async fn only_the_closes_by_a_closing_document_store_the_closing_cash() {
             assert_eq!(stored, expected, "{from:?} → {to:?}");
         }
     }
-    assert_eq!(edges, 18, "every whitelisted edge was driven");
+    assert_eq!(edges, 19, "every whitelisted edge was driven");
 }
