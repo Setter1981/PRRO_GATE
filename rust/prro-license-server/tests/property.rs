@@ -23,6 +23,9 @@ use prro_license_server::term::replay;
 /// Two production registers and a test one.
 const REGISTERS: [&str; 3] = ["4000000001", "4000000002", "4000000003"];
 const TEST_REGISTER: usize = 2;
+/// A licence is in force from so many hours before its issue, or before its trial began: for a PC
+/// whose clock runs slow. The model's own number, not the server's.
+const SLOW_CLOCK_HOURS: i64 = 24;
 
 #[derive(Debug, Clone)]
 enum Op {
@@ -185,8 +188,12 @@ async fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
                     "assertion failed: handed out, not in force: {l:?}"
                 );
                 prop_assert_eq!(&l.fiscal_number, REGISTERS[r]);
+                // The trial's beginning, or a term licence's issue.
+                let begins = l.valid_from + Duration::hours(SLOW_CLOCK_HOURS);
                 if l.kind == LicenceKind::Trial {
-                    m.trials.insert(l.valid_from);
+                    m.trials.insert(begins);
+                } else {
+                    prop_assert_eq!(begins, l.issued_at, "a term licence's beginning");
                 }
                 prop_assert!(
                     m.trials.len() <= 1 + m.given_again,
@@ -216,7 +223,7 @@ async fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
                     "assertion failed: longer than 40 days: {l:?}"
                 );
                 let ends = match l.kind {
-                    LicenceKind::Trial => l.valid_from + Duration::days(14),
+                    LicenceKind::Trial => begins + Duration::days(14),
                     _ => paid_ends.unwrap_or(DateTime::<Utc>::MIN_UTC),
                 };
                 prop_assert!(

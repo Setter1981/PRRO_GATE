@@ -30,6 +30,10 @@ use crate::util::{clean, edrpou_ok, install_id_ok, tax_number_ok, ts};
 pub const LICENCE_DAYS: i64 = 40;
 /// A licence with more than this left is answered again instead of a new one.
 pub const RENEW_BELOW_DAYS: i64 = 20;
+/// A licence is in force from this long before its issue (a trial's: before the trial began), so
+/// that a PC whose clock runs slow does not find a fresh one "not yet in force". `issued_at` stays
+/// the true moment: the delegation is judged by it.
+pub const VALID_FROM_SLACK: Duration = Duration::hours(24);
 
 const BODY_TIMEOUT: StdDuration = StdDuration::from_secs(30);
 
@@ -413,7 +417,7 @@ impl Asking<'_> {
             fiscal_number: reg.fiscal_number.clone(),
             tax_number,
             dealer: dealer.to_string(),
-            valid_from: trial_from.unwrap_or(now),
+            valid_from: trial_from.unwrap_or(now) - VALID_FROM_SLACK,
             valid_to,
             issued_at: now,
             features: Vec::new(),

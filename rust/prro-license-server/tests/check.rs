@@ -34,7 +34,7 @@ async fn l1_a_new_production_register_gets_one_trial_of_14_days() {
     assert_eq!(a.state, RegisterState::Trial);
     let l = h.licence(&a);
     assert_eq!(l.kind, LicenceKind::Trial);
-    assert_eq!(l.valid_from, t(START));
+    assert_eq!(l.valid_from, t(START) - Duration::hours(24));
     assert_eq!(l.valid_to, t(START) + Duration::days(14));
     assert_eq!(a.trial_until, Some(l.valid_to));
     assert_eq!((l.tax_number.as_str(), l.dealer.as_str()), (TAX, ""));
@@ -71,7 +71,7 @@ async fn l1_a_trial_a_person_gives_again_begins_with_the_next_check() {
     );
     h.clock.advance(Duration::days(3));
     let l = h.licence(&h.ask(reg(REG)).await);
-    assert_eq!((l.kind, l.valid_from), (LicenceKind::Trial, h.now()));
+    assert_eq!((l.kind, l.issued_at), (LicenceKind::Trial, h.now()));
     assert_eq!(l.valid_to, h.now() + Duration::days(14));
     h.clock.advance(Duration::days(15));
     assert_eq!(h.ask(reg(REG)).await.state, RegisterState::None);
@@ -186,6 +186,54 @@ async fn l2_a_licence_never_outlives_the_delegation() {
     assert_eq!(next.valid_to, h.now() + Duration::days(40));
 }
 
+/// A PC clock a day behind does not find a fresh licence "not yet in force"; its moment of issue
+/// is the true one.
+#[tokio::test]
+async fn a_fresh_licence_is_in_force_for_a_clock_a_day_slow() {
+    let h = harness().await;
+    for kind in [LicenceKind::Trial, LicenceKind::Paid] {
+        if kind == LicenceKind::Paid {
+            h.clock.advance(Duration::days(3));
+            extend(&h, 12).await;
+        }
+        let a = h.check(&[reg(REG)]).await;
+        let l = h.licence(&a.registers[0]);
+        assert_eq!((l.kind, l.issued_at), (kind, a.server_time));
+        let slow = |hours| in_force(&l, a.server_time - Duration::hours(hours));
+        assert_eq!((slow(23), slow(25)), (true, false), "{kind:?}");
+    }
+}
+
+/// Checks that come at once, half of them to another process over the same database: each register
+/// gets a licence of its own serial and nobody is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn checks_at_once_get_serials_of_their_own() {
+    let h = harness().await;
+    let other = prro_license_server::state::open(
+        h.st.cfg.clone(),
+        h.clock.clone(),
+        h.st.roots.clone(),
+    )
+    .await
+    .unwrap();
+    let mut asking = tokio::task::JoinSet::new();
+    for n in 0..16 {
+        let st = if n % 2 == 0 { &h.st } else { &other }.clone();
+        let request = h.request(&[reg(&format!("43{n:08}"))]);
+        asking.spawn(async move {
+            prro_license_server::check::check(&st, &request, None).await
+        });
+    }
+    let mut serials = Vec::new();
+    while let Some(answered) = asking.join_next().await {
+        let a = answered.unwrap();
+        assert!(a.is_ok(), "assertion failed: refused: {:?}", a.err());
+        serials.push(h.licence(&a.unwrap().registers[0]).serial);
+    }
+    serials.sort_unstable();
+    assert_eq!(serials, (1..=16).collect::<Vec<u64>>());
+}
+
 #[tokio::test]
 async fn a_benefit_is_named_in_the_licence() {
     let h = harness().await;
@@ -209,7 +257,8 @@ async fn l5_nothing_is_issued_without_a_delegation_in_force() {
     h.clock.advance(Duration::days(5));
     h.delegate(10).await;
     let l = h.licence(&h.ask(reg(REG)).await);
-    assert_eq!((l.kind, l.valid_from), (LicenceKind::Trial, h.now()));
+    assert_eq!((l.kind, l.issued_at), (LicenceKind::Trial, h.now()));
+    assert_eq!(l.valid_to, h.now() + Duration::days(10), "the delegation's");
     // Paid, and the delegation is over: the state says paid, and there is no licence.
     extend(&h, 12).await;
     h.clock.advance(Duration::days(10) + Duration::seconds(1));
