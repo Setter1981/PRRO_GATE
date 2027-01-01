@@ -154,9 +154,15 @@ by **sqlx** with checksum enforcement (`db/mod.rs`): the live set is `001_baseli
   0.2.6) is over the same way: `ABORTED` at once, in ONE transaction, by the write path's own
   definition of a minted document never issued (`inline::close_never_issued_tx`), one Warning row
   and the status say `OFFLINE_SESSION_END_NOT_SIGNED` (it wakes the problem reporter), the drain's
-  tick ends in order without the send step, and the next END follows the same attempts rule;
-  «Передати ще раз» over a key that still does not sign is refused `SESSION_END_NOT_SIGNED`
-  (exit 75). Any other error of the signing stage leaves the END `PREPARED` for the next tick; the
+  tick ends in order without the send step. The hour is NOT for it (the fuzzer's "it comes back
+  by itself" showed a register refusing sales for an hour after one failed signing): every drain
+  tick asks the key (`stage_sign::key_signs` — a signature over a fixed constant with the END's
+  own signing context, outside any transaction, thrown away), and the tick on which it signs
+  makes, signs and sends the next END; while it does not, nothing is minted and no row is
+  written. The cap of five in all (a person's presses included) stands for both kinds, and
+  `session_end::due` (`Now` / `IfTheKeySigns` / `NotYet`) is the one judge of the cap and of the
+  refused END's hour. «Передати ще раз» over a key that still does not sign is refused
+  `SESSION_END_NOT_SIGNED` (exit 75). Any other error of the signing stage leaves the END `PREPARED` for the next tick; the
   inbox reaper passes such a request by while its document is `PREPARED`. `session_end::of_session` is the ONE answer to "which document is this
   session's END" (sentinel `nobody_else_derives_the_ends_key`); `invariant_scan` flags two standing
   ENDs of one session.
