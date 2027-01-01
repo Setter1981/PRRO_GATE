@@ -2398,6 +2398,46 @@ name = "prro-ingress-contract"
 version = "0.1.0"
 
 [[package]]
+name = "prro-license-contract"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "prro-release-trust",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "prro-license-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "chrono-tz",
+ "clap",
+ "getrandom 0.2.17",
+ "hex",
+ "pbkdf2",
+ "proptest",
+ "prro-license-contract",
+ "prro-release-trust",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "subtle",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "toml 0.8.23",
+ "tower 0.5.3",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "prro-print"
 version = "0.1.0"
 dependencies = [

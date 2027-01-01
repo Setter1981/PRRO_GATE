@@ -1,0 +1,19 @@
+[package]
+name = "prro-license-contract"
+version = "0.1.0"
+edition = "2021"
+description = "What the gateway and the licensing server agree on: the licence, the delegation (root key -> issuing key -> licence), the one function that verifies them, and the licence check's request and answer. No I/O."
+publish = false
+
+[features]
+# Test builds only: the rehearsal root keys (`PRRO_TEST_LICENCE_ROOTS`, src/roots.rs). Never a
+# default feature; an optimised (release) build with it is a compile error (src/lib.rs).
+test-support = []
+
+# Every dependency below is already in the workspace lockfile (no network at build time).
+[dependencies]
+prro-release-trust = { path = "../prro-release-trust" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "1"

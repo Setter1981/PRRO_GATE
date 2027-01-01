@@ -1,0 +1,4 @@
+test-support	prro-license-server	prro-license-server	config::tests::an_error_does_not_show_the_password_hash	false
+test-support	prro-license-server	prro-license-server	config::tests::proxy_headers_are_believed_only_by_name	false
+test-support	prro-license-server	prro-license-server	config::tests::the_example_config_parses_with_the_defaults	false
+test-support	prro-license-server	prro-license-server	config::tests::typos_and_wrong_values_are_errors	false

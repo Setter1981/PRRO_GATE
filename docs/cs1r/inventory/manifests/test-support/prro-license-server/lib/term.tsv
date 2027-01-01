@@ -1,0 +1,4 @@
+test-support	prro-license-server	prro-license-server	term::tests::a_log_replays_or_says_where_it_does_not	false
+test-support	prro-license-server	prro-license-server	term::tests::a_term_beats_a_trial_unless_the_trial_lasts_longer	false
+test-support	prro-license-server	prro-license-server	term::tests::a_term_ends_three_days_after_its_last_day	false
+test-support	prro-license-server	prro-license-server	term::tests::the_month_rule	false

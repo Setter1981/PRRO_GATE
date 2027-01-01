@@ -1,0 +1,3 @@
+live-dps	prro-license-contract	prro-license-contract	roots::tests::no_root_key_is_compiled_in_yet_and_never_a_release_key	false
+live-dps	prro-license-contract	prro-license-contract	roots::tests::the_seams_value_is_comma_separated_public_keys	false
+live-dps	prro-license-contract	prro-license-contract	roots::tests::without_the_seam_the_roots_are_the_compiled_in_ones	false
