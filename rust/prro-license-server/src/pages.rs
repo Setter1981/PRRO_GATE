@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use chrono::{DateTime, Utc};
-use prro_license_contract::AttachmentState;
+use prro_license_contract::{is_fiscal_number, AttachmentState};
 use serde::Deserialize;
 use sqlx::Row;
 
@@ -62,8 +62,8 @@ fn words(e: &NotDone) -> String {
         NotDone::WouldShorten => "пільга закінчилась би раніше за чинний строк".into(),
         NotDone::TermInForce => "строк діє: пробний період не потрібен".into(),
         NotDone::TrialNotOver => "пробний період ще не закінчився або вже наданий".into(),
-        NotDone::NoDealerAsked => "клієнт не назвав дилера, що чекає на відповідь".into(),
-        NotDone::AnotherDealerAsked(e) => format!("клієнт уже називає іншого дилера: {e}"),
+        NotDone::NoDealerAsked => "жодна перевірка не назвала дилера, що чекає на відповідь".into(),
+        NotDone::AnotherDealerAsked(e) => format!("перевірка вже називає іншого дилера: {e}"),
         NotDone::NoSuchDealer => "такого дилера немає: спершу додайте його".into(),
         NotDone::DealerSuspended => "дилера призупинено".into(),
         NotDone::DealerExists => "дилер з таким ЄДРПОУ вже є".into(),
@@ -107,6 +107,10 @@ fn no_such_action() -> Response {
     (StatusCode::BAD_REQUEST, "немає такої дії").into_response()
 }
 
+fn no_such_register() -> Response {
+    (StatusCode::NOT_FOUND, "такої каси немає").into_response()
+}
+
 fn token(csrf: &str) -> String {
     format!(
         "<input type=\"hidden\" name=\"csrf\" value=\"{}\">",
@@ -130,10 +134,10 @@ fn dealer_words(r: &Register) -> String {
     let asked = opt(r.dealer_asked.as_deref());
     match r.attachment {
         Some(AttachmentState::Requested) => {
-            format!("{} {asked}", badge("y", "очікує підтвердження"))
+            format!("{} {asked}", badge("y", "названо перевіркою, не підтверджено"))
         }
         Some(AttachmentState::ChangeRequested) => {
-            format!("{own}<br>{} {asked}", badge("y", "просить змінити на"))
+            format!("{own}<br>{} {asked}", badge("y", "перевірка називає іншого"))
         }
         Some(AttachmentState::Refused) => format!("{own}<br>{} {asked}", badge("n", "відмовлено")),
         _ => own,
@@ -280,13 +284,16 @@ async fn register_page(
     headers: HeaderMap,
     Path(fiscal_number): Path<String>,
 ) -> Response {
+    if !is_fiscal_number(&fiscal_number) {
+        return no_such_register();
+    }
     let csrf = match session(&st, &headers) {
         Ok(c) => c,
         Err(r) => return *r,
     };
     match register_body(&st, &fiscal_number, &csrf).await {
         Ok(Some(b)) => page(&st, &format!("Каса {fiscal_number}"), Some(&csrf), &b),
-        Ok(None) => (StatusCode::NOT_FOUND, "такої каси немає").into_response(),
+        Ok(None) => no_such_register(),
         Err(e) => server_error(e),
     }
 }
@@ -448,7 +455,8 @@ fn forms(st: &AppState, r: &Register, csrf: &str) -> String {
     );
     if let Some(asked) = &r.dealer_asked {
         b.push_str(&format!(
-            "{open}<input type=\"hidden\" name=\"dealer\" value=\"{0}\">Дилер {0}, якого назвав клієнт: \
+            "{open}<input type=\"hidden\" name=\"dealer\" value=\"{0}\">\
+             Дилера {0} назвала перевірка від шлюзу. Це не перевірено: спершу спитайте клієнта. \
              <button name=\"action\" value=\"dealer_confirm\">Підтвердити</button> \
              <button name=\"action\" value=\"dealer_refuse\">Відмовити</button></form>",
             esc(asked)
@@ -490,6 +498,10 @@ async fn register_post(
     Path(fiscal_number): Path<String>,
     Form(f): Form<RegisterForm>,
 ) -> Response {
+    // The way back is built from it, and a header holds no line break.
+    if !is_fiscal_number(&fiscal_number) {
+        return no_such_register();
+    }
     let csrf = match session_of_post(&st, &headers, &f.csrf) {
         Ok(c) => c,
         Err(r) => return *r,
@@ -741,7 +753,10 @@ async fn attention_page(State(st): State<Shared>, headers: HeaderMap) -> Respons
             "Строк закінчується (7 днів) або діють пільгові дні",
             &a.terms_ending,
         ),
-        ("Дилер чекає на відповідь", &a.dealers_asked),
+        (
+            "Перевірка від шлюзу назвала дилера: не перевірено, спершу спитайте клієнта",
+            &a.dealers_asked,
+        ),
         (
             "Остання перевірка назвала інший податковий номер",
             &a.owner_disputed,

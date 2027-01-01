@@ -200,6 +200,26 @@ async fn every_post_needs_the_sessions_csrf_token() {
     );
 }
 
+/// A path that is no fiscal number is no register, whoever asks: the way back after an action is
+/// made from it.
+#[tokio::test]
+async fn a_path_that_is_no_fiscal_number_is_not_found() {
+    let h = harness().await;
+    h.ask(reg(REG)).await;
+    let (cookie, csrf) = h.login().await;
+    let before = h.audit().await;
+    let form = format!("csrf={csrf}&action=extend&months=1&basis=paid");
+    for bad in ["4000000001%0A", "%204000000001", "400000000", "x"] {
+        let path = format!("/register/{bad}");
+        let r = h.post_form(&path, &form, Some(&cookie)).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{bad}");
+        let r = h.get(&path, Some(&cookie)).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{bad}");
+    }
+    assert_eq!(h.audit().await, before);
+    assert_eq!(h.paid_until(REG).await, None);
+}
+
 #[tokio::test]
 async fn a_session_ends_by_itself() {
     let h = harness().await;

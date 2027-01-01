@@ -194,12 +194,16 @@ impl Asking<'_> {
 
     async fn answer(&self, conn: &mut SqliteConnection) -> sqlx::Result<RegisterAnswer> {
         let known = one_register(conn, &self.asked.fiscal_number).await?;
-        // New to us, or known only as a test register until now.
-        let newcomer = match &known {
+        // New to us, known only as a test register until now, or asked about by another
+        // installation than the one on record (a stranger's, or the gateway's own reinstalled).
+        let charged = match &known {
             None => true,
-            Some(r) => self.asked.production && !r.production,
+            Some(r) => {
+                let own = r.install_id.as_deref() == Some(self.request.install_id.as_str());
+                self.asked.production && !(r.production && own)
+            }
         };
-        let recorded = !newcomer || self.st.limits.new_registers.take(self.ip, self.now);
+        let recorded = !charged || self.st.limits.new_registers.take(self.ip, self.now);
         if !self.asked.production {
             // A production register does not become a test one because somebody says so.
             if recorded && known.is_none_or(|r| !r.production) {
@@ -208,6 +212,8 @@ impl Asking<'_> {
             return Ok(self.bare(RegisterState::NotNeeded, None));
         }
         if !recorded {
+            // One answer whatever we know of the register: otherwise a stranger who tries the
+            // numbers one after another would read out who our clients are and until when they paid.
             return Ok(self.bare(
                 RegisterState::None,
                 Some("Забагато нових кас з цієї адреси за добу. Спробуйте завтра."),
@@ -284,8 +290,9 @@ impl Asking<'_> {
         Ok(())
     }
 
-    /// The dealer the client named. Naming changes what waits for a person, never who the
-    /// confirmed dealer is.
+    /// The dealer this check names. It is a claim nobody verified — whoever knows a fiscal number
+    /// can name any dealer — so the client is asked before it is confirmed. Naming changes what
+    /// waits for a person, never who the confirmed dealer is.
     async fn dealer(
         &self,
         conn: &mut SqliteConnection,

@@ -386,20 +386,88 @@ async fn l7_an_installation_and_an_address_have_an_allowance_per_hour() {
     assert_eq!(h.post_check(body).await.status, StatusCode::OK);
 }
 
+/// `n` registers nobody has asked about.
+fn many(from: u32, n: u32) -> Vec<CheckRegister> {
+    (from..from + n)
+        .map(|i| reg(&format!("41{i:08}")))
+        .collect()
+}
+
+/// Whoever tries numbers one after another: once his allowance is spent, a client's register, a
+/// test one and one nobody knows are answered word for word the same, and nothing is written.
+#[tokio::test]
+async fn without_the_allowance_a_known_register_is_answered_as_an_unknown_one() {
+    use prro_license_server::export::everything;
+    let h = harness().await;
+    let mut test = reg(REG2);
+    test.production = false;
+    h.check_of("gw", &[names("20000001"), test]).await;
+    extend(&h, 12).await;
+    *h.ip.lock().unwrap() = [192, 0, 2, 66];
+    h.check_of("stranger", &many(0, 50)).await;
+    h.check_of("stranger", &many(50, 50)).await;
+
+    let all = || async {
+        let mut v = everything(&h.st, "test").await.unwrap();
+        let tables = v.as_object_mut().unwrap();
+        tables.remove("audit");
+        v
+    };
+    let before = all().await;
+    let asked = |f: &str, tax: &str| CheckRegister {
+        tax_number: tax.into(),
+        dealer_named: Some("20000002".into()),
+        ..reg(f)
+    };
+    let unknown = "4999999999";
+    for tax in [TAX, "99999999"] {
+        let of = [asked(REG, tax), asked(REG2, tax), asked(unknown, tax)];
+        let a = h.check_of("stranger", &of).await;
+        let answers: Vec<_> = a
+            .registers
+            .iter()
+            .map(|r| {
+                let mut v = serde_json::to_value(r).unwrap();
+                v.as_object_mut().unwrap().remove("fiscal_number").unwrap();
+                v
+            })
+            .collect();
+        assert_eq!(answers[0], answers[2], "a client's");
+        assert_eq!(answers[1], answers[2], "a test one");
+        assert_eq!(a.registers[2].state, RegisterState::None);
+        assert!(a.registers[2].notice.as_ref().unwrap().contains("завтра"));
+    }
+    assert_eq!(all().await, before, "nothing is written");
+    // The register's own installation is not charged, from this address too.
+    let own = h.check_of("gw", &[reg(REG)]).await;
+    assert_eq!(h.licence(&own.registers[0]).kind, LicenceKind::Paid);
+}
+
+/// A reinstalled gateway has a new id: it is charged once, and is the register's own after that.
+#[tokio::test]
+async fn a_reinstalled_gateway_is_charged_once() {
+    let h = harness().await;
+    h.check_of("old", &[reg(REG)]).await;
+    // All but one.
+    h.check_of("other", &many(0, 49)).await;
+    h.check_of("other", &many(49, 49)).await;
+    for _ in 0..3 {
+        let a = h.check_of("new", &[reg(REG)]).await;
+        h.licence(&a.registers[0]);
+    }
+    let a = h.check_of("old", &[reg(REG)]).await;
+    assert_eq!(a.registers[0].licence, None, "the allowance was spent");
+}
+
 #[tokio::test]
 async fn l7_an_address_begins_so_many_new_registers_a_day() {
     let h = harness().await;
-    h.ask(reg(REG)).await;
-    let many = |from: u32, n: u32| -> Vec<CheckRegister> {
-        (from..from + n)
-            .map(|i| reg(&format!("41{i:08}")))
-            .collect()
-    };
-    h.check(&many(0, 64)).await;
+    h.check_of("gw", &[reg(REG)]).await;
+    h.check_of("gw", &many(0, 64)).await;
     let left = NEW_REGISTERS_PER_ADDRESS_PER_DAY - 65;
     let mut asked = many(64, 63);
     asked.push(reg(REG));
-    let a = h.check(&asked).await;
+    let a = h.check_of("gw", &asked).await;
     let trials = a
         .registers
         .iter()
@@ -589,12 +657,15 @@ async fn a_check_with_another_tax_number_begins_no_trial() {
 async fn a_thousand_checks_with_two_tax_numbers_leave_one_licence() {
     let h = harness().await;
     for n in 0..1000 {
-        let asked = if n % 2 == 0 {
-            reg(REG)
+        let (install_id, asked) = if n % 2 == 0 {
+            ("gw", reg(REG))
         } else {
-            of_another(REG)
+            ("stranger", of_another(REG))
         };
-        prro_license_server::check::check(&h.st, &h.request(&[asked]), None)
+        let mut request = h.request(&[asked]);
+        request.install_id = install_id.into();
+        let ip = Some([192, 0, 2, (n % 20) as u8].into());
+        prro_license_server::check::check(&h.st, &request, ip)
             .await
             .unwrap();
         h.clock.advance(Duration::minutes(1));

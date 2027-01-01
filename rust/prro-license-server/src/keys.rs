@@ -3,7 +3,7 @@
 //! The ROOT private key is never on the server: [`make_delegation`] runs on the owner's own
 //! machine (`prro-licenses delegation make`), and only its output comes here.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use chrono::{DateTime, Duration, Utc};
@@ -28,13 +28,27 @@ pub struct IssuingKey {
 }
 
 impl IssuingKey {
-    /// `None` — there is no such file. A file that is not a key is an error.
+    /// `None` — there is no such file. A file that is not a key is an error, and so is (on Unix)
+    /// one that others than its owner can reach.
     pub fn load(path: &Path) -> anyhow::Result<Option<Self>> {
-        let pkcs8 = match std::fs::read(path) {
-            Ok(bytes) => bytes,
+        let failed = |e| anyhow::anyhow!("the issuing key {}: {e}", path.display());
+        let mut file = match std::fs::File::open(path) {
+            Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => anyhow::bail!("the issuing key {}: {e}", path.display()),
+            Err(e) => return Err(failed(e)),
         };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = file.metadata().map_err(failed)?.permissions().mode();
+            anyhow::ensure!(
+                mode & 0o077 == 0,
+                "the issuing key {0} is open to others than its owner: chmod 600 {0}",
+                path.display()
+            );
+        }
+        let mut pkcs8 = Vec::new();
+        file.read_to_end(&mut pkcs8).map_err(failed)?;
         let public = public_key_of(&pkcs8)
             .map_err(|e| anyhow::anyhow!("the issuing key {}: {e}", path.display()))?;
         Ok(Some(Self {

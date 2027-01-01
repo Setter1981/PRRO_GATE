@@ -211,10 +211,10 @@ async fn refused_actions_write_nothing() {
         ),
         (
             "dealer confirm --register 4000000001 --dealer 20000001",
-            "named no dealer",
+            "no check has named",
             "/register/4000000001",
             "action=dealer_confirm&dealer=20000001",
-            "не назвав",
+            "не назвала",
         ),
         (
             "dealer add --edrpou 123 --name x",
@@ -673,6 +673,36 @@ async fn a_semicolon_in_a_value_begins_no_formula_in_the_csv() {
     }
 }
 
+/// An issuing key that others than its owner can read is not used, and the error says what to do.
+#[cfg(unix)]
+#[test]
+fn an_issuing_key_open_to_others_is_refused() {
+    use prro_license_server::keys::{make_key_file, IssuingKey};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("issuing.key");
+    make_key_file(&path).unwrap();
+    for (mode, fine) in [
+        (0o644, false),
+        (0o640, false),
+        (0o602, false),
+        (0o600, true),
+        (0o400, true),
+    ] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        match IssuingKey::load(&path) {
+            Ok(key) => assert!(fine && key.is_some(), "assertion failed: {mode:o} is used"),
+            Err(e) => {
+                let advice = format!("chmod 600 {}", path.display());
+                assert!(
+                    !fine && e.to_string().contains(&advice),
+                    "assertion failed: {mode:o}: {e}"
+                );
+            }
+        }
+    }
+}
+
 /// The database, its write-ahead log and the log's index are their owner's alone.
 #[cfg(unix)]
 #[tokio::test]
@@ -754,6 +784,10 @@ async fn the_attention_page() {
     let page = h.page("/attention").await;
     for r in [&trial, &asks, &short, &silent] {
         assert!(page.contains(&of(r)), "{r}");
+    }
+    // A dealer a check named is nobody's word yet, and both pages say so.
+    for page in [&page, &h.page(&of(&asks)).await] {
+        assert!(page.contains("спершу спитайте клієнта"));
     }
     assert!(!page.contains(&of(&long)));
 }

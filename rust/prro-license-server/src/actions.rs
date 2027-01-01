@@ -39,9 +39,9 @@ pub enum NotDone {
     TermInForce,
     #[error("the register's trial is not over")]
     TrialNotOver,
-    #[error("the client named no dealer that waits for an answer")]
+    #[error("no check has named a dealer that waits for an answer")]
     NoDealerAsked,
-    #[error("the client now names another dealer: {0}")]
+    #[error("the register's check now names another dealer: {0}")]
     AnotherDealerAsked(String),
     #[error("no such dealer: add it first")]
     NoSuchDealer,
@@ -103,7 +103,7 @@ pub async fn audit(
 
 /// The register an action is about: known, and a production one.
 async fn production(conn: &mut SqliteConnection, fiscal_number: &str) -> Done<Register> {
-    let r = one_register(conn, fiscal_number.trim())
+    let r = one_register(conn, fiscal_number)
         .await?
         .ok_or(NotDone::NoSuchRegister)?;
     if !r.production {

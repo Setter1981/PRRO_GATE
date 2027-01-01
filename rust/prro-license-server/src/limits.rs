@@ -16,14 +16,22 @@ use crate::state::AppState;
 pub const CHECKS_PER_INSTALL_PER_HOUR: u32 = 30;
 /// Several gateways (and the sign-in page) may share one address.
 pub const REQUESTS_PER_ADDRESS_PER_HOUR: u32 = 600;
-/// Registers never seen before. Every sender whose address is not known shares one allowance.
+/// Registers never seen before, and known ones that another installation asks about. Every sender
+/// whose address is not known shares one allowance.
 pub const NEW_REGISTERS_PER_ADDRESS_PER_DAY: u32 = 100;
+/// Over so many keys the idle ones are forgotten, no more often than once a minute: in a flood
+/// none is idle, and every request would go through them all for nothing.
+const MANY_KEYS: usize = 50_000;
+const PRUNE_EVERY: Duration = Duration::minutes(1);
+
+type Tokens = (f64, DateTime<Utc>);
 
 /// `allowed` per `window` for each key: a bucket that starts full and refills evenly.
 pub struct Buckets<K> {
     allowed: f64,
     window: Duration,
-    map: Mutex<HashMap<K, (f64, DateTime<Utc>)>>,
+    /// With the time of the last look for idle keys.
+    map: Mutex<(HashMap<K, Tokens>, Option<DateTime<Utc>>)>,
 }
 
 impl<K: Eq + Hash> Buckets<K> {
@@ -31,7 +39,7 @@ impl<K: Eq + Hash> Buckets<K> {
         Self {
             allowed: f64::from(allowed),
             window,
-            map: Mutex::new(HashMap::new()),
+            map: Mutex::new((HashMap::new(), None)),
         }
     }
 
@@ -41,8 +49,10 @@ impl<K: Eq + Hash> Buckets<K> {
             (now - at).num_milliseconds().max(0) as f64 / self.window.num_milliseconds() as f64
                 * self.allowed
         };
-        let mut map = self.map.lock().unwrap();
-        if map.len() > 50_000 {
+        let mut guard = self.map.lock().unwrap();
+        let (map, pruned) = &mut *guard;
+        if map.len() > MANY_KEYS && pruned.is_none_or(|at| (now - at).abs() >= PRUNE_EVERY) {
+            *pruned = Some(now);
             // Forget full (idle) buckets rather than grow without bound.
             map.retain(|_, (tokens, at)| *tokens + refill(*at) < self.allowed);
         }
@@ -133,6 +143,23 @@ mod tests {
         assert!(!b.take("a", now + Duration::minutes(16)));
         // The clock set back gives nothing.
         assert!(!b.take("a", now - Duration::hours(5)));
+    }
+
+    /// The idle keys are looked for once a minute, and forgotten then.
+    #[test]
+    fn idle_keys_are_forgotten_at_most_once_a_minute() {
+        let b = Buckets::new(1, Duration::seconds(30));
+        let t0: DateTime<Utc> = "2027-03-10T12:00:00Z".parse().unwrap();
+        let keys = || b.map.lock().unwrap().0.len();
+        for key in 0..=MANY_KEYS {
+            b.take(key, t0);
+        }
+        // The first look finds none idle; half a minute later all are, and nobody looks.
+        b.take(MANY_KEYS + 1, t0);
+        b.take(MANY_KEYS + 2, t0 + Duration::seconds(59));
+        assert_eq!(keys(), MANY_KEYS + 3, "looked for within the minute");
+        b.take(MANY_KEYS + 3, t0 + Duration::seconds(60));
+        assert_eq!(keys(), 2, "the one of a second ago, and the new one");
     }
 
     #[test]
