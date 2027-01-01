@@ -889,6 +889,23 @@ impl App {
             .await
             .map_err(BootError::Database)?;
         }
+        // A register version 0.2.5 left BLOCKED for a suspicion about its registration is let out:
+        // a suspicion blocks nothing now. Ledger only, before the boot work that preserves a block;
+        // on the runtime path only, whose drain loop owns the `GOING_ONLINE` it may leave.
+        if deps.is_some() {
+            crate::services::registration_check::lift_block_of_older_version(
+                self,
+                &fn_cfg.fiscal_number,
+            )
+            .await
+            .map_err(|e| match e.downcast::<sqlx::Error>() {
+                Ok(sqlx_err) => BootError::Database(sqlx_err),
+                Err(other) => BootError::ReconciliationFailed {
+                    fiscal_number: fn_cfg.fiscal_number.clone(),
+                    source: other,
+                },
+            })?;
+        }
         // A register the boot tip guard BLOCKED on a tip MISMATCH is asked about once more at
         // every start, BEFORE its boot reconciliation (operator decision 2026-12-09: the block
         // must lift by itself on a restart when the tax service confirms our tip). Lifted →
@@ -1193,8 +1210,9 @@ impl App {
     ///
     /// `None` — no drain ran: the tax service said the register is not registered
     /// (`registration_check::suspicion_stands`). The drain mints the session's END past the write
-    /// path's guard, so it asks here, as a register `BLOCKED` by the suspicion is passed by. Under
-    /// the reconcile mutex, without which no reading is recorded.
+    /// path's guard and sends, so it asks here. Under the reconcile mutex, without which no reading
+    /// is recorded. The supervisor's drain does not come this far under a suspicion: it takes the
+    /// register back offline first (`supervisor::drain_register`).
     async fn drain_under_reconcile_mutex<'a>(
         &self,
         fiscal_number: &str,
@@ -1483,9 +1501,10 @@ impl App {
     > {
         use crate::services::offline_sync::drain_interrupt::{self, Cause};
         let _recon = match cause {
-            Cause::LastChkUnreachable | Cause::AnswerBehind | Cause::NothingMayBeSent => {
-                Some(self.inner.reconcile_mutex.lock().await)
-            }
+            Cause::LastChkUnreachable
+            | Cause::AnswerBehind
+            | Cause::NothingMayBeSent
+            | Cause::NotRegistered => Some(self.inner.reconcile_mutex.lock().await),
             Cause::HeldLastChkUnreachable | Cause::HeldConnectionDown => None,
         };
         let _gate = self.acquire_fn_gate(fiscal_number).await;

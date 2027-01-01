@@ -375,8 +375,8 @@ pub async fn run_with(
             //   StopMode                    → reject (legal hold)
             //   CryptoDegraded              → reject (crypto subsystem degraded)
             //   Deregistered                → reject for good (no such register any more)
-            // A register that would proceed is refused all the same while a suspicion about its
-            // registration stands (Step 3a′).
+            // An online register that would proceed is refused all the same while a suspicion about
+            // its registration stands (Step 3a′).
             let channel = match node_state.mode {
                 NodeMode::Online => Channel::Online,
                 NodeMode::Offline | NodeMode::GoingOffline => Channel::Offline,
@@ -481,10 +481,10 @@ pub async fn run_with(
             };
 
             // [Step 3a′] The tax service said the register is not registered and has not taken it
-            // back: no document is minted, whatever let the register out of its stop or block —
-            // the answer of a register BLOCKED by that suspicion. The mode is not moved: the next
-            // reading blocks the register or ends the suspicion (`registration_check`).
-            if registration_check::suspicion_stands_on(&mut *tx, &fn_id).await? {
+            // back: a document of the ONLINE channel is not minted — it could not be sent. An
+            // offline one is, as without the suspicion. The mode is not moved
+            // (`registration_check`).
+            if registration_check::forbids_minting_on(&mut *tx, &fn_id, node_state.mode).await? {
                 let mut context =
                     mode_refusal_context(&fn_id, command.doc_type, node_state.mode, None);
                 context["why"] = crate::services::deregistered::REGISTRATION_NOT_CONFIRMED.into();
@@ -1768,7 +1768,7 @@ pub fn shift_guard_admits(doc_type: DocType, shift_state: ShiftState, channel: C
 /// the channel the mode gives), for whoever must not speak before them: a time limit
 /// (`inline::enforce_time_budgets`) and the Z gate (`inline::run_z_dispatch`). The third refusal of
 /// that kind — a standing suspicion about the registration (Step 3a′) — is the caller's to ask
-/// (`registration_check::suspicion_stands`). Exhaustive over the modes: a new one is decided here
+/// (`registration_check::forbids_minting_on`). Exhaustive over the modes: a new one is decided here
 /// too. Pure.
 pub fn register_refuses(doc_type: DocType, mode: NodeMode, shift_state: ShiftState) -> bool {
     match works_as(mode) {

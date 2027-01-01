@@ -1,0 +1,7 @@
+live-dps	prro	prro::session_end_ruled	an_accepted_end_whose_post_step_was_lost_is_resumed_by_a_person	false
+live-dps	prro	prro::session_end_ruled	an_end_ruled_accepted_is_finalized_over_and_the_register_sells	false
+live-dps	prro	prro::session_end_ruled	an_end_ruled_out_is_made_again_at_once_by_a_person	false
+live-dps	prro	prro::session_end_ruled	an_end_ruled_out_is_made_again_by_the_drain_an_hour_later	false
+live-dps	prro	prro::session_end_ruled	the_delivery_is_not_resumed_over_an_end_nobody_decided	false
+live-dps	prro	prro::session_end_ruled	the_next_end_may_be_answered_and_ruled_the_same_way	false
+live-dps	prro	prro::session_end_ruled	the_page_offers_the_next_end_only_where_a_press_would_make_it	false

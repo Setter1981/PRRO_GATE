@@ -99,9 +99,10 @@ pub enum WireResponse {
     /// `Took`: the server keeps the document (its tip, its latest check, its fiscal id);
     /// `NotTook`: the request never arrived.
     LostWithPeer(PeerTruth),
-    /// bd `PRRO_GATE-6ax5` — the register is not registered (`-13 ERROR_NOT_REGISTERED_RRO`): a
-    /// definite refusal, like [`WireResponse::Reject`] on both lanes but for the class the drain's
-    /// hold records.  **Appended LAST** (corpus-seed indices preserved).
+    /// bd `PRRO_GATE-6ax5` — the register is not registered (`-13 ERROR_NOT_REGISTERED_RRO`):
+    /// online a definite refusal, like [`WireResponse::Reject`]; a drained document rests under a
+    /// hold that waits for the register to be registered, and its shift is not touched.
+    /// **Appended LAST** (corpus-seed indices preserved).
     NotRegistered,
     /// bd `PRRO_GATE-ljsc` — a drain's documents are taken up to one, and that one is answered
     /// `how`. `from_end` counts back from the END of the offline session (0 — the END itself, 1 —
@@ -122,6 +123,8 @@ pub enum Aim {
     SessionRefused,
     /// An answer that cannot be used: [`WireResponse::Superseded`]'s, byte for byte.
     Unreadable,
+    /// `-13 ERROR_NOT_REGISTERED_RRO`: [`WireResponse::NotRegistered`]'s. **Appended LAST**.
+    NotRegistered,
 }
 
 /// How many documents of a drain over a `backlog` are taken before the aimed one; `backlog` — the

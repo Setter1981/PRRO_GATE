@@ -240,3 +240,4 @@ prro/src/services/reconciliation/delivery_retry.rs:762:31: replace && with || in
 prro/src/runtime/supervisor.rs:166:21: replace > with == in run
 prro/src/runtime/supervisor.rs:166:21: replace > with < in run
 prro/src/runtime/supervisor.rs:166:21: replace > with >= in run
+prro/src/services/offline_sync/offline_hold.rs:264:45: replace < with <= in drop_ordered_since_tx

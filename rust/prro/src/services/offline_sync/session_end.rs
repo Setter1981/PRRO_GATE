@@ -5,8 +5,8 @@
 //! ([`internal_attempts`]): the first key is one per OFFLINE SESSION (not per register — a later
 //! session's END would meet the first one's request id — and not per shift), the next ones carry
 //! their ordinal. A new attempt is a NEW document, and is made only when the previous one can no
-//! longer be the real END: the tax service definitely refused it before it had a number. Otherwise
-//! the previous attempt stands and there is no second END.
+//! longer be the real END: the tax service definitely refused it before it had a number, or a person
+//! ruled it "not accepted". Otherwise the previous attempt stands and there is no second END.
 //!
 //! The END's row carries no `offline_session_id` (it is an online issuance), so whoever asks "which
 //! document is this session's END" asks [`of_session`]. The key is this file's own.
@@ -68,6 +68,14 @@ pub(crate) struct SessionEnd {
     pub(crate) issued: bool,
     /// It can no longer be the session's END: only a new attempt can.
     pub(crate) dead: bool,
+}
+
+impl SessionEnd {
+    /// It stands and nobody has decided it yet: on its way, held, or waiting for a person's ruling
+    /// (in manual reconciliation, also with a number: a check that was not ours came back for it).
+    pub(crate) fn undecided(&self) -> bool {
+        !self.dead && (!self.issued || self.state == DocState::RequiresManualReconciliation)
+    }
 }
 
 /// "Which document is the END of offline session `session`" — the ONE answer; `None`: none was
@@ -209,13 +217,11 @@ pub(crate) struct RefusedEnd {
     pub(crate) code: Option<i64>,
 }
 
-/// "The register's session cannot be closed because its END was refused": the register's `DRAINING`
-/// session whose END's last attempt is dead. Derived, never stored: it is gone when an attempt
-/// stands or the session is closed. Read by the status, the maintenance page and «Передати ще раз».
-pub(crate) async fn refused_end(
+/// The register's session being delivered (`DRAINING`) and its END, when one was made. Reads only.
+pub(crate) async fn of_the_session_delivered(
     conn: &mut SqliteConnection,
     fiscal_number: &str,
-) -> sqlx::Result<Option<RefusedEnd>> {
+) -> sqlx::Result<Option<(OfflineSessionId, SessionEnd)>> {
     // `ux_offline_active` allows one live session per register.
     let session: Option<DbOfflineSessionId> = sqlx::query_scalar(
         "SELECT offline_session_id FROM offline_sessions \
@@ -227,9 +233,20 @@ pub(crate) async fn refused_end(
     let Some(DbOfflineSessionId(session)) = session else {
         return Ok(None);
     };
-    let Some(end) = of_session(&mut *conn, fiscal_number, session)
+    let end = of_session(&mut *conn, fiscal_number, session).await?;
+    Ok(end.map(|end| (session, end)))
+}
+
+/// "The register's session cannot be closed because its END was refused": the register's `DRAINING`
+/// session whose END's last attempt is dead. Derived, never stored: it is gone when an attempt
+/// stands or the session is closed. Read by the status, the maintenance page and «Передати ще раз».
+pub(crate) async fn refused_end(
+    conn: &mut SqliteConnection,
+    fiscal_number: &str,
+) -> sqlx::Result<Option<RefusedEnd>> {
+    let Some((session, end)) = of_the_session_delivered(&mut *conn, fiscal_number)
         .await?
-        .filter(|end| end.dead)
+        .filter(|(_, end)| end.dead)
     else {
         return Ok(None);
     };

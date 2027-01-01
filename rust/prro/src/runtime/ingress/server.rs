@@ -1125,6 +1125,16 @@ pub async fn build_status_at(
         attention,
         end_refused.is_some(),
     );
+    let finalize_refused = crate::services::register_health::offline_session_finalize_refused(
+        main_pool,
+        fiscal_number,
+    )
+    .await
+    .map_err(read("offline_session_finalize_refused"))?;
+    attention = crate::services::register_health::attention_naming_the_refused_finalize(
+        attention,
+        finalize_refused,
+    );
     let over_https = crate::db::repositories::ingress_callers::settings(main_pool, fiscal_number)
         .await
         .map_err(read("ingress_caller_settings"))?

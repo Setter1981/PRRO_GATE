@@ -192,7 +192,7 @@ enum UpdateCmd {
 
 /// The commands that change the ledger — `reset-stop-mode`, `recheck-tip`, `recheck-document`, `check-held`,
 /// `resolve-operator-pending`, `go-offline`, `go-online`, `request-offline-codes`,
-/// `adopt-register`, `check-registration` (and the read-only `check-before-deregistration`) — work with
+/// `adopt-register`, `check-registration`, `deregister` (and the read-only `check-before-deregistration`) — work with
 /// the service running: the request goes to the service's control channel (`[control]`) and the
 /// SERVICE runs it, under the register's lock; with the service stopped the command runs by
 /// itself. With the service running but its channel unreachable they refuse (exit 69) and change
@@ -357,9 +357,10 @@ enum AdminCmd {
     /// Ask the tax service now whether it still holds the register (the maintenance page:
     /// "Перевірити реєстрацію каси"). The service asks by itself at its start and every
     /// `[registration] check_every_secs`; this puts the same question out of turn. Exit 0 —
-    /// registered (a block REGISTRATION_NOT_CONFIRMED is lifted); 65 — not registered: the first
-    /// such answer blocks the register, the same answer an hour or more later ends it for good
-    /// (DEREGISTERED) — asking more often does not shorten the hour; 75 — no answer that says.
+    /// registered (a register working offline because of the opposite answer returns online by
+    /// itself); 65 — not registered (REGISTRATION_NOT_CONFIRMED): nothing is sent until the tax
+    /// service says it is, meanwhile the register may work offline (go-offline); this never ends a
+    /// register — see `deregister`; 75 — no answer that says.
     /// Runs while the service runs (the service does it) or with it stopped.
     CheckRegistration {
         #[arg(long)]
@@ -367,6 +368,25 @@ enum AdminCmd {
         /// The register's fiscal number.
         #[arg(long = "fn")]
         fiscal_number: String,
+    },
+
+    /// The tax service no longer holds the register: finish it here FOR GOOD (DEREGISTERED — it
+    /// never issues a document again; nothing undelivered is delivered). The gateway never does
+    /// this by itself: the tax service's faults have answered "not registered" to registers that
+    /// were. Done only when its last word is "not registered", it first said so an hour ago or
+    /// more, and it says so again now (this command asks). Exit 65 — refused:
+    /// DEREGISTRATION_NOT_SUSPECTED, DEREGISTRATION_TOO_EARLY (with the seconds left),
+    /// REGISTER_IS_REGISTERED; 75 — DEREGISTRATION_CHECK_UNAVAILABLE, ask later; 64 — without
+    /// --i-am-sure. The maintenance page: "Зняти касу з обліку назавжди". Runs while the service
+    /// runs (the service does it) or with it stopped.
+    Deregister {
+        #[arg(long)]
+        config: PathBuf,
+        /// The register's fiscal number.
+        fiscal_number: String,
+        /// This cannot be undone.
+        #[arg(long)]
+        i_am_sure: bool,
     },
 
     /// B1 (part 2, §4.1) — resolve an `OUTCOME_OBSERVED + PENDING_APPLY` delivery reservation
@@ -1731,6 +1751,21 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 ledger_action(
                     &config,
                     ActionRequest::CheckRegistration { fiscal_number },
+                    None,
+                )
+                .await
+            }
+            AdminCmd::Deregister {
+                config,
+                fiscal_number,
+                i_am_sure,
+            } => {
+                ledger_action(
+                    &config,
+                    ActionRequest::Deregister {
+                        fiscal_number,
+                        i_am_sure,
+                    },
                     None,
                 )
                 .await

@@ -451,11 +451,8 @@ async fn past_168_hours_the_next_shift_is_not_opened_beside_a_closing_one() {
     assert_eq!(code_of(&open), MONTH_168H);
 }
 
-/// The tax service's last word is "not registered": that is the answer, whatever the clock says.
-#[tokio::test]
-async fn past_the_limits_a_standing_suspicion_answers_first() {
-    let rig = opened_shift(&[], vec![]).await;
-    rig.offline_for_36_hours().await;
+/// The tax service's last word is "not registered".
+async fn suspected(rig: &Rig) {
     sqlx::query(
         "INSERT INTO audit_log (entity_type, entity_id, event_type, severity) \
          VALUES ('node_state', ?, ?, 'WARNING')",
@@ -465,6 +462,15 @@ async fn past_the_limits_a_standing_suspicion_answers_first() {
     .execute(rig.app.db())
     .await
     .unwrap();
+}
+
+/// The tax service's last word is "not registered": that is the answer of an online register,
+/// whatever the clock says. A register that works offline is judged as without it, limits included.
+#[tokio::test]
+async fn past_the_limits_a_standing_suspicion_answers_first() {
+    let rig = opened_shift(&[], vec![]).await;
+    rig.offline_for_36_hours().await;
+    suspected(&rig).await;
     for mode in [NodeMode::Online, NodeMode::Offline] {
         rig.mode(mode).await;
         for state in [ShiftState::Opened, ShiftState::Closed] {
@@ -472,7 +478,11 @@ async fn past_the_limits_a_standing_suspicion_answers_first() {
             let before = rig.ledger().await;
             let key = format!("s-{}-{}", mode.as_str(), state.as_str());
             let sale = rig.drive(CLOCK_PAST_24H, "SELL", &key).await;
-            assert_eq!(code_of(&sale), "NODE_BLOCKED", "{key}");
+            let expected = match mode {
+                NodeMode::Online => "NODE_BLOCKED",
+                _ => told("SELL", state, mode),
+            };
+            assert_eq!(code_of(&sale), expected, "{key}");
             assert_eq!(rig.ledger().await, before, "{key}");
         }
     }
@@ -539,4 +549,44 @@ async fn on_a_stopped_register_a_second_close_is_answered_by_the_stop() {
     assert_eq!(state_of(&z), Some(DocState::Ack), "{z:?}");
     rig.mode(NodeMode::StopMode).await;
     a_second_close_is_refused(&rig, "NODE_STOP_MODE").await;
+}
+
+/// While the tax service says "not registered" a register that works offline issues documents, so a
+/// second close there is told of the shift (in `GOING_OFFLINE` the gate over the sale that waits
+/// `SENT` would say "wait"); an online one issues nothing and is told so.
+#[tokio::test]
+async fn under_a_suspicion_a_second_close_is_told_of_the_shift_only_offline() {
+    let no_answer = Err(DpsError::Transport("stub: no answer".into()));
+    let rig = opened_shift(&["SFN-SALE"], vec![no_answer]).await;
+    let sale = rig.drive(CLOCK_FRESH, "SELL", "sale").await;
+    assert_eq!(state_of(&sale), Some(DocState::Sent), "{sale:?}");
+    rig.offline_for_36_hours().await;
+    let z = rig.drive(CLOCK_FRESH, "Z_REPORT", "z").await;
+    assert_eq!(state_of(&z), Some(DocState::OfflineLocalAck), "{z:?}");
+    suspected(&rig).await;
+    for mode in [NodeMode::Offline, NodeMode::GoingOffline] {
+        rig.mode(mode).await;
+        for (state, code) in [
+            (
+                ShiftState::ClosingLocalPendingDrain,
+                "SHIFT_CLOSING_IN_FLIGHT",
+            ),
+            (ShiftState::Closed, "NO_OPEN_SHIFT"),
+        ] {
+            rig.shift_in(state).await;
+            for op in ["Z_REPORT", "SHIFT_CLOSE"] {
+                let before = rig.ledger().await;
+                let key = format!("{op}-{}-{code}", mode.as_str());
+                let again = rig.drive(CLOCK_FRESH, op, &key).await;
+                assert_eq!(code_of(&again), code, "{key}");
+                assert_eq!(rig.ledger().await, before, "{key}");
+            }
+        }
+    }
+
+    let rig = opened_shift(&["SFN-Z"], vec![receipt("SFN-Z")]).await;
+    let z = rig.drive(CLOCK_FRESH, "Z_REPORT", "z").await;
+    assert_eq!(state_of(&z), Some(DocState::Ack), "{z:?}");
+    suspected(&rig).await;
+    a_second_close_is_refused(&rig, "NODE_BLOCKED").await;
 }

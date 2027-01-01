@@ -60,6 +60,7 @@ use super::runtime::RuntimeView;
 use super::tax_answer::{self, Asked, Raw};
 use crate::db::models::enums::Severity;
 use crate::db::repositories::audit_log;
+use crate::db::repositories::delivery_reservation::HELD_TRANSIENT_HOLD_FROM_WHERE;
 
 /// How often the supervisor runs this tick.  Hardcoded — NO config knob, the same D6 precedent as
 /// `inbox_reaper::REAPER_TICK_INTERVAL` and the same value: with nothing held a tick is a single
@@ -134,25 +135,16 @@ pub async fn run_tick_for_fn_observed(
     view: &RuntimeView<'_>,
     fiscal_number: &str,
 ) -> anyhow::Result<Option<(HeldEvidence, Asked)>> {
-    // The fence-authoritative held reservation, narrowed to the TRANSIENT class. The narrowing is
-    // the scope of bd 6bj: a `-12` (`MacReseedPending`) or a `SubmittedUnknown` hold has its own
-    // resolution story and is not what this probe can speak to.
-    let row: Option<(Vec<u8>, i64, i64)> = sqlx::query_as(
+    // The fence-authoritative held reservation, narrowed to a hold the tax service is waited for:
+    // the ONE relation the resolver reads it by. The narrowing is the scope of bd 6bj: a `-12`
+    // (`MacReseedPending`) or a `SubmittedUnknown` hold has its own resolution story and is not what
+    // this probe can speak to.
+    let row: Option<(Vec<u8>, i64, i64)> = sqlx::query_as(&format!(
         "SELECT dr.reservation_id, fd.lnd, \
                 (SELECT COUNT(*) FROM transport_trace tt \
                   WHERE tt.document_id = fd.document_id AND tt.is_probe = 0) \
-         FROM delivery_reservation dr \
-         JOIN fiscal_documents fd \
-           ON fd.document_id = dr.document_id AND fd.fiscal_number = dr.fiscal_number \
-         JOIN node_state ns ON ns.fiscal_number = dr.fiscal_number \
-         WHERE dr.fiscal_number = ? \
-           AND dr.state = 'OUTCOME_OBSERVED' \
-           AND dr.apply_state = 'PENDING_APPLY' \
-           AND dr.routing_class = 'TransientRetry' \
-           AND dr.reservation_id = ns.active_delivery_reservation_id \
-           AND dr.authorized_generation = ns.delivery_generation \
-           AND fd.state = 'SENDING' LIMIT 1",
-    )
+         {HELD_TRANSIENT_HOLD_FROM_WHERE} AND dr.fiscal_number = ? LIMIT 1"
+    ))
     .bind(fiscal_number)
     .fetch_optional(pool)
     .await?;

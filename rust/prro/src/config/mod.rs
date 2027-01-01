@@ -699,6 +699,13 @@ pub struct OfflineCfg {
     /// How long one connection attempt may take, milliseconds (100..=10000).
     #[serde(default = "default_auto_enter_probe_timeout_ms")]
     pub auto_enter_probe_timeout_ms: u64,
+    /// Move an `ONLINE` register to OFFLINE by itself, when a request arrives, while the tax
+    /// service says it is not registered (`services::registration_check`) — by the same rules as an
+    /// outage (`auto_entry::enter`), but its own switch: `auto_enter_on_unreachable` does not
+    /// matter. Default `false` (the operator, 2026-12-31): the register goes offline by a person's
+    /// order (`go-offline`) and refuses online documents until then.
+    #[serde(default)]
+    pub auto_enter_on_not_registered: bool,
 
     /// Ask the tax service for offline codes by itself when a register is running low
     /// (`services::offline_sync::auto_replenish`): ONLINE, shift OPENED, nothing of an
@@ -743,6 +750,7 @@ impl Default for OfflineCfg {
             auto_enter_on_unreachable: true,
             auto_enter_probe_attempts: default_auto_enter_probe_attempts(),
             auto_enter_probe_timeout_ms: default_auto_enter_probe_timeout_ms(),
+            auto_enter_on_not_registered: false,
             auto_replenish_codes: true,
             auto_replenish_min_free: default_auto_replenish_min_free(),
             auto_replenish_batch: default_auto_replenish_batch(),

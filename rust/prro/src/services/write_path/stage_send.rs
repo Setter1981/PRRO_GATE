@@ -2096,7 +2096,8 @@ pub enum ResendVerdict {
     /// `-12` whose `store` names the held document's OWN content hash: the tax service already holds
     /// the document. NOT an acceptance — the fiscal number must still come from `lastChk`.
     AlreadyHeld,
-    /// No answer came back (transport failure, timeout, `-4`, undecodable, …): nothing learnt.
+    /// No answer came back (transport failure, timeout, `-4`, undecodable, …), or it was `-13`, "this
+    /// register is not registered", which says nothing about the document: nothing learnt.
     Unanswered { detail: String },
     /// An answer that is neither an id nor our own `-12`: another refusal code, a `-12` naming
     /// another hash or none readable, or an OK without an id. The hold stays.
@@ -2135,6 +2136,13 @@ pub fn resend_verdict(answer: &Result<CheckAck, DpsError>, own: &[u8; 32]) -> Re
             if super::mac_recovery::regex_extract_store_hash(message) == Some(*own) =>
         {
             ResendVerdict::AlreadyHeld
+        }
+        // About the register, not the document (bd `PRRO_GATE-6ax5`): as good as no answer. A
+        // `Refused` would be a person's for good (`held_resolution::hold_needs_a_person`).
+        Err(e) if crate::services::registration_check::is_not_registered(e) => {
+            ResendVerdict::Unanswered {
+                detail: truncate_msg(&e.to_string()),
+            }
         }
         Err(e) => {
             let (code, _kind, message) = extract_wire_forensics(e);
@@ -2474,7 +2482,10 @@ pub(crate) async fn resend_held(
             (None, Some(server_fiscal_no.clone()), None)
         }
         ResendVerdict::Refused { code, detail } => (*code, None, Some(detail.clone())),
-        ResendVerdict::Unanswered { detail } => (None, None, Some(detail.clone())),
+        // A `-13` has a code and is no answer about the document.
+        ResendVerdict::Unanswered { detail } => {
+            (completion.server_status_code, None, Some(detail.clone()))
+        }
         _ => (completion.server_status_code, None, None),
     };
     // A `-12` naming a tip that is NOT ours: the tax service's chain ends somewhere we do not know.

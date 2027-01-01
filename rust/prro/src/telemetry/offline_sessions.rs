@@ -287,7 +287,10 @@ async fn one(
              AND dr.evidence_kind NOT IN ('Accepted','PreconditionFailed','SigningFailed') \
              AND NOT (dr.evidence_kind = 'Rejected' AND fd.offline_fiscal_no IS NULL \
                       AND COALESCE(dr.node_effect, '') \
-                        NOT IN ('MacReseedPending','OperatorEscalation')))"
+                        NOT IN ('MacReseedPending','OperatorEscalation') \
+                      AND NOT (dr.evidence_text = 'NotRegisteredRro' \
+                               AND fd.doc_type = 'OFFLINE_SESSION_END' \
+                               AND fd.state <> 'REJECTED')))"
     ))
     .bind(fiscal_number)
     .bind(&id.as_bytes()[..])

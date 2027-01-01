@@ -32,6 +32,7 @@ use prro::runtime::supervisor::{
     drain_tick_for_testing, probe_tick_for_testing, HeldProbeLoopForTesting,
 };
 use prro::services::reconciliation::delivery_resume;
+use prro::services::reconciliation::operator_completion::DeliverRestRefused;
 use prro::services::reconciliation::RuntimeView;
 use prro::services::time_budget::{compute_budgets_for_fn, SystemClock};
 use prro::services::write_path::AutoZOutcome;
@@ -586,7 +587,8 @@ async fn pinned_the_next_shift_is_refused_while_the_closing_z_waits_for_its_conf
 }
 
 /// "Not accepted" over the held Z with the next shift beside it: both rulings are refused (the
-/// rollback is not built across a shift boundary) and change nothing — before the resend and after
+/// rollback is not built across a shift boundary; the Z ruled out would open its shift again beside
+/// the next one), each by its own name, and change nothing — before the resend and after
 /// the tax service refused it, the register then stopped, both shifts where they were and neither
 /// in manual reconciliation. The way out is the delivery: «Передати ще раз», the cause removed.
 #[tokio::test]
@@ -602,14 +604,27 @@ async fn neither_not_accepted_ruling_over_the_z_beside_the_next_shift() {
         assert_clean(pool).await;
     };
     let neither_ruling = || async {
-        for resolution in ["not-accepted-offline", "not-accepted-offline-deliver-rest"] {
-            let ruled = ruling(&g, resolution, None).await;
-            assert!(
-                matches!(ruled, Err(AdminError::ResolutionRefusedAcrossShifts { .. })),
-                "{resolution}: {ruled:?}"
-            );
-            both_stand().await;
-        }
+        let cancel = ruling(&g, "not-accepted-offline", None).await;
+        assert!(
+            matches!(
+                cancel,
+                Err(AdminError::ResolutionRefusedAcrossShifts { .. })
+            ),
+            "{cancel:?}"
+        );
+        both_stand().await;
+        let deliver = ruling(&g, "not-accepted-offline-deliver-rest", None).await;
+        assert!(
+            matches!(
+                deliver,
+                Err(AdminError::DeliverRestRefused {
+                    refusal: DeliverRestRefused::DetachedShiftClose,
+                    ..
+                })
+            ),
+            "{deliver:?}"
+        );
+        both_stand().await;
     };
     g.tax.last_chk_down(false);
     neither_ruling().await;
@@ -713,11 +728,12 @@ async fn ruling(
 
 /// Two shifts offline, the drain's send `reject_at` definitely refused (2 — the detached shift's
 /// sale, 5 — the current one's): the register stops with BOTH shifts in manual reconciliation. Every
-/// way out but one is refused, each by its own code, and changes no document, shift, reservation,
-/// session or code: resuming before a ruling; either "not accepted" ruling (operator's decision 3);
-/// the release by a senior cashier's Z; an `Accepted` the tax service does not confirm. The one way:
-/// the cause removed, «Передати ще раз» sends the same bytes, they are accepted, and BOTH shifts go
-/// back to what they were; the drain delivers the rest and closes the first.
+/// way out that keeps the receipt but one is refused, each by its own code, and changes no document,
+/// shift, reservation, session or code: resuming before a ruling; "not accepted — cancel the rest"
+/// (operator's decision 3); the release by a senior cashier's Z; an `Accepted` the tax service does
+/// not confirm. The one way: the cause removed, «Передати ще раз» sends the same bytes, they are
+/// accepted, and BOTH shifts go back to what they were; the drain delivers the rest and closes the
+/// first. (Giving the receipt up and delivering the rest: `ruling_across_shifts.rs`.)
 async fn two_stopped_shifts(reject_at: usize) {
     let g = gateway(Seam::Open).await;
     let pool = g.app.db();
@@ -778,13 +794,11 @@ async fn two_stopped_shifts(reject_at: usize) {
         }
         other => panic!("not refused: {other:?}"),
     }
-    for resolution in ["not-accepted-offline", "not-accepted-offline-deliver-rest"] {
-        let ruled = ruling(&g, resolution, None).await;
-        assert!(
-            matches!(ruled, Err(AdminError::ResolutionRefusedAcrossShifts { .. })),
-            "{resolution}: {ruled:?}"
-        );
-    }
+    let ruled = ruling(&g, "not-accepted-offline", None).await;
+    assert!(
+        matches!(ruled, Err(AdminError::ResolutionRefusedAcrossShifts { .. })),
+        "{ruled:?}"
+    );
     assert_eq!(
         refused(&g, CASHIER_A, Z, "senior-z").await,
         (422, "SHIFT_RELEASE_NODE_MODE".to_string())

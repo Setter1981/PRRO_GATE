@@ -4625,6 +4625,7 @@ fn wire_to_result(wr: WireResponse) -> Result<CheckAck, DpsError> {
                 message: "fuzz: the session's document refused".to_string(),
             }),
             crate::op::Aim::Unreadable => wire_to_result(WireResponse::Superseded),
+            crate::op::Aim::NotRegistered => wire_to_result(WireResponse::NotRegistered),
         },
     }
 }

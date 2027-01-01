@@ -89,6 +89,10 @@ pub enum LinkState {
 /// The phase of the calls a person's read-only action makes (`OperatorAction::writes_nothing`).
 pub const READ_ONLY_ACTION: &str = "operator, read-only";
 
+/// The phase of the calls a person's `deregister` makes: the one action whose question may end in
+/// the verdict.
+pub const DEREGISTRATION: &str = "operator, deregister";
+
 /// The kind of a wire call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CallKind {
@@ -305,6 +309,10 @@ pub struct LinkChannel {
     refused_sends: Mutex<Vec<(String, Option<[u8; 32]>)>>,
     /// How many of a register's next ENDs are refused, and with what code.
     refuse_ends: Mutex<HashMap<String, (usize, i32)>>,
+    /// The document (hex) of a register to be refused the next time it is sent.
+    refuse_document: Mutex<HashMap<String, String>>,
+    /// The documents so refused since the lane last took them: the register and the document.
+    refused_documents: Mutex<Vec<(String, String)>>,
     /// The calls made with an END since the lane last took them.
     ends: Mutex<Vec<EndSend>>,
     /// How far the rounds have moved the clock, and when the case began.
@@ -373,6 +381,8 @@ impl LinkChannel {
             readings: Mutex::new(Vec::new()),
             refused_sends: Mutex::new(Vec::new()),
             refuse_ends: Mutex::new(HashMap::new()),
+            refuse_document: Mutex::new(HashMap::new()),
+            refused_documents: Mutex::new(Vec::new()),
             ends: Mutex::new(Vec::new()),
             passed_secs: AtomicU64::new(0),
             began: Instant::now(),
@@ -420,6 +430,17 @@ impl LinkChannel {
     /// `secs` have passed for the lane.
     pub fn time_passes(&self, secs: u64) {
         self.passed_secs.fetch_add(secs, Ordering::SeqCst);
+    }
+
+    /// The lane's clock now, as [`Reading::at_secs`] tells it.
+    pub fn now_secs(&self) -> u64 {
+        self.passed_secs.load(Ordering::SeqCst) + self.began.elapsed().as_secs()
+    }
+
+    /// How many answers to the registration question wait to be taken, and the last of them.
+    pub fn readings_so_far(&self) -> (usize, Option<Reading>) {
+        let readings = self.readings.lock().unwrap();
+        (readings.len(), readings.last().cloned())
     }
 
     /// The answers to the registration question since the last call of this.
@@ -475,6 +496,49 @@ impl LinkChannel {
             refused,
         });
         refused
+    }
+
+    // ── a document of the backlog (see `lane::boundary`) ────────────────────────────
+
+    /// The register's document `document_id` (hex) is refused the next time it is sent and the
+    /// answer comes back, once; `None` — no more.
+    pub fn refuse_document(&self, fn_id: &str, document_id: Option<String>) {
+        let mut marks = self.refuse_document.lock().unwrap();
+        match document_id {
+            Some(id) => marks.insert(fn_id.to_string(), id),
+            None => marks.remove(fn_id),
+        };
+    }
+
+    /// The register's document still to be refused.
+    pub fn to_be_refused(&self, fn_id: &str) -> Option<String> {
+        self.refuse_document.lock().unwrap().get(fn_id).cloned()
+    }
+
+    /// The documents refused since the last call of this.
+    pub fn take_refused_documents(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.refused_documents.lock().unwrap())
+    }
+
+    /// The refusal of this document, if it is the one marked; the mark is used up. By its id: a
+    /// re-chain changes its hash.
+    async fn document_refused(&self, fn_id: &str, hash: Option<[u8; 32]>) -> Option<i32> {
+        let marked = self.to_be_refused(fn_id)?;
+        let sent: Option<String> = sqlx::query_scalar(
+            "SELECT lower(hex(document_id)) FROM fiscal_documents \
+             WHERE fiscal_number = ? AND unsigned_xml_sha256 = ?",
+        )
+        .bind(fn_id)
+        .bind(hash?.to_vec())
+        .fetch_optional(&self.pool)
+        .await
+        .unwrap();
+        sent.filter(|id| *id == marked).map(|id| {
+            self.refuse_document(fn_id, None);
+            let met = (fn_id.to_string(), id);
+            self.refused_documents.lock().unwrap().push(met);
+            crate::lane::boundary::REFUSED
+        })
     }
 
     // ── the offline codes ──────────────────────────────────────────────────────────
@@ -907,12 +971,16 @@ impl LinkChannel {
             }
         }
         let served = verdict == Verdict::Serve;
-        let refused = self.end_refused(&envelope.rro_fn, hash, served).await;
+        let end_refused = self.end_refused(&envelope.rro_fn, hash, served).await;
+        let refused = match end_refused {
+            None if served => self.document_refused(&envelope.rro_fn, hash).await,
+            end => end,
+        };
         match verdict {
             Verdict::Serve => {
                 self.count_served(CallKind::Send);
                 match refused {
-                    Some(code) => refused_reply(code, "stub: the END is refused"),
+                    Some(code) => refused_reply(code, "stub: the document is refused"),
                     None => self.deliver(envelope).await,
                 }
             }
@@ -1098,7 +1166,7 @@ impl DpsChannel for LinkChannel {
         .await
         .map_err(|e| DpsError::Internal(format!("link: the register when it asked: {e}")))?;
         let registered = !self.not_registered(&fn_id, CallKind::Info);
-        let at_secs = self.passed_secs.load(Ordering::SeqCst) + self.began.elapsed().as_secs();
+        let at_secs = self.now_secs();
         self.readings.lock().unwrap().push(Reading {
             fn_id,
             registered,

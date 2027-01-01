@@ -406,6 +406,43 @@ pub fn attention_naming_the_certificate(
     reasons
 }
 
+/// The offline session being delivered cannot be closed: the drain's last step was refused
+/// (`backlog_drain::record_finalize_refused`, one row per session and reason), and the drain is
+/// refused again on every tick until somebody removes the cause. Of the register's session that is
+/// `DRAINING` now: closed, or sold in again after an interruption, it is nobody's trouble. Derived,
+/// never stored. The status and the maintenance page ask this one. Reads only.
+pub(crate) async fn offline_session_finalize_refused(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM offline_sessions s \
+           JOIN audit_log a ON a.entity_type = 'node_state' AND a.entity_id = s.fiscal_number \
+            AND a.event_type = ?2 \
+            AND json_extract(a.event_payload_json, '$.session_id') \
+                = lower(hex(s.offline_session_id)) \
+          WHERE s.fiscal_number = ?1 AND s.state = 'DRAINING')",
+    )
+    .bind(fiscal_number)
+    .bind(super::offline_sync::backlog_drain::FINALIZE_REFUSED_EVENT)
+    .fetch_one(pool)
+    .await
+}
+
+/// `attention` of a register whose offline session cannot be closed
+/// ([`offline_session_finalize_refused`]): `OFFLINE_SESSION_FINALIZE_REFUSED`, last. Otherwise
+/// `attention` as it is.
+pub fn attention_naming_the_refused_finalize(
+    attention: Vec<&'static str>,
+    finalize_refused: bool,
+) -> Vec<&'static str> {
+    let mut reasons = attention;
+    if finalize_refused {
+        reasons.push("OFFLINE_SESSION_FINALIZE_REFUSED");
+    }
+    reasons
+}
+
 /// [`attention_with_detached`] for a register that may sell offline with a document held for
 /// its delivery (`held_selling_offline`, [`delivery_held_selling_offline`]): the register sells,
 /// but the held document waits for the tax service, and if it does not heal by itself it needs

@@ -725,6 +725,74 @@ async fn t3_an_unreadable_answer_is_not_sent_again() {
     assert_refused_changing_nothing(&g, 64, "DELIVERY_RETRY_CLASS_NOT_RETRIED", true).await;
 }
 
+/// What the door's own permit says of the register's hold under the operator's authority, in a
+/// transaction of its own, as `resend_held` asks it.
+async fn the_operators_permit(pool: &SqlitePool) -> Result<&'static str, String> {
+    use prro::db::repositories::delivery_reservation::{
+        authorize_resend_as_for_testing, ResendAuthority,
+    };
+    let (reservation, envelope): (Vec<u8>, Vec<u8>) = sqlx::query_as(
+        "SELECT reservation_id, envelope_hash FROM delivery_reservation \
+         WHERE fiscal_number = ? AND apply_state = 'PENDING_APPLY'",
+    )
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let reservation: [u8; 16] = reservation.try_into().unwrap();
+    let envelope: [u8; 32] = envelope.try_into().unwrap();
+    prro::db::tx::with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            let authority = ResendAuthority::operator(None);
+            let permit =
+                authorize_resend_as_for_testing(tx, reservation, &envelope, &authority).await;
+            Ok::<_, anyhow::Error>(match permit {
+                Ok(_) => Ok("permitted"),
+                Err(refused) => Err(format!("{refused:?}")),
+            })
+        })
+    })
+    .await
+    .expect("the transaction runs")
+}
+
+/// T3 is judged twice: by the checks of the press, and by the door's permit in the transaction that
+/// would spend the attempt. The checks speak first, so the permit is asked here itself, over the
+/// same hold right after the refused press: a hold that is not the session's END and whose class is
+/// not sent again gets no permit — a drain's (`-4`) and an online sale's (`-6`) — and no attempt is
+/// spent.
+#[tokio::test]
+async fn t3_the_doors_own_permit_refuses_a_class_not_sent_again() {
+    for (online, code, class) in [
+        (false, -4, "ProbeRequired"),
+        (true, -6, "OperatorEscalation"),
+    ] {
+        let g = gateway(Seam::Closed).await;
+        let pool = g.app.db();
+        let held = if online {
+            issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
+            g.tax.reject_send_with(0, code);
+            drive(&g, CASHIER_A, "SELL", "online-sell", CASH_SALE).await;
+            "online-sell"
+        } else {
+            stopped_online_shift(&g, code).await;
+            "offline-sell-2"
+        };
+        assert_eq!(doc_state(pool, held).await, "SENDING", "fixture: held");
+        let_the_window_pass(pool).await;
+        assert_refused_changing_nothing(&g, 64, "DELIVERY_RETRY_CLASS_NOT_RETRIED", true).await;
+
+        let before = ledger(pool).await;
+        assert_eq!(
+            the_operators_permit(pool).await,
+            Err(format!("ClassNotRetried {{ class: Some({class:?}) }}")),
+            "{held}: no permit"
+        );
+        assert_eq!(ledger(pool).await, before, "{held}: nothing changed");
+        assert_eq!(wire_attempts(pool, held).await, 1, "{held}: none spent");
+    }
+}
+
 /// T4 — a hold boot rebuilt around a lost `node_state` row (its NC-03 mark on the register).
 #[tokio::test]
 async fn t4_a_restored_hold_is_refused() {

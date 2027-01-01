@@ -386,24 +386,6 @@ async fn c3_an_online_document_has_no_rest() {
     refused_by_name(&g, "DELIVER_REST_NOT_AN_OFFLINE_DOCUMENT").await;
 }
 
-/// c3. A shift closed offline and not delivered, the next one opened: refused as the other ruling is.
-#[tokio::test]
-async fn c3_a_detached_shift_refuses_both_rulings() {
-    let g = gateway(Seam::Open).await;
-    g.tax.check_the_chain();
-    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
-    go_offline(&g, 10).await;
-    issue(&g, CASHIER_A, "SELL", "sale-1", CASH_SALE).await;
-    issue(&g, CASHIER_A, "Z_REPORT", "offline-z", NO_GOODS).await;
-    issue(&g, CASHIER_A, "SHIFT_OPEN", "offline-open", NO_GOODS).await;
-    issue(&g, CASHIER_A, "SELL", "sale-2", CASH_SALE).await;
-    link_back(&g).await;
-    held(&g, 1, true).await;
-    refused_by_name(&g, "closed offline and not yet delivered").await;
-    let other = rule_with(&g, CANCEL_REST, None).await;
-    assert_eq!(rule_with(&g, DELIVER_REST, None).await, other);
-}
-
 /// The page over a held sale: with receipts behind it both rulings are offered, each saying what
 /// becomes of them; with none, the one there always was.
 #[tokio::test]
@@ -418,6 +400,61 @@ async fn the_page_offers_both_rulings_only_with_documents_behind() {
         assert_eq!(html.contains(PAGE_PLAIN), !both, "{sales}");
         assert!(!html.contains("Передати решту не можна"));
     }
+}
+
+/// The "not accepted" rulings the page offers, in its order, each by its value.
+fn not_accepted_offered(html: &str) -> Vec<&str> {
+    html.split("name=\"resolution\" value=\"")
+        .skip(1)
+        .filter_map(|after| after.split('"').next())
+        .filter(|value| value.starts_with("not-accepted"))
+        .collect()
+}
+
+/// The document of request `held_one` is held with nothing undelivered behind it: the page offers
+/// one ruling, its label the plain one, and does not explain why there is no other.
+async fn one_ruling_and_no_explanation(g: &Gateway, held_one: &str) {
+    let pool = g.app.db();
+    assert_eq!(doc_state(pool, held_one).await, "SENDING", "fixture");
+    assert!(!states(&docs(pool).await).contains(&OLA), "nothing behind");
+    let html = page(g).await;
+    assert_eq!(not_accepted_offered(&html), [CANCEL_REST], "{held_one}");
+    assert_eq!(html.matches(PAGE_PLAIN).count(), 1, "{held_one}");
+    assert!(!html.contains(DELIVER_REST), "{held_one}");
+    for refused in ["Передати", "Скасувати"] {
+        let why = format!("{refused} решту не можна");
+        assert!(!html.contains(&why), "{held_one}: the page says «{why}…»");
+    }
+}
+
+/// A held sale: one ruling with nothing behind it, both with one sale behind it.
+#[tokio::test]
+async fn the_page_offers_one_ruling_over_a_sale_with_nothing_behind() {
+    let g = gateway(Seam::Closed).await;
+    backlog(&g, CASHIER_A, 2).await;
+    held(&g, 2, true).await;
+    one_ruling_and_no_explanation(&g, "sale-2").await;
+
+    let g = gateway(Seam::Closed).await;
+    backlog(&g, CASHIER_A, 3).await;
+    held(&g, 2, true).await;
+    let html = page(&g).await;
+    assert_eq!(not_accepted_offered(&html), [DELIVER_REST, CANCEL_REST]);
+}
+
+/// A shift's offline opening held: "deliver the rest" is refused by its type, but with nothing
+/// behind it there is no rest to explain that about.
+#[tokio::test]
+async fn the_page_explains_nothing_over_an_opening_with_nothing_behind() {
+    let g = gateway(Seam::Closed).await;
+    g.tax.check_the_chain();
+    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "first-open", NO_GOODS).await;
+    issue_online(&g, CASHIER_A, "Z_REPORT", "first-z", NO_GOODS).await;
+    go_offline(&g, 10).await;
+    issue(&g, CASHIER_A, "SHIFT_OPEN", "offline-open", NO_GOODS).await;
+    link_back(&g).await;
+    held(&g, 1, true).await;
+    one_ruling_and_no_explanation(&g, "offline-open").await;
 }
 
 /// "Deliver the rest" pressed on the page: the question it asks first says how many receipts will be
