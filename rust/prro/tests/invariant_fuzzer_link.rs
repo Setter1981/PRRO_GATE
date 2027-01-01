@@ -217,6 +217,103 @@ fn harness_link_session_end() {
     );
 }
 
+/// The link lane with a shift closed offline beside the next one when a document of the backlog is
+/// held — refused by the tax service, or its send lost — and a person rules on it
+/// (`lane::boundary`): one or two registers in one gateway, one link.
+#[test]
+fn harness_link_shift_boundary() {
+    let cases = link_cases(fuzz_cases());
+    let config = ProptestConfig {
+        cases,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer_link.shift_boundary.regressions"
+        )))),
+        max_shrink_iters: 48,
+        ..ProptestConfig::default()
+    };
+    let strategy = (1..=2usize)
+        .prop_flat_map(|regs| lane::boundary::case(regs).prop_map(move |ops| (regs, ops)));
+    let result = TestRunner::new(config).run(&strategy, |(regs, ops)| {
+        lane::run_case(regs, &ops);
+        Ok(())
+    });
+    // The lane's own counters are its own harnesses' to demand.
+    lane::print_stats("harness_link_shift_boundary", cases, fuzz_cases());
+    let not_reached = lane::boundary::print_boundary();
+    if let Err(e) = result {
+        panic!("harness_link_shift_boundary: {e}");
+    }
+    assert!(
+        not_reached.is_empty() || !reach_is_demanded(cases),
+        "\nTRACE harness_link_shift_boundary: REACH — not reached once in {cases} new cases (a \
+         generator defect): {not_reached:?}"
+    );
+}
+
+/// Two days of an outage, the first closed, the second open unless `closed`; the `nth` document of
+/// the backlog — 0 the session's BEGIN, 1 and 2 the first day's sales, 3 its Z, 4 the next opening,
+/// 5 and 6 the second day's sales, 7 its Z — refused; then the press.
+fn ruled_over_a_boundary(closed: bool, nth: usize, press: lane::person::Press) -> Vec<lane::Op> {
+    let kinds = [lane::Kind::Sale; 2];
+    let mut ops = lane::boundary::outage(0, &kinds, closed, nth, true);
+    ops.extend([lane::Op::Person { reg: 0, press }, lane::Op::Ticks(3)]);
+    ops
+}
+
+const DELIVER_THE_REST: lane::person::Press = lane::person::Press::DeliverRest { truthful: true };
+const CANCEL_THE_REST: lane::person::Press = lane::person::Press::Rule { truthful: true };
+
+/// The directed twin of the lane's common case (bd `PRRO_GATE-dary`): a receipt of the shift closed
+/// offline, and one of the shift open now, is given up and the rest delivered; "cancel the rest" is
+/// refused and that way out taken.
+#[test]
+fn a_receipt_is_given_up_beside_a_shift_closed_offline() {
+    for press in [DELIVER_THE_REST, CANCEL_THE_REST] {
+        for nth in [1, 2, 5, 6] {
+            lane::run_case(1, &ruled_over_a_boundary(false, nth, press));
+        }
+    }
+    met(&[
+        lane::boundary::RECEIPT_GIVEN_UP,
+        lane::boundary::Z_NAMES_THE_RECEIPT,
+        lane::person::REST_BESIDE_A_DETACHED_SHIFT,
+        lane::person::CANCEL_REFUSED_AT_A_BOUNDARY,
+    ]);
+}
+
+/// The cases of this test did meet what they are for.
+fn met(names: &[&str]) {
+    let not_reached = lane::boundary::print_boundary();
+    let missed: Vec<&&str> = (names.iter())
+        .filter(|name| not_reached.contains(*name))
+        .collect();
+    assert!(missed.is_empty(), "the cases never met: {missed:?}");
+}
+
+/// The Z of the shift that stands closed is given up by neither ruling, by name; «Передати ще раз»
+/// delivers it. The session's BEGIN and the next opening likewise.
+#[test]
+fn the_z_of_a_shift_closed_offline_is_only_sent_again() {
+    for press in [DELIVER_THE_REST, CANCEL_THE_REST] {
+        for nth in [3, 0, 4] {
+            lane::run_case(1, &ruled_over_a_boundary(false, nth, press));
+        }
+    }
+    met(&[
+        lane::person::CLOSED_SHIFTS_Z_ONLY_SENT,
+        lane::boundary::SENT_AGAIN,
+    ]);
+}
+
+/// The current shift's own Z is given up beside the closed one: the ruling takes the current shift
+/// back itself, the closed one comes back with it.
+#[test]
+fn the_current_shifts_z_is_given_up_beside_a_shift_closed_offline() {
+    lane::run_case(1, &ruled_over_a_boundary(true, 7, DELIVER_THE_REST));
+    met(&[lane::boundary::CURRENT_Z_GIVEN_UP]);
+}
+
 /// The witness: a Z with no answer (the process died at its `lastChk`), the next shift opened and
 /// answered, then the old Z replayed and answered done — the shift is the NEW one, open.
 #[test]

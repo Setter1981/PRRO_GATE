@@ -61,7 +61,10 @@
 //!   one arithmetic with what was asked, answered, and counted in the shift's Z, and no later
 //!   signature changes it: [`rounding`], `cash_line`;
 //! - P16 (a ruling is stored only when the tax service was asked and did not disprove it), after
-//!   every ruling pressed: [`person`].
+//!   every ruling pressed: [`person`];
+//! - B1, B2 (a ruling over a refused document of the backlog gives every shift back and names the Z
+//!   that still counts the document), demanded where a shift closed offline stands beside the next
+//!   one: [`boundary`].
 //!
 //! The numbers are the planner's: [`K`] = 8 rounds, [`B`] = 90 rounds, G4's wait 8 rounds, G3's
 //! count 3. P3's "issued" is production's one definition (`fiscal_documents::is_issued`); P2's is
@@ -99,6 +102,8 @@ use super::link::{CallKind, CodesFault, Fate, LinkState};
 use super::read_fault::FaultKind;
 use super::reads::Reads;
 
+#[path = "boundary.rs"]
+pub mod boundary;
 #[path = "codes.rs"]
 pub mod codes;
 #[path = "person.rs"]
@@ -274,6 +279,12 @@ pub enum Op {
         reg: usize,
         answers: usize,
         code: i32,
+    },
+    /// The `nth` (modulo) undelivered document of the register's backlog is definitely refused the
+    /// next time it is sent ([`boundary`]).
+    DocRefused {
+        reg: usize,
+        nth: usize,
     },
     /// The start variant: the config's `[offline] auto_enter_on_not_registered` is on
     /// ([`registration`]). Taken by [`Case::new`], wherever it stands.
@@ -892,6 +903,13 @@ pub struct Case {
     had_a_refused_end: HashSet<String>,
     /// The ENDs refused `-5` in this step: the send stage writes one Critical row for each.
     refused_in_this_step: usize,
+    /// A register's shifts before the round in which a document of its backlog may be refused
+    /// ([`boundary`]).
+    before_the_stop: HashMap<String, Vec<(String, String)>>,
+    /// The registers stopped over a refused document, until a person settles it.
+    stops: HashMap<String, boundary::Stop>,
+    /// The documents refused in this step.
+    documents_refused_now: usize,
     /// The command of the step's last request (the fault counters').
     asked: &'static str,
     /// Every answer given, for P12 ([`terminal`]).
@@ -965,6 +983,9 @@ impl Case {
             refused_ends: HashMap::new(),
             had_a_refused_end: HashSet::new(),
             refused_in_this_step: 0,
+            before_the_stop: HashMap::new(),
+            stops: HashMap::new(),
+            documents_refused_now: 0,
             asked: "",
             given: Vec::new(),
             key_was_free: false,
@@ -1392,6 +1413,7 @@ impl Case {
                 let fn_id = self.lane.registers[*reg].fn_id.clone();
                 self.lane.link.refuse_ends(&fn_id, *answers, *code);
             }
+            Op::DocRefused { reg, nth } => self.a_document_will_be_refused(*reg, *nth).await,
             Op::OtherProgramBefore { .. } | Op::Codes(_) | Op::OfflineOnNotRegistered => {}
         }
     }
@@ -1409,7 +1431,9 @@ impl Case {
             };
             let state = self.lane.link.state();
             let returning = self.returning_under_a_suspicion().await;
+            self.before_a_refusal().await;
             let alive = self.lane.ticks(1).await;
+            self.refusals_met();
             let events = self.lane.link.take_events();
             self.look_at_events(&events).await;
             self.registration_look(&events).await;
@@ -1720,6 +1744,9 @@ impl Case {
         self.p10_codes(&rows, &calls).await;
         let mut admitted = self.codes_rows_admitted(&rows, &calls).await;
         admitted.extend(self.rows_of_a_refused_end(&rows));
+        // (A start's drain may meet the refusal too.)
+        self.refusals_met();
+        admitted.extend(self.rows_of_a_refused_document(&rows));
         self.p6_no_critical_row(&rows, gaps_before, &gaps_after, &admitted);
         if let Some((last, ..)) = rows.last() {
             self.audit_mark = *last;
@@ -2080,9 +2107,12 @@ impl Case {
                 return;
             }
         }
+        // Stopped over a document the tax service refused: a person's ([`boundary`]).
+        let a_persons =
+            refused_code == Some("NODE_STOP_MODE") && self.waits_for_a_ruling(reg, &now);
         // A truthful ruling cancelled the shift's own Z or opening: the product stops the shift
         // for the person's next act (admin-runbook §3.5).
-        if refused_code.is_some() && self.shift_cancelled_by_a_ruling(reg).await {
+        if a_persons || (refused_code.is_some() && self.shift_cancelled_by_a_ruling(reg).await) {
             return;
         }
         // The next END of its session waits for its hour (bd `PRRO_GATE-ljsc`).
@@ -2136,6 +2166,7 @@ impl Case {
         self.reads_all_clear();
         for r in &self.lane.registers {
             self.lane.link.refuse_ends(&r.fn_id, 0, 0);
+            self.lane.link.refuse_document(&r.fn_id, None);
         }
         let mut ruled: HashSet<String> = HashSet::new();
         let mut rounds = 0;
@@ -2398,7 +2429,8 @@ impl Case {
 
     /// P6 — no Critical row outside an open gap (G2, G3, G4), a READ finding's window, a person's
     /// own action, a codes finding ([`codes::CODES_FINDINGS`]) or the tax service's refusal of an
-    /// END ([`session_end`]) — the last two in `admitted`, by `audit_id`.
+    /// END ([`session_end`]) or of a document of the backlog ([`boundary`]) — the last three in
+    /// `admitted`, by `audit_id`.
     fn p6_no_critical_row(
         &self,
         rows: &[AuditRow],
