@@ -555,6 +555,14 @@ impl Reading {
         matches!(self, Self::NoAnswer | Self::SaysNothing(_))
     }
 
+    /// The question was refused with `-13`, "this register is not registered" (bd
+    /// `PRRO_GATE-6ax5`): about the register, nothing about its documents. For a document of the
+    /// drain it is as good as no answer — the register goes on selling offline.
+    pub fn is_not_registered(self) -> bool {
+        matches!(self, Self::Refused { code }
+            if crate::services::registration_check::is_not_registered_code(code))
+    }
+
     /// The answer is older than what the ledger proves the tax service has taken: "no document"
     /// although something stands before the subject, an older document of ours, a code request with
     /// a later document of ours taken after it. To be asked again; it says nothing for or against

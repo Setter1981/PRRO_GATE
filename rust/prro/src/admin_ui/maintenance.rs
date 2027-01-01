@@ -8,7 +8,9 @@
 //! офлайн-коди, прийняти касу
 //! з ДПС, прийняти касу заново (`adopt-register --resume-after-other-program`); and the
 //! READ-ONLY «Перевірити перед зняттям з обліку» (`check-before-deregistration`, in every mode),
-//! «Перевірити реєстрацію каси» (`check-registration`, in every mode but the final one).
+//! «Перевірити реєстрацію каси» (`check-registration`, in every mode but the final one) and
+//! «Зняти касу з обліку назавжди» (`deregister`, only while the tax service says that the register
+//! is not registered).
 //!
 //! Every action is run by the SERVICE, through the same [`ActionRunner`] the command line's
 //! control channel uses ([`crate::operator_actions`]) — the same checks, refusals and audit
@@ -33,20 +35,28 @@ use super::security::Session;
 use super::AdminUiState;
 use crate::admin::{AdminError, AdoptRegisterOutcome, CheckHeldOutcome, RecheckTipOutcome};
 use crate::db::models::enums::{DocType, NodeMode};
+use crate::db::models::ids::ShiftId;
+use crate::db::repositories::delivery_reservation::{
+    waits_for_the_tax_service_sql, OperatorResolution,
+};
 use crate::db::repositories::fiscal_documents::{
     self, AnswerBehindDocument, ProbeEscalatedDocument, ProbeEscalation, UndecidedDocument,
 };
-use crate::db::repositories::fiscal_number_config;
+use crate::db::repositories::{fiscal_number_config, shifts};
+use crate::db::types::DbShiftId;
 use crate::operator_actions::{self, ActionOutcome, ActionRequest, Entry};
 use crate::services::deregistered;
 use crate::services::offline_sync::offline_hold;
 use crate::services::reconciliation::delivery_resume::{
     DeliveryResumeOutcome, ResumeRefused, WayOut,
 };
+use crate::services::reconciliation::delivery_retry;
 use crate::services::reconciliation::document_recheck::{
     self, NotYet, RecheckRefused, RecheckVerdict,
 };
-use crate::services::reconciliation::operator_completion::DeliverRestRefused;
+use crate::services::reconciliation::operator_completion::{
+    offline_ruling_refused, DeliverRestRefused, OperatorCompletionError,
+};
 use crate::services::reconciliation::tax_answer::Reading;
 
 /// The button «Перевірити в ДПС ще раз» and its confirmation's title (bd `PRRO_GATE-r2vs`).
@@ -92,6 +102,9 @@ type FormMap = Form<HashMap<String, String>>;
 pub(super) struct Pending {
     pub reservation_hex: String,
     pub routing_class: Option<String>,
+    /// The tax service is waited for, not a person (`waits_for_the_tax_service_sql!`): the answer was
+    /// lost, or was "this register is not registered".
+    pub waits_for_the_tax_service: bool,
     pub lnd: i64,
     pub doc_type: String,
     pub doc_state: String,
@@ -101,6 +114,9 @@ pub(super) struct Pending {
     /// The undelivered offline documents of its session behind it — what a "not accepted" ruling
     /// cancels or keeps (`delivery_reservation`'s successor classification).
     pub undelivered_behind: i64,
+    pub shift_id: Option<ShiftId>,
+    /// The register's detached shifts (`shifts::detached_for_fn`).
+    pub detached_shifts: Vec<ShiftId>,
 }
 
 type PendingRow = (
@@ -113,26 +129,39 @@ type PendingRow = (
     String,
     bool,
     i64,
+    bool,
+    Option<DbShiftId>,
 );
 
 pub(super) async fn pending(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<Vec<Pending>> {
-    let rows: Vec<PendingRow> = sqlx::query_as(
+    let rows: Vec<PendingRow> = sqlx::query_as(concat!(
         "SELECT dr.reservation_id, dr.routing_class, fd.lnd, fd.doc_type, fd.state, \
                 fd.total_sum_kop, fd.business_ts, fd.offline_fiscal_no IS NOT NULL, \
                 (SELECT COUNT(*) FROM fiscal_documents later \
                   WHERE later.fiscal_number = fd.fiscal_number \
                     AND later.offline_session_id = fd.offline_session_id \
-                    AND later.lnd > fd.lnd AND later.state = 'OFFLINE_LOCAL_ACK') \
+                    AND later.lnd > fd.lnd AND later.state = 'OFFLINE_LOCAL_ACK'), \
+                COALESCE(",
+        waits_for_the_tax_service_sql!(),
+        ", 0), fd.shift_id \
          FROM delivery_reservation dr \
          JOIN fiscal_documents fd \
            ON fd.document_id = dr.document_id AND fd.fiscal_number = dr.fiscal_number \
          WHERE dr.fiscal_number = ? AND dr.state = 'OUTCOME_OBSERVED' \
            AND dr.apply_state = 'PENDING_APPLY' \
-         ORDER BY fd.lnd ASC",
-    )
+         ORDER BY fd.lnd ASC"
+    ))
     .bind(fiscal_number)
     .fetch_all(pool)
     .await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let detached_shifts: Vec<ShiftId> = shifts::detached_for_fn(pool, fiscal_number)
+        .await?
+        .into_iter()
+        .map(|shift| shift.shift_id)
+        .collect();
     Ok(rows
         .into_iter()
         .map(|r| Pending {
@@ -145,34 +174,72 @@ pub(super) async fn pending(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Res
             business_ts: r.6,
             offline_origin: r.7,
             undelivered_behind: r.8,
+            waits_for_the_tax_service: r.9,
+            shift_id: r.10.map(|id| id.0),
+            detached_shifts: detached_shifts.clone(),
         })
         .collect())
 }
 
+/// Why "cancel the rest" is not offered beside a detached shift, where "deliver the rest" is.
+const CANCEL_REST_REFUSED: &str = "Скасувати решту не можна: на касі є зміна, закрита офлайн і ще \
+     не доставлена, після якої відкрито наступну.";
+/// Neither "not accepted" ruling is possible: what is left.
+const ONLY_SENT_AGAIN: &str = "Усуньте причину відмови і натисніть «Передати ще раз»; якщо не \
+     допомогло — зверніться до підтримки.";
+
 /// The "not accepted" rulings offered for a held document: `(resolution, button)` — two where the
-/// offline documents behind it can go either way, one everywhere else — and, where only "cancel the
-/// rest" is possible though there is a rest, the one sentence why.
-fn not_accepted_choices(p: &Pending) -> (Vec<(&'static str, &'static str)>, Option<&'static str>) {
+/// offline documents behind it can go either way, else the one the ledger allows
+/// (`operator_completion::offline_ruling_refused`, the ruling's own refusal), or none — and, where
+/// there is a rest and not both are offered, why.
+fn not_accepted_choices(p: &Pending) -> (Vec<(&'static str, &'static str)>, Option<String>) {
+    const PLAIN: &str = "Не прийнято ДПС…";
     if !p.offline_origin {
-        return (vec![("not-accepted", "Не прийнято ДПС…")], None);
+        return (vec![("not-accepted", PLAIN)], None);
     }
-    if p.undelivered_behind == 0 {
-        return (vec![("not-accepted-offline", "Не прийнято ДПС…")], None);
-    }
-    let cancel = ("not-accepted-offline", "Не прийнято ДПС — решту скасувати…");
-    let refused = DocType::from_sql_str(&p.doc_type)
-        .and_then(|doc_type| DeliverRestRefused::of(doc_type, p.offline_origin));
-    match refused {
-        Some(refusal) => (vec![cancel], Some(deliver_rest_refusal_text(refusal))),
-        None => (
-            vec![
-                (
-                    "not-accepted-offline-deliver-rest",
-                    "Не прийнято ДПС — решту передати…",
-                ),
-                cancel,
-            ],
-            None,
+    let refused = |resolution: &OperatorResolution| {
+        let doc_type = DocType::from_sql_str(&p.doc_type)?;
+        offline_ruling_refused(
+            resolution,
+            doc_type,
+            p.offline_origin,
+            p.shift_id,
+            &p.detached_shifts,
+        )
+    };
+    let deliver_refused = match refused(&OperatorResolution::NotAcceptedOfflineDeliverRest) {
+        Some(OperatorCompletionError::DeliverRest(refusal)) => Some(refusal),
+        _ => None,
+    };
+    let cancel_refused = refused(&OperatorResolution::NotAcceptedOffline).is_some();
+    // With nothing behind the document the two rulings are one and the same.
+    let alone = p.undelivered_behind == 0;
+    let named = |button| if alone { PLAIN } else { button };
+    let deliver = (
+        "not-accepted-offline-deliver-rest",
+        named("Не прийнято ДПС — решту передати…"),
+    );
+    let cancel = (
+        "not-accepted-offline",
+        named("Не прийнято ДПС — решту скасувати…"),
+    );
+    match (deliver_refused, cancel_refused) {
+        (_, false) if alone => (vec![cancel], None),
+        (None, false) => (vec![deliver, cancel], None),
+        (Some(refusal), false) => (
+            vec![cancel],
+            Some(deliver_rest_refusal_text(refusal).to_string()),
+        ),
+        (None, true) => (
+            vec![deliver],
+            (!alone).then(|| CANCEL_REST_REFUSED.to_string()),
+        ),
+        (Some(refusal), true) => (
+            Vec::new(),
+            Some(format!(
+                "{} {ONLY_SENT_AGAIN}",
+                deliver_rest_refusal_text(refusal)
+            )),
         ),
     }
 }
@@ -191,6 +258,10 @@ fn deliver_rest_refusal_text(refusal: DeliverRestRefused) -> &'static str {
         DeliverRestRefused::NotAnOfflineDocument => {
             "Передавати нічого: документ видано онлайн, за ним немає офлайн-документів, що чекають \
              передачі."
+        }
+        DeliverRestRefused::DetachedShiftClose => {
+            "Записати цей документ як не прийнятий не можна: він закриває зміну, після якої вже \
+             відкрито наступну."
         }
     }
 }
@@ -420,8 +491,13 @@ fn doc_word(doc_type: &str) -> String {
 }
 
 /// What happened to a held document, in plain words.
-fn hold_word(routing_class: Option<&str>) -> &'static str {
+/// `waits` — [`Pending::waits_for_the_tax_service`].
+fn hold_word(routing_class: Option<&str>, waits: bool) -> &'static str {
     match routing_class {
+        Some("FnConfigError") if waits => {
+            "ДПС відповіла, що каса не зареєстрована, — про сам документ це нічого не каже; коли ДПС \
+             підтвердить реєстрацію, служба передасть його сама"
+        }
         Some("TransientRetry") => "відповідь ДПС загубилася — невідомо, чи ДПС прийняла документ",
         Some("TerminalReject") => "ДПС відмовила в прийнятті",
         Some("MacRecovery") => "ДПС повідомила про розрив ланцюжка підписів",
@@ -627,11 +703,16 @@ async fn render(
         body.push_str("</div>");
         return finish(st, sess, fiscal_number, status, &body).await;
     }
-    let suspected =
-        match crate::services::registration_check::suspicion_stands(pool, fiscal_number).await {
-            Ok(stands) => stands,
-            Err(e) => return internal_error("suspicion_stands", &e),
+    // `Some` — the tax service says the register is not registered; how long until a person may
+    // confirm that it is finished.
+    let may_deregister_in =
+        match crate::services::registration_check::person_may_confirm_in_secs(pool, fiscal_number)
+            .await
+        {
+            Ok(secs) => secs,
+            Err(e) => return internal_error("person_may_confirm_in_secs", &e),
         };
+    let suspected = may_deregister_in.is_some();
     if suspected {
         body.push_str(&format!("<p>{}</p>", esc(REGISTRATION_SUSPECTED)));
     }
@@ -679,17 +760,46 @@ async fn render(
             Ok(refused) => refused,
             Err(e) => return internal_error("offline_session_end_refused", &e),
         };
+    // Whether the next END can be made now: the press's own answer.
+    let end_can_be_made = {
+        let mut conn = match pool.acquire().await {
+            Ok(c) => c,
+            Err(e) => return internal_error("end_to_make_again", &e),
+        };
+        match delivery_retry::end_to_make_again(&mut conn, fiscal_number).await {
+            Ok(answer) => matches!(answer, Some(Ok(_))),
+            Err(e) => return internal_error("end_to_make_again", &e),
+        }
+    };
     if let Some(refused) = &end_refused {
         body.push_str(&format!(
             "<p>ДПС відмовила завершити офлайн-сесію{}: усі офлайн-документи передано, але каса не \
-             повернеться онлайн, доки ДПС не прийме завершення. Усуньте причину (наприклад, \
-             зареєструйте ключ касира) і натисніть «{RETRY_ACTION}»; служба пробує й сама, не \
-             частіше ніж раз на годину.</p>",
+             повернеться онлайн, доки ДПС не прийме завершення. {}</p>",
             refused
                 .code
                 .map(|c| format!(" (код {c})"))
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            if end_can_be_made {
+                format!(
+                    "Усуньте причину (наприклад, зареєструйте ключ касира) і натисніть \
+                     «{RETRY_ACTION}»; служба пробує й сама, не частіше ніж раз на годину."
+                )
+            } else {
+                "Нове завершення буде надіслано, коли касу не зупинено і її зміна не на ручній \
+                 звірці."
+                    .to_string()
+            }
         ));
+    }
+    match crate::services::register_health::offline_session_finalize_refused(pool, fiscal_number)
+        .await
+    {
+        Ok(true) => body.push_str(&format!(
+            "<p>{}</p>",
+            esc(glossary::attention("OFFLINE_SESSION_FINALIZE_REFUSED").unwrap_or_default())
+        )),
+        Ok(false) => {}
+        Err(e) => return internal_error("offline_session_finalize_refused", &e),
     }
     let key_loaded = (st.inner.actions.as_ref()).map(|runner| runner.key_loaded(fiscal_number));
     match not_confirmed_lines(pool, fiscal_number, &base, &csrf, key_loaded).await {
@@ -713,12 +823,15 @@ async fn render(
                 "<div class=\"card\"><p><b>{}</b></p><p>{}</p>\
                  <p class=\"small mono\">утримання {} · стан {}</p>",
                 esc(&describe(p)),
-                esc(hold_word(p.routing_class.as_deref())),
+                esc(hold_word(
+                    p.routing_class.as_deref(),
+                    p.waits_for_the_tax_service
+                )),
                 esc(&p.reservation_hex),
                 esc(&p.doc_state)
             ));
             if actions_on {
-                if p.routing_class.as_deref() == Some("TransientRetry") {
+                if p.waits_for_the_tax_service {
                     body.push_str(&format!(
                         "<form method=\"post\" action=\"{base}/check-held\" class=\"row-form\">{csrf}\
                          <div><button class=\"secondary\" type=\"submit\">Перевірити в ДПС</button></div>\
@@ -735,7 +848,7 @@ async fn render(
                     rid = hidden("reservation_id", &p.reservation_hex),
                     res = hidden("resolution", "accepted"),
                 ));
-                let (choices, why_only_one) = not_accepted_choices(p);
+                let (choices, why_not_both) = not_accepted_choices(p);
                 for (resolution, button) in choices {
                     body.push_str(&format!(
                         "<form method=\"post\" action=\"{base}/resolve-operator-pending\" \
@@ -745,8 +858,8 @@ async fn render(
                         nres = hidden("resolution", resolution),
                     ));
                 }
-                if let Some(why) = why_only_one {
-                    body.push_str(&format!("<p class=\"small\">{}</p>", esc(why)));
+                if let Some(why) = why_not_both {
+                    body.push_str(&format!("<p class=\"small\">{}</p>", esc(&why)));
                 }
             }
             body.push_str("</div>");
@@ -833,11 +946,18 @@ async fn render(
                     held_by(&hold.by)
                 ));
             }
-            body.push_str(&format!(
-                "<div class=\"card\"><h3>Повернутися онлайн</h3><form method=\"post\" \
-                 action=\"{base}/go-online\" class=\"row-form\">{csrf}{reason_field}\
-                 <div><button type=\"submit\">Повернутися онлайн…</button></div></form></div>"
-            ));
+            if suspected {
+                body.push_str(
+                    "<div class=\"card\"><h3>Повернутися онлайн</h3><p>Каса повернеться онлайн \
+                     сама, щойно ДПС відповість, що касу зареєстровано.</p></div>",
+                );
+            } else {
+                body.push_str(&format!(
+                    "<div class=\"card\"><h3>Повернутися онлайн</h3><form method=\"post\" \
+                     action=\"{base}/go-online\" class=\"row-form\">{csrf}{reason_field}\
+                     <div><button type=\"submit\">Повернутися онлайн…</button></div></form></div>"
+                ));
+            }
         }
         // «Продовжити передачу» — offered exactly when its checks pass; when they refuse, the
         // reason instead of the button; nothing when there is nothing to resume.
@@ -898,7 +1018,7 @@ async fn render(
             ));
         }
         // The same button over the refused END of the session being delivered — a new END.
-        if end_refused.is_some() && mode_s == "GOING_ONLINE" && !suspected {
+        if end_can_be_made && !suspected {
             any = true;
             body.push_str(&format!(
                 "<div class=\"card\"><h3>{RETRY_ACTION}</h3><form method=\"post\" \
@@ -929,11 +1049,41 @@ async fn render(
              <form method=\"post\" action=\"{base}/check-registration\" class=\"row-form\">{csrf}\
              <div><button class=\"secondary\" type=\"submit\">{REGISTRATION_ACTION}…</button>\
              </div></form><p class=\"small\">Служба запитає в ДПС, чи зареєстровано касу. Те саме \
-             вона робить сама — після запуску і далі за розкладом.</p></details>",
-            if suspected { " open" } else { "" }
+             вона робить сама — після запуску і далі за розкладом.</p>{}</details>",
+            if suspected { " open" } else { "" },
+            may_deregister_in
+                .map(|secs| deregister_form(&base, &csrf, secs))
+                .unwrap_or_default()
         ));
     }
     finish(st, sess, fiscal_number, status, &body).await
+}
+
+/// «Зняти касу з обліку назавжди»: the form with the register's number to be typed, or — too early
+/// yet — how long to wait.
+fn deregister_form(base: &str, csrf: &str, wait_secs: i64) -> String {
+    let action = if wait_secs > 0 {
+        format!(
+            "<p class=\"small\">Якщо касу справді знято з реєстрації в ДПС, підтвердити це тут можна \
+             буде через {} хв.</p>",
+            whole_minutes(wait_secs)
+        )
+    } else {
+        format!(
+            "<form method=\"post\" action=\"{base}/deregister\" class=\"row-form\">{csrf}\
+             <div><label>Номер каси (введіть, щоб підтвердити)</label>\
+             <input name=\"typed_number\" inputmode=\"numeric\" autocomplete=\"off\" required></div>\
+             <div><button class=\"danger\" type=\"submit\">{DEREGISTER_ACTION}…</button></div></form>"
+        )
+    };
+    format!(
+        "<h3>{DEREGISTER_ACTION}</h3><p class=\"small\">Лише якщо касу справді знято з реєстрації \
+         в ДПС (перевірте в Електронному кабінеті). Служба ніколи не робить цього сама.</p>{action}"
+    )
+}
+
+fn whole_minutes(secs: i64) -> i64 {
+    (secs + 59) / 60
 }
 
 async fn finish(
@@ -1136,6 +1286,11 @@ fn request_from_form(
         },
         "check-before-deregistration" => ActionRequest::CheckBeforeDeregistration { fiscal_number },
         "check-registration" => ActionRequest::CheckRegistration { fiscal_number },
+        // The number typed in is the page's `--i-am-sure`; the confirmation carries it on.
+        "deregister" => ActionRequest::Deregister {
+            i_am_sure: text("typed_number").trim() == fiscal_number,
+            fiscal_number,
+        },
         _ => return None,
     })
 }
@@ -1247,6 +1402,10 @@ fn usage_text(request: &ActionRequest, msg: &str) -> String {
             "Номер наступного Z-звіту — ціле число, не менше 1 (або залиште поле порожнім)."
                 .to_string()
         }
+        ActionRequest::Deregister { fiscal_number, .. } => format!(
+            "Щоб зняти касу з обліку назавжди, введіть її номер — {fiscal_number}. Нічого не \
+             змінено."
+        ),
         _ => format!("Дані форми неправильні: {msg}"),
     }
 }
@@ -1321,6 +1480,10 @@ async fn confirm_page(
                 .find(|p| &p.reservation_hex == reservation_id)
                 .map(describe)
                 .unwrap_or_else(|| format!("утримання {reservation_id}"));
+            let behind = held
+                .iter()
+                .find(|p| &p.reservation_hex == reservation_id)
+                .map_or(0, |p| p.undelivered_behind);
             let what = match resolution.as_str() {
                 "accepted" => format!(
                     "Документ {doc} буде записано як ПРИЙНЯТИЙ ДПС з фіскальним номером «{}». \
@@ -1335,17 +1498,14 @@ async fn confirm_page(
                      Каса вийде зі стопу. Робіть це лише тоді, коли переконалися, що в кабінеті \
                      ДПС цього документа немає. Скасувати рішення не можна."
                 ),
-                "not-accepted-offline-deliver-rest" => format!(
+                "not-accepted-offline-deliver-rest" if behind > 0 => format!(
                     "Офлайн-документ {doc} буде записано як НЕ прийнятий ДПС, а наступні \
-                     офлайн-документи цієї офлайн-сесії (їх {}) — передано: чеки, видані покупцям, \
+                     офлайн-документи цієї офлайн-сесії (їх {behind}) — передано: чеки, видані покупцям, \
                      лишаються чинними. Перед передачею служба прив'яже їх до останнього документа \
                      в ДПС і підпише знову — потрібні ключі касирів, які їх підписали. Z-звіт серед \
                      них буде передано таким, як надруковано, — разом із сумою цього документа. \
                      Каса вийде зі стопу. Робіть це лише тоді, коли переконалися, що в кабінеті \
-                     ДПС цього документа немає. Скасувати рішення не можна.",
-                    held.iter()
-                        .find(|p| &p.reservation_hex == reservation_id)
-                        .map_or(0, |p| p.undelivered_behind)
+                     ДПС цього документа немає. Скасувати рішення не можна."
                 ),
                 _ => format!(
                     "Документ {doc} буде записано як НЕ прийнятий ДПС; далі він чекає ручної \
@@ -1468,13 +1628,25 @@ async fn confirm_page(
         ),
         ActionRequest::CheckRegistration { .. } => (
             REGISTRATION_ACTION,
-            "Служба запитає в ДПС, чи зареєстровано касу. Якщо так — блокування через сумнів у \
-             реєстрації буде знято. Якщо ДПС відповість, що касу не зареєстровано, — касу буде \
-             заблоковано; така сама відповідь через годину або пізніше означатиме, що касу знято з \
-             обліку остаточно. Частіші запити цю годину не скорочують. У ДПС нічого не \
-             відправляється — лише запит."
+            "Служба запитає в ДПС, чи зареєстровано касу. Якщо так — каса працюватиме як звичайно: \
+             з офлайну, у який вона перейшла через сумнів у реєстрації, вона повернеться сама. Якщо \
+             ДПС відповість, що касу не зареєстровано, — до ДПС нічого не надсилатиметься, доки \
+             вона не відповість інакше; каса тим часом може працювати офлайн. Касу з обліку ця \
+             перевірка не знімає. У ДПС нічого не відправляється — лише запит."
                 .to_string(),
             Vec::new(),
+        ),
+        ActionRequest::Deregister { fiscal_number, .. } => (
+            DEREGISTER_ACTION,
+            format!(
+                "Касу {fiscal_number} буде знято з обліку в шлюзі НАЗАВЖДИ: чеків на ній більше не \
+                 буде, а документи, яких ДПС ще не отримала, вже не передати. Скасувати це не \
+                 можна. ДПС іноді помиляється і відповідає «не зареєстровано» про касу, яка \
+                 зареєстрована, — така помилка минає сама, а каса тим часом може працювати офлайн. \
+                 Спершу перевірте касу в Електронному кабінеті. Перед зняттям служба ще раз запитає \
+                 ДПС: якщо каса зареєстрована або ДПС не відповідає — нічого не станеться."
+            ),
+            vec![("typed_number", fiscal_number.clone())],
         ),
     };
     fields.push(("confirm", "1".to_string()));
@@ -1791,18 +1963,28 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
         }
         ActionOutcome::DeregistrationChecked(checked) => deregistration_text(checked),
         ActionOutcome::RegistrationChecked { verdict, .. } => registration_text(verdict),
+        ActionOutcome::Deregistered { undelivered, .. } => (
+            Tone::Warn,
+            format!(
+                "Касу знято з обліку, і це остаточно. Непереданих документів: {undelivered}. \
+                 Зареєструйте нову касу і працюйте на ній."
+            ),
+        ),
     }
 }
 
 /// The button of the registration check and its confirmation's title.
 const REGISTRATION_ACTION: &str = "Перевірити реєстрацію каси";
 
-/// The register's state while the tax service's "not registered" waits for its confirmation.
-const REGISTRATION_SUSPECTED: &str = "ДПС відповіла, що касу не зареєстровано, і це ще не \
-     підтверджено. Служба питає ДПС кожні 10 хвилин: якщо каса зареєстрована — робота відновиться \
-     сама; якщо через годину або пізніше відповідь та сама — касу буде знято з обліку остаточно. \
-     Перевірте реєстрацію каси в Електронному кабінеті. До того часу рішення щодо документів і \
-     зняття стопу недоступні.";
+/// The button of a person's deregistration and its confirmation's title.
+const DEREGISTER_ACTION: &str = "Зняти касу з обліку назавжди";
+
+/// The register's state while the tax service says that it is not registered.
+const REGISTRATION_SUSPECTED: &str = "ДПС відповіла, що касу не зареєстровано. Іноді це помилка \
+     самої ДПС, яка минає. Поки так, до ДПС нічого не надсилається: онлайн каса чеків не приймає, \
+     але може працювати офлайн («Перейти в офлайн»). Служба питає ДПС кожні 10 хвилин; щойно ДПС \
+     підтвердить реєстрацію, каса повернеться до звичайної роботи сама. Перевірте реєстрацію каси \
+     в Електронному кабінеті. До того часу рішення щодо документів і зняття стопу недоступні.";
 
 /// «Перевірити реєстрацію каси» in plain words.
 fn registration_text(verdict: &crate::services::registration_check::Verdict) -> (Tone, String) {
@@ -1811,6 +1993,15 @@ fn registration_text(verdict: &crate::services::registration_check::Verdict) -> 
         Verdict::Registered { lifted_to: None } => {
             (Tone::Ok, "ДПС підтвердила: касу зареєстровано.".to_string())
         }
+        // The tip guard's: the ledger and the tax service disagree about the latest document.
+        Verdict::Registered {
+            lifted_to: Some(NodeMode::Blocked),
+        } => (
+            Tone::Bad,
+            "ДПС підтвердила: касу зареєстровано. Але касу заблоковано з іншої причини — її \
+             названо на цій сторінці."
+                .to_string(),
+        ),
         Verdict::Registered {
             lifted_to: Some(mode),
         } => (
@@ -1826,11 +2017,14 @@ fn registration_text(verdict: &crate::services::registration_check::Verdict) -> 
         } => (
             Tone::Bad,
             format!(
-                "ДПС відповіла, що касу не зареєстровано. Каса зараз: {}. Служба перепитає сама; \
-                 остаточний висновок можливий не раніше ніж через {} хв. Перевірте реєстрацію каси \
-                 в Електронному кабінеті.",
+                "ДПС відповіла, що касу не зареєстровано. Каса зараз: {}; вона може працювати \
+                 офлайн. Служба перепитає ДПС сама. Перевірте реєстрацію каси в Електронному \
+                 кабінеті; якщо касу справді знято з реєстрації, підтвердити це тут {}.",
                 mode_word(mode.as_str()),
-                (confirm_in_secs + 59) / 60
+                match confirm_in_secs {
+                    ..=0 => "можна вже зараз".to_string(),
+                    secs => format!("можна буде через {} хв", whole_minutes(*secs)),
+                }
             ),
         ),
         Verdict::Deregistered { undelivered } => (
@@ -2044,6 +2238,32 @@ fn codes_text(
         .unwrap_or_default()
 }
 
+/// Why the register was not taken off the books («Зняти касу з обліку назавжди»), in plain words.
+fn deregistration_refusal_text(
+    refusal: &crate::services::registration_check::NotDeregistered,
+) -> String {
+    use crate::services::registration_check::NotDeregistered as N;
+    let why = match refusal {
+        N::NoSuspicion => {
+            "ДПС не казала, що касу не зареєстровано, — підтверджувати нічого.".to_string()
+        }
+        N::TooEarly { wait_secs } => format!(
+            "ДПС уперше відповіла «не зареєстровано» менше години тому, і це може бути її помилка. \
+             Повторіть через {} хв.",
+            whole_minutes(*wait_secs)
+        ),
+        N::IsRegistered => {
+            "ДПС щойно підтвердила: касу зареєстровано. Каса працює далі.".to_string()
+        }
+        N::CheckUnavailable { .. } => {
+            "ДПС зараз не відповіла, чи зареєстровано касу, — спробуйте пізніше.".to_string()
+        }
+        // Answered by refusals of their own (`ActionRunner::execute`).
+        N::AlreadyDeregistered | N::NoNodeState => "Оновіть сторінку.".to_string(),
+    };
+    format!("{why} Касу з обліку не знято.")
+}
+
 /// A refusal in plain words (the command line's own sentence is shown under it).
 fn refusal_text(e: &AdminError) -> String {
     match e {
@@ -2070,6 +2290,12 @@ fn refusal_text(e: &AdminError) -> String {
              ще не підтверджено: до підтвердження ця дія недоступна. Служба перепитає ДПС сама; \
              повторіть дію після того. Нічого не змінено."
             .to_string(),
+        AdminError::GoOnlineNotConfirmed(_) => "ДПС відповіла, що касу не зареєстровано, тож \
+             повернутися онлайн поки не можна. Каса працює офлайн далі і повернеться сама, щойно ДПС \
+             підтвердить реєстрацію. Запитати ДПС зараз — «Перевірити реєстрацію каси». Нічого не \
+             змінено."
+            .to_string(),
+        AdminError::DeregistrationRefused { refusal, .. } => deregistration_refusal_text(refusal),
         AdminError::MonthLimitReached { .. } => "Місячний ліміт роботи офлайн (168 год) \
              вичерпано, і він діє: онлайн каса працює, а перейти в офлайн можна буде з \
              наступного місяця (на період воєнного / надзвичайного стану ліміт знімає \
@@ -2082,8 +2308,9 @@ fn refusal_text(e: &AdminError) -> String {
              або рішення йому не підходить. Нічого не змінено. Оновіть сторінку."
             .to_string(),
         AdminError::ResolutionRefusedAcrossShifts { .. } => "На касі є зміна, закрита офлайн і \
-             ще не доставлена, після якої відкрито наступну: рішення «не прийнято» тут \
-             недоступне, зверніться до підтримки. Нічого не змінено."
+             ще не доставлена, після якої відкрито наступну: скасувати решту документів тут не \
+             можна. Оберіть «решту передати» або усуньте причину відмови і натисніть «Передати ще \
+             раз»; якщо не допомогло — зверніться до підтримки. Нічого не змінено."
             .to_string(),
         AdminError::ResolutionRefusedByItsShift { .. } => "Це власний документ зміни (її \
              відкриття або Z-звіт), і повернути зміну до стану перед ним не можна: рішення «не \
@@ -2093,6 +2320,13 @@ fn refusal_text(e: &AdminError) -> String {
              записати як не прийняте: його можна лише доставити. Натисніть «Передати ще раз». \
              Нічого не змінено."
             .to_string(),
+        AdminError::DeliverRestRefused {
+            refusal: refusal @ DeliverRestRefused::DetachedShiftClose,
+            ..
+        } => format!(
+            "{} {ONLY_SENT_AGAIN} Нічого не змінено.",
+            deliver_rest_refusal_text(*refusal)
+        ),
         AdminError::DeliverRestRefused { refusal, .. } => {
             format!("{} Нічого не змінено.", deliver_rest_refusal_text(*refusal))
         }
@@ -2456,8 +2690,11 @@ mod tests {
             (None, GENERIC_HOLD),
         ];
         for (class, words) in cases {
-            assert_eq!(hold_word(class), words, "{class:?}");
+            assert_eq!(hold_word(class, false), words, "{class:?}");
         }
+        // bd `PRRO_GATE-6ax5` — "not registered" to a document of the drain waits by itself.
+        let waits = hold_word(Some("FnConfigError"), true);
+        assert!(waits.contains("служба передасть його сама"), "{waits}");
     }
 
     /// A known mode or document type reads in the operator's words; an unknown one as itself
@@ -2646,7 +2883,9 @@ mod tests {
         assert_eq!(
             refusal_text(&refused),
             "На касі є зміна, закрита офлайн і ще не доставлена, після якої відкрито наступну: \
-             рішення «не прийнято» тут недоступне, зверніться до підтримки. Нічого не змінено."
+             скасувати решту документів тут не можна. Оберіть «решту передати» або усуньте причину \
+             відмови і натисніть «Передати ще раз»; якщо не допомогло — зверніться до підтримки. \
+             Нічого не змінено."
         );
         assert_eq!(refused.exit_code(), 65);
         assert_eq!(

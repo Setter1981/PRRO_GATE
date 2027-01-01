@@ -4,5 +4,15 @@
 #
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
+cc 1fcd499e652854000a1d264f81229c1de0dcb8ab9f38a5e483eb499fbec6185a # the model before "not registered" stopped blocking a register: struck off with an undelivered backlog and a lost code request, sent offline by a person
+cc 54416aa25413327fd998a04a74ffa93c6d19c28d38165cb3227c06eb7364d228 # a gap of the lane: the held pass, which comes after the drain's, settled a held document under a suspicion, and the register was on its way back until the next round's drain
+cc 199112afdf6bd8a8b839a576c331b456205a4e2484b3f06dacb0e2dc068e8121 # a gap of the lane: an online request asks about the register's own lost code request (settle_before_document) before it is refused for the suspicion
+cc 0e14d9a2f53432d7982522fe24cb1ab59f8c626eabc65965a6c70f0d9e7112ca # the same gap in the codes' own pass (clear_ambiguity)
+cc 6d411feb274f103f0e1398452b786e0ef0801a13e426489916187936f8d816df # a gap of the lane: an online SHIFT_OPEN refused -13 by the glitch leaves its shift in ERROR, which stops nothing
+cc 8f940e15b2a2e343bfa2e2bc14e5eb1cc93dd703dae9e1dbcda264172d32d417 # a gap of the lane: a verdict refused because the register is registered ends the suspicion, and the tip guard after it settles the lost code request (P7)
+cc a7ede990a503777819311fa9ac5c21ab50a6289f67f848df07a1c7a026bd4da7 # a gap of the lane, not of the registration: «Передати ще раз» at a shift boundary asks to wait out the gap after the document's first send as well (P16)
+cc 69f3088513a9ed6de59e8bcb44d6f104902c6135cea5fac609c32fc34d891f8b # a gap of the lane: the session's END, its answer lost, was found taken under a suspicion: the register waits GOING_ONLINE for "registered" (D2 looked for the END by a column it does not carry)
+cc 512433fb2a4f79d2dbfbae0ab19d0a48d32281b1817ef0f189ece6def5a63e57 # a gap of the lane: its witness took a person's check-registration over a held SHIFT_OPEN for the document's acceptance
+cc 5e3478ef76a0f2c539d2d934c1d21e0eaed09be20be822f8fd7f63bbf4e894cf # a gap of the lane: with auto_enter_on_not_registered a repeated SHIFT_OPEN takes the register offline and is refused there SHIFT_ALREADY_OPEN (D2)
 cc a09026b821124b5cfbf9d449bf8bc90e3d726fe38e72b244c63c1338d9221f01 # no seed on main daba08077
 cc 6b4ee72a9c2bf9ab2717bb66a7829ad6b7ade167a4ebabc473e53cebb395b886 # no seed on main daba08077

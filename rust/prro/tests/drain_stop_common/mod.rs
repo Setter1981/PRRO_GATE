@@ -1257,7 +1257,8 @@ pub async fn end_refused_ago(pool: &SqlitePool, secs: i64) {
             .unwrap();
     let aged = format!(
         "UPDATE fiscal_documents SET updated_at = datetime('now', '-{secs} seconds') \
-         WHERE doc_type = 'OFFLINE_SESSION_END' AND state = 'REJECTED'"
+         WHERE doc_type = 'OFFLINE_SESSION_END' \
+           AND (state = 'REJECTED' OR chain_superseded_at IS NOT NULL)"
     );
     // One transaction on one connection: another connection of the pool may still know the old
     // schema.

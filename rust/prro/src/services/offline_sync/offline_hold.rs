@@ -25,7 +25,9 @@
 //!   shift's close (`inline::next_offline_sale_lacks_codes`) — the hold is dropped.
 //! * A hold ENDS only by letting the ordinary probe ask the tax service again; it moves no state.
 //!   Ended by its term, a limit, the collector's "return online", a person's `go-online` (which
-//!   moves the register as it always did), or the end of its session. Audited: [`REMOVED`].
+//!   moves the register as it always did), the tax service's "registered" when it was ordered under
+//!   a suspicion about the registration ([`drop_ordered_since_tx`]), or the end of its session.
+//!   Audited: [`REMOVED`].
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -68,6 +70,8 @@ pub mod why {
     pub const RETURN_WISHED: &str = "RETURN_WISHED";
     pub const GO_ONLINE: &str = "GO_ONLINE";
     pub const TOO_FEW_CODES: &str = "OFFLINE_CODE_RESERVE_HELD";
+    /// Ordered while the tax service said "not registered"; it says "registered" now.
+    pub const REGISTRATION_CONFIRMED: &str = "REGISTRATION_CONFIRMED";
 }
 
 /// The row's key.
@@ -235,6 +239,32 @@ pub(crate) async fn remove_tx(
     by: Option<&str>,
 ) -> anyhow::Result<bool> {
     remove_row_tx(tx, fiscal_number, None, why, by).await
+}
+
+/// The tax service holds the register after all (`registration_check`): remove the hold if it was
+/// ordered while the suspicion stood — by a row not older than the suspicion's first reading, the
+/// audit row `first_reading`. The rows are compared, not the clocks. A hold ordered before stays.
+pub(crate) async fn drop_ordered_since_tx(
+    tx: &mut WriteTxConn<'_>,
+    fiscal_number: &str,
+    first_reading: i64,
+    by: Option<&str>,
+) -> anyhow::Result<bool> {
+    // The newest order of a hold: the go-offline's own row, or a replaced term. `audit_id` is
+    // AUTOINCREMENT — unique and only growing.
+    let ordered: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(audit_id) FROM audit_log WHERE entity_type = 'fn' AND entity_id = ? \
+           AND (event_type = ? OR (event_type = 'ADMIN_GO_OFFLINE' \
+                AND json_extract(event_payload_json, '$.hold_for_s') IS NOT NULL))",
+    )
+    .bind(fiscal_number)
+    .bind(REPLACED)
+    .fetch_one(&mut **tx)
+    .await?;
+    if ordered.is_none_or(|ordered| ordered < first_reading) {
+        return Ok(false);
+    }
+    remove_tx(tx, fiscal_number, why::REGISTRATION_CONFIRMED, by).await
 }
 
 /// … only the row whose text is `text`, when given: one written since stays.

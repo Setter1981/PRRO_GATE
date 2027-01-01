@@ -2,7 +2,7 @@
 //!
 //! The actions: `reset-stop-mode`, `recheck-tip`, `recheck-document`, `check-held`, `resolve-operator-pending`,
 //! `resume-delivery`, `retry-delivery`, `go-offline`, `go-online`, `request-offline-codes`, `adopt-register`,
-//! `check-registration`, and the READ-ONLY
+//! `check-registration`, `deregister`, and the READ-ONLY
 //! `check-before-deregistration` (writes nothing, sends no document). Each is run by
 //! [`ActionRunner::execute`] and by nothing else:
 //!
@@ -27,8 +27,8 @@
 //! so it never interleaves with a write of the same register. The lease is a
 //! `tokio::sync::Mutex`, not a database transaction: the actions' wire calls (`lastChk`, the
 //! offline-code request) run under it but outside every write transaction (invariant #1), as
-//! they always did. `check-held`, `request-offline-codes` and `check-registration` take the lease
-//! inside their own cores (`App::resolve_held_for_fn`, `OfflineCodeReplenishService`,
+//! they always did. `check-held`, `request-offline-codes`, `check-registration` and `deregister`
+//! take the lease inside their own cores (`App::resolve_held_for_fn`, `OfflineCodeReplenishService`,
 //! `services::registration_check`). The lease is taken only
 //! for a register the database knows (the lease map is never pruned — a name from a request
 //! must not grow it); an unknown register is refused by the action's own first check, before
@@ -149,10 +149,18 @@ pub enum ActionRequest {
         fiscal_number: String,
     },
     /// «Перевірити реєстрацію каси»: does the tax service still hold the register? The question the
-    /// service asks on its own schedule, put now (`services::registration_check`); it does not
-    /// bring the end of a register any nearer than the schedule would.
+    /// service asks on its own schedule, put now (`services::registration_check`). It never ends a
+    /// register: that is [`Self::Deregister`].
     CheckRegistration {
         fiscal_number: String,
+    },
+    /// A person confirms that the tax service no longer holds the register: it is finished here for
+    /// good (`services::registration_check::deregister`).
+    Deregister {
+        fiscal_number: String,
+        /// `--i-am-sure` (the page: the register's number typed in). Without it nothing is done.
+        #[serde(default)]
+        i_am_sure: bool,
     },
 }
 
@@ -178,6 +186,7 @@ impl ActionRequest {
             Self::AdoptRegister { .. } => "adopt-register",
             Self::CheckBeforeDeregistration { .. } => "check-before-deregistration",
             Self::CheckRegistration { .. } => "check-registration",
+            Self::Deregister { .. } => "deregister",
         }
     }
 
@@ -195,7 +204,8 @@ impl ActionRequest {
             | Self::RequestOfflineCodes { fiscal_number, .. }
             | Self::AdoptRegister { fiscal_number, .. }
             | Self::CheckBeforeDeregistration { fiscal_number }
-            | Self::CheckRegistration { fiscal_number } => fiscal_number,
+            | Self::CheckRegistration { fiscal_number }
+            | Self::Deregister { fiscal_number, .. } => fiscal_number,
         }
     }
 
@@ -284,6 +294,19 @@ impl ActionRequest {
             }
             Self::CheckRegistration { fiscal_number } => {
                 OperatorAction::CheckRegistration { fiscal_number }
+            }
+            Self::Deregister {
+                fiscal_number,
+                i_am_sure,
+            } => {
+                if !i_am_sure {
+                    return Err(
+                        "this cannot be undone: the register never issues a document here again; \
+                         repeat the command with --i-am-sure"
+                            .to_string(),
+                    );
+                }
+                OperatorAction::Deregister { fiscal_number }
             }
         })
     }
@@ -414,6 +437,10 @@ pub enum OperatorAction {
     CheckRegistration {
         fiscal_number: String,
     },
+    /// A person's own; the consent was checked by [`ActionRequest::parse`].
+    Deregister {
+        fiscal_number: String,
+    },
 }
 
 impl OperatorAction {
@@ -434,7 +461,8 @@ impl OperatorAction {
             | Self::RequestOfflineCodes { .. }
             | Self::AdoptRegister { .. }
             | Self::CheckBeforeDeregistration { .. }
-            | Self::CheckRegistration { .. } => false,
+            | Self::CheckRegistration { .. }
+            | Self::Deregister { .. } => false,
         }
     }
 
@@ -463,6 +491,7 @@ impl OperatorAction {
             Self::AdoptRegister { .. } => "adopt-register",
             Self::CheckBeforeDeregistration { .. } => "check-before-deregistration",
             Self::CheckRegistration { .. } => "check-registration",
+            Self::Deregister { .. } => "deregister",
         }
     }
 
@@ -480,7 +509,8 @@ impl OperatorAction {
             | Self::RequestOfflineCodes { fiscal_number, .. }
             | Self::AdoptRegister { fiscal_number, .. }
             | Self::CheckBeforeDeregistration { fiscal_number }
-            | Self::CheckRegistration { fiscal_number } => fiscal_number,
+            | Self::CheckRegistration { fiscal_number }
+            | Self::Deregister { fiscal_number } => fiscal_number,
         }
     }
 }
@@ -513,6 +543,11 @@ pub enum ActionOutcome {
     RegistrationChecked {
         fiscal_number: String,
         verdict: crate::services::registration_check::Verdict,
+    },
+    /// `deregister`: the register is finished here; what it left undelivered.
+    Deregistered {
+        fiscal_number: String,
+        undelivered: usize,
     },
 }
 
@@ -871,11 +906,19 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
             fiscal_number,
             verdict,
         } => registration_report(fiscal_number, verdict),
+        ActionOutcome::Deregistered {
+            fiscal_number,
+            undelivered,
+        } => ok(vec![format!(
+            "ADMIN_DEREGISTER DEREGISTERED fiscal_number={fiscal_number} \
+             undelivered_documents={undelivered} — {}",
+            crate::services::deregistered::REFUSAL
+        )]),
     }
 }
 
-/// `check-registration`: exit 0 — registered; 65 — the tax service does not hold the register
-/// (confirmed or not yet); 75 — it gave no answer that says.
+/// `check-registration`: exit 0 — registered; 65 — the tax service says the register is not; 75 —
+/// it gave no answer that says.
 fn registration_report(
     fiscal_number: &str,
     verdict: &crate::services::registration_check::Verdict,
@@ -896,8 +939,10 @@ fn registration_report(
             65,
             format!(
                 "NOT_CONFIRMED fiscal_number={fiscal_number} mode={} confirm_in_secs={} — the tax \
-                 service answered that the register is not registered; the service asks again by \
-                 itself and ends the register only if the answer is the same after that time",
+                 service answered that the register is not registered; nothing is sent there until \
+                 it says it is, meanwhile the register may work offline (`prro admin go-offline`); \
+                 the service asks again by itself and never ends the register: a person may, after \
+                 that time (`prro admin deregister`)",
                 mode.as_str(),
                 confirm_in_secs
             ),
@@ -1872,6 +1917,43 @@ impl ActionRunner {
                     verdict => Ok(ActionOutcome::RegistrationChecked {
                         fiscal_number: fiscal_number.clone(),
                         verdict,
+                    }),
+                }
+            }
+            OperatorAction::Deregister { fiscal_number } => {
+                use crate::services::registration_check::{deregister, NotDeregistered};
+                let (registry, fn_sign) = self.register(fiscal_number).await?;
+                let binding = registry
+                    .get(fiscal_number)
+                    .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
+                let view = crate::services::reconciliation::RuntimeView {
+                    dps: binding.dps.as_ref(),
+                    signing_ctx: &binding.sign_ctx,
+                    fn_sign: &fn_sign,
+                };
+                // Its own question outside any transaction, then both gates (`deregister`).
+                let done = deregister(
+                    &self.app,
+                    &view,
+                    fiscal_number,
+                    actor.unwrap_or(offline_hold::BY_CLI),
+                )
+                .await
+                .map_err(|e| AdminError::Infrastructure(format!("deregister: {e:#}")))?;
+                match done {
+                    Ok(undelivered) => Ok(ActionOutcome::Deregistered {
+                        fiscal_number: fiscal_number.clone(),
+                        undelivered,
+                    }),
+                    Err(NotDeregistered::AlreadyDeregistered) => {
+                        Err(AdminError::RegisterDeregistered(fiscal_number.clone()))
+                    }
+                    Err(NotDeregistered::NoNodeState) => {
+                        Err(AdminError::FiscalNumberNotFound(fiscal_number.clone()))
+                    }
+                    Err(refusal) => Err(AdminError::DeregistrationRefused {
+                        fiscal_number: fiscal_number.clone(),
+                        refusal,
                     }),
                 }
             }

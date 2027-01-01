@@ -322,8 +322,8 @@ pub async fn run_auto_z_if_over_limit(
     };
     let refused = match refused_by_the_mode(ns.mode) {
         Some(code) => Some(stopped_register::refusal_code(pool, fiscal_number, code).await),
-        // The tax service said the register is not registered: the guard refuses the Z in every mode.
-        None => registration_check::suspicion_stands(pool, fiscal_number)
+        // The tax service said the register is not registered: the guard refuses an online Z.
+        None => registration_check::forbids_minting(pool, fiscal_number, ns.mode)
             .await?
             .then_some(codes::NODE_BLOCKED),
     };
