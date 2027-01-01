@@ -264,7 +264,9 @@ async fn refused_actions_write_nothing() {
         .await
         .is_err());
     assert_eq!(
-        h.act("/dealers", "action=burn&edrpou=20000001").await.status,
+        h.act("/dealers", "action=burn&edrpou=20000001")
+            .await
+            .status,
         StatusCode::BAD_REQUEST
     );
     assert_eq!(h.audit().await.len(), before);
@@ -314,7 +316,8 @@ async fn dealers_by_the_command_and_by_the_page() {
             .is_err(),
         "suspended"
     );
-    h.done("/dealers", &format!("action=resume&edrpou={b}")).await;
+    h.done("/dealers", &format!("action=resume&edrpou={b}"))
+        .await;
     h.cli(&["dealer", "refuse", "--register", REG, "--dealer", b])
         .await
         .unwrap();
@@ -370,10 +373,17 @@ async fn a_client_is_named_and_found() {
         },
     ])
     .await;
-    h.cli(&["name-client", "--tax-number", TAX, "--name", "Крамниця «Приклад»"])
-        .await
-        .unwrap();
-    h.done(&of(REG2), "action=client_name&name=Second+shop").await;
+    h.cli(&[
+        "name-client",
+        "--tax-number",
+        TAX,
+        "--name",
+        "Крамниця «Приклад»",
+    ])
+    .await
+    .unwrap();
+    h.done(&of(REG2), "action=client_name&name=Second+shop")
+        .await;
     for (q, found, not) in [
         // «приклад», in another case.
         ("%D0%BF%D1%80%D0%B8%D0%BA%D0%BB%D0%B0%D0%B4", REG, REG2),
@@ -487,10 +497,16 @@ async fn a_delegation_by_the_page_and_the_ones_that_are_refused() {
         assert!(r.body.contains(words), "{words}: {}", r.body);
     }
     assert_eq!(h.count("SELECT COUNT(*) FROM delegations").await, 0);
-    assert!(h.page("/attention").await.contains("немає чинного доручення"));
+    assert!(h
+        .page("/attention")
+        .await
+        .contains("немає чинного доручення"));
     h.done("/attention", &form(&good)).await;
     h.licence(&h.ask(reg(REG)).await);
-    assert!(h.page("/attention").await.contains(">діє</span> до 09.03.2028"));
+    assert!(h
+        .page("/attention")
+        .await
+        .contains(">діє</span> до 09.03.2028"));
 }
 
 #[tokio::test]
@@ -562,9 +578,17 @@ async fn the_attention_page() {
         (&long, "2027-04-28"),
         (&silent, "2027-12-31"),
     ] {
-        h.cli(&["set-until", "--register", r, "--until", until, "--basis", "paid"])
-            .await
-            .unwrap();
+        h.cli(&[
+            "set-until",
+            "--register",
+            r,
+            "--until",
+            until,
+            "--basis",
+            "paid",
+        ])
+        .await
+        .unwrap();
     }
     h.clock.set(t("2027-04-09T08:00:00Z"));
     h.check(&[

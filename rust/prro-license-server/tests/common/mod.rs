@@ -230,7 +230,8 @@ impl H {
 
     /// A command as it is typed; what it printed.
     pub async fn cli_raw(&self, args: &[&str]) -> anyhow::Result<String> {
-        let cli = Cli::try_parse_from(std::iter::once("prro-licenses").chain(args.iter().copied()))?;
+        let cli =
+            Cli::try_parse_from(std::iter::once("prro-licenses").chain(args.iter().copied()))?;
         let env = Env {
             clock: self.clock.clone(),
             roots: self.st.roots.clone(),

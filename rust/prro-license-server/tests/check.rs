@@ -42,7 +42,10 @@ async fn l1_a_new_production_register_gets_one_trial_of_14_days() {
     // The same licence to its last moment, then nothing, for good.
     h.clock.set(l.valid_to);
     let again = h.ask(reg(REG)).await;
-    assert_eq!((again.state, &again.licence), (RegisterState::Trial, &a.licence));
+    assert_eq!(
+        (again.state, &again.licence),
+        (RegisterState::Trial, &a.licence)
+    );
     for later in [Duration::seconds(1), Duration::days(1), Duration::days(200)] {
         h.clock.set(l.valid_to + later);
         let a = h.ask(reg(REG)).await;
@@ -56,7 +59,10 @@ async fn l1_a_new_production_register_gets_one_trial_of_14_days() {
 async fn l1_a_trial_a_person_gives_again_begins_with_the_next_check() {
     let h = harness().await;
     h.ask(reg(REG)).await;
-    assert!(trial_again(&h.st, "test", REG, "").await.is_err(), "it runs");
+    assert!(
+        trial_again(&h.st, "test", REG, "").await.is_err(),
+        "it runs"
+    );
     h.clock.advance(Duration::days(15));
     trial_again(&h.st, "test", REG, "").await.unwrap();
     assert!(
@@ -109,7 +115,8 @@ async fn l2_a_long_term_is_licensed_40_days_at_a_time() {
     assert_eq!(first.kind, LicenceKind::Paid);
     assert_eq!(first.valid_to, t(START) + Duration::days(40));
     // More than 20 days left: the same text again.
-    h.clock.set(t(START) + Duration::days(20) - Duration::seconds(1));
+    h.clock
+        .set(t(START) + Duration::days(20) - Duration::seconds(1));
     assert_eq!(h.ask(reg(REG)).await.licence, a.licence);
     // 20 days left: the next one.
     h.clock.set(t(START) + Duration::days(20));
@@ -186,10 +193,7 @@ async fn a_benefit_is_named_in_the_licence() {
     change_term(&h.st, "test", REG, Change::Months(2), Basis::Benefit, "")
         .await
         .unwrap();
-    assert_eq!(
-        h.licence(&h.ask(reg(REG)).await).kind,
-        LicenceKind::Benefit
-    );
+    assert_eq!(h.licence(&h.ask(reg(REG)).await).kind, LicenceKind::Benefit);
 }
 
 // ---------------------------------------------------------------- L5
@@ -469,8 +473,12 @@ async fn a_request_that_is_not_the_contracts_is_refused_and_records_nothing() {
     let e: ErrorAnswer = serde_json::from_str(&r.body).unwrap();
     assert_eq!(e.reason_code, reason::TOO_LARGE);
     assert_eq!(h.count("SELECT COUNT(*) FROM registers").await, 0);
-    h.check(&(0..64).map(|n| reg(&format!("42{n:08}"))).collect::<Vec<_>>())
-        .await;
+    h.check(
+        &(0..64)
+            .map(|n| reg(&format!("42{n:08}")))
+            .collect::<Vec<_>>(),
+    )
+    .await;
 }
 
 // ---------------------------------------------------------------- whose register it is
@@ -484,7 +492,10 @@ async fn the_register_follows_the_newest_check_until_a_person_gave_a_term() {
         tax_number: "99999999".into(),
         ..reg(REG)
     };
-    assert_eq!(h.licence(&h.ask(strangers.clone()).await).tax_number, "99999999");
+    assert_eq!(
+        h.licence(&h.ask(strangers.clone()).await).tax_number,
+        "99999999"
+    );
     let owner = h.licence(&h.ask(reg(REG)).await);
     assert_eq!(owner.tax_number, TAX);
     assert_eq!(owner.valid_to, t(START) + Duration::days(14), "one trial");
@@ -500,10 +511,12 @@ async fn the_register_follows_the_newest_check_until_a_person_gave_a_term() {
 async fn the_logs_are_append_only_in_the_database_itself() {
     let h = harness().await;
     h.ask(reg(REG)).await;
-    h.done(&format!("/register/{REG}"), "action=extend&months=1&basis=paid")
-        .await;
-    for table in ["terms", "licences", "audit"] {
-        let column = if table == "audit" { "action" } else { "fiscal_number" };
+    extend(&h, 1).await;
+    for (table, column) in [
+        ("terms", "fiscal_number"),
+        ("licences", "fiscal_number"),
+        ("audit", "action"),
+    ] {
         for sql in [
             format!("UPDATE {table} SET {column} = 'x'"),
             format!("DELETE FROM {table}"),
