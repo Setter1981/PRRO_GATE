@@ -627,6 +627,47 @@ async fn with_nothing_behind_the_page_offers_the_ruling_that_is_possible() {
     sells_and_closes(&g, CASHIER_B, &[1, 2]).await;
 }
 
+/// What the page says before the ruling [`DELIVER_REST`] is given (the button pressed, not yet
+/// confirmed), its HTML.
+async fn asked_to_confirm(g: &Gateway) -> String {
+    use admin_ui_common::{post, send};
+    let router = admin_router(g, runner(g));
+    let (cookie, csrf) = operator_actions_common::sign_in(&router).await;
+    let reservation_id = pending_reservation_hex(g.app.db()).await;
+    let form = [
+        ("csrf", csrf.as_str()),
+        ("reservation_id", reservation_id.as_str()),
+        ("resolution", DELIVER_REST),
+    ];
+    let path = format!("/kasa/{FN}/obsluhovuvannia/resolve-operator-pending");
+    let r = send(&router, post(&path, Some(&cookie), &form)).await;
+    assert_eq!(r.status.as_u16(), 200, "{}", r.body);
+    r.body
+}
+
+/// The page's one ruling beside a shift closed offline is "deliver the rest" also where there is no
+/// rest: before it is given the page speaks of the document alone. With one document behind it the
+/// page says what becomes of that one. Asking changes nothing.
+#[tokio::test]
+async fn the_page_speaks_of_a_rest_only_where_there_is_one() {
+    const ALONE: &str = "буде записано як НЕ прийнятий ДПС; далі він чекає ручної звірки";
+    const THE_REST: &str = "офлайн-документи цієї офлайн-сесії (їх";
+    for (held, refused, rest) in [(None, "sale-2", 0), (Some(SALE), HELD, 1)] {
+        let days = [day(CASHIER_A, None), open(day(CASHIER_B, held))];
+        let (g, _) = outage(CashCarryMode::Carry, &days).await;
+        refused_at(&g, refused).await;
+        let before = ledger(g.app.db()).await;
+        assert!(page(&g).await.contains(DELIVER_REST), "{rest}: offered");
+
+        let html = asked_to_confirm(&g).await;
+        assert_eq!(html.contains(ALONE), rest == 0, "{rest} behind: {html}");
+        assert_eq!(html.contains(THE_REST), rest > 0, "{rest} behind: {html}");
+        let counted = format!("{THE_REST} {rest}) — передано");
+        assert_eq!(html.contains(&counted), rest > 0, "{rest} behind: {html}");
+        assert_eq!(ledger(g.app.db()).await, before, "{rest}: only asked");
+    }
+}
+
 /// The Z (or `SHIFT_CLOSE`) of the shift that stands closed: ruled out, it would open that shift
 /// again beside the next one. Both rulings are refused by name, the page offers neither and says
 /// what is left; the cause removed, «Передати ще раз» delivers everything.
