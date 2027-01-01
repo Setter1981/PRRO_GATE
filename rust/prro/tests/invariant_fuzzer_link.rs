@@ -274,6 +274,21 @@ fn a_receipt_is_given_up_beside_a_shift_closed_offline() {
             lane::run_case(1, &ruled_over_a_boundary(false, nth, press));
         }
     }
+    met(&[
+        lane::boundary::RECEIPT_GIVEN_UP,
+        lane::boundary::Z_NAMES_THE_RECEIPT,
+        lane::person::REST_BESIDE_A_DETACHED_SHIFT,
+        lane::person::CANCEL_REFUSED_AT_A_BOUNDARY,
+    ]);
+}
+
+/// The cases of this test did meet what they are for.
+fn met(names: &[&str]) {
+    let not_reached = lane::boundary::print_boundary();
+    let missed: Vec<&&str> = (names.iter())
+        .filter(|name| not_reached.contains(*name))
+        .collect();
+    assert!(missed.is_empty(), "the cases never met: {missed:?}");
 }
 
 /// The Z of the shift that stands closed is given up by neither ruling, by name; «Передати ще раз»
@@ -285,6 +300,10 @@ fn the_z_of_a_shift_closed_offline_is_only_sent_again() {
             lane::run_case(1, &ruled_over_a_boundary(false, nth, press));
         }
     }
+    met(&[
+        lane::person::CLOSED_SHIFTS_Z_ONLY_SENT,
+        lane::boundary::SENT_AGAIN,
+    ]);
 }
 
 /// The current shift's own Z is given up beside the closed one: the ruling takes the current shift
@@ -292,6 +311,7 @@ fn the_z_of_a_shift_closed_offline_is_only_sent_again() {
 #[test]
 fn the_current_shifts_z_is_given_up_beside_a_shift_closed_offline() {
     lane::run_case(1, &ruled_over_a_boundary(true, 7, DELIVER_THE_REST));
+    met(&[lane::boundary::CURRENT_Z_GIVEN_UP]);
 }
 
 /// The witness: a Z with no answer (the process died at its `lastChk`), the next shift opened and

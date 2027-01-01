@@ -357,10 +357,12 @@ impl Case {
     }
 }
 
-const RECEIPT_GIVEN_UP: &str = "boundary: a refused receipt given up, every shift back";
-const CURRENT_Z_GIVEN_UP: &str = "boundary: the open-again shift beside a closed one";
-const SENT_AGAIN: &str = "boundary: a refused document sent again, every shift back";
-const Z_NAMES_THE_RECEIPT: &str = "boundary: the closed shift's Z named as counting the receipt";
+pub const RECEIPT_GIVEN_UP: &str = "boundary: a refused receipt given up, every shift back";
+pub const CURRENT_Z_GIVEN_UP: &str =
+    "boundary: the current shift's refused Z given up, every shift back";
+pub const SENT_AGAIN: &str = "boundary: a refused document sent again, every shift back";
+pub const Z_NAMES_THE_RECEIPT: &str =
+    "boundary: the closed shift's Z named as counting the receipt";
 
 /// Demanded of `harness_link_shift_boundary`.
 const BOUNDARY_REACH: &[&str] = &[
