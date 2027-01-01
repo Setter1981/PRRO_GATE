@@ -24,14 +24,14 @@ pub const NEW_REGISTERS_PER_ADDRESS_PER_DAY: u32 = 100;
 const MANY_KEYS: usize = 50_000;
 const PRUNE_EVERY: Duration = Duration::minutes(1);
 
-type Tokens = (f64, DateTime<Utc>);
+/// What each key has left, since when; and the time of the last look for idle keys.
+type Left<K> = (HashMap<K, (f64, DateTime<Utc>)>, Option<DateTime<Utc>>);
 
 /// `allowed` per `window` for each key: a bucket that starts full and refills evenly.
 pub struct Buckets<K> {
     allowed: f64,
     window: Duration,
-    /// With the time of the last look for idle keys.
-    map: Mutex<(HashMap<K, Tokens>, Option<DateTime<Utc>>)>,
+    map: Mutex<Left<K>>,
 }
 
 impl<K: Eq + Hash> Buckets<K> {
