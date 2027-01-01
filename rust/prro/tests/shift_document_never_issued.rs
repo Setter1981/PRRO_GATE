@@ -940,7 +940,7 @@ async fn a_start_heals_every_shift_an_older_version_left_over_an_aborted_documen
 
 /// An older version's process died between the abort of an offline shift document and its
 /// escalation: the shift waits for the delivery of a document that was never issued. ONE start
-/// heals it, in any mode of the register, and calls nobody.
+/// heals it and calls nobody.
 #[tokio::test]
 async fn one_start_heals_a_shift_waiting_for_the_delivery_of_an_aborted_document() {
     for left in [
