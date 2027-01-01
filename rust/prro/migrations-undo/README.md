@@ -55,11 +55,12 @@ the highest (049, 051, … in the main chain; 053 was the first) is above the fl
 
 ## A way back that must be refused on some data
 
-When the previous program cannot work on some ledger (`053`: while a detached shift exists),
-the script refuses there with a GUARD, first: a scratch table with a named CHECK, one
-`INSERT … SELECT` that fails the CHECK on such data, then `DROP TABLE` of it. The failure fails
-the script, the runner's one transaction rolls back (the scratch table with it) and the error
-names the constraint; otherwise the table is gone at once and the structure is exactly what it
+When the previous program cannot work on some ledger (`053`: while a detached shift exists; `060`:
+while a register is deregistered; `061`: while a register answers the network, asks a caller's key
+on this computer or speaks HTTPS), the script refuses there with a GUARD, first: a scratch table
+with a named CHECK, one `INSERT … SELECT` that fails the CHECK on such data, then `DROP TABLE` of
+it. The failure fails the script, the runner's one transaction rolls back (the scratch table with
+it) and the error names the constraint; otherwise the table is gone at once and the structure is exactly what it
 was. Say in the script's first comment what refuses and why.
 
 ## A migration that rewrote existing DATA

@@ -1,15 +1,38 @@
--- 061 reversed: both tables go away. Reversible: the forward migration only created them, no other
--- row was touched. What is lost: the callers' keys and the settings of who may call. A program without
--- 061 serves every listener on this computer only and asks nobody for a key: the calling programs on
--- other computers lose access until the newer program comes back and their keys are made again, and a
--- web page's origin is no longer known. No listener becomes reachable from the network. A listener of
--- this computer that required a key (a layer in front of the gateway) no longer asks for one: with
--- such a layer, stop it before going back.
+-- Reverse of 061_ingress_callers.sql: both tables go away. The forward migration only created them,
+-- no other row was touched.
 --
--- A listener that spoke HTTPS speaks PLAIN HTTP after going back: its calling programs (`https://`)
--- are not served until their address is changed, and whatever carried the port out of this computer
--- would carry it unencrypted - stop exposing it first. The certificate files (`tls/` beside the
--- database) stay where they are; the older program does not read them.
+-- REFUSED BY DESIGN while ANY register answers the network, asks a key on this computer, or speaks
+-- HTTPS (operator's decision, 2027-01-01; HTTPS with it). A program without 061 knows none of the
+-- three: it answers this computer only, asks nobody for a key and speaks plain HTTP. Going back
+-- silently would cut off the calling programs of other computers, open a register whose key was its
+-- protection (a layer in front of the gateway makes every caller look local), and carry in the clear
+-- what somebody had encrypted.
+--
+-- What a person does first, for every register, in this order (the second is refused while the
+-- first is on):
+--   prro admin set-network <FN> off
+--   prro admin set-caller-key-required <FN> off
+--   prro admin tls off <FN>
+-- and, where a layer in front of the gateway relied on the key, stops that layer BEFORE the second.
+-- Then the way back is open.
+--
+-- What is still lost: the callers' keys (made again when the newer program comes back) and the list
+-- of web pages that may call. The certificate files (`tls/` beside the database) stay where they
+-- are; the older program does not read them.
+--
+-- The refusal is the guard below, FIRST: a scratch table whose named CHECK fails when such a
+-- register exists. The failure fails this script, the runner's one transaction rolls back (the
+-- scratch table with it) and the rollback of the release is REFUSED, changing nothing; the error
+-- names the constraint.
+CREATE TABLE undo_061_guard (
+    in_use INTEGER NOT NULL,
+    CONSTRAINT a_register_accepts_the_network_or_asks_a_key_or_speaks_https_the_way_back_is_refused
+        CHECK (in_use = 0)
+);
+INSERT INTO undo_061_guard (in_use)
+SELECT COUNT(*) FROM ingress_caller_settings
+WHERE accept_network = 1 OR key_required = 1 OR tls = 1;
+DROP TABLE undo_061_guard;
 
 DROP TABLE caller_keys;
 DROP TABLE ingress_caller_settings;

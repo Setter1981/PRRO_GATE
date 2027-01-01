@@ -9,9 +9,11 @@ page says. The rest is up to whoever installs them.
   program here may issue receipts. A web page may not (`Origin` and `Host` are checked).
 - **The print service** listens at `127.0.0.1` and has no key at all: any program that reaches its port
   prints. Web pages may call only if the settings name them (`allowed_origins`).
-- **On a terminal server every user shares `127.0.0.1`.** Turn on "a key also on this computer" for
-  every register: `prro admin set-caller-key-required <FN> on`, or the card «Доступ з мережі». The
-  print service then runs in each user's session, but another user's session can reach its port.
+- **On a terminal server every user shares `127.0.0.1`**, and the key is not required there either; the
+  installer does not ask. So **every user of such a server can call the register**: issue receipts,
+  close the shift. To require a key on this computer too: `prro admin set-caller-key-required <FN> on`,
+  or the card «Доступ з мережі» — off until somebody turns it on. The print service runs in each
+  user's session, but another user's session can reach its port.
 
 ## The network
 
