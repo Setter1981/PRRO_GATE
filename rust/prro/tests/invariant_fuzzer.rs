@@ -3299,6 +3299,34 @@ async fn phase_d_an_unanswered_question_is_settled_before_the_next_document() {
     );
 }
 
+/// Fuzzer find 2027-01-01 (`harness_refused_end`, `cc 3ee3259a…` in
+/// `invariant_fuzzer.refused_end.regressions`; a gap of the model): a Z over a shift closed already
+/// is answered before the step that settles a lost code-request answer, so the answer stays lost
+/// and the next document — the shift's opening — settles it.
+#[tokio::test]
+async fn phase_d_a_z_over_a_closed_shift_leaves_the_question_to_the_next_document() {
+    let z = || Op::OnlineZReport(DpsScript::ack_path());
+    let lost = || Op::Replenish(ReplenishLeaf::AmbiguousUnasked);
+    for (after, settled) in [
+        (vec![], 0),
+        (vec![Op::OnlineShiftOpen(DpsScript::ack_path())], 1),
+    ] {
+        let mut ops = vec![z(), lost(), z()];
+        ops.extend(after);
+        let ctx = run_harness(
+            &ops,
+            interp::FuzzCtx::new_online_open_shift().await,
+            RefModel::new_online_open_shift(),
+        )
+        .await;
+        assert_eq!(
+            ctx.codes_settled_before_a_document().await,
+            settled,
+            "{ops:?}"
+        );
+    }
+}
+
 /// 2026-12-22 — with the derived `-12` armed (a tax service that remembers its chain) the document
 /// after an unanswered question is accepted: no hold, no person.
 #[tokio::test]

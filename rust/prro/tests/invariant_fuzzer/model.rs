@@ -2393,11 +2393,16 @@ impl RefModel {
     }
 
     /// Does the Z's dispatch let a Z through to the staged lane (`inline::run_z_dispatch`): a
-    /// shift to close, not in manual reconciliation (a senior's Z releases it — `ZBy`'s own), and
-    /// quiescent?
+    /// shift to close (one closed already, offline too, is answered before the gate), not in manual
+    /// reconciliation (a senior's Z releases it — `ZBy`'s own), and quiescent?
     fn z_dispatch_passes(&self) -> bool {
         self.current_shift_known
-            && self.shift_state != ShiftState::RequiresManualReconciliation
+            && !matches!(
+                self.shift_state,
+                ShiftState::Closed
+                    | ShiftState::ClosingLocalPendingDrain
+                    | ShiftState::RequiresManualReconciliation
+            )
             && !self.has_z_quiescence_blocker()
     }
 
