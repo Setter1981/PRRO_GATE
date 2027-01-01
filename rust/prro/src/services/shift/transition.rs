@@ -439,21 +439,23 @@ pub async fn undo_aborted_shift_document(
 /// ([`undo_aborted_shift_document`]). Every place that aborts a document which may be a shift's
 /// calls this (`stage_sign`'s deterministic defect is a sale's or a return's only).
 /// A shift document whose shift is not where the document had moved it leaves the shift as it is,
-/// with an error in the log. No live request comes to that: the register's write lease is held from
-/// the mint to the abort, and a closing document is minted only on a shift whose opening is alive.
-/// At a start it takes a broken chain: an earlier document of the same pass that sends the shift to
-/// manual reconciliation (`BOOT_KVT2_CHAIN_SEED_MISMATCH_ESCALATE_MANUAL`) — a person's already.
+/// with an error in the log; its Z number is given back all the same ([`give_back_z_number`]). No
+/// real way to that is known: the register's write lease is held from the mint to the abort, a
+/// closing document is minted only on a shift whose opening is alive, and nothing in a start's pass
+/// stops the shift before it.
 pub async fn undo_after_abort(
     tx: &mut WriteTxConn<'_>,
     document_id: DocumentId,
     at: &'static str,
 ) -> anyhow::Result<()> {
-    let (fiscal_number, DbDocType(doc_type)): (String, DbDocType) = sqlx::query_as(
-        "SELECT fiscal_number, doc_type FROM fiscal_documents WHERE document_id = ?",
-    )
-    .bind(DbDocumentId(document_id))
-    .fetch_one(&mut **tx)
-    .await?;
+    let (fiscal_number, DbDocType(doc_type), z_report_number): (String, DbDocType, Option<i64>) =
+        sqlx::query_as(
+            "SELECT fiscal_number, doc_type, z_report_number FROM fiscal_documents \
+             WHERE document_id = ?",
+        )
+        .bind(DbDocumentId(document_id))
+        .fetch_one(&mut **tx)
+        .await?;
     if !matches!(
         doc_type,
         DocType::ShiftOpen | DocType::ShiftClose | DocType::ZReport
@@ -464,15 +466,45 @@ pub async fn undo_after_abort(
         .await?
         .is_none()
     {
+        let z_number_given_back = give_back_z_number(
+            tx,
+            &fiscal_number,
+            document_id,
+            z_report_number,
+            NeverIssued::Aborted,
+        )
+        .await?;
         tracing::error!(
             fiscal_number,
             document_id = %hex_lower(document_id.as_bytes()),
             doc_type = doc_type.as_str(),
             at,
+            z_report_number,
+            z_number_given_back,
             "an aborted shift document was not undone: the shift is not where it had moved it"
         );
     }
     Ok(())
+}
+
+/// The Z number `n` of a closing document never issued, back to the counter when that stands exactly
+/// one above it; given back, it comes off an `ABORTED` row, which `ux_fd_fn_zrn` counts (a
+/// `REJECTED` one keeps it). `false` — not given back, or the document carries none.
+async fn give_back_z_number(
+    tx: &mut WriteTxConn<'_>,
+    fiscal_number: &str,
+    document_id: DocumentId,
+    n: Option<i64>,
+    cause: NeverIssued,
+) -> sqlx::Result<bool> {
+    let Some(n) = n else {
+        return Ok(false);
+    };
+    let given_back = node_state::give_back_z_report_number(tx, fiscal_number, n).await?;
+    if given_back && cause == NeverIssued::Aborted {
+        fiscal_documents::clear_z_number_of_aborted_tx(tx, document_id).await?;
+    }
+    Ok(given_back)
 }
 
 /// The one body of the two undos above: a shift's opening or closing document that was never
@@ -624,13 +656,8 @@ async fn undo_never_issued(
                 from = from.as_str(),
                 to = to.as_str(),
             );
-            if let Some(n) = z_report_number {
-                undone.z_number_given_back =
-                    node_state::give_back_z_report_number(tx, fiscal_number, n).await?;
-                if undone.z_number_given_back && cause == NeverIssued::Aborted {
-                    fiscal_documents::clear_z_number_of_aborted_tx(tx, document_id).await?;
-                }
-            }
+            undone.z_number_given_back =
+                give_back_z_number(tx, fiscal_number, document_id, z_report_number, cause).await?;
             undone.to = to;
         }
         Undo::NeverOpened { beside } => {

@@ -1095,6 +1095,50 @@ async fn a_start_that_gives_up_a_signed_offline_z_without_its_code_opens_the_shi
     all_is_delivered(&g).await;
 }
 
+/// A start gives up a signed Z whose move of the shift cannot be undone: the shift stays where it
+/// is, but the number of the Z never issued is not lost — the counter is back in the abort's own
+/// transaction, and the shift's next Z carries it. CRAFTED, no real way to it is known: the shift's
+/// opening is dead under its Z, and is made alive again by hand for the next start to heal the shift.
+#[tokio::test]
+async fn a_z_given_up_gives_its_number_back_even_where_the_shift_stays() {
+    const OPENING: &str = "UPDATE fiscal_documents SET state = ";
+    let mut g = opened_offline().await;
+    let pool = g.app.db().clone();
+    fails_at_the_key(&mut g, Z, "failed").await;
+    let this_version = place(&pool).await;
+    died_before_it_was_issued(&pool).await;
+    assert_eq!(place(&pool).await.next_z, this_version.next_z + 1);
+    run(
+        &pool,
+        &format!(
+            "{OPENING}'CANCELLED' WHERE doc_type = 'SHIFT_OPEN' AND state = 'OFFLINE_LOCAL_ACK'"
+        ),
+    )
+    .await;
+
+    let g = g.restart().await;
+    let pool = g.app.db().clone();
+    assert_eq!(doc_state(&pool, "failed").await, "ABORTED");
+    assert_eq!(projection(&pool).await.0, CLPD, "the shift stays");
+    undone(&pool, 1).await;
+    assert_eq!(place(&pool).await.next_z, this_version.next_z);
+    assert_eq!(z_number(&pool, "failed").await, None, "off the aborted row");
+
+    run(
+        &pool,
+        &format!(
+            "{OPENING}'OFFLINE_LOCAL_ACK' WHERE doc_type = 'SHIFT_OPEN' AND state = 'CANCELLED'"
+        ),
+    )
+    .await;
+    let g = g.restart().await;
+    let pool = g.app.db();
+    assert_eq!(place(pool).await, this_version);
+    issue(&g, CASHIER_A, Z, "again", NO_GOODS).await;
+    assert_eq!(z_number(pool, "again").await, Some(this_version.next_z));
+    all_is_delivered(&g).await;
+}
+
 /// A start whose own pass stops the register over an earlier document gives up the signed Z behind
 /// it, and the shift is not left `CLOSING`.
 #[tokio::test]

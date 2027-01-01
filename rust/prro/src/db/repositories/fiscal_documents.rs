@@ -3318,8 +3318,8 @@ pub async fn pin_signing_inputs_tx(
 /// Take the Z number off an `ABORTED` document: it was given back to the counter in this same
 /// transaction ([`node_state::give_back_z_report_number`](super::node_state::give_back_z_report_number)),
 /// the shift's next Z carries it, and `ux_fd_fn_zrn` counts an `ABORTED` row. The number stays in
-/// the audit row of the undo (`transition::undo_aborted_shift_document`, its one caller) and, when
-/// the document had been signed, in its XML.
+/// the audit row of the undo (`transition::undo_aborted_shift_document`) and, when the document had
+/// been signed, in its XML. One caller: `transition::give_back_z_number`.
 pub async fn clear_z_number_of_aborted_tx(
     tx: &mut WriteTxConn<'_>,
     doc_id: DocumentId,
