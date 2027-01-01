@@ -316,9 +316,11 @@ settles it; Warning `HELD_REFUSED_BEHIND_OWN_REQUEST` (the tax service's). Any o
 person's, with no second automatic send; no answer is no verdict; the answer is on record
 (`HELD_RESEND_RESULT`) before anything acts on it, and a pass after a crash acts on the record and
 sends nothing. The gateway does not re-issue the receipt: the cash program rings it under a new
-key. Known limits: a start settles the request by itself first (mover 4), and the held receipt is
-then a person's; a first send that already got this `-12` rests as before; a register with nothing
-before both the request and the receipt is a person's.
+key. Known limits: once the request is settled by something else (mover 4) the held receipt is a
+person's — not by a start over a plain stop, though: the boot tip guard passes a `STOP_MODE`
+register by, so the request stays outstanding and the resolver takes the receipt after the restart
+(pinned by the fuzzer's directed test); a first send that already got this `-12` rests as before;
+a register with nothing before both the request and the receipt is a person's.
 
 The supervisor's return-online probe drains the register it moved to `GOING_ONLINE` in the same
 pass (`supervisor::drain_register`, shared with the drain tick), so an ordinary return has no
