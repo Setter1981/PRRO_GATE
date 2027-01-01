@@ -2117,6 +2117,12 @@ impl Case {
         }
         // The next END of its session waits for its hour (bd `PRRO_GATE-ljsc`).
         let waits = refused_code.is_some() && self.waits_for_the_next_end(reg).await;
+        // Stopped over a document the tax service refused and asked for cash out of the drawer: the
+        // cash floor is looked at before the node, and with no shift at work the drawer reads 0.
+        let drawer_first = refused_code
+            .is_some_and(|code| registration::is_the_cash_floors(self.asked, code))
+            && self.waits_for_a_ruling(reg, &now);
+        let waits = waits || drawer_first;
         let r = &self.w.regs[reg];
         let demanded = !waits
             && (self.w.rounds_since_change >= K || !r.in_delivery_at_change)

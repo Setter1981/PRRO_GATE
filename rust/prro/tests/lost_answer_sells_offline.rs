@@ -1159,6 +1159,152 @@ async fn s2_the_attempts_spent_a_person_sends_again_or_rules_not_accepted() {
     sells_online_again(&g).await;
 }
 
+/// A cashier's key that signs nothing.
+mod broken_key {
+    use super::*;
+    use prro::crypto::errors::{CryptoError, SignKind};
+    use prro::crypto::provider::{
+        CertDer, CryptoProvider, DstuVerifyResult, SignCmsRequest, SignedCmsBytes,
+    };
+    use prro::crypto::session::SigningSession;
+    use prro::runtime::bindings::{BindingsRegistry, KeyLoadFailure, OperatorKeyLoader};
+    use prro::runtime::ingress::seam::WritePathEntry;
+    use prro::services::write_path::stage_sign::SigningContext;
+    use prro::transports::dps::channel::DpsChannel;
+
+    struct NoSignature;
+    #[async_trait]
+    impl CryptoProvider for NoSignature {
+        async fn sign_cms_detached(
+            &self,
+            _: SignCmsRequest<'_>,
+        ) -> Result<SignedCmsBytes, CryptoError> {
+            Err(CryptoError::CmsSign {
+                reason: SignKind::BackendError,
+            })
+        }
+        async fn verify_dstu(
+            &self,
+            _: &[u8],
+            _: &[u8],
+            _: &[u8],
+        ) -> Result<DstuVerifyResult, CryptoError> {
+            unreachable!("not exercised")
+        }
+        async fn unwrap_envelope(
+            &self,
+            _: &[u8],
+            _: &[u8],
+            _: &SigningSession,
+        ) -> Result<Vec<u8>, CryptoError> {
+            unreachable!("not exercised")
+        }
+        async fn fetch_cert_by_ski(
+            &self,
+            _: &[String],
+            _: &[u8; 32],
+            _: Duration,
+        ) -> Result<CertDer, CryptoError> {
+            unreachable!("not exercised")
+        }
+    }
+
+    struct Loader;
+    #[async_trait]
+    impl OperatorKeyLoader for Loader {
+        async fn load(
+            &self,
+            operator_id: &str,
+            _: &std::path::Path,
+            _: &[u8],
+        ) -> Result<SigningContext, KeyLoadFailure> {
+            let mut ctx = signing_ctx_for(operator_id);
+            ctx.provider = Arc::new(NoSignature);
+            Ok(ctx)
+        }
+    }
+
+    /// The register's write path with that key.
+    pub async fn write_path(g: &Gateway) -> Arc<dyn WritePathEntry> {
+        let dps: Arc<dyn DpsChannel> = g.tax.clone();
+        let registry = BindingsRegistry::build_from_db(g.app.db_secure(), g.app.db(), dps, &Loader)
+            .await
+            .expect("build_from_db");
+        Arc::new(InlineWritePath::new(g.app.clone(), Arc::new(registry)))
+    }
+}
+
+/// A shift of its own trouble under a ruling on an online document. The register sold offline over
+/// the disputed sale; the key signed nothing for the offline Z, so the Z was aborted — and the
+/// process died before the shift, left without its Z, went to manual reconciliation. The start puts
+/// the stop back and passes a stopped register by; the ruling "not accepted" on the disputed sale
+/// then sends that shift there (the step after the ruling's transaction). "Resume delivery" is not
+/// asked about it: the drain never stopped over this shift. No outcome, no row, the shift stays.
+#[tokio::test]
+async fn s2_a_not_accepted_ruling_does_not_ask_to_resume_a_shift_stopped_by_something_else() {
+    // Stands for a process that died between two commits: the Z's abort is made, the move of its
+    // shift to manual reconciliation (its own transaction right after) is not.
+    const DIED_BEFORE_THE_ESCALATION: &str = "CREATE TRIGGER test_died_before_the_escalation \
+         BEFORE UPDATE OF state ON shifts WHEN NEW.state = 'REQUIRES_MANUAL_RECONCILIATION' \
+         BEGIN SELECT RAISE(ABORT, 'test: the process died before it'); END";
+    let mut g = sold_over("SELL", CASH_SALE, Fate::NotTaken).await;
+    let shift = current(g.app.db()).await;
+    g.wp = broken_key::write_path(&g).await;
+    sqlx::query(DIED_BEFORE_THE_ESCALATION)
+        .execute(g.app.db())
+        .await
+        .unwrap();
+    let z = drive(&g, CASHIER_A, "Z_REPORT", "z", NO_GOODS).await;
+    assert_eq!((z.status, z.code.as_str()), (500, "SIGN_FAILED"), "{z:?}");
+    sqlx::query("DROP TRIGGER test_died_before_the_escalation")
+        .execute(g.app.db())
+        .await
+        .unwrap();
+    assert_eq!(doc_state(g.app.db(), "z").await, "ABORTED");
+    assert_eq!(
+        projection(g.app.db()).await,
+        (CLPD.to_string(), Some(shift))
+    );
+
+    let g = g.restart().await;
+    let pool = g.app.db();
+    assert_eq!(node_mode(pool).await, "STOP_MODE", "the start stops it");
+    assert_eq!(doc_state(pool, "disputed").await, "SENDING", "it waits");
+    assert_eq!(projection(pool).await, (CLPD.to_string(), Some(shift)));
+
+    link_is_back(&g).await;
+    let action = ActionRequest::ResolveOperatorPending {
+        fiscal_number: FN.into(),
+        reservation_id: pending_reservation_hex(pool).await,
+        resolution: "not-accepted".into(),
+        accepted_fiscal_number: None,
+        mac_seed: None,
+    }
+    .parse()
+    .unwrap();
+    let ruled = runner(&g)
+        .run_in_service(action, Entry::ControlChannel)
+        .await
+        .expect("the ruling is carried out");
+    let operator_actions::ActionOutcome::PendingResolved(ruled) = ruled else {
+        panic!("a ruling's outcome: {ruled:?}");
+    };
+    assert_eq!(doc_state(pool, "disputed").await, RMR, "ruled out");
+    assert!(ruled.orphaned_shift_escalated, "the shift without its Z");
+    assert!(
+        ruled.delivery_resume.is_none(),
+        "the ruling asked to resume: {:?}",
+        ruled.delivery_resume
+    );
+    for event in ["DELIVERY_RESUME_REFUSED", RESUMED] {
+        let rows = audit_rows(pool, event).await;
+        assert!(rows.is_empty(), "{event}: {rows:?}");
+    }
+    assert_eq!(projection(pool).await, (RMR.to_string(), Some(shift)));
+    assert_eq!(row_state(pool, shift).await, RMR);
+    clean(pool).await;
+}
+
 /// A person's `Accepted` over a tail is the resolver's own: the tail named, the seed left.
 #[tokio::test]
 async fn s2_an_accepted_ruling_over_a_tail_leaves_the_seed() {

@@ -306,6 +306,20 @@ fn the_z_of_a_shift_closed_offline_is_only_sent_again() {
     ]);
 }
 
+/// The directed twin of `cc 99c3bd20…` (a gap of the lane's P4): the register waits for a person
+/// over the closed shift's refused Z, the link is down again. A return is told of the empty drawer
+/// — the cash floor is looked at before the node, and no shift is at work — and a sale of the stop.
+#[test]
+fn a_stopped_register_tells_a_return_of_its_drawer_and_a_sale_of_the_stop() {
+    let mut ops = lane::boundary::outage(0, &[lane::Kind::Sale; 2], false, 3, true);
+    ops.extend([
+        lane::Op::LinkDown(lane::Down::HalfOpen),
+        lane::Op::Ticks(12),
+    ]);
+    ops.extend([lane::Kind::Return, lane::Kind::Sale].map(|kind| lane::Op::Doc { reg: 0, kind }));
+    lane::run_case(1, &ops);
+}
+
 /// The current shift's own Z is given up beside the closed one: the ruling takes the current shift
 /// back itself, the closed one comes back with it.
 #[test]
