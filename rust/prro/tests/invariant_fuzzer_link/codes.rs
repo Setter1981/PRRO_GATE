@@ -277,7 +277,8 @@ pub const CODES_FINDINGS: &[CodesFinding] = &[
 
 // ─── a receipt held behind our own lost request ───────────────────────────────────
 
-const H1: &str = "H1 (a receipt refused behind our own lost codes request is taken out, and only it)";
+const H1: &str =
+    "H1 (a receipt refused behind our own lost codes request is taken out, and only it)";
 
 /// Whose a receipt held behind our own lost request is ([`Case::held_behind_our_request`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

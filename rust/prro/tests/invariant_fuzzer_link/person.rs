@@ -1852,8 +1852,9 @@ impl Case {
             );
         }
         self.person.count(BEHIND_A_PERSONS);
-        self.person
-            .count(format!("codes: a receipt behind our own lost request: {why}"));
+        self.person.count(format!(
+            "codes: a receipt behind our own lost request: {why}"
+        ));
     }
 
     async fn early_remedy(
