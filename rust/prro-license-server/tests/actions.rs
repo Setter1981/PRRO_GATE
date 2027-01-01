@@ -559,7 +559,7 @@ async fn the_attention_page() {
         .map(|(_, by_person, r)| (*by_person, r.fiscal_number.clone()))
         .collect();
     assert_eq!(new, [(false, asks.clone()), (false, trial.clone())]);
-    assert_eq!(names(&a.dealers_asked), [asks.clone()]);
+    assert_eq!(names(&a.dealers_asked), [asks.as_str()]);
     // Silent for exactly 30 days: not over them yet.
     assert!(a.not_seen.is_empty());
     assert!(a.trials_ending.is_empty() && a.terms_ending.is_empty());
@@ -568,9 +568,9 @@ async fn the_attention_page() {
     let a = attention(&h.st).await.unwrap();
     assert!(matches!(a.delegation, DelegationSays::EndsSoon(_)));
     assert!(a.new_trials.is_empty());
-    assert_eq!(names(&a.trials_ending), [trial.clone(), asks.clone()]);
-    assert_eq!(names(&a.terms_ending), [short.clone()]);
-    assert_eq!(names(&a.not_seen), [silent.clone()]);
+    assert_eq!(names(&a.trials_ending), [trial.as_str(), asks.as_str()]);
+    assert_eq!(names(&a.terms_ending), [short.as_str()]);
+    assert_eq!(names(&a.not_seen), [silent.as_str()]);
     let page = h.page("/attention").await;
     for r in [&trial, &asks, &short, &silent] {
         assert!(page.contains(&of(r)), "{r}");

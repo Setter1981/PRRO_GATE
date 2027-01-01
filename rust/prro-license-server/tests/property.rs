@@ -1,7 +1,7 @@
 //! Any sequence of checks, a clock that moves forward, extensions, benefits, dates, trials given
 //! again and delegations: what the server hands out is always within the rules.
 //!
-//! `LICENCE_FUZZ_CASES` (64 by default) is the number of sequences. The model below computes the
+//! `LICENCE_FUZZ_CASES` (256 by default) is the number of sequences. The model below computes the
 //! terms by its own arithmetic, not by the server's functions.
 
 mod common;
@@ -237,7 +237,7 @@ fn config() -> ProptestConfig {
     let cases = std::env::var("LICENCE_FUZZ_CASES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(64);
+        .unwrap_or(256);
     ProptestConfig {
         cases,
         // A failing sequence is printed, not written into the source tree.
