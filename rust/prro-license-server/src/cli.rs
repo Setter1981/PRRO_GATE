@@ -298,10 +298,7 @@ pub async fn run(cli: Cli, env: &Env, out: &mut dyn Write) -> anyhow::Result<()>
             let mut line = String::new();
             std::io::stdin().lock().read_line(&mut line)?;
             let password = line.trim_end_matches(['\r', '\n']);
-            anyhow::ensure!(
-                password.chars().count() >= 10,
-                "use at least 10 characters"
-            );
+            anyhow::ensure!(password.chars().count() >= 10, "use at least 10 characters");
             let hash = web::hash_password(password, iterations.max(10_000));
             writeln!(out, "password_hash = \"{hash}\"")?;
         }

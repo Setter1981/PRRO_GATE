@@ -115,7 +115,10 @@ fn token(csrf: &str) -> String {
 
 fn register_link(st: &AppState, fiscal_number: &str) -> String {
     let f = esc(fiscal_number);
-    format!("<a href=\"{}/register/{f}\">{f}</a>", esc(&st.cfg.base_path))
+    format!(
+        "<a href=\"{}/register/{f}\">{f}</a>",
+        esc(&st.cfg.base_path)
+    )
 }
 
 fn dealer_words(r: &Register) -> String {
@@ -146,9 +149,7 @@ fn state_cells(st: &AppState, r: &Register, now: DateTime<Utc>) -> [String; 3] {
         .map_or("—".to_string(), |d| d.format("%d.%m.%Y").to_string());
     match standing(r.paid_until, r.trial_started_at, now, st.tz) {
         Standing::Term { .. } => {
-            let left = r
-                .paid_until
-                .map_or(0, |d| (d - st.day(now)).num_days());
+            let left = r.paid_until.map_or(0, |d| (d - st.day(now)).num_days());
             if left < 0 {
                 [badge("y", "пільгові дні"), paid, "0".into()]
             } else {
@@ -300,7 +301,10 @@ async fn register_body(
     .fetch_all(&mut *conn)
     .await?;
     let now = st.now();
-    let mut b = table(&REGISTER_HEAD, &register_rows(st, std::slice::from_ref(&r), now));
+    let mut b = table(
+        &REGISTER_HEAD,
+        &register_rows(st, std::slice::from_ref(&r), now),
+    );
     b.push_str(&format!(
         "<p>Вперше: {}. Установка: {}.</p>",
         when(st, r.first_seen_at),
@@ -336,7 +340,15 @@ async fn register_body(
         })
         .collect::<sqlx::Result<_>>()?;
     b.push_str(&table(
-        &["Коли", "Хто", "Було до", "Стало до", "Місяців", "Підстава", "Примітка"],
+        &[
+            "Коли",
+            "Хто",
+            "Було до",
+            "Стало до",
+            "Місяців",
+            "Підстава",
+            "Примітка",
+        ],
         &rows,
     ));
 
@@ -511,17 +523,11 @@ async fn register_action(
     }
     Some(match f.action.as_str() {
         "trial" => actions::trial_again(st, WHO, fiscal_number, &f.note).await,
-        "dealer_confirm" => {
-            actions::answer_dealer(st, WHO, fiscal_number, &f.dealer, true).await
-        }
-        "dealer_refuse" => {
-            actions::answer_dealer(st, WHO, fiscal_number, &f.dealer, false).await
-        }
+        "dealer_confirm" => actions::answer_dealer(st, WHO, fiscal_number, &f.dealer, true).await,
+        "dealer_refuse" => actions::answer_dealer(st, WHO, fiscal_number, &f.dealer, false).await,
         "client_name" => {
-            let tax_number = async {
-                one_register(&mut *st.pool.acquire().await?, fiscal_number).await
-            }
-            .await;
+            let tax_number =
+                async { one_register(&mut *st.pool.acquire().await?, fiscal_number).await }.await;
             match tax_number {
                 Ok(Some(Register {
                     tax_number: Some(t),
@@ -609,10 +615,7 @@ async fn dealers_body(st: &AppState, csrf: &str) -> sqlx::Result<String> {
         "{}<h2>Новий дилер</h2>{open}<label>ЄДРПОУ <input name=\"edrpou\" size=\"10\"></label> \
          <label>Назва <input name=\"name\" size=\"40\"></label> \
          <button name=\"action\" value=\"add\">Додати</button></form>",
-        table(
-            &["ЄДРПОУ", "Назва", "Стан", "Кас", "Зі строком", ""],
-            &rows
-        )
+        table(&["ЄДРПОУ", "Назва", "Стан", "Кас", "Зі строком", ""], &rows)
     ))
 }
 
@@ -715,7 +718,10 @@ async fn attention_page(State(st): State<Shared>, headers: HeaderMap) -> Respons
     ));
     for (title, list) in [
         ("Пробний період закінчується (3 дні)", &a.trials_ending),
-        ("Строк закінчується (7 днів) або діють пільгові дні", &a.terms_ending),
+        (
+            "Строк закінчується (7 днів) або діють пільгові дні",
+            &a.terms_ending,
+        ),
         ("Дилер чекає на відповідь", &a.dealers_asked),
         ("Не було на зв'язку 30 днів, а строк діє", &a.not_seen),
     ] {

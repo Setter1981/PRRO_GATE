@@ -115,7 +115,10 @@ impl Config {
             );
         }
         if let Some(e) = &cfg.us.edrpou {
-            anyhow::ensure!(edrpou_ok(e), "config: us.edrpou {e:?} is not 8 or 10 digits");
+            anyhow::ensure!(
+                edrpou_ok(e),
+                "config: us.edrpou {e:?} is not 8 or 10 digits"
+            );
         }
         if let Some(n) = &cfg.us.name {
             anyhow::ensure!(!n.trim().is_empty(), "config: us.name is empty");

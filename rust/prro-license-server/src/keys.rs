@@ -54,7 +54,9 @@ impl IssuingKey {
 }
 
 fn sign_text(pkcs8: &[u8], text: &str) -> Result<String, String> {
-    Ok(sign_manifest(pkcs8, text.as_bytes())?.trim_end().to_string())
+    Ok(sign_manifest(pkcs8, text.as_bytes())?
+        .trim_end()
+        .to_string())
 }
 
 /// Write a new file that only its owner may read; an existing one is never touched.
@@ -154,7 +156,15 @@ pub async fn install_delegation(st: &AppState, who: &str, file: &str) -> Result<
     .execute(&mut *tx)
     .await?;
     let detail = format!("{} .. {}", ts(d.valid_from), ts(d.valid_to));
-    audit(&mut tx, now, who, "delegation_install", &d.issuing_key, &detail).await?;
+    audit(
+        &mut tx,
+        now,
+        who,
+        "delegation_install",
+        &d.issuing_key,
+        &detail,
+    )
+    .await?;
     tx.commit().await?;
     Ok(d)
 }

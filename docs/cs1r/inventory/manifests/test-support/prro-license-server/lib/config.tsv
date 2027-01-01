@@ -1,0 +1,2 @@
+test-support	prro-license-server	prro-license-server	config::tests::the_example_config_parses_with_the_defaults	false
+test-support	prro-license-server	prro-license-server	config::tests::typos_and_wrong_values_are_errors	false

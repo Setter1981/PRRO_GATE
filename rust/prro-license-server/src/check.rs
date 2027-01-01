@@ -50,10 +50,7 @@ fn read(body: &[u8]) -> Result<CheckRequest, (&'static str, String)> {
     // The schema first: a request of another schema may have other fields.
     let schema = value.get("schema").and_then(|v| v.as_u64());
     if schema != Some(u64::from(CHECK_SCHEMA)) {
-        return Err((
-            reason::BAD_SCHEMA,
-            format!("schema must be {CHECK_SCHEMA}"),
-        ));
+        return Err((reason::BAD_SCHEMA, format!("schema must be {CHECK_SCHEMA}")));
     }
     let r: CheckRequest = serde_json::from_slice(body).map_err(|e| bad(e.to_string()))?;
     if !install_id_ok(&r.install_id) {
@@ -115,7 +112,11 @@ pub async fn handle(State(st): State<Shared>, req: Request) -> Response {
         Ok(r) => r,
         Err((code, text)) => return refused(StatusCode::BAD_REQUEST, code, &text),
     };
-    if !st.limits.installs.take(request.install_id.clone(), st.now()) {
+    if !st
+        .limits
+        .installs
+        .take(request.install_id.clone(), st.now())
+    {
         return too_many("too many requests from this installation");
     }
     match check(&st, &request, ip).await {
