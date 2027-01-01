@@ -574,6 +574,43 @@ async fn the_page_says_in_plain_words_why_a_register_was_not_finished() {
     clean(&g).await;
 }
 
+/// `prro admin deregister` refused: the command's own sentence says why, each refusal its own — and how
+/// long to wait.
+#[tokio::test]
+async fn the_command_says_why_a_register_was_not_finished() {
+    let (g, book) = register().await;
+    let pool = g.app.db();
+    let refused = |exit_code: i32, why: &'static str| {
+        let g = &g;
+        async move {
+            let report = press(g, deregister()).await;
+            assert_eq!(report.exit_code, exit_code, "{why}: {report:?}");
+            let said = report.stderr.join("\n");
+            assert!(said.contains(why), "{why}: {said}");
+            assert_eq!(node_mode(g.app.db()).await, "ONLINE", "{why}");
+            said
+        }
+    };
+    refused(65, "there is nothing to confirm").await;
+
+    book.says(FN, Info::Code(-13));
+    press(&g, check_registration()).await;
+    readings_age(pool, 20 * 60).await;
+    let said = refused(65, "the tax service's faults pass by themselves; wait ").await;
+    let (_, after) = said.split_once("; wait ").unwrap();
+    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+    let wait: i64 = digits.parse().unwrap();
+    assert!((2_340..=2_400).contains(&wait), "{said}");
+
+    readings_age(pool, 41 * 60).await;
+    book.says(FN, Info::NoLink);
+    refused(75, "the tax service could not be asked now").await;
+
+    book.says(FN, Info::Holds);
+    refused(65, "the tax service says the register IS registered").await;
+    clean(&g).await;
+}
+
 /// The loop by itself: "not registered" every ten minutes for an hour, and again two hours later. It
 /// is one more reading each time; nobody is finished.
 #[tokio::test]
@@ -1664,6 +1701,48 @@ async fn a_suspected_register_sells_nothing_after_its_tip_block_is_lifted() {
     asker.after(&g, 600).await;
     issue_online(&g, CASHIER_A, "SELL", "ONLINE-SELL", CASH_SALE).await;
     clean(&g).await;
+}
+
+/// A suspicion's row that blocked nothing (it says so: `mode_after`) is not the cause of a block, though
+/// it is newer than the tip guard's: a person's recheck lifts the guard's block, and "registered" does
+/// not. The rows are production's own; the modes around the suspicion are put by hand — every writer of
+/// `BLOCKED` adds a newer row of its own, so no such order of them is known to arise by itself.
+#[tokio::test]
+async fn a_suspicion_that_blocked_nothing_does_not_hide_the_tip_guards_block() {
+    for registered in [false, true] {
+        let (g, book) = register().await;
+        let ours = g.tax.accepted().pop().unwrap();
+        g.tax.show_a_foreign_check();
+        let mut g = g.restart().await;
+        behind(&mut g, &book).await;
+        let pool = g.app.db();
+        assert_eq!(node_mode(pool).await, "BLOCKED", "fixture: the tip guard");
+        put_in_mode(&g, "ONLINE").await;
+        book.says(FN, Info::Code(-13));
+        let mut asker = Asker::new();
+        asker.after(&g, 0).await;
+        let suspicion = audit_rows(pool, "REGISTRATION_NOT_CONFIRMED").await;
+        assert_eq!(suspicion.len(), 1, "fixture");
+        assert_eq!(suspicion[0].1["mode_after"], "ONLINE", "fixture");
+        put_in_mode(&g, "BLOCKED").await;
+
+        if registered {
+            book.says(FN, Info::Holds);
+            asker.after(&g, 600).await;
+            let lifted = audit_rows(pool, "REGISTRATION_CONFIRMED_BLOCK_LIFTED").await;
+            assert!(lifted.is_empty(), "not the suspicion's block: {lifted:?}");
+            assert_eq!(node_mode(pool).await, "BLOCKED");
+        } else {
+            g.tax.show_as_latest(&ours);
+            let recheck = ActionRequest::RecheckTip {
+                fiscal_number: FN.into(),
+            };
+            let report = press(&g, recheck).await;
+            assert_eq!(report.exit_code, 0, "the guard's block: {report:?}");
+            assert_eq!(node_mode(pool).await, "ONLINE");
+        }
+        clean(&g).await;
+    }
 }
 
 /// The automatic Z of a shift over 24 h waits for the end of the suspicion, whatever the number of
