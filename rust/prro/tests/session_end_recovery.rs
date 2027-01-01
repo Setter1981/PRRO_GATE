@@ -808,8 +808,16 @@ async fn an_end_whose_signing_failed_is_not_closed_over() {
     let g = gateway().await;
     offline_session_ready_to_drain(&g).await;
     let case = "1a signing failed";
-    let first = drain_tick_with(&g, Signer::Fails).await;
-    assert!(first.is_ok(), "the tick ends in order: {first:?}");
+    let first = drain_tick_with(&g, Signer::Fails)
+        .await
+        .expect("the tick ends in order");
+    let why: Vec<&str> = first
+        .per_doc_failures()
+        .iter()
+        .map(|(_, class)| class.as_str())
+        .collect();
+    let said = "said once, and the drain did not go on to the send step";
+    assert_eq!(why, ["offline_session_end_not_signed"], "{said}");
     assert_content_delivered(&g).await;
     let s = snap(&g, &format!("{case}, the END's tick")).await;
     assert_eq!(
