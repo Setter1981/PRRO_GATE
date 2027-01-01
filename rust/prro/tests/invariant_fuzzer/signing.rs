@@ -300,14 +300,17 @@ impl Failing {
     }
 }
 
-/// After the step's request: the key failed exactly when the model says so.
+/// After the step's request: the key failed exactly when the model says so. (After [`Op::KeyFails`]
+/// itself it stays armed, for the step behind it.)
 pub fn after_the_request(ctx: &FuzzCtx, failing: Option<&Failing>, op: &Op, real: &RealOutcome) {
-    assert_eq!(
-        ctx.key.end(),
-        failing.is_some(),
-        "{op:?}: the key failed (left) exactly when the model has a document for it (right) — \
-         {real:?}"
-    );
+    if !matches!(op, Op::KeyFails { .. }) {
+        assert_eq!(
+            ctx.key.end(),
+            failing.is_some(),
+            "{op:?}: the key failed (left) exactly when the model has a document for it (right) — \
+             {real:?}"
+        );
+    }
 }
 
 async fn next_z(ctx: &FuzzCtx) -> Option<i64> {
@@ -428,4 +431,71 @@ pub fn with_a_failing_key<T: Step>(steps: Vec<T>) -> Vec<T> {
         out.push(step);
     }
     out
+}
+
+// ─── The step does what it says ───
+
+/// Drive `steps` from the lanes' open shift, and see that the key failed on `what`.
+fn sees(what: &str, offline: bool, steps: &[Op]) {
+    crate::drive(steps, offline);
+    let met = crate::interp::coverage();
+    assert!(
+        met.contains_key(&format!("signing: {what}")),
+        "{steps:?}: {what} not met: {met:?}"
+    );
+}
+
+const SIGNS_NOTHING: Op = Op::KeyFails { signs: 0 };
+
+#[test]
+fn a_receipt_nobody_signed_online_is_seen() {
+    let sale = || Op::OnlineSell(DpsScript::ack_path());
+    let steps = [sale(), SIGNS_NOTHING, sale(), sale()];
+    sees("SELL online, told SIGN_FAILED", false, &steps);
+}
+
+#[test]
+fn a_receipt_nobody_signed_offline_is_seen() {
+    let steps = [Op::KeyFails { signs: 1 }, Op::OfflineSell, Op::OfflineSell];
+    sees("SELL offline, told SIGN_FAILED", true, &steps);
+}
+
+#[test]
+fn a_session_begin_nobody_signed_is_seen() {
+    let steps = [SIGNS_NOTHING, Op::OfflineSell, Op::OfflineSell];
+    let what = "OFFLINE_SESSION_BEGIN offline, told OFFLINE_SESSION_BEGIN_PENDING";
+    sees(what, true, &steps);
+}
+
+/// Bd `PRRO_GATE-yeue`.
+#[test]
+fn a_z_nobody_signed_online_is_seen() {
+    let z = || Op::OnlineZReport(DpsScript::ack_path());
+    let steps = [SIGNS_NOTHING, z(), z()];
+    sees("Z_REPORT online, told SIGN_FAILED", false, &steps);
+}
+
+/// Bd `PRRO_GATE-yeue`.
+#[test]
+fn a_z_nobody_signed_offline_is_seen() {
+    let z = Op::OfflineZReport;
+    let steps = [Op::OfflineSell, SIGNS_NOTHING, z.clone(), z];
+    sees("Z_REPORT offline, told SIGN_FAILED", true, &steps);
+}
+
+/// Bd `PRRO_GATE-yeue`.
+#[test]
+fn an_opening_nobody_signed_online_is_seen() {
+    let open = || Op::OnlineShiftOpen(DpsScript::ack_path());
+    let z = Op::OnlineZReport(DpsScript::ack_path());
+    let steps = [z, SIGNS_NOTHING, open(), open()];
+    sees("SHIFT_OPEN online, told SIGN_FAILED", false, &steps);
+}
+
+/// Bd `PRRO_GATE-yeue`.
+#[test]
+fn an_opening_nobody_signed_offline_is_seen() {
+    let open = Op::OfflineShiftOpen;
+    let steps = [Op::OfflineZReport, SIGNS_NOTHING, open.clone(), open];
+    sees("SHIFT_OPEN offline, told SIGN_FAILED", true, &steps);
 }
