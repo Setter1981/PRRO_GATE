@@ -3,8 +3,8 @@
 //!
 //! [`Op::KeyFails`]: `signs` more signatures of the register's key come out, the next one does not,
 //! whoever asked for it — a request of the cash program, or a round: the session's END, a request
-//! for offline codes, a tail signed again. The key is not the process's: a restart finds it as it
-//! was. Judged:
+//! for offline codes, a tail signed again. Two such steps in a row are two failures in a row. The
+//! key is not the process's: a restart finds it as it was. Judged:
 //!
 //! * S1 — a request whose document nobody signed is answered `500 SIGN_FAILED`; one whose session's
 //!   BEGIN nobody signed, `503 OFFLINE_SESSION_BEGIN_PENDING`; the document is `ABORTED`;
@@ -25,7 +25,7 @@
 //! stops nothing.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -63,8 +63,8 @@ pub(super) const OFFLINE: bool = true;
 
 #[derive(Default)]
 struct Key {
-    /// It fails after so many signatures.
-    fails_after: Option<u8>,
+    /// It fails after so many signatures; then the next of these. The newest [`Op::KeyFails`] first.
+    fails_after: VecDeque<u8>,
     /// What it did not sign, until somebody looks.
     unsigned: Vec<&'static str>,
 }
@@ -81,7 +81,7 @@ fn with_key<T>(cashier: &str, f: impl FnOnce(&mut Key) -> T) -> T {
 /// Every key works: a case begins, or its settle.
 pub(super) fn every_key_works() {
     KEYS.with(|keys| {
-        (keys.borrow_mut().values_mut()).for_each(|key| key.fails_after = None);
+        (keys.borrow_mut().values_mut()).for_each(|key| key.fails_after.clear());
     });
 }
 
@@ -122,10 +122,12 @@ impl CryptoProvider for Signer {
         request: SignCmsRequest<'_>,
     ) -> Result<SignedCmsBytes, CryptoError> {
         let fails = with_key(&self.cashier, |key| {
-            let now = key.fails_after == Some(0);
-            key.fails_after = key.fails_after.and_then(|n| n.checked_sub(1));
+            let now = key.fails_after.front() == Some(&0);
             if now {
+                key.fails_after.pop_front();
                 key.unsigned.push(what(request.canonical_xml));
+            } else if let Some(signs) = key.fails_after.front_mut() {
+                *signs -= 1;
             }
             now
         });
@@ -229,13 +231,14 @@ enum Moment {
     },
     /// The link comes back: the session's END, then the request for codes (a small pool).
     Return,
-    /// Nobody signs the session's END, and the person makes the next one: nobody signs it either,
-    /// or the key works by then.
+    /// Nobody signs the session's END nor the drain's question in the same round (the first round of a
+    /// return drains twice), and the person makes the next END: nobody signs it either, or the key
+    /// works by then.
     EndMadeAgain {
         signed: bool,
     },
-    /// Nobody signs the session's END, and after `signs` more signatures the key does not sign
-    /// again: what the drain asks it before the next END, or that END; `down` — with the link gone.
+    /// The same, and after `signs` more signatures the key does not sign again: what the drain asks it
+    /// before the next END, or that END; `down` — with the link gone.
     KeyStillFails {
         signs: u8,
         down: bool,
@@ -285,7 +288,8 @@ fn moment(reg: usize, moment: Moment, signs: u8) -> Vec<Op> {
                 press: Press::RetryDelivery,
             };
             let fails = Op::KeyFails { reg, signs: 0 };
-            let mut ops = vec![down, sale(reg), fails.clone(), Op::LinkUp, Op::Ticks(1)];
+            let mut ops = vec![down, sale(reg)];
+            ops.extend([fails.clone(), fails.clone(), Op::LinkUp, Op::Ticks(1)]);
             if !signed {
                 ops.push(fails);
             }
@@ -298,10 +302,12 @@ fn moment(reg: usize, moment: Moment, signs: u8) -> Vec<Op> {
             let mut ops = vec![
                 down.clone(),
                 sale(reg),
+                first.clone(),
                 first,
                 Op::LinkUp,
                 Op::Ticks(1),
                 again,
+                sale(reg),
             ];
             if gone {
                 ops.push(down);
@@ -369,7 +375,7 @@ pub(super) struct Before {
 impl Case {
     pub(super) fn key_fails(&mut self, reg: usize, signs: u8) {
         let cashier = self.lane.registers[reg].cashier.clone();
-        with_key(&cashier, |key| key.fails_after = Some(signs));
+        with_key(&cashier, |key| key.fails_after.push_front(signs));
     }
 
     /// What the register's key did not sign since the last look.
