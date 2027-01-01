@@ -711,6 +711,14 @@ struct Stats {
 
 static STATS: Mutex<Option<Stats>> = Mutex::new(None);
 
+/// What [`Person::count`] counted under `name` in this process (one test).
+pub fn counted(name: &str) -> usize {
+    let guard = STATS.lock().unwrap();
+    (guard.as_ref())
+        .and_then(|s| s.person.get(name).copied())
+        .unwrap_or(0)
+}
+
 /// Every reach counter the design's §6 asks for: a zero after a run of at least 256 new cases is a
 /// generator defect and fails it; on a smaller sample it is marked in the summary.
 pub const REACH: &[&str] = &[
@@ -1761,6 +1769,7 @@ impl Case {
             }
         }
         self.p1_ledger("after the step").await;
+        self.h1_refused_behind_our_request(&rows).await;
         self.p2_server_holds_what_was_issued().await;
         self.p15_cash_lines().await;
         self.reads_state().await;

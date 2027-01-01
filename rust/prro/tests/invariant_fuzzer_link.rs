@@ -2167,13 +2167,13 @@ async fn a_kill_at_a_taken_codes_request_then_an_online_sale_is_freed_by_mac_res
     );
 }
 
-/// CODES-4. The answer of a taken codes request is lost; before anything can ask the tax service
-/// again, a receipt is sold over a half-open link: it is signed on the old seed, never arrives, and
-/// is held. When the link is back the tax service's latest check is OUR request, which the ledger
-/// knows (`OFFLINE_CODES_REQUEST_AMBIGUOUS`) — and the held resolver takes it for somebody else's
-/// (`PeerHoldsOther`) and waits for a person.
+/// What was CODES-4 (bd `PRRO_GATE-7xpb`). The answer of a taken codes request is lost; before
+/// anything can ask the tax service again, a receipt is sold over a half-open link: it is signed on
+/// the old seed, never arrives, and is held. When the link is back the tax service's latest check is
+/// OUR request, and the held resolver used to wait for a person over it. Now it sends the receipt
+/// once more, is refused for the chain with both hashes named, and takes it out: nothing is left for
+/// the person's three buttons, and the next receipt is chained on the request.
 #[tokio::test]
-#[ignore = "CODES-4 (bd PRRO_GATE-7xpb): a finding, not fixed"]
 async fn codes_4_a_receipt_held_behind_our_own_lost_codes_request() {
     let (sale, mode, story) = after_a_kill_at_a_taken_codes_request(
         AfterTheKill::AnswerLostThenHalfOpenSale,
@@ -2187,8 +2187,9 @@ async fn codes_4_a_receipt_held_behind_our_own_lost_codes_request() {
     );
 }
 
-/// CODES-4's way out: the truthful "not accepted" gives the receipt up, and the next one is
-/// chained on the request.
+/// The same, and the person who would have ruled it "not accepted" — the way out before bd
+/// `PRRO_GATE-7xpb`, hence the name — finds nothing held: the resolver took the receipt out and
+/// settled the lost answer in the same transaction. The next receipts are chained on the request.
 #[tokio::test]
 async fn a_receipt_held_behind_our_own_lost_codes_request_is_ruled_not_accepted() {
     let (sale, mode, story) = after_a_kill_at_a_taken_codes_request(
@@ -2202,14 +2203,15 @@ async fn a_receipt_held_behind_our_own_lost_codes_request_is_ruled_not_accepted(
         "\nTRACE   {story}"
     );
     assert!(
-        story.contains("the lost answer settled: [\"processed by before_document\"]"),
+        story.contains("the lost answer settled: [\"processed by held_document\"]"),
         "\nTRACE   {story}"
     );
 }
 
-/// CODES-4 through the lane by a second road: the request's answer is lost because the process died
-/// at it (the link gone with it; the start made it a lost answer), the receipt is sold over a
-/// half-open link. The settle's one truthful ruling brings the register back.
+/// The receipt behind our own lost request through the lane, by a second road: the request's answer
+/// is lost because the process died at it (the link gone with it; the start made it a lost answer),
+/// the receipt is sold over a half-open link. The settle used to give one truthful ruling here
+/// (hence the name); now the resolver takes the receipt out, and nobody rules.
 #[test]
 fn codes_4_after_a_death_at_the_request_is_ruled_once_in_the_settle() {
     use lane::Op;
@@ -2229,6 +2231,60 @@ fn codes_4_after_a_death_at_the_request_is_ruled_once_in_the_settle() {
             A_SALE,
         ],
     );
+    assert_eq!(taken_out_and_ruled(), (1, 0));
+}
+
+/// Of the receipts behind our own lost codes request: taken out by the resolver, ruled by a person.
+fn taken_out_and_ruled() -> (usize, usize) {
+    use lane::codes::{BEHIND_A_PERSONS, BEHIND_TAKEN_OUT};
+    (
+        lane::counted(BEHIND_TAKEN_OUT),
+        lane::counted(BEHIND_A_PERSONS),
+    )
+}
+
+/// The answer lost at a drop, the receipt sold over the half-open link, then `after`.
+fn a_receipt_behind_our_lost_request(after: &[lane::Op]) {
+    use lane::Op;
+    let mut ops = vec![
+        Op::Codes(gateway::Pool::Few),
+        Op::LinkDown(lane::Down::Refused),
+        A_SALE,
+        Op::LinkUp,
+        Op::OnCodes {
+            fault: link::CodesFault::Drop { took: true },
+            down: false,
+        },
+        Op::Ticks(6),
+        Op::LinkDown(lane::Down::HalfOpen),
+        A_SALE,
+    ];
+    ops.extend_from_slice(after);
+    lane::run_case(1, &ops);
+}
+
+/// The rule through the lane: the resolver takes the receipt out, and nobody rules.
+#[test]
+fn a_receipt_behind_our_lost_request_is_taken_out_by_the_resolver() {
+    a_receipt_behind_our_lost_request(&[]);
+    assert_eq!(taken_out_and_ruled(), (1, 0));
+}
+
+/// Its first limit: a restart with the link up settles the request before the resolver looks, and
+/// the receipt is a person's.
+#[test]
+fn a_receipt_behind_our_lost_request_settled_by_a_start_is_a_persons() {
+    a_receipt_behind_our_lost_request(&[lane::Op::LinkUp, lane::Op::Reboot]);
+    assert_eq!(taken_out_and_ruled(), (0, 1));
+}
+
+/// A Z sold offline over the receipt counted it: the receipt is a person's, whatever the server's
+/// latest check is.
+#[test]
+fn a_receipt_behind_our_lost_request_counted_by_a_z_is_a_persons() {
+    let z = lane::Op::ZReport { reg: 0 };
+    a_receipt_behind_our_lost_request(&[lane::Op::Ticks(10), z]);
+    assert_eq!(taken_out_and_ruled(), (0, 1));
 }
 
 /// The PC dies at the question a sale asks first while a lost codes answer is outstanding

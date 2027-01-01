@@ -56,6 +56,7 @@ use sqlx::SqlitePool;
 use prro::operator_actions::ActionRequest;
 
 use super::boundary::closings_of_detached_shifts;
+use super::codes::{Behind, BEHIND_A_PERSONS};
 use super::{active_hold, is_shift_doc, Ans, Case, Down, Gaps, Hold, Kind, Op, Shift, B, G4_WAIT};
 use crate::gateway::{self, Said};
 use crate::link::LinkState;
@@ -674,7 +675,7 @@ pub enum Cause {
     /// The person sent the register offline and nobody has brought it back.
     SentOffline,
     /// An online receipt that never arrived, held behind our own codes request whose answer was
-    /// lost (CODES-4).
+    /// lost, where the resolver does not take it out itself ([`super::codes::Behind::APersons`]).
     HeldBehindOurRequest,
     /// Any other document held for a ruling.
     DocumentHeld,
@@ -738,7 +739,7 @@ pub const REMEDIES: &[Remedy] = &[
     },
     Remedy {
         cause: Cause::HeldBehindOurRequest,
-        name: "remedy: a receipt held behind our own codes request (CODES-4)",
+        name: "remedy: a receipt held behind our own codes request, a person's",
         when: When::Once(G4_WAIT),
         press: &[Press::Rule { truthful: true }],
         told: "the maintenance page over a held document: «Не прийнято ДПС…»",
@@ -1791,8 +1792,11 @@ impl Case {
             self.early_remedy(reg, Cause::ShiftDocumentHeld, rounds, &gaps, ruled)
                 .await;
         }
-        if rounds >= G4_WAIT && self.held_behind_our_request(reg).await {
-            self.one_ruling_behind_our_request(reg, rounds, ruled).await;
+        if rounds >= G4_WAIT {
+            if let Some(Behind::APersons(why)) = self.held_behind_our_request(reg).await {
+                self.one_ruling_behind_our_request(reg, rounds, why, ruled)
+                    .await;
+            }
         }
         let fn_id = self.lane.registers[reg].fn_id.clone();
         if gaps.hold.is_none()
@@ -1804,19 +1808,24 @@ impl Case {
         }
     }
 
-    /// CODES-4's one truthful "not accepted" (its condition holds: the caller asked). Refused — red.
+    /// The one truthful "not accepted" over a receipt behind our own lost request that is a person's
+    /// (`why`; the caller asked). Refused — red; but not given while a resend may be on its way.
     async fn one_ruling_behind_our_request(
         &mut self,
         reg: usize,
         rounds: usize,
+        why: &str,
         ruled: &mut HashSet<String>,
     ) {
         let gaps = self.gaps(reg).await;
-        let before = gaps.hold.as_ref().map(|h| h.reservation_hex.clone());
+        let Some(hold) = &gaps.hold else { return };
+        if self.a_resend_may_be_on_its_way(&hold.document_id).await {
+            return;
+        }
+        let before = Some(hold.reservation_hex.clone());
         if before.as_ref().is_none_or(|h| ruled.contains(h)) {
             return;
         }
-        self.findings.insert("CODES-4");
         self.early_remedy(reg, Cause::HeldBehindOurRequest, rounds, &gaps, ruled)
             .await;
         let now = self.gaps(reg).await.hold.map(|h| h.reservation_hex);
@@ -1836,12 +1845,15 @@ impl Case {
             self.fail(
                 P9,
                 format!(
-                    "register {reg}: the truthful \"not accepted\" of CODES-4 left the hold: {}",
+                    "register {reg}: the truthful \"not accepted\" over a receipt behind our own \
+                     lost request ({why}) left the hold: {}",
                     self.person.last_report
                 ),
             );
         }
-        self.person.count("CODES-4: one receipt given up");
+        self.person.count(BEHIND_A_PERSONS);
+        self.person
+            .count(format!("codes: a receipt behind our own lost request: {why}"));
     }
 
     async fn early_remedy(

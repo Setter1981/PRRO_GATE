@@ -53,6 +53,8 @@ pub(super) const END_NOT_SIGNED: &str = "SESSION_END_NOT_SIGNED";
 const BEGIN: &str = "OFFLINE_SESSION_BEGIN";
 const END: &str = "OFFLINE_SESSION_END";
 const RECEIPT: &str = "a receipt";
+/// What the drain asks the key before the END after one nobody signed (`stage_sign::key_signs`).
+const PROBE: &str = "the drain's question to the key";
 
 /// [`Case::nobody_signed_it`]: the document was an offline one.
 pub(super) const OFFLINE: bool = true;
@@ -92,6 +94,7 @@ fn what(xml: &[u8]) -> &'static str {
         ("<C T=\"110\"", END),
         ("<C T=\"112\"", "a request for codes"),
         ("<Z ", "Z_REPORT"),
+        ("prro: does the cashier's key sign?", PROBE),
     ]
     .into_iter()
     .find(|(mark, _)| has(mark))
@@ -392,10 +395,10 @@ impl Case {
             for what in self.unsigned(reg) {
                 self.note(format!("nobody signed {what} of r{reg} (not a request's)"));
                 self.person.count(format!("signing: in a round, {what}"));
-                if what == END {
-                    self.s3_an_end_nobody_signed(reg, false).await;
-                } else {
-                    self.s5_the_key_was_asked(reg).await;
+                match what {
+                    END => self.s3_an_end_nobody_signed(reg, false).await,
+                    PROBE => self.s5_the_key_was_asked(reg).await,
+                    _ => {}
                 }
             }
         }
@@ -427,26 +430,23 @@ impl Case {
         }
     }
 
-    /// S5: behind an END nobody signed, still the last one, the key did not sign something else. The
-    /// next END waits for it from now on.
+    /// S5: the key did not sign the drain's question. It is asked only behind an END nobody signed,
+    /// and that END is still the last one. The next END waits for the key from now on.
     async fn s5_the_key_was_asked(&mut self, reg: usize) {
         let fn_id = self.lane.registers[reg].fn_id.clone();
-        let Some((made, _)) = self.unsigned_ends.get(&fn_id).copied() else {
-            return;
-        };
+        let before = self.unsigned_ends.get(&fn_id).map(|(made, _)| *made);
         let pool = self.lane.db();
-        if session_end::dead_end(pool, &fn_id).await.as_deref() != Some(session_end::NOT_SIGNED) {
-            return;
-        }
+        let dead = session_end::dead_end(pool, &fn_id).await;
         let now = session_end::attempts(pool, &fn_id).await;
-        if now != made {
+        if before != Some(now) || dead.as_deref() != Some(session_end::NOT_SIGNED) {
             self.note_the_last_rows().await;
-            self.fail(S5, format!("r{reg}: {made} ENDs before, {now} now"));
+            self.fail(
+                S5,
+                format!("r{reg}: ENDs made before: {before:?}, now {now}, the last one: {dead:?}"),
+            );
         }
-        self.person
-            .count("signing: the key asked before the next END does not sign");
         let at = self.lane.link.now_secs();
-        self.unsigned_ends.insert(fn_id, (made, at));
+        self.unsigned_ends.insert(fn_id, (now, at));
     }
 
     /// S3, E1 and E2, right after the pass that made the END.
@@ -582,7 +582,7 @@ const SIGNING_REACH: &[&str] = &[
     "signing: in a round, OFFLINE_SESSION_END",
     "signing: in a round, a request for codes",
     "signing: in a press, OFFLINE_SESSION_END",
-    "signing: the key asked before the next END does not sign",
+    "signing: in a round, the drain's question to the key",
     "session end: made again once the key signs",
     "session end: made again by the person over one nobody signed",
     "session end: no sale while the next one waits for the key",

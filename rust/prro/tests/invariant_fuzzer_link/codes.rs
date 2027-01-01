@@ -21,6 +21,15 @@
 //! **P6 and P4** each admit a little more, exactly: P6 the two rows of [`CODES_FINDINGS`]'
 //! `CODES-1`; P4 the documented refusals of a short pool ([`Case::the_pool_is_short`]) and a
 //! request the lane itself killed before its document ([`Case::the_lane_killed_it`]).
+//!
+//! **H1 — a receipt held behind our own lost request** ([`Case::h1_refused_behind_our_request`],
+//! after every step; bd `PRRO_GATE-7xpb`): an online receipt signed on the old seed over a half-open
+//! link, its request for codes taken before it. The resolver sends it once more, the server refuses
+//! it naming both hashes, and the resolver takes it out: P5 admits nothing for it. It is a person's —
+//! ONE truthful "not accepted" in the settle (`person::REMEDIES`) — where the rule does not reach
+//! ([`Case::held_behind_our_request`]): a start settled the request first, the first send was
+//! answered already, nothing stood before the two, a standing Z counted the receipt, a resend got
+//! another answer, or its three sends are spent.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -264,27 +273,103 @@ pub const CODES_FINDINGS: &[CodesFinding] = &[
                (problems/journal.rs); the maintenance page shows the register's newest CRITICAL row \
                (admin_ui/maintenance.rs, last_critical). Nothing found that stops or blocks on it.",
     },
-    CodesFinding {
-        id: "CODES-4",
-        condition: "the register's held document is online, not a shift document, and not at the \
-                    server; the server's latest check is a codes request of that register whose \
-                    answer the link dropped, or at which the process died; no resend of the \
-                    document is inside its window",
-        admitted: "P5 in the settle, for that register: after G4_WAIT rounds the person gives ONE \
-                   truthful `not accepted` over that hold (person::REMEDIES; the receipt given up is \
-                   counted). A ruling refused is red, not tried again",
-        still_demanded: "WORKING after the ruling, and every other property throughout",
-        reproduction: "codes_4_a_receipt_held_behind_our_own_lost_codes_request",
-        note: "The receipt was signed on the old seed over a half-open link (settle_before_document \
-               cannot ask and never refuses the document) and never arrived. The request's hash is in \
-               OFFLINE_CODES_REQUEST_AMBIGUOUS, but the held probe answers PeerHoldsOther and the \
-               hold waits for a person; retry-delivery is refused \
-               DELIVERY_RETRY_CHAIN_POSITION_UNKNOWN, mac-reseed is for a -12 hold only. The way out \
-               is proven by a_receipt_held_behind_our_own_lost_codes_request_is_ruled_not_accepted: \
-               the ruling moves no seed (the receipt was never SENT); the next receipt's \
-               settle_before_document moves it to the request's hash.",
-    },
 ];
+
+// ─── a receipt held behind our own lost request ───────────────────────────────────
+
+const H1: &str = "H1 (a receipt refused behind our own lost codes request is taken out, and only it)";
+
+/// Whose a receipt held behind our own lost request is ([`Case::held_behind_our_request`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Behind {
+    /// The resolver's: it is sent once more, refused, and taken out. P5 admits nothing.
+    TheResolvers,
+    /// A person's, and why.
+    APersons(&'static str),
+}
+
+/// What the ledger says of a receipt and of the lost request before it.
+#[derive(Debug, sqlx::FromRow)]
+struct BehindRow {
+    previous: String,
+    built_on: Option<String>,
+    /// The request is the register's newest lost one, and nothing has settled it.
+    outstanding: bool,
+    made_after: bool,
+    /// A Z that still stands counted the receipt.
+    counted: bool,
+    /// Its first send was answered.
+    answered: bool,
+}
+
+/// `?1` the register, `?2` the request's hash, `?3` the document.
+const BEHIND_SQL: &str = "\
+    WITH r AS (SELECT audit_id, event_type, event_payload_json AS p FROM audit_log \
+               WHERE entity_type = 'node_state' AND entity_id = ?1 \
+                 AND event_type IN ('OFFLINE_CODES_REQUEST_INTENT', \
+                                    'OFFLINE_CODES_REQUEST_AMBIGUOUS', \
+                                    'OFFLINE_CODES_REQUEST_CLEARED')), \
+         its AS (SELECT * FROM r WHERE json_extract(p, '$.request_sha256') = ?2), \
+         lost AS (SELECT MAX(audit_id) AS id FROM r \
+                  WHERE event_type = 'OFFLINE_CODES_REQUEST_AMBIGUOUS') \
+    SELECT lower(hex(fd.previous_hash)) AS previous, \
+           (SELECT json_extract(p, '$.built_on_seed') FROM its \
+             WHERE event_type = 'OFFLINE_CODES_REQUEST_AMBIGUOUS' \
+             ORDER BY audit_id DESC LIMIT 1) AS built_on, \
+           EXISTS (SELECT 1 FROM its, lost WHERE its.audit_id = lost.id) \
+             AND NOT EXISTS (SELECT 1 FROM its, lost \
+                             WHERE its.event_type = 'OFFLINE_CODES_REQUEST_CLEARED' \
+                               AND its.audit_id > lost.id) AS outstanding, \
+           COALESCE((SELECT MIN(audit_id) FROM its) < \
+                    (SELECT MIN(a.audit_id) FROM audit_log a \
+                     WHERE a.event_type = 'doc_prepared' \
+                       AND instr(replace(lower(a.entity_id), '-', ''), ?3) > 0), 0) AS made_after, \
+           EXISTS (SELECT 1 FROM audit_log a JOIN fiscal_documents z \
+                     ON lower(hex(z.document_id)) = \
+                        json_extract(a.event_payload_json, '$.z_document_id') \
+                   WHERE a.event_type = 'Z_OVER_UNCONFIRMED_DOCUMENT' \
+                     AND instr(json_extract(a.event_payload_json, '$.documents'), ?3) > 0 \
+                     AND z.state NOT IN ('ABORTED', 'CANCELLED') \
+                     AND NOT (z.state = 'REJECTED' AND z.server_fiscal_no IS NULL) \
+                     AND NOT (z.state = 'REQUIRES_MANUAL_RECONCILIATION' \
+                              AND z.chain_superseded_at IS NOT NULL)) AS counted, \
+           COALESCE((SELECT t.server_status_code IS NOT NULL FROM transport_trace t \
+                     WHERE t.document_id = fd.document_id AND t.is_probe = 0 \
+                     ORDER BY t.attempt_no LIMIT 1), 0) AS answered \
+    FROM fiscal_documents fd WHERE lower(hex(fd.document_id)) = ?3";
+
+/// Counted, not demanded: the directed tests ask for them.
+pub const BEHIND_TAKEN_OUT: &str = "codes: a receipt behind our own lost request taken out";
+pub const BEHIND_A_PERSONS: &str = "codes: a receipt behind our own lost request ruled by a person";
+
+impl BehindRow {
+    /// Why it is a person's whatever is sent, if it is.
+    fn a_persons(&self) -> Option<&'static str> {
+        if !self.outstanding {
+            Some("the request is settled already")
+        } else if self.previous.is_empty() || self.built_on.as_ref() != Some(&self.previous) {
+            Some("nothing before the two, or not the same")
+        } else if !self.made_after {
+            Some("the receipt was made before the request")
+        } else if self.counted {
+            Some("a standing Z counted it")
+        } else if self.answered {
+            Some("its first send was answered")
+        } else {
+            None
+        }
+    }
+}
+
+/// A `-12`'s two hashes: the server's tip (`store`), and what the refused document stands on (`chk`).
+fn names_both(text: &str, store: &str, chk: &str) -> bool {
+    let text = text.to_lowercase();
+    !chk.is_empty() && text.contains(store) && text.contains(chk)
+}
+
+fn hex(hash: &[u8]) -> String {
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 // ─── the case's part ──────────────────────────────────────────────────────────────
 
@@ -342,7 +427,7 @@ pub struct Codes {
     mark: i64,
     /// The re-chained documents not yet seen accepted, and the cause.
     rechained: BTreeMap<String, String>,
-    /// CODES-4: the hashes of the requests the server took whose answer never came back (dropped by
+    /// H1: the hashes of the requests the server took whose answer never came back (dropped by
     /// the link, or the process died at the request).
     answer_lost: HashSet<[u8; 32]>,
     /// The registers whose codes request, taken or perhaps taken, lost its answer (the same two
@@ -360,7 +445,7 @@ impl Case {
         self.lane.registers.iter().position(|r| r.fn_id == fn_id)
     }
 
-    /// The step's requests for codes: the reach counters, what CODES-4 and a death at the question
+    /// The step's requests for codes: the reach counters, what H1 and a death at the question
     /// go by.
     pub(super) fn look_at_codes_calls(&mut self, calls: &[CodesCall]) {
         for c in calls {
@@ -498,26 +583,147 @@ impl Case {
         admitted
     }
 
-    /// CODES-4 on register `reg` (see [`CODES_FINDINGS`]). What the server took and what its latest
-    /// check is: the simulated server's word, never the gateway's; the lost answer: the link's.
-    pub(super) async fn held_behind_our_request(&self, reg: usize) -> bool {
+    /// Is an online receipt of register `reg` held behind its own lost request, and whose is it (bd
+    /// `PRRO_GATE-7xpb`)? What the server took and what its latest check is: the simulated server's
+    /// word, never the gateway's; the lost answer and the count of the sends: the link's. Whose it
+    /// is: as production derives it — the order of the rows, the previous hash, the standing Z, what
+    /// the sends were answered.
+    pub(super) async fn held_behind_our_request(&self, reg: usize) -> Option<Behind> {
         let fn_id = &self.lane.registers[reg].fn_id;
-        let Some(hold) = active_hold(self.lane.db(), fn_id).await else {
-            return false;
-        };
+        let hold = active_hold(self.lane.db(), fn_id).await?;
         let peer = self.lane.link.peer(fn_id);
         let taken =
             (peer.wire_issues().iter()).any(|w| w.document_id.as_ref() == Some(&hold.document_id));
-        let ours_is_the_latest = peer
+        let request = peer
             .latest_check()
             .and_then(|c| content_hash(&c.data_sign))
-            .is_some_and(|h| self.codes.answer_lost.contains(&h));
-        hold.online
-            && !is_shift_doc(&hold.doc_type)
-            && !hold.doc_type.starts_with("OFFLINE_SESSION")
-            && !taken
-            && ours_is_the_latest
-            && !self.a_resend_may_be_on_its_way(&hold.document_id).await
+            .filter(|h| self.codes.answer_lost.contains(h))?;
+        if !hold.online
+            || is_shift_doc(&hold.doc_type)
+            || hold.doc_type.starts_with("OFFLINE_SESSION")
+            || taken
+        {
+            return None;
+        }
+        let row = self.behind_row(fn_id, &request, &hold.document_id).await;
+        // The answers to its resends, whoever sent: the exact refusal, or any other.
+        let answers: Vec<(Option<i32>, String)> = sqlx::query_as(
+            "SELECT json_extract(event_payload_json, '$.code'), \
+                    COALESCE(json_extract(event_payload_json, '$.text'), '') \
+             FROM audit_log WHERE event_type = 'HELD_RESEND_RESULT' AND entity_id = ? \
+               AND json_extract(event_payload_json, '$.verdict') <> 'Unanswered'",
+        )
+        .bind(&hold.reservation_hex)
+        .fetch_all(self.lane.db())
+        .await
+        .unwrap();
+        let exactly = |(code, text): &(Option<i32>, String)| {
+            *code == Some(-12) && names_both(text, &hex(&request), &row.previous)
+        };
+        let sends = (hold.hash.as_deref())
+            .and_then(|h| <[u8; 32]>::try_from(h).ok())
+            .map_or(0, |h| self.lane.link.attempts(&h).delivered_or_lost);
+        Some(if let Some(why) = row.a_persons() {
+            Behind::APersons(why)
+        } else if answers.iter().any(exactly) {
+            Behind::TheResolvers
+        } else if !answers.is_empty() {
+            Behind::APersons("a resend got another answer")
+        } else if sends >= super::G3_ATTEMPTS {
+            Behind::APersons("its three sends are spent")
+        } else {
+            Behind::TheResolvers
+        })
+    }
+
+    async fn behind_row(&self, fn_id: &str, request: &[u8], document_id: &str) -> BehindRow {
+        sqlx::query_as(BEHIND_SQL)
+            .bind(fn_id)
+            .bind(hex(request))
+            .bind(document_id)
+            .fetch_one(self.lane.db())
+            .await
+            .unwrap()
+    }
+
+    /// H1, over the step's rows: every receipt the resolver took out was its own to take out, the
+    /// server never took it, the refusal named both hashes, and the request behind it is settled —
+    /// or left to the drain, whose tail stands over the receipt.
+    pub(super) async fn h1_refused_behind_our_request(&mut self, rows: &[AuditRow]) {
+        for (audit_id, event, severity, payload, _) in rows {
+            if event != "HELD_REFUSED_BEHIND_OWN_REQUEST" {
+                continue;
+            }
+            let p: serde_json::Value = serde_json::from_str(payload).unwrap();
+            let said = |key: &str| p[key].as_str().unwrap_or_default().to_string();
+            let (fn_id, document, request) = (
+                said("fiscal_number"),
+                said("document_id"),
+                said("request_sha256"),
+            );
+            let bytes: Vec<u8> = (0..request.len() / 2)
+                .filter_map(|i| u8::from_str_radix(&request[2 * i..2 * i + 2], 16).ok())
+                .collect();
+            let lost = <[u8; 32]>::try_from(bytes.as_slice())
+                .is_ok_and(|h| self.codes.answer_lost.contains(&h));
+            let taken = (self.lane.link.peer(&fn_id).wire_issues().iter())
+                .any(|w| w.document_id.as_ref() == Some(&document));
+            let row = self.behind_row(&fn_id, &bytes, &document).await;
+            let (state, numbered, key, answer, cleared): (String, bool, String, String, bool) =
+                sqlx::query_as(
+                    "SELECT fd.state, fd.server_fiscal_no IS NOT NULL, \
+                            (SELECT i.status FROM ingress_inbox i \
+                              WHERE i.request_id = fd.request_id), \
+                            COALESCE((SELECT json_extract(a.event_payload_json, '$.text') \
+                                      FROM audit_log a \
+                                      WHERE a.event_type = 'HELD_RESEND_RESULT' \
+                                        AND a.entity_id = ?2 AND a.audit_id < ?3 \
+                                        AND json_extract(a.event_payload_json, '$.code') = -12 \
+                                      ORDER BY a.audit_id DESC LIMIT 1), ''), \
+                            EXISTS (SELECT 1 FROM audit_log a \
+                                    WHERE a.event_type = 'OFFLINE_CODES_REQUEST_CLEARED' \
+                                      AND json_extract(a.event_payload_json, \
+                                                       '$.request_sha256') = ?4 \
+                                      AND json_extract(a.event_payload_json, '$.outcome') \
+                                          = 'processed' \
+                                      AND json_extract(a.event_payload_json, '$.trigger') \
+                                          = 'held_document') \
+                     FROM fiscal_documents fd WHERE lower(hex(fd.document_id)) = ?1",
+                )
+                .bind(&document)
+                .bind(said("reservation_id"))
+                .bind(audit_id)
+                .bind(&request)
+                .fetch_one(self.lane.db())
+                .await
+                .unwrap();
+            let settled = p["request_settled"] == true;
+            let was_its = lost
+                && row.made_after
+                && !row.answered
+                && !row.counted
+                && !row.previous.is_empty()
+                && row.built_on.as_ref() == Some(&row.previous)
+                && names_both(&answer, &request, &row.previous);
+            let is_out = state == "REJECTED" && !numbered && !taken && key == "REJECTED";
+            if !was_its || !is_out || settled != cleared || severity != "WARNING" {
+                self.note_the_last_rows().await;
+                self.fail(
+                    H1,
+                    format!(
+                        "{payload}\nTRACE   the request's answer was lost: {lost}; {row:?}; the \
+                         refusal: {answer}; the receipt {state}, numbered: {numbered}, at the \
+                         server: {taken}, its request {key}; the codes request cleared by it: \
+                         {cleared}; {severity}"
+                    ),
+                );
+            }
+            self.person.count(if settled {
+                BEHIND_TAKEN_OUT
+            } else {
+                "codes: a receipt behind our own lost request taken out, a tail over it"
+            });
+        }
     }
 
     /// The document was sent again less than the resend's gap ago: the product refuses "not
