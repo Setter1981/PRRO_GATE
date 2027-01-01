@@ -589,7 +589,7 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
         RecheckVerdict, SECOND_RECEIPT_WARNING,
     };
     use crate::services::reconciliation::held_resolution::{
-        own_request_stands_before, HeldOutcome,
+        own_request_stands_before, HeldOutcome, HeldRefusal,
     };
     let ok = |lines: Vec<String>| ActionReport {
         exit_code: 0,
@@ -706,7 +706,9 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
                  document_state={document_state}",
                 resolution.evidence.lnd
             )]),
-            HeldOutcome::RefusedBehindOwnRequest => ok(vec![format!(
+            HeldOutcome::Refused {
+                refusal: HeldRefusal::BehindOwnRequest,
+            } => ok(vec![format!(
                 "ADMIN_CHECK_HELD REFUSED fiscal_number={fiscal_number} lnd={} \
                  document_state=REJECTED — the tax service did not register it: it holds this \
                  register's own request for offline codes (its answer was lost) before it; the \

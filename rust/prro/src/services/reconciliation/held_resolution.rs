@@ -724,14 +724,21 @@ pub enum HeldOutcome {
     },
     /// The hold stays; the probe audit row is the record.
     Kept(KeepReason),
-    /// The document is a receipt the tax service refused because it stands behind this register's
-    /// own code request: `REJECTED`, never registered, the register out of the stop
-    /// ([`refuse_behind_own_request`]).
-    RefusedBehindOwnRequest,
     /// Not a hold this slice resolves; the probe audit row is the record.
     NotEligible { why: &'static str },
+    /// Refused: by whom, and what it left.
+    Refused { refusal: HeldRefusal },
+}
+
+/// What was refused ([`HeldOutcome::Refused`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeldRefusal {
     /// The completion refused (a concurrent resolution won the authority CAS) — nothing changed.
-    Refused { error: String },
+    Completion { error: String },
+    /// The tax service refused the receipt because it stands behind this register's own code
+    /// request: it is `REJECTED`, never registered, and the register is out of the stop
+    /// ([`refuse_behind_own_request`]).
+    BehindOwnRequest,
 }
 
 /// One attempt: the probe's evidence plus what was done with it.
@@ -1045,20 +1052,20 @@ async fn resolve_observed(
                         asked.shown_id(),
                     )
                     .await;
-                    return Ok(match taken_out {
-                        Ok(()) => HeldOutcome::RefusedBehindOwnRequest,
+                    let refusal = match taken_out {
+                        Ok(()) => HeldRefusal::BehindOwnRequest,
                         Err(e) => {
+                            let error = format!("{e:#}");
                             tracing::warn!(
                                 target: "prro::services::reconciliation::held_resolution",
                                 fiscal_number,
-                                error = %format!("{e:#}"),
+                                %error,
                                 "the refused receipt could not be taken out — nothing changed"
                             );
-                            HeldOutcome::Refused {
-                                error: format!("{e:#}"),
-                            }
+                            HeldRefusal::Completion { error }
                         }
-                    });
+                    };
+                    return Ok(HeldOutcome::Refused { refusal });
                 }
             }
         }
@@ -1083,7 +1090,9 @@ async fn resolve_observed(
             "held resolution refused at the completion — nothing changed"
         );
         return Ok(HeldOutcome::Refused {
-            error: e.to_string(),
+            refusal: HeldRefusal::Completion {
+                error: e.to_string(),
+            },
         });
     }
 

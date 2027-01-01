@@ -1688,7 +1688,7 @@ async fn confirm_page(
 /// A successful action in plain words.
 fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
     use crate::services::reconciliation::held_resolution::{
-        own_request_stands_before, HeldOutcome,
+        own_request_stands_before, HeldOutcome, HeldRefusal,
     };
     match outcome {
         ActionOutcome::StopModeReset(o) => (
@@ -1767,7 +1767,9 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
                         resolution.evidence.lnd
                     ),
                 ),
-                HeldOutcome::RefusedBehindOwnRequest => (
+                HeldOutcome::Refused {
+                    refusal: HeldRefusal::BehindOwnRequest,
+                } => (
                     Tone::Warn,
                     format!(
                         "ДПС не зареєструвала документ № {}: перед ним вона прийняла запит \
@@ -2833,7 +2835,10 @@ mod tests {
     /// to be rung again — never "the hold stays, the decision is yours".
     #[test]
     fn a_receipt_refused_behind_our_own_request_is_to_be_rung_again() {
-        let outcome = held_checked(HeldOutcome::RefusedBehindOwnRequest);
+        use crate::services::reconciliation::held_resolution::HeldRefusal;
+        let outcome = held_checked(HeldOutcome::Refused {
+            refusal: HeldRefusal::BehindOwnRequest,
+        });
         let (tone, text) = outcome_text(&outcome);
         assert_eq!(tone, Tone::Warn);
         assert!(
