@@ -153,15 +153,16 @@ const AT_MOST: usize = 2;
 /// Of a hundred such steps, before how many the key fails.
 fn chance(op: &Op) -> u64 {
     match op {
-        Op::ZReport { .. } | Op::ShiftOpen { .. } => 12,
-        Op::Doc { .. } | Op::Ticks(_) => 2,
+        Op::ZReport { .. } | Op::ShiftOpen { .. } => 20,
+        Op::Doc { .. } | Op::Ticks(_) => 3,
         _ => 0,
     }
 }
 
 /// Put [`Op::KeyFails`] before some steps of a drawn case. A pure function of what was drawn, like
 /// `rounding::with_rounding`: it makes no wire call, so the drop marks fall where they fell, and
-/// nothing is put after a kill mark, which is for the next step only.
+/// nothing is put after a kill mark, which is for the next step only. Where the key fails at once,
+/// the request nobody signed is mostly one more, put before the drawn one: a seed keeps its story.
 pub fn with_a_failing_key(ops: Vec<Op>) -> Vec<Op> {
     let case = format!("{ops:?}");
     let mut put = 0;
@@ -175,8 +176,12 @@ pub fn with_a_failing_key(ops: Vec<Op>) -> Vec<Op> {
                 Op::ZReport { reg } | Op::ShiftOpen { reg } | Op::Doc { reg, .. } => *reg,
                 _ => 0,
             };
-            let signs = u8::from(bits.below(3) == 0);
+            let signs = u8::from(bits.below(4) == 0);
             out.push(Op::KeyFails { reg, signs });
+            let request = !matches!(op, Op::Ticks(_));
+            if request && signs == 0 && bits.below(6) != 0 {
+                out.push(op.clone());
+            }
         }
         out.push(op);
     }

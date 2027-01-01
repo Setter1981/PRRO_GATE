@@ -358,7 +358,7 @@ fn chance(op: &Op) -> u64 {
         | Op::OfflineShiftOpen
         | Op::OnlineZReport(_)
         | Op::OfflineZReport
-        | Op::AutoZTick => 12,
+        | Op::AutoZTick => 25,
         Op::OnlineSell(_)
         | Op::OfflineSell
         | Op::OnlineReturn(_)
@@ -370,13 +370,13 @@ fn chance(op: &Op) -> u64 {
         | Op::OnlineEpz(_)
         | Op::OfflineEpz
         | Op::PaidSell(_)
-        | Op::PaidReturn(_) => 3,
+        | Op::PaidReturn(_) => 8,
         _ => 0,
     }
 }
 
 /// A step of a lane, as the generator sees it.
-pub trait Step: std::fmt::Debug {
+pub trait Step: Clone + std::fmt::Debug {
     fn chance(&self) -> u64;
     /// `op` on this step's register.
     fn put(&self, op: Op) -> Self;
@@ -416,17 +416,22 @@ impl<T: Step> Step for (usize, T) {
 /// Put [`Op::KeyFails`] right before some steps of a drawn case that sign, on their register. A
 /// pure function of what was drawn, like `strategy::with_baskets`, and applied after everything
 /// else: every seed and every deterministic pin decodes to the steps it decoded to before, plus
-/// these.
+/// these. Where the key fails at once, the step nobody signed is mostly one more, put before the
+/// drawn one: the drawn step is then asked with a working key, and a seed keeps the story it was
+/// committed for.
 pub fn with_a_failing_key<T: Step>(steps: Vec<T>) -> Vec<T> {
     let case = format!("{steps:?}");
     let mut put = 0;
-    let mut out = Vec::with_capacity(steps.len() + AT_MOST);
+    let mut out = Vec::with_capacity(steps.len() + 2 * AT_MOST);
     for (i, step) in steps.into_iter().enumerate() {
         let mut bits = Bits::of("a failing key", &case, i);
         if put < AT_MOST && bits.below(100) < step.chance() {
             put += 1;
-            let signs = u8::from(bits.below(3) == 0);
+            let signs = u8::from(bits.below(4) == 0);
             out.push(step.put(Op::KeyFails { signs }));
+            if signs == 0 && bits.below(6) != 0 {
+                out.push(step.clone());
+            }
         }
         out.push(step);
     }
