@@ -1555,6 +1555,15 @@ fn hex_of(bytes: Option<Vec<u8>>) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// How loud the row of the resend's answer is.
+async fn the_answers_severity(pool: &SqlitePool) -> String {
+    sqlx::query_scalar("SELECT severity FROM audit_log WHERE event_type = ?")
+        .bind(RESEND_RESULT)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 /// The disputed receipt is out: never registered, its request closed, one row that says so.
 async fn taken_out(g: &Gateway, settled: bool, behind: i64) {
     let pool = g.app.db();
@@ -1599,6 +1608,8 @@ async fn s9_a_receipt_behind_our_own_request_is_refused_and_the_register_sells_a
         held_pass(&g).await;
         assert_eq!(g.tax.sends(), sends + 1, "{command}: sent once more");
         taken_out(&g, true, 0).await;
+        let severity = the_answers_severity(pool).await;
+        assert_eq!(severity, "WARNING", "a tip the ledger knows");
         assert_eq!(node_mode(pool).await, "ONLINE", "{command}");
         let (request, _) = the_request(pool).await;
         assert_eq!(hex_of(seed(pool).await), request, "{command}");
@@ -1713,6 +1724,8 @@ async fn s9_any_other_refusal_is_a_persons_after_one_send() {
         held_pass(&g).await;
         assert_eq!(g.tax.sends(), sends + 1, "{what}: never by itself again");
         left_to_a_person(&g, what).await;
+        let foreign = the_answers_severity(pool).await == "CRITICAL";
+        assert_eq!(foreign, what == "store", "{what}: a tip nobody here knows");
         assert_eq!(seed(pool).await, before, "{what}");
     }
 }

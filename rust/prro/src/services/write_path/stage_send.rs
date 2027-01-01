@@ -2471,11 +2471,21 @@ pub(crate) async fn resend_held(
     if never_left && answer.is_err() {
         completion.error_kind = Some(transport_trace::RESEND_NEVER_LEFT_ERROR_KIND.to_string());
     }
-    let store = match &answer {
+    let tip = match &answer {
         Err(DpsError::Server { code: -12, message }) => {
-            super::mac_recovery::regex_extract_store_hash(message).map(|h| hex32(&h))
+            super::mac_recovery::regex_extract_store_hash(message)
         }
         _ => None,
+    };
+    let store = tip.map(|h| hex32(&h));
+    // Our own code request whose answer was lost is a link of the chain this ledger knows
+    // (`held_resolution`, "a receipt behind our own code request"). A failed read must not keep the
+    // answer from being recorded: the tip is then reported as unknown.
+    let our_request = match tip {
+        Some(tip) => names_our_lost_request(pool, reservation_id, &tip)
+            .await
+            .unwrap_or(false),
+        None => false,
     };
     let (code, server_fiscal_no, text) = match &verdict {
         ResendVerdict::Accepted { server_fiscal_no } => {
@@ -2489,7 +2499,8 @@ pub(crate) async fn resend_held(
         _ => (completion.server_status_code, None, None),
     };
     // A `-12` naming a tip that is NOT ours: the tax service's chain ends somewhere we do not know.
-    let foreign_tip = store.is_some() && !matches!(verdict, ResendVerdict::AlreadyHeld);
+    let foreign_tip =
+        store.is_some() && !our_request && !matches!(verdict, ResendVerdict::AlreadyHeld);
     let severity = match &verdict {
         ResendVerdict::Accepted { .. } | ResendVerdict::AlreadyHeld => Severity::Info,
         _ if foreign_tip => Severity::Critical,
@@ -2578,6 +2589,28 @@ pub(crate) async fn resend_held(
     })?;
 
     Ok(verdict)
+}
+
+/// Is `tip` the register's own code request whose answer was lost? Reads only.
+async fn names_our_lost_request(
+    pool: &SqlitePool,
+    reservation_id: ReservationId,
+    tip: &[u8; 32],
+) -> sqlx::Result<bool> {
+    let mut conn = pool.acquire().await?;
+    let fiscal_number: String = sqlx::query_scalar(
+        "SELECT fiscal_number FROM delivery_reservation WHERE reservation_id = ?",
+    )
+    .bind(&reservation_id[..])
+    .fetch_one(&mut *conn)
+    .await?;
+    let request = crate::services::offline_sync::offline_code_replenish::lost_request_on(
+        &mut conn,
+        &fiscal_number,
+        tip,
+    )
+    .await?;
+    Ok(request.is_some())
 }
 
 // ─── Unit tests for the pure surface ─────────────────────────────────
