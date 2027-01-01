@@ -651,12 +651,11 @@ async fn an_end_the_key_does_not_sign_is_over_and_the_next_is_made_an_hour_later
         .await
         .unwrap();
         assert_eq!(request, "REJECTED", "{over:?}: the END's request is closed");
-        let session: String = sqlx::query_scalar(
-            "SELECT lower(hex(offline_session_id)) FROM offline_sessions",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let session: String =
+            sqlx::query_scalar("SELECT lower(hex(offline_session_id)) FROM offline_sessions")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         let rows = audit_rows(&pool, NOT_SIGNED).await;
         assert_eq!(rows.len(), 1, "{rows:?}");
         let (entity, said) = &rows[0];
@@ -797,9 +796,16 @@ async fn an_end_left_unsigned_by_a_dead_process_is_over_once_the_key_fails_it() 
         .await
         .unwrap();
     let g = g.restart().await;
-    let left = with_ends(over, "GOING_ONLINE", "DRAINING", 1, "PREPARED");
-    assert_eq!(state(&g).await, left, "the start leaves it");
-    assert_eq!(shown(&g).await.0, [] as [&str; 0], "it stands");
+    // Not [`state`]: until the drain's next tick the oracle rightly calls a `PREPARED` one stuck.
+    let left: Vec<String> = sqlx::query_scalar(
+        "SELECT state FROM fiscal_documents WHERE doc_type = 'OFFLINE_SESSION_END'",
+    )
+    .fetch_all(g.app.db())
+    .await
+    .unwrap();
+    assert_eq!(left, ["PREPARED"], "the start leaves it");
+    assert_eq!(node_mode(g.app.db()).await, "GOING_ONLINE");
+    assert!(shown(&g).await.0.is_empty(), "it stands");
 
     let (mut g, healthy) = the_key_fails(g).await;
     one_drain(&g).await;
