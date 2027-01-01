@@ -63,6 +63,10 @@ use crate::op::{
     WireResponse,
 };
 
+#[allow(dead_code)]
+#[path = "failing_key.rs"]
+pub mod failing_key;
+
 /// A `(previous_hash, unsigned_xml_sha256)` chain-hash pair as read from a
 /// `fiscal_documents` row — both columns nullable.  Named to satisfy
 /// `clippy::type_complexity` at the B10 boundary-chain teeth query sites.
@@ -360,7 +364,7 @@ pub struct FuzzCtx {
     /// other lane: the no-policy gate, unchanged.
     register_keys: Option<Arc<prro::runtime::bindings::BindingsRegistry>>,
     /// Does the cashier's key sign ([`Op::KeyFails`])?
-    pub key: Arc<crate::signing::Key>,
+    pub key: Arc<failing_key::Key>,
     /// PRRO_GATE-91b — the case's ONE clock (shared with every sibling register).
     clock: Arc<FuzzClock>,
     /// PRRO_GATE-91b — the case's time limits (limits ON; the emergency regime lifts the
