@@ -1431,6 +1431,30 @@ pub(crate) async fn refuse_ruling_by_the_ledger(
     .map_err(|e| ruling_error(fiscal_number, e))
 }
 
+/// Is the reservation's document the standing END of the register's offline session being delivered:
+/// the drain stopped over it, so a ruling on it is followed by "resume delivery".
+async fn rules_on_the_sessions_end(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    reservation_id: ReservationId,
+) -> sqlx::Result<bool> {
+    let mut conn = pool.acquire().await?;
+    let end = crate::services::offline_sync::session_end::of_the_session_delivered(
+        &mut conn,
+        fiscal_number,
+    )
+    .await?;
+    let Some((_, end)) = end.filter(|(_, end)| !end.dead) else {
+        return Ok(false);
+    };
+    let document: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT document_id FROM delivery_reservation WHERE reservation_id = ?")
+            .bind(&reservation_id[..])
+            .fetch_optional(&mut *conn)
+            .await?;
+    Ok(document.is_some_and(|id| id == end.document_id.as_bytes()))
+}
+
 /// [`resolve_operator_pending`] with `actor` in the actor column of its `OPERATOR_COMPLETION`
 /// row (`None` — the command line, as it always was).
 pub async fn resolve_operator_pending_by(
@@ -1482,8 +1506,19 @@ pub async fn resolve_operator_pending_by(
     // Fails CLOSED (whole tx rolls back) on any stale-authority / origin / fork-guard / projection
     // breach — mapped to a typed AdminError below.
     let actor_owned = actor.map(str::to_string);
-    let resumes =
-        matches!(resolution, OperatorResolution::Accepted { .. }) || resolution.rules_out_offline();
+    // …and whether step (4) follows. Read before the ruling: after it the document is not the
+    // session's standing END any more.
+    let resumes = match resolution {
+        OperatorResolution::Accepted { .. }
+        | OperatorResolution::NotAcceptedOffline
+        | OperatorResolution::NotAcceptedOfflineDeliverRest => true,
+        OperatorResolution::NotAccepted => {
+            rules_on_the_sessions_end(pool, fiscal_number, reservation_id)
+                .await
+                .map_err(|e| AdminError::Infrastructure(format!("read the session's END: {e}")))?
+        }
+        OperatorResolution::MacReseed { .. } => false,
+    };
     let result: CompletionResult = with_immediate(pool, move |tx| {
         Box::pin(async move {
             complete_operator_resolution_as(tx, reservation_id, resolution, actor_owned.as_deref())
@@ -1536,7 +1571,8 @@ pub async fn resolve_operator_pending_by(
         }
     };
 
-    // (4) bd `PRRO_GATE-frt` — after an `Accepted` or `NotAcceptedOffline` ruling, "resume
+    // (4) bd `PRRO_GATE-frt` — after an `Accepted` or `NotAcceptedOffline` ruling, or a
+    // `NotAccepted` one on the END of the session being delivered (bd `PRRO_GATE-pp16`), "resume
     // delivery": the held document of an offline drain's stop is ruled, so the register's shifts
     // return to their states before the stop and the next drain tick carries on — or, nothing left
     // to deliver, completes the session (`delivery_resume`, the ONE implementation the command

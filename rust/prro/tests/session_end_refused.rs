@@ -595,50 +595,6 @@ async fn a_later_sessions_end_is_not_confused_with_the_firsts_attempts() {
     );
 }
 
-/// An END answered with a verdict the register cannot act on (`-6`) is a person's, as before: the
-/// shift goes to manual reconciliation and the register stops. Ruled "not accepted", the END is dead
-/// and named so — but over a shift in manual reconciliation no other END is made, by nobody.
-#[tokio::test]
-async fn an_end_a_person_ruled_out_leaves_the_shift_in_manual_reconciliation() {
-    let g = the_end_is_next(Over::AShift).await;
-    let pool = g.app.db();
-    g.tax.reject_send_with(2, -6);
-    one_drain(&g).await;
-    let documents = "1:SHIFT_OPEN:ACK 2:OFFLINE_SESSION_BEGIN:ACK 3:SELL:ACK 4:OFFLINE_SESSION_END";
-    let shift = format!("{RMR}/{RMR}");
-    let stopped = format!("STOP_MODE | DRAINING | {shift} | {documents}:SENDING");
-    assert_eq!(state(&g).await, stopped);
-    assert_eq!(audit_rows(pool, HALTED).await.len(), 1);
-    assert_eq!(shown(&g).await.1, None, "it is not dead");
-
-    let_the_window_pass(pool).await;
-    let ruling = ActionRequest::ResolveOperatorPending {
-        fiscal_number: FN.into(),
-        reservation_id: pending_reservation_hex(pool).await,
-        resolution: "not-accepted".into(),
-        accepted_fiscal_number: None,
-        mac_seed: None,
-    };
-    let command = ruling.command();
-    let ruled = runner(&g)
-        .run_in_service(ruling.parse().unwrap(), Entry::AdminPage)
-        .await;
-    let report = operator_actions::report(command, &ruled);
-    assert_eq!(report.exit_code, 0, "{report:?}");
-    let rests = format!("GOING_ONLINE | DRAINING | {shift} | {documents}:{RMR}");
-    assert_eq!(state(&g).await, rests);
-    let reasons = ["SHIFT_REQUIRES_MANUAL_RECONCILIATION", REASON];
-    assert_eq!(
-        shown(&g).await,
-        (reasons.map(String::from).into(), Some(-6))
-    );
-    let sends = g.tax.sends();
-    assert_refused(&press(&g).await, 65, "DELIVERY_RETRY_NOT_PERMITTED");
-    minutes(&g, 90).await;
-    assert_eq!(state(&g).await, rests);
-    assert_eq!(g.tax.sends(), sends);
-}
-
 // ─── the oracle ───────────────────────────────────────────────────────────────
 
 /// Two ENDs of one session that both stand are a breach; two dead ones, or a dead one and a

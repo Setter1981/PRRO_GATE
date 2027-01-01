@@ -386,24 +386,6 @@ async fn c3_an_online_document_has_no_rest() {
     refused_by_name(&g, "DELIVER_REST_NOT_AN_OFFLINE_DOCUMENT").await;
 }
 
-/// c3. A shift closed offline and not delivered, the next one opened: refused as the other ruling is.
-#[tokio::test]
-async fn c3_a_detached_shift_refuses_both_rulings() {
-    let g = gateway(Seam::Open).await;
-    g.tax.check_the_chain();
-    issue_online(&g, CASHIER_A, "SHIFT_OPEN", "online-open", NO_GOODS).await;
-    go_offline(&g, 10).await;
-    issue(&g, CASHIER_A, "SELL", "sale-1", CASH_SALE).await;
-    issue(&g, CASHIER_A, "Z_REPORT", "offline-z", NO_GOODS).await;
-    issue(&g, CASHIER_A, "SHIFT_OPEN", "offline-open", NO_GOODS).await;
-    issue(&g, CASHIER_A, "SELL", "sale-2", CASH_SALE).await;
-    link_back(&g).await;
-    held(&g, 1, true).await;
-    refused_by_name(&g, "closed offline and not yet delivered").await;
-    let other = rule_with(&g, CANCEL_REST, None).await;
-    assert_eq!(rule_with(&g, DELIVER_REST, None).await, other);
-}
-
 /// The page over a held sale: with receipts behind it both rulings are offered, each saying what
 /// becomes of them; with none, the one there always was.
 #[tokio::test]

@@ -35,21 +35,28 @@ use super::security::Session;
 use super::AdminUiState;
 use crate::admin::{AdminError, AdoptRegisterOutcome, CheckHeldOutcome, RecheckTipOutcome};
 use crate::db::models::enums::{DocType, NodeMode};
-use crate::db::repositories::delivery_reservation::waits_for_the_tax_service_sql;
+use crate::db::models::ids::ShiftId;
+use crate::db::repositories::delivery_reservation::{
+    waits_for_the_tax_service_sql, OperatorResolution,
+};
 use crate::db::repositories::fiscal_documents::{
     self, AnswerBehindDocument, ProbeEscalatedDocument, ProbeEscalation, UndecidedDocument,
 };
-use crate::db::repositories::fiscal_number_config;
+use crate::db::repositories::{fiscal_number_config, shifts};
+use crate::db::types::DbShiftId;
 use crate::operator_actions::{self, ActionOutcome, ActionRequest, Entry};
 use crate::services::deregistered;
 use crate::services::offline_sync::offline_hold;
 use crate::services::reconciliation::delivery_resume::{
     DeliveryResumeOutcome, ResumeRefused, WayOut,
 };
+use crate::services::reconciliation::delivery_retry;
 use crate::services::reconciliation::document_recheck::{
     self, NotYet, RecheckRefused, RecheckVerdict,
 };
-use crate::services::reconciliation::operator_completion::DeliverRestRefused;
+use crate::services::reconciliation::operator_completion::{
+    offline_ruling_refused, DeliverRestRefused, OperatorCompletionError,
+};
 use crate::services::reconciliation::tax_answer::Reading;
 
 /// The button «Перевірити в ДПС ще раз» and its confirmation's title (bd `PRRO_GATE-r2vs`).
@@ -107,6 +114,9 @@ pub(super) struct Pending {
     /// The undelivered offline documents of its session behind it — what a "not accepted" ruling
     /// cancels or keeps (`delivery_reservation`'s successor classification).
     pub undelivered_behind: i64,
+    pub shift_id: Option<ShiftId>,
+    /// The register's detached shifts (`shifts::detached_for_fn`).
+    pub detached_shifts: Vec<ShiftId>,
 }
 
 type PendingRow = (
@@ -120,6 +130,7 @@ type PendingRow = (
     bool,
     i64,
     bool,
+    Option<DbShiftId>,
 );
 
 pub(super) async fn pending(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<Vec<Pending>> {
@@ -132,7 +143,7 @@ pub(super) async fn pending(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Res
                     AND later.lnd > fd.lnd AND later.state = 'OFFLINE_LOCAL_ACK'), \
                 COALESCE(",
         waits_for_the_tax_service_sql!(),
-        ", 0) \
+        ", 0), fd.shift_id \
          FROM delivery_reservation dr \
          JOIN fiscal_documents fd \
            ON fd.document_id = dr.document_id AND fd.fiscal_number = dr.fiscal_number \
@@ -143,6 +154,14 @@ pub(super) async fn pending(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Res
     .bind(fiscal_number)
     .fetch_all(pool)
     .await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let detached_shifts: Vec<ShiftId> = shifts::detached_for_fn(pool, fiscal_number)
+        .await?
+        .into_iter()
+        .map(|shift| shift.shift_id)
+        .collect();
     Ok(rows
         .into_iter()
         .map(|r| Pending {
@@ -156,34 +175,71 @@ pub(super) async fn pending(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Res
             offline_origin: r.7,
             undelivered_behind: r.8,
             waits_for_the_tax_service: r.9,
+            shift_id: r.10.map(|id| id.0),
+            detached_shifts: detached_shifts.clone(),
         })
         .collect())
 }
 
+/// Why "cancel the rest" is not offered beside a detached shift, where "deliver the rest" is.
+const CANCEL_REST_REFUSED: &str = "Скасувати решту не можна: на касі є зміна, закрита офлайн і ще \
+     не доставлена, після якої відкрито наступну.";
+/// Neither "not accepted" ruling is possible: what is left.
+const ONLY_SENT_AGAIN: &str = "Усуньте причину відмови і натисніть «Передати ще раз»; якщо не \
+     допомогло — зверніться до підтримки.";
+
 /// The "not accepted" rulings offered for a held document: `(resolution, button)` — two where the
-/// offline documents behind it can go either way, one everywhere else — and, where only "cancel the
-/// rest" is possible though there is a rest, the one sentence why.
-fn not_accepted_choices(p: &Pending) -> (Vec<(&'static str, &'static str)>, Option<&'static str>) {
+/// offline documents behind it can go either way, else the one the ledger allows
+/// (`operator_completion::offline_ruling_refused`, the ruling's own refusal), or none — and, where
+/// there is a rest and not both are offered, why.
+fn not_accepted_choices(p: &Pending) -> (Vec<(&'static str, &'static str)>, Option<String>) {
+    const PLAIN: &str = "Не прийнято ДПС…";
     if !p.offline_origin {
-        return (vec![("not-accepted", "Не прийнято ДПС…")], None);
+        return (vec![("not-accepted", PLAIN)], None);
     }
-    if p.undelivered_behind == 0 {
-        return (vec![("not-accepted-offline", "Не прийнято ДПС…")], None);
-    }
-    let cancel = ("not-accepted-offline", "Не прийнято ДПС — решту скасувати…");
-    let refused = DocType::from_sql_str(&p.doc_type)
-        .and_then(|doc_type| DeliverRestRefused::of(doc_type, p.offline_origin));
-    match refused {
-        Some(refusal) => (vec![cancel], Some(deliver_rest_refusal_text(refusal))),
-        None => (
-            vec![
-                (
-                    "not-accepted-offline-deliver-rest",
-                    "Не прийнято ДПС — решту передати…",
-                ),
-                cancel,
-            ],
-            None,
+    let refused = |resolution: &OperatorResolution| {
+        let doc_type = DocType::from_sql_str(&p.doc_type)?;
+        offline_ruling_refused(
+            resolution,
+            doc_type,
+            p.offline_origin,
+            p.shift_id,
+            &p.detached_shifts,
+        )
+    };
+    let deliver_refused = match refused(&OperatorResolution::NotAcceptedOfflineDeliverRest) {
+        Some(OperatorCompletionError::DeliverRest(refusal)) => Some(refusal),
+        _ => None,
+    };
+    let cancel_refused = refused(&OperatorResolution::NotAcceptedOffline).is_some();
+    // With nothing behind the document the two rulings are one and the same.
+    let alone = p.undelivered_behind == 0;
+    let named = |button| if alone { PLAIN } else { button };
+    let deliver = (
+        "not-accepted-offline-deliver-rest",
+        named("Не прийнято ДПС — решту передати…"),
+    );
+    let cancel = (
+        "not-accepted-offline",
+        named("Не прийнято ДПС — решту скасувати…"),
+    );
+    match (deliver_refused, cancel_refused) {
+        (_, false) if alone => (vec![cancel], None),
+        (None, false) => (vec![deliver, cancel], None),
+        (Some(refusal), false) => (
+            vec![cancel],
+            Some(deliver_rest_refusal_text(refusal).to_string()),
+        ),
+        (None, true) => (
+            vec![deliver],
+            (!alone).then(|| CANCEL_REST_REFUSED.to_string()),
+        ),
+        (Some(refusal), true) => (
+            Vec::new(),
+            Some(format!(
+                "{} {ONLY_SENT_AGAIN}",
+                deliver_rest_refusal_text(refusal)
+            )),
         ),
     }
 }
@@ -202,6 +258,10 @@ fn deliver_rest_refusal_text(refusal: DeliverRestRefused) -> &'static str {
         DeliverRestRefused::NotAnOfflineDocument => {
             "Передавати нічого: документ видано онлайн, за ним немає офлайн-документів, що чекають \
              передачі."
+        }
+        DeliverRestRefused::DetachedShiftClose => {
+            "Записати цей документ як не прийнятий не можна: він закриває зміну, після якої вже \
+             відкрито наступну."
         }
     }
 }
@@ -700,17 +760,46 @@ async fn render(
             Ok(refused) => refused,
             Err(e) => return internal_error("offline_session_end_refused", &e),
         };
+    // Whether the next END can be made now: the press's own answer.
+    let end_can_be_made = {
+        let mut conn = match pool.acquire().await {
+            Ok(c) => c,
+            Err(e) => return internal_error("end_to_make_again", &e),
+        };
+        match delivery_retry::end_to_make_again(&mut conn, fiscal_number).await {
+            Ok(answer) => matches!(answer, Some(Ok(_))),
+            Err(e) => return internal_error("end_to_make_again", &e),
+        }
+    };
     if let Some(refused) = &end_refused {
         body.push_str(&format!(
             "<p>ДПС відмовила завершити офлайн-сесію{}: усі офлайн-документи передано, але каса не \
-             повернеться онлайн, доки ДПС не прийме завершення. Усуньте причину (наприклад, \
-             зареєструйте ключ касира) і натисніть «{RETRY_ACTION}»; служба пробує й сама, не \
-             частіше ніж раз на годину.</p>",
+             повернеться онлайн, доки ДПС не прийме завершення. {}</p>",
             refused
                 .code
                 .map(|c| format!(" (код {c})"))
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            if end_can_be_made {
+                format!(
+                    "Усуньте причину (наприклад, зареєструйте ключ касира) і натисніть \
+                     «{RETRY_ACTION}»; служба пробує й сама, не частіше ніж раз на годину."
+                )
+            } else {
+                "Нове завершення буде надіслано, коли касу не зупинено і її зміна не на ручній \
+                 звірці."
+                    .to_string()
+            }
         ));
+    }
+    match crate::services::register_health::offline_session_finalize_refused(pool, fiscal_number)
+        .await
+    {
+        Ok(true) => body.push_str(&format!(
+            "<p>{}</p>",
+            esc(glossary::attention("OFFLINE_SESSION_FINALIZE_REFUSED").unwrap_or_default())
+        )),
+        Ok(false) => {}
+        Err(e) => return internal_error("offline_session_finalize_refused", &e),
     }
     let key_loaded = (st.inner.actions.as_ref()).map(|runner| runner.key_loaded(fiscal_number));
     match not_confirmed_lines(pool, fiscal_number, &base, &csrf, key_loaded).await {
@@ -759,7 +848,7 @@ async fn render(
                     rid = hidden("reservation_id", &p.reservation_hex),
                     res = hidden("resolution", "accepted"),
                 ));
-                let (choices, why_only_one) = not_accepted_choices(p);
+                let (choices, why_not_both) = not_accepted_choices(p);
                 for (resolution, button) in choices {
                     body.push_str(&format!(
                         "<form method=\"post\" action=\"{base}/resolve-operator-pending\" \
@@ -769,8 +858,8 @@ async fn render(
                         nres = hidden("resolution", resolution),
                     ));
                 }
-                if let Some(why) = why_only_one {
-                    body.push_str(&format!("<p class=\"small\">{}</p>", esc(why)));
+                if let Some(why) = why_not_both {
+                    body.push_str(&format!("<p class=\"small\">{}</p>", esc(&why)));
                 }
             }
             body.push_str("</div>");
@@ -929,7 +1018,7 @@ async fn render(
             ));
         }
         // The same button over the refused END of the session being delivered — a new END.
-        if end_refused.is_some() && mode_s == "GOING_ONLINE" && !suspected {
+        if end_can_be_made && !suspected {
             any = true;
             body.push_str(&format!(
                 "<div class=\"card\"><h3>{RETRY_ACTION}</h3><form method=\"post\" \
@@ -1391,6 +1480,10 @@ async fn confirm_page(
                 .find(|p| &p.reservation_hex == reservation_id)
                 .map(describe)
                 .unwrap_or_else(|| format!("утримання {reservation_id}"));
+            let behind = held
+                .iter()
+                .find(|p| &p.reservation_hex == reservation_id)
+                .map_or(0, |p| p.undelivered_behind);
             let what = match resolution.as_str() {
                 "accepted" => format!(
                     "Документ {doc} буде записано як ПРИЙНЯТИЙ ДПС з фіскальним номером «{}». \
@@ -1405,17 +1498,14 @@ async fn confirm_page(
                      Каса вийде зі стопу. Робіть це лише тоді, коли переконалися, що в кабінеті \
                      ДПС цього документа немає. Скасувати рішення не можна."
                 ),
-                "not-accepted-offline-deliver-rest" => format!(
+                "not-accepted-offline-deliver-rest" if behind > 0 => format!(
                     "Офлайн-документ {doc} буде записано як НЕ прийнятий ДПС, а наступні \
-                     офлайн-документи цієї офлайн-сесії (їх {}) — передано: чеки, видані покупцям, \
+                     офлайн-документи цієї офлайн-сесії (їх {behind}) — передано: чеки, видані покупцям, \
                      лишаються чинними. Перед передачею служба прив'яже їх до останнього документа \
                      в ДПС і підпише знову — потрібні ключі касирів, які їх підписали. Z-звіт серед \
                      них буде передано таким, як надруковано, — разом із сумою цього документа. \
                      Каса вийде зі стопу. Робіть це лише тоді, коли переконалися, що в кабінеті \
-                     ДПС цього документа немає. Скасувати рішення не можна.",
-                    held.iter()
-                        .find(|p| &p.reservation_hex == reservation_id)
-                        .map_or(0, |p| p.undelivered_behind)
+                     ДПС цього документа немає. Скасувати рішення не можна."
                 ),
                 _ => format!(
                     "Документ {doc} буде записано як НЕ прийнятий ДПС; далі він чекає ручної \
@@ -2218,8 +2308,9 @@ fn refusal_text(e: &AdminError) -> String {
              або рішення йому не підходить. Нічого не змінено. Оновіть сторінку."
             .to_string(),
         AdminError::ResolutionRefusedAcrossShifts { .. } => "На касі є зміна, закрита офлайн і \
-             ще не доставлена, після якої відкрито наступну: рішення «не прийнято» тут \
-             недоступне, зверніться до підтримки. Нічого не змінено."
+             ще не доставлена, після якої відкрито наступну: скасувати решту документів тут не \
+             можна. Оберіть «решту передати» або усуньте причину відмови і натисніть «Передати ще \
+             раз»; якщо не допомогло — зверніться до підтримки. Нічого не змінено."
             .to_string(),
         AdminError::ResolutionRefusedByItsShift { .. } => "Це власний документ зміни (її \
              відкриття або Z-звіт), і повернути зміну до стану перед ним не можна: рішення «не \
@@ -2229,6 +2320,13 @@ fn refusal_text(e: &AdminError) -> String {
              записати як не прийняте: його можна лише доставити. Натисніть «Передати ще раз». \
              Нічого не змінено."
             .to_string(),
+        AdminError::DeliverRestRefused {
+            refusal: refusal @ DeliverRestRefused::DetachedShiftClose,
+            ..
+        } => format!(
+            "{} {ONLY_SENT_AGAIN} Нічого не змінено.",
+            deliver_rest_refusal_text(*refusal)
+        ),
         AdminError::DeliverRestRefused { refusal, .. } => {
             format!("{} Нічого не змінено.", deliver_rest_refusal_text(*refusal))
         }
@@ -2785,7 +2883,9 @@ mod tests {
         assert_eq!(
             refusal_text(&refused),
             "На касі є зміна, закрита офлайн і ще не доставлена, після якої відкрито наступну: \
-             рішення «не прийнято» тут недоступне, зверніться до підтримки. Нічого не змінено."
+             скасувати решту документів тут не можна. Оберіть «решту передати» або усуньте причину \
+             відмови і натисніть «Передати ще раз»; якщо не допомогло — зверніться до підтримки. \
+             Нічого не змінено."
         );
         assert_eq!(refused.exit_code(), 65);
         assert_eq!(
