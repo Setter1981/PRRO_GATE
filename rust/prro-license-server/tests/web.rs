@@ -7,7 +7,13 @@ use chrono::Duration;
 use common::*;
 use prro_license_contract::CheckRegister;
 
-const PAGES: [&str; 5] = ["/", "/register/4000000001", "/dealers", "/attention", "/journal"];
+const PAGES: [&str; 5] = [
+    "/",
+    "/register/4000000001",
+    "/dealers",
+    "/attention",
+    "/journal",
+];
 const POSTS: [(&str, &str); 5] = [
     ("/register/4000000001", "action=extend&months=1&basis=paid"),
     ("/dealers", "action=add&edrpou=20000001&name=x"),
@@ -122,12 +128,13 @@ async fn script_planted_in_every_text_field_is_escaped_on_every_page() {
         ..reg(REG)
     }]);
     request.gateway_version = "<script>v</script>\"'".into();
-    let r = h
-        .post_check(serde_json::to_string(&request).unwrap())
-        .await;
+    let r = h.post_check(serde_json::to_string(&request).unwrap()).await;
     assert_eq!(r.status, StatusCode::OK);
-    h.done("/dealers", &format!("action=add&edrpou=20000001&name={evil}"))
-        .await;
+    h.done(
+        "/dealers",
+        &format!("action=add&edrpou=20000001&name={evil}"),
+    )
+    .await;
     let page = format!("/register/{REG}");
     for form in [
         format!("action=extend&months=1&basis=paid&note={evil}"),
@@ -143,7 +150,10 @@ async fn script_planted_in_every_text_field_is_escaped_on_every_page() {
         assert_eq!(r.status, StatusCode::OK, "{path}");
         assert!(!r.body.to_lowercase().contains("<script"), "{path}");
         if path != "/attention" {
-            assert!(r.body.contains("&lt;script&gt;"), "{path}: not shown at all");
+            assert!(
+                r.body.contains("&lt;script&gt;"),
+                "{path}: not shown at all"
+            );
         }
         let csp = r.headers["content-security-policy"].to_str().unwrap();
         assert!(csp.contains("default-src 'none'") && !csp.contains("script"));
@@ -156,12 +166,18 @@ async fn everything_works_under_a_sub_path() {
     h.delegate(365).await;
     h.licence(&h.ask(reg(REG)).await);
     assert_eq!(h.get("/health", None).await.body, "ok");
-    assert_eq!(h.get("/", None).await.headers["location"], "/licenses/login");
+    assert_eq!(
+        h.get("/", None).await.headers["location"],
+        "/licenses/login"
+    );
     let page = h.page("/").await;
     assert!(page.contains("href=\"/licenses/register/4000000001\""));
     assert!(page.contains("action=\"/licenses/export\""));
-    h.done(&format!("/register/{REG}"), "action=extend&months=1&basis=paid")
-        .await;
+    h.done(
+        &format!("/register/{REG}"),
+        "action=extend&months=1&basis=paid",
+    )
+    .await;
 }
 
 /// Behind a proxy the limits go by the named header alone: what the sender wrote in another one
@@ -174,7 +190,10 @@ async fn the_senders_address_comes_from_the_named_header_only() {
     let plain = harness_without_delegation("").await;
     let local = Some("127.0.0.1:5000".parse().unwrap());
     let mut headers = HeaderMap::new();
-    headers.insert("x-forwarded-for", "198.51.100.1, 198.51.100.2".parse().unwrap());
+    headers.insert(
+        "x-forwarded-for",
+        "198.51.100.1, 198.51.100.2".parse().unwrap(),
+    );
     assert_eq!(sender(&named.st, local, &headers), None);
     assert_eq!(
         sender(&plain.st, local, &headers),

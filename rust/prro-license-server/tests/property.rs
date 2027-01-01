@@ -10,12 +10,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
 use common::*;
+use proptest::prelude::*;
 use prro_license_contract::*;
 use prro_license_server::actions::{change_term, trial_again, Basis, Change};
 use prro_license_server::keys::{install_delegation, make_delegation};
 use prro_license_server::store::{one_register, terms};
 use prro_license_server::term::replay;
-use proptest::prelude::*;
 
 /// Two production registers and a test one.
 const REGISTERS: [&str; 3] = ["4000000001", "4000000002", "4000000003"];
@@ -161,7 +161,9 @@ async fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
                 m.trials
                     .extend(a.trial_until.map(|t| t - Duration::days(14)));
                 let paid_ends = m.paid_until.map(term_ends);
-                let can_issue = delegations.iter().any(|(from, to)| *from <= now && now < *to);
+                let can_issue = delegations
+                    .iter()
+                    .any(|(from, to)| *from <= now && now < *to);
                 let Some(signed) = a.licence else {
                     prop_assert!(
                         !(can_issue && paid_ends.is_some_and(|e| now < e)),
