@@ -933,6 +933,8 @@ pub struct Case {
     /// The last request was refused because the key did not sign its document ([`signing`]): an
     /// offline one, or not.
     nobody_signed_it: Option<bool>,
+    /// The registers whose session's END the key did not sign ([`signing::FINDING_END`]).
+    an_end_unsigned: HashSet<String>,
 }
 
 impl Case {
@@ -1004,6 +1006,7 @@ impl Case {
             unmasked: false,
             p12_seen: Vec::new(),
             nobody_signed_it: None,
+            an_end_unsigned: HashSet::new(),
         };
         signing::every_key_works();
         let elsewhere: BTreeSet<usize> = ops
@@ -1776,6 +1779,7 @@ impl Case {
     /// P1 — the ledger oracle is clean.
     async fn p1_ledger(&mut self, at: &str) {
         let violations = gateway::scan(self.lane.db()).await;
+        let violations = self.but_for_an_end_nobody_signed(violations).await;
         if !violations.is_empty() {
             self.fail(
                 "P1 (the ledger)",

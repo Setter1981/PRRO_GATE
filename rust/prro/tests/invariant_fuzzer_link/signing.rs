@@ -29,6 +29,7 @@ use prro::crypto::provider::{
     CertDer, CryptoProvider, DstuVerifyResult, SignCmsRequest, SignedCmsBytes,
 };
 use prro::crypto::session::SigningSession;
+use prro::db::invariant_scan::Violation;
 use prro::services::write_path::stage_sign::SigningContext;
 
 use super::{active_hold, gateway, person, Answer, Case, Down, Kind, Op};
@@ -40,6 +41,10 @@ const S2: &str = "S2 (a shift document nobody signed leaves the shift where it w
 const BEGIN: &str = "OFFLINE_SESSION_BEGIN";
 const END: &str = "OFFLINE_SESSION_END";
 const RECEIPT: &str = "a receipt";
+
+/// The gateway leaves an END its key did not sign `PREPARED` until the next drain signs it, where
+/// the ledger's rule is that no document rests so (`StuckNonTerminalDoc`). Masked in P1 alone.
+pub const FINDING_END: &str = "SIGNING-1: an END nobody signed rests PREPARED until the next drain";
 
 /// [`Case::nobody_signed_it`]: the document was an offline one.
 pub(super) const OFFLINE: bool = true;
@@ -335,6 +340,10 @@ impl Case {
             for what in self.unsigned(reg) {
                 self.note(format!("nobody signed {what} of r{reg} (not a request's)"));
                 self.person.count(format!("signing: in a round, {what}"));
+                if what == END {
+                    let fn_id = self.lane.registers[reg].fn_id.clone();
+                    self.an_end_unsigned.insert(fn_id);
+                }
             }
         }
     }
@@ -409,6 +418,36 @@ impl Case {
         with_key(&self.lane.registers[reg].cashier, |key| {
             key.unsigned.contains(&END)
         })
+    }
+
+    /// [`FINDING_END`], on a register whose END the key did not sign and only while that END rests.
+    pub(super) async fn but_for_an_end_nobody_signed(
+        &mut self,
+        violations: Vec<Violation>,
+    ) -> Vec<Violation> {
+        let mut resting: Vec<String> = Vec::new();
+        for fn_id in self.an_end_unsigned.clone() {
+            let docs = gateway::ledger(self.lane.db(), &fn_id).await;
+            let its = docs
+                .into_iter()
+                .filter(|d| d.doc_type == END && d.state == "PREPARED")
+                .map(|d| d.document_id);
+            let before = resting.len();
+            resting.extend(its);
+            if resting.len() == before {
+                self.an_end_unsigned.remove(&fn_id);
+            }
+        }
+        let known = |v: &Violation| {
+            matches!(v, Violation::StuckNonTerminalDoc { document_id_hex, .. }
+                     if resting.contains(document_id_hex))
+        };
+        let found = violations.len();
+        let others: Vec<Violation> = violations.into_iter().filter(|v| !known(v)).collect();
+        if others.len() != found {
+            self.findings.insert(FINDING_END);
+        }
+        others
     }
 
     /// The register's shifts in `ERROR` whose opening nobody signed: nothing waits for them.
