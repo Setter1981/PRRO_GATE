@@ -232,7 +232,7 @@ fn the_verify_table() {
             wrong.push(format!("{what}: {got}, want {want}"));
         }
     }
-    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert_eq!(wrong, Vec::<String>::new());
 }
 
 #[test]
