@@ -1026,6 +1026,13 @@ async fn a_start_that_stops_over_an_earlier_document_gives_up_the_signed_z_and_i
         "UPDATE fiscal_documents SET state = 'ERROR_RETRYABLE' WHERE doc_type = 'SELL'",
     )
     .await;
+    sqlx::query(
+        "UPDATE transport_trace SET retry_class = 'TransientRetry' WHERE document_id = \
+         (SELECT document_id FROM fiscal_documents WHERE doc_type = 'SELL')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
 
     let g = g.restart().await;
     let pool = g.app.db();
