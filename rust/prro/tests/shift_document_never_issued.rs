@@ -22,6 +22,8 @@ use async_trait::async_trait;
 use drain_stop_common::*;
 use prro::db::invariant_scan::assert_clean;
 use prro::db::models::ids::ShiftId;
+use prro::db::repositories::cash_carry_settings::CashCarryMode;
+use prro::operator_actions::{ActionRequest, Entry};
 use prro::runtime::ingress::inline_binding::InlineWritePath;
 use prro::runtime::supervisor::{
     convergence_tick_for_testing, drain_tick_for_testing, probe_tick_for_testing,
@@ -608,6 +610,63 @@ async fn over_a_hold_the_register_goes_on_selling_and_everything_is_settled_with
             nothing_escalated(&pool).await;
         }
     }
+}
+
+/// The cash handed on to the next shift is judged by the opening that was issued, never by the one
+/// taken back before it. The shift was closed over a sale without an answer, the drawer is carried;
+/// the sale is then refused and ruled "not accepted". With the next shift opened before the ruling
+/// the stored drawer has that sale's cash, and the oracle knows why, ONCE; opened after the
+/// delivery, the drawer was stored without it, and there is nothing to accept.
+#[tokio::test]
+async fn the_drawer_handed_on_is_judged_by_the_opening_that_was_issued() {
+    for opened_before in [true, false] {
+        the_drawer_after_an_opening_taken_back(opened_before).await;
+    }
+}
+
+async fn the_drawer_after_an_opening_taken_back(opened_before: bool) {
+    let mut g = selling_over_an_online_hold(false).await;
+    let pool = g.app.db().clone();
+    prro::admin_w4_z0::set_cash_carry_by(&pool, FN, CashCarryMode::Carry, None)
+        .await
+        .expect("the cash mode");
+    issue(&g, CASHIER_A, Z, "z-1", NO_GOODS).await;
+    fails_at_the_key(&mut g, OPEN, "open-failed").await;
+    if opened_before {
+        issue(&g, CASHIER_B, OPEN, "open-2", NO_GOODS).await;
+    }
+    assert_clean(&pool).await;
+
+    g.tax.last_chk_down(false);
+    let_the_window_pass(&pool).await;
+    g.tax.reject_send_in(0);
+    held_pass(&g).await;
+    assert_eq!(node_mode(&pool).await, "STOP_MODE", "fixture: refused");
+    let_the_window_pass(&pool).await;
+    let action = ActionRequest::ResolveOperatorPending {
+        fiscal_number: FN.into(),
+        reservation_id: pending_reservation_hex(&pool).await,
+        resolution: "not-accepted".into(),
+        accepted_fiscal_number: None,
+        mac_seed: None,
+    }
+    .parse()
+    .expect("well formed");
+    let ruled = runner(&g)
+        .run_in_service(action, Entry::ControlChannel)
+        .await;
+    assert!(ruled.is_ok(), "{ruled:?}");
+    assert_eq!(doc_state(&pool, "disputed").await, RMR, "fixture: ruled");
+    assert_clean(&pool).await;
+    for _ in 0..4 {
+        round(&g).await;
+    }
+    assert_eq!(node_mode(&pool).await, "ONLINE");
+    if !opened_before {
+        issue_online(&g, CASHIER_B, OPEN, "open-2", NO_GOODS).await;
+    }
+    issue_online(&g, CASHIER_B, SELL, "sell-2", CASH_SALE).await;
+    assert_clean(&pool).await;
 }
 
 // ─── the automatic Z ─────────────────────────────────────────────────────────
