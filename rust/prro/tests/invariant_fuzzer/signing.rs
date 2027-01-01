@@ -435,14 +435,19 @@ pub fn with_a_failing_key<T: Step>(steps: Vec<T>) -> Vec<T> {
 
 // ─── The step does what it says ───
 
-/// Drive `steps` from the lanes' open shift, and see that the key failed on `what`.
-fn sees(what: &str, offline: bool, steps: &[Op]) {
-    crate::drive(steps, offline);
+/// The key failed on `what`.
+fn met(what: &str) {
     let met = crate::interp::coverage();
     assert!(
         met.contains_key(&format!("signing: {what}")),
-        "{steps:?}: {what} not met: {met:?}"
+        "{what} not met: {met:?}"
     );
+}
+
+/// Drive `steps` from the lanes' open shift, and see that the key failed on `what`.
+fn sees(what: &str, offline: bool, steps: &[Op]) {
+    crate::drive(steps, offline);
+    met(what);
 }
 
 const SIGNS_NOTHING: Op = Op::KeyFails { signs: 0 };
@@ -492,10 +497,23 @@ fn an_opening_nobody_signed_online_is_seen() {
     sees("SHIFT_OPEN online, told SIGN_FAILED", false, &steps);
 }
 
-/// Bd `PRRO_GATE-yeue`.
+/// Bd `PRRO_GATE-yeue`: the next shift of a long outage, beside the one closed offline.
 #[test]
 fn an_opening_nobody_signed_offline_is_seen() {
     let open = Op::OfflineShiftOpen;
-    let steps = [Op::OfflineZReport, SIGNS_NOTHING, open.clone(), open];
-    sees("SHIFT_OPEN offline, told SIGN_FAILED", true, &steps);
+    let steps = [
+        Op::OfflineSell,
+        Op::OfflineZReport,
+        SIGNS_NOTHING,
+        open.clone(),
+        open,
+        Op::OfflineSell,
+    ];
+    crate::drive_outage(&crate::outage_days::OutageCase {
+        codes: 20,
+        carry: false,
+        lifted: crate::time_model::Lifted::default(),
+        steps: steps.map(S3Op::Core).to_vec(),
+    });
+    met("SHIFT_OPEN offline, told SIGN_FAILED");
 }
