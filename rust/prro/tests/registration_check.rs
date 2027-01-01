@@ -521,6 +521,59 @@ async fn fifty_nine_minutes_do_not_finish_the_register_and_sixty_one_do() {
     clean(&g).await;
 }
 
+/// «Зняти касу з обліку назавжди» on the maintenance page, as a person presses it: the register's number
+/// typed, then the confirmation page's own button. Each refusal says in plain words why, and that the
+/// register was not finished; the register's mode stays.
+#[tokio::test]
+async fn the_page_says_in_plain_words_why_a_register_was_not_finished() {
+    use admin_ui_common::{post, send, visible_text};
+    let (g, book) = register().await;
+    let pool = g.app.db();
+    let router = admin_router(&g, runner(&g));
+    let (cookie, csrf) = operator_actions_common::sign_in(&router).await;
+    let path = format!("/kasa/{FN}/obsluhovuvannia/deregister");
+    let refused_over = |why: &'static str| {
+        let (router, cookie, csrf, path) = (&router, &cookie, &csrf, &path);
+        async move {
+            let typed = [("csrf", csrf.as_str()), ("typed_number", FN)];
+            let asked = send(router, post(path, Some(cookie), &typed)).await;
+            assert_eq!(asked.status.as_u16(), 200, "{why}: the confirmation");
+            let said = visible_text(&asked.body);
+            assert!(said.contains("НАЗАВЖДИ"), "{why}: {said}");
+            let token = asked.csrf();
+            let sure = [
+                ("csrf", token.as_str()),
+                ("typed_number", FN),
+                ("confirm", "1"),
+            ];
+            let answer = send(router, post(path, Some(cookie), &sure)).await;
+            let said = visible_text(&answer.body);
+            assert_eq!(answer.status.as_u16(), 409, "{why}: {said}");
+            assert!(said.contains(why), "{why}: {said}");
+            assert!(said.contains("Касу з обліку не знято."), "{why}: {said}");
+            assert_eq!(node_mode(pool).await, "ONLINE", "{why}");
+        }
+    };
+
+    refused_over("ДПС не казала, що касу не зареєстровано").await;
+
+    book.says(FN, Info::Code(-13));
+    press(&g, check_registration()).await;
+    readings_age(pool, 20 * 60).await;
+    refused_over("Повторіть через 40 хв.").await;
+
+    readings_age(pool, 41 * 60).await;
+    book.says(FN, Info::NoLink);
+    refused_over("ДПС зараз не відповіла, чи зареєстровано касу").await;
+
+    book.says(FN, Info::Holds);
+    refused_over("ДПС щойно підтвердила: касу зареєстровано.").await;
+
+    let finished = audit_rows(pool, "REGISTER_DEREGISTERED").await;
+    assert!(finished.is_empty(), "{finished:?}");
+    clean(&g).await;
+}
+
 /// The loop by itself: "not registered" every ten minutes for an hour, and again two hours later. It
 /// is one more reading each time; nobody is finished.
 #[tokio::test]
