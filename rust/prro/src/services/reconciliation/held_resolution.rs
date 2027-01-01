@@ -972,78 +972,57 @@ async fn resolve_observed(
         Decision::Accept { server_fiscal_no } => (server_fiscal_no, PROOF_LAST_CHK),
         // E1a: the tax service shows its latest check is our predecessor — or, for the register's
         // first document, that it holds none: it does not hold the held document. Only this earns
-        // a resend.
-        Decision::Keep(KeepReason::Predecessor { .. } | KeepReason::NoChecksBeforeFirst) => {
-            match resend_arm(
-                pool,
-                view.dps,
-                view.fn_sign,
-                fiscal_number,
-                reservation_id,
-                &subject,
-                &ResendAuthority::held_resolver(),
-                moves_the_shift(online, &doc_type),
-            )
-            .await?
-            {
-                Ok(accepted) => accepted,
-                Err(reason) => return kept(pool, reservation_id, of_the_delivery, reason).await,
-            }
-        }
-        // Our own code request stands where the held receipt was to go: the receipt is sent once
-        // more, and a refusal that says exactly that is its definite refusal (module docs).
-        Decision::Keep(
-            reason @ KeepReason::AnotherOfOurs {
-                reading:
-                    Reading::OwnRequest {
-                        state: RequestState::Outstanding,
-                    },
-                ..
-            },
-        ) => {
-            let behind = match online && SOLD_OVER_DOC_TYPES.contains(&doc_type.as_str()) {
-                true => signed_before_the_request(pool, fiscal_number, document_id).await?,
-                false => None,
-            };
-            let Some(request) = behind else {
-                return kept(pool, reservation_id, of_the_delivery, reason).await;
-            };
-            let refused = match resends_said(pool, reservation_id, &request).await? {
-                ResendsSaid::BehindTheRequest => true,
-                // Answered some other way already: a person's, and never a second automatic send.
-                ResendsSaid::SomethingElse => {
-                    return kept(pool, reservation_id, of_the_delivery, reason).await
+        // a resend — and one thing more: our own lost code request stands where the held receipt was
+        // to go (`behind`). Then a refusal that says exactly that is the receipt's definite
+        // refusal (module docs).
+        Decision::Keep(reason) => {
+            let earned = matches!(
+                reason,
+                KeepReason::Predecessor { .. } | KeepReason::NoChecksBeforeFirst
+            );
+            let behind = match &reason {
+                KeepReason::AnotherOfOurs {
+                    reading:
+                        Reading::OwnRequest {
+                            state: RequestState::Outstanding,
+                        },
+                    ..
+                } if online && SOLD_OVER_DOC_TYPES.contains(&doc_type.as_str()) => {
+                    signed_before_the_request(pool, fiscal_number, document_id).await?
                 }
-                ResendsSaid::Nothing => false,
+                _ => None,
             };
-            let sent = match refused {
-                true => None,
-                false => match resend_arm(
-                    pool,
-                    view.dps,
-                    view.fn_sign,
-                    fiscal_number,
-                    reservation_id,
-                    &subject,
-                    &ResendAuthority::held_resolver(),
-                    false,
-                )
-                .await?
-                {
-                    Ok(accepted) => Some(accepted),
-                    Err(KeepReason::ResendRefused { code, detail })
-                        if refused_behind(&request, code, &detail) =>
-                    {
-                        None
-                    }
-                    Err(reason) => {
-                        return kept(pool, reservation_id, of_the_delivery, reason).await
-                    }
-                },
+            let said = match &behind {
+                Some(request) => resends_said(pool, reservation_id, request).await?,
+                None => ResendsSaid::Nothing,
             };
-            match sent {
-                Some(accepted) => accepted,
-                None => {
+            let sent = match said {
+                ResendsSaid::Nothing if earned || behind.is_some() => {
+                    resend_arm(
+                        pool,
+                        view.dps,
+                        view.fn_sign,
+                        fiscal_number,
+                        reservation_id,
+                        &subject,
+                        &ResendAuthority::held_resolver(),
+                        moves_the_shift(online, &doc_type),
+                    )
+                    .await?
+                }
+                // Nothing earns a send, or the receipt behind the request was answered already:
+                // that answer stands, and there is never a second automatic send.
+                _ => Err(reason),
+            };
+            let refused = |request: &Ambiguity, reason: &KeepReason| match reason {
+                KeepReason::ResendRefused { code, detail } => {
+                    refused_behind(request, *code, detail)
+                }
+                _ => matches!(said, ResendsSaid::BehindTheRequest),
+            };
+            match (sent, behind) {
+                (Ok(accepted), _) => accepted,
+                (Err(reason), Some(request)) if refused(&request, &reason) => {
                     let taken_out = refuse_behind_own_request(
                         pool,
                         fiscal_number,
@@ -1069,9 +1048,11 @@ async fn resolve_observed(
                     };
                     return Ok(HeldOutcome::Refused { refusal });
                 }
+                (Err(reason), _) => {
+                    return kept(pool, reservation_id, of_the_delivery, reason).await
+                }
             }
         }
-        Decision::Keep(reason) => return kept(pool, reservation_id, of_the_delivery, reason).await,
     };
 
     if let Err(e) = accept_held_with_proof(
