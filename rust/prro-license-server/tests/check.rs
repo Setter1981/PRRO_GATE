@@ -148,12 +148,13 @@ async fn l2_a_term_cut_short_ends_by_itself() {
     h.ask(reg(REG)).await;
     extend(&h, 12).await;
     let a = h.ask(reg(REG)).await;
-    // Cut to five days from now: nothing is revoked, and nothing new is issued.
-    until(&h, "2027-03-15").await;
-    h.clock.advance(Duration::days(6));
+    // Cut to the 1st of April (the trial is over by then): nothing is revoked, and nothing new is
+    // issued although under 20 days are left of the old one.
+    until(&h, "2027-04-01").await;
+    h.clock.set(t("2027-04-04T21:00:00Z"));
     assert_eq!(h.ask(reg(REG)).await.licence, a.licence);
     // Past the cut term nothing is answered; the old one is over 40 days after it was issued.
-    h.clock.set(t("2027-03-19T00:00:00Z"));
+    h.clock.advance(Duration::seconds(1));
     let over = h.ask(reg(REG)).await;
     assert_eq!((over.state, over.licence), (RegisterState::None, None));
     assert_eq!(h.count("SELECT COUNT(*) FROM licences").await, 2);
