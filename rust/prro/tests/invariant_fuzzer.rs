@@ -12077,6 +12077,41 @@ fn a_drawer_production_did_not_hand_on_is_not_excused() {
     });
 }
 
+/// The drain's tick under a suspicion over a register with no session to go on in
+/// (`harness_registration`, `cc f3109416…`): its session is delivered and closed, `GOING_ONLINE` is
+/// the interpreter's hand. Nothing changes, and a session that is over is the same to the lane
+/// whether the model holds it as none or as `CLOSED`.
+#[test]
+fn a_drain_tick_under_a_suspicion_with_the_session_over_changes_nothing() {
+    s3_rt().block_on(async {
+        let (mut ctx, mut model, mut s3) = s3_fixture(slice3::Scenario::OfflinePlain).await;
+        let mut st = CrashState::default();
+        for step in [
+            S3Op::Core(Op::OfflineSell),
+            S3Op::Core(Op::GoOnline(DpsScript::ack_path())),
+            S3Op::Core(Op::OfflineSellDuringGoingOnline),
+            S3Op::Registration(registration::Step::Glitch),
+        ] {
+            let class = s3_step_by(&mut ctx, &mut model, &mut s3, &step, &mut st).await;
+            assert!(class.is_some(), "{step:?} was not run");
+        }
+        assert_eq!(model.session, None, "what an ordinary step leaves");
+        for _ in 0..2 {
+            let tick = S3Op::Core(Op::Drain(DpsScript::ack_path()));
+            let class = s3_step_by(&mut ctx, &mut model, &mut s3, &tick, &mut st).await;
+            assert!(class.is_some(), "the tick was not run");
+            let sessions: Vec<String> =
+                sqlx::query_scalar("SELECT state FROM offline_sessions WHERE fiscal_number = ?")
+                    .bind(ctx.fn_id())
+                    .fetch_all(&ctx.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(sessions, ["CLOSED"]);
+            assert_eq!(ctx.read_node_mode().await, NodeMode::GoingOnline);
+        }
+    });
+}
+
 /// Found by `harness_slice3` (`cc f32eedde…5e97`) with the scan's check of a shift CLOSED over dead
 /// closing documents: the shortcut's close over the ruled-out offline Z is excused.
 #[test]

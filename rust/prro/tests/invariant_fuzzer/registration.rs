@@ -527,7 +527,8 @@ async fn held_step(
 /// The drain's tick over a register on its way back while a suspicion stands: nothing is delivered
 /// and nothing is asked. A register with a session it can go on in — no END of it yet, no delivery
 /// unresolved, no shift of its own in manual reconciliation — sells offline again in it; any other
-/// stays as it is.
+/// stays as it is. Of the session only a live one is compared: one that is over is no session to the
+/// model after an ordinary step and the newest row's `CLOSED` / `ABORTED` after a grounding.
 async fn drain_tick(
     ctx: &mut FuzzCtx,
     model: &mut RefModel,
@@ -536,7 +537,8 @@ async fn drain_tick(
 ) -> OpClass {
     use OfflineSessionState as S;
     let manual = ShiftState::RequiresManualReconciliation;
-    let goes_on = matches!(model.session, Some(S::Open | S::Draining))
+    let live = |session: Option<S>| session.filter(|s| matches!(s, S::Open | S::Draining));
+    let goes_on = live(model.session).is_some()
         && !(model.session_has_end || model.end_refused || model.fence_active)
         && model.shift_state != manual
         && model.detached.iter().all(|shift| shift.state != manual);
@@ -550,10 +552,10 @@ async fn drain_tick(
         (NodeMode::Offline, Some(S::Open))
     } else {
         cover("registration: a register on its way back, and nothing to go on in".into());
-        (NodeMode::GoingOnline, model.session)
+        (NodeMode::GoingOnline, live(model.session))
     };
     crate::ground_the_model(ctx, model, s3).await;
-    assert_eq!((model.mode, model.session), want, "{said}");
+    assert_eq!((model.mode, live(model.session)), want, "{said}");
     settled(ctx, model, st, &said).await;
     OpClass::FaultOrRecovery
 }
