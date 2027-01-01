@@ -2,6 +2,7 @@ live-dps	prro	prro	services::offline_sync::backlog_drain::detached_shift_tests::
 live-dps	prro	prro	services::offline_sync::backlog_drain::detached_shift_tests::a_finalize_over_a_detached_shift_in_manual_reconciliation_fails_and_changes_nothing	false
 live-dps	prro	prro	services::offline_sync::backlog_drain::detached_shift_tests::a_finalize_over_a_detached_shift_whose_z_is_not_one_ack_fails_and_changes_nothing	false
 live-dps	prro	prro	services::offline_sync::backlog_drain::detached_shift_tests::a_finalize_without_a_detached_shift_writes_the_completion_row_as_before	false
+live-dps	prro	prro	services::offline_sync::backlog_drain::detached_shift_tests::a_refused_finalize_is_recorded_once_per_reason	false
 live-dps	prro	prro	services::offline_sync::backlog_drain::detached_shift_tests::every_finalize_entry_closes_a_detached_shift_whose_z_is_ack	false
 live-dps	prro	prro	services::offline_sync::backlog_drain::detached_shift_tests::the_escalation_is_one_transaction_across_the_shift_boundary	false
 live-dps	prro	prro	services::offline_sync::backlog_drain::detached_shift_tests::the_escalation_moves_every_detached_shift_with_the_current_one	false

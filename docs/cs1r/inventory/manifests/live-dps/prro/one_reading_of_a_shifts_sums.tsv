@@ -1,1 +1,3 @@
+live-dps	prro	prro::one_reading_of_a_shifts_sums	a_shifts_live_opening_or_closing_document_has_one_definition	false
 live-dps	prro	prro::one_reading_of_a_shifts_sums	a_shifts_receipts_are_picked_by_the_one_read	false
+live-dps	prro	prro::one_reading_of_a_shifts_sums	the_gate_reads_a_list_in_any_order	false
