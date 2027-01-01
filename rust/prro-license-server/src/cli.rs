@@ -119,6 +119,19 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: DealerCmd,
     },
+    /// Correct whose a register is. Its term and trial stay; the next check gets a licence with
+    /// this tax number.
+    SetTaxNumber {
+        #[command(flatten)]
+        config: ConfigArg,
+        /// The register's fiscal number.
+        register: String,
+        /// The owner's tax number.
+        tax_number: String,
+        /// Required, and kept in the log: who asked, and on what evidence.
+        #[arg(long, default_value = "")]
+        note: String,
+    },
     /// Name a client by the tax number (an empty name clears it).
     NameClient {
         #[command(flatten)]
@@ -259,6 +272,16 @@ pub async fn run(cli: Cli, env: &Env, out: &mut dyn Write) -> anyhow::Result<()>
             writeln!(out, "ok: the trial begins with the register's next check")?;
         }
         Cmd::Dealer { cmd } => dealer(cmd, env, out).await?,
+        Cmd::SetTaxNumber {
+            config,
+            register,
+            tax_number,
+            note,
+        } => {
+            let st = open(&config, env).await?;
+            actions::set_tax_number(&st, WHO, &register, &tax_number, &note).await?;
+            writeln!(out, "ok")?;
+        }
         Cmd::NameClient {
             config,
             tax_number,

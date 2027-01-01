@@ -54,14 +54,25 @@ pub async fn everything(st: &AppState, who: &str) -> Result<Value, Fail> {
     Ok(Value::Object(out))
 }
 
-/// A CSV cell: quoted, and never a formula when a spreadsheet opens the file.
+/// A CSV cell: quoted, and never a formula when a spreadsheet opens the file. A spreadsheet that
+/// splits on `;` takes a line of `"a","b"` for one run of text, so there the quotes inside it
+/// protect nothing and a `;` in a value does start a cell: what follows one is guarded as the
+/// value's own beginning is (past spaces and quotes, which such a program may drop).
 fn cell(s: &str) -> String {
-    let guard = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
-        "'"
-    } else {
-        ""
-    };
-    format!("\"{guard}{}\"", s.replace('"', "\"\""))
+    let mut out = String::from("\"");
+    let mut begins = true;
+    for c in s.chars() {
+        if begins && matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r') {
+            out.push('\'');
+        }
+        begins = c == ';' || (begins && matches!(c, ' ' | '"'));
+        if c == '"' {
+            out.push('"');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
 }
 
 /// The registers, one line each, with where each stands now and whether its `paid_until` is what
@@ -124,5 +135,8 @@ mod tests {
         assert_eq!(cell("a\"b"), "\"a\"\"b\"");
         assert_eq!(cell("=1+1"), "\"'=1+1\"");
         assert_eq!(cell(""), "\"\"");
+        assert_eq!(cell("1;=1+1;"), "\"1;'=1+1;\"");
+        assert_eq!(cell("a; \"@b"), "\"a; \"\"'@b\"");
+        assert_eq!(cell("1-2 +3;4"), "\"1-2 +3;4\"");
     }
 }

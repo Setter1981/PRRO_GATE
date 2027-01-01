@@ -211,10 +211,10 @@ async fn refused_actions_write_nothing() {
         ),
         (
             "dealer confirm --register 4000000001 --dealer 20000001",
-            "named no dealer",
+            "no check has named",
             "/register/4000000001",
             "action=dealer_confirm&dealer=20000001",
-            "не назвав",
+            "не назвала",
         ),
         (
             "dealer add --edrpou 123 --name x",
@@ -250,6 +250,27 @@ async fn refused_actions_write_nothing() {
             "/dealers",
             "action=rename&edrpou=20000001&name=x",
             "такого дилера немає",
+        ),
+        (
+            "set-tax-number 4999999999 87654321 --note x",
+            "no such register",
+            "/register/4999999999",
+            "action=tax_number&tax_number=87654321&note=x",
+            "такої каси немає",
+        ),
+        (
+            "set-tax-number 4000000009 87654321 --note x",
+            "a test register",
+            "/register/4000000009",
+            "action=tax_number&tax_number=87654321&note=x",
+            "тестовій касі",
+        ),
+        (
+            "set-tax-number 4000000001 8765/4321 --note x",
+            "a tax number is",
+            "/register/4000000001",
+            "action=tax_number&tax_number=8765%2F4321&note=x",
+            "від 1 до 20 літер",
         ),
     ] {
         let args: Vec<&str> = command.split_whitespace().collect();
@@ -287,6 +308,106 @@ async fn a_trial_again_by_the_command_and_by_the_page() {
         assert_eq!(h.licence(r).kind, LicenceKind::Trial);
     }
     assert!(h.page(&of(REG)).await.contains("просили"));
+}
+
+/// Somebody was first with a false tax number: the owner's check is told, the register is on
+/// «Увага», and a person puts it right — in the trial and again in a term.
+#[tokio::test]
+async fn a_person_corrects_whose_a_register_is() {
+    use prro_license_server::attention::attention;
+    let h = harness().await;
+    let named = |f: &str, tax: &str| CheckRegister {
+        tax_number: tax.into(),
+        ..reg(f)
+    };
+    let disputed = || async {
+        let a = attention(&h.st).await.unwrap();
+        let list = a.owner_disputed.into_iter();
+        list.map(|r| r.fiscal_number).collect::<Vec<_>>()
+    };
+    let both = |tax: &str| [named(REG, tax), named(REG2, tax)];
+    h.check(&both("99999999")).await;
+    assert!(disputed().await.is_empty());
+    for paid in [false, true] {
+        // In the term it is the other way round: the register moved to another owner.
+        let (was, owner) = if paid {
+            (TAX, "87654321")
+        } else {
+            ("99999999", TAX)
+        };
+        if paid {
+            for f in [REG, REG2] {
+                h.cli(&["extend", "--register", f, "--months", "12"])
+                    .await
+                    .unwrap();
+            }
+        }
+        let before = h.check(&both(owner)).await.registers;
+        for r in &before {
+            assert_eq!(h.licence(r).tax_number, was);
+            assert!(r.notice.is_some());
+        }
+        assert_eq!(disputed().await, [REG, REG2]);
+        let page = h.page("/attention").await;
+        assert!(page.contains("інший податковий номер") && page.contains(owner));
+        h.cli(&["set-tax-number", REG, owner, "--note", "довідка 5"])
+            .await
+            .unwrap();
+        h.done(
+            &of(REG2),
+            &format!("action=tax_number&tax_number={owner}&note=x"),
+        )
+        .await;
+        assert!(disputed().await.is_empty());
+        for (r, old) in h.check(&both(owner)).await.registers.iter().zip(&before) {
+            let l = h.licence(r);
+            assert_eq!((l.tax_number.as_str(), &r.notice), (owner, &None));
+            assert_eq!(l.valid_to, h.licence(old).valid_to, "the same time");
+        }
+    }
+    let audited: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT who, subject, detail FROM audit WHERE action = 'tax_number'")
+            .fetch_all(&h.st.pool)
+            .await
+            .unwrap();
+    assert_eq!(audited.len(), 4);
+    let row = |who: &str, f: &str, d: &str| (who.to_string(), f.to_string(), d.to_string());
+    assert_eq!(
+        audited[0],
+        row("cli", REG, "99999999 -> 12345678; довідка 5")
+    );
+    assert_eq!(audited[3], row("page", REG2, "12345678 -> 87654321; x"));
+}
+
+/// The page offers the number a stranger's check named: without a note it is not one click.
+#[tokio::test]
+async fn a_register_changes_its_owner_only_with_a_note() {
+    let h = harness().await;
+    h.ask(reg(REG)).await;
+    let other = "99999999";
+    h.ask(CheckRegister {
+        tax_number: other.into(),
+        ..reg(REG)
+    })
+    .await;
+    let before = h.audit().await;
+    for note in ["", " "] {
+        let e = h.cli(&["set-tax-number", REG, other, "--note", note]).await;
+        let e = e.map_or_else(|e| e.to_string(), |_| "done".into());
+        assert!(e.contains("needs a note"), "assertion failed: {e}");
+        let form = format!("action=tax_number&tax_number={other}&note={note}");
+        let r = h.act(&of(REG), &form.replace(' ', "+")).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert!(r.body.contains("потрібна примітка"), "{}", r.body);
+    }
+    assert_eq!(h.audit().await, before);
+    assert_eq!(h.count("SELECT COUNT(*) FROM clients").await, 1);
+    let owned = format!("SELECT COUNT(*) FROM registers WHERE tax_number = '{other}'");
+    assert_eq!(h.count(&owned).await, 0);
+    h.cli(&["set-tax-number", REG, other, "--note", "лист"])
+        .await
+        .unwrap();
+    assert_eq!(h.count(&owned).await, 1);
 }
 
 #[tokio::test]
@@ -563,6 +684,73 @@ async fn the_exports_by_the_command_and_by_the_page() {
     assert_eq!(exports, want);
 }
 
+/// What anybody can send is no formula in a spreadsheet, one that splits the lines on `;`
+/// included (the quotes of a comma-separated file do not hold it back there).
+#[tokio::test]
+async fn a_semicolon_in_a_value_begins_no_formula_in_the_csv() {
+    let h = harness().await;
+    let mut request = h.request(&[reg(REG)]);
+    request.gateway_version = "1;=1+1;".into();
+    let r = h.post_check(serde_json::to_string(&request).unwrap()).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let csv = h.cli(&["export-registers"]).await.unwrap();
+    assert!(csv.contains(",\"1;'=1+1;\","), "assertion failed: {csv}");
+    for cell in csv.lines().flat_map(|line| line.split(';')) {
+        let begins = cell.trim_start_matches([' ', '"']);
+        assert!(
+            !begins.starts_with(['=', '+', '-', '@']),
+            "assertion failed: a formula: {cell}"
+        );
+    }
+}
+
+/// An issuing key that others than its owner can read is not used, and the error says what to do.
+#[cfg(unix)]
+#[test]
+fn an_issuing_key_open_to_others_is_refused() {
+    use prro_license_server::keys::{make_key_file, IssuingKey};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("issuing.key");
+    make_key_file(&path).unwrap();
+    for (mode, fine) in [
+        (0o644, false),
+        (0o640, false),
+        (0o602, false),
+        (0o600, true),
+        (0o400, true),
+    ] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        match IssuingKey::load(&path) {
+            Ok(key) => assert!(fine && key.is_some(), "assertion failed: {mode:o} is used"),
+            Err(e) => {
+                let advice = format!("chmod 600 {}", path.display());
+                assert!(
+                    !fine && e.to_string().contains(&advice),
+                    "assertion failed: {mode:o}: {e}"
+                );
+            }
+        }
+    }
+}
+
+/// The database, its write-ahead log and the log's index are their owner's alone.
+#[cfg(unix)]
+#[tokio::test]
+async fn nobody_else_can_read_the_database() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = harness().await;
+    h.ask(reg(REG)).await;
+    for name in [
+        "licenses.sqlite",
+        "licenses.sqlite-wal",
+        "licenses.sqlite-shm",
+    ] {
+        let file = std::fs::metadata(h.dir.path().join(name)).unwrap();
+        assert_eq!(file.permissions().mode() & 0o777, 0o600, "{name}");
+    }
+}
+
 /// «Увага»: each list shows its register and not the others'.
 #[tokio::test]
 async fn the_attention_page() {
@@ -627,6 +815,10 @@ async fn the_attention_page() {
     let page = h.page("/attention").await;
     for r in [&trial, &asks, &short, &silent] {
         assert!(page.contains(&of(r)), "{r}");
+    }
+    // A dealer a check named is nobody's word yet, and both pages say so.
+    for page in [&page, &h.page(&of(&asks)).await] {
+        assert!(page.contains("спершу спитайте клієнта"));
     }
     assert!(!page.contains(&of(&long)));
 }

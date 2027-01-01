@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use chrono::{DateTime, Utc};
-use prro_license_contract::AttachmentState;
+use prro_license_contract::{is_fiscal_number, AttachmentState};
 use serde::Deserialize;
 use sqlx::Row;
 
@@ -56,14 +56,13 @@ fn words(e: &NotDone) -> String {
         NotDone::BadDate => "дата — у вигляді РРРР-ММ-ДД, не надто далека".into(),
         NotDone::BadBasis => "невідома підстава".into(),
         NotDone::NoteNeeded => {
-            "для строку, сплаченого за інший продукт, потрібна примітка: за чий і на якій підставі"
-                .into()
+            "потрібна примітка: чий це строк або чия каса і на якій підставі".into()
         }
         NotDone::WouldShorten => "пільга закінчилась би раніше за чинний строк".into(),
         NotDone::TermInForce => "строк діє: пробний період не потрібен".into(),
         NotDone::TrialNotOver => "пробний період ще не закінчився або вже наданий".into(),
-        NotDone::NoDealerAsked => "клієнт не назвав дилера, що чекає на відповідь".into(),
-        NotDone::AnotherDealerAsked(e) => format!("клієнт уже називає іншого дилера: {e}"),
+        NotDone::NoDealerAsked => "жодна перевірка не назвала дилера, що чекає на відповідь".into(),
+        NotDone::AnotherDealerAsked(e) => format!("перевірка вже називає іншого дилера: {e}"),
         NotDone::NoSuchDealer => "такого дилера немає: спершу додайте його".into(),
         NotDone::DealerSuspended => "дилера призупинено".into(),
         NotDone::DealerExists => "дилер з таким ЄДРПОУ вже є".into(),
@@ -73,6 +72,7 @@ fn words(e: &NotDone) -> String {
         NotDone::BadEdrpou => "ЄДРПОУ — 8 цифр (номер ФОП — 10)".into(),
         NotDone::EmptyName => "назва порожня".into(),
         NotDone::NoSuchClient => "такого клієнта немає".into(),
+        NotDone::BadTaxNumber => "податковий номер — від 1 до 20 літер, цифр і «-»".into(),
         NotDone::NoIssuingKey => {
             "на сервері немає ключа видачі або після його створення сервер не перезапускали".into()
         }
@@ -106,6 +106,10 @@ fn no_such_action() -> Response {
     (StatusCode::BAD_REQUEST, "немає такої дії").into_response()
 }
 
+fn no_such_register() -> Response {
+    (StatusCode::NOT_FOUND, "такої каси немає").into_response()
+}
+
 fn token(csrf: &str) -> String {
     format!(
         "<input type=\"hidden\" name=\"csrf\" value=\"{}\">",
@@ -129,10 +133,16 @@ fn dealer_words(r: &Register) -> String {
     let asked = opt(r.dealer_asked.as_deref());
     match r.attachment {
         Some(AttachmentState::Requested) => {
-            format!("{} {asked}", badge("y", "очікує підтвердження"))
+            format!(
+                "{} {asked}",
+                badge("y", "названо перевіркою, не підтверджено")
+            )
         }
         Some(AttachmentState::ChangeRequested) => {
-            format!("{own}<br>{} {asked}", badge("y", "просить змінити на"))
+            format!(
+                "{own}<br>{} {asked}",
+                badge("y", "перевірка називає іншого")
+            )
         }
         Some(AttachmentState::Refused) => format!("{own}<br>{} {asked}", badge("n", "відмовлено")),
         _ => own,
@@ -169,9 +179,17 @@ fn register_rows(st: &AppState, list: &[Register], now: DateTime<Utc>) -> Vec<Ve
     list.iter()
         .map(|r| {
             let [state, paid, left] = state_cells(st, r, now);
+            let mut client = format!("{}<br>{}", opt(r.tax_number.as_deref()), esc(&r.client));
+            if let Some(other) = r.another_tax_number() {
+                client.push_str(&format!(
+                    "<br>{} {}",
+                    badge("y", "перевірка називає"),
+                    esc(other)
+                ));
+            }
             vec![
                 register_link(st, &r.fiscal_number),
-                format!("{}<br>{}", opt(r.tax_number.as_deref()), esc(&r.client)),
+                client,
                 state,
                 paid,
                 left,
@@ -271,13 +289,16 @@ async fn register_page(
     headers: HeaderMap,
     Path(fiscal_number): Path<String>,
 ) -> Response {
+    if !is_fiscal_number(&fiscal_number) {
+        return no_such_register();
+    }
     let csrf = match session(&st, &headers) {
         Ok(c) => c,
         Err(r) => return *r,
     };
     match register_body(&st, &fiscal_number, &csrf).await {
         Ok(Some(b)) => page(&st, &format!("Каса {fiscal_number}"), Some(&csrf), &b),
-        Ok(None) => (StatusCode::NOT_FOUND, "такої каси немає").into_response(),
+        Ok(None) => no_such_register(),
         Err(e) => server_error(e),
     }
 }
@@ -439,12 +460,19 @@ fn forms(st: &AppState, r: &Register, csrf: &str) -> String {
     );
     if let Some(asked) = &r.dealer_asked {
         b.push_str(&format!(
-            "{open}<input type=\"hidden\" name=\"dealer\" value=\"{0}\">Дилер {0}, якого назвав клієнт: \
+            "{open}<input type=\"hidden\" name=\"dealer\" value=\"{0}\">\
+             Дилера {0} назвала перевірка від шлюзу. Це не перевірено: спершу спитайте клієнта. \
              <button name=\"action\" value=\"dealer_confirm\">Підтвердити</button> \
              <button name=\"action\" value=\"dealer_refuse\">Відмовити</button></form>",
             esc(asked)
         ));
     }
+    b.push_str(&format!(
+        "{open}<label>Податковий номер власника <input name=\"tax_number\" size=\"20\" \
+         value=\"{}\"></label> {note} \
+         <button name=\"action\" value=\"tax_number\">Виправити</button></form>",
+        esc(r.another_tax_number().unwrap_or_default())
+    ));
     if r.tax_number.is_some() {
         b.push_str(&format!(
             "{open}<label>Назва клієнта <input name=\"name\" size=\"40\" value=\"{}\"></label> \
@@ -466,6 +494,7 @@ struct RegisterForm {
     note: String,
     dealer: String,
     name: String,
+    tax_number: String,
 }
 
 async fn register_post(
@@ -474,6 +503,10 @@ async fn register_post(
     Path(fiscal_number): Path<String>,
     Form(f): Form<RegisterForm>,
 ) -> Response {
+    // The way back is built from it, and a header holds no line break.
+    if !is_fiscal_number(&fiscal_number) {
+        return no_such_register();
+    }
     let csrf = match session_of_post(&st, &headers, &f.csrf) {
         Ok(c) => c,
         Err(r) => return *r,
@@ -525,6 +558,9 @@ async fn register_action(
         "trial" => actions::trial_again(st, WHO, fiscal_number, &f.note).await,
         "dealer_confirm" => actions::answer_dealer(st, WHO, fiscal_number, &f.dealer, true).await,
         "dealer_refuse" => actions::answer_dealer(st, WHO, fiscal_number, &f.dealer, false).await,
+        "tax_number" => {
+            actions::set_tax_number(st, WHO, fiscal_number, &f.tax_number, &f.note).await
+        }
         "client_name" => {
             let tax_number =
                 async { one_register(&mut *st.pool.acquire().await?, fiscal_number).await }.await;
@@ -722,7 +758,14 @@ async fn attention_page(State(st): State<Shared>, headers: HeaderMap) -> Respons
             "Строк закінчується (7 днів) або діють пільгові дні",
             &a.terms_ending,
         ),
-        ("Дилер чекає на відповідь", &a.dealers_asked),
+        (
+            "Перевірка від шлюзу назвала дилера: не перевірено, спершу спитайте клієнта",
+            &a.dealers_asked,
+        ),
+        (
+            "Остання перевірка назвала інший податковий номер",
+            &a.owner_disputed,
+        ),
         ("Не було на зв'язку 30 днів, а строк діє", &a.not_seen),
     ] {
         b.push_str(&format!("<h2>{}</h2>", esc(title)));

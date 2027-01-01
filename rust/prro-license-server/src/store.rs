@@ -53,7 +53,10 @@ pub struct Dealer {
 pub struct Register {
     pub fiscal_number: String,
     pub production: bool,
+    /// Whose it is: set by its first check as a production register, changed by a person only.
     pub tax_number: Option<String>,
+    /// The number the last check named.
+    pub tax_number_asked: Option<String>,
     pub client: String,
     /// The confirmed dealer.
     pub dealer: Option<Dealer>,
@@ -68,10 +71,19 @@ pub struct Register {
     pub install_id: Option<String>,
 }
 
+impl Register {
+    /// The tax number the last check named, when it is not the owner's.
+    pub fn another_tax_number(&self) -> Option<&str> {
+        self.tax_number_asked
+            .as_deref()
+            .filter(|asked| self.tax_number.as_deref() != Some(asked))
+    }
+}
+
 const REGISTERS: &str = "SELECT r.fiscal_number, r.production, r.tax_number, \
     COALESCE(c.name, ''), d.id, d.edrpou, d.name, d.status, r.attachment, r.dealer_asked, \
     r.paid_until, r.trial_started_at, r.first_seen_at, r.last_seen_at, r.gateway_version, \
-    r.install_id FROM registers r LEFT JOIN clients c ON c.tax_number = r.tax_number \
+    r.install_id, r.tax_number_asked FROM registers r LEFT JOIN clients c ON c.tax_number = r.tax_number \
     LEFT JOIN dealers d ON d.id = r.dealer_id";
 
 fn register(r: &SqliteRow) -> sqlx::Result<Register> {
@@ -89,6 +101,7 @@ fn register(r: &SqliteRow) -> sqlx::Result<Register> {
         fiscal_number: r.try_get(0)?,
         production: r.try_get::<i64, _>(1)? != 0,
         tax_number: text(2)?,
+        tax_number_asked: text(16)?,
         client: r.try_get(3)?,
         dealer,
         attachment: text(8)?.as_deref().map(attachment_of).transpose()?,

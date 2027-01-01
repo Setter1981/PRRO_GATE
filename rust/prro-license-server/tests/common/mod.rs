@@ -149,8 +149,19 @@ impl H {
     }
 
     pub async fn check(&self, registers: &[CheckRegister]) -> CheckAnswer {
+        self.answer_to(&self.request(registers)).await
+    }
+
+    /// The check of one named installation.
+    pub async fn check_of(&self, install_id: &str, registers: &[CheckRegister]) -> CheckAnswer {
+        let mut request = self.request(registers);
+        request.install_id = install_id.into();
+        self.answer_to(&request).await
+    }
+
+    async fn answer_to(&self, request: &CheckRequest) -> CheckAnswer {
         let r = self
-            .post_check(serde_json::to_string(&self.request(registers)).unwrap())
+            .post_check(serde_json::to_string(request).unwrap())
             .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
         serde_json::from_str(&r.body).unwrap()

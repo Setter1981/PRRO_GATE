@@ -14,7 +14,7 @@ use serde::Deserialize;
 use sha2::Sha256;
 
 use crate::limits::{address_allowed, sender};
-use crate::state::{AppState, Session, Shared};
+use crate::state::{AppState, LoginAttempts, LoginsOf, Session, Shared};
 use crate::util::{ct_eq, random_hex};
 
 pub const COOKIE: &str = "prro_licenses_session";
@@ -239,41 +239,59 @@ struct LoginForm {
     password: String,
 }
 
-fn locked(st: &AppState, key: Option<IpAddr>) -> bool {
-    let now = st.now();
-    st.logins
-        .lock()
-        .unwrap()
-        .get(&key)
-        .and_then(|f| f.locked_until)
-        .is_some_and(|until| until > now)
+/// How many attempts one sender and everyone together have (everyone: 4 times as many).
+fn attempts_allowed(st: &AppState, ip: Option<IpAddr>) -> [(LoginsOf, u32); 2] {
+    let one = st.cfg.ui.lockout_failures.max(1);
+    [
+        (LoginsOf::Sender(ip), one),
+        (LoginsOf::Everyone, one.saturating_mul(4)),
+    ]
 }
 
-/// Count a failure for this address and for everyone (the global threshold is 4 times higher).
-fn failed(st: &AppState, ip: Option<IpAddr>) {
+/// Take an attempt BEFORE the password is hashed: passwords sent at once are each counted before
+/// any of them is judged. `false`: locked out, and nothing is counted. An attempt stays counted
+/// (a failure) unless [`give_back`] says the password was right.
+fn take_attempt(st: &AppState, ip: Option<IpAddr>) -> bool {
     let now = st.now();
-    let ui = &st.cfg.ui;
-    let window = Duration::minutes(ui.lockout_minutes);
+    let window = Duration::minutes(st.cfg.ui.lockout_minutes);
+    let allowed = attempts_allowed(st, ip);
     let mut logins = st.logins.lock().unwrap();
-    // Forget addresses whose failures and lock are both over.
-    logins.retain(|_, f| {
-        f.locked_until.is_some_and(|t| t > now) || f.first_at.is_some_and(|t| now - t <= window)
+    // Forget what is over.
+    logins.retain(|_, a| match a.locked_until {
+        Some(until) => until > now,
+        None => now - a.first_at <= window,
     });
-    for (key, limit) in [(ip, ui.lockout_failures), (None, ui.lockout_failures * 4)] {
-        let f = logins.entry(key).or_default();
-        if f.first_at.is_none_or(|t| now - t > window) {
-            f.count = 0;
-            f.first_at = Some(now);
+    let locked = |of: &LoginsOf| logins.get(of).is_some_and(|a| a.locked_until.is_some());
+    if allowed.iter().any(|(of, _)| locked(of)) {
+        return false;
+    }
+    for (of, limit) in allowed {
+        let a = logins.entry(of).or_insert(LoginAttempts {
+            count: 0,
+            first_at: now,
+            locked_until: None,
+        });
+        a.count += 1;
+        if a.count >= limit {
+            a.locked_until = Some(now + window);
+            tracing::warn!(
+                everyone = of == LoginsOf::Everyone,
+                "login attempts are used up"
+            );
         }
-        f.count += 1;
-        if f.count >= limit.max(1) {
-            f.locked_until = Some(now + window);
-            f.count = 0;
-            f.first_at = None;
-            tracing::warn!(global = key.is_none(), "login locked out");
-        }
-        if ip.is_none() {
-            break; // unknown address: the global entry is the only one
+    }
+    true
+}
+
+/// The password was right: the sender begins anew, and everyone's count is as it was.
+fn give_back(st: &AppState, ip: Option<IpAddr>) {
+    let [(sender, _), (everyone, limit)] = attempts_allowed(st, ip);
+    let mut logins = st.logins.lock().unwrap();
+    logins.remove(&sender);
+    if let Some(a) = logins.get_mut(&everyone) {
+        a.count = a.count.saturating_sub(1);
+        if a.count < limit {
+            a.locked_until = None;
         }
     }
 }
@@ -285,7 +303,7 @@ async fn login(
     Form(form): Form<LoginForm>,
 ) -> Response {
     let ip = sender(&st, peer.map(|c| c.0), &headers);
-    if !address_allowed(&st, ip) || locked(&st, ip) || locked(&st, None) {
+    if !address_allowed(&st, ip) || !take_attempt(&st, ip) {
         let mut r = login_form(&st, Some("Забагато спроб. Спробуйте пізніше."));
         *r.status_mut() = StatusCode::TOO_MANY_REQUESTS;
         return r;
@@ -297,12 +315,11 @@ async fn login(
         None => false,
     };
     if !ok {
-        failed(&st, ip);
         let mut r = login_form(&st, Some("Невірний пароль."));
         *r.status_mut() = StatusCode::UNAUTHORIZED;
         return r;
     }
-    st.logins.lock().unwrap().remove(&ip);
+    give_back(&st, ip);
     let token = random_hex(32);
     let hours = st.cfg.ui.session_hours.max(1);
     st.sessions.lock().unwrap().insert(
