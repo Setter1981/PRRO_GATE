@@ -16,6 +16,9 @@
 -- and, where a layer in front of the gateway relied on the key, stops that layer BEFORE the second.
 -- Then the way back is open.
 --
+-- The key requirement of a DEREGISTERED register is not counted: it issues nothing for anybody, and
+-- its requirement can no longer be turned off. Its network and its HTTPS are counted, and can be.
+--
 -- What is still lost: the callers' keys (made again when the newer program comes back) and the list
 -- of web pages that may call. The certificate files (`tls/` beside the database) stay where they
 -- are; the older program does not read them.
@@ -30,8 +33,11 @@ CREATE TABLE undo_061_guard (
         CHECK (in_use = 0)
 );
 INSERT INTO undo_061_guard (in_use)
-SELECT COUNT(*) FROM ingress_caller_settings
-WHERE accept_network = 1 OR key_required = 1 OR tls = 1;
+SELECT COUNT(*) FROM ingress_caller_settings s
+LEFT JOIN node_state n ON n.fiscal_number = s.fiscal_number
+WHERE s.accept_network = 1
+   OR s.tls = 1
+   OR (s.key_required = 1 AND n.mode IS NOT 'DEREGISTERED');
 DROP TABLE undo_061_guard;
 
 DROP TABLE caller_keys;

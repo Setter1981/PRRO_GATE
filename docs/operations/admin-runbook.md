@@ -1503,6 +1503,8 @@ Stored in the main DB (`ingress_caller_settings`, `caller_keys`, migration 061; 
 the key on this computer, HTTPS. First, for every register: `set-network <FN> off`, then
 `set-caller-key-required <FN> off` (**stop what stands in front of the gateway and relies on the key
 before this one**), then `tls off <FN>`. Going back then still loses the keys and the list of pages.
+On a deregistered register the second command is refused, and not needed: its key requirement does not
+close the way back; its network and its HTTPS do, and can be turned off.
 
 | Event | Severity | Meaning |
 |-------|----------|---------|

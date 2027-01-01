@@ -293,8 +293,75 @@ async fn the_way_back_is_open_once_all_three_are_off_for_every_register() {
             .await
             .unwrap();
     }
+    open_and_the_tables_gone(&path, &pool).await;
+}
 
-    let outcome = go_back(&path).await.expect("nothing is in use");
+/// `OTHER` gets a state row in `ONLINE`.
+async fn give_a_state(pool: &SqlitePool) {
+    sqlx::query(
+        "INSERT INTO node_state (fiscal_number, mode, shift_state, next_lnd) \
+         VALUES (?, 'ONLINE', 'CLOSED', 1)",
+    )
+    .bind(OTHER)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn set_mode(pool: &SqlitePool, mode: &str) {
+    let set = sqlx::query("UPDATE node_state SET mode = ? WHERE fiscal_number = ?")
+        .bind(mode)
+        .bind(OTHER)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(set.rows_affected(), 1, "{mode}");
+}
+
+/// Its requirement cannot be turned off any more, so it must not close the way back for good; in
+/// every other mode the requirement refuses.
+#[tokio::test]
+async fn the_key_requirement_of_a_deregistered_register_alone_does_not_refuse_the_way_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, pool) = in_use(&dir, 0, 1, 0).await;
+    give_a_state(&pool).await;
+    for mode in [
+        "ONLINE",
+        "GOING_OFFLINE",
+        "OFFLINE",
+        "GOING_ONLINE",
+        "BLOCKED",
+        "STOP_MODE",
+        "CRYPTO_DEGRADED",
+    ] {
+        set_mode(&pool, mode).await;
+        refused_and_nothing_changed(&path, &pool).await;
+    }
+    set_mode(&pool, "DEREGISTERED").await;
+    open_and_the_tables_gone(&path, &pool).await;
+}
+
+#[tokio::test]
+async fn the_way_back_is_refused_while_a_deregistered_register_answers_the_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, pool) = in_use(&dir, 1, 0, 0).await;
+    give_a_state(&pool).await;
+    set_mode(&pool, "DEREGISTERED").await;
+    refused_and_nothing_changed(&path, &pool).await;
+}
+
+#[tokio::test]
+async fn the_way_back_is_refused_while_a_deregistered_register_speaks_https() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, pool) = in_use(&dir, 0, 0, 1).await;
+    give_a_state(&pool).await;
+    set_mode(&pool, "DEREGISTERED").await;
+    refused_and_nothing_changed(&path, &pool).await;
+}
+
+/// The way back passes: both tables are gone, the registers are not.
+async fn open_and_the_tables_gone(path: &std::path::Path, pool: &SqlitePool) {
+    let outcome = go_back(path).await.expect("nothing is in use");
     assert!(
         matches!(&outcome, UndoOutcome::Reversed { versions, .. } if *versions == [61]),
         "{outcome:?}"
@@ -303,12 +370,12 @@ async fn the_way_back_is_open_once_all_three_are_off_for_every_register() {
         "SELECT name FROM sqlite_master \
          WHERE tbl_name IN ('ingress_caller_settings', 'caller_keys', 'undo_061_guard')",
     )
-    .fetch_all(&pool)
+    .fetch_all(pool)
     .await
     .unwrap();
     assert!(left.is_empty(), "{left:?}");
     let registers: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fiscal_number_config")
-        .fetch_one(&pool)
+        .fetch_one(pool)
         .await
         .unwrap();
     assert_eq!(registers, 2);
