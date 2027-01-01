@@ -737,7 +737,6 @@ impl Case {
         };
         let asked = reads.last.iter().find(|e| is_inline_confirm(e)).cloned();
         let link_too = reads.link_too;
-        let is_shift = matches!(command, "SHIFT_OPEN" | "Z_REPORT");
         match ans {
             Ans::Refused(code) => {
                 if let Some(doc) = self.taken(reg, &idem).await {
@@ -760,26 +759,39 @@ impl Case {
                     reads.stats.z("refused over a waiting document");
                 }
             }
-            Ans::NoAnswer => {
-                if !link_too && asked.is_none() {
-                    self.fail(
-                        R2,
-                        format!(
-                            "under read faults alone {idem} {command} is not confirmed, and no \
-                             broken answer it was given says why"
-                        ),
-                    );
-                }
-                let doc = self.taken(reg, &idem).await;
-                let reads = self.r();
-                if is_shift && doc.is_some() {
-                    reads.pending_shift.insert(reg, command);
-                }
-                if let (Some(doc), Some(e)) = (doc, asked) {
-                    reads.unconfirmed.insert(doc, e);
-                }
-            }
+            Ans::NoAnswer => self.reads_not_confirmed(idx).await,
             Ans::Done { .. } => {}
+        }
+    }
+
+    /// Request `idx` was taken by the gateway just now — a fresh one, or one refused before and
+    /// asked again under its key — and is not answered done: a broken answer says why, and the
+    /// witness keeps what it left waiting.
+    pub async fn reads_not_confirmed(&mut self, idx: usize) {
+        if let Some(reads) = &self.reads {
+            let asked = reads.last.iter().find(|e| is_inline_confirm(e)).cloned();
+            let link_too = reads.link_too;
+            let (reg, command, idem) = {
+                let q = &self.w.reqs[idx];
+                (q.reg, q.command, q.idem.clone())
+            };
+            if !link_too && asked.is_none() {
+                self.fail(
+                    R2,
+                    format!(
+                        "under read faults alone {idem} {command} is not confirmed, and no broken \
+                         answer it was given says why"
+                    ),
+                );
+            }
+            let doc = self.taken(reg, &idem).await;
+            let reads = self.r();
+            if matches!(command, "SHIFT_OPEN" | "Z_REPORT") && doc.is_some() {
+                reads.pending_shift.insert(reg, command);
+            }
+            if let (Some(doc), Some(e)) = (doc, asked) {
+                reads.unconfirmed.insert(doc, e);
+            }
         }
     }
 

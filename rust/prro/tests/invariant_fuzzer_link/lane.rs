@@ -1547,6 +1547,7 @@ impl Case {
                 // finish it by itself, as a fresh request's.
                 Ans::NoAnswer if taken_now => {
                     self.witness_after_answer(reg, command, &ans, false);
+                    self.reads_not_confirmed(idx).await;
                 }
                 // Carried out as a new request and refused again: what a refusal leaves behind (a
                 // session's BEGIN) it leaves here too.
