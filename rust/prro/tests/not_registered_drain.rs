@@ -173,6 +173,49 @@ async fn a_resend_answered_13_waits_again() {
     s.works_online_again().await;
 }
 
+/// What the resend's code decides, everything else the same: after `-13` the document still waits for
+/// the tax service — under the suspicion the register sells offline over it, and after "registered" it
+/// is sent again by itself; after `-14` (a key matter, an answer about the document) it is a person's:
+/// the register stays stopped and sells nothing.
+#[tokio::test]
+async fn a_resend_answered_13_is_no_verdict_for_a_person_and_14_is() {
+    for (code, mode, sale, verdict) in [
+        (-13, "OFFLINE", 200, "Unanswered"),
+        (-14, "STOP_MODE", 503, "Refused"),
+    ] {
+        let mut s = answered_13(2).await;
+        let pool = s.pool().clone();
+        let number = held(&pool).await[0].1.clone();
+        s.asks_after(30).await;
+        s.confirmed().await;
+        s.g.tax.reject_send_with(0, code);
+        let sends = s.g.tax.sends();
+        s.minutes(1).await;
+        assert_eq!(s.g.tax.sends(), sends + 1, "{code}: the resend");
+        assert_eq!(held(&pool).await.len(), 1, "{code}");
+
+        s.suspected().await;
+        s.minutes(1).await;
+        assert_eq!(s.mode().await, mode, "{code}: under the suspicion");
+        let told = s.sell("off-3").await;
+        assert_eq!(told.0, sale, "{code}: {told:?}");
+        assert_eq!(s.g.tax.sends(), sends + 1, "{code}: nothing is sent");
+        let results = audit_rows(&pool, "HELD_RESEND_RESULT").await;
+        assert_eq!(results.len(), 1, "{code}: {results:?}");
+        assert_eq!(results[0].1["verdict"], verdict, "{code}");
+        assert_eq!(results[0].1["code"], code);
+        s.clean().await;
+
+        if code == -13 {
+            s.confirmed().await;
+            s.minutes(5).await;
+            assert_eq!(s.g.tax.sent_with(&number).len(), 3, "sent again by itself");
+            assert_eq!(doc_state(&pool, "off-3").await, "ACK");
+            s.works_online_again().await;
+        }
+    }
+}
+
 /// A person's «Передати ще раз» on such a document: refused by name while the suspicion stands,
 /// carried out after it.
 #[tokio::test]
