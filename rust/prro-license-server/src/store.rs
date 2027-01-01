@@ -154,10 +154,7 @@ pub struct Term {
 }
 
 /// The register's log of terms, oldest first.
-pub async fn terms(
-    conn: &mut SqliteConnection,
-    fiscal_number: &str,
-) -> sqlx::Result<Vec<Term>> {
+pub async fn terms(conn: &mut SqliteConnection, fiscal_number: &str) -> sqlx::Result<Vec<Term>> {
     sqlx::query(
         "SELECT day, from_date, to_date, months, at, who, basis, note FROM terms \
          WHERE fiscal_number = ? ORDER BY id",

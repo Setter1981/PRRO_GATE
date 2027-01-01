@@ -71,7 +71,9 @@ pub fn replay(rows: &[TermRow]) -> Result<Option<NaiveDate>, usize> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Standing {
     /// A term in force (the days of grace included), and its last moment.
-    Term { ends: DateTime<Utc> },
+    Term {
+        ends: DateTime<Utc>,
+    },
     /// The trial, begun and not over.
     Trial {
         started: DateTime<Utc>,

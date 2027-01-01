@@ -34,10 +34,10 @@ async fn terms_by_the_command_and_by_the_page() {
     h.check(&[reg(REG), reg(REG2)]).await;
     h.clock.set(t("2027-03-31T08:00:00Z"));
 
-    h.cli(&["extend", "--register", REG, "--months", "1", "--note", "рахунок 7"])
+    h.cli(&["extend", "--register", REG, "--note", "рахунок 7"])
         .await
         .unwrap();
-    h.cli(&["extend", "--register", REG, "--months", "2", "--basis", "manual"])
+    h.cli(&["extend", "--register", REG, "--months=2", "--basis=manual"])
         .await
         .unwrap();
     h.cli(&["benefit", "--register", REG, "--months", "3"])
@@ -47,8 +47,12 @@ async fn terms_by_the_command_and_by_the_page() {
         .await
         .unwrap();
     h.cli(&[
-        "set-until", "--register", REG, "--until", "2027-06-15", "--basis", "other_product",
-        "--note", "інша програма, чек від 01.01",
+        "set-until",
+        "--register",
+        REG,
+        "--until=2027-06-15",
+        "--basis=other_product",
+        "--note=інша програма, чек від 01.01",
     ])
     .await
     .unwrap();
@@ -58,9 +62,11 @@ async fn terms_by_the_command_and_by_the_page() {
         "action=extend&months=1&basis=paid&note=%D1%80%D0%B0%D1%85%D1%83%D0%BD%D0%BE%D0%BA+7",
     )
     .await;
-    h.done(&of(REG2), "action=extend&months=2&basis=manual").await;
+    h.done(&of(REG2), "action=extend&months=2&basis=manual")
+        .await;
     h.done(&of(REG2), "action=benefit&months=3&until=").await;
-    h.done(&of(REG2), "action=benefit&months=&until=2027-12-01").await;
+    h.done(&of(REG2), "action=benefit&months=&until=2027-12-01")
+        .await;
     h.done(
         &of(REG2),
         "action=until&until=2027-06-15&basis=other_product&note=x",
@@ -89,7 +95,12 @@ async fn terms_by_the_command_and_by_the_page() {
         assert_eq!(audited.iter().filter(|a| **a == mine).count(), 5);
     }
     let page = h.page(&of(REG2)).await;
-    for shown in ["30.04.2027", "сплачено за інший продукт", "рахунок 7", "15.06.2027"] {
+    for shown in [
+        "30.04.2027",
+        "сплачено за інший продукт",
+        "рахунок 7",
+        "15.06.2027",
+    ] {
         assert!(page.contains(shown), "{shown}");
     }
     assert!(!page.contains("не збігається"));
@@ -126,109 +137,125 @@ async fn refused_actions_write_nothing() {
         .await
         .unwrap();
     let before = h.audit().await.len();
-    for (args, page, form, words) in [
+    // The command and what it says; the page, its form and what it says.
+    for (command, said, page, form, words) in [
         (
-            vec!["extend", "--register", "4999999999"],
-            of("4999999999"),
+            "extend --register 4999999999",
+            "no such register",
+            "/register/4999999999",
             "action=extend&months=1&basis=paid",
             "такої каси немає",
         ),
         (
-            vec!["extend", "--register", "4000000009"],
-            of("4000000009"),
+            "extend --register 4000000009",
+            "a test register",
+            "/register/4000000009",
             "action=extend&months=1&basis=paid",
             "тестовій касі",
         ),
         (
-            vec!["extend", "--register", REG, "--months", "0"],
-            of(REG),
+            "extend --register 4000000001 --months 0",
+            "the number of months",
+            "/register/4000000001",
             "action=extend&months=0&basis=paid",
             "кількість місяців",
         ),
         (
-            vec!["extend", "--register", REG, "--months", "37"],
-            of(REG),
+            "extend --register 4000000001 --months 37",
+            "the number of months",
+            "/register/4000000001",
             "action=extend&months=37&basis=paid",
             "кількість місяців",
         ),
         (
-            vec![
-                "set-until", "--register", REG, "--until", "2027-06-15", "--basis",
-                "other_product",
-            ],
-            of(REG),
+            "set-until --register 4000000001 --until 2027-06-15 --basis other_product",
+            "needs a note",
+            "/register/4000000001",
             "action=until&until=2027-06-15&basis=other_product&note=+",
             "потрібна примітка",
         ),
         (
-            vec!["set-until", "--register", REG, "--until", "2207-06-15", "--basis", "paid"],
-            of(REG),
+            "set-until --register 4000000001 --until 2207-06-15 --basis paid",
+            "not a date",
+            "/register/4000000001",
             "action=until&until=2207-06-15&basis=paid",
             "дата",
         ),
         (
-            vec!["set-until", "--register", REG, "--until", "15.06.2027", "--basis", "paid"],
-            of(REG),
+            "set-until --register 4000000001 --until 15.06.2027 --basis paid",
+            "not a date",
+            "/register/4000000001",
             "action=until&until=15.06.2027&basis=paid",
             "дата",
         ),
         (
-            vec!["benefit", "--register", REG, "--until", "2027-06-15"],
-            of(REG),
+            "benefit --register 4000000001 --until 2027-06-15",
+            "would end before",
+            "/register/4000000001",
             "action=benefit&months=&until=2027-06-15",
             "раніше за чинний строк",
         ),
         (
-            vec!["benefit", "--register", REG, "--until", "2029-06-15", "--months", "1"],
-            of(REG),
+            "benefit --register 4000000001 --until 2029-06-15 --months 1",
+            "cannot be used with",
+            "/register/4000000001",
             "action=benefit&months=1&until=2029-06-15",
             "Не зроблено",
         ),
         (
-            vec!["trial-again", "--register", REG],
-            of(REG),
+            "trial-again --register 4000000001",
+            "a term is in force",
+            "/register/4000000001",
             "action=trial",
             "строк діє",
         ),
         (
-            vec!["dealer", "confirm", "--register", REG, "--dealer", "20000001"],
-            of(REG),
+            "dealer confirm --register 4000000001 --dealer 20000001",
+            "named no dealer",
+            "/register/4000000001",
             "action=dealer_confirm&dealer=20000001",
             "не назвав",
         ),
         (
-            vec!["dealer", "add", "--edrpou", "123", "--name", "x"],
-            "/dealers".into(),
+            "dealer add --edrpou 123 --name x",
+            "an EDRPOU is 8 digits",
+            "/dealers",
             "action=add&edrpou=123&name=x",
             "8 цифр",
         ),
         (
-            vec!["dealer", "add", "--edrpou", "10000000", "--name", "x"],
-            "/dealers".into(),
+            "dealer add --edrpou 10000000 --name x",
+            "there is a dealer",
+            "/dealers",
             "action=add&edrpou=10000000&name=x",
             "вже є",
         ),
         (
-            vec!["dealer", "add", "--edrpou", "20000001", "--name", " "],
-            "/dealers".into(),
+            "dealer add --edrpou 20000001 --name=",
+            "the name is empty",
+            "/dealers",
             "action=add&edrpou=20000001&name=+",
             "назва порожня",
         ),
         (
-            vec!["dealer", "suspend", "--edrpou", "10000000"],
-            "/dealers".into(),
+            "dealer suspend --edrpou 10000000",
+            "dealer 0 is us",
+            "/dealers",
             "action=suspend&edrpou=10000000",
             "це ми",
         ),
         (
-            vec!["dealer", "rename", "--edrpou", "20000001", "--name", "x"],
-            "/dealers".into(),
+            "dealer rename --edrpou 20000001 --name x",
+            "no such dealer",
+            "/dealers",
             "action=rename&edrpou=20000001&name=x",
             "такого дилера немає",
         ),
     ] {
-        assert!(h.cli(&args).await.is_err(), "{args:?}");
-        let r = h.act(&page, form).await;
+        let args: Vec<&str> = command.split_whitespace().collect();
+        let e = h.cli(&args).await.unwrap_err().to_string();
+        assert!(e.contains(said), "{command}: {e}");
+        let r = h.act(page, form).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{form}");
         assert!(r.body.contains(words), "{form}: {}", r.body);
     }
@@ -385,12 +412,14 @@ async fn the_keys_road_by_the_commands() {
     }
     std::fs::write(file("root.key"), &h.root_pkcs8).unwrap();
     let make = |days: &str, out: &str, root: &str| {
-        [
-            "delegation", "make", "--root-key", &file(root), "--issuing-key", &public, "--days",
-            days, "--out", &file(out),
+        vec![
+            "delegation".to_string(),
+            "make".to_string(),
+            format!("--root-key={}", file(root)),
+            format!("--issuing-key={public}"),
+            format!("--days={days}"),
+            format!("--out={}", file(out)),
         ]
-        .map(str::to_string)
-        .to_vec()
     };
     let run = |args: Vec<String>| {
         let h = &h;

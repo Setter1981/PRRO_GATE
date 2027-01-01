@@ -87,9 +87,7 @@ pub fn opt(s: Option<&str>) -> String {
 
 /// A time in the configured zone.
 pub fn when(st: &AppState, t: DateTime<Utc>) -> String {
-    t.with_timezone(&st.tz)
-        .format("%d.%m.%Y %H:%M")
-        .to_string()
+    t.with_timezone(&st.tz).format("%d.%m.%Y %H:%M").to_string()
 }
 
 pub fn badge(class: &str, text: &str) -> String {
@@ -293,11 +291,9 @@ async fn login(
         return r;
     }
     let ok = match st.cfg.ui.password_hash.clone() {
-        Some(hash) => {
-            tokio::task::spawn_blocking(move || verify_password(&hash, &form.password))
-                .await
-                .unwrap_or(false)
-        }
+        Some(hash) => tokio::task::spawn_blocking(move || verify_password(&hash, &form.password))
+            .await
+            .unwrap_or(false),
         None => false,
     };
     if !ok {
