@@ -859,12 +859,10 @@ const LEFT: [Left; 6] = [
     Left::OfflineOpeningBeside,
 ];
 
-/// T5. A start heals every resting state an older version left: the register stands where this
-/// version would have left it at once, and goes on from there.
-#[tokio::test]
-async fn a_start_heals_every_shift_an_older_version_left_over_an_aborted_document() {
-    for left in LEFT {
-        let mut g = match left {
+impl Left {
+    /// The register before the document.
+    async fn register(self) -> Gateway {
+        match self {
             Left::Closing => trading().await,
             Left::Opening => {
                 let g = trading().await;
@@ -875,11 +873,47 @@ async fn a_start_heals_every_shift_an_older_version_left_over_an_aborted_documen
             Left::OfflineZOfOfflineOpened => opened_offline().await,
             Left::OfflineOpening => offline_between_shifts().await,
             Left::OfflineOpeningBeside => closing_offline().await,
-        };
-        let command = match left {
+        }
+    }
+
+    fn command(self) -> &'static str {
+        match self {
             Left::Closing | Left::OfflineZ | Left::OfflineZOfOfflineOpened => Z,
             _ => OPEN,
-        };
+        }
+    }
+}
+
+/// The start healed the ledger `left` of the undo `row`: the register stands where `this_version`
+/// does, and goes on from there.
+async fn healed_by_the_start(g: &Gateway, left: Left, this_version: &Place, row: &Value) {
+    let pool = g.app.db();
+    assert_eq!(&place(pool).await, this_version, "{left:?}");
+    let healed = undone(pool, 2).await;
+    assert_eq!(healed["undone_at"], "boot", "{left:?}");
+    for same in [
+        "document_id",
+        "node_shift_state_post",
+        "z_report_number",
+        "z_number_given_back",
+    ] {
+        assert_eq!(healed[same], row[same], "{left:?}: {same}");
+    }
+    assert_eq!(z_number(pool, "failed").await, None);
+    assert_clean(pool).await;
+
+    let again = drive(g, CASHIER_A, left.command(), "again", NO_GOODS).await;
+    assert_eq!(again.status, 200, "{left:?}: {again:?}");
+    all_is_delivered(g).await;
+}
+
+/// T5. A start heals every resting state an older version left: the register stands where this
+/// version would have left it at once, and goes on from there.
+#[tokio::test]
+async fn a_start_heals_every_shift_an_older_version_left_over_an_aborted_document() {
+    for left in LEFT {
+        let mut g = left.register().await;
+        let command = left.command();
         let pool = g.app.db().clone();
         let before = projection(&pool).await.1;
         fails_at_the_key(&mut g, command, "failed").await;
@@ -900,24 +934,59 @@ async fn a_start_heals_every_shift_an_older_version_left_over_an_aborted_documen
         assert_ne!(place(&pool).await, this_version, "fixture {left:?}");
 
         let g = g.restart().await;
-        let pool = g.app.db();
-        assert_eq!(place(pool).await, this_version, "{left:?}");
-        let healed = undone(pool, 2).await;
-        assert_eq!(healed["undone_at"], "boot", "{left:?}");
-        assert_eq!(healed["document_id"], row["document_id"], "{left:?}");
-        assert_eq!(
-            healed["node_shift_state_post"], row["node_shift_state_post"],
-            "{left:?}"
-        );
-        assert_eq!(healed["z_report_number"], row["z_report_number"]);
-        assert_eq!(healed["z_number_given_back"], row["z_number_given_back"]);
-        assert_eq!(z_number(pool, "failed").await, None);
-        assert_clean(pool).await;
-
-        let again = drive(&g, CASHIER_A, command, "again", NO_GOODS).await;
-        assert_eq!(again.status, 200, "{left:?}: {again:?}");
-        all_is_delivered(&g).await;
+        healed_by_the_start(&g, left, &this_version, &row).await;
     }
+}
+
+/// An older version's process died between the abort of an offline shift document and its
+/// escalation: the shift waits for the delivery of a document that was never issued. ONE start
+/// heals it, in any mode of the register, and calls nobody.
+#[tokio::test]
+async fn one_start_heals_a_shift_waiting_for_the_delivery_of_an_aborted_document() {
+    for left in [
+        Left::OfflineZ,
+        Left::OfflineZOfOfflineOpened,
+        Left::OfflineOpening,
+        Left::OfflineOpeningBeside,
+    ] {
+        let mut g = left.register().await;
+        let pool = g.app.db().clone();
+        fails_at_the_key(&mut g, left.command(), "failed").await;
+        let this_version = place(&pool).await;
+        let waits = undone(&pool, 1).await["observed_shift_state_pre"].clone();
+        let row = left_by_an_older_version(&pool, waits.as_str().unwrap()).await;
+        assert_ne!(place(&pool).await, this_version, "fixture {left:?}");
+
+        let g = g.restart().await;
+        nothing_escalated(g.app.db()).await;
+        healed_by_the_start(&g, left, &this_version, &row).await;
+        nothing_escalated(g.app.db()).await;
+    }
+}
+
+/// What is left for the start's sweep: a close never issued over an opening that is dead too. The
+/// shift was never open, so there is nothing to go back to: a person's, as before. CRAFTED — no way
+/// to such a ledger is known.
+#[tokio::test]
+async fn a_start_still_calls_a_person_where_the_opening_is_dead_too() {
+    let mut g = opened_offline().await;
+    let pool = g.app.db().clone();
+    fails_at_the_key(&mut g, Z, "failed").await;
+    let row = left_by_an_older_version(&pool, CLPD).await;
+    run(
+        &pool,
+        "UPDATE fiscal_documents SET state = 'CANCELLED' \
+         WHERE doc_type = 'SHIFT_OPEN' AND state = 'OFFLINE_LOCAL_ACK'",
+    )
+    .await;
+
+    let g = g.restart().await;
+    let pool = g.app.db();
+    assert_eq!(projection(pool).await.0, RMR);
+    undone(pool, 1).await;
+    let called = audit_rows(pool, BOOT).await;
+    assert_eq!(called.len(), 1, "{called:?}");
+    assert_eq!(called[0].1["document_id"], row["document_id"]);
 }
 
 /// T5. The same over a document without an answer: out of manual reconciliation the register sells

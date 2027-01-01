@@ -284,7 +284,7 @@ pub async fn clear_active_shift_projection(
 
 /// Why a shift's opening or closing document was never issued.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NeverIssued {
+pub(crate) enum NeverIssued {
     /// The tax service refused it before it had a number (`REJECTED`).
     Refused,
     /// The gateway itself gave it up before it was issued (`ABORTED`): its signing failed, its
@@ -312,6 +312,13 @@ impl NeverIssued {
             }
             _ => false,
         }
+    }
+
+    /// Whether a register whose shift rests in `state` may be waiting for the undo of such a
+    /// document — what a start asks before it opens the undo's transaction: the shift where the
+    /// document had moved it, or in the manual reconciliation the gateway had put it in over it.
+    pub(crate) fn may_rest_in(self, state: ShiftState) -> bool {
+        self.undone_from(state) || state == ShiftState::RequiresManualReconciliation
     }
 
     /// Whether `event` is the gateway's own escalation of the shift over such a document.
@@ -389,9 +396,9 @@ pub const ABORTED_SHIFT_DOCUMENT_UNDONE_EVENT: &str = "SHIFT_ABORTED_DOCUMENT_UN
 ///
 /// The condition is [`undo_never_issued`]'s, shared with the undo of a refusal. Called in the
 /// transaction that makes the document `ABORTED` ([`undo_after_abort`]) and at every start, for a
-/// ledger an older version left: there the shift rests `OPENING` / `CLOSING`, or in manual
-/// reconciliation the gateway had put it in over this abort — with every shift beside it, which
-/// returns to `CLOSING_LOCAL_PENDING_DRAIN` too. One Warning row
+/// ledger an older version left: there the shift rests where the document had moved it, or in the
+/// manual reconciliation the gateway had put it in over this abort — with every shift beside it,
+/// which returns to `CLOSING_LOCAL_PENDING_DRAIN` too. One Warning row
 /// [`ABORTED_SHIFT_DOCUMENT_UNDONE_EVENT`] in the same envelope; `at` — where it was undone.
 pub async fn undo_aborted_shift_document(
     tx: &mut WriteTxConn<'_>,

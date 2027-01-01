@@ -45,7 +45,7 @@ use crate::db::repositories::{audit_log, document_files, transport_trace};
 use crate::db::tx::{with_immediate, WriteTxConn};
 use crate::db::types::{DbDocumentId, DbProtocol, DbShiftId, DbShiftState};
 use crate::services::deregistered;
-use crate::services::shift::transition as shift_transition;
+use crate::services::shift::transition::{self as shift_transition, NeverIssued};
 use crate::services::write_path::signer_guard::SignerCashierMismatch as Scm;
 use crate::services::write_path::stage_send;
 use crate::services::write_path::types::hex_encode_lower as hex_lower;
@@ -2415,8 +2415,8 @@ async fn undo_refused_shift_document(
 
 /// The start's side of the undo of a shift document the gateway ABORTED before it was issued (bd
 /// `PRRO_GATE-yeue`) — [`shift_transition::undo_aborted_shift_document`], which the write path runs
-/// in the abort's own transaction — for the shift an older version left `OPENING` / `CLOSING`, or
-/// escalated over that abort. `false` — nothing to undo, nothing written.
+/// in the abort's own transaction — for the shift an older version left where the document had moved
+/// it, or escalated over that abort. `false` — nothing to undo, nothing written.
 ///
 /// Out of manual reconciliation a register may be selling offline over a resting hold again. The
 /// start gives every such register its classic stop back (`App::reconcile_pending_inner`), before
@@ -2521,12 +2521,11 @@ pub async fn run_boot_reconciliation(
     // THIS document was never issued, and the mover of branch (e2) — every OPENING / CLOSING
     // shift → ERROR — must not meet such a shift: the tax service still holds a not-closed one
     // open. The undo does not touch the mode; the branches below judge the register as it is
-    // after it.
-    let shift_document_undone = matches!(
-        row.shift_state,
-        ShiftState::Opening | ShiftState::Closing | ShiftState::RequiresManualReconciliation
-    ) && (undo_refused_shift_document(pool, fiscal_number).await?
-        || undo_aborted_shift_document(pool, fiscal_number).await?);
+    // after it. Which shift states each of the two is asked in: `NeverIssued::may_rest_in`.
+    let shift_document_undone = (NeverIssued::Refused.may_rest_in(row.shift_state)
+        && undo_refused_shift_document(pool, fiscal_number).await?)
+        || (NeverIssued::Aborted.may_rest_in(row.shift_state)
+            && undo_aborted_shift_document(pool, fiscal_number).await?);
     let row = if shift_document_undone {
         node_state::get(pool, fiscal_number).await?.ok_or_else(|| {
             anyhow::anyhow!(
@@ -2661,14 +2660,17 @@ pub async fn run_boot_reconciliation(
     //    half).  A shift resting in
     //    `OpenedLocalPendingDrain` / `ClosingLocalPendingDrain` whose ANCHOR
     //    lifecycle doc is dead (offline SHIFT_OPEN for OLPD; offline
-    //    SHIFT_CLOSE / Z_REPORT for CLPD — every one ABORTED / REJECTED /
-    //    CANCELLED, none in flight and none locally issued) can never fire its
+    //    SHIFT_CLOSE / Z_REPORT for CLPD — every one dead, none in flight and
+    //    none locally issued) can never fire its
     //    only exit (edge 5 / 13) and is escalated through the
     //    `escalate_fn_to_manual_recon` seam (edges 6/14 → RMR, spec §16.7
-    //    family 1).  An ABORTED anchor comes here only from an older version
-    //    (this one takes the shift back in the abort's own transaction,
-    //    `transition::undo_after_abort`): its process died between the abort
-    //    and its escalation.  A LIVE anchor doc (PREPARED/SIGNED — the per-doc loop
+    //    family 1).  What comes here: an anchor a person's ruling took out
+    //    (CANCELLED behind the held document, or ruled out itself) whose
+    //    process died between the ruling and its escalation; a REJECTED one;
+    //    none at all; the same of a DETACHED shift.  An ABORTED anchor of the
+    //    current shift was undone above, whatever version left it; it comes
+    //    here only when it could not be — its close over an opening that is
+    //    dead too.  A LIVE anchor doc (PREPARED/SIGNED — the per-doc loop
     //    below re-drives it; OFFLINE_LOCAL_ACK — the drain owns it) means the
     //    shift is NOT orphaned → fall through untouched.
     // The check and the escalation are shared with the operator-completion
