@@ -27,6 +27,7 @@ use prro::runtime::supervisor::{
     convergence_tick_for_testing, drain_tick_for_testing, probe_tick_for_testing,
     HeldProbeLoopForTesting,
 };
+use prro::services::reconciliation::RuntimeView;
 use sqlx::SqlitePool;
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -817,6 +818,82 @@ async fn an_end_left_unsigned_by_a_dead_process_is_over_once_the_key_fails_it() 
     assert_eq!(press(&g).await.exit_code, 0);
     let closed = finished(over, 2).replace("REJECTED", "ABORTED");
     assert_eq!(state(&g).await, closed);
+}
+
+/// An END left `PREPARED` for longer than the inbox reaper's threshold (several ticks could not write
+/// its signature) — the reaper, as the supervisor runs it in the live service and at a start, passes
+/// its request by: the document is on its way, and the request stays the drain's to close. So the tick
+/// whose key does not sign ends in order, the END `ABORTED` with its one row — never an error on every
+/// tick over an END that rests `PREPARED`.
+#[tokio::test]
+async fn an_old_unsigned_end_the_reaper_passed_by_is_over_once_the_key_fails_it() {
+    use prro::services::reconciliation::inbox_reaper::{
+        sweep, sweep_at_start, ReaperSummary, REAPER_STALE_THRESHOLD,
+    };
+    const NOT_WRITTEN: &str = "CREATE TRIGGER test_the_signature_is_not_written \
+         BEFORE UPDATE ON fiscal_documents \
+         WHEN NEW.doc_type = 'OFFLINE_SESSION_END' AND NEW.state = 'SIGNED' \
+         BEGIN SELECT RAISE(ABORT, 'test: the signature is not written'); END";
+    const END_AND_REQUEST: &str = "SELECT d.state, i.status FROM fiscal_documents d \
+         JOIN ingress_inbox i ON i.request_id = d.request_id \
+         WHERE d.doc_type = 'OFFLINE_SESSION_END'";
+    let over = Over::AShift;
+    let g = the_end_is_next(over).await;
+    sqlx::query(NOT_WRITTEN).execute(g.app.db()).await.unwrap();
+    for _ in 0..3 {
+        one_drain(&g).await;
+    }
+    sqlx::query("DROP TRIGGER test_the_signature_is_not_written")
+        .execute(g.app.db())
+        .await
+        .unwrap();
+    let older = REAPER_STALE_THRESHOLD.as_secs() + 60;
+    let aged = sqlx::query(
+        "UPDATE ingress_inbox SET received_at = datetime('now', ?) \
+         WHERE operation_type = 'OFFLINE_SESSION_END'",
+    )
+    .bind(format!("-{older} seconds"))
+    .execute(g.app.db())
+    .await
+    .unwrap();
+    assert_eq!(aged.rows_affected(), 1, "one END");
+
+    let passed_by = ReaperSummary {
+        scanned: 1,
+        in_flight_skipped: 1,
+        ..ReaperSummary::default()
+    };
+    let live = sweep(g.app.db(), Some(REAPER_STALE_THRESHOLD)).await;
+    assert_eq!(live.unwrap(), passed_by, "the live service's reaper");
+    let g = g.restart().await;
+    let at_start = sweep_at_start(g.app.db()).await;
+    assert_eq!(at_start.unwrap(), passed_by, "the start's reaper");
+    let left: Vec<(String, String)> = sqlx::query_as(END_AND_REQUEST)
+        .fetch_all(g.app.db())
+        .await
+        .unwrap();
+    assert_eq!(left, [("PREPARED".into(), "PROCESSING".into())]);
+
+    let (g, _) = the_key_fails(g).await;
+    let broken = broken_key::signing(CASHIER_A);
+    let sign = fn_sign();
+    let view = RuntimeView {
+        dps: &*g.tax,
+        signing_ctx: &broken,
+        fn_sign: &sign,
+    };
+    let ran = g.app.drain_offline_backlog_with(FN, &view).await;
+    assert!(ran.is_ok(), "the tick ends in order: {ran:?}");
+    one_drain(&g).await;
+    assert_eq!(state(&g).await, unsigned(over, 1));
+    let over_now: Vec<(String, String)> = sqlx::query_as(END_AND_REQUEST)
+        .fetch_all(g.app.db())
+        .await
+        .unwrap();
+    assert_eq!(over_now, [("ABORTED".into(), "REJECTED".into())]);
+    let rows = audit_rows(g.app.db(), NOT_SIGNED).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1["attempt"], 1, "{rows:?}");
 }
 
 // ─── the oracle ───────────────────────────────────────────────────────────────

@@ -65,9 +65,11 @@ pub const WATCHED_MODES: [&str; 5] = [
 
 /// The kinds whose NEW problem wakes the reporter though it is no defect of ours: they do not pass
 /// by themselves, and support has to know of them before the client calls.
-const WAKING_KINDS: [&str; 4] = [
-    // The register does not sell until a person removes the cause.
+const WAKING_KINDS: [&str; 5] = [
+    // The register does not sell until a person removes the cause: the tax service refused the
+    // session's END, or the cashier's key did not sign it.
     crate::services::offline_sync::session_end::REFUSED_EVENT,
+    crate::services::offline_sync::session_end::NOT_SIGNED_EVENT,
     SENT_DOCUMENT_WAITS_ANSWER_BEHIND_EVENT,
     // A document refused `-13` (the register) or `-14` (the cashier's key) — a problem each, by the
     // code.
