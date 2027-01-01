@@ -1726,18 +1726,25 @@ impl Case {
                 .into_iter()
                 .map(|d| (d.document_id, d.state))
                 .collect();
-        for (id, _) in cohort {
-            if matches!(
+        let is_given_up = |id: &str| {
+            matches!(
                 states.get(id).map(String::as_str),
                 Some("CANCELLED" | "REQUIRES_MANUAL_RECONCILIATION")
-            ) {
-                self.person.given_up.insert(id.clone());
-            }
+            )
+        };
+        for (id, _) in cohort.iter().filter(|(id, _)| is_given_up(id)) {
+            self.person.given_up.insert(id.clone());
         }
         if !cohort.is_empty() {
             self.w.regs[reg].in_delivery = true;
         }
-        if let Some((_, doc_type)) = cohort.iter().find(|(_, t)| is_shift_doc(t)) {
+        // A ruling that answered "done" did what it says. One the process died in may never have
+        // been stored: the restart's own pass can settle the held document as accepted, and then
+        // the later ones are delivered, a Z among them. There the ledger says which it was.
+        let done = said == Some(Said::Done);
+        if let Some((_, doc_type)) =
+            (cohort.iter()).find(|(id, t)| is_shift_doc(t) && (done || is_given_up(id)))
+        {
             self.w.regs[reg].shift = if doc_type == "SHIFT_OPEN" {
                 Shift::Closed
             } else {

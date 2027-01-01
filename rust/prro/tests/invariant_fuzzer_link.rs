@@ -184,6 +184,40 @@ fn a_glitch_over_a_stopped_register_ends_after_its_stop() {
     );
 }
 
+/// The directed twin of `cc 2fc02c7e…` (`harness_link_registration`, P9; the seed draws another
+/// story since the generator changed): a shift closed offline, its receipt held by the drain. The
+/// process dies on the question of a "not accepted" ruling, so the ruling is never stored; the
+/// restart's own pass resends the receipt, it is taken, and the Z behind it is delivered. The shift
+/// stays closed: nobody gave its Z up.
+#[test]
+fn a_ruling_the_process_died_in_gives_up_no_z() {
+    use lane::person::Press;
+    use lane::{Down, Kind, Op};
+    lane::run_case(
+        1,
+        &[
+            Op::Ticks(1),
+            Op::LinkDown(Down::Refused),
+            Op::Doc {
+                reg: 0,
+                kind: Kind::Sale,
+            },
+            Op::ZReport { reg: 0 },
+            // The drain's send of the receipt, after the session's BEGIN.
+            Op::DropAt { n: 4, took: false },
+            Op::Ticks(2),
+            Op::LinkUp,
+            // Long enough for a resend to be allowed.
+            Op::Ticks(4),
+            Op::Kill { n: 1, took: true },
+            Op::Person {
+                reg: 0,
+                press: Press::Rule { truthful: true },
+            },
+        ],
+    );
+}
+
 /// The link lane with the END of an offline session refused (`lane::session_end`): one to three
 /// registers in one gateway, one link.
 #[test]
