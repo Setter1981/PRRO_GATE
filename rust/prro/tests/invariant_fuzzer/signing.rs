@@ -194,17 +194,17 @@ impl Failing {
     /// `None`: the step signs no more than that, or nothing.
     fn predict(model: &RefModel, op: &Op, signs: u8) -> Option<Self> {
         let mut healthy = model.clone();
-        // Of an automatic Z on a register that is neither online nor offline the model says nothing:
-        // the node refuses it, and nothing is signed.
-        if healthy.apply(&with_a_clean_link(op)) == ExpectedOutcome::Fault {
-            return None;
-        }
+        let with_a_working_key = healthy.apply(&with_a_clean_link(op));
         let minted: Vec<i64> = healthy
             .docs
             .range(model.next_lnd..)
             .map(|(lnd, _)| *lnd)
             .collect();
-        let lnd = *minted.get(usize::from(signs))?;
+        // Of an automatic Z on a register that is neither online nor offline the model says nothing:
+        // the node refuses it, and nothing is signed.
+        let lnd = *minted
+            .get(usize::from(signs))
+            .filter(|_| with_a_working_key != ExpectedOutcome::Fault)?;
         let begins = healthy.session_has_begin && !model.session_has_begin;
 
         let mut after = model.clone();

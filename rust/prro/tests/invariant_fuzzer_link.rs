@@ -217,6 +217,39 @@ fn harness_link_session_end() {
     );
 }
 
+/// The link lane with a key that signs nothing for one document, then works again
+/// (`lane::signing`): one or two registers in one gateway, one link.
+#[test]
+fn harness_link_signing() {
+    let cases = link_cases(fuzz_cases());
+    let config = ProptestConfig {
+        cases,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer_link.signing.regressions"
+        )))),
+        max_shrink_iters: 48,
+        ..ProptestConfig::default()
+    };
+    let strategy = (1..=2usize)
+        .prop_flat_map(|regs| lane::signing::case(regs).prop_map(move |ops| (regs, ops)));
+    let result = TestRunner::new(config).run(&strategy, |(regs, ops)| {
+        lane::run_case(regs, &ops);
+        Ok(())
+    });
+    // The lane's own counters are its own harnesses' to demand.
+    lane::print_stats("harness_link_signing", cases, fuzz_cases());
+    let not_reached = lane::signing::print_signing();
+    if let Err(e) = result {
+        panic!("harness_link_signing: {e}");
+    }
+    assert!(
+        not_reached.is_empty() || !reach_is_demanded(cases),
+        "\nTRACE harness_link_signing: REACH — not reached once in {cases} new cases (a generator \
+         defect): {not_reached:?}"
+    );
+}
+
 /// The link lane with a shift closed offline beside the next one when a document of the backlog is
 /// held — refused by the tax service, or its send lost — and a person rules on it
 /// (`lane::boundary`): one or two registers in one gateway, one link.

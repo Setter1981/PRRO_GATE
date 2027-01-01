@@ -114,6 +114,8 @@ pub mod registration;
 pub mod rounding;
 #[path = "session_end.rs"]
 pub mod session_end;
+#[path = "signing.rs"]
+pub mod signing;
 #[path = "terminal.rs"]
 pub mod terminal;
 
@@ -289,6 +291,12 @@ pub enum Op {
     /// The start variant: the config's `[offline] auto_enter_on_not_registered` is on
     /// ([`registration`]). Taken by [`Case::new`], wherever it stands.
     OfflineOnNotRegistered,
+    /// The register's key signs `signs` more documents, does not sign the next one, and works again
+    /// ([`signing`]).
+    KeyFails {
+        reg: usize,
+        signs: u8,
+    },
 }
 
 impl Op {
@@ -443,6 +451,7 @@ pub fn case(regs: usize) -> impl Strategy<Value = Vec<Op>> {
                 total += *n;
             }
         }
+        let ops = signing::with_a_failing_key(ops);
         rounding::with_rounding(ops)
     })
 }
@@ -921,6 +930,8 @@ pub struct Case {
     pub unmasked: bool,
     /// The violations P12 judged at the end of the case.
     pub p12_seen: Vec<terminal::Hit>,
+    /// The last request was refused because the key signed nothing ([`signing`]).
+    nobody_signed_it: bool,
 }
 
 impl Case {
@@ -991,7 +1002,9 @@ impl Case {
             key_was_free: false,
             unmasked: false,
             p12_seen: Vec::new(),
+            nobody_signed_it: false,
         };
+        signing::every_key_works();
         let elsewhere: BTreeSet<usize> = ops
             .iter()
             .filter_map(|op| match op {
@@ -1165,6 +1178,7 @@ impl Case {
         let asked_with = format!("{:?}", self.lane.link.state());
         let told = self.p13_ask(reg, idem).await;
         let before_the_note = self.before_the_note(reg, idem).await;
+        let stood = self.before_the_signature(reg).await;
         let answer = self.lane.submit(reg, body).await;
         self.the_off_table_note(reg, body, before_the_note, answer.is_some())
             .await;
@@ -1218,6 +1232,7 @@ impl Case {
                 None => "the process died".into(),
             }
         ));
+        self.s1_s2_nobody_signed(reg, stood, answer.as_ref()).await;
         ans
     }
 
@@ -1415,6 +1430,7 @@ impl Case {
             }
             Op::DocRefused { reg, nth } => self.a_document_will_be_refused(*reg, *nth).await,
             Op::OtherProgramBefore { .. } | Op::Codes(_) | Op::OfflineOnNotRegistered => {}
+            Op::KeyFails { reg, signs } => self.key_fails(*reg, *signs),
         }
     }
 
@@ -1656,6 +1672,7 @@ impl Case {
         self.look_at_events(&events).await;
         self.registration_look(&events).await;
         self.e1_the_next_end().await;
+        self.unsigned_by_the_gateway_itself();
         self.d3_d4_the_ledger().await;
         self.p11_printed_hashes(&events).await;
         let calls = self.lane.link.take_codes_calls();
@@ -2123,6 +2140,8 @@ impl Case {
             .is_some_and(|code| registration::is_the_cash_floors(self.asked, code))
             && self.waits_for_a_ruling(reg, &now);
         let waits = waits || drawer_first;
+        // Nobody signed this very document (its answer and its state are S1's).
+        let waits = waits || self.nobody_signed_it;
         let r = &self.w.regs[reg];
         let demanded = !waits
             && (self.w.rounds_since_change >= K || !r.in_delivery_at_change)
@@ -2170,6 +2189,7 @@ impl Case {
         }
         self.note("the settle: LinkUp".into());
         self.reads_all_clear();
+        signing::every_key_works();
         for r in &self.lane.registers {
             self.lane.link.refuse_ends(&r.fn_id, 0, 0);
             self.lane.link.refuse_document(&r.fn_id, None);
@@ -2321,6 +2341,7 @@ impl Case {
         .fetch_one(pool)
         .await
         .unwrap();
+        let stuck = stuck - self.openings_nobody_signed(fn_id).await;
         if stuck > 0 {
             return Err("a shift in manual reconciliation or ERROR".into());
         }
