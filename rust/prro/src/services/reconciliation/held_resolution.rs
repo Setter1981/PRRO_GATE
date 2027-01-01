@@ -1036,7 +1036,9 @@ async fn resolve_observed(
                     {
                         None
                     }
-                    Err(reason) => return kept(pool, reservation_id, of_the_delivery, reason).await,
+                    Err(reason) => {
+                        return kept(pool, reservation_id, of_the_delivery, reason).await
+                    }
                 },
             };
             match sent {
@@ -1205,10 +1207,12 @@ async fn resends_said(
         return Ok(ResendsSaid::BehindTheRequest);
     }
     let answered = |verdict: &Option<String>| verdict.as_deref() != Some("Unanswered");
-    Ok(match answers.iter().any(|(verdict, ..)| answered(verdict)) {
-        true => ResendsSaid::SomethingElse,
-        false => ResendsSaid::Nothing,
-    })
+    Ok(
+        match answers.iter().any(|(verdict, ..)| answered(verdict)) {
+            true => ResendsSaid::SomethingElse,
+            false => ResendsSaid::Nothing,
+        },
+    )
 }
 
 /// The receipt the tax service refused because it stands behind this register's own code request, in

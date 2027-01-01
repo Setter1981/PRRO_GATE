@@ -1649,7 +1649,11 @@ async fn s9_with_offline_documents_over_it_the_drain_puts_them_onto_the_request(
     held_pass(&g).await;
     taken_out(&g, false, 3).await;
     assert_eq!(node_mode(pool).await, "GOING_ONLINE");
-    assert_eq!(seed(pool).await, tail, "the chain is the offline documents'");
+    assert_eq!(
+        seed(pool).await,
+        tail,
+        "the chain is the offline documents'"
+    );
     assert!(audit_rows(pool, REQUEST_CLEARED).await.is_empty());
 
     the_drain_finishes(&g, &["off-1", "off-2"]).await;
@@ -1757,7 +1761,11 @@ async fn s9_a_resend_without_an_answer_may_be_repeated_within_the_cap() {
         } else {
             link_is_back(&g).await;
             held_pass(&g).await;
-            assert_eq!(g.tax.sends(), sends + 2, "three in all, the first one included");
+            assert_eq!(
+                g.tax.sends(),
+                sends + 2,
+                "three in all, the first one included"
+            );
             left_to_a_person(&g, "the attempts are spent").await;
         }
     }
