@@ -50,6 +50,11 @@ fn here(port: u16) -> Vec<String> {
     with_port.collect()
 }
 
+/// The spellings of [`here`] that are an address only by the system's resolver.
+fn by_the_resolver(address: &str) -> bool {
+    address.starts_with("127.1:") || address.starts_with("2130706433:")
+}
+
 fn items() -> Value {
     json!([{"kind": "text", "text": "x"}])
 }
@@ -83,26 +88,32 @@ async fn a_described_printer_is_never_this_computer() {
             ("/v2/raw", raw),
         ] {
             let (code, a) = svc.post_raw(path, &body.to_string()).await;
-            assert_eq!(code, 502, "{path} {address}: {a}");
-            assert_eq!(a["outcome"], "failed", "{path} {address}: {a}");
             // A spelling only the system's resolver makes an address of: where the resolver makes
-            // none (Windows), nothing is connected to either, and the refusal is the resolver's.
-            let unresolved = (address.starts_with("127.1:") || address.starts_with("2130706433:"))
-                && a["reason_code"] == "device_connect"
+            // none (Windows), there is no address to judge. The answer is the resolver's, in each
+            // route's own shape, and nothing is connected to (the last line of the test).
+            let unresolved = by_the_resolver(&address)
                 && a["reason_text"]
                     .as_str()
                     .is_some_and(|t| t.starts_with("cannot resolve"));
-            assert!(
-                a["reason_code"] == "address_not_allowed" || unresolved,
-                "{path} {address}: {a}"
-            );
+            if !unresolved {
+                assert_eq!(code, 502, "{path} {address}: {a}");
+                assert_eq!(a["outcome"], "failed", "{path} {address}: {a}");
+                assert_eq!(
+                    a["reason_code"], "address_not_allowed",
+                    "{path} {address}: {a}"
+                );
+            }
         }
         let look = json!({
             "schema_version": 2,
             "printer": {"connection": {"kind": "tcp", "address": address}, "profile": plain}
         });
         let (_, a) = svc.post_raw("/v2/look", &look.to_string()).await;
-        assert_eq!(a["state"], "unreachable", "{address}: {a}");
+        if by_the_resolver(&address) {
+            assert_ne!(a["state"], "ready", "{address}: {a}");
+        } else {
+            assert_eq!(a["state"], "unreachable", "{address}: {a}");
+        }
     }
     assert_eq!(stub.connections(), 0, "nobody was connected to");
 }
