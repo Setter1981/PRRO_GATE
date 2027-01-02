@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 69c37cba0a760bb5838444f88d575408481c50a9647492408a3106ed412bd019
+cc f3109416487230d1d0ccba33ceeeb1b081a5e434b1d7d6307aaa3aa54488f882 # shrinks to case = (Ruled, [Core(Rounded(RoundedReceipt { is_return: false, goods_kop: 284, rounding_kop: 0, over_kop: 0, split_kop: 0, card_kop: 0, wrong: None }, DpsScript([Ack, Ack]))), Core(GoOnline(DpsScript([Ack, Ack]))), Core(OfflineSellDuringGoingOnline), Registration(OffTheBooks), GoOffline]), lifted = Lifted { session_36h: false, month_168h: false }, extras = [(0, Index(12297829382473034411), [GoOffline, Core(OfflineSell), Core(GoOnline(DpsScript([Aimed { from_end: 0, how: NotRegistered }])))])]

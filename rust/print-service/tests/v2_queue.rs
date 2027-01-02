@@ -355,7 +355,11 @@ async fn a_job_id_outlives_the_idle_drop_and_is_of_one_printer() {
 #[tokio::test]
 async fn once_the_stop_began_every_described_printer_is_refused_stopping() {
     let stub = StubPrinter::recording().await;
-    let reg = Registry::start(&Settings::default());
+    let settings = Settings {
+        allow_local_described_printers: true,
+        ..Settings::default()
+    };
+    let reg = Registry::start(&settings);
     let app = print_service::api::router(reg.clone());
     let ask = |path: &'static str, body: Value| {
         let app = app.clone();

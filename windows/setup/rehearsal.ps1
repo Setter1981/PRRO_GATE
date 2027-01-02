@@ -684,6 +684,11 @@ if (-not $DryRun -and @('GatewayInstall', 'GatewayServiceOn', 'GatewayStart') -c
     $refusal = Get-ProductionRunRefusal $KitMode @(Get-ChildItem -Path Env: | ForEach-Object { $_.Name })
     if ($refusal) { Fail $refusal }
 }
+# PRRO_RIG_ANY_FOLDER — только для проверки самого комплекта: он лежит во временной папке.
+if (-not $DryRun -and -not $env:PRRO_RIG_ANY_FOLDER -and @('GatewayInstall', 'GatewayServiceOn', 'PrintServiceOn', 'AnswerServiceOn', 'PrintSessionOn') -contains $Action) {
+    $refusal = Get-KitPlaceRefusal $Kit (Get-ProgramFolders)
+    if ($refusal) { Fail $refusal }
+}
 
 switch ($Action) {
 
@@ -923,6 +928,9 @@ switch ($Action) {
         if (-not (Test-GatewayDirOpen)) { Fail-GatewayDirClosed }
         # Тестовый и боевой шлюзы не делят базу: комплект другого режима здесь ничего не меняет.
         $refusal = Get-ModeRefusal $KitMode @(Get-InstalledModes $GatewayDir) $GatewayDir
+        if ($refusal) { Fail $refusal }
+        $me = if (Test-Administrator) { [Security.Principal.WindowsIdentity]::GetCurrent().User.Value } else { '' }
+        $refusal = Get-DataOwnerRefusal @(@($Data, $GatewayDir, $ConfigFile) | ForEach-Object { Get-PathOwner $_ }) $me
         if ($refusal) { Fail $refusal }
 
         # Настройки уже есть (обновление поверх, снятая служба) — они остаются как есть, до байта.
@@ -1478,10 +1486,6 @@ switch ($Action) {
         if (-not (Test-Path -LiteralPath $PrintConfigFile)) {
             New-Item -ItemType Directory -Force -Path $PrintDir | Out-Null
             Copy-Item -LiteralPath (Join-Path $Kit 'print-service.toml') -Destination $PrintConfigFile
-        }
-        # Программу будут запускать все пользователи: заменить её не должен мочь ни один из них.
-        if (-not $Kit.StartsWith("$env:ProgramFiles\", [StringComparison]::OrdinalIgnoreCase)) {
-            Fail "Программа лежит не в ${env:ProgramFiles}: $Kit. Она будет запускаться в сеансе каждого пользователя, поэтому сначала установите комплект (setup.cmd), затем запустите print-session-on.cmd из установленной папки."
         }
 
         Step 'Запуск при входе в Windows, в сеансе каждого пользователя'

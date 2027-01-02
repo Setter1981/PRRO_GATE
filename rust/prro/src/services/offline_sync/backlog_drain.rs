@@ -1652,8 +1652,8 @@ async fn drain_recording<'a>(
                     end_by,
                 )
                 .await?;
-                // Refused, the next attempt not due: every tick until then ends here, having only
-                // read.
+                // Refused or never signed, the next attempt not due: every tick until then ends
+                // here, having written nothing.
                 if end == EndStep::RefusedNotDue {
                     return Ok(recovery_summary);
                 }
@@ -3894,8 +3894,9 @@ async fn escalate_drain_to_manual(
 /// Three envelope-bounded steps + an idempotent adopt:
 ///   - **ADOPT** — `session_end::of_session`; ACK → done; a standing END →
 ///     route by state (skip mint; sign/OLA/send as needed); absent → mint
-///     (STEP A); refused → a new one is minted when it is due or a person
-///     orders it (`end_by`), else nothing is done ([`EndStep::RefusedNotDue`]).
+///     (STEP A); refused or never signed → a new one is minted when it is due
+///     ([`the_drain_may_make_the_next_end`]) or a person orders it (`end_by`),
+///     else nothing is done ([`EndStep::RefusedNotDue`]).
 ///   - **STEP A** — direct `insert_prepared_tx` (NOT `stage_acquire`, which
 ///     rejects under `GoingOnline`): `fs_mode='OFFLINE'`, `doc_type=END`,
 ///     bound to the register's current shift (to none, when the session's BEGIN
@@ -3951,16 +3952,18 @@ async fn ensure_and_drain_session_end(
         // A standing END (crash mid-flow) is re-driven from its current row via the shared
         // send/confirm tail below.
         Some(end) if !end.dead => (end.request_id, end.attempt),
-        // Refused, and the next one is not the drain's to make now: nothing is minted, sent or
-        // written.
+        // Refused or never signed, and the next one is not the drain's to make now: nothing is
+        // minted, sent or written.
         Some(end)
             if end_by == EndBy::Drain
-                && !session_end::due(pool, fiscal_number, session_id, &end)
-                    .await
-                    .map_err(|source| BootError::ReconciliationFailed {
-                        fiscal_number: fiscal_number.to_string(),
-                        source,
-                    })? =>
+                && !the_drain_may_make_the_next_end(
+                    pool,
+                    deps,
+                    fiscal_number,
+                    session_id,
+                    &end,
+                )
+                .await? =>
         {
             return Ok(EndStep::RefusedNotDue);
         }
@@ -3981,7 +3984,21 @@ async fn ensure_and_drain_session_end(
     // STEP B: drive PREPARED → SIGNED (online-shaped, bare `<MAC>`), unless
     // already SIGNED-or-past.  No OLA / no seed advance here — the END is an
     // ONLINE issuance whose seed advances at STEP C's `Sending → Sent` CAS.
-    drive_session_end_to_sign(pool, deps, fiscal_number, &request_id_typed).await?;
+    // Not signed: this END is over (ABORTED), there is nothing to send; the
+    // session stays Draining and the next END is `session_end`'s to allow.
+    if let Some(unsigned) = drive_session_end_to_sign(
+        pool,
+        deps,
+        fiscal_number,
+        session_id,
+        &request_id_typed,
+        attempt,
+    )
+    .await?
+    {
+        summary.record_doc_failure(unsigned, "offline_session_end_not_signed".to_string());
+        return Ok(EndStep::Driven);
+    }
 
     // STEP C: send LAST + confirm → Ack.  On non-Ack → record a per-doc
     // failure so finalize emits PARTIAL (session stays Draining; retry).
@@ -4017,7 +4034,32 @@ async fn ensure_and_drain_session_end(
     Ok(EndStep::Driven)
 }
 
-/// Who orders this drain, for the END made after a refused one (`session_end`).
+/// May the drain make the END after the dead `end` by itself now: [`session_end::due`]'s answer, and
+/// where that is "if the key signs", the key's own, with the key the END would be signed with. While
+/// the key does not sign, no number is spent and no row is written.
+async fn the_drain_may_make_the_next_end(
+    pool: &SqlitePool,
+    deps: &RuntimeView<'_>,
+    fiscal_number: &str,
+    session_id: OfflineSessionId,
+    end: &SessionEnd,
+) -> Result<bool, BootError> {
+    use crate::services::write_path::stage_sign;
+
+    let due = session_end::due(pool, fiscal_number, session_id, end)
+        .await
+        .map_err(|source| BootError::ReconciliationFailed {
+            fiscal_number: fiscal_number.to_string(),
+            source,
+        })?;
+    Ok(match due {
+        session_end::Due::Now => true,
+        session_end::Due::IfTheKeySigns => stage_sign::key_signs(deps.signing_ctx).await,
+        session_end::Due::NotYet => false,
+    })
+}
+
+/// Who orders this drain, for the END made after a dead one (`session_end`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EndBy {
     /// The drain itself: when it is due.
@@ -4031,7 +4073,8 @@ enum EndBy {
 enum EndStep {
     /// The END was driven as far as it went (a failure is in the summary), or none is owed.
     Driven,
-    /// The last END was refused and the next one is not due: nothing was done.
+    /// The last END was refused, or never signed, and the next one is not due (the key still does not
+    /// sign): nothing was done.
     RefusedNotDue,
 }
 
@@ -4261,15 +4304,23 @@ async fn mint_session_end_prepared_at(
 /// END is an ONLINE issuance whose seed advance + `server_fiscal_no` stamp
 /// happen at the `Sending → Sent` CAS in `stage_send` (advance-at-SEND, STEP C).
 /// Idempotent: a doc already SIGNED-or-past skips the sign.
+///
+/// `Some(document)` — the cashier's key did not sign it: the END is over
+/// ([`abort_unsigned_session_end`]), nothing of it may be sent. Any other error
+/// (the database, a state that is not the stage's) is an error and says nothing
+/// about the END: it stands, and the next tick goes on with it, as after the
+/// death of the process.
 async fn drive_session_end_to_sign(
     pool: &SqlitePool,
     deps: &RuntimeView<'_>,
     fiscal_number: &str,
+    session_id: OfflineSessionId,
     request_id: &crate::db::models::ids::RequestId,
-) -> Result<(), BootError> {
+    attempt: u32,
+) -> Result<Option<DocumentId>, BootError> {
     use crate::db::models::enums::{DocType, Protocol};
     use crate::db::repositories::ingress_inbox::InboxRow;
-    use crate::services::write_path::stage_sign;
+    use crate::services::write_path::stage_sign::{self, SignError};
     use crate::services::write_path::types::{CanonicalFiscalCommand, WorkerContext};
 
     // Fetch the PREPARED/SIGNED END row (pending states only).
@@ -4291,7 +4342,7 @@ async fn drive_session_end_to_sign(
     // If not pending here, it is already OLA-or-past (sign+OLA done) → nothing
     // to drive; the send step re-reads it.
     let Some(doc) = doc else {
-        return Ok(());
+        return Ok(None);
     };
 
     // ── STEP B: sign (only if still PREPARED) ──
@@ -4350,9 +4401,27 @@ async fn drive_session_end_to_sign(
             tax_resolution_snapshot: None,
             tax_resolution_snapshot_id: None,
         };
-        stage_sign::run(pool, deps.signing_ctx, ctx)
-            .await
-            .map_err(|e| BootError::Internal(format!("ensure_end: stage_sign failed: {e}")))?;
+        match stage_sign::run(pool, deps.signing_ctx, ctx).await {
+            Ok(_) => {}
+            Err(SignError::Crypto(error)) => {
+                abort_unsigned_session_end(
+                    pool,
+                    fiscal_number,
+                    session_id,
+                    request_id,
+                    &doc,
+                    attempt,
+                    &error,
+                )
+                .await?;
+                return Ok(Some(doc.document_id));
+            }
+            Err(e) => {
+                return Err(BootError::Internal(format!(
+                    "ensure_end: stage_sign failed: {e}"
+                )))
+            }
+        }
 
         // B10 END-online fix — the END signed ONLINE-shaped (bare `<MAC>`, NO
         // offline code, `offline_fiscal_no IS NULL`).  There is NO offline code to
@@ -4364,7 +4433,67 @@ async fn drive_session_end_to_sign(
         // between sign and send leaves it SIGNED, which the ADR-M3-A9 boot rule
         // resolves like any online SIGNED doc (re-driven forward, never re-signed).
     }
-    Ok(())
+    Ok(None)
+}
+
+/// The END the cashier's key did not sign was never issued: in ONE transaction the write path's own
+/// end of such a document ([`close_never_issued_tx`]: the request closed, the document `ABORTED`) and
+/// one Warning row [`session_end::NOT_SIGNED_EVENT`] on the session. By the attempts rule it is never
+/// owed, so the next END is a new one. Nothing else moves: the session, the shift, the node, the
+/// chain's seed; the END's `lnd` stays spent.
+///
+/// [`close_never_issued_tx`]: crate::services::write_path::inline::close_never_issued_tx
+async fn abort_unsigned_session_end(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    session_id: OfflineSessionId,
+    request_id: &crate::db::models::ids::RequestId,
+    end: &fiscal_documents::DocumentRow,
+    attempt: u32,
+    error: &crate::crypto::errors::CryptoError,
+) -> Result<(), BootError> {
+    let request_id = *request_id.as_bytes();
+    let document_id = end.document_id;
+    let session_hex = hex_lower(session_id.as_bytes());
+    let payload = serde_json::json!({
+        "fiscal_number": fiscal_number,
+        "offline_session_id": session_hex,
+        "document_id": hex_lower(document_id.as_bytes()),
+        "lnd": end.lnd,
+        "attempt": attempt,
+        "error": error.to_string(),
+    })
+    .to_string();
+    with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            let aborted = crate::services::write_path::inline::close_never_issued_tx(
+                tx,
+                &request_id,
+                &payload,
+            )
+            .await?;
+            anyhow::ensure!(
+                aborted == Some(document_id),
+                "the unsigned END did not rest PREPARED when it was to be aborted"
+            );
+            audit_log::append_tx(
+                tx,
+                "offline_session",
+                &session_hex,
+                session_end::NOT_SIGNED_EVENT,
+                Severity::Warning,
+                None,
+                Some(&payload),
+            )
+            .await?;
+            Ok::<(), anyhow::Error>(())
+        })
+    })
+    .await
+    .map_err(|source| BootError::ReconciliationFailed {
+        fiscal_number: fiscal_number.to_string(),
+        source,
+    })
 }
 
 /// STEP C — send the END LAST + confirm to Ack.  Mirrors

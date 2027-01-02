@@ -1818,6 +1818,8 @@ impl RefModel {
             // Print oracle — a basket change touches no ledger state: what the later receipts
             // carry is their tax groups, and every basket totals `CASH_AMOUNT_KOP` in cash.
             Op::Basket(_) => ExpectedOutcome::NoMutation,
+            // The next step's signature is what fails (`signing::Failing`).
+            Op::KeyFails { .. } => ExpectedOutcome::NoMutation,
             // The verdict, from any mode: the mode and nothing else.
             Op::Deregister => {
                 self.mode = NodeMode::Deregistered;
@@ -4170,6 +4172,10 @@ impl RefModel {
         .await
         .unwrap();
         self.shift_open_lnds = shift_open_lnds.into_iter().map(|(lnd,)| lnd).collect();
+        // An opening nobody could sign opened no shift: the current one began earlier.
+        let docs = &self.docs;
+        self.shift_open_lnds
+            .retain(|lnd| docs.get(lnd) != Some(&DocState::Aborted));
         // The documents a ruling put out of the chain, and the latest session's first document.
         let ruled_out: Vec<(i64,)> = sqlx::query_as(
             "SELECT lnd FROM fiscal_documents \

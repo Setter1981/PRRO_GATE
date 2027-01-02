@@ -174,6 +174,8 @@ pub struct TaxService {
     /// The `lastChk` with this number (0-based, every one counted) lags, once.
     lag_at: Mutex<Option<usize>>,
     reject_send: Mutex<Option<(usize, i32)>>,
+    /// The text of a refusal [`Self::reject_send_with`] orders.
+    reject_text: Mutex<String>,
     lose_answer: Mutex<Option<usize>>,
     drop_send: Mutex<Option<usize>>,
     other_id: Mutex<Option<usize>>,
@@ -228,6 +230,7 @@ impl TaxService {
             lag_once: AtomicBool::new(false),
             lag_at: Mutex::new(None),
             reject_send: Mutex::new(None),
+            reject_text: Mutex::new("stub: refused".into()),
             lose_answer: Mutex::new(None),
             drop_send: Mutex::new(None),
             other_id: Mutex::new(None),
@@ -417,6 +420,11 @@ impl TaxService {
     pub fn reject_send_with(&self, ahead: usize, code: i32) {
         *self.reject_send.lock().unwrap() = Some((self.sends() + ahead, code));
     }
+    /// The same, its refusal saying `text`.
+    pub fn reject_send_saying(&self, ahead: usize, code: i32, text: &str) {
+        *self.reject_text.lock().unwrap() = text.to_string();
+        self.reject_send_with(ahead, code);
+    }
     /// Take the send `ahead` sends from now, and lose its answer.
     pub fn lose_answer_in(&self, ahead: usize) {
         *self.lose_answer.lock().unwrap() = Some(self.sends() + ahead);
@@ -495,7 +503,7 @@ impl DpsChannel for TaxService {
                 self.refused.lock().unwrap().push(id);
                 return Err(DpsError::Server {
                     code,
-                    message: "stub: refused".into(),
+                    message: self.reject_text.lock().unwrap().clone(),
                 });
             }
         }
@@ -745,6 +753,120 @@ impl OperatorKeyLoader for FixtureLoader {
         _password: &[u8],
     ) -> Result<SigningContext, KeyLoadFailure> {
         Ok(signing_ctx_for(operator_id))
+    }
+}
+
+/// A cashier's key that signs nothing but the BEGIN of an offline session (so that the document the
+/// session was begun for is reached).
+pub mod broken_key {
+    use super::*;
+    use prro::crypto::errors::{CryptoError, SignKind};
+    use prro::crypto::provider::{
+        CertDer, CryptoProvider, DstuVerifyResult, SignCmsRequest, SignedCmsBytes,
+    };
+
+    /// What the key signs.
+    type Signs = fn(&[u8]) -> bool;
+
+    fn holds(content: &[u8], mark: &[u8]) -> bool {
+        content.windows(mark.len()).any(|w| w == mark)
+    }
+    fn only_the_begin(content: &[u8]) -> bool {
+        holds(content, br#"<C T="109">"#)
+    }
+    fn all_but_the_end(content: &[u8]) -> bool {
+        !holds(content, br#"<C T="110">"#)
+    }
+
+    struct SignsOnly(Signs);
+    #[async_trait]
+    impl CryptoProvider for SignsOnly {
+        async fn sign_cms_detached(
+            &self,
+            request: SignCmsRequest<'_>,
+        ) -> Result<SignedCmsBytes, CryptoError> {
+            let xml = request.canonical_xml;
+            if (self.0)(xml) {
+                Ok(SignedCmsBytes(attached_cms(xml)))
+            } else {
+                Err(CryptoError::CmsSign {
+                    reason: SignKind::BackendError,
+                })
+            }
+        }
+        async fn verify_dstu(
+            &self,
+            _: &[u8],
+            _: &[u8],
+            _: &[u8],
+        ) -> Result<DstuVerifyResult, CryptoError> {
+            unreachable!("not exercised")
+        }
+        async fn unwrap_envelope(
+            &self,
+            _: &[u8],
+            _: &[u8],
+            _: &SigningSession,
+        ) -> Result<Vec<u8>, CryptoError> {
+            unreachable!("not exercised")
+        }
+        async fn fetch_cert_by_ski(
+            &self,
+            _: &[String],
+            _: &[u8; 32],
+            _: std::time::Duration,
+        ) -> Result<CertDer, CryptoError> {
+            unreachable!("not exercised")
+        }
+    }
+
+    /// The cashier's signing with that key.
+    pub fn signing(operator_id: &str) -> SigningContext {
+        signing_with(operator_id, only_the_begin)
+    }
+
+    fn signing_with(operator_id: &str, signs: Signs) -> SigningContext {
+        let mut ctx = signing_ctx_for(operator_id);
+        ctx.provider = Arc::new(SignsOnly(signs));
+        ctx
+    }
+
+    struct Loader(Signs);
+    #[async_trait]
+    impl OperatorKeyLoader for Loader {
+        async fn load(
+            &self,
+            operator_id: &str,
+            _: &Path,
+            _: &[u8],
+        ) -> Result<SigningContext, KeyLoadFailure> {
+            Ok(signing_with(operator_id, self.0))
+        }
+    }
+
+    /// The register's keys, that one in place of every cashier's: what the supervisor's loops and
+    /// the service's actions sign with.
+    pub async fn registry(g: &Gateway) -> Arc<BindingsRegistry> {
+        registry_with(g, only_the_begin).await
+    }
+
+    /// The same with a key that signs everything but the END of an offline session.
+    pub async fn registry_failing_the_end(g: &Gateway) -> Arc<BindingsRegistry> {
+        registry_with(g, all_but_the_end).await
+    }
+
+    async fn registry_with(g: &Gateway, signs: Signs) -> Arc<BindingsRegistry> {
+        let dps: Arc<dyn DpsChannel> = g.tax.clone();
+        let loader = Loader(signs);
+        let registry = BindingsRegistry::build_from_db(g.app.db_secure(), g.app.db(), dps, &loader)
+            .await
+            .expect("build_from_db");
+        Arc::new(registry)
+    }
+
+    /// The register's write path with that key.
+    pub async fn write_path(g: &Gateway) -> Arc<dyn WritePathEntry> {
+        Arc::new(InlineWritePath::new(g.app.clone(), registry(g).await))
     }
 }
 
@@ -1247,8 +1369,9 @@ pub async fn let_the_window_pass(pool: &SqlitePool) {
     .unwrap();
 }
 
-/// Every refused END of an offline session was refused `secs` seconds ago; nothing else of its row
-/// moves (the table's own trigger, away meanwhile, would write `updated_at` over).
+/// Every dead END of an offline session (refused, never signed, ruled out) died `secs` seconds ago;
+/// nothing else of its row moves (the table's own trigger, away meanwhile, would write `updated_at`
+/// over).
 pub async fn end_refused_ago(pool: &SqlitePool, secs: i64) {
     let trigger: String =
         sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE name = 'fd_updated_at'")
@@ -1258,7 +1381,7 @@ pub async fn end_refused_ago(pool: &SqlitePool, secs: i64) {
     let aged = format!(
         "UPDATE fiscal_documents SET updated_at = datetime('now', '-{secs} seconds') \
          WHERE doc_type = 'OFFLINE_SESSION_END' \
-           AND (state = 'REJECTED' OR chain_superseded_at IS NOT NULL)"
+           AND (state IN ('REJECTED', 'ABORTED') OR chain_superseded_at IS NOT NULL)"
     );
     // One transaction on one connection: another connection of the pool may still know the old
     // schema.

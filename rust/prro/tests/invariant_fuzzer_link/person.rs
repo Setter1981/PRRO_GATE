@@ -56,6 +56,7 @@ use sqlx::SqlitePool;
 use prro::operator_actions::ActionRequest;
 
 use super::boundary::closings_of_detached_shifts;
+use super::codes::{Behind, BEHIND_A_PERSONS};
 use super::{active_hold, is_shift_doc, Ans, Case, Down, Gaps, Hold, Kind, Op, Shift, B, G4_WAIT};
 use crate::gateway::{self, Said};
 use crate::link::LinkState;
@@ -595,16 +596,16 @@ fn without_the_lost_code_request_settled(changes: Vec<String>) -> Vec<String> {
     }
 }
 
-/// «Передати ще раз» over a refused END makes the next END, and its answer may be a refusal again,
-/// or none: that attempt's own rows — one document, one request, one reservation, the previous
-/// request closed, the register's counters (and its stop and hold over an END with no answer) —
-/// are taken out of `changes`; with no such document in them nothing is.
-fn without_the_next_end(changes: Vec<String>, answered: bool) -> Vec<String> {
-    let state = if answered {
-        "\"state='REJECTED'\""
-    } else {
-        "\"state='SENDING'\""
-    };
+/// «Передати ще раз» over a dead END makes the next END, and its answer may be a refusal again,
+/// or none, or the key did not sign it — it is left `REJECTED`, `SENDING`, `ABORTED` (`left`): that
+/// attempt's own rows — one document, one request, one reservation (none of an END not signed), the
+/// previous request closed, the register's counters (and its stop and hold over an END with no
+/// answer) — are taken out of `changes`; with no such document in them nothing is.
+fn without_the_next_end(changes: Vec<String>, left: &str) -> Vec<String> {
+    let answered = left != "SENDING";
+    let signed = left != "ABORTED";
+    let state = format!("\"state='{left}'\"");
+    let state = state.as_str();
     let new_in = |c: &str, table: &str| c.starts_with(table) && c.contains("]: new [");
     let its_document = |c: &str| {
         new_in(c, "fiscal_documents[")
@@ -615,7 +616,9 @@ fn without_the_next_end(changes: Vec<String>, answered: bool) -> Vec<String> {
         return changes;
     }
     let its_request = |c: &str| {
-        new_in(c, "ingress_inbox[") && c.contains("\"operation_type='OFFLINE_SESSION_END'\"")
+        new_in(c, "ingress_inbox[")
+            && c.contains("\"operation_type='OFFLINE_SESSION_END'\"")
+            && (signed || c.contains("\"status='REJECTED'\""))
     };
     let closed = |c: &str| {
         c.starts_with("ingress_inbox[")
@@ -648,7 +651,7 @@ fn without_the_next_end(changes: Vec<String>, answered: bool) -> Vec<String> {
             let single = [
                 its_document(c),
                 its_request(c),
-                new_in(c, "delivery_reservation["),
+                signed && new_in(c, "delivery_reservation["),
             ];
             match single.iter().position(|is| *is) {
                 Some(i) => !std::mem::take(&mut once[i]),
@@ -665,12 +668,14 @@ fn without_the_next_end(changes: Vec<String>, answered: bool) -> Vec<String> {
 pub enum Cause {
     /// G3: the held document's wire attempts are spent.
     AttemptsSpent,
+    /// The ENDs the gateway makes by itself are spent, the last one dead ([`super::session_end`]).
+    EndsSpent,
     /// G4: an online shift open or Z whose send got no answer rests.
     ShiftDocumentHeld,
     /// The person sent the register offline and nobody has brought it back.
     SentOffline,
     /// An online receipt that never arrived, held behind our own codes request whose answer was
-    /// lost (CODES-4).
+    /// lost, where the resolver does not take it out itself ([`super::codes::Behind::APersons`]).
     HeldBehindOurRequest,
     /// Any other document held for a ruling.
     DocumentHeld,
@@ -716,6 +721,15 @@ pub const REMEDIES: &[Remedy] = &[
                ще раз»\", \"press again later\"); the maintenance page's «Передати ще раз»",
     },
     Remedy {
+        cause: Cause::EndsSpent,
+        name: "remedy: five ENDs of the session spent",
+        when: When::EveryRound,
+        press: &[Press::RetryDelivery],
+        told:
+            "admin-runbook §1 (\"five in all; after them only the press does\"); the maintenance \
+               page's «Передати ще раз»",
+    },
+    Remedy {
         cause: Cause::ShiftDocumentHeld,
         name: "remedy: an online shift document held (G4)",
         when: When::Once(G4_WAIT),
@@ -725,7 +739,7 @@ pub const REMEDIES: &[Remedy] = &[
     },
     Remedy {
         cause: Cause::HeldBehindOurRequest,
-        name: "remedy: a receipt held behind our own codes request (CODES-4)",
+        name: "remedy: a receipt held behind our own codes request, a person's",
         when: When::Once(G4_WAIT),
         press: &[Press::Rule { truthful: true }],
         told: "the maintenance page over a held document: «Не прийнято ДПС…»",
@@ -1333,6 +1347,10 @@ impl Case {
                 .as_ref()
                 .map_or("the process died".to_string(), |p| p.report.clone())
         ));
+        if action.name == "retry-delivery" && hold.is_none() {
+            let told = pressed.as_ref().map(|p| (p.exit_code, p.report.clone()));
+            self.s4_the_persons_end(reg, told).await;
+        }
         for name in super::codes::CODES_REACH {
             let refusal = name.strip_prefix("deliver the rest refused: ");
             // Over the document held now, not over a reservation resolved long ago.
@@ -1650,9 +1668,11 @@ impl Case {
         if action.name == "retry-delivery" && !held {
             let report = &self.person.last_report;
             if report.contains("DELIVERY_RETRY_END_REFUSED_AGAIN") {
-                changes = without_the_next_end(changes, true);
+                changes = without_the_next_end(changes, "REJECTED");
             } else if report.contains("DELIVERY_RETRY_NO_ANSWER") {
-                changes = without_the_next_end(changes, false);
+                changes = without_the_next_end(changes, "SENDING");
+            } else if report.contains(super::signing::END_NOT_SIGNED) {
+                changes = without_the_next_end(changes, "ABORTED");
             }
         }
         if action.name == "deregister"
@@ -1723,18 +1743,25 @@ impl Case {
                 .into_iter()
                 .map(|d| (d.document_id, d.state))
                 .collect();
-        for (id, _) in cohort {
-            if matches!(
+        let is_given_up = |id: &str| {
+            matches!(
                 states.get(id).map(String::as_str),
                 Some("CANCELLED" | "REQUIRES_MANUAL_RECONCILIATION")
-            ) {
-                self.person.given_up.insert(id.clone());
-            }
+            )
+        };
+        for (id, _) in cohort.iter().filter(|(id, _)| is_given_up(id)) {
+            self.person.given_up.insert(id.clone());
         }
         if !cohort.is_empty() {
             self.w.regs[reg].in_delivery = true;
         }
-        if let Some((_, doc_type)) = cohort.iter().find(|(_, t)| is_shift_doc(t)) {
+        // A ruling that answered "done" did what it says. One the process died in may never have
+        // been stored: the restart's own pass can settle the held document as accepted, and then
+        // the later ones are delivered, a Z among them. There the ledger says which it was.
+        let done = said == Some(Said::Done);
+        if let Some((_, doc_type)) =
+            (cohort.iter()).find(|(id, t)| is_shift_doc(t) && (done || is_given_up(id)))
+        {
             self.w.regs[reg].shift = if doc_type == "SHIFT_OPEN" {
                 Shift::Closed
             } else {
@@ -1756,13 +1783,20 @@ impl Case {
             self.early_remedy(reg, Cause::AttemptsSpent, rounds, &gaps, ruled)
                 .await;
         }
+        if self.ends_spent(reg).await {
+            self.early_remedy(reg, Cause::EndsSpent, rounds, &gaps, ruled)
+                .await;
+        }
         let gaps = self.gaps(reg).await;
         if gaps.g4 {
             self.early_remedy(reg, Cause::ShiftDocumentHeld, rounds, &gaps, ruled)
                 .await;
         }
-        if rounds >= G4_WAIT && self.held_behind_our_request(reg).await {
-            self.one_ruling_behind_our_request(reg, rounds, ruled).await;
+        if rounds >= G4_WAIT {
+            if let Some(Behind::APersons(why)) = self.held_behind_our_request(reg).await {
+                self.one_ruling_behind_our_request(reg, rounds, why, ruled)
+                    .await;
+            }
         }
         let fn_id = self.lane.registers[reg].fn_id.clone();
         if gaps.hold.is_none()
@@ -1774,19 +1808,24 @@ impl Case {
         }
     }
 
-    /// CODES-4's one truthful "not accepted" (its condition holds: the caller asked). Refused — red.
+    /// The one truthful "not accepted" over a receipt behind our own lost request that is a person's
+    /// (`why`; the caller asked). Refused — red; but not given while a resend may be on its way.
     async fn one_ruling_behind_our_request(
         &mut self,
         reg: usize,
         rounds: usize,
+        why: &str,
         ruled: &mut HashSet<String>,
     ) {
         let gaps = self.gaps(reg).await;
-        let before = gaps.hold.as_ref().map(|h| h.reservation_hex.clone());
+        let Some(hold) = &gaps.hold else { return };
+        if self.a_resend_may_be_on_its_way(&hold.document_id).await {
+            return;
+        }
+        let before = Some(hold.reservation_hex.clone());
         if before.as_ref().is_none_or(|h| ruled.contains(h)) {
             return;
         }
-        self.findings.insert("CODES-4");
         self.early_remedy(reg, Cause::HeldBehindOurRequest, rounds, &gaps, ruled)
             .await;
         let now = self.gaps(reg).await.hold.map(|h| h.reservation_hex);
@@ -1806,12 +1845,16 @@ impl Case {
             self.fail(
                 P9,
                 format!(
-                    "register {reg}: the truthful \"not accepted\" of CODES-4 left the hold: {}",
+                    "register {reg}: the truthful \"not accepted\" over a receipt behind our own \
+                     lost request ({why}) left the hold: {}",
                     self.person.last_report
                 ),
             );
         }
-        self.person.count("CODES-4: one receipt given up");
+        self.person.count(BEHIND_A_PERSONS);
+        self.person.count(format!(
+            "codes: a receipt behind our own lost request: {why}"
+        ));
     }
 
     async fn early_remedy(

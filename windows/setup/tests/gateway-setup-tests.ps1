@@ -113,8 +113,8 @@ $ospusIni = @('[OSPUS]', 'Server=acsk.example.invalid', 'KeyPass=secret-one', 'p
 
 # The kit's scripts as build.sh ships them: a byte-order mark and CRLF.
 $bom = New-Object System.Text.UTF8Encoding($true)
-foreach ($name in @('rehearsal.ps1', 'rig-mapping.ps1', 'rig-webcheck.ps1', 'rig-trust.ps1', 'rig-mode.ps1', 'setup.ps1', 'mapping.ps1')) {
-    $text = [IO.File]::ReadAllText((Join-Path $source $name), [Text.Encoding]::UTF8)
+foreach ($name in @('rehearsal.ps1', 'rig-mapping.ps1', 'rig-webcheck.ps1', 'rig-trust.ps1', 'rig-mode.ps1', 'rig-answer.ps1', 'rig-print.ps1', 'setup.ps1', 'mapping.ps1')) {
+    $text =[IO.File]::ReadAllText((Join-Path $source $name), [Text.Encoding]::UTF8)
     $text = ($text -replace "`r`n", "`n") -replace "`n", "`r`n"
     [IO.File]::WriteAllText((Join-Path $kit $name), $text, $bom)
 }
@@ -152,7 +152,7 @@ $importStubText = @(
 [IO.File]::WriteAllText($importStub, $importStubText + "`r`n", [Text.Encoding]::ASCII)
 
 $savedEnv = @{}
-foreach ($name in @('PRRO_WEBCHECK_DIR', 'PRRO_RIG_GATEWAY_EXE', 'PRRO_RIG_IMPORT_EXE', 'PRRO_RIG_DATA', 'PRRO_WEBCHECK_TEE_SPOOL', 'PRRO_RIG_DPS_ENDPOINT', 'FAKE_PRRO_NO_IMPORT', 'FAKE_PRRO_IMPORT_FAIL', 'PRRO_RIG_FREE_PORTS', 'PRRO_RIG_TELEMETRY_URL', 'PRRO_RIG_UPDATES_URL')) {
+foreach ($name in @('PRRO_WEBCHECK_DIR', 'PRRO_RIG_GATEWAY_EXE', 'PRRO_RIG_IMPORT_EXE', 'PRRO_RIG_DATA', 'PRRO_WEBCHECK_TEE_SPOOL', 'PRRO_RIG_DPS_ENDPOINT', 'FAKE_PRRO_NO_IMPORT', 'FAKE_PRRO_IMPORT_FAIL', 'PRRO_RIG_FREE_PORTS', 'PRRO_RIG_ANY_FOLDER', 'PRRO_RIG_TELEMETRY_URL', 'PRRO_RIG_UPDATES_URL')) {
     $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name)
 }
 $env:PRRO_WEBCHECK_DIR = $fakeWebCheck
@@ -167,6 +167,8 @@ $env:FAKE_PRRO_IMPORT_FAIL = $null
 # The kit's default listener ports: a rehearsal gateway already running on this PC may hold them.
 # Every other port the tests use is probed for real (the busy-port tests hold their own).
 $env:PRRO_RIG_FREE_PORTS = '18080,18081'
+# The kit under test lies in a temporary folder, not in Program Files.
+$env:PRRO_RIG_ANY_FOLDER = '1'
 
 function Write-Answers([string]$json) { [IO.File]::WriteAllText($answersFile, $json, (New-Object System.Text.UTF8Encoding $false)) }
 function Remove-Answers { if (Test-Path -LiteralPath $answersFile) { Remove-Item -LiteralPath $answersFile } }
@@ -744,6 +746,14 @@ try {
     $held = Start-Holding @(8443..8452)
     try { $run = Invoke-Setup '-DryRun' @() $noService 'GatewayInstall' } finally { Stop-Holding $held }
     Check '8443-8452 all held: refused naming the ports, nothing written' ($run.code -ne 0 -and $run.out.Contains('8443-8452') -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0) "exit=$($run.code)"
+    $env:PRRO_RIG_ANY_FOLDER = $null
+    try {
+        foreach ($action in @('GatewayInstall', 'GatewayServiceOn', 'PrintServiceOn', 'AnswerServiceOn', 'PrintSessionOn')) {
+            $run = Invoke-Setup '' @() $noService $action
+            Check "$action from a kit outside Program Files: refused naming setup.cmd, nothing written" ($run.code -ne 0 -and $run.out.Contains($kit) -and $run.out.Contains('setup.cmd') -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0) "exit=$($run.code)"
+        }
+    }
+    finally { $env:PRRO_RIG_ANY_FOLDER = '1' }
     if (-not $isAdmin) {
         $run = Invoke-Setup '' @() $noService 'GatewayInstall'
         Check 'without an administrator: refused naming gateway-install.cmd, nothing written' ($run.code -ne 0 -and $run.out.Contains('gateway-install.cmd') -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0) "exit=$($run.code)"
@@ -776,6 +786,11 @@ try {
         $run = Invoke-Setup '-DryRun' @() $noService 'GatewayInstall' $empty
         Check 'the page''s address is read from settings saved with CRLF' ($run.code -eq 0 -and $run.out -match 'http://127\.0\.0\.1:84\d\d/') "exit=$($run.code)"
         if ($run.code -ne 0) { Show-Output $run }
+
+        # The same settings, now owned by the Users group: somebody who is no administrator made them.
+        & icacls.exe $emptyToml /setowner '*S-1-5-32-545' /Q | Out-Null
+        $run = Invoke-Setup '' @() $noService 'GatewayInstall' $empty
+        Check 'settings that no administrator made: refused with the command, no service installed' ($run.code -ne 0 -and $run.out.Contains("icacls `"$emptyToml`" /setowner *S-1-5-32-544") -and $run.calls.Count -eq 0) "exit=$($run.code) $($run.calls -join ' | ')"
     }
 
     # ---- the emergency regime: lift the 36 h / 168 h offline limits (owner's ruling 2026-12-16)

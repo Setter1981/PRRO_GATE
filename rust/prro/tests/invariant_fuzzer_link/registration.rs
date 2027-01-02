@@ -1267,6 +1267,8 @@ impl Case {
         let (over, suspected) = self.book(reg).map_or((false, false), |b| {
             (b.frozen.is_some(), b.suspected_since.is_some())
         });
+        // An offline document the key did not sign: taken as it should be, and S1's.
+        let suspected = suspected && self.nobody_signed_it != Some(super::signing::OFFLINE);
         if over {
             self.refused_by_name(reg, ans, D4, "REGISTER_DEREGISTERED");
         } else if suspected && !(died && *ans == Ans::NoAnswer) {

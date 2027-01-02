@@ -1,0 +1,8 @@
+test-support	prro	prro::firewall_rule	a_firewall_that_refuses_changes_nothing_about_the_setting	false
+test-support	prro	prro::firewall_rule	a_person_gets_a_line_to_paste	false
+test-support	prro	prro::firewall_rule	doctor_says_whether_the_rule_is_there_and_changes_nothing	false
+test-support	prro	prro::firewall_rule	netsh_is_told_in_separate_words	false
+test-support	prro	prro::firewall_rule	on_another_system_nothing_is_done	false
+test-support	prro	prro::firewall_rule	the_port_is_all_that_a_setting_gives	false
+test-support	prro	prro::firewall_rule	the_rule_comes_and_goes_with_the_setting	false
+test-support	prro	prro::firewall_rule	the_rule_moves_with_the_port_of_a_register_on_the_network_only	false

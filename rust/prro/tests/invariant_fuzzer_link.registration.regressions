@@ -16,3 +16,4 @@ cc 512433fb2a4f79d2dbfbae0ab19d0a48d32281b1817ef0f189ece6def5a63e57 # a gap of t
 cc 5e3478ef76a0f2c539d2d934c1d21e0eaed09be20be822f8fd7f63bbf4e894cf # a gap of the lane: with auto_enter_on_not_registered a repeated SHIFT_OPEN takes the register offline and is refused there SHIFT_ALREADY_OPEN (D2)
 cc a09026b821124b5cfbf9d449bf8bc90e3d726fe38e72b244c63c1338d9221f01 # no seed on main daba08077
 cc 6b4ee72a9c2bf9ab2717bb66a7829ad6b7ade167a4ebabc473e53cebb395b886 # no seed on main daba08077
+cc c555c681a0c4b5cf0f06e66a0877ffa8ffd581c9efb90826a0ffad684ac9ea33 # the whole crate on 6036062fd: has KeyFails in it

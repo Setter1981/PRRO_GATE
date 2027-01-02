@@ -310,7 +310,7 @@ async fn fix_a_empty_pool_offline_shift_open_refused_premint_no_orphan() {
 #[tokio::test]
 async fn boot_escalates_pre_existing_olpd_orphan_with_terminal_lifecycle_doc() {
     // Seed the post-crash shape directly: OLPD shift + its SHIFT_OPEN doc
-    // already ABORTED + node_state pointing at the shift — then boot.
+    // already CANCELLED + node_state pointing at the shift — then boot.
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("orphan_boot.db");
     std::mem::forget(dir);
@@ -356,14 +356,15 @@ async fn boot_escalates_pre_existing_olpd_orphan_with_terminal_lifecycle_doc() {
         .execute(&pool)
         .await
         .unwrap();
-        // The dead anchor: the SHIFT_OPEN doc, ABORTED before the escalation.
+        // The dead anchor: the SHIFT_OPEN doc, CANCELLED by a ruling before the escalation (an
+        // ABORTED one is undone by the start, bd `PRRO_GATE-yeue`).
         let doc_id = DocumentId::new();
         let req_id = *RequestId::new().as_bytes();
         sqlx::query(
             "INSERT INTO fiscal_documents(document_id, request_id, fiscal_number, shift_id, \
                 lnd, doc_type, state, backend_profile_id, transport_profile_id, fs_mode, \
                 business_ts, payload_json, payload_sha256_canonical) \
-             VALUES (?, ?, ?, ?, 1, 'SHIFT_OPEN', 'ABORTED', 'b', 't', 'OFFLINE', \
+             VALUES (?, ?, ?, ?, 1, 'SHIFT_OPEN', 'CANCELLED', 'b', 't', 'OFFLINE', \
                 '2026-07-07T08:00:00Z', '{}', ?)",
         )
         .bind(DbDocumentId(doc_id))

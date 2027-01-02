@@ -197,6 +197,26 @@ try {
     $lines = @(Get-KitTrustStatusLines $preflight $record $null)
     Check 'status with no record says none' ($lines.Count -eq 4)
 
+    Write-Host 'The gateway''s firewall rules'
+    # Lines as netsh prints them; the labels are in the language of Windows, the names are not.
+    $label = Cyr '0418 043c 044f 0020 043f 0440 0430 0432 0438 043b 0430'   # Imya pravila
+    $listing = @('', "Rule Name:                            PRRO Gateway 18080", '----------', 'Enabled:                              Yes',
+        "$($label):                          PRRO Gateway 18081  ", "Rule Name:                            PRRO Gateway 18080",
+        'Rule Name:                            PrroPrintService', 'Rule Name:                            PRRO Gateway', 'Rule Name:                            Old PRRO Gateway 18082',
+        'Rule Name:                            PRRO Gateway 18083 copy', 'LocalPort:                            18084')
+    Check 'finds exactly the rules the gateway names' ((@(Get-GatewayRuleNames $listing) -join '|') -ceq 'PRRO Gateway 18080|PRRO Gateway 18081') (@(Get-GatewayRuleNames $listing) -join '|')
+    Check 'none there: none found' (@(Get-GatewayRuleNames @('No rules match the specified criteria.')).Count -eq 0 -and @(Get-GatewayRuleNames @()).Count -eq 0)
+    $deleted = [System.Collections.ArrayList]@()
+    $ops = [pscustomobject]@{
+        List   = { $listing }.GetNewClosure()
+        Delete = { param($name) [void]$deleted.Add($name); if ($name -like '*18081') { 1 } else { 0 } }.GetNewClosure()
+    }
+    $r = Invoke-GatewayRulesRemove $ops
+    Check 'each is deleted by its own name, once' ((@($deleted) -join '|') -ceq 'PRRO Gateway 18080|PRRO Gateway 18081') (@($deleted) -join '|')
+    Check 'a refused one is a warning with the command' (($r.removed -join '|') -ceq 'PRRO Gateway 18080' -and $r.warnings.Count -eq 1 -and $r.warnings[0].Contains('netsh advfirewall firewall delete rule name="PRRO Gateway 18081"')) ($r.warnings -join ' / ')
+    $r = Invoke-GatewayRulesRemove ([pscustomobject]@{ List = { throw 'no netsh' }; Delete = { 0 } })
+    Check 'no netsh: a warning, no failure' ($r.removed.Count -eq 0 -and $r.warnings.Count -eq 1)
+
     Write-Host 'Mark of the Web'
     $motwDir = Join-Path $work 'motw'
     New-Item -ItemType Directory -Force -Path $motwDir | Out-Null
@@ -246,6 +266,33 @@ try {
     New-Item -ItemType Directory -Force -Path $plain | Out-Null
     $real = Get-DirAccess $plain
     Check 'a fresh temp folder reads as inherited, not closed' ($real.exists -and $real.readable -and -not $real.protected -and $real.entries.Count -gt 0 -and -not (Test-DirAccessMatchesSpec $real $spec))
+
+    Write-Host 'Where the kit lies: a service only from Program Files'
+    $places = @('C:\Program Files', 'C:\Program Files (x86)')
+    foreach ($good in @('C:\Program Files\PrroWebCheckRig', 'c:\program files\PrroWebCheckRig\', 'C:\Program Files (x86)\PrroWebCheckRig')) {
+        Check "a service may run from '$good'" ((Get-KitPlaceRefusal $good $places) -eq '')
+    }
+    foreach ($bad in @('C:\Users\cashier\Downloads\kit', 'C:\PrroWebCheckRig', 'C:\Program Files', 'C:\Program Files Copy\kit', 'C:\Program Files\..\kit', 'D:\Program Files\kit')) {
+        $refusal = Get-KitPlaceRefusal $bad $places
+        Check "refused from '$bad', naming it and setup.cmd" ($refusal.Contains($bad) -and $refusal.Contains('setup.cmd')) $refusal
+    }
+    Check 'the folders are the real ones of this Windows' (@(Get-ProgramFolders) -contains $env:ProgramFiles)
+
+    Write-Host 'Who owns the data that is already there'
+    $owner = { param($path, $sid, $exists = $true) [pscustomobject]@{ path = $path; exists = $exists; sid = $sid; name = "PC\$sid" } }
+    $admin = 'S-1-5-21-1-500'
+    $refusal = Get-DataOwnerRefusal @((& $owner 'D:\d' '' $false), (& $owner 'D:\d\gateway' '' $false)) $admin
+    Check 'nothing there yet: accepted' ($refusal -eq '') $refusal
+    $refusal = Get-DataOwnerRefusal @((& $owner 'D:\d' 'S-1-5-18'), (& $owner 'D:\d\gateway' 'S-1-5-32-544'), (& $owner 'D:\d\gateway\prro.toml' $admin)) $admin
+    Check 'SYSTEM, Administrators and the administrator who installs: accepted' ($refusal -eq '') $refusal
+    $refusal = Get-DataOwnerRefusal @((& $owner 'D:\d' 'S-1-5-32-544'), (& $owner 'D:\d\gateway' 'S-1-5-21-1-1001'), (& $owner 'D:\d\gateway\prro.toml' 'S-1-5-21-1-1001')) $admin
+    Check 'a user''s folder and file: refused, naming the owner and a command for each' ($refusal.Contains('PC\S-1-5-21-1-1001') -and $refusal.Contains('icacls "D:\d\gateway" /setowner *S-1-5-32-544') -and $refusal.Contains('icacls "D:\d\gateway\prro.toml" /setowner *S-1-5-32-544')) $refusal
+    Check 'and none for the folder that is fine' (-not $refusal.Contains('"D:\d"')) $refusal
+    Check 'an owner that cannot be read: refused' ((Get-DataOwnerRefusal @(& $owner 'D:\d' '') $admin) -ne '')
+    Check 'not an administrator (-DryRun): no owner of his own is accepted' ((Get-DataOwnerRefusal @(& $owner 'D:\d' $admin) '') -ne '')
+    $here = Get-PathOwner $plain
+    Check 'the owner of a real folder is read' ($here.exists -and $here.sid -match '^S-1-' -and $here.sid -eq (Get-DirAccess $plain).owner_sid) $here.sid
+    Check 'a folder that is not there has none' (-not (Get-PathOwner (Join-Path $work 'no-such-folder')).exists)
 
     # ---- setup.ps1 itself (-DryRun, -Status), fake kit -------------------------------------
     $files = @('PrroWebCheckTee.dll', 'install.ps1', 'uninstall.ps1', 'status.ps1', 'smoke.ps1', 'mode.ps1', 'prro-webcheck-mirror.exe',

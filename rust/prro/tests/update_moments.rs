@@ -261,7 +261,7 @@ async fn http(
 ) -> Option<(u16, serde_json::Value)> {
     let mut s = tokio::net::TcpStream::connect(addr).await.ok()?;
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: gateway\r\nContent-Type: application/json\r\n\
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );

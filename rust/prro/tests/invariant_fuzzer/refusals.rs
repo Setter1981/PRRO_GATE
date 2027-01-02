@@ -46,6 +46,7 @@ pub fn expected(model: &RefModel, op: &Op) -> Answer {
         Op::AdvanceClock(_)
         | Op::Basket(_)
         | Op::Deregister
+        | Op::KeyFails { .. }
         | Op::Reboot
         | Op::RepeatReboot
         | Op::GoOnline(_)

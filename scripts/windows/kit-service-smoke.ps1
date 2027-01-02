@@ -52,6 +52,8 @@ $env:PRRO_RIG_DATA = $data
 $env:PRRO_RIG_GATEWAY_EXE = $Exe
 $env:PRRO_RIG_DPS_ENDPOINT = 'http://127.0.0.1:9'
 $env:PRRO_RIG_SERVICE_NAME = $serviceName
+# The kit under test lies in a temporary folder, not in Program Files.
+$env:PRRO_RIG_ANY_FOLDER = '1'
 # The setup reads WebCheck's settings.ini; never the runner's real %ProgramData%\WebCheck.
 $env:PRRO_WEBCHECK_DIR = Join-Path $work 'no-webcheck'
 

@@ -83,7 +83,7 @@ const RETRY_EXPLAINED: &str = "Податкова не має цього док�
 const RETRY_ONLINE_EXPLAINED: &str = "Податкова не має цього документа. Каса надішле той самий \
      документ ще раз; якщо податкова прийме — каса знову прийматиме чеки.";
 /// …and for the refused END of the offline session: a new document.
-const RETRY_END_EXPLAINED: &str = "Податкова відмовила завершити офлайн-сесію. Каса надішле нове \
+const RETRY_END_EXPLAINED: &str = "Офлайн-сесію не завершено. Каса надішле нове \
      завершення сесії; якщо податкова прийме — каса повернеться онлайн.";
 
 fn retry_explained(online: bool) -> &'static str {
@@ -772,18 +772,34 @@ async fn render(
         }
     };
     if let Some(refused) = &end_refused {
+        let never_signed = refused.end.never_signed();
+        let why = if never_signed {
+            "Ключ касира не підписав завершення офлайн-сесії".to_string()
+        } else {
+            format!(
+                "ДПС відмовила завершити офлайн-сесію{}",
+                refused
+                    .code
+                    .map(|c| format!(" (код {c})"))
+                    .unwrap_or_default()
+            )
+        };
         body.push_str(&format!(
-            "<p>ДПС відмовила завершити офлайн-сесію{}: усі офлайн-документи передано, але каса не \
+            "<p>{why}: усі офлайн-документи передано, але каса не \
              повернеться онлайн, доки ДПС не прийме завершення. {}</p>",
-            refused
-                .code
-                .map(|c| format!(" (код {c})"))
-                .unwrap_or_default(),
             if end_can_be_made {
-                format!(
-                    "Усуньте причину (наприклад, зареєструйте ключ касира) і натисніть \
-                     «{RETRY_ACTION}»; служба пробує й сама, не частіше ніж раз на годину."
-                )
+                let (cause, by_itself) = if never_signed {
+                    (
+                        "Перевірте ключ касира",
+                        "служба зробить це й сама, щойно ключ запрацює",
+                    )
+                } else {
+                    (
+                        "Усуньте причину (наприклад, зареєструйте ключ касира)",
+                        "служба пробує й сама, не частіше ніж раз на годину",
+                    )
+                };
+                format!("{cause} і натисніть «{RETRY_ACTION}»; {by_itself}.")
             } else {
                 "Нове завершення буде надіслано, коли касу не зупинено і її зміна не на ручній \
                  звірці."
@@ -1675,7 +1691,7 @@ async fn confirm_page(
 /// A successful action in plain words.
 fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
     use crate::services::reconciliation::held_resolution::{
-        own_request_stands_before, HeldOutcome,
+        own_request_stands_before, HeldOutcome, HeldRefusal,
     };
     match outcome {
         ActionOutcome::StopModeReset(o) => (
@@ -1751,6 +1767,17 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
                     format!(
                         "ДПС прийняла документ № {}: фіскальний номер {server_fiscal_no}; стан \
                          документа — {document_state}.",
+                        resolution.evidence.lnd
+                    ),
+                ),
+                HeldOutcome::Refused {
+                    refusal: HeldRefusal::BehindOwnRequest,
+                } => (
+                    Tone::Warn,
+                    format!(
+                        "ДПС не зареєструвала документ № {}: перед ним вона прийняла запит \
+                         офлайн-кодів цієї каси, відповідь на який загубилася. Каса знову працює — \
+                         пробийте чек ще раз.",
                         resolution.evidence.lnd
                     ),
                 ),
@@ -2594,6 +2621,9 @@ fn retry_refusal_text(
              раз.",
             code.map(|c| format!(" (код {c})")).unwrap_or_default()
         ),
+        R::EndNotSigned => "Ключ касира не підписав завершення офлайн-сесії. Нічого не надіслано. \
+             Перевірте ключ касира і натисніть ще раз, коли він запрацює."
+            .to_string(),
     }
 }
 
@@ -2801,6 +2831,31 @@ mod tests {
         assert!(
             text.ends_with("Спроб відправки: 2 з 3; остання повторна відправка: Unanswered."),
             "the hold shows its attempts and the last resend's verdict: {text}"
+        );
+    }
+
+    /// A receipt the tax service refused behind this register's own code request: not registered,
+    /// to be rung again — never "the hold stays, the decision is yours".
+    #[test]
+    fn a_receipt_refused_behind_our_own_request_is_to_be_rung_again() {
+        use crate::services::reconciliation::held_resolution::HeldRefusal;
+        let outcome = held_checked(HeldOutcome::Refused {
+            refusal: HeldRefusal::BehindOwnRequest,
+        });
+        let (tone, text) = outcome_text(&outcome);
+        assert_eq!(tone, Tone::Warn);
+        assert!(
+            text.starts_with("ДПС не зареєструвала документ № 17")
+                && text.ends_with("пробийте чек ще раз."),
+            "{text}"
+        );
+        let command = operator_actions::report("check-held", &Ok(outcome));
+        assert_eq!(command.exit_code, 0);
+        let said = command.stdout.join("\n");
+        assert!(
+            said.starts_with("ADMIN_CHECK_HELD REFUSED fiscal_number=4000000001 lnd=17")
+                && said.contains("make the receipt again"),
+            "{said}"
         );
     }
 

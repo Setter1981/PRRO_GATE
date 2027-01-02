@@ -186,6 +186,7 @@ impl OperatorKeyLoader for Loader {
         _password: &[u8],
     ) -> Result<SigningContext, KeyLoadFailure> {
         Ok(crate::drain_stop_common::signing_ctx_for(operator_id))
+            .map(|ctx| crate::lane::signing::behind_its_key(operator_id, ctx))
     }
 }
 

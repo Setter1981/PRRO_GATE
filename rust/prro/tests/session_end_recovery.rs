@@ -17,8 +17,10 @@
 //! Made-up register and cashier.
 //!
 //! What each case does (the END's state → what follows):
-//! * `PREPARED` (its signing failed; the process died in it) → the next tick signs and sends it,
-//!   then the crash-recovery finalize closes the session;
+//! * `PREPARED` (the process died signing it) → the next tick signs and sends it, then the
+//!   crash-recovery finalize closes the session;
+//! * `ABORTED` (its signing failed) → nothing is sent and the session stays `DRAINING`; the next END
+//!   is made once the key signs, or by a person's press (`session_end_refused.rs`);
 //! * `SENDING` (the process died during its call) → the next tick sends nothing and changes
 //!   nothing (skipped: a hold rests); a restart holds the crashed call (`STOP_MODE`);
 //! * the link dropped / the answer lost → the END's own tick holds the call (`STOP_MODE`), no
@@ -60,6 +62,7 @@ use prro::runtime::ingress::dto::CanonicalCommand;
 use prro::runtime::ingress::handler::{handle_command, IngressBody};
 use prro::runtime::ingress::inline_binding::InlineWritePath;
 use prro::runtime::ingress::seam::WritePathEntry;
+use prro::services::offline_sync::backlog_drain::DrainSummary;
 use prro::services::offline_sync::return_online_probe;
 use prro::services::reconciliation::{ReconciliationRuntime, RuntimeView};
 use prro::services::write_path::stage_sign::SigningContext;
@@ -502,7 +505,7 @@ async fn offline_session_ready_to_drain(g: &Gateway) {
 }
 
 /// One drain tick, as the supervisor's drain runs it, with the drain's signer `signer`.
-async fn drain_tick_with(g: &Gateway, signer: Signer) -> Result<(), String> {
+async fn drain_tick_with(g: &Gateway, signer: Signer) -> Result<DrainSummary, String> {
     let ctx = drain_ctx(signer);
     let sign = fn_sign();
     let view = RuntimeView {
@@ -512,11 +515,11 @@ async fn drain_tick_with(g: &Gateway, signer: Signer) -> Result<(), String> {
     };
     let ran = g.app.drain_offline_backlog_with(FN, &view).await;
     eprintln!("TRACE drain tick: {ran:?}");
-    ran.map(|_| ()).map_err(|e| format!("{e:?}"))
+    ran.map_err(|e| format!("{e:?}"))
 }
 
 async fn drain_tick(g: &Gateway) -> Result<(), String> {
-    drain_tick_with(g, Signer::Works).await
+    drain_tick_with(g, Signer::Works).await.map(|_| ())
 }
 
 /// A drain tick during which the process dies (the panic of the signer or of the tax service's
@@ -595,6 +598,7 @@ struct Snap {
     mode: String,
     shift_state: String,
     shift_row: String,
+    /// The last END made (`end_*` are all its own).
     end_state: Option<String>,
     /// The END carries a server fiscal number: issued (online document, D3).
     end_issued: bool,
@@ -633,7 +637,7 @@ async fn snap(g: &Gateway, when: &str) -> Snap {
     };
     let end: Option<(i64, String, Option<String>)> = sqlx::query_as(
         "SELECT lnd, state, server_fiscal_no FROM fiscal_documents \
-         WHERE fiscal_number = ? AND doc_type = 'OFFLINE_SESSION_END'",
+         WHERE fiscal_number = ? AND doc_type = 'OFFLINE_SESSION_END' ORDER BY lnd DESC LIMIT 1",
     )
     .bind(FN)
     .fetch_optional(pool)
@@ -798,16 +802,44 @@ async fn assert_a_prepared_end_is_sent_then_closed(g: &Gateway, case: &str) {
     assert_eq!(after_restart, after_tick, "the restart changes nothing");
 }
 
-/// The END is minted but its signing fails (the drain returns the error): the END rests
-/// `PREPARED`, the session `DRAINING`.
+/// The END is minted but its signing fails: the END is over at once (`ABORTED`), nothing is sent,
+/// the session rests `DRAINING`. A tick over the key that still does not sign changes nothing; the
+/// next one over a healthy key makes, signs and sends another END and closes the session over it. The
+/// restart changes nothing.
 #[tokio::test]
 async fn an_end_whose_signing_failed_is_not_closed_over() {
     let g = gateway().await;
     offline_session_ready_to_drain(&g).await;
-    let first = drain_tick_with(&g, Signer::Fails).await;
-    assert!(first.is_err(), "the tick reports the failed signing");
+    let case = "1a signing failed";
+    let first = drain_tick_with(&g, Signer::Fails)
+        .await
+        .expect("the tick ends in order");
+    let why: Vec<&str> = first
+        .per_doc_failures()
+        .iter()
+        .map(|(_, class)| class.as_str())
+        .collect();
+    let said = "said once, and the drain did not go on to the send step";
+    assert_eq!(why, ["offline_session_end_not_signed"], "{said}");
     assert_content_delivered(&g).await;
-    assert_a_prepared_end_is_sent_then_closed(&g, "1a signing failed").await;
+    let s = snap(&g, &format!("{case}, the END's tick")).await;
+    assert_eq!(
+        shape(&s),
+        ("DRAINING", "GOING_ONLINE", OLPD, Some("ABORTED"), 0),
+        "the END minted, not signed, over"
+    );
+    drain_tick_with(&g, Signer::Fails)
+        .await
+        .expect("the tick ends in order");
+    let still = snap(&g, &format!("{case}, the key still fails")).await;
+    assert_eq!(still, s, "a tick over the failing key changes nothing");
+    let (after_tick, after_restart) = follow(&g, case).await;
+    assert_eq!(
+        shape(&after_tick),
+        ("CLOSED", "ONLINE", "OPENED", Some("ACK"), 1),
+        "the key signs: the next END is made, sent and closed over"
+    );
+    assert_eq!(after_restart, after_tick, "the restart changes nothing");
 }
 
 /// The process dies while the END is signed: the END rests `PREPARED`, the session `DRAINING`.

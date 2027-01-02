@@ -85,7 +85,8 @@
 //! `prro admin resume-delivery` (or the page's «Продовжити передачу») resumes; an online document
 //! rests `SENT` and the service's convergence tick takes it on, as after the resolver's acceptance.
 //!
-//! **The refused END of the session being delivered** (bd `PRRO_GATE-ljsc`) is this action's too,
+//! **The refused END of the session being delivered** (bd `PRRO_GATE-ljsc`), or the one the cashier's
+//! key never signed, is this action's too,
 //! and nothing above is about it: there is no hold, and the refused bytes are never sent again. The
 //! press makes the session's NEXT END — a new document on the current chain tip
 //! ([`make_the_end_again`]) — and the drain delivers it and closes the session. While an END of the
@@ -223,6 +224,8 @@ pub enum RetryRefused {
     EndNotNow { mode: String },
     /// The new END of the session was refused too.
     EndRefusedAgain { code: Option<i64> },
+    /// The cashier's key did not sign the new END of the session: nothing was sent.
+    EndNotSigned,
 }
 
 impl RetryRefused {
@@ -244,6 +247,7 @@ impl RetryRefused {
             Self::NotStored { .. } => "DELIVERY_RETRY_NOT_STORED",
             Self::EndNotNow { .. } => "DELIVERY_RETRY_END_NOT_NOW",
             Self::EndRefusedAgain { .. } => "DELIVERY_RETRY_END_REFUSED_AGAIN",
+            Self::EndNotSigned => "SESSION_END_NOT_SIGNED",
         }
     }
 
@@ -317,6 +321,10 @@ impl RetryRefused {
                 code.map(|c| c.to_string())
                     .unwrap_or_else(|| "no code".to_string())
             ),
+            Self::EndNotSigned => "the cashier's key did not sign the new END of the offline \
+                 session — nothing was sent, the register stays GOING_ONLINE; check the cashier's \
+                 key and press again once it works"
+                .to_string(),
         }
     }
 
@@ -338,6 +346,7 @@ impl RetryRefused {
             | Self::TooSoon { .. }
             | Self::NoAnswer { .. }
             | Self::CopyNotShown { .. }
+            | Self::EndNotSigned
             | Self::NotStored { .. } => 75,
         }
     }
@@ -707,9 +716,9 @@ pub(crate) async fn end_to_make_again(
 /// What a press that made no END says.
 const NO_NEW_END: &str = "no new END of the offline session could be made";
 
-/// «Передати ще раз» over the refused END of the session being delivered (module docs): one drain
-/// that makes the session's next END now, however soon after the refusal and however many were made
-/// before. `None` — no END of the register is refused: the press is judged by [`check`].
+/// «Передати ще раз» over the refused, or never signed, END of the session being delivered (module
+/// docs): one drain that makes the session's next END now, however soon after the refusal and however
+/// many were made before. `None` — no END of the register is dead: the press is judged by [`check`].
 ///
 /// The caller holds the App's reconcile mutex (`recon_guard`: it is a drain) and the register's
 /// write lease, and has refused a deregistered register and an unconfirmed registration under them.
@@ -795,6 +804,7 @@ pub(crate) async fn make_the_end_again(
                 .and_then(|refused| refused.code);
             RetryRefused::EndRefusedAgain { code }
         }
+        Some(end) if end.never_signed() => RetryRefused::EndNotSigned,
         Some(end) if end.state == DocState::Sending => RetryRefused::NoAnswer {
             detail: format!(
                 "the new END of the offline session, local number {}",
@@ -1059,6 +1069,7 @@ mod tests {
                 "DELIVERY_RETRY_END_REFUSED_AGAIN",
                 65,
             ),
+            (RetryRefused::EndNotSigned, "SESSION_END_NOT_SIGNED", 75),
         ];
         for (refusal, code, exit) in cases {
             assert_eq!(refusal.code(), code);

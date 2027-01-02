@@ -126,7 +126,7 @@ async fn cas_blocks_when_state_diverged() {
 #[tokio::test]
 async fn allowed_transition_table_matrix() {
     use ShiftState::*;
-    // M3b W14a-2a: whitelist per spec §4.1 — now 18 edges (M2-N2a #15; CS-3 gap 4a #16; gap 4b #17,#18).
+    // M3b W14a-2a: whitelist per spec §4.1 — now 19 edges (M2-N2a #15; CS-3 gap 4a #16; gap 4b #17,#18; PRRO_GATE-yeue #19, below).
     // Allowed (must be true) — 14 base edges + 4 later additions.
     assert!(shifts::allowed_transition(Created, Opening)); // 1
     assert!(shifts::allowed_transition(Created, OpenedLocalPendingDrain)); // 2
@@ -181,11 +181,8 @@ async fn allowed_transition_table_matrix() {
     assert!(!shifts::allowed_transition(Opened, Created)); // backwards
     assert!(!shifts::allowed_transition(Closed, Closed)); // self-loop
     assert!(!shifts::allowed_transition(Error, Opened)); // recovery → not back to Opened (terminal)
-                                                         // Forbidden: ClosingLocalPendingDrain → Opened (per §4.4 "No ClosingLocalPendingDrain → Opened")
-    assert!(!shifts::allowed_transition(
-        ClosingLocalPendingDrain,
-        Opened
-    ));
+                                                         // 19 (PRRO_GATE-yeue): the closing document was never issued; §4.4 forbids it over an issued one
+    assert!(shifts::allowed_transition(ClosingLocalPendingDrain, Opened));
     // (OpenedLocalPendingDrain → Closed is now allowed — gap-4b operator rollback edge 17.)
     // Forbidden: OpenedLocalPendingDrain → Opening (forward-only on open-side)
     assert!(!shifts::allowed_transition(

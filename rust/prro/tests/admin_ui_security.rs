@@ -368,6 +368,103 @@ async fn session_ends_after_fifteen_idle_minutes() {
     assert_eq!(r.location(), Some("/login?next=/"));
 }
 
+/// The address the page asks for by itself, taken from the page: (seconds, address).
+fn own_refresh(page: &Resp) -> (i64, String) {
+    let content = page
+        .body
+        .split("http-equiv=\"refresh\" content=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("the overview refreshes itself");
+    let (secs, address) = content
+        .split_once(";url=")
+        .unwrap_or_else(|| panic!("no address of its own: {content}"));
+    (secs.parse().unwrap(), address.to_string())
+}
+
+/// A page left open asks for itself again and again: that is nobody at the computer, and the
+/// session ends at the idle limit. A person's request extends it as before.
+#[tokio::test]
+async fn a_page_left_open_does_not_keep_its_session() {
+    let ui = ui().await;
+    // Under the factory PIN the overview does not refresh itself: a PIN of one's own first.
+    let cookie = login(&ui, "2101").await;
+    let csrf = send(&ui.router, get("/pin", Some(&cookie))).await.csrf();
+    let form = [
+        ("csrf", csrf.as_str()),
+        ("current", "2101"),
+        ("new", "4826"),
+        ("confirm", "4826"),
+    ];
+    let changed = send(&ui.router, post("/pin", Some(&cookie), &form)).await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+    let cookie = login(&ui, "4826").await;
+
+    // A person comes back at the fourteenth minute: the idle clock starts again.
+    ui.clock.advance_secs(14 * 60);
+    let mut page = send(&ui.router, get("/", Some(&cookie))).await;
+    assert_eq!(page.status, StatusCode::OK);
+
+    let mut left_alone = 0;
+    while page.status == StatusCode::OK {
+        assert!(left_alone <= 15 * 60, "alive after {left_alone} s alone");
+        let (secs, address) = own_refresh(&page);
+        ui.clock.advance_secs(secs);
+        left_alone += secs;
+        page = send(&ui.router, get(&address, Some(&cookie))).await;
+    }
+    assert_eq!(page.status, StatusCode::SEE_OTHER);
+    assert_eq!(left_alone, 15 * 60 + 15, "the first refresh past the limit");
+    // Gone for good, for a person too.
+    let r = send(&ui.router, get("/", Some(&cookie))).await;
+    assert_eq!(r.location(), Some("/login?next=/"));
+}
+
+/// The entries made during a lock are not checked, so anybody can make thousands: one audit row
+/// per lock, and one more with the count of the others at the first entry after it.
+#[tokio::test]
+async fn entries_during_a_lock_leave_one_row_and_a_count() {
+    let ui = ui().await;
+    let failed = || async {
+        let mut rows = admin_audit(&ui.main).await;
+        rows.retain(|(event, _)| event == "ADMIN_UI_LOGIN_FAILED");
+        rows.into_iter()
+            .map(|(_, payload)| serde_json::from_str::<serde_json::Value>(&payload).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let lock = || async {
+        for _ in 0..5 {
+            try_login(&ui, "1111").await;
+        }
+    };
+    lock().await;
+    assert_eq!(failed().await.len(), 5);
+    for n in 0..40 {
+        let r = try_login(&ui, "2101").await;
+        assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{n}");
+        ui.clock.advance_secs(1);
+    }
+    let rows = failed().await;
+    assert_eq!(rows.len(), 6, "one row for the whole lock: {rows:?}");
+    assert!(rows.iter().filter(|r| r["reason"] == "locked").count() == 1);
+
+    // The lock is over: the count is written, once.
+    ui.clock.advance_secs(5 * 60);
+    login(&ui, "2101").await;
+    login(&ui, "2101").await;
+    let rows = failed().await;
+    assert_eq!(rows.len(), 7, "{rows:?}");
+    let count = |r: &serde_json::Value| r["suppressed"].as_u64();
+    let counts: Vec<_> = rows.iter().filter_map(count).collect();
+    assert_eq!(counts, [39], "{rows:?}");
+
+    // Another lock is another period: its first entry has a row again.
+    lock().await;
+    try_login(&ui, "2101").await;
+    try_login(&ui, "2101").await;
+    assert_eq!(failed().await.len(), 7 + 5 + 1);
+}
+
 #[tokio::test]
 async fn five_wrong_pins_lock_for_five_minutes_and_are_audited() {
     let ui = ui().await;
@@ -538,7 +635,9 @@ async fn default_pin_banner_until_changed_then_the_old_pin_is_rejected() {
     let r = send(&ui.router, get("/", Some(&fresh))).await;
     assert_eq!(r.status, StatusCode::OK);
     assert!(!r.body.contains(BANNER));
-    assert!(r.body.contains("http-equiv=\"refresh\" content=\"15\""));
+    assert!(r
+        .body
+        .contains("http-equiv=\"refresh\" content=\"15;url=/?auto\""));
 
     // The factory PIN no longer opens the page; the new one does.
     assert_eq!(

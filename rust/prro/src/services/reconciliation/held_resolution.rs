@@ -29,6 +29,8 @@
 //!     nothing about the held document: the hold stays, is asked about again, is nobody's to rule
 //!     on, and for the interrupted drain (below) it is no answer;
 //!   * no answer, or one that says nothing ([`Reading::is_no_answer`]) — the same;
+//!   * our own code request whose answer was lost, over a receipt signed without it — a section of
+//!     its own below;
 //!   * anything else (a foreign check, another document or code request of ours) — the hold stays, a
 //!     person's.
 //!
@@ -98,6 +100,28 @@
 //!
 //! Live facts behind it (test server, 2026-12-12): an exact copy of an accepted document is refused
 //! `-12` with its own hash and no second fiscal number is issued; `lastChk` does not lag.
+//!
+//! ## A receipt behind our own code request (bd `PRRO_GATE-7xpb`)
+//!
+//! A code request whose answer was lost may have been processed all the same: then it is a link of
+//! the tax service's chain, and a receipt signed before the gateway learnt that stands on what was
+//! there before the request. Its own answer lost too, the register stops, and the latest check is
+//! the request — neither the receipt nor its predecessor. Of an online receipt
+//! ([`SOLD_OVER_DOC_TYPES`]; never a shift open or a Z) that [`signed_before_the_request`] finds
+//! behind it, the resolver sends the same bytes once more, through the same door and under the same
+//! permit, cap and gap, the seed untouched: the tax service itself has to say what became of it.
+//!
+//!   * taken → accepted, as after any resend;
+//!   * `-12` with BOTH hashes of this very case ([`refused_behind`]) → the definite refusal a first
+//!     send would have had: [`refuse_behind_own_request`], one transaction — the receipt `REJECTED`,
+//!     the register out of the stop, the request confirmed (left to the drain's re-chain when
+//!     offline documents stand over the receipt). The receipt was never registered, and the cash
+//!     program rings it again under a new key;
+//!   * any other answer → a person's, and nothing more is sent by itself;
+//!   * no answer → no verdict: another attempt after the gap, within the cap.
+//!
+//! The answer is on record (`HELD_RESEND_RESULT`) before anything acts on it, so a pass after a
+//! crash between the two acts on the record ([`resends_said`]) and sends nothing.
 //!
 //! ## A transient hold of the drain (slice E2, bd `PRRO_GATE-e69` step 2)
 //!
@@ -249,15 +273,18 @@ use super::tax_answer::{self, Asked, Content, Raw, Reading, RequestState, Subjec
 use super::tax_answer_rows::{read_and_record, About};
 use crate::db::models::enums::Severity;
 use crate::db::models::ids::DocumentId;
-use crate::db::repositories::audit_log;
 use crate::db::repositories::delivery_reservation::{
-    CompletionResult, OperatorResolution, ResendAuthority, ReservationId,
+    refuse_held_tx, CompletionResult, OperatorResolution, ResendAuthority, ReservationId,
     HELD_TRANSIENT_HOLD_FROM_WHERE,
 };
+use crate::db::repositories::fiscal_documents::NAMED_BY_A_STANDING_Z_SQL;
+use crate::db::repositories::{audit_log, ingress_inbox};
 use crate::db::tx::with_immediate;
 use crate::db::types::DbOfflineSessionId;
+use crate::services::offline_sync::offline_code_replenish::{self, Ambiguity, RequestedBy};
 use crate::services::offline_sync::session_end;
 use crate::services::registration_check;
+use crate::services::write_path::mac_recovery;
 use crate::services::write_path::stage_send::{self, ResendVerdict};
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::CheckSignBlob;
@@ -455,7 +482,8 @@ pub(crate) async fn is_held_session_end(
 /// The types of an ONLINE document over whose resting hold the register sells offline while the tax
 /// service cannot be asked (bd `PRRO_GATE-hdgz`): a sale, a return, service cash in and out, the
 /// cash advance to a card. A shift's opening or closing document is not here: the shift itself
-/// waits for it.
+/// waits for it. The same receipts are taken out when refused behind our own code request (module
+/// docs).
 const SOLD_OVER_DOC_TYPES: &[&str] = &[
     "SELL",
     "RETURN",
@@ -698,8 +726,19 @@ pub enum HeldOutcome {
     Kept(KeepReason),
     /// Not a hold this slice resolves; the probe audit row is the record.
     NotEligible { why: &'static str },
+    /// Refused: by whom, and what it left.
+    Refused { refusal: HeldRefusal },
+}
+
+/// What was refused ([`HeldOutcome::Refused`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeldRefusal {
     /// The completion refused (a concurrent resolution won the authority CAS) — nothing changed.
-    Refused { error: String },
+    Completion { error: String },
+    /// The tax service refused the receipt because it stands behind this register's own code
+    /// request: it is `REJECTED`, never registered, and the register is out of the stop
+    /// ([`refuse_behind_own_request`]).
+    BehindOwnRequest,
 }
 
 /// One attempt: the probe's evidence plus what was done with it.
@@ -933,25 +972,87 @@ async fn resolve_observed(
         Decision::Accept { server_fiscal_no } => (server_fiscal_no, PROOF_LAST_CHK),
         // E1a: the tax service shows its latest check is our predecessor — or, for the register's
         // first document, that it holds none: it does not hold the held document. Only this earns
-        // a resend.
-        Decision::Keep(KeepReason::Predecessor { .. } | KeepReason::NoChecksBeforeFirst) => {
-            match resend_arm(
-                pool,
-                view.dps,
-                view.fn_sign,
-                fiscal_number,
-                reservation_id,
-                &subject,
-                &ResendAuthority::held_resolver(),
-                moves_the_shift(online, &doc_type),
-            )
-            .await?
-            {
-                Ok(accepted) => accepted,
-                Err(reason) => return kept(pool, reservation_id, of_the_delivery, reason).await,
+        // a resend — and one thing more: our own lost code request stands where the held receipt was
+        // to go (`behind`). Then a refusal that says exactly that is the receipt's definite
+        // refusal (module docs).
+        Decision::Keep(reason) => {
+            let earned = matches!(
+                reason,
+                KeepReason::Predecessor { .. } | KeepReason::NoChecksBeforeFirst
+            );
+            let behind = match &reason {
+                KeepReason::AnotherOfOurs {
+                    reading:
+                        Reading::OwnRequest {
+                            state: RequestState::Outstanding,
+                        },
+                    ..
+                } if online && SOLD_OVER_DOC_TYPES.contains(&doc_type.as_str()) => {
+                    signed_before_the_request(pool, fiscal_number, document_id).await?
+                }
+                _ => None,
+            };
+            let said = match &behind {
+                Some(request) => resends_said(pool, reservation_id, request).await?,
+                None => ResendsSaid::Nothing,
+            };
+            let sent = match said {
+                ResendsSaid::Nothing if earned || behind.is_some() => {
+                    resend_arm(
+                        pool,
+                        view.dps,
+                        view.fn_sign,
+                        fiscal_number,
+                        reservation_id,
+                        &subject,
+                        &ResendAuthority::held_resolver(),
+                        moves_the_shift(online, &doc_type),
+                    )
+                    .await?
+                }
+                // Nothing earns a send, or the receipt behind the request was answered already:
+                // that answer stands, and there is never a second automatic send.
+                _ => Err(reason),
+            };
+            let refused = |request: &Ambiguity, reason: &KeepReason| match reason {
+                KeepReason::ResendRefused { code, detail } => {
+                    refused_behind(request, *code, detail)
+                }
+                _ => matches!(said, ResendsSaid::BehindTheRequest),
+            };
+            match (sent, behind) {
+                (Ok(accepted), _) => accepted,
+                (Err(reason), Some(request)) if refused(&request, &reason) => {
+                    let taken_out = refuse_behind_own_request(
+                        pool,
+                        fiscal_number,
+                        reservation_id,
+                        document_id,
+                        evidence.lnd,
+                        request,
+                        asked.shown_id(),
+                    )
+                    .await;
+                    let refusal = match taken_out {
+                        Ok(()) => HeldRefusal::BehindOwnRequest,
+                        Err(e) => {
+                            let error = format!("{e:#}");
+                            tracing::warn!(
+                                target: "prro::services::reconciliation::held_resolution",
+                                fiscal_number,
+                                %error,
+                                "the refused receipt could not be taken out — nothing changed"
+                            );
+                            HeldRefusal::Completion { error }
+                        }
+                    };
+                    return Ok(HeldOutcome::Refused { refusal });
+                }
+                (Err(reason), _) => {
+                    return kept(pool, reservation_id, of_the_delivery, reason).await
+                }
             }
         }
-        Decision::Keep(reason) => return kept(pool, reservation_id, of_the_delivery, reason).await,
     };
 
     if let Err(e) = accept_held_with_proof(
@@ -972,7 +1073,9 @@ async fn resolve_observed(
             "held resolution refused at the completion — nothing changed"
         );
         return Ok(HeldOutcome::Refused {
-            error: e.to_string(),
+            refusal: HeldRefusal::Completion {
+                error: e.to_string(),
+            },
         });
     }
 
@@ -984,6 +1087,191 @@ async fn resolve_observed(
         server_fiscal_no,
         document_state,
     })
+}
+
+/// The audit `event_type` (WARNING, entity `delivery_reservation`) of a receipt taken out as refused
+/// because it stood behind this register's own code request ([`refuse_behind_own_request`]).
+pub const HELD_REFUSED_BEHIND_OWN_REQUEST_EVENT: &str = "HELD_REFUSED_BEHIND_OWN_REQUEST";
+
+/// The outstanding lost code request the held receipt `document_id` was signed WITHOUT (bd
+/// `PRRO_GATE-7xpb`), or `None` — then the hold is a person's, as any other check of ours. All of:
+///   * the request is the register's outstanding one. The tax service's latest check is that very
+///     request (`RequestState::Outstanding`), so it WAS processed;
+///   * it was built on exactly what the receipt was: its `built_on` is the receipt's
+///     `previous_hash`. A register with nothing before the two (both `NULL`) is left to a person:
+///     what a refusal names then was never observed;
+///   * it left before the receipt was made — its first row (the intent, or the lost answer) is older
+///     than the receipt's `doc_prepared`;
+///   * no Z that still stands counted the receipt ([`NAMED_BY_A_STANDING_Z_SQL`]). Such a Z is
+///     signed with the receipt's money in it; refused here and rung again in the next shift, that
+///     money would be reported twice, and nobody would be told. That is a person's to weigh.
+///
+/// Reads only.
+async fn signed_before_the_request(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    document_id: DocumentId,
+) -> sqlx::Result<Option<Ambiguity>> {
+    let mut conn = pool.acquire().await?;
+    let request =
+        offline_code_replenish::outstanding_ambiguity_on(&mut conn, fiscal_number).await?;
+    let Some((request, built_on)) = request.and_then(|r| r.built_on.map(|b| (r, b))) else {
+        return Ok(None);
+    };
+    let behind: bool = sqlx::query_scalar(&format!(
+        "SELECT previous_hash IS ? AND NOT {NAMED_BY_A_STANDING_Z_SQL} AND EXISTS ( \
+             SELECT 1 FROM audit_log r JOIN audit_log d ON r.audit_id < d.audit_id \
+              WHERE r.entity_type = 'node_state' \
+                AND r.entity_id = fiscal_documents.fiscal_number \
+                AND r.event_type IN (?, ?) \
+                AND json_extract(r.event_payload_json, '$.request_sha256') = ? \
+                AND d.entity_type = 'fiscal_document' AND d.entity_id = ? \
+                AND d.event_type = 'doc_prepared') \
+         FROM fiscal_documents WHERE document_id = ?"
+    ))
+    .bind(&built_on[..])
+    .bind(offline_code_replenish::EVENT_CODES_REQUEST_INTENT)
+    .bind(offline_code_replenish::EVENT_CODES_REQUEST_AMBIGUOUS)
+    .bind(hex_lower(&request.request_sha256))
+    .bind(format!("{document_id:?}"))
+    .bind(&document_id.as_bytes()[..])
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(behind.then_some(request))
+}
+
+/// Does an answer to a resend say that the receipt stands behind `request`: `-12`, the tax service's
+/// tip (`store`) is the request, and what it read in the receipt (`chk`) is what the request was
+/// built on? BOTH hashes, each read by its own tag: with either one missing or another the refusal
+/// says something else, and nothing is concluded from it.
+fn refused_behind(request: &Ambiguity, code: Option<i32>, text: &str) -> bool {
+    code == Some(-12)
+        && mac_recovery::regex_extract_store_hash(text) == Some(request.request_sha256)
+        && mac_recovery::regex_extract_chk_hash(text)
+            .is_some_and(|chk| request.built_on == Some(chk))
+}
+
+/// What the resends of a held receipt have been answered so far ([`resends_said`]).
+enum ResendsSaid {
+    /// None was sent, or none was answered: an attempt without an answer is not a verdict.
+    Nothing,
+    /// One was refused exactly as [`refused_behind`] says.
+    BehindTheRequest,
+    /// One got any other answer.
+    SomethingElse,
+}
+
+/// The answers on record of this reservation's resends (`HELD_RESEND_RESULT`, whoever sent): a
+/// process that died between the answer and the transaction that acts on it is settled by the record
+/// and sends nothing again. Reads only.
+async fn resends_said(
+    pool: &SqlitePool,
+    reservation_id: ReservationId,
+    request: &Ambiguity,
+) -> sqlx::Result<ResendsSaid> {
+    #[allow(clippy::type_complexity)]
+    let answers: Vec<(Option<String>, Option<i32>, Option<String>)> = sqlx::query_as(
+        "SELECT json_extract(event_payload_json, '$.verdict'), \
+                json_extract(event_payload_json, '$.code'), \
+                json_extract(event_payload_json, '$.text') \
+         FROM audit_log \
+         WHERE entity_type = 'delivery_reservation' AND entity_id = ? AND event_type = ?",
+    )
+    .bind(hex_lower(&reservation_id))
+    .bind(HELD_RESEND_RESULT_EVENT)
+    .fetch_all(pool)
+    .await?;
+    if answers
+        .iter()
+        .any(|(_, code, text)| refused_behind(request, *code, text.as_deref().unwrap_or_default()))
+    {
+        return Ok(ResendsSaid::BehindTheRequest);
+    }
+    let answered = |verdict: &Option<String>| verdict.as_deref() != Some("Unanswered");
+    Ok(
+        match answers.iter().any(|(verdict, ..)| answered(verdict)) {
+            true => ResendsSaid::SomethingElse,
+            false => ResendsSaid::Nothing,
+        },
+    )
+}
+
+/// The receipt the tax service refused because it stands behind this register's own code request, in
+/// ONE `BEGIN IMMEDIATE` (any failure rolls all of it back, and the next pass starts from the record):
+///   * the receipt `SENDING → REJECTED`, the hold closed, the register out of the stop
+///     (`delivery_reservation::refuse_held_tx`) — what a definite refusal of a first send before the
+///     number leaves, and the seed untouched by it;
+///   * the lost request confirmed (`offline_code_replenish::confirm_late_tx`, the chain's mover 4) —
+///     unless offline documents stand over the receipt: then the drain re-chains them onto the
+///     request and settles it with them (`rechain`);
+///   * the receipt's request `REJECTED`, by the same step as after a first send's refusal: a repeat of
+///     its key is told "not issued", and the cash program rings the receipt again under a new one;
+///   * one [`HELD_REFUSED_BEHIND_OWN_REQUEST_EVENT`] row.
+async fn refuse_behind_own_request(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    reservation_id: ReservationId,
+    document_id: DocumentId,
+    lnd: i64,
+    request: Ambiguity,
+    last_chk_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let fiscal_number = fiscal_number.to_string();
+    let cleared = offline_code_replenish::cleared_row(
+        &fiscal_number,
+        &request,
+        "processed",
+        last_chk_id,
+        offline_code_replenish::TRIGGER_HELD_DOCUMENT,
+        RequestedBy::Service,
+    );
+    with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            let refused = refuse_held_tx(tx, reservation_id).await?;
+            let settled = refused.undelivered_tail.is_empty();
+            if settled
+                && !offline_code_replenish::confirm_late_tx(tx, &fiscal_number, &request, cleared)
+                    .await?
+            {
+                anyhow::bail!("the chain seed is not what the lost code request was built on");
+            }
+            let request_id: Vec<u8> =
+                sqlx::query_scalar("SELECT request_id FROM fiscal_documents WHERE document_id = ?")
+                    .bind(&document_id.as_bytes()[..])
+                    .fetch_one(&mut **tx)
+                    .await?;
+            let request_id = <[u8; 16]>::try_from(request_id.as_slice())
+                .map_err(|_| anyhow::anyhow!("request_id != 16 bytes"))?;
+            // `false`: the inbox reaper has closed the row already.
+            ingress_inbox::mark_rejected_if_processing_tx(tx, &request_id).await?;
+            let entity = hex_lower(&reservation_id);
+            let payload = serde_json::json!({
+                "fiscal_number": fiscal_number,
+                "reservation_id": entity,
+                "document_id": hex_lower(document_id.as_bytes()),
+                "lnd": lnd,
+                "request_id": hex_lower(&request_id),
+                "request_sha256": hex_lower(&request.request_sha256),
+                "previous_hash": request.built_on.as_ref().map(|h| hex_lower(h)),
+                "request_settled": settled,
+                "undelivered_behind_it": refused.undelivered_tail.len(),
+                "mode_target": refused.mode_target.as_str(),
+            })
+            .to_string();
+            audit_log::append_tx(
+                tx,
+                "delivery_reservation",
+                &entity,
+                HELD_REFUSED_BEHIND_OWN_REQUEST_EVENT,
+                Severity::Warning,
+                Some(HELD_RESOLVER_ACTOR),
+                Some(&payload),
+            )
+            .await?;
+            Ok::<(), anyhow::Error>(())
+        })
+    })
+    .await
 }
 
 /// The audit `event_type` (WARNING, entity `delivery_reservation`, once per reservation) of a pass
@@ -1127,7 +1415,8 @@ pub(crate) const PROOF_RESEND_DUPLICATE_REFUSAL: &str = "resend_duplicate_refusa
 const PROOF_RESEND_SHIFT_STATE_REFUSAL: &str = "resend_shift_state_refusal";
 
 /// E1a — the resend arm, entered only on `Keep(Predecessor)` or `Keep(NoChecksBeforeFirst)`: this
-/// resolver's and the operator's «Передати ще раз»'s, by their `authority`.
+/// resolver's and the operator's «Передати ще раз»'s, by their `authority`; and this resolver's
+/// over a receipt behind our own code request ([`signed_before_the_request`]).
 /// `Ok(Ok((id, proof)))`: accept with that id; `Ok(Err(reason))`: the hold stays.
 /// `moves_the_shift`: [`moves_the_shift`] of the document.
 #[allow(clippy::too_many_arguments)]

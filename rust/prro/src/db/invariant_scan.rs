@@ -1567,7 +1567,8 @@ async fn recounted_receipts_under_a_z_kop(
 ///
 /// Everything it asks is on record already. WHEN the drawer was handed on: at the open of the next
 /// shift beside this one, its `SHIFT_DETACHED_PENDING_DRAIN` row — that shift's opening was fixed
-/// there and is never rewritten, whatever drawer the drain stores for this one later; with no such
+/// there and is never rewritten, whatever drawer the drain stores for this one later (not the row
+/// of an opening that was never issued: it was taken back, its shift `ERROR`); with no such
 /// row, when the drawer was stored. After an offline Z: the `OFFLINE_SESSION_CLOSED` row of its
 /// offline session, written in the transaction that stores it. After an ONLINE Z the drawer is
 /// stored with its `Sending → Sent` CAS: dated by the Z's `STAGE_SEND_RESULT` row (the taken answer,
@@ -1610,6 +1611,9 @@ async fn recounted_in_shift_kop(pool: &SqlitePool, shift_id_hex: &str) -> sqlx::
                                 AND d.shift_id = z.shift_id \
          LEFT JOIN audit_log o ON o.entity_type = 'shift' AND o.entity_id = ?1 \
                          AND o.event_type = 'SHIFT_DETACHED_PENDING_DRAIN' \
+                         AND COALESCE(json_extract(o.event_payload_json, '$.new_shift_id'), '') \
+                             NOT IN (SELECT lower(hex(shift_id)) FROM shifts \
+                                     WHERE state = 'ERROR') \
          LEFT JOIN audit_log c ON c.entity_type = 'offline_session' \
                          AND c.entity_id = lower(hex(z.offline_session_id)) \
                          AND c.event_type = 'OFFLINE_SESSION_CLOSED' \

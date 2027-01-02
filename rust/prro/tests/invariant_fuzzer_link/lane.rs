@@ -114,6 +114,8 @@ pub mod registration;
 pub mod rounding;
 #[path = "session_end.rs"]
 pub mod session_end;
+#[path = "signing.rs"]
+pub mod signing;
 #[path = "terminal.rs"]
 pub mod terminal;
 
@@ -289,6 +291,12 @@ pub enum Op {
     /// The start variant: the config's `[offline] auto_enter_on_not_registered` is on
     /// ([`registration`]). Taken by [`Case::new`], wherever it stands.
     OfflineOnNotRegistered,
+    /// The register's key signs `signs` more documents, does not sign the next one, and works again
+    /// ([`signing`]).
+    KeyFails {
+        reg: usize,
+        signs: u8,
+    },
 }
 
 impl Op {
@@ -443,6 +451,7 @@ pub fn case(regs: usize) -> impl Strategy<Value = Vec<Op>> {
                 total += *n;
             }
         }
+        let ops = signing::with_a_failing_key(ops);
         rounding::with_rounding(ops)
     })
 }
@@ -702,6 +711,14 @@ struct Stats {
 
 static STATS: Mutex<Option<Stats>> = Mutex::new(None);
 
+/// What [`Person::count`] counted under `name` in this process (one test).
+pub fn counted(name: &str) -> usize {
+    let guard = STATS.lock().unwrap();
+    (guard.as_ref())
+        .and_then(|s| s.person.get(name).copied())
+        .unwrap_or(0)
+}
+
 /// Every reach counter the design's §6 asks for: a zero after a run of at least 256 new cases is a
 /// generator defect and fails it; on a smaller sample it is marked in the summary.
 pub const REACH: &[&str] = &[
@@ -901,6 +918,9 @@ pub struct Case {
     refused_ends: HashMap<String, ([u8; 32], u64)>,
     /// The registers an END of which was refused.
     had_a_refused_end: HashSet<String>,
+    /// A register's last END, when nobody signed it: how many were made, and when the key last did
+    /// not sign.
+    unsigned_ends: HashMap<String, (i64, u64)>,
     /// The ENDs refused `-5` in this step: the send stage writes one Critical row for each.
     refused_in_this_step: usize,
     /// A register's shifts before the round in which a document of its backlog may be refused
@@ -921,6 +941,9 @@ pub struct Case {
     pub unmasked: bool,
     /// The violations P12 judged at the end of the case.
     pub p12_seen: Vec<terminal::Hit>,
+    /// The last request was refused because the key did not sign its document ([`signing`]): an
+    /// offline one, or not.
+    nobody_signed_it: Option<bool>,
 }
 
 impl Case {
@@ -982,6 +1005,7 @@ impl Case {
             stood: registration::Stood::default(),
             refused_ends: HashMap::new(),
             had_a_refused_end: HashSet::new(),
+            unsigned_ends: HashMap::new(),
             refused_in_this_step: 0,
             before_the_stop: HashMap::new(),
             stops: HashMap::new(),
@@ -991,7 +1015,9 @@ impl Case {
             key_was_free: false,
             unmasked: false,
             p12_seen: Vec::new(),
+            nobody_signed_it: None,
         };
+        signing::every_key_works();
         let elsewhere: BTreeSet<usize> = ops
             .iter()
             .filter_map(|op| match op {
@@ -1165,6 +1191,7 @@ impl Case {
         let asked_with = format!("{:?}", self.lane.link.state());
         let told = self.p13_ask(reg, idem).await;
         let before_the_note = self.before_the_note(reg, idem).await;
+        let stood = self.before_the_signature(reg).await;
         let answer = self.lane.submit(reg, body).await;
         self.the_off_table_note(reg, body, before_the_note, answer.is_some())
             .await;
@@ -1218,6 +1245,7 @@ impl Case {
                 None => "the process died".into(),
             }
         ));
+        self.s1_s2_nobody_signed(reg, stood, answer.as_ref()).await;
         ans
     }
 
@@ -1415,6 +1443,7 @@ impl Case {
             }
             Op::DocRefused { reg, nth } => self.a_document_will_be_refused(*reg, *nth).await,
             Op::OtherProgramBefore { .. } | Op::Codes(_) | Op::OfflineOnNotRegistered => {}
+            Op::KeyFails { reg, signs } => self.key_fails(*reg, *signs),
         }
     }
 
@@ -1441,6 +1470,7 @@ impl Case {
                 self.d2_a_round_leaves_none_returning(&returning).await;
             }
             self.e1_the_next_end().await;
+            self.unsigned_by_the_gateway_itself().await;
             self.the_glitches_pass();
             self.p11_printed_hashes(&events).await;
             for (reg, hold) in holds.iter().enumerate() {
@@ -1656,6 +1686,7 @@ impl Case {
         self.look_at_events(&events).await;
         self.registration_look(&events).await;
         self.e1_the_next_end().await;
+        self.unsigned_by_the_gateway_itself().await;
         self.d3_d4_the_ledger().await;
         self.p11_printed_hashes(&events).await;
         let calls = self.lane.link.take_codes_calls();
@@ -1738,12 +1769,14 @@ impl Case {
             }
         }
         self.p1_ledger("after the step").await;
+        self.h1_refused_behind_our_request(&rows).await;
         self.p2_server_holds_what_was_issued().await;
         self.p15_cash_lines().await;
         self.reads_state().await;
         self.p10_codes(&rows, &calls).await;
         let mut admitted = self.codes_rows_admitted(&rows, &calls).await;
         admitted.extend(self.rows_of_a_refused_end(&rows));
+        admitted.extend(self.rows_of_the_spent_ends(&rows).await);
         // (A start's drain may meet the refusal too.)
         self.refusals_met();
         admitted.extend(self.rows_of_a_refused_document(&rows));
@@ -2115,7 +2148,7 @@ impl Case {
         if a_persons || (refused_code.is_some() && self.shift_cancelled_by_a_ruling(reg).await) {
             return;
         }
-        // The next END of its session waits for its hour (bd `PRRO_GATE-ljsc`).
+        // The next END of its session waits for its hour (bd `PRRO_GATE-ljsc`), or for the key.
         let waits = refused_code.is_some() && self.waits_for_the_next_end(reg).await;
         // Stopped over a document the tax service refused and asked for cash out of the drawer: the
         // cash floor is looked at before the node, and with no shift at work the drawer reads 0.
@@ -2123,6 +2156,8 @@ impl Case {
             .is_some_and(|code| registration::is_the_cash_floors(self.asked, code))
             && self.waits_for_a_ruling(reg, &now);
         let waits = waits || drawer_first;
+        // Nobody signed this very document (its answer and its state are S1's).
+        let waits = waits || self.nobody_signed_it.is_some();
         let r = &self.w.regs[reg];
         let demanded = !waits
             && (self.w.rounds_since_change >= K || !r.in_delivery_at_change)
@@ -2170,6 +2205,7 @@ impl Case {
         }
         self.note("the settle: LinkUp".into());
         self.reads_all_clear();
+        signing::every_key_works();
         for r in &self.lane.registers {
             self.lane.link.refuse_ends(&r.fn_id, 0, 0);
             self.lane.link.refuse_document(&r.fn_id, None);
@@ -2321,6 +2357,7 @@ impl Case {
         .fetch_one(pool)
         .await
         .unwrap();
+        let stuck = stuck - self.openings_nobody_signed(fn_id).await;
         if stuck > 0 {
             return Err("a shift in manual reconciliation or ERROR".into());
         }

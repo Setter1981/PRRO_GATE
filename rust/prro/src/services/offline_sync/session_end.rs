@@ -5,8 +5,9 @@
 //! ([`internal_attempts`]): the first key is one per OFFLINE SESSION (not per register — a later
 //! session's END would meet the first one's request id — and not per shift), the next ones carry
 //! their ordinal. A new attempt is a NEW document, and is made only when the previous one can no
-//! longer be the real END: the tax service definitely refused it before it had a number, or a person
-//! ruled it "not accepted". Otherwise the previous attempt stands and there is no second END.
+//! longer be the real END: the cashier's key did not sign it (`ABORTED`, never issued), the tax
+//! service definitely refused it before it had a number, or a person ruled it "not accepted".
+//! Otherwise the previous attempt stands and there is no second END.
 //!
 //! The END's row carries no `offline_session_id` (it is an online issuance), so whoever asks "which
 //! document is this session's END" asks [`of_session`]. The key is this file's own.
@@ -14,10 +15,14 @@
 //! Who makes the next attempt:
 //! * a person, at once and as often as they like — «Передати ще раз»
 //!   (`reconciliation::delivery_retry`);
-//! * the drain by itself — not sooner than [`RETRY_GAP_SECS`] after the refusal, and only while
-//!   fewer than [`internal_attempts::MAX_ATTEMPTS`] were made in all ([`due`]).
+//! * the drain by itself, only while fewer than [`internal_attempts::MAX_ATTEMPTS`] were made in all
+//!   ([`due`]): after an END the tax service refused (or a person ruled out) not sooner than
+//!   [`RETRY_GAP_SECS`]; after one nobody signed as soon as the cashier's key signs again — the
+//!   register sells nothing meanwhile, and there is nothing to wait for but the key.
 //!
-//! Between a refusal and the next attempt a drain tick reads and writes nothing.
+//! Between a dead END and the next attempt a drain tick writes nothing. After a refused one it only
+//! reads; after one nobody signed it also asks the key, outside any transaction
+//! (`stage_sign::key_signs`).
 
 use sqlx::{SqliteConnection, SqlitePool};
 
@@ -35,6 +40,9 @@ pub(crate) const RETRY_GAP_SECS: i64 = 3600;
 /// One row per refused END (entity `offline_session`): the attempt, the document, the tax
 /// service's code and words.
 pub(crate) const REFUSED_EVENT: &str = "OFFLINE_SESSION_END_REFUSED";
+/// One row per END the cashier's key did not sign (entity `offline_session`), written with its
+/// abort: the attempt, the document, its `lnd`, the signer's error.
+pub(crate) const NOT_SIGNED_EVENT: &str = "OFFLINE_SESSION_END_NOT_SIGNED";
 /// The drain's own attempts at a session's END are used up (entity `offline_session`), once.
 pub(crate) const ATTEMPTS_EXHAUSTED_EVENT: &str = "OFFLINE_END_ATTEMPTS_EXHAUSTED";
 
@@ -75,6 +83,12 @@ impl SessionEnd {
     /// (in manual reconciliation, also with a number: a check that was not ours came back for it).
     pub(crate) fn undecided(&self) -> bool {
         !self.dead && (!self.issued || self.state == DocState::RequiresManualReconciliation)
+    }
+
+    /// Why it is dead: the cashier's key did not sign it, so the tax service never saw it. Any other
+    /// dead END the tax service refused, or a person ruled out.
+    pub(crate) fn never_signed(&self) -> bool {
+        self.state == DocState::Aborted
     }
 }
 
@@ -159,16 +173,26 @@ pub(crate) async fn claim_tx(
     })
 }
 
-/// May the drain make the attempt after the dead `end` by itself now? Not sooner than
-/// [`RETRY_GAP_SECS`] after the refusal, by SQLite's clock on the dead row's `updated_at` (its last
-/// write is the refusal: a dead document is not written again, and a restart does not touch it).
-/// Once the attempts are used up: never, with one [`ATTEMPTS_EXHAUSTED_EVENT`] row.
+/// May the drain make the attempt after a dead END by itself? [`due`]'s answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Due {
+    Now,
+    /// Now, if the cashier's key signs (`stage_sign::key_signs`, the caller's to ask: it is crypto).
+    IfTheKeySigns,
+    NotYet,
+}
+
+/// May the drain make the attempt after the dead `end` by itself now? Once the attempts are used up:
+/// never, with one [`ATTEMPTS_EXHAUSTED_EVENT`] row. After an END nobody signed: as soon as the key
+/// signs. After any other: not sooner than [`RETRY_GAP_SECS`] after it died, by SQLite's clock on the
+/// dead row's `updated_at` (its last write is the refusal or the ruling: a dead document is not
+/// written again, and a restart does not touch it).
 pub(crate) async fn due(
     pool: &SqlitePool,
     fiscal_number: &str,
     session: OfflineSessionId,
     end: &SessionEnd,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Due> {
     if end.attempt >= internal_attempts::MAX_ATTEMPTS {
         let session_hex = hex_encode_lower(session.as_bytes());
         // Read first: a tick after the row was written opens no write transaction.
@@ -195,9 +219,12 @@ pub(crate) async fn due(
             })
             .await?;
         }
-        return Ok(false);
+        return Ok(Due::NotYet);
     }
-    Ok(sqlx::query_scalar(
+    if end.never_signed() {
+        return Ok(Due::IfTheKeySigns);
+    }
+    let waited: bool = sqlx::query_scalar(
         "SELECT COALESCE(CAST(strftime('%s', 'now') AS INTEGER) \
                          - CAST(strftime('%s', updated_at) AS INTEGER) >= ?, 0) \
          FROM fiscal_documents WHERE document_id = ?",
@@ -205,13 +232,15 @@ pub(crate) async fn due(
     .bind(RETRY_GAP_SECS)
     .bind(DbDocumentId(end.document_id))
     .fetch_one(pool)
-    .await?)
+    .await?;
+    Ok(if waited { Due::Now } else { Due::NotYet })
 }
 
-/// The END of the session being delivered, refused, and no other in its place.
+/// The dead END of the session being delivered, and no other in its place.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RefusedEnd {
     pub(crate) session: OfflineSessionId,
+    /// Refused, or never signed: [`SessionEnd::never_signed`].
     pub(crate) end: SessionEnd,
     /// The tax service's code, when its answer carried one.
     pub(crate) code: Option<i64>,
@@ -237,8 +266,8 @@ pub(crate) async fn of_the_session_delivered(
     Ok(end.map(|end| (session, end)))
 }
 
-/// "The register's session cannot be closed because its END was refused": the register's `DRAINING`
-/// session whose END's last attempt is dead. Derived, never stored: it is gone when an attempt
+/// "The register's session cannot be closed because its END was refused, or never signed": the
+/// register's `DRAINING` session whose END's last attempt is dead. Derived, never stored: it is gone when an attempt
 /// stands or the session is closed. Read by the status, the maintenance page and «Передати ще раз».
 pub(crate) async fn refused_end(
     conn: &mut SqliteConnection,

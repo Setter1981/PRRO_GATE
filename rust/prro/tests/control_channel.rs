@@ -242,6 +242,37 @@ async fn refusals_are_audited_and_change_nothing() {
     service.stop().await;
 }
 
+/// Any program of this computer can call the channel without the key, thousands of times: every
+/// call is refused, and the ledger gets one row per reason in a minute.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flood_of_refused_calls_leaves_one_row_per_reason() {
+    let stand = stand(true).await;
+    set_mode(&stand.pool, "STOP_MODE").await;
+    let service = Service::start(&stand, true).await;
+    let ch = service.channel.as_ref().unwrap();
+    let good = serde_json::to_string(&reset()).unwrap();
+    for _ in 0..30 {
+        let (status, _) = raw_post(ch.addr, "/v1/action", vec![], good.clone()).await;
+        assert_eq!(status, 401);
+        let (status, _) = raw_post(
+            ch.addr,
+            "/v1/other",
+            vec![(KEY_HEADER, ch.key.clone())],
+            good.clone(),
+        )
+        .await;
+        assert_eq!(status, 404);
+    }
+    let refused = rows(&stand.pool, control::REFUSED_EVENT).await;
+    assert_eq!(refused.len(), 2, "one row per reason: {refused:?}");
+    for (_, _, payload) in &refused {
+        let payload: serde_json::Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(payload["suppressed"], 0, "nothing was left out before it");
+    }
+    assert_eq!(mode(&stand.pool).await, "STOP_MODE");
+    service.stop().await;
+}
+
 #[tokio::test]
 async fn only_a_loopback_address_is_bound() {
     for (listen, loopback) in [

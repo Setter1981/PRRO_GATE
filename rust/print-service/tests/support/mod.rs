@@ -27,7 +27,17 @@ impl Service {
         Service::start_with(settings).await
     }
 
+    /// The stub printers are on this computer, where a request may describe none by default.
     pub async fn start_with(settings: Settings) -> Service {
+        Service::start_as_is(Settings {
+            allow_local_described_printers: true,
+            ..settings
+        })
+        .await
+    }
+
+    /// With these settings and nothing else.
+    pub async fn start_as_is(settings: Settings) -> Service {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = oneshot::channel::<()>();

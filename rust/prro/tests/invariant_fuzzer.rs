@@ -86,6 +86,9 @@ mod refusals;
 // Whom a request names: nobody, the shift's opener, another cashier (bd PRRO_GATE-52qe).
 #[path = "invariant_fuzzer/cashier_named.rs"]
 mod cashier_named;
+// A key that signs nothing for one document, then works again (bd PRRO_GATE-yeue).
+#[path = "invariant_fuzzer/signing.rs"]
+mod signing;
 
 use slice3::S3Op;
 
@@ -6566,6 +6569,10 @@ async fn s3_step_not_held(
     model.suspected = s3.books.is_suspected();
     let over_a_closed_shift = outage_days::asked_over_a_closed_shift(model, step);
     let class = Box::pin(s3_step_inner(ctx, model, s3, step, st)).await;
+    // The key fails at the next step or not at all, whatever became of that step.
+    if !matches!(step, S3Op::Core(Op::KeyFails { .. })) {
+        ctx.key.end();
+    }
     if class.is_some() {
         over_a_closed_shift.into_iter().for_each(interp::cover);
         time_after_step(ctx, model, s3, &before, &format!("{step:?}")).await;
@@ -7707,7 +7714,11 @@ async fn harness_step(
     model.current_shift_known = ctx.current_shift_known().await;
     let settled_before = ctx.codes_settled_before_a_document().await;
     let answer = refusals::expected(model, op);
+    // Bd PRRO_GATE-yeue — the document of this step nobody signs, if its key fails.
+    let unsigned = signing::Failing::before_a_step(ctx, model, op).await;
+    let answer = unsigned.as_ref().map_or(answer, signing::Failing::answer);
     let real = interp::run_op(ctx, op).await;
+    signing::after_the_request(ctx, unsigned.as_ref(), op, &real);
     refusals::check(answer, &real, op);
     if is_start {
         tip_guard::assert_no_block_on_agreeing_chains(ctx, tip_blocks_before, op).await;
@@ -7765,6 +7776,10 @@ async fn harness_step(
             }
             _ => model.apply(op),
         };
+    let expected = match &unsigned {
+        Some(unsigned) => unsigned.outcome(model),
+        None => expected,
+    };
     // PRRO_GATE-91b — the time gate's answer is exactly the model's (refused for the predicted
     // limit, or not refused for any limit).
     time_refusal_check(&real, model.time.refusal, &format!("{op:?}"));
@@ -8533,6 +8548,10 @@ async fn harness_step(
         }
     }
 
+    if let Some(unsigned) = &unsigned {
+        unsigned.check_after(ctx, op).await;
+    }
+
     // Paid receipts (audit row 20) — the conversion's refusal, the drawer net of change and the
     // Z's payment forms, each against the model's own derivation.
     paid_receipt_checks(
@@ -8961,6 +8980,7 @@ proptest! {
     #[test]
     fn harness_online_seeded(ops in strategy::op_sequence(), lifted in strategy::lifted()) {
         let _case = stop_oracle::case("harness_online_seeded");
+        let ops = signing::with_a_failing_key(ops);
         _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_in_regime(&ops, false, false, lifted);
     }
@@ -8970,6 +8990,7 @@ proptest! {
     #[test]
     fn harness_offline_seeded(ops in strategy::op_sequence(), lifted in strategy::lifted()) {
         let _case = stop_oracle::case("harness_offline_seeded");
+        let ops = signing::with_a_failing_key(ops);
         _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_in_regime(&ops, true, false, lifted);
     }
@@ -8985,6 +9006,7 @@ proptest! {
         lifted in strategy::lifted(),
     ) {
         let _case = stop_oracle::case("harness_carry_seeded");
+        let ops = signing::with_a_failing_key(ops);
         _case.input(format!("ops = {ops:?}, offline = {offline}, lifted = {lifted:?}"));
         drive_in_regime(&ops, offline, true, lifted);
     }
@@ -9010,6 +9032,7 @@ proptest! {
         lifted in strategy::lifted(),
     ) {
         let _case = stop_oracle::case("harness_multi_fn_online_seeded");
+        let ops = signing::with_a_failing_key(ops);
         _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_multi_in_regime(&ops, false, lifted);
     }
@@ -9022,6 +9045,7 @@ proptest! {
         lifted in strategy::lifted(),
     ) {
         let _case = stop_oracle::case("harness_multi_fn_mixed_seeded");
+        let ops = signing::with_a_failing_key(ops);
         _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_multi_in_regime(&ops, true, lifted);
     }
@@ -9157,6 +9181,7 @@ proptest! {
     #[test]
     fn harness_slice3(case in slice3::s3_case(), lifted in strategy::lifted()) {
         let _case = stop_oracle::case("harness_slice3");
+        let case = (case.0, signing::with_a_failing_key(case.1));
         _case.input(format!("case = {case:?}, lifted = {lifted:?}"));
         drive_s3_in_regime(case.0, &case.1, lifted);
     }
@@ -9180,6 +9205,7 @@ proptest! {
         lifted in strategy::lifted(),
     ) {
         let _case = stop_oracle::case("harness_slice3_multi_fn");
+        let ops = signing::with_a_failing_key(ops);
         _case.input(format!("ops = {ops:?}, lifted = {lifted:?}"));
         drive_s3_multi_in_regime(&ops, lifted);
     }
@@ -9334,6 +9360,8 @@ proptest! {
     #[test]
     fn harness_outage_days(case in outage_days::outage_case()) {
         let _case = stop_oracle::case("harness_outage_days");
+        let steps = signing::with_a_failing_key(case.steps.clone());
+        let case = outage_days::OutageCase { steps, ..case };
         _case.input(format!("case = {case:?}"));
         drive_outage(&case);
     }
@@ -9354,6 +9382,8 @@ proptest! {
     #[test]
     fn harness_outage_days_multi_fn(case in outage_days::two_register_case()) {
         let _case = stop_oracle::case("harness_outage_days_multi_fn");
+        let steps = signing::with_a_failing_key(case.steps.clone());
+        let case = outage_days::TwoRegisterCase { steps, ..case };
         _case.input(format!("case = {case:?}"));
         drive_outage_multi(&case);
     }
@@ -9671,6 +9701,39 @@ fn a_held_sale_is_asked_about_and_not_sent_while_a_suspicion_stands() {
             ]
         );
     });
+}
+
+/// The unseeded run's case (`harness_registration_multi_fn`, `cc 6dd12c16…`), shortest form: a code
+/// request whose answer was lost, then a suspicion over the online register. A sale is refused for
+/// the suspicion, but the question before it — about the lost request — is asked: a tax service
+/// that struck the register off says nothing and the request stays lost; one that answered `-13` by
+/// mistake names it, the seed moves to it, and the sale after the suspicion stands on it.
+#[test]
+fn a_lost_code_request_is_asked_about_under_a_suspicion() {
+    use registration::Step::{Ask, Glitch, OffTheBooks};
+    let sale = || S3Op::Core(Op::OnlineSell(DpsScript::ack_path()));
+    for (first, settled) in [(OffTheBooks, 0), (Glitch, 1)] {
+        s3_rt().block_on(async {
+            let (mut ctx, mut model, mut s3) = s3_fixture(slice3::Scenario::OnlinePlain).await;
+            let mut st = CrashState::default();
+            let lost = S3Op::Core(Op::Replenish(ReplenishLeaf::AmbiguousUnasked));
+            for step in [lost, S3Op::Registration(first), sale()] {
+                let class = s3_step_by(&mut ctx, &mut model, &mut s3, &step, &mut st).await;
+                assert!(class.is_some(), "{step:?} was not run");
+            }
+            assert_eq!(ctx.codes_settled_before_a_document().await, settled);
+            assert_eq!(ctx.unsettled_codes().is_set(ctx.fn_id()), settled == 0);
+            assert_eq!(model.pending_t112.is_some(), settled == 0);
+            if first == Glitch {
+                let docs = ctx.read_ledger().await.len();
+                for step in [S3Op::Registration(Ask), sale()] {
+                    let class = s3_step_by(&mut ctx, &mut model, &mut s3, &step, &mut st).await;
+                    assert!(class.is_some(), "{step:?} was not run");
+                }
+                assert_eq!(ctx.read_ledger().await.len(), docs + 1, "the sale");
+            }
+        });
+    }
 }
 
 /// The delivery of an outage is answered `-13` at its last receipt, and at the END of the session:
@@ -11934,7 +11997,7 @@ fn teeth_o5_artifact_flags_non_stuck_sending() {
     );
 }
 
-/// `oracle::scan`'s one excuse is keyed by the shift: of two registers whose shift rests CLOSED
+/// `oracle::scan`'s first excuse is keyed by the shift: of two registers whose shift rests CLOSED
 /// over a Z a person ruled out, the one the fuzzer's shortcut closed is excused, and the one
 /// closed otherwise (bd PRRO_GATE-4j3w) stays reported — also once the shortcut has run over it.
 #[tokio::test]
@@ -11970,6 +12033,116 @@ async fn teeth_shortcut_excuse_is_only_for_the_shifts_it_closed() {
     }
     assert!(oracle::check_mirrors(&b.pool).await.is_err());
     assert_eq!(oracle::take_shortcut_excused(), 1, "counted once a shift");
+}
+
+/// A `CARRY` register's days: a sale, an offline Z, `between`, the next shift opened before the
+/// delivery, and the delivery. The register, and its shifts `(state, stored drawer)` in order.
+async fn the_next_shift_before_the_delivery(
+    between: &[S3Op],
+) -> (interp::FuzzCtx, Vec<(String, i64)>) {
+    let lifted = time_model::Lifted::default();
+    let (mut ctx, mut model, mut s3) = outage_fixture(20, true, lifted).await;
+    let mut st = CrashState::default();
+    let mut steps = vec![S3Op::Core(Op::OfflineSell), S3Op::Core(Op::OfflineZReport)];
+    steps.extend_from_slice(between);
+    steps.push(S3Op::OfflineShiftOpenBy(0));
+    for step in &steps {
+        let class = s3_step_by(&mut ctx, &mut model, &mut s3, step, &mut st).await;
+        assert!(class.is_some(), "{step:?} was not run");
+    }
+    let _ = interp::run_op(&mut ctx, &Op::GoOnline(DpsScript::ack_path())).await;
+    let shifts = sqlx::query_as(
+        "SELECT state, cash_balance_kop FROM shifts WHERE fiscal_number = ? ORDER BY rowid",
+    )
+    .bind(ctx.fn_id())
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    (ctx, shifts)
+}
+
+/// `oracle::scan`'s second excuse (`harness_outage_days_multi_fn`, `cc dafd75c9…`): the shortcut
+/// closes a shift over its undelivered offline Z and stores no drawer; the next shift of a `CARRY`
+/// register opens without its cash, and once the Z is delivered the scan's own skip does not know
+/// the shift any more. Excused there and counted.
+#[test]
+fn a_drawer_the_shortcut_did_not_hand_on_is_excused() {
+    use prro::db::invariant_scan::Violation::CashAnchorDrift as Drift;
+    s3_rt().block_on(async {
+        let hand = [S3Op::Core(Op::SellWithClosedShift)];
+        let (ctx, shifts) = the_next_shift_before_the_delivery(&hand).await;
+        let expected = [("CLOSED".to_string(), 0), ("OPENED".to_string(), 0)];
+        assert_eq!(shifts, expected);
+        let all = prro::db::invariant_scan::scan(&ctx.pool).await.unwrap();
+        assert!(
+            matches!(&all[..], [Drift { stored: 0, re_derived, .. }]
+                if *re_derived == model::CASH_AMOUNT_KOP),
+            "to the scanner itself: {all:?}"
+        );
+        let _ = oracle::take_shortcut_excused();
+        oracle::assert_clean(&ctx.pool).await;
+        assert_eq!(oracle::take_shortcut_excused(), 1);
+    });
+}
+
+/// And nowhere else: production opens the next shift beside the closing one with its drawer, and a
+/// drawer that differs on such a register is reported.
+#[test]
+fn a_drawer_production_did_not_hand_on_is_not_excused() {
+    use prro::db::invariant_scan::Violation::CashAnchorDrift as Drift;
+    s3_rt().block_on(async {
+        let (ctx, shifts) = the_next_shift_before_the_delivery(&[]).await;
+        let kop = model::CASH_AMOUNT_KOP;
+        let expected = [("CLOSED".to_string(), kop), ("OPENED".to_string(), kop)];
+        assert_eq!(shifts, expected);
+        oracle::assert_clean(&ctx.pool).await;
+        sqlx::query("UPDATE shifts SET cash_balance_kop = 0 WHERE state = 'OPENED'")
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+        let _ = oracle::take_shortcut_excused();
+        let reported = oracle::scan(&ctx.pool).await.unwrap();
+        assert!(
+            matches!(&reported[..], [Drift { stored: 0, .. }]),
+            "{reported:?}"
+        );
+        assert_eq!(oracle::take_shortcut_excused(), 0);
+    });
+}
+
+/// The drain's tick under a suspicion over a register with no session to go on in
+/// (`harness_registration`, `cc f3109416…`): its session is delivered and closed, `GOING_ONLINE` is
+/// the interpreter's hand. Nothing changes, and a session that is over is the same to the lane
+/// whether the model holds it as none or as `CLOSED`.
+#[test]
+fn a_drain_tick_under_a_suspicion_with_the_session_over_changes_nothing() {
+    s3_rt().block_on(async {
+        let (mut ctx, mut model, mut s3) = s3_fixture(slice3::Scenario::OfflinePlain).await;
+        let mut st = CrashState::default();
+        for step in [
+            S3Op::Core(Op::OfflineSell),
+            S3Op::Core(Op::GoOnline(DpsScript::ack_path())),
+            S3Op::Core(Op::OfflineSellDuringGoingOnline),
+            S3Op::Registration(registration::Step::Glitch),
+        ] {
+            let class = s3_step_by(&mut ctx, &mut model, &mut s3, &step, &mut st).await;
+            assert!(class.is_some(), "{step:?} was not run");
+        }
+        assert_eq!(model.session, None, "what an ordinary step leaves");
+        for _ in 0..2 {
+            let tick = S3Op::Core(Op::Drain(DpsScript::ack_path()));
+            let class = s3_step_by(&mut ctx, &mut model, &mut s3, &tick, &mut st).await;
+            assert!(class.is_some(), "the tick was not run");
+            let sessions: Vec<String> =
+                sqlx::query_scalar("SELECT state FROM offline_sessions WHERE fiscal_number = ?")
+                    .bind(ctx.fn_id())
+                    .fetch_all(&ctx.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(sessions, ["CLOSED"]);
+            assert_eq!(ctx.read_node_mode().await, NodeMode::GoingOnline);
+        }
+    });
 }
 
 /// Found by `harness_slice3` (`cc f32eedde…5e97`) with the scan's check of a shift CLOSED over dead

@@ -32,6 +32,8 @@ use sqlx::SqlitePool;
 
 use prro::db::invariant_scan::Violation;
 use prro::db::models::enums::{DocState, ShiftState};
+use prro::db::models::ids::ShiftId;
+use prro::services::cash_ledger::derive_closing_cash;
 use prro::services::reconciliation::online_convergence::TickSummary;
 
 use crate::common::scripted_dps::{PeerLedger, WireIssue, WireSend};
@@ -908,23 +910,67 @@ thread_local! {
     static SHORTCUT_EXCUSED: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
 }
 
-/// The real scanner, with ONE excuse: `ClosedShiftWithDeadClosingDocuments` of a shift the
-/// fuzzer's own shortcut closed (`FuzzCtx::force_shift_closed`, recorded there by shift).  The
-/// shortcut writes `CLOSED` over a ledger production would have sent to manual reconciliation — a
-/// property of the shortcut, not of the core.  The same violation on any other shift is
-/// the defect of bd `PRRO_GATE-4j3w` and stays red; no other violation is excused.
+/// The real scanner, with TWO excuses, both for what the fuzzer's own shortcut left
+/// (`FuzzCtx::force_shift_closed`, which records every shift it closes); no other violation is
+/// excused:
+/// - `ClosedShiftWithDeadClosingDocuments` of a shift it closed.  The shortcut writes `CLOSED` over
+///   a ledger production would have sent to manual reconciliation — a property of the shortcut, not
+///   of the core.  The same violation on any other shift is the defect of bd `PRRO_GATE-4j3w` and
+///   stays red.
+/// - `CashAnchorDrift` of a register where it closed a shift that had moved cash
+///   ([`closed_by_the_shortcut_with_cash`]).  The shortcut stores no closing drawer, so the next
+///   shift of a `CARRY` register opens without that cash.  The scan has a skip of its own for it
+///   (`closed_by_seam_with_cash`), but knows such a shift only by a closing document nobody
+///   accepted: closed over an offline Z still waiting for delivery, the shift is told from an
+///   ordinary one no longer once the drain has brought that Z to `ACK`.  That skip is not widened:
+///   a drain that closes a shift and loses its closing drawer leaves the same ledger, and is red.
 pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
-    let mut violations = prro::db::invariant_scan::scan(pool).await?;
-    violations.retain(|v| match v {
-        Violation::ClosedShiftWithDeadClosingDocuments { shift_id_hex, .. }
-            if crate::interp::closed_by_shortcut(shift_id_hex) =>
-        {
-            SHORTCUT_EXCUSED.with(|e| e.borrow_mut().insert(shift_id_hex.clone()));
-            false
+    let mut reported = Vec::new();
+    for violation in prro::db::invariant_scan::scan(pool).await? {
+        let by_the_shortcut = match &violation {
+            Violation::ClosedShiftWithDeadClosingDocuments { shift_id_hex, .. }
+                if crate::interp::closed_by_shortcut(shift_id_hex) =>
+            {
+                vec![shift_id_hex.clone()]
+            }
+            Violation::CashAnchorDrift { fiscal_number, .. } => {
+                closed_by_the_shortcut_with_cash(pool, fiscal_number).await?
+            }
+            _ => Vec::new(),
+        };
+        if by_the_shortcut.is_empty() {
+            reported.push(violation);
+        } else {
+            SHORTCUT_EXCUSED.with(|e| e.borrow_mut().extend(by_the_shortcut));
         }
-        _ => true,
-    });
-    Ok(violations)
+    }
+    Ok(reported)
+}
+
+/// The register's shifts the fuzzer's shortcut closed whose counted cash is not zero — only then
+/// does the closing drawer it did not store move the carry (the condition of the scan's own skip).
+async fn closed_by_the_shortcut_with_cash(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<Vec<String>> {
+    let closed: Vec<(Vec<u8>, String)> = sqlx::query_as(
+        "SELECT shift_id, lower(hex(shift_id)) FROM shifts \
+         WHERE fiscal_number = ? AND state = 'CLOSED' ORDER BY rowid",
+    )
+    .bind(fiscal_number)
+    .fetch_all(pool)
+    .await?;
+    let mut with_cash = Vec::new();
+    for (id, hex) in closed {
+        if !crate::interp::closed_by_shortcut(&hex) {
+            continue;
+        }
+        let shift = ShiftId::from_bytes(id.try_into().expect("a shift id is 16 bytes"));
+        if derive_closing_cash(pool, fiscal_number, shift, 0).await? != 0 {
+            with_cash.push(hex);
+        }
+    }
+    Ok(with_cash)
 }
 
 /// How many shifts [`scan`] excused since the last call (the lanes' totals count them).

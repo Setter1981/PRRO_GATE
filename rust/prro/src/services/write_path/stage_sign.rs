@@ -531,8 +531,8 @@ pub async fn run(
             // Shift-class safety: `TaxSummary` is reachable ONLY from
             // `check_payload_from`, i.e. SELL / RETURN.  SHIFT_OPEN and Z carry
             // no `CalcTaxError` path (the Z's `<TXS>` arrives pre-aggregated),
-            // so aborting here can never pre-empt `terminalise_inbox`'s
-            // `aborted_shift_class` RMR escalation (spec §16.7 family 1).
+            // so aborting here never needs to take back a shift's move
+            // (`transition::undo_after_abort`, as the other abort places do).
             Err(err) => {
                 if let SignError::TaxSummary(cause) = &err {
                     abort_deterministic_defect(pool, doc_id, &fn_id, cause).await;
@@ -965,6 +965,23 @@ pub(crate) async fn build_canonical_and_sign_no_tx(
         .await?;
 
     Ok((unsigned_xml, unsigned_xml_sha256, signed_payload))
+}
+
+/// What [`key_signs`] has signed: no document and no request, so the signature is of no use to anyone.
+const KEY_PROBE_CONTENT: &[u8] = b"prro: does the cashier's key sign?";
+
+/// Does the key of `ctx` sign NOW? Asked with what a document is signed with (the same provider,
+/// session and profile), over a fixed constant; the signature is thrown away. The signer's error is
+/// "no". Never called inside a transaction.
+pub(crate) async fn key_signs(ctx: &SigningContext) -> bool {
+    ctx.provider
+        .sign_cms_detached(SignCmsRequest {
+            session: &ctx.session,
+            canonical_xml: KEY_PROBE_CONTENT,
+            profile: ctx.profile,
+        })
+        .await
+        .is_ok()
 }
 
 // ─── Private helpers ──────────────────────────────────────────────────

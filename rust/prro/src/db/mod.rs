@@ -136,6 +136,8 @@ pub async fn open_pool(path: &Path) -> anyhow::Result<SqlitePool> {
         .connect_with(opts)
         .await?;
     sqlx::migrate!("./migrations").run(&pool).await?;
+    // The ledger is nobody else's to read, whatever the umask: the same posture as the secure file.
+    set_owner_only_perms(path)?;
     Ok(pool)
 }
 

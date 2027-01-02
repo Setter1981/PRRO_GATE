@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc a21908db95efc9c8589b237fde63a21dfa83a2c4404387a7908248196b1e569c # no seed on main daba08077
 cc 615b85692aa2104a2efd1622bc0ddc647a9b3b65ee8cdca22f06e64c7eab36ad
+cc 6dd12c16197b7d1dd624545fe15a03ab6bc077c9917a524d6ffe1c883706d44a # a gap of the oracle: an online register under a suspicion asks about its own lost code request before the sale it refuses

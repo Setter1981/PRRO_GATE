@@ -37,10 +37,10 @@ pub struct ShiftRow {
 /// M3b W14a-2a — whitelist of allowed shift state transitions per spec
 /// `docs/superpowers/specs/2026-05-17-m3b-shift-state-expansion.md` §4.1.
 ///
-/// Drift-guard: edge count is locked at **18**.  Any addition / removal
+/// Drift-guard: edge count is locked at **19**.  Any addition / removal
 /// MUST update both this function body AND the matching scanner test
 /// `tests/shift_state_whitelist_matrix.rs` (9×9 = 81 (from, to) pairs:
-/// 18 Applied + 63 Forbidden).
+/// 19 Applied + 62 Forbidden).
 ///
 /// Per spec §4.4 forbidden patterns:
 /// - **`Error` is reachable via `force_to_error_with_audit` seam (operator-driven)
@@ -95,7 +95,13 @@ pub struct ShiftRow {
 ///   18. ClosingLocalPendingDrain → OpenedLocalPendingDrain  (CS-3 gap 4b: operator-completion
 ///       rollback of an OFFLINE SHIFT_CLOSE / Z_REPORT resolved NOT-accepted — the not-closed
 ///       offline shift rolls back to its open pending-drain state.  Offline analogue of edge 11.
-///       Operator-completion only.)
+///       Operator-completion; and the twin of edge 19 for a shift whose offline opening is not
+///       delivered yet: edge 7 taken back.)
+///   19. ClosingLocalPendingDrain → Opened  (bd `PRRO_GATE-yeue`: the offline SHIFT_CLOSE /
+///       Z_REPORT the shift was closing by was ABORTED before it was issued — its signing failed,
+///       or the offline acknowledgement was refused — so edge 9 is taken back.  Only
+///       `services::shift::transition::undo_aborted_shift_document`; a shift closed by an ISSUED
+///       offline document never takes it, spec §4.4.)
 pub fn allowed_transition(from: ShiftState, to: ShiftState) -> bool {
     use ShiftState::*;
     matches!(
@@ -118,6 +124,7 @@ pub fn allowed_transition(from: ShiftState, to: ShiftState) -> bool {
             | (Opening, Closed) // 16 (CS-3 gap 4a)
             | (OpenedLocalPendingDrain, Closed) // 17 (CS-3 gap 4b)
             | (ClosingLocalPendingDrain, OpenedLocalPendingDrain) // 18 (CS-3 gap 4b)
+            | (ClosingLocalPendingDrain, Opened) // 19 (the closing document was never issued)
     )
 }
 
@@ -136,9 +143,11 @@ pub fn allowed_transition(from: ShiftState, to: ShiftState) -> bool {
 ///   `services::reconciliation::shift_release`, which runs it only after every
 ///   precondition of the release (the ruling happened, nothing of the shift in flight or
 ///   undelivered, the seed is the chain tip, the tax service's latest check is our tip),
-///   and `services::shift::transition::undo_refused_shift_document` (the shift's newest
-///   document a definitely refused online Z / close, and its latest escalation the write
-///   path's over that refusal — operator decision 2026-12-13).
+///   and the undo of a shift document that was never issued
+///   (`services::shift::transition::undo_refused_shift_document`, `undo_aborted_shift_document`:
+///   the shift's newest document a definitely refused online Z / close, or one aborted before it
+///   was issued, and its latest escalation the gateway's own over that document — operator
+///   decision 2026-12-13, bd `PRRO_GATE-yeue`).
 ///
 /// Returns `Applied` (one row moved), `Conflict { observed }` (the row is in another
 /// state) or `NotFound`; never `Forbidden`.
@@ -170,7 +179,7 @@ pub async fn release_from_manual_reconciliation_tx(
 /// [`ShiftState::OpenedLocalPendingDrain`] or [`ShiftState::ClosingLocalPendingDrain`] — after
 /// the operator's `Accepted` or `NotAcceptedOffline` ruling on the held document of that stop.
 ///
-/// Contract — NOT routed through the [`allowed_transition`] whitelist (the 18 edges are not
+/// Contract — NOT routed through the [`allowed_transition`] whitelist (its edges are not
 /// widened; like seam #3 [`release_from_manual_reconciliation_tx`], this seam has its own
 /// contract):
 /// - the ONLY source is `REQUIRES_MANUAL_RECONCILIATION`; the ONLY targets are the three states
@@ -181,7 +190,8 @@ pub async fn release_from_manual_reconciliation_tx(
 ///   (`services::shift::transition::resume_current_shift_after_stop`, its ONE caller), and the
 ///   proof that `to` is the state before the stop
 ///   (`services::reconciliation::delivery_resume`, which derives it from the ledger and
-///   cross-checks it with the drain's stop record).
+///   cross-checks it with the drain's stop record; and, for a shift an older version stopped over
+///   a closing document it had aborted, `transition::undo_aborted_shift_document`).
 ///
 /// Returns `Applied` (one row moved), `Forbidden { from, to }`, `Conflict { observed }` (the row
 /// is in another state) or `NotFound`.

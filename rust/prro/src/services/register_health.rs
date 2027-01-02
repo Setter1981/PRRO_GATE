@@ -366,8 +366,8 @@ pub fn attention_naming_the_suspicion(
     reasons
 }
 
-/// The refused END of the offline session being delivered, nothing standing in its place
-/// (`session_end::refused_end`, the one read): the register cannot get back to `ONLINE` until
+/// The refused, or never signed, END of the offline session being delivered, nothing standing in its
+/// place (`session_end::refused_end`, the one read): the register cannot get back to `ONLINE` until
 /// another END is taken. In every mode, with a shift or without one. Reads only.
 pub(crate) async fn offline_session_end_refused(
     pool: &SqlitePool,
@@ -377,17 +377,34 @@ pub(crate) async fn offline_session_end_refused(
     super::offline_sync::session_end::refused_end(&mut conn, fiscal_number).await
 }
 
-/// `attention` of a register whose offline session's END was refused
-/// ([`offline_session_end_refused`]): `OFFLINE_SESSION_END_REFUSED`, last. The drain makes another
-/// END by itself, but the cause (`-14`: the key is not registered) is usually a person's to remove.
+/// `attention` of a register whose offline session's END is dead ([`offline_session_end_refused`]),
+/// last: `OFFLINE_SESSION_END_NOT_SIGNED` when the cashier's key did not sign it,
+/// `OFFLINE_SESSION_END_REFUSED` when the tax service refused it. The drain makes another END by
+/// itself, but the cause (the key; `-14`: the key is not registered) is usually a person's to remove.
 /// Otherwise `attention` as it is.
-pub fn attention_naming_the_refused_end(
+pub(crate) fn attention_naming_the_refused_end(
     attention: Vec<&'static str>,
-    end_refused: bool,
+    end_refused: Option<&super::offline_sync::session_end::RefusedEnd>,
 ) -> Vec<&'static str> {
     let mut reasons = attention;
-    if end_refused {
-        reasons.push("OFFLINE_SESSION_END_REFUSED");
+    match end_refused {
+        Some(dead) if dead.end.never_signed() => reasons.push("OFFLINE_SESSION_END_NOT_SIGNED"),
+        Some(_) => reasons.push("OFFLINE_SESSION_END_REFUSED"),
+        None => {}
+    }
+    reasons
+}
+
+/// `attention` for a register whose listener speaks HTTPS with a certificate near its end or past it
+/// (`certificate_ends`, `runtime::ingress::tls::About::ends_soon`): the calling programs stop trusting
+/// it on that day. It is still served.
+pub fn attention_naming_the_certificate(
+    attention: Vec<&'static str>,
+    certificate_ends: bool,
+) -> Vec<&'static str> {
+    let mut reasons = attention;
+    if certificate_ends {
+        reasons.push("TLS_CERTIFICATE_EXPIRES");
     }
     reasons
 }

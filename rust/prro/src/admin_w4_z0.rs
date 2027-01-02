@@ -49,6 +49,7 @@ use crate::db::repositories::payment_methods::{
 use crate::db::repositories::tax_groups::{
     self as tg_repo, NewTaxGroup, TaxGroup, TaxGroupsRepoError,
 };
+use crate::runtime::ingress::firewall::{Firewall, Outcome};
 use crate::runtime::page_listeners::{self, NoPort, PageListeners, Reserved};
 use crate::services::offline_sync::auto_replenish::{codes_in_force, Settings as CodeSettings};
 use crate::services::write_path::tax_summary::{ResolvedTaxGroupBps, SnapshotBuildError};
@@ -231,6 +232,70 @@ pub enum CfgAdminError {
     #[error("admin: the register's listener: {0}")]
     ListenerSlots(#[from] crate::runtime::ingress::preflight::D1PreflightError),
 
+    /// Who may call a register is not changed on a deregistered one: its mode is final.
+    #[error(
+        "admin: fiscal_number {0:?}: {}: {}",
+        crate::services::deregistered::REGISTER_DEREGISTERED,
+        crate::services::deregistered::REFUSAL
+    )]
+    RegisterDeregistered(String),
+
+    /// On the network a key is always required. Nothing written.
+    #[error(
+        "admin: CALLER_KEY_REQUIRED_ON_NETWORK: register {0} answers on the network, and there a \
+         caller's key is always required — turn the network off first (`prro admin set-network`). \
+         Nothing was changed"
+    )]
+    KeyRequiredOnNetwork(String),
+
+    #[error(
+        "admin: TOO_MANY_CALLER_KEYS: register {0} has {1} live callers' keys, the most there may \
+         be — revoke one that is not used any more. No key was made"
+    )]
+    TooManyCallerKeys(String, usize),
+
+    #[error("admin: CALLER_KEY_NOT_FOUND: register {0} has no live caller's key {1:?}")]
+    CallerKeyNotFound(String, String),
+
+    #[error(
+        "admin: the label of a caller's key must be 1 to {MAX_LABEL_CHARS} characters, without \
+         control characters: which program the key is for"
+    )]
+    InvalidCallerKeyLabel,
+
+    #[error(
+        "admin: ORIGIN_INVALID: {0:?} is not an origin (scheme://host or scheme://host:port): {1}. \
+         Nothing was changed"
+    )]
+    InvalidOrigin(String, &'static str),
+
+    #[error("admin: at most {MAX_ORIGINS} origins may be listed, got {0}. Nothing was changed")]
+    TooManyOrigins(usize),
+
+    #[error("admin: `on` or `off`, got {0:?}")]
+    NotOnOrOff(String),
+
+    /// A certificate or a key that HTTPS could not be spoken with, or a name none can be made for.
+    #[error("admin: TLS_CERTIFICATE_REFUSED: {0}. Nothing was changed")]
+    Certificate(#[from] crate::runtime::ingress::tls::Wrong),
+
+    /// The register's own certificate is there and cannot be used; it is never overwritten unasked.
+    #[error(
+        "admin: TLS_CERTIFICATE_REFUSED: the certificate the register has cannot be used: {0}. \
+         `prro admin tls renew` makes a new one, `prro admin tls use-files` installs yours. Nothing \
+         was changed"
+    )]
+    OwnCertificate(#[source] crate::runtime::ingress::tls::Wrong),
+
+    #[error(
+        "admin: TLS_CERTIFICATE_REFUSED: the certificate the register has is not for {0} — make one \
+         that is (`prro admin tls renew … --name …`) or install your own. Nothing was changed"
+    )]
+    CertificateLacksNames(String),
+
+    #[error("admin: {}: {1}", .0.display())]
+    CertificateFile(std::path::PathBuf, std::io::Error),
+
     #[error("admin(w4-z0): infrastructure: {0}")]
     Infrastructure(String),
 }
@@ -255,8 +320,11 @@ impl CfgAdminError {
     /// BSD sysexits-aligned process exit code.
     pub fn exit_code(&self) -> i32 {
         match self {
-            CfgAdminError::Infrastructure(_) => 66, // EX_NOINPUT
-            _ => 64,                                // EX_USAGE
+            CfgAdminError::Infrastructure(_) => 66,   // EX_NOINPUT
+            CfgAdminError::CertificateFile(..) => 73, // EX_CANTCREAT
+            // EX_DATAERR, as every action on a deregistered register (`admin::AdminError`).
+            CfgAdminError::RegisterDeregistered(_) => 65,
+            _ => 64, // EX_USAGE
         }
     }
 }
@@ -339,7 +407,10 @@ async fn change_with_shift_closed<T: Send + 'static>(
     })
 }
 
-async fn ensure_fn_in_config(pool_main: &SqlitePool, fn_id: &str) -> Result<(), CfgAdminError> {
+pub(crate) async fn ensure_fn_in_config(
+    pool_main: &SqlitePool,
+    fn_id: &str,
+) -> Result<(), CfgAdminError> {
     let row: Option<(String,)> =
         sqlx::query_as("SELECT fiscal_number FROM fiscal_number_config WHERE fiscal_number = ?")
             .bind(fn_id)
@@ -1668,7 +1739,8 @@ async fn listener_rows(
         .map_err(|e| CfgAdminError::Infrastructure(format!("listeners read: {e}")))
 }
 
-/// Save a reserved listener and have it served ([`add_fn_with_listener_by`] says by whom).
+/// Save a reserved listener and have it served ([`add_fn_with_listener_by`] says by whom). When its
+/// register accepts callers from the network, the firewall's rule moves to the new port with it.
 async fn put_listener(
     pool_main: &SqlitePool,
     fn_id: &str,
@@ -1676,14 +1748,95 @@ async fn put_listener(
     actor: Option<&str>,
     service: Option<&PageListeners>,
 ) -> Result<(), CfgAdminError> {
+    let port = reserved.addr.port();
+    let mut rows = listener_rows(pool_main).await?.into_iter();
+    let previous = rows.find(|r| r.fiscal_number == fn_id).map(|r| r.port);
+    let settings = crate::db::repositories::ingress_callers::settings(pool_main, fn_id)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(format!("who may call: {e}")))?;
     match service {
-        Some(service) => service.save_and_serve(fn_id, reserved, actor).await,
+        Some(service) => service.save_and_serve(fn_id, reserved, actor).await?,
         None => {
             let addr = reserved.addr;
             drop(reserved);
-            save_listener(pool_main, fn_id, addr, actor).await
+            save_listener(pool_main, fn_id, addr, actor).await?;
         }
     }
+    if settings.accept_network && previous != Some(port) {
+        if let Some(previous) = previous {
+            put_firewall_rule(pool_main, fn_id, previous, false, actor, service).await;
+        }
+        put_firewall_rule(pool_main, fn_id, port, true, actor, service).await;
+    }
+    Ok(())
+}
+
+/// The audit events of the Windows firewall's rule for a register's network listener.
+pub const FIREWALL_RULE_SET_AUDIT_EVENT: &str = "ADMIN_FN_FIREWALL_RULE_SET";
+pub const FIREWALL_RULE_NOT_SET_EVENT: &str = "FIREWALL_RULE_NOT_SET";
+
+/// The firewall of the computer `service` runs on, or of this one: they are the same computer.
+pub(crate) fn firewall_of(service: Option<&PageListeners>) -> Firewall {
+    service.map_or_else(Firewall::of_this_system, |s| s.firewall().clone())
+}
+
+/// Let the shop's network in to `port` (`allowed`), or take that back, and write down what came of it.
+/// The register's setting is saved by then and stands whatever the firewall says: what was not done is
+/// one Warning row with the command that does it. Not Windows — nothing is done and nothing written.
+async fn put_firewall_rule(
+    pool_main: &SqlitePool,
+    fn_id: &str,
+    port: u16,
+    allowed: bool,
+    actor: Option<&str>,
+    service: Option<&PageListeners>,
+) {
+    use crate::db::models::enums::Severity;
+
+    let firewall = firewall_of(service);
+    let outcome = if allowed {
+        firewall.allow(port).await
+    } else {
+        firewall.forget(port).await
+    };
+    let mut payload = serde_json::json!({ "fn": fn_id, "port": port, "allowed": allowed });
+    let (event, severity) = match outcome {
+        Outcome::NotWindows => return,
+        Outcome::Done => (FIREWALL_RULE_SET_AUDIT_EVENT, Severity::Info),
+        Outcome::Failed { why, command } => {
+            payload["why"] = why.into();
+            payload["command"] = command.into();
+            (FIREWALL_RULE_NOT_SET_EVENT, Severity::Warning)
+        }
+    };
+    let payload = payload.to_string();
+    let written = crate::db::repositories::audit_log::append(
+        pool_main,
+        "operator",
+        fn_id,
+        event,
+        severity,
+        actor,
+        Some(&payload),
+    )
+    .await;
+    if let Err(e) = written {
+        tracing::warn!(target: "prro::admin", error = %e, %payload, "the firewall's row was not written");
+    }
+}
+
+/// What is left to do by hand in this computer's firewall for a register's `port`, as the command line
+/// says it; empty — nothing.
+async fn firewall_hint(port: u16, accepts: bool) -> String {
+    let left = Firewall::of_this_system().left_to_do(port, accepts).await;
+    left.map_or_else(String::new, |command| {
+        let state = if accepts {
+            "Windows Firewall has no rule that lets other computers in to the port"
+        } else {
+            "the rule of Windows Firewall for the port is still there"
+        };
+        format!("{state}; run as administrator:\n  {command}\n")
+    })
 }
 
 /// The audit event of a register's page-made listener made or moved to another port.
@@ -1723,6 +1876,18 @@ pub async fn set_listener_by(
     let addr = reserved.addr;
     put_listener(pool_main, fn_id, reserved, actor, service).await?;
     Ok(addr)
+}
+
+/// The address of a register's listener at `addr` as it is written into the cash-register program.
+pub async fn listener_url(
+    pool_main: &SqlitePool,
+    fn_id: &str,
+    addr: std::net::SocketAddr,
+) -> Result<String, CfgAdminError> {
+    crate::db::repositories::ingress_callers::settings(pool_main, fn_id)
+        .await
+        .map(|settings| page_listeners::url(settings.tls, addr))
+        .map_err(|e| CfgAdminError::Infrastructure(format!("who may call: {e}")))
 }
 
 /// Write a register's page-made listener and its audit row (`ADMIN_FN_LISTENER_SET`, with the
@@ -1790,10 +1955,464 @@ pub async fn run_set_listener(
         .await
         .map_err(|e| CfgAdminError::Infrastructure(e.to_string()))?;
     let result = set_listener_by(&cfg, &pools.main, &pools.secure, &fn_id, port, None, None).await;
+    if let Ok(addr) = &result {
+        let url = listener_url(&pools.main, &fn_id, *addr).await;
+        println!("the register's listener: {}", url?);
+        let access = caller_access(&cfg, &pools.main, &fn_id).await?;
+        if access.settings.accept_network {
+            print!("{}", firewall_hint(addr.port(), true).await);
+        }
+    }
     pools.secure.close().await;
     pools.main.close().await;
     drop(pools);
     result
+}
+
+// ─── who may call a register's listener (migration 061) ─────────────
+
+pub const NETWORK_AUDIT_EVENT: &str = "ADMIN_FN_NETWORK_SET";
+pub const CALLER_KEY_REQUIRED_AUDIT_EVENT: &str = "ADMIN_FN_CALLER_KEY_REQUIRED_SET";
+pub const CALLER_KEY_ADDED_AUDIT_EVENT: &str = "ADMIN_FN_CALLER_KEY_ADDED";
+pub const CALLER_KEY_REVOKED_AUDIT_EVENT: &str = "ADMIN_FN_CALLER_KEY_REVOKED";
+pub const ORIGINS_AUDIT_EVENT: &str = "ADMIN_FN_ORIGINS_SET";
+
+/// The longest label of a caller's key.
+pub const MAX_LABEL_CHARS: usize = 100;
+/// The most web pages a register lists.
+pub const MAX_ORIGINS: usize = 16;
+
+/// One change of who may call a register.
+pub(crate) enum CallerChange {
+    Network(bool),
+    /// HTTPS on the listener (`crate::admin_tls`): turned on or off, or — `on` is `None` — only its
+    /// certificate's files changed. `event` with `payload` is the audit row; `payload` tells of the
+    /// certificate what may be told.
+    Https {
+        on: Option<bool>,
+        event: &'static str,
+        payload: serde_json::Value,
+    },
+    KeyRequired(bool),
+    Origins(Vec<String>),
+    AddKey {
+        label: String,
+        key_sha256: String,
+    },
+    RevokeKey(String),
+}
+
+impl CallerChange {
+    /// Whether the change lets nobody in who was not let in `before`. Such a change is made on a
+    /// deregistered register too: it still answers its status and prints its receipts, so a key that
+    /// leaked must be taken back there as well.
+    fn only_reduces(
+        &self,
+        before: &crate::db::repositories::ingress_callers::CallerSettings,
+    ) -> bool {
+        match self {
+            CallerChange::Network(on) => !on,
+            // The same callers with the same keys, over an encrypted channel or a plain one.
+            CallerChange::Https { .. } => true,
+            CallerChange::KeyRequired(on) => *on,
+            CallerChange::Origins(origins) => {
+                origins.iter().all(|o| before.allowed_origins.contains(o))
+            }
+            CallerChange::AddKey { .. } => false,
+            CallerChange::RevokeKey(_) => true,
+        }
+    }
+}
+
+/// Make one [`CallerChange`] and write its audit row, in ONE short `BEGIN IMMEDIATE` transaction;
+/// refused inside it for a deregistered register unless it only reduces who may call
+/// ([`CallerChange::only_reduces`]). Returns the id of the key added, or the label of the key revoked
+/// (an empty text for the rest). The next request is judged by what was written
+/// (`runtime::ingress::callers`).
+pub(crate) async fn change_callers(
+    pool_main: &SqlitePool,
+    fn_id: &str,
+    change: CallerChange,
+    actor: Option<&str>,
+) -> Result<String, CfgAdminError> {
+    use crate::db::repositories::{audit_log, ingress_callers};
+
+    ensure_fn_in_config(pool_main, fn_id).await?;
+    let fiscal_number = fn_id.to_string();
+    let actor = actor.map(str::to_string);
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    crate::db::tx::with_immediate(pool_main, move |tx| {
+        Box::pin(async move {
+            let before = ingress_callers::settings(&mut **tx, &fiscal_number).await?;
+            if !change.only_reduces(&before)
+                && crate::services::deregistered::is_deregistered_on(tx, &fiscal_number).await?
+            {
+                return Err(CfgAdminError::RegisterDeregistered(fiscal_number).into());
+            }
+            // Written also when nothing differs: the running service, another process than the
+            // command line, sees by the row's time that the listener is to be tried again at once.
+            let of_the_listener = matches!(
+                change,
+                CallerChange::Network(_) | CallerChange::Https { .. }
+            );
+            let mut after = before.clone();
+            let (event, payload, told) = match change {
+                CallerChange::Network(on) => {
+                    after.accept_network = on;
+                    let payload = serde_json::json!({
+                        "fn": fiscal_number,
+                        "accept_network": on,
+                        "previous": before.accept_network,
+                    });
+                    (NETWORK_AUDIT_EVENT, payload, String::new())
+                }
+                CallerChange::Https { on, event, payload } => {
+                    after.tls = on.unwrap_or(before.tls);
+                    (event, payload, String::new())
+                }
+                CallerChange::KeyRequired(on) => {
+                    if !on && before.accept_network {
+                        return Err(CfgAdminError::KeyRequiredOnNetwork(fiscal_number).into());
+                    }
+                    after.key_required = on;
+                    let payload = serde_json::json!({
+                        "fn": fiscal_number,
+                        "key_required": on,
+                        "previous": before.key_required,
+                    });
+                    (CALLER_KEY_REQUIRED_AUDIT_EVENT, payload, String::new())
+                }
+                CallerChange::Origins(origins) => {
+                    let payload = serde_json::json!({
+                        "fn": fiscal_number,
+                        "origins": origins,
+                        "previous": before.allowed_origins,
+                    });
+                    after.allowed_origins = origins;
+                    (ORIGINS_AUDIT_EVENT, payload, String::new())
+                }
+                CallerChange::AddKey { label, key_sha256 } => {
+                    let live = ingress_callers::live_key_hashes(&mut **tx, &fiscal_number)
+                        .await?
+                        .len();
+                    if live >= ingress_callers::MAX_LIVE_KEYS {
+                        return Err(CfgAdminError::TooManyCallerKeys(fiscal_number, live).into());
+                    }
+                    let key_id =
+                        ingress_callers::insert_key(tx, &fiscal_number, &label, &key_sha256, &now)
+                            .await?;
+                    let payload = serde_json::json!({
+                        "fn": fiscal_number,
+                        "key_id": key_id,
+                        "label": label,
+                    });
+                    (CALLER_KEY_ADDED_AUDIT_EVENT, payload, key_id)
+                }
+                CallerChange::RevokeKey(key_id) => {
+                    let revoked =
+                        ingress_callers::revoke_key(tx, &fiscal_number, &key_id, &now).await?;
+                    let Some(label) = revoked else {
+                        return Err(CfgAdminError::CallerKeyNotFound(fiscal_number, key_id).into());
+                    };
+                    let payload = serde_json::json!({
+                        "fn": fiscal_number,
+                        "key_id": key_id,
+                        "label": label,
+                    });
+                    (CALLER_KEY_REVOKED_AUDIT_EVENT, payload, label)
+                }
+            };
+            if after != before || of_the_listener {
+                ingress_callers::upsert_settings(tx, &fiscal_number, &after, &now).await?;
+            }
+            audit_log::append_tx(
+                tx,
+                "operator",
+                &fiscal_number,
+                event,
+                crate::db::models::enums::Severity::Info,
+                actor.as_deref(),
+                Some(&payload.to_string()),
+            )
+            .await?;
+            Ok::<String, anyhow::Error>(told)
+        })
+    })
+    .await
+    .map_err(|e| match e.downcast::<CfgAdminError>() {
+        Ok(refused) => refused,
+        Err(other) => CfgAdminError::Infrastructure(format!("who may call: {other}")),
+    })
+}
+
+/// Who may call a register now, for the command line and the settings page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallerAccess {
+    pub settings: crate::db::repositories::ingress_callers::CallerSettings,
+    /// Where its listener answers by the settings; `None` — it has no listener.
+    pub answers_at: Option<std::net::SocketAddr>,
+    /// Live and revoked, in the order they were made.
+    pub keys: Vec<crate::db::repositories::ingress_callers::CallerKey>,
+}
+
+impl CallerAccess {
+    pub fn live_keys(&self) -> usize {
+        self.keys.iter().filter(|k| k.revoked_at.is_none()).count()
+    }
+}
+
+/// [`CallerAccess`] of `fn_id`. Reads only.
+pub async fn caller_access(
+    cfg: &crate::config::AppConfig,
+    pool_main: &SqlitePool,
+    fn_id: &str,
+) -> Result<CallerAccess, CfgAdminError> {
+    use crate::db::repositories::ingress_callers;
+
+    ensure_fn_in_config(pool_main, fn_id).await?;
+    let read = async {
+        Ok::<_, sqlx::Error>(CallerAccess {
+            settings: ingress_callers::settings(pool_main, fn_id).await?,
+            answers_at: page_listeners::load(cfg, pool_main)
+                .await?
+                .rest_for(fn_id)
+                .and_then(|l| l.answers_at()),
+            keys: ingress_callers::list_keys(pool_main, fn_id).await?,
+        })
+    };
+    read.await
+        .map_err(|e| CfgAdminError::Infrastructure(format!("who may call: {e}")))
+}
+
+/// Have the listener of a register — of the config file or page-made — answer callers on other
+/// computers too, or on this computer only. ONE implementation for `prro admin set-network` and the
+/// settings page. On the network every request needs a caller's key; with no live key nobody is
+/// served. `service` — the running service's listeners, when the action runs inside it: the listener
+/// is moved before this returns ([`PageListeners::why_not_serving`] says if it could not be);
+/// without it the running service does it at its next look, within seconds. On Windows the firewall's
+/// rule for the port is made or taken away with it ([`put_firewall_rule`]).
+pub async fn set_network_by(
+    cfg: &crate::config::AppConfig,
+    pool_main: &SqlitePool,
+    fn_id: &str,
+    on: bool,
+    actor: Option<&str>,
+    service: Option<&PageListeners>,
+) -> Result<CallerAccess, CfgAdminError> {
+    change_callers(pool_main, fn_id, CallerChange::Network(on), actor).await?;
+    if let Some(service) = service {
+        service.look_now().await;
+    }
+    let access = caller_access(cfg, pool_main, fn_id).await?;
+    if let Some(at) = access.answers_at {
+        put_firewall_rule(pool_main, fn_id, at.port(), on, actor, service).await;
+    }
+    Ok(access)
+}
+
+/// Ask every caller of a register for a key also where its listener answers on this computer only —
+/// what a layer in front of the gateway needs, which makes every caller look local. Not turned off
+/// while the listener answers on the network. In force from the next request.
+pub async fn set_caller_key_required_by(
+    pool_main: &SqlitePool,
+    fn_id: &str,
+    on: bool,
+    actor: Option<&str>,
+) -> Result<(), CfgAdminError> {
+    change_callers(pool_main, fn_id, CallerChange::KeyRequired(on), actor)
+        .await
+        .map(drop)
+}
+
+/// The web pages that may call a register: these and no others, an empty list — none. Returns the
+/// list as it is kept: each once, as browsers write it. In force from the next request.
+pub async fn set_origins_by(
+    pool_main: &SqlitePool,
+    fn_id: &str,
+    origins: &[String],
+    actor: Option<&str>,
+) -> Result<Vec<String>, CfgAdminError> {
+    let mut listed: Vec<String> = Vec::new();
+    for origin in origins {
+        let origin = crate::runtime::ingress::callers::origin_form(origin)
+            .map_err(|why| CfgAdminError::InvalidOrigin(origin.clone(), why))?;
+        if !listed.contains(&origin) {
+            listed.push(origin);
+        }
+    }
+    if listed.len() > MAX_ORIGINS {
+        return Err(CfgAdminError::TooManyOrigins(listed.len()));
+    }
+    let change = CallerChange::Origins(listed.clone());
+    change_callers(pool_main, fn_id, change, actor).await?;
+    Ok(listed)
+}
+
+/// A caller's key just made. `key` exists only here: the gateway keeps its hash.
+pub struct NewCallerKey {
+    pub key_id: String,
+    pub key: String,
+}
+
+/// Make a key for one calling program of a register, named by `label`. The key is told once, here.
+/// In force from the next request.
+pub async fn add_caller_key_by(
+    pool_main: &SqlitePool,
+    fn_id: &str,
+    label: &str,
+    actor: Option<&str>,
+) -> Result<NewCallerKey, CfgAdminError> {
+    use crate::runtime::ingress::callers;
+
+    let label = label.trim();
+    let usable = !label.is_empty()
+        && label.chars().count() <= MAX_LABEL_CHARS
+        && !label.chars().any(char::is_control);
+    if !usable {
+        return Err(CfgAdminError::InvalidCallerKeyLabel);
+    }
+    let key = callers::new_key();
+    let change = CallerChange::AddKey {
+        label: label.to_string(),
+        key_sha256: callers::key_sha256(&key),
+    };
+    let key_id = change_callers(pool_main, fn_id, change, actor).await?;
+    Ok(NewCallerKey { key_id, key })
+}
+
+/// Revoke a register's live key: its program is refused from the next request on. Returns the key's
+/// label.
+pub async fn revoke_caller_key_by(
+    pool_main: &SqlitePool,
+    fn_id: &str,
+    key_id: &str,
+    actor: Option<&str>,
+) -> Result<String, CfgAdminError> {
+    let change = CallerChange::RevokeKey(key_id.to_string());
+    change_callers(pool_main, fn_id, change, actor).await
+}
+
+/// `on` / `off` of the command line.
+pub fn on_or_off(given: &str) -> Result<bool, CfgAdminError> {
+    match given {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        other => Err(CfgAdminError::NotOnOrOff(other.to_string())),
+    }
+}
+
+/// What `prro admin set-network`, `set-caller-key-required`, `set-origins` and `caller-key …` do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallerCommand {
+    SetNetwork(bool),
+    SetKeyRequired(bool),
+    SetOrigins(Vec<String>),
+    AddKey { label: String },
+    RevokeKey { key_id: String },
+    ListKeys,
+}
+
+/// Run one [`CallerCommand`] beside a serving gateway (`admin::open_for_settings`) and return what to
+/// print.
+pub async fn run_caller_command(
+    cfg: &Path,
+    fn_id: &str,
+    command: CallerCommand,
+) -> Result<String, CfgAdminError> {
+    let cfg_text = std::fs::read_to_string(cfg)
+        .map_err(|e| CfgAdminError::Infrastructure(format!("read config: {e}")))?;
+    let cfg = crate::config::AppConfig::from_toml(&cfg_text)
+        .map_err(|e| CfgAdminError::Infrastructure(format!("parse config: {e}")))?;
+    let pools = crate::admin::open_for_settings(&cfg)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(e.to_string()))?;
+    let result = caller_command(&cfg, &pools.main, fn_id, command).await;
+    pools.secure.close().await;
+    pools.main.close().await;
+    drop(pools);
+    result
+}
+
+async fn caller_command(
+    cfg: &crate::config::AppConfig,
+    main: &SqlitePool,
+    fn_id: &str,
+    command: CallerCommand,
+) -> Result<String, CfgAdminError> {
+    Ok(match command {
+        CallerCommand::SetNetwork(on) => {
+            let access = set_network_by(cfg, main, fn_id, on, None, None).await?;
+            let mut said = match access.answers_at {
+                Some(at) => format!(
+                    "the register's listener answers at {at}; a running gateway moves it within \
+                     seconds, no restart is needed\n"
+                ),
+                None => "the register has no listener yet (`prro admin set-listener`)\n".into(),
+            };
+            if on {
+                said.push_str("every request needs a caller's key, from this computer too\n");
+                if access.live_keys() == 0 {
+                    said.push_str(
+                        "there is no live key, so nobody is served: `prro admin caller-key add`\n",
+                    );
+                }
+            }
+            if let Some(at) = access.answers_at {
+                said.push_str(&firewall_hint(at.port(), on).await);
+            }
+            said
+        }
+        CallerCommand::SetKeyRequired(on) => {
+            set_caller_key_required_by(main, fn_id, on, None).await?;
+            let live = caller_access(cfg, main, fn_id).await?.live_keys();
+            match (on, live) {
+                (true, 0) => "there is no live key, so nobody is served: `prro admin caller-key \
+                              add`\n"
+                    .into(),
+                _ => String::new(),
+            }
+        }
+        CallerCommand::SetOrigins(origins) => {
+            let listed = set_origins_by(main, fn_id, &origins, None).await?;
+            if listed.is_empty() {
+                "no web page may call the register\n".into()
+            } else {
+                format!("web pages that may call: {}\n", listed.join(", "))
+            }
+        }
+        CallerCommand::AddKey { label } => {
+            let made = add_caller_key_by(main, fn_id, &label, None).await?;
+            format!(
+                "key {}: {}\nIt is shown this once: write it into the calling program now \
+                 (Authorization: Bearer <key>).\n",
+                made.key_id, made.key
+            )
+        }
+        CallerCommand::RevokeKey { key_id } => {
+            let label = revoke_caller_key_by(main, fn_id, &key_id, None).await?;
+            format!("key {key_id} ({label}) is revoked\n")
+        }
+        CallerCommand::ListKeys => {
+            let access = caller_access(cfg, main, fn_id).await?;
+            if access.keys.is_empty() {
+                return Ok("the register has no callers' keys\n".into());
+            }
+            access
+                .keys
+                .iter()
+                .map(|k| {
+                    let state = match &k.revoked_at {
+                        Some(at) => format!("revoked {at}"),
+                        None => "live".to_string(),
+                    };
+                    format!(
+                        "{}\t{state}\tmade {}\t{}\n",
+                        k.key_id, k.created_at, k.label
+                    )
+                })
+                .collect()
+        }
+    })
 }
 
 /// Pilot stand (2026-12-05) — register a fiscal number on a fresh install.

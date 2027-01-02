@@ -1,0 +1,8 @@
+live-dps	prro	prro::tls_actions	a_deregistered_register_may_be_turned_to_https_and_back	false
+live-dps	prro	prro::tls_actions	a_persons_own_files_are_checked_before_they_are_taken	false
+live-dps	prro	prro::tls_actions	doctor_says_until_when_the_certificate_is_valid	false
+live-dps	prro	prro::tls_actions	on_refuses_a_certificate_it_cannot_use_as_it_is	false
+live-dps	prro	prro::tls_actions	renewing_keeps_the_old_one_once_and_its_names	false
+live-dps	prro	prro::tls_actions	the_command_line_does_what_the_runbook_says	false
+live-dps	prro	prro::tls_actions	the_first_on_makes_a_certificate_and_the_next_uses_it	false
+live-dps	prro	prro::tls_actions	the_key_never_leaves_its_file	false

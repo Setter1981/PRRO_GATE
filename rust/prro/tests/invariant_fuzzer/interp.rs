@@ -63,6 +63,10 @@ use crate::op::{
     WireResponse,
 };
 
+#[allow(dead_code)]
+#[path = "failing_key.rs"]
+pub mod failing_key;
+
 /// A `(previous_hash, unsigned_xml_sha256)` chain-hash pair as read from a
 /// `fiscal_documents` row — both columns nullable.  Named to satisfy
 /// `clippy::type_complexity` at the B10 boundary-chain teeth query sites.
@@ -359,6 +363,8 @@ pub struct FuzzCtx {
     /// BEGIN is signed with the shift opener's key (`inline::begin_signer`). `None` for every
     /// other lane: the no-policy gate, unchanged.
     register_keys: Option<Arc<prro::runtime::bindings::BindingsRegistry>>,
+    /// Does the cashier's key sign ([`Op::KeyFails`])?
+    pub key: Arc<failing_key::Key>,
     /// PRRO_GATE-91b — the case's ONE clock (shared with every sibling register).
     clock: Arc<FuzzClock>,
     /// PRRO_GATE-91b — the case's time limits (limits ON; the emergency regime lifts the
@@ -401,6 +407,7 @@ impl FuzzCtx {
             cashier: Some(CASHIER.to_string()),
             binding: None,
             register_keys: None,
+            key: Arc::default(),
             peer: PeerLedger::new(peer_pool, FN.to_string()),
             clock: Arc::new(FuzzClock::start()),
             limits: FuzzLimits::of(crate::time_model::Lifted::default()),
@@ -447,6 +454,7 @@ impl FuzzCtx {
             cashier: Some(CASHIER.to_string()),
             binding: None,
             register_keys: None,
+            key: Arc::default(),
             peer: PeerLedger::new(peer_pool, fn_id.to_string()),
             clock: Arc::clone(&self.clock),
             limits: self.limits,
@@ -492,6 +500,7 @@ impl FuzzCtx {
             cashier: Some(CASHIER.to_string()),
             binding: None,
             register_keys: None,
+            key: Arc::default(),
             peer: PeerLedger::new(peer_pool, fn_id.to_string()),
             clock: Arc::clone(&self.clock),
             limits: self.limits,
@@ -534,6 +543,7 @@ impl FuzzCtx {
             cashier: Some(CASHIER.to_string()),
             binding: None,
             register_keys: None,
+            key: Arc::default(),
             peer: PeerLedger::new(peer_pool, fn_id.to_string()),
             clock: Arc::clone(&self.clock),
             limits: self.limits,
@@ -675,6 +685,7 @@ impl FuzzCtx {
             cashier: Some(CASHIER.to_string()),
             binding: None,
             register_keys: None,
+            key: Arc::default(),
             peer: PeerLedger::new(peer_pool, FN.to_string()),
             clock: Arc::new(FuzzClock::start()),
             limits: FuzzLimits::of(crate::time_model::Lifted::default()),
@@ -709,6 +720,7 @@ impl FuzzCtx {
             cashier: Some(CASHIER.to_string()),
             binding: None,
             register_keys: None,
+            key: Arc::default(),
             peer: PeerLedger::new(peer_pool, FN.to_string()),
             clock: Arc::new(FuzzClock::start()),
             limits: FuzzLimits::of(crate::time_model::Lifted::default()),
@@ -749,6 +761,7 @@ impl FuzzCtx {
             cashier: Some(CASHIER.to_string()),
             binding: None,
             register_keys: None,
+            key: Arc::default(),
             peer: PeerLedger::new(peer_pool, FN.to_string()),
             clock: Arc::new(FuzzClock::start()),
             limits: FuzzLimits::of(crate::time_model::Lifted::default()),
@@ -787,6 +800,7 @@ impl FuzzCtx {
             cashier: Some(CASHIER.to_string()),
             binding: None,
             register_keys: None,
+            key: Arc::default(),
             peer: PeerLedger::new(peer_pool, FN.to_string()),
             clock: Arc::new(FuzzClock::start()),
             limits: FuzzLimits::of(crate::time_model::Lifted::default()),
@@ -2218,6 +2232,12 @@ pub async fn run_op(ctx: &mut FuzzCtx, op: &Op) -> RealOutcome {
         Op::Rounded(receipt, script) => Box::pin(rounded_receipt(ctx, receipt, script)).await,
         Op::RoundedRepeat { other } => Box::pin(rounded_repeat(ctx, *other)).await,
         Op::Deregister => deregister(ctx).await,
+        // Bd `PRRO_GATE-yeue` — nothing reaches the gateway: the next step meets the key.
+        Op::KeyFails { signs } => {
+            let inner = Arc::clone(&ctx.sign_ctx.provider);
+            ctx.sign_ctx.provider = ctx.key.arm(*signs, inner);
+            RealOutcome::Refused("the key will fail: no request, nothing minted".into())
+        }
     }
 }
 
@@ -2287,6 +2307,16 @@ async fn auto_z_tick(ctx: &mut FuzzCtx) -> RealOutcome {
             let digest = Sha256::digest(key.as_bytes());
             let mut rid = [0u8; 16];
             rid.copy_from_slice(&digest[..16]);
+            // After an attempt that made no Z (bd `PRRO_GATE-yeue`: nobody signed it) the gateway's
+            // next one has the ordinal behind the key (`internal_attempts`): the newest is issued.
+            for ordinal in 2..=5 {
+                let digest = Sha256::digest(format!("{key}#{ordinal}").as_bytes());
+                let mut later = [0u8; 16];
+                later.copy_from_slice(&digest[..16]);
+                if ctx.observe_doc_state_by_request_id(&later).await.is_some() {
+                    rid = later;
+                }
+            }
             RealOutcome::Doc(ctx.observe_doc_by_request_id(&rid).await)
         }
         Ok(other) => RealOutcome::Refused(format!("auto-Z: {other:?}")),

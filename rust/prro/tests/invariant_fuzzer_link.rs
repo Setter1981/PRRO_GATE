@@ -184,6 +184,40 @@ fn a_glitch_over_a_stopped_register_ends_after_its_stop() {
     );
 }
 
+/// The directed twin of `cc 2fc02c7e…` (`harness_link_registration`, P9; the seed draws another
+/// story since the generator changed): a shift closed offline, its receipt held by the drain. The
+/// process dies on the question of a "not accepted" ruling, so the ruling is never stored; the
+/// restart's own pass resends the receipt, it is taken, and the Z behind it is delivered. The shift
+/// stays closed: nobody gave its Z up.
+#[test]
+fn a_ruling_the_process_died_in_gives_up_no_z() {
+    use lane::person::Press;
+    use lane::{Down, Kind, Op};
+    lane::run_case(
+        1,
+        &[
+            Op::Ticks(1),
+            Op::LinkDown(Down::Refused),
+            Op::Doc {
+                reg: 0,
+                kind: Kind::Sale,
+            },
+            Op::ZReport { reg: 0 },
+            // The drain's send of the receipt, after the session's BEGIN.
+            Op::DropAt { n: 4, took: false },
+            Op::Ticks(2),
+            Op::LinkUp,
+            // Long enough for a resend to be allowed.
+            Op::Ticks(4),
+            Op::Kill { n: 1, took: true },
+            Op::Person {
+                reg: 0,
+                press: Press::Rule { truthful: true },
+            },
+        ],
+    );
+}
+
 /// The link lane with the END of an offline session refused (`lane::session_end`): one to three
 /// registers in one gateway, one link.
 #[test]
@@ -214,6 +248,39 @@ fn harness_link_session_end() {
         not_reached.is_empty() || !reach_is_demanded(cases),
         "\nTRACE harness_link_session_end: REACH — not reached once in {cases} new cases (a \
          generator defect): {not_reached:?}"
+    );
+}
+
+/// The link lane with a key that signs nothing for one document, then works again
+/// (`lane::signing`): one or two registers in one gateway, one link.
+#[test]
+fn harness_link_signing() {
+    let cases = link_cases(fuzz_cases());
+    let config = ProptestConfig {
+        cases,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer_link.signing.regressions"
+        )))),
+        max_shrink_iters: 48,
+        ..ProptestConfig::default()
+    };
+    let strategy = (1..=2usize)
+        .prop_flat_map(|regs| lane::signing::case(regs).prop_map(move |ops| (regs, ops)));
+    let result = TestRunner::new(config).run(&strategy, |(regs, ops)| {
+        lane::run_case(regs, &ops);
+        Ok(())
+    });
+    // The lane's own counters are its own harnesses' to demand.
+    lane::print_stats("harness_link_signing", cases, fuzz_cases());
+    let not_reached = lane::signing::print_signing();
+    if let Err(e) = result {
+        panic!("harness_link_signing: {e}");
+    }
+    assert!(
+        not_reached.is_empty() || !reach_is_demanded(cases),
+        "\nTRACE harness_link_signing: REACH — not reached once in {cases} new cases (a generator \
+         defect): {not_reached:?}"
     );
 }
 
@@ -2100,13 +2167,13 @@ async fn a_kill_at_a_taken_codes_request_then_an_online_sale_is_freed_by_mac_res
     );
 }
 
-/// CODES-4. The answer of a taken codes request is lost; before anything can ask the tax service
-/// again, a receipt is sold over a half-open link: it is signed on the old seed, never arrives, and
-/// is held. When the link is back the tax service's latest check is OUR request, which the ledger
-/// knows (`OFFLINE_CODES_REQUEST_AMBIGUOUS`) — and the held resolver takes it for somebody else's
-/// (`PeerHoldsOther`) and waits for a person.
+/// What was CODES-4 (bd `PRRO_GATE-7xpb`). The answer of a taken codes request is lost; before
+/// anything can ask the tax service again, a receipt is sold over a half-open link: it is signed on
+/// the old seed, never arrives, and is held. When the link is back the tax service's latest check is
+/// OUR request, and the held resolver used to wait for a person over it. Now it sends the receipt
+/// once more, is refused for the chain with both hashes named, and takes it out: nothing is left for
+/// the person's three buttons, and the next receipt is chained on the request.
 #[tokio::test]
-#[ignore = "CODES-4 (bd PRRO_GATE-7xpb): a finding, not fixed"]
 async fn codes_4_a_receipt_held_behind_our_own_lost_codes_request() {
     let (sale, mode, story) = after_a_kill_at_a_taken_codes_request(
         AfterTheKill::AnswerLostThenHalfOpenSale,
@@ -2120,8 +2187,9 @@ async fn codes_4_a_receipt_held_behind_our_own_lost_codes_request() {
     );
 }
 
-/// CODES-4's way out: the truthful "not accepted" gives the receipt up, and the next one is
-/// chained on the request.
+/// The same, and the person who would have ruled it "not accepted" — the way out before bd
+/// `PRRO_GATE-7xpb`, hence the name — finds nothing held: the resolver took the receipt out and
+/// settled the lost answer in the same transaction. The next receipts are chained on the request.
 #[tokio::test]
 async fn a_receipt_held_behind_our_own_lost_codes_request_is_ruled_not_accepted() {
     let (sale, mode, story) = after_a_kill_at_a_taken_codes_request(
@@ -2135,14 +2203,15 @@ async fn a_receipt_held_behind_our_own_lost_codes_request_is_ruled_not_accepted(
         "\nTRACE   {story}"
     );
     assert!(
-        story.contains("the lost answer settled: [\"processed by before_document\"]"),
+        story.contains("the lost answer settled: [\"processed by held_document\"]"),
         "\nTRACE   {story}"
     );
 }
 
-/// CODES-4 through the lane by a second road: the request's answer is lost because the process died
-/// at it (the link gone with it; the start made it a lost answer), the receipt is sold over a
-/// half-open link. The settle's one truthful ruling brings the register back.
+/// The receipt behind our own lost request through the lane, by a second road: the request's answer
+/// is lost because the process died at it (the link gone with it; the start made it a lost answer),
+/// the receipt is sold over a half-open link. The settle used to give one truthful ruling here
+/// (hence the name); now the resolver takes the receipt out, and nobody rules.
 #[test]
 fn codes_4_after_a_death_at_the_request_is_ruled_once_in_the_settle() {
     use lane::Op;
@@ -2162,6 +2231,60 @@ fn codes_4_after_a_death_at_the_request_is_ruled_once_in_the_settle() {
             A_SALE,
         ],
     );
+    assert_eq!(taken_out_and_ruled(), (1, 0));
+}
+
+/// Of the receipts behind our own lost codes request: taken out by the resolver, ruled by a person.
+fn taken_out_and_ruled() -> (usize, usize) {
+    use lane::codes::{BEHIND_A_PERSONS, BEHIND_TAKEN_OUT};
+    (
+        lane::counted(BEHIND_TAKEN_OUT),
+        lane::counted(BEHIND_A_PERSONS),
+    )
+}
+
+/// The answer lost at a drop, the receipt sold over the half-open link, then `after`.
+fn a_receipt_behind_our_lost_request(after: &[lane::Op]) {
+    use lane::Op;
+    let mut ops = vec![
+        Op::Codes(gateway::Pool::Few),
+        Op::LinkDown(lane::Down::Refused),
+        A_SALE,
+        Op::LinkUp,
+        Op::OnCodes {
+            fault: link::CodesFault::Drop { took: true },
+            down: false,
+        },
+        Op::Ticks(6),
+        Op::LinkDown(lane::Down::HalfOpen),
+        A_SALE,
+    ];
+    ops.extend_from_slice(after);
+    lane::run_case(1, &ops);
+}
+
+/// The rule through the lane: the resolver takes the receipt out, and nobody rules.
+#[test]
+fn a_receipt_behind_our_lost_request_is_taken_out_by_the_resolver() {
+    a_receipt_behind_our_lost_request(&[]);
+    assert_eq!(taken_out_and_ruled(), (1, 0));
+}
+
+/// A restart with the link up changes nothing: the register is stopped over the receipt, the boot tip
+/// guard passes a stopped register by, so the request is still the resolver's to settle.
+#[test]
+fn a_receipt_behind_our_lost_request_is_taken_out_after_a_start() {
+    a_receipt_behind_our_lost_request(&[lane::Op::LinkUp, lane::Op::Reboot]);
+    assert_eq!(taken_out_and_ruled(), (1, 0));
+}
+
+/// A Z sold offline over the receipt counted it: the receipt is a person's, whatever the server's
+/// latest check is.
+#[test]
+fn a_receipt_behind_our_lost_request_counted_by_a_z_is_a_persons() {
+    let z = lane::Op::ZReport { reg: 0 };
+    a_receipt_behind_our_lost_request(&[lane::Op::Ticks(10), z]);
+    assert_eq!(taken_out_and_ruled(), (0, 1));
 }
 
 /// The PC dies at the question a sale asks first while a lost codes answer is outstanding

@@ -160,6 +160,7 @@ pub(super) async fn page(State(st): State<AdminUiState>, headers: HeaderMap) -> 
                 "prro.toml"
             };
             let kind = match l.kind {
+                ListenerKind::RestHttp if one.tls => badge("REST (HTTPS)", Tone::Info),
                 ListenerKind::RestHttp => badge("REST (HTTP)", Tone::Info),
                 ListenerKind::Maria304Tcp => {
                     badge("maria304 — служба його не запускає", Tone::Warn)

@@ -1,7 +1,9 @@
 live-dps	prro	prro::admin_ui_security	a_correct_pin_restarts_the_wrong_entry_count	false
+live-dps	prro	prro::admin_ui_security	a_page_left_open_does_not_keep_its_session	false
 live-dps	prro	prro::admin_ui_security	a_post_without_a_session_goes_to_the_bare_sign_in_page	false
 live-dps	prro	prro::admin_ui_security	a_short_sign_in_token_is_refused_even_when_cookie_and_form_agree	false
 live-dps	prro	prro::admin_ui_security	default_pin_banner_until_changed_then_the_old_pin_is_rejected	false
+live-dps	prro	prro::admin_ui_security	entries_during_a_lock_leave_one_row_and_a_count	false
 live-dps	prro	prro::admin_ui_security	every_response_carries_the_security_headers	false
 live-dps	prro	prro::admin_ui_security	five_wrong_pins_lock_for_five_minutes_and_are_audited	false
 live-dps	prro	prro::admin_ui_security	foreign_or_missing_host_is_403	false

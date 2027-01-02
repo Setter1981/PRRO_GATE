@@ -1,0 +1,3 @@
+test-support	prro	prro	runtime::ingress::tls::tests::a_name_is_a_dns_name_or_an_address	false
+test-support	prro	prro	runtime::ingress::tls::tests::a_person_is_told_from_sixty_days_before_the_end	false
+test-support	prro	prro	runtime::ingress::tls::tests::the_addresses_are_read_as_linux_writes_them	false
